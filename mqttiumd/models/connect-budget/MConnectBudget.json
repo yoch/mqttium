@@ -1,0 +1,186 @@
+{
+  "module": "MConnectBudget.tla",
+  "status": "refinement",
+  "acceptance": 2,
+  "applies_to": "proposed",
+  "summary": "One coordinator turn at a clock past the budget of a taken CONNECT whose answer has not entered its connection's output queue, with an unrelated TLS peer whose close re-enters drain_inputs at a step fixed for the run. The released design is the head: the steps in the order of Runtime::turn_from, the budget judged by the deadline sweep and by the scattered checks on connect_overdue. The repaired design expires every due taken CONNECT at the top of the turn in two passes (classify and latch, then close), runs the other steps in any order, and keeps three terminal guards (reload_begin's live filter, Effect::SessionRefused, classify_other_input) and the corrections of the review (the Will waiter and a local open removed at the terminal decision, the busy enqueue scheduled, the shutdown path classifying due peers before its first close). The external outcomes of the turn are fixed in Init; only the order varies. The repaired design keeps every property, the shutdown path included; each released configuration keeps its counterexample and each guard removes one element of the repaired design.",
+  "issues": [
+    685
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs"
+  ],
+  "replays": [
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "chained_reload_keeps_queued_busy_while_output_held"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "capacity_refusal_past_deadline_closes_silently_in_both_orders"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "committed_open_past_deadline_reconciles_persistent_will_without_reentry"
+    }
+  ],
+  "not_replayed": "The guards keep_will_waiter, answer_unguarded, shutdown_unbatched, busy_unscheduled, heap_stops_at_head and one_pass have no deterministic test yet: each is pending until the repair ships with one. One turn shows no eventual delivery of a queued frame, no cleanup over later turns and nothing of the write and close-flush deadlines.",
+  "witnesses": {},
+  "mutant_actions": {},
+  "configs": [
+    {
+      "config": "MConnectBudget-repaired.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TurnOrderIndependence",
+        "NoCancelledPreConnackFlush",
+        "CloseIntentPreservedOnLateOpened",
+        "NoPostBudgetAdvance",
+        "NoDrainInsideSessionChanged",
+        "BusyFlushScheduled",
+        "Step0Complete"
+      ],
+      "disabled_actions": {
+        "ShutdownClassify": "the shutdown path: shutdown configuration only",
+        "ShutdownClose": "the shutdown path: shutdown configuration only"
+      }
+    },
+    {
+      "config": "MConnectBudget-repaired-shutdown.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TurnOrderIndependence",
+        "NoCancelledPreConnackFlush",
+        "CloseIntentPreservedOnLateOpened",
+        "NoPostBudgetAdvance",
+        "NoDrainInsideSessionChanged",
+        "BusyFlushScheduled",
+        "Step0Complete"
+      ],
+      "disabled_actions": {
+        "Step0Pass1": "a serving turn's step: serving configuration only",
+        "Step0Pass2": "a serving turn's step: serving configuration only",
+        "Auth": "a serving turn's step: serving configuration only",
+        "ReloadAsk": "a serving turn's step: serving configuration only",
+        "ReloadProgress": "a serving turn's step: serving configuration only",
+        "Conns": "a serving turn's step: serving configuration only",
+        "DispatchSecond": "a serving turn's step: serving configuration only"
+      }
+    },
+    {
+      "config": "MConnectBudget-released-chained-reload.cfg",
+      "kind": "released",
+      "expect": "violation",
+      "invariant": "NoCancelledPreConnackFlush",
+      "fixed_by": null,
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "chained_reload_keeps_queued_busy_while_output_held"
+        }
+      ]
+    },
+    {
+      "config": "MConnectBudget-released-refusal-order.cfg",
+      "kind": "released",
+      "expect": "violation",
+      "invariant": "TurnOrderIndependence",
+      "fixed_by": null,
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "capacity_refusal_past_deadline_closes_silently_in_both_orders"
+        }
+      ]
+    },
+    {
+      "config": "MConnectBudget-released-reentry-opened.cfg",
+      "kind": "released",
+      "expect": "violation",
+      "invariant": "NoDrainInsideSessionChanged",
+      "fixed_by": null,
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "committed_open_past_deadline_reconciles_persistent_will_without_reentry"
+        }
+      ]
+    },
+    {
+      "config": "MConnectBudget-mut-early-drop-req.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "CloseIntentPreservedOnLateOpened",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "committed_open_past_deadline_reconciles_persistent_will_without_reentry"
+        }
+      ]
+    },
+    {
+      "config": "MConnectBudget-mut-keep-will-waiter.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoPostBudgetAdvance",
+      "pending": {
+        "date": "2026-12-20",
+        "reason": "a takeover whose Will barrier answers, or whose retry is due, after its silent expiry with its TLS close unfinished: the replay is written with the repair"
+      }
+    },
+    {
+      "config": "MConnectBudget-mut-answer-unguarded.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoPostBudgetAdvance",
+      "pending": {
+        "date": "2026-12-20",
+        "reason": "a takeover closed by another cause while it waits for its Will barrier, its TLS close unfinished, the barrier answered past its budget: the replay is written with the repair"
+      }
+    },
+    {
+      "config": "MConnectBudget-mut-shutdown-unbatched.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoPostBudgetAdvance",
+      "pending": {
+        "date": "2026-12-20",
+        "reason": "shutdown with an overdue attempt whose answer is in the outbox and a lower TLS peer closed first: the replay is written with the repair"
+      }
+    },
+    {
+      "config": "MConnectBudget-mut-busy-unscheduled.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "BusyFlushScheduled",
+      "pending": {
+        "date": "2026-12-20",
+        "reason": "a held CONNECT answered busy at the top of the turn with its output stalled and no other event: the replay is written with the repair"
+      }
+    },
+    {
+      "config": "MConnectBudget-mut-heap-stops-at-head.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "Step0Complete",
+      "pending": {
+        "date": "2026-12-20",
+        "reason": "a due CONNECT entry behind an earlier due entry of another kind: the replay is written with the repair"
+      }
+    },
+    {
+      "config": "MConnectBudget-mut-one-pass.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoPostBudgetAdvance",
+      "pending": {
+        "date": "2026-12-20",
+        "reason": "two overdue attempts, the TLS one closed first while the other's open waits in the lifecycle queue: the replay is written with the repair"
+      }
+    }
+  ]
+}
