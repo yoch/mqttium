@@ -863,6 +863,15 @@ impl Runtime<'_> {
         None
     }
 
+    /// The connection `generation` is gone: a CONNECT the event holds for
+    /// it is forgotten, so the event never holds more CONNECTs than there
+    /// are live connections.
+    pub(super) fn reload_forget(&mut self, generation: ConnectionGeneration) {
+        if let Some(event) = self.reload.event.as_deref_mut() {
+            event.held.retain(|(g, _)| *g != generation);
+        }
+    }
+
     /// Whether a CONNECT the event holds names the ClientID `client`.
     pub(super) fn reload_holds_client(&self, client: &[u8]) -> bool {
         self.reload.event.as_deref().is_some_and(|event| {
@@ -879,6 +888,15 @@ impl Runtime<'_> {
             .event
             .as_deref()
             .is_some_and(|event| event.held.iter().any(|(g, _)| *g == generation))
+    }
+
+    /// Tests: how many CONNECTs the event under way holds.
+    #[cfg(test)]
+    pub(super) fn reload_held_count(&self) -> usize {
+        self.reload
+            .event
+            .as_deref()
+            .map_or(0, |event| event.held.len())
     }
 
     /// Tests: the pages of the event under way: whether one waits for its

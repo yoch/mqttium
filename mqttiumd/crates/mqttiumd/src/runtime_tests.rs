@@ -12092,6 +12092,8 @@ mod release_held;
 mod release_path;
 #[path = "runtime_tests/release_requested.rs"]
 mod release_requested;
+#[path = "runtime_tests/reload_held_gone.rs"]
+mod reload_held_gone;
 #[path = "runtime_tests/reload_progress.rs"]
 mod reload_progress;
 #[path = "runtime_tests/reload_replays.rs"]
