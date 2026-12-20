@@ -524,9 +524,10 @@ fn the_indexed_checks_of_a_recovery_page_decide_as_the_linear_ones() {
             let last = rest.is_empty() || choice.one_in(30);
             let indexed = owner.plan_recovery(page, last);
             let linear = owner.plan_recovery_linear(page, last);
+            // Accepted by both, or refused by both for the same reason.
             assert_eq!(
-                indexed.is_ok(),
-                linear.is_ok(),
+                indexed.as_ref().err(),
+                linear.as_ref().err(),
                 "page {page:?} (last: {last}) after {facts:?}"
             );
             if linear.is_err() {
