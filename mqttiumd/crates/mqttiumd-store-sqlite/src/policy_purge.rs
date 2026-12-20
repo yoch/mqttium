@@ -17,15 +17,27 @@ use mqttiumd_store_api::{POLICY_PURGE_PAGE_ROWS, PolicyPurgePage, PurgeScope, Qu
 /// The obligations of one page in key order after `after`, with what the
 /// policy question needs: the target's owner and ClientID, the topic, the
 /// payload length, and whether a claim holds the copy.
-const PAGE: &str = "SELECT o.publication,o.idx,o.target,s.id,s.owner,s.client_id,p.topic,y.length,\
-                    c.publication IS NOT NULL,o.qos \
-                    FROM obligations o \
-                    LEFT JOIN sessions s ON s.id=o.target \
-                    LEFT JOIN publications p ON p.id=o.publication \
-                    LEFT JOIN payloads y ON y.id=p.payload \
-                    LEFT JOIN outbound c ON c.publication=o.publication AND c.idx=o.idx \
-                    WHERE ?1 IS NULL OR o.publication>?1 OR (o.publication=?1 AND o.idx>?2) \
-                    ORDER BY o.publication,o.idx LIMIT ?3";
+/// The first page, and a page after a cursor: two statements, as a plan
+/// fixed at its first compilation cannot seek a cursor that may be absent
+/// (an optional-cursor `OR` scans the prefix).
+macro_rules! page {
+    ($where:literal, $limit:literal) => {
+        concat!(
+            "SELECT o.publication,o.idx,o.target,s.id,s.owner,s.client_id,p.topic,y.length,\
+             c.publication IS NOT NULL,o.qos \
+             FROM obligations o \
+             LEFT JOIN sessions s ON s.id=o.target \
+             LEFT JOIN publications p ON p.id=o.publication \
+             LEFT JOIN payloads y ON y.id=p.payload \
+             LEFT JOIN outbound c ON c.publication=o.publication AND c.idx=o.idx ",
+            $where,
+            " ORDER BY o.publication,o.idx LIMIT ",
+            $limit
+        )
+    };
+}
+pub(super) const PAGE_FIRST: &str = page!("", "?1");
+pub(super) const PAGE_AFTER: &str = page!("WHERE (o.publication,o.idx)>(?1,?2)", "?3");
 
 fn in_scope(scope: &PurgeScope, owner: Option<&[u8]>) -> bool {
     match scope {
@@ -54,12 +66,22 @@ pub(super) fn purge(
     let mut visited = 0usize;
     let mut last = None;
     {
-        let mut statement = conn.prepare_cached(PAGE)?;
-        let mut rows = statement.query(params![
-            after.map(|d| d.publication.to_be_bytes().to_vec()),
-            after.map_or(0, |d| i64::from(d.index)),
-            i64::try_from(limit).map_err(|_| Fault::Corrupt)?
-        ])?;
+        let limit = i64::try_from(limit).map_err(|_| Fault::Corrupt)?;
+        let mut statement;
+        let mut rows = match after {
+            None => {
+                statement = conn.prepare_cached(PAGE_FIRST)?;
+                statement.query([limit])?
+            }
+            Some(after) => {
+                statement = conn.prepare_cached(PAGE_AFTER)?;
+                statement.query(params![
+                    after.publication.to_be_bytes().as_slice(),
+                    i64::from(after.index),
+                    limit
+                ])?
+            }
+        };
         while let Some(row) = rows.next()? {
             visited += 1;
             let delivery = DeliveryId {

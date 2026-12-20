@@ -722,10 +722,10 @@ pub(super) fn work(
         && meta.accounts.exchange_slots.get() <= MAX_RECOVERY_INVENTORY_ROWS as u64;
     if !(counts_bounded && caches.work_verified.contains(&session)) {
         sessions::validate_metadata(&read, &meta, Some(session))?;
-        message_expiry::validate(&read, Some(session))?;
-        // Check the target's finite metadata domain before either the QoS or
-        // cursor selection can turn an invalid obligation into apparent absence.
-        // SQL inspects scalars only; no offending value or payload is copied.
+        // The target's obligations are counted first, through the index by
+        // target and bounded: the check of their publications below lists
+        // them all before it reads one, so a target over the ceiling is
+        // refused before that list is built.
         let obligations: i64 = read
             .prepare_cached(
                 "SELECT count(*) FROM (SELECT 1 FROM obligations WHERE target=?1 LIMIT ?2)",
@@ -740,6 +740,10 @@ pub(super) fn work(
         if usize::try_from(obligations).map_err(|_| Fault::Corrupt)? > MAX_RECOVERY_INVENTORY_ROWS {
             return Err(Fault::Read(ReadError::LimitExceeded));
         }
+        message_expiry::validate(&read, Some(session))?;
+        // Check the target's finite metadata domain before either the QoS or
+        // cursor selection can turn an invalid obligation into apparent absence.
+        // SQL inspects scalars only; no offending value or payload is copied.
         let invalid: bool = read
             .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM obligations o \

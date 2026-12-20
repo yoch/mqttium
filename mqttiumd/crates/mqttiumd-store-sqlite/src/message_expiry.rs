@@ -348,6 +348,12 @@ fn candidate(
     Ok((expiry, retained_topic))
 }
 
+/// The first publications of a sweep, and those after a cursor: two
+/// statements, as a plan fixed at its first compilation cannot seek a
+/// cursor that may be absent (`?1 IS NULL OR id>?1` scans the prefix).
+pub(super) const FIRST: &str = "SELECT id FROM publications ORDER BY id LIMIT ?1";
+pub(super) const AFTER: &str = "SELECT id FROM publications WHERE id>?1 ORDER BY id LIMIT ?2";
+
 pub(super) fn sweep(
     conn: &Connection,
     meta: &mut Meta,
@@ -362,13 +368,17 @@ pub(super) fn sweep(
     let mut candidates =
         BoundedVec::with_capacity(limit as usize).map_err(|_| ReadError::AllocationFailed)?;
     {
-        let mut statement = conn.prepare_cached(
-            "SELECT id FROM publications WHERE ?1 IS NULL OR id>?1 ORDER BY id LIMIT ?2",
-        )?;
-        let mut rows = statement.query(params![
-            after.map(|id| id.to_be_bytes().to_vec()),
-            i64::from(limit)
-        ])?;
+        let mut statement;
+        let mut rows = match after {
+            None => {
+                statement = conn.prepare_cached(FIRST)?;
+                statement.query([i64::from(limit)])?
+            }
+            Some(after) => {
+                statement = conn.prepare_cached(AFTER)?;
+                statement.query(params![after.to_be_bytes().as_slice(), i64::from(limit)])?
+            }
+        };
         while let Some(row) = rows.next()? {
             let id = PublicationId::from_be_slice(reader::borrow_blob(row, 0, 32)?)
                 .map_err(|_| Fault::Corrupt)?;

@@ -823,9 +823,12 @@ struct ScanToken {
 }
 
 impl ScanToken {
-    /// Read before the read transaction of a page begins: a commit of
-    /// another connection that its snapshot sees then moves the token read
-    /// by the next page. `revision` is that of the snapshot.
+    /// Read inside the read transaction of a page, once its first read
+    /// fixed the snapshot: SQLite's count of the commits of other
+    /// connections is then that of the snapshot, and does not move while
+    /// the transaction lasts. A commit before the snapshot is in both; one
+    /// after it in neither, and moves the token of the next page.
+    /// `revision` is that of the snapshot.
     fn read(conn: &Connection) -> Result<Self, Fault> {
         Ok(Self {
             revision: 0,
@@ -843,8 +846,13 @@ impl ScanToken {
 /// of the section read and the key of the last one. The next page goes on
 /// from that key; a page from any other place counts its rows from the
 /// start of the section.
+///
+/// `issued` is the state the last page was read in, the one its cursor
+/// counts positions of: a page from a cursor is read only in that state,
+/// and a page from a cursor with no scan to tell it is refused.
 #[derive(Debug, Default)]
 struct RecoveryScan {
+    issued: Option<ScanToken>,
     validated: Option<ScanToken>,
     totals: [Option<usize>; SECTIONS],
     resume: [Option<(usize, Vec<rusqlite::types::Value>)>; SECTIONS],
@@ -3798,23 +3806,17 @@ impl SqliteStore {
     /// The recovery inventory from `start`, at most `count` facts, in the
     /// order of record 0014, each section read with its own bounded query.
     ///
-    /// What `scan` holds of the state `token` names is not read again: the
-    /// bounds and soundness checks, the rows of each section, and the key a
-    /// section stopped at, from which a page goes on.
+    /// `scan` holds what is known of the state read, which the caller has
+    /// checked: the rows of each section, and the key a section stopped
+    /// at, from which a page goes on.
     fn inventory(
         conn: &Connection,
         meta: &Meta,
         start: usize,
         count: usize,
         budget: ReadBudget,
-        token: ScanToken,
         scan: &mut RecoveryScan,
     ) -> Result<(Vec<Result<RecoveredFact, RecoveryRefused>>, bool), Fault> {
-        if scan.validated != Some(token) {
-            *scan = RecoveryScan::default();
-            Self::check_inventory_bounds(conn)?;
-            scan.validated = Some(token);
-        }
         let mut out = Vec::new();
         out.try_reserve_exact(count)
             .map_err(|_| ReadError::AllocationFailed)?;
@@ -4192,12 +4194,16 @@ impl SqliteStore {
             .checked_mul(128)
             .ok_or_else(|| refused(ReadError::LimitExceeded))?;
         budget.check_totals(limit, minimum).map_err(refused)?;
-        let token = ScanToken::read(&self.conn).map_err(|fault| refused(fault.read_error()));
         let read = self
             .conn
             .unchecked_transaction()
             .map_err(|error| refused(reader::sql_error(&error)))?;
+        #[cfg(test)]
+        recovery_scan_tests::seam("before_pin");
         let meta = read_meta(&read).map_err(|fault| refused(fault.read_error()))?;
+        #[cfg(test)]
+        recovery_scan_tests::seam("pinned");
+        let token = ScanToken::read(&read).map_err(|fault| refused(fault.read_error()))?;
         let revision = meta.revision;
         let start = match cursor {
             Some(cursor) if cursor.revision() != revision => {
@@ -4211,8 +4217,23 @@ impl SqliteStore {
         }
         let mut facts =
             BoundedVec::with_capacity(limit).map_err(|_| refused(ReadError::AllocationFailed))?;
-        let token = ScanToken { revision, ..token? };
-        let (inventory, more) = Self::inventory(&read, &meta, start, limit, budget, token, scan)
+        let token = ScanToken { revision, ..token };
+        // A state not checked yet is checked first: a corrupt one is
+        // refused as such, moved or not.
+        if scan.validated != Some(token) {
+            *scan = RecoveryScan {
+                issued: scan.issued,
+                ..RecoveryScan::default()
+            };
+            Self::check_inventory_bounds(&read).map_err(|fault| refused(fault.read_error()))?;
+            scan.validated = Some(token);
+        }
+        // Positions of another state, even with the revision unchanged
+        // (another connection's commit), would skip or repeat facts.
+        if cursor.is_some() && scan.issued != Some(token) {
+            return Err(RecoveryRefused::FrontierMoved);
+        }
+        let (inventory, more) = Self::inventory(&read, &meta, start, limit, budget, scan)
             .map_err(|fault| refused(fault.read_error()))?;
         let count = inventory.len();
         for fact in inventory {
@@ -4226,6 +4247,7 @@ impl SqliteStore {
         let next = more.then(|| RecoveryCursor::new(revision, position));
         read.commit()
             .map_err(|error| refused(reader::sql_error(&error)))?;
+        scan.issued = Some(token);
         Ok(RecoveryPage { facts, next })
     }
 
@@ -4935,10 +4957,11 @@ impl DurableStore for SqliteStore {
         budget: ReadBudget,
     ) -> Result<RecoveryPage, RecoveryRefused> {
         let mut scan = self.recovery_scan.borrow_mut().take().unwrap_or_default();
-        let page = self.recover_with_scan(cursor, limit, budget, &mut scan)?;
-        // Kept only once the page was read and its read committed.
+        let page = self.recover_with_scan(cursor, limit, budget, &mut scan);
+        // Kept when the page is refused too: what it holds is of the state
+        // it names, and a refused page is asked again from the same cursor.
         *self.recovery_scan.borrow_mut() = Some(scan);
-        Ok(page)
+        page
     }
 
     fn read_work_with_budget(
@@ -6040,9 +6063,430 @@ mod review_tests {
 #[cfg(test)]
 mod recovery_scan_tests {
     use super::*;
+    use mqttiumd_contract::ids::{LogicalOwnerId, PayloadSeq, PublicationSeq};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    type Seam = Box<dyn FnMut(&'static str)>;
+
+    thread_local! {
+        /// What a test does at a seam of a recovery page: `before_pin`,
+        /// once its read transaction began and before its first read;
+        /// `pinned`, once that read fixed its snapshot.
+        static SEAM: std::cell::RefCell<Option<Seam>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn seam(at: &'static str) {
+        SEAM.with(|seam| {
+            if let Some(action) = seam.borrow_mut().as_mut() {
+                action(at);
+            }
+        });
+    }
+
+    /// Runs `action` once, at the seam `at` of the next recovery page.
+    fn at_seam(at: &'static str, mut action: impl FnMut() + 'static) {
+        let mut done = false;
+        SEAM.with(|seam| {
+            *seam.borrow_mut() = Some(Box::new(move |reached| {
+                if reached == at && !done {
+                    done = true;
+                    action();
+                }
+            }));
+        });
+    }
+
+    fn clear_seam() {
+        SEAM.with(|seam| *seam.borrow_mut() = None);
+    }
+
+    const ORPHAN: &str = "INSERT INTO outbound(publication,idx,target,target_revision,packet_id,claim) \
+                          VALUES (zeroblob(32), 0, zeroblob(8), zeroblob(8), 1, zeroblob(32))";
+
+    /// A commit of another connection after a page began and before its
+    /// read fixed the snapshot, on the last page: that page sees it, and
+    /// checks the state again; nothing comes after it to catch it.
+    #[test]
+    fn a_commit_before_the_last_page_pins_its_snapshot_is_checked() {
+        let path = fixture("seam-before-pin");
+        let store = SqliteStore::open(&path).expect("store");
+        let first = store.recover(None, 1).expect("a page");
+        let changed = path.clone();
+        at_seam("before_pin", move || change(&changed, ORPHAN));
+        let last = store.recover(first.next, 997);
+        clear_seam();
+        let checked = store.recover_with_scan(
+            first.next,
+            997,
+            ReadBudget::PAGE,
+            &mut RecoveryScan::default(),
+        );
+        assert!(checked.is_err(), "{checked:?}");
+        assert_eq!(last, checked);
+    }
+
+    /// A commit after the read of a page fixed its snapshot is not that
+    /// page's: the next page sees a moved state and checks it again.
+    #[test]
+    fn a_commit_after_a_page_pins_its_snapshot_is_checked_by_the_next() {
+        let path = fixture("seam-pinned");
+        let store = SqliteStore::open(&path).expect("store");
+        let first = store.recover(None, 1).expect("a page");
+        let changed = path.clone();
+        at_seam("pinned", move || change(&changed, ORPHAN));
+        let second = store.recover(first.next, 1);
+        clear_seam();
+        let second = second.expect("the snapshot before the commit");
+        let third = store.recover(second.next, 997);
+        assert!(third.is_err(), "{third:?}");
+    }
+
+    /// What a statement of a cursor costs on the store's connection: the
+    /// rows it returns, the steps of its program and the rows a full scan
+    /// visited, for a first page, a late cursor and an empty range.
+    fn cost(conn: &Connection, sql: &str, values: &[rusqlite::types::Value]) -> (usize, i32, i32) {
+        use rusqlite::StatementStatus;
+        let mut statement = conn.prepare_cached(sql).expect("statement");
+        statement.reset_status(StatementStatus::VmStep);
+        statement.reset_status(StatementStatus::FullscanStep);
+        let rows = statement
+            .query_map(rusqlite::params_from_iter(values.iter()), |_| Ok(()))
+            .expect("rows")
+            .count();
+        (
+            rows,
+            statement.get_status(StatementStatus::VmStep),
+            statement.get_status(StatementStatus::FullscanStep),
+        )
+    }
+
+    /// The expiry sweep's and the policy purge's cursors on the store's
+    /// connection, whose plans are fixed at their first compilation: a
+    /// late cursor or an empty range visits no prefix of the table.
+    #[test]
+    fn a_cursor_statement_visits_only_its_range() {
+        use rusqlite::types::Value;
+        let path = fixture("cursor-plans");
+        change(&path, BULK);
+        let store = SqliteStore::open(&path).expect("store");
+        let ids: Vec<Vec<u8>> = store
+            .conn
+            .prepare("SELECT id FROM publications ORDER BY id")
+            .expect("ids")
+            .query_map([], |row| row.get(0))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("ids");
+        assert!(ids.len() >= 1500);
+        let late = Value::Blob(ids[ids.len() - 3].clone());
+        let past = Value::Blob(vec![0xff; 32]);
+        let mut found = Vec::new();
+        let mut over = Vec::new();
+        for limit in [1, 64] {
+            let limit = Value::Integer(limit);
+            for (name, sql, values) in [
+                ("expiry first", message_expiry::FIRST, vec![limit.clone()]),
+                (
+                    "expiry late",
+                    message_expiry::AFTER,
+                    vec![late.clone(), limit.clone()],
+                ),
+                (
+                    "expiry empty",
+                    message_expiry::AFTER,
+                    vec![past.clone(), limit.clone()],
+                ),
+                ("purge first", policy_purge::PAGE_FIRST, vec![limit.clone()]),
+                (
+                    "purge late",
+                    policy_purge::PAGE_AFTER,
+                    vec![late.clone(), Value::Integer(0), limit.clone()],
+                ),
+                (
+                    "purge empty",
+                    policy_purge::PAGE_AFTER,
+                    vec![past.clone(), Value::Integer(0), limit.clone()],
+                ),
+            ] {
+                let (rows, steps, scanned) = cost(&store.conn, sql, &values);
+                let line =
+                    format!("{name} {limit:?}: {rows} rows, {steps} steps, {scanned} scanned");
+                if scanned > 64 || steps > 64 * i32::try_from(rows + 1).expect("small") {
+                    over.push(line.clone());
+                }
+                found.push(line);
+            }
+        }
+        eprintln!("{found:#?}");
+        assert!(over.is_empty(), "{over:?}");
+    }
+
+    /// A target that reaches more publications than an inventory holds is
+    /// refused before the check of its publications reads one: their list
+    /// is not built.
+    #[test]
+    fn a_target_over_the_ceiling_is_refused_before_its_publications_are_listed() {
+        use rusqlite::StatementStatus;
+        let path = fixture("target-ceiling");
+        change(
+            &path,
+            &format!(
+                "CREATE TEMP TABLE n(i INTEGER PRIMARY KEY);
+                 WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < {})
+                 INSERT INTO n SELECT i FROM c;
+                 INSERT INTO publications(id,operation,source,qos,retain,payload,topic)
+                   SELECT CAST(zeroblob(16) || unhex(printf('%016x', 1 << 40)) || unhex(printf('%016x', i)) AS BLOB),
+                          CAST(zeroblob(16) || unhex(printf('%016x', 1 << 40)) || unhex(printf('%016x', i)) AS BLOB),
+                          zeroblob(8), 1, 0, zeroblob(32), x'61' FROM n;
+                 INSERT INTO obligations(publication,idx,target,target_revision,qos,cause,phase)
+                   SELECT CAST(zeroblob(16) || unhex(printf('%016x', 1 << 40)) || unhex(printf('%016x', i)) AS BLOB),
+                          0, s.id, s.revision, 1, 1, 1
+                     FROM n, sessions s WHERE s.client_id = CAST('p1-b' AS BLOB);",
+                2 * MAX_RECOVERY_INVENTORY_ROWS
+            ),
+        );
+        let store = SqliteStore::open(&path).expect("store");
+        let session: Vec<u8> = store
+            .conn
+            .query_row(
+                "SELECT id FROM sessions WHERE client_id = CAST('p1-b' AS BLOB)",
+                [],
+                |row| row.get(0),
+            )
+            .expect("session");
+        let session = SessionId::from_be_slice(&session).expect("id");
+        assert_eq!(
+            store.read_work(session, None, 1).map(|_| ()),
+            Err(ReadError::LimitExceeded)
+        );
+        let listed = store
+            .conn
+            .prepare_cached(
+                "SELECT p.expiry_domain,p.expiry_tick,p.expiry_interval \
+                 FROM publications p WHERE p.id IN (SELECT o.publication \
+                 FROM obligations o WHERE o.target=?1) ORDER BY p.id LIMIT ?2",
+            )
+            .expect("cached")
+            .get_status(StatementStatus::VmStep);
+        assert_eq!(listed, 0, "steps of the list of its publications");
+    }
+
+    /// Receipt origins, operations and fences, the sections after the
+    /// obligations: their rows are written here and their facts expected
+    /// from what was written, not from the store's own section queries.
+    /// Fences have lower identities than operations; one operation is
+    /// consumed by its origin's frontier and is no fact; they are of epoch
+    /// 1, and epoch 2 is open. With `operations`
+    /// false the middle section is empty.
+    fn tail_sections(path: &Path, operations: bool) -> Vec<RecoveredFact> {
+        let raw = Connection::open(path).expect("raw writer");
+        // The fixture's epoch 1 is open: its operations are the run's own,
+        // not facts of an older epoch. Epoch 2 is opened in its place.
+        raw.execute_batch("UPDATE meta SET last_opened = unhex('0000000000000002')")
+            .expect("epoch 2");
+        let incarnation: Vec<u8> = raw
+            .query_row("SELECT incarnation FROM meta", [], |row| row.get(0))
+            .expect("incarnation");
+        let meta = read_meta(&raw).expect("meta");
+        let id = |epoch: u64, owner: u64, seq: u64| {
+            let mut id = incarnation.clone();
+            id.extend_from_slice(&epoch.to_be_bytes());
+            id.extend_from_slice(&owner.to_be_bytes());
+            id.extend_from_slice(&seq.to_be_bytes());
+            id
+        };
+        let origins = [(1u64, 3u64, 5u64, 2u64, 4u64), (1, 7, 0, 0, 0)];
+        let written = [(3u64, 5u64), (3, 6), (7, 1), (7, 2), (9, 1)];
+        let fences = [(1u64, 1u64), (1, 2), (2, 9)];
+        for (epoch, owner, through, publication, payload) in origins {
+            raw.execute(
+                "INSERT INTO receipt_origins VALUES (?1,?2,?3,?4,?5)",
+                params![
+                    epoch.to_be_bytes().as_slice(),
+                    owner.to_be_bytes().as_slice(),
+                    through.to_be_bytes().as_slice(),
+                    publication.to_be_bytes().as_slice(),
+                    payload.to_be_bytes().as_slice()
+                ],
+            )
+            .expect("origin");
+        }
+        if operations {
+            for (owner, seq) in written {
+                raw.execute(
+                    "INSERT INTO operations(id,decision,reason,recipe) VALUES (?1,3,1,x'')",
+                    [id(1, owner, seq)],
+                )
+                .expect("operation");
+            }
+        }
+        for (owner, seq) in fences {
+            raw.execute("INSERT INTO fences VALUES (?1)", [id(1, owner, seq)])
+                .expect("fence");
+        }
+        let operation = |bytes: Vec<u8>, reason| RecoveredFact::Operation {
+            operation: OperationId::from_be_slice(&bytes).expect("identity"),
+            knowledge: Knowledge::RejectedCertain(reason),
+        };
+        let mut expected: Vec<RecoveredFact> = origins
+            .iter()
+            .map(|&(epoch, owner, through, publication, payload)| {
+                RecoveredFact::ReceiptFrontier(ReceiptClosure {
+                    origin: ReceiptOrigin {
+                        incarnation: meta.ledger.incarnation(),
+                        epoch: RunEpoch::new(epoch),
+                        owner: LogicalOwnerId::new(owner),
+                    },
+                    through: OperationSeq::new(through),
+                    publication_through: PublicationSeq::new(publication),
+                    payload_through: PayloadSeq::new(payload),
+                })
+            })
+            .collect();
+        if operations {
+            // (3, 5) is within the frontier of origin 3: consumed.
+            for (owner, seq) in written.into_iter().filter(|w| *w != (3, 5)) {
+                expected.push(operation(
+                    id(1, owner, seq),
+                    RejectReason::PreconditionFailed,
+                ));
+            }
+        }
+        for (owner, seq) in fences {
+            expected.push(operation(id(1, owner, seq), RejectReason::Fenced));
+        }
+        expected
+    }
+
+    /// The facts after the obligations in pages of every size, among them
+    /// 1, a page that ends exactly on the last operation and one that
+    /// begins with the first fence; with and without operations. Every
+    /// page is the slice its cursor names, every cursor counts the facts
+    /// read before it, and the last page has none.
+    #[test]
+    fn the_sections_after_the_obligations_page_as_written() {
+        for operations in [true, false] {
+            let path = fixture("tail-sections");
+            let expected = tail_sections(&path, operations);
+            let store = SqliteStore::open(&path).expect("store");
+            let whole = store.recover(None, 997).expect("one page");
+            assert!(whole.next.is_none());
+            let whole = whole.facts.as_slice().to_vec();
+            let tail = &whole[whole.len() - expected.len()..];
+            assert_eq!(tail, expected.as_slice(), "operations: {operations}");
+            assert!(!matches!(
+                whole[whole.len() - expected.len() - 1],
+                RecoveredFact::ReceiptFrontier(_) | RecoveredFact::Operation { .. }
+            ));
+            let fences = 3;
+            let first_fence = whole.len() - fences;
+            let mut limits: Vec<usize> = (1..=whole.len()).collect();
+            // The first page ends on the last operation, or on the last
+            // receipt origin without operations, the next starts on a fence.
+            limits.push(first_fence);
+            for limit in limits {
+                let mut read = Vec::new();
+                let mut cursor = None;
+                loop {
+                    let page = store.recover(cursor, limit).expect("a page");
+                    assert_eq!(cursor.map_or(0, RecoveryCursor::position), read.len());
+                    let facts = page.facts.as_slice();
+                    assert_eq!(
+                        facts,
+                        &whole[read.len()..(read.len() + limit).min(whole.len())]
+                    );
+                    read.extend_from_slice(facts);
+                    cursor = page.next;
+                    match cursor {
+                        None => break,
+                        Some(next) => assert_eq!(next.position(), read.len(), "limit {limit}"),
+                    }
+                }
+                assert_eq!(read, whole, "limit {limit}, operations: {operations}");
+            }
+            // A first page of exactly the facts before the first fence.
+            let first = store.recover(None, first_fence).expect("a page");
+            let next = first.next.expect("fences left");
+            assert_eq!(next.position(), first_fence);
+            let rest = store.recover(Some(next), 997).expect("the fences");
+            assert_eq!(rest.facts.as_slice(), &expected[expected.len() - fences..]);
+            assert!(rest.next.is_none());
+        }
+    }
+
+    /// Four routes A, B, C, D of one session, after the fixture's.
+    const FOUR_ROUTES: &str = "
+        INSERT INTO routes(topic,position,session,qos,options)
+          SELECT CAST(t.topic AS BLOB), unhex('00000000000f0000'), s.id, 1, 0
+            FROM sessions s, (SELECT 'zz/a' AS topic UNION ALL SELECT 'zz/b'
+                              UNION ALL SELECT 'zz/c' UNION ALL SELECT 'zz/d') t
+           WHERE s.client_id = CAST('p1-b' AS BLOB);
+    ";
+
+    fn route_topics(facts: &[RecoveredFact]) -> Vec<String> {
+        facts
+            .iter()
+            .filter_map(|fact| match fact {
+                RecoveredFact::Route { topic, .. } => {
+                    let topic: &[u8] = std::borrow::Borrow::borrow(topic);
+                    Some(String::from_utf8_lossy(topic).into_owned())
+                }
+                _ => None,
+            })
+            .filter(|topic| topic.starts_with("zz/"))
+            .collect()
+    }
+
+    /// Routes A and B read, then a change of another connection that
+    /// leaves the revision as it was: A deleted, or a route inserted
+    /// before B; with the scan kept, or none. The next page is refused:
+    /// read on, it would omit C or repeat B.
+    #[test]
+    fn an_external_commit_between_pages_moves_the_frontier() {
+        for (between, evicted) in [
+            (
+                "DELETE FROM routes WHERE topic = CAST('zz/a' AS BLOB)",
+                false,
+            ),
+            (
+                "INSERT INTO routes(topic,position,session,qos,options) \
+                 SELECT CAST('zz/a5' AS BLOB), position, session, qos, options \
+                 FROM routes WHERE topic = CAST('zz/a' AS BLOB)",
+                false,
+            ),
+            (
+                "DELETE FROM routes WHERE topic = CAST('zz/a' AS BLOB)",
+                true,
+            ),
+        ] {
+            let path = fixture("external-frontier");
+            change(&path, FOUR_ROUTES);
+            let store = SqliteStore::open(&path).expect("store");
+            let whole = store.recover(None, 997).expect("one page");
+            assert!(whole.next.is_none());
+            let a = whole
+                .facts
+                .as_slice()
+                .iter()
+                .position(|fact| route_topics(std::slice::from_ref(fact)) == ["zz/a"])
+                .expect("route A");
+            let first = store.recover(None, a + 2).expect("a page");
+            assert_eq!(route_topics(first.facts.as_slice()), ["zz/a", "zz/b"]);
+            change(&path, between);
+            if evicted {
+                *store.recovery_scan.borrow_mut() = None;
+            }
+            let next = store.recover(first.next, 997);
+            assert_eq!(
+                next.as_ref()
+                    .map(|page| route_topics(page.facts.as_slice())),
+                Err(&RecoveryRefused::FrontierMoved),
+                "{between}, evicted: {evicted}"
+            );
+        }
+    }
 
     /// A store of the conformance fixture, its file kept.
     fn fixture(name: &str) -> PathBuf {
@@ -6100,6 +6544,16 @@ mod recovery_scan_tests {
 
     type Paged = (Vec<RecoveredFact>, Vec<Option<RecoveryCursor>>);
 
+    /// A scan that knows nothing of the state but the one the store's last
+    /// page was read in: its pages check it again, count its sections
+    /// again and find their rows by offset.
+    fn bound(store: &SqliteStore) -> RecoveryScan {
+        RecoveryScan {
+            issued: store.recovery_scan.borrow().as_ref().and_then(|s| s.issued),
+            ..RecoveryScan::default()
+        }
+    }
+
     /// The whole inventory in pages of `limit`; with `fresh`, each page is
     /// read as before the scan was kept: checked again, its sections
     /// counted again, its rows found by their offset.
@@ -6107,16 +6561,18 @@ mod recovery_scan_tests {
         let mut facts = Vec::new();
         let mut cursors = Vec::new();
         let mut cursor = None;
+        let mut issued = None;
         loop {
             let page = if fresh {
-                store
-                    .recover_with_scan(
-                        cursor,
-                        limit,
-                        ReadBudget::PAGE,
-                        &mut RecoveryScan::default(),
-                    )
-                    .expect("a page")
+                let mut scan = RecoveryScan {
+                    issued,
+                    ..RecoveryScan::default()
+                };
+                let page = store
+                    .recover_with_scan(cursor, limit, ReadBudget::PAGE, &mut scan)
+                    .expect("a page");
+                issued = scan.issued;
+                page
             } else {
                 store.recover(cursor, limit).expect("a page")
             };
@@ -6171,18 +6627,21 @@ mod recovery_scan_tests {
             let cursor = (position > 0).then(|| RecoveryCursor::new(revision, position));
             let page = store.recover(cursor, 64).expect("a page");
             let fresh = store
-                .recover_with_scan(cursor, 64, ReadBudget::PAGE, &mut RecoveryScan::default())
+                .recover_with_scan(cursor, 64, ReadBudget::PAGE, &mut bound(&store))
                 .expect("a page");
             assert_eq!(page, fresh, "at {position}");
             let end = (position + 64).min(reference.len());
             assert_eq!(page.facts.as_slice(), &reference[position..end]);
         }
-        // Past the end, as before.
+        // Past the end, as before; refused again from the same cursor.
         let past = Some(RecoveryCursor::new(revision, reference.len() + 1));
+        let refused = store.recover(past, 64);
+        assert!(refused.is_err());
         assert_eq!(
-            store.recover(past, 64),
-            store.recover_with_scan(past, 64, ReadBudget::PAGE, &mut RecoveryScan::default())
+            refused,
+            store.recover_with_scan(past, 64, ReadBudget::PAGE, &mut bound(&store))
         );
+        assert_eq!(store.recover(past, 64), refused);
     }
 
     /// A page after a key seeks the key in the ordering index of its
@@ -6241,9 +6700,10 @@ mod recovery_scan_tests {
             skipped.push(Value::Null);
             statements.push((section.offset_sql(), skipped));
         }
+        statements.push((message_expiry::FIRST.to_owned(), Vec::new()));
         statements.push((
-            "SELECT id FROM publications WHERE ?1 IS NULL OR id>?1 ORDER BY id LIMIT ?2".to_owned(),
-            vec![Value::Null],
+            message_expiry::AFTER.to_owned(),
+            vec![Value::Blob(vec![0; 32])],
         ));
         let limits = [64, 3, 0, 1, 997, 64];
         let mut recompiled = 0;
