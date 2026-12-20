@@ -1,0 +1,121 @@
+{
+  "module": "MConnectHeap.tla",
+  "status": "refinement",
+  "acceptance": 2,
+  "applies_to": "head",
+  "summary": "The selection of the due taken CONNECTs from the mixed connection deadline index at the top of a turn, as built (take_due_connects): due entries popped in heap order, another kind put back, a CONNECT entry revalidated against its peer (dropped when no longer owed: closing, or answered with its armed entry left at the old instant; put back at its actual instant when moved later; put back unfired when not yet taken) and otherwise selected. With complete, possibly stale entries the selected set equals the independently computed overdue set when the pass ends and the index is restored; each guard removes one step, and a missing entry shows the completeness the index must keep.",
+  "issues": [
+    685
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs"
+  ],
+  "witnesses": {},
+  "mutant_actions": {},
+  "configs": [
+    {
+      "config": "MConnectHeap-repaired.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "AllDueLatched",
+        "NoEarlyLatch",
+        "EntriesRestored",
+        "NotDueKeepsEntry",
+        "SelectedIsOverdue"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MConnectHeap-mut-drop-stale.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NotDueKeepsEntry",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "a_connect_deadline_extended_by_its_takeover_expires_at_its_extension"
+        }
+      ]
+    },
+    {
+      "config": "MConnectHeap-mut-drop-stash.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "EntriesRestored",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "a_due_connect_behind_an_earlier_entry_of_another_kind_is_expired"
+        }
+      ]
+    },
+    {
+      "config": "MConnectHeap-mut-missing-entry.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AllDueLatched",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "a_connect_deadline_missing_from_the_index_fails_the_turn"
+        }
+      ]
+    },
+    {
+      "config": "MConnectHeap-mut-no-answer-check.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoEarlyLatch",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "every_state_of_a_taken_connect_ends_as_the_budget_table_says"
+        }
+      ]
+    },
+    {
+      "config": "MConnectHeap-mut-no-revalidate.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoEarlyLatch",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "a_connect_deadline_extended_by_its_takeover_expires_at_its_extension"
+        }
+      ]
+    },
+    {
+      "config": "MConnectHeap-mut-stop-at-head.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AllDueLatched",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "a_due_connect_behind_an_earlier_entry_of_another_kind_is_expired"
+        }
+      ]
+    }
+  ],
+  "replays": [
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "a_connect_deadline_extended_by_its_takeover_expires_at_its_extension"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "a_due_connect_behind_an_earlier_entry_of_another_kind_is_expired"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "a_connect_deadline_missing_from_the_index_fails_the_turn"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "every_state_of_a_taken_connect_ends_as_the_budget_table_says"
+    }
+  ]
+}

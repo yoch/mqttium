@@ -1,0 +1,439 @@
+{
+  "module": "MConnectBudget.tla",
+  "status": "refinement",
+  "acceptance": 2,
+  "applies_to": "head",
+  "summary": "One coordinator turn, or the shutdown path, at a clock past the budget of a taken CONNECT whose answer has not entered its output queue, beside an unrelated TLS peer whose close re-enters drain_inputs at a place and in an order fixed for the run. Released mode is the code before the repair (29f72e585, c5df93a30): the steps in the order of turn_from, the scattered checks on connect_overdue, close forgetting only the password check. Repaired mode is the code at the head: every due taken CONNECT decided at the top of the turn before any close, then closed, then the steps in any order; three terminal guards; at the first terminal decision the attempt leaves every waiting structure; the busy listed for its visit; reload victims revalidated at their own turn; the shutdown path latching every taken unanswered CONNECT closing, overdue or not, before its first close, with nothing offered. External outcomes are fixed in Init; queued frames stay queued and TLS closes stay unfinished in the turn. The repaired configurations keep every property; each released and guard configuration keeps its counterexample; each reach configuration witnesses one branch.",
+  "issues": [
+    685
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs"
+  ],
+  "witnesses": {},
+  "mutant_actions": {},
+  "configs": [
+    {
+      "config": "MConnectBudget-repaired-answered.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TurnOrderIndependence",
+        "NoCancelledPreConnackFlush",
+        "CloseIntentPreservedOnLateOpened",
+        "NoPostBudgetAdvance",
+        "NoDrainInsideSessionChanged",
+        "NoClosingPeerWaiting",
+        "FlushArmed",
+        "NoDrainBeforeLatch",
+        "NoOfferDuringShutdown"
+      ],
+      "disabled_actions": {
+        "ShutdownLatch": "the shutdown path: shutdown configuration only",
+        "ShutdownClose": "the shutdown path: shutdown configuration only"
+      }
+    },
+    {
+      "config": "MConnectBudget-repaired-local.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TurnOrderIndependence",
+        "NoCancelledPreConnackFlush",
+        "CloseIntentPreservedOnLateOpened",
+        "NoPostBudgetAdvance",
+        "NoDrainInsideSessionChanged",
+        "NoClosingPeerWaiting",
+        "FlushArmed",
+        "NoDrainBeforeLatch",
+        "NoOfferDuringShutdown"
+      ],
+      "disabled_actions": {
+        "ShutdownLatch": "the shutdown path: shutdown configuration only",
+        "ShutdownClose": "the shutdown path: shutdown configuration only"
+      }
+    },
+    {
+      "config": "MConnectBudget-repaired-owner.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TurnOrderIndependence",
+        "NoCancelledPreConnackFlush",
+        "CloseIntentPreservedOnLateOpened",
+        "NoPostBudgetAdvance",
+        "NoDrainInsideSessionChanged",
+        "NoClosingPeerWaiting",
+        "FlushArmed",
+        "NoDrainBeforeLatch",
+        "NoOfferDuringShutdown"
+      ],
+      "disabled_actions": {
+        "ShutdownLatch": "the shutdown path: shutdown configuration only",
+        "ShutdownClose": "the shutdown path: shutdown configuration only"
+      }
+    },
+    {
+      "config": "MConnectBudget-repaired-shutdown.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TurnOrderIndependence",
+        "NoCancelledPreConnackFlush",
+        "CloseIntentPreservedOnLateOpened",
+        "NoPostBudgetAdvance",
+        "NoDrainInsideSessionChanged",
+        "NoClosingPeerWaiting",
+        "FlushArmed",
+        "NoDrainBeforeLatch",
+        "NoOfferDuringShutdown"
+      ],
+      "disabled_actions": {
+        "Step0Pass1": "a serving turn's step: serving configurations only",
+        "Step0Pass2": "a serving turn's step: serving configurations only",
+        "Auth": "a serving turn's step: serving configurations only",
+        "ReloadAsk": "a serving turn's step: serving configurations only",
+        "ReloadProgress": "a serving turn's step: serving configurations only",
+        "DispatchSecond": "a serving turn's step: serving configurations only",
+        "Settle": "a serving turn's step: serving configurations only"
+      }
+    },
+    {
+      "config": "MConnectBudget-released-chained-reload.cfg",
+      "kind": "released",
+      "expect": "violation",
+      "invariant": "NoCancelledPreConnackFlush",
+      "fixed_by": "29f72e58578b0f03f7a64d7a67e1ae259bbb7a6f",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "chained_reload_keeps_queued_busy_while_output_held"
+        }
+      ]
+    },
+    {
+      "config": "MConnectBudget-released-reentry-opened.cfg",
+      "kind": "released",
+      "expect": "violation",
+      "invariant": "NoDrainInsideSessionChanged",
+      "fixed_by": "29f72e58578b0f03f7a64d7a67e1ae259bbb7a6f",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "committed_open_past_deadline_reconciles_persistent_will_without_reentry"
+        }
+      ]
+    },
+    {
+      "config": "MConnectBudget-released-refusal-order.cfg",
+      "kind": "released",
+      "expect": "violation",
+      "invariant": "TurnOrderIndependence",
+      "fixed_by": "29f72e58578b0f03f7a64d7a67e1ae259bbb7a6f",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "capacity_refusal_past_deadline_closes_silently_in_both_orders"
+        }
+      ]
+    },
+    {
+      "config": "MConnectBudget-released-shutdown-expiry.cfg",
+      "kind": "released",
+      "expect": "violation",
+      "invariant": "NoOfferDuringShutdown",
+      "fixed_by": "c5df93a30c6c0cc1ef9bffc0e7a1dfab336bd21b",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "shutdown_offers_no_busy_to_an_overdue_held_connect"
+        }
+      ]
+    },
+    {
+      "config": "MConnectBudget-released-shutdown-order.cfg",
+      "kind": "released",
+      "expect": "violation",
+      "invariant": "NoOfferDuringShutdown",
+      "fixed_by": "c5df93a30c6c0cc1ef9bffc0e7a1dfab336bd21b",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "shutdown_offers_no_connack_to_a_connect_not_yet_due"
+        }
+      ]
+    },
+    {
+      "config": "MConnectBudget-released-victim-recheck.cfg",
+      "kind": "released",
+      "expect": "violation",
+      "invariant": "NoCancelledPreConnackFlush",
+      "fixed_by": "c5df93a30c6c0cc1ef9bffc0e7a1dfab336bd21b",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "a_refusal_queued_by_an_earlier_victims_close_is_flushed"
+        }
+      ]
+    },
+    {
+      "config": "MConnectBudget-mut-busy-unscheduled.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "FlushArmed",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "a_busy_answer_past_its_budget_is_scheduled_with_no_other_event"
+        }
+      ]
+    },
+    {
+      "config": "MConnectBudget-mut-early-drop-req.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "CloseIntentPreservedOnLateOpened",
+      "neighbour": {
+        "tests": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+            "test": "committed_open_past_deadline_reconciles_persistent_will_without_reentry"
+          }
+        ],
+        "differs": "the test steps the commit before the budget ends, its change and CONNACK then held in the owner's box, and the TLS close comes after; the configuration steps the commit inside the closing peer's own drain (pass 2) with the outbox blocked. Its reconciliation assertions (session detached with its expiry, the Will published once) need the request the mutation drops, but no plant of the mutation has been run against it"
+      }
+    },
+    {
+      "config": "MConnectBudget-mut-miss-latch.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoDrainBeforeLatch",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "a_connect_deadline_missing_from_the_index_fails_the_turn"
+        }
+      ]
+    },
+    {
+      "config": "MConnectBudget-mut-no-victim-recheck.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoCancelledPreConnackFlush",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "a_refusal_queued_by_an_earlier_victims_close_is_flushed"
+        }
+      ]
+    },
+    {
+      "config": "MConnectBudget-mut-one-pass.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoDrainBeforeLatch",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "two_connects_past_their_budget_are_decided_before_either_closes"
+        }
+      ]
+    },
+    {
+      "config": "MConnectBudget-mut-shutdown-unbatched.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoOfferDuringShutdown",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "shutdown_offers_no_connack_to_a_connect_not_yet_due"
+        }
+      ]
+    },
+    {
+      "config": "MConnectBudget-mut-skip-held.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoClosingPeerWaiting",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "abandon_on_input_end_leaves_the_reload_hold_at_once"
+        }
+      ]
+    },
+    {
+      "config": "MConnectBudget-mut-skip-lifecycle.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoClosingPeerWaiting",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "abandon_on_input_end_leaves_the_lifecycle_queue_at_once"
+        }
+      ]
+    },
+    {
+      "config": "MConnectBudget-mut-skip-will-answer.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoPostBudgetAdvance",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "abandon_on_input_end_leaves_the_will_indexes_at_once"
+        }
+      ]
+    },
+    {
+      "config": "MConnectBudget-mut-skip-will-pending.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoClosingPeerWaiting",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "abandon_on_input_end_drops_a_due_will_retry"
+        }
+      ]
+    },
+    {
+      "config": "MConnectBudget-mut-skip-will-retry.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoPostBudgetAdvance",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "abandon_on_input_end_drops_a_due_will_retry"
+        }
+      ]
+    },
+    {
+      "config": "MConnectBudget-reach-answer-ignored.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoAnswerIgnoredWitness"
+    },
+    {
+      "config": "MConnectBudget-reach-connack-fail.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoConnackFailWitness"
+    },
+    {
+      "config": "MConnectBudget-reach-nested-step.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoNestedStepWitness"
+    },
+    {
+      "config": "MConnectBudget-reach-offer-full.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoOfferFullWitness"
+    },
+    {
+      "config": "MConnectBudget-reach-plan-drop.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoPlanDropWitness"
+    },
+    {
+      "config": "MConnectBudget-reach-refusal-drop.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoRefusalDropWitness"
+    },
+    {
+      "config": "MConnectBudget-reach-released-reload-fence.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoReloadFenceWitness"
+    },
+    {
+      "config": "MConnectBudget-reach-reload-skip.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoReloadSkipWitness"
+    },
+    {
+      "config": "MConnectBudget-reach-verdict-dropped.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoVerdictDroppedWitness"
+    }
+  ],
+  "replays": [
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "chained_reload_keeps_queued_busy_while_output_held"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "committed_open_past_deadline_reconciles_persistent_will_without_reentry"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "capacity_refusal_past_deadline_closes_silently_in_both_orders"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "shutdown_offers_no_busy_to_an_overdue_held_connect"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "shutdown_offers_no_connack_to_a_connect_not_yet_due"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "a_refusal_queued_by_an_earlier_victims_close_is_flushed"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "a_busy_answer_past_its_budget_is_scheduled_with_no_other_event"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "a_connect_deadline_missing_from_the_index_fails_the_turn"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "two_connects_past_their_budget_are_decided_before_either_closes"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "abandon_on_input_end_leaves_the_reload_hold_at_once"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "abandon_on_input_end_leaves_the_lifecycle_queue_at_once"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "abandon_on_input_end_leaves_the_will_indexes_at_once"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "abandon_on_input_end_drops_a_due_will_retry"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "every_state_of_a_taken_connect_ends_as_the_budget_table_says"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "shutdown_decides_a_connect_past_its_budget_before_its_first_close"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "a_victim_closed_by_the_reload_drops_its_later_refusal"
+    }
+  ]
+}
