@@ -1140,11 +1140,13 @@ impl Events {
         written
     }
 
-    /// Announces now the drops the sinks owe (`announce_drops`): before a
-    /// run's last record, which announces none after it.
+    /// Announces now every drop the sinks have not announced, whether
+    /// writes resumed since or not, and however recent the last
+    /// announcement: before a run's last record, which announces none
+    /// after it.
     pub(crate) fn announce_owed_drops(&self) {
         if !self.out.sinks.is_empty() {
-            self.announce_drops();
+            self.announce_drops_taking(Sink::take_all_owed);
         }
     }
 
@@ -1181,8 +1183,14 @@ impl Events {
     #[cold]
     fn announce_drops(&self) {
         let now = monotonic_ns().unwrap_or(0);
+        self.announce_drops_taking(|sink| sink.take_owed(now));
+    }
+
+    /// One `events_dropped` record for each sink for which `take` returns
+    /// a count of drops to announce.
+    fn announce_drops_taking(&self, take: impl Fn(&Sink) -> u64) {
         for sink in &self.out.sinks {
-            let dropped = sink.take_owed(now);
+            let dropped = take(sink);
             if dropped == 0 {
                 continue;
             }
@@ -2233,6 +2241,32 @@ mod tests {
             assert_eq!(after[1]["kind"], "frame_queued");
             assert!(again.is_err() && smaller.is_err());
         }
+    }
+
+    /// At the stop, every drop not announced is announced, even within
+    /// the interval that limits announcements while the journal runs.
+    #[test]
+    fn at_the_stop_every_drop_not_announced_is_announced() {
+        let directory = Directory::new();
+        let path = directory.0.join("events.jsonl");
+        let events = Events::open_with_sink_for_test(&path, Box::new(io::sink())).unwrap();
+        events.owe_drops_at_for_test("frame_queued", 2);
+        events.emit("frame_queued", json!({})).unwrap();
+        events.owe_drops_at_for_test("frame_queued", 3);
+        events.emit("frame_queued", json!({})).unwrap();
+        events.announce_owed_drops();
+        let announced: u64 = read(&path)
+            .iter()
+            .filter(|row| row["kind"] == "events_dropped")
+            .map(|row| {
+                row["details"]["dropped"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap()
+            })
+            .sum();
+        assert_eq!(announced, 5);
     }
 
     /// `micros` as a record writes it, without its quotes.
