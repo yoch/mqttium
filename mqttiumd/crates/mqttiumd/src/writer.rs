@@ -3685,6 +3685,9 @@ pub(crate) enum StartupAnswer {
     PolicyReconcile,
     /// The collection of the receipts of closed epochs.
     ClosedCollection,
+    /// A collection of the run's own receipts: the first registers their
+    /// empty prefix at start-up.
+    ReceiptRegistration,
 }
 
 /// What a test does before a start-up answer (`BEFORE_STARTUP_ANSWER`).
@@ -5651,6 +5654,8 @@ fn control_response(
             collection,
             mut permit,
         } => {
+            #[cfg(test)]
+            before_startup_answer(StartupAnswer::ReceiptRegistration);
             #[cfg(not(feature = "test-hooks"))]
             let effective = collection;
             #[cfg(feature = "test-hooks")]
