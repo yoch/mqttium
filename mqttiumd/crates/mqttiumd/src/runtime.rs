@@ -6796,6 +6796,9 @@ impl Runtime<'_> {
             self.lifecycle.forget_open_of(generation);
             self.lifecycle.clear_latch();
             self.will_pending_connects.remove(&generation);
+            // A CONNECT a policy reload holds for it goes with it, its Will
+            // included.
+            self.reload_forget(generation);
             #[cfg(feature = "test-hooks")]
             if let Some(session) = peer.session
                 && self

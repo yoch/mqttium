@@ -647,8 +647,9 @@ fn established(
 
 /// On a TLS listener without client certificates, a connection whose
 /// handshake ended no longer counts against `mqttiumd_tls_max_handshakes`
-/// (8 here): with 8 and then 16 connections established and kept, the
-/// next one completes its handshake and is answered at once.
+/// (8 here): with 8 and then 12 connections established and kept, the
+/// next one completes its handshake and is answered at once. Thirteen stay
+/// under the 16 connections of the instrumented build's bounded profile.
 #[test]
 fn established_connections_do_not_hold_the_handshake_budget_of_a_server_only_listener() {
     let dir = temp_dir("server-only-budget");
@@ -663,7 +664,7 @@ fn established_connections_do_not_hold_the_handshake_budget_of_a_server_only_lis
     );
     let client = tls_client(&dir.join("ca.crt"), &[&rustls::version::TLS13], None);
     let mut kept = Vec::new();
-    for n in 0..17 {
+    for n in 0..13 {
         let (reason, session) = established(&client, broker.sockets[0], &format!("kept-{n}"))
             .unwrap_or_else(|e| panic!("connection {} with {n} established and kept: {e}", n + 1));
         assert_eq!(reason, 0, "connection {}", n + 1);

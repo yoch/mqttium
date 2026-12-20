@@ -186,6 +186,13 @@ impl Sink {
         self.counts.take_owed(now_ns)
     }
 
+    /// Tests: `dropped` records dropped and owed, as if writes had resumed.
+    #[cfg(test)]
+    pub(crate) fn owe_for_test(&self, dropped: u64) {
+        self.counts.total.fetch_add(dropped, Ordering::Relaxed);
+        self.counts.owed.fetch_add(dropped, Ordering::Relaxed);
+    }
+
     /// Records dropped and not announced yet (tests).
     #[cfg(test)]
     pub(crate) fn unannounced(&self) -> u64 {
