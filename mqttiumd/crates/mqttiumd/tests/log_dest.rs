@@ -166,10 +166,15 @@ fn the_records_carry_the_wall_clock_unless_log_timestamp_is_false() {
         &dir,
         "listener 0 127.0.0.1\nallow_anonymous true\nlog_dest stdout\n",
     );
-    let records = parsed(&stdout);
+    // Without a file two records written at once can arrive in either
+    // order: the sequence is dense once sorted.
+    let mut records = parsed(&stdout);
     assert!(records.len() >= 2, "{stdout}");
+    let seq =
+        |record: &serde_json::Value| -> u64 { record["seq"].as_str().unwrap().parse().unwrap() };
+    records.sort_by_key(seq);
     for (index, record) in records.iter().enumerate() {
-        assert_eq!(record["seq"], (index + 1).to_string(), "{stdout}");
+        assert_eq!(seq(record), u64::try_from(index + 1).unwrap(), "{stdout}");
         parse_time(
             record["time"]
                 .as_str()
