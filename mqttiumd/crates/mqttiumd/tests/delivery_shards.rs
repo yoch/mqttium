@@ -468,24 +468,43 @@ fn sharded_slow_subscriber_isolation_and_fifo_drain() {
             subscribe_v5(&mut sub, 1, "iso/topic", 1);
             ready.fetch_add(1, Ordering::Release);
             let mut expected = 0usize;
+            let mut held = Vec::new();
             while expected < total {
                 let (hdr, body) = read_packet(&mut sub).unwrap();
                 assert_eq!(hdr & 0xf0, 0x30);
                 let (_qos, _, _, pid, payload) = decode_v5_publish(hdr, &body);
                 let got = usize::from_be_bytes(payload[..8].try_into().unwrap());
                 assert_eq!(got, expected, "slow-sub FIFO violation");
-                if expected == 0 {
-                    let held = Instant::now();
+                expected += 1;
+                if expected <= 2 {
+                    // Its window of two: both are held, unacknowledged.
+                    held.push(pid.unwrap());
+                    if expected < 2 {
+                        continue;
+                    }
+                    let start = Instant::now();
                     while fast_done.load(Ordering::Acquire) < 3 {
                         assert!(
-                            held.elapsed() < watchdog,
+                            start.elapsed() < watchdog,
                             "fast subscribers appeared blocked by slow subscriber"
                         );
                         thread::sleep(Duration::from_millis(5));
                     }
+                    // Every publication was accepted and delivered to the
+                    // others: none beyond the two was sent to it.
+                    sub.set_nonblocking(true).unwrap();
+                    let third = sub.peek(&mut [0u8; 1]);
+                    sub.set_nonblocking(false).unwrap();
+                    assert!(
+                        matches!(&third, Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+                        "a third delivery within a Receive Maximum of two: {third:?}"
+                    );
+                    for pid in held.drain(..) {
+                        send_ack(&mut sub, 0x40, pid);
+                    }
+                    continue;
                 }
                 send_ack(&mut sub, 0x40, pid.unwrap());
-                expected += 1;
             }
             slow_done.fetch_add(1, Ordering::Release);
         }));
@@ -513,7 +532,17 @@ fn sharded_slow_subscriber_isolation_and_fifo_drain() {
         }));
     }
 
+    // Every subscriber is ready, or the one that failed is reported.
+    let start = Instant::now();
     while ready.load(Ordering::Acquire) < 4 {
+        if let Some(ended) = handles.iter().position(thread::JoinHandle::is_finished) {
+            handles.swap_remove(ended).join().unwrap();
+            panic!("a subscriber ended before it was ready");
+        }
+        assert!(
+            start.elapsed() < watchdog,
+            "the subscribers were never ready"
+        );
         thread::sleep(Duration::from_millis(2));
     }
 
