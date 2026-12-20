@@ -51,10 +51,35 @@ fn armed(
         .min()
 }
 
+/// The product's decision on an empty message-expiry sweep (skipped) for
+/// as long as it lives, the previous one restored on return or on unwind.
+/// A sweep kept by the tests' default is a store round trip every 100 ms
+/// whose answer costs one more pass, and its next sweep is counted from
+/// the pass that reads the answer: one deferral step later when the
+/// answer arrives after the next pass, at once when it arrives before.
+/// Which comes first is a race in real time between the writer and the
+/// coordinator, so the passes a simulated second holds would depend on
+/// the machine's load.
+struct SkipsEmptySweeps(bool);
+
+impl SkipsEmptySweeps {
+    fn on() -> Self {
+        Self(SKIPS_EMPTY_SWEEPS_IN_TESTS.with(|skips| skips.replace(true)))
+    }
+}
+
+impl Drop for SkipsEmptySweeps {
+    fn drop(&mut self) {
+        SKIPS_EMPTY_SWEEPS_IN_TESTS.with(|skips| skips.set(self.0));
+    }
+}
+
 /// Serves the run on `clock` until it reaches `until`, or for `CAP`
 /// passes at most: each pass ends in another pass, or in the wait it
 /// computes, to whose instant the clock moves. `each` runs after every
-/// pass with its instant. The instants of the passes.
+/// pass with its instant. Empty message-expiry sweeps are skipped as in
+/// the product (`SkipsEmptySweeps`): the passes counted are those of the
+/// run's deadlines on the frozen clock. The instants of the passes.
 fn served_passes(
     runtime: &mut Runtime<'_>,
     clock: &Frozen,
@@ -62,6 +87,7 @@ fn served_passes(
     mut each: impl FnMut(&Runtime<'_>, Instant),
 ) -> Vec<Instant> {
     let _uncapped = Uncapped::on();
+    let _skips = SkipsEmptySweeps::on();
     let mut passes = Vec::new();
     while clock.now() < until && passes.len() < CAP {
         let now = clock.now();
