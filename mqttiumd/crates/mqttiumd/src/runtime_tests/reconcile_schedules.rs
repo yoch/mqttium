@@ -126,8 +126,14 @@ fn reconcile_control_lane_gating_and_busy_timeout() {
             "its session was opened"
         );
         // Its deadline: answered busy.
-        let connect = runtime.reload_release(held).expect("held");
-        runtime.reload_busy(held, &connect).unwrap();
+        let at = runtime.peers[&held]
+            .connect_at(runtime.started, runtime.limits.settings.bounds.connect)
+            .expect("a CONNECT deadline");
+        runtime.peer_deadline_check(held, at, false, true).unwrap();
+        assert!(
+            !runtime.reload_holds(held),
+            "the hold outlived its deadline"
+        );
         let (first, body) = read_frame(&mut client);
         assert_eq!((first, body.get(1)), (0x20, Some(&0x89)));
         // A second CONNECT, held, goes on once the event ends.

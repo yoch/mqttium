@@ -412,6 +412,67 @@ impl PeerDeadlines {
         }
     }
 
+    /// Takes the CONNECT deadlines due at `now` of the CONNECTs the
+    /// coordinator has taken and not answered (`Peer::connect_taken`): each
+    /// such connection goes to `due` once, its CONNECT entry consumed. Every
+    /// other entry at or before `now` (another kind, the CONNECT deadline of
+    /// a connection whose CONNECT is not taken yet, which the visit judges
+    /// with its read grace) goes back unfired at its instant, still due for
+    /// `take_due`; one that moved later (a takeover's extension) goes back
+    /// at its new instant, one no longer owed is dropped. The index holds
+    /// every deadline owed at or before its instant (`arm`), so a CONNECT
+    /// past its budget has an entry here, behind whatever other kind.
+    pub(super) fn take_due_connects(
+        &mut self,
+        now: Instant,
+        peers: &mut PeerTable,
+        started: Instant,
+        credit_progress: Instant,
+        due: &mut Vec<ConnectionGeneration>,
+    ) {
+        if self.earliest().is_none_or(|at| at > now) {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.settled = None;
+        }
+        let mut back = std::mem::take(&mut self.scratch);
+        while let Some(&Reverse((at, generation, kind))) = self.heap.peek() {
+            if at > now {
+                break;
+            }
+            self.heap.pop();
+            let Some(peer) = peers.get_mut(&generation) else {
+                peers.dead_entries = peers.dead_entries.saturating_sub(1);
+                continue;
+            };
+            if kind != PeerDeadline::Connect {
+                back.push((at, generation, kind));
+                continue;
+            }
+            match deadline_of(peer, kind, started, credit_progress, &self.bounds) {
+                #[cfg(test)]
+                None if PLANTED.with(std::cell::Cell::get) == Planted::NoRevalidation => {
+                    back.push((at, generation, kind));
+                }
+                None => peer.armed &= !kind.bit(),
+                Some(actual) if actual > now => back.push((actual, generation, kind)),
+                Some(_) if !peer.connect_taken() => back.push((at, generation, kind)),
+                Some(_) => {
+                    peer.armed &= !kind.bit();
+                    if !due.contains(&generation) {
+                        due.push(generation);
+                    }
+                }
+            }
+        }
+        for (at, generation, kind) in back.drain(..) {
+            self.push(at, generation, kind);
+        }
+        self.scratch = back;
+    }
+
     /// Revalidates the entries at or before `now` without firing any: an
     /// entry still due stays, so that the wait after the pass is zero; the
     /// others go back at their instant or are dropped. Afterwards the

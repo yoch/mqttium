@@ -133,7 +133,7 @@ fn a_retry_refused_by_a_full_queue_gives_back_its_sources_slot() {
 
 /// Installs the listener settings of `lines` as a reload does: a new table
 /// generation, the queue depth recomputed.
-fn reinstall(runtime: &mut Runtime<'_>, directory: &Path, lines: &[&str]) {
+pub(super) fn reinstall(runtime: &mut Runtime<'_>, directory: &Path, lines: &[&str]) {
     let conf = write_config_of(directory, lines, None);
     let (report, parsed) = crate::config::check_file(&conf).unwrap();
     let parsed = parsed.unwrap_or_else(|| panic!("{:?}", report.errors));
@@ -142,7 +142,7 @@ fn reinstall(runtime: &mut Runtime<'_>, directory: &Path, lines: &[&str]) {
 
 /// A line for dave whose check costs `cost` at the calibrated cost of an
 /// iteration, within the ceiling a password file may hold.
-fn dave_costing(runtime: &Runtime<'_>, cost: Duration) -> String {
+pub(super) fn dave_costing(runtime: &Runtime<'_>, cost: Duration) -> String {
     let per_iteration = runtime.auth.per_iteration().max(Duration::from_nanos(1));
     costly_line(
         "dave",
@@ -243,7 +243,7 @@ fn eventually(what: &str, done: impl Fn() -> bool) {
 /// Alice's CONNECT taken with the workers held (a test hook): her job
 /// stays queued and no verdict can come. The pool is started first by a
 /// check of a connection that does not exist, whose verdict is read.
-fn taken_with_workers_held(
+pub(super) fn taken_with_workers_held(
     runtime: &mut Runtime<'_>,
     directory: &Path,
 ) -> (ConnectionGeneration, TcpStream) {
@@ -511,10 +511,11 @@ fn a_lane_refilled_during_its_drain_yields_every_verdict_once() {
     });
 }
 
-/// A verdict of a replaced table read past the CONNECT's budget is not
-/// checked again: its waiting entry is expired at once, no second job is
-/// queued for it, its source's slot is given back, and it is answered busy
-/// as a check unended at its deadline (stage `check_deadline`).
+/// A verdict of a replaced table on the lane when the turn past the
+/// CONNECT's budget begins is not checked again: the turn expires its
+/// waiting entry before it reads the lane, no second job is queued for it,
+/// its source's slot is given back, and it is answered busy as a check
+/// unended at its deadline (stage `check_deadline`).
 #[test]
 fn a_stale_verdict_read_past_the_budget_is_not_checked_again() {
     use super::reconcile_schedules::journal_of;
@@ -535,7 +536,7 @@ fn a_stale_verdict_read_past_the_budget_is_not_checked_again() {
             .expect("a CONNECT deadline");
         clock.advance(at + Duration::from_nanos(1) - clock.now());
         let queued_before = runtime.auth.queued_checks();
-        runtime.drain_auth_results().unwrap();
+        runtime.turn_at(clock.now()).unwrap();
         assert!(
             !runtime.auth.is_waiting(generation),
             "the stale verdict past the budget was checked again"

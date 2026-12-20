@@ -829,8 +829,11 @@ impl EffectSink for Sink<'_, '_> {
                 // Packet Size could not hold them (`Runtime::connack_size`).
                 let bytes = match frame {
                     OutboundFrame::Connack { session_present } => {
-                        let (assigned, values) = peer.cold.as_mut().map_or((None, None), |cold| {
-                            (cold.assigned_client_id.take(), cold.connack_values.take())
+                        // Read, not taken: a CONNACK the output does not take
+                        // now is offered again with them (they are cleared
+                        // once it enters the output).
+                        let (assigned, values) = peer.cold.as_ref().map_or((None, None), |cold| {
+                            (cold.assigned_client_id.clone(), cold.connack_values)
                         });
                         let values = values.unwrap_or_default();
                         if assigned.is_none() && values == super::ConnackValues::default() {
@@ -894,6 +897,19 @@ impl EffectSink for Sink<'_, '_> {
                             self.outgoing_bindings.insert(key, target);
                         }
                         if kind == FrameKind::Connack {
+                            #[cfg(debug_assertions)]
+                            if let Some((now, started, span)) = self.budget {
+                                debug_assert!(
+                                    !peer.connect_taken()
+                                        || peer.connect_at(started, span).is_none_or(|at| now < at),
+                                    "the CONNACK of connection {} entered its output past its budget",
+                                    generation.get()
+                                );
+                            }
+                            if let Some(cold) = peer.cold.as_mut() {
+                                cold.assigned_client_id = None;
+                                cold.connack_values = None;
+                            }
                             // Pipeline processing starts only after the core's
                             // CONNACK occupies the ordered socket output queue.
                             peer.pending = false;
@@ -1270,7 +1286,25 @@ impl Sink<'_, '_> {
             Effect::SessionRefused { connection, reason } => {
                 let generation = *connection;
                 let reason = *reason;
-                if let Some(peer) = self.peers.get_mut(&generation) {
+                // A connection closing or retiring is answered by nothing
+                // more (its close was decided first, a CONNECT past its
+                // budget among them): the refusal is consumed, journaled as
+                // not answered.
+                let peer = self
+                    .peers
+                    .get_mut(&generation)
+                    .filter(|peer| peer.closing().is_none() && peer.retire_code().is_none());
+                let answered = peer.is_some();
+                if let Some(peer) = peer {
+                    #[cfg(debug_assertions)]
+                    if let Some((now, started, span)) = self.budget {
+                        debug_assert!(
+                            !peer.connect_taken()
+                                || peer.connect_at(started, span).is_none_or(|at| now < at),
+                            "the refusal of connection {} was answered past its budget",
+                            generation.get()
+                        );
+                    }
                     let bytes = match codec::session_refusal_for(
                         peer.version.unwrap_or_default(),
                         reason,
@@ -1301,7 +1335,7 @@ impl Sink<'_, '_> {
                 }
                 if self.events.emit("session_refused", json!({
                     "connection": generation.get().to_string(),
-                    "details": {"reason_code": reason, "code": "lifecycle_rejected_certain"},
+                    "details": {"reason_code": reason, "code": "lifecycle_rejected_certain", "answered": answered},
                 })).is_err() {
                     self.error = Some(Failure::plain("events_unavailable"));
                 }
