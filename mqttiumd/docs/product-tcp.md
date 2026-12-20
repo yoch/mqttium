@@ -911,12 +911,13 @@ The optional product event log retains at most a 16 MiB active segment and one
 each), with continuous sequence numbers and explicit
 rotation. The sequence number `seq` is the order of the records. Unless
 `log_timestamp false`, each record also carries `time`, the wall clock read
-once, when the record took its sequence number: RFC 3339, UTC, microseconds,
+once for it, under the lock that gives it its sequence number (a rotation
+marker reads none: it carries the time of the record that caused it):
+RFC 3339, UTC, microseconds,
 at a fixed width (`2026-12-19T21:57:45.161840Z`). Ordered by `seq` and by
 `time`, the records agree as long as the wall clock does not step back;
 `time` is what the clock read, and it can step, so order and gaps are read
-from `seq`. A clock set before 1970 is written as the epoch. A rotation
-marker carries the time of the record that caused it. Every record
+from `seq`. A clock set before 1970 is written as the epoch. Every record
 written successfully is offered to every destination as the same line, the
 marker included, and a destination keeps it unless it loses its own copy:
 standard output, standard error and syslog queue at most 4,096 lines each,
@@ -940,10 +941,12 @@ earlier refusal is already the run's result: a `stopped` the file failed
 to take reaches no destination, and the destinations still accepting
 lines receive the refusal (`startup_or_runtime_refused`) instead; the
 file itself receives neither. The
-product-event schema names `time` without a new `schema_version`, and a
-reader holding an earlier copy of it refuses a record that carries it:
-upgrade such readers before the broker, or set `log_timestamp false` while
-one remains. A receiver requiring a complete long-run history must drain it during
+product-event schema names `time` without a new `schema_version`: every
+record valid under the preceding schema remains valid under it, but a
+reader holding an earlier copy refuses a record that carries `time`, so
+upgrade validating readers first. For identical fields, `pid` and `seq`,
+`log_timestamp false` keeps the earlier line encoding; turning `time` off
+removes only this incompatibility. A receiver requiring a complete long-run history must drain it during
 the run; bounded retention is not a permanent archive. Actual writer SQLite
 settings and receipt policy are emitted before readiness. WAL measurements in
 the receipt reception use the normal build and its normal autocheckpoint.
