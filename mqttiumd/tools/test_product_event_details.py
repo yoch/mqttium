@@ -334,5 +334,40 @@ class LiveLogStoreEventTests(unittest.TestCase):
             self.assertEqual(result["status"], "PASS", result.get("failure"))
 
 
+
+class RecordTimeTests(unittest.TestCase):
+    """The `time` of a record is a real UTC instant of the calendar."""
+
+    def test_the_time_pattern_admits_the_days_of_the_calendar_alone(self):
+        import datetime
+        pattern = re.compile(schema()["properties"]["time"]["pattern"])
+        for year in [*range(1970, 2110), 2200, 2300, 2400, 9999]:
+            for month in range(1, 13):
+                for day in (1, 28, 29, 30, 31, 32):
+                    try:
+                        datetime.date(year, month, day)
+                        real = True
+                    except ValueError:
+                        real = False
+                    text = f"{year:04d}-{month:02d}-{day:02d}T23:59:59.999999Z"
+                    self.assertEqual(bool(pattern.match(text)), real, text)
+
+    def test_the_stream_checker_refuses_a_day_the_calendar_lacks(self):
+        validators = load_validators()
+        with tempfile.TemporaryDirectory() as directory:
+            events = Path(directory) / "events.jsonl"
+            for time_, status in [("2024-02-29T12:00:00.000000Z", "PASS"),
+                                  ("2026-02-31T12:00:00.000000Z", "FAIL"),
+                                  ("2100-02-29T12:00:00.000000Z", "FAIL")]:
+                record = {"format": "mqttiumd.product-event", "schema_version": 1, "seq": "1",
+                          "kind": "starting", "pid": 7, "time": time_}
+                events.write_text(json.dumps(record) + "\n")
+                result = check_streams([events], validators=validators)
+                self.assertEqual(result["status"], status, (time_, result.get("failure")))
+                if status == "FAIL":
+                    self.assertEqual(result["failure"]["code"], "product_event_schema_mismatch")
+                    self.assertEqual(result["failure"]["pointer"], "/time")
+
+
 if __name__ == "__main__":
     unittest.main()

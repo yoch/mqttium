@@ -499,6 +499,36 @@ fn non_reloadable_change_journals_restart_required() {
     assert_eq!(ack, ACCEPTED);
 }
 
+/// `log_timestamp` changed together with `max_keepalive`, in both
+/// directions: a reload names both and keeps the records as they were,
+/// through the stop; the next start writes them as the file now says.
+#[test]
+fn a_changed_log_timestamp_waits_for_a_restart() {
+    let off = format!("{TAIL}log_timestamp false\nmax_keepalive 60\n");
+    let mut broker = Broker::start(TAIL, &[("alice", "a-pw", 1)]);
+    for (stamped, next) in [(true, off.as_str()), (false, TAIL)] {
+        broker.write_conf(0, next);
+        let record = broker.hup_until("restart_required", 1);
+        assert!(
+            record.contains("\"log_timestamp\"") && record.contains("\"max_keepalive\""),
+            "{record}"
+        );
+        broker.wait_for("policy_reload_completed", 1);
+        broker.restart(next);
+        let previous =
+            std::fs::read_to_string(broker.dir.join(format!("events-{}.jsonl", broker.run - 1)))
+                .unwrap();
+        assert!(previous.contains("\"kind\":\"stopped\""), "{previous}");
+        for line in previous.lines() {
+            assert_eq!(line.contains("\"time\":"), stamped, "{line}");
+        }
+        broker.wait_for("ready", 1);
+        for line in broker.journal().lines() {
+            assert_eq!(line.contains("\"time\":"), !stamped, "{line}");
+        }
+    }
+}
+
 /// At start-up, the sessions of a user the configuration no longer admits
 /// are erased before any listener opens, and a second start finds nothing
 /// to do: the same rule as a reload, applied to every stored session.

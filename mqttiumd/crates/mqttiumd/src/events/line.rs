@@ -4,7 +4,8 @@
 //! `Value`: a `serde_json` object is a sorted map (the `preserve_order`
 //! feature is off), so every object's members are written in increasing
 //! key order, the record's own members (`format`, `kind`, `pid`,
-//! `schema_version`, `seq`) merged among the caller's. A caller writes its
+//! `schema_version`, `seq`, and `time` when the record carries the wall
+//! clock) merged among the caller's. A caller writes its
 //! members in increasing key order at every depth (checked in debug
 //! builds); the record's members are inserted where they sort.
 use serde_json::{Map, Value};
@@ -12,8 +13,9 @@ use std::io::Write as _;
 
 const FORMAT: &str = "mqttiumd.product-event";
 const SCHEMA_VERSION: u32 = 1;
-/// The record's own members, sorted.
-const HEADER: [&str; 5] = ["format", "kind", "pid", "schema_version", "seq"];
+/// The record's own members, sorted; `time`, the last, only in a record
+/// that carries the wall clock.
+const HEADER: [&str; 6] = ["format", "kind", "pid", "schema_version", "seq", "time"];
 /// Nesting checked for key order; deeper objects are not checked.
 #[cfg(debug_assertions)]
 const CHECKED_DEPTH: usize = 8;
@@ -24,8 +26,14 @@ pub(crate) struct Line<'b> {
     kind: &'b str,
     seq: u64,
     pid: u32,
+    /// The wall clock, in microseconds since the epoch, when the record
+    /// carries it.
+    time: Option<u64>,
     /// The record's own members already written or replaced (`HEADER`).
     header: usize,
+    /// The record's own members it carries: all of `HEADER`, or all but
+    /// `time`.
+    header_len: usize,
     depth: usize,
     /// No member was written yet in the innermost open object.
     first: bool,
@@ -34,8 +42,15 @@ pub(crate) struct Line<'b> {
 }
 
 impl<'b> Line<'b> {
-    /// Clears `out` and opens the record.
-    pub(crate) fn start(out: &'b mut Vec<u8>, seq: u64, kind: &'b str, pid: u32) -> Self {
+    /// Clears `out` and opens the record; `time`, microseconds since the
+    /// epoch, is written as its `time` member (`wall_time`).
+    pub(crate) fn start(
+        out: &'b mut Vec<u8>,
+        seq: u64,
+        time: Option<u64>,
+        kind: &'b str,
+        pid: u32,
+    ) -> Self {
         out.clear();
         out.push(b'{');
         Self {
@@ -43,7 +58,13 @@ impl<'b> Line<'b> {
             kind,
             seq,
             pid,
+            time,
             header: 0,
+            header_len: if time.is_some() {
+                HEADER.len()
+            } else {
+                HEADER.len() - 1
+            },
             depth: 0,
             first: true,
             #[cfg(debug_assertions)]
@@ -55,7 +76,7 @@ impl<'b> Line<'b> {
     /// newline.
     pub(crate) fn finish(mut self) {
         debug_assert_eq!(self.depth, 0, "an object left open");
-        while self.header < HEADER.len() {
+        while self.header < self.header_len {
             self.write_header();
         }
         self.out.extend_from_slice(b"}\n");
@@ -145,12 +166,12 @@ impl<'b> Line<'b> {
 
     fn dynamic_key(&mut self, key: &str) {
         if self.depth == 0 {
-            while self.header < HEADER.len() && HEADER[self.header] < key {
+            while self.header < self.header_len && HEADER[self.header] < key {
                 self.write_header();
             }
             // A caller's member of a record's own name replaces it, in its
             // place, as an assignment into the `Value` record does.
-            if self.header < HEADER.len() && HEADER[self.header] == key {
+            if self.header < self.header_len && HEADER[self.header] == key {
                 self.header += 1;
             }
         }
@@ -178,6 +199,7 @@ impl<'b> Line<'b> {
             "kind" => escape(self.out, self.kind),
             "pid" => number(self.out, u64::from(self.pid)),
             "schema_version" => number(self.out, u64::from(SCHEMA_VERSION)),
+            "time" => super::wall_time::write_rfc3339(self.out, self.time.unwrap_or(0)),
             _ => {
                 self.out.push(b'"');
                 number(self.out, self.seq);
@@ -287,7 +309,7 @@ mod tests {
     #[test]
     fn the_record_members_merge_as_a_sorted_value_merges_them() {
         let mut out = Vec::new();
-        let mut line = Line::start(&mut out, 12, "k\"ind", 4242);
+        let mut line = Line::start(&mut out, 12, None, "k\"ind", 4242);
         line.str("a", "x");
         line.object("details", |details| {
             details.u64("n", 18_446_744_073_709_551_615);
@@ -322,12 +344,39 @@ mod tests {
         );
     }
 
+    /// A record that carries the wall clock has `time` where it sorts,
+    /// after `seq` and among the caller's members, as a sorted `Value`
+    /// would place it; without it, the same record has no such member.
+    #[test]
+    fn the_time_member_sorts_among_the_caller_members() {
+        let write = |time| {
+            let mut out = Vec::new();
+            let mut line = Line::start(&mut out, 7, time, "ready", 9);
+            line.str("seqz", "a");
+            line.str("target", "b");
+            line.str("tls", "c");
+            line.finish();
+            String::from_utf8(out).unwrap()
+        };
+        let mut value = json!({
+            "format": FORMAT, "schema_version": 1, "seq": "7", "kind": "ready", "pid": 9,
+            "seqz": "a", "target": "b", "tls": "c",
+        });
+        let mut expected = serde_json::to_string(&value).unwrap();
+        expected.push('\n');
+        assert_eq!(write(None), expected);
+        value["time"] = json!("2026-12-19T21:57:45.161840Z");
+        let mut expected = serde_json::to_string(&value).unwrap();
+        expected.push('\n');
+        assert_eq!(write(Some(1_797_717_465_161_840)), expected);
+    }
+
     #[test]
     #[cfg(debug_assertions)]
     #[should_panic(expected = "out of order")]
     fn a_member_out_of_key_order_is_refused_in_debug_builds() {
         let mut out = Vec::new();
-        let mut line = Line::start(&mut out, 1, "k", 1);
+        let mut line = Line::start(&mut out, 1, None, "k", 1);
         line.str("b", "");
         line.str("a", "");
     }

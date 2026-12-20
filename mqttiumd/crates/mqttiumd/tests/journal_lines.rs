@@ -14,7 +14,7 @@
 //! `tools/journal-alloc`: its counting allocator needs `unsafe`, which this
 //! workspace forbids.
 use mqttiumd::codec::{Connect, Version};
-use mqttiumd::events::{Events, Level, lifecycle, operation};
+use mqttiumd::events::{Events, Journal, Level, lifecycle, operation};
 use mqttiumd_contract::ids::{
     ConnectionGeneration, LogicalOwnerId, OperationId, OperationSeq, Revision, RunEpoch, SessionId,
     StoreIncarnation,
@@ -42,9 +42,16 @@ impl Directory {
         Self(path)
     }
 
+    /// A journal on its own file, without `time` (`log_timestamp false`):
+    /// the former construction wrote none.
     fn journal(&self, name: &str, level: Level) -> (Events, PathBuf) {
         let path = self.0.join(name);
-        (Events::open_at(&path, level).unwrap(), path)
+        let journal = Journal {
+            file: Some(path.clone()),
+            timestamps: false,
+            ..Journal::default()
+        };
+        (Events::start(&journal, level).unwrap(), path)
     }
 }
 

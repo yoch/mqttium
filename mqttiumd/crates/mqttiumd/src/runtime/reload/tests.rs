@@ -204,6 +204,34 @@ fn non_reloadable_change_is_named() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A change of `log_timestamp` is named, in both directions, alone and
+/// together with another setting a reload does not apply.
+#[test]
+fn a_changed_log_timestamp_is_named() {
+    let dir = std::env::temp_dir().join(format!("mqttiumd-reload-stamp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let base = "listener 1884 127.0.0.1\nallow_anonymous true\n";
+    let on = parsed(&dir, base);
+    let off = parsed(&dir, &format!("{base}log_timestamp false\n"));
+    let off_bounded = parsed(
+        &dir,
+        &format!("{base}log_timestamp false\nmax_keepalive 60\n"),
+    );
+    let on_bounded = parsed(&dir, &format!("{base}max_keepalive 60\n"));
+    assert_eq!(restart_required(&on, &off), vec!["log_timestamp"]);
+    assert_eq!(restart_required(&off, &on), vec!["log_timestamp"]);
+    assert_eq!(
+        restart_required(&on, &off_bounded),
+        vec!["max_keepalive", "log_timestamp"]
+    );
+    assert_eq!(
+        restart_required(&off_bounded, &on),
+        vec!["max_keepalive", "log_timestamp"]
+    );
+    assert_eq!(restart_required(&on, &on_bounded), vec!["max_keepalive"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Each directive a reload cannot apply is named for itself: a change of
 /// `auto_id_prefix` alone is not `allow_zero_length_clientid`, and a
 /// change of `tls_version` alone is not `certfile`.

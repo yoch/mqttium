@@ -245,8 +245,14 @@ impl Twin<'_> {
         fn strip(value: &mut serde_json::Value) {
             match value {
                 serde_json::Value::Object(map) => {
+                    // The process and the clocks differ between the twins:
+                    // `time` is the wall clock of a record.
                     map.retain(|k, _| {
-                        k != "pid" && !k.ends_with("_ns") && !k.ends_with("_ms") && k != "ms"
+                        k != "pid"
+                            && k != "time"
+                            && !k.ends_with("_ns")
+                            && !k.ends_with("_ms")
+                            && k != "ms"
                     });
                     for v in map.values_mut() {
                         strip(v);
