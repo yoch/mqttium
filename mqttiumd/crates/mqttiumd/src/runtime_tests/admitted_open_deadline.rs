@@ -644,12 +644,15 @@ fn a_takeover_before_a_reload_hold_is_not_withdrawn(after: AfterReloadHold) {
         served_until(runtime, &clock, &label, |r| r.reload_holds(successor));
         if let AfterReloadHold::SecondLookup = after {
             // The store answers again: the reload's deferred page is sent
-            // again after its pause, and the event ends well before the
-            // deadline.
+            // again after its pause, and the event ends. The writer is
+            // waited for on the real clock; the virtual one moves only to a
+            // retry instant (the page's, or the lookup's), well inside the
+            // budget.
             runtime.reload.test_deferrals = 0;
+            let patience = Instant::now() + PATIENCE;
             while runtime.reload.event.is_some() || runtime.held_barrier.is_none() {
                 assert!(
-                    clock.now() < taken + CONNECT_DEADLINE / 2,
+                    Instant::now() < patience && clock.now() < taken + CONNECT_DEADLINE / 2,
                     "{label}: the reload did not end: {:?}, waits for its lookup {:?}, \
                      its requests {}, closing {}",
                     runtime.reload_pages(),
@@ -662,8 +665,19 @@ fn a_takeover_before_a_reload_hold_is_not_withdrawn(after: AfterReloadHold) {
                     ended(runtime, successor)
                 );
                 runtime.turn_at(clock.now()).unwrap();
-                thread::sleep(Duration::from_millis(1));
-                clock.advance(Duration::from_millis(10));
+                let lookup_retry = runtime
+                    .will_connects
+                    .get(&successor)
+                    .filter(|p| !p.awaiting && p.retry_at > clock.now())
+                    .map(|p| p.retry_at);
+                if runtime.reload_pages().is_some_and(|(.., retry)| retry) {
+                    // The page's pause (`reload::PAGE_RETRY`).
+                    clock.advance(Duration::from_millis(50));
+                } else if let Some(at) = lookup_retry {
+                    clock.advance(at - clock.now());
+                } else {
+                    thread::sleep(Duration::from_millis(1));
+                }
             }
             assert!(
                 runtime.will_connects.contains_key(&successor),
