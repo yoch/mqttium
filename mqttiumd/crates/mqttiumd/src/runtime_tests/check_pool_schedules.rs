@@ -510,3 +510,59 @@ fn a_lane_refilled_during_its_drain_yields_every_verdict_once() {
         assert_eq!(runtime.auth.pool_counts().0, queued.len() as u64);
     });
 }
+
+/// A verdict of a replaced table read past the CONNECT's budget is not
+/// checked again: its waiting entry is expired at once, no second job is
+/// queued for it, its source's slot is given back, and it is answered busy
+/// as a check unended at its deadline (stage `check_deadline`).
+#[test]
+fn a_stale_verdict_read_past_the_budget_is_not_checked_again() {
+    use super::reconcile_schedules::journal_of;
+    with_runtime(128, |runtime, directory| {
+        configure(runtime, &write_config_of(directory, &[ALICE], None));
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let (generation, mut client) = peer(runtime);
+        runtime.peers.get_mut(&generation).unwrap().source = Some(SOURCE);
+        runtime
+            .wait_for_credentials(generation, alice(b"stale-late", codec::Version::V5))
+            .unwrap();
+        verdict_pushed(runtime);
+        // A reload replaces the table: the verdict on the lane is stale.
+        reinstall(runtime, directory, &[ALICE]);
+        // Past the instant the deadline sweep judges it at.
+        let at = runtime.peers[&generation]
+            .connect_at(runtime.started, runtime.limits.settings.bounds.connect)
+            .expect("a CONNECT deadline");
+        clock.advance(at + Duration::from_nanos(1) - clock.now());
+        let queued_before = runtime.auth.queued_checks();
+        runtime.drain_auth_results().unwrap();
+        assert!(
+            !runtime.auth.is_waiting(generation),
+            "the stale verdict past the budget was checked again"
+        );
+        assert_eq!(
+            runtime.auth.queued_checks(),
+            queued_before,
+            "a second job was queued"
+        );
+        assert_eq!(
+            runtime.auth.source_held(SOURCE),
+            0,
+            "the source's slot was kept"
+        );
+        turns_until(
+            runtime,
+            || clock.now(),
+            |r| !r.peers.contains_key(&generation),
+        );
+        let frame = try_read_frame(&mut client).map(|(first, body)| (first, body.get(1).copied()));
+        assert_eq!(frame.map_err(|e| e.kind()), Ok((0x20, Some(0x89))));
+        let key = generation.get().to_string();
+        let busy: Vec<_> = journal_of(directory, "connect_busy")
+            .into_iter()
+            .filter(|r| r["connection"].as_str() == Some(key.as_str()))
+            .collect();
+        assert_eq!(busy.len(), 1, "{busy:?}");
+        assert_eq!(busy[0]["details"]["stage"], "check_deadline");
+    });
+}

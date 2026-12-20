@@ -1056,6 +1056,20 @@ fn a_connect_held_past_its_budget_is_not_refused_by_a_chained_reload() {
             thread::sleep(Duration::from_millis(1));
             clock.advance(Duration::from_millis(50));
         }
+        let after_first = format!(
+            "after the first: peer={:?} will_connects={} reload_event={} pending_reload={} waiting={} elapsed={:?}",
+            runtime.peers.get(&held).map(|p| (
+                p.connected,
+                p.pending,
+                p.closing().map(|c| c.0),
+                p.cold.as_deref().map(|c| c.takeover_begun)
+            )),
+            runtime.will_connects.contains_key(&held),
+            runtime.reload.event.is_some(),
+            runtime.reload.pending,
+            runtime.auth.is_waiting(held),
+            clock.now() - taken,
+        );
         // The second reload goes on: its deferred pages move with the clock.
         while runtime.peers.contains_key(&held) {
             assert!(Instant::now() < patience, "{label}: the held CONNECT stays");
@@ -1063,11 +1077,19 @@ fn a_connect_held_past_its_budget_is_not_refused_by_a_chained_reload() {
             thread::sleep(Duration::from_millis(1));
             clock.advance(Duration::from_millis(50));
         }
-        assert_eq!(
-            read_to_end(&mut client, label),
-            busy_connack(codec::Version::V5, 0x89),
-            "{label}: the held CONNECT's answer"
-        );
+        let read = read_to_end(&mut client, label);
+        if read != busy_connack(codec::Version::V5, 0x89) {
+            let key = held.get().to_string();
+            let records: Vec<_> = std::fs::read_to_string(directory.join("events.jsonl"))
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| {
+                    l.contains(&format!("\"connection\":\"{key}\"")) || l.contains("policy_reload")
+                })
+                .map(str::to_owned)
+                .collect();
+            panic!("{label}: the held CONNECT read {read:?}; {after_first}; journal: {records:#?}");
+        }
     });
 }
 
@@ -1191,4 +1213,111 @@ fn a_fresh_reload_does_not_close_a_connect_past_its_budget() {
         assert_eq!(busy.len(), 1, "{label}: {busy:?}");
         assert_eq!(busy[0]["details"]["stage"], "will_lookup", "{label}");
     });
+}
+
+/// The committed-answer case with a persistent session (finite expiry) and
+/// a Will, its answer stepped by a nested drain past the deadline: what the
+/// store holds once the turn is quiet (the session attached or detached,
+/// the Will armed or published), and whether a reconnect of the same
+/// ClientID is served.
+#[test]
+fn a_committed_persistent_open_with_a_will_read_past_the_deadline_leaves_the_store_consistent() {
+    with_runtime(128, |runtime, directory| {
+        let label = "persistent with a Will";
+        let client_id = b"committed-late-will";
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let (generation, mut client) = accepted_peer(runtime);
+        let taken = clock.now();
+        runtime
+            .connect(
+                generation,
+                will_connect(client_id, SessionExpiry::After(600)),
+            )
+            .unwrap();
+        let mut intercepted = Vec::new();
+        let patience = Instant::now() + PATIENCE;
+        while intercepted.is_empty() {
+            assert!(Instant::now() < patience, "{label}: no committed open");
+            runtime.connections_at(clock.now()).unwrap();
+            runtime.drain_inputs().unwrap();
+            runtime.dispatch().unwrap();
+            while let Ok(response) = runtime.writer.threaded_mut().control_receiver.try_recv() {
+                let mine = runtime.owner.lifecycle_op_for_connection(generation);
+                match response {
+                    ControlResponse::Lifecycle { operation, .. } if Some(operation) == mine => {
+                        intercepted.push(response);
+                    }
+                    other => runtime.apply_control_response(other).unwrap(),
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        clock.advance(taken + CONNECT_DEADLINE + Duration::from_nanos(1) - clock.now());
+        runtime
+            .apply_control_response(intercepted.remove(0))
+            .unwrap();
+        runtime.drain_inputs().unwrap();
+        runtime.dispatch().unwrap();
+        served_until(runtime, &clock, label, |r| {
+            !r.peers.contains_key(&generation) && quiet(r)
+        });
+        let read = read_to_end(&mut client, label);
+        let (sessions, _, wills, published) = held_of(directory, client_id);
+        let key = generation.get().to_string();
+        let closed: Vec<_> = super::reconcile_schedules::journal_of(directory, "connection_closed")
+            .into_iter()
+            .filter(|r| r["connection"].as_str() == Some(key.as_str()))
+            .map(|r| r["details"]["code"].clone())
+            .collect();
+        let states: Vec<_> = sessions
+            .iter()
+            .map(|s| {
+                format!(
+                    "state={:?} detached={:?} expiry={:?}",
+                    s.state,
+                    s.detached.is_some(),
+                    s.expiry
+                )
+            })
+            .collect();
+        eprintln!(
+            "EVIDENCE {label}: read={read:?} closed={closed:?} sessions={states:?} wills_armed={} wills_published={published}",
+            wills.len()
+        );
+        // A reconnect of the same ClientID.
+        let (again, mut again_client) = accepted_peer(runtime);
+        runtime
+            .connect(again, connect_packet_expiring_at(client_id, 600))
+            .unwrap();
+        served_until(runtime, &clock, label, |r| {
+            r.peers
+                .get(&again)
+                .is_some_and(|p| p.connected && !p.pending)
+                || !r.peers.contains_key(&again)
+        });
+        let frame = served_frame(runtime, &mut again_client);
+        eprintln!("EVIDENCE {label}: reconnect CONNACK {:?}", frame);
+        assert_eq!(frame.0, 0x20, "{label}: the reconnect was not answered");
+        assert_eq!(
+            frame.1.get(1),
+            Some(&0),
+            "{label}: the reconnect was refused"
+        );
+        let (sessions, _, _, _) = held_of(directory, client_id);
+        eprintln!(
+            "EVIDENCE {label}: after the reconnect sessions={:?}",
+            sessions
+                .iter()
+                .map(|s| format!("state={:?} detached={:?}", s.state, s.detached.is_some()))
+                .collect::<Vec<_>>()
+        );
+    });
+}
+
+fn connect_packet_expiring_at(client_id: &[u8], seconds: u32) -> codec::Connect {
+    codec::Connect {
+        clean_start: false,
+        expiry: SessionExpiry::After(seconds),
+        ..connect_packet(client_id)
+    }
 }

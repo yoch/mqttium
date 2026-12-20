@@ -262,13 +262,15 @@ fn the_per_source_bound_refuses_the_fifth_check_of_an_address() {
         assert_eq!(runtime.auth.source_held(SOURCE), bound);
         // Another address is not affected.
         let (other, _other_client) = peer(runtime);
-        runtime.peers.get_mut(&other).unwrap().source = Some(std::net::IpAddr::V4(
-            std::net::Ipv4Addr::new(127, 0, 7, 2),
-        ));
+        runtime.peers.get_mut(&other).unwrap().source =
+            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 7, 2)));
         runtime
             .wait_for_credentials(other, alice(b"bound-other", codec::Version::V5))
             .unwrap();
-        assert!(runtime.auth.is_waiting(other), "another address was refused");
+        assert!(
+            runtime.auth.is_waiting(other),
+            "another address was refused"
+        );
         // One verdict of the address read: its slot is given back.
         let first = checks[0].0;
         turns_until(runtime, Instant::now, |r| !r.auth.is_waiting(first));
