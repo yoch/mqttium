@@ -532,6 +532,10 @@ pub(super) fn world_on(dir: &Path, schedule: &str, limits: Limits) -> Shared {
     } else {
         crate::writer::StorageMode::Durable
     };
+    // A child another test spawned while the last run on `dir` had its
+    // journal and store open holds their locks until its `exec` closes
+    // its copies (`child_spawns`).
+    crate::child_spawns::settle();
     let events = Events::open_at(&dir.join("events.jsonl"), crate::events::Level::Audit).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     // A campaign of session time gives its own clock, which its schedule

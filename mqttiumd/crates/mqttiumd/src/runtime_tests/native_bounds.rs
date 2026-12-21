@@ -255,11 +255,12 @@ fn a_stop_inside_a_pass_does_not_spend_the_credit_wait() {
 fn the_tls_max_handshakes_holds_back_the_next_handshake() {
     with_runtime(128, |runtime, directory| {
         let pki = directory.join("pki");
-        let status = std::process::Command::new("python3")
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/demo-pki.py"))
-            .arg(&pki)
-            .output()
-            .expect("local demo credential generator");
+        let status = crate::child_spawns::output(
+            std::process::Command::new("python3")
+                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/demo-pki.py"))
+                .arg(&pki),
+        )
+        .expect("local demo credential generator");
         assert!(
             status.status.success(),
             "local TLS fixture generation failed"
@@ -354,11 +355,12 @@ fn silent_handshake(runtime: &Runtime<'_>, security: &Security) -> (net::Connect
 fn a_retiring_handshake_counts_against_its_own_listener_only() {
     with_runtime(128, |runtime, directory| {
         let pki = directory.join("pki");
-        let status = std::process::Command::new("python3")
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/demo-pki.py"))
-            .arg(&pki)
-            .output()
-            .expect("local demo credential generator");
+        let status = crate::child_spawns::output(
+            std::process::Command::new("python3")
+                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/demo-pki.py"))
+                .arg(&pki),
+        )
+        .expect("local demo credential generator");
         assert!(
             status.status.success(),
             "local TLS fixture generation failed"
