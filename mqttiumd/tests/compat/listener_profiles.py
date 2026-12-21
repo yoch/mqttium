@@ -148,6 +148,37 @@ def listener(work, binary, pki, reference):
             "unassigned_id_and_outside_grant": "mqttiumd refused both" if not reference else "outside common profile"}
 
 
+def password_session(port, password):
+    """One client of the password file, then a wrong password for the same user."""
+    with peer(port) as client:
+        client.exchange(wire.connect("reader", level=5, username="reader", password=password),
+                        type="CONNACK", session_present=False, reason=0)
+        client.exchange(wire.pingreq(), type="PINGRESP")
+        finish(client)
+    with peer(port) as intruder:
+        intruder.exchange(wire.connect("intruder", level=5, username="reader", password=password + b"-wrong"),
+                          type="CONNACK", session_present=False, reason=0x87)
+
+
+@contextmanager
+def configured(work, broker, config):
+    """mqttiumd started from a Mosquitto configuration file, journal on standard error."""
+    work.mkdir()
+    log = work / "broker.log"
+    with log.open("wb") as out:
+        child = subprocess.Popen([broker, "-c", config], stdout=out, stderr=subprocess.STDOUT,
+                                 stdin=subprocess.DEVNULL)
+    try:
+        ready = harness.wait_ready(child, log, r'"address":"[^"]*:(\d+)"[^\n]*"kind":"ready"')
+        if not ready:
+            raise RuntimeError(f"broker did not start: {harness.tail(log)}")
+        yield int(ready.group(1))
+    finally:
+        ended = harness.stop(child)
+    if ended != "terminated" or child.returncode:
+        raise RuntimeError(f"broker stop {ended}, status {child.returncode}: {harness.tail(log)}")
+
+
 def password_profile(work, broker, reference):
     password = secrets.token_hex(16).encode()
     salt = secrets.token_bytes(12)
@@ -156,19 +187,20 @@ def password_profile(work, broker, reference):
     password_file.write_bytes(b"reader:$7$20000$" + base64.b64encode(salt) + b"$" + base64.b64encode(derived) + b"\n")
     password_file.chmod(0o600)
     with running(work / "password-reference", reference, reference=True, password_file=password_file) as port:
-        with peer(port) as client:
-            client.exchange(wire.connect("reader", level=5, username="reader", password=password),
-                            type="CONNACK", session_present=False, reason=0)
-            client.exchange(wire.pingreq(), type="PINGRESP")
-            finish(client)
+        password_session(port, password)
+    # The same file, read by mqttiumd: every directive is classified as
+    # supported, and the same user is admitted and the same wrong password
+    # refused. The reference's port is taken again once it has stopped.
     config = work / "password-reference/reference.conf"
     result = subprocess.run([broker, "check-config", config], capture_output=True, check=False, timeout=10)
     report = json.loads(result.stdout)
-    if result.returncode != 2 or report["ok"] or not any(
-        row["directive"] == "password_file" and row["status"] == "blocking" for row in report["directives"]
-    ):
-        raise AssertionError("mqttiumd check-config must report password_file as blocking")
-    return {"reference_authenticated": True, "mqttiumd_password_file": "blocking"}
+    statuses = {row["directive"]: row["status"] for row in report["directives"]}
+    if result.returncode != 0 or not report["ok"] or report["errors"] or statuses.get("password_file") != "equivalent":
+        raise AssertionError(f"mqttiumd check-config must accept the password file: {report}")
+    with configured(work / "password-candidate", broker, config) as port:
+        password_session(port, password)
+    return {"reference_authenticated": True, "mqttiumd_check_config": statuses,
+            "mqttiumd_authenticated": True, "wrong_password_refused": "0x87 on both"}
 
 
 def journal_summary(previous, current):
