@@ -184,8 +184,9 @@ impl Client {
     }
 
     /// The deadline of a refused exchange: `REFUSAL_BUDGET` after the
-    /// connection's start, well before the broker's CONNECT deadline (3 s),
-    /// which closes an unconnected peer whatever its refusal did.
+    /// connection's start, well before the broker's CONNECT deadline (3 s
+    /// by default, 60 s for the brokers that fill the Will table), which
+    /// closes an unconnected peer whatever its refusal did.
     fn deadline(&self) -> Deadline {
         Deadline(self.started + REFUSAL_BUDGET)
     }
@@ -353,8 +354,9 @@ fn is_success(read: &Read1) -> bool {
 }
 
 /// The time from before the TCP connect within which a refused CONNECT
-/// must have been answered and the connection closed: half the broker's
-/// CONNECT deadline (3 s), which closes an unconnected peer whatever its
+/// must have been answered and the connection closed: at most half the
+/// broker's CONNECT deadline (3 s by default, 60 s for the brokers that
+/// fill the Will table), which closes an unconnected peer whatever its
 /// refusal did, so that only a refusal-driven close can meet it.
 const REFUSAL_BUDGET: Duration = Duration::from_millis(1500);
 

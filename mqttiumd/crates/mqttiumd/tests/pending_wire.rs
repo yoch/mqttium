@@ -1723,11 +1723,13 @@ fn will_qos_2_connect(properties: &[u8]) -> Vec<u8> {
 }
 
 /// MQTT-4.13.2-1, each refusal by a reason of 0x80 or more that a client can
-/// cause: a CONNACK 0x9B, the same refusal with no room for its five bytes
-/// (Maximum Packet Size 4), and a DISCONNECT 0x81 and 0x82 to a connected
-/// client. Every server DISCONNECT has four bytes, fewer than a success
-/// CONNACK, so no Maximum Packet Size suppresses one on a connection that
-/// got its CONNACK.
+/// cause: a CONNACK 0x83 (a Will Delay Interval, outside the profile), the
+/// same refusal with no room for its five bytes (Maximum Packet Size 4), a
+/// DISCONNECT 0x81 and 0x82 to a connected client, and the lowest refusal,
+/// a CONNACK 0x80 (a session that cannot be opened with the Will table
+/// full), written and suppressed the same way. Every server DISCONNECT has
+/// four bytes, fewer than a success CONNACK, so no Maximum Packet Size
+/// suppresses one on a connection that got its CONNACK.
 #[test]
 fn a_connack_refusal_closes_the_connection() {
     /// A level-5 CONNECT of `client_id` with a Will, a Session Expiry
@@ -1830,12 +1832,9 @@ fn a_connack_refusal_closes_the_connection() {
         })
     }
 
-    // The CONNACK 0x9B of the doc comment is now a CONNACK 0x83: a Will
-    // QoS 2 is accepted since Will QoS 0 and 2 are, and a Will Delay
-    // Interval (outside the profile) is the refusal. The doc comment is part
-    // of the review digests of this file's claims and is corrected at the
-    // next review pass. A CONNECT whose Will has a Will Delay Interval,
-    // with the property bytes `properties`.
+    // A Will QoS 2 is accepted, as Will QoS 0 and 2 are; a Will Delay
+    // Interval (outside the profile) is the refusal. A CONNECT whose Will
+    // has a Will Delay Interval, with the property bytes `properties`.
     let will_delay_connect = |properties: &[u8]| {
         let mut body = connect_v5(0x02 | 0x04 | 0x08, properties, b"will-delay")[2..].to_vec();
         body.extend_from_slice(&[5, 0x18, 0, 0, 0, 10]);
