@@ -1748,7 +1748,11 @@ fn a_connack_refusal_closes_the_connection() {
     }
 
     /// A broker whose connection limit admits the Will table's bound of
-    /// connections and more (1,100), whatever the build's default.
+    /// connections and more (1,100), whatever the build's default, and
+    /// whose CONNECT budget is the setting's maximum (60 s): filling the
+    /// table opens 1,024 durable sessions, each behind a commit, and a
+    /// stall of the disk under the default budget (3 s) would refuse the
+    /// set-up's CONNECTs busy before the table is full.
     fn broker_for_wills() -> Broker {
         let dir = std::env::temp_dir().join(format!(
             "mqttiumd-pending-wire-wills-{}-{}",
@@ -1756,6 +1760,8 @@ fn a_connack_refusal_closes_the_connection() {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
+        let budget = dir.join("budget.conf");
+        std::fs::write(&budget, "mqttiumd_connect_timeout 60\n").expect("budget.conf");
         let mut command = broker_command(env!("CARGO_BIN_EXE_mqttiumd"));
         command.args([
             "--db",
@@ -1766,6 +1772,8 @@ fn a_connack_refusal_closes_the_connection() {
             dir.join("events.jsonl").to_str().unwrap(),
             "--max-connections",
             "1100",
+            "-c",
+            budget.to_str().unwrap(),
         ]);
         let mut child = command
             .stdout(Stdio::piped())
