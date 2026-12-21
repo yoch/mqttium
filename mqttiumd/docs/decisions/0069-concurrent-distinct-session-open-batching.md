@@ -1,6 +1,6 @@
 # 0069 — Concurrent distinct-client session open batching
 
-Status: **Accepted** (8 December 2026, by the repository owner; proposed on 27 November 2026, amended on acceptance by section 3, lifecycle operations of disjoint entities; section 3 amended 19 December 2026, by the project owner: the choice of the lifecycle operations to admit, what is guaranteed and how it is done). Amends [decision 0048](0048-runtime-limits.md) (`LIFECYCLE_IN_FLIGHT`, `CONTROL_QUEUE`) and [decision 0030](0030-finite-session-expiry.md) (the singleton owner flight).
+Status: **Accepted** (8 December 2026, by the repository owner; proposed on 27 November 2026, amended on acceptance by section 3, lifecycle operations of disjoint entities; section 3 amended 19 December 2026, by the project owner: the choice of the lifecycle operations to admit, what is guaranteed and how it is done; section 3 amended 21 December 2026, by the project owner: three precisions of how it is done, and the delay of an owed Will read, which has no bound while lifecycle operations overlap). Amends [decision 0048](0048-runtime-limits.md) (`LIFECYCLE_IN_FLIGHT`, `CONTROL_QUEUE`) and [decision 0030](0030-finite-session-expiry.md) (the singleton owner flight).
 
 ## Context
 
@@ -123,10 +123,12 @@ opening throughput was capped at one client per `fsync` round-trip.
      An owed read of the Will inventory that no CONNECT waits for does not
      raise the barrier: one is owed from start-up until the first read, and
      raised for it the barrier held every open alone from the start-up read
-     on and reordered the deterministic replays. Such a read can still be
-     delayed to the end of an expiry wave (about two seconds for 4 095
-     sessions on the reference disk), which delays the Will's publication,
-     not a client: a regression knowingly taken. The runtime queues at most
+     on and reordered the deterministic replays. Such a read starts only on an idle lifecycle. It is delayed to the end of an
+     expiry wave (about two seconds for 4 095 sessions on the reference
+     disk), and for as long as lifecycle operations of other clients keep
+     overlapping, without bound. That delays the Will's publication, not a
+     client: a limit knowingly taken, pinned by the test
+     `an_owed_will_read_waits_while_unrelated_opens_overlap`. The runtime queues at most
      16 due expiries per pass (`SESSION_EXPIRY_PER_TURN`); queued expiries
      are admitted by the lifecycle choice, from the background class of the
      one lifecycle queue, not by a budget of their own.
@@ -171,7 +173,9 @@ opening throughput was capped at one client per `fsync` round-trip.
         bounds hold in operations: none of the other class, or one plus one.
      6. Within a class, the older goes first: among interactive operations,
         the older CONNECT or intent (a close before the open of the CONNECT
-        waiting for it); among expiries, the one due first.
+        waiting for it); among expiries, the one due first. At 12 ends (16 less the 4
+        kept for opens) only eligible opens can join: a younger open then goes
+        before an older close.
      7. Within the bounds of its exhaustive exploration (3 places, 3
         clients, one or two waiters per class; with unsettled closes,
         parking, connections and a room of 0 to 3, 3 clients to depth 4 and
@@ -224,8 +228,9 @@ opening throughput was capped at one client per `fsync` round-trip.
        at 16 places, beside an exclusive flight, or while the other class has an
        eligible operation (the group is closed); otherwise form the set at once: the
        leading class first (on an empty lifecycle, the background if it is owed the
-       next group), at most the room left (never held for room: what fits goes), an
-       operation needing an empty lifecycle alone or ending the set.
+       next group), at most the room left (never held for room: what fits goes). A member requiring an empty
+       lifecycle starts a set or stops selection before itself. Compatible members may
+       follow unless exclusive or under a barrier.
      - **Two kept bits** (`Turn`): which class leads the live group, written when the
        live lifecycle goes from empty to one (the class of the planned member; for a
        fenced end issued again without a plan, the class that does not lead next),
@@ -238,8 +243,8 @@ opening throughput was capped at one client per `fsync` round-trip.
        once, at the set's end, also when its last member is disposed of before its
        step; every member takes a step of the drain's budget, which grows by the
        set's other members (see the bound of a drain). A member the
-       owner refuses goes back to its key with those behind it, and no plan is made
-       until an answer of the store, a receipt collection or a dispatch.
+       owner refuses goes back to its key with those behind it, and no plan is made until an answer of the store, a receipt collection, a dispatch, returned
+       reply or store room, or the departure of a connection.
      - **When a plan is made.** At each opportunity of a drain while operations wait,
        if anything the decision reads changed since the last decision that held: the
        external conditions (room, receipts, box, sessions free, barriers, the Will

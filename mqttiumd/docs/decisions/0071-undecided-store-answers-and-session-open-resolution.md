@@ -1,6 +1,6 @@
 # 0071 — Undecided store answers (`Applied`, `UnknownCause`) and session open resolution
 
-Status: **Accepted** (2 December 2026). Amended 19 December 2026, by the project owner (when each clock of a session open starts, the distinct outcomes at the CONNECT budget, the CONNECT timeout as a settable default). Applies to `mqttiumd-store-api`, `mqttiumd-store-sqlite`, `mqttiumd-store-volatile`, `mqttiumd-lab`, `mqttiumd-core`, and `mqttiumd`.
+Status: **Accepted** (2 December 2026). Amended 19 December 2026, by the project owner (when each clock of a session open starts, the distinct outcomes at the CONNECT budget, the CONNECT timeout as a settable default). Amended 21 December 2026, by the project owner (the outcomes at the CONNECT budget, by what the CONNECT reached). Applies to `mqttiumd-store-api`, `mqttiumd-store-sqlite`, `mqttiumd-store-volatile`, `mqttiumd-lab`, `mqttiumd-core`, and `mqttiumd`.
 
 ## Context
 
@@ -124,11 +124,17 @@ operational and protocol problems surfaced during Lot 13 consolidation:
     CONNECT budget: that budget runs from the coordinator's take of the
     CONNECT (record 0022; it covers the password check, a hold for a policy
     reload and a takeover's flush), while `open_resolution_delay` runs from
-    the writer's acceptance of the open's command. The outcomes are distinct:
-    a CONNECT held by a reload, or whose password check had not ended, is
-    answered Server busy (MQTT 5 0x89, MQTT 3.1.1 return code 3); an open
-    still undecided at the budget is closed silently while reconciliation
-    completes in the background.
+    the writer's acceptance of the open's command. The outcomes are distinct: when no takeover has begun for it and nothing has
+    reached the owner or store (password check queued, running, or verdict
+    unapplied; policy-reload hold; Will lookup wait; or session open
+    unplanned in the lifecycle queue), the CONNECT is withdrawn and answered
+    Server busy (MQTT 5 0x89, MQTT 3.1.1 return code 3; closed `server_busy`
+    without a packet if the refusal exceeds the client's packet limit or
+    cannot be queued); any other (a takeover began, or an open planned, with
+    the owner or writer, or whose committed or refused answer has not yet
+    entered the connection's output) is closed silently (`connect_deadline`,
+    unless a decoded packet of its prefix decides that close) while
+    reconciliation completes in the background.
   - Any subsequent unresolved attempts retain the 10 s `resolution_delay`
     backoff, and undecided resolve answers are logged under the bounded
     `store_result_undecided` event with kind `resolve` and cause
@@ -143,9 +149,10 @@ operational and protocol problems surfaced during Lot 13 consolidation:
     followed by connection close.
   - Other recorded rejections preserve their own reason (`0x97` / `0x03` for
     session capacity; `0x80` / `0x03` for other lifecycle rejections).
-  - Still undecided, or `connect_deadline` expires first -> **silent close**
-    (fallback I) while the core finishes background reconciliation of the
-    original operation.
+  - Still undecided, or the CONNECT budget expires on a serving turn before
+    `CONNACK` (success or refusal) enters the connection's output ->
+    **silent close** (fallback I) while the core finishes background
+    reconciliation of any undecided or committed open.
 - **Committed Will across abnormal pre-CONNACK close (both orderings)**:
   Consistent with [ADR 0059](0059-disconnect-durability-boundary.md) and
   `MQTT-3.1.2-8`, the commit is the durability boundary regardless of whether

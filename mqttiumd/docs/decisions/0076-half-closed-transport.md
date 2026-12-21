@@ -1,8 +1,9 @@
 # 0076 — A transport whose peer ended its input stays open for output until the core closes it
 
 Status: **Accepted** (13 December 2026, by the project owner; proposed
-8 December 2026); point 5 amended 13 December 2026 and again 19 December 2026
-(what decides a close), by the project owner; the write budget and the two
+8 December 2026); point 5 amended 13 December 2026, again 19 December 2026
+(what decides a close) and 21 December 2026 (nothing after the first valid DISCONNECT is judged), by the
+project owner; the write budget and the two
 settable bounds stated 19 December 2026, by the project owner. Amends the first rule of
 [ADR 0058](0058-client-disconnect-reasons-and-tls-close-notify.md), section
 "close_notify on an orderly TLS close". Applies to `mqttiumd` (`net.rs`:
@@ -110,9 +111,9 @@ The end of the peer's input is no end of the transport.
    attaching a delivery shard; and no close facts are latched yet, it first judges those
    received packets once,
    in order, with the ordinary decoding and the checks that need no session or store state,
-   and admits none of them. The first protocol error among them decides the close, as a loss;
-   otherwise the first valid DISCONNECT decides it, with its own reason, session expiry and
-   Will decision; otherwise the broker's own reason decides. This judgement adds no wait, no
+   and admits none of them. The first protocol error among them before any valid DISCONNECT decides the close, as a loss;
+   otherwise the first valid DISCONNECT decides it, with its own reason, session expiry and Will
+   decision; nothing after that DISCONNECT is judged; otherwise the broker's own reason decides. This judgement adds no wait, no
    timer and no second close decision. It admits no publication, SUBSCRIBE or UNSUBSCRIBE that
    was still pending: a client that needs certainty about an unacknowledged subscription change
    must reconcile its desired subscriptions on resume, by issuing fresh requests and checking

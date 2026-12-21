@@ -132,7 +132,7 @@
     {
       "decision": "0022",
       "path": "docs/decisions/0022-product-tcp-qos2.md",
-      "sha256": "11b2a32b5656ca9ca790866fb8e3430a6ff9e152699cd2c6f723f32047ae438e"
+      "sha256": "e36756f7b17e81d40f4267f7790a07b05c61cf496a172b9e18cee67aa0301738"
     },
     {
       "decision": "0023",
@@ -277,7 +277,7 @@
     {
       "decision": "0051",
       "path": "docs/decisions/0051-core-scaling-indexed-routing-and-credits.md",
-      "sha256": "b9e5bc2e0df191fb97f34c1b6b00cf74d9b562e3e7aad8bf4cc6042e8fe0913c"
+      "sha256": "f2319eb54f6e6fdec1a874e317e36d483ff9cb31c1be7a7e7d9c778caee13f75"
     },
     {
       "decision": "0052",
@@ -297,7 +297,7 @@
     {
       "decision": "0055",
       "path": "docs/decisions/0055-logstore-append-only-wal.md",
-      "sha256": "0f47701a6f78abea3d7ddf05ecc233e998201b3becc8072449e509f72a2cc66b"
+      "sha256": "e84b26b45835d7bc0eb3020bd470dc3d5c0b5e6f91fc7b656bad07ba758c7e32"
     },
     {
       "decision": "0056",
@@ -352,7 +352,7 @@
     {
       "decision": "0069",
       "path": "docs/decisions/0069-concurrent-distinct-session-open-batching.md",
-      "sha256": "8600924974f81a4afaf8daba5bdb7e9aceac2b313cd76cab766e4da6cff44f45"
+      "sha256": "6b522f766d0bd3bb7b378e6e0f60b93570addebaca7ad8248d06b47e8be18ec2"
     },
     {
       "decision": "0070",
@@ -362,7 +362,7 @@
     {
       "decision": "0071",
       "path": "docs/decisions/0071-undecided-store-answers-and-session-open-resolution.md",
-      "sha256": "cd45899094eaf6b45ade164ab0af7d97c1e25f21637b6c16aebe200cdbbd9313"
+      "sha256": "10cd3bf535f98c825bf84c5a0d108833a7bd96eb5d61b164283212dacad344bf"
     },
     {
       "decision": "0072",
@@ -387,7 +387,7 @@
     {
       "decision": "0076",
       "path": "docs/decisions/0076-half-closed-transport.md",
-      "sha256": "732fae27930be8bc22f969e9d7b102d84a9c16eb442ff7083f6020c5f5c6ea1b"
+      "sha256": "cca2b8be2321a8d267113e84431c2b3941eeba6c9940ab8f5a2199ae860ed939"
     },
     {
       "decision": "0077",
@@ -417,7 +417,12 @@
     {
       "decision": "0082",
       "path": "docs/decisions/0082-tls-handshake-budget-backlog.md",
-      "sha256": "9941ac59048a47b8b2a465be1e2c695f9209dceb50ad99de736383e4e73cdc36"
+      "sha256": "83aa8656883f95b9e299d9c62186e027dfc462ec04c867983ba1855fc8ec5cb3"
+    },
+    {
+      "decision": "0083",
+      "path": "docs/decisions/0083-product-event-wall-clock-time.md",
+      "sha256": "4521178be72e505a530e3a046eaf27d385071fcc2a9af4a185fd8b663716d995"
     }
   ],
   "entries": [

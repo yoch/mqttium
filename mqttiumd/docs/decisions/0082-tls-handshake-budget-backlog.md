@@ -1,6 +1,8 @@
 # 0082 — A TLS connection past the handshake budget waits in its listener's backlog
 
-Status: **Accepted** (19 December 2026, by the project owner). States a behaviour of the code since `bf7d72ee`
+Status: **Accepted** (19 December 2026, by the project owner); points 1, 2, 3 and 5 amended 21 December
+2026, by the project owner (what waits inside the broker, where the timeout starts, the refusal as a
+defensive check). States a behaviour of the code since `bf7d72ee`
 (20 November 2026), which no record stated, with its bounds as the native settings of Lot 17 made them. Applies
 to `mqttiumd` (`security.rs`: `MAX_UNAUTHENTICATED`, `HANDSHAKE_TIMEOUT`; `settings.rs`:
 `mqttiumd_tls_max_handshakes`, `mqttiumd_tls_handshake_timeout`; `runtime.rs`: `Runtime::admits_handshake`,
@@ -11,18 +13,22 @@ and `handshake_ms`).
 
 1. **Bound.** On each TLS listener, at most `mqttiumd_tls_max_handshakes` connections authenticate at once
    (64 by default, settable from 8 to 1,024), counted per listener so that one listener's stalled
-   handshakes never hold another's. A TLS listener's `max_connections` bounds them too; a value written
-   above it draws a start-up warning and the smaller bound holds.
-2. **Hold-back, not refusal.** While that many are authenticating, the broker accepts no further
-   connection from that listener: the next ones wait in its TCP backlog, neither refused nor answered,
-   and are accepted in the order the kernel queues them as handshakes complete, fail or reach their
-   deadline.
-3. **Progress.** A handshake not completed `mqttiumd_tls_handshake_timeout` after its acceptance (2 s by
-   default, settable from 1 to 30 s, shorter than the CONNECT timeout) is closed (`connection_closed` with
-   `tls_handshake_deadline`), so every place frees within that time of the acceptance that took it.
+   handshakes never hold another's. On intake, global limits precede `listener_connection_limit` at
+   `max_connections`: a connection past a TLS listener's `max_connections` is taken and refused, not held
+   back. An explicit handshake limit above a TLS listener's connection limit draws a warning for TLS
+   configured in the file.
+2. **Hold-back, not refusal.** While that many are authenticating, the broker takes no further connection
+   from that listener. While held back, up to five connections per listening socket wait inside the broker
+   (four queued, one in hand), the rest in its backlog, neither refused nor answered. The coordinator
+   takes each lane in accept order.
+3. **Progress.** The handshake timeout is `mqttiumd_tls_handshake_timeout` (2 s by default, settable from
+   1 to 30 s, shorter than the CONNECT timeout). The timeout starts when the TLS task's handshake state is
+   created. An unfinished handshake expires on a no-progress check at or after the deadline
+   (`connection_closed` with `tls_handshake_deadline`). Available bytes may still complete it. A
+   successful handshake frees its place whether or not a client certificate is required.
 4. **Established connections** are served while connections wait in the backlog.
-5. **Other limits apply as before.** `connection_refused` with `tls_handshake_limit` remains only for a
-   connection already accepted when the count is reached.
+5. **Other limits apply as before.** `tls_handshake_limit` is a defensive check. The serving loop waits
+   before taking the socket.
 
 ## Consequences
 

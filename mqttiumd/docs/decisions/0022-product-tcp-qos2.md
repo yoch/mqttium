@@ -5,7 +5,8 @@ repository owner's delegation on the advice of the independent audit of
 `8e4303d`). Experimental implementation choice, not acceptance of the
 historical proposed records or permission to merge main. The sentence on the
 partial-packet, CONNECT, write and Keep Alive deadlines amended 19 December
-2026, by the project owner.
+2026, by the project owner; the broker's part of the CONNECT deadline amended
+21 December 2026, by the project owner.
 
 Amendment of acceptance (21 November 2026).
 The handed-back packet rule describes the first TCP profile. Proposed record
@@ -108,18 +109,38 @@ Partial packet deadline 5 seconds by default (`mqttiumd_partial_packet_timeout`,
 Alive timeout 1.5 times its value. CONNECT deadline 3 seconds by default (`mqttiumd_connect_timeout`, 1 to
 60 seconds), in two parts. The peer's part: a CONNECT that arrived on the connection within that time of the
 acceptance, TLS handshake included, and is framed once read, is never refused because the broker read it
-late. The broker's part: what the broker does for a CONNECT it has taken (the password check, a hold for a
-policy reload, the session open) has the same budget, measured from the coordinator's take of the CONNECT.
+late.
+The broker's part: everything the broker does for a CONNECT it has taken (password check, policy-reload hold,
+Will lookup, session open, and placing the answer on the connection's output) shares one budget
+(`mqttiumd_connect_timeout`), measured from the coordinator's take and extended once by the 2-second
+close-flush fallback when a takeover of a live incumbent begins within that budget. On serving turns, at the
+start of each turn whose clock has passed a taken CONNECT's budget — before any channel, reload, outbox
+effect, or input is read — every overdue unanswered CONNECT is decided in two phases (all withdrawn or latched
+before any close runs), so order inside a turn never changes its outcome: when no takeover began and nothing
+reached the owner or store (password check queued, running, or verdict unapplied; reload hold; Will lookup; or
+unplanned open in the lifecycle queue), it is withdrawn, answered Server busy (MQTT 5 0x89, MQTT 3.1.1 return
+code 3), and closed `server_busy` (without the refusal if it exceeds the client's packet limit or cannot be
+queued); any other (takeover begun, or open planned, with the owner or writer, or with its committed or
+refused answer still in the outbox) is closed without CONNACK (`connect_deadline`, unless a decoded packet of
+its prefix decides that silent close) and reconciled (record 0071). At a connection's first terminal decision
+(expiry, close, pre-CONNACK refusal, or input end on an unanswered CONNECT, record 0076's final drain being
+kept for work already admitted), every waiting structure releases its unsubmitted CONNECT work at once,
+leaving only a bound open for reconciliation. A pre-CONNACK refusal or Server busy already queued on the
+output is cancelled neither by the expiry nor by a later policy reload (a reload judges each connection again
+at its own turn); its writing stays subject to the write and close-flush deadlines and the transport. A
+success CONNACK already queued establishes the connection under the ordinary write, Keep Alive, and
+policy-reload rules. At orderly shutdown the budget does not apply: before the first close, every taken
+unanswered CONNECT is latched and closed `shutdown`, unless a decoded packet of its prefix decides the close
+(record 0076); nothing is offered to it (no Server busy, no CONNACK), a committed open is reconciled, and
+frames still queued on any connection are cancelled.
 Until the coordinator takes the CONNECT, and for Keep Alive, the coordinator defers its judgment while what
 the peer sent may be unread (bytes in the socket, a transport between its read and its record, or a CONNECT
 received and not yet taken), for at most 5 seconds from the instant the first deferral is recorded, whatever
 the partial-packet timeout, judging it again every 20 milliseconds. The partial-packet deadline and the TLS
 handshake deadline (2 seconds by default, `mqttiumd_tls_handshake_timeout`, 1 to 30 seconds; on a broker
 with a TLS listener it must be shorter than the CONNECT deadline, or the start is refused) have no such
-deferral: the transport reads the bytes available and judges at once. A CONNECT the broker has taken and
-not answered within its budget is answered Server busy (MQTT 5 reason 0x89, MQTT 3.1.1 return code 3) when a
-policy reload held it or its password check had not ended, then closed; a session open still undecided at
-the budget is closed without CONNACK (record 0071). Absolute write deadline 250 milliseconds, not settable:
+deferral: the transport reads the bytes available and judges at once.
+Absolute write deadline 250 milliseconds, not settable:
 one monotonic budget per active write (a frame, a coalesced batch, or an active TLS control output) from its
 activation, never renewed by progress; a write whose every byte the transport accepted is complete whatever
 the clock reads, and the timeout is judged only immediately after a non-blocking attempt that leaves bytes
