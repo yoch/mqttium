@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 
+from .recipe import MAX_RETAINED_REPLAYS
 from .strict import Diagnostic, Refused, u64
 
 MAX_POINTS_PER_CELL = 4096
@@ -45,6 +46,10 @@ def _get(document, pointer):
 # The capacities of a fixture that are 32-bit quantities, as the fixture
 # schema declares them through the ``u32`` primitive.
 U32_CAPACITIES = ("max_targets_per_admission", "max_topic_bytes")
+# A 32-bit member with a tighter bound of its own: the `replayed` count of
+# a SubscriptionsChanged fact is the copies one retained replay queued, at
+# most 8 filters times 4,096 retained topics (contracts/README.md).
+U32_BOUNDS = {"replayed": MAX_RETAINED_REPLAYS}
 
 
 def _u64(document, pointer, out):
@@ -863,10 +868,11 @@ def _decimal_members(schemas, file, schema, value, pointer, out, depth=0):
     if reference is not None:
         if reference.endswith("#/$defs/u32"):
             if isinstance(value, str):
+                bound = U32_BOUNDS.get(pointer.rpartition("/")[2], 0xFFFF_FFFF)
                 try:
-                    if u64(value) > 0xFFFF_FFFF:
+                    if u64(value) > bound:
                         out.append(
-                            Diagnostic("u32-out-of-range", pointer, f"{value!r} exceeds 4294967295")
+                            Diagnostic("u32-out-of-range", pointer, f"{value!r} exceeds {bound}")
                         )
                 except ValueError as error:
                     out.append(
