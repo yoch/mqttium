@@ -1870,6 +1870,9 @@ mod tests {
             "concurrent open on active journal must fail with WouldBlock"
         );
         drop(first);
+        // A child spawned by another test holds a copy of the lock until
+        // its `exec` (`crate::child_spawns`).
+        crate::child_spawns::settle();
 
         // Second consecutive startup on the same journal rotates run 1 to `.previous`.
         let second = Events::open(&path).unwrap();
@@ -1885,6 +1888,7 @@ mod tests {
         assert_eq!(cur_rows[0]["details"]["run"], 2);
         assert_eq!(sequence(&cur_rows[0]), 1);
         drop(second);
+        crate::child_spawns::settle();
 
         // Third consecutive startup replaces `.previous` with run 2 cleanly.
         let third = Events::open(&path).unwrap();
@@ -1904,6 +1908,7 @@ mod tests {
         let path = directory.0.join("events.jsonl");
         drop(Events::open(&path).unwrap());
         // The next run rotates it and opens a new one.
+        crate::child_spawns::settle();
         let events = Events::open(&path).unwrap();
         events.emit("starting", json!({})).unwrap();
         for file in [&path, &directory.0.join("events.jsonl.previous")] {

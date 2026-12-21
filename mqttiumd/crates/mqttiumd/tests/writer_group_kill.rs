@@ -76,6 +76,21 @@ const TOPIC: &[u8] = b"group/kill";
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
+// A child holds a copy of every descriptor of this process from its fork
+// until its `exec` closes them, and with it the lock of a store open at the
+// fork. Each spawn holds `SPAWNS` shared until its child is known to run its
+// program; a reopen of a store this process closed first takes it
+// exclusively (`settle`), so no child of a sibling test still holds it.
+static SPAWNS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+fn settle() {
+    drop(
+        SPAWNS
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+}
+
 fn fresh_directory(name: &str) -> PathBuf {
     let directory = std::env::temp_dir().join(format!(
         "mqttiumd-writer-group-kill-{}-{}-{name}",
@@ -299,6 +314,7 @@ impl Worker {
     /// The real worker on the file of `directory`, with no test control:
     /// groups are formed.
     fn start(directory: &Path, name: &str) -> (Self, mqttiumd::writer::Boot) {
+        settle();
         let events = directory.join(format!("{name}-events.jsonl"));
         let cancel = Arc::new(AtomicBool::new(false));
         let writer = Writer::spawn(
@@ -492,6 +508,9 @@ impl Holder {
     /// only. Returns, with the answers the child said it took, once the
     /// child stands still.
     fn spawn(directory: &Path, take: usize) -> (Self, Vec<String>) {
+        let spawning = SPAWNS
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut child = Process::new(std::env::current_exe().expect("the test binary"))
             .args([
                 "--exact",
@@ -531,6 +550,8 @@ impl Holder {
             .recv_timeout(Duration::from_secs(60))
             .expect("the child reported within 60 seconds");
         reader.join().expect("the bounded reader ended");
+        // The child reported: it runs its program, its copies are closed.
+        drop(spawning);
         assert_eq!(
             standing,
             Some(format!("{take} of {MEMBERS}")),
@@ -691,6 +712,7 @@ fn killed_after(take: usize) {
         "presenting the group again changed nothing, the revision included"
     );
     worker.stop();
+    settle();
     let store = SqliteStore::open(&path).expect("opened after the clean stop");
     assert_eq!(store.try_snapshot().expect("decodes"), before);
     drop(store);

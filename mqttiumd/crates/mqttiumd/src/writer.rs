@@ -5883,6 +5883,8 @@ fn bootstrap_with_clock(
     path: &Path,
     clock: Arc<dyn SessionClock>,
 ) -> Result<(StoreBackend, Boot), Failure> {
+    // A test may reopen the store it just closed (`crate::child_spawns`).
+    crate::child_spawns::settle();
     bootstrap_bound(path, clock, false, None, false, StorageMode::Durable)
 }
 

@@ -5259,6 +5259,8 @@ fn finish_startup_writer(writer: &mut Writer) {
     writer
         .join_finished()
         .expect("cancelled startup releases its writer within the cleanup budget");
+    // The caller may reopen the store the writer closed (`child_spawns`).
+    crate::child_spawns::settle();
 }
 
 #[test]
@@ -6568,6 +6570,8 @@ fn a_shard_left_past_its_deadline_submits_nothing_once_the_writer_accepted_stop(
     // file boots from it and stops clean.
     let durable = mqttiumd_store_sqlite::SqliteStore::inspect(&path).unwrap();
     assert_eq!(durable.sessions.len(), 1, "the accepted Open is durable");
+    // The run reopens the store the held run closed (`child_spawns`).
+    crate::child_spawns::settle();
     let event_path = directory.0.join("events-reopened.jsonl");
     let events = Events::open_at(&event_path, crate::events::Level::Audit).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));

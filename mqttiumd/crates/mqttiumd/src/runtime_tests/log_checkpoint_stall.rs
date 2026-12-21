@@ -120,6 +120,7 @@ fn a_stop_with_the_image_held_returns_within_the_writer_budget_incomplete() {
     );
     drop(open);
     driver.join().unwrap();
+    crate::child_spawns::settle();
     assert!(
         !matches!(
             mqttiumd_store_sqlite::SqliteStore::open(&path),

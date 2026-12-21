@@ -74,6 +74,9 @@ fn a_writer_that_refused_its_store_at_start_up_ends_the_journal_with_stopped() {
     let last = journal.last().unwrap();
     assert_eq!(last["kind"], "stopped", "the journal's last record: {last}");
     assert_eq!(last["details"]["writer_released"], true);
+    // A child spawned by another test holds a copy of the lease until its
+    // `exec` (`crate::child_spawns`).
+    crate::child_spawns::settle();
     assert!(
         !matches!(
             mqttiumd_store_sqlite::SqliteStore::open(&path),

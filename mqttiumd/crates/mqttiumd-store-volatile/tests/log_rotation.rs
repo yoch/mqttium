@@ -544,6 +544,7 @@ impl Crashed {
     }
 
     fn open(&self) -> Result<LogStore, OpenError> {
+        settle();
         LogStore::open_or_create(&self.path, StoreIncarnation::new(9), limits(), None, true)
     }
 
@@ -1869,8 +1870,25 @@ fn second_process_opener() {
     }
 }
 
+// A child holds a copy of every descriptor of this process from its fork
+// until its `exec` closes them, and with it the lease of a store open at the
+// fork. A spawn holds `SPAWNS` shared until its child has ended; a reopen
+// of a store this process closed first takes it exclusively (`settle`).
+static SPAWNS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+fn settle() {
+    drop(
+        SPAWNS
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+}
+
 /// What a second process gets when it opens the store at `path` now.
 fn second_process_opens(path: &Path) -> String {
+    let spawning = SPAWNS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -1881,6 +1899,7 @@ fn second_process_opens(path: &Path) -> String {
         .env(OPENER, path)
         .output()
         .expect("the second process runs");
+    drop(spawning);
     let stdout = String::from_utf8_lossy(&output.stdout);
     stdout
         .lines()

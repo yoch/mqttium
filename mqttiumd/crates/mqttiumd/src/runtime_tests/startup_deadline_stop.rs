@@ -32,6 +32,9 @@ fn stepped(
     cancel: &Arc<AtomicBool>,
     mode: crate::writer::StorageMode,
 ) -> (Writer, crate::writer::WriterStart) {
+    // A start-up here may reopen the store a writer just closed
+    // (`crate::child_spawns`).
+    crate::child_spawns::settle();
     Writer::stepped(
         path.to_owned(),
         events.clone(),
