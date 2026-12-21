@@ -579,8 +579,12 @@ fn a_flood_of_costly_connects_does_not_starve_a_good_one() {
 /// 10 ms: none of its messages is late by more than half a second.
 #[test]
 fn a_flood_of_bad_connects_does_not_stall_delivery() {
+    // The listener admits the whole flood, the publisher and the
+    // subscriber: under the connection bound of the instrumented build
+    // (16) most of the flood would be refused at accept rather than read
+    // and refused, and the publisher could be refused with it.
     let broker = start(
-        "password_file @PASSWD@\nallow_anonymous true\n",
+        "max_connections 256\npassword_file @PASSWD@\nallow_anonymous true\n",
         &[("slow", "slow-pw", 200_000)],
     );
     let mut subscriber = TcpStream::connect(broker.addr).unwrap();
