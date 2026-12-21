@@ -551,8 +551,10 @@ the oldest eligible one, with K = 1, 4, 16, 64 competitors:
   admitted after it arrived.
 
 "Before" is the mechanism of the integration branch with the deferred-retry
-repair (`b370b833`), measured before the wiring on a local build whose
-commit is not recorded; "after" is the wired `plan()`.
+repair, measured on `b370b833` with this test, its three helpers rewritten
+for the containers of that mechanism (the queued expiries, the closing
+lane); "after" is the wired `plan()`, measured on `934d39db9`. Each side
+was run three times and gave the same figures each time.
 
 | Set-up | Before: groups / other-class admissions | After |
 | - | - | - |
