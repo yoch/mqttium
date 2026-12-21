@@ -339,6 +339,18 @@ Report [0053](../reports/0053-lot15-idle-broker-and-end-of-lot-verification.md).
 The capacity line and the log checkpoint rotation it started are
 left to the next lot (report 0053, section 6).
 
+## Lot 16 as run, 8 to 19 December 2026
+
+Lot 16 was run with a different subject from row 16 of the table above
+(Will parity): hardening of what ends a connection, the broker at its
+production limits, the capacity line and the log checkpoint rotation left
+by Lot 15, the selection of lifecycle operations, the single-owner serving
+mode as the default for a plain TCP listener, the deadlines charged to a
+peer when the broker reads late, and a measurement instrument for changes
+of one or two per cent.
+Report [0054](../reports/0054-lot16-hardening-and-end-of-lot-verification.md).
+What it leaves open is in report 0054, section 8.
+
 ## Lot 17
 
 Mission [L17](L17-usable.md): an ordinary `mosquitto.conf` starts
