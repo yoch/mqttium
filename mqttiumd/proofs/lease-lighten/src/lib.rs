@@ -12,10 +12,13 @@ mod harnesses {
     }
 
     // Two: a slot is materialised by at most one pass of the growth loop
-    // of `ensure_slot`, and the unwinding assertion checks that bound. A
-    // refused restore leaves the vector one slot shorter on its path, so
-    // the length is symbolic after it: each further allowed pass adds a
-    // push at a symbolic index, which a larger limit pays for in memory.
+    // of `ensure_slot`, and the unwinding assertion checks that bound. The
+    // set-up's restore cannot be refused under the assumptions (they leave
+    // room for both charges and its result is unwrapped), but that branch
+    // is discarded by the solver, not before unrolling, so the bounded
+    // unrolling still pays for it. Measured: at a limit of five the check
+    // exhausted memory, at two it completes; why a larger limit costs that
+    // much inside the tool was inferred, not read.
     #[kani::proof]
     #[kani::unwind(2)]
     fn lighten_preserves_the_other_lease_and_accounts_for_both() {

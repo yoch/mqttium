@@ -14,9 +14,12 @@ or a key outside the live entry, it checks the result and preserved state.
 Eight covers require a witness for each named branch. The unwind limit is
 two: every call of `ensure_slot` materialises at most one slot of this
 two-entry table, and the unwinding assertion of its growth loop is checked
-at that limit. A larger limit adds no path but unrolls further pushes at a
-symbolic length, because the refused-restore path of the set-up leaves the
-vector one slot shorter, and multiplies the memory of the check. This
+at that limit. The set-up's restore cannot be refused under the harness's
+assumptions, which leave room for both charges and unwrap its result, but
+that branch is only discharged by the solver, so the bounded unrolling still
+pays for it. Measured: at a limit of five the check exhausted memory; at two
+it completes. How a larger limit multiplies the cost inside the tool was
+inferred from that experiment, not read in the tool. This
 harness covers valid tables constructed through the public API. It
 establishes no property about a table of arbitrary size or asynchronous
 recovery.
