@@ -378,6 +378,7 @@ class Campaign(unittest.TestCase):
                 "operation_id": operation, "recipe_hex": canonical.hex(),
                 "decision": {"kind": "Committed", "facts": {
                     "kind": "SubscriptionsChanged", "session": "2", "route_revision": "2",
+                    "replayed": "0",
                 }},
             })
 
