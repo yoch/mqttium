@@ -12,9 +12,14 @@ number of held slots, the other lease's identity, the new generation and
 invalidation of the old key. For growth, equality, an exhausted generation
 or a key outside the live entry, it checks the result and preserved state.
 Eight covers require a witness for each named branch. The unwind limit is
-five for this two-entry construction. This harness covers valid tables
-constructed through the public API. It establishes no property about a
-table of arbitrary size or asynchronous recovery.
+two: every call of `ensure_slot` materialises at most one slot of this
+two-entry table, and the unwinding assertion of its growth loop is checked
+at that limit. A larger limit adds no path but unrolls further pushes at a
+symbolic length, because the refused-restore path of the set-up leaves the
+vector one slot shorter, and multiplies the memory of the check. This
+harness covers valid tables constructed through the public API. It
+establishes no property about a table of arbitrary size or asynchronous
+recovery.
 
 Run both proofs with the pinned toolchain from the broker workspace.
 

@@ -11,8 +11,13 @@ mod harnesses {
         Credits::new(PayloadBytes::new(bytes), ExchangeSlots::new(slots))
     }
 
+    // Two: a slot is materialised by at most one pass of the growth loop
+    // of `ensure_slot`, and the unwinding assertion checks that bound. A
+    // refused restore leaves the vector one slot shorter on its path, so
+    // the length is symbolic after it: each further allowed pass adds a
+    // push at a symbolic index, which a larger limit pays for in memory.
     #[kani::proof]
-    #[kani::unwind(5)]
+    #[kani::unwind(2)]
     fn lighten_preserves_the_other_lease_and_accounts_for_both() {
         let old_bytes: u64 = kani::any();
         let old_slots: u64 = kani::any();
