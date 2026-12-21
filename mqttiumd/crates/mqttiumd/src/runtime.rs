@@ -10150,8 +10150,14 @@ impl Runtime<'_> {
                 // A closing connection's waiter went at its first terminal
                 // decision (`abandon_pending_connect`): its answer finds
                 // nothing to advance.
+                #[cfg(feature = "mutants")]
+                let deviated = crate::mutant::refused_input_read_selected();
+                #[cfg(not(feature = "mutants"))]
+                let deviated = false;
                 debug_assert!(
-                    !self.peer_closing(connection) || !self.will_connects.contains_key(&connection),
+                    deviated
+                        || !self.peer_closing(connection)
+                        || !self.will_connects.contains_key(&connection),
                     "a closing connection's Will waiter is still indexed"
                 );
                 // The incumbent is resolved again, by Client Identifier: the
@@ -12325,11 +12331,15 @@ impl Runtime<'_> {
         let mut ready = Vec::new();
         let mut foreign = Vec::new();
         let mut barriers = 0;
+        #[cfg(feature = "mutants")]
+        let deviated = crate::mutant::refused_input_read_selected();
+        #[cfg(not(feature = "mutants"))]
+        let deviated = false;
         for (connection, pending) in &self.will_connects {
             // A closing connection's waiter went at its first terminal
             // decision (`abandon_pending_connect`).
             debug_assert!(
-                !self.peer_closing(*connection),
+                deviated || !self.peer_closing(*connection),
                 "a closing connection's Will waiter is still indexed"
             );
             if pending.awaiting || pending.retry_at > now {

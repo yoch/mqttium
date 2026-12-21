@@ -1,9 +1,9 @@
 diff --git a/mqttiumd/crates/mqttiumd/src/runtime.rs b/mqttiumd/crates/mqttiumd/src/runtime.rs
-index e08392a7..8f154afc 100644
+index d493ce96d..7caa5f3bc 100644
 --- a/mqttiumd/crates/mqttiumd/src/runtime.rs
 +++ b/mqttiumd/crates/mqttiumd/src/runtime.rs
-@@ -7865,6 +7865,11 @@ impl Runtime<'_> {
-                         self.pending_peers.insert(generation);
+@@ -12751,6 +12751,11 @@ impl Runtime<'_> {
+                         }
                          return Ok(());
                      }
 +                    // MUTANT MQTT-4.13.2-1 (unemitted): a connected peer
