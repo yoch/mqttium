@@ -2628,14 +2628,15 @@ impl Runtime<'_> {
         // Before any channel, reload, outbox effect or input is read: every
         // CONNECT past its budget at `now` is decided here, whatever the
         // steps below and the drains nested in them would have read for it.
-        // Its deadline is in the index, so with no entry due nothing is
-        // (tests still check the index missed none).
-        #[cfg(not(test))]
+        // Its deadline is in the index, so with no entry due nothing is.
+        // Tests check, by a scan of every connection on every turn, that a
+        // guard saying nothing is due is right.
         let any_due = self.peer_deadlines.earliest().is_some_and(|at| at <= now);
-        #[cfg(test)]
-        let any_due = true;
         if any_due {
             self.expire_overdue_connects(now)?;
+        } else {
+            #[cfg(test)]
+            self.assert_no_connect_overdue(now);
         }
         self.writer_results()?;
         if self.shards.is_some() {
@@ -11805,6 +11806,15 @@ impl Runtime<'_> {
         }
         // Tests: the index missed none (`PeerDeadlines::take_due_connects`).
         #[cfg(test)]
+        self.assert_no_connect_overdue(now);
+        self.after_connect_expiry(after)
+    }
+
+    /// Tests: no CONNECT is past its budget at `now` once the turn's start
+    /// has decided (`expire_overdue_connects`, or a guard that found no
+    /// entry due): the index missed none.
+    #[cfg(test)]
+    fn assert_no_connect_overdue(&self, now: Instant) {
         for &generation in self.peers.keys() {
             assert!(
                 !self.connect_overdue_at(generation, now),
@@ -11813,7 +11823,6 @@ impl Runtime<'_> {
                 generation.get()
             );
         }
-        self.after_connect_expiry(after)
     }
 
     /// The decision for the CONNECT of `generation` when its budget has
