@@ -2,7 +2,7 @@
   "schema": 1,
   "target": "command",
   "package": "mqttiumd-proof-command",
-  "statement": "Bounded model checking (Kani, CBMC) of mqttiumd_core::command::CommandPhase::on over its whole input domain, the 7 phases times the 8 events, one step: every verdict equals the table that machine command of the transition registry states, each arm of the match is reached by a named witness, and the function refines the actions Submit, DeliverResult and Timeout of models/m1/M1a.tla (configuration M1a-safety.cfg) on the knowledge of one identity. No stub, no unwinding bound, no assumption on the inputs.",
+  "statement": "Bounded model checking (Kani, CBMC) of mqttiumd_core::command::CommandPhase::on over its whole input domain, the 7 phases times the 8 events, one step: every verdict equals the table that machine command of the transition registry states, each arm of the match is reached by a named witness, and the function refines the actions Submit, DeliverResult and Timeout of models/m1/M1a.tla (configuration M1a-safety.cfg) on the knowledge of one identity. No stub, no unwinding bound. The comparison with the registry assumes nothing of its inputs; the refinement harnesses assume a phase that has a counterpart in the model (6 of 7, ReceiptClosed has none).",
   "time_limit_seconds": 900,
   "kani_args": [],
   "functions": [
@@ -423,7 +423,7 @@
     "crates/mqttiumd-core/Cargo.toml": "d54297123b0d3d7f5e7f1f15694af851a9b8db10af69148c7443cef2d3caa413",
     "crates/mqttiumd-contract/Cargo.toml": "cb58895c9656d838ab476435953570c083bda7e80864e6e8f624691248ea3f91",
     "proofs/command/Cargo.toml": "f98f8859bec3fa3fb318537a73b0406a39c813976267a653730a88e45ac0d8ab",
-    "proofs/command/src/lib.rs": "0acfa416e0693d4368dca0a4bf43741213b2c245e9bc9526b16fd755fe24e758",
+    "proofs/command/src/lib.rs": "7a27e1a3d280714125f6949d1764e297ab0fa41e7014619a3fcdb10e129d0861",
     "proofs/command/oracle.py": "fa3576a9d2d4672c75baf804cda414fb536e296c8133f8ff0cf901b2adc0014a",
     "contracts/v1/p1.transitions.json": "b071f4cb6fe6f09895ef8c50f0276a86549555400fac8fad680b03e4d64e5ee6",
     "crates/mqttiumd-core/src/lib.rs": "513028b3c34ccf265dd81f2ed552c4a8aa484ad21cd0798d8f97aa0c2589a968",

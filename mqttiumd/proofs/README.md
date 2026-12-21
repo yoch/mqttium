@@ -57,7 +57,7 @@ A proof crate that depends on `crates/mqttiumd` by path builds and links
 under Kani: the whole dependency tree, `ring` and the SQLite library
 included, took 93 s from an empty build directory on the machine above, and
 a harness of the public `mqttiumd::codec::header` over at most five bytes
-was verified in 1.8 s, 641 MiB at peak. The constructs Kani does not
+was verified in 1.8 s, 626 MiB at peak. The constructs Kani does not
 support in that tree were not reached. A private module of that crate
 cannot be reached this way: naming `mqttiumd::receiving` fails with
 `E0603: module receiving is private`, and the crate admits no `cfg(kani)`

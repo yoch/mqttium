@@ -7,8 +7,10 @@ the four classes, a result deadline, a replay with the same recipe or with
 another), and the harnesses cover it exhaustively.
 
 What is shown, by bounded model checking with Kani (CBMC) on the production
-body built from the product's sources, one step, with no stub, no loop, no
-unwinding bound and no assumption on the inputs:
+body built from the product's sources, one step, with no stub, no loop and
+no unwinding bound. The first harness assumes nothing of its inputs; the
+three refinement harnesses assume a phase that has a counterpart in the
+model, which leaves out `ReceiptClosed` alone:
 
 - `c1_on_equals_the_registry_table`: every one of the 56 verdicts equals
   `ORACLE`, a table written cell by cell from the rules of machine `command`

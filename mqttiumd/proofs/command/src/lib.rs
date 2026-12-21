@@ -4,8 +4,9 @@
 //! from the product's sources by path. The domain is finite and is covered
 //! exhaustively: the seven phases times the eight events (four classes of
 //! store result, a deadline, a submission and a replay with the same or
-//! another recipe). There is no loop, no unwinding bound, no stub and no
-//! assumption beyond the choice of the two indices.
+//! another recipe). There is no loop, no unwinding bound and no stub. `c1`
+//! assumes only that its two indices are in range; the `m1a_*` harnesses
+//! also assume a phase that has a counterpart in the model.
 //!
 //! `c1` compares each verdict with `ORACLE`, a table of 56 cells written
 //! cell by cell from the rules of machine `command` in
