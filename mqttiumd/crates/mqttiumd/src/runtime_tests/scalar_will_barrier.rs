@@ -107,10 +107,14 @@ fn a_will_barrier_whose_retry_passed_goes_when_its_incumbent_closes() {
         let _skips = SkipsEmptySweeps::on();
         let clock = crate::mono::Frozen::at(Instant::now());
         let (incumbent, _incumbent_socket) = established(runtime);
-        // The retry closes the incumbent, which a transport that finishes
-        // at once could leave in the same pass: it stays retiring, open to
-        // the barrier, until the test closes it.
-        let (_at_hold, finish) = runtime.peers[&incumbent].io.wire_pause().hold_finish();
+        // The retry closes the incumbent with a DISCONNECT, and its close
+        // ends once the transport has written it: a reactor thread awake
+        // during the pass (one serving other connections) could write it
+        // and let the close end in that same pass, after which the barrier
+        // is due and the wait rightly zero. The incumbent's output is held
+        // so that it stays open and closing, the state the wait is asked
+        // in, until the test closes it.
+        runtime.peers[&incumbent].io.hold_output(true);
         rest(runtime, &clock);
         let retry_at = clock.now() + Duration::from_millis(100);
         let (generation, _socket) =
@@ -118,13 +122,23 @@ fn a_will_barrier_whose_retry_passed_goes_when_its_incumbent_closes() {
         clock.advance(Duration::from_millis(150));
         runtime.turn_at(clock.now()).unwrap();
         assert!(!sent(runtime, generation), "sent over an open incumbent");
+        assert!(
+            runtime
+                .peers
+                .get(&incumbent)
+                .is_some_and(|peer| peer.closing().is_some() && peer.retire_code().is_none()),
+            "the retry left the incumbent open and closing"
+        );
         let now = clock.now();
         let until = wait_after(runtime, now);
         assert!(
             !matches!(until, Some(Some(until)) if until <= now),
-            "a barrier behind an open incumbent makes the wait zero: {until:?}"
+            "a barrier behind an open incumbent makes the wait zero: {until:?}, from {:?}",
+            until
+                .flatten()
+                .map(|until| runtime.wait_sources(now, until))
         );
-        drop(finish);
+        runtime.peers[&incumbent].io.hold_output(false);
         runtime.close(incumbent, "test_close").unwrap();
         let deadline = Instant::now() + PATIENCE;
         while !sent(runtime, generation) {
