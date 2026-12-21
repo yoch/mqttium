@@ -1438,11 +1438,12 @@ mod tests {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        let status = std::process::Command::new("python3")
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/demo-pki.py"))
-            .arg(&path)
-            .output()
-            .expect("local demo credential generator");
+        let status = crate::child_spawns::output(
+            std::process::Command::new("python3")
+                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/demo-pki.py"))
+                .arg(&path),
+        )
+        .expect("local demo credential generator");
         assert!(
             status.status.success(),
             "local TLS fixture generation failed"

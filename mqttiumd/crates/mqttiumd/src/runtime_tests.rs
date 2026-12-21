@@ -265,6 +265,9 @@ fn with_runtime_at(
     hooks: Hooks,
     test: impl FnOnce(&mut Runtime<'_>, &Path),
 ) {
+    // A restart on `directory` reopens the journal and the store of the
+    // runtime before it (`child_spawns`).
+    crate::child_spawns::settle();
     let events = Events::open(&directory.join("events.jsonl")).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     let path = directory.join("store.sqlite");
@@ -10796,11 +10799,12 @@ fn tls_test_client_on(
     rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
 ) {
     let pki = directory.join("pki");
-    let status = std::process::Command::new("python3")
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/demo-pki.py"))
-        .arg(&pki)
-        .output()
-        .expect("local demo credential generator");
+    let status = crate::child_spawns::output(
+        std::process::Command::new("python3")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/demo-pki.py"))
+            .arg(&pki),
+    )
+    .expect("local demo credential generator");
     assert!(
         status.status.success(),
         "local TLS fixture generation failed"
