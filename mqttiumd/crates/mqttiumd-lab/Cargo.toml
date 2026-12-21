@@ -24,9 +24,14 @@ sha2 = "0.11"
 [dev-dependencies]
 # The reception mutates isolated SQLite copies, without changing dependency features.
 rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "cache"] }
-# Lexes the sources of the pure crates for the boundary test. Already a
-# transitive dependency of the workspace.
-proc-macro2 = "1"
+# Lexes the sources of the pure crates for the boundary test, and the
+# witnesses of the conformance register for the review digest
+# (`examples/review_tokens.rs`). Already a transitive dependency of the
+# workspace.
+proc-macro2 = { version = "1", features = ["span-locations"] }
+# Parses those witnesses to tell their documentation from their code.
+# Already a transitive dependency of the workspace.
+syn = { version = "2", features = ["full", "visit"] }
 
 [lints]
 workspace = true
