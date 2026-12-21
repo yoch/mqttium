@@ -617,7 +617,47 @@ fn seventy_clients_in_rounds_have_every_qos2_message_forwarded_once() {
     const CLIENTS: usize = 70;
     const ROUNDS: usize = 3;
     const EACH: usize = 2;
-    let broker = Broker::start("rounds");
+    /// The broker of `Broker::start` under the CONNECT budget's maximum
+    /// (60 s): the seventy clients connect at once, each session behind a
+    /// commit of the durable store, and a stall of the disk under the
+    /// default budget (3 s) would refuse some of them busy. This test does
+    /// not time the CONNECT deadline.
+    fn patient_broker() -> Broker {
+        let directory =
+            std::env::temp_dir().join(format!("mqttiumd-session-rounds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let budget = directory.join("budget.conf");
+        std::fs::write(&budget, "mqttiumd_connect_timeout 60\n").unwrap();
+        let mut child = broker_command(env!("CARGO_BIN_EXE_mqttiumd"))
+            .arg("--db")
+            .arg(directory.join("store.sqlite"))
+            .args(["--listen", "127.0.0.1:0"])
+            .arg("--events")
+            .arg(directory.join("events.jsonl"))
+            .args(["--max-connections", "128"])
+            .arg("-c")
+            .arg(&budget)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let address = line
+            .strip_prefix("mqttiumd ready ")
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|text| text.parse().ok())
+            .unwrap_or_else(|| panic!("unexpected readiness line: {line:?}"));
+        Broker {
+            child,
+            address,
+            directory,
+        }
+    }
+    let broker = patient_broker();
     let mut subscriber = Client::connect(broker.address, "rounds-subscriber", false, None);
     subscriber.subscribe(1, "rounds/#", 2);
     let total = CLIENTS * ROUNDS * EACH;
