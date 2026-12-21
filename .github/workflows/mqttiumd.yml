@@ -340,6 +340,95 @@ jobs:
           cargo fmt --all --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
 
+  # The shared proof runner, one job per reviewed pin of proofs/pins/: the
+  # harnesses with their named witnesses and checks, the coverage of each
+  # pinned function, the mutants with their exact kills and the digests of
+  # every input. Each job keeps its generated result manifest as an
+  # artefact; `proof results` collects them at one revision.
+  proof-target:
+    name: proof (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    # Measured on the ARM board from an empty build directory
+    # (proofs/README.md): command 117 s, credits 57 s, lease-lighten 144 s.
+    # The hosted runner was not timed; the limit leaves room for the
+    # installation and a runner several times slower.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [command, credits, lease-lighten]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal
+          rustc --version --verbose
+      - name: Install the pinned Kani
+        run: tools/install-tools.sh kani
+      - name: Proof, coverage and mutants of the target
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          python3 proofs/run_proofs.py run "$TARGET" --coverage --mutants \
+            --out "$RUNNER_TEMP/proof-results/$TARGET"
+      - name: Keep the result manifest and the logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: proof-result-${{ matrix.target }}
+          path: ${{ runner.temp }}/proof-results/${{ matrix.target }}
+          if-no-files-found: error
+
+  proof-runner-selftest:
+    name: the proof runner refuses what it claims to check
+    runs-on: ubuntu-24.04
+    # Measured on the ARM board: 179 s.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal
+          rustc --version --verbose
+      - name: Install the pinned Kani
+        run: tools/install-tools.sh kani
+      - name: Each refusal for its own reason, and a passing control
+        run: python3 proofs/selftest.py
+
+  # The final check: one passing, claimable manifest per pinned target, all
+  # of the revision under test, run against the current pins, runner and
+  # inputs, in every mode; and the proved_by links of the models against
+  # the pins of the harnesses they name.
+  proof-results:
+    name: proof results
+    needs: [proof-target]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: proof-result-*
+          path: ${{ runner.temp }}/proof-results
+      - name: Every target at the revision under test
+        env:
+          REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: python3 proofs/run_proofs.py collect "$RUNNER_TEMP/proof-results" --revision "$REVISION"
+
   # The product executable: its unit and white-box runtime tests in the
   # normal and the instrumented (`test-hooks`) configurations. The system
   # receptions of the bounded preview are frozen (ADR 0044) and live in
