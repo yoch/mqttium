@@ -3347,10 +3347,10 @@
       },
       "excludes": "Excludes processing a CONNECT or answering a PINGREQ pipelined behind a refused MQTT 5 CONNECT, including taking over the existing ClientId named by the later CONNECT.",
       "reviewed": {
-        "by": "independent review, l17-r1",
-        "at": "883d6a99",
+        "by": "independent review, l17-r3",
+        "at": "38a9895d6",
         "witness": "1d2c6b5fa3d4015dd2e5798f4e2d66f257694df24d7de166c4588870cb2c714c",
-        "mutant": "05151af1ddb94c7c2cf2125eef44a1b465f26b38ed1a4684ff9c104892d64527"
+        "mutant": "1943f8d41500e00a8b560bc90be8bc14e8a1879510d301632b438d669141d613"
       },
       "reference": {
         "mosquitto": "2.1.4",
@@ -3612,10 +3612,10 @@
       },
       "excludes": "Excludes processing a CONNECT or answering a PINGREQ pipelined behind a refused MQTT 3.1.1 CONNECT, including taking over the existing ClientId named by the later CONNECT.",
       "reviewed": {
-        "by": "independent review, L17-CLAIMS",
-        "at": "ddddfae4",
+        "by": "independent review, l17-r3",
+        "at": "38a9895d6",
         "witness": "63311fe5fe3d22d5c45a8dcf0ba3c78538fbf6e7bec4a11e48aae7e99316f299",
-        "mutant": "614504a613ca95f96a7c1843631e4a00793157dfadef9368fa5b8bb059bf59f2"
+        "mutant": "bdbc12f6d66bb4d3a52e241f5adae64d5a6938afb237a31c2b2195ce16c46b27"
       }
     },
     {
@@ -7717,10 +7717,10 @@
       },
       "excludes": "Excludes leaving the connection open after the Will-table refusal when CONNACK 0x80 is sent or when Maximum Packet Size 4 suppresses it.",
       "reviewed": {
-        "by": "independent review, l17-r1",
-        "at": "883d6a99",
+        "by": "independent review, l17-r3",
+        "at": "38a9895d6",
         "witness": "25775db992c23c1cd01295b4027fdc71da1852104b5dc9006def1319790df58e",
-        "mutant": "2b1e8bab868f19b7238336ba66549b1a5bd74cc4e6f6e84e021f52afe10660ae"
+        "mutant": "fc95302e7db015c1aea635504f165ddf6888c1fdd33089757ab55bb28752397e"
       }
     },
     {
@@ -7741,14 +7741,15 @@
       "mutant_does": "A connected peer whose refusal DISCONNECT cannot be queued (its output full) stays open",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-CLAIMS3"
+        "source": "audit:L15-CLAIMS3",
+        "note": "The mutant leaves open every connected peer whose refusal is not emitted (an oversize refusal, a disconnected output, an established MQTT 3.1.1 connection with no reply), wider than a full output; the witness isolates the full-output case of MQTT 5."
       },
       "excludes": "Excludes leaving an established MQTT 5.0 transport open when a malformed SUBSCRIBE calls for DISCONNECT 0x81 and the full output queue prevents its emission.",
       "reviewed": {
-        "by": "mqttium-reviewer (Codex)",
-        "at": "23a3c93b",
+        "by": "independent review, l17-r3",
+        "at": "38a9895d6",
         "witness": "daa5c612c87b556e560cbf7488b36b2de9393d2cdb0ce9e43b2e132a13b2a199",
-        "mutant": "f55d3529927a793170e4d9748f20045c03a383190186eeae87e6a66691cec94f"
+        "mutant": "153866d6a3b99f92456b276f70bece801fee2643eed690254dfe2da50f6b74ac"
       }
     },
     {
@@ -8824,10 +8825,10 @@
       },
       "excludes": "Excludes leaving the connection open after a complete CONNACK carrying the boundary reason 0x80.",
       "reviewed": {
-        "by": "independent review, l17-r1",
-        "at": "883d6a99",
+        "by": "independent review, l17-r3",
+        "at": "38a9895d6",
         "witness": "b5a1493a32c4255827a54e653c23c287441877972ce57c5a181a1074916935fc",
-        "mutant": "8701a87294868aa3e3cd305ad98ed530d208151ccec3abfa6dac25c6dc889fcf"
+        "mutant": "dd1181bdcd710d61901c5b0aae7af33d0dc1b2acb8c1def47b3cb3005130a807"
       }
     },
     {
