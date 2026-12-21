@@ -229,3 +229,37 @@ fn pid_file_is_written_and_removed() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The `ready` record states the budgets in force: a broker under a
+/// CONNECT budget and a partial-packet time other than their defaults
+/// reports those, in milliseconds.
+#[test]
+fn the_ready_record_states_the_configured_budgets() {
+    let dir = temp_dir("ready-budgets");
+    let broker = Broker::start(
+        &dir,
+        "mqttiumd_connect_timeout 7\nmqttiumd_partial_packet_timeout 9\n",
+    );
+    let journal = dir.join("events.jsonl");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let ready = loop {
+        let text = std::fs::read_to_string(&journal).unwrap_or_default();
+        if let Some(record) = text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|record| record["kind"] == "ready")
+        {
+            break record;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no ready record in {}",
+            journal.display()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(ready["details"]["connect_ms"], 7000, "{ready}");
+    assert_eq!(ready["details"]["partial_packet_ms"], 9000, "{ready}");
+    drop(broker);
+    let _ = std::fs::remove_dir_all(&dir);
+}
