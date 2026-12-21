@@ -165,9 +165,11 @@ def configured(work, broker, config):
     """mqttiumd started from a Mosquitto configuration file, journal on standard error."""
     work.mkdir()
     log = work / "broker.log"
+    command = [broker, "-c", config]
+    if DELIVERY_SHARDS:
+        command += ["--delivery-shards", str(DELIVERY_SHARDS)]
     with log.open("wb") as out:
-        child = subprocess.Popen([broker, "-c", config], stdout=out, stderr=subprocess.STDOUT,
-                                 stdin=subprocess.DEVNULL)
+        child = subprocess.Popen(command, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
     try:
         ready = harness.wait_ready(child, log, r'"address":"[^"]*:(\d+)"[^\n]*"kind":"ready"')
         if not ready:
