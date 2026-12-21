@@ -30,7 +30,10 @@ jobs:
     runs-on: ubuntu-24.04
     # Includes normal/instrumented suites, isolated reconstruction of three
     # deterministic crash campaigns and the bounded complementary experiments.
-    timeout-minutes: 60
+    # Measured on the hosted runner: the workspace tests 889 s, the kill
+    # points step 894 s, every step after them 24 minutes at the last
+    # complete run: about 55 minutes. The limit is about twice that.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -341,7 +344,12 @@ jobs:
   runtime:
     name: runtime
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Measured on the hosted runner: the product tests 652 s in the normal
+    # build and 715 s in the instrumented one, the distribution profile
+    # 125 s, the recorded traces 85 s: every step before the conformance
+    # gate, 27 minutes. The gate itself took 2,807 s on the ARM board,
+    # builds included. The limit is about twice their sum, rounded up.
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
