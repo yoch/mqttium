@@ -407,7 +407,12 @@ jobs:
       # The register of server-side normative statements names a test or a
       # code location for each row: every identifier of the two OASIS
       # indexes appears once, every cited test and file exists, and
-      # SUMMARY.md is up to date. Standard library only.
+      # SUMMARY.md is up to date. The reviews are bound to the tokens of
+      # their witnesses, which one example of the lab crate reads: it is
+      # built first, and the checker refuses one built from other source.
+      # The review ledger is regenerated from history (fetch-depth: 0).
+      - name: Build the tokeniser of the review digests
+        run: cargo build --locked -p mqttiumd-lab --example review_tokens
       - name: The conformance register and its citations are consistent
         working-directory: ${{ github.workspace }}
         run: python3 mqttiumd/conformance/check.py --check

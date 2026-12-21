@@ -11,7 +11,10 @@ where a machine can: the statement set, the fields, and every citation.
     python3 mqttiumd/conformance/check.py --selftest  # the checker refuses bad input
     python3 mqttiumd/conformance/check.py --check --receipts DIR  # certified rows, against run.py's receipts
 
-Standard library only. Without `--receipts` it runs no test and proves no
+The review digests of the claims are read with one example of the lab crate,
+built first from mqttiumd/ with `cargo build --locked -p mqttiumd-lab --example
+review_tokens`, and need the full git history; the rest is the standard library.
+Without `--receipts` it runs no test and proves no
 behaviour: it shows that each cited test and file exists, not that the test
 passes or that it is sufficient. A row marked `certification: "certified"`
 must cite, for every piece of its evidence, a claim of `claims.json` keyed

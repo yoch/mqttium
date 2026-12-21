@@ -20,6 +20,8 @@ there by its `id`.
 | `witnesses/*.toml` | Wire witnesses, a strict TOML subset compiled into the compatibility bench's steps by `wire_witness.py` (its docstring is the format) |
 | `mutants/*.mutant` | Product-only patches, for claims whose decision point is in a pure crate, which admits no feature. The runtime crate's mutants are named deviations of its test-only feature `mutants` (`crates/mqttiumd/src/mutant.rs`) |
 | `run.py` | Plays a claim's witness on the product, on the mutants build with no mutant selected and under its mutant, and writes a receipt |
+| `review_hashes.py` | The digests that bind an independent review to its witness and mutant |
+| `review-migration.json` | Generated: the reviews carried from the former witness digest to the present one. Regenerated and compared by every check |
 | `test_gate.py` | Selftests of the loader, the checks, the runner's verdicts and the checker's certification rules |
 
 ## What it is not
@@ -201,13 +203,51 @@ therefore a condition of the grade. A claim may carry:
   with a sound verdict; the witness's author may write it;
 - `reviewed`: `{"by": ..., "at": "<commit>", "witness": "<sha256>", "mutant": "<sha256>"}`,
   who compared the witness and mutant with the clause text, at which revision,
-  and the content digests of that witness (its wire file, or its native `#[test]`
+  and the content digests of that witness and mutant. The witness digest covers
+  a wire file and the evaluator of its assertion, or a native `#[test]`
   function together with all shared non-test helpers in the enclosing test file
-  or `#[cfg(test)]` module) and mutant (its diff patch, or its runtime mutant
-  declaration, transitive helpers in `mutant.rs` and `#[cfg(feature = "mutants")]`
-  sites). Editing either the witness or the mutant invalidates `reviewed` and
-  demotes the claim until an independent reader reviews it again. Only an
-  independent reader records it, never the author of the witness.
+  or `#[cfg(test)]` module, the sibling tests it names and the files it includes
+  (see *What a review is bound to*). The mutant digest covers its diff patch, or
+  its runtime mutant declaration, transitive helpers in `mutant.rs` and
+  `#[cfg(feature = "mutants")]` sites. Changing the code of the witness, or the
+  mutant, invalidates `reviewed` and demotes the claim until an independent
+  reader reviews it again. Only an independent reader records it, never the
+  author of the witness.
+
+#### What a review is bound to
+
+The witness digest follows the code of the witness, not its comments:
+
+- the Rust source it covers is read as tokens. Ordinary comments,
+  documentation written as prose (`///`, `//!`, `/** */`, `/*! */` or
+  `#[doc = "..."]`) and spacing that leaves the tokens unchanged do not count;
+  every identifier, literal, operator, attribute and path does, and so does
+  the order of the items;
+- documentation a macro can read as data counts: inside a macro's input, on or
+  inside an item under a derive, an attribute macro or `cfg_attr`, and
+  `doc(hidden)` or a computed `doc = ...`;
+- a file read by `include_str!` or `include_bytes!` is bound byte for byte,
+  also when the same file is compiled as code;
+- a wire file is bound by its values in their order, and the evaluator of its
+  assertion as it is written, comments included.
+
+Anything that cannot be read, resolved or parsed has no digest, and the claim
+is stale. The mutant digest and the execution receipts are exact: an edited
+comment needs another run of the gate, not another review.
+
+The register therefore does not vouch for comments. An author keeps them, and
+`excludes`, consistent with what the witness asserts, and a change to either is
+read like any other. The verdict of a witness must not depend on the position
+of its source (`line!()`) or on the wording of its documentation; the digest
+cannot detect that.
+
+Reviews recorded at or before `2e1d25de1` were bound to the text of the
+witness, comments included. `review-migration.json` maps each one to its present digest.
+The checker regenerates it from history: the former digests must hold at that
+revision and at the reviewed one, and the present digest must be the same at
+both. The reader and the revision stay those of the original review. A review
+at or before that revision which the ledger does not carry is refused; a later
+one records the present digest directly.
 
 A row is `certified` only when every claim it cites has a sound verdict,
 `excludes` and `reviewed`, and neither `needs` nor `fixed`; a row whose claims are all killed but one of them
@@ -241,6 +281,12 @@ played beside a wire witness (`--reference`); agreement with it, a
 normalized transcript and an entry of `expectations-open.json` never certify
 a row.
 
+The checker and its selftests need the tokeniser of the review digests, built
+once with `cargo build --locked -p mqttiumd-lab --example review_tokens` from
+`mqttiumd/`. They look for it under `CARGO_TARGET_DIR`, else `mqttiumd/target`,
+or where `MQTTIUMD_REVIEW_TOKENS` says, and refuse one built from another source.
+They also need the full git history.
+
 ```bash
 python3 mqttiumd/conformance/run.py --only 5.0:MQTT-3.1.2-28 --verify-mutants --out /tmp/certify
 python3 mqttiumd/conformance/run.py --all --verify-mutants --out /tmp/certify-all
@@ -250,8 +296,8 @@ python3 -m unittest discover -s mqttiumd/conformance -p "test_*.py"
 
 A receipt (`<out>/receipts/*.json`, beside the raw transcripts, test output
 and build logs) records HEAD, the git trees of `mqttiumd/crates` and
-`Cargo.lock`, the sha256 of the witness, the mutant, the claim, `run.py`
-and the helpers it imports, the build commands and `rustc -Vv`, and every
+`Cargo.lock`, the sha256 of the witness, the mutant, the claim, `run.py`,
+the helpers it imports and the tokeniser's source, the build commands and `rustc -Vv`, and every
 result with the seconds it took (`<out>/cost.json` sums the builds and the
 plays). `check.py --receipts DIR` recomputes the certification from those
 results (a hand-edited success flag is never read) and refuses a receipt
@@ -263,7 +309,8 @@ of a run, not committed; a product change makes them stale.
 
 ## Updating it
 
-Run the two commands from the repository root after any change:
+Run the two commands from the repository root after any change, with the
+tokeniser of the review digests built (see *Certification*):
 
 ```bash
 python3 mqttiumd/conformance/check.py           # check, rewrite SUMMARY.md
@@ -313,7 +360,9 @@ the summary counts the covered rows by kind.
   among the attribute lines just above it; for Python, `def name(`;
 - every `implemented-untested` and `profile-refused` entry cites code, and
   every cited file exists and contains the cited symbol;
-- `SUMMARY.md` is what the register generates.
+- `SUMMARY.md` is what the register generates;
+- every `reviewed` record holds the digests of the witness and mutant both now
+  and at the reviewed commit, and `review-migration.json` is what history gives;
 - a `certification` sits on a `covered` `direct` row that cites at least one
   claim, every citation with an assertion matches a claim of `claims.json`,
   each claim's witness defines that assertion for its statement and protocol

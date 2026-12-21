@@ -25,15 +25,26 @@ selectors) and the exact code reviewed:
 
 All Rust scanning runs on a comment- and literal-masked copy of the source with
 identical byte/character offsets (including escaped newlines inside strings) so
-raw strings or comments cannot forge or hide items. Standard library only.
+raw strings or comments cannot forge or hide items.
+
+Two witness schemes share that selection. v5 is the one reviews are recorded
+under: it hashes the tokens of the selected Rust code, so that comments, prose
+documentation and spacing that leaves the tokens unchanged do not count, the
+raw bytes of the data a witness reads, and the typed values of a wire file. v4
+hashes the selected text as it is written; it is frozen, and only the migration
+ledger (`review-migration.json`) still computes it. The mutant digest is one
+for both. The tokens come from the lab example `review_tokens`, which must be
+built first; the rest is the standard library.
 """
 
 from __future__ import annotations
 
 import ast
+import atexit
 import bisect
 import hashlib
 import json
+import os
 import re
 import subprocess
 import tomllib
@@ -142,6 +153,11 @@ def mask_rust(text: str) -> str:
     masked = "".join(out)
     assert len(masked) == len(text)
     return masked
+
+
+def mask_view(text: str) -> tuple[str, str]:
+    """What the v4 selection scans: the source as it is, and its mask."""
+    return text, mask_rust(text)
 
 
 def _strip_rust_comments(text: str) -> str:
@@ -997,7 +1013,7 @@ def _scan_mod_structure(
     source: FileSource,
     rel: str,
     scan_cache: dict,
-    mask=mask_rust,
+    view=mask_view,
 ) -> tuple[
     list[tuple[str, int, int, list[tuple[int, int, str]], tuple[str, ...]]],
     list[tuple[str, tuple[str, ...], list[tuple[int, int, str]]]],
@@ -1012,7 +1028,7 @@ def _scan_mod_structure(
     if text is None:
         scan_cache[rel] = None
         return None
-    masked = mask(text)
+    text, masked = view(text)
     attrs = _extract_attributes(text, masked)
     raw_mods = _extract_mod_blocks(text, masked, attrs)
     delim_spans = _all_delim_spans(masked)
@@ -1061,7 +1077,7 @@ def _resolve_lib_module_chain(
     relative: str,
     qualified_hint: str | None,
     scan_cache: dict,
-    mask=mask_rust,
+    view=mask_view,
 ) -> tuple[str | None, list[dict] | None, bool]:
     """Walk active `mod` declarations from Cargo's `[lib]` root (`lib_root`) to
     `relative`. Returns `(module_prefix, mod_chain, dir_owned_flat)` or
@@ -1096,7 +1112,7 @@ def _resolve_lib_module_chain(
     for seg in segments:
         if cur_file == relative:
             break
-        scanned = _scan_mod_structure(source, cur_file, scan_cache, mask)
+        scanned = _scan_mod_structure(source, cur_file, scan_cache, view)
         if scanned is None:
             return None, None, False
         inline_entries, decl_entries, include_scopes = scanned
@@ -1168,7 +1184,7 @@ def _verify_cargo_target_binding(
     target: str | None,
     qualified_hint: str | None = None,
     scan_cache: dict | None = None,
-    mask=mask_rust,
+    view=mask_view,
 ) -> tuple[str | None, str | None, bool | None]:
     """Verify `relative` against its Cargo package manifest (`Cargo.toml`) and,
     for library targets, walk `mod` declarations from `[lib].path`.
@@ -1221,7 +1237,7 @@ def _verify_cargo_target_binding(
         lib_root = (crate_dir / Path(lib_path)).as_posix()
         cache = scan_cache if scan_cache is not None else {}
         prefix, chain, dir_owned_flat = _resolve_lib_module_chain(
-            source, lib_root, relative, qualified_hint, cache, mask
+            source, lib_root, relative, qualified_hint, cache, view
         )
         if prefix is None or chain is None:
             return None, None, None
@@ -1351,7 +1367,7 @@ def _collect_external_deps(
     collected: list[tuple[str, bytes, bool, str]],
     current_ns: str = "",
     is_crate_root: bool | None = None,
-    mask=mask_rust,
+    view=mask_view,
     roles_out: set | None = None,
 ) -> bool:
     """Resolve active `mod <name>;` and `include*!` in `masked`. Rejects
@@ -1414,8 +1430,7 @@ def _collect_external_deps(
             collected.append((target, raw, True, child_ns))
         if (target, child_ns) not in visited_rust:
             visited_rust.add((target, child_ns))
-            dep_text = raw.decode("utf-8")
-            dep_masked = mask(dep_text)
+            dep_text, dep_masked = view(raw.decode("utf-8"))
             child_dir_flat = (path_attr is not None) or (Path(target).name == "mod.rs")
             if not _collect_external_deps(
                 source,
@@ -1427,7 +1442,7 @@ def _collect_external_deps(
                 collected,
                 child_ns,
                 is_crate_root=child_dir_flat,
-                mask=mask,
+                view=view,
                 roles_out=roles_out,
             ):
                 return False
@@ -1471,8 +1486,7 @@ def _collect_external_deps(
                 collected.append((target, raw, True, child_ns))
         if is_rust_include and (target, child_ns) not in visited_rust:
             visited_rust.add((target, child_ns))
-            dep_text = raw.decode("utf-8")
-            dep_masked = mask(dep_text)
+            dep_text, dep_masked = view(raw.decode("utf-8"))
             if not _collect_external_deps(
                 source,
                 target,
@@ -1483,7 +1497,7 @@ def _collect_external_deps(
                 collected,
                 child_ns,
                 is_crate_root=is_crate_root,
-                mask=mask,
+                view=view,
                 roles_out=roles_out,
             ):
                 return False
@@ -1717,7 +1731,7 @@ def _extract_reachable_text(
     main_mods: list[tuple[str, int, int, list[tuple[int, int, str]]]],
     included_ranges: list[tuple[int, int]],
     external: list[tuple[str, bytes, bool, str]],
-    mask=mask_rust,
+    view=mask_view,
 ) -> str:
     """Text of the selected test plus helpers transitively referenced by it,
     respecting Rust lexical module namespaces and function-local `use` scope."""
@@ -1737,8 +1751,7 @@ def _extract_reachable_text(
         if not is_rust:
             continue
         known_namespaces.add(dep_ns)
-        dep_text = raw_dep.decode("utf-8", errors="replace")
-        dep_masked = mask(dep_text)
+        dep_text, dep_masked = view(raw_dep.decode("utf-8", errors="replace"))
         dep_attrs = _extract_attributes(dep_text, dep_masked)
         dep_mods = _extract_mod_blocks(dep_text, dep_masked, dep_attrs)
         sorted_dep_mods = sorted(dep_mods, key=lambda item: item[1])
@@ -1861,8 +1874,6 @@ class _Unresolved(Exception):
 def review_tokens_binary() -> Path:
     """Where the tokeniser is: `MQTTIUMD_REVIEW_TOKENS`, else the example in
     Cargo's target directory (`CARGO_TARGET_DIR`, else `mqttiumd/target`)."""
-    import os  # noqa: PLC0415
-
     explicit = os.environ.get("MQTTIUMD_REVIEW_TOKENS")
     if explicit:
         return Path(explicit)
@@ -1929,6 +1940,9 @@ class _Tokeniser:
                 self._process.wait(timeout=10)
             except (OSError, subprocess.TimeoutExpired):
                 self._process.kill()
+                self._process.wait()
+            if self._process.stdout is not None:
+                self._process.stdout.close()
             self._process = None
 
     def tokens(self, text: str, mode: str) -> dict:
@@ -1960,6 +1974,7 @@ class _Tokeniser:
 
 
 _TOKENISER = _Tokeniser()
+atexit.register(_TOKENISER.close)
 
 
 def _byte_to_char(text: str):
@@ -2000,43 +2015,46 @@ def _is_doc_text(source: str) -> bool:
     return source.startswith(("//", "/*"))
 
 
-def token_mask(text: str) -> str:
-    """`text` with everything but its tokens blanked and the interior of string
-    and character literals blanked too, newlines kept: the same contract as
-    `mask_rust`, from the tokens of the review tokeniser. A doc comment is
-    blanked like any comment."""
-    lexed = _TOKENISER.tokens(text, "include")
-    chars = ["\n" if char == "\n" else " " for char in text]
+_VIEW_CACHE: dict[str, tuple[str, str]] = {}
 
-    def paint(start: int, end: int) -> None:
-        chars[start:end] = text[start:end]
+
+def token_view(text: str) -> tuple[str, str]:
+    """`text` with everything but its tokens blanked, and the same with its
+    string and character literals blanked too; offsets and newlines are kept.
+    A doc comment is blanked like any comment."""
+    blob = sha256_bytes(text.encode("utf-8"))
+    cached = _VIEW_CACHE.get(blob)
+    if cached is not None:
+        return cached
+    lexed = _TOKENISER.tokens(text, "include")
+    code = ["\n" if char == "\n" else " " for char in text]
+    masked = list(code)
 
     def walk(tokens: list) -> None:
         for token in tokens:
-            kind = token[0]
-            if kind == "g":
+            if token[0] == "g":
                 delimiter, o_s, o_e, c_s, c_e, children = token[1:]
-                opened, closed = text[o_s:o_e], text[c_s:c_e]
-                if delimiter and opened == delimiter and closed == _DELIM_CLOSE[delimiter]:
-                    paint(o_s, o_e)
-                    paint(c_s, c_e)
+                if delimiter and text[o_s:o_e] == delimiter and text[c_s:c_e] == _DELIM_CLOSE[delimiter]:
+                    code[o_s] = masked[o_s] = delimiter
+                    code[c_s] = masked[c_s] = _DELIM_CLOSE[delimiter]
                 elif not _is_doc_text(text[o_s:c_e]):
                     raise _Unresolved(f"a group at {o_s} does not match its source")
                 walk(children)
                 continue
-            lexeme = token[1]
-            start, end = token[-2], token[-1]
+            lexeme, start, end = token[1], token[-2], token[-1]
             source = text[start:end]
             if source == lexeme:
-                if kind != "l" or not lexeme.startswith(_STRING_LITERAL_PREFIXES):
-                    paint(start, end)
+                code[start:end] = source
+                if token[0] != "l" or not lexeme.startswith(_STRING_LITERAL_PREFIXES):
+                    masked[start:end] = source
             elif not _is_doc_text(source):
                 raise _Unresolved(f"a token at {start} does not match its source")
 
     walk(lexed["tokens"])
-    masked = "".join(chars)
-    assert len(masked) == len(text)
-    return masked
+    views = ("".join(code), "".join(masked))
+    assert len(views[0]) == len(views[1]) == len(text)
+    _VIEW_CACHE[blob] = views
+    return views
 
 
 class _Intervals:
@@ -2179,10 +2197,11 @@ class DigestIndex:
         self.root = root
         self.revision = revision
         self.scheme = scheme
-        # v4 scans a regex-masked copy of each source; v5 the copy masked by
-        # the tokens it hashes, so that what it selects and what it hashes
-        # come from one lexer.
-        self._mask = mask_rust if scheme == "v4" else token_mask
+        # v4 scans each source beside a regex-masked copy. v5 scans the
+        # source without its comments beside a copy without its literals
+        # either, both painted from the tokens it hashes, so that what it
+        # selects and what it hashes come from one lexer.
+        self._view = mask_view if scheme == "v4" else token_view
         self.source = FileSource(root, revision)
         self._native_cache: dict[
             str,
@@ -2346,7 +2365,8 @@ class DigestIndex:
             return self._bound_cache[cache_key]
         try:
             result = self._compute_bound_native_parts(witness, rel, test)
-        except _Unresolved:
+        except (_Unresolved, UnicodeDecodeError):
+            # A source that is not UTF-8 has no v4 digest either.
             result = None
         self._bound_cache[cache_key] = result
         return result
@@ -2377,7 +2397,7 @@ class DigestIndex:
             witness.get("target") if isinstance(witness.get("target"), str) else None,
             qualified_hint=qualified_hint,
             scan_cache=self._mod_scan_cache,
-            mask=self._mask,
+            view=self._view,
         )
         if file_prefix is None or cargo_binding is None:
             return None
@@ -2387,7 +2407,8 @@ class DigestIndex:
             text = self.source.read_text(rel)
             if text is None:
                 return None
-            masked = self._mask(text)
+            raw_text = text
+            text, masked = self._view(text)
             attrs = _extract_attributes(text, masked)
             raw_mods = _extract_mod_blocks(text, masked, attrs)
             delim_spans = _all_delim_spans(masked)
@@ -2400,9 +2421,9 @@ class DigestIndex:
                 if all((d_o, d_e) in active_bodies for d_o, d_e, _ in delim_spans if d_o < sp[2] < d_e)
             ]
             file_items = _extract_file_items_indexed(text, masked, attrs, mods)
-            cached = (text, masked, mods, spans, file_items)
+            cached = (raw_text, text, masked, mods, spans, file_items)
             self._native_cache[rel] = cached
-        text, masked, mods, spans, file_items = cached
+        raw_text, text, masked, mods, spans, file_items = cached
 
         matching = [span for span in spans if span[0] == test]
         if qualified_hint is not None:
@@ -2563,7 +2584,7 @@ class DigestIndex:
                 external,
                 "",
                 is_crate_root=is_root_file,
-                mask=self._mask,
+                view=self._view,
                 roles_out=roles,
             ):
                 return None
@@ -2571,7 +2592,7 @@ class DigestIndex:
             if external:
                 for _, raw_dep, is_rust, _ in external:
                     if is_rust:
-                        dep_m = self._mask(raw_dep.decode("utf-8", errors="replace"))
+                        _, dep_m = self._view(raw_dep.decode("utf-8", errors="replace"))
                         referenced_words.update(_WORD_RE.findall(dep_m))
                 inner_changed = True
                 while inner_changed:
@@ -2596,7 +2617,7 @@ class DigestIndex:
             included_ranges,
             external,
             cargo_binding,
-            text,
+            raw_text,
             slices,
             roles,
         )
@@ -2634,7 +2655,7 @@ class DigestIndex:
                 main_mods,
                 included_ranges,
                 external,
-                mask=self._mask,
+                view=self._view,
             )
         except _Unresolved:
             return None

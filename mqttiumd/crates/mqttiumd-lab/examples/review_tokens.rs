@@ -177,7 +177,8 @@ impl<'ast> Visit<'ast> for Docs {
             I::Fn(i) => (&i.attrs, false),
             I::ForeignMod(i) => (&i.attrs, false),
             I::Impl(i) => (&i.attrs, false),
-            I::Macro(i) => (&i.attrs, true),
+            // `macro_rules!` names what it defines; an invocation has no name.
+            I::Macro(i) => (&i.attrs, i.ident.is_none()),
             I::Mod(i) => (&i.attrs, false),
             I::Static(i) => (&i.attrs, false),
             I::Struct(i) => (&i.attrs, false),
@@ -344,42 +345,37 @@ fn file_offset(text: &str) -> Result<usize, String> {
     Ok(bom + file.shebang.map_or(0, |line| line.len()))
 }
 
+fn lex(text: &str) -> Result<TokenStream, String> {
+    text.parse().map_err(|e| format!("lexer error: {e:?}"))
+}
+
 fn answer(mode: &str, text: &str) -> Result<String, String> {
-    let (offset, parse) = match mode {
-        "tokens" => (0, None),
-        "file" => (file_offset(text)?, Some(false)),
-        "include" => (file_offset(text).unwrap_or(0), Some(false)),
+    let offset = match mode {
+        "tokens" => return Ok(reply("tokens", lex(text)?, 0, &[])),
+        "file" => file_offset(text)?,
+        "include" => file_offset(text).unwrap_or(0),
         other => return Err(format!("unknown mode {other:?}")),
     };
-    let body = &text[offset..];
-    let stream: TokenStream = body.parse().map_err(|e| format!("lexer error: {e:?}"))?;
+    let stream = lex(&text[offset..])?;
     let mut docs = Docs::default();
-    let mut parsed = "tokens";
-    if parse.is_some() {
-        match syn::parse2::<syn::File>(stream.clone()) {
-            Ok(file) => {
-                parsed = "file";
-                docs.visit_file(&file);
-            }
-            Err(error) if mode == "file" => return Err(format!("not a Rust file: {error}")),
-            Err(_) => {
-                // `include!` in expression position: the text is one expression.
-                let stream: TokenStream =
-                    text.parse().map_err(|e| format!("lexer error: {e:?}"))?;
-                let expr: Expr = syn::parse2(stream.clone())
-                    .map_err(|e| format!("neither a Rust file nor an expression: {e}"))?;
-                docs.visit_expr(&expr);
-                if let Some(error) = docs.error {
-                    return Err(error);
-                }
-                return Ok(reply("expression", stream, 0, &docs.omit));
-            }
+    let parsed = match syn::parse2::<syn::File>(stream.clone()) {
+        Ok(file) => {
+            docs.visit_file(&file);
+            "file"
         }
+        Err(error) if mode == "file" => return Err(format!("not a Rust file: {error}")),
+        // `include!` in expression position: the text is one expression.
+        Err(_) => {
+            let expr: Expr = syn::parse2(stream.clone())
+                .map_err(|e| format!("neither a Rust file nor an expression: {e}"))?;
+            docs.visit_expr(&expr);
+            "expression"
+        }
+    };
+    match docs.error {
+        Some(error) => Err(error),
+        None => Ok(reply(parsed, stream, offset, &docs.omit)),
     }
-    if let Some(error) = docs.error {
-        return Err(error);
-    }
-    Ok(reply(parsed, stream, offset, &docs.omit))
 }
 
 fn reply(parsed: &str, stream: TokenStream, offset: usize, omit: &[(usize, usize)]) -> String {

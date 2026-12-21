@@ -1,6 +1,8 @@
 """Selftests of the conformance gate: the loader, the checks, the runner's
-verdicts and the checker refuse what they claim to refuse. No broker, no
-build.
+verdicts and the checker refuse what they claim to refuse. No broker; the
+review digests need the tokeniser of the lab crate, built once from mqttiumd/:
+
+    cargo build --locked -p mqttiumd-lab --example review_tokens
 
     python3 -m unittest discover -s mqttiumd/conformance -p "test_*.py"
 """
@@ -8,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -436,6 +439,9 @@ class Checker(unittest.TestCase):
             if "reviewed" in c:
                 c["reviewed"]["at"] = cls.base_commit
         claims_file.write_text(json.dumps(claims_data, indent=2) + "\n", encoding="utf-8")
+        # The scratch history does not hold the ledger's base; ReviewMigration
+        # tests the ledger on a history of its own.
+        (cls.base / check.MIGRATION).unlink()
         subprocess.run(
             ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "anchor reviewed.at"],
             cwd=cls.base,
@@ -668,7 +674,12 @@ class Checker(unittest.TestCase):
         wire_claim = next(c for c in self.claims if c["witness"]["kind"] == "wire" and "reviewed" in c)
         wire_path = self.root / wire_claim["witness"]["file"]
         saved_wire = wire_path.read_text(encoding="utf-8")
+        # A comment is not part of what was reviewed.
         wire_path.write_text(saved_wire + "\n# edited\n", encoding="utf-8")
+        self.assertEqual(self.errors(), [])
+        self.assertIn('\ndoc = "', saved_wire)
+        edited_wire = saved_wire.replace('\ndoc = "', '\ndoc = "Edited. ', 1)
+        wire_path.write_text(edited_wire, encoding="utf-8")
         errors = self.errors()
         self.assertTrue(any("reviewed is stale (witness changed" in e for e in errors), errors)
         self.assertTrue(any("a certified row has only claims a review found sound" in e for e in errors), errors)
@@ -684,6 +695,8 @@ class Checker(unittest.TestCase):
         sig = f"fn {target['witness']['test']}()"
         self.assertIn(sig, saved_pw)
         pw_path.write_text(saved_pw.replace(sig, sig + " /* edited */", 1), encoding="utf-8")
+        self.assertEqual(self.errors(), [])
+        pw_path.write_text(saved_pw.replace(sig, "#[ignore]\n" + sig, 1), encoding="utf-8")
         errors = self.errors()
         self.assertTrue(
             any(target["assertion"] in e and "reviewed is stale (witness changed" in e for e in errors),
@@ -695,7 +708,7 @@ class Checker(unittest.TestCase):
         )
 
         # 3. Editing a shared helper in a native witness file demotes claims in that file.
-        pw_path.write_text("// shared helper comment\n" + saved_pw, encoding="utf-8")
+        pw_path.write_text(saved_pw + "\nconst _SHARED: u8 = 0;\n", encoding="utf-8")
         errors = self.errors()
         self.assertTrue(
             any(sibling["assertion"] in e and "reviewed is stale (witness changed" in e for e in errors),
@@ -707,7 +720,7 @@ class Checker(unittest.TestCase):
         # 4. Editing production code outside #[cfg(test)] mod tests in codec.rs does NOT demote codec claims.
         codec_path = self.root / "mqttiumd/crates/mqttiumd/src/codec.rs"
         saved_codec = codec_path.read_text(encoding="utf-8")
-        codec_path.write_text("// production comment\n" + saved_codec, encoding="utf-8")
+        codec_path.write_text(saved_codec.replace("if flags & 0x40 != 0 {", "if flags & 0x40 != 0x0 {", 1), encoding="utf-8")
         self.assertEqual(self.errors(), [])
         codec_path.write_text(saved_codec, encoding="utf-8")
 
@@ -852,7 +865,7 @@ class Checker(unittest.TestCase):
             capture_output=True,
             text=True,
         ).stdout.strip()
-        wire_path.write_text(saved_wire + "\n# post-review edit\n", encoding="utf-8")
+        wire_path.write_text(edited_wire, encoding="utf-8")
         self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "edit wire witness")
         new_w, new_m = check.review_digests(self.root, wire_claim)
         data = json.loads(claims_path.read_text(encoding="utf-8"))
@@ -1787,6 +1800,499 @@ class Checker(unittest.TestCase):
         data["claims"][0]["assertion"] = "no-such-assertion"
         claims_path.write_text(json.dumps(data))
         self.assertTrue(any("the witness has no assertion no-such-assertion" in e for e in self.errors()))
+
+
+DEMO_TESTS = "mqttiumd/crates/demo/tests"
+
+
+def _native_claim(test: str = "target_test", path: str = f"{DEMO_TESTS}/w.rs") -> dict:
+    return {
+        "version": "5.0",
+        "statement": "MQTT-1.0.0-1",
+        "assertion": "ok",
+        "witness": {"kind": "native", "file": path, "test": test},
+        "mutant": {"diff": "mqttiumd/conformance/mutants/m.mutant"},
+    }
+
+
+V5_BASE = (
+    "use std::collections::HashMap;\n"
+    "\n"
+    "/// Shared setup.\n"
+    "fn helper<'a>(x: &'a str) -> usize {\n"
+    "    // count the bytes\n"
+    "    let raw = r#\"// not a comment\"#;\n"
+    "    let bytes = b\"/* not a comment\";\n"
+    "    let joined = 1 - -1;\n"
+    "    let c = 'q';\n"
+    "    x.len() + raw.len() + bytes.len() + joined + c as usize\n"
+    "}\n"
+    "\n"
+    "fn other() -> u8 {\n"
+    "    7\n"
+    "}\n"
+    "\n"
+    "/// The claimed test.\n"
+    "#[test]\n"
+    "fn target_test() {\n"
+    "    let _ = HashMap::<u8, u8>::new();\n"
+    "    assert!(helper(\"// s\") > 0, \"conformance-assert: ok\");\n"
+    "    assert_eq!(other(), 7);\n"
+    "}\n"
+    "\n"
+    "/// A sibling nobody calls.\n"
+    "#[test]\n"
+    "fn unrelated_test() {\n"
+    "    assert!(true);\n"
+    "}\n"
+)
+
+
+class ReviewDigestV5(unittest.TestCase):
+    """The v5 witness digest follows the tokens of the selected witness code:
+    comments, prose documentation and spacing that leaves the tokens unchanged
+    do not change it; any change of a token, a helper, a selector or a data
+    byte does."""
+
+    def setUp(self):
+        import review_hashes  # noqa: PLC0415
+
+        self.rh = review_hashes
+        self.scratch = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.scratch, ignore_errors=True)
+        (self.scratch / DEMO_TESTS).mkdir(parents=True)
+        self.witness = self.scratch / DEMO_TESTS / "w.rs"
+
+    def digest(self, text: str, claim: dict | None = None, files: dict | None = None) -> str | None:
+        self.witness.write_text(text, encoding="utf-8")
+        for name, content in (files or {}).items():
+            path = self.scratch / DEMO_TESTS / name
+            if isinstance(content, bytes):
+                path.write_bytes(content)
+            else:
+                path.write_text(content, encoding="utf-8")
+        return self.rh.DigestIndex(self.scratch).witness_digest(claim or _native_claim())
+
+    def assert_same(self, base: str, *edits: tuple[str, str], files=None, edited_files=None) -> None:
+        d0 = self.digest(base, files=files)
+        self.assertIsNotNone(d0)
+        for old, new in edits:
+            self.assertIn(old, base)
+            self.assertEqual(self.digest(base.replace(old, new, 1), files=edited_files or files), d0, (old, new))
+
+    def assert_differs(self, base: str, *edits: tuple[str, str], files=None) -> None:
+        d0 = self.digest(base, files=files)
+        self.assertIsNotNone(d0)
+        for old, new in edits:
+            self.assertIn(old, base)
+            changed = self.digest(base.replace(old, new, 1), files=files)
+            self.assertIsNotNone(changed, (old, new))
+            self.assertNotEqual(changed, d0, (old, new))
+
+    def test_trivia_and_prose_documentation_do_not_count(self):
+        self.assert_same(
+            V5_BASE,
+            ("// count the bytes", "// count every byte"),
+            ("/// Shared setup.", "/// Shared setup, rewritten."),
+            ("/// The claimed test.", "/// The claimed test.\n/// A second line."),
+            ("/// A sibling nobody calls.", "/** A sibling\n nobody calls. */"),
+            ("fn other() -> u8 {", "fn other()->u8{ /* outer /* nested */ still a comment */"),
+            ("    7\n", "\n\n        7   \n"),
+            ("use std::collections::HashMap;", "//! A module doc.\n/*! A block module doc. */\nuse std::collections::HashMap;"),
+            ("fn helper<'a>", "#[doc = \"Shared setup, as an attribute.\"]\nfn helper<'a>"),
+            ("#[test]\nfn target_test", "#[test]\n/// Inside the attribute stack.\nfn target_test"),
+            ("fn other() -> u8 {", "fn other()\n-> u8 {"),
+            ("use std::collections::HashMap;", "#!/usr/bin/env run-cargo-script\nuse std::collections::HashMap;"),
+        )
+
+    def test_every_token_counts(self):
+        self.assert_differs(
+            V5_BASE,
+            ("1 - -1", "1 --1"),  # an operator joined
+            ("fn other()", "fn another()"),  # an identifier
+            ("    7\n", "    8\n"),  # a literal
+            ("r#\"// not a comment\"#", "r#\"// not a remark\"#"),  # `//` inside a raw string
+            ("b\"/* not a comment\"", "b\"/* not a remark\""),  # `/*` inside a byte string
+            ("helper(\"// s\")", "helper(\"// t\")"),  # `//` inside a string
+            ("<'a>(x: &'a str)", "<'b>(x: &'b str)"),  # a lifetime
+            ("'q'", "'r'"),  # a character
+            ("fn other()", "#[cfg(test)]\nfn other()"),  # a cfg
+        )
+
+    def test_the_documentation_of_a_macro_definition_does_not_count(self):
+        self.assert_same("/// Defines.\nmacro_rules! m { () => {}; }\n" + V5_BASE, ("/// Defines.", "/// Makes."))
+
+    def test_an_assertion_marker_in_a_comment_is_not_an_assertion(self):
+        self.witness.write_text(V5_BASE.replace(', "conformance-assert: ok"', "").replace(
+            "    assert_eq!(other(), 7);", "    // conformance-assert: ok\n    assert_eq!(other(), 7);"))
+        self.assertNotIn("conformance-assert", self.rh.DigestIndex(self.scratch).witness_reachable_text(_native_claim()))
+        self.witness.write_text(V5_BASE)
+        self.assertIn("conformance-assert: ok",
+                      self.rh.DigestIndex(self.scratch).witness_reachable_text(_native_claim()))
+
+    def test_an_unreferenced_sibling_test_does_not_count(self):
+        # The sibling test is outside the selection: its tokens and its documentation.
+        base = V5_BASE.replace("    assert!(true);\n}\n", "    assert!(true, \"sibling\");\n}\n")
+        self.assert_same(base, ("\"sibling\"", "\"another sibling\""), ("/// A sibling nobody calls.", ""))
+
+    def test_reordered_retained_items_count(self):
+        helper = V5_BASE[V5_BASE.index("/// Shared setup."):V5_BASE.index("fn other()")]
+        other = V5_BASE[V5_BASE.index("fn other()"):V5_BASE.index("/// The claimed test.")]
+        swapped = V5_BASE.replace(helper + other, other + helper)
+        self.assertNotEqual(swapped, V5_BASE)
+        d0, d1 = self.digest(V5_BASE), self.digest(swapped)
+        self.assertIsNotNone(d1)
+        self.assertNotEqual(d0, d1)
+
+    def test_helpers_paths_and_data_bytes_count(self):
+        base = (
+            "#[path = \"support_a.rs\"]\n"
+            "mod support;\n"
+            "const DATA: &str = include_str!(\"data.txt\");\n"
+            "#[test]\n"
+            "fn target_test() { support::check(DATA); }\n"
+        )
+        helper = "pub fn check(d: &str) {\n    // a helper comment\n    assert!(!d.is_empty(), \"conformance-assert: ok\");\n}\n"
+        files = {"support_a.rs": helper, "support_b.rs": helper, "data.txt": "// a line of data\n"}
+        d0 = self.digest(base, files=files)
+        self.assertIsNotNone(d0)
+        # A comment of a Rust helper does not count; its tokens do.
+        self.assertEqual(self.digest(base, files={**files, "support_a.rs": helper.replace("a helper", "the helper")}), d0)
+        self.assertNotEqual(self.digest(base, files={**files, "support_a.rs": helper.replace("!d", "d")}), d0)
+        # Data read by the witness is bound byte for byte, even what looks like a comment.
+        self.assertNotEqual(self.digest(base, files={**files, "data.txt": "// a line of data \n"}), d0)
+        self.assertNotEqual(self.digest(base, files={**files, "data.txt": b"// a line of data\r\n"}), d0)
+        # The path of a module counts even when both files hold the same code.
+        self.assertNotEqual(self.digest(base.replace("support_a.rs", "support_b.rs"), files=files), d0)
+
+    def test_a_dual_role_path_is_bound_in_both_roles(self):
+        base = (
+            "include!(\"shared.rs\");\n"
+            "const SHARED: &str = include_str!(\"shared.rs\");\n"
+            "#[test]\n"
+            "fn target_test() { assert!(shared() == SHARED.len(), \"conformance-assert: ok\"); }\n"
+        )
+        shared = "// read as code and as data\nfn shared() -> usize { 1 }\n"
+        d0 = self.digest(base, files={"shared.rs": shared})
+        self.assertIsNotNone(d0)
+        # As data, a comment of the file is a byte like any other.
+        self.assertNotEqual(self.digest(base, files={"shared.rs": shared.replace("read", "used")}), d0)
+        only_code = base.replace("const SHARED: &str = include_str!(\"shared.rs\");\n", "const SHARED: &str = \"\";\n")
+        d1 = self.digest(only_code, files={"shared.rs": shared})
+        self.assertEqual(self.digest(only_code, files={"shared.rs": shared.replace("read", "used")}), d1)
+
+    def test_documentation_a_macro_can_see_counts(self):
+        cases = (
+            # inside macro_rules!
+            ("macro_rules! m {\n    () => {\n        /// in a macro\n        fn made() {}\n    };\n}\nm!();\n",
+             "in a macro"),
+            # macro invocation input
+            ("m2! {\n    /// macro input\n    fn made2() {}\n}\n", "macro input"),
+            # under a derive
+            ("#[derive(Debug)]\n/// derived\nstruct S {\n    /// a field\n    f: u8,\n}\n", "a field"),
+            ("#[derive(Debug)]\n/// derived\nstruct T;\n", "derived"),
+            # under an attribute that may be a macro
+            ("#[some::attribute]\n/// under an attribute macro\nfn wrapped() {}\n", "under an attribute macro"),
+            ("#[some_attribute]\nmod m3 {\n    /// inside a wrapped module\n    fn inner() {}\n}\n",
+             "inside a wrapped module"),
+            # cfg_attr, doc(hidden) and computed documentation
+            ("#[cfg_attr(test, doc = \"conditional\")]\nfn conditional() {}\n", "conditional"),
+            ("#[cfg_attr(test, allow(dead_code))]\n/// under cfg_attr\nfn under() {}\n", "under cfg_attr"),
+            ("#[doc(hidden)]\nfn hidden() {}\n", "hidden)]"),
+            ("#[doc = concat!(\"computed\")]\nfn computed() {}\n", "computed"),
+            # a documented macro invocation
+            ("/// on an invocation\nm4!();\n", "on an invocation"),
+        )
+        for extra, word in cases:
+            base = extra + "#[test]\nfn target_test() { assert!(true, \"conformance-assert: ok\"); }\n"
+            replacement = "inline)]" if word == "hidden)]" else word.upper()
+            with self.subTest(extra=extra):
+                self.assert_differs(base, (word, replacement))
+
+    def test_malformed_input_fails_closed(self):
+        for bad in (
+            V5_BASE.replace("let c = 'q';", "let c = 'q;"),  # a lexer error
+            V5_BASE.replace("x.len() +", "x.len() + +"),  # not Rust
+            V5_BASE.replace("    let joined", "    #[some::macro_attribute]\n    let joined"),  # unfollowed reach
+        ):
+            self.assertIsNone(self.digest(bad))
+        # An included file that is neither Rust items nor one expression.
+        base = "include!(\"frag.rs\");\n#[test]\nfn target_test() { assert!(true, \"conformance-assert: ok\"); }\n"
+        self.assertIsNotNone(self.digest(base, files={"frag.rs": "fn f() {}\n"}))
+        self.assertIsNone(self.digest(base, files={"frag.rs": "fn f( {}\n"}))
+        expression = "#[test]\nfn target_test() { let v = include!(\"expr.rs\"); assert!(v, \"conformance-assert: ok\"); }\n"
+        self.assertIsNotNone(self.digest(expression, files={"expr.rs": "// a comment\n1 == 1\n"}))
+        self.assertEqual(
+            self.digest(expression, files={"expr.rs": "// another comment\n1 == 1\n"}),
+            self.digest(expression, files={"expr.rs": "// a comment\n1 == 1\n"}),
+        )
+
+    def test_the_wire_digest_follows_typed_toml_values(self):
+        witnesses = self.scratch / "mqttiumd/conformance/witnesses"
+        witnesses.mkdir(parents=True)
+        shutil.copy(HERE / "wire_witness.py", self.scratch / "mqttiumd/conformance/wire_witness.py")
+        toml = witnesses / "w.toml"
+        claim = {"version": "5.0", "statement": "MQTT-3.3.2-11", "assertion": "within",
+                 "witness": {"kind": "wire", "file": "mqttiumd/conformance/witnesses/w.toml",
+                             "scenario": "properties/gate-selftest-v5"},
+                 "mutant": {"diff": "mqttiumd/conformance/mutants/m.mutant"}}
+
+        def digest(text):
+            toml.write_text(text, encoding="utf-8")
+            return self.rh.DigestIndex(self.scratch).witness_digest(claim)
+
+        d0 = digest(GOOD)
+        self.assertIsNotNone(d0)
+        self.assertEqual(digest("# a comment\n" + GOOD.replace('doc = "A', 'doc   =   "A')), d0)
+        self.assertNotEqual(digest(GOOD.replace('"A selftest witness."', '"A selftest witness!"')), d0)
+        self.assertNotEqual(digest(GOOD.replace('payload = "a"', 'payload = "b"')), d0)
+        self.assertNotEqual(digest(GOOD.replace("qos = 0", "qos = 1")), d0)
+        self.assertNotEqual(digest(GOOD.replace('do = "connect"\nconn = "p"\nclient_id = "p"',
+                                                'conn = "p"\ndo = "connect"\nclient_id = "p"')), d0)
+        self.assertIsNone(digest(GOOD.replace("qos = 0", "qos = 0.5")))
+        self.assertIsNone(digest(GOOD + "when = 1979-05-27\n"))
+        # The evaluator is bound as it is written.
+        evaluator = self.scratch / "mqttiumd/conformance/wire_witness.py"
+        evaluator.write_text(evaluator.read_text(encoding="utf-8").replace(
+            "def evaluate(", "# a comment above the judge\ndef evaluate(", 1), encoding="utf-8")
+        self.assertEqual(digest(GOOD), d0)  # a comment outside the selected slice
+        source = evaluator.read_text(encoding="utf-8")
+        judge = source.index("def evaluate(")
+        body = source.index(":\n", judge) + 2
+        first = source.index("\n    if ", body) + 1
+        changed = source[:first] + "    if transcript is None:\n        return None\n" + source[first:]
+        evaluator.write_text(changed, encoding="utf-8")
+        self.assertNotEqual(digest(GOOD), d0)
+
+    def test_a_witness_kind_without_a_rule_has_no_digest(self):
+        claim = _native_claim()
+        claim["witness"]["kind"] = "shell"
+        self.assertIsNone(self.digest(V5_BASE, claim=claim))
+
+    def test_a_missing_or_foreign_tokeniser_is_refused_not_bypassed(self):
+        tokeniser = self.rh._Tokeniser()
+        saved = os.environ.get("MQTTIUMD_REVIEW_TOKENS")
+        os.environ["MQTTIUMD_REVIEW_TOKENS"] = str(self.scratch / "no-such-binary")
+        try:
+            with self.assertRaises(self.rh.ReviewTokensUnavailable):
+                tokeniser.tokens("fn f() {}", "file")
+            fake = self.scratch / "fake-tokeniser"
+            fake.write_text("#!/bin/sh\nwhile read line; do echo '{\"ok\": true, \"source\": \"0\"}'; done\n")
+            fake.chmod(0o755)
+            os.environ["MQTTIUMD_REVIEW_TOKENS"] = str(fake)
+            with self.assertRaises(self.rh.ReviewTokensUnavailable):
+                tokeniser.tokens("fn f() {}", "file")
+        finally:
+            tokeniser.close()
+            if saved is None:
+                os.environ.pop("MQTTIUMD_REVIEW_TOKENS", None)
+            else:
+                os.environ["MQTTIUMD_REVIEW_TOKENS"] = saved
+
+    def test_the_credentials_doc_comment_edit_keeps_its_six_records(self):
+        """The edit that motivated v5: one sentence of the documentation of a
+        test of `credentials_wire.rs` leaves the six records on the other
+        tests of that file reviewed; a token of a bound test does not."""
+        real = HERE.parents[1]
+        crate = "mqttiumd/crates/mqttiumd"
+        (self.scratch / crate).mkdir(parents=True)
+        shutil.copy(real / crate / "Cargo.toml", self.scratch / crate / "Cargo.toml")
+        shutil.copytree(real / crate / "tests", self.scratch / crate / "tests")
+        claims = [c for c in json.loads((HERE / "claims.json").read_text(encoding="utf-8"))["claims"]
+                  if c["witness"].get("file") == f"{crate}/tests/credentials_wire.rs"]
+        self.assertEqual(
+            sorted((c["version"], c["statement"]) for c in claims),
+            [("3.1.1", "MQTT-3.1.2-19"), ("3.1.1", "MQTT-3.1.2-21"), ("3.1.1", "MQTT-3.1.3-11"),
+             ("5.0", "MQTT-3.1.2-17"), ("5.0", "MQTT-3.1.2-19"), ("5.0", "MQTT-3.1.3-12")],
+        )
+        path = self.scratch / crate / "tests/credentials_wire.rs"
+        saved = path.read_text(encoding="utf-8")
+
+        def digests(text):
+            path.write_text(text, encoding="utf-8")
+            index = self.rh.DigestIndex(self.scratch)
+            return [index.witness_digest(c) for c in claims]
+
+        before = digests(saved)
+        self.assertNotIn(None, before)
+        sentence = "/// 64 costly bad CONNECTs, each closed after 100 ms, from many addresses:"
+        self.assertIn(sentence, saved)
+        self.assertEqual(digests(saved.replace(sentence, "/// Sixty-four costly bad CONNECTs, each closed "
+                                                        "after 100 ms, from many addresses:")), before)
+        flood = "fn a_flood_of_costly_connects_does_not_starve_a_good_one() {"
+        self.assertIn(flood, saved)
+        # No record binds that test's own body: it is another test's.
+        self.assertEqual(digests(saved.replace(flood, flood + " let _ = 0;")), before)
+        # One token of a bound test changes the records that bind it, and only them.
+        bound = claims[0]["witness"]["test"]
+        signature = f"fn {bound}() {{"
+        self.assertIn(signature, saved)
+        after = digests(saved.replace(signature, signature + " let _ = 0;", 1))
+        changed = [c["witness"]["test"] for c, a, b in zip(claims, before, after) if a != b]
+        self.assertEqual(changed, [c["witness"]["test"] for c in claims if c["witness"]["test"] == bound])
+
+
+class ReviewMigration(unittest.TestCase):
+    """The ledger that carries reviews from v4 to v5: regenerated from the
+    base and history, it refuses forged old digests, a changed selector, a
+    missing or repeated row and a purported review at or before the base
+    that it does not carry."""
+
+    def setUp(self):
+        import review_hashes  # noqa: PLC0415
+
+        self.rh = review_hashes
+        self.root = Path(tempfile.mkdtemp()) / "repo"
+        self.addCleanup(shutil.rmtree, self.root.parent, ignore_errors=True)
+        (self.root / DEMO_TESTS).mkdir(parents=True)
+        (self.root / "mqttiumd/conformance/mutants").mkdir(parents=True)
+        (self.root / DEMO_TESTS / "w.rs").write_text(V5_BASE, encoding="utf-8")
+        (self.root / DEMO_TESTS / "x.rs").write_text(V5_BASE.replace("target_test", "other_test"),
+                                                     encoding="utf-8")
+        (self.root / "mqttiumd/conformance/mutants/m.mutant").write_text("diff\n", encoding="utf-8")
+        self.claims = [_native_claim(), _native_claim("other_test", f"{DEMO_TESTS}/x.rs")]
+        self.claims[1]["mutant"] = {"diff": "mqttiumd/conformance/mutants/m.mutant"}
+        self.claims[1]["statement"] = "MQTT-1.0.0-2"
+        self.git("init", "-q")
+        self.write_claims("mqttiumd-conformance-claims/2")
+        self.reviewed_at = self.commit("witnesses")
+        # The base: the first claim reviewed under v4 at the commit above.
+        v4 = self.rh.DigestIndex(self.root, scheme="v4")
+        w, m = v4.for_claim(self.claims[0])
+        self.claims[0]["reviewed"] = {"by": "a reader", "at": self.reviewed_at, "witness": w, "mutant": m}
+        self.write_claims("mqttiumd-conformance-claims/2")
+        self.base = self.commit("base")
+        self.saved_base = check.MIGRATION_BASE
+        check.MIGRATION_BASE = self.base
+        self.addCleanup(setattr, check, "MIGRATION_BASE", self.saved_base)
+
+    def git(self, *args) -> str:
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=self.root,
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, message: str) -> str:
+        self.git("add", "-A")
+        self.git("commit", "-qm", message)
+        return self.git("rev-parse", "HEAD")
+
+    def write_claims(self, schema: str) -> None:
+        (self.root / check.CLAIMS).write_text(json.dumps({"schema": schema, "claims": self.claims}, indent=2) + "\n",
+                                              encoding="utf-8")
+
+    def history(self):
+        return check.History(self.root, self.rh)
+
+    def errors(self) -> tuple[list[str], dict | None]:
+        errors: list[str] = []
+        ledger = check.check_migration(self.history(), errors)
+        return errors, ledger
+
+    def migrate(self) -> None:
+        with open(self.root / "out.txt", "w", encoding="utf-8") as quiet:
+            self.assertEqual(check.write_migration(self.root, out=quiet), 0)
+        (self.root / "out.txt").unlink()
+
+    def test_the_migration_carries_a_review_and_regenerates(self):
+        self.migrate()
+        data = json.loads((self.root / check.CLAIMS).read_text(encoding="utf-8"))
+        self.assertEqual(data["schema"], check.CLAIMS_SCHEMA)
+        ledger = json.loads((self.root / check.MIGRATION).read_text(encoding="utf-8"))
+        self.assertEqual(len(ledger["rows"]), 1)
+        row = ledger["rows"][0]
+        reviewed = data["claims"][0]["reviewed"]
+        self.assertEqual((reviewed["by"], reviewed["at"]), ("a reader", self.reviewed_at))
+        self.assertEqual((reviewed["witness"], reviewed["mutant"]), (row["new"]["witness"], row["new"]["mutant"]))
+        self.assertEqual(row["old"]["witness"], self.claims[0]["reviewed"]["witness"])
+        self.assertNotEqual(row["old"]["witness"], row["new"]["witness"])
+        errors, carried = self.errors()
+        self.assertEqual(errors, [])
+        history = self.history()
+        key = tuple(row["claim"])
+        self.assertEqual(check._carried_review_errors(history, carried, key, data["claims"][0], reviewed), [])
+        # Running it again changes nothing.
+        before = (self.root / check.CLAIMS).read_text(encoding="utf-8")
+        self.migrate()
+        self.assertEqual((self.root / check.CLAIMS).read_text(encoding="utf-8"), before)
+
+    def test_a_forged_missing_or_repeated_row_is_refused(self):
+        self.migrate()
+        path = self.root / check.MIGRATION
+        saved = path.read_text(encoding="utf-8")
+        ledger = json.loads(saved)
+        ledger["rows"][0]["old"]["witness"] = "0" * 64
+        path.write_text(json.dumps(ledger), encoding="utf-8")
+        self.assertTrue(any("is not the ledger" in e for e in self.errors()[0]))
+        ledger = json.loads(saved)
+        ledger["rows"].append(ledger["rows"][0])
+        path.write_text(json.dumps(ledger), encoding="utf-8")
+        self.assertTrue(any("is not the ledger" in e for e in self.errors()[0]))
+        ledger["rows"] = []
+        path.write_text(json.dumps(ledger), encoding="utf-8")
+        self.assertTrue(any("is not the ledger" in e for e in self.errors()[0]))
+        path.unlink()
+        self.assertTrue(any("is missing" in e for e in self.errors()[0]))
+
+    def test_forged_stored_digests_at_the_base_abort_the_migration(self):
+        self.claims[0]["reviewed"]["witness"] = "0" * 64
+        self.write_claims("mqttiumd-conformance-claims/2")
+        check.MIGRATION_BASE = self.commit("a forged base")
+        with self.assertRaises(check.Refused) as refused:
+            self.migrate()
+        self.assertTrue(any("are not what v4 computes" in e for e in refused.exception.errors))
+        self.assertFalse((self.root / check.MIGRATION).exists())
+
+    def test_a_witness_edited_between_review_and_base_aborts_the_migration(self):
+        # The stored pair no longer holds at the base: the review was stale there.
+        (self.root / DEMO_TESTS / "w.rs").write_text(V5_BASE.replace("    7\n", "    8\n"), encoding="utf-8")
+        check.MIGRATION_BASE = self.commit("an edit after the review")
+        with self.assertRaises(check.Refused) as refused:
+            self.migrate()
+        self.assertTrue(any("not what v4 computes at " + check.MIGRATION_BASE in e
+                            for e in refused.exception.errors))
+
+    def test_carried_reviews_hold_the_mapped_pair_and_their_selector(self):
+        self.migrate()
+        errors, ledger = self.errors()
+        self.assertEqual(errors, [])
+        history = self.history()
+        data = json.loads((self.root / check.CLAIMS).read_text(encoding="utf-8"))
+        claim = data["claims"][0]
+        key = (claim["version"], claim["statement"], check.claim_witness(claim), claim["assertion"])
+        reviewed = dict(claim["reviewed"])
+        # The old v4 pair, kept under a carried review: refused.
+        old = ledger[key]["old"]
+        forged = {**reviewed, "witness": old["witness"]}
+        self.assertTrue(any("maps it to" in p for p in check._carried_review_errors(history, ledger, key, claim, forged)))
+        # Another reader or another revision: not the carried review.
+        for other in ({**reviewed, "by": "someone else"}, {**reviewed, "at": self.base}):
+            self.assertTrue(any("has no entry" in p for p in check._carried_review_errors(history, ledger, key, claim,
+                                                                                          other)))
+        # A changed selector.
+        changed = copy.deepcopy(claim)
+        changed["witness"]["path"] = "target_test"
+        self.assertTrue(any("selector" in p for p in check._carried_review_errors(history, ledger, key, changed,
+                                                                                  reviewed)))
+        # A purported new review, recorded at or before the base, of a claim the ledger does not carry.
+        second = data["claims"][1]
+        second_key = (second["version"], second["statement"], check.claim_witness(second), second["assertion"])
+        w, m = self.rh.DigestIndex(self.root).for_claim(second)
+        purported = {"by": "a reader", "at": self.reviewed_at, "witness": w, "mutant": m}
+        self.assertTrue(any("has no entry" in p for p in check._carried_review_errors(history, ledger, second_key,
+                                                                                      second, purported)))
+        # A review after the base is a new review: v5 directly, no ledger entry.
+        (self.root / "later.txt").write_text("later\n", encoding="utf-8")
+        later = self.commit("later")
+        self.assertEqual(check._carried_review_errors(self.history(), ledger, second_key, second,
+                                                      {**purported, "at": later}), [])
+
+    def test_a_base_outside_history_carries_nothing(self):
+        self.migrate()
+        check.MIGRATION_BASE = "f" * 40
+        errors, ledger = self.errors()
+        self.assertIsNone(ledger)
+        self.assertTrue(any("not in git history" in e for e in errors))
+        (self.root / check.MIGRATION).unlink()
+        self.assertEqual(self.errors(), ([], None))
 
 
 if __name__ == "__main__":
