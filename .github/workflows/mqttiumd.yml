@@ -253,11 +253,15 @@ jobs:
         with:
           python-version: "3.13"
       - run: java -version
-      - run: python ../tools/formal/run_tlc.py --models-dir "models/${{ matrix.directory }}" --list
+      - env:
+          MODEL_DIRECTORY: ${{ matrix.directory }}
+        run: python ../tools/formal/run_tlc.py --models-dir "models/$MODEL_DIRECTORY" --list
       # The repaired configurations of a sidecar declaring "acceptance": 2
       # run with -coverage 1 and fail on an action that never fires.
       - name: Model-check the directory, with action coverage
-        run: python ../tools/formal/run_tlc.py --models-dir "models/${{ matrix.directory }}"
+        env:
+          MODEL_DIRECTORY: ${{ matrix.directory }}
+        run: python ../tools/formal/run_tlc.py --models-dir "models/$MODEL_DIRECTORY"
 
   # The Loom harnesses of the runtime (ADR 0072), each alone, under a bound
   # of its own; a mutant harness is a should_panic test and judged by
