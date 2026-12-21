@@ -5581,8 +5581,10 @@ fn control_response(
         }
         ControlRequest::Lifecycle(effect, mut permit) => {
             #[cfg(feature = "test-hooks")]
-            if matches!(effect.effect(), Effect::ResolveAndFence { .. }) {
-                hold_lifecycle_resolve(hooks);
+            match effect.effect() {
+                Effect::ResolveAndFence { .. } => hold_lifecycle(hooks, "lifecycle-resolve"),
+                Effect::Persist { .. } => hold_lifecycle(hooks, "lifecycle-persist"),
+                _ => {}
             }
             #[cfg(feature = "test-hooks")]
             let failed = fail_lifecycle_medium(store, hooks, effect.effect());
@@ -5801,19 +5803,20 @@ impl Drop for ResolveCreditRelease<'_> {
     }
 }
 
-/// A test run can hold the worker before each lifecycle `ResolveAndFence`:
-/// while `hold-lifecycle-resolve` exists the worker marks
-/// `held-lifecycle-resolve` and waits for a `release-lifecycle-resolve` token,
-/// which it consumes.
+/// A test run can hold the worker before a lifecycle request of `point`
+/// (`lifecycle-resolve`: a resolution, `lifecycle-persist`: a persisted
+/// command such as an open): while `hold-<point>` exists the worker marks
+/// `held-<point>` and waits for a `release-<point>` token, which it
+/// consumes.
 #[cfg(feature = "test-hooks")]
-fn hold_lifecycle_resolve(hooks: &Hooks) {
+fn hold_lifecycle(hooks: &Hooks, point: &str) {
     let Some(directory) = hooks.directory.as_ref() else {
         return;
     };
-    let held = directory.join("held-lifecycle-resolve");
-    while directory.join("hold-lifecycle-resolve").exists() {
+    let held = directory.join(format!("held-{point}"));
+    while directory.join(format!("hold-{point}")).exists() {
         let _ = std::fs::write(&held, b"");
-        if consume_file(&directory.join("release-lifecycle-resolve")) {
+        if consume_file(&directory.join(format!("release-{point}"))) {
             break;
         }
         thread::sleep(Duration::from_millis(1));

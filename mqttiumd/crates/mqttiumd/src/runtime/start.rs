@@ -1957,6 +1957,27 @@ pub(super) fn owner_step_end(
     OwnerStepEnd::Again
 }
 
+/// Tests: while `<hooks>/hold-pass` exists, the owner parks before it
+/// reads the clock of its next pass and marks `held-pass` (a minute at
+/// most), so that a test can let a deadline pass while answers queue.
+#[cfg(feature = "test-hooks")]
+fn hold_pass(hooks: &Hooks) {
+    let Some(directory) = hooks.directory.as_ref() else {
+        return;
+    };
+    let hold = directory.join("hold-pass");
+    if !hold.exists() {
+        return;
+    }
+    let held = directory.join("held-pass");
+    let end = Instant::now() + Duration::from_secs(60);
+    while hold.exists() && Instant::now() < end {
+        let _ = std::fs::write(&held, b"");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let _ = std::fs::remove_file(&held);
+}
+
 /// The single-owner loop (`--io-threads 0`): ONE pass per wake-up.
 ///
 /// `epoll_wait` (blocking, with the coordinator's own timeout, or none
@@ -1985,6 +2006,8 @@ fn serve_single_owner(
                 seam(&acceptors[0], acceptors[0].address);
             }
         });
+        #[cfg(feature = "test-hooks")]
+        hold_pass(&runtime.hooks);
         let now = owner_poll(runtime, leftover, deferred)?;
         let accepts_drained = match accept_some(runtime, acceptors, cancel)? {
             Some(drained) => drained,
@@ -2613,6 +2636,8 @@ pub(super) fn run_inner_with(
                 // One clock reading serves the pass and its interval checks
                 // (the counters summary included): each is at most one pass
                 // late.
+                #[cfg(feature = "test-hooks")]
+                hold_pass(&runtime.hooks);
                 let now = Instant::now();
                 runtime.turn_at(now)?;
                 let idle = runtime.progress == before;
