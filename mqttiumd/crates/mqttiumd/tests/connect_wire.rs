@@ -34,6 +34,19 @@ struct Broker {
 
 impl Broker {
     fn start() -> Self {
+        Self::start_with(false, &[])
+    }
+
+    /// A broker whose CONNECT budget is the setting's maximum (60 s), with
+    /// the arguments `extra`, for a set-up that opens many durable sessions,
+    /// each behind a commit: under the default budget (3 s) a stall of the
+    /// disk would refuse its CONNECTs busy. For tests that do not time the
+    /// CONNECT deadline.
+    fn start_patient(extra: &[&str]) -> Self {
+        Self::start_with(true, extra)
+    }
+
+    fn start_with(patient: bool, extra: &[&str]) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "mqttiumd-connect-wire-{}-{}",
             std::process::id(),
@@ -49,6 +62,12 @@ impl Broker {
             "--events",
             dir.join("events.jsonl").to_str().unwrap(),
         ]);
+        if patient {
+            let budget = dir.join("budget.conf");
+            std::fs::write(&budget, "mqttiumd_connect_timeout 60\n").expect("budget.conf");
+            command.args(["-c", budget.to_str().unwrap()]);
+        }
+        command.args(extra);
         let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -185,7 +204,7 @@ impl Client {
 
     /// The deadline of a refused exchange: `REFUSAL_BUDGET` after the
     /// connection's start, well before the broker's CONNECT deadline (3 s
-    /// by default, 60 s for the brokers that fill the Will table), which
+    /// by default, 60 s for the brokers of `Broker::start_patient`), which
     /// closes an unconnected peer whatever its refusal did.
     fn deadline(&self) -> Deadline {
         Deadline(self.started + REFUSAL_BUDGET)
@@ -355,8 +374,8 @@ fn is_success(read: &Read1) -> bool {
 
 /// The time from before the TCP connect within which a refused CONNECT
 /// must have been answered and the connection closed: at most half the
-/// broker's CONNECT deadline (3 s by default, 60 s for the brokers that
-/// fill the Will table), which closes an unconnected peer whatever its
+/// broker's CONNECT deadline (3 s by default, 60 s for the brokers of
+/// `Broker::start_patient`), which closes an unconnected peer whatever its
 /// refusal did, so that only a refusal-driven close can meet it.
 const REFUSAL_BUDGET: Duration = Duration::from_millis(1500);
 
@@ -779,51 +798,11 @@ fn client_ids_of_1_to_23_allowed_characters_are_accepted() {
 #[test]
 fn a_refusing_connack_is_followed_by_the_close() {
     /// A broker whose connection limit admits the Will table's bound of
-    /// connections and more (1,100), whatever the build's default, and
-    /// whose CONNECT budget is the setting's maximum (60 s): filling the
-    /// table opens 1,024 durable sessions, each behind a commit, and a
-    /// stall of the disk under the default budget (3 s) would refuse the
-    /// set-up's CONNECTs busy before the table is full.
+    /// connections and more (1,100), whatever the build's default, under
+    /// the longest CONNECT budget (`Broker::start_patient`): filling the
+    /// table opens 1,024 durable sessions.
     fn broker_for_wills() -> Broker {
-        let dir = std::env::temp_dir().join(format!(
-            "mqttiumd-connect-wire-wills-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let budget = dir.join("budget.conf");
-        std::fs::write(&budget, "mqttiumd_connect_timeout 60\n").expect("budget.conf");
-        let mut command = broker_command(env!("CARGO_BIN_EXE_mqttiumd"));
-        command.args([
-            "--db",
-            dir.join("store.sqlite").to_str().unwrap(),
-            "--listen",
-            "127.0.0.1:0",
-            "--events",
-            dir.join("events.jsonl").to_str().unwrap(),
-            "--max-connections",
-            "1100",
-            "-c",
-            budget.to_str().unwrap(),
-        ]);
-        let mut child = command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("spawn mqttiumd");
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().expect("stdout"))
-            .read_line(&mut line)
-            .expect("read readiness");
-        let addr = line
-            .strip_prefix("mqttiumd ready ")
-            .unwrap_or_else(|| panic!("unexpected ready line: {line:?}"))
-            .split_whitespace()
-            .next()
-            .unwrap()
-            .parse()
-            .unwrap();
-        Broker { child, addr, dir }
+        Broker::start_patient(&["--max-connections", "1100"])
     }
 
     /// Fills the broker's table of Will intents to its bound (1,024) with
@@ -1770,7 +1749,7 @@ fn refusal_at_session_open() -> Read1 {
     // Concurrent connections, so that the store commits several sessions
     // at once; within the connection limit of a `test-hooks` build (16).
     const MAKERS: usize = 8;
-    let broker = Broker::start();
+    let broker = Broker::start_patient(&[]);
     let addr = broker.addr;
     std::thread::scope(|scope| {
         for maker in 0..MAKERS {
@@ -1834,51 +1813,11 @@ fn a_refusal_connack_has_session_present_0() {
         refused.read()
     };
     /// A broker whose connection limit admits the Will table's bound of
-    /// connections and more (1,100), whatever the build's default, and
-    /// whose CONNECT budget is the setting's maximum (60 s): filling the
-    /// table opens 1,024 durable sessions, each behind a commit, and a
-    /// stall of the disk under the default budget (3 s) would refuse the
-    /// set-up's CONNECTs busy before the table is full.
+    /// connections and more (1,100), whatever the build's default, under
+    /// the longest CONNECT budget (`Broker::start_patient`): filling the
+    /// table opens 1,024 durable sessions.
     fn broker_for_wills() -> Broker {
-        let dir = std::env::temp_dir().join(format!(
-            "mqttiumd-connect-wire-wills-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let budget = dir.join("budget.conf");
-        std::fs::write(&budget, "mqttiumd_connect_timeout 60\n").expect("budget.conf");
-        let mut command = broker_command(env!("CARGO_BIN_EXE_mqttiumd"));
-        command.args([
-            "--db",
-            dir.join("store.sqlite").to_str().unwrap(),
-            "--listen",
-            "127.0.0.1:0",
-            "--events",
-            dir.join("events.jsonl").to_str().unwrap(),
-            "--max-connections",
-            "1100",
-            "-c",
-            budget.to_str().unwrap(),
-        ]);
-        let mut child = command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("spawn mqttiumd");
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().expect("stdout"))
-            .read_line(&mut line)
-            .expect("read readiness");
-        let addr = line
-            .strip_prefix("mqttiumd ready ")
-            .unwrap_or_else(|| panic!("unexpected ready line: {line:?}"))
-            .split_whitespace()
-            .next()
-            .unwrap()
-            .parse()
-            .unwrap();
-        Broker { child, addr, dir }
+        Broker::start_patient(&["--max-connections", "1100"])
     }
 
     /// Fills the broker's table of Will intents to its bound (1,024) with
