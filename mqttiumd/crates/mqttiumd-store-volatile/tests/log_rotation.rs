@@ -431,6 +431,14 @@ impl Run {
     /// reaches the cap of `.mlog.next`, before its frame, and a failure
     /// there refuses that frame. A step refused for any other reason fails.
     fn step_until_reached(&mut self, until: impl Fn(&Self) -> bool) {
+        let _ = self.step_until_reached_answered(until);
+    }
+
+    /// `step_until_reached`, returning what the last step was answered: a
+    /// scenario whose refusal has a cause of its own to show checks that
+    /// cause, since a wait counted at the cap is no proof that the frame
+    /// was refused for it.
+    fn step_until_reached_answered(&mut self, until: impl Fn(&Self) -> bool) -> Result<bool, ()> {
         for _ in 0..64 {
             let before = self.world.store.checkpoint_stats();
             let committed = self.step();
@@ -444,7 +452,7 @@ impl Run {
                     "step {}: refused below the cap {after:?}",
                     self.sequence
                 );
-                return;
+                return committed;
             }
             assert_eq!(
                 committed,
@@ -1165,19 +1173,56 @@ fn a_promotion_reported_done_is_verified_by_the_identity_of_the_file() {
     let mut run = Run::new("promoted-elsewhere", &script);
     script.lock().unwrap().replace_at = vec![(StorePoint::PromotedRenamed, run.wal())];
     // A promotion made at the cap refuses the frame that reached it: the
-    // repair it leaves due comes before any frame.
-    run.step_until_reached(|_| {
+    // repair it leaves due comes before any frame. A promotion made after
+    // a committed write is repaired by that write.
+    let reached = run.step_until_reached_answered(|_| {
         script
             .lock()
             .unwrap()
             .seen
             .contains(&StorePoint::PromotedRenamed)
     });
+    let repaired_since = |script: &Arc<Mutex<Script>>, from: usize| {
+        script.lock().unwrap().seen[from..].contains(&StorePoint::FreshLogRenamed)
+    };
+    let promoted = script
+        .lock()
+        .unwrap()
+        .seen
+        .iter()
+        .rposition(|p| *p == StorePoint::PromotedRenamed)
+        .expect("promoted");
     script.lock().unwrap().replace_at.clear();
-    // One write, before any later rotation would check the name again.
+    if reached == Ok(false) {
+        assert!(
+            !repaired_since(&script, promoted),
+            "a frame refused at the promotion is refused for the repair still due"
+        );
+        assert!(
+            !run.world.store.refused_at_cap() && !run.world.store.is_stalled(),
+            "a repair due is neither a temporary refusal nor a stall"
+        );
+    } else {
+        assert!(
+            repaired_since(&script, promoted),
+            "the write that promoted repairs"
+        );
+    }
+    // One write, before any later rotation would check the name again:
+    // the repair still due, if any, is made first, then its frame.
     let rotations = run.world.store.checkpoint_stats().rotations;
+    let from = script.lock().unwrap().seen.len();
     assert_eq!(run.step(), Ok(true));
     assert_eq!(run.world.store.checkpoint_stats().rotations, rotations);
+    if reached == Ok(false) {
+        let seen = script.lock().unwrap().seen[from..].to_vec();
+        let repair = seen.iter().position(|p| *p == StorePoint::FreshLogRenamed);
+        let frame = seen.iter().position(|p| *p == StorePoint::FrameSynced);
+        assert!(
+            matches!((repair, frame), (Some(r), Some(f)) if r < f),
+            "the repair before the frame: {seen:?}"
+        );
+    }
     let expected = run.world.store.snapshot().unwrap();
     let Run {
         dir, path, world, ..
@@ -3040,6 +3085,13 @@ fn a_failure_run_ends_with_a_rotation_ended_by_its_repair() {
         assert_eq!(run.step(), Ok(true));
     }
     assert!(!run.next().exists(), "the rotation ended");
+    // The rotation, ended by its repair, ended the run of failures: its
+    // end is reported, once.
+    assert!(
+        run.world.store.take_recovery_notice(),
+        "the end of the failure run is reported"
+    );
+    assert!(!run.world.store.take_recovery_notice(), "once");
     run.worker_first = false;
     let (gate, open) = closed_gate();
     run.world.store.set_image_gate(Some(gate));
@@ -3049,6 +3101,19 @@ fn a_failure_run_ends_with_a_rotation_ended_by_its_repair() {
     assert!(
         run.world.store.refused_at_cap(),
         "a write at the cap while the worker writes is taken for a failure"
+    );
+    // No longer behind a failure: a stall of its own, reported, and no
+    // refusal of a failure run.
+    assert!(
+        run.world.store.take_checkpoint_stall_notice(),
+        "a new stall, not one behind the ended failure run"
+    );
+    assert_eq!(
+        run.world
+            .store
+            .take_refusal_notice(std::time::Instant::now()),
+        None,
+        "no refusal of the ended failure run is reported"
     );
     drop(open);
 }
