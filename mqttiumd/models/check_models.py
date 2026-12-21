@@ -37,6 +37,21 @@ when:
   removed, and does not show that the member belongs to that type, nor that
   the code does what the row says.
 
+* a ``proved_by`` link of a sidecar does not match the reviewed pin of the
+  proof it names (``proofs/pins/<result_manifest>.json``, read by the shared
+  proof runner's own code): an entry lacks one of ``action``, ``model_rev``,
+  ``config``, ``crate``, ``harness``, ``bound``, ``result_manifest``, or names
+  a pin, crate or harness that does not exist (missing); its ``model_rev`` is
+  not the digest of the module, the configuration and the modules it
+  extends (stale); its action is not one of ``Next``, or not the pin's
+  (wrong action); its configuration is not a passing one of the sidecar, or
+  not the pin's (wrong configuration); its bound is not the pin's (wrong
+  bound); a pinned input of the proof changed since the pin was recorded,
+  a reached Rust file for example (transitive change); a pin links a
+  harness to the model and the sidecar does not name it (missing). The
+  verdict of the harness belongs to the proof run: ``proofs/run_proofs.py
+  collect`` checks it against the generated result manifest;
+
 * a sidecar that declares ``"acceptance": 2`` breaks one of the acceptance
   rules below; a module whose sidecar does not declare it is legacy, and is
   then listed in ``acceptance-legacy.txt``.
@@ -152,6 +167,16 @@ assert _SPEC is not None and _SPEC.loader is not None
 run_tlc = importlib.util.module_from_spec(_SPEC)
 sys.modules["run_tlc"] = run_tlc
 _SPEC.loader.exec_module(run_tlc)
+
+_PROOFS_SPEC = importlib.util.spec_from_file_location(
+    "run_proofs", MODELS.parent / "proofs" / "run_proofs.py"
+)
+assert _PROOFS_SPEC is not None and _PROOFS_SPEC.loader is not None
+run_proofs = importlib.util.module_from_spec(_PROOFS_SPEC)
+sys.modules["run_proofs"] = run_proofs
+_PROOFS_SPEC.loader.exec_module(run_proofs)
+
+PROVED_BY_KEYS = ("action", "model_rev", "config", "crate", "harness", "bound", "result_manifest")
 
 STATUSES = frozenset({"specification", "refinement"})
 MODEL_SUFFIXES = frozenset({".tla", ".cfg", ".json"})
@@ -400,6 +425,7 @@ def check_sidecar(sidecar: dict[str, object]) -> list[str]:
     for missing in sorted(str(item) for item in violated - satisfied):
         defects.append(f"{name}: no configuration must satisfy the property {missing}")
     defects.extend(check_correspondence(path.parent, module_text))
+    defects.extend(check_proved_by(name, sidecar, path.parent, module_text))
     if sidecar.get("acceptance") == 2:
         defects.extend(check_acceptance(name, sidecar, path.parent, module_text))
     return defects
@@ -458,6 +484,94 @@ def check_replays(name: str, sidecar: dict[str, object], tests: list[str]) -> li
         text = path.read_text(encoding="utf-8") if path.is_file() else ""
         if not re.search(rf"^\s*(?:pub\s+)?fn\s+{re.escape(test)}\s*\(", text, re.MULTILINE):
             defects.append(f"{name}: replay {test} is not a test of {file}")
+    return defects
+
+
+# --- Proof links ------------------------------------------------------------
+
+
+def _pins(product: Path) -> dict[str, dict[str, object] | str]:
+    """Every reviewed pin of the proofs, or why it cannot be read."""
+    found: dict[str, dict[str, object] | str] = {}
+    for target in run_proofs.targets(product):
+        try:
+            found[target] = run_proofs.load_pin(target, product)
+        except run_proofs.Refusal as refusal:
+            found[target] = str(refusal)
+    return found
+
+
+def check_proved_by(
+    name: str, sidecar: dict[str, object], directory: Path, module_text: str
+) -> list[str]:
+    """Each ``proved_by`` link against the pin of its proof, and each link of
+    a pin to this model against the sidecar."""
+    product = directory.parent.parent
+    key = f"{directory.name}/{name}"
+    links = sidecar.get("proved_by", [])
+    if not isinstance(links, list) or not all(isinstance(link, dict) for link in links):
+        return [f"{name}: 'proved_by' is a list of links"]
+    pins = _pins(product)
+    passing = {str(e["config"]) for e in sidecar["configs"] if e.get("expect") == "pass"}  # type: ignore[union-attr]
+    actions = actions_of(module_text)
+    defects: list[str] = []
+    named: set[tuple[str, str, str]] = set()
+    for link in links:
+        absent = [k for k in PROVED_BY_KEYS if not isinstance(link.get(k), str) or not link[k]]
+        unknown = sorted(set(link) - set(PROVED_BY_KEYS))
+        if absent or unknown:
+            defects.append(f"{name}: proved_by {link.get('harness')}: missing {absent}, unknown {unknown}")
+            continue
+        where = f"{name}: proved_by {link['action']} by {link['harness']}"
+        named.add((str(link["result_manifest"]), str(link["harness"]), str(link["action"])))
+        pin = pins.get(str(link["result_manifest"]))
+        if pin is None:
+            defects.append(f"{where}: missing: no pin proofs/pins/{link['result_manifest']}.json")
+            continue
+        if isinstance(pin, str):
+            defects.append(f"{where}: the pin is refused: {pin}")
+            continue
+        if pin["package"] != link["crate"]:
+            defects.append(f"{where}: missing: crate {link['crate']} is not the pin's {pin['package']}")
+        harnesses = [h["name"] for h in pin["harnesses"]]  # type: ignore[union-attr]
+        if link["harness"] not in harnesses:
+            defects.append(f"{where}: missing: no harness {link['harness']} in the pin")
+            continue
+        if link["action"] not in actions:
+            defects.append(f"{where}: wrong action: {link['action']} is not an action of Next")
+        if link["config"] not in passing:
+            defects.append(f"{where}: wrong config: {link['config']} is not a passing configuration")
+        current = run_proofs.model_rev(directory, name, str(link["config"]))
+        if link["model_rev"] != current:
+            defects.append(f"{where}: stale: model_rev {link['model_rev'][:12]}, the model is now {current[:12]}")
+        pinned = [m for m in pin.get("models", []) if m["model"] == key and m["harness"] == link["harness"]]  # type: ignore[union-attr]
+        if not pinned:
+            defects.append(f"{where}: missing: the pin links no model action to {link['harness']}")
+            continue
+        model = pinned[0]
+        if model["action"] != link["action"]:
+            defects.append(f"{where}: wrong action: the pin proves {model['action']}")
+        if model["config"] != link["config"]:
+            defects.append(f"{where}: wrong config: the pin proves {model['config']}")
+        if model["bound"] != link["bound"]:
+            defects.append(f"{where}: wrong bound: the pin's bound is {model['bound']!r}")
+        if model["model_rev"] != current:
+            defects.append(f"{where}: stale: the pin was recorded on model {model['model_rev'][:12]}")
+        changed = run_proofs.input_differences(pin, product)
+        if changed:
+            defects.append(
+                f"{where}: transitive change: inputs of the proof differ from its pin: "
+                + "; ".join(changed)
+            )
+    for target, pin in sorted(pins.items()):
+        if isinstance(pin, str):
+            continue
+        for model in pin.get("models", []):  # type: ignore[union-attr]
+            if model["model"] == key and (target, model["harness"], model["action"]) not in named:
+                defects.append(
+                    f"{name}: missing: pin {target} proves {model['action']} by "
+                    f"{model['harness']}, and no proved_by names it"
+                )
     return defects
 
 

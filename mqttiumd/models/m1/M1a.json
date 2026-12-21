@@ -4,6 +4,11 @@
   "summary": "Admission of an inbound QoS 2 publication and authorisation of PUBREC: one admission per exchange, both obligations or none, an answer only on known commit, across a lost result, an unknown outcome and one crash. A specification of one owner and one store, the shape of the default single-owner runtime; an admission that also carries delivery claims, and with --delivery-shards K >= 1 their reservation with the delivery shards, are outside it.",
   "issues": [647],
   "tests": [],
+  "proved_by": [
+    {"action": "Submit", "model_rev": "82eddd23f100617725962c38c0d99f09f2fcc0454a9d643cb4bc46b6feec9b81", "config": "M1a-safety.cfg", "crate": "mqttiumd-proof-command", "harness": "m1a_submit_refines", "bound": "phases with a counterpart in M1a (6 of 7; ReceiptClosed has none), event Submit; one step; Mutation = none; vKnow only", "result_manifest": "command"},
+    {"action": "DeliverResult", "model_rev": "82eddd23f100617725962c38c0d99f09f2fcc0454a9d643cb4bc46b6feec9b81", "config": "M1a-safety.cfg", "crate": "mqttiumd-proof-command", "harness": "m1a_deliver_result_refines", "bound": "phases with a counterpart in M1a (6 of 7; ReceiptClosed has none) times the results Committed, RejectedCertain, PendingOrUnknown (Mismatch has no class, Retired no result of the model); one step; Mutation = none; vKnow and vFault only", "result_manifest": "command"},
+    {"action": "Timeout", "model_rev": "82eddd23f100617725962c38c0d99f09f2fcc0454a9d643cb4bc46b6feec9b81", "config": "M1a-safety.cfg", "crate": "mqttiumd-proof-command", "harness": "m1a_timeout_refines", "bound": "phases with a counterpart in M1a (6 of 7; ReceiptClosed has none), event ResultTimeout; one step; Mutation = none; vKnow only, the guard's vDeadline is the owner's", "result_manifest": "command"}
+  ],
   "configs": [
     {"config": "M1a-safety.cfg", "expect": "pass", "invariants": ["TypeOK", "OneAdmissionPerExchange", "AtomicObligations", "AnswerOnKnowledge", "OneRecipePerIdentity", "FenceForbidsExecution", "AccountsMatch", "KnowledgeSound", "TerminalKnowledgeStable", "DelayedCommandKept"]},
     {"config": "M1a-reach-commit.cfg", "expect": "violation", "invariant": "NoCommit"},

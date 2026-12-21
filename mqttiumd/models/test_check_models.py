@@ -40,11 +40,26 @@ def run_with_output(change: Callable[[Path], None]) -> tuple[int, str, str]:
     with tempfile.TemporaryDirectory() as scratch:
         root = Path(scratch) / "models"
         shutil.copytree(HERE, root, ignore=shutil.ignore_patterns("__pycache__"))
+        copy_proof_inputs(Path(scratch))
         change(root)
         defects, report = io.StringIO(), io.StringIO()
         with contextlib.redirect_stderr(defects), contextlib.redirect_stdout(report):
             code = check_models.main(root)
         return code, defects.getvalue(), report.getvalue()
+
+
+def copy_proof_inputs(scratch: Path) -> None:
+    """The pins of the proofs and every input they record, beside the copy
+    of the models: the ``proved_by`` links are checked against them."""
+    product = HERE.parent
+    for pin in sorted((product / "proofs" / "pins").glob("*.json")):
+        names = [f"proofs/pins/{pin.name}", *json.loads(pin.read_text(encoding="utf-8"))["inputs"]]
+        for name in names:
+            if name.startswith("models/"):
+                continue
+            target = scratch / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(product / name, target)
 
 
 def edit(name: str, old: str, new: str) -> Callable[[Path], None]:
@@ -87,6 +102,81 @@ class CheckModels(unittest.TestCase):
 
     def test_the_tree_as_it_is_is_consistent(self) -> None:
         self.assertEqual(run_on(lambda root: None), (0, ""))
+
+    # A proof link against the reviewed pin of its proof: the six refusals.
+    def test_a_stale_proof_link_is_refused(self) -> None:
+        self.refused(
+            edit("M1a.tla", "(* M1a: admission of", "(* M1a: the admission of"),
+            "M1a: proved_by Submit by m1a_submit_refines: stale: model_rev",
+        )
+
+    def test_a_missing_proof_link_is_refused(self) -> None:
+        def no_harness(data: dict) -> None:
+            del data["proved_by"][0]["harness"]
+
+        self.refused(sidecar("M1a.json", no_harness), "missing ['harness']")
+        self.refused(
+            sidecar("M1a.json", lambda data: data["proved_by"].pop(0)),
+            "M1a: missing: pin command proves Submit by m1a_submit_refines, "
+            "and no proved_by names it",
+        )
+
+        def no_pin(data: dict) -> None:
+            data["proved_by"][1]["result_manifest"] = "nothing"
+
+        self.refused(sidecar("M1a.json", no_pin), "missing: no pin proofs/pins/nothing.json")
+
+    def test_a_proof_link_to_the_wrong_action_is_refused(self) -> None:
+        def other(data: dict) -> None:
+            data["proved_by"][0]["action"] = "Timeout"
+
+        self.refused(
+            sidecar("M1a.json", other),
+            "proved_by Timeout by m1a_submit_refines: wrong action: the pin proves Submit",
+        )
+
+        def unknown(data: dict) -> None:
+            data["proved_by"][0]["action"] = "Frobnicate"
+
+        self.refused(sidecar("M1a.json", unknown), "Frobnicate is not an action of Next")
+
+    def test_a_proof_link_to_the_wrong_config_is_refused(self) -> None:
+        def other(data: dict) -> None:
+            data["proved_by"][2]["config"] = "M1a-mut-unknown-as-rejection.cfg"
+
+        self.refused(
+            sidecar("M1a.json", other),
+            "wrong config: M1a-mut-unknown-as-rejection.cfg is not a passing configuration",
+        )
+
+        def passing(data: dict) -> None:
+            data["proved_by"][2]["config"] = "M1a-live-path.cfg"
+            data["proved_by"][2]["model_rev"] = check_models.run_proofs.model_rev(
+                HERE / "m1", "M1a", "M1a-live-path.cfg"
+            )
+
+        self.refused(sidecar("M1a.json", passing), "wrong config: the pin proves M1a-safety.cfg")
+
+    def test_a_proof_link_with_the_wrong_bound_is_refused(self) -> None:
+        def other(data: dict) -> None:
+            data["proved_by"][1]["bound"] = "every phase and every result"
+
+        self.refused(
+            sidecar("M1a.json", other),
+            "proved_by DeliverResult by m1a_deliver_result_refines: wrong bound",
+        )
+
+    def test_a_transitive_change_under_a_proof_link_is_refused(self) -> None:
+        def change(root: Path) -> None:
+            path = root.parent / "crates/mqttiumd-core/src/command.rs"
+            text = path.read_text(encoding="utf-8")
+            path.write_text(text.replace("/// Where a command stands.", "/// Where it stands."))
+
+        self.refused(
+            change,
+            "transitive change: inputs of the proof differ from its pin: "
+            "crates/mqttiumd-core/src/command.rs: digest",
+        )
 
     # One temporal property per configuration, however it is spelled: TLC
     # does not say which property a temporal violation belongs to.

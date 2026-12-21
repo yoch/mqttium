@@ -498,26 +498,36 @@ side. The last column names the deterministic test that replays the action
 on the real core, or the lot that owes it: no replay exists yet, and the
 sidecar lists no test until one does.
 
+Three actions, `Submit`, `DeliverResult` and `Timeout`, are also linked
+under `proved_by` in `M1a.json` to harnesses of `proofs/command`: bounded
+model checking (Kani) of the production `CommandPhase::on` shows, for every
+phase with a counterpart in the model, that the function refines each
+action on the knowledge of one identity (`vKnow`, and `vFault` for a
+contradiction) in one step under `M1a-safety.cfg`. The deadlines, the
+history and the transport of the model are the owner's and are not proved
+there; `models/check_models.py` refuses a link that no longer matches the
+reviewed pin `proofs/pins/command.json`.
+
 | Model action | Registry rule | Scenario step | Replay |
 | - | - | - | - |
 | `ClientPublish` | — | `ClientPublish` (P1-02; P1-02b step 1) | Not replayed yet; L4 |
 | `Receive`, slot `Absent` | `inbound_qos2.absent.publish.admit` (first half) | Driven by `DriveUntil` | Not replayed yet; L4 |
 | `Prepare` | `inbound_qos2.absent.publish.admit` (second half) | Driven | Not replayed yet; L4 |
 | `Prepare` disabled, no identity left | No rule: `inbound_qos2.absent.publish.defer` covers a lack of effect capacity, not an exhausted identity counter | — | Not replayed yet; L4, after a rule exists (L1 and L3) |
-| `Submit` | `command.prepared.submit`; `ArmDeadline` after `Persist` (record 0001) | Driven; P1-02b step 1 | Not replayed yet; L4 |
+| `Submit` | `command.prepared.submit`; `ArmDeadline` after `Persist` (record 0001) | Driven; P1-02b step 1 | Not replayed yet; L4. The step of `CommandPhase::on` on `vKnow` is proved by `m1a_submit_refines` (`proved_by` in `M1a.json`) |
 | `Represent` | `command.indeterminate.replay.same` (and `command.submitted.replay.same`); a changed recipe is `command.*.replay.mismatch`, a fault, which is what `M1a-mut-recipe-change.cfg` violates | — | Not replayed yet; L4 |
 | `HoldCommand` | — | Fault action `hold_command` at `store.command.transit` (QABS-A, B, C; P1-02b step 2, record 0015) | Not replayed yet; L4 |
 | `ReleaseCommand` | — | Step `ReleaseHeldCommand` (record 0015; P1-02b step 4) | Not replayed yet; L4 |
 | `ApplyCommand`, commit | Store side; not a registry rule | Checkpoint `after_commit_before_crash` | Not replayed yet; L4 (L7 on SQLite) |
 | `ApplyCommand` on a fenced identity; `RejectCommand` | Store side | QABS-B | Not replayed yet; L4 |
 | `LoseResult` | — | Fault `lost_admission_result`: `drop_result` at `store.result.ready` | Not replayed yet; L4 |
-| `DeliverResult`, committed | `command.submitted.result.committed`, `command.indeterminate.result.committed` | Driven | Not replayed yet; L4 |
-| `DeliverResult`, rejected | `command.submitted.result.rejected`, `command.indeterminate.result.rejected` | QABS-B | Not replayed yet; L4 |
-| `DeliverResult`, unknown | `command.submitted.result.unknown`, `command.indeterminate.result.unknown` | P1-02b step 3 | Not replayed yet; L4 |
-| `DeliverResult`, late unknown | `command.committed.result.unknown`, `command.rejected.result.unknown`, `inbound_qos2.await_pubrel.late_unknown.ignore` | P1-02b step 6 | Not replayed yet; L4 |
-| `DeliverResult`, repeated commit | `command.committed.result.duplicate` | — | Not replayed yet; L4 |
-| `DeliverResult`, contradiction | `command.committed.result.contradiction`, `command.rejected.result.contradiction` | — | Not replayed yet; L4 |
-| `Timeout` | `command.submitted.timeout`; the second deadline, while the outcome is unknown, `command.indeterminate.timeout`; a deadline after a terminal result is ignored, `command.committed.timeout.stale`, `command.rejected.timeout.stale` | Step `FireDeadline` (record 0015; P1-02b steps 3 and 5) | Not replayed yet; L4 |
+| `DeliverResult`, committed | `command.submitted.result.committed`, `command.indeterminate.result.committed` | Driven | Not replayed yet; L4. The step of `CommandPhase::on` on `vKnow` is proved by `m1a_deliver_result_refines` (`proved_by` in `M1a.json`) |
+| `DeliverResult`, rejected | `command.submitted.result.rejected`, `command.indeterminate.result.rejected` | QABS-B | Not replayed yet; L4. The step of `CommandPhase::on` on `vKnow` is proved by `m1a_deliver_result_refines` (`proved_by` in `M1a.json`) |
+| `DeliverResult`, unknown | `command.submitted.result.unknown`, `command.indeterminate.result.unknown` | P1-02b step 3 | Not replayed yet; L4. The step of `CommandPhase::on` on `vKnow` is proved by `m1a_deliver_result_refines` (`proved_by` in `M1a.json`) |
+| `DeliverResult`, late unknown | `command.committed.result.unknown`, `command.rejected.result.unknown`, `inbound_qos2.await_pubrel.late_unknown.ignore` | P1-02b step 6 | Not replayed yet; L4. The step of `CommandPhase::on` on `vKnow` is proved by `m1a_deliver_result_refines` (`proved_by` in `M1a.json`) |
+| `DeliverResult`, repeated commit | `command.committed.result.duplicate` | — | Not replayed yet; L4. The step of `CommandPhase::on` on `vKnow` is proved by `m1a_deliver_result_refines` (`proved_by` in `M1a.json`) |
+| `DeliverResult`, contradiction | `command.committed.result.contradiction`, `command.rejected.result.contradiction` | — | Not replayed yet; L4. The step of `CommandPhase::on` on `vKnow` is proved by `m1a_deliver_result_refines` (`proved_by` in `M1a.json`) |
+| `Timeout` | `command.submitted.timeout`; the second deadline, while the outcome is unknown, `command.indeterminate.timeout`; a deadline after a terminal result is ignored, `command.committed.timeout.stale`, `command.rejected.timeout.stale` | Step `FireDeadline` (record 0015; P1-02b steps 3 and 5) | Not replayed yet; L4. The step of `CommandPhase::on` on `vKnow` is proved by `m1a_timeout_refines` (`proved_by` in `M1a.json`) |
 | `Resolve` | Store side: `ResolveAndFence`; its refused fence is the injection `refuse_fence` at `store.fence.transit` (record 0015) | P1-02b steps 3 and 5; QABS-A, B, C | Not replayed yet; L4 |
 | `Authorize` | `inbound_qos2.admission_pending.committed.authorize` | `DriveUntil PeerPacketObserved PUBREC` | Not replayed yet; L4 |
 | `Refuse` | `inbound_qos2.admission_pending.rejected.refuse`. **Differs**: the rule's next state is `Absent`; the model keeps a volatile `Refused` slot and answers a replay with the refusal again. See "Disagreements with the registry" below | QABS-B | Not replayed yet; L4 |
