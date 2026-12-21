@@ -366,6 +366,7 @@ fn with_runtime_at(
             max_sessions: nz(max_sessions),
             max_routes: nz(128),
             max_exchanges: nz(max_exchanges),
+            max_deliveries: nz(max_exchanges),
             session_qos2_exchanges: nz(crate::receiving::MAXIMUM as u32),
             account: AccountId::new(1),
             payload_bytes: PayloadBytes::new(
@@ -11696,6 +11697,7 @@ fn direct_runtime<'a>(
             max_sessions: nz(128),
             max_routes: nz(128),
             max_exchanges: nz(max_exchanges),
+            max_deliveries: nz(max_exchanges),
             session_qos2_exchanges: nz(crate::receiving::MAXIMUM as u32),
             account: AccountId::new(1),
             payload_bytes: PayloadBytes::new(

@@ -2150,7 +2150,7 @@ pub(super) fn run_inner_with(
     // Every session can hold a window of exchanges only its client ends:
     // the table is sized for the sessions, not for the connections (record
     // 0061).
-    let max_exchanges = super::OWNER_DELIVERY_ROWS;
+    let max_exchanges = super::OWNER_EXCHANGE_SLOTS;
     let mut runtime = runtime_on_boot(
         writer,
         boot,
@@ -2385,7 +2385,7 @@ pub(super) fn run_inner_with(
             "tcp-will-pubsub-v1"
         };
         let pi_candidate_limit =
-            mqttiumd_core::owner::outgoing_pi_candidate_limit(max_exchanges, u16::MAX);
+            mqttiumd_core::owner::outgoing_pi_candidate_limit(super::OWNER_DELIVERY_ROWS, u16::MAX);
         let pi_bitmap_bits = mqttiumd_core::owner::OUTGOING_PI_BITMAP_BITS;
         let mut readiness = json!({
             "details": {
@@ -2727,12 +2727,13 @@ pub(super) fn runtime_on_boot<'a>(
     // Every session can hold a window of exchanges only its client ends:
     // the table is sized for the sessions, not for the connections (record
     // 0061).
-    let max_exchanges = super::OWNER_DELIVERY_ROWS;
+    let max_exchanges = super::OWNER_EXCHANGE_SLOTS;
     let mut owner = Owner::new(
         OwnerConfig {
             max_sessions: nz(crate::writer::SESSIONS as u32),
             max_routes: nz(mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS as u32),
             max_exchanges: nz(max_exchanges as u32),
+            max_deliveries: nz(super::OWNER_DELIVERY_ROWS as u32),
             session_qos2_exchanges: nz(crate::receiving::MAXIMUM as u32),
             account: AccountId::new(1),
             payload_bytes: PayloadBytes::new(64 * 1024 * 1024),

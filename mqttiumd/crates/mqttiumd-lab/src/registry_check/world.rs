@@ -284,6 +284,7 @@ impl World {
             max_sessions: bound(3),
             max_routes: bound(2),
             max_exchanges: bound(MAX_EXCHANGES as u32),
+            max_deliveries: bound(MAX_EXCHANGES as u32),
             session_qos2_exchanges: bound(profile.session_qos2_exchanges),
             account: AccountId::new(9),
             payload_bytes: PayloadBytes::new(ACCOUNT_BYTES),

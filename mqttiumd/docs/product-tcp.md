@@ -538,9 +538,11 @@ reservations, would close it without slowing anyone.
 There are 32,768 incoming exchange entries, eight for each session the
 broker can hold whatever `--max-connections`
 ([ADR 0061](decisions/0061-session-exchange-bound.md)), and a separate
-outgoing delivery table of the same size with 64 MiB of loaded payload. The
-outgoing identifier bindings (a PUBREL's packet identifier bound to its
-delivery until PUBCOMP) are bounded by that table: 32,768 per owner, the
+outgoing delivery table of 65,536 entries with 64 MiB of loaded payload: one
+entry for every reference the durable account admits, since a restart hands
+that table every stored delivery, those queued for absent sessions included.
+The outgoing identifier bindings (a PUBREL's packet identifier bound to its
+delivery until PUBCOMP) are bounded by that table: 65,536 per owner, the
 coordinator and each delivery shard alike, whatever `--max-connections`, since
 each binding names a distinct live delivery row. They are not the PUBLISH
 window: PUBRELs a resumed session is sent again take no place of the new
@@ -1111,8 +1113,8 @@ covering identifiers 1 through 512. When the cached bitmap has collisions,
 the owner rebuilds it from live claims. If the low range is full, the
 owner builds a set of distinct occupied identifiers from the session and
 tests candidates from 513 through the smaller of 65,535 and the number
-of occupied identifiers plus one. The owner can hold 32,768 deliveries,
-so at most 32,257 individual set lookups reach candidate 32,769. The
+of occupied identifiers plus one. The owner can hold 65,536 deliveries,
+so at most 65,023 individual set lookups reach candidate 65,535. The
 `ready` field `outgoing_packet_identifier_probe_limit` reports that candidate
 ceiling. `outgoing_packet_identifier_fallback_probes` reports the maximum
 number of individual set lookups. The broker stores no per-historical-message

@@ -313,6 +313,7 @@ pub fn settings_of(
         narrow(limits.max_sessions as u64, "max_sessions")?,
         narrow(limits.max_route_targets as u64, "max_route_targets")?,
         narrow(limits.exchange_slots.get(), "exchange_slots")?,
+        narrow(limits.references.get(), "references")?,
         limits.payload_bytes.get(),
         RESOLUTION_DELAY,
     )

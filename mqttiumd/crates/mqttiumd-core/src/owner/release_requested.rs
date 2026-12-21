@@ -142,6 +142,7 @@ pub(super) fn recovered_with(slots: usize, recovered: u16) -> Owner {
         max_sessions: bound(4),
         max_routes: bound(4),
         max_exchanges: bound(16),
+        max_deliveries: bound(16),
         session_qos2_exchanges: bound(8),
         account: AccountId::new(1),
         payload_bytes: PayloadBytes::new(1024 * 1024),

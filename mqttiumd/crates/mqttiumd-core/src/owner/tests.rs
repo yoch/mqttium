@@ -278,6 +278,7 @@ fn config() -> OwnerConfig {
         max_sessions: bound(3),
         max_routes: bound(2),
         max_exchanges: bound(2),
+        max_deliveries: bound(2),
         session_qos2_exchanges: NonZeroU32::MAX,
         account: AccountId::new(9),
         payload_bytes: PayloadBytes::new(16),
@@ -3361,6 +3362,7 @@ fn held_acknowledgements_leave_one_after_the_other_with_the_receipts() {
         // Three exchanges at once: one more than the fixture allows.
         let roomy = OwnerConfig {
             max_exchanges: bound(3),
+            max_deliveries: bound(3),
             session_qos2_exchanges: NonZeroU32::MAX,
             payload_bytes: PayloadBytes::new(32),
             ..config()
@@ -3453,6 +3455,7 @@ fn a_session_holds_a_bounded_number_of_exchanges_across_its_connections() {
     };
     let bounded = OwnerConfig {
         max_exchanges: bound(8),
+        max_deliveries: bound(8),
         session_qos2_exchanges: bound(2),
         payload_bytes: PayloadBytes::new(64),
         ..config()
@@ -7772,6 +7775,7 @@ fn retained_qos2_pubrel_never_remutates_a_newer_retained_version() {
 fn a_closed_connection_finishes_its_acknowledgements_in_slot_order() {
     let wide = OwnerConfig {
         max_exchanges: bound(4),
+        max_deliveries: bound(4),
         payload_bytes: PayloadBytes::new(64),
         ..config()
     };

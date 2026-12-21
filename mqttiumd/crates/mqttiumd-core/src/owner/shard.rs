@@ -1150,6 +1150,7 @@ mod tests {
             max_sessions: nz(16),
             max_routes: nz(32),
             max_exchanges: nz(64),
+            max_deliveries: nz(64),
             session_qos2_exchanges: nz(16),
             account: AccountId::new(1),
             payload_bytes: PayloadBytes::new(64 * 1024),

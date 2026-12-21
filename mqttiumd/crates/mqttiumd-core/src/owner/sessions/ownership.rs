@@ -74,6 +74,7 @@ fn world(sessions: &[Recovered<'_>]) -> Owner {
             max_sessions: bound(8),
             max_routes: bound(4),
             max_exchanges: bound(8),
+            max_deliveries: bound(8),
             session_qos2_exchanges: NonZeroU32::MAX,
             account: AccountId::new(1),
             payload_bytes: PayloadBytes::new(1024),

@@ -144,6 +144,7 @@ fn crowded() -> Owner {
         max_sessions: bound(8),
         max_routes: bound(2),
         max_exchanges: bound(OTHERS + 8),
+        max_deliveries: bound(OTHERS + 8),
         session_qos2_exchanges: NonZeroU32::MAX,
         account: AccountId::new(9),
         payload_bytes: PayloadBytes::new(64),

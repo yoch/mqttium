@@ -151,6 +151,32 @@ fn world_recovered(max_exchanges: u32, outbound: &[RecoveredFact]) -> Owner {
 /// `world_recovered`, the message clock set to `clock` seconds before the
 /// recovery.
 fn world_recovered_at(max_exchanges: u32, outbound: &[RecoveredFact], clock: Option<u64>) -> Owner {
+    let (mut owner, mut facts) = recovering(max_exchanges, max_exchanges);
+    facts.extend_from_slice(outbound);
+    if let Some(seconds) = clock {
+        apply(
+            &mut owner,
+            Input::MessageClock {
+                now: message_time(seconds),
+            },
+        );
+    }
+    assert!(
+        apply(
+            &mut owner,
+            Input::Recovery {
+                facts: BoundedVec::from_slice(&facts, facts.len()).unwrap(),
+                last: true
+            }
+        )
+        .is_empty()
+    );
+    resume(&mut owner, CONNECTION);
+    owner
+}
+/// An owner still in recovery, and the facts of its two sessions, which it
+/// has not read yet.
+fn recovering(max_exchanges: u32, max_deliveries: u32) -> (Owner, Vec<RecoveredFact>) {
     let incarnation = StoreIncarnation::new(1);
     let epoch = RunEpoch::new(2);
     let mut opening = EpochOpening::new(incarnation, StartupNonce::new([7; 16]));
@@ -174,6 +200,7 @@ fn world_recovered_at(max_exchanges: u32, outbound: &[RecoveredFact], clock: Opt
         max_sessions: nonzero(2),
         max_routes: nonzero(2),
         max_exchanges: nonzero(max_exchanges),
+        max_deliveries: nonzero(max_deliveries),
         session_qos2_exchanges: NonZeroU32::MAX,
         account: AccountId::new(1),
         payload_bytes: PayloadBytes::new(1024),
@@ -181,8 +208,8 @@ fn world_recovered_at(max_exchanges: u32, outbound: &[RecoveredFact], clock: Opt
         retained_operations: nonzero(max_exchanges.max(16) * 2),
         remembered_connections: nonzero(4),
     };
-    let mut owner = Owner::new(config, outbox).unwrap();
-    let mut facts = alloc::vec![
+    let owner = Owner::new(config, outbox).unwrap();
+    let facts = alloc::vec![
         RecoveredFact::Epoch { incarnation, epoch },
         RecoveredFact::Limits {
             max_targets_per_admission: 2,
@@ -211,27 +238,45 @@ fn world_recovered_at(max_exchanges: u32, outbound: &[RecoveredFact], clock: Opt
             owner: None,
         },
     ];
-    facts.extend_from_slice(outbound);
-    if let Some(seconds) = clock {
-        apply(
-            &mut owner,
-            Input::MessageClock {
-                now: message_time(seconds),
-            },
-        );
+    (owner, facts)
+}
+/// The stored deliveries of absent sessions are recovered up to the bound
+/// of the delivery table, whatever the exchange slots: a store holds more
+/// queued deliveries than there can be exchanges. One more is refused.
+#[test]
+fn a_recovery_fills_the_delivery_table_past_the_exchange_slots() {
+    const DELIVERIES: u32 = 40;
+    let queued = |index| RecoveredFact::OutboundDelivery {
+        delivery: delivery(index),
+        target: SessionId::new(1 + u64::from(index % 2)),
+        target_revision: Revision::new(1),
+        qos: Qos::AtLeastOnce,
+        claim: None,
+        expiry: None,
+        started: false,
+    };
+    let page = |facts: &[RecoveredFact], last| Input::Recovery {
+        facts: BoundedVec::from_slice(facts, facts.len()).unwrap(),
+        last,
+    };
+    for over in [false, true] {
+        let (mut owner, facts) = recovering(1, DELIVERIES);
+        assert!(apply(&mut owner, page(&facts, false)).is_empty());
+        for index in 0..DELIVERIES {
+            let last = !over && index == DELIVERIES - 1;
+            assert!(apply(&mut owner, page(&[queued(index)], last)).is_empty());
+        }
+        assert_eq!(owner.pubsub.deliveries.len(), DELIVERIES as usize);
+        if over {
+            let result = owner.step_checked(page(&[queued(DELIVERIES)], true), TURN);
+            assert!(
+                matches!(result, StepOutcome::Fatal(CoreFault::ImpossibleInput)),
+                "{result:?}"
+            );
+        } else {
+            resume(&mut owner, CONNECTION);
+        }
     }
-    assert!(
-        apply(
-            &mut owner,
-            Input::Recovery {
-                facts: BoundedVec::from_slice(&facts, facts.len()).unwrap(),
-                last: true
-            }
-        )
-        .is_empty()
-    );
-    resume(&mut owner, CONNECTION);
-    owner
 }
 /// The subscriber resumes its session on `connection`, then its settings
 /// are installed.
@@ -6060,6 +6105,7 @@ fn multi_target_inline_claim_full_partial_rollback_and_retire() {
         max_sessions: nonzero(4),
         max_routes: nonzero(4),
         max_exchanges: nonzero(16),
+        max_deliveries: nonzero(16),
         session_qos2_exchanges: NonZeroU32::MAX,
         account: AccountId::new(1),
         payload_bytes: PayloadBytes::new(4096),

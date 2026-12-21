@@ -79,6 +79,7 @@ fn subscribed(extra: &[u8]) -> Owner {
         max_sessions: bound(16),
         max_routes: bound(32),
         max_exchanges: bound(64),
+        max_deliveries: bound(64),
         session_qos2_exchanges: NonZeroU32::MAX,
         account: AccountId::new(1),
         payload_bytes: PayloadBytes::new(4096),

@@ -759,8 +759,8 @@ fn the_binding_table_at_its_bound() {
     println!(
         "binding table: {OWNER_DELIVERY_ROWS} bindings, {slots} slots of {slot} bytes, {bytes} bytes"
     );
-    assert_eq!(OWNER_DELIVERY_ROWS, 32_768);
-    assert!(bytes <= 8 << 20, "{bytes} bytes");
+    assert_eq!(OWNER_DELIVERY_ROWS, 65_536);
+    assert!(bytes <= 16 << 20, "{bytes} bytes");
 }
 
 /// A CONNACK at the head of the box with no ordinary place left: its work

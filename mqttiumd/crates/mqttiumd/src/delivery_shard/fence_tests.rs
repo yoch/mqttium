@@ -67,6 +67,7 @@ fn harness_sized(
             max_sessions: nz(max_sessions),
             max_routes: nz(2),
             max_exchanges: nz(4.max(2 * max_sessions)),
+            max_deliveries: nz(4.max(2 * max_sessions)),
             session_qos2_exchanges: nz(2),
             account: AccountId::new(1),
             payload_bytes,

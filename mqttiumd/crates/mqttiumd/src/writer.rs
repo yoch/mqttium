@@ -687,7 +687,7 @@ pub fn message_expiry_details(
         "after": after.map(|id|format!("{}/{}/{}/{}",id.incarnation().get(),id.epoch().get(),id.owner().get(),id.sequence().get())).unwrap_or_default(),
     })
 }
-pub fn limits() -> Limits {
+pub const fn limits() -> Limits {
     Limits {
         payload_bytes: PayloadBytes::new(256 * 1024 * 1024),
         references: References::new(65_536),

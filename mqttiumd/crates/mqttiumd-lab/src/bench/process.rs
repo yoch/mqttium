@@ -91,6 +91,7 @@ pub fn owner_config(
     max_sessions: u32,
     max_routes: u32,
     max_exchanges: u32,
+    max_deliveries: u32,
     payload_bytes: u64,
     resolution_delay: u64,
 ) -> Result<OwnerConfig, Stop> {
@@ -101,6 +102,7 @@ pub fn owner_config(
         max_sessions: bound(max_sessions, "session")?,
         max_routes: bound(max_routes, "route target")?,
         max_exchanges: bound(max_exchanges, "exchange slot")?,
+        max_deliveries: bound(max_deliveries, "reference")?,
         // No bound of its own: the table of the fixture bounds a scenario.
         session_qos2_exchanges: NonZeroU32::MAX,
         account: AccountId::new(1),
