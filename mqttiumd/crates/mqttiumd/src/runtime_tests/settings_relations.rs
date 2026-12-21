@@ -25,6 +25,9 @@ fn stepped(
     events: &Events,
     cancel: &Arc<AtomicBool>,
 ) -> (Writer, crate::writer::WriterStart) {
+    // A start-up here may reopen the store a writer just closed
+    // (`crate::child_spawns`).
+    crate::child_spawns::settle();
     Writer::stepped(
         path.to_owned(),
         events.clone(),
@@ -104,6 +107,7 @@ fn closed_frontiers(path: &Path, events: &Events) {
     let (incarnation, epoch) = (boot.grant.incarnation(), boot.grant.epoch());
     drop(writer_loop);
     drop(writer);
+    crate::child_spawns::settle();
     let mut store = mqttiumd_store_sqlite::SqliteStore::open(path).unwrap();
     for owner in 1..=32 {
         let origin = ReceiptOrigin {

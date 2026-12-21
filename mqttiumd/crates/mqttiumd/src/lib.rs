@@ -40,7 +40,7 @@ pub(crate) mod sync;
 /// for the children of the spawns in flight.
 #[cfg(test)]
 pub(crate) mod child_spawns {
-    use std::process::{Command, Output, Stdio};
+    use std::process::{Command, Output};
     use std::sync::{PoisonError, RwLock};
 
     static SPAWNS: RwLock<()> = RwLock::new(());
@@ -48,12 +48,7 @@ pub(crate) mod child_spawns {
     /// `command.output()`, held against [`settle`] until the child ended.
     pub(crate) fn output(command: &mut Command) -> std::io::Result<Output> {
         let _spawning = SPAWNS.read().unwrap_or_else(PoisonError::into_inner);
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?
-            .wait_with_output()
+        command.output()
     }
 
     /// Returns once every child spawned before the call has ended: none
