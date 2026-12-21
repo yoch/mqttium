@@ -456,6 +456,11 @@ fn per_source_bound_answers_busy() {
 /// the broker's journal holds no credential.
 #[test]
 fn a_flood_of_costly_connects_does_not_starve_a_good_one() {
+    // The promise checked: a check whose connection has gone holds no
+    // place once the broker has read that connection's end. The order in
+    // which the broker reads different sockets is its own, so the test
+    // waits until the journal holds the 64 ends before the valid CONNECT,
+    // which must then be accepted within a second.
     let broker = start(
         "password_file @PASSWD@\nallow_anonymous false\n",
         &[
@@ -481,6 +486,28 @@ fn a_flood_of_costly_connects_does_not_starve_a_good_one() {
         let wait = Duration::from_millis(100).saturating_sub(at.elapsed());
         std::thread::sleep(wait);
         drop(stream);
+    }
+    // The journal's complete records: what follows the last newline is a
+    // record still being written.
+    let journal = || {
+        let text = std::fs::read_to_string(broker.dir.join("events.jsonl")).unwrap_or_default();
+        let end = text.rfind('\n').map_or(0, |at| at + 1);
+        text[..end].to_owned()
+    };
+    let ends = Instant::now() + Duration::from_secs(5);
+    loop {
+        let read = journal()
+            .lines()
+            .filter(|line| line.contains("\"kind\":\"connection_closed\""))
+            .count();
+        if read >= 64 {
+            break;
+        }
+        assert!(
+            Instant::now() < ends,
+            "the broker read {read} of the 64 closes"
+        );
+        std::thread::sleep(Duration::from_millis(5));
     }
     let started = Instant::now();
     let answer = ask(
