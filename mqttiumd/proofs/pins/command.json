@@ -1,0 +1,437 @@
+{
+  "schema": 1,
+  "target": "command",
+  "package": "mqttiumd-proof-command",
+  "statement": "Bounded model checking (Kani, CBMC) of mqttiumd_core::command::CommandPhase::on over its whole input domain, the 7 phases times the 8 events, one step: every verdict equals the table that machine command of the transition registry states, each arm of the match is reached by a named witness, and the function refines the actions Submit, DeliverResult and Timeout of models/m1/M1a.tla (configuration M1a-safety.cfg) on the knowledge of one identity. No stub, no unwinding bound, no assumption on the inputs.",
+  "time_limit_seconds": 900,
+  "kani_args": [],
+  "functions": [
+    {
+      "name": "mqttiumd_core::command::CommandPhase::on",
+      "file": "crates/mqttiumd-core/src/command.rs",
+      "signature": "pub const fn on(self, event: CommandEvent) -> Verdict {"
+    }
+  ],
+  "files": [
+    "proofs/command/Cargo.toml",
+    "proofs/command/src/lib.rs",
+    "proofs/command/oracle.py",
+    "contracts/v1/p1.transitions.json",
+    "crates/mqttiumd-core/src/lib.rs"
+  ],
+  "pre_checks": [
+    [
+      "python3",
+      "proofs/command/oracle.py"
+    ]
+  ],
+  "harnesses": [
+    {
+      "name": "c1_on_equals_the_registry_table",
+      "covers": [
+        "B13: terminal, deadline",
+        "B12b: RejectedCertain, any other result",
+        "B12a: RejectedCertain, result Committed",
+        "B11b: committed, any other result",
+        "B11a: committed, result RejectedCertain",
+        "B10: open, deadline",
+        "B09d: open, result Retired",
+        "B09c: open, result Unknown",
+        "B09b: open, result RejectedCertain",
+        "B09a: open, result Committed",
+        "B08: a replay with the same recipe, open or committed",
+        "B07: RejectedCertain, a replay with the same recipe",
+        "B06: a replay with another recipe",
+        "B05: ReceiptClosed, a replay",
+        "B04: ReceiptClosed, a result or a deadline",
+        "B03: a submission after the first",
+        "B02: Prepared, any other event",
+        "B01: Prepared, Submit"
+      ],
+      "checks": [
+        "C1-B13: a deadline after a terminal result is ignored",
+        "C1-B12b: a late result after a rejection is ignored",
+        "C1-B12a: a commit after a rejection is a fault",
+        "C1-B11b: a late result after a commit is ignored",
+        "C1-B11a: a rejection after a commit is a fault",
+        "C1-B10: a deadline makes an open command indeterminate",
+        "C1-B09d: a retired outcome closes the receipt",
+        "C1-B09c: an unknown result leaves the command indeterminate",
+        "C1-B09b: an open command is rejected",
+        "C1-B09a: an open command commits",
+        "C1-B08: the same recipe again is ignored",
+        "C1-B07: a rejected command is not presented again",
+        "C1-B06: another recipe for the identity is a fault",
+        "C1-B05: a closed receipt refuses a replay",
+        "C1-B04: a closed receipt ignores results and deadlines",
+        "C1-B03: a second submission is refused",
+        "C1-B02: nothing but a submission reaches a prepared command",
+        "C1-B01: a prepared command is submitted"
+      ]
+    },
+    {
+      "name": "m1a_deliver_result_refines",
+      "covers": [
+        "D1: an open command commits",
+        "D2: an open command is rejected",
+        "D3: an open command stays unknown",
+        "D4: a result before submission changes nothing",
+        "D5: a late or repeated result after a commit changes nothing",
+        "D6: a late or repeated result after a rejection changes nothing",
+        "D7: a rejection after a commit is a fault",
+        "D8: a commit after a rejection is a fault",
+        "D9: a consumed command is a committed one"
+      ],
+      "checks": [
+        "R1: an enabled step of the model is a transition of the function",
+        "R3: the successor is the model's",
+        "R2: where the model changes nothing the function does not stop",
+        "R2: where the model changes nothing the abstract state stays",
+        "R3: a contradiction of the model is a fault of the function"
+      ]
+    },
+    {
+      "name": "m1a_submit_refines",
+      "covers": [
+        "S1: Prepared is submitted",
+        "S2: Submit is disabled"
+      ],
+      "checks": [
+        "R1: an enabled step of the model is a transition of the function",
+        "R3: the successor is the model's",
+        "R2: where the model changes nothing the function does not stop",
+        "R2: where the model changes nothing the abstract state stays"
+      ]
+    },
+    {
+      "name": "m1a_timeout_refines",
+      "covers": [
+        "T1: a submitted command becomes unknown",
+        "T2: an unknown command stays unknown",
+        "T3: Timeout is disabled"
+      ],
+      "checks": [
+        "R1: an enabled step of the model is a transition of the function",
+        "R3: the successor is the model's",
+        "R2: where the model changes nothing the function does not stop",
+        "R2: where the model changes nothing the abstract state stays"
+      ]
+    }
+  ],
+  "coverage": [
+    {
+      "function": "mqttiumd_core::command::CommandPhase::on",
+      "harness": "c1_on_equals_the_registry_table",
+      "uncovered": []
+    }
+  ],
+  "mutants": [
+    {
+      "name": "prepared-submit-lands-indeterminate",
+      "intent": "A first submission lands in the wrong phase.",
+      "function": "mqttiumd_core::command::CommandPhase::on",
+      "find": "(Self::Prepared, Submit) => Transition(Self::Submitted),",
+      "replace": "(Self::Prepared, Submit) => Transition(Self::Indeterminate),",
+      "kills": {
+        "c1_on_equals_the_registry_table": [
+          "C1-B01: a prepared command is submitted"
+        ],
+        "m1a_submit_refines": [
+          "R3: the successor is the model's"
+        ]
+      }
+    },
+    {
+      "name": "prepared-input-ignored",
+      "intent": "An event no adapter can produce before submission is ignored, not flagged.",
+      "function": "mqttiumd_core::command::CommandPhase::on",
+      "find": "ResultTimeout | Replay { .. }) => Unreachable,",
+      "replace": "ResultTimeout | Replay { .. }) => IgnoreStale,",
+      "kills": {
+        "c1_on_equals_the_registry_table": [
+          "C1-B02: nothing but a submission reaches a prepared command"
+        ]
+      }
+    },
+    {
+      "name": "resubmission-accepted",
+      "intent": "A second submission is accepted: the recipe is not frozen once.",
+      "function": "mqttiumd_core::command::CommandPhase::on",
+      "find": "(_, Submit) => Reject,",
+      "replace": "(_, Submit) => Transition(Self::Submitted),",
+      "kills": {
+        "c1_on_equals_the_registry_table": [
+          "C1-B03: a second submission is refused"
+        ],
+        "m1a_submit_refines": [
+          "R2: where the model changes nothing the abstract state stays"
+        ]
+      }
+    },
+    {
+      "name": "closed-result-faults",
+      "intent": "A late result on a closed receipt stops the owner.",
+      "function": "mqttiumd_core::command::CommandPhase::on",
+      "find": "(Self::ReceiptClosed, StoreResult(_) | ResultTimeout) => IgnoreStale,",
+      "replace": "(Self::ReceiptClosed, StoreResult(_) | ResultTimeout) => Fault,",
+      "kills": {
+        "c1_on_equals_the_registry_table": [
+          "C1-B04: a closed receipt ignores results and deadlines"
+        ]
+      }
+    },
+    {
+      "name": "closed-replay-ignored",
+      "intent": "A replay on a closed receipt is ignored instead of refused.",
+      "function": "mqttiumd_core::command::CommandPhase::on",
+      "find": "(Self::ReceiptClosed, Replay { .. }) => Reject,",
+      "replace": "(Self::ReceiptClosed, Replay { .. }) => IgnoreStale,",
+      "kills": {
+        "c1_on_equals_the_registry_table": [
+          "C1-B05: a closed receipt refuses a replay"
+        ]
+      }
+    },
+    {
+      "name": "recipe-mismatch-ignored",
+      "intent": "Another recipe for the same identity is ignored: two recipes per identity.",
+      "function": "mqttiumd_core::command::CommandPhase::on",
+      "find": "(_, Replay { same_recipe: false }) => Fault,",
+      "replace": "(_, Replay { same_recipe: false }) => IgnoreStale,",
+      "kills": {
+        "c1_on_equals_the_registry_table": [
+          "C1-B06: another recipe for the identity is a fault"
+        ]
+      }
+    },
+    {
+      "name": "rejected-replay-ignored",
+      "intent": "A rejected command presented again is ignored instead of refused.",
+      "function": "mqttiumd_core::command::CommandPhase::on",
+      "find": "(Self::RejectedCertain, Replay { same_recipe: true }) => Reject,",
+      "replace": "(Self::RejectedCertain, Replay { same_recipe: true }) => IgnoreStale,",
+      "kills": {
+        "c1_on_equals_the_registry_table": [
+          "C1-B07: a rejected command is not presented again"
+        ]
+      }
+    },
+    {
+      "name": "same-replay-refused",
+      "intent": "The same recipe presented again while open is refused.",
+      "function": "mqttiumd_core::command::CommandPhase::on",
+      "find": "(_, Replay { same_recipe: true }) => IgnoreStale,",
+      "replace": "(_, Replay { same_recipe: true }) => Reject,",
+      "kills": {
+        "c1_on_equals_the_registry_table": [
+          "C1-B08: the same recipe again is ignored"
+        ]
+      }
+    },
+    {
+      "name": "commit-lands-consumed",
+      "intent": "A commit skips the publication of its dependent effects.",
+      "function": "mqttiumd_core::command::CommandPhase::on",
+      "find": "Class::Committed => Transition(Self::Committed),",
+      "replace": "Class::Committed => Transition(Self::Consumed),",
+      "kills": {
+        "c1_on_equals_the_registry_table": [
+          "C1-B09a: an open command commits"
+        ]
+      }
+    },
+    {
+      "name": "rejection-read-as-unknown",
+      "intent": "A certain rejection leaves the outcome open.",
+      "function": "mqttiumd_core::command::CommandPhase::on",
+      "find": "Class::RejectedCertain => Transition(Self::RejectedCertain),",
+      "replace": "Class::RejectedCertain => Transition(Self::Indeterminate),",
+      "kills": {
+        "c1_on_equals_the_registry_table": [
+          "C1-B09b: an open command is rejected"
+        ],
+        "m1a_deliver_result_refines": [
+          "R3: the successor is the model's"
+        ]
+      }
+    },
+    {
+      "name": "unknown-read-as-rejection",
+      "intent": "An unknown outcome is taken for a rejection.",
+      "function": "mqttiumd_core::command::CommandPhase::on",
+      "find": "Class::Unknown => Transition(Self::Indeterminate),",
+      "replace": "Class::Unknown => Transition(Self::RejectedCertain),",
+      "kills": {
+        "c1_on_equals_the_registry_table": [
+          "C1-B09c: an unknown result leaves the command indeterminate"
+        ],
+        "m1a_deliver_result_refines": [
+          "R3: the successor is the model's"
+        ]
+      }
+    },
+    {
+      "name": "retired-read-as-rejection",
+      "intent": "An outcome no longer available is taken for a rejection: absence read as rejection.",
+      "function": "mqttiumd_core::command::CommandPhase::on",
+      "find": "Class::Retired => Transition(Self::ReceiptClosed),",
+      "replace": "Class::Retired => Transition(Self::RejectedCertain),",
+      "kills": {
+        "c1_on_equals_the_registry_table": [
+          "C1-B09d: a retired outcome closes the receipt"
+        ]
+      }
+    },
+    {
+      "name": "deadline-read-as-rejection",
+      "intent": "A passed deadline is taken for a rejection.",
+      "function": "mqttiumd_core::command::CommandPhase::on",
+      "find": "ResultTimeout) => {\n                Transition(Self::Indeterminate)",
+      "replace": "ResultTimeout) => {\n                Transition(Self::RejectedCertain)",
+      "kills": {
+        "c1_on_equals_the_registry_table": [
+          "C1-B10: a deadline makes an open command indeterminate"
+        ],
+        "m1a_timeout_refines": [
+          "R3: the successor is the model's"
+        ]
+      }
+    },
+    {
+      "name": "contradiction-after-commit-ignored",
+      "intent": "A rejection reported after a commit is ignored.",
+      "function": "mqttiumd_core::command::CommandPhase::on",
+      "find": "Class::RejectedCertain => Fault,",
+      "replace": "Class::RejectedCertain => IgnoreStale,",
+      "kills": {
+        "c1_on_equals_the_registry_table": [
+          "C1-B11a: a rejection after a commit is a fault"
+        ],
+        "m1a_deliver_result_refines": [
+          "R3: a contradiction of the model is a fault of the function"
+        ]
+      }
+    },
+    {
+      "name": "late-unknown-regresses",
+      "intent": "A late unknown result reopens a committed command.",
+      "function": "mqttiumd_core::command::CommandPhase::on",
+      "find": "Class::Committed | Class::Unknown | Class::Retired => IgnoreStale,",
+      "replace": "Class::Committed | Class::Retired => IgnoreStale,\n                Class::Unknown => Transition(Self::Indeterminate),",
+      "kills": {
+        "c1_on_equals_the_registry_table": [
+          "C1-B11b: a late result after a commit is ignored"
+        ],
+        "m1a_deliver_result_refines": [
+          "R2: where the model changes nothing the abstract state stays"
+        ]
+      }
+    },
+    {
+      "name": "contradiction-after-rejection-ignored",
+      "intent": "A commit reported after a rejection is ignored.",
+      "function": "mqttiumd_core::command::CommandPhase::on",
+      "find": "Class::Committed => Fault,",
+      "replace": "Class::Committed => IgnoreStale,",
+      "kills": {
+        "c1_on_equals_the_registry_table": [
+          "C1-B12a: a commit after a rejection is a fault"
+        ],
+        "m1a_deliver_result_refines": [
+          "R3: a contradiction of the model is a fault of the function"
+        ]
+      }
+    },
+    {
+      "name": "repeated-rejection-faults",
+      "intent": "A repeated or late result after a rejection stops the owner.",
+      "function": "mqttiumd_core::command::CommandPhase::on",
+      "find": "Class::RejectedCertain | Class::Unknown | Class::Retired => IgnoreStale,",
+      "replace": "Class::RejectedCertain | Class::Unknown | Class::Retired => Fault,",
+      "kills": {
+        "c1_on_equals_the_registry_table": [
+          "C1-B12b: a late result after a rejection is ignored"
+        ],
+        "m1a_deliver_result_refines": [
+          "R2: where the model changes nothing the function does not stop"
+        ]
+      }
+    },
+    {
+      "name": "terminal-deadline-reopens",
+      "intent": "A deadline after a terminal result reopens the command.",
+      "function": "mqttiumd_core::command::CommandPhase::on",
+      "find": "ResultTimeout) => {\n                IgnoreStale",
+      "replace": "ResultTimeout) => {\n                Transition(Self::Indeterminate)",
+      "kills": {
+        "c1_on_equals_the_registry_table": [
+          "C1-B13: a deadline after a terminal result is ignored"
+        ],
+        "m1a_timeout_refines": [
+          "R2: where the model changes nothing the abstract state stays"
+        ]
+      }
+    },
+    {
+      "name": "closed-check-after-mismatch",
+      "intent": "The order of two arms is swapped: another recipe on a closed receipt becomes a fault.",
+      "function": "mqttiumd_core::command::CommandPhase::on",
+      "find": "(Self::ReceiptClosed, Replay { .. }) => Reject,\n\n            // One identity, one recipe.\n            (_, Replay { same_recipe: false }) => Fault,\n",
+      "replace": "(_, Replay { same_recipe: false }) => Fault,\n            (Self::ReceiptClosed, Replay { .. }) => Reject,\n",
+      "kills": {
+        "c1_on_equals_the_registry_table": [
+          "C1-B05: a closed receipt refuses a replay"
+        ]
+      }
+    }
+  ],
+  "models": [
+    {
+      "model": "m1/M1a",
+      "action": "Submit",
+      "config": "M1a-safety.cfg",
+      "harness": "m1a_submit_refines",
+      "bound": "phases with a counterpart in M1a (6 of 7; ReceiptClosed has none), event Submit; one step; Mutation = none; vKnow only",
+      "model_rev": "82eddd23f100617725962c38c0d99f09f2fcc0454a9d643cb4bc46b6feec9b81"
+    },
+    {
+      "model": "m1/M1a",
+      "action": "DeliverResult",
+      "config": "M1a-safety.cfg",
+      "harness": "m1a_deliver_result_refines",
+      "bound": "phases with a counterpart in M1a (6 of 7; ReceiptClosed has none) times the results Committed, RejectedCertain, PendingOrUnknown (Mismatch has no class, Retired no result of the model); one step; Mutation = none; vKnow and vFault only",
+      "model_rev": "82eddd23f100617725962c38c0d99f09f2fcc0454a9d643cb4bc46b6feec9b81"
+    },
+    {
+      "model": "m1/M1a",
+      "action": "Timeout",
+      "config": "M1a-safety.cfg",
+      "harness": "m1a_timeout_refines",
+      "bound": "phases with a counterpart in M1a (6 of 7; ReceiptClosed has none), event ResultTimeout; one step; Mutation = none; vKnow only, the guard's vDeadline is the owner's",
+      "model_rev": "82eddd23f100617725962c38c0d99f09f2fcc0454a9d643cb4bc46b6feec9b81"
+    }
+  ],
+  "inputs": {
+    "proofs/run_proofs.py": "9f6dd3557acd12d85367efd3dee773955c2c86a610ffe7b42b2428b0eefbab10",
+    "proofs/Cargo.toml": "460c83d59be523447d9d9e77af67ac884ca489422c128f72b8e72db3ea179a8a",
+    "proofs/Cargo.lock": "3efe835248978e8407e0c9d1619015d1c22582815418b5fcd5fc3feca029cb0c",
+    "proofs/TOOLCHAIN": "62bdf65f5a68eb8afc606509fca6e1f926bec8dc9e265a3881adcffba1734453",
+    "proofs/preflight.sh": "ec1c33f7e0278246ccf02e4a9f13aa9d033aece4fb64773df1b9e3f528c520d0",
+    "tools/install-tools.sh": "6b389d5a6d7e40c16dcde483c2a6e89af0e78fd4f3b34249d322381e57a36c12",
+    "Cargo.toml": "b6dcc54ae672a3b390a84e53ec41fe761abe8b6731488e75ab0caa6f3610126f",
+    "Cargo.lock": "08d4ab3341367e234536bae93447b090935008b405dfca3473c994c592c7f3f3",
+    "crates/mqttiumd-core/Cargo.toml": "d54297123b0d3d7f5e7f1f15694af851a9b8db10af69148c7443cef2d3caa413",
+    "crates/mqttiumd-contract/Cargo.toml": "cb58895c9656d838ab476435953570c083bda7e80864e6e8f624691248ea3f91",
+    "proofs/command/Cargo.toml": "f98f8859bec3fa3fb318537a73b0406a39c813976267a653730a88e45ac0d8ab",
+    "proofs/command/src/lib.rs": "0acfa416e0693d4368dca0a4bf43741213b2c245e9bc9526b16fd755fe24e758",
+    "proofs/command/oracle.py": "fa3576a9d2d4672c75baf804cda414fb536e296c8133f8ff0cf901b2adc0014a",
+    "contracts/v1/p1.transitions.json": "b071f4cb6fe6f09895ef8c50f0276a86549555400fac8fad680b03e4d64e5ee6",
+    "crates/mqttiumd-core/src/lib.rs": "513028b3c34ccf265dd81f2ed552c4a8aa484ad21cd0798d8f97aa0c2589a968",
+    "crates/mqttiumd-core/src/command.rs": "20c04db3da05bebcf263fb5ac7e1982b9a8bc52934ab10d84ff6f01b19bafa79",
+    "models/m1/M1a.tla": "15cc533ba1d4dee46bc9f1bf4e6d6808edae28e89d86160db353c4840b847fa0",
+    "models/m1/M1a-safety.cfg": "f458039c80fad6a12494b8ef39ca723332a872d5f43f21b61e108a15bc51d079"
+  },
+  "bodies": {
+    "mqttiumd_core::command::CommandPhase::on": "ca1091c2e6249b3fdcbb5935e4e326fe2398db7b430d4c9a4e0406475f16c88e"
+  }
+}

@@ -31,10 +31,16 @@ proofs/credits/run.sh
 python3 proofs/lease-lighten/run.py
 ~~~
 
-The second command requires a verified harness and every listed witness.
-It then copies the source to a temporary directory, changes the restore to
-charge the original cost after issuing the new key, and requires the total
-credit assertion to fail. Compilation errors, timeouts, and failures at
-other assertions fail this control. Logs are written to
-`proofs/target/proof-lease-lighten` or the directory in `LIGHTEN_PROOF_OUT`.
-The pilot for `release_if_current` retains its separate scope and digest.
+The second command runs the shared runner (`proofs/run_proofs.py`) against
+the reviewed pin `proofs/pins/lease-lighten.json`. It requires the harness
+verified with its eight named witnesses and its named checks; the coverage
+of `lighten`, where every region is covered except the three defensive ones
+the pin audits by name with their reason; every product file the proof
+reaches to be a pinned input; and the digests of every input. It then
+copies the source to a temporary directory, changes the restore to charge
+the original cost after issuing the new key, and requires the failed checks
+to be exactly the total credit assertion. Compilation errors, timeouts, and
+failures at other assertions fail this control. Logs and the result
+manifest are written to `proofs/target/proof-lease-lighten` or the
+directory in `LIGHTEN_PROOF_OUT`. The pilot for `release_if_current`
+retains its separate scope and digest.

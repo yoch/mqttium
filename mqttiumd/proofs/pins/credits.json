@@ -1,0 +1,239 @@
+{
+  "schema": 1,
+  "target": "credits",
+  "package": "mqttiumd-proof-credits",
+  "statement": "Bounded model checking (Kani, CBMC) of mqttiumd_core::credits::release_if_current, every field symbolic over its whole type, one step, no loop, no stub, no contract: the harnesses of the pilot proof, reproduced by the shared runner as a known answer. The pilot's own scripts (proofs/credits) remain its reference; its mutants, its allocation test and its unsafe check run there.",
+  "time_limit_seconds": 900,
+  "kani_args": [],
+  "functions": [
+    {
+      "name": "mqttiumd_core::credits::release_if_current",
+      "file": "crates/mqttiumd-core/src/credits.rs",
+      "signature": "pub fn release_if_current("
+    }
+  ],
+  "files": [
+    "crates/mqttiumd-contract/src/capacity.rs",
+    "crates/mqttiumd-contract/src/ids.rs",
+    "proofs/credits/src/lib.rs",
+    "proofs/credits/harnesses.txt",
+    "proofs/credits/tests/no_allocation.rs",
+    "proofs/credits/Cargo.toml",
+    "proofs/credits/BODY.sha256",
+    "crates/mqttiumd-core/src/lib.rs"
+  ],
+  "harnesses": [
+    {
+      "name": "p1_total_specification",
+      "covers": [
+        "W1b: a wrong account is reached",
+        "W1d: bytes above the usage are reached",
+        "W1e: slots above the usage are reached",
+        "W1f: an exact release is reached",
+        "W1c: a repeated release is reached",
+        "W1a: a stale key is reached"
+      ],
+      "checks": [
+        "P1d: a wrong account mutates nothing",
+        "P1c: a wrong account is an explicit error",
+        "P1h: bytes above the usage change neither dimension",
+        "P1g: bytes above the usage are an explicit error",
+        "P1j: slots above the usage change neither dimension",
+        "P1i: slots above the usage are an explicit error",
+        "P1l: both dimensions are reduced by the exact cost, the lease is released, nothing else changes",
+        "P1k: a current key on a held lease releases",
+        "P1f: a repeated release subtracts nothing",
+        "P1e: a released lease is reported as already released",
+        "P1b: a stale key mutates nothing",
+        "P1a: a key that is not current is stale"
+      ]
+    },
+    {
+      "name": "p2_stale_key_mutates_nothing",
+      "covers": [
+        "W2a: only the generation differs",
+        "W2b: only the slot differs",
+        "W2c: only the account of the key differs",
+        "W2d: the key is of the last generation and the lease of the first",
+        "W2e: only the generation stands between the key and a real subtraction"
+      ],
+      "checks": [
+        "P2b: a stale key changes neither the lease nor the account",
+        "P2a: the result of a stale key is Stale"
+      ]
+    },
+    {
+      "name": "p3_repeated_release_subtracts_once",
+      "covers": [
+        "W3a: a real release is repeated while a second subtraction would fit",
+        "W3b: a lease that starts released is released again"
+      ],
+      "checks": [
+        "P3a: a second call with the same key changes nothing",
+        "P3c: a released lease is not held",
+        "P3b: a release that is repeated is reported as already released"
+      ]
+    },
+    {
+      "name": "p4_wrong_account_is_refused_whole",
+      "covers": [
+        "W4a: the wrong account could have paid the cost",
+        "W4b: the lease was already released"
+      ],
+      "checks": [
+        "P4b: a wrong account changes neither the lease nor the account",
+        "P4a: the result of a wrong account is WrongAccount"
+      ]
+    },
+    {
+      "name": "p5_cost_above_usage_changes_neither_dimension",
+      "covers": [
+        "W5a: the bytes fit, are not zero, and the slots do not fit",
+        "W5b: the slots fit, are not zero, and the bytes do not fit",
+        "W5c: neither dimension fits",
+        "W5d: one slot short at the top of the range",
+        "W5e: one byte short at the bottom of the range"
+      ],
+      "checks": [
+        "P5b: the bytes in use are unchanged",
+        "P5c: the slots in use are unchanged",
+        "P5d: the lease is still held",
+        "P5e: nothing at all changed",
+        "P5a: a cost above a usage is an explicit error"
+      ]
+    },
+    {
+      "name": "p6_current_key_releases_exactly",
+      "covers": [
+        "W6a: both costs are the largest integer",
+        "W6b: a zero cost is released from a used account",
+        "W6c: the account was full",
+        "W6d: every identity is the largest integer",
+        "W6e: something stays in use after the release"
+      ],
+      "checks": [
+        "P6b: the bytes in use are reduced by the exact cost",
+        "P6c: the slots in use are reduced by the exact cost",
+        "P6d: the lease is released",
+        "P6e: limits, identities and the recorded cost are unchanged",
+        "P6f: the account stays coherent",
+        "P6a: the result is Released"
+      ]
+    },
+    {
+      "name": "p7_old_key_leaves_the_reused_slot",
+      "covers": [
+        "W7a: the new reservation has a cost in both dimensions",
+        "W7b: the slot is reused under the next generation",
+        "W7c: a generation that went backwards is refused as well"
+      ],
+      "checks": [
+        "P7a: a reservation just made is released by its own key",
+        "P7c: the new reservation and its account are unchanged",
+        "P7d: the new reservation is still held",
+        "P7b: the old key is stale for the reservation that reused the slot"
+      ]
+    },
+    {
+      "name": "p8_incoherent_account_refusal_mutates_nothing",
+      "covers": [
+        "W8a: an incoherent account refuses a cost above its usage",
+        "W8b: an incoherent account refuses as the wrong account",
+        "W8c: an incoherent account sees a stale key",
+        "W8d: an incoherent account sees a repeated release"
+      ],
+      "checks": [
+        "P8a: a refusal on an incoherent account mutates nothing"
+      ]
+    },
+    {
+      "name": "p9_incoherent_account_release_is_exact",
+      "covers": [
+        "W9a: a release leaves the account incoherent",
+        "W9b: a release makes the account coherent again",
+        "W9c: only the bytes exceed their limit",
+        "W9d: only the slots exceed their limit"
+      ],
+      "checks": [
+        "P9a: only a held lease is released, by its key, from its account",
+        "P9b: a release never happens above a usage",
+        "P9c: the release on an incoherent account is exact"
+      ]
+    },
+    {
+      "name": "p10_coherence_is_preserved",
+      "covers": [
+        "W10a: a coherent account is released",
+        "W10b: a coherent account refuses"
+      ],
+      "checks": [
+        "P10a: a coherent account stays coherent"
+      ]
+    },
+    {
+      "name": "p11_reserve_then_release_restores_the_account",
+      "covers": [
+        "W11a: the reservation had a cost in both dimensions"
+      ],
+      "checks": [
+        "P11a: a reservation is released by its own key",
+        "P11b: the account is exactly as it was before the reservation"
+      ]
+    },
+    {
+      "name": "p12_a_second_record_of_a_held_lease_is_released_too",
+      "covers": [
+        "W12a: a second record of a held lease is released as well",
+        "W12b: the second release is refused only when the usage no longer covers it"
+      ],
+      "checks": [
+        "P12a: two releases happen only while the usage covers the cost twice",
+        "P12b: the cost of the one lease has left the account twice"
+      ]
+    }
+  ],
+  "coverage": [
+    {
+      "function": "mqttiumd_core::credits::release_if_current",
+      "harness": "p1_total_specification",
+      "uncovered": []
+    }
+  ],
+  "mutants": [],
+  "known_answer": {
+    "record": "proofs/credits/BODY.sha256",
+    "harness_list": "proofs/credits/harnesses.txt",
+    "files": [
+      "crates/mqttiumd-core/src/credits.rs",
+      "crates/mqttiumd-contract/src/capacity.rs",
+      "crates/mqttiumd-contract/src/ids.rs",
+      "proofs/credits/src/lib.rs",
+      "proofs/credits/harnesses.txt",
+      "proofs/credits/tests/no_allocation.rs"
+    ]
+  },
+  "inputs": {
+    "proofs/run_proofs.py": "9f6dd3557acd12d85367efd3dee773955c2c86a610ffe7b42b2428b0eefbab10",
+    "proofs/Cargo.toml": "460c83d59be523447d9d9e77af67ac884ca489422c128f72b8e72db3ea179a8a",
+    "proofs/Cargo.lock": "3efe835248978e8407e0c9d1619015d1c22582815418b5fcd5fc3feca029cb0c",
+    "proofs/TOOLCHAIN": "62bdf65f5a68eb8afc606509fca6e1f926bec8dc9e265a3881adcffba1734453",
+    "proofs/preflight.sh": "ec1c33f7e0278246ccf02e4a9f13aa9d033aece4fb64773df1b9e3f528c520d0",
+    "tools/install-tools.sh": "6b389d5a6d7e40c16dcde483c2a6e89af0e78fd4f3b34249d322381e57a36c12",
+    "Cargo.toml": "b6dcc54ae672a3b390a84e53ec41fe761abe8b6731488e75ab0caa6f3610126f",
+    "Cargo.lock": "08d4ab3341367e234536bae93447b090935008b405dfca3473c994c592c7f3f3",
+    "crates/mqttiumd-core/Cargo.toml": "d54297123b0d3d7f5e7f1f15694af851a9b8db10af69148c7443cef2d3caa413",
+    "crates/mqttiumd-contract/Cargo.toml": "cb58895c9656d838ab476435953570c083bda7e80864e6e8f624691248ea3f91",
+    "crates/mqttiumd-contract/src/capacity.rs": "7137872566aeb6892d00a8134b1ba1908c16c89dd75cf1c2790fa4ec2f9e235b",
+    "crates/mqttiumd-contract/src/ids.rs": "c7ab95d573bee210f8f2668c4f13770e68ed93a95e9c704b33e63838a317679e",
+    "proofs/credits/src/lib.rs": "cff057a4624567777a460fb728f6283b48272400e5197eb11633013aa859f605",
+    "proofs/credits/harnesses.txt": "54f85cc0270a7956d07fceaa2914f5741982b6567503d3fd380cdeca64c17ca1",
+    "proofs/credits/tests/no_allocation.rs": "f63b2706874092e4de47409d38d0efe883b9ed813d8c4dc7979d935f0d16e558",
+    "proofs/credits/Cargo.toml": "7c3d76539477290edd6a46fb8ca295870b032e273ee66d1c1b0b1d25c5685d71",
+    "proofs/credits/BODY.sha256": "3043f630bf35058ffd085059cde93890d30f400784c329b8bf27dd00e7666522",
+    "crates/mqttiumd-core/src/lib.rs": "513028b3c34ccf265dd81f2ed552c4a8aa484ad21cd0798d8f97aa0c2589a968",
+    "crates/mqttiumd-core/src/credits.rs": "51d60af62dbb7e9f197008e0f86449a81b78ec204f2e92f7487fddadee5e1c40"
+  },
+  "bodies": {
+    "mqttiumd_core::credits::release_if_current": "f1f4d430f508faa837db8c82d3ecb841bfc9c72f4a18c62f2a67969a83bd5cd1"
+  }
+}
