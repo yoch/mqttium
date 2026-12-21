@@ -185,7 +185,7 @@ jobs:
           set -euo pipefail
           docker run -d --name mqttium-broker -p 11883:1883 "${{ matrix.image }}"
           for _ in $(seq 1 240); do
-            docker logs mqttium-broker 2>&1 | grep -Fq "${{ matrix.ready_log }}" && exit 0
+            grep -Fq "${{ matrix.ready_log }}" <(docker logs mqttium-broker 2>&1) && exit 0
             sleep 0.5
           done
           docker logs mqttium-broker
