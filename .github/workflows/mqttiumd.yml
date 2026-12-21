@@ -73,9 +73,12 @@ jobs:
           cargo test --workspace --features mqttiumd-lab/kill-points --locked
       # The fault points of the log store exist with its feature
       # `log-write-points` only, which neither workspace run above turns on
-      # for the store: its fault tests run here.
+      # for the store's own tests: every test of the store runs here with
+      # it, among them the two binaries that exist only with the feature,
+      # its fault tests (`log_faults`) and its rotation tests
+      # (`log_rotation`).
       - name: Fault points of the log store
-        run: cargo test -p mqttiumd-store-volatile --features log-write-points --test log_faults --locked
+        run: cargo test -p mqttiumd-store-volatile --features log-write-points --locked
       - name: Validate the contracts and scenario P1-02
         run: >-
           cargo run --quiet --locked -p mqttiumd-lab -- validate
