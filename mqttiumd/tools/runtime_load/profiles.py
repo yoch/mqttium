@@ -235,7 +235,9 @@ def close_cost(args, port, proc, pki):
     busy = proc_sample(proc.pid)
     time.sleep(args.idle_seconds)
     idle_after = proc_sample(proc.pid)
-    events = [json.loads(line) for line in (args.out / "events.jsonl").read_text().splitlines()]
+    # The broker is still running: a trailing fragment is not yet a record.
+    journal = (args.out / "events.jsonl").read_text()
+    events = [json.loads(line) for line in journal[:journal.rfind("\n") + 1].splitlines()]
     closed = [e for e in events if e["kind"] == "connection_closed"]
     if len(closed) != len(trials) or any(e["details"]["code"] != "client_disconnect" for e in closed):
         raise ValueError("close events do not match the trials")

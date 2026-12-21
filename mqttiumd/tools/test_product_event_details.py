@@ -349,6 +349,12 @@ MODES = {
 THREADED_MODES = {"threaded", "delivery-shards"}
 
 
+def complete_records(text: str) -> list[str]:
+    """The records of a journal a live broker is writing: the lines that end
+    with a newline. A trailing fragment is not yet a record."""
+    return text[:text.rfind("\n") + 1].splitlines()
+
+
 def started_events(executable: Path, directory: Path, extra: list[str],
                    also: str | None = None) -> Path:
     """Start the broker until it is ready (and has written an `also` event),
@@ -366,7 +372,7 @@ def started_events(executable: Path, directory: Path, extra: list[str],
         deadline = time.monotonic() + 10
         wanted = {"ready"} | ({also} if also else set())
         while not wanted <= {json.loads(record).get("kind")
-                             for record in events.read_text().splitlines() if record.strip()}:
+                             for record in complete_records(events.read_text()) if record.strip()}:
             if time.monotonic() > deadline:
                 raise AssertionError("no ready event")
             time.sleep(0.05)
