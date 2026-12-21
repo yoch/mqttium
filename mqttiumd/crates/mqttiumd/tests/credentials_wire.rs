@@ -461,13 +461,37 @@ fn a_flood_of_costly_connects_does_not_starve_a_good_one() {
     // which the broker reads different sockets is its own, so the test
     // waits until the journal holds the 64 ends before the valid CONNECT,
     // which must then be accepted within a second.
+    //
+    // Were a gone client's check to keep its worker, the valid CONNECT
+    // would wait until a flood check ends. How long that is depends on the
+    // build and the machine, so the bound is also derived from the cost of
+    // one flood check measured here (the same hash, a tenth of its count,
+    // the least of two): the valid CONNECT is answered within half of what
+    // remains of that check once the flood is closed, and within a second.
+    // Where that half is under 200 ms (an optimised build), a gone
+    // client's check cannot be told from none by time, and only the
+    // second is checked.
+    const ITERATIONS: u32 = 200_000;
+    let check_cost = (0..2)
+        .map(|_| {
+            let started = Instant::now();
+            std::hint::black_box(pbkdf2_sha512(b"calibration", &[0; 64], ITERATIONS / 10));
+            started.elapsed() * 10
+        })
+        .min()
+        .unwrap();
+    // Every connection of the flood is accepted: under the connection
+    // bound of the instrumented build (16) the others would be refused at
+    // accept, which ends no connection, and the flood would be smaller
+    // than stated.
     let broker = start(
-        "password_file @PASSWD@\nallow_anonymous false\n",
+        "max_connections 128\npassword_file @PASSWD@\nallow_anonymous false\n",
         &[
-            ("slow", "slow-secret-pw", 200_000),
+            ("slow", "slow-secret-pw", ITERATIONS),
             ("alice", "alice-secret-pw", 1_000),
         ],
     );
+    let flood_started = Instant::now();
     let mut flood = Vec::new();
     for n in 0..64u8 {
         let mut stream = from(Ipv4Addr::new(127, 0, 1, n + 1), broker.addr);
@@ -509,16 +533,40 @@ fn a_flood_of_costly_connects_does_not_starve_a_good_one() {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+    // A flood check began after the flood's first CONNECT: a worker it
+    // held would be held this long yet, at least.
+    let held = check_cost.saturating_sub(flood_started.elapsed());
+    let bound = Some(held / 2)
+        .filter(|half| *half >= Duration::from_millis(200))
+        .map_or(Duration::from_secs(1), |half| {
+            half.min(Duration::from_secs(1))
+        });
+    // The time to the CONNACK; whether the connection then stays open is
+    // judged after.
     let started = Instant::now();
-    let answer = ask(
-        broker.addr,
-        &connect(V5, "good", Some("alice"), Some(b"alice-secret-pw")),
-    );
+    let mut good = TcpStream::connect(broker.addr).unwrap();
+    good.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    good.write_all(&connect(
+        V5,
+        "good",
+        Some("alice"),
+        Some(b"alice-secret-pw"),
+    ))
+    .unwrap();
+    let connack = read_packet(&mut good);
+    let waited = started.elapsed();
+    let answer = match connack {
+        None => Answer::Closed,
+        Some((0x20, body)) if closed_within(&mut good, Duration::from_millis(500)) => {
+            Answer::Refused(body)
+        }
+        Some((0x20, body)) => Answer::Accepted(body),
+        Some((first, body)) => panic!("unexpected packet {first:#x} {body:02x?}"),
+    };
     assert!(accepted(&answer), "{answer:?}");
     assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "a valid CONNECT waited {:?} behind the flood",
-        started.elapsed()
+        waited < bound,
+        "a valid CONNECT waited {waited:?} behind the flood (bound {bound:?})"
     );
     let journal = std::fs::read(broker.dir.join("events.jsonl")).unwrap_or_default();
     let text = String::from_utf8_lossy(&journal);
