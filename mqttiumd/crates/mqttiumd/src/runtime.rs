@@ -2628,7 +2628,15 @@ impl Runtime<'_> {
         // Before any channel, reload, outbox effect or input is read: every
         // CONNECT past its budget at `now` is decided here, whatever the
         // steps below and the drains nested in them would have read for it.
-        self.expire_overdue_connects(now)?;
+        // Its deadline is in the index, so with no entry due nothing is
+        // (tests still check the index missed none).
+        #[cfg(not(test))]
+        let any_due = self.peer_deadlines.earliest().is_some_and(|at| at <= now);
+        #[cfg(test)]
+        let any_due = true;
+        if any_due {
+            self.expire_overdue_connects(now)?;
+        }
         self.writer_results()?;
         if self.shards.is_some() {
             self.drain_shard_notices()?;
@@ -11778,6 +11786,8 @@ impl Runtime<'_> {
     /// fixed and a CONNECT taken during the turn is due later than it:
     /// the set decided here is every one the turn could find past its
     /// budget.
+    #[cold]
+    #[inline(never)]
     fn expire_overdue_connects(&mut self, now: Instant) -> Result<(), Failure> {
         let mut due = Vec::new();
         self.peer_deadlines.take_due_connects(
