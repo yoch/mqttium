@@ -1092,6 +1092,14 @@ pub fn refused_input_read() -> bool {
     }
 }
 
+/// Whether a mutant that reads on from a refused connection is selected,
+/// without recording a reaching: the consistency checks of the closing
+/// connection's waiters let its deviation run to the wire.
+#[must_use]
+pub fn refused_input_read_selected() -> bool {
+    any_of(&[Mutant::RefusedInputRead, Mutant::LegacyRefusedInputRead])
+}
+
 /// Whether the selected mutant accepts the bytes left after the last field
 /// of a CONNECT.
 pub fn connect_trailing_accepted(version: Version, will: bool) -> bool {
