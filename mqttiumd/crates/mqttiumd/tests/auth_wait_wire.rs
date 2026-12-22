@@ -3,9 +3,9 @@
 //! does not hold the others back.
 //!
 //! A CONNECT of `costly` holds its place in the pool: its line has the most
-//! iterations a password file may ask for, and its check stops when its
-//! client closes. A case that needs the pool held for long has several of
-//! them, one after the other in each worker.
+//! iterations a case has use for, and its check stops when its client
+//! closes. A case that needs the pool held for long has several of them,
+//! one after the other in each worker.
 //! Users and passwords are made up for the tests.
 
 use std::collections::HashMap;
@@ -261,14 +261,19 @@ fn address(n: usize) -> Ipv4Addr {
     Ipv4Addr::from(0x7f00_0201 + u32::try_from(n).unwrap())
 }
 
-/// `costly`'s line: a digest no password gives, at the most iterations.
-fn costly_line() -> String {
+/// `costly`'s line: a digest no password gives, at `iterations`.
+fn costly_line(iterations: u32) -> String {
     format!(
-        "costly:$7${}$AAAAAAAAAAAAAAAA${}AA==",
-        mqttiumd::auth::passwd::MAX_ITERATIONS,
+        "costly:$7${iterations}$AAAAAAAAAAAAAAAA${}AA==",
         "A".repeat(84)
     )
 }
+
+/// The longest check there is: seconds in a debug build.
+const LONGEST: u32 = mqttiumd::auth::passwd::MAX_ITERATIONS;
+/// A check that outlasts the arrival of a case's CONNECTs, and of which a
+/// CONNECT may wait for several within its budget.
+const LONG: u32 = 50_000;
 
 /// Fifty clients behind one address connect together, by default: every one
 /// is accepted, none answered busy.
@@ -283,20 +288,21 @@ fn fifty_clients_of_one_address_connect_together() {
     assert_eq!(broker.busy(), HashMap::new());
 }
 
-/// The fifth CONNECT of an address while four of its checks are pending
-/// waits for one of them, MQTT 5 and MQTT 3.1.1, and is accepted when they
-/// go; so is the CONNECT of another address.
+/// Six CONNECTs of an address, MQTT 5 and MQTT 3.1.1, come while its first
+/// checks run: four are checked at once and the others wait, whichever the
+/// broker takes first. Every one is accepted, as is the CONNECT of another
+/// address, and none is answered busy.
 #[test]
 fn the_fifth_connect_of_an_address_waits_and_is_accepted() {
-    let broker = Broker::start(CONF, &[alice_line(1_000), costly_line()]);
-    let held = broker.hold(|_| address(0), 4);
-    let mut clients = [
-        broker.connect(V5, address(0), "fifth", "alice"),
-        broker.connect(V311, address(0), "sixth", "alice"),
-        broker.connect(V5, address(1), "other", "alice"),
-    ];
-    drop(held);
-    assert_eq!(clients.each_mut().map(code), [ACCEPTED; 3]);
+    let broker = Broker::start(CONF, &[alice_line(LONG)]);
+    let mut clients: Vec<_> = [V5, V311, V5, V311, V5, V311]
+        .into_iter()
+        .enumerate()
+        .map(|(n, version)| broker.connect(version, address(0), &format!("burst-{n}"), "alice"))
+        .collect();
+    clients.push(broker.connect(V5, address(1), "other", "alice"));
+    let codes: Vec<_> = clients.iter_mut().map(code).collect();
+    assert_eq!(codes, [ACCEPTED; 7]);
     assert_eq!(broker.busy(), HashMap::new());
 }
 
@@ -305,7 +311,7 @@ fn the_fifth_connect_of_an_address_waits_and_is_accepted() {
 /// the CONNECTs past it wait. Every one is accepted.
 #[test]
 fn a_burst_of_many_addresses_past_the_queue_is_accepted() {
-    let broker = Broker::start(CONF, &[alice_line(1_000), costly_line()]);
+    let broker = Broker::start(CONF, &[alice_line(1_000), costly_line(LONGEST)]);
     let held = broker.hold(|_| address(0), 2);
     let mut clients: Vec<_> = (1..=60)
         .map(|n| broker.connect(V5, address(n), &format!("burst-{n}"), "alice"))
@@ -322,7 +328,7 @@ fn a_burst_of_many_addresses_past_the_queue_is_accepted() {
 /// is served before them.
 #[test]
 fn a_flood_of_one_address_does_not_hold_another_back() {
-    let broker = Broker::start(CONF, &[alice_line(1_000), costly_line()]);
+    let broker = Broker::start(CONF, &[alice_line(1_000), costly_line(LONG)]);
     let held = broker.hold(|_| address(0), 8);
     let (mut flood, busy) = broker.until_busy(|_| address(0));
     assert_eq!(
@@ -361,7 +367,7 @@ fn a_flood_of_one_address_does_not_hold_another_back() {
 /// answered busy at once, for that reason, and the others are served.
 #[test]
 fn a_flood_of_many_addresses_is_bounded() {
-    let broker = Broker::start(CONF, &[alice_line(1_000), costly_line()]);
+    let broker = Broker::start(CONF, &[alice_line(1_000), costly_line(LONGEST)]);
     let held = broker.hold(|n| address(500 + n), 8);
     let (mut flood, busy) = broker.until_busy(address);
     assert_eq!(
@@ -389,7 +395,7 @@ fn a_flood_of_many_addresses_is_bounded() {
 #[test]
 fn the_checks_of_an_address_are_as_many_as_the_setting_says() {
     let conf = format!("{CONF}mqttiumd_auth_per_source 1\n");
-    let broker = Broker::start(&conf, &[alice_line(1_000), costly_line()]);
+    let broker = Broker::start(&conf, &[alice_line(1_000), costly_line(LONGEST)]);
     assert_eq!(broker.recorded("ready")["details"]["auth_per_source"], 1);
     let mut opened = 0;
     for reloaded in [false, true] {
@@ -418,6 +424,9 @@ fn the_checks_of_an_address_are_as_many_as_the_setting_says() {
         }
         let mut other = broker.connect(V5, address(1), "other", "alice");
         assert_eq!(code(&mut other), ACCEPTED);
+        // Beside those answered busy, one is checked and 64 wait.
+        let refused = busy() - busy_before;
+        assert!(refused + 65 <= clients.len(), "{refused} answered busy");
         opened += clients.len() + 1;
         drop((clients, other));
         // What they held is given back before the next ones come.
@@ -433,7 +442,7 @@ fn the_checks_of_an_address_are_as_many_as_the_setting_says() {
 /// the end of their connection, no busy answer.
 #[test]
 fn a_stop_while_connects_wait_is_clean() {
-    let mut broker = Broker::start(CONF, &[alice_line(1_000), costly_line()]);
+    let mut broker = Broker::start(CONF, &[alice_line(1_000), costly_line(LONGEST)]);
     let held = broker.hold(|_| address(0), 8);
     // One was refused: as many wait as may.
     let (mut clients, before) = broker.until_busy(|_| address(0));
