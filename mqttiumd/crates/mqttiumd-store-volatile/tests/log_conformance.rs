@@ -2406,15 +2406,21 @@ fn log_and_its_rotations_are_owner_only_under_umask_022() {
     const CHILD: &str = "MQTTIUMD_LOG_UMASK_022_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let spawning = spawning();
-        let status = std::process::Command::new("sh")
+        let child = std::process::Command::new("sh")
             .arg("-c")
             .arg("umask 022 && exec \"$0\" --exact log_and_its_rotations_are_owner_only_under_umask_022 --test-threads 1")
             .arg(std::env::current_exe().unwrap())
             .env(CHILD, "1")
-            .status()
+            .output()
             .unwrap();
         drop(spawning);
-        assert!(status.success(), "the play under umask 022 failed");
+        // One test played: a name that matches none also succeeds.
+        let said = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && said.contains("test result: ok. 1 passed"),
+            "the play under umask 022 failed: {said}{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
         return;
     }
     let dir = temp_dir("owner-only");

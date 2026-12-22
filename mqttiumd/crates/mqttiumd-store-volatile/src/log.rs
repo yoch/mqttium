@@ -1364,6 +1364,8 @@ pub struct LogStore {
     #[cfg(feature = "log-write-points")]
     retry_pause: Option<Duration>,
     #[cfg(feature = "log-write-points")]
+    cap_wait_asked: Option<Duration>,
+    #[cfg(feature = "log-write-points")]
     image_gate: Option<ImageGate>,
     #[cfg(feature = "log-write-points")]
     teardown_gate: Option<ImageGate>,
@@ -1531,6 +1533,8 @@ impl LogStore {
                     stats: CheckpointStats::default(),
                     #[cfg(feature = "log-write-points")]
                     retry_pause: None,
+                    #[cfg(feature = "log-write-points")]
+                    cap_wait_asked: None,
                     #[cfg(feature = "log-write-points")]
                     image_gate: None,
                     #[cfg(feature = "log-write-points")]
@@ -1746,6 +1750,8 @@ impl LogStore {
             #[cfg(feature = "log-write-points")]
             retry_pause: None,
             #[cfg(feature = "log-write-points")]
+            cap_wait_asked: None,
+            #[cfg(feature = "log-write-points")]
             image_gate: None,
             #[cfg(feature = "log-write-points")]
             teardown_gate: None,
@@ -1931,6 +1937,14 @@ impl LogStore {
     #[cfg(feature = "log-write-points")]
     pub fn set_retry_pause(&mut self, pause: Duration) {
         self.retry_pause = Some(pause);
+    }
+
+    /// How long the last frame at the cap asked to wait for the worker of
+    /// the image, in instrumented builds; taken, so that a second call says
+    /// whether another frame asked since.
+    #[cfg(feature = "log-write-points")]
+    pub fn take_cap_wait_asked(&mut self) -> Option<Duration> {
+        self.cap_wait_asked.take()
     }
 
     /// Installs the gate the checkpoint worker passes before writing.
@@ -2438,11 +2452,18 @@ impl LogStore {
                             Err(TryRecvError::Empty) => None,
                             Err(TryRecvError::Disconnected) => Some(Err(())),
                         },
-                        Advance::AtCap => match done.recv_timeout(CAP_WORKER_WAIT) {
-                            Ok(result) => Some(Ok(result)),
-                            Err(RecvTimeoutError::Timeout) => None,
-                            Err(RecvTimeoutError::Disconnected) => Some(Err(())),
-                        },
+                        Advance::AtCap => {
+                            let wait = CAP_WORKER_WAIT;
+                            #[cfg(feature = "log-write-points")]
+                            {
+                                self.cap_wait_asked = Some(wait);
+                            }
+                            match done.recv_timeout(wait) {
+                                Ok(result) => Some(Ok(result)),
+                                Err(RecvTimeoutError::Timeout) => None,
+                                Err(RecvTimeoutError::Disconnected) => Some(Err(())),
+                            }
+                        }
                         Advance::Join => Some(done.recv().map_err(|_| ())),
                     };
                     let Some(published) = published else {

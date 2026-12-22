@@ -2021,7 +2021,8 @@ const GATE_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
 /// starts another rotation at once. Dropping the sender opens it as well,
 /// and so does `GATE_BOUND`.
 fn closed_gate() -> (ImageGate, std::sync::mpsc::Sender<()>) {
-    closed_gate_within(GATE_BOUND)
+    let (gate, open, _) = watched_gate();
+    (gate, open)
 }
 
 /// Waits, at most `GATE_BOUND`, until the worker of the image is not
@@ -2034,20 +2035,27 @@ fn await_image(store: &LogStore) {
     }
 }
 
-/// `closed_gate`, opened by itself after `bound` at the latest.
-fn closed_gate_within(bound: std::time::Duration) -> (ImageGate, std::sync::mpsc::Sender<()>) {
+/// `closed_gate`, and whether `GATE_BOUND` opened it: a scenario about what
+/// the writer does while the worker is held checks that it still was.
+fn watched_gate() -> (ImageGate, std::sync::mpsc::Sender<()>, Arc<AtomicBool>) {
     let (open, wait) = std::sync::mpsc::channel::<()>();
     let wait = Mutex::new(wait);
     let opened = AtomicBool::new(false);
+    let expired = Arc::new(AtomicBool::new(false));
+    let watchdog = Arc::clone(&expired);
     (
         Arc::new(move || {
             let wait = wait.lock().unwrap();
             if !opened.load(Ordering::Acquire) {
-                let _ = wait.recv_timeout(bound);
+                if wait.recv_timeout(GATE_BOUND) == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                {
+                    watchdog.store(true, Ordering::Release);
+                }
                 opened.store(true, Ordering::Release);
             }
         }),
         open,
+        expired,
     )
 }
 
@@ -2246,8 +2254,7 @@ fn a_writer_panic_with_a_worker_running_still_joins_it() {
 fn a_frame_at_the_cap_is_refused_at_once_while_the_image_is_written() {
     let script = Arc::new(Mutex::new(Script::default()));
     let mut run = Run::new("cap-stall", &script);
-    // Opened by the test below; by itself only long after any bound here.
-    let (gate, open) = closed_gate_within(CAP_WORKER_WAIT * 4 + std::time::Duration::from_secs(10));
+    let (gate, open, expired) = watched_gate();
     run.world.store.set_image_gate(Some(gate));
     run.step_until(|r| r.next().exists());
     run.step_to_the_cap();
@@ -2257,14 +2264,20 @@ fn a_frame_at_the_cap_is_refused_at_once_while_the_image_is_written() {
         std::fs::read(run.next()).unwrap(),
     );
     for attempt in 0..3 {
-        let started = std::time::Instant::now();
+        let _ = run.world.store.take_cap_wait_asked();
         let answer = run.step_once();
         assert!(
-            started.elapsed() < CAP_WORKER_WAIT + std::time::Duration::from_secs(5),
-            "attempt {attempt}: the frame at the cap waited {:?} for the worker",
-            started.elapsed()
+            !expired.load(Ordering::Acquire),
+            "attempt {attempt}: the watchdog released the worker after {GATE_BOUND:?}"
         );
         assert_eq!(answer, Ok(false), "attempt {attempt}: refused");
+        // What the store asked for, not the time it took: a slow machine
+        // answers late without having waited for the worker.
+        assert_eq!(
+            run.world.store.take_cap_wait_asked(),
+            Some(std::time::Duration::ZERO),
+            "attempt {attempt}: the frame at the cap waits for the worker"
+        );
     }
     assert_eq!(run.world.store.snapshot().unwrap(), held, "nothing applied");
     assert_eq!(
@@ -2290,6 +2303,10 @@ fn a_frame_at_the_cap_is_refused_at_once_while_the_image_is_written() {
         "once per episode"
     );
     assert_eq!(second_process_opens(&run.path), "WriterAlive");
+    assert!(
+        !expired.load(Ordering::Acquire),
+        "the watchdog released the worker after {GATE_BOUND:?}"
+    );
     open.send(()).unwrap();
     await_image(&run.world.store);
     assert_eq!(
