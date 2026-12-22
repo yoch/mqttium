@@ -214,7 +214,7 @@ impl DurableStore for TempLogStore {
     fn read_work_with_budget(
         &self,
         session: mqttiumd_contract::ids::SessionId,
-        after: Option<DeliveryId>,
+        after: Option<mqttiumd_contract::pubsub::WorkCursor>,
         limit: usize,
         budget: mqttiumd_store_api::ReadBudget,
     ) -> Result<mqttiumd_store_api::WorkPage, mqttiumd_store_api::ReadError> {

@@ -1705,6 +1705,8 @@ pub fn representative_fact(kind: &str, topic_hex: &str) -> Option<RecoveredFact>
             claim: None,
             expiry: None,
             started: false,
+            cause: mqttiumd_contract::command::DeliveryCause::LiveExact,
+            order_rev: mqttiumd_contract::pubsub::NO_ORDER_REV,
         },
         "Operation" => RecoveredFact::Operation {
             operation: zero,

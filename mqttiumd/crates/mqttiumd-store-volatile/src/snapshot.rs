@@ -5,9 +5,10 @@ use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 
 use mqttiumd_contract::command::{Command, EpochLedger, OpenEpoch};
-use mqttiumd_contract::ids::{DeliveryId, OperationId, PublicationId, SessionId, StoreIncarnation};
+use mqttiumd_contract::ids::{OperationId, PublicationId, SessionId, StoreIncarnation};
 use mqttiumd_contract::message_expiry::MessageTime;
 use mqttiumd_contract::outcome::{OpeningOutcome, StoreOutcome};
+use mqttiumd_contract::pubsub::WorkCursor;
 use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, ReceiptClosure, ReceiptCollection,
     ReceiptCollectionReply, ReceiptOrigin,
@@ -249,7 +250,7 @@ impl DurableStore for VolatileHandle {
     fn read_work_with_budget(
         &self,
         session: SessionId,
-        after: Option<DeliveryId>,
+        after: Option<WorkCursor>,
         limit: usize,
         budget: ReadBudget,
     ) -> Result<WorkPage, ReadError> {

@@ -38,7 +38,8 @@ use mqttiumd_contract::outcome::{
 };
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::pubsub::{
-    DeliveryClaim, MAX_SUBSCRIPTIONS, SubscriptionOptions, WORK_PAGE_LIMIT, WorkItem,
+    DeliveryClaim, MAX_SUBSCRIPTIONS, NO_ORDER_REV, SubscriptionOptions, WORK_PAGE_LIMIT,
+    WorkCursor, WorkItem,
 };
 use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, MAX_COLLECTION_ROWS, MAX_RECEIPT_ORIGINS,
@@ -417,6 +418,8 @@ impl FactRef<'_> {
                         .expiry,
                     started: claim.is_some_and(|c| c.started),
                     claim,
+                    cause: record.cause,
+                    order_rev: record.order_rev,
                 }
             }
             Self::Fence(operation) => {
@@ -1041,6 +1044,7 @@ impl Staging for DurableState {
                 qos: target.effective_qos,
                 cause: target.cause,
                 phase: ObligationPhase::Pending,
+                order_rev: NO_ORDER_REV,
             };
             if self
                 .obligations
@@ -2832,7 +2836,7 @@ impl DurableStore for MemoryStore {
     fn read_work_with_budget(
         &self,
         session: SessionId,
-        after: Option<DeliveryId>,
+        after: Option<WorkCursor>,
         limit: usize,
         budget: ReadBudget,
     ) -> Result<WorkPage, ReadError> {
@@ -2851,7 +2855,7 @@ impl DurableStore for MemoryStore {
             BoundedVec::with_capacity(limit).map_err(|_| ReadError::AllocationFailed)?;
         let mut more = false;
         for (delivery, record) in &state.obligations {
-            if after.is_some_and(|after| *delivery <= after) || record.target != session {
+            if after.is_some_and(|after| *delivery <= after.delivery) || record.target != session {
                 continue;
             }
             if items.len() == limit {
@@ -2886,6 +2890,7 @@ impl DurableStore for MemoryStore {
             let claim = delivery_claim(state, *delivery, record)?;
             items
                 .try_push(WorkItem {
+                    order_rev: record.order_rev,
                     delivery: *delivery,
                     target: record.target,
                     target_revision: record.target_revision,
@@ -2902,11 +2907,15 @@ impl DurableStore for MemoryStore {
                 .map_err(|_| ReadError::LimitExceeded)?;
         }
         let next = if more {
-            items.as_slice().last().map(|item| item.delivery)
+            items.as_slice().last().map(WorkItem::cursor)
         } else {
             None
         };
-        Ok(WorkPage { items, next })
+        Ok(WorkPage {
+            items,
+            next,
+            frontier: None,
+        })
     }
 
     fn snapshot_with_budget(&self, budget: ReadBudget) -> Result<DurableState, ReadError> {

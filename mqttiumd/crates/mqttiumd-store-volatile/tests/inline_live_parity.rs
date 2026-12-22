@@ -43,7 +43,7 @@ use mqttiumd_contract::outcome::{
     CommitFacts, RejectReason, StoreOutcome, StoreReply, StoreViolation,
 };
 use mqttiumd_contract::packet::{Qos, SharedBytes};
-use mqttiumd_contract::pubsub::SubscriptionChange;
+use mqttiumd_contract::pubsub::{SubscriptionChange, WorkCursor};
 use mqttiumd_contract::retained::{RetainMask, RetainedPublication};
 use mqttiumd_contract::session::{
     SessionAction, SessionEndReason, SessionExpiry, SessionGuard, SessionLifecycle,
@@ -315,7 +315,7 @@ impl Trio {
     fn work(
         &self,
         session: SessionId,
-        after: Option<DeliveryId>,
+        after: Option<WorkCursor>,
         limit: usize,
         budget: ReadBudget,
     ) -> Result<WorkPage, ReadError> {
@@ -424,7 +424,7 @@ impl Trio {
     fn work_budget_edge(
         &self,
         session: SessionId,
-        after: Option<DeliveryId>,
+        after: Option<WorkCursor>,
         limit: usize,
     ) -> bool {
         let base = ReadBudget::PAGE;
@@ -558,7 +558,8 @@ fn live_inline_claims_page_recover_and_snapshot_like_sqlite_and_memory() {
             assert_eq!(all, t.page_all_work(b, 8));
             let _ = t.page_all_work(c, limit);
             let mut edges = 0;
-            let starts = std::iter::once(None).chain(all.iter().copied().map(Some));
+            let places = all.iter().copied().map(WorkCursor::unordered);
+            let starts = std::iter::once(None).chain(places.map(Some));
             for after in starts.take(all.len()) {
                 if t.work_budget_edge(b, after, limit) {
                     edges += 1;

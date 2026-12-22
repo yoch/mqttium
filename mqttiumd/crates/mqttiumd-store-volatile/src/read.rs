@@ -11,7 +11,9 @@ use mqttiumd_contract::ids::{DeliveryId, InboundPacketId, OperationId, Publicati
 use mqttiumd_contract::message_expiry::MessageTime;
 use mqttiumd_contract::outcome::{CommitFacts, Knowledge, RejectReason};
 use mqttiumd_contract::packet::SharedBytes;
-use mqttiumd_contract::pubsub::{DeliveryClaim, SubscriptionOptions, WORK_PAGE_LIMIT, WorkItem};
+use mqttiumd_contract::pubsub::{
+    DeliveryClaim, SubscriptionOptions, WORK_PAGE_LIMIT, WorkCursor, WorkItem,
+};
 use mqttiumd_contract::receipts::{MAX_RECEIPT_ORIGINS, ReceiptClosure, ReceiptOrigin};
 use mqttiumd_contract::retained::MAX_RETAINED_TOPICS;
 use mqttiumd_contract::session::SessionExpiry;
@@ -479,7 +481,7 @@ pub(crate) fn will_page(
 pub(crate) fn work_page(
     store: &VolatileStore,
     session: SessionId,
-    after: Option<DeliveryId>,
+    after: Option<WorkCursor>,
     limit: usize,
     budget: ReadBudget,
 ) -> Result<WorkPage, ReadError> {
@@ -500,7 +502,7 @@ pub(crate) fn work_page(
     let mut items = BoundedVec::with_capacity(limit).map_err(|_| ReadError::AllocationFailed)?;
     let mut more = false;
     if let Some(set) = store.obligations_by_target.get(&session) {
-        for delivery in set.iter_after(after) {
+        for delivery in set.iter_after(after.map(|after| after.delivery)) {
             if items.len() == limit {
                 more = true;
                 break;
@@ -537,6 +539,7 @@ pub(crate) fn work_page(
             let claim = delivery_claim(store, delivery, record)?;
             items
                 .try_push(WorkItem {
+                    order_rev: record.order_rev,
                     delivery,
                     target: record.target,
                     target_revision: record.target_revision,
@@ -554,11 +557,15 @@ pub(crate) fn work_page(
         }
     }
     let next = if more {
-        items.as_slice().last().map(|item| item.delivery)
+        items.as_slice().last().map(WorkItem::cursor)
     } else {
         None
     };
-    Ok(WorkPage { items, next })
+    Ok(WorkPage {
+        items,
+        next,
+        frontier: None,
+    })
 }
 
 enum FactRef<'a> {
@@ -670,6 +677,8 @@ impl FactRef<'_> {
                         .expiry(),
                     started: claim.is_some_and(|c| c.started),
                     claim,
+                    cause: record.cause,
+                    order_rev: record.order_rev,
                 }
             }
             Self::Fence(operation) => {

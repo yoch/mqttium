@@ -43,7 +43,7 @@ use mqttiumd_contract::outcome::{
     CommitFacts, OpeningOutcome, RejectReason, StoreOutcome, StoreViolation,
 };
 use mqttiumd_contract::packet::{Qos, SharedBytes};
-use mqttiumd_contract::pubsub::{MAX_SUBSCRIPTIONS, SubscriptionOptions};
+use mqttiumd_contract::pubsub::{MAX_SUBSCRIPTIONS, NO_ORDER_REV, SubscriptionOptions, WorkCursor};
 use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, MAX_COLLECTION_ROWS, MAX_RECEIPT_ORIGINS,
     RECEIPT_CONTROL_RESERVE, RECEIPT_DATA_WINDOW, RECEIPT_WINDOW, ReceiptClass, ReceiptClosure,
@@ -195,6 +195,7 @@ impl InlineLive {
             qos: Qos::AtLeastOnce,
             cause: DeliveryCause::LiveExact,
             phase: ObligationPhase::Pending,
+            order_rev: NO_ORDER_REV,
         }
     }
 
@@ -2282,6 +2283,7 @@ impl VolatileStore {
                     qos: target.effective_qos,
                     cause: target.cause,
                     phase: ObligationPhase::Pending,
+                    order_rev: NO_ORDER_REV,
                 };
                 self.obligations.insert(target.delivery, obligation);
                 self.obligations_by_target
@@ -2331,6 +2333,7 @@ impl VolatileStore {
                 topic_vec.clone(),
                 RetainedRecord {
                     publication: admit.publication,
+                    stored_rev: NO_ORDER_REV,
                     producer_client_id,
                     producer_owner,
                 },
@@ -2786,6 +2789,7 @@ impl VolatileStore {
                         qos,
                         cause: DeliveryCause::RetainedReplay,
                         phase: ObligationPhase::Pending,
+                        order_rev: NO_ORDER_REV,
                     },
                 );
                 self.obligations_by_target
@@ -4752,7 +4756,7 @@ impl DurableStore for VolatileStore {
     fn read_work_with_budget(
         &self,
         session: SessionId,
-        after: Option<DeliveryId>,
+        after: Option<WorkCursor>,
         limit: usize,
         budget: ReadBudget,
     ) -> Result<WorkPage, ReadError> {

@@ -716,7 +716,7 @@ pub(super) fn work(
     conn: &Connection,
     caches: &mut StoreCaches,
     session: SessionId,
-    after: Option<DeliveryId>,
+    after: Option<WorkCursor>,
     limit: usize,
     budget: ReadBudget,
 ) -> Result<WorkPage, Fault> {
@@ -906,6 +906,7 @@ pub(super) fn work(
             }
             items
                 .try_push(WorkItem {
+                    order_rev: NO_ORDER_REV,
                     delivery,
                     target: session,
                     target_revision: revision,
@@ -929,7 +930,10 @@ pub(super) fn work(
         Ok(())
     };
     let fetch_limit = i64::try_from(limit + 1).map_err(|_| Fault::Corrupt)?;
-    if let Some(after) = after {
+    if let Some(WorkCursor {
+        delivery: after, ..
+    }) = after
+    {
         let mut statement = read.prepare_cached(SQL_AFTER)?;
         let rows = statement.query(params![
             session.to_be_bytes().as_slice(),
@@ -944,12 +948,16 @@ pub(super) fn work(
         decode_rows(rows)?;
     }
     let next = if more {
-        items.as_slice().last().map(|item| item.delivery)
+        items.as_slice().last().map(WorkItem::cursor)
     } else {
         None
     };
     read.commit()?;
-    Ok(WorkPage { items, next })
+    Ok(WorkPage {
+        items,
+        next,
+        frontier: None,
+    })
 }
 
 #[cfg(test)]

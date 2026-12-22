@@ -4970,6 +4970,7 @@ fn work_item(index: u32) -> crate::contract::pubsub::WorkItem {
         topic: bytes(b"fresh"),
         payload: bytes(b"payload"),
         claim: None,
+        order_rev: crate::contract::pubsub::NO_ORDER_REV,
     }
 }
 
@@ -4994,7 +4995,7 @@ fn ready_work_reports_only_useful_loaded_or_cursor_progress() {
     load_work(
         &mut world,
         core::slice::from_ref(&first),
-        Some(first.delivery),
+        Some(first.cursor()),
     );
     assert!(
         world.owner.has_ready_work(session),
@@ -5044,7 +5045,7 @@ fn an_invalidated_page_requests_one_rescan_without_periodic_polling() {
     load_work(
         &mut world,
         core::slice::from_ref(&first),
-        Some(first.delivery),
+        Some(first.cursor()),
     );
     let claim = pubsub_flight(&mut world, work_available());
     world.applied(committed(&claim));
@@ -5060,6 +5061,7 @@ fn an_invalidated_page_requests_one_rescan_without_periodic_polling() {
         session,
         items: BoundedVec::from_slice(&[work_item(1)], 8).unwrap(),
         next: None,
+        frontier: None,
     });
     assert!(world.drain().is_empty());
     assert!(
@@ -5076,7 +5078,7 @@ fn an_invalidated_page_requests_one_rescan_without_periodic_polling() {
 fn load_work(
     world: &mut World,
     items: &[crate::contract::pubsub::WorkItem],
-    next: Option<DeliveryId>,
+    next: Option<crate::contract::pubsub::WorkCursor>,
 ) {
     world.applied(work_available());
     let effects = world.drain();
@@ -5086,6 +5088,7 @@ fn load_work(
         session: SessionId::new(PRODUCER),
         items: BoundedVec::from_slice(items, 8).unwrap(),
         next,
+        frontier: None,
     });
     assert!(world.drain().is_empty(), "a page alone grants no emission");
 }
@@ -5880,6 +5883,7 @@ fn product_qos0_old_page_and_old_consumption_result_never_resurrect_work() {
         session: SessionId::new(PRODUCER),
         items: BoundedVec::from_slice(&[old], 8).unwrap(),
         next: None,
+        frontier: None,
     });
     assert!(world.drain().is_empty());
     assert!(world.owner.pubsub.deliveries.is_empty());
@@ -6157,6 +6161,8 @@ fn product_pubsub_recovery_preserves_claim_identity_and_skips_a_new_claim() {
         target_revision: item.target_revision,
         qos: item.qos,
         claim: item.claim,
+        cause: DeliveryCause::LiveExact,
+        order_rev: crate::contract::pubsub::NO_ORDER_REV,
     });
     world.applied(page(&inventory, true));
     world.applied(product_settings(CONN, 1));
@@ -6192,6 +6198,8 @@ fn product_pubsub_recovery_metadata_does_not_enable_legacy_s0_fanout() {
         target_revision: item.target_revision,
         qos: item.qos,
         claim: None,
+        cause: DeliveryCause::LiveExact,
+        order_rev: crate::contract::pubsub::NO_ORDER_REV,
     });
     world.applied(page(&inventory, true));
     assert_eq!(world.sent(connect(CONN, b"p1-producer")), ["EmitConnack"]);
@@ -6773,6 +6781,7 @@ fn product_pubsub_late_work_page_cannot_resurrect_a_finished_obligation() {
         session: SessionId::new(PRODUCER),
         items: BoundedVec::from_slice(&[old_item], 8).unwrap(),
         next: None,
+        frontier: None,
     });
     assert!(world.drain().is_empty());
     assert_eq!(
@@ -6874,7 +6883,8 @@ fn product_pubsub_work_page_rejects_two_claims_using_the_same_network_identifier
                 effect: load[0].0,
                 session: SessionId::new(PRODUCER),
                 items: BoundedVec::from_slice(&[a, b], 8).unwrap(),
-                next: None
+                next: None,
+                frontier: None,
             }),
             StepOutcome::Fatal(CoreFault::ImpossibleInput)
         ),
@@ -6886,7 +6896,7 @@ fn product_pubsub_work_page_rejects_two_claims_using_the_same_network_identifier
 fn product_pubsub_work_page_must_advance_the_requested_delivery_cursor() {
     let mut world = product_world();
     world.applied(product_settings(CONN, 1));
-    load_work(&mut world, &[work_item(0)], Some(work_item(0).delivery));
+    load_work(&mut world, &[work_item(0)], Some(work_item(0).cursor()));
     let claim = pubsub_flight(&mut world, work_available());
     world.applied(committed(&claim));
     world.drain();
@@ -6896,14 +6906,17 @@ fn product_pubsub_work_page_must_advance_the_requested_delivery_cursor() {
     // successful pagination cursor when no read is in flight.
     world.applied(work_available());
     let load = world.drain();
-    assert!(matches!(&load[0].1,Effect::LoadWork{after:Some(id),..}if *id==work_item(0).delivery));
+    assert!(
+        matches!(&load[0].1,Effect::LoadWork{after:Some(after),..}if *after==work_item(0).cursor())
+    );
     assert!(
         matches!(
             world.step(Input::WorkPage {
                 effect: load[0].0,
                 session: SessionId::new(PRODUCER),
                 items: BoundedVec::from_slice(&[work_item(0)], 8).unwrap(),
-                next: Some(work_item(0).delivery)
+                next: Some(work_item(0).cursor()),
+                frontier: None,
             }),
             StepOutcome::Fatal(CoreFault::ImpossibleInput)
         ),

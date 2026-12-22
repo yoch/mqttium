@@ -295,6 +295,7 @@ pub(super) fn install(
         topic.to_vec(),
         RetainedRecord {
             publication,
+            stored_rev: NO_ORDER_REV,
             producer_client_id: client,
             producer_owner: owner,
         },
@@ -438,6 +439,7 @@ pub(super) fn subscribe(
                     qos,
                     cause: DeliveryCause::RetainedReplay,
                     phase: ObligationPhase::Pending,
+                    order_rev: NO_ORDER_REV,
                 },
             )
             .is_some()

@@ -3137,7 +3137,7 @@ pub fn outgoing_work_is_bounded_and_independent_of_notifications<S: DurableStore
         );
         assert_eq!(item.claim.is_some(), rank == 0);
     }
-    assert_eq!(page.next, Some(page.items.as_slice()[7].delivery));
+    assert_eq!(page.next, Some(page.items.as_slice()[7].cursor()));
     let last = world.store.read_work(world.b, page.next, 8).unwrap();
     assert_eq!(last.items.len(), 1);
     assert_eq!(

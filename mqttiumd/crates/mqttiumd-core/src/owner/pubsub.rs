@@ -12,7 +12,8 @@ use crate::contract::ids::{ContinuationId, OutboundPacketId};
 use crate::contract::packet::Qos2Ack;
 use crate::contract::pubsub::{
     DeliveryClaim, DeliveryDiscardReason, FilterResults, GrantedSubscriptionChange, MAX_FILTERS,
-    PubackTarget, Qos0DropReason, Qos0Origin, VolatilePublicationId, WORK_PAGE_LIMIT, WorkItem,
+    PubackTarget, Qos0DropReason, Qos0Origin, VolatilePublicationId, WORK_PAGE_LIMIT, WorkCursor,
+    WorkItem,
 };
 use alloc::collections::{BTreeSet, VecDeque};
 
@@ -513,7 +514,7 @@ pub(super) enum Change {
     Page {
         connection: usize,
         discard: bool,
-        next: Option<DeliveryId>,
+        next: Option<WorkCursor>,
     },
     Claim {
         slot: usize,
@@ -2898,7 +2899,8 @@ impl Owner {
         effect: EffectId,
         session: SessionId,
         items: &[WorkItem],
-        next: Option<DeliveryId>,
+        next: Option<WorkCursor>,
+        frontier: Option<Revision>,
     ) -> Result<super::Change, Stop> {
         let Some(connection) = self.pubsub.connections.reading(effect, session) else {
             return Ok(super::Change::Nothing);
@@ -2916,12 +2918,14 @@ impl Owner {
                 next: None,
             }));
         }
-        if items.len() > WORK_PAGE_LIMIT as usize
-            || items.windows(2).any(|w| w[0].delivery >= w[1].delivery)
+        // No replay goes page by page yet, so no page has a frontier.
+        if frontier.is_some()
+            || items.len() > WORK_PAGE_LIMIT as usize
+            || items.windows(2).any(|w| w[0].cursor() >= w[1].cursor())
             || read
                 .after
-                .is_some_and(|after| items.first().is_some_and(|first| first.delivery <= after))
-            || next.is_some_and(|id| items.last().is_none_or(|last| last.delivery != id))
+                .is_some_and(|after| items.first().is_some_and(|first| first.cursor() <= after))
+            || next.is_some_and(|next| items.last().is_none_or(|last| last.cursor() != next))
         {
             return Err(IMPOSSIBLE);
         }
@@ -4348,7 +4352,7 @@ impl Owner {
         {
             self.pubsub
                 .connections
-                .advance_known_through(plan.generation, delivery_id);
+                .advance_known_through(plan.generation, WorkCursor::unordered(delivery_id));
         }
         Ok(())
     }
@@ -4702,7 +4706,7 @@ impl Owner {
                     let Input::WorkPage { items, .. } = input else {
                         return Err(stale);
                     };
-                    let last = items.as_slice().last().map(|item| item.delivery);
+                    let last = items.as_slice().last().map(WorkItem::cursor);
                     // The page is consumed, in its order: its bytes move
                     // into the delivery rows.
                     items.as_mut_slice().reverse();
@@ -4751,7 +4755,7 @@ impl Owner {
                             .pubsub
                             .pending_non_inline_pubs
                             .first()
-                            .is_none_or(|&min_p| min_p > high.publication)
+                            .is_none_or(|&min_p| min_p > high.delivery.publication)
                     {
                         self.pubsub
                             .connections

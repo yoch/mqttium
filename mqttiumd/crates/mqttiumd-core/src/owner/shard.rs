@@ -28,7 +28,7 @@ use crate::contract::ids::{
 use crate::contract::message_expiry::MessageExpiry;
 use crate::contract::packet::{Qos, SharedBytes};
 use crate::contract::properties::PublishProperties;
-use crate::contract::pubsub::{DeliveryClaim, Qos0DropReason, Qos0Origin};
+use crate::contract::pubsub::{DeliveryClaim, Qos0DropReason, Qos0Origin, WorkCursor};
 use crate::contract::session::SessionExpiry;
 use crate::contract::step::{CoreFault, Exhaustion, StepOutcome, TurnGrant};
 
@@ -784,7 +784,7 @@ impl Owner {
             {
                 self.pubsub
                     .connections
-                    .advance_known_through(claim.generation, claim.delivery);
+                    .advance_known_through(claim.generation, WorkCursor::unordered(claim.delivery));
             }
             self.counters = draft.counters;
             self.revision = next_revision;
@@ -1023,7 +1023,7 @@ mod tests {
         StoreOutcome, StoreReply,
     };
     use crate::contract::packet::{InboundPacket, Qos2Ack};
-    use crate::contract::pubsub::{SubscriptionOptions, WorkItem};
+    use crate::contract::pubsub::{NO_ORDER_REV, SubscriptionOptions, WorkItem};
     use crate::filter_hash::FilterKey;
     use alloc::collections::BTreeMap;
 
@@ -1318,6 +1318,7 @@ mod tests {
                         session: sid,
                         items: empty,
                         next: None,
+                        frontier: None,
                     },
                     TURN,
                     &mut s,
@@ -1859,6 +1860,7 @@ mod tests {
             topic: bytes(b"t/a"),
             payload: bytes(b"qos2payload"),
             claim: None,
+            order_rev: NO_ORDER_REV,
         })
         .unwrap();
         assert!(matches!(
@@ -1868,6 +1870,7 @@ mod tests {
                     session: SessionId::new(3),
                     items: page,
                     next: None,
+                    frontier: None,
                 },
                 TURN,
                 &mut s2_sink,

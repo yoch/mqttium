@@ -3,7 +3,7 @@
 use crate::contract::capacity::{AllocationFailed, BoundedVec};
 use crate::contract::flat_map::{ScopedSeqMap, SegmentedMap};
 use crate::contract::ids::{ConnectionGeneration, DeliveryId, EffectId, PublicationId, SessionId};
-use crate::contract::pubsub::WorkItem;
+use crate::contract::pubsub::{WorkCursor, WorkItem};
 use crate::contract::step::CoreFault;
 use alloc::vec::Vec;
 use core::num::NonZeroU32;
@@ -93,7 +93,7 @@ impl DirtyDuringLoad {
 pub(super) struct Read {
     pub(super) effect: EffectId,
     pub(super) session: SessionId,
-    pub(super) after: Option<DeliveryId>,
+    pub(super) after: Option<WorkCursor>,
     pub(super) invalidated: bool,
 }
 
@@ -118,8 +118,8 @@ pub(super) struct Connections {
     rows: BoundedVec<Connection>,
     by_generation: SegmentedMap<ConnectionGeneration, usize>,
     by_loading_effect: ScopedSeqMap<EffectId, usize>,
-    after_by_gen: SegmentedMap<ConnectionGeneration, DeliveryId>,
-    known_through_by_gen: SegmentedMap<ConnectionGeneration, DeliveryId>,
+    after_by_gen: SegmentedMap<ConnectionGeneration, WorkCursor>,
+    known_through_by_gen: SegmentedMap<ConnectionGeneration, WorkCursor>,
     loading_by_gen: SegmentedMap<ConnectionGeneration, Read>,
     dirty_by_gen: SegmentedMap<ConnectionGeneration, DirtyDuringLoad>,
 }
@@ -158,7 +158,7 @@ impl Connections {
         self.by_generation.get(&generation).copied()
     }
 
-    pub(super) fn after_of(&self, generation: ConnectionGeneration) -> Option<DeliveryId> {
+    pub(super) fn after_of(&self, generation: ConnectionGeneration) -> Option<WorkCursor> {
         if self.after_by_gen.is_empty() {
             None
         } else {
@@ -170,7 +170,7 @@ impl Connections {
         !self.after_by_gen.is_empty() && self.after_by_gen.contains_key(&generation)
     }
 
-    pub(super) fn known_through_of(&self, generation: ConnectionGeneration) -> Option<DeliveryId> {
+    pub(super) fn known_through_of(&self, generation: ConnectionGeneration) -> Option<WorkCursor> {
         if self.known_through_by_gen.is_empty() {
             None
         } else {
@@ -227,11 +227,11 @@ impl Connections {
     pub(super) fn set_after(
         &mut self,
         generation: ConnectionGeneration,
-        after: Option<DeliveryId>,
+        after: Option<WorkCursor>,
     ) {
         match after {
-            Some(id) => {
-                self.after_by_gen.insert(generation, id);
+            Some(cursor) => {
+                self.after_by_gen.insert(generation, cursor);
             }
             None => {
                 if !self.after_by_gen.is_empty() {
@@ -244,14 +244,13 @@ impl Connections {
     pub(super) fn advance_known_through(
         &mut self,
         generation: ConnectionGeneration,
-        id: DeliveryId,
+        cursor: WorkCursor,
     ) {
-        let should_update = self
-            .known_through_by_gen
-            .get(&generation)
-            .is_none_or(|&prev| id > prev);
-        if should_update {
-            self.known_through_by_gen.insert(generation, id);
+        match self.known_through_by_gen.get_mut(&generation) {
+            Some(known) => *known = cursor.max(*known),
+            None => {
+                self.known_through_by_gen.insert(generation, cursor);
+            }
         }
     }
 
@@ -333,7 +332,7 @@ impl Connections {
         &mut self,
         index: usize,
         discard: bool,
-        next: Option<DeliveryId>,
+        next: Option<WorkCursor>,
         items: &[WorkItem],
         no_pending_non_inline: bool,
     ) -> Result<(ConnectionGeneration, bool), CoreFault> {
@@ -361,7 +360,7 @@ impl Connections {
                     has_above: true,
                 }
             } else {
-                DirtyDuringLoad::check(dirty.as_ref(), Some(cursor.publication), items)
+                DirtyDuringLoad::check(dirty.as_ref(), Some(cursor.delivery.publication), items)
             };
             if check.missed {
                 c.rescan_needed = true;
@@ -460,13 +459,13 @@ impl Connections {
             }
             if self
                 .after_of(generation)
-                .is_some_and(|after| after.publication >= publication)
+                .is_some_and(|after| after.delivery.publication >= publication)
             {
                 self.set_after(generation, None);
             }
             if self
                 .known_through_of(generation)
-                .is_some_and(|known| known.publication >= publication)
+                .is_some_and(|known| known.delivery.publication >= publication)
             {
                 self.known_through_by_gen.remove(&generation);
             }
@@ -527,7 +526,7 @@ impl Connections {
         let mut invalidated_gens = alloc::vec::Vec::new();
         for (&generation, read) in self.loading_by_gen.iter_mut() {
             let may_contain = match (finished_id, read.after) {
-                (Some(done), Some(cursor)) => done >= cursor,
+                (Some(done), Some(cursor)) => done >= cursor.delivery,
                 _ => true,
             };
             if read.session == session && may_contain {

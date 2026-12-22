@@ -828,6 +828,7 @@ pub(super) fn snapshot(
                 topic,
                 RetainedRecord {
                     publication: entry.publication,
+                    stored_rev: NO_ORDER_REV,
                     producer_client_id: entry.producer_client_id.to_vec(),
                     producer_owner: entry.producer_owner.as_deref().map(<[u8]>::to_vec),
                 },

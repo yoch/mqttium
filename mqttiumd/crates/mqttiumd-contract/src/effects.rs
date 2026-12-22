@@ -16,7 +16,7 @@ use crate::capacity::{
     AllocationFailed, BoundedQueue, BoundedVec, CapacityNeed, PayloadBytes, Resource,
     WakeCondition, WorkUnits,
 };
-use crate::command::Command;
+use crate::command::{Command, DeliveryCause};
 use crate::ids::{
     ConnectionGeneration, ConnectionKey, ContinuationId, DeadlineToken, DeliveryId, EffectId,
     ExchangeId, InboundPacketId, LogicalDuration, LogicalOwnerId, LogicalTime, OperationId,
@@ -26,7 +26,8 @@ use crate::message_expiry::{ExpiredDelivery, MessageExpiry, MessageExpiryBlock, 
 use crate::outcome::{EpochGrant, Knowledge, StoreReply};
 use crate::packet::{InboundPacket, OutboundFrame, Qos, Qos2Ack, SharedBytes};
 use crate::pubsub::{
-    DeliveryClaim, DeliveryDiscardReason, PubackTarget, Qos0DropReason, Qos0Origin, WorkItem,
+    DeliveryClaim, DeliveryDiscardReason, PubackTarget, Qos0DropReason, Qos0Origin, WorkCursor,
+    WorkItem,
 };
 
 /// Durable phase of an inbound QoS 2 exchange.
@@ -53,6 +54,9 @@ pub enum RecoveredFact {
         claim: Option<DeliveryClaim>,
         expiry: Option<MessageExpiry>,
         started: bool,
+        cause: DeliveryCause,
+        /// Its place among those of its target (`WorkCursor::order_rev`).
+        order_rev: Revision,
     },
     /// The data set and the run epoch opened for this run.
     Epoch {
@@ -314,11 +318,13 @@ pub enum Input {
         receive_maximum: u16,
         maximum_packet_size: u32,
     },
+    /// The answer to `LoadWork`: a `WorkPage` of the store.
     WorkPage {
         effect: EffectId,
         session: SessionId,
         items: BoundedVec<WorkItem>,
-        next: Option<DeliveryId>,
+        next: Option<WorkCursor>,
+        frontier: Option<Revision>,
     },
     /// A session fact confirmed by the exclusive durable writer, outside
     /// recovery. The adapter correlates its request before constructing it.
@@ -466,7 +472,7 @@ pub enum Effect {
     LoadWork {
         session: SessionId,
         limit: u32,
-        after: Option<DeliveryId>,
+        after: Option<WorkCursor>,
     },
     EmitPublish {
         connection: ConnectionKey,

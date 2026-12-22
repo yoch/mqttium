@@ -74,6 +74,7 @@ use super::*;
 use crate::contract::command::StartupNonce;
 use crate::contract::effects::{EffectSink, SubmitResult};
 use crate::contract::outcome::{EpochOpened, EpochOpening, OpeningOutcome, OpeningReply};
+use crate::contract::pubsub::NO_ORDER_REV;
 use alloc::vec::Vec;
 
 impl State {
@@ -255,6 +256,8 @@ fn a_recovery_fills_the_delivery_table_past_the_exchange_slots() {
         claim: None,
         expiry: None,
         started: false,
+        cause: DeliveryCause::LiveExact,
+        order_rev: NO_ORDER_REV,
     };
     let page = |facts: &[RecoveredFact], last| Input::Recovery {
         facts: BoundedVec::from_slice(facts, facts.len()).unwrap(),
@@ -329,6 +332,7 @@ fn a_work_notification_during_a_read_survives_the_old_empty_page() {
             session: TARGET,
             items: BoundedVec::with_capacity(0).unwrap(),
             next: None,
+            frontier: None,
         };
         assert!(apply(&mut owner, page(*old_read)).is_empty());
         assert_eq!(owner.has_ready_work(TARGET), during == Some(true));
@@ -2074,6 +2078,7 @@ fn loaded_retained_delivery_flags_survive_claim_and_consume_knowledge() {
                 topic: bytes(b"retained/replay"),
                 payload: bytes(b"frozen-version"),
                 claim: None,
+                order_rev: NO_ORDER_REV,
             };
             apply(
                 &mut owner,
@@ -2082,6 +2087,7 @@ fn loaded_retained_delivery_flags_survive_claim_and_consume_knowledge() {
                     session: TARGET,
                     items: BoundedVec::from_slice(core::slice::from_ref(&item), 1).unwrap(),
                     next: None,
+                    frontier: None,
                 },
             );
             assert!(owner.pubsub.deliveries.row(0).retain);
@@ -2118,7 +2124,7 @@ fn a_read_started_before_an_older_obligation_revisits_the_lower_range() {
             index: 0,
         }
     }
-    fn load(owner: &mut Owner) -> (EffectId, Option<DeliveryId>) {
+    fn load(owner: &mut Owner) -> (EffectId, Option<WorkCursor>) {
         apply(owner, Input::WorkAvailable { session: TARGET })
             .into_iter()
             .find_map(|(effect, value)| match value {
@@ -2127,16 +2133,16 @@ fn a_read_started_before_an_older_obligation_revisits_the_lower_range() {
             })
             .expect("work discovery should issue one bounded page read")
     }
-    for next in [None, Some(id(60))] {
+    for next in [None, Some(WorkCursor::unordered(id(60)))] {
         let mut owner = world();
         owner.enable_inline_claims();
         message_clock(&mut owner, 30);
         owner
             .pubsub
             .connections
-            .advance_known_through(CONNECTION, id(50));
+            .advance_known_through(CONNECTION, WorkCursor::unordered(id(50)));
         let (effect, after) = load(&mut owner);
-        assert_eq!(after, Some(id(50)));
+        assert_eq!(after, Some(WorkCursor::unordered(id(50))));
 
         // The writer took this page's snapshot before an earlier-reserved
         // publication (40) became an obligation for TARGET.
@@ -2156,6 +2162,7 @@ fn a_read_started_before_an_older_obligation_revisits_the_lower_range() {
             topic: bytes(b"t/a"),
             payload: bytes(b"high"),
             claim: None,
+            order_rev: NO_ORDER_REV,
         };
         apply(
             &mut owner,
@@ -2164,6 +2171,7 @@ fn a_read_started_before_an_older_obligation_revisits_the_lower_range() {
                 session: TARGET,
                 items: BoundedVec::from_slice(&[stale], 1).unwrap(),
                 next,
+                frontier: None,
             },
         );
 
@@ -2175,7 +2183,7 @@ fn a_read_started_before_an_older_obligation_revisits_the_lower_range() {
                 break;
             }
             let (effect, after) = load(&mut owner);
-            if after.is_none_or(|cursor| cursor < id(40)) {
+            if after.is_none_or(|cursor| cursor < WorkCursor::unordered(id(40))) {
                 found_lower = true;
                 break;
             }
@@ -2186,6 +2194,7 @@ fn a_read_started_before_an_older_obligation_revisits_the_lower_range() {
                     session: TARGET,
                     items: BoundedVec::with_capacity(1).unwrap(),
                     next: None,
+                    frontier: None,
                 },
             );
         }
@@ -2225,9 +2234,10 @@ fn higher_publication_commit_during_load_preserves_page_cursor_and_known_through
             topic: bytes(b"t/a"),
             payload: bytes(b"p"),
             claim: None,
+            order_rev: NO_ORDER_REV,
         }
     }
-    fn load(owner: &mut Owner) -> (EffectId, Option<DeliveryId>) {
+    fn load(owner: &mut Owner) -> (EffectId, Option<WorkCursor>) {
         apply(owner, Input::WorkAvailable { session: TARGET })
             .into_iter()
             .find_map(|(effect, value)| match value {
@@ -2258,18 +2268,19 @@ fn higher_publication_commit_during_load_preserves_page_cursor_and_known_through
             effect,
             session: TARGET,
             items: page_items,
-            next: Some(id(12)),
+            next: Some(WorkCursor::unordered(id(12))),
+            frontier: None,
         },
     );
 
     assert_eq!(
         owner.pubsub.connections.known_through_of(CONNECTION),
-        Some(id(12)),
+        Some(WorkCursor::unordered(id(12))),
         "covered and strictly higher commits must not block known_through"
     );
     assert_eq!(
         owner.pubsub.connections.after_of(CONNECTION),
-        Some(id(12)),
+        Some(WorkCursor::unordered(id(12))),
         "covered and strictly higher commits must preserve the page continuation cursor"
     );
     assert!(owner.has_ready_work(TARGET));
@@ -2282,7 +2293,7 @@ fn higher_publication_commit_during_load_preserves_page_cursor_and_known_through
     let (_, next_after) = load(&mut owner);
     assert_eq!(
         next_after,
-        Some(id(12)),
+        Some(WorkCursor::unordered(id(12))),
         "continuation scan must advance monotonically from next=12 without rewinding"
     );
 }
@@ -2316,9 +2327,10 @@ fn lower_publication_commit_during_load_rewinds_page_cursor() {
             topic: bytes(b"t/a"),
             payload: bytes(b"p"),
             claim: None,
+            order_rev: NO_ORDER_REV,
         }
     }
-    fn load(owner: &mut Owner) -> (EffectId, Option<DeliveryId>) {
+    fn load(owner: &mut Owner) -> (EffectId, Option<WorkCursor>) {
         apply(owner, Input::WorkAvailable { session: TARGET })
             .into_iter()
             .find_map(|(effect, value)| match value {
@@ -2335,10 +2347,10 @@ fn lower_publication_commit_during_load_rewinds_page_cursor() {
     owner
         .pubsub
         .connections
-        .advance_known_through(CONNECTION, id(50));
+        .advance_known_through(CONNECTION, WorkCursor::unordered(id(50)));
     owner.mark_session_dirty_from(TARGET, pub_id(60));
     let (effect, after) = load(&mut owner);
-    assert_eq!(after, Some(id(50)));
+    assert_eq!(after, Some(WorkCursor::unordered(id(50))));
 
     // Publication 40 commits out-of-order while the snapshot starting at 50 is
     // in flight; it cannot appear in `items = [60]`.
@@ -2349,7 +2361,8 @@ fn lower_publication_commit_during_load_rewinds_page_cursor() {
             effect,
             session: TARGET,
             items: BoundedVec::from_slice(&[item(60)], 1).unwrap(),
-            next: Some(id(60)),
+            next: Some(WorkCursor::unordered(id(60))),
+            frontier: None,
         },
     );
     assert_eq!(owner.pubsub.connections.after_of(CONNECTION), None);
@@ -2374,7 +2387,8 @@ fn lower_publication_commit_during_load_rewinds_page_cursor() {
             effect: effect2,
             session: TARGET,
             items: BoundedVec::from_slice(&[item(20)], 1).unwrap(),
-            next: Some(id(20)),
+            next: Some(WorkCursor::unordered(id(20))),
+            frontier: None,
         },
     );
     assert_eq!(
@@ -2413,9 +2427,10 @@ fn higher_publication_commit_during_terminal_page_still_rescans_above_known_thro
             topic: bytes(b"t/a"),
             payload: bytes(b"p"),
             claim: None,
+            order_rev: NO_ORDER_REV,
         }
     }
-    fn load(owner: &mut Owner) -> (EffectId, Option<DeliveryId>) {
+    fn load(owner: &mut Owner) -> (EffectId, Option<WorkCursor>) {
         apply(owner, Input::WorkAvailable { session: TARGET })
             .into_iter()
             .find_map(|(effect, value)| match value {
@@ -2442,11 +2457,12 @@ fn higher_publication_commit_during_terminal_page_still_rescans_above_known_thro
             session: TARGET,
             items: BoundedVec::from_slice(&[item(10)], 1).unwrap(),
             next: None,
+            frontier: None,
         },
     );
     assert_eq!(
         owner.pubsub.connections.known_through_of(CONNECTION),
-        Some(id(10)),
+        Some(WorkCursor::unordered(id(10))),
         "terminal page with only higher dirty publication may advance known_through to high"
     );
     assert!(
@@ -2457,7 +2473,7 @@ fn higher_publication_commit_during_terminal_page_still_rescans_above_known_thro
     let (_, follow_up_after) = load(&mut owner);
     assert_eq!(
         follow_up_after,
-        Some(id(10)),
+        Some(WorkCursor::unordered(id(10))),
         "follow-up scan must resume strictly above known_through(10)"
     );
 }
@@ -2488,6 +2504,7 @@ fn retained_qos0_replay_pipelines_consume_within_window_and_prefetches_next_page
             topic: bytes(b"t/r"),
             payload: bytes(&[b'v', sequence as u8]),
             claim: None,
+            order_rev: NO_ORDER_REV,
         }
     }
 
@@ -2506,7 +2523,8 @@ fn retained_qos0_replay_pipelines_consume_within_window_and_prefetches_next_page
             effect: *load1,
             session: TARGET,
             items: BoundedVec::from_slice(&page1_items, 8).unwrap(),
-            next: Some(id(8)),
+            next: Some(WorkCursor::unordered(id(8))),
+            frontier: None,
         },
     );
 
@@ -2539,7 +2557,7 @@ fn retained_qos0_replay_pipelines_consume_within_window_and_prefetches_next_page
     let [(load2, Effect::LoadWork { after, .. })] = page2_load.as_slice() else {
         panic!("expected prefetch LoadWork for page 2, got {page2_load:?}");
     };
-    assert_eq!(*after, Some(id(8)));
+    assert_eq!(*after, Some(WorkCursor::unordered(id(8))));
 
     // Page 2 returns 8 more retained QoS 0 deliveries (9..=16) with more behind.
     let page2_items: Vec<WorkItem> = (9..=16).map(qos0_retained).collect();
@@ -2549,7 +2567,8 @@ fn retained_qos0_replay_pipelines_consume_within_window_and_prefetches_next_page
             effect: *load2,
             session: TARGET,
             items: BoundedVec::from_slice(&page2_items, 8).unwrap(),
-            next: Some(id(16)),
+            next: Some(WorkCursor::unordered(id(16))),
+            frontier: None,
         },
     );
     for expected in 9..=16 {
@@ -3088,6 +3107,7 @@ fn consume_pipeline_stops_at_indeterminate_and_does_not_cross_qos1() {
             topic: bytes(b"t/r"),
             payload: bytes(b"v"),
             claim: None,
+            order_rev: NO_ORDER_REV,
         }
     }
 
@@ -3111,6 +3131,7 @@ fn consume_pipeline_stops_at_indeterminate_and_does_not_cross_qos1() {
             )
             .unwrap(),
             next: None,
+            frontier: None,
         },
     );
     let first = apply(&mut owner, Input::WorkAvailable { session: TARGET });
@@ -3140,6 +3161,7 @@ fn consume_pipeline_stops_at_indeterminate_and_does_not_cross_qos1() {
             items: BoundedVec::from_slice(&[item(1, Qos::AtMostOnce), item(2, Qos::AtMostOnce)], 2)
                 .unwrap(),
             next: None,
+            frontier: None,
         },
     );
     let first2 = apply(&mut owner2, Input::WorkAvailable { session: TARGET });
@@ -3191,6 +3213,7 @@ fn a_later_work_page_cannot_rewrite_an_already_loaded_retain_flag() {
         topic: held.topic.clone().unwrap(),
         payload: held.payload.clone().unwrap(),
         claim: held.claim,
+        order_rev: NO_ORDER_REV,
     };
     let result = owner.step_checked(
         Input::WorkPage {
@@ -3198,6 +3221,7 @@ fn a_later_work_page_cannot_rewrite_an_already_loaded_retain_flag() {
             session: TARGET,
             items: BoundedVec::from_slice(&[changed], 1).unwrap(),
             next: None,
+            frontier: None,
         },
         TURN,
     );
@@ -4084,6 +4108,7 @@ fn message_expiry_lost_sweep_reply_cannot_pin_cached_expired_unclaimed_work_or_r
         topic: bytes(b"topic"),
         payload: bytes(b"payload"),
         claim: None,
+        order_rev: NO_ORDER_REV,
     };
     apply(
         &mut owner,
@@ -4092,6 +4117,7 @@ fn message_expiry_lost_sweep_reply_cannot_pin_cached_expired_unclaimed_work_or_r
             session: TARGET,
             items: BoundedVec::from_slice(&[stale], 1).unwrap(),
             next: None,
+            frontier: None,
         },
     );
     assert!(
@@ -4455,6 +4481,7 @@ fn message_expiry_regressive_loaded_origin_refuses_the_page_before_mutation() {
         topic: bytes(b"topic"),
         payload: bytes(b"payload"),
         claim: None,
+        order_rev: NO_ORDER_REV,
     };
     let result = owner.step_checked(
         Input::WorkPage {
@@ -4462,6 +4489,7 @@ fn message_expiry_regressive_loaded_origin_refuses_the_page_before_mutation() {
             session: TARGET,
             items: BoundedVec::from_slice(&[item], 1).unwrap(),
             next: None,
+            frontier: None,
         },
         TURN,
     );
@@ -4889,6 +4917,8 @@ fn message_expiry_recovery_inventory_keeps_unmarked_claims_quarantined_and_repla
                 claim: Some(claim),
                 expiry: Some(message_expiry()),
                 started,
+                cause: DeliveryCause::LiveExact,
+                order_rev: NO_ORDER_REV,
             };
             apply(
                 &mut owner,
@@ -4914,6 +4944,7 @@ fn message_expiry_recovery_inventory_keeps_unmarked_claims_quarantined_and_repla
                 topic: bytes(b"topic"),
                 payload: bytes(b"payload"),
                 claim: Some(claim),
+                order_rev: NO_ORDER_REV,
             };
             apply(
                 &mut owner,
@@ -4922,6 +4953,7 @@ fn message_expiry_recovery_inventory_keeps_unmarked_claims_quarantined_and_repla
                     session: TARGET,
                     items: BoundedVec::from_slice(&[item], 1).unwrap(),
                     next: None,
+                    frontier: None,
                 },
             );
             let effects = apply(&mut owner, Input::WorkAvailable { session: TARGET });
@@ -5932,6 +5964,7 @@ fn inline_claim_commits_emits_rejects_and_handles_toolarge_and_retire() {
             session: TARGET,
             items: BoundedVec::with_capacity(0).unwrap(),
             next: None,
+            frontier: None,
         },
     );
 
@@ -6266,6 +6299,7 @@ fn multi_target_inline_claim_full_partial_rollback_and_retire() {
                 session: sess,
                 items: BoundedVec::with_capacity(0).unwrap(),
                 next: None,
+                frontier: None,
             },
         );
     };
@@ -6486,6 +6520,7 @@ fn inline_preclaim_burst_respects_receive_maximum_and_emits_fifo() {
             session: TARGET,
             items: BoundedVec::with_capacity(0).unwrap(),
             next: None,
+            frontier: None,
         },
     );
 
@@ -6870,7 +6905,7 @@ fn run_resumed(
                 Effect::LoadWork { after, .. } => {
                     let items: Vec<WorkItem> = store
                         .iter()
-                        .filter(|item| after.is_none_or(|after| item.delivery > after))
+                        .filter(|item| after.is_none_or(|after| item.cursor() > after))
                         .cloned()
                         .collect();
                     effects.extend(apply(
@@ -6880,6 +6915,7 @@ fn run_resumed(
                             session: TARGET,
                             items: BoundedVec::from_slice(&items, items.len().max(1)).unwrap(),
                             next: None,
+                            frontier: None,
                         },
                     ));
                 }
@@ -6929,6 +6965,8 @@ fn recovered(
             claim,
             expiry: None,
             started: claim.is_some_and(|claim| claim.started),
+            cause: DeliveryCause::LiveExact,
+            order_rev: NO_ORDER_REV,
         },
         WorkItem {
             delivery: delivery(index),
@@ -6942,6 +6980,7 @@ fn recovered(
             topic: bytes(b"q/t"),
             payload: bytes(payload),
             claim,
+            order_rev: NO_ORDER_REV,
         },
     )
 }
@@ -7097,7 +7136,7 @@ fn reads_until_idle(owner: &mut Owner, store: &[WorkItem]) -> usize {
                     reads += 1;
                     let items: Vec<WorkItem> = store
                         .iter()
-                        .filter(|item| after.is_none_or(|after| item.delivery > after))
+                        .filter(|item| after.is_none_or(|after| item.cursor() > after))
                         .cloned()
                         .collect();
                     effects.extend(apply(
@@ -7107,6 +7146,7 @@ fn reads_until_idle(owner: &mut Owner, store: &[WorkItem]) -> usize {
                             session: TARGET,
                             items: BoundedVec::from_slice(&items, items.len().max(1)).unwrap(),
                             next: None,
+                            frontier: None,
                         },
                     ));
                 }
@@ -7159,6 +7199,8 @@ fn an_expired_recovered_row_acquires_no_bytes_from_a_page() {
         claim: None,
         expiry: Some(message_expiry()),
         started: false,
+        cause: DeliveryCause::LiveExact,
+        order_rev: NO_ORDER_REV,
     };
     let mut owner = world_recovered_at(8, &[fact], Some(13));
     let (_, mut item) = recovered(0, Qos::AtLeastOnce, None, b"expired payload");
@@ -7640,7 +7682,7 @@ fn a_late_commit_marks_no_retired_session() {
 #[test]
 fn a_retained_qos0_completion_with_no_target_marks_no_session() {
     let mut owner = world();
-    let after = Some(delivery(3));
+    let after = Some(WorkCursor::unordered(delivery(3)));
     owner.pubsub.connections.set_after(CONNECTION, after);
     for (order, committed) in [(1, true), (2, false)] {
         owner.lifecycle_enabled = true;

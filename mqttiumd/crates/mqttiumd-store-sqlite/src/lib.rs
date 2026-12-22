@@ -97,6 +97,7 @@ use mqttiumd_contract::outcome::{
     CommitFacts, Knowledge, OpeningOutcome, RejectReason, StoreOutcome, StoreViolation,
 };
 use mqttiumd_contract::packet::{Qos, SharedBytes};
+use mqttiumd_contract::pubsub::{NO_ORDER_REV, WorkCursor};
 use mqttiumd_store_api::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, Durability, DurableState,
     DurableStore, Held, InboundRecord, InventoryRows, Limits, MAX_CLIENT_ID_BYTES,
@@ -851,7 +852,7 @@ const INVENTORY: [Section; SECTIONS] = [
     Section {
         columns: "o.publication,o.idx,o.target,o.target_revision,c.packet_id,c.claim,c.target,\
                   c.target_revision,o.qos,s.revision,s.state,p.expiry_domain,p.expiry_tick,\
-                  p.expiry_interval,c.started,o.phase",
+                  p.expiry_interval,c.started,o.phase,o.cause",
         from: "obligations o LEFT JOIN publications p ON p.id=o.publication \
                LEFT JOIN outbound c ON c.publication=o.publication AND c.idx=o.idx \
                LEFT JOIN sessions s ON s.id=o.target \
@@ -4337,6 +4338,8 @@ impl SqliteStore {
                 expiry,
                 started: claim.is_some_and(|c| c.started),
                 claim,
+                cause: code_cause(row.get(16)?)?,
+                order_rev: NO_ORDER_REV,
             }))
         })?;
         section(4, scan, &mut out, &mut position, &mut |row| {
@@ -4777,6 +4780,7 @@ fn read_snapshot<P: ReadPayload>(
                         qos: code_qos(row.get(4)?)?,
                         cause: code_cause(row.get(5)?)?,
                         phase: code_obligation_phase(row.get(6)?)?,
+                        order_rev: NO_ORDER_REV,
                     },
                 );
             }
@@ -5287,7 +5291,7 @@ impl DurableStore for SqliteStore {
     fn read_work_with_budget(
         &self,
         session: SessionId,
-        after: Option<DeliveryId>,
+        after: Option<WorkCursor>,
         limit: usize,
         budget: ReadBudget,
     ) -> Result<WorkPage, ReadError> {

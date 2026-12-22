@@ -12,7 +12,9 @@ use crate::contract::command::StartupNonce;
 use crate::contract::effects::{EffectSink, OwnerAuthority, SubmitResult};
 use crate::contract::message_expiry::ExpiredDelivery;
 use crate::contract::outcome::{EpochOpened, EpochOpening, OpeningOutcome, OpeningReply};
-use crate::contract::pubsub::{FilterList, SubscriptionFilter, SubscriptionOptions, WorkItem};
+use crate::contract::pubsub::{
+    FilterList, NO_ORDER_REV, SubscriptionFilter, SubscriptionOptions, WorkItem,
+};
 use alloc::vec::Vec;
 
 /// The grant of every ordinary coordinator input (`Runtime::drain_inputs`).
@@ -425,6 +427,7 @@ fn session_work_and_expiry_inputs_are_charged_the_reviewed_figures() {
                 topic: bytes(b"t"),
                 payload: bytes(b"p"),
                 claim: None,
+                order_rev: NO_ORDER_REV,
             })
             .collect();
         BoundedVec::from_slice(&items, 8).expect("eight")
@@ -482,6 +485,7 @@ fn session_work_and_expiry_inputs_are_charged_the_reviewed_figures() {
                 session: SessionId::new(1),
                 items: items(),
                 next: None,
+                frontier: None,
             },
             B + 16 * 8,
         ),
@@ -723,6 +727,7 @@ fn every_ordinary_input_fits_the_runtime_turn_grant_at_the_product_bounds() {
             topic: bytes(b"t"),
             payload: bytes(b"p"),
             claim: None,
+            order_rev: NO_ORDER_REV,
         })
         .collect();
     let filters: Vec<SubscriptionFilter> = (0..8)
@@ -833,6 +838,7 @@ fn every_ordinary_input_fits_the_runtime_turn_grant_at_the_product_bounds() {
             session,
             items: BoundedVec::from_slice(&items, items.len()).expect("a page"),
             next: None,
+            frontier: None,
         },
         packet(
             2,

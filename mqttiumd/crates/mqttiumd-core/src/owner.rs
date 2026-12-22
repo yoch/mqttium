@@ -3504,7 +3504,8 @@ impl Owner {
                 session,
                 items,
                 next,
-            } => self.plan_work_page(*effect, *session, items.as_slice(), *next),
+                frontier,
+            } => self.plan_work_page(*effect, *session, items.as_slice(), *next, *frontier),
             Input::SessionEstablished {
                 connection,
                 session,
@@ -5393,6 +5394,7 @@ impl Owner {
                     claim,
                     expiry,
                     started,
+                    ..
                 } => self.valid_outbound_fact(
                     *delivery,
                     *target,
@@ -6259,6 +6261,7 @@ impl Owner {
                 claim,
                 expiry,
                 started,
+                ..
             } => self.add_outbound_fact(
                 *delivery,
                 *target,

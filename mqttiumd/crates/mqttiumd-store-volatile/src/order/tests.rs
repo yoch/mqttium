@@ -14,6 +14,7 @@ use mqttiumd_contract::ids::{
 };
 use mqttiumd_contract::message_expiry::{ExpiryState, MessageExpiry, MessageTime};
 use mqttiumd_contract::packet::{Qos, SharedBytes};
+use mqttiumd_contract::pubsub::NO_ORDER_REV;
 use mqttiumd_lab::store::conformance::{World, altered, operation_id};
 use mqttiumd_store_api::{
     DurableState, DurableStore, Limits, MESSAGE_EXPIRY_SWEEP_PUBLICATIONS, ObligationPhase,
@@ -162,6 +163,7 @@ fn hold(state: &mut DurableState, id: PublicationId, indexes: &[u32], target: Se
                 qos: Qos::AtLeastOnce,
                 cause: DeliveryCause::LiveExact,
                 phase: ObligationPhase::Pending,
+                order_rev: NO_ORDER_REV,
             },
         );
     }
@@ -262,6 +264,7 @@ fn drawn(random: &mut Random) -> World<VolatileStore> {
                     publication: id,
                     producer_client_id: b"p1-producer".to_vec(),
                     producer_owner: None,
+                    stored_rev: NO_ORDER_REV,
                 },
             );
         }

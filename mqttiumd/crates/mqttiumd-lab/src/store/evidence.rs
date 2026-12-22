@@ -628,6 +628,8 @@ pub fn recovered_fact(fact: &RecoveredFact) -> Value {
             claim,
             expiry,
             started,
+            cause: _,
+            order_rev: _,
         } => {
             let mut row = json!({
                 "kind": "OutboundDelivery",

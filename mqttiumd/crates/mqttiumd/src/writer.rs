@@ -569,7 +569,7 @@ impl DurableStore for StoreBackend {
     fn read_work_with_budget(
         &self,
         session: SessionId,
-        after: Option<mqttiumd_contract::ids::DeliveryId>,
+        after: Option<mqttiumd_contract::pubsub::WorkCursor>,
         limit: usize,
         budget: ReadBudget,
     ) -> Result<WorkPage, ReadError> {

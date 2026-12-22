@@ -2597,6 +2597,7 @@ impl DeliveryShardWorker {
                         session,
                         items: page.items,
                         next: page.next,
+                        frontier: page.frontier,
                     });
                 }
                 Ok(Response::Stopped) => {

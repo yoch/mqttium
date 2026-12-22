@@ -9,7 +9,7 @@ use crate::contract::effects::{InboundPhase, OwnerAuthority};
 use crate::contract::outcome::{
     EpochOpened, EpochOpening, Knowledge, OpeningOutcome, OpeningReply,
 };
-use crate::contract::pubsub::{DeliveryClaim, SubscriptionOptions};
+use crate::contract::pubsub::{DeliveryClaim, NO_ORDER_REV, SubscriptionOptions};
 use crate::contract::receipts::{ReceiptClosure, ReceiptOrigin};
 use crate::contract::session::SessionExpiry;
 use alloc::vec::Vec;
@@ -74,6 +74,7 @@ impl Owner {
                     claim,
                     expiry,
                     started,
+                    ..
                 } => self.valid_outbound_fact_linear(
                     *delivery,
                     *target,
@@ -426,6 +427,8 @@ fn fact(rank: FactRank, choice: &mut Choice) -> RecoveredFact {
                 claim,
                 expiry: None,
                 started,
+                cause: DeliveryCause::LiveExact,
+                order_rev: NO_ORDER_REV,
             }
         }
         FactRank::ReceiptFrontier => {
@@ -627,6 +630,8 @@ fn a_refused_page_leaves_no_key_and_an_applied_one_is_met_by_the_next() {
             }),
             expiry: None,
             started: false,
+            cause: DeliveryCause::LiveExact,
+            order_rev: NO_ORDER_REV,
         }
     };
     let decide = |owner: &Owner, facts: &[RecoveredFact], last: bool| {

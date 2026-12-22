@@ -10792,6 +10792,7 @@ impl Runtime<'_> {
                             session,
                             items: page.items,
                             next: page.next,
+                            frontier: page.frontier,
                         })?;
                     }
                     Response::Session { .. } => {
@@ -15092,6 +15093,7 @@ impl Runtime<'_> {
                     session,
                     items: page.items,
                     next: page.next,
+                    frontier: page.frontier,
                 })?;
             }
         }

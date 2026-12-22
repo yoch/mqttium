@@ -437,6 +437,7 @@ fn a_published_lease_keeps_the_identifier_of_a_waiting_committed_claim() {
             result: Ok(mqttiumd_store_api::WorkPage {
                 items: BoundedVec::with_capacity(0).unwrap(),
                 next: None,
+                frontier: None,
             }),
         })
         .unwrap();
@@ -529,6 +530,7 @@ fn a_shard_claim_takes_no_identifier_the_coordinator_reserved() {
                 result: Ok(mqttiumd_store_api::WorkPage {
                     items: page,
                     next: None,
+                    frontier: None,
                 }),
             })
             .unwrap();
@@ -621,6 +623,7 @@ fn a_shard_claim_takes_no_identifier_the_coordinator_reserved() {
         topic: bytes(b"t"),
         payload: bytes(b"p"),
         claim: None,
+        order_rev: mqttiumd_contract::pubsub::NO_ORDER_REV,
     };
     let claimed = answer(&mut worker, vec![unclaimed]).expect("the shard claimed nothing");
     assert_ne!(
@@ -691,6 +694,7 @@ fn a_session_is_read_only_after_the_claims_that_came_before_its_barrier() {
             result: Ok(mqttiumd_store_api::WorkPage {
                 items: BoundedVec::with_capacity(0).unwrap(),
                 next: None,
+                frontier: None,
             }),
         })
         .unwrap();
@@ -806,6 +810,7 @@ fn a_fenced_session_does_not_keep_its_shard_busy() {
             result: Ok(mqttiumd_store_api::WorkPage {
                 items: BoundedVec::with_capacity(0).unwrap(),
                 next: None,
+                frontier: None,
             }),
         })
         .unwrap();
@@ -2112,6 +2117,7 @@ fn a_page_that_does_not_fit_lets_the_finish_that_releases_its_bytes_through() {
         Ok(mqttiumd_store_api::WorkPage {
             items: BoundedVec::with_capacity(0).unwrap(),
             next: None,
+            frontier: None,
         })
     };
     reply
@@ -2200,6 +2206,7 @@ fn a_page_that_does_not_fit_lets_the_finish_that_releases_its_bytes_through() {
         topic: bytes(b"t"),
         payload: bytes(b"bbbbbb"),
         claim: None,
+        order_rev: mqttiumd_contract::pubsub::NO_ORDER_REV,
     };
     reply
         .send(Response::Work {
@@ -2208,6 +2215,7 @@ fn a_page_that_does_not_fit_lets_the_finish_that_releases_its_bytes_through() {
             result: Ok(mqttiumd_store_api::WorkPage {
                 items: BoundedVec::from_slice(std::slice::from_ref(&b_item), 1).unwrap(),
                 next: None,
+                frontier: None,
             }),
         })
         .unwrap();
@@ -2327,6 +2335,7 @@ fn work_item(
         topic: SharedBytes::copy_from(b"t", 1024).unwrap(),
         payload: SharedBytes::copy_from(payload, 1024).unwrap(),
         claim: None,
+        order_rev: mqttiumd_contract::pubsub::NO_ORDER_REV,
     }
 }
 
@@ -2337,6 +2346,7 @@ fn one_page(
     Ok(mqttiumd_store_api::WorkPage {
         items: BoundedVec::from_slice(std::slice::from_ref(item), 1).unwrap(),
         next: None,
+        frontier: None,
     })
 }
 
@@ -2376,6 +2386,7 @@ fn a_second_page_set_aside_does_not_hide_the_release_the_first_one_waits_for() {
             result: Ok(mqttiumd_store_api::WorkPage {
                 items: BoundedVec::with_capacity(0).unwrap(),
                 next: None,
+                frontier: None,
             }),
         })
         .unwrap();
@@ -2538,6 +2549,7 @@ fn pages_set_aside_keep_their_read_credit() {
             result: Ok(mqttiumd_store_api::WorkPage {
                 items: BoundedVec::with_capacity(0).unwrap(),
                 next: None,
+                frontier: None,
             }),
         })
         .unwrap();
@@ -2641,6 +2653,7 @@ fn a_finish_is_not_held_behind_a_read_the_credits_refuse() {
             result: Ok(mqttiumd_store_api::WorkPage {
                 items: BoundedVec::with_capacity(0).unwrap(),
                 next: None,
+                frontier: None,
             }),
         })
         .unwrap();
@@ -2815,6 +2828,7 @@ fn a_retired_session_leaves_the_read_waiters() {
             result: Ok(mqttiumd_store_api::WorkPage {
                 items: BoundedVec::with_capacity(0).unwrap(),
                 next: None,
+                frontier: None,
             }),
         })
         .unwrap();
@@ -3071,6 +3085,7 @@ fn a_detached_session_does_not_pin_the_payload_cache() {
             result: Ok(mqttiumd_store_api::WorkPage {
                 items: BoundedVec::with_capacity(0).unwrap(),
                 next: None,
+                frontier: None,
             }),
         })
         .unwrap();

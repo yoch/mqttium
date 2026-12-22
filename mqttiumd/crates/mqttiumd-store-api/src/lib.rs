@@ -32,7 +32,7 @@ use mqttiumd_contract::outcome::{
 use mqttiumd_contract::packet::Qos;
 use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_contract::properties::PublishProperties;
-use mqttiumd_contract::pubsub::WorkItem;
+use mqttiumd_contract::pubsub::{WorkCursor, WorkItem};
 use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, ReceiptClosure, ReceiptCollection,
     ReceiptCollectionReply, ReceiptOrigin,
@@ -942,6 +942,8 @@ pub struct ObligationRecord {
     pub qos: Qos,
     pub cause: DeliveryCause,
     pub phase: ObligationPhase,
+    /// Its place among those of its target (`WorkCursor::order_rev`).
+    pub order_rev: Revision,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -962,13 +964,19 @@ pub struct OutboundRecord {
     pub started: bool,
 }
 
-/// One coherent live key page, ordered by DeliveryId, with the admitted QoS
-/// preserved independently of later subscription changes. A new scan starts
+/// One coherent live key page, in the order of `WorkCursor`, with the admitted
+/// QoS preserved independently of later subscription changes. A new scan starts
 /// at None.
 #[derive(PartialEq, Eq, Debug)]
 pub struct WorkPage {
     pub items: BoundedVec<WorkItem>,
-    pub next: Option<DeliveryId>,
+    /// Where the next page starts; `None` when this page is the last.
+    pub next: Option<WorkCursor>,
+    /// Up to where the session is served while a retained replay of it goes
+    /// page by page: the least cut-off of those that are not finished. The
+    /// page then holds no delivery of a later commit, and `next` leads to
+    /// none. `None` when nothing is held back.
+    pub frontier: Option<Revision>,
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -977,12 +985,13 @@ pub struct WillPage {
     pub next: Option<OperationId>,
 }
 
-/// Everything that survives a crash. It is also the snapshot of a store:
-/// two stores in the same durable state compare equal, and every
-/// collection is ordered by its key.
+/// The retained message of a topic.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct RetainedRecord {
     pub publication: PublicationId,
+    /// The revision at which the store kept it, `NO_ORDER_REV` in a store that
+    /// does not record it. A replay passes over what is later than its cut-off.
+    pub stored_rev: Revision,
     pub producer_client_id: Vec<u8>,
     /// The user of the session (or of the Will) that produced it; None is
     /// the shared anonymous principal.
@@ -998,6 +1007,9 @@ pub struct QueuedCount {
     pub payload_bytes: u64,
 }
 
+/// Everything that survives a crash. It is also the snapshot of a store:
+/// two stores in the same durable state compare equal, and every
+/// collection is ordered by its key.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct DurableState<P = PayloadRecord> {
     /// Independent intentions; Pending entries outlive their source session.
@@ -1535,13 +1547,13 @@ pub trait DurableStore {
         budget: ReadBudget,
     ) -> Result<RecoveryPage, RecoveryRefused>;
 
-    /// Read only QoS 1 obligations for a target, in DeliveryId order. This is
+    /// Read the obligations for a target, in the order of `WorkCursor`. This is
     /// a live key cursor, not a claim or a proof of global absence. Each page
     /// is coherent and copied only within its field/aggregate byte budgets.
     fn read_work(
         &self,
         session: SessionId,
-        after: Option<DeliveryId>,
+        after: Option<WorkCursor>,
         limit: usize,
     ) -> Result<WorkPage, ReadError> {
         self.read_work_with_budget(session, after, limit, ReadBudget::PAGE)
@@ -1550,7 +1562,7 @@ pub trait DurableStore {
     fn read_work_with_budget(
         &self,
         _session: SessionId,
-        _after: Option<DeliveryId>,
+        _after: Option<WorkCursor>,
         _limit: usize,
         _budget: ReadBudget,
     ) -> Result<WorkPage, ReadError> {
