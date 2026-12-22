@@ -92,6 +92,16 @@ pub const MAX_TRANSITION_SLOTS: usize = 2;
 /// lifecycle box receives the existing permanent reservation refusal.
 const MAX_TRANSITION_EFFECTS: usize = 3;
 
+/// The work a turn grants an ordinary input: the most any input is charged
+/// at the product's bounds, a recovery page and a sweep of expired messages
+/// aside, which are granted without bound. It follows from the bounds: an
+/// input charged more would be refused for ever, since no turn grants more.
+/// The most is charged to a PUBLISH that closes its connection: itself, the
+/// pub/sub tables, the sessions and the routing (`Owner::cost`), then the
+/// exchanges, the sessions and the pub/sub tables of the close.
+pub const TURN_WORK: WorkUnits =
+    WorkUnits::new((1 + (16 + 32) + 32 + routing::MAX_ROUTING_WORK) + (3 * 32 + 16 + (16 + 32)));
+
 /// The latest resolutions of one operation the owner retains.
 pub const RECENT_RESOLUTIONS: usize = 2;
 
