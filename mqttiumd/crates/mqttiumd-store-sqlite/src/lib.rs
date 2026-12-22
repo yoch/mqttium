@@ -3804,9 +3804,10 @@ impl SqliteStore {
         match cause {
             UnknownCause::FailingMedium => ReadError::Unavailable,
             UnknownCause::Read(error) if error != ReadError::Unavailable => error,
-            // The page may be durable: neither page keeps a receipt to
+            // A page may be durable: neither page keeps a receipt to
             // answer its removals again, and the same page sent again
-            // finds nothing. The next start counts what is queued.
+            // finds nothing. The next start counts what is queued. And a
+            // medium that takes no write any more refuses every commit.
             UnknownCause::Commit => {
                 self.caches.get_mut().clear_after_uncertain_commit();
                 ReadError::Io
@@ -4888,7 +4889,7 @@ impl DurableStore for SqliteStore {
         expected: Option<SessionClockAnchor>,
         reading: SessionClockReading,
     ) -> Result<SessionClockAnchor, ReadError> {
-        let cause = match self.transact(|conn, _meta| {
+        match self.transact(|conn, _meta| {
             let current = sessions::clock(conn)?;
             if current != expected {
                 return Err(Abort::Refused(current.ok_or(Corrupt)?));
@@ -4906,18 +4907,10 @@ impl DurableStore for SqliteStore {
             ])?;
             Ok::<_, Abort<SessionClockAnchor>>(next)
         }) {
-            Txn::Committed(anchor) | Txn::Refused(anchor) => return Ok(anchor),
-            Txn::ReadFailed(error) => UnknownCause::Read(error),
-            Txn::NotWritten(cause) => cause,
-        };
-        let refused = self.page_refused(cause);
-        // Unlike a page, a checkpoint whose commit may be durable is sent
-        // again as well: it is then answered by the anchor held.
-        Err(if cause == UnknownCause::Commit {
-            ReadError::Unavailable
-        } else {
-            refused
-        })
+            Txn::Committed(anchor) | Txn::Refused(anchor) => Ok(anchor),
+            Txn::ReadFailed(error) => Err(self.page_refused(UnknownCause::Read(error))),
+            Txn::NotWritten(cause) => Err(self.page_refused(cause)),
+        }
     }
 
     fn collect_receipts(

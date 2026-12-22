@@ -791,3 +791,159 @@ fn a_reload_to_restricting_rules_refuses_the_next_publish() {
         "a PUBLISH the new rules allow"
     );
 }
+
+/// In log storage, `sub` may read `r/#` and `wanted` only, `pub` may write
+/// everything.
+fn narrowed_log_broker() -> (Broker, String) {
+    let users = [("sub", "s-pw", 1), ("pub", "p-pw", 2)];
+    let log = format!("{TAIL}mqttiumd_storage_mode log\n");
+    let mut broker = Broker::start_with(true, &log, &users);
+    let acl = broker.dir.join("acl");
+    std::fs::write(
+        &acl,
+        "user sub\ntopic read r/#\ntopic read wanted\ntopic write mark\n\
+         user pub\ntopic write #\n",
+    )
+    .unwrap();
+    let tail = format!("{log}acl_file {}\n", acl.display());
+    broker.restart(&tail);
+    (broker, tail)
+}
+
+/// Publishes a retained message (QoS 1) on each of `topics`, a window at a
+/// time.
+fn retain_qos1(stream: &mut TcpStream, topics: &[String]) {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    for window in topics.chunks(64) {
+        let mut sent = Vec::new();
+        for (topic, id) in window.iter().zip(1u16..) {
+            let mut body = Vec::new();
+            field(topic.as_bytes(), &mut body);
+            body.extend_from_slice(&id.to_be_bytes());
+            body.extend_from_slice(b"kept");
+            sent.extend_from_slice(&packet(0x33, &body));
+        }
+        stream.write_all(&sent).unwrap();
+        for _ in window {
+            assert_eq!(read_packet(stream).expect("a PUBACK").0, 0x40);
+        }
+    }
+}
+
+/// SUBSCRIBEs whose filters match many retained messages the rules hide from
+/// the client are acknowledged with nothing to replay. After a crash the
+/// broker, which reads its log again before it knows the rules, still holds
+/// the last subscription, and the message acknowledged after it.
+#[test]
+fn a_subscription_whose_replay_the_rules_empty_survives_a_crash_in_log_storage() {
+    let (mut broker, tail) = narrowed_log_broker();
+    let (mut publisher, ack) = open(
+        broker.addr,
+        &connect("p", true, None, Some(("pub", "p-pw"))),
+    );
+    assert_eq!(ack, ACCEPTED);
+    let hidden: Vec<String> = (0..1000).map(|n| format!("h/{n}")).collect();
+    retain_qos1(&mut publisher, &hidden);
+    let (mut sub, ack) = open(
+        broker.addr,
+        &connect("s", false, None, Some(("sub", "s-pw"))),
+    );
+    assert_eq!(ack, ACCEPTED);
+    // Each of these filters matches every hidden message, and each SUBSCRIBE
+    // replays them again: 7,000 a time, for a store that holds 65,536
+    // references. Only the last SUBSCRIBE names `wanted`.
+    let all = ["#", "+/#", "+/+", "+/+/#", "h/#", "h/+", "h/+/#"];
+    for rest in (0..10).rev() {
+        let mut body = vec![0, 1];
+        let wanted = (rest == 0).then_some("wanted");
+        let filters: Vec<&str> = all.into_iter().chain(wanted).collect();
+        for filter in &filters {
+            field(filter.as_bytes(), &mut body);
+            body.push(1);
+        }
+        sub.write_all(&packet(0x82, &body)).unwrap();
+        let mut granted = vec![0, 1];
+        granted.resize(2 + filters.len(), 1);
+        assert_eq!(read_packet(&mut sub).expect("a SUBACK"), (0x90, granted));
+    }
+    sub.write_all(&[0xe0, 0]).unwrap();
+    assert!(closed_within(&mut sub, Duration::from_secs(2)));
+    publish_qos1(&mut publisher, "wanted", 1, b"acknowledged");
+    drop(publisher);
+    broker.kill_and_restart(&tail);
+    let (mut sub, ack) = open(
+        broker.addr,
+        &connect("s", false, None, Some(("sub", "s-pw"))),
+    );
+    assert_eq!(ack, PRESENT);
+    let received = topics_received(&mut sub, Duration::from_secs(3));
+    assert_eq!(received, ["wanted"], "the message acknowledged is lost");
+    let (mut publisher, _) = open(
+        broker.addr,
+        &connect("p", true, None, Some(("pub", "p-pw"))),
+    );
+    publish_qos1(&mut publisher, "wanted", 1, b"after");
+    assert!(
+        receives(&mut sub, Duration::from_secs(5)),
+        "the subscription is lost"
+    );
+}
+
+/// A client that acknowledged part of a replay the rules narrowed, then a
+/// crash: it receives again what it did not acknowledge, and what had not
+/// been sent yet, and neither what it acknowledged nor what the rules hide.
+#[test]
+fn a_replay_the_rules_narrowed_goes_on_after_a_crash_in_log_storage() {
+    let (mut broker, tail) = narrowed_log_broker();
+    let (mut publisher, _) = open(
+        broker.addr,
+        &connect("p", true, None, Some(("pub", "p-pw"))),
+    );
+    let topics: Vec<String> = (0..3)
+        .map(|n| format!("a/hidden/{n}"))
+        .chain((0..30).map(|n| format!("r/{n:02}")))
+        .collect();
+    retain_qos1(&mut publisher, &topics);
+    let (mut sub, _) = open(
+        broker.addr,
+        &connect("s", false, None, Some(("sub", "s-pw"))),
+    );
+    subscribe_qos1(&mut sub, "#");
+    sub.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let mut sent = Vec::new();
+    while let Some((first, body)) = read_packet(&mut sub) {
+        assert_eq!(first, 0x33);
+        let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
+        let topic = String::from_utf8(body[2..2 + length].to_vec()).unwrap();
+        sent.push((topic, [body[2 + length], body[3 + length]]));
+    }
+    assert!((8..30).contains(&sent.len()), "one window: {}", sent.len());
+    let acknowledged = sent.split_off(sent.len() - 5);
+    for (_, id) in &acknowledged {
+        sub.write_all(&[0x40, 2, id[0], id[1]]).unwrap();
+    }
+    // The PUBACK of a PUBLISH that follows them: they are in the log.
+    let mut body = Vec::new();
+    field(b"mark", &mut body);
+    body.extend_from_slice(&[0, 9, b'x']);
+    sub.write_all(&packet(0x32, &body)).unwrap();
+    sub.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    while read_packet(&mut sub).expect("a PUBACK").0 != 0x40 {}
+    broker.kill_and_restart(&tail);
+    let (mut sub, ack) = open(
+        broker.addr,
+        &connect("s", false, None, Some(("sub", "s-pw"))),
+    );
+    assert_eq!(ack, PRESENT);
+    let mut received = topics_received(&mut sub, Duration::from_secs(2));
+    received.sort();
+    let expected: Vec<String> = topics
+        .iter()
+        .filter(|topic| topic.starts_with("r/"))
+        .filter(|topic| acknowledged.iter().all(|(done, _)| done != *topic))
+        .cloned()
+        .collect();
+    assert_eq!(received, expected);
+}

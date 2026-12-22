@@ -1116,14 +1116,14 @@ fn clock_reading(seconds: u64) -> mqttiumd_store_api::SessionClockReading {
     }
 }
 
-/// A clock checkpoint names the anchor it expects and is answered by the
-/// anchor held, so the next one settles whatever became of it. Refused for
-/// want of room before its commit, or rolled back by its commit, it left
-/// the clock where it was, and the next one moves it. Durable although its
-/// call returned an error, it is what the next one is answered. Only a
-/// clock that cannot be read is no such refusal.
+/// A clock checkpoint refused for want of room is a deferral: it left the
+/// clock where it was, and the next one moves it. One whose commit fails
+/// otherwise is not, whether it was rolled back or is durable: the update
+/// reaches the file at its commit only, so a medium that takes no write
+/// would refuse the same checkpoint for ever. A clock that cannot be read is
+/// no deferral either.
 #[test]
-fn a_clock_checkpoint_refused_or_undecided_is_settled_by_the_next_one() {
+fn a_clock_checkpoint_is_deferred_only_for_want_of_room() {
     use mqttiumd_store_api::{ReadError, SessionClockAnchor};
     let (_path, mut world) = expiring_world("clock-room");
     let store = &mut world.store;
@@ -1153,7 +1153,9 @@ fn a_clock_checkpoint_refused_or_undecided_is_settled_by_the_next_one() {
         .conn
         .commit_hook(Some(|| true))
         .expect("the callback is installed");
-    assert_eq!(ask(store, 0, 3), Err(ReadError::Unavailable));
+    for seconds in 3..5 {
+        assert_eq!(ask(store, 0, seconds), Err(ReadError::Io));
+    }
     store
         .conn
         .commit_hook(None::<fn() -> bool>)
@@ -1162,7 +1164,7 @@ fn a_clock_checkpoint_refused_or_undecided_is_settled_by_the_next_one() {
     assert_eq!(ask(store, 0, 4), Ok(anchor(4)));
 
     let logged = fail_logged_commits(store);
-    assert_eq!(ask(store, 4, 5), Err(ReadError::Unavailable));
+    assert_eq!(ask(store, 4, 5), Err(ReadError::Io));
     heal(store);
     assert_eq!(logged.load(Ordering::SeqCst), 1, "the anchor is durable");
     assert_eq!(ask(store, 4, 6), Ok(anchor(5)));

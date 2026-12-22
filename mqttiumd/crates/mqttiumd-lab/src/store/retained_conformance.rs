@@ -21,7 +21,9 @@ use mqttiumd_contract::receipts::{
 };
 use mqttiumd_contract::retained::{ReplaySubscriptions, RetainedPublication, RetainedQos0};
 
-fn limits() -> Limits {
+/// The fixture's limits with room for the values of these tests.
+#[must_use]
+pub fn limits() -> Limits {
     let mut l = fixture_limits();
     l.payload_bytes = PayloadBytes::new(4 * 1024 * 1024);
     l.references = References::new(128);
@@ -997,6 +999,115 @@ pub fn retained_replay_follows_current_rights<S: DurableStore>(
             "nothing deleted"
         );
     }
+}
+
+/// Retained replays under a policy that hides one value, `a/hidden`, the
+/// first in order: filters that overlap, the hidden value and another
+/// replaced before a second replay, a filter that replays only when it is
+/// new, then a claim, a consumption and a finish of the copies served, and
+/// a publication that names the route revision they left; last, a replay to
+/// a session that replaced another just before. Each commits in `w`; the
+/// commands are returned.
+pub fn narrowed_replays<S: DurableStore>(w: &mut World<S>) -> Vec<Command> {
+    use mqttiumd_contract::command::{ClaimDelivery, ConsumeDelivery, FinishDelivery};
+    use mqttiumd_contract::ids::OutboundPacketId;
+    use mqttiumd_contract::session::{
+        SessionAction, SessionChange, SessionExpiry, SessionGuard, SessionLifecycle,
+    };
+    w.store.set_access_policy(hiding_policy());
+    let mut commands = Vec::new();
+    let mut run = |w: &mut World<S>, command: Command| {
+        let facts = commit(&mut w.store, &command);
+        commands.push(command);
+        facts
+    };
+    let copy = |w: &World<S>, first: u64| DeliveryId {
+        publication: publication_id(w.epoch, first),
+        index: 0,
+    };
+    let (b, c, once) = (w.b, w.c, Qos::AtLeastOnce);
+    for (seq, topic) in [(2, &b"a/hidden"[..]), (3, b"r/1"), (4, b"r/2")] {
+        let value = admitted(w, seq, topic, b"first", once, &[]);
+        run(w, value);
+    }
+    let replay = subscribe(w, 5, b, 100_000, &[(b"#", once, 0), (b"r/+", once, 0)]);
+    run(w, replay);
+    for (seq, topic) in [(6, &b"a/hidden"[..]), (7, b"r/1")] {
+        let value = admitted(w, seq, topic, b"second", once, &[]);
+        run(w, value);
+    }
+    let replay = subscribe(w, 8, c, 200_000, &[(b"#", Qos::AtMostOnce, 0)]);
+    run(w, replay);
+    const ONLY_NEW: u8 = 0x10;
+    let replay = subscribe(
+        w,
+        9,
+        b,
+        300_000,
+        &[(b"#", once, ONLY_NEW), (b"+/+", once, ONLY_NEW)],
+    );
+    run(w, replay);
+    let finish = FinishDelivery {
+        operation: operation_id(w.epoch, 12),
+        delivery: copy(w, 100_000),
+        target: b,
+        target_revision: Revision::new(1),
+        packet_id: OutboundPacketId::new(1).unwrap(),
+        claim: operation_id(w.epoch, 10),
+    };
+    let claim = Recipe::ClaimDelivery(ClaimDelivery {
+        operation: finish.claim,
+        delivery: finish.delivery,
+        target: b,
+        target_revision: finish.target_revision,
+        packet_id: finish.packet_id,
+    });
+    run(w, frozen(claim, None));
+    let consume = Recipe::ConsumeDelivery(ConsumeDelivery {
+        operation: operation_id(w.epoch, 11),
+        delivery: copy(w, 200_000),
+        target: c,
+        target_revision: Revision::new(1),
+    });
+    run(w, frozen(consume, None));
+    run(w, frozen(Recipe::FinishDelivery(finish), None));
+    let queued = admitted(w, 13, b"r/3", b"queued", once, &[b]);
+    run(w, queued);
+    let mut expected = None;
+    for (seq, clean_start) in [(14, false), (15, true)] {
+        let operation = operation_id(w.epoch, seq);
+        let open = Recipe::SessionLifecycle(SessionLifecycle {
+            operation,
+            action: SessionAction::OpenWillAt {
+                client_id: bytes(b"late"),
+                expected,
+                clean_start,
+                expiry: SessionExpiry::Never,
+                now: 0,
+                will: None,
+                owner: None,
+            },
+        });
+        let CommitFacts::SessionLifecycle(SessionChange::Opened { session, .. }) =
+            run(w, frozen(open, None))
+        else {
+            panic!("not an open");
+        };
+        expected = Some(SessionGuard {
+            session,
+            opened_by: Some(operation),
+        });
+    }
+    let late = expected.unwrap().session;
+    let replay = subscribe(w, 16, late, 400_000, &[(b"#", once, 0)]);
+    run(w, replay);
+    commands
+}
+
+/// The policy of `narrowed_replays`.
+#[must_use]
+pub fn hiding_policy() -> mqttiumd_contract::access::SharedAccess {
+    std::sync::Arc::new(super::ownership_conformance::DenyTopic(b"a/hidden"))
 }
 
 pub fn all<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S) {

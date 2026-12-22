@@ -131,6 +131,69 @@ fn the_log_replays_what_the_fence_of_a_purge_refused() {
     assert_eq!(reopen().snapshot().unwrap(), purged);
 }
 
+/// While a purge waits, a group is one frame as long as every copy it names
+/// may be read. With one that may not, or one queued by the group itself,
+/// each member has its own, and recovery holds the same rows.
+#[test]
+fn a_purge_splits_only_a_group_whose_copies_it_may_fence() {
+    use ownership_conformance::{claim_of, consumption, copy_of, qos0_copy};
+    const REVOKED: &[u8] = b"revoked";
+    let directory = Directory::new();
+    let path = directory.database();
+    let mut world = World::with_limits(
+        &|incarnation, limits| {
+            LogStore::open_or_create(&path, incarnation, limits, None, false).unwrap()
+        },
+        limits(),
+    );
+    for sequence in 1..4 {
+        let copy = world.admission(sequence, sequence as u16, b"x", &[world.b]);
+        assert!(world.store.apply(&copy).committed_now());
+    }
+    let copy = qos0_copy(&world, 4, REVOKED);
+    assert!(world.store.apply(&copy).committed_now());
+    world
+        .store
+        .set_access_policy(std::sync::Arc::new(DenyTopic(REVOKED)));
+    world.store.begin_policy_purge();
+    let claim =
+        |sequence, of: u16| claim_of(&world, sequence, copy_of(&world, of.into()), world.b, of);
+    let readable = [claim(10, 1), claim(11, 2)];
+    let revoked = [claim(12, 3), consumption(&world, 13, 4)];
+    let queued = [qos0_copy(&world, 14, REVOKED), consumption(&world, 15, 14)];
+    let mut log = path.clone().into_os_string();
+    log.push(".mlog");
+    let answers = [readable, revoked, queued].map(|group| {
+        let mut at = usize::try_from(world.store.wal_len()).unwrap();
+        let replies = world.store.apply_group(&[&group[0], &group[1]]).unwrap();
+        let end = usize::try_from(world.store.wal_len()).unwrap();
+        let log = std::fs::read(&log).unwrap();
+        // A frame: the length of its body, the body, which begins by the
+        // number of its records, and a footer of 24 bytes.
+        let mut records = Vec::new();
+        while at < end {
+            let body = u32::from_be_bytes(log[at..at + 4].try_into().unwrap());
+            records.push(u16::from_be_bytes(log[at + 4..at + 6].try_into().unwrap()));
+            at += 4 + body as usize + 24;
+        }
+        let committed = [replies[0].committed_now(), replies[1].committed_now()];
+        (records, committed)
+    });
+    assert_eq!(
+        answers,
+        [
+            (vec![2], [true, true]),
+            (vec![1, 1], [true, false]),
+            (vec![1, 1], [true, false]),
+        ]
+    );
+    let held = world.store.snapshot().unwrap();
+    drop(world);
+    let reopened =
+        LogStore::open_or_create(&path, StoreIncarnation::new(999), limits(), None, true).unwrap();
+    assert_eq!(reopened.snapshot().unwrap(), held);
+}
+
 /// A command the fence refuses takes a receipt like any other: once none
 /// is left, both stores answer it unknown and keep nothing of it.
 #[test]
@@ -170,6 +233,65 @@ fn a_fenced_consumption_without_receipt_room_is_not_known() {
     let reopened =
         LogStore::open_or_create(&path, StoreIncarnation::new(999), few, None, true).unwrap();
     assert_eq!(reopened.snapshot().unwrap(), before);
+}
+
+/// Retained replays the policy narrowed, one command after the other then
+/// in one group, and the process ends: recovery, which does not know the
+/// policy, serves what was served. The references have room for that and
+/// no more: a replay that also served the hidden value would be refused,
+/// and its subscription with it.
+#[test]
+fn the_log_replays_the_retained_replays_a_policy_narrowed() {
+    use mqttiumd_lab::store::retained_conformance::{hiding_policy, limits, narrowed_replays};
+    let mut world = World::with_limits(&VolatileStore::create, limits());
+    let commands = narrowed_replays(&mut world);
+    let mut bounded = limits();
+    let mut world = World::with_limits(&VolatileStore::create, limits());
+    world.store.set_access_policy(hiding_policy());
+    bounded.references = commands
+        .iter()
+        .map(|command| {
+            assert!(world.store.apply(command).committed_now());
+            world.store.snapshot().unwrap().accounts.references
+        })
+        .max()
+        .unwrap();
+    let mut world = World::with_limits(&VolatileStore::create, bounded);
+    narrowed_replays(&mut world);
+    let expected = world.store.snapshot().unwrap();
+    let directory = Directory::new();
+    for together in [false, true] {
+        let path = directory.database();
+        let mut store = World::with_limits(
+            &|incarnation, limits| {
+                LogStore::open_or_create(&path, incarnation, limits, None, false).unwrap()
+            },
+            bounded,
+        )
+        .store;
+        store.set_access_policy(hiding_policy());
+        let replies = if together {
+            store
+                .apply_group(&commands.iter().collect::<Vec<_>>())
+                .unwrap()
+        } else {
+            commands
+                .iter()
+                .map(|command| store.apply(command))
+                .collect()
+        };
+        assert!(replies.iter().all(|reply| reply.committed_now()));
+        assert_eq!(store.snapshot().unwrap(), expected, "together: {together}");
+        drop(store);
+        let reopened =
+            LogStore::open_or_create(&path, StoreIncarnation::new(999), bounded, None, true)
+                .unwrap();
+        assert_eq!(
+            reopened.snapshot().unwrap(),
+            expected,
+            "together: {together}"
+        );
+    }
 }
 
 /// The rows of this schema, and a purge, replayed from the log after a

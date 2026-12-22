@@ -1107,14 +1107,11 @@ every 100 ms, until the store accepts them. Those causes are:
 - in `--storage-mode durable`, a full disk, whether a statement or the
   commit meets it;
 - in `--storage-mode durable`, a database another program holds locked when
-  the transaction begins;
-- for the session-clock checkpoint in `--storage-mode durable`, also a
-  commit whose outcome is not known: it names the clock it expects, and one
-  already written is answered with the clock held.
+  the transaction begins.
 
 Anything else stops the broker with its error: a read or a write the
 medium fails otherwise, a file that became read-only, stored rows that do
-not decode, a page whose commit has an unknown outcome, and in
+not decode, a commit whose outcome is not known, and in
 `--storage-mode log` a record that could not be cut off again, a promotion
 that failed, a directory sync owed or a stall.
 
@@ -1350,6 +1347,11 @@ replay. Every retained topic can replay to one subscriber: the per-live-
 publication destination bound, 1,024, is not a retained inventory bound. Existing paged
 work discovery and claim/Finish or consume-before-QoS0-emission drain the work;
 notifications remain an optimization. A later replace/clear does not rewrite it.
+
+With an access policy a replay serves only the values the subscriber may read
+and whose producer may still write their topic. The log of the `log` storage
+mode records that choice with the SUBSCRIBE when it left a value out: recovery
+serves the same values and does not consult the policy.
 
 Schema8 adds the retained map, replay version and frozen delivery RETAIN flag.
 Historical SQLite schemas are refused before modification; no migration/reset
