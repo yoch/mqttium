@@ -943,8 +943,8 @@ def _by_schema(contracts, document, out):
 # The place of a kind of fact in the inventory of a recovery, first to last
 # (record 0014), and the kinds an inventory holds at most once.
 FACT_RANKS = (
-    "Epoch", "Limits", "RouteTable", "Route", "Session", "InboundExchange",
-    "OutboundDelivery", "ReceiptFrontier", "Operation",
+    "Epoch", "Limits", "RouteTable", "Route", "Session", "ReplayStream",
+    "InboundExchange", "OutboundDelivery", "ReceiptFrontier", "Operation",
 )
 FACTS_ONCE = ("Epoch", "Limits", "RouteTable")
 
@@ -1044,6 +1044,7 @@ _SNAPSHOT_KEYS = [
     ("/publications", [("/publication_id", "scoped")], "/publication_id"),
     ("/retained", [("/topic_hex", "bytes")], "/topic_hex"),
     ("/obligations", [("/publication_id", "scoped"), ("/index", "integer")], ""),
+    ("/replay_streams", [("/session", "decimal"), ("/filter_hex", "bytes")], ""),
     (
         "/inbound_exchanges",
         [("/exchange/session", "decimal"), ("/packet_id", "integer")],

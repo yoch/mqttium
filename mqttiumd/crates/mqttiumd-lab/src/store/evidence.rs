@@ -437,6 +437,7 @@ pub fn snapshot(state: &DurableState, context: SnapshotContext<'_>) -> Value {
                     DeliveryCause::RetainedReplay=>"RetainedReplay",
                 },
                 "effective_qos": qos(record.qos),
+                "order_rev": decimal(record.order_rev.get()),
                 "phase": match record.phase {
                     ObligationPhase::Pending => "Queued",
                     ObligationPhase::AwaitPubcomp => "AwaitPubcomp",
@@ -539,7 +540,21 @@ pub fn snapshot(state: &DurableState, context: SnapshotContext<'_>) -> Value {
         document["wills"]=json!(state.wills.values().map(|intent|json!({"will_id":operation_id(intent.id),"source_session":session(intent.session),"client_id_hex":hex(intent.client_id.as_slice()),"state":match intent.state {mqttiumd_contract::will::WillState::Armed=>"Armed",mqttiumd_contract::will::WillState::Pending=>"Pending"},"retain":intent.spec.retain,"topic_hex":hex(intent.spec.topic.as_slice()),"payload_hex":hex(intent.spec.payload.as_slice())})).collect::<Vec<_>>());
     }
     if !state.retained.is_empty() {
-        document["retained"]=json!(state.retained.iter().map(|(topic,record)|json!({"topic_hex":hex(topic),"publication_id":publication_id(record.publication),"producer_client_id_hex":hex(&record.producer_client_id)})).collect::<Vec<_>>());
+        document["retained"]=json!(state.retained.iter().map(|(topic,record)|json!({"topic_hex":hex(topic),"publication_id":publication_id(record.publication),"producer_client_id_hex":hex(&record.producer_client_id),"stored_rev":decimal(record.stored_rev.get())})).collect::<Vec<_>>());
+    }
+    if !state.replay_streams.is_empty() {
+        document["replay_streams"] = state
+            .replay_streams
+            .iter()
+            .map(|((id, filter), stream)| {
+                json!({
+                    "session": session(*id),
+                    "filter_hex": hex(filter),
+                    "cutoff_rev": decimal(stream.cutoff_rev.get()),
+                    "after_topic_hex": stream.after_topic.as_deref().map(hex),
+                })
+            })
+            .collect();
     }
     if let Some(anchor) = state.session_clock {
         document["meta"]["session_clock"] = json!({
@@ -658,7 +673,7 @@ pub fn recovered_fact(fact: &RecoveredFact) -> Value {
             expiry,
             started,
             cause: _,
-            order_rev: _,
+            order_rev,
         } => {
             let mut row = json!({
                 "kind": "OutboundDelivery",
@@ -666,6 +681,7 @@ pub fn recovered_fact(fact: &RecoveredFact) -> Value {
                 "target_session": session(*target),
                 "target_revision": decimal(target_revision.get()),
                 "qos": qos.to_wire(),
+                "order_rev": decimal(order_rev.get()),
                 "claim": claim.map(|claim| {
                     let mut value = json!({ "operation_id": operation_id(claim.operation), "packet_id": claim.packet_id.get() });
                     if claim.started { value["started"] = json!(true); }
