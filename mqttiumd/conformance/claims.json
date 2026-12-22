@@ -2782,10 +2782,10 @@
       },
       "excludes": "Excludes suppressing live delivery of the empty publication, keeping the old retained row, or replaying it to a fresh subscriber before or after restart.",
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
+        "by": "independent review, stored-message budget",
+        "at": "0a67c459e",
         "witness": "27fd41a48f45acdf452fcd091109b0a879d5e433fb6c695aa1a51b6788702fdc",
-        "mutant": "1fc7f92e3c6c53745c6c7a44d2bd7cfa4818c51e6535abad11a4a561ad4756e5"
+        "mutant": "8fdcae714f1beddf26e5e561fe72414ca9d8f79041d31630f75551d62c17aead"
       }
     },
     {
@@ -2810,10 +2810,10 @@
       },
       "excludes": "Excludes omitting the empty retained publication for the existing subscriber or replaying the old or empty value to the later subscriber before its marker.",
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
+        "by": "independent review, stored-message budget",
+        "at": "0a67c459e",
         "witness": "9cdb8e316bdb6536da7612ad53c5cd1f56cc3698a4bc88c18f425d20f6de14c9",
-        "mutant": "5dc76d340bcd5f150ccaa61cdfabdd3eb090108168d2d407903c35a2a4d023d7"
+        "mutant": "30b3181d2dba130110b47e6b804408282e3976fe6bb0e14fa8a8c0b2b83826ea"
       }
     },
     {
