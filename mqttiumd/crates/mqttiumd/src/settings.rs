@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use mqttiumd_contract::session::SessionExpiry;
 
+use crate::stored_memory::StoredMessagesLimit;
+
 /// Mosquitto's default `max_queued_messages`.
 pub const DEFAULT_MAX_QUEUED_MESSAGES: u32 = 1_000;
 /// Mosquitto's default `max_inflight_messages`: the outgoing window of an
@@ -49,6 +51,10 @@ pub struct Settings {
     /// `mqttiumd_log_checkpoint_bytes`: the size of a `log` store's log
     /// before a checkpoint compacts it.
     pub log_checkpoint_bytes: u64,
+    /// `mqttiumd_stored_messages_limit`: what the stored messages may take
+    /// of the memory, or of the file system of a `durable` store; `None`:
+    /// 25% of it, or 256 MiB where the system does not tell it.
+    pub stored_messages_limit: Option<StoredMessagesLimit>,
     /// The time bounds of the run (`mqttiumd_*_timeout`).
     pub bounds: Bounds,
     /// `mqttiumd_tls_max_handshakes`: TLS handshakes in progress at once;
@@ -102,6 +108,7 @@ impl Default for Settings {
             check_retain_source: true,
             events_max_bytes: crate::events::MAX_LOG as u64,
             log_checkpoint_bytes: mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
+            stored_messages_limit: None,
             bounds: Bounds::DEFAULT,
             tls_max_handshakes: crate::security::MAX_UNAUTHENTICATED,
             client_chain: crate::security::ClientChain::DEFAULT,
@@ -616,6 +623,37 @@ mod tests {
                 );
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `mqttiumd_stored_messages_limit` is a percentage or a size; any other
+    /// value refuses the configuration, and a reload that changes it names it.
+    #[test]
+    fn the_stored_messages_limit_is_a_percentage_or_a_size() {
+        let dir = directory("stored-messages-limit");
+        let line = |value: &str| format!("mqttiumd_stored_messages_limit {value}\n");
+        for (lines, limit) in [
+            (String::new(), None),
+            (line("10%"), Some(StoredMessagesLimit::Percent(10))),
+            (line("2G"), Some(StoredMessagesLimit::Bytes(2 << 30))),
+        ] {
+            let (report, settings) = configured(&dir, &lines);
+            assert!(report.ok, "{lines}: {:?}", report.errors);
+            assert_eq!(settings.unwrap().stored_messages_limit, limit);
+        }
+        for value in ["0%", "101%", "12", "2 G", "all", ""] {
+            let (report, settings) = configured(&dir, &line(value));
+            assert!(!report.ok && settings.is_none(), "{value:?}");
+        }
+        let parsed = |lines: &str| {
+            configured(&dir, lines);
+            let conf = dir.join("mosquitto.conf");
+            crate::config::check_file(&conf).unwrap().1.unwrap()
+        };
+        assert_eq!(
+            crate::runtime::reload::restart_required(&parsed(""), &parsed(&line("10%"))),
+            ["mqttiumd_stored_messages_limit"]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

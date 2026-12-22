@@ -3,20 +3,24 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mqttiumd_contract::command::{ClaimDelivery, Command, FinishDelivery, FrozenRecipe, Recipe};
 use mqttiumd_contract::ids::{DeliveryId, OutboundPacketId, Revision, StoreIncarnation};
 use mqttiumd_contract::outcome::{StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::Qos;
-use mqttiumd_lab::store::bounds_conformance;
 use mqttiumd_lab::store::conformance::{self, World, fixture_limits, operation_id, publication_id};
 use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_lab::store::retained_conformance;
-use mqttiumd_store_api::{AdminCommand, Durability, DurableStore, ReadError, RecoveryRefused};
-use mqttiumd_store_sqlite::{OpenError, SqliteStore, StoragePolicy};
-use mqttiumd_store_volatile::{GroupRefused, MAX_GROUP, VolatileHandle, VolatileStore};
+use mqttiumd_lab::store::{account_conformance, bounds_conformance, limits_conformance};
+use mqttiumd_store_api::{
+    AdminCommand, Durability, DurableState, DurableStore, Limits, ReadError, RunLimits,
+};
+use mqttiumd_store_sqlite::{
+    OpenError, SqliteStore, StoragePolicy, acquire_writer_lock, save_state_atomic,
+};
+use mqttiumd_store_volatile::{GroupRefused, LogStore, MAX_GROUP, VolatileHandle, VolatileStore};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -48,6 +52,91 @@ fn volatile_passes_full_retained_conformance_suite() {
 #[test]
 fn volatile_passes_full_message_expiry_conformance_suite() {
     retained_conformance::expiry::all(&VolatileStore::create);
+}
+
+#[test]
+fn the_account_is_the_sum_of_the_messages() {
+    account_conformance::all(
+        &VolatileStore::create,
+        &|store| VolatileStore::reopen(store.snapshot().expect("the state is read")),
+        1_500,
+    );
+}
+
+#[test]
+fn a_full_store_takes_the_client_that_empties_it() {
+    account_conformance::a_full_store_takes_the_client_that_empties_it(&VolatileStore::create);
+}
+
+#[test]
+fn wills_never_pass_the_budget() {
+    account_conformance::wills_never_pass_the_budget(&VolatileStore::create);
+}
+
+/// Runs a case of a store opened under other limits on an image.
+fn under_other_limits(
+    case: fn(
+        &dyn Fn(StoreIncarnation, Limits) -> VolatileHandle,
+        account_conformance::Reopen<'_, VolatileHandle>,
+    ),
+) {
+    let dir = temp_dir("limits");
+    let path = dir.join("store.sqlite");
+    let open = |incarnation, limits: RunLimits, existing| {
+        VolatileHandle::open_or_create(&path, incarnation, limits, None, existing)
+    };
+    case(
+        &|incarnation, limits| open(incarnation, limits.into(), false).expect("a new store"),
+        &|store, limits| {
+            if let Some(store) = store {
+                store.save_snapshot().expect("the image is saved");
+            }
+            let before = limits_conformance::every_file(&dir);
+            match open(StoreIncarnation::new(999), limits, true) {
+                Err(OpenError::OverLimit(over)) => {
+                    assert_eq!(limits_conformance::every_file(&dir), before, "{over:?}");
+                    Err(over)
+                }
+                opened => Ok(opened.expect("the image opens")),
+            }
+        },
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_image_opens_under_another_budget_that_holds_it() {
+    under_other_limits(account_conformance::another_budget);
+}
+
+#[test]
+fn an_image_over_a_limit_is_refused_by_its_name() {
+    under_other_limits(limits_conformance::a_limit_below_what_is_held_is_refused_by_name);
+}
+
+#[test]
+fn an_image_over_a_calculated_budget_opens() {
+    under_other_limits(limits_conformance::a_calculated_budget_refuses_no_start);
+}
+
+#[test]
+fn a_bound_of_one_message_applies_to_the_next_ones() {
+    under_other_limits(limits_conformance::a_bound_of_one_message_applies_to_the_next_ones);
+}
+
+#[test]
+fn a_refused_subscription_stays_refused_in_the_next_run() {
+    under_other_limits(limits_conformance::a_refused_subscription_stays_refused);
+}
+
+#[test]
+fn a_refused_message_stays_refused_in_the_next_run() {
+    under_other_limits(limits_conformance::a_refused_message_stays_refused);
+}
+
+#[test]
+fn a_refused_session_stays_refused_in_the_next_run() {
+    under_other_limits(limits_conformance::a_refused_session_stays_refused);
 }
 
 /// The image a volatile store saves is what it opens on.
@@ -89,27 +178,18 @@ fn the_last_opening_receipt_is_read_back() {
 }
 
 #[test]
-fn a_state_past_a_bound_is_not_read() {
-    for (case, state) in bounds_conformance::states_past_a_bound() {
-        let limit = ReadError::LimitExceeded;
-        for (name, snapshot, page) in [
-            {
-                let store = MemoryStore::reopen(state.clone());
-                ("reference", store.snapshot(), store.recover(None, 64))
-            },
-            {
-                let store = VolatileStore::reopen(state.clone());
-                ("volatile", store.snapshot(), store.recover(None, 64))
-            },
-        ] {
-            assert_eq!(snapshot.err(), Some(limit), "{name}: {case}");
-            assert_eq!(
-                page.err(),
-                Some(RecoveryRefused::Read(limit)),
-                "{name}: {case}"
-            );
-        }
-    }
+fn a_store_over_a_limit_only_goes_down() {
+    bounds_conformance::a_store_over_a_limit_only_goes_down(&|state| {
+        VolatileStore::reopen(state.clone())
+    });
+}
+
+#[test]
+fn a_group_over_a_limit_only_goes_down() {
+    limits_conformance::a_group_over_a_limit_only_goes_down(
+        &|state| VolatileStore::reopen(state.clone()),
+        &|store, commands| store.apply_group(commands).expect("a group"),
+    );
 }
 
 #[test]
@@ -281,6 +361,73 @@ fn volatile_handle_snapshot_round_trips_through_sqlite_and_enforces_writer_lock(
 
     assert_eq!(SqliteStore::inspect(&path).expect("re-inspect"), updated);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The start of a `durable` run turns an image into a file with a write-ahead
+/// log, through a rollback journal that a power cut may leave. Every mode takes
+/// the last committed content back from it, and leaves none itself: the others
+/// write nothing in an image they only read.
+#[test]
+fn a_change_cut_short_is_undone_at_the_next_opening() {
+    let durable = |path: &Path| {
+        let limits = fixture_limits();
+        let (store, _) = SqliteStore::open_under(path, limits, None).expect("the file");
+        store.snapshot()
+    };
+    let log = |path: &Path| {
+        let (incarnation, limits) = (StoreIncarnation::new(1), fixture_limits());
+        LogStore::open_or_create(path, incarnation, limits, None, true)
+            .expect("the log")
+            .snapshot()
+    };
+    let volatile = |path: &Path| {
+        let (incarnation, limits) = (StoreIncarnation::new(1), fixture_limits());
+        VolatileHandle::open_or_create(path, incarnation, limits, None, true)
+            .expect("the image")
+            .snapshot()
+    };
+    type Open<'a> = &'a dyn Fn(&Path) -> Result<DurableState, ReadError>;
+    let modes: [(&str, Open<'_>); 3] = [
+        ("durable", &durable),
+        ("log", &log),
+        ("volatile", &volatile),
+    ];
+    for (mode, open) in modes {
+        let dir = temp_dir(&format!("cut-short-{mode}"));
+        let path = dir.join("store.sqlite");
+        let world = World::prepare(MemoryStore::create(
+            StoreIncarnation::new(1),
+            fixture_limits(),
+        ));
+        let state = world.store.snapshot().expect("the state");
+        let lease = acquire_writer_lock(&path).expect("the lock");
+        save_state_atomic(&path, &state, None, &lease).expect("the image is written");
+        drop(lease);
+        let image = std::fs::read(&path).unwrap();
+
+        // The change is in the file, and its journal with it.
+        let changed = dir.join("changed.sqlite");
+        std::fs::copy(&path, &changed).unwrap();
+        let conn = rusqlite::Connection::open(&changed).unwrap();
+        conn.execute_batch("BEGIN; DELETE FROM routes; DELETE FROM sessions")
+            .unwrap();
+        conn.cache_flush().unwrap();
+        for suffix in ["", "-journal"] {
+            let named = |name: &str| dir.join(format!("{name}{suffix}"));
+            std::fs::copy(named("changed.sqlite"), named("store.sqlite")).unwrap();
+        }
+        drop(conn);
+        assert!(std::fs::read(&path).unwrap() != image);
+
+        for run in 0..2 {
+            assert_eq!(open(&path).as_ref(), Ok(&state), "{mode}, run {run}");
+            assert!(!dir.join("store.sqlite-journal").exists(), "{mode}");
+            if mode != "durable" {
+                assert!(std::fs::read(&path).unwrap() == image, "{mode}, run {run}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[test]

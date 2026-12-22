@@ -361,7 +361,7 @@ fn a_removed_timer_kept_as_the_earliest_is_caught() {
         runtime.timers.insert(token, at);
         assert_eq!(runtime.wait_bound(now), Some(at));
         let message = panic_of(|| {
-            runtime.timers.remove(&token);
+            runtime.timers.remove(token, at);
             runtime.wait_bound(now);
         })
         .expect("the early bound passed the oracle");

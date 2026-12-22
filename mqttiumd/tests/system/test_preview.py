@@ -92,7 +92,7 @@ class PreviewCommandTests(unittest.TestCase):
                 "sqlite_schema": 15, "tls_version": "TLS1.3", "client_certificate": "required",
                 "tls_resumption": False, "early_data": False,
             })
-            self.assertEqual(build["will_profile"],{"qos":1,"retain":True,"delay_interval":0,"message_expiry":False,"intent_slots":1024,"payload_bytes":33554432})
+            self.assertEqual(build["will_profile"],{"qos":1,"retain":True,"delay_interval":0,"message_expiry":False,"intent_slots":1024})
             self.assertEqual(build["features"],[])
             self.assertFalse(build["instrumented"])
             self.assertEqual(build["offline_policy"], {
@@ -118,8 +118,9 @@ class PreviewStartBannerTests(unittest.TestCase):
         # exactly those, and none of a copy kept in the script.
         ready = {"address": "127.0.0.1:41883", "max_sessions": 4111, "max_connections": 17,
                  "max_subscriptions": 16411, "max_targets": 1031, "receipt_slots": 65541,
-                 "max_payload_bytes": 1048579, "retained_topics": 4099, "retained_bytes": 67108871}
-        will = {"max_will_intents": 1027, "max_will_bytes": 33554437, "will": True}
+                 "max_payload_bytes": 1048579, "retained_topics": 4099}
+        will = {"max_will_intents": 1027, "will": True}
+        stored = {"stored_bytes": "268435459", "retained_bytes": "134217729", "will_bytes": "33554437"}
         with tempfile.TemporaryDirectory() as temporary:
             package = Path(temporary) / "package"
             package.mkdir()
@@ -128,7 +129,8 @@ class PreviewStartBannerTests(unittest.TestCase):
             start.chmod(0o755)
             lines = [json.dumps({"details": details, "format": "mqttiumd.product-event", "kind": kind,
                                  "schema_version": 1}, separators=(",", ":"), sort_keys=True)
-                     for kind, details in (("will_capabilities", will), ("ready", ready))]
+                     for kind, details in (("stored_messages_limit", stored), ("will_capabilities", will),
+                                           ("ready", ready))]
             broker = package / "mqttiumd"
             broker.write_text("#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = --events ] && events=$2; shift; done\n"
                               + "".join(f"printf '%s\\n' '{line}' >> \"$events\"\n" for line in lines)
@@ -141,8 +143,8 @@ class PreviewStartBannerTests(unittest.TestCase):
         self.assertIn("ready address=127.0.0.1:41883", printed)
         self.assertIn("quotas announced by the broker: sessions=4111 connections=17 subscriptions=16411 "
                       "destinations/publication=1031 receipts=65541 payload_bytes=1048579 "
-                      "retained_topics=4099 retained_bytes=67108871 will_intents=1027 "
-                      "will_payload_bytes=33554437", printed, "banner_quotas_not_announced")
+                      "retained_topics=4099 will_intents=1027 stored_bytes=268435459 "
+                      "retained_bytes=134217729 will_bytes=33554437", printed, "banner_quotas_not_announced")
         self.assertNotIn("sessions=128", result.stdout, "banner_quotas_stale_copy")
 
 

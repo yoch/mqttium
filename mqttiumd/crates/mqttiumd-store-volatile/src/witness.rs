@@ -10,7 +10,7 @@ use mqttiumd_contract::ids::{
 use mqttiumd_contract::outcome::CommitFacts;
 use mqttiumd_contract::receipts::ReceiptOrigin;
 use mqttiumd_contract::retained::MAX_REPLAYS;
-use mqttiumd_store_api::{Decision, Limits, ReadError};
+use mqttiumd_store_api::{Decision, ReadError, STORED_TARGETS, STORED_TOPIC_BYTES};
 
 /// Bounded identity span reserved by a receipted command.
 #[derive(Clone, Copy, Debug)]
@@ -325,7 +325,6 @@ pub(crate) fn bounds(recipe: &Recipe) -> Result<Option<IdentityBounds>, ReadErro
 }
 
 pub(crate) fn receipt_bounds(
-    limits: &Limits,
     operation: OperationId,
     recipe_bytes: &[u8],
     decision: Decision,
@@ -333,18 +332,14 @@ pub(crate) fn receipt_bounds(
     if matches!(decision, Decision::Rejected(_)) && !matches!(recipe_bytes.get(6), Some(12 | 14)) {
         return Ok(None);
     }
-    let recipe = Recipe::decode_canonical(
-        recipe_bytes,
-        limits.max_targets_per_admission,
-        limits.max_topic_bytes,
-    )
-    .map_err(|error| match error {
-        RecipeError::AllocationFailed => ReadError::AllocationFailed,
-        RecipeError::TooManyTargets { .. } | RecipeError::TopicTooLong(_) => {
-            ReadError::LimitExceeded
-        }
-        _ => ReadError::InvalidData,
-    })?;
+    let recipe = Recipe::decode_canonical(recipe_bytes, STORED_TARGETS, STORED_TOPIC_BYTES)
+        .map_err(|error| match error {
+            RecipeError::AllocationFailed => ReadError::AllocationFailed,
+            RecipeError::TooManyTargets { .. } | RecipeError::TopicTooLong(_) => {
+                ReadError::LimitExceeded
+            }
+            _ => ReadError::InvalidData,
+        })?;
     if recipe.operation() != operation {
         return Err(ReadError::InvalidData);
     }

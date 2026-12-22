@@ -454,9 +454,9 @@ impl Runtime<'_> {
         match source {
             DeadlineSource::CoreTimers => self
                 .timers
-                .values()
-                .min()
-                .and_then(|earliest| self.timers_due_from(*earliest, now)),
+                .iter()
+                .next()
+                .and_then(|(_, earliest)| self.timers_due_from(earliest, now)),
             DeadlineSource::PeerDeadlines => self.peer_deadlines.earliest(),
             DeadlineSource::CountersSummary => self.counters_due.get(),
             DeadlineSource::QueueDropped => self.queue_dropped.due_recomputed(),

@@ -894,19 +894,7 @@ impl<S: DurableStore> Process<S> {
         let mut cursor = None;
         let mut page_number = 0u64;
         let mut inventory_rows = 0_usize;
-        let bound = self
-            .store
-            .store()
-            .limits()
-            .map(|limits| mqttiumd_store_api::InventoryRows::admitted_by(limits).facts())
-            .map_err(|error| {
-                Stop::read(
-                    error,
-                    ReadPhase::Recovery,
-                    collector.incarnation(Origin::StoreAdapter),
-                    None,
-                )
-            })?;
+        let bound = mqttiumd_store_api::InventoryRows::FORMAT.facts();
         loop {
             let page = self
                 .store

@@ -57,7 +57,9 @@ use crate::net::{
     self, OutgoingHandle, ShardInbox, ShardIoEvent, ShardIoRoute, Write, WriteExpiry, WriteReport,
     Written,
 };
+use crate::runtime::timers::Timers;
 use crate::runtime::turns::Turns;
+use crate::runtime::waiting_frames::{FrameLink, waiting_frames};
 use crate::runtime::{FrameKind, Limits};
 use crate::session_time::SessionClock;
 use crate::wake::{Signalled, Wake};
@@ -814,7 +816,7 @@ impl SteppedShard {
     pub(crate) fn first_timer_for_test(&self) -> Option<Instant> {
         self.worker
             .as_ref()
-            .and_then(|worker| worker.timers.values().min().copied())
+            .and_then(|worker| worker.timers.earliest())
     }
 
     /// The committed inline claims the shard holds in `pending_inline`.
@@ -1923,6 +1925,9 @@ struct ShardSession {
     lease_published: bool,
     in_flight_load: Option<(EffectId, u64)>,
     blocked_output: Option<EffectId>,
+    /// The last frame recorded for the connection in
+    /// `DeliveryShardWorker::frames`.
+    last_frame: FrameLink,
 }
 
 struct ShardPendingFrame {
@@ -1933,6 +1938,9 @@ struct ShardPendingFrame {
     /// The frame was refused once on a full output queue and journaled
     /// `effect_retained`: its failed write is journaled too.
     was_retained: bool,
+    /// The frame recorded before it on its connection
+    /// (`ShardSession::last_frame`).
+    before: FrameLink,
 }
 
 struct PendingInlineItem {
@@ -1978,8 +1986,7 @@ struct DeliveryShardWorker {
     frames: ScopedFlatMap<EffectId, ShardPendingFrame>,
     inflight: ScopedFlatMap<EffectId, OperationId>,
     work_reads: ScopedFlatMap<EffectId, SessionId>,
-    timers: BTreeMap<DeadlineToken, Instant>,
-    next_timer_due: Option<Instant>,
+    timers: Timers,
 
     inputs: VecDeque<Input>,
     store_inputs: VecDeque<Input>,
@@ -2079,8 +2086,7 @@ impl DeliveryShardWorker {
             frames: ScopedFlatMap::with_limit(crate::runtime::OWNER_DELIVERY_ROWS),
             inflight: ScopedFlatMap::new(),
             work_reads: ScopedFlatMap::new(),
-            timers: BTreeMap::new(),
-            next_timer_due: None,
+            timers: Timers::default(),
             inputs: VecDeque::new(),
             store_inputs: VecDeque::new(),
             parked_pages: VecDeque::new(),
@@ -2274,7 +2280,8 @@ impl DeliveryShardWorker {
     }
 
     fn idle_wait(&self, now: Instant) -> Duration {
-        self.next_timer_due
+        self.timers
+            .earliest()
             .map_or(IDLE_TICK, |due| due.saturating_duration_since(now))
             .min(IDLE_TICK)
     }
@@ -2926,7 +2933,16 @@ impl DeliveryShardWorker {
             let traced = self.detach_observed(key);
             let (dirty_seq, completed) =
                 self.pending_detaches.remove(&key).expect("selected fence");
-            self.cleanup_generation_state(key.generation);
+            // A session already on a later connection left nothing of this
+            // one behind (`CoordToShard::Attach`).
+            if let Some(last) = self
+                .sessions
+                .get(&key.session)
+                .filter(|session| session.generation == key.generation)
+                .map(|session| session.last_frame)
+            {
+                self.cleanup_generation_state(key, last);
+            }
             self.owner
                 .shard_detach_session(key.session, key.generation)
                 .map_err(|_| Failure::plain("shard_detach_fault"))?;
@@ -3060,13 +3076,25 @@ impl DeliveryShardWorker {
                 lease,
                 dirty_seq,
             } => {
-                let old_gen = self.sessions.get(&session).map(|s| s.generation);
-                if let Some(old_gen) = old_gen
-                    && old_gen != generation
-                {
+                let old = self
+                    .sessions
+                    .get(&session)
+                    .map(|held| (held.generation, held.last_frame));
+                let mut last_frame = FrameLink::NONE;
+                match old {
+                    Some((attached, last)) if attached == generation => last_frame = last,
                     // A resumed connection cannot open until the old
                     // generation's detach receipt releases the peer.
-                    self.cleanup_generation_state(old_gen);
+                    Some((generation, last)) => {
+                        self.cleanup_generation_state(
+                            ConnectionKey {
+                                session,
+                                generation,
+                            },
+                            last,
+                        );
+                    }
+                    None => {}
                 }
                 self.owner
                     .shard_attach_session(
@@ -3092,6 +3120,7 @@ impl DeliveryShardWorker {
                         lease_published: false,
                         in_flight_load: None,
                         blocked_output: None,
+                        last_frame,
                     },
                 );
                 self.fence_after_message(session, dirty_seq);
@@ -3127,13 +3156,26 @@ impl DeliveryShardWorker {
                 });
             }
             CoordToShard::Retire { session } => {
-                if let Some(sess) = self.sessions.remove(&session) {
-                    self.cleanup_generation_state(sess.generation);
+                // It leaves with its bindings and its frames: no other
+                // connection of it holds any.
+                if let Some(held) = self.sessions.remove(&session) {
+                    let connection = ConnectionKey {
+                        session,
+                        generation: held.generation,
+                    };
+                    self.cleanup_generation_state(connection, held.last_frame);
                 }
                 // A retired session no longer waits for a read credit.
                 self.page_waiters.remove(&session);
-                self.outgoing_bindings
-                    .retain(|(conn, _), _| conn.session != session);
+                #[cfg(test)]
+                assert!(
+                    !self
+                        .outgoing_bindings
+                        .keys()
+                        .any(|(bound, _)| bound.session == session),
+                    "a binding of session {} outlived its connection",
+                    session.get()
+                );
                 self.owner
                     .shard_retire_session(session)
                     .map_err(|_| Failure::plain("shard_retire_fault"))?;
@@ -3267,16 +3309,54 @@ impl DeliveryShardWorker {
         Ok(())
     }
 
-    fn cleanup_generation_state(&mut self, generation: ConnectionGeneration) {
-        self.outgoing_bindings
-            .retain(|(conn, _), _| conn.generation != generation);
-        let stale: Vec<EffectId> = self
-            .frames
-            .iter()
-            .filter(|(_, f)| f.connection.generation == generation)
-            .map(|(id, _)| id)
-            .collect();
-        for id in stale {
+    /// Every binding names a packet identifier its session holds: the end
+    /// of its connection finds it (tests, after each step).
+    #[cfg(test)]
+    fn check_outgoing_bindings(&self) {
+        for ((connection, packet_id), _) in self.outgoing_bindings.iter() {
+            assert!(
+                self.owner
+                    .outgoing_packet_ids(connection.session)
+                    .any(|held| held == *packet_id),
+                "the binding of packet {} on {connection:?} outlived its delivery",
+                packet_id.get()
+            );
+        }
+    }
+
+    /// `connection` ends: its bindings go, and its frames that wait, whose
+    /// last recorded is `last`, fail. Both are found from the connection:
+    /// the bindings are those of the deliveries its session holds, read
+    /// before the owner lets them go.
+    fn cleanup_generation_state(&mut self, connection: ConnectionKey, last: FrameLink) {
+        if !self.outgoing_bindings.is_empty() {
+            for packet_id in self.owner.outgoing_packet_ids(connection.session) {
+                crate::runtime::note_end_visited(1);
+                self.outgoing_bindings.remove(&(connection, packet_id));
+            }
+        }
+        let waiting = waiting_frames(last, self.owner.outbox().id().into(), |id| {
+            self.frames.get(id).map(|frame| frame.before)
+        });
+        #[cfg(test)]
+        {
+            assert!(
+                !self
+                    .outgoing_bindings
+                    .keys()
+                    .any(|(bound, _)| *bound == connection),
+                "a binding of {connection:?} is not one of its session's deliveries"
+            );
+            assert_eq!(
+                waiting.len(),
+                self.frames
+                    .iter()
+                    .filter(|(_, frame)| frame.connection.generation == connection.generation)
+                    .count(),
+                "the frames of {connection:?} that wait are the last recorded"
+            );
+        }
+        for id in waiting {
             if let Some(frame) = self.frames.remove(&id) {
                 if frame.kind == FrameKind::Publish0 {
                     self.push_terminal_back(Input::Qos0EmitRefused {
@@ -3313,7 +3393,6 @@ impl DeliveryShardWorker {
                 work_reads: &mut self.work_reads,
                 planned_reads: &mut self.planned_reads,
                 timers: &mut self.timers,
-                next_timer_due: &mut self.next_timer_due,
                 inputs: &mut self.inputs,
                 terminal_inputs: &mut self.terminal_inputs,
                 terminal_by_conn: &mut self.terminal_by_conn,
@@ -3428,7 +3507,6 @@ impl DeliveryShardWorker {
                 work_reads: &mut self.work_reads,
                 planned_reads: &mut self.planned_reads,
                 timers: &mut self.timers,
-                next_timer_due: &mut self.next_timer_due,
                 inputs: &mut self.inputs,
                 terminal_inputs: &mut self.terminal_inputs,
                 terminal_by_conn: &mut self.terminal_by_conn,
@@ -3498,16 +3576,15 @@ impl DeliveryShardWorker {
     }
 
     fn due_deadlines(&mut self, now: Instant) -> Result<(), Failure> {
-        if self.next_timer_due.is_none_or(|next| now < next) {
+        if self.timers.earliest().is_none_or(|next| now < next) {
             return Ok(());
         }
-        let due: Vec<DeadlineToken> = self
+        let due: Vec<(DeadlineToken, Instant)> = self
             .timers
             .iter()
-            .filter(|(_, d)| **d <= now)
-            .map(|(t, _)| *t)
+            .take_while(|(_, at)| *at <= now)
             .collect();
-        for token in due {
+        for (token, at) in due {
             let logical = LogicalTime::new(
                 crate::mono::since(self.started)
                     .as_millis()
@@ -3523,9 +3600,8 @@ impl DeliveryShardWorker {
             } else {
                 self.inputs.push_back(input);
             }
-            self.timers.remove(&token);
+            self.timers.remove(token, at);
         }
-        self.next_timer_due = self.timers.values().min().copied();
         Ok(())
     }
 
@@ -3726,7 +3802,6 @@ impl DeliveryShardWorker {
                 work_reads: &mut self.work_reads,
                 planned_reads: &mut self.planned_reads,
                 timers: &mut self.timers,
-                next_timer_due: &mut self.next_timer_due,
                 inputs: &mut self.inputs,
                 terminal_inputs: &mut self.terminal_inputs,
                 terminal_by_conn: &mut self.terminal_by_conn,
@@ -3836,6 +3911,8 @@ impl DeliveryShardWorker {
                     {
                         self.outgoing_bindings.remove(&(conn, pi));
                     }
+                    #[cfg(test)]
+                    self.check_outgoing_bindings();
                     // A step its input does not name, a fenced claim
                     // waiting again at its deadline, names its session.
                     let primary = ready_hint.or_else(|| self.owner.last_inline_ready_target());
@@ -3932,11 +4009,11 @@ impl DeliveryShardWorker {
             }
         }
 
-        if self.timers_dirty && self.timers.len() >= 1024 {
-            self.timers_dirty = false;
+        let dirty = std::mem::take(&mut self.timers_dirty);
+        if dirty && !self.timers.is_empty() || self.timers.crowded(self.limits.timers, dirty) {
+            let owner = &self.owner;
             self.timers
-                .retain(|token, _| self.owner.deadline_is_live(*token));
-            self.next_timer_due = self.timers.values().min().copied();
+                .drop_ended(self.limits.timers, |token| owner.deadline_is_live(token));
         }
         Ok(())
     }
@@ -3955,7 +4032,6 @@ impl DeliveryShardWorker {
             work_reads: &mut self.work_reads,
             planned_reads: &mut self.planned_reads,
             timers: &mut self.timers,
-            next_timer_due: &mut self.next_timer_due,
             inputs: &mut self.inputs,
             terminal_inputs: &mut self.terminal_inputs,
             terminal_by_conn: &mut self.terminal_by_conn,
@@ -4118,8 +4194,7 @@ struct ShardSink<'a> {
     inflight: &'a mut ScopedFlatMap<EffectId, OperationId>,
     work_reads: &'a mut ScopedFlatMap<EffectId, SessionId>,
     planned_reads: &'a mut usize,
-    timers: &'a mut BTreeMap<DeadlineToken, Instant>,
-    next_timer_due: &'a mut Option<Instant>,
+    timers: &'a mut Timers,
     inputs: &'a mut VecDeque<Input>,
     terminal_inputs: &'a mut VecDeque<Input>,
     terminal_by_conn: &'a mut SegmentedMap<ConnectionKey, usize>,
@@ -4306,10 +4381,6 @@ impl EffectSink for ShardSink<'_> {
                     return refused(effect, SubmitBlock::Closed);
                 };
                 self.timers.insert(*token, due);
-                *self.next_timer_due = Some(match *self.next_timer_due {
-                    Some(cur) => cur.min(due),
-                    None => due,
-                });
                 let _ = effect.into_parts();
                 SubmitResult::Accepted
             }
@@ -4440,6 +4511,7 @@ impl EffectSink for ShardSink<'_> {
                                     packet_kind: "PUBLISH",
                                     packet_id: packet_id.get(),
                                     was_retained,
+                                    before: sess.last_frame.follow(id),
                                 },
                             );
                         }
@@ -4595,6 +4667,7 @@ impl EffectSink for ShardSink<'_> {
                                 packet_kind,
                                 packet_id: packet_id_val,
                                 was_retained,
+                                before: sess.last_frame.follow(id),
                             },
                         );
                         let _ = effect.into_parts();
@@ -4653,7 +4726,7 @@ impl EffectSink for ShardSink<'_> {
             } => {
                 let (connection, origin) = (*connection, *origin);
                 let result = if let Some(sess) =
-                    self.sessions.get(&connection.session).filter(|s| {
+                    self.sessions.get_mut(&connection.session).filter(|s| {
                         s.generation == connection.generation
                             && !s.outgoing.is_cancelled()
                             && !s.outgoing.is_closing()
@@ -4697,7 +4770,7 @@ impl EffectSink for ShardSink<'_> {
                                 payload,
                                 report: WriteReport::Complete,
                             }) {
-                                Ok(()) => Ok(()),
+                                Ok(()) => Ok(sess.last_frame.follow(id)),
                                 Err(TrySendError::Full(frame))
                                     if cause == DeliveryCause::RetainedReplay =>
                                 {
@@ -4718,7 +4791,7 @@ impl EffectSink for ShardSink<'_> {
                     Err(Qos0DropReason::ConnectionClosed)
                 };
                 match result {
-                    Ok(()) => {
+                    Ok(before) => {
                         self.frames.insert(
                             id,
                             ShardPendingFrame {
@@ -4727,6 +4800,7 @@ impl EffectSink for ShardSink<'_> {
                                 packet_kind: "PUBLISH",
                                 packet_id: 0,
                                 was_retained: false,
+                                before,
                             },
                         );
                         if self
@@ -5277,5 +5351,7 @@ mod fence_tests;
 pub(crate) mod loom_tests;
 #[cfg(test)]
 mod notice_tests;
+#[cfg(test)]
+mod size_tests;
 #[cfg(test)]
 mod stepped_tests;

@@ -80,7 +80,7 @@ fn route_updates<'a>(
         return refused(failed);
     }
     for (topic, granted, options) in changes {
-        if topic.len() > meta.limits.max_topic_bytes
+        if (granted.is_some() && topic.len() > meta.limits.max_topic_bytes)
             || !mqttiumd_contract::topic::valid_filter(topic.as_slice())
             || SubscriptionOptions::from_bits(options.bits()) != Some(options)
             || (granted.is_none() && options != SubscriptionOptions::DEFAULT)
@@ -175,7 +175,6 @@ fn route_updates<'a>(
 /// its topic under `policy` (the purge's question, `policy_purge`).
 fn target_may_read(
     conn: &Connection,
-    meta: &Meta,
     publication: &[u8],
     index: i64,
     policy: &dyn mqttiumd_contract::access::AccessCheck,
@@ -191,7 +190,7 @@ fn target_may_read(
     };
     let owner = reader::optional_blob(row, 0, mqttiumd_contract::session::MAX_SESSION_OWNER_BYTES)?;
     let client = reader::borrow_blob(row, 1, MAX_CLIENT_ID_BYTES)?;
-    let topic = reader::borrow_blob(row, 2, meta.limits.max_topic_bytes)?;
+    let topic = reader::borrow_blob(row, 2, STORED_TOPIC_BYTES)?;
     Ok(policy.can_read(owner.as_deref(), client, topic))
 }
 
@@ -199,16 +198,10 @@ fn target_may_read(
 /// is neither claimed nor consumed: only the copies claimed before the event
 /// finish. The command is refused as fenced, so its claimant keeps the
 /// delivery and claims it again later, by when the purge has ended it.
-fn unfenced(
-    conn: &Connection,
-    meta: &Meta,
-    caches: &StoreCaches,
-    publication: &[u8],
-    index: i64,
-) -> Guard<()> {
+fn unfenced(conn: &Connection, caches: &StoreCaches, publication: &[u8], index: i64) -> Guard<()> {
     if caches.purging
         && let Some(policy) = caches.access.as_ref()
-        && !target_may_read(conn, meta, publication, index, &**policy)?
+        && !target_may_read(conn, publication, index, &**policy)?
     {
         return refused(RejectReason::Fenced);
     }
@@ -248,7 +241,7 @@ pub(super) fn claim(
     {
         return refused(failed);
     }
-    unfenced(conn, meta, caches, &publication, index)?;
+    unfenced(conn, caches, &publication, index)?;
     if let Err(capacity_abort) = charge(
         meta,
         Accounts {
@@ -536,7 +529,7 @@ pub(super) fn consume(
     {
         return refused(failed);
     }
-    unfenced(conn, meta, caches, &publication, index)?;
+    unfenced(conn, caches, &publication, index)?;
     end_obligation_inner(
         conn,
         meta,
@@ -733,10 +726,8 @@ pub(super) fn work(
     let read = conn.unchecked_transaction()?;
     caches.sync(&read)?;
     let meta = read_meta(&read)?;
-    let bounds = InventoryRows::admitted_by(meta.limits);
-    let counts_bounded = meta.accounts.references <= meta.limits.references
-        && meta.accounts.exchange_slots <= meta.limits.exchange_slots;
-    if !(counts_bounded && caches.work_verified.contains(&session)) {
+    let bounds = InventoryRows::FORMAT;
+    if !caches.work_verified.contains(&session) {
         sessions::validate_metadata(&read, &meta, Some(session))?;
         // The target's obligations are counted first, through the index by
         // target and bounded: the check of their publications below lists
@@ -800,9 +791,7 @@ pub(super) fn work(
         if broken {
             return Err(Fault::Corrupt);
         }
-        if counts_bounded {
-            caches.work_verified.insert(session);
-        }
+        caches.work_verified.insert(session);
     }
     const SQL_FIRST: &str = "SELECT \
                              o.publication,o.idx,o.target_revision,p.topic,y.bytes,c.packet_id,c.claim,c.target,c.target_revision,s.revision,s.state,o.qos,o.retain,p.expiry_domain,p.expiry_tick,p.expiry_interval,c.started,o.cause,o.phase,p.properties \
@@ -831,8 +820,8 @@ pub(super) fn work(
                 break;
             }
             budget.check_field(32)?;
-            let topic = reader::topic_name(row, 3, meta.limits.max_topic_bytes)?;
-            let payload = reader::borrow_blob(row, 4, meta.limits.max_payload_bytes)?;
+            let topic = reader::topic_name(row, 3, STORED_TOPIC_BYTES)?;
+            let payload = reader::borrow_blob(row, 4, STORED_PAYLOAD_BYTES)?;
             let max_props = mqttiumd_contract::properties::MAX_CANONICAL_PROPERTY_BYTES;
             let props_raw = match row.get_ref(19)? {
                 rusqlite::types::ValueRef::Null => None,
@@ -929,9 +918,9 @@ pub(super) fn work(
                         1 => true,
                         _ => return Err(Fault::Corrupt),
                     },
-                    topic: SharedBytes::copy_from(topic, meta.limits.max_topic_bytes)
+                    topic: SharedBytes::copy_from(topic, STORED_TOPIC_BYTES)
                         .map_err(|_| ReadError::LimitExceeded)?,
-                    payload: SharedBytes::copy_from(payload, meta.limits.max_payload_bytes)
+                    payload: SharedBytes::copy_from(payload, STORED_PAYLOAD_BYTES)
                         .map_err(|_| ReadError::LimitExceeded)?,
                     claim,
                 })

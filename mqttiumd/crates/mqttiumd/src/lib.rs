@@ -21,6 +21,7 @@ pub mod runtime;
 pub mod session_time;
 pub mod settings;
 pub mod signals;
+pub mod stored_memory;
 pub mod wake;
 pub mod writer;
 

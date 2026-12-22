@@ -229,7 +229,7 @@ impl Twin<'_> {
 
     /// Every armed deadline is due, at one scripted logical time.
     fn fire_deadlines(&mut self) {
-        let tokens: Vec<_> = self.rt.timers.keys().copied().collect();
+        let tokens: Vec<_> = self.rt.timers.keys().collect();
         for token in tokens {
             self.rt
                 .queue(Input::Deadline {
@@ -237,7 +237,7 @@ impl Twin<'_> {
                     now: LogicalTime::new(1_000_000),
                 })
                 .unwrap();
-            self.rt.timers.remove(&token);
+            self.rt.timers.remove_token(token);
         }
     }
 
@@ -617,6 +617,7 @@ fn with_twins(config: TwinConfig, test: impl FnOnce(&mut Pair<'_>)) {
             crate::writer::StorageMode::Volatile {
                 snapshot_interval: None,
             },
+            crate::writer::limits(crate::writer::STORED_BYTES).into(),
         )
         .unwrap();
         TEST_INCARNATION.with(|c| c.set(None));
