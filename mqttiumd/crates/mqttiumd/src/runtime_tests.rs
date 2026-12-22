@@ -5649,6 +5649,62 @@ fn a_single_owner_start_that_cannot_install_its_loop_is_never_ready_and_frees_it
     );
 }
 
+/// A run that cannot start the accept thread of each of its listeners serves
+/// nobody: it is never ready, and leaves no socket of the others listening.
+#[test]
+fn a_run_whose_acceptor_cannot_start_is_never_ready() {
+    let directory = Directory::new();
+    let event_path = directory.0.join("events.jsonl");
+    let events = Events::open(&event_path).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut writer = Writer::spawn(
+        directory.0.join("store.sqlite"),
+        events.clone(),
+        Hooks::default(),
+        cancel.clone(),
+    )
+    .unwrap();
+    let free = [(); 2].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
+    let addresses = free.each_ref().map(|socket| socket.local_addr().unwrap());
+    drop(free);
+    let mut endpoints = super::start::Endpoint::single(addresses[0], None);
+    endpoints[0].bind.addresses.push(addresses[1]);
+    super::start::ACCEPTORS_LEFT.with(|left| left.set(1));
+    let result = super::start::run_inner_with(
+        endpoints,
+        Hooks::default(),
+        &events,
+        cancel,
+        StoreHandle::Threaded(&mut writer),
+        None,
+        None,
+        Limits::BOUNDED,
+        0,
+        &mut StopWait::for_test(&events, PATIENCE),
+        Vec::new(),
+        None,
+        super::reload::Reload::default(),
+        None,
+    );
+    super::start::ACCEPTORS_LEFT.with(|left| left.set(usize::MAX));
+    finish_startup_writer(&mut writer);
+    assert_eq!(
+        result.map_err(|failure| failure.code),
+        Err("acceptor_spawn")
+    );
+    for address in addresses {
+        assert!(
+            TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_err(),
+            "{address} still listens after the run returned"
+        );
+    }
+    let ready = journal_file_text(&event_path)
+        .lines()
+        .filter(|line| line.contains("\"kind\":\"ready\""))
+        .count();
+    assert_eq!(ready, 0, "a run that served nobody said it was ready");
+}
+
 #[test]
 fn established_typed_startup_failure_takes_precedence_over_cancellation() {
     let directory = Directory::new();

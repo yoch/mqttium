@@ -1223,6 +1223,14 @@ impl Acceptor {
         let address = listener
             .local_addr()
             .map_err(|_| Failure::plain("listen_address"))?;
+        #[cfg(test)]
+        ACCEPTORS_LEFT.with(|left| match left.get().checked_sub(1) {
+            Some(fewer) => {
+                left.set(fewer);
+                Ok(())
+            }
+            None => Err(Failure::plain("acceptor_spawn")),
+        })?;
         let (sender, accepted) = std::sync::mpsc::sync_channel(4);
         let queued = LaneCount::new(crate::sync::AtomicUsize::new(0));
         let counted = LaneCount::clone(&queued);
@@ -1886,6 +1894,10 @@ thread_local! {
     /// fails to, as a poll that cannot be taken does (review SO8).
     pub(super) static INSTALL_INLINE_FAILS: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// The accept threads the runs of this thread may start: the next one
+    /// fails to, as when the system has no thread left.
+    pub(super) static ACCEPTORS_LEFT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(usize::MAX) };
     /// The wake-ups of the serving loop of this thread, by cause, while a
     /// test records them (`WakeCensus`).
     pub(super) static WAKE_CENSUS: std::cell::RefCell<Option<WakeCensus>> =
@@ -2915,8 +2927,8 @@ pub(super) fn run_inner_with(
             )
             .map_err(event_failure)?;
         // Single-owner mode: this thread owns the poll of every connection.
-        // Installed before readiness is announced and before the acceptor
-        // starts: a run that cannot serve is never ready, and leaves no
+        // Installed before the acceptors start and before readiness is
+        // announced: a run that cannot serve is never ready, and leaves no
         // thread holding its listener (SO8).
         let inline = crate::net::single_owner();
         #[cfg(test)]
@@ -2924,7 +2936,21 @@ pub(super) fn run_inner_with(
         if inline {
             install_owner(&runtime.wake)?;
         }
-        events.emit("ready", readiness).map_err(event_failure)?;
+        // Every socket is accepted from before the run is ready; a failure
+        // ends the accept threads already started.
+        let mut acceptors = Vec::with_capacity(sockets.len());
+        let accepting = sockets
+            .into_iter()
+            .try_for_each(|(id, socket)| {
+                Acceptor::spawn(id, socket, cancel.clone(), runtime.wake.clone())
+                    .map(|acceptor| acceptors.push(acceptor))
+            })
+            .and_then(|()| events.emit("ready", readiness).map_err(event_failure));
+        if let Err(failure) = accepting {
+            cancel.store(true, Ordering::Relaxed);
+            stop_acceptors(acceptors, events, stop);
+            return Err(failure);
+        }
         manager.ready();
         // The line names the serving mode and why it was chosen. The
         // sharded mode has no model of its own protocol yet and known open
@@ -2975,15 +3001,6 @@ pub(super) fn run_inner_with(
                 }
             }
             let _ = out.flush();
-        }
-        let mut acceptors = Vec::with_capacity(sockets.len());
-        for (id, socket) in sockets {
-            acceptors.push(Acceptor::spawn(
-                id,
-                socket,
-                cancel.clone(),
-                runtime.wake.clone(),
-            )?);
         }
         let served = (|| {
             if inline {
