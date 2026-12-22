@@ -4,6 +4,8 @@
 //! of the runtime, and the shutdown of the writer and the shards.
 
 use super::*;
+use crate::service_manager::ServiceManager;
+use mqttiumd_store_api::progress::Progress;
 
 fn normalize_path_for_collision(path: &std::path::Path) -> PathBuf {
     if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
@@ -544,7 +546,11 @@ fn listener_mode(listener: &ListenerRuntime) -> String {
 /// recovery and receipt registration and before any delivery or listener
 /// starts (`Runtime::reload_startup_begin`): bounded by the start-up
 /// timeout (`mqttiumd_startup_timeout`), it fails closed.
-fn reconcile_at_startup(runtime: &mut Runtime<'_>, cancel: &AtomicBool) -> Result<(), Failure> {
+fn reconcile_at_startup(
+    runtime: &mut Runtime<'_>,
+    cancel: &AtomicBool,
+    manager: &ServiceManager,
+) -> Result<(), Failure> {
     runtime.reload_startup_begin()?;
     let bound = runtime.limits.settings.bounds.startup;
     let mut deadline = Instant::now() + bound;
@@ -556,6 +562,7 @@ fn reconcile_at_startup(runtime: &mut Runtime<'_>, cancel: &AtomicBool) -> Resul
         if now != reached {
             reached = now;
             deadline = Instant::now() + bound;
+            manager.extend(bound);
         }
         if Instant::now() >= deadline {
             return Err(Failure::plain("startup_reconcile_deadline"));
@@ -577,14 +584,14 @@ pub fn run(config: Config) -> Result<(), Failure> {
     let mut pid_file = prepare_process(&config)?;
     // Before any thread of the run exists.
     let cancel = Arc::new(AtomicBool::new(false));
-    let stop = crate::wake::StopWaiter::default();
+    let asked = crate::wake::StopWaiter::default();
     let reload = super::reload::Reload {
         source: config.reload.clone(),
         retain_source_ignored: !config.settings.check_retain_source,
         ..Default::default()
     };
     // Signalled until the run returns.
-    let _routed = install_signals(&cancel, &stop, &reload.request)?;
+    let _routed = install_signals(&cancel, &asked, &reload.request)?;
     let disk_db_active = matches!(
         config.storage_mode,
         crate::writer::StorageMode::Durable
@@ -723,17 +730,40 @@ pub fn run(config: Config) -> Result<(), Failure> {
         .access
         .clone()
         .map(|access| crate::auth::acl::writer_policy(access, config.settings.check_retain_source));
+    let mut stop = StopWait::new(
+        limits.settings.bounds.stop,
+        events.clone(),
+        config.service_manager,
+        asked,
+    );
     if use_direct {
-        let (mut direct, boot) = DirectWriter::open(
-            config.db,
-            events.clone(),
-            config.hooks.clone(),
-            cancel.clone(),
-            policy,
-            config.require_existing_db,
-            config.storage_mode,
-        )
-        .map_err(|failure| refused(&events, failure))?;
+        // The store opens on this thread: another one looks at it.
+        let opening = Progress::until(Arc::clone(&cancel));
+        let opened = beside(
+            {
+                let (manager, opening) = (stop.manager().clone(), opening.clone());
+                let mut steps = 0;
+                move || {
+                    if opening.steps() != steps {
+                        steps = opening.steps();
+                        manager.extend(limits.settings.bounds.startup);
+                    }
+                }
+            },
+            || {
+                DirectWriter::open(
+                    &opening,
+                    config.db,
+                    events.clone(),
+                    config.hooks.clone(),
+                    cancel.clone(),
+                    policy,
+                    config.require_existing_db,
+                    config.storage_mode,
+                )
+            },
+        );
+        let (mut direct, boot) = opened.map_err(|failure| refused(&events, failure))?;
         if let Some(access) = store_access {
             direct.set_access(access);
         }
@@ -747,13 +777,13 @@ pub fn run(config: Config) -> Result<(), Failure> {
             security,
             limits,
             0,
-            &stop,
+            &mut stop,
             config.auth.clone(),
             config.access.clone(),
             reload,
             pid_file.as_mut(),
         );
-        return finish_direct(direct, &events, &cancel, result);
+        return finish_direct(direct, &events, &cancel, result, &mut stop);
     }
     let mut writer = Writer::spawn_with_access(
         config.db,
@@ -778,19 +808,43 @@ pub fn run(config: Config) -> Result<(), Failure> {
         security,
         limits,
         delivery_shards,
-        &stop,
+        &mut stop,
         config.auth,
         config.access.clone(),
         reload,
         pid_file.as_mut(),
     );
-    finish_threaded_within(
-        &mut writer,
-        &events,
-        &cancel,
-        result,
-        limits.settings.bounds.stop,
-    )
+    finish_threaded_within(&mut writer, &events, &cancel, result, &mut stop)
+}
+
+/// Runs `work`, which blocks this thread on the store, while another thread
+/// looks at it every 100 ms.
+fn beside<T>(mut look: impl FnMut() + Send, work: impl FnOnce() -> T) -> T {
+    /// Ends the other thread, whether `work` returns or unwinds.
+    struct Done<'a>(&'a AtomicBool, Option<thread::Thread>);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+            if let Some(looking) = &self.1 {
+                looking.unpark();
+            }
+        }
+    }
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        // Without that thread the work is done all the same, unseen.
+        let looking = thread::Builder::new()
+            .name("mqttiumd-progress".into())
+            .spawn_scoped(scope, || {
+                while !done.load(Ordering::Acquire) {
+                    thread::park_timeout(Duration::from_millis(100));
+                    look();
+                }
+            })
+            .ok();
+        let _done = Done(&done, looking.map(|looking| looking.thread().clone()));
+        work()
+    })
 }
 
 /// The steps of the end of a threaded run, each journalled as a
@@ -860,26 +914,31 @@ pub(super) fn finish_threaded(
     cancel: &AtomicBool,
     result: Result<(), Failure>,
 ) -> Result<(), Failure> {
-    finish_threaded_within(writer, events, cancel, result, WRITER_STOP_BUDGET_DEFAULT)
+    let mut stop = StopWait::for_test(events, stop_bound_for_test());
+    if matches!(&result, Err(failure) if failure.code == SHARD_DEADLINE) {
+        stop.given_up();
+    }
+    finish_threaded_within(writer, events, cancel, result, &mut stop)
 }
 
-/// [`finish_threaded`], the writer given `budget` to stop
-/// (`mqttiumd_stop_timeout`).
+/// [`finish_threaded`], the writer awaited as `stop` says.
 pub(super) fn finish_threaded_within(
     writer: &mut Writer,
     events: &Events,
     cancel: &AtomicBool,
     result: Result<(), Failure>,
-    budget: Duration,
+    stop: &mut StopWait,
 ) -> Result<(), Failure> {
     if let Err(failure) = &result {
         let _ = events.emit("startup_or_runtime_refused", failure.fields());
     }
     cancel.store(true, Ordering::Relaxed);
+    stop.enter(StopPhase::Writer);
     let mut steps = StopSteps::default();
-    // A shard left running was reported as an incomplete shutdown: the
-    // writer joining after it does not make the stop clean.
+    // A phase left incomplete was reported: the writer joining after it
+    // does not make the stop clean.
     let shard_left = matches!(&result, Err(failure) if failure.code == SHARD_DEADLINE);
+    let whole = stop.is_clean();
     if !shard_left {
         steps.reach(events, "shards_joined");
     }
@@ -889,11 +948,6 @@ pub(super) fn finish_threaded_within(
     // precedes Stop in the writer's lanes or is refused.
     writer.close_shard_lanes();
     // Stop is queued after already accepted work. No accepted command is called rejected.
-    #[cfg(test)]
-    let budget = WRITER_STOP_BUDGET
-        .with(std::cell::Cell::get)
-        .unwrap_or(budget);
-    let deadline = Instant::now() + budget;
     let drain = |writer: &mut Writer, steps: &mut StopSteps| {
         while let Ok(response) = writer.receiver.try_recv() {
             if matches!(response, Response::Stopped) {
@@ -912,7 +966,7 @@ pub(super) fn finish_threaded_within(
         }
         while writer.control_receiver.try_recv().is_ok() {}
     };
-    while Instant::now() < deadline && !writer.is_finished() {
+    while !writer.is_finished() && stop.goes_on(writer.ending.steps(), 1) {
         if !steps.accepted && writer.sender.try_send(Request::Stop).is_ok() {
             steps.reach(events, "writer_stop_accepted");
             crate::model_trace::emit(|| {
@@ -962,14 +1016,14 @@ pub(super) fn finish_threaded_within(
     // Read once the writer is joined: its last word on its start-up.
     let clean = steps.clean(writer.entered_its_loop());
     let writer_result = settle_journal(events, writer_result);
-    if writer_result.is_ok() && clean {
+    if writer_result.is_ok() && clean && whole {
         let stopped = journal_stopped(events);
         crate::model_trace::emit(|| stopped.is_err().then(|| trace_report(false, false)));
         if let Err(failure) = stopped {
             // The first refusal stays the run's result.
             return result.and(Err(failure));
         }
-    } else if writer_result.is_ok() && !shard_left {
+    } else if writer_result.is_ok() && !clean && !shard_left {
         // The writer ended without answering the Stop it was given: what it
         // had accepted before it is not known to be done.
         let _ = events.emit(
@@ -981,7 +1035,7 @@ pub(super) fn finish_threaded_within(
     // Here `stopped` was written exactly when the stop was clean.
     crate::model_trace::emit(|| {
         Some(trace_report(
-            writer_result.is_ok() && clean,
+            writer_result.is_ok() && clean && whole,
             result.is_ok() && writer_result.is_ok(),
         ))
     });
@@ -1236,8 +1290,8 @@ impl Acceptor {
     }
 
     /// The cancel flag is already set. One local connection ends the
-    /// blocking accept; the listener closes with the thread.
-    fn stop(self) {
+    /// blocking accept; the listener closes with the thread, returned.
+    fn stop(self) -> thread::JoinHandle<()> {
         drop(self.accepted);
         // A socket on every interface is reached on the loopback.
         let mut address = self.address;
@@ -1248,13 +1302,45 @@ impl Acceptor {
             });
         }
         let _ = std::net::TcpStream::connect_timeout(&address, Duration::from_millis(200));
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !self.handle.is_finished() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(2));
+        self.handle
+    }
+}
+
+/// The journal's record of a phase of the stop that is complete.
+fn step(events: &Events, step: &str) {
+    let _ = events.emit("shutdown_step", json!({"details": {"step": step}}));
+}
+
+/// Gives up a phase of the stop with `left` things it waited for, which
+/// hold no command of the store.
+fn incomplete(stop: &mut StopWait, events: &Events, code: &str, left: usize) {
+    stop.given_up();
+    let _ = events.emit(
+        "shutdown_incomplete",
+        json!({"details": {"code": code, "left": left}}),
+    );
+}
+
+/// Ends the accept threads. One that does not end (no local connection
+/// reaches its socket) holds nothing of a client or of the store: it is
+/// given a look, left to the end of the process, and said.
+fn stop_acceptors(acceptors: Vec<Acceptor>, events: &Events, stop: &mut StopWait) {
+    stop.enter(StopPhase::Listeners);
+    let mut accepting: Vec<_> = acceptors.into_iter().map(Acceptor::stop).collect();
+    let mut fewest = Fewest::new();
+    loop {
+        for ended in accepting.extract_if(.., |handle| handle.is_finished()) {
+            let _ = ended.join();
         }
-        if self.handle.is_finished() {
-            let _ = self.handle.join();
+        let left = accepting.len();
+        if left == 0 || !stop.goes_on(fewest.steps([left]), left) {
+            let _ = events.emit(
+                "shutdown_step",
+                json!({"details": {"step": "listeners_stopped", "left": left}}),
+            );
+            return;
         }
+        thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -1271,15 +1357,27 @@ pub(super) fn finish_direct(
     events: &Events,
     cancel: &AtomicBool,
     result: Result<(), Failure>,
+    stop: &mut StopWait,
 ) -> Result<(), Failure> {
     if let Err(failure) = &result {
         let _ = events.emit("startup_or_runtime_refused", failure.fields());
     }
     cancel.store(true, Ordering::Relaxed);
-    let writer_result = settle_journal(events, direct.finish());
+    stop.enter(StopPhase::Writer);
+    // The last image is written on this thread, which no wait can give up:
+    // another one says how it advances, to the operator and to the service
+    // manager, which ends a run that no longer does.
+    let ending = Progress::default();
+    let finished = beside(
+        || {
+            stop.goes_on(ending.steps(), 1);
+        },
+        || direct.finish(&ending),
+    );
+    let writer_result = settle_journal(events, finished);
     // The first refusal stays the run's result, whichever record of the
     // end then fails.
-    let stopped = if writer_result.is_ok() {
+    let stopped = if writer_result.is_ok() && stop.is_clean() {
         journal_stopped(events)
     } else {
         Ok(())
@@ -1391,7 +1489,7 @@ fn startup_reply<T>(
     }
 }
 /// Waits for the writer to open its store, however long that takes while it
-/// advances: refused with `startup_deadline` once it completed no step for
+/// advances, which `manager` is told: refused with `startup_deadline` once it completed no step for
 /// `bound`. A stop asked for meanwhile does not hide what the opening finds:
 /// its answer is still awaited, but its steps no longer extend the wait.
 pub(super) fn opened_store<T>(
@@ -1399,6 +1497,7 @@ pub(super) fn opened_store<T>(
     opening: &mqttiumd_store_api::progress::Progress,
     cancel: &AtomicBool,
     bound: Duration,
+    manager: &ServiceManager,
 ) -> Result<T, Failure> {
     const LOOK: Duration = Duration::from_millis(100);
     let mut steps = opening.steps();
@@ -1417,6 +1516,7 @@ pub(super) fn opened_store<T>(
         if reached != steps && !cancel.load(Ordering::Relaxed) {
             steps = reached;
             deadline = now + bound;
+            manager.extend(bound);
         }
         if now >= deadline {
             check_startup_cancel(cancel)?;
@@ -1680,15 +1780,25 @@ pub(super) fn registration_pass(
     runtime.drain_inputs()?;
     runtime.dispatch()
 }
+
 /// How long the writer's boot (its store opened and its epoch written) may
 /// complete no step before the coordinator refuses the start-up with
-/// `startup_deadline`, and how long it waits for each answer it waits for after it (the
+/// `startup_deadline`, and how long it waits for each answer after it (the
 /// default of `mqttiumd_startup_timeout`).
-pub(crate) const STARTUP_BOUND: Duration = Duration::from_secs(10);
+pub(crate) const STARTUP_BOUND: Duration = Duration::from_secs(60);
 
-/// How long the coordinator waits for the writer to stop
-/// (`finish_threaded`) before it reports the stop incomplete.
-pub(crate) const WRITER_STOP_BUDGET_DEFAULT: Duration = Duration::from_secs(5);
+/// How long a phase of the stop may complete no step before it is reported
+/// incomplete (the default of `mqttiumd_stop_timeout`).
+pub(crate) const STOP_BOUND: Duration = Duration::from_secs(60);
+
+/// The bound of a test's stop: shorter than `STOP_BOUND`, for the tests
+/// that hold a thread past it.
+#[cfg(test)]
+fn stop_bound_for_test() -> Duration {
+    WRITER_STOP_BUDGET
+        .with(std::cell::Cell::get)
+        .unwrap_or(Duration::from_secs(5))
+}
 
 #[cfg(test)]
 thread_local! {
@@ -1696,8 +1806,8 @@ thread_local! {
     /// of `STARTUP_BOUND`.
     pub(super) static STARTUP_BOUND_FOR_TEST: std::cell::Cell<Option<Duration>> =
         const { std::cell::Cell::new(None) };
-    /// The writer's stop budget of `finish_threaded` on this thread, in
-    /// place of 5 s.
+    /// The bound of the stops of this thread, in place of
+    /// `stop_bound_for_test`'s.
     pub(super) static WRITER_STOP_BUDGET: std::cell::Cell<Option<Duration>> =
         const { std::cell::Cell::new(None) };
     /// What a test does in `finish_threaded` of its thread once the
@@ -2338,7 +2448,7 @@ pub(super) fn run_inner(
         security,
         limits,
         delivery_shards,
-        &crate::wake::StopWaiter::default(),
+        &mut StopWait::for_test(events, stop_bound_for_test()),
         Vec::new(),
         None,
         super::reload::Reload::default(),
@@ -2346,9 +2456,9 @@ pub(super) fn run_inner(
     )
 }
 
-/// The run: start-up, the serving loop, shutdown. `stop` gets the
-/// coordinator's `Wake` as soon as the run has one, before the run reads
-/// `cancel` again.
+/// The run: start-up, the serving loop, shutdown. The requests to `stop`
+/// reach the coordinator's `Wake` as soon as the run has one, before the
+/// run reads `cancel` again.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_inner_with(
     endpoints: Vec<Endpoint>,
@@ -2360,7 +2470,7 @@ pub(super) fn run_inner_with(
     security: Option<Security>,
     limits: Limits,
     delivery_shards: usize,
-    stop: &crate::wake::StopWaiter,
+    stop: &mut StopWait,
     auth: Vec<crate::auth::gate::ListenerAuth>,
     access: Option<mqttiumd_contract::access::SharedAccess>,
     reload: super::reload::Reload,
@@ -2385,7 +2495,7 @@ pub(super) fn run_inner_with(
             let bound = STARTUP_BOUND_FOR_TEST
                 .with(std::cell::Cell::get)
                 .unwrap_or(bound);
-            let boot = opened_store(&w.boot, &w.opening, &cancel, bound)??;
+            let boot = opened_store(&w.boot, &w.opening, &cancel, bound, stop.manager())??;
             (boot, w.wake.clone())
         }
         _ => return Err(Failure::plain("startup_protocol")),
@@ -2425,6 +2535,9 @@ pub(super) fn run_inner_with(
         .unzip();
     runtime.listeners = runtimes;
     let (epoch, incarnation) = (runtime.epoch, runtime.incarnation);
+    // Each answer of the start is a step the service manager is told.
+    let manager = stop.manager().clone();
+    let advanced = || manager.extend(limits.settings.bounds.startup);
     let result = (|| {
         let mut recovery = Recovery::default();
         loop {
@@ -2443,6 +2556,7 @@ pub(super) fn run_inner_with(
                     )?
                 }
             };
+            advanced();
             if recovery.apply(&mut runtime, response, &cancel)? {
                 break;
             }
@@ -2473,6 +2587,7 @@ pub(super) fn run_inner_with(
                 return Err(Failure::plain("queued_counts_protocol"));
             };
             let counts = counts.map_err(|e| Failure::read(e, ReadPhase::Recovery))?;
+            advanced();
             runtime
                 .owner
                 .seed_queued_counts(counts.iter().map(|c| (c.target, c.messages)))
@@ -2503,7 +2618,7 @@ pub(super) fn run_inner_with(
                 };
                 match collector.answered(events, reply, Instant::now())? {
                     CollectionStep::Complete => break,
-                    CollectionStep::More => {}
+                    CollectionStep::More => advanced(),
                     CollectionStep::Undecided => thread::sleep(ClosedCollector::PAUSE),
                 }
             }
@@ -2520,7 +2635,8 @@ pub(super) fn run_inner_with(
             registration_pass(&mut runtime, &cancel)?;
             thread::sleep(Duration::from_millis(1));
         }
-        reconcile_at_startup(&mut runtime, &cancel)?;
+        advanced();
+        reconcile_at_startup(&mut runtime, &cancel, &manager)?;
         if delivery_shards > 0 {
             check_startup_cancel(&cancel)?;
             let shard_limits = runtime
@@ -2779,6 +2895,7 @@ pub(super) fn run_inner_with(
             install_owner(&runtime.wake)?;
         }
         events.emit("ready", readiness).map_err(event_failure)?;
+        manager.ready();
         // The line names the serving mode and why it was chosen. The
         // sharded mode has no model of its own protocol yet and known open
         // conditions (record 0066): the operator is told. So is the
@@ -2898,16 +3015,17 @@ pub(super) fn run_inner_with(
         // A run that ends on a failure stops its acceptors too: one in its
         // pause reads the flag.
         cancel.store(true, Ordering::Relaxed);
-        for acceptor in acceptors {
-            acceptor.stop();
-        }
+        stop_acceptors(acceptors, events, stop);
         served
     })();
     cancel.store(true, Ordering::Relaxed);
     // A typed startup/read failure remains authoritative and performs no
     // further durable writes. A normal stop finishes safe zero-expiry ends.
     let session_result = if result.is_ok() {
-        let sessions = runtime.shutdown_sessions(Duration::from_secs(2));
+        let sessions = runtime.shutdown_sessions(stop);
+        if sessions.is_ok() {
+            step(events, "clients_closed");
+        }
         // The skips of the queue bound counted since the last record, inside
         // its interval included, are written before the stop.
         sessions.and(runtime.flush_queue_dropped())
@@ -2918,11 +3036,14 @@ pub(super) fn run_inner_with(
         p.io.close();
         runtime.retiring.push(p.io);
     }
-    let socket_result = release_at_stop(&mut runtime, Duration::from_secs(2));
+    let socket_result = release_at_stop(&mut runtime, stop);
+    if socket_result.is_ok() {
+        step(events, "transports_closed");
+    }
     let (shard_result, masked_shard_fault) = if let Some(pool) = runtime.take_shards() {
         #[cfg(test)]
         let pool = before_shard_stop(pool);
-        pool.shutdown_reporting(Duration::from_secs(3))
+        pool.shutdown_reporting(stop)
     } else {
         (Ok(()), None)
     };
@@ -3109,6 +3230,7 @@ pub(super) fn runtime_on_boot<'a>(
         capacity_waiters: 0,
         retiring: Retiring::default(),
         accepted: ListenerLoad::default(),
+        stopping: None,
         session_ids: boot.sessions.values().map(|s| s.id).collect(),
         session_revisions,
         sessions: boot.sessions.into(),
@@ -3280,32 +3402,41 @@ pub(super) fn runtime_on_boot<'a>(
     })
 }
 
-/// Retires the boot-time timer and waits, up to `bound`, for the closing
+/// Retires the boot-time timer and waits, as `stop` says, for the closing
 /// transports to finish and for the timer's task to release it. The task
 /// ends at its loop's next turn: in the single-owner mode, a drive of this
 /// wait, before the thread that owns the loop returns to the caller. A
 /// transport left unfinished fails the stop, and so does a timer still
 /// held: the caller's thread may keep the descriptor after the run.
-pub(super) fn release_at_stop(runtime: &mut Runtime<'_>, bound: Duration) -> Result<(), Failure> {
+pub(super) fn release_at_stop(
+    runtime: &mut Runtime<'_>,
+    stop: &mut StopWait,
+) -> Result<(), Failure> {
     runtime.session_deadlines.retire_boot_timer();
-    let deadline = Instant::now() + bound;
-    while (runtime.retiring.iter().any(|p| !p.is_finished())
-        || !runtime.session_deadlines.boot_timer_released())
-        && Instant::now() < deadline
-    {
+    stop.enter(StopPhase::Transports);
+    let mut fewest = Fewest::new();
+    loop {
+        let left = runtime.retiring.iter().filter(|p| !p.is_finished()).count()
+            + usize::from(!runtime.session_deadlines.boot_timer_released());
+        if left == 0 || !stop.goes_on(fewest.steps([left]), left) {
+            break;
+        }
         // The single-owner mode drives the closing transports meanwhile.
         crate::net::pause(Duration::from_millis(2));
     }
-    let mut result = Ok(());
+    let mut held = 0;
     for mut p in std::mem::take(&mut runtime.retiring) {
-        if !p.join_finished() {
-            result = Err(Failure::plain("socket_shutdown_deadline"));
-        }
+        held += usize::from(!p.join_finished());
     }
-    if result.is_ok() && !runtime.session_deadlines.boot_timer_released() {
-        result = Err(Failure::plain("boot_timer_shutdown_deadline"));
+    if held != 0 {
+        incomplete(stop, &runtime.events, "socket_deadline", held);
+        return Err(Failure::plain("socket_shutdown_deadline"));
     }
-    result
+    if !runtime.session_deadlines.boot_timer_released() {
+        incomplete(stop, &runtime.events, "boot_timer_deadline", 1);
+        return Err(Failure::plain("boot_timer_shutdown_deadline"));
+    }
+    Ok(())
 }
 
 /// The outcome of a run once its sessions, transports and shards have

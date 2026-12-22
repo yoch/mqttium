@@ -60,7 +60,7 @@ use crate::net::{
 use crate::runtime::timers::Timers;
 use crate::runtime::turns::Turns;
 use crate::runtime::waiting_frames::{FrameLink, waiting_frames};
-use crate::runtime::{FrameKind, Limits};
+use crate::runtime::{Fewest, FrameKind, Limits, StopPhase, StopWait};
 use crate::session_time::SessionClock;
 use crate::wake::{Signalled, Wake};
 use crate::writer::{
@@ -549,6 +549,17 @@ struct ShardClient {
     /// A stepped shard's exit, recorded where its thread would return it.
     #[cfg(test)]
     exit: SteppedExit,
+}
+
+impl ShardClient {
+    /// Whether the shard's thread has ended: its join does not wait.
+    fn ended(&self) -> bool {
+        #[cfg(test)]
+        if self.handle.is_none() {
+            return self.exit.lock().unwrap().is_some();
+        }
+        self.handle.as_ref().is_none_or(JoinHandle::is_finished)
+    }
 }
 
 /// Where a shard or writer run by a test, without its thread, records the
@@ -1739,8 +1750,18 @@ impl ShardPool {
     /// Clean ordered shutdown: stops every delivery shard and joins its thread
     /// so all in-flight shard store commands drain before the `Writer` stops.
     #[cfg(test)]
-    pub(crate) fn shutdown(self, budget: Duration) -> Result<(), Failure> {
-        self.shutdown_reporting(budget).0
+    pub(crate) fn shutdown(self, bound: Duration) -> Result<(), Failure> {
+        let mut stop = StopWait::for_test(&Events::nowhere(), bound);
+        self.shutdown_reporting(&mut stop).0
+    }
+
+    /// The shards from `first` on that have not ended, and the messages
+    /// their lanes still hold.
+    fn left_at_stop(&self, first: usize) -> [usize; 2] {
+        let running = self.shards[first..].iter().filter(|shard| !shard.ended());
+        running.fold([0, 0], |[shards, messages], shard| {
+            [shards + 1, messages + shard.tx.queued()]
+        })
     }
 
     /// [`Self::shutdown`], with the fault of a joined worker that a worker
@@ -1748,10 +1769,23 @@ impl ShardPool {
     /// diagnosis is kept although the deadline is what the run returns.
     pub(crate) fn shutdown_reporting(
         mut self,
-        budget: Duration,
+        stop: &mut StopWait,
     ) -> (Result<(), Failure>, Option<Failure>) {
         self.request_stop();
-        let deadline = Instant::now() + budget;
+        stop.enter(StopPhase::Shards);
+        // A step: a shard ended, a message left a lane, or a shard holds
+        // less than it ever did since its lane is empty.
+        let mut fewest = Fewest::new();
+        for index in 0..self.shards.len() {
+            while !self.shards[index].ended() {
+                let left = self.left_at_stop(index);
+                let steps = fewest.steps(left) + self.notices.ending.steps();
+                if !stop.goes_on(steps, left[0]) {
+                    break;
+                }
+                stop_wait_pause();
+            }
+        }
         let mut first_err = None;
         let mut left_running = false;
         // The owners of the shards joined, for the trace (`model-trace`).
@@ -1762,11 +1796,7 @@ impl ShardPool {
             // its join would return.
             #[cfg(test)]
             if shard.handle.is_none() {
-                let exit = Arc::clone(&shard.exit);
-                while exit.lock().unwrap().is_none() && Instant::now() < deadline {
-                    stop_wait_pause();
-                }
-                let taken = exit.lock().unwrap().take();
+                let taken = shard.exit.lock().unwrap().take();
                 crate::model_trace::emit(|| trace_coord_join(shard.owner_id, taken.as_ref()));
                 #[cfg(feature = "model-trace")]
                 if taken.is_some() {
@@ -1782,9 +1812,6 @@ impl ShardPool {
                 continue;
             }
             if let Some(handle) = shard.handle.take() {
-                while !handle.is_finished() && Instant::now() < deadline {
-                    thread::sleep(Duration::from_millis(2));
-                }
                 if handle.is_finished() {
                     let joined = handle.join();
                     crate::model_trace::emit(|| {
@@ -1828,6 +1855,7 @@ impl ShardPool {
         // returns the original fault, even if sending to its closed input
         // lane also failed during shutdown.
         if left_running {
+            stop.given_up();
             return (
                 Err(Failure::plain("shard_shutdown_deadline")),
                 first_err.or(self.last_fatal),
@@ -1984,6 +2012,8 @@ struct DeliveryShardWorker {
     started: Instant,
     progress: u64,
     stopping: bool,
+    /// The least it held since it stops: one less is a step of the stop.
+    fewest_at_stop: usize,
     stop: SyncArc<SyncAtomicBool>,
     #[cfg(test)]
     wakes_held: bool,
@@ -2092,6 +2122,7 @@ impl DeliveryShardWorker {
             started: now,
             progress: 0,
             stopping: false,
+            fewest_at_stop: usize::MAX,
             sessions: SegmentedMap::with_limit(crate::writer::SESSIONS),
             pending_detaches: BTreeMap::new(),
             detach_looks: DetachLooks::default(),
@@ -2236,6 +2267,19 @@ impl DeliveryShardWorker {
         }
 
         if self.stopping {
+            // Its lane is empty and nobody sends any more: what it still
+            // holds only decreases, but for what an answer adds, which is
+            // no step (`runtime::stop`).
+            let left = self.inflight.len()
+                + self.work_reads.len()
+                + self.control_inputs.len()
+                + self.retained_output.owed()
+                + self.pending_inline.len()
+                + self.pending_qos0.len();
+            if left < self.fewest_at_stop {
+                self.fewest_at_stop = left;
+                self.notices.ending.completed();
+            }
             if self.inflight.is_empty()
                 && self.work_reads.is_empty()
                 && self.control_inputs.is_empty()

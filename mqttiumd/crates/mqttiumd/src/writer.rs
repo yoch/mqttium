@@ -211,6 +211,12 @@ impl StoreBackend {
         }
     }
 
+    /// The image a stop writes, counted in `ending`: nobody asks it to give
+    /// up, whoever waits for it looks at its steps.
+    fn last_image(&mut self, events: &Events, ending: &Progress) -> Result<(), Failure> {
+        ending.watch(|| self.maybe_snapshot(events, true, crate::mono::now()))
+    }
+
     fn maybe_snapshot(
         &mut self,
         events: &Events,
@@ -1146,6 +1152,8 @@ pub struct Writer {
     pub boot: Receiver<Result<Boot, Failure>>,
     /// What the opening of the store completed so far.
     pub(crate) opening: Progress,
+    /// What the writer completed since it found the run told to stop.
+    pub(crate) ending: Progress,
     /// Signalled after each reply the worker publishes.
     pub wake: crate::wake::Wake,
     /// Shared mirror of `StoreBackend::has_expiring_publications()` so the
@@ -1540,6 +1548,7 @@ impl Writer {
         let lifecycle_resolve_pending = Arc::new(AtomicUsize::new(0));
         let worker_resolve_pending = Arc::clone(&lifecycle_resolve_pending);
         let opening = Progress::until(Arc::clone(&cancel));
+        let ending = Progress::default();
         let entered = Arc::new(AtomicBool::new(false));
         let worker_entered = Arc::clone(&entered);
 
@@ -1595,6 +1604,7 @@ impl Writer {
                 control_receiver: ccrx,
                 boot: brx,
                 opening: opening.clone(),
+                ending: ending.clone(),
                 wake,
                 has_expiring,
                 lifecycle_resolve_pending,
@@ -1614,6 +1624,7 @@ impl Writer {
                 storage_mode,
                 btx,
                 opening,
+                ending,
                 lanes,
                 requests,
                 events,
@@ -1673,6 +1684,8 @@ pub(crate) struct WriterStart {
     btx: mpsc::SyncSender<Result<Boot, Failure>>,
     /// Counts what the opening of the store completes (`Writer::opening`).
     opening: Progress,
+    /// Counts what the writer completes at the stop (`Writer::ending`).
+    ending: Progress,
     lanes: Vec<OwnerLane>,
     requests: crate::wake::Wake,
     events: Events,
@@ -1735,6 +1748,7 @@ impl WriterStart {
             storage_mode,
             btx,
             opening,
+            ending,
             lanes,
             requests,
             events,
@@ -1810,6 +1824,7 @@ impl WriterStart {
             rx_buf: VecDeque::new(),
             shard_rr: 0,
             cancel_announced: false,
+            ending,
             #[cfg(feature = "test-hooks")]
             duplicate_control: None,
             #[cfg(feature = "bench-stats")]
@@ -1961,8 +1976,11 @@ pub(crate) struct WriterLoop {
     deferred_reads: Vec<(usize, EffectId, Effect)>,
     rx_buf: VecDeque<Request>,
     shard_rr: usize,
-    /// The coordinator was signalled for the cancel flag (`announce_cancel`).
+    /// The coordinator was signalled for the cancel flag (`announce_cancel`):
+    /// from here on, the turns that serve something are counted.
     cancel_announced: bool,
+    /// What the stop completed (`Writer::ending`).
+    ending: Progress,
     #[cfg(feature = "test-hooks")]
     duplicate_control: Option<ControlResponse>,
     #[cfg(feature = "bench-stats")]
@@ -2047,6 +2065,8 @@ impl WriterLoop {
             deferred_reads,
             rx_buf,
             shard_rr,
+            cancel_announced,
+            ending,
             #[cfg(feature = "test-hooks")]
             duplicate_control,
             #[cfg(feature = "bench-stats")]
@@ -2101,7 +2121,7 @@ impl WriterLoop {
                             return WriterTurn::Exit(if *stopping {
                                 std::mem::replace(stop_result, Ok(()))
                             } else {
-                                store.maybe_snapshot(events, true, crate::mono::now())
+                                store.last_image(events, ending)
                             });
                         }
                         lane.closed = true;
@@ -2137,7 +2157,7 @@ impl WriterLoop {
                             return WriterTurn::Exit(if *stopping {
                                 std::mem::replace(stop_result, Ok(()))
                             } else {
-                                store.maybe_snapshot(events, true, crate::mono::now())
+                                store.last_image(events, ending)
                             });
                         }
                         lane.closed = true;
@@ -2289,7 +2309,7 @@ impl WriterLoop {
                                     return WriterTurn::Exit(if *stopping {
                                         std::mem::replace(stop_result, Ok(()))
                                     } else {
-                                        store.maybe_snapshot(events, true, crate::mono::now())
+                                        store.last_image(events, ending)
                                     });
                                 }
                             }
@@ -2373,7 +2393,7 @@ impl WriterLoop {
                                     return WriterTurn::Exit(if *stopping {
                                         std::mem::replace(stop_result, Ok(()))
                                     } else {
-                                        store.maybe_snapshot(events, true, crate::mono::now())
+                                        store.last_image(events, ending)
                                     });
                                 }
                                 lane.closed = true;
@@ -2386,7 +2406,7 @@ impl WriterLoop {
                             return WriterTurn::Exit(if *stopping {
                                 std::mem::replace(stop_result, Ok(()))
                             } else {
-                                store.maybe_snapshot(events, true, crate::mono::now())
+                                store.last_image(events, ending)
                             });
                         }
                         lane.closed = true;
@@ -2580,7 +2600,7 @@ impl WriterLoop {
                 // The planted defect: the coordinator's Stop is handled
                 // before the commit of the group formed in the same pass.
                 other = None;
-                *stop_result = store.maybe_snapshot(events, true, crate::mono::now());
+                *stop_result = store.last_image(events, ending);
                 lanes[0].pending.push_back(Response::Stopped);
                 *stopping = true;
                 crate::model_trace::emit(|| Some(trace_stop_taken()));
@@ -2608,7 +2628,7 @@ impl WriterLoop {
             match other {
                 Some((owner_idx, Err(Request::Stop))) => {
                     if owner_idx == 0 {
-                        *stop_result = store.maybe_snapshot(events, true, crate::mono::now());
+                        *stop_result = store.last_image(events, ending);
                         lanes[0].pending.push_back(Response::Stopped);
                         *stopping = true;
                         crate::model_trace::emit(|| Some(trace_stop_taken()));
@@ -2629,8 +2649,11 @@ impl WriterLoop {
                 }
                 None => {}
             }
+            if *cancel_announced && !idle_turn {
+                ending.completed();
+            }
             if coord_closed && lanes[0].pending.is_empty() {
-                return WriterTurn::Exit(store.maybe_snapshot(events, true, crate::mono::now()));
+                return WriterTurn::Exit(store.last_image(events, ending));
             }
             // All request lanes signal `requests`. Any reply produced
             // in this turn is published on the next loop pass before waiting.
@@ -2729,6 +2752,7 @@ impl DirectWriter {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
+        opening: &Progress,
         path: PathBuf,
         events: Events,
         hooks: Hooks,
@@ -2754,7 +2778,7 @@ impl DirectWriter {
         #[cfg(not(test))]
         let system_clock = true;
         let (store, boot) = bootstrap_bound(
-            &Progress::until(Arc::clone(&cancel)),
+            opening,
             &path,
             clock,
             system_clock,
@@ -2936,9 +2960,9 @@ impl DirectWriter {
         }
     }
 
-    pub(crate) fn finish(mut self) -> Result<(), Failure> {
-        self.store
-            .maybe_snapshot(&self.events, true, crate::mono::now())
+    /// The end of the store, its last image counted in `ending`.
+    pub(crate) fn finish(mut self, ending: &Progress) -> Result<(), Failure> {
+        self.store.last_image(&self.events, ending)
     }
 
     /// Whether the medium of the durable store takes no write (tests).
@@ -8932,6 +8956,7 @@ mod tests {
 
         let cancel_direct = Arc::new(AtomicBool::new(false));
         let (_direct, direct_boot) = DirectWriter::open(
+            &mqttiumd_store_api::progress::Progress::default(),
             dir.join("direct.sqlite"),
             events,
             Hooks::default(),

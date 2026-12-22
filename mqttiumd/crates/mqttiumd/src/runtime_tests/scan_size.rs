@@ -26,7 +26,7 @@ fn a_stop_visits_no_settled_session() {
             let _stopping = opened(runtime, "stopping", SessionExpiry::After(60));
             hold_others(runtime, others);
             rows.push(visited(runtime, |runtime| {
-                runtime.shutdown_sessions(PATIENCE).unwrap();
+                runtime.shutdown_within(PATIENCE).unwrap();
             }));
             assert_eq!(runtime.sessions.len(), 1 + usize::try_from(others).unwrap());
         });

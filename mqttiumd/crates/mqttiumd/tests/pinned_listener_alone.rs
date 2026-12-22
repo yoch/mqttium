@@ -185,6 +185,7 @@ fn library_config(dir: &Path, name: &str, listeners: Vec<ParsedListener>) -> Con
         auth: Vec::new(),
         access: None,
         reload: None,
+        service_manager: Default::default(),
     }
 }
 

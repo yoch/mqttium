@@ -149,8 +149,9 @@ Step(r) ==
 \* Every record this one receives from was consumed.
 Caused(r) == \A c \in r.after : cursor[c[1]] >= c[2]
 
+\* The recorded part of a run starts once its clients' phase is complete.
 TraceInit ==
-    /\ Init
+    /\ InitAt("closed")
     /\ cursor = [a \in Actors |-> 0]
     /\ consumed = 0
     /\ witnessed = {}

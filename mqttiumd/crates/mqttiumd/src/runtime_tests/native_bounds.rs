@@ -87,6 +87,7 @@ fn a_store_that_advances_is_waited_for_past_the_start_up_bound() {
     use super::super::start::opened_store;
     use mqttiumd_store_api::progress::{Progress, advance};
     let bound = Duration::from_secs(2);
+    let nobody = crate::service_manager::ServiceManager::default();
     let cancel = AtomicBool::new(false);
     let opening = Progress::default();
     let (boot, waited) = std::sync::mpsc::channel();
@@ -101,12 +102,18 @@ fn a_store_that_advances_is_waited_for_past_the_start_up_bound() {
             });
             boot.send(()).unwrap();
         });
-        opened_store(&waited, &opening, &cancel, bound)
+        opened_store(&waited, &opening, &cancel, bound, &nobody)
     });
     assert!(opened.is_ok(), "{opened:?}");
     assert!(started.elapsed() > bound);
     let started = Instant::now();
-    let refused = opened_store(&waited, &opening, &cancel, Duration::from_millis(50));
+    let refused = opened_store(
+        &waited,
+        &opening,
+        &cancel,
+        Duration::from_millis(50),
+        &nobody,
+    );
     assert_eq!(refused.unwrap_err().code, "startup_deadline");
     assert!(started.elapsed() >= Duration::from_millis(50));
     cancel.store(true, Ordering::Relaxed);
@@ -120,7 +127,13 @@ fn a_store_that_advances_is_waited_for_past_the_start_up_bound() {
                 }
             });
         });
-        let stopped = opened_store(&waited, &opening, &cancel, Duration::from_millis(300));
+        let stopped = opened_store(
+            &waited,
+            &opening,
+            &cancel,
+            Duration::from_millis(300),
+            &nobody,
+        );
         ended.store(true, Ordering::Relaxed);
         stopped
     });
@@ -128,8 +141,8 @@ fn a_store_that_advances_is_waited_for_past_the_start_up_bound() {
 }
 
 /// `mqttiumd_stop_timeout`: a writer that does not answer its Stop is
-/// reported incomplete at the configured budget (6 s), not at the default
-/// (5 s).
+/// reported incomplete at the configured bound (2 s), not at the default
+/// (60 s).
 #[test]
 fn the_stop_timeout_bounds_the_wait_for_the_writer_to_stop() {
     let directory = Directory::new();
@@ -145,10 +158,16 @@ fn the_stop_timeout_bounds_the_wait_for_the_writer_to_stop() {
         let _ = gate.recv_timeout(PATIENCE);
         drop(writer_loop);
     });
-    let budget = Duration::from_secs(6);
+    let budget = Duration::from_secs(2);
+    let mut stop = StopWait::for_test(&events, budget);
     let started = Instant::now();
-    let run =
-        super::super::start::finish_threaded_within(&mut writer, &events, &cancel, Ok(()), budget);
+    let run = super::super::start::finish_threaded_within(
+        &mut writer,
+        &events,
+        &cancel,
+        Ok(()),
+        &mut stop,
+    );
     let took = started.elapsed();
     drop(open);
     held.join().unwrap();

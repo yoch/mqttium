@@ -148,7 +148,7 @@ fn an_incomplete_clean_stop_leaves_the_ends_it_did_not_submit_to_the_next_start(
             }
             assert_eq!(runtime.lifecycle_inflight.len(), in_flight);
 
-            let stopped = runtime.shutdown_sessions(Duration::from_millis(500));
+            let stopped = runtime.shutdown_within(Duration::from_millis(500));
             gate.free();
             assert!(
                 stopped

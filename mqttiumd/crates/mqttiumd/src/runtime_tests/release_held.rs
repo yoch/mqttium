@@ -490,7 +490,7 @@ fn shutdown_with_a_requested_release(mode: Mode, room_returned: bool) {
         assert_eq!(requested(runtime), 1, "{label}: {}", runtime.rest_report());
         if room_returned {
             release_the_room(runtime);
-            let stopped = runtime.shutdown_sessions(Duration::from_secs(10));
+            let stopped = runtime.shutdown_within(Duration::from_secs(10));
             assert!(stopped.is_ok(), "{label}: shutdown {stopped:?}");
             assert_eq!(requested(runtime), 0, "{label}");
             assert_eq!(record(directory, session), None, "{label}");
@@ -498,7 +498,7 @@ fn shutdown_with_a_requested_release(mode: Mode, room_returned: bool) {
         } else {
             let budget = Duration::from_millis(500);
             let started = Instant::now();
-            let stopped = runtime.shutdown_sessions(budget);
+            let stopped = runtime.shutdown_within(budget);
             assert!(
                 format!("{stopped:?}").contains("shutdown_incomplete"),
                 "{label}: shutdown {stopped:?}"

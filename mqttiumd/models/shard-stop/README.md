@@ -25,6 +25,12 @@ next shard's is stored (`CoordRequestStop(s)`; the coordinator sends
 nothing once it began, and joins once every flag is stored), and most
 coordinator messages lead to no store submission (`ShardRecvMsg`).
 
+The stop later came to last as long as it advances. The model has no time,
+so a deadline "at any moment" already covers that rule; what it gained is the
+phase before the shards' (`clients`): complete, or given up because the store
+completed no step, after which the shards and the writer are stopped all the
+same and the outcome stays incomplete.
+
 ## Questions
 
 - Can a full `CoordToShard` lane cause a shutdown stop signal to be lost?
@@ -37,6 +43,8 @@ coordinator messages lead to no store submission (`ShardRecvMsg`).
   submission taken by it? (`NoSubmitAfterStopAccepted`)
 - Is a stop reported clean only when every shard was joined and the writer
   consumed Stop and was joined? (`CleanOnlyWhenAllJoined`)
+- Is a stop that gave up its clients' phase never reported clean, whatever
+  the shards and the writer then did? (`CleanOnlyWhenClientsClosed`)
 - Is every shard panic published to the coordinator's dedicated fatal slot?
   (`PanicAlwaysReported`)
 - Is the deadline path, the writer stopped while a shard runs, in the
@@ -60,11 +68,13 @@ Two shards, `LaneCap = 2`, `MaxSent = 2` per shard.
 | `mut-empty-before-stop` | `EmptyBeforeStop` (sets `stopping` on stale `Empty` before `stop` without re-draining lane) | `CleanExitDrainedAll` violated |
 | `mut-silent-panic` | `SilentPanic` (panic does not publish `Fatal`) | `PanicAlwaysReported` violated |
 | `mut-clean-on-writer-success` | `CleanOnWriterSuccess` (a joined writer is reported clean although a shard was left) | `CleanOnlyWhenAllJoined` violated |
+| `mut-clean-after-clients-given-up` | `CleanAfterClientsGivenUp` (all joined after a clients' phase given up is reported clean) | `CleanOnlyWhenClientsClosed` violated |
 | `mut-open-lanes` | `OpenLanes` (the shard lanes stay open after the stop request, as before Lot 14) | `NoSubmitAfterStopAccepted` violated |
 | `mut-stop-before-last-close` | `StopBeforeLastClose` (Stop offered before the last lane is closed) | `NoSubmitAfterStopAccepted` violated |
 
 The model does not count time: the deadline may end the join phase at any
-point, an over-approximation of the runtime's single deadline.
+point, an over-approximation of the runtime's rule, a whole bound without a
+step.
 
 ## Running
 
@@ -109,7 +119,8 @@ defect) and to get its verdict (`accepted`, `model-refused`,
 
 **Scope and initial state.** Shards 1 and 2 (the owners of the shards),
 from the replay's `trace-begin` (both shards registered, the coordinator
-listening: `Init`, the model has no start-up) to the outcome decided by
+listening, the clients' phase complete: `InitAt("closed")`, the model has no
+start-up) to the outcome decided by
 `finish_threaded`. The header's scope must be exactly the family's (shards,
 lane capacity, bound on messages per lane, replay, start, end, order) and
 name a known planted defect.
@@ -203,6 +214,7 @@ disconnected, a stopping shard that drains its lane again in a later pass
 
 | Model action | Code | Replay |
 | - | - | - |
+| `ClientsPhaseEnds` | `Runtime::shutdown_sessions`, over or given up by `StopWait::goes_on`; `StopWait::given_up` keeps the second from a clean report | `a_stop_whose_clients_were_given_up_leaves_no_clean_stopped` |
 | `CoordSend` | `ShardPool::send_to` | `a_shard_whose_lane_is_full_still_stops` |
 | `CoordRequestStop` | `ShardPool::request_stop`, called by `ShardPool::shutdown_reporting`: `shard.stop.store(true)`, one shard after the other | `a_shard_whose_lane_is_full_still_stops`, `r2_shards_stop_after_their_last_message_and_the_writer_after_its_accepted_work` (shard 1 stopped before shard 2) |
 | `ShardRecvMsg` | `DeliveryShardWorker::drain_coord_messages`, then possibly the shard's submission on its `ShardStoreHandle` lane (refused `Disconnected` once closed); a message may submit nothing | `a_shard_whose_lane_is_full_still_stops`, `a_shard_left_past_its_deadline_submits_nothing_once_the_writer_accepted_stop` |

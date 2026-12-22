@@ -3817,6 +3817,12 @@ pub struct WirePause(Arc<ConnCore>);
 
 #[cfg(test)]
 impl WirePause {
+    /// `Connection::close`, of a plain transport.
+    pub fn close(&self) {
+        self.0.stop("cancelled");
+        self.0.link.notify();
+    }
+
     /// Holds the transport's output, or lets it go
     /// (`Connection::hold_output`).
     pub fn hold_output(&self, hold: bool) {

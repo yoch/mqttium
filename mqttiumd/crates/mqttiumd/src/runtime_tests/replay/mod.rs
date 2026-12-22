@@ -759,7 +759,7 @@ fn stop_run(world: &Shared, actions: &Actions) -> ActionResult {
     });
     super::start::WRITER_STOP_BUDGET.with(|budget| budget.set(Some(PATIENCE)));
     let (shards, masked) = match pool {
-        Some(pool) => pool.shutdown_reporting(PATIENCE),
+        Some(pool) => pool.shutdown_reporting(&mut StopWait::for_test(&events, PATIENCE)),
         None => (Ok(()), None),
     };
     let masked_code = masked.as_ref().map(|masked| masked.code);

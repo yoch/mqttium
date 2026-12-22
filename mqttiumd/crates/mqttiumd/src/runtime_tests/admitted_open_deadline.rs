@@ -2618,7 +2618,7 @@ fn shutdown_with_an_answer_in_hand(due: bool) {
             let at = budget_end(runtime, late);
             clock.advance(at - clock.now());
         }
-        runtime.shutdown_sessions(Duration::from_secs(5)).unwrap();
+        runtime.shutdown_within(Duration::from_secs(5)).unwrap();
         drop(tls_read_to_end(&mut tls_client));
         assert_eq!(offers.try_iter().count(), 0, "{label}: frames offered");
         assert_eq!(closed_codes(directory, late), vec!["shutdown"], "{label}");
@@ -2669,7 +2669,7 @@ fn shutdown_offers_no_busy_to_an_overdue_held_connect() {
         let at = budget_end(runtime, held);
         clock.advance(at - clock.now());
         runtime.reload.test_deferrals = 0;
-        runtime.shutdown_sessions(Duration::from_secs(5)).unwrap();
+        runtime.shutdown_within(Duration::from_secs(5)).unwrap();
         assert_eq!(offers.try_iter().count(), 0, "{label}: frames offered");
         let key = held.get().to_string();
         assert!(
@@ -2768,7 +2768,7 @@ fn a_disconnect_decoded_behind_a_connect_keeps_its_facts_at_the_stop() {
         }
         let offers = offers_of(runtime, generation);
         runtime.apply_control_response(answer).unwrap();
-        runtime.shutdown_sessions(Duration::from_secs(5)).unwrap();
+        runtime.shutdown_within(Duration::from_secs(5)).unwrap();
         assert_eq!(offers.try_iter().count(), 0, "{label}: frames offered");
         assert_eq!(
             closed_codes(directory, generation),

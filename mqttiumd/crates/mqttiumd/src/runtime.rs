@@ -651,6 +651,9 @@ pub struct Config {
     /// The configuration file SIGHUP reads again, as it was read at start;
     /// none for a broker started from its command line.
     pub reload: Option<reload::Source>,
+    /// The service manager told that the run is ready, stops and advances;
+    /// the default tells nobody.
+    pub service_manager: crate::service_manager::ServiceManager,
 }
 /// The shortest time between two `session_queue_dropped` records of one
 /// session.
@@ -1917,6 +1920,9 @@ struct Runtime<'a> {
     retiring: Retiring,
     /// What each listener holds of the transports it accepted.
     accepted: ListenerLoad,
+    /// Once the run stops, the sessions a waiting CONNECT names: the end of
+    /// any other may be left to the next start (`left_to_the_next_start`).
+    stopping: Option<BTreeSet<SessionId>>,
     sessions: Sessions,
     session_ids: BTreeSet<SessionId>,
     session_revisions: SegmentedMap<SessionId, Revision>,
@@ -2474,6 +2480,29 @@ impl Runtime<'_> {
             }),
             SessionExpiry::Never => None,
         }
+    }
+
+    /// Whether a stop leaves this end to the next start: a stop commits only
+    /// what the next start could not find out by itself.
+    ///
+    /// The next start erases every session of zero expiry, as after a crash,
+    /// and keeps every session that never expires; neither end has anything
+    /// to add to that. The others do: a Will is published or cancelled now,
+    /// a finite interval counts from now, and an expiry the DISCONNECT
+    /// changed is known only here. A successor whose CONNECT waits must not
+    /// find the session its predecessor ends, so that end is committed too.
+    fn left_to_the_next_start(
+        &self,
+        session: SessionId,
+        intent: CloseIntent,
+        stored: SessionExpiry,
+    ) -> bool {
+        self.stopping
+            .as_ref()
+            .is_some_and(|contended| !contended.contains(&session))
+            && intent.will.is_none()
+            && intent.expiry == stored
+            && matches!(stored, SessionExpiry::OnDisconnect | SessionExpiry::Never)
     }
 
     /// Whether a successor of the closing generation's Client Identifier
@@ -6977,6 +7006,7 @@ impl Runtime<'_> {
                 settled: std::cell::Cell::new(false),
             };
             if let Some(session) = peer.session
+                && !self.left_to_the_next_start(session, intent, peer.connect_expiry)
                 && let Some(input) = Self::closure_input(session, generation, opened_by, intent)
             {
                 closing.intent_queued = Self::intent_gates_successor(&input, peer.connect_expiry);
@@ -7028,16 +7058,23 @@ impl Runtime<'_> {
         Ok(())
     }
 
-    /// Orderly process shutdown closes transports first, then gives exact
-    /// zero-session ends and already accepted commands a bounded final turn.
-    /// An unresolved command remains uncertain; startup has its durable policy.
-    fn shutdown_sessions(&mut self, budget: Duration) -> Result<(), Failure> {
+    /// Orderly process shutdown closes the transports first, then commits
+    /// the ends the next start could not find by itself and the commands
+    /// already accepted, for as long as it advances (`StopWait`). An
+    /// unresolved command remains uncertain; startup has its durable policy.
+    fn shutdown_sessions(&mut self, wait: &mut StopWait) -> Result<(), Failure> {
         if self.owner.is_recovering() {
             return Ok(());
         }
-        let deadline = Instant::now()
-            .checked_add(budget)
-            .ok_or_else(|| Failure::plain("shutdown_deadline_overflow"))?;
+        wait.enter(StopPhase::Clients);
+        let mut fewest = Fewest::new();
+        self.stopping = Some(
+            self.session_requests
+                .values()
+                .filter_map(|request| self.sessions.get(request.client_id.as_slice()))
+                .map(|held| held.id)
+                .collect(),
+        );
         let mut generations: Vec<_> = self.peers.keys().copied().collect();
         generations.sort_unstable();
         // Before the first close, which may drain the inputs: every
@@ -7163,7 +7200,11 @@ impl Runtime<'_> {
                         "session_shutdown_completed",
                         json!({
                             "details": {
-                                "persistent_sessions": self.sessions.len(),
+                                "persistent_sessions": self
+                                    .sessions
+                                    .values()
+                                    .filter(|held| held.expiry != SessionExpiry::OnDisconnect)
+                                    .count(),
                                 "owner_bindings": status.bindings,
                             },
                         }),
@@ -7171,7 +7212,15 @@ impl Runtime<'_> {
                     .map_err(event_failure)?;
                 return Ok(());
             }
-            if Instant::now() >= deadline {
+            let left = self.left_at_stop();
+            if !wait.goes_on(fewest.steps(left), left[1]) {
+                if barrier.is_some()
+                    || !self.inflight.is_empty()
+                    || !self.lifecycle_inflight.is_empty()
+                {
+                    wait.store_is_stuck();
+                }
+                wait.given_up();
                 let mut fields = json!({
                     "details": {
                         "code": "pending_or_unknown",
@@ -7196,6 +7245,33 @@ impl Runtime<'_> {
             // receipts and closes meanwhile.
             crate::net::pause(Duration::from_millis(1));
         }
+    }
+
+    /// The clients' phase of a stop that waits `bound` for a step.
+    #[cfg(test)]
+    pub(crate) fn shutdown_within(&mut self, bound: Duration) -> Result<(), Failure> {
+        let mut stop = StopWait::for_test(&self.events, bound);
+        self.shutdown_sessions(&mut stop)
+    }
+
+    /// What the stop waits for from the clients: the connections still in
+    /// the table, then with them everything their closes left to do. One
+    /// thing becomes another on its way (a connection an end, an end a
+    /// command, a Will a publication), so only the sum tells what is done.
+    fn left_at_stop(&self) -> [usize; 2] {
+        let peers = self.peers.len();
+        let work = self.sessions.unsettled()
+            + self.inputs.total()
+            + self.ack_inputs.len()
+            + self.deferred_inputs.len()
+            + self.closing_inputs.len()
+            + self.terminal_inputs.len()
+            + self.control_inputs.len()
+            + self.lifecycle.len()
+            + self.lifecycle_inflight.len()
+            + self.inflight.len()
+            + self.frames.len();
+        [peers, peers + work]
     }
 
     /// Apply the adapter responsibility before any following network effect
@@ -7354,8 +7430,9 @@ impl Runtime<'_> {
                                 explicit: false,
                                 will: None,
                             })
-                        }) && let Some(input) =
-                            Self::closure_input(session, generation, Some(changed_by), intent)
+                        }) && !self.left_to_the_next_start(session, intent, expiry)
+                            && let Some(input) =
+                                Self::closure_input(session, generation, Some(changed_by), intent)
                         {
                             if let Some(closing) = self.closing_generations.get_mut(&generation) {
                                 closing.intent_queued =
@@ -15788,6 +15865,7 @@ mod session_requests;
 mod sessions;
 mod sink;
 mod start;
+mod stop;
 pub(crate) mod timers;
 pub(crate) mod turns;
 mod wait_bound;
@@ -15800,7 +15878,8 @@ use session_deadlines::{CHECKPOINT_LATE, CHECKPOINT_PERIOD, SessionDeadlines};
 use session_requests::SessionRequests;
 use sessions::Sessions;
 pub use start::run;
-pub(crate) use start::{STARTUP_BOUND, WRITER_STOP_BUDGET_DEFAULT};
+pub(crate) use start::{STARTUP_BOUND, STOP_BOUND};
+pub(crate) use stop::{Fewest, StopPhase, StopWait};
 use turns::Turns;
 use waiting_frames::{FrameLink, waiting_frames};
 

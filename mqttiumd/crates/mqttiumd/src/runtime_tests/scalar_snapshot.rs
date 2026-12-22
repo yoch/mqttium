@@ -10,6 +10,7 @@ pub(super) fn with_snapshotting_runtime(test: impl FnOnce(&mut Runtime<'_>, &Pat
     let directory = Directory::new();
     let events = Events::open(&directory.0.join("events.jsonl")).unwrap();
     let (mut direct, boot) = DirectWriter::open(
+        &mqttiumd_store_api::progress::Progress::default(),
         directory.0.join("store.sqlite"),
         events.clone(),
         Hooks::default(),

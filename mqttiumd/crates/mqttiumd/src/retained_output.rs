@@ -24,6 +24,11 @@ impl RetainedOutput {
         self.turns.is_empty()
     }
 
+    /// The sends owed, of every connection: a walk, for the stop.
+    pub(crate) fn owed(&self) -> usize {
+        self.lanes.values().map(VecDeque::len).sum()
+    }
+
     #[cfg(test)]
     pub(crate) fn pending(&self, generation: ConnectionGeneration) -> usize {
         self.lanes.get(&generation).map_or(0, VecDeque::len)

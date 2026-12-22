@@ -114,18 +114,16 @@ impl Default for Settings {
     }
 }
 
-/// The time bounds of the run that native settings open, each defaulting
-/// to the value this version fixed before.
+/// The time bounds of the run that native settings open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bounds {
-    /// How long the writer's start-up (its store opened and its epoch
-    /// written) may complete no step before `startup_deadline`, and how
-    /// long the coordinator waits for each answer the start-up waits for after it: a recovery page, the
-    /// queued counts, the collection of closed receipts, the access
-    /// policy's reconciliation.
+    /// How long the start may complete no step before it is refused: the
+    /// opening of the store (`startup_deadline`), then each answer the
+    /// coordinator waits for: a recovery page, the queued counts, the
+    /// collection of closed receipts, the access policy's reconciliation.
     pub startup: Duration,
-    /// How long the coordinator waits for the writer to stop before it
-    /// reports the stop incomplete (`writer_deadline`).
+    /// How long a phase of the stop may complete no step before it is
+    /// reported incomplete and the next one begins (`runtime::stop`).
     pub stop: Duration,
     /// The time a connection has from its acceptance to the reception of
     /// its CONNECT, and then, from the instant the broker takes that
@@ -145,7 +143,7 @@ pub struct Bounds {
 impl Bounds {
     pub const DEFAULT: Self = Self {
         startup: crate::runtime::STARTUP_BOUND,
-        stop: crate::runtime::WRITER_STOP_BUDGET_DEFAULT,
+        stop: crate::runtime::STOP_BOUND,
         connect: crate::runtime::CONNECT_DEADLINE,
         credit: crate::runtime::CAPACITY_WAIT,
         tls_handshake: crate::security::HANDSHAKE_TIMEOUT,
@@ -225,7 +223,7 @@ pub const NATIVE: &[Native] = &[
         min: 5,
         max: 600,
         unit: "seconds",
-        bounds: "wait for the store to stop before `shutdown_incomplete`",
+        bounds: "time without progress of a phase of the stop (clients, transports, delivery shards, store) before it is given up with `shutdown_incomplete`",
         set: |settings, value| settings.bounds.stop = Duration::from_secs(value),
         get: |settings| settings.bounds.stop.as_secs(),
     },

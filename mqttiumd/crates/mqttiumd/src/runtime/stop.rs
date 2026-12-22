@@ -1,0 +1,374 @@
+//! How long the stop waits: as long as it advances.
+//!
+//! The stop is a sequence of phases, each of which waits for something: the
+//! accept threads, the clients, their transports, the delivery shards, the
+//! writer. What it takes grows with the clients and with the medium, so no
+//! total tells a long stop from a stuck one. Every phase asks the same
+//! question here (`StopWait::goes_on`): was a step completed in the last
+//! `mqttiumd_stop_timeout`?
+//!
+//! A step is something that cannot happen twice in one stop: a connection
+//! left the table, a command was answered by a commit, 16 MiB of the last
+//! image reached the medium. The coordinator's own `progress` counter is
+//! not one: it moves on refusals too, and on each retry of an undecided
+//! answer, so a store that refuses everything would hold the stop for
+//! ever. The steps of a stop are finite, so it always ends.
+
+use crate::events::Events;
+use crate::service_manager::ServiceManager;
+use crate::wake::StopWaiter;
+use serde_json::json;
+use std::time::{Duration, Instant};
+
+/// The time between two `shutdown_progress` records.
+const REPORT_INTERVAL: Duration = Duration::from_secs(5);
+
+/// What a phase is given when there is nothing more to wait for: enough for
+/// a thread that is not held to end.
+const LOOK: Duration = Duration::from_secs(1);
+
+/// What the stop waits for, in this order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StopPhase {
+    /// The accept threads.
+    Listeners,
+    /// The connections to leave the table, and the ends of sessions and the
+    /// commands already accepted to be committed.
+    Clients,
+    /// The transports of the connections closed, and the boot-time timer.
+    Transports,
+    /// The delivery shards: their lanes, then their commands.
+    Shards,
+    /// The writer: what it accepted, then its last image.
+    Writer,
+}
+
+impl StopPhase {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Listeners => "listeners",
+            Self::Clients => "clients",
+            Self::Transports => "transports",
+            Self::Shards => "shards",
+            Self::Writer => "writer",
+        }
+    }
+}
+
+/// The one wait of a stop, handed from phase to phase.
+pub(crate) struct StopWait {
+    bound: Duration,
+    events: Events,
+    manager: ServiceManager,
+    asked: StopWaiter,
+    /// The requests to stop already answered: those of before the first
+    /// phase by the stop itself, the others by a report.
+    answered: u64,
+    /// The first phase has begun.
+    stopping: bool,
+    phase: StopPhase,
+    steps: u64,
+    last_step: Instant,
+    reported: Instant,
+    store_stuck: bool,
+    given_up: bool,
+}
+
+impl StopWait {
+    /// The wait of a run that began to stop: `asked` counts the requests to
+    /// stop it receives.
+    pub(crate) fn new(
+        bound: Duration,
+        events: Events,
+        manager: ServiceManager,
+        asked: StopWaiter,
+    ) -> Self {
+        let now = Instant::now();
+        Self {
+            bound,
+            events,
+            manager,
+            answered: 0,
+            asked,
+            stopping: false,
+            phase: StopPhase::Listeners,
+            steps: 0,
+            last_step: now,
+            reported: now,
+            store_stuck: false,
+            given_up: false,
+        }
+    }
+
+    /// The wait of a run nobody else stops.
+    #[cfg(test)]
+    pub(crate) fn for_test(events: &Events, bound: Duration) -> Self {
+        Self::new(
+            bound,
+            events.clone(),
+            ServiceManager::default(),
+            StopWaiter::default(),
+        )
+    }
+
+    /// The requests to stop signal `wake` from now on.
+    pub(super) fn install(&self, wake: &crate::wake::Wake) {
+        self.asked.install(wake);
+    }
+
+    pub(super) fn manager(&self) -> &ServiceManager {
+        &self.manager
+    }
+
+    /// `phase` begins, with a whole bound: a transport that hangs does not
+    /// cost the writer its image.
+    pub(crate) fn enter(&mut self, phase: StopPhase) {
+        self.enter_at(phase, Instant::now());
+    }
+
+    fn enter_at(&mut self, phase: StopPhase, now: Instant) {
+        if !self.stopping {
+            self.stopping = true;
+            self.answered = self.asked.asked();
+            self.manager.stopping();
+        }
+        self.phase = phase;
+        self.steps = 0;
+        self.last_step = now;
+        self.reported = now;
+        self.manager.extend(self.allowed());
+    }
+
+    /// The store completed no step for a whole bound: the phases that wait
+    /// for it as well are given a look, not another bound. A step gives
+    /// them another.
+    pub(super) fn store_is_stuck(&mut self) {
+        self.store_stuck = true;
+    }
+
+    /// A phase ended with something left that the journal reports unknown:
+    /// the stop goes on, and is not a clean one whatever the next do.
+    pub(crate) fn given_up(&mut self) {
+        self.given_up = true;
+    }
+
+    /// Whether no phase was given up so far.
+    pub(super) fn is_clean(&self) -> bool {
+        !self.given_up
+    }
+
+    fn allowed(&self) -> Duration {
+        let look = match self.phase {
+            // An accept thread waits for the one connection that ends it,
+            // and holds nothing of a client or of the store.
+            StopPhase::Listeners => true,
+            StopPhase::Clients | StopPhase::Transports => false,
+            StopPhase::Shards | StopPhase::Writer => self.store_stuck,
+        };
+        if look {
+            self.bound.min(LOOK)
+        } else {
+            self.bound
+        }
+    }
+
+    /// Whether the phase still waits. `steps` is how many it completed so
+    /// far, `left` how much it still waits for, which the operator reads.
+    pub(crate) fn goes_on(&mut self, steps: u64, left: usize) -> bool {
+        self.goes_on_at(steps, left, Instant::now())
+    }
+
+    fn goes_on_at(&mut self, steps: u64, left: usize, now: Instant) -> bool {
+        if steps > self.steps {
+            self.steps = steps;
+            self.last_step = now;
+            self.manager.extend(self.allowed());
+        }
+        let quiet = now.saturating_duration_since(self.last_step);
+        let asked = self.asked.asked();
+        // Another request to stop shortens nothing: it is often the same
+        // one, delivered twice. It is answered by a report at once.
+        if asked > self.answered || now.saturating_duration_since(self.reported) >= REPORT_INTERVAL
+        {
+            self.answered = self.answered.max(asked);
+            self.reported = now;
+            let _ = self.events.emit(
+                "shutdown_progress",
+                json!({"details": {
+                    "phase": self.phase.name(),
+                    "left": left,
+                    "steps": self.steps,
+                    "since_last_step_ms": u64::try_from(quiet.as_millis()).unwrap_or(u64::MAX),
+                }}),
+            );
+        }
+        quiet < self.allowed()
+    }
+}
+
+/// The steps of a phase counted by what is left of each thing it waits for:
+/// one when there is less of any of them than there ever was. What comes
+/// back (an end refused and issued again) counts at most once.
+#[derive(Debug)]
+pub(crate) struct Fewest<const N: usize> {
+    fewest: [usize; N],
+    steps: u64,
+}
+
+impl<const N: usize> Fewest<N> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            fewest: [usize::MAX; N],
+            steps: 0,
+        }
+    }
+
+    /// The steps so far, with `left` now.
+    pub(crate) fn steps(&mut self, left: [usize; N]) -> u64 {
+        let mut fewer = false;
+        for (fewest, left) in self.fewest.iter_mut().zip(left) {
+            if left < *fewest {
+                *fewest = left;
+                fewer = true;
+            }
+        }
+        self.steps += u64::from(fewer);
+        self.steps
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    const BOUND: Duration = Duration::from_secs(60);
+    const INSTANT: Duration = Duration::from_millis(1);
+
+    struct Stopping {
+        wait: StopWait,
+        asked: StopWaiter,
+        journal: std::path::PathBuf,
+        now: Instant,
+    }
+
+    fn stopping(name: &str) -> Stopping {
+        let journal =
+            std::env::temp_dir().join(format!("mqttiumd-stop-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&journal);
+        let asked = StopWaiter::default();
+        asked.stop(&AtomicBool::new(false));
+        let wait = StopWait::new(
+            BOUND,
+            Events::open(&journal).unwrap(),
+            ServiceManager::default(),
+            asked.clone(),
+        );
+        Stopping {
+            wait,
+            asked,
+            journal,
+            now: Instant::now(),
+        }
+    }
+
+    impl Stopping {
+        fn enter(&mut self, phase: StopPhase) {
+            self.wait.enter_at(phase, self.now);
+        }
+
+        fn goes_on_after(&mut self, time: Duration, steps: u64) -> bool {
+            self.now += time;
+            self.wait.goes_on_at(steps, 7, self.now)
+        }
+
+        fn reports(&self) -> Vec<serde_json::Value> {
+            std::fs::read_to_string(&self.journal)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|record| record["kind"] == "shutdown_progress")
+                .map(|record| record["details"].clone())
+                .collect()
+        }
+    }
+
+    impl Drop for Stopping {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.journal);
+        }
+    }
+
+    /// Ten bounds long, and it goes on: a step came just before each. Then
+    /// none, and it is given up at the bound, not before.
+    #[test]
+    fn a_phase_goes_on_as_long_as_it_advances() {
+        let mut stop = stopping("advances");
+        stop.enter(StopPhase::Clients);
+        for step in 1..=10 {
+            assert!(stop.goes_on_after(BOUND - INSTANT, step), "step {step}");
+        }
+        assert!(stop.goes_on_after(BOUND - INSTANT, 10));
+        assert!(!stop.goes_on_after(INSTANT, 10));
+        // The next phase starts with a whole bound.
+        stop.enter(StopPhase::Transports);
+        assert!(stop.goes_on_after(BOUND - INSTANT, 0));
+        assert!(!stop.goes_on_after(INSTANT, 0));
+    }
+
+    /// A store that completed no step for a bound costs one bound: the
+    /// phases that wait for it as well are given a look. A step gives them
+    /// another, and the transports, which do not wait for it, keep theirs.
+    #[test]
+    fn a_stuck_store_costs_one_bound() {
+        let mut stop = stopping("stuck");
+        stop.enter(StopPhase::Clients);
+        assert!(!stop.goes_on_after(BOUND, 0));
+        stop.wait.store_is_stuck();
+        stop.enter(StopPhase::Transports);
+        assert!(stop.goes_on_after(BOUND - INSTANT, 0));
+        for phase in [StopPhase::Shards, StopPhase::Writer] {
+            stop.enter(phase);
+            assert!(stop.goes_on_after(LOOK - INSTANT, 0));
+            assert!(stop.goes_on_after(LOOK - INSTANT, 1), "it moves again");
+            assert!(!stop.goes_on_after(LOOK, 1));
+        }
+    }
+
+    /// The operator reads where the stop is every five seconds, and at once
+    /// when another signal asks; that signal shortens nothing.
+    #[test]
+    fn a_second_signal_is_answered_and_shortens_nothing() {
+        let mut stop = stopping("asked");
+        stop.enter(StopPhase::Shards);
+        assert!(stop.goes_on_after(REPORT_INTERVAL - INSTANT, 0));
+        assert!(stop.reports().is_empty(), "the first signal is the stop");
+        stop.asked.stop(&AtomicBool::new(true));
+        stop.asked.stop(&AtomicBool::new(true));
+        assert!(stop.goes_on_after(Duration::ZERO, 3));
+        assert!(stop.goes_on_after(Duration::ZERO, 3));
+        assert_eq!(
+            stop.reports(),
+            [json!({"phase": "shards", "left": 7, "steps": 3, "since_last_step_ms": 0})]
+        );
+        assert!(stop.goes_on_after(REPORT_INTERVAL, 3));
+        assert_eq!(stop.reports().len(), 2);
+        assert_eq!(stop.reports()[1]["since_last_step_ms"], 5_000);
+        assert!(stop.goes_on_after(BOUND - REPORT_INTERVAL - INSTANT, 3));
+        assert!(!stop.goes_on_after(INSTANT, 3));
+    }
+
+    /// Ends refused and issued again for ever are no progress.
+    #[test]
+    fn what_comes_back_is_counted_at_most_once() {
+        let mut fewest = Fewest::new();
+        assert_eq!(fewest.steps([4, 9]), 1, "what the phase starts with");
+        for _ in 0..100 {
+            fewest.steps([3, 9]);
+            fewest.steps([4, 9]);
+        }
+        assert_eq!(fewest.steps([4, 9]), 2);
+        assert_eq!(fewest.steps([4, 8]), 3);
+        assert_eq!(fewest.steps([0, 0]), 4);
+    }
+}

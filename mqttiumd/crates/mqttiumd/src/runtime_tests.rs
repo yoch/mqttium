@@ -453,6 +453,7 @@ fn with_runtime_at(
         capacity_waiters: 0,
         retiring: Retiring::default(),
         accepted: ListenerLoad::default(),
+        stopping: None,
         session_ids: boot.sessions.values().map(|s| s.id).collect(),
         session_revisions: SegmentedMap::default(),
         sessions: boot.sessions.into(),
@@ -5866,8 +5867,8 @@ fn a_qos0_drop_counted_while_the_shards_stop_reaches_the_last_counters_record() 
 
 /// Audit B4: an operator stop that lands after the serving loop read the
 /// cancel flag clear lets the acceptor end first. The lane it closes is the
-/// stop, not an accept failure: the run ends in order and its zero-expiry
-/// session is finished durably before the writer is released.
+/// stop, not an accept failure: the run ends in order, and the next start
+/// finishes its zero-expiry session.
 #[test]
 fn a_stop_seen_by_the_acceptor_first_still_finishes_zero_expiry_sessions() {
     let directory = Directory::new();
@@ -5981,10 +5982,24 @@ fn a_stop_seen_by_the_acceptor_first_still_finishes_zero_expiry_sessions() {
     );
     let journal = std::fs::read_to_string(&event_path).unwrap();
     assert!(journal.contains("\"kind\":\"session_shutdown_completed\""));
+    let (reopened, start) = Writer::stepped(
+        path.clone(),
+        events.clone(),
+        Hooks::default(),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(crate::session_time::SystemClock::new().unwrap()),
+        None,
+        true,
+        crate::writer::StorageMode::Durable,
+        0,
+    )
+    .unwrap();
+    drop(start.boot().expect("the store opens again"));
+    reopened.boot.recv().unwrap().unwrap();
     let durable = mqttiumd_store_sqlite::SqliteStore::inspect(&path).unwrap();
     assert!(
         durable.sessions.is_empty(),
-        "the zero-expiry session survived an orderly stop: {:?}",
+        "the zero-expiry session survived the next start: {:?}",
         durable.sessions.keys().collect::<Vec<_>>()
     );
     drop(client);
@@ -6171,6 +6186,7 @@ fn the_first_refusal_stays_the_result_of_a_direct_run() {
         });
         let cancel = Arc::new(AtomicBool::new(false));
         let (direct, _boot) = crate::writer::DirectWriter::open(
+            &mqttiumd_store_api::progress::Progress::default(),
             directory.0.join("store.sqlite"),
             events.clone(),
             Hooks::default(),
@@ -6193,6 +6209,7 @@ fn the_first_refusal_stays_the_result_of_a_direct_run() {
             &events,
             &cancel,
             Err(Failure::plain("bind_refused")),
+            &mut StopWait::for_test(&events, PATIENCE),
         );
         assert!(
             events.lost_records(),
@@ -6399,6 +6416,49 @@ fn two_shard_stop(hold: bool, panic_first: bool) -> (Result<(), Failure>, Vec<se
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .collect();
     (run, journal)
+}
+
+/// The clients' phase given up, then both shards joined and the writer
+/// through its four steps: the stop stays incomplete, with the code of the
+/// phase, and no `stopped` is journalled.
+#[test]
+fn a_stop_whose_clients_were_given_up_leaves_no_clean_stopped() {
+    let directory = Directory::new();
+    let event_path = directory.0.join("events.jsonl");
+    let events = Events::open_at(&event_path, crate::events::Level::Audit).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    // The second run ended on a failure of its own before the phase was given
+    // up: its code is the run's, and the stop is no cleaner for it.
+    for (failure, clean) in [
+        (Some("shutdown_incomplete"), false),
+        (Some("accept_failed"), false),
+        (None, true),
+    ] {
+        let mut writer = Writer::spawn_configured_sharded(
+            directory.0.join("store.sqlite"),
+            events.clone(),
+            Hooks::default(),
+            Arc::new(AtomicBool::new(false)),
+            None,
+            failure != Some("shutdown_incomplete"),
+            crate::writer::StorageMode::Durable,
+            2,
+        )
+        .unwrap();
+        let mut stop = StopWait::for_test(&events, PATIENCE);
+        if !clean {
+            stop.given_up();
+        }
+        let result = failure.map_or(Ok(()), |code| Err(Failure::plain(code)));
+        let run =
+            super::start::finish_threaded_within(&mut writer, &events, &cancel, result, &mut stop);
+        assert_eq!(run.err().map(|failure| failure.code), failure);
+        let stopped = journal_file_text(&event_path)
+            .lines()
+            .filter(|line| line.contains("\"kind\":\"stopped\""))
+            .count();
+        assert_eq!(stopped, usize::from(clean), "{failure:?}");
+    }
 }
 
 /// Audit B11: a shard that misses its shutdown deadline leaves a thread
@@ -6643,9 +6703,9 @@ fn shutdown_steps(journal: &[serde_json::Value]) -> Vec<String> {
 }
 
 /// Lot 14, slice 1: the stop of a run journals each of its steps apart —
-/// every shard joined, the writer's Stop requested, accepted by its lane,
+/// the listeners, the clients and their transports done, every shard joined, the writer's Stop requested, accepted by its lane,
 /// consumed by the writer, the writer joined — and `stopped` only after
-/// all five. A shard held past its deadline is never journalled as joined,
+/// all of them. A shard held past its deadline is never journalled as joined,
 /// although the writer goes through its own four steps.
 #[test]
 fn a_stop_journals_each_of_its_steps_and_never_a_held_shard_as_joined() {
@@ -6654,6 +6714,9 @@ fn a_stop_journals_each_of_its_steps_and_never_a_held_shard_as_joined() {
     assert_eq!(
         shutdown_steps(&journal),
         [
+            "listeners_stopped",
+            "clients_closed",
+            "transports_closed",
             "shards_joined",
             "writer_stop_requested",
             "writer_stop_accepted",
@@ -6674,6 +6737,9 @@ fn a_stop_journals_each_of_its_steps_and_never_a_held_shard_as_joined() {
     assert_eq!(
         shutdown_steps(&journal),
         [
+            "listeners_stopped",
+            "clients_closed",
+            "transports_closed",
             "writer_stop_requested",
             "writer_stop_accepted",
             "writer_stop_consumed",
@@ -8875,48 +8941,81 @@ fn accepted_frames_reserve_their_terminal_fact_before_reactor_backpressure() {
     });
 }
 
+/// The stop leaves the session of zero expiry as a crash would, and the
+/// next start finishes it, with its subscription; the persistent one stays.
 #[test]
 fn graceful_shutdown_finishes_zero_sessions_and_preserves_persistent_state() {
-    with_runtime(128, |runtime, directory| {
-        let (zero, mut ephemeral) = peer(runtime);
-        let mut connect = connect_packet(b"shutdown-zero");
-        connect.expiry = SessionExpiry::OnDisconnect;
-        runtime.connect(zero, connect).unwrap();
-        until(runtime, |r| r.session_requests.is_empty());
-        assert_eq!(read_frame(&mut ephemeral).0, 0x20);
-        let (persistent, mut kept) = peer(runtime);
-        runtime
-            .connect(persistent, connect_packet(b"shutdown-persistent"))
-            .unwrap();
-        until(runtime, |r| r.session_requests.is_empty());
-        assert_eq!(read_frame(&mut kept).0, 0x20);
-        runtime
-            .packet(persistent, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
-            .unwrap();
-        until(runtime, |r| r.inputs.is_empty() && r.inflight.is_empty());
-        assert_eq!(read_frame(&mut kept).0, 0x90);
-        let persistent_sid = runtime.peers[&persistent].session.unwrap();
-        runtime.shutdown_sessions(PATIENCE).unwrap();
-        let durable =
-            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
-        assert_eq!(
-            durable.sessions.len(),
-            1,
-            "normal_stop_must_finish_zero_session_before_writer_release"
-        );
-        assert!(durable.sessions.contains_key(&persistent_sid));
-        assert_eq!(
-            durable.routes.len(),
-            1,
-            "persistent responsibilities survive graceful shutdown"
-        );
-        assert!(runtime.peers.is_empty());
-        assert_eq!(runtime.owner.session_status().bindings, 0);
-        assert_eq!(runtime.sessions.len(), 1);
-        let mut byte = [0];
-        assert_eq!(ephemeral.read(&mut byte).unwrap(), 0);
-        assert_eq!(kept.read(&mut byte).unwrap(), 0);
-    });
+    let directory = Directory::new();
+    let clock = || TestWriter::Single(Arc::new(crate::session_time::SystemClock::new().unwrap()));
+    let stored = |directory: &Path| {
+        mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap()
+    };
+    let mut kept = None;
+    with_runtime_at(
+        &directory.0,
+        128,
+        128,
+        clock(),
+        Hooks::default(),
+        |runtime, directory| {
+            let mut opened = Vec::new();
+            for (client, expiry) in [
+                (&b"shutdown-zero"[..], SessionExpiry::OnDisconnect),
+                (b"shutdown-persistent", SessionExpiry::Never),
+            ] {
+                let (generation, mut stream) = peer(runtime);
+                let mut connect = connect_packet(client);
+                connect.expiry = expiry;
+                runtime.connect(generation, connect).unwrap();
+                until(runtime, |r| r.session_requests.is_empty());
+                assert_eq!(read_frame(&mut stream).0, 0x20);
+                runtime
+                    .packet(generation, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
+                    .unwrap();
+                until(runtime, |r| r.inputs.is_empty() && r.inflight.is_empty());
+                assert_eq!(read_frame(&mut stream).0, 0x90);
+                opened.push((runtime.peers[&generation].session.unwrap(), stream));
+            }
+            let sessions = opened.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+            runtime.shutdown_within(PATIENCE).unwrap();
+            assert_eq!(
+                stored(directory)
+                    .sessions
+                    .keys()
+                    .copied()
+                    .collect::<Vec<_>>(),
+                sessions,
+                "the stop commits no end the next start finds by itself"
+            );
+            assert!(runtime.peers.is_empty());
+            assert_eq!(runtime.owner.session_status().bindings, 0);
+            for (_, mut stream) in opened {
+                assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+            }
+            kept = Some(sessions[1]);
+        },
+    );
+    with_runtime_at(
+        &directory.0,
+        128,
+        128,
+        clock(),
+        Hooks::default(),
+        |runtime, directory| {
+            let store = stored(directory);
+            assert_eq!(
+                store.sessions.keys().copied().collect::<Vec<_>>(),
+                [kept.unwrap()],
+                "the next start must finish the zero session before it serves"
+            );
+            assert_eq!(
+                store.routes.len(),
+                1,
+                "persistent responsibilities survive graceful shutdown"
+            );
+            assert_eq!(runtime.sessions.len(), 1);
+        },
+    );
 }
 
 #[test]
@@ -8940,7 +9039,7 @@ fn bounded_shutdown_reports_an_authentic_unknown_open_without_fabricating_reject
             panic!("actual committed Open result");
         };
         let start = Instant::now();
-        let stopped = runtime.shutdown_sessions(Duration::from_millis(30));
+        let stopped = runtime.shutdown_within(Duration::from_millis(30));
         assert!(matches!(stopped,Err(ref failure) if failure.code=="shutdown_incomplete"));
         assert!(
             start.elapsed() < Duration::from_secs(1),
@@ -10615,7 +10714,7 @@ fn shutdown_waits_for_a_retiring_tls_peer_that_ended_its_session() {
                     let _ = std::fs::remove_file(&hold);
                 })
             };
-            let result = runtime.shutdown_sessions(PATIENCE);
+            let result = runtime.shutdown_within(PATIENCE);
             release.join().unwrap();
             result.unwrap();
         },
@@ -11785,6 +11884,7 @@ fn direct_runtime<'a>(
         capacity_waiters: 0,
         retiring: Retiring::default(),
         accepted: ListenerLoad::default(),
+        stopping: None,
         session_ids: boot.sessions.values().map(|s| s.id).collect(),
         session_revisions: SegmentedMap::default(),
         sessions: boot.sessions.into(),
@@ -11967,6 +12067,7 @@ fn direct_volatile_store_commits_inline_and_saves_snapshot() {
         Events::open_at(&directory.0.join("events.jsonl"), crate::events::Level::Ops).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     let (mut direct, boot) = DirectWriter::open(
+        &mqttiumd_store_api::progress::Progress::default(),
         db_path.clone(),
         events.clone(),
         Hooks::default(),
@@ -12017,7 +12118,7 @@ fn direct_volatile_store_commits_inline_and_saves_snapshot() {
     assert!(body.ends_with(b"ok"));
 
     // Cleanly close peers and persist atomic SQLite snapshot on finish().
-    runtime.shutdown_sessions(PATIENCE).unwrap();
+    runtime.shutdown_within(PATIENCE).unwrap();
     for (_, p) in std::mem::take(&mut runtime.peers) {
         p.io.close();
         runtime.retiring.push(p.io);
@@ -12030,7 +12131,9 @@ fn direct_volatile_store_commits_inline_and_saves_snapshot() {
         assert!(p.join_finished());
     }
     drop(runtime);
-    direct.finish().unwrap();
+    let ending = mqttiumd_store_api::progress::Progress::default();
+    direct.finish(&ending).unwrap();
+    assert!(ending.steps() > 0, "the last image advanced unseen");
 
     let saved = mqttiumd_store_sqlite::SqliteStore::inspect(&db_path).unwrap();
     assert!(
@@ -12438,6 +12541,8 @@ mod stale_session_change;
 mod startup_deadline_stop;
 #[path = "runtime_tests/startup_stop.rs"]
 mod startup_stop;
+#[path = "runtime_tests/stop_progress.rs"]
+mod stop_progress;
 #[path = "runtime_tests/stop_wake.rs"]
 mod stop_wake;
 #[path = "runtime_tests/takeover_framed.rs"]
