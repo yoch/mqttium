@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 /// The grant of every ordinary coordinator input (`Runtime::drain_inputs`).
 const TURN_GRANT: u64 = TURN_WORK.get();
 /// The product's bounds (`runtime/start.rs`, `writer::SESSIONS`).
-const SESSIONS: u32 = 4_096;
+const SESSIONS: u32 = MAX_SESSIONS as u32;
 const ROUTES: u32 = crate::contract::pubsub::MAX_SUBSCRIPTIONS as u32;
 const EXCHANGES: u32 = 4_096 * 8;
 /// The base charge of an input with pub/sub connections and the session
@@ -29,10 +29,11 @@ const L: u64 = 1 + 48 + 64;
 /// The close surcharge at the product's bounds: 3 x 32 exchange slots,
 /// 16 sessions, 16 connections and 32 delivery slots.
 const CLOSE: u64 = 160;
-/// The routing charge of a PUBLISH at the product's bounds: two units per
-/// wildcard filter and four per filter the access rules do not cover, sixteen
-/// per target and sixteen for the route table.
-const PUBLISH: u64 = (2 + 4) * 16_384 + 16 * 1_024 + 16;
+/// The charge of the selection of a PUBLISH or of a Will at the product's
+/// bounds: two units per wildcard filter, four per session with a filter the
+/// access rules do not cover, sixteen per target and sixteen for the route
+/// table.
+const SELECTION: u64 = 2 * 16_384 + 4 * 4_096 + 16 * 1_024 + 16;
 const CONN: u64 = 1;
 const UNBOUNDED: TurnGrant = TurnGrant {
     work_limit: WorkUnits::new(u64::MAX),
@@ -101,8 +102,9 @@ impl AccessCheck for CoversNothing {
 }
 
 /// An owner at the product's capacities, the session lifecycle on, that
-/// recovered sessions 1 and 2, session 1 connected on `CONN`, with
-/// `routes` wildcard routes of session 2, none covered by the access rules.
+/// recovered as many sessions as it can hold, session 1 connected on `CONN`,
+/// with `routes` wildcard routes of session 2, none covered by the access
+/// rules.
 fn product(routes: u32) -> Owner {
     let incarnation = StoreIncarnation::new(1);
     let epoch = RunEpoch::new(2);
@@ -147,10 +149,10 @@ fn product(routes: u32) -> Owner {
             revision: Revision::new(1),
         },
     ];
-    for id in [1u8, 2] {
+    for id in 1..=SESSIONS {
         facts.push(RecoveredFact::Session {
             session: SessionId::new(u64::from(id)),
-            client_id: bytes(&[b'0' + id]),
+            client_id: named("", id),
             revision: Revision::new(1),
             expiry: crate::contract::session::SessionExpiry::Never,
             opened_by: None,
@@ -296,7 +298,7 @@ fn every_packet_class_fits_the_runtime_turn_grant_at_the_product_bounds() {
         (
             "PUBLISH",
             &|| publish(Qos::ExactlyOnce, Some(1)),
-            B + PUBLISH,
+            B + SELECTION,
         ),
         ("SUBSCRIBE x8", &subscribe, B + 8 * 8 + 256),
         ("UNSUBSCRIBE x8", &unsubscribe, B + 8 * 8),
@@ -557,7 +559,7 @@ fn a_closing_publication_at_the_largest_bounds_fits_exactly_its_charge() {
     let mut owner = product(ROUTES);
     applied(&mut owner, publish(Qos::AtLeastOnce, Some(1)));
     let planned = charge(&mut owner, &|| publish(Qos::ExactlyOnce, Some(1)));
-    let figure = B + PUBLISH + CLOSE;
+    let figure = B + SELECTION + CLOSE;
     let full = planned + CLOSE;
     match owner.step(publish(Qos::ExactlyOnce, Some(1)), grant(full - 1)) {
         StepOutcome::NeedCapacity {
@@ -621,15 +623,20 @@ fn a_takeover_fits_exactly_its_charge() {
     assert_eq!(full, B + CLOSE, "charged {full}, reviewed {}", B + CLOSE);
 }
 
-/// What an input may be charged above its charge in this module's owner:
-/// `None` for the two kinds the runtime grants without bound. A new kind of
-/// input is named here, and in the list of the test below.
+/// What an input may be charged above its charge in this module's owner, the
+/// surcharge of a step that closes a connection included: `None` for the two
+/// kinds the runtime grants without bound. A new kind of input is named here,
+/// and in the list of the test below.
 fn beyond(input: &Input) -> Option<u64> {
     match input {
         Input::Recovery { .. } | Input::MessagesExpired { .. } => None,
         // The commit of a retained publication or of a Will visits each of
         // its targets.
-        Input::StoreResult { .. } => Some(pubsub::stored_targets_work(routing::MAX_TARGETS)),
+        Input::StoreResult { .. } => {
+            Some(pubsub::stored_targets_work(routing::MAX_TARGETS) + CLOSE)
+        }
+        // The page of a Will closes no connection.
+        Input::WillPage { .. } => Some(0),
         Input::OpenSession { .. }
         | Input::OpenSessionAt { .. }
         | Input::OpenSessionWillAt { .. }
@@ -640,7 +647,6 @@ fn beyond(input: &Input) -> Option<u64> {
         | Input::ExpireSession { .. }
         | Input::RevokeSession { .. }
         | Input::DiscoverWills
-        | Input::WillPage { .. }
         | Input::MessageClock { .. }
         | Input::MaintainReceipts
         | Input::ReceiptsCollected { .. }
@@ -654,13 +660,13 @@ fn beyond(input: &Input) -> Option<u64> {
         | Input::ObservedQos2Ack { .. }
         | Input::FrameResult { .. }
         | Input::Deadline { .. }
-        | Input::Continue { .. } => Some(0),
+        | Input::Continue { .. } => Some(CLOSE),
     }
 }
 
 /// Every kind of input the runtime gives the ordinary grant fits it at the
-/// product's bounds, with the surcharge of a step that closes a connection:
-/// refused for work it would be refused for ever, which stops the broker.
+/// product's bounds: refused for work it would be refused for ever, which
+/// stops the broker.
 #[test]
 fn every_ordinary_input_fits_the_runtime_turn_grant_at_the_product_bounds() {
     use crate::contract::ids::{ContinuationId, LogicalTime};
@@ -879,7 +885,7 @@ fn every_ordinary_input_fits_the_runtime_turn_grant_at_the_product_bounds() {
             }
             other => panic!("not refused for work: {other:?}"),
         };
-        let full = planned + beyond + CLOSE;
+        let full = planned + beyond;
         largest = largest.max(full);
         if full > TURN_GRANT {
             over.push((full, input));
