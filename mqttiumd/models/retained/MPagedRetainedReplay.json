@@ -3,7 +3,7 @@
   "status": "specification",
   "acceptance": 2,
   "applies_to": "proposed",
-  "summary": "Paged retained replay (records 0032, 0033, 0048, and 0063): one persistent session whose deliveries have one order, (order_rev, publication), two overlapping filters, retained replace and non-retained live message, an inline claim made before the SUBSCRIBE whose answer may be lost and resolved from a receipt after replay copies are loaded, second RH=0 SUBSCRIBE, UNSUBSCRIBE, disconnect with unacknowledged messages before, between, and after work pages, crash and recovery, reboot quarantine, full store with a single-copy emergency page, a limit comparing only what an operation raises (claim, receipt, and fence while over budget), live QoS 0 parking and wake-up after quarantine, reopening fit_check, policy-hidden topic, bounded trie walk, expected_cutoff_rev guard, and implementation-independent ghost order.",
+  "summary": "Paged retained replay (records 0032, 0033, 0048, and 0063): one persistent session whose deliveries have one order, (order_rev, publication), two overlapping filters, retained replace and non-retained live message, an inline claim made before the SUBSCRIBE whose answer may be lost and resolved from a receipt after replay copies are loaded, second RH=0 SUBSCRIBE, UNSUBSCRIBE, disconnect with unacknowledged messages before, between, and after work pages, crash and recovery, reboot quarantine, full store with a single-copy emergency page, a limit comparing only what an operation raises (claim, receipt, and fence while over budget), live QoS 0 held until the copies of the last page are read and sent, and woken after quarantine, reopening fit_check, policy-hidden topic, bounded trie walk, expected_cutoff_rev guard, and implementation-independent ghost order.",
   "issues": [
     648
   ],
@@ -17,7 +17,8 @@
       "MPagedRetainedReplay-reach-excess-ops.cfg"
     ],
     "LiveQos0Delivered": [
-      "MPagedRetainedReplay-reach-qos0-quarantine.cfg"
+      "MPagedRetainedReplay-reach-qos0-quarantine.cfg",
+      "MPagedRetainedReplay-reach-hold-for-scan.cfg"
     ]
   },
   "configs": [
@@ -34,6 +35,7 @@
         "NoMissedUnreplaced",
         "ExcessBounded",
         "FitCheckOpens",
+        "PageAskedWithRoom",
         "Qos0Order"
       ],
       "disabled_actions": {
@@ -66,6 +68,7 @@
         "NoMissedUnreplaced",
         "ExcessBounded",
         "FitCheckOpens",
+        "PageAskedWithRoom",
         "Qos0Order"
       ],
       "disabled_actions": {
@@ -97,7 +100,8 @@
         "NoPageAfterUnsubscribe",
         "NoMissedUnreplaced",
         "ExcessBounded",
-        "FitCheckOpens"
+        "FitCheckOpens",
+        "PageAskedWithRoom"
       ],
       "disabled_actions": {
         "SubscribeF2": "tested in repaired-safety-overlap",
@@ -122,7 +126,8 @@
         "NoPageAfterUnsubscribe",
         "NoMissedUnreplaced",
         "ExcessBounded",
-        "FitCheckOpens"
+        "FitCheckOpens",
+        "PageAskedWithRoom"
       ],
       "non_product": "the claim resolved from a receipt read again from the store: it keeps the order, but ../delivery-order shows that it can wait for ever"
     },
@@ -138,7 +143,8 @@
         "NoPageAfterUnsubscribe",
         "NoMissedUnreplaced",
         "ExcessBounded",
-        "FitCheckOpens"
+        "FitCheckOpens",
+        "PageAskedWithRoom"
       ],
       "property": "HeldLiveDelivered",
       "disabled_actions": {
@@ -172,6 +178,7 @@
         "NoMissedUnreplaced",
         "ExcessBounded",
         "FitCheckOpens",
+        "PageAskedWithRoom",
         "Qos0Order"
       ],
       "property": "HeldLiveDelivered",
@@ -206,6 +213,7 @@
         "NoMissedUnreplaced",
         "ExcessBounded",
         "FitCheckOpens",
+        "PageAskedWithRoom",
         "Qos0Order"
       ],
       "property": "LiveQos0Delivered",
@@ -227,6 +235,39 @@
       }
     },
     {
+      "config": "MPagedRetainedReplay-repaired-qos0-hold.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "MonotoneTopicOrder",
+        "LoadedBehindFrontier",
+        "GhostMonotoneOrder",
+        "NoPageAfterUnsubscribe",
+        "NoMissedUnreplaced",
+        "ExcessBounded",
+        "FitCheckOpens",
+        "PageAskedWithRoom",
+        "Qos0Order"
+      ],
+      "property": "LiveQos0Delivered",
+      "disabled_actions": {
+        "AdmitPreInline": "tested in repaired-inline-disconnect",
+        "AdmitPreFallback": "tested in repaired-inline-disconnect",
+        "AnswerInline": "tested in repaired-inline-disconnect",
+        "ResolveInline": "tested in repaired-inline-disconnect",
+        "Disconnect": "tested in repaired-inline-disconnect",
+        "Reconnect": "tested in repaired-inline-disconnect",
+        "Crash": "tested in repaired-inline-disconnect",
+        "Recover": "tested in repaired-inline-disconnect",
+        "SecondSubscribeF1": "tested in repaired-safety-restart",
+        "ReplaceRetained": "tested in repaired-safety-overlap",
+        "WriteReceiptUnderExcess": "tested in repaired-excess-ops",
+        "WriteFenceUnderExcess": "tested in repaired-excess-ops",
+        "Reboot": "tested in repaired-full-reboot"
+      }
+    },
+    {
       "config": "MPagedRetainedReplay-repaired-liveness-full.cfg",
       "kind": "repaired",
       "expect": "pass",
@@ -238,7 +279,8 @@
         "NoPageAfterUnsubscribe",
         "NoMissedUnreplaced",
         "ExcessBounded",
-        "FitCheckOpens"
+        "FitCheckOpens",
+        "PageAskedWithRoom"
       ],
       "property": "HeldLiveDelivered",
       "disabled_actions": {
@@ -273,7 +315,8 @@
         "NoPageAfterUnsubscribe",
         "NoMissedUnreplaced",
         "ExcessBounded",
-        "FitCheckOpens"
+        "FitCheckOpens",
+        "PageAskedWithRoom"
       ],
       "property": "HeldLiveDelivered",
       "disabled_actions": {
@@ -307,7 +350,8 @@
         "NoPageAfterUnsubscribe",
         "NoMissedUnreplaced",
         "ExcessBounded",
-        "FitCheckOpens"
+        "FitCheckOpens",
+        "PageAskedWithRoom"
       ],
       "property": "HeldLiveDelivered",
       "disabled_actions": {
@@ -435,6 +479,32 @@
       "kind": "reach",
       "expect": "violation",
       "invariant": "NoLateReceiptWitness"
+    },
+    {
+      "config": "MPagedRetainedReplay-mut-hold-ends-before-the-scan.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "Qos0Order",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "Paged retained replay not yet built; tests to be written with the paged replay."
+      }
+    },
+    {
+      "config": "MPagedRetainedReplay-mut-page-before-the-scan.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "PageAskedWithRoom",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "Paged retained replay not yet built; tests to be written with the paged replay."
+      }
+    },
+    {
+      "config": "MPagedRetainedReplay-reach-hold-for-scan.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoHoldForScanWitness"
     }
   ]
 }
