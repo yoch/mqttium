@@ -2950,6 +2950,18 @@ impl LogStore {
         }
     }
 
+    /// The answer to a page of a purge or of an expiry sweep whose frame
+    /// `flush_prepared_frame` just refused. Refused at the cap, it was not
+    /// written: the page is deferred. After any other failure it is not
+    /// sent again.
+    fn page_refused(&self) -> ReadError {
+        if self.cap_refused {
+            ReadError::Unavailable
+        } else {
+            ReadError::Io
+        }
+    }
+
     /// Ends the log at `prev_len`. The cut of the file is an attempt: what
     /// it leaves is beyond the allocated length, and `ensure_preallocated`
     /// zero-fills it before another frame is written; a rotation cuts it
@@ -3138,7 +3150,7 @@ impl DurableStore for LogStore {
             encode_expire_messages_record(buf, now, after, limit);
         });
         let Ok(prev_len) = self.flush_prepared_frame() else {
-            return Err(ReadError::Io);
+            return Err(self.page_refused());
         };
         let rev_before = self.store.revision;
         let res = self.store.expire_messages(now, after, limit);
@@ -3406,13 +3418,7 @@ impl DurableStore for LogStore {
             encode_end_deliveries_record(buf, &selection.removed);
         });
         let Ok(prev_len) = self.flush_prepared_frame() else {
-            // Refused at the cap, the frame was not written: the page is
-            // deferred. After any other failure it is not sent again.
-            return Err(if self.cap_refused {
-                ReadError::Unavailable
-            } else {
-                ReadError::Io
-            });
+            return Err(self.page_refused());
         };
         match self.store.end_unclaimed(&selection.removed) {
             Ok(()) => {

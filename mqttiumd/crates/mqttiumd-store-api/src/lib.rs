@@ -845,6 +845,8 @@ pub trait DurableStore {
     /// Limits are 1..=MESSAGE_EXPIRY_SWEEP_PUBLICATIONS; result identities fit
     /// MESSAGE_EXPIRY_SWEEP_DELIVERIES. The caller advances `after` only after
     /// receiving the absolute result; no historical cursor table is stored.
+    /// `ReadError::Unavailable` says that nothing was written: the same page
+    /// may be sent again. After any other error it is not.
     fn expire_messages(
         &mut self,
         _now: MessageTime,

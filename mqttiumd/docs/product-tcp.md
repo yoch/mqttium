@@ -1063,6 +1063,11 @@ each attempt, and `policy_reload_completed` once the purge has ended by
 itself. A commit whose outcome is not known, or stored rows that do not
 decode, still stop the broker: such a page is never sent again.
 
+In `--storage-mode durable` a message-expiry page refused in one of those
+three ways is sent again every 100 ms, without a record of its own. A
+session-clock checkpoint refused there is not: it stops the broker with
+its error.
+
 A broker restarted while its second segment is at its cap and the image
 still cannot be written (the file system of `<db>.mqttiumd-tmp` full)
 does not start: the open's recovery must write that image first. The
