@@ -7430,12 +7430,17 @@ impl Runtime<'_> {
             return Ok(());
         }
         let owner = self.owner.session_status();
-        let ready = self
-            .inputs
-            .iter()
-            .chain(self.deferred_inputs.iter())
-            .filter(|input| matches!(input, Input::WorkAvailable { .. }))
-            .count();
+        // One flag per work turn, those refused and set aside included:
+        // the record counts the turns of the lane.
+        let turn = |input: &Input| matches!(input, Input::WorkAvailable { .. });
+        let aside = self.inputs.aside().iter().filter(|(i, _)| turn(i)).count();
+        let ready = self.queued_work_sessions.len().saturating_sub(aside);
+        #[cfg(test)]
+        assert!(
+            KEEP_WORK_FLAG_AFTER_POP.with(std::cell::Cell::get)
+                || ready == self.inputs.iter().filter(|input| turn(input)).count(),
+            "a work turn and its flag disagree"
+        );
         let values = [
             self.sessions.len(),
             owner.sessions,

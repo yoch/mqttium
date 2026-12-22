@@ -1476,6 +1476,9 @@ pub struct Owner {
     /// from there, in turn (`Owner::requested_release`).
     release_requested_slots: BTreeSet<usize>,
     release_cursor: usize,
+    /// The exchanges of sessions that ended while their command was in
+    /// flight (`Slot::retired`).
+    retired_slots: BTreeSet<usize>,
     leases: LeaseTable,
     /// The latest operations that ended; see `OwnerConfig`.
     finished: BoundedQueue<Finished>,
@@ -1736,6 +1739,7 @@ impl Owner {
             release_retry_slots: BTreeSet::new(),
             release_requested_slots: BTreeSet::new(),
             release_cursor: 0,
+            retired_slots: BTreeSet::new(),
             leases,
             finished,
             finished_by_op: (config.retained_operations.get() > 256)
@@ -2500,6 +2504,9 @@ impl Owner {
         let session = self.slots[index].session;
         if let Some(set) = self.slots_by_session.get_mut(&session) {
             set.remove(&index);
+        }
+        if self.slots[index].retired {
+            self.retired_slots.remove(&index);
         }
         self.unindex_slot_state(index);
     }
