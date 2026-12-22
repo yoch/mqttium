@@ -6505,7 +6505,6 @@ mod recovery_scan_tests {
     /// With the new traversal's first page of another length, or of the
     /// same, whose cursor is then equal to the old one.
     #[test]
-    #[ignore = "a cursor names a revision and a position only: an equal cursor of another traversal cannot be told from it"]
     fn an_old_cursor_after_a_new_first_page_is_refused() {
         for same_length in [false, true] {
             let (_scratch, path) = fixture("old-cursor");
