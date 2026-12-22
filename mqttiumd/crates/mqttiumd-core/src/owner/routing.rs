@@ -1,6 +1,7 @@
 //! Indexed per-destination routing projection, shared by durable and volatile
 //! admission (ADR 0051).
 use super::*;
+use crate::filter_hash::FilterHash;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -315,7 +316,7 @@ impl ReadRights {
 pub(super) struct RouteIndex {
     /// Under the hash of their filter by `key`; only looked up, never
     /// walked, so that nothing depends on the key.
-    exact: FlatMap<u64, ExactBucket>,
+    exact: FlatMap<FilterHash, ExactBucket>,
     key: FilterKey,
     wildcard: TrieNode,
     wildcard_count: usize,
@@ -1215,10 +1216,9 @@ mod tests {
     /// The routes of 512 filters picked to land, under `hash`, in the first
     /// place of a table of 1,024, hence of a smaller one too.
     fn picked(hash: impl Fn(&[u8]) -> u64) -> Vec<Route> {
-        use crate::contract::flat_map::FlatKey;
         (0..)
             .map(|n| numbered("p/", n))
-            .filter(|filter| hash(filter.as_slice()).flat_hash().is_multiple_of(1_024))
+            .filter(|filter| hash(filter.as_slice()).is_multiple_of(1_024))
             .take(512)
             .map(|filter| route(filter.as_slice(), 1, Qos::AtMostOnce, false))
             .collect()
@@ -1252,8 +1252,9 @@ mod tests {
     /// for one key are ordinary filters under another.
     #[test]
     fn filters_picked_for_one_key_are_ordinary_under_another() {
+        use crate::contract::flat_map::FlatKey;
         let known = FilterKey::new([1; 16]);
-        let routes = picked(|filter| known.hash(filter));
+        let routes = picked(|filter| known.hash(filter).flat_hash());
         let grown = visited(known, &routes);
         assert!(grown[0] > 4 && grown[2] > 100, "{grown:?}");
         for other in [2, 3] {
