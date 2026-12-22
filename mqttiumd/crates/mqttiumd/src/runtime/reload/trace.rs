@@ -110,7 +110,11 @@ impl Runtime<'_> {
     /// unbound, with a revocation the lifecycle holds) and whether one is
     /// being opened; the CONNECTs it holds.
     fn trace_event(&self, event: &Event) -> Value {
-        let (revoking, opening) = self.reload_revocations(event);
+        let revoking: Vec<_> = self
+            .revoked_sessions(&event.removed)
+            .into_iter()
+            .filter_map(|session| self.revoked_session(&event.removed, session))
+            .collect();
         let unbound = revoking.iter().filter(|(_, bound)| !bound).count();
         let queued = revoking
             .iter()
@@ -132,7 +136,7 @@ impl Runtime<'_> {
             "sessions": revoking.len(),
             "unbound": unbound,
             "queued": queued,
-            "opening": opening,
+            "opening": self.reload_opening(event),
             "held": event.held.len(),
         })
     }

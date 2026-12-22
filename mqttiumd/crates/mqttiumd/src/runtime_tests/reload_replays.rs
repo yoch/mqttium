@@ -690,6 +690,19 @@ fn sessions_of_alice(runtime: &Runtime<'_>) -> usize {
         .count()
 }
 
+/// Opens the session of `client` for `user`, then closes its connection.
+fn offline_session(runtime: &mut Runtime<'_>, user: &[u8], client: &str) {
+    let (generation, _client) = peer(runtime);
+    let peer = runtime.peers.get_mut(&generation).unwrap();
+    peer.version = Some(codec::Version::V5);
+    peer.auth = crate::security::PeerAuth::User(SharedBytes::copy_from(user, 64).unwrap());
+    runtime
+        .connect_admitted(generation, alice(client.as_bytes(), codec::Version::V5))
+        .unwrap();
+    until(runtime, |r| r.session_requests.is_empty());
+    runtime.close(generation, "test_offline").unwrap();
+}
+
 /// A reload removes `alice`, who holds more offline sessions than the
 /// event's step may revoke in one pass (`SESSION_EXPIRY_PER_TURN`), on
 /// the direct (volatile) store; they are offline, and the broker quiet,
@@ -706,19 +719,7 @@ fn a_reload_revokes_many_sessions_of_a_removed_user_within_the_bound_of_a_pass()
     with_settling_store_in(Limits::BOUNDED, mode, 128, |runtime, _, directory| {
         configure(runtime, &write_config_of(directory, &[ALICE, BOB], None));
         for index in 0..SESSIONS {
-            let (generation, _client) = peer(runtime);
-            {
-                let peer = runtime.peers.get_mut(&generation).unwrap();
-                peer.version = Some(codec::Version::V5);
-                peer.auth =
-                    crate::security::PeerAuth::User(SharedBytes::copy_from(b"alice", 64).unwrap());
-            }
-            let client = format!("alice-{index}");
-            runtime
-                .connect_admitted(generation, alice(client.as_bytes(), codec::Version::V5))
-                .unwrap();
-            until(runtime, |r| r.session_requests.is_empty());
-            runtime.close(generation, "test_offline").unwrap();
+            offline_session(runtime, b"alice", &format!("alice-{index}"));
         }
         until(runtime, |r| {
             r.owner
@@ -777,6 +778,56 @@ fn a_reload_revokes_many_sessions_of_a_removed_user_within_the_bound_of_a_pass()
             "{completed:?}"
         );
     });
+}
+
+/// A reload removes `alice`, who holds one in five of many sessions, all
+/// offline. The sessions held are walked when the event begins and when it
+/// ends; in between a step looks at those it may end now, whatever the
+/// number of the others.
+#[test]
+fn a_step_of_a_reload_looks_at_the_sessions_it_ends_only() {
+    const SESSIONS: usize = 1_000;
+    DIRECT_SESSIONS.with(|sessions| sessions.set(SESSIONS as u32));
+    let mode = crate::writer::StorageMode::Volatile {
+        snapshot_interval: None,
+    };
+    let looked = || super::super::reload::SESSIONS_LOOKED_AT.with(std::cell::Cell::get);
+    with_settling_store_in(Limits::BOUNDED, mode, 128, |runtime, _, directory| {
+        configure(runtime, &write_config_of(directory, &[ALICE, BOB], None));
+        for index in 0..SESSIONS {
+            let user: &[u8] = if index % 5 == 0 { b"alice" } else { b"bob" };
+            offline_session(runtime, user, &format!("client-{index}"));
+        }
+        until(runtime, |r| {
+            r.owner
+                .session_owners()
+                .filter(|(.., bound)| !bound)
+                .count()
+                == SESSIONS
+        });
+        quiesce(runtime);
+        assert_eq!(sessions_of_alice(runtime), SESSIONS / 5);
+        let clock = Frozen::at(Instant::now());
+        write_config_of(directory, &[BOB], None);
+        runtime.reload.request.raise();
+        let before = looked();
+        let passes = served_frozen(
+            runtime,
+            &clock,
+            false,
+            |_| records(directory, "policy_reload_completed").len() == 1,
+            |_, _| (),
+        )
+        .unwrap();
+        assert_eq!(sessions_of_alice(runtime), 0);
+        assert_eq!(runtime.owner.session_owners().len(), SESSIONS * 4 / 5);
+        let looked = (looked() - before) as usize;
+        assert!(
+            looked <= 2 * SESSIONS + passes * 3 * super::super::reload::REVOKING,
+            "{passes} passes looked at {looked} sessions"
+        );
+    });
+    DIRECT_SESSIONS.with(|sessions| sessions.set(128));
 }
 
 /// A connection whose CONNECT, with credentials, is checked by the pool

@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod log;
+mod order;
 mod policy_purge;
 mod read;
 mod snapshot;
@@ -69,6 +70,7 @@ pub use log::{LOG_MAX_GROUP, LogStore};
 pub use mqttiumd_store_sqlite::{GroupRefused, MAX_GROUP, OpenError, Settings, StoragePolicy};
 pub use snapshot::VolatileHandle;
 
+use order::{NumberSet, PublicationOrder};
 use tables::{OriginOpTable, SessionObligations, SessionTable, VRecipe, VSession};
 use witness::{CachedBounds, IdentityBounds, OriginWitness};
 
@@ -360,7 +362,10 @@ pub struct VolatileStore {
     pub(crate) total_routes: usize,
     pub(crate) routes_by_session: BTreeMap<SessionId, BTreeSet<Vec<u8>>>,
     pub(crate) obligations_by_target: FlatMap<SessionId, SessionObligations>,
-    pub(crate) obligations_by_pub: ScopedSeqMap<PublicationId, u32>,
+    /// The indexes of the live deliveries of each publication.
+    pub(crate) obligations_by_pub: ScopedSeqMap<PublicationId, NumberSet>,
+    /// The publications of `publications`, and any other a delivery names.
+    pub(crate) publication_order: PublicationOrder,
     pub(crate) inbound_by_pub: ScopedSeqMap<PublicationId, u32>,
     pub(crate) outbound_by_target_pi: FlatSet<(SessionId, OutboundPacketId)>,
     pub(crate) publications_by_payload: ScopedSeqMap<PayloadId, u32>,
@@ -540,6 +545,7 @@ impl VolatileStore {
         if publication.expiry.is_some() {
             self.expiring_publications += 1;
         }
+        self.publication_order.insert(id);
         if let Some(prev) = self.publications.insert(id, publication)
             && prev.expiry.is_some()
         {
@@ -550,6 +556,7 @@ impl VolatileStore {
     #[inline]
     fn remove_publication(&mut self, id: &PublicationId) -> Option<VPublication> {
         let removed = self.publications.remove(id)?;
+        self.publication_order.remove(*id);
         if removed.expiry.is_some() {
             self.expiring_publications = self.expiring_publications.saturating_sub(1);
         }
@@ -642,12 +649,15 @@ impl VolatileStore {
         };
         let (obligation, outbound, payload_id) = (row.obligation(), row.outbound(), row.payload_id);
         let (record, payload) = row.into_rows();
+        self.publication_order.insert(publication);
         self.publications.insert(publication, record);
         *self
             .publications_by_payload
             .get_or_insert_default(payload_id) += 1;
         self.obligations.insert(delivery, obligation);
-        *self.obligations_by_pub.get_or_insert_default(publication) += 1;
+        self.obligations_by_pub
+            .get_or_insert_default(publication)
+            .insert(u64::from(delivery.index));
         self.outbound.insert(delivery, outbound);
         self.payloads.insert(payload_id, payload);
     }
@@ -784,6 +794,7 @@ impl VolatileStore {
             routes_by_session: BTreeMap::new(),
             obligations_by_target: FlatMap::new(),
             obligations_by_pub: ScopedSeqMap::new(),
+            publication_order: PublicationOrder::default(),
             inbound_by_pub: ScopedSeqMap::new(),
             outbound_by_target_pi: FlatSet::new(),
             publications_by_payload: ScopedSeqMap::new(),
@@ -940,6 +951,7 @@ impl VolatileStore {
             }
         }
         let mut publications = ScopedSeqMap::new();
+        let mut publication_order = PublicationOrder::default();
         let mut publications_by_payload: ScopedSeqMap<PayloadId, u32> = ScopedSeqMap::new();
         let mut expiring_publications = 0usize;
         for (id, row) in state.publications {
@@ -949,6 +961,7 @@ impl VolatileStore {
             if row.expiry.is_some() {
                 expiring_publications += 1;
             }
+            publication_order.insert(id);
             publications.insert(
                 id,
                 VPublication {
@@ -976,12 +989,15 @@ impl VolatileStore {
         }
         let mut obligations = ScopedSeqMap::new();
         let mut obligations_by_target: FlatMap<SessionId, SessionObligations> = FlatMap::new();
-        let mut obligations_by_pub: ScopedSeqMap<PublicationId, u32> = ScopedSeqMap::new();
+        let mut obligations_by_pub: ScopedSeqMap<PublicationId, NumberSet> = ScopedSeqMap::new();
         for (delivery, row) in state.obligations {
             obligations_by_target
                 .get_or_insert_default(row.target)
                 .insert(delivery);
-            *obligations_by_pub.get_or_insert_default(delivery.publication) += 1;
+            publication_order.insert(delivery.publication);
+            obligations_by_pub
+                .get_or_insert_default(delivery.publication)
+                .insert(u64::from(delivery.index));
             obligations.insert(delivery, row);
         }
         let mut inbound_by_pub: ScopedSeqMap<PublicationId, u32> = ScopedSeqMap::new();
@@ -1089,6 +1105,7 @@ impl VolatileStore {
             routes_by_session,
             obligations_by_target,
             obligations_by_pub,
+            publication_order,
             inbound_by_pub,
             outbound_by_target_pi,
             publications_by_payload,
@@ -1476,17 +1493,16 @@ impl VolatileStore {
         self.discard_completed_publication_known(publication, false);
     }
 
-    /// Decrements the obligation count for `publication`, returning `true` when
-    /// no obligations remain for it.
+    /// Takes `delivery` out of the live deliveries of its publication,
+    /// returning `true` when none remains.
     #[inline]
-    fn dec_obligation_pub(&mut self, publication: PublicationId) -> bool {
-        if let Some(count) = self.obligations_by_pub.get_mut(&publication) {
-            if *count <= 1 {
-                self.obligations_by_pub.remove(&publication);
-                return true;
+    fn end_delivery_of_pub(&mut self, delivery: DeliveryId) -> bool {
+        if let Some(indexes) = self.obligations_by_pub.get_mut(&delivery.publication) {
+            indexes.remove(u64::from(delivery.index));
+            if !indexes.is_empty() {
+                return false;
             }
-            *count -= 1;
-            return false;
+            self.obligations_by_pub.remove(&delivery.publication);
         }
         true
     }
@@ -1535,7 +1551,7 @@ impl VolatileStore {
         if let Some(set) = self.obligations_by_target.get_mut(&record.target) {
             set.remove(&delivery);
         }
-        let no_more_obligations = self.dec_obligation_pub(delivery.publication);
+        let no_more_obligations = self.end_delivery_of_pub(delivery);
         if let Some(claim) = self.outbound.remove(&delivery) {
             self.outbound_by_target_pi
                 .remove(&(claim.target, claim.packet_id));
@@ -2167,9 +2183,12 @@ impl VolatileStore {
                 self.obligations_by_target
                     .get_or_insert_default(target.session)
                     .insert(target.delivery);
-                *self
-                    .obligations_by_pub
-                    .get_or_insert_default(target.delivery.publication) += 1;
+                if target.delivery.publication != admit.publication {
+                    self.publication_order.insert(target.delivery.publication);
+                }
+                self.obligations_by_pub
+                    .get_or_insert_default(target.delivery.publication)
+                    .insert(u64::from(target.delivery.index));
             }
         }
         for claim in inline_claims {
@@ -2674,7 +2693,9 @@ impl VolatileStore {
                 self.obligations_by_target
                     .get_or_insert_default(session)
                     .insert(delivery);
-                *self.obligations_by_pub.get_or_insert_default(pub_id) += 1;
+                self.obligations_by_pub
+                    .get_or_insert_default(pub_id)
+                    .insert(u64::from(delivery.index));
             }
         }
         Ok(CommitFacts::SubscriptionsChanged {
@@ -2954,7 +2975,7 @@ impl VolatileStore {
         if let Some(set) = self.obligations_by_target.get_mut(&target) {
             set.remove(&command.delivery);
         }
-        let no_more_obligations = self.dec_obligation_pub(command.delivery.publication);
+        let no_more_obligations = self.end_delivery_of_pub(command.delivery);
         self.outbound.remove(&command.delivery);
         self.outbound_by_target_pi
             .remove(&(command.target, command.packet_id));
@@ -3990,35 +4011,21 @@ impl DurableStore for VolatileStore {
                 .map_err(|_| ReadError::AllocationFailed)?,
             ..MessageExpirySweep::default()
         };
-        let cap = limit as usize;
-        let mut ordered_pubs: Vec<(PublicationId, Option<MessageExpiry>)> =
-            Vec::with_capacity(cap + 1);
-        let mut more = false;
-        for (id, publication) in self.publications.iter() {
-            if after.is_some_and(|prev| id <= prev) {
-                continue;
-            }
-            if ordered_pubs.len() == cap {
-                if id >= ordered_pubs[cap - 1].0 {
-                    more = true;
-                    continue;
-                }
-                more = true;
-            }
-            let pos = ordered_pubs.partition_point(|(existing, _)| *existing < id);
-            ordered_pubs.insert(pos, (id, publication.expiry()));
-            if ordered_pubs.len() > cap {
-                ordered_pubs.pop();
-            }
-        }
-        result.more = more;
-        let mut candidates = Vec::new();
+        let limit = limit as usize;
+        let mut candidates: Vec<(PublicationId, Option<MessageExpiry>)> = Vec::new();
         candidates
-            .try_reserve_exact(ordered_pubs.len())
+            .try_reserve_exact(limit)
             .map_err(|_| ReadError::AllocationFailed)?;
-        for (id, expiry) in ordered_pubs {
-            read::check_message_candidate(self, id)?;
-            candidates.push((id, expiry));
+        let mut following = self
+            .publication_order
+            .from(after)
+            .filter(|id| after != Some(*id))
+            .filter_map(|id| Some((id, self.publications.get(&id)?.expiry())));
+        candidates.extend(following.by_ref().take(limit));
+        result.more = following.next().is_some();
+        drop(following);
+        for (id, _) in &candidates {
+            read::check_message_candidate(self, *id)?;
         }
         result.next = result
             .more
@@ -4027,7 +4034,6 @@ impl DurableStore for VolatileStore {
 
         // Preflight all mutations before touching `self`.
         let mut retained_topics_to_release: Vec<Vec<u8>> = Vec::new();
-        let mut deliveries_to_end: Vec<(DeliveryId, SessionId)> = Vec::new();
         for (id, expiry) in candidates {
             let Some(expiry) = expiry else {
                 continue;
@@ -4041,41 +4047,30 @@ impl DurableStore for VolatileStore {
                     result.quarantined += 1;
                 }
                 ExpiryState::Expired => {
-                    let uncertain = self
-                        .outbound
-                        .iter()
-                        .filter(|(delivery, record)| delivery.publication == id && !record.started)
-                        .count();
-                    result.quarantined = result
-                        .quarantined
-                        .checked_add(
-                            u32::try_from(uncertain).map_err(|_| ReadError::LimitExceeded)?,
-                        )
-                        .ok_or(ReadError::LimitExceeded)?;
                     if let Some(topic) = self.retained_by_pub.get(&id).cloned() {
                         retained_topics_to_release.push(topic);
                         result.retained_removed += 1;
                     }
-                    let mut pub_obligations: Vec<(DeliveryId, SessionId, Qos)> = self
-                        .obligations
-                        .iter()
-                        .filter(|(delivery, _)| {
-                            delivery.publication == id && !self.outbound.contains_key(delivery)
-                        })
-                        .map(|(delivery, record)| (delivery, record.target, record.qos))
-                        .collect();
-                    pub_obligations.sort_unstable_by_key(|(d, _, _)| *d);
-                    for (delivery, target, qos) in pub_obligations {
+                    for delivery in self.deliveries_of(id, 0) {
+                        if let Some(claim) = self.outbound.get(&delivery) {
+                            // A claimed copy stays; one not seen started may
+                            // have been sent or not.
+                            result.quarantined += u32::from(!claim.started);
+                            continue;
+                        }
+                        let record = self
+                            .obligations
+                            .get(&delivery)
+                            .ok_or(ReadError::InvalidData)?;
                         result
                             .removed
                             .try_push(ExpiredDelivery {
                                 delivery,
-                                target,
+                                target: record.target,
                                 payload_len: 0,
-                                qos,
+                                qos: record.qos,
                             })
                             .map_err(|_| ReadError::LimitExceeded)?;
-                        deliveries_to_end.push((delivery, target));
                     }
                 }
             }
@@ -4087,8 +4082,8 @@ impl DurableStore for VolatileStore {
         for topic in retained_topics_to_release {
             self.release_retained_in_place(&topic);
         }
-        for (delivery, _) in deliveries_to_end {
-            self.end_obligation_in_place(delivery);
+        for ended in result.removed.as_slice() {
+            self.end_obligation_in_place(ended.delivery);
         }
         self.revision = next_rev;
         Ok(result)

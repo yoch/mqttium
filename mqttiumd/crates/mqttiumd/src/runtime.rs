@@ -7263,6 +7263,7 @@ impl Runtime<'_> {
                 ..
             } => {
                 self.bindings_dirty = true;
+                self.reload_session_opened(session);
                 if let Some(old) = retired {
                     self.retire_session(old)?;
                 }
