@@ -448,6 +448,9 @@ fn prepare_listeners(
 
 /// One listening socket: IPv6 sockets are IPv6-only, so that a listener on
 /// every interface holds one IPv4 and one IPv6 socket, as Mosquitto does.
+/// The connections not accepted yet wait in the longest queue the kernel
+/// allows: it lowers the length asked for to its own bound
+/// (`net.core.somaxconn` on Linux), and drops the connections past it.
 fn bind_socket(address: SocketAddr) -> std::io::Result<TcpListener> {
     let socket = socket2::Socket::new(
         socket2::Domain::for_address(address),
@@ -459,7 +462,7 @@ fn bind_socket(address: SocketAddr) -> std::io::Result<TcpListener> {
     }
     socket.set_reuse_address(true)?;
     socket.bind(&address.into())?;
-    socket.listen(128)?;
+    socket.listen(i32::MAX)?;
     Ok(socket.into())
 }
 

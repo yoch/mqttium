@@ -524,6 +524,12 @@ limit of the service then, for example with systemd:
 LimitNOFILE=8192
 ```
 
+The kernel setting `net.core.somaxconn` bounds the clients that may arrive at
+the same instant on a listening socket, 4,096 by default on current kernels:
+they wait there to be accepted. The kernel drops the connections past it, their
+clients try again a second later or more, and `nstat -az TcpExtListenDrops`
+counts the drops.
+
 If descriptors or memory run out all the same (another program took the
 system's, or the limit was lowered while the broker runs), the connections
 open are served, and a listener that cannot accept tries again ten times a
