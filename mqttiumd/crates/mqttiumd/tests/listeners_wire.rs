@@ -322,6 +322,41 @@ fn bare_listener_binds_v4_and_v6() {
     }
 }
 
+/// Clients that arrive at the same instant wait to be accepted in a queue
+/// of the kernel, which drops those that find it full and makes them try
+/// again a second later or more. Every listening socket, IPv4 or IPv6, TLS
+/// or not, has the longest queue the kernel allows. `ss` (iproute2) reads
+/// it from the socket.
+#[cfg(target_os = "linux")]
+#[test]
+fn every_listener_has_the_longest_accept_queue_the_kernel_allows() {
+    let dir = temp_dir("queue");
+    certificates(&dir);
+    let broker = Broker::start_in(
+        dir.clone(),
+        &format!(
+            "listener 0\nallow_anonymous true\nlistener 0 127.0.0.1\ncertfile {0}/server.crt\nkeyfile {0}/server.key\n",
+            dir.display()
+        ),
+        3,
+    );
+    let allowed = std::fs::read_to_string("/proc/sys/net/core/somaxconn").unwrap();
+    for socket in &broker.sockets {
+        let family = if socket.is_ipv4() { "-4" } else { "-6" };
+        let shown = Command::new("ss")
+            .args([family, "-ltnH", &format!("sport = :{}", socket.port())])
+            .output()
+            .expect("ss (iproute2)");
+        let shown = String::from_utf8(shown.stdout).unwrap();
+        // The state, the connections waiting, and the most that may wait.
+        assert_eq!(
+            shown.split_whitespace().nth(2),
+            Some(allowed.trim()),
+            "{socket}: {shown:?}"
+        );
+    }
+}
+
 /// `listener PORT localhost` binds every address of `localhost`.
 #[test]
 fn a_listener_on_a_host_name_binds_its_addresses() {
