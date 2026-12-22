@@ -12444,6 +12444,8 @@ mod wait_bound_registry;
 mod will_barrier_quiet;
 #[path = "runtime_tests/will_barrier_wake.rs"]
 mod will_barrier_wake;
+#[path = "runtime_tests/will_discovery_room.rs"]
+mod will_discovery_room;
 #[path = "runtime_tests/will_fanout_reconnect.rs"]
 mod will_fanout_reconnect;
 #[path = "runtime_tests/will_retained_reconnect.rs"]
