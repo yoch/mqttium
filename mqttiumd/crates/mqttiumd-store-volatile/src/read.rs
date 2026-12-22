@@ -26,7 +26,7 @@ use mqttiumd_store_api::{
 };
 
 use crate::VolatileStore;
-use crate::tables::VSession;
+use crate::tables::{RouteTargets, VSession};
 
 pub(crate) struct ReadMeter {
     budget: ReadBudget,
@@ -814,7 +814,7 @@ impl RecoveryRows {
         Ok(Self {
             revision: store.revision,
             fixed: 2 + usize::from(open.is_some()),
-            routes: store.routes.values().map(Vec::len).sum(),
+            routes: store.routes.values().map(RouteTargets::len).sum(),
             rows,
             next_route: (0, Vec::new(), 0),
         })
@@ -991,7 +991,7 @@ pub(crate) fn build_snapshot(
     }
     for (topic, targets) in &store.routes {
         meter.field(topic.len(), store.limits.max_topic_bytes)?;
-        for _ in targets {
+        for _ in targets.iter() {
             meter.step(
                 152usize
                     .checked_add(topic.len())
@@ -1207,7 +1207,11 @@ pub(crate) fn build_snapshot(
         session_clock: store.session_clock,
         route_revision: store.route_revision,
         sessions,
-        routes: store.routes.clone(),
+        routes: store
+            .routes
+            .iter()
+            .map(|(topic, targets)| (topic.clone(), targets.iter().copied().collect()))
+            .collect(),
         operations,
         fences: store.fences.clone(),
         receipt_frontiers: store.receipt_frontiers.clone(),

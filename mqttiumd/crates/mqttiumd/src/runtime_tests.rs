@@ -440,7 +440,7 @@ fn with_runtime_at(
         _authority: authority,
         shards: None,
         shard_notices: Vec::new(),
-        pending_suback_notify: FlatSet::new(),
+        pending_suback_notify: SegmentedSet::default(),
         incarnation,
         epoch,
         writer: StoreHandle::Threaded(&mut writer),
@@ -453,13 +453,13 @@ fn with_runtime_at(
         capacity_waiters: 0,
         retiring: Retiring::default(),
         session_ids: boot.sessions.values().map(|s| s.id).collect(),
-        session_revisions: FlatMap::new(),
+        session_revisions: SegmentedMap::default(),
         sessions: boot.sessions,
         session_requests: SessionRequests::new(),
         will_connects: BTreeMap::new(),
         will_pending_connects: BTreeSet::new(),
         closing_generations: BTreeMap::new(),
-        incumbents: FlatMap::new(),
+        incumbents: SegmentedMap::default(),
         will_reads: None,
         writer_pending: page_quota(Limits::BOUNDED.in_flight),
         last_will_deferred: None,
@@ -491,7 +491,7 @@ fn with_runtime_at(
         parked_room: (0, 0),
         parked_page_due: super::wait_bound::OwedInstant::NONE,
         owner_message_time: None,
-        deferred_by_conn: FlatMap::new(),
+        deferred_by_conn: SegmentedMap::default(),
         business_reserve: Limits::BOUNDED.control_reserve(),
         deferred_route_packets: 0,
         effects_awaited: false,
@@ -556,8 +556,8 @@ fn with_runtime_at(
         page_permits: ScopedSeqMap::new(),
         page_waiters: Turns::default(),
         pending_work: Turns::default(),
-        queued_work_sessions: FlatSet::new(),
-        cached_bindings: FlatMap::new(),
+        queued_work_sessions: SegmentedSet::default(),
+        cached_bindings: SegmentedMap::default(),
         bindings_dirty: true,
         rebound: Vec::new(),
         scratch_rebound: Vec::new(),
@@ -589,7 +589,7 @@ fn with_runtime_at(
         deferred_ack_used: false,
         retained_output: Default::default(),
         frames: ScopedSeqMap::new(),
-        outgoing_bindings: FlatMap::new(),
+        outgoing_bindings: SegmentedMap::default(),
         puback_observation: 0,
         #[cfg(feature = "test-hooks")]
         copied_puback: None,
@@ -829,6 +829,7 @@ fn peer_with_budget(
             deadline_due: false,
             read_deferred: ReadDeferral::NONE,
             active_ns: now_ns,
+            held: [0; PeerDeadline::ALL.len()],
             listener: crate::security::ListenerId(0),
             source: None,
             auth: crate::security::PeerAuth::Anonymous,
@@ -4612,7 +4613,7 @@ fn the_keep_alive_sweep_closes_the_silent_peer_and_keeps_the_heard_one() {
         let keep_alive_entries = |runtime: &Runtime<'_>| {
             runtime
                 .peer_deadlines
-                .entries()
+                .entries(runtime.started)
                 .filter(|(_, _, kind)| *kind == PeerDeadline::KeepAlive)
                 .count()
         };
@@ -4641,7 +4642,7 @@ fn the_keep_alive_sweep_closes_the_silent_peer_and_keeps_the_heard_one() {
         assert!(
             runtime
                 .peer_deadlines
-                .entries()
+                .entries(runtime.started)
                 .any(|(due, g, kind)| g == heard && kind == PeerDeadline::KeepAlive && due > now),
             "the heard peer has no entry with its later deadline"
         );
@@ -11774,7 +11775,7 @@ fn direct_runtime<'a>(
         _authority: authority,
         shards: None,
         shard_notices: Vec::new(),
-        pending_suback_notify: FlatSet::new(),
+        pending_suback_notify: SegmentedSet::default(),
         incarnation,
         epoch,
         writer: StoreHandle::Direct(direct),
@@ -11787,13 +11788,13 @@ fn direct_runtime<'a>(
         capacity_waiters: 0,
         retiring: Retiring::default(),
         session_ids: boot.sessions.values().map(|s| s.id).collect(),
-        session_revisions: FlatMap::new(),
+        session_revisions: SegmentedMap::default(),
         sessions: boot.sessions,
         session_requests: SessionRequests::new(),
         will_connects: BTreeMap::new(),
         will_pending_connects: BTreeSet::new(),
         closing_generations: BTreeMap::new(),
-        incumbents: FlatMap::new(),
+        incumbents: SegmentedMap::default(),
         will_reads: None,
         writer_pending: page_quota(limits.in_flight),
         last_will_deferred: None,
@@ -11825,7 +11826,7 @@ fn direct_runtime<'a>(
         parked_room: (0, 0),
         parked_page_due: super::wait_bound::OwedInstant::NONE,
         owner_message_time: None,
-        deferred_by_conn: FlatMap::new(),
+        deferred_by_conn: SegmentedMap::default(),
         business_reserve: limits.control_reserve(),
         deferred_route_packets: 0,
         effects_awaited: false,
@@ -11890,8 +11891,8 @@ fn direct_runtime<'a>(
         page_permits: ScopedSeqMap::new(),
         page_waiters: Turns::default(),
         pending_work: Turns::default(),
-        queued_work_sessions: FlatSet::new(),
-        cached_bindings: FlatMap::new(),
+        queued_work_sessions: SegmentedSet::default(),
+        cached_bindings: SegmentedMap::default(),
         bindings_dirty: true,
         rebound: Vec::new(),
         scratch_rebound: Vec::new(),
@@ -11923,7 +11924,7 @@ fn direct_runtime<'a>(
         deferred_ack_used: false,
         retained_output: Default::default(),
         frames: ScopedSeqMap::new(),
-        outgoing_bindings: FlatMap::new(),
+        outgoing_bindings: SegmentedMap::default(),
         puback_observation: 0,
         #[cfg(feature = "test-hooks")]
         copied_puback: None,
@@ -12316,6 +12317,8 @@ mod inflight_release;
 mod inline_notifications;
 #[path = "runtime_tests/input_end_flush.rs"]
 mod input_end_flush;
+#[path = "runtime_tests/journal_refused.rs"]
+mod journal_refused;
 #[path = "runtime_tests/lifecycle_batch.rs"]
 mod lifecycle_batch;
 #[path = "runtime_tests/lifecycle_plan.rs"]

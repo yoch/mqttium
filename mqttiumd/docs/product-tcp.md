@@ -90,7 +90,7 @@ and 0066):
 | `--delivery-shards K` | 0 to 16. With `K >= 1`, deliveries to subscribers are served by `K` more threads, each the owner of the sessions it is given. **Experimental**: the readiness line says so; of the protocol between the threads only the inline-claim lease has a model (`models/inline-lease`), and the open conditions are listed in `docs/reception/open-conditions.md` | 0: one owner, the runtime of record 0044 |
 | `--max-connections N` | 1 to 4,096, the number of durable sessions; another value is refused | 4,096; 16 in a build with `test-hooks`, the profile of the earlier receptions |
 | `--stored-messages-limit LIMIT` | What the stored messages may take, a percentage or a size: `mqttiumd_stored_messages_limit` below | 25% |
-| `--event-level LEVEL` | `ops` writes lifecycle, refusal and fault records and counts every per-message observation in one `counters` record per second; `audit` writes every record | `ops`; `audit` in a build with `test-hooks` |
+| `--event-level LEVEL` | `ops` writes lifecycle, refusal and fault records and counts every per-message observation in one `counters` record per second; `audit` writes every record. A journal file that refuses its lines ends the run at `audit`, not at `ops` | `ops`; `audit` in a build with `test-hooks` |
 
 Native settings with explicit bounds open values this version fixed
 before. Each defaults to the value it had; a value outside its bounds
@@ -1074,21 +1074,13 @@ once a second, and the announcement can itself be dropped; at the stop,
 before `stopped`, the broker attempts once the announcement of each
 destination's outstanding count. Drops after that count was taken (the
 announcement itself, on a full destination, or a write that fails later)
-are counted and not necessarily announced. A gap in `seq` alone does not show that a destination lost a
-record: a change of segment that fails consumes the marker's number and
-offers neither the marker nor the record. With a journal file, each
-destination receives the records in `seq` order; without one, two records
-written at once can reach two destinations in different orders, and each
-destination is put in order by `seq` once collected. After a write, a sync
-or a change of segment of the file fails, the file is written no more:
-what it holds is no longer known, so no sequence number can be written to
-it twice. The other destinations keep receiving the records, each write
-of a record is reported as failed, and the run ends as for any lost
-record, without a clean stop and with `events_unavailable`, unless an
-earlier refusal is already the run's result: a `stopped` the file failed
-to take reaches no destination, and the destinations still accepting
-lines receive the refusal (`startup_or_runtime_refused`) instead; the
-file itself receives neither. The
+are counted and not necessarily announced. A gap in `seq` alone does not
+show that a destination lost a record: a change of segment that fails
+consumes the marker's number, which no destination receives (nor, at
+`audit`, the record that caused it). With a journal file, each
+destination receives the records in `seq` order; without one, two
+records written at once can reach two destinations in different orders,
+and each destination is put in order by `seq` once collected. The
 product-event schema names `time` without a new `schema_version`: every
 record valid under the preceding schema remains valid under it, but a
 reader holding an earlier copy refuses a record that carries `time`, so
@@ -1098,6 +1090,47 @@ removes only this incompatibility. A receiver requiring a complete long-run hist
 the run; bounded retention is not a permanent archive. Actual writer SQLite
 settings and receipt policy are emitted before readiness. WAL measurements in
 the receipt reception use the normal build and its normal autocheckpoint.
+
+The journal's file can refuse a line: a full disk or quota (`ENOSPC`,
+`EDQUOT`), a medium that fails (`EIO`), a change of segment that finds no
+descriptor or no file to rename (`EMFILE`, `ENOENT`). What follows depends on
+the event level.
+
+- At `ops` the run goes on without the file. Every record keeps taking its
+  sequence number and reaches the other destinations; the file lacks it. The
+  other destinations are warned at once, and once for the whole suspension:
+  an `events_dropped` record of `sink: file` and `state: suspended`, with
+  the `cause` and the `step` that failed (`append` or `rotation`). Without
+  another destination the warning is written on standard error.
+
+  The journal's own thread tries the file again once a second; no other
+  thread waits for a try. It cuts off a line the refusal left unfinished,
+  finishes the change of segment, and asks for 64 KiB of room. A file
+  removed, replaced or shortened in the meantime, to make room for instance,
+  is left, and a new one opened at the path. The first record the file then
+  takes is an `events_dropped` of `state: resumed`, after the `log_rotated`
+  marker in a new segment: `dropped` lines are missing, from the number
+  `since_seq` on, the first of them refused `since_ms` milliseconds earlier.
+  `seq` keeps the hole, of exactly that size. The `counters` record that
+  follows, or more than one when the kinds are many, counts the missing
+  lines by kind, each as `<kind>_lost`.
+
+  At the stop the file is tried once more, for one second at most. The run
+  ends well, and `stopped` says in `events_lost` how many lines the file
+  lacked in all; when the file is still suspended, `stopped` goes to the
+  other destinations, or to standard error.
+- At `audit` every record is owed. The file is written no more: what it
+  holds is no longer known, so no sequence number can be written to it twice.
+  The other destinations keep receiving the records, each write of a record
+  is reported as failed, and the run ends as for any lost record, without a
+  clean stop and with `events_unavailable`, unless an earlier refusal is
+  already the run's result: a `stopped` the file failed to take reaches no
+  destination, and the destinations still accepting lines receive the refusal
+  (`startup_or_runtime_refused`) instead; the file itself receives neither.
+
+At both levels a journal file that cannot be opened refuses the start. A
+write is made by the thread whose record it is: a medium that neither takes
+nor refuses a line holds that thread until it does.
 
 A record's line is at most 2,048 bytes, 2,085 with `time`. A text that
 comes from outside the broker (a ClientID, a path, the error of a

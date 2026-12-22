@@ -13,6 +13,8 @@ pub mod log;
 mod order;
 mod policy_purge;
 mod read;
+#[cfg(test)]
+mod session_end_size;
 mod snapshot;
 mod tables;
 mod witness;
@@ -28,7 +30,7 @@ use mqttiumd_contract::command::{
     ReleaseInbound, UpdateSubscriptions,
 };
 use mqttiumd_contract::effects::InboundPhase;
-use mqttiumd_contract::flat_map::{FlatMap, FlatSet, ScopedSeqMap};
+use mqttiumd_contract::flat_map::{ScopedSeqMap, SegmentedMap, SegmentedSet};
 use mqttiumd_contract::ids::{
     DeliveryId, InboundPacketId, LogicalOwnerId, OperationId, OperationSeq, OutboundPacketId,
     PayloadId, PayloadSeq, PublicationId, PublicationSeq, Revision, RunEpoch, SessionId,
@@ -71,7 +73,7 @@ pub use snapshot::VolatileHandle;
 use mqttiumd_store_sqlite::check_limits;
 
 use order::{NumberSet, PublicationOrder};
-use tables::{OriginOpTable, SessionObligations, SessionTable, VRecipe, VSession};
+use tables::{OriginOpTable, RouteTargets, SessionObligations, SessionTable, VRecipe, VSession};
 use witness::{CachedBounds, IdentityBounds, OriginWitness};
 
 #[derive(Clone, Debug)]
@@ -342,6 +344,29 @@ struct Cancellation {
     holds: Accounts,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// The rows of the store's tables this thread visited for the sessions
+    /// that end (`note_end_visited`).
+    static END_VISITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// `rows` of a table are visited because a session ends: tests count them,
+/// the product does nothing.
+#[inline(always)]
+fn note_end_visited(rows: usize) {
+    #[cfg(test)]
+    END_VISITED.with(|visited| visited.set(visited.get() + rows as u64));
+    #[cfg(not(test))]
+    let _ = rows;
+}
+
+/// The most rows a table of publications, payloads or deliveries holds: each
+/// row is one reference at least.
+fn max_rows(limits: Limits) -> usize {
+    usize::try_from(limits.references.get()).unwrap_or(usize::MAX)
+}
+
 /// Indexed, zero-clone in-memory realisation of `DurableStore`.
 #[derive(Debug)]
 pub struct VolatileStore {
@@ -354,7 +379,7 @@ pub struct VolatileStore {
     pub(crate) session_clock: Option<SessionClockAnchor>,
     pub(crate) route_revision: Revision,
     pub(crate) sessions: SessionTable,
-    pub(crate) routes: BTreeMap<Vec<u8>, Vec<RouteTarget>>,
+    pub(crate) routes: BTreeMap<Vec<u8>, RouteTargets>,
     pub(crate) operations: OriginOpTable<VOperation>,
     pub(crate) fences: BTreeSet<OperationId>,
     pub(crate) receipt_frontiers: BTreeMap<ReceiptOrigin, ReceiptClosure>,
@@ -373,13 +398,13 @@ pub struct VolatileStore {
     pub(crate) active_by_client: BTreeMap<SharedBytes, SessionId>,
     pub(crate) total_routes: usize,
     pub(crate) routes_by_session: BTreeMap<SessionId, BTreeSet<Vec<u8>>>,
-    pub(crate) obligations_by_target: FlatMap<SessionId, SessionObligations>,
+    pub(crate) obligations_by_target: SegmentedMap<SessionId, SessionObligations>,
     /// The indexes of the live deliveries of each publication.
     pub(crate) obligations_by_pub: ScopedSeqMap<PublicationId, NumberSet>,
     /// The publications of `publications`, and any other a delivery names.
     pub(crate) publication_order: PublicationOrder,
     pub(crate) inbound_by_pub: ScopedSeqMap<PublicationId, u32>,
-    pub(crate) outbound_by_target_pi: FlatSet<(SessionId, OutboundPacketId)>,
+    pub(crate) outbound_by_target_pi: SegmentedSet<(SessionId, OutboundPacketId)>,
     pub(crate) publications_by_payload: ScopedSeqMap<PayloadId, u32>,
     pub(crate) retained_bytes: u64,
     pub(crate) retained_by_pub: ScopedSeqMap<PublicationId, Vec<u8>>,
@@ -676,13 +701,19 @@ impl VolatileStore {
         self.payloads.insert(payload_id, payload);
     }
 
+    /// The inline rows, taken: an empty map for as many replaces them.
+    fn take_inline_live(&mut self) -> ScopedSeqMap<PublicationId, InlineLive> {
+        let emptied = ScopedSeqMap::with_limit(max_rows(self.limits));
+        core::mem::replace(&mut self.inline_live, emptied)
+    }
+
     /// Moves every inline row to the general tables. Representation only:
     /// every reader returns the same before and after.
     fn spill_inline_live(&mut self) {
         if self.inline_live.is_empty() {
             return;
         }
-        let rows = core::mem::take(&mut self.inline_live);
+        let rows = self.take_inline_live();
         for (publication, row) in rows.into_entries() {
             self.paths.spilled += 1;
             self.materialize_inline(publication, row);
@@ -695,7 +726,7 @@ impl VolatileStore {
         if self.inline_live.is_empty() {
             return;
         }
-        let mut rows = core::mem::take(&mut self.inline_live);
+        let mut rows = self.take_inline_live();
         rows.retain(|publication, row| {
             if moves(publication, row) {
                 self.paths.spilled += 1;
@@ -779,6 +810,7 @@ impl VolatileStore {
     /// Creates an empty volatile store. No epoch is open in it.
     #[must_use]
     pub fn create(incarnation: StoreIncarnation, limits: Limits) -> Self {
+        let rows = max_rows(limits);
         Self {
             ledger: EpochLedger::fresh(incarnation),
             collected_through: RunEpoch::new(0),
@@ -788,7 +820,7 @@ impl VolatileStore {
             next_session: SessionId::new(1),
             session_clock: None,
             route_revision: Revision::new(0),
-            sessions: SessionTable::new(),
+            sessions: SessionTable::new(limits.max_sessions),
             routes: BTreeMap::new(),
             operations: OriginOpTable::new(),
             fences: BTreeSet::new(),
@@ -796,24 +828,24 @@ impl VolatileStore {
             hot_frontier: None,
             retained: BTreeMap::new(),
             wills: BTreeMap::new(),
-            publications: ScopedSeqMap::new(),
-            payloads: ScopedSeqMap::new(),
-            obligations: ScopedSeqMap::new(),
+            publications: ScopedSeqMap::with_limit(rows),
+            payloads: ScopedSeqMap::with_limit(rows),
+            obligations: ScopedSeqMap::with_limit(rows),
             inbound: BTreeMap::new(),
-            outbound: ScopedSeqMap::new(),
-            inline_live: ScopedSeqMap::new(),
+            outbound: ScopedSeqMap::with_limit(rows),
+            inline_live: ScopedSeqMap::with_limit(rows),
             active_sessions: 0,
             active_by_client: BTreeMap::new(),
             total_routes: 0,
             routes_by_session: BTreeMap::new(),
-            obligations_by_target: FlatMap::new(),
-            obligations_by_pub: ScopedSeqMap::new(),
+            obligations_by_target: SegmentedMap::with_limit(limits.max_sessions),
+            obligations_by_pub: ScopedSeqMap::with_limit(rows),
             publication_order: PublicationOrder::default(),
-            inbound_by_pub: ScopedSeqMap::new(),
-            outbound_by_target_pi: FlatSet::new(),
-            publications_by_payload: ScopedSeqMap::new(),
+            inbound_by_pub: ScopedSeqMap::with_limit(rows),
+            outbound_by_target_pi: SegmentedSet::with_limit(rows),
+            publications_by_payload: ScopedSeqMap::with_limit(rows),
             retained_bytes: 0,
-            retained_by_pub: ScopedSeqMap::new(),
+            retained_by_pub: ScopedSeqMap::with_limit(MAX_RETAINED_TOPICS),
             wills_by_client: BTreeMap::new(),
             hot_witness: None,
             witnesses: BTreeMap::new(),
@@ -940,7 +972,8 @@ impl VolatileStore {
         let mut active_sessions = 0usize;
         let mut active_by_client = BTreeMap::new();
         let mut dup_active_client = false;
-        let mut sessions = SessionTable::new();
+        let rows = max_rows(state.limits);
+        let mut sessions = SessionTable::new(state.limits.max_sessions);
         for (id, row) in state.sessions {
             let active = row.state == SessionState::Active;
             sessions.insert_record(id, row);
@@ -963,9 +996,10 @@ impl VolatileStore {
                     .insert(topic.clone());
             }
         }
-        let mut publications = ScopedSeqMap::new();
+        let mut publications = ScopedSeqMap::with_limit(rows);
         let mut publication_order = PublicationOrder::default();
-        let mut publications_by_payload: ScopedSeqMap<PayloadId, u32> = ScopedSeqMap::new();
+        let mut publications_by_payload: ScopedSeqMap<PayloadId, u32> =
+            ScopedSeqMap::with_limit(rows);
         let mut expiring_publications = 0usize;
         for (id, row) in state.publications {
             let topic = SharedBytes::copy_from(&row.topic, row.topic.len())
@@ -990,7 +1024,7 @@ impl VolatileStore {
                 },
             );
         }
-        let mut payloads = ScopedSeqMap::new();
+        let mut payloads = ScopedSeqMap::with_limit(rows);
         for (id, row) in state.payloads {
             payloads.insert(
                 id,
@@ -1000,9 +1034,11 @@ impl VolatileStore {
                 },
             );
         }
-        let mut obligations = ScopedSeqMap::new();
-        let mut obligations_by_target: FlatMap<SessionId, SessionObligations> = FlatMap::new();
-        let mut obligations_by_pub: ScopedSeqMap<PublicationId, NumberSet> = ScopedSeqMap::new();
+        let mut obligations = ScopedSeqMap::with_limit(rows);
+        let mut obligations_by_target: SegmentedMap<SessionId, SessionObligations> =
+            SegmentedMap::with_limit(state.limits.max_sessions);
+        let mut obligations_by_pub: ScopedSeqMap<PublicationId, NumberSet> =
+            ScopedSeqMap::with_limit(rows);
         for (delivery, row) in state.obligations {
             obligations_by_target
                 .get_or_insert_default(row.target)
@@ -1013,18 +1049,18 @@ impl VolatileStore {
                 .insert(u64::from(delivery.index));
             obligations.insert(delivery, row);
         }
-        let mut inbound_by_pub: ScopedSeqMap<PublicationId, u32> = ScopedSeqMap::new();
+        let mut inbound_by_pub: ScopedSeqMap<PublicationId, u32> = ScopedSeqMap::with_limit(rows);
         for row in state.inbound.values() {
             *inbound_by_pub.get_or_insert_default(row.publication) += 1;
         }
-        let mut outbound_by_target_pi = FlatSet::new();
-        let mut outbound = ScopedSeqMap::new();
+        let mut outbound_by_target_pi = SegmentedSet::with_limit(rows);
+        let mut outbound = ScopedSeqMap::with_limit(rows);
         for (delivery, row) in state.outbound {
             outbound_by_target_pi.insert((row.target, row.packet_id));
             outbound.insert(delivery, row);
         }
         let mut retained_bytes = 0u64;
-        let mut retained_by_pub = ScopedSeqMap::new();
+        let mut retained_by_pub = ScopedSeqMap::with_limit(MAX_RETAINED_TOPICS);
         let mut dup_retained_pub = false;
         for (topic, row) in &state.retained {
             if retained_by_pub
@@ -1098,7 +1134,11 @@ impl VolatileStore {
             session_clock: state.session_clock,
             route_revision: state.route_revision,
             sessions,
-            routes: state.routes,
+            routes: state
+                .routes
+                .into_iter()
+                .map(|(topic, targets)| (topic, targets.into_iter().collect()))
+                .collect(),
             operations,
             fences: state.fences,
             receipt_frontiers: state.receipt_frontiers,
@@ -1110,7 +1150,7 @@ impl VolatileStore {
             obligations,
             inbound: state.inbound,
             outbound,
-            inline_live: ScopedSeqMap::new(),
+            inline_live: ScopedSeqMap::with_limit(rows),
             active_sessions,
             active_by_client,
             total_routes,
@@ -1756,6 +1796,19 @@ impl VolatileStore {
         })
     }
 
+    /// `session` leaves the subscribers of `topic`, and the filter goes with
+    /// its last one. Whether it was one of them.
+    fn leave_route(&mut self, topic: &[u8], session: SessionId) -> bool {
+        let Some(targets) = self.routes.get_mut(topic) else {
+            return false;
+        };
+        let left = targets.remove(session);
+        if targets.is_empty() {
+            self.routes.remove(topic);
+        }
+        left
+    }
+
     fn cancel_session_in_place(
         &mut self,
         session: SessionId,
@@ -1767,7 +1820,16 @@ impl VolatileStore {
             routes: routes_count,
             holds: _,
         } = cancellation;
-        for intent in self.wills.values_mut().filter(|i| i.session == session) {
+        // The Will of a session still armed, one at most, is that of the
+        // operation that opened it (`read::validate_wills`).
+        let opened_by = self
+            .sessions
+            .get(&session)
+            .and_then(|row| self.sessions.opened_by(session, row));
+        if let Some(intent) = opened_by.and_then(|id| self.wills.get_mut(&id))
+            && intent.session == session
+        {
+            note_end_visited(1);
             intent.state = WillState::Pending;
         }
         let markers = marker_keys.len() as u32;
@@ -1785,14 +1847,8 @@ impl VolatileStore {
         self.obligations_by_target.remove(&session);
         if let Some(topics) = self.routes_by_session.remove(&session) {
             for topic in topics {
-                if let Some(targets) = self.routes.get_mut(&topic) {
-                    let before = targets.len();
-                    targets.retain(|t| t.session != session);
-                    let removed = before - targets.len();
-                    self.total_routes -= removed;
-                    if targets.is_empty() {
-                        self.routes.remove(&topic);
-                    }
+                if self.leave_route(&topic, session) {
+                    self.total_routes -= 1;
                 }
             }
         }
@@ -2382,7 +2438,7 @@ impl VolatileStore {
                     || {
                         self.routes
                             .get(topic.as_slice())
-                            .is_some_and(|targets| targets.iter().any(|t| t.session == session))
+                            .is_some_and(|targets| targets.get(session).is_some())
                     },
                     |(_, g, _)| g.is_some(),
                 );
@@ -2554,8 +2610,15 @@ impl VolatileStore {
         if route_revision != self.route_revision {
             return Err(failed);
         }
-        // Simulate route table changes on a tiny local map (<= 8 topics).
-        let mut local_routes: BTreeMap<&[u8], Vec<RouteTarget>> = BTreeMap::new();
+        // What the command leaves of each filter it changes (<= 8 topics):
+        // the target of this session, whether it gives up the place it had,
+        // and how many others there are.
+        struct Changed {
+            held: Option<RouteTarget>,
+            leaves: bool,
+            others: usize,
+        }
+        let mut changed: BTreeMap<&[u8], Changed> = BTreeMap::new();
         let mut delta_total: isize = 0;
         for (topic, granted, options) in changes {
             if topic.len() > self.limits.max_topic_bytes
@@ -2565,35 +2628,34 @@ impl VolatileStore {
             {
                 return Err(failed);
             }
-            let entry = local_routes.entry(topic.as_slice()).or_insert_with(|| {
-                self.routes
-                    .get(topic.as_slice())
-                    .cloned()
-                    .unwrap_or_default()
+            let entry = changed.entry(topic.as_slice()).or_insert_with(|| {
+                let targets = self.routes.get(topic.as_slice());
+                let held = targets.and_then(|targets| targets.get(session)).copied();
+                Changed {
+                    held,
+                    leaves: false,
+                    others: targets.map_or(0, RouteTargets::len) - usize::from(held.is_some()),
+                }
             });
             if let Some(qos) = *granted {
-                if let Some(target) = entry.iter_mut().find(|t| t.session == session) {
-                    target.qos = qos;
-                    target.options = *options;
-                } else {
-                    if entry.len() >= self.limits.max_route_targets
-                        || entry.len() >= self.limits.max_targets_per_admission
+                if entry.held.is_none() {
+                    if entry.others >= self.limits.max_route_targets
+                        || entry.others >= self.limits.max_targets_per_admission
                     {
                         return Err(CommitErr::Refused(RejectReason::CapacityExceeded(
                             Resource::References,
                         )));
                     }
-                    entry.push(RouteTarget {
-                        session,
-                        qos,
-                        options: *options,
-                    });
                     delta_total += 1;
                 }
-            } else {
-                let before = entry.len();
-                entry.retain(|t| t.session != session);
-                delta_total -= (before - entry.len()) as isize;
+                entry.held = Some(RouteTarget {
+                    session,
+                    qos,
+                    options: *options,
+                });
+            } else if entry.held.take().is_some() {
+                entry.leaves = true;
+                delta_total -= 1;
             }
         }
         let next_total_routes = self
@@ -2662,20 +2724,18 @@ impl VolatileStore {
             .count() as u32;
 
         // --- Infallible mutation phase ---
-        for (topic_slice, targets) in local_routes {
-            let has_session = targets.iter().any(|t| t.session == session);
-            if targets.is_empty() {
-                self.routes.remove(topic_slice);
-            } else {
-                self.routes.insert(topic_slice.to_vec(), targets);
+        for (topic, Changed { held, leaves, .. }) in changed {
+            if leaves {
+                self.leave_route(topic, session);
             }
-            if has_session {
+            if let Some(target) = held {
+                self.routes.entry(topic.to_vec()).or_default().set(target);
                 self.routes_by_session
                     .entry(session)
                     .or_default()
-                    .insert(topic_slice.to_vec());
+                    .insert(topic.to_vec());
             } else if let Some(set) = self.routes_by_session.get_mut(&session) {
-                set.remove(topic_slice);
+                set.remove(topic);
                 if set.is_empty() {
                     self.routes_by_session.remove(&session);
                 }
@@ -4574,7 +4634,7 @@ impl DurableStore for VolatileStore {
                     _ => return Err(AdminRefused::UnknownSession),
                 }
                 if let Some(targets) = self.routes.get(&topic) {
-                    if targets.iter().any(|t| t.session == session) {
+                    if targets.get(session).is_some() {
                         return Err(AdminRefused::DuplicateTarget);
                     }
                     if targets.len() >= self.limits.max_route_targets {

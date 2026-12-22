@@ -220,7 +220,7 @@ impl Delivery {
 }
 
 /// Per-session delivery index and O(1) counters consolidated into a single
-/// `FlatMap` entry and kept warm across 0<->1 steady-state transitions until
+/// `SegmentedMap` entry and kept warm across 0<->1 steady-state transitions until
 /// session removal.
 #[derive(Default, Debug)]
 pub(super) struct SessionDeliveries {
@@ -453,9 +453,9 @@ pub(super) struct Deliveries {
     by_frame: ScopedSeqMap<EffectId, usize>,
     by_claim_op: ScopedSeqMap<OperationId, ClaimSlots>,
     by_claim_result_op: ScopedSeqMap<OperationId, usize>,
-    by_target_pi: FlatMap<(SessionId, OutboundPacketId), usize>,
-    by_session: FlatMap<SessionId, SessionDeliveries>,
-    by_window: FlatMap<ConnectionGeneration, UnorderedIndexSet>,
+    by_target_pi: SegmentedMap<(SessionId, OutboundPacketId), usize>,
+    by_session: SegmentedMap<SessionId, SessionDeliveries>,
+    by_window: SegmentedMap<ConnectionGeneration, UnorderedIndexSet>,
     control_candidates: BTreeSet<usize>,
     expiring: BTreeSet<usize>,
     /// The rows retired and still held: those of sessions that ended, or
@@ -470,18 +470,19 @@ pub(super) struct Deliveries {
 }
 
 impl Deliveries {
-    pub(super) fn new(bound: NonZeroU32) -> Result<Self, AllocationFailed> {
+    pub(super) fn new(bound: NonZeroU32, max_sessions: usize) -> Result<Self, AllocationFailed> {
+        let limit = super::entries(bound);
         Ok(Self {
             rows: super::slab(bound)?,
-            by_id: ScopedSeqMap::new(),
-            by_op: ScopedSeqMap::new(),
-            by_deadline: SeqMap::new(),
-            by_frame: ScopedSeqMap::new(),
-            by_claim_op: ScopedSeqMap::new(),
-            by_claim_result_op: ScopedSeqMap::new(),
-            by_target_pi: FlatMap::new(),
-            by_session: FlatMap::new(),
-            by_window: FlatMap::new(),
+            by_id: ScopedSeqMap::with_limit(limit),
+            by_op: ScopedSeqMap::with_limit(limit),
+            by_deadline: SeqMap::with_limit(limit),
+            by_frame: ScopedSeqMap::with_limit(limit),
+            by_claim_op: ScopedSeqMap::with_limit(limit),
+            by_claim_result_op: ScopedSeqMap::with_limit(limit),
+            by_target_pi: SegmentedMap::with_limit(limit),
+            by_session: SegmentedMap::with_limit(max_sessions),
+            by_window: SegmentedMap::with_limit(max_sessions),
             control_candidates: BTreeSet::new(),
             expiring: BTreeSet::new(),
             retired: BTreeSet::new(),
@@ -630,6 +631,10 @@ impl Deliveries {
     }
 
     pub(super) fn session(&self, session: SessionId) -> Option<&SessionDeliveries> {
+        // Nothing to look for where every delivery is of QoS 0.
+        if self.by_session.is_empty() {
+            return None;
+        }
         self.by_session.get(&session)
     }
 
@@ -646,6 +651,9 @@ impl Deliveries {
     }
 
     pub(super) fn active(&self, generation: ConnectionGeneration) -> usize {
+        if self.by_window.is_empty() {
+            return 0;
+        }
         self.by_window
             .get(&generation)
             .map_or(0, UnorderedIndexSet::len)
@@ -1885,7 +1893,7 @@ mod tests {
     /// Moving another of its rows to a new identifier does not add one.
     #[test]
     fn a_new_identifier_counts_no_collision_it_does_not_make() {
-        let mut deliveries = Deliveries::new(NonZeroU32::new(8).unwrap()).unwrap();
+        let mut deliveries = Deliveries::new(NonZeroU32::new(8).unwrap(), 8).unwrap();
         for (index, packet_id) in [(0, 1), (1, 1), (2, 2)] {
             deliveries.push(claimed(index, packet_id)).unwrap();
         }

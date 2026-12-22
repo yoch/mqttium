@@ -144,13 +144,13 @@ pub(super) struct VolatileQueue {
 }
 
 impl VolatileQueue {
-    fn new(bound: NonZeroU32) -> Result<Self, AllocationFailed> {
+    fn new(bound: NonZeroU32, max_sessions: usize) -> Result<Self, AllocationFailed> {
         let capacity = usize::try_from(bound.get()).map_err(|_| AllocationFailed)?;
         Ok(Self {
             capacity,
             pending: VecDeque::new(),
-            inflight: ScopedSeqMap::new(),
-            lanes: SeqMap::new(),
+            inflight: ScopedSeqMap::with_limit(capacity),
+            lanes: SeqMap::with_limit(max_sessions),
             ready: VecDeque::new(),
             parked_len: 0,
             parked_bytes: 0,
@@ -401,7 +401,7 @@ impl VolatileQueue {
 pub(super) struct State {
     pub(super) connections: Connections,
     pub(super) deliveries: Deliveries,
-    pub(super) non_inline_by_session: FlatMap<SessionId, u32>,
+    pub(super) non_inline_by_session: SegmentedMap<SessionId, u32>,
     /// Sessions owed a scan of their stored work that no connection's
     /// settings hold: an obligation committed or recovered for them while
     /// they had no connection, or no installed settings, or a connection
@@ -620,16 +620,17 @@ pub(super) enum Change {
 
 impl State {
     pub(super) fn new(config: OwnerConfig) -> Result<Self, AllocationFailed> {
+        let max_sessions = super::entries(config.max_sessions);
         Ok(Self {
             connections: Connections::new(config.max_sessions)?,
-            deliveries: Deliveries::new(config.max_deliveries)?,
-            non_inline_by_session: FlatMap::new(),
+            deliveries: Deliveries::new(config.max_deliveries, max_sessions)?,
+            non_inline_by_session: SegmentedMap::with_limit(max_sessions),
             discovery_owed: BTreeSet::new(),
             pending_non_inline_pubs: BTreeSet::new(),
             control: None,
             retained: None,
             payload_limit: config.payload_bytes,
-            volatile: VolatileQueue::new(config.max_exchanges)?,
+            volatile: VolatileQueue::new(config.max_exchanges, max_sessions)?,
             continuation: None,
             continuations_started: false,
             next_pubrec_rank: 1,
@@ -1129,11 +1130,11 @@ impl Owner {
         };
         let limits = self.limits.ok_or(IMPOSSIBLE)?;
         let source = &self.sessions.as_slice()[session];
-        let selected = match self.route_index.select(
+        let selected = match self.route_index.select_client(
             self.routes.as_slice(),
             self.sessions.as_slice(),
             &self.session_by_id,
-            source.id,
+            Some(source.client_id.as_slice()),
             topic.as_slice(),
             Qos::AtMostOnce,
             limits.max_targets,
@@ -1410,19 +1411,20 @@ impl Owner {
                 draft,
             );
         }
+        let source = &self.sessions.as_slice()[session];
         let publication = VolatilePublicationId {
             source: ConnectionKey {
-                session: self.sessions.as_slice()[session].id,
+                session: source.id,
                 generation,
             },
             ingress_order,
         };
         let origin = Qos0Origin::Volatile { publication };
-        let selected = match self.route_index.select(
+        let selected = match self.route_index.select_client(
             self.routes.as_slice(),
             self.sessions.as_slice(),
             &self.session_by_id,
-            publication.source.session,
+            Some(source.client_id.as_slice()),
             topic.as_slice(),
             Qos::AtMostOnce,
             limits.max_targets,

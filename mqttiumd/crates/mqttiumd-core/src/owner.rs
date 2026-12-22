@@ -38,7 +38,7 @@ use crate::contract::effects::{
     FrameProgress, Input, Outbox, OwnedEffect, OwnerAuthority, RecoveredFact, RecoveryOrder,
     ReplaceRefusal, RetireRefusal,
 };
-use crate::contract::flat_map::{FlatMap, FlatSet, ScopedSeqMap, SeqMap};
+use crate::contract::flat_map::{FlatMap, ScopedSeqMap, SegmentedMap, SegmentedSet, SeqMap};
 use crate::contract::ids::{
     AccountId, ConnectionGeneration, ConnectionKey, ContinuationId, DeadlineToken, DeliveryId,
     EffectId, EffectSeq, ExchangeGeneration, ExchangeId, Exhausted, InboundPacketId,
@@ -1448,19 +1448,19 @@ pub struct Owner {
     /// The place in `routes` of each route, those of a session together.
     route_by_key: BTreeMap<(SessionId, SharedBytes), usize>,
     sessions: BoundedVec<Session>,
-    session_by_id: FlatMap<SessionId, usize>,
+    session_by_id: SegmentedMap<SessionId, usize>,
     session_by_client: BTreeMap<SharedBytes, usize>,
-    session_by_conn: FlatMap<ConnectionGeneration, usize>,
+    session_by_conn: SegmentedMap<ConnectionGeneration, usize>,
     /// The connections bound to a session or unbound from one since they
     /// were last taken (`take_rebound`); `None` until they are asked for
     /// (`watch_bindings`), so that an owner nobody asks keeps none.
     rebound: Option<alloc::vec::Vec<ConnectionKey>>,
     slots: BoundedSlab<Slot>,
-    slot_by_key: FlatMap<(SessionId, InboundPacketId), usize>,
+    slot_by_key: SegmentedMap<(SessionId, InboundPacketId), usize>,
     slot_by_op: ScopedSeqMap<OperationId, usize>,
     slot_by_deadline: SeqMap<DeadlineToken, usize>,
     slot_by_effect: ScopedSeqMap<EffectId, usize>,
-    slots_by_session: FlatMap<SessionId, UnorderedIndexSet>,
+    slots_by_session: SegmentedMap<SessionId, UnorderedIndexSet>,
     /// The exchanges the close of a connection generation ends that its
     /// session's own exchanges do not list: those whose answer is held
     /// after a PUBLISH it received, and those whose PUBACK awaits its write
@@ -1468,7 +1468,7 @@ pub struct Owner {
     /// on the generation bound to its session is kept in that session's
     /// `acks` (`closing_slots`): a healthy QoS 1 exchange enters and
     /// leaves no map here. In slot order, the order a close ends them.
-    slots_by_closing: FlatMap<ConnectionGeneration, SmallIndexSet>,
+    slots_by_closing: SegmentedMap<ConnectionGeneration, SmallIndexSet>,
     /// Told the work of some transitions; nothing reads it back.
     work: alloc::boxed::Box<dyn crate::work::WorkObserver>,
     held_answers: usize,
@@ -1558,15 +1558,15 @@ pub struct Owner {
     inline_claim_enabled: bool,
     delegated_deliveries: bool,
     delegated_inline_by_op: ScopedSeqMap<OperationId, DelegatedInlineBatch>,
-    delegated_inline_by_session: FlatMap<SessionId, usize>,
+    delegated_inline_by_session: SegmentedMap<SessionId, usize>,
     /// The delegated inline admissions whose outcome is unknown: their
     /// claims may still commit, and the committed claims of their targets
     /// wait for them (`Self::delegated_inline_unknown`).
-    delegated_inline_unknown: FlatSet<OperationId>,
+    delegated_inline_unknown: SegmentedSet<OperationId>,
     /// On a delivery shard, the sessions it does not read from the store
     /// now: the coordinator may still owe them a committed inline claim
     /// (`Self::shard_fence_scans`).
-    scan_fences: FlatSet<SessionId>,
+    scan_fences: SegmentedSet<SessionId>,
     last_delegated_committed: Option<DelegatedInlineBatch>,
     last_delegated_rejected: Option<DelegatedInlineBatch>,
     last_delegated_qos0: Option<DelegatedQos0Batch>,
@@ -1600,6 +1600,11 @@ fn slab<T>(bound: NonZeroU32) -> Result<BoundedSlab<T>, AllocationFailed> {
 
 fn ring<T>(bound: NonZeroU32) -> Result<BoundedQueue<T>, AllocationFailed> {
     BoundedQueue::with_capacity(usize::try_from(bound.get()).map_err(|_| AllocationFailed)?)
+}
+
+/// A bound of the configuration as a number of entries.
+fn entries(bound: NonZeroU32) -> usize {
+    usize::try_from(bound.get()).unwrap_or(usize::MAX)
 }
 
 fn capacity_of(bound: usize) -> u64 {
@@ -1724,6 +1729,9 @@ impl Owner {
             let reason = OwnerRefusal::AllocationFailed;
             return Err(OwnerRefused { outbox, reason });
         };
+        let max_sessions = entries(config.max_sessions);
+        let max_exchanges = entries(config.max_exchanges);
+        let operations = (id.incarnation(), id.epoch(), id.owner());
         Ok(Self {
             id: id.owner(),
             incarnation: id.incarnation(),
@@ -1736,20 +1744,20 @@ impl Owner {
             limits: None,
             route_revision: None,
             routes,
-            route_index: routing::RouteIndex::new(config.filter_key),
+            route_index: routing::RouteIndex::new(config.filter_key, entries(config.max_routes)),
             route_by_key: BTreeMap::new(),
             sessions,
-            session_by_id: FlatMap::new(),
+            session_by_id: SegmentedMap::with_limit(max_sessions),
             session_by_client: BTreeMap::new(),
-            session_by_conn: FlatMap::new(),
+            session_by_conn: SegmentedMap::with_limit(max_sessions),
             rebound: None,
             slots,
-            slot_by_key: FlatMap::new(),
-            slot_by_op: ScopedSeqMap::with_scope((id.incarnation(), id.epoch(), id.owner())),
-            slot_by_deadline: SeqMap::new(),
-            slot_by_effect: ScopedSeqMap::with_scope((id.epoch(), id.owner())),
-            slots_by_session: FlatMap::new(),
-            slots_by_closing: FlatMap::new(),
+            slot_by_key: SegmentedMap::with_limit(max_exchanges),
+            slot_by_op: ScopedSeqMap::with_scope(operations, max_exchanges),
+            slot_by_deadline: SeqMap::with_limit(max_exchanges),
+            slot_by_effect: ScopedSeqMap::with_scope((id.epoch(), id.owner()), max_exchanges),
+            slots_by_session: SegmentedMap::with_limit(max_sessions),
+            slots_by_closing: SegmentedMap::with_limit(max_exchanges),
             work: alloc::boxed::Box::new(crate::work::Unobserved),
             held_answers: 0,
             unanswered_slots: 0,
@@ -1768,7 +1776,7 @@ impl Owner {
             leases,
             finished,
             finished_by_op: (config.retained_operations.get() > 256)
-                .then(|| ScopedSeqMap::with_scope((id.incarnation(), id.epoch(), id.owner()))),
+                .then(|| ScopedSeqMap::with_scope(operations, entries(config.retained_operations))),
             closed,
             closed_set: BTreeSet::new(),
             resolution_delay: config.resolution_delay,
@@ -1790,24 +1798,16 @@ impl Owner {
             lifecycle_enabled: false,
             inline_claim_enabled: false,
             delegated_deliveries: false,
-            delegated_inline_by_op: ScopedSeqMap::with_scope((
-                id.incarnation(),
-                id.epoch(),
-                id.owner(),
-            )),
-            delegated_inline_by_session: FlatMap::new(),
-            delegated_inline_unknown: FlatSet::new(),
-            scan_fences: FlatSet::new(),
+            delegated_inline_by_op: ScopedSeqMap::with_scope(operations, max_exchanges),
+            delegated_inline_by_session: SegmentedMap::with_limit(max_sessions),
+            delegated_inline_unknown: SegmentedSet::with_limit(max_exchanges),
+            scan_fences: SegmentedSet::with_limit(max_sessions),
             last_delegated_committed: None,
             last_delegated_rejected: None,
             last_delegated_qos0: None,
             last_finished_delivery: None,
-            non_inline_targets_by_op: ScopedSeqMap::with_scope((
-                id.incarnation(),
-                id.epoch(),
-                id.owner(),
-            )),
-            queue: queue_bound::QueueBound::default(),
+            non_inline_targets_by_op: ScopedSeqMap::with_scope(operations, max_exchanges),
+            queue: queue_bound::QueueBound::new(max_sessions, max_exchanges),
             message_now: None,
             release_continuation: None,
             release_continuations_started: false,
@@ -4122,11 +4122,11 @@ impl Owner {
         let length = u64::try_from(payload.len()).unwrap_or(u64::MAX);
         let fits = |len: usize, max: u32| u32::try_from(len).is_ok_and(|len| len <= max);
         let mut selected = routing::Selection::empty();
-        match self.route_index.select_into(
+        match self.route_index.select_client_into(
             self.routes.as_slice(),
             self.sessions.as_slice(),
             &self.session_by_id,
-            source.id,
+            Some(source.client_id.as_slice()),
             topic.as_slice(),
             qos,
             limits.max_targets,

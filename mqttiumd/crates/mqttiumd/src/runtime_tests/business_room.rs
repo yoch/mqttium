@@ -746,15 +746,27 @@ fn sharded_a_resumed_session_awaiting_pubcomps_still_receives_a_fresh_publicatio
     );
 }
 
-/// The binding table at its bound (`OWNER_DELIVERY_ROWS`): an open
-/// addressed table kept at most half full, of one optional entry per slot.
-/// What it costs when every delivery row of the owner is bound, resize
-/// transients excluded (the old and the new slots live together while it
-/// grows).
+/// The binding table at its bound (`OWNER_DELIVERY_ROWS`), filled with the
+/// bindings of 256 connections, each at its window: a segmented table of one
+/// optional entry per slot. What it costs when every delivery row of the
+/// owner is bound, resize transients excluded (the old and the new slots of
+/// a segment live together while it grows).
 #[test]
 fn the_binding_table_at_its_bound() {
+    let window = usize::from(mqttiumd_core::owner::MAX_OUTGOING_WINDOW);
+    let mut table = SegmentedMap::with_limit(OWNER_DELIVERY_ROWS);
+    for row in 0..OWNER_DELIVERY_ROWS {
+        let peer = (row / window) as u64 + 1;
+        let connection = ConnectionKey {
+            session: SessionId::new(peer),
+            generation: ConnectionGeneration::new(peer),
+        };
+        let packet = OutboundPacketId::new((row % window) as u16 + 1).unwrap();
+        assert!(table.insert((connection, packet), ()).is_none());
+    }
+    assert_eq!(table.len(), OWNER_DELIVERY_ROWS);
     let slot = std::mem::size_of::<Option<((ConnectionKey, OutboundPacketId), PubackTarget)>>();
-    let slots = (2 * OWNER_DELIVERY_ROWS).next_power_of_two();
+    let slots = table.slots();
     let bytes = slot * slots;
     println!(
         "binding table: {OWNER_DELIVERY_ROWS} bindings, {slots} slots of {slot} bytes, {bytes} bytes"

@@ -107,8 +107,8 @@ sources, each with its own facts:
   past instant. A queued token completes its obligation only when a pass
   consumes it (enqueue and consumption are separate).
 - Connection deadlines (`PeerDeadlines`). The obligation (`due`) and the
-  heap entry (`timers`) are separate facts: activity slides the deadline
-  later and leaves the entry earlier (`PeerSlideLater`). A pass pops every
+  index entry (`timers`) are separate facts: activity slides the deadline
+  later and leaves the entry earlier (`PeerSlideLater`). A pass takes every
   entry at or before its clock, with no budget
   (`PeerDeadlines::take_due`), and revalidates it: dropped when no longer
   owed, pushed back at the deadline when that is later, else fired. The
@@ -420,7 +420,7 @@ python ../tools/formal/run_tlc.py --models-dir models/ready-deadline
 | `TimerArm` (MDeadlineWait) | an accepted `Effect::ArmDeadline` into `Runtime::timers` (`runtime/sink.rs`), or one that moves it earlier; before a pass, or by a step of `drain_inputs` after its due scan | none: owed |
 | `TimerCancel` (MDeadlineWait) | the owner no longer owes the deadline; its token stays and is ignored when it fires | none: owed |
 | `PeerArm` (MDeadlineWait) | a connection deadline armed when its check first holds (`PeerDeadlines::arm`, `PeerDeadlines::push`) | none: owed |
-| `PeerSlideLater` (MDeadlineWait) | a packet heard or a credit returned moves the deadline later; the heap entry stays | `a_deferred_keep_alive_is_judged_again_at_a_bounded_rate` (a deferral read later) |
+| `PeerSlideLater` (MDeadlineWait) | a packet heard or a credit returned moves the deadline later; the index entry stays | `a_deferred_keep_alive_is_judged_again_at_a_bounded_rate` (a deferral read later) |
 | `PeerCancel` (MDeadlineWait) | the connection no longer owes the kind; the entry is dropped when popped (`PeerDeadlines::take_due`) | none: owed |
 | `ScalarArm` (MDeadlineWait) | `Runtime::reconcile_page_done` sets the reload's `retry_at` (`Runtime::reload_due`); `Runtime::write_queue_dropped` sets `QueueDroppedJournal::due` | `a_deferred_reload_page_left_out_of_the_wait_is_caught`, `a_dropped_copies_record_left_out_of_the_wait_is_caught` (an omission) |
 | `RemoteArm` (MDeadlineWait) | not in the product: another thread publishes an obligation (or an earlier one), then `Wake::wake` | none: no implementation |

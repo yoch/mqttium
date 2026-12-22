@@ -17,7 +17,7 @@ use mqttiumd_contract::effects::{
     CloseReason, Effect, EffectSink, FrameProgress, Input, OwnedEffect, OwnerAuthority,
     RecoveredFact, SubmitBlock, SubmitResult,
 };
-use mqttiumd_contract::flat_map::{FlatMap, FlatSet, ScopedSeqMap};
+use mqttiumd_contract::flat_map::{ScopedSeqMap, SegmentedMap, SegmentedSet};
 #[cfg(test)]
 use mqttiumd_contract::ids::DeadlineToken;
 use mqttiumd_contract::ids::{
@@ -657,14 +657,23 @@ pub struct Config {
 pub(crate) const QUEUE_DROPPED_INTERVAL: Duration = Duration::from_secs(10);
 
 /// See `Runtime::journal_queue_dropped`.
-#[derive(Default)]
 pub(crate) struct QueueDroppedJournal {
     taken: Vec<(SessionId, u64)>,
     /// Per session: when its last record was written, and the skips since.
-    pending: FlatMap<SessionId, (Option<Instant>, u64)>,
+    pending: SegmentedMap<SessionId, (Option<Instant>, u64)>,
     /// When the earliest pending count is due (`Self::due_recomputed`),
     /// written with `pending`: a bound of the coordinator's wait.
     due: wait_bound::OwedInstant<{ wait_bound::DeadlineSource::QueueDropped as u8 }>,
+}
+
+impl Default for QueueDroppedJournal {
+    fn default() -> Self {
+        Self {
+            taken: Vec::new(),
+            pending: SegmentedMap::with_limit(crate::writer::SESSIONS),
+            due: wait_bound::OwedInstant::NONE,
+        }
+    }
 }
 
 impl QueueDroppedJournal {
@@ -865,6 +874,9 @@ struct Peer {
     /// The last visit that found the connection active, in nanoseconds
     /// since `Runtime::started`.
     active_ns: u64,
+    /// The instant of the entry of each kind `armed`, in nanoseconds since
+    /// `Runtime::started`.
+    held: [u64; PeerDeadline::ALL.len()],
     /// The listener that accepted the connection.
     listener: ListenerId,
     /// The address the connection came from (the per-source bound of
@@ -1547,18 +1559,14 @@ struct AppliedSessionChange {
     change: SessionChange,
 }
 /// Dense slab storage for live `Peer` records indexed by a compact
-/// `FlatMap<ConnectionGeneration, u32>`, so empty hash slots cost 16 B instead
+/// `SegmentedMap<ConnectionGeneration, u32>`, so empty hash slots cost 16 B instead
 /// of `size_of::<Peer>()`.
 #[derive(Default)]
 struct PeerTable {
     entries: Vec<Option<(ConnectionGeneration, Peer)>>,
     free: Vec<u32>,
-    index: FlatMap<ConnectionGeneration, u32>,
+    index: SegmentedMap<ConnectionGeneration, u32>,
     len: usize,
-    /// The entries the connections removed may still have in the deadline
-    /// index (`peer_deadlines::PeerDeadlines`): one per kind each had armed
-    /// when removed, less those dropped since.
-    dead_entries: usize,
 }
 
 impl PeerTable {
@@ -1566,9 +1574,8 @@ impl PeerTable {
         Self {
             entries: Vec::new(),
             free: Vec::new(),
-            index: FlatMap::new(),
+            index: SegmentedMap::with_limit(crate::writer::SESSIONS),
             len: 0,
-            dead_entries: 0,
         }
     }
 
@@ -1639,7 +1646,6 @@ impl PeerTable {
         let slot = self.index.remove(key)?;
         let (_, removed) = self.entries[slot as usize].take()?;
         self.len -= 1;
-        self.dead_entries += removed.armed.count_ones() as usize;
         if self.len == 0 {
             self.entries.clear();
             self.free.clear();
@@ -1703,14 +1709,14 @@ impl std::ops::IndexMut<&ConnectionGeneration> for PeerTable {
 #[derive(Default)]
 struct PendingPeers {
     listed: Vec<ConnectionGeneration>,
-    places: FlatMap<ConnectionGeneration, u32>,
+    places: SegmentedMap<ConnectionGeneration, u32>,
 }
 
 impl PendingPeers {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             listed: Vec::new(),
-            places: FlatMap::new(),
+            places: SegmentedMap::with_limit(crate::writer::SESSIONS),
         }
     }
 
@@ -1893,7 +1899,7 @@ struct Runtime<'a> {
     _authority: OwnerAuthority,
     shards: Option<crate::delivery_shard::ShardPool>,
     shard_notices: Vec<crate::delivery_shard::ShardToCoord>,
-    pending_suback_notify: FlatSet<SessionId>,
+    pending_suback_notify: SegmentedSet<SessionId>,
     incarnation: StoreIncarnation,
     epoch: RunEpoch,
     writer: StoreHandle<'a>,
@@ -1907,7 +1913,7 @@ struct Runtime<'a> {
     retiring: Retiring,
     sessions: BTreeMap<SharedBytes, Session>,
     session_ids: BTreeSet<SessionId>,
-    session_revisions: FlatMap<SessionId, Revision>,
+    session_revisions: SegmentedMap<SessionId, Revision>,
     session_requests: SessionRequests,
     will_connects: BTreeMap<ConnectionGeneration, PendingWillConnect>,
     /// The CONNECTs of `will_connects` whose last Will check answered that
@@ -1919,7 +1925,7 @@ struct Runtime<'a> {
     /// The incumbent generation of each session, from the commit of its
     /// open to the retirement of its closing record or the commit of a
     /// successor's open: an unbind does not clear it.
-    incumbents: FlatMap<SessionId, ConnectionGeneration>,
+    incumbents: SegmentedMap<SessionId, ConnectionGeneration>,
     will_reads: Option<EffectId>,
     /// The answers the writer's business lane owes outside the queues of
     /// inputs, kept where they change: the store requests in flight, the
@@ -1971,7 +1977,7 @@ struct Runtime<'a> {
     terminal_inputs: Lane,
     terminal_effects: ScopedSeqMap<EffectId, u32>,
     deferred_inputs: VecDeque<Input>,
-    deferred_by_conn: FlatMap<ConnectionGeneration, usize>,
+    deferred_by_conn: SegmentedMap<ConnectionGeneration, usize>,
     /// The places of the ordinary lane a business packet leaves free
     /// (`business_waits`): the profile's control reserve, or every place
     /// while a policy reload has not swapped, so that no business packet
@@ -2159,8 +2165,8 @@ struct Runtime<'a> {
     /// The sessions whose work turn found no place in the ordinary lane,
     /// oldest first.
     pending_work: Turns,
-    queued_work_sessions: FlatSet<SessionId>,
-    cached_bindings: FlatMap<SessionId, ConnectionGeneration>,
+    queued_work_sessions: SegmentedSet<SessionId>,
+    cached_bindings: SegmentedMap<SessionId, ConnectionGeneration>,
     bindings_dirty: bool,
     /// The sessions whose binding may differ from the one cached: those
     /// the owner bound or unbound (`learn_rebound`) and those that entered
@@ -2202,7 +2208,7 @@ struct Runtime<'a> {
     deferred_ack_used: bool,
     retained_output: crate::retained_output::RetainedOutput,
     frames: ScopedSeqMap<EffectId, PendingFrame>,
-    outgoing_bindings: FlatMap<(ConnectionKey, OutboundPacketId), PubackTarget>,
+    outgoing_bindings: SegmentedMap<(ConnectionKey, OutboundPacketId), PubackTarget>,
     puback_observation: u64,
     #[cfg(feature = "test-hooks")]
     copied_puback: Option<CopiedPuback>,
@@ -3871,6 +3877,8 @@ impl Runtime<'_> {
             *count > 0 || last.is_some_and(|at| now.duration_since(at) < QUEUE_DROPPED_INTERVAL)
         });
         journal.due.set(journal.due_recomputed());
+        // In the order of the sessions, whatever that of the table.
+        due.sort_unstable();
         for (session, count) in due {
             let client = self.client_of_session(session);
             self.events
@@ -4752,15 +4760,17 @@ impl Runtime<'_> {
     /// an entry of another kind), and an entry at or before `now` that the
     /// pass revalidated only for a deadline of its connection and kind that
     /// is due (a genuinely idle broker does not wait zero; an entry that
-    /// fell due after the pass is a lower bound the next pass pops). The one-shot kinds are observed apart
-    /// from the flags the index keeps: the grace from its entry
-    /// (`PeerCold::grace_entered`), the wire progress from the
-    /// publication's window (past its deadline, a publication the window
-    /// would take waits for room, not for the index).
+    /// fell due after the pass is a lower bound the next pass meets). It
+    /// holds no entry but those the connections have armed. The one-shot
+    /// kinds are observed apart from the flags the index keeps: the grace
+    /// from its entry (`PeerCold::grace_entered`), the wire progress from
+    /// the publication's window (past its deadline, a publication the
+    /// window would take waits for room, not for the index).
     #[cfg(test)]
     pub(super) fn check_peer_deadlines(&self, now: Instant) {
+        self.peer_deadlines.check_held(&self.peers);
         let mut indexed: BTreeMap<(ConnectionGeneration, PeerDeadline), Instant> = BTreeMap::new();
-        for (at, generation, kind) in self.peer_deadlines.entries() {
+        for (at, generation, kind) in self.peer_deadlines.entries(self.started) {
             let earliest = indexed.entry((generation, kind)).or_insert(at);
             *earliest = (*earliest).min(at);
         }
@@ -5158,6 +5168,7 @@ impl Runtime<'_> {
                 deadline_due: false,
                 read_deferred: ReadDeferral::NONE,
                 active_ns: now_ns,
+                held: [0; PeerDeadline::ALL.len()],
                 listener,
                 source,
                 auth: security::PeerAuth::Anonymous,
@@ -5314,8 +5325,9 @@ impl Runtime<'_> {
     /// behind one of them.
     fn business_waits(&self, generation: ConnectionGeneration) -> bool {
         self.ordinary_room() < self.business_reserve
-            || self.deferred_by_conn.get(&generation).copied().unwrap_or(0)
-                >= crate::receiving::MAXIMUM
+            || (!self.deferred_by_conn.is_empty()
+                && self.deferred_by_conn.get(&generation).copied().unwrap_or(0)
+                    >= crate::receiving::MAXIMUM)
     }
 
     /// Whether a packet of this connection that its broker answers with a
@@ -6838,6 +6850,7 @@ impl Runtime<'_> {
             });
         }
         if let Some(peer) = self.peers.remove(&generation) {
+            self.peer_deadlines.forget(generation, &peer, self.started);
             self.pending_peers.remove(&generation);
             self.auth.forget(generation);
             let (capacity_wait, close_observed_at, disconnect_expiry, will_disconnect) =
@@ -8222,7 +8235,9 @@ impl Runtime<'_> {
                         if facts.is_receipt_collected {
                             self.receipt_pressure_blocked = false;
                         }
-                        if let Some(peer) = facts.business.and_then(|key| self.peers.get_mut(&key))
+                        if self.capacity_waiters != 0
+                            && let Some(peer) =
+                                facts.business.and_then(|key| self.peers.get_mut(&key))
                             && let Some(cold) = peer.cold.as_mut()
                             && cold.capacity_wait.take().is_some()
                         {
@@ -15372,7 +15387,7 @@ struct Sink<'a, 'b> {
     work_reads: &'a mut ScopedSeqMap<EffectId, SessionId>,
     /// `Runtime::writer_pending`, kept as the sink submits requests.
     writer_pending: &'a mut usize,
-    bindings: &'a FlatMap<SessionId, ConnectionGeneration>,
+    bindings: &'a SegmentedMap<SessionId, ConnectionGeneration>,
     #[cfg(feature = "test-hooks")]
     work_cache: &'a BTreeMap<DeliveryId, WorkItem>,
     #[cfg(feature = "test-hooks")]
@@ -15383,7 +15398,7 @@ struct Sink<'a, 'b> {
     releasing_qos0: bool,
     timers: &'a mut timers::Timers,
     inputs: &'a mut Ordered,
-    queued_work_sessions: &'a mut FlatSet<SessionId>,
+    queued_work_sessions: &'a mut SegmentedSet<SessionId>,
     /// The work notifications that wait for an ordinary place
     /// (`Runtime::queue_work`): a CONNACK's, when the lane has none.
     pending_work: &'a mut Turns,
@@ -15391,7 +15406,7 @@ struct Sink<'a, 'b> {
     terminal_effects: &'a mut ScopedSeqMap<EffectId, u32>,
     ordinary_reserved: usize,
     frames: &'a mut ScopedSeqMap<EffectId, PendingFrame>,
-    outgoing_bindings: &'a mut FlatMap<(ConnectionKey, OutboundPacketId), PubackTarget>,
+    outgoing_bindings: &'a mut SegmentedMap<(ConnectionKey, OutboundPacketId), PubackTarget>,
     shards_active: bool,
     shard_attach_ready: &'a mut Vec<ConnectionKey>,
     shard_suback_ready: &'a mut Vec<SessionId>,
@@ -15786,9 +15801,7 @@ mod timers;
 pub(crate) mod turns;
 mod wait_bound;
 use lane::{Closes, Lane, Ordered, Park, Releases};
-#[cfg(any(test, feature = "test-hooks"))]
-use peer_deadlines::PeerDeadline;
-use peer_deadlines::PeerDeadlines;
+use peer_deadlines::{PeerDeadline, PeerDeadlines};
 use retiring::Retiring;
 use session_deadlines::{CHECKPOINT_LATE, CHECKPOINT_PERIOD, SessionDeadlines};
 use session_requests::SessionRequests;

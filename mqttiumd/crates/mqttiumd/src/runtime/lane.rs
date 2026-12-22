@@ -25,7 +25,7 @@
 
 use super::{Failure, Input, closing_generation};
 use mqttiumd_contract::capacity::CapacityNeed;
-use mqttiumd_contract::flat_map::FlatSet;
+use mqttiumd_contract::flat_map::SegmentedSet;
 use mqttiumd_contract::ids::ConnectionGeneration;
 use std::collections::VecDeque;
 use std::ops::Deref;
@@ -161,10 +161,18 @@ impl std::fmt::Debug for Lane {
 /// The lane of the transports' closes, at most one of a connection, which
 /// says in one look-up whether that of a connection waits, however many
 /// do.
-#[derive(Default)]
 pub(super) struct Closes {
     lane: Lane,
-    of: FlatSet<ConnectionGeneration>,
+    of: SegmentedSet<ConnectionGeneration>,
+}
+
+impl Default for Closes {
+    fn default() -> Self {
+        Self {
+            lane: Lane::default(),
+            of: SegmentedSet::with_limit(crate::writer::SESSIONS),
+        }
+    }
 }
 
 impl Closes {
@@ -215,7 +223,7 @@ impl Closes {
     #[cfg(test)]
     pub(super) fn retain(&mut self, keep: impl FnMut(&Input) -> bool) {
         self.lane.retain(keep);
-        self.of = FlatSet::new();
+        self.of = SegmentedSet::with_limit(crate::writer::SESSIONS);
         for generation in self.lane.iter().filter_map(closing_generation) {
             self.of.insert(generation);
         }

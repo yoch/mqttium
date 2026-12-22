@@ -3,16 +3,25 @@
 //! wait with it.
 
 use super::SessionId;
-use mqttiumd_contract::flat_map::FlatMap;
+use mqttiumd_contract::flat_map::SegmentedMap;
 use std::collections::BTreeMap;
 
-#[derive(Default)]
 pub(crate) struct Turns {
     /// The sessions that wait, by the place each took.
     order: BTreeMap<u64, SessionId>,
     /// The place of each session that waits.
-    places: FlatMap<SessionId, u64>,
+    places: SegmentedMap<SessionId, u64>,
     next: u64,
+}
+
+impl Default for Turns {
+    fn default() -> Self {
+        Self {
+            order: BTreeMap::new(),
+            places: SegmentedMap::with_limit(crate::writer::SESSIONS),
+            next: 0,
+        }
+    }
 }
 
 impl Turns {
