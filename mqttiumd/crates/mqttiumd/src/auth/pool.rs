@@ -393,10 +393,10 @@ pub struct ResultSender {
 /// A lane of `capacity` verdicts that wakes `wake` on each one. A worker
 /// waits while the lane is full, so no verdict is lost. `MAX_DEPTH +
 /// WORKERS` holds what a stalled coordinator finds (a full queue and a
-/// check per worker), but the coordinator reads the lane only while a
-/// CONNECT waits for its check: verdicts of connections that went stay on
-/// it until then, and a pass takes CONNECTs while the workers hash, so a
-/// worker can wait until the next pass reads the lane. The coordinator's
+/// check per worker), but the coordinator reads the lane once a pass, and a
+/// pass takes CONNECTs while the workers hash, so a worker can wait until
+/// the next pass reads the lane (`AuthState::lane_due`; each verdict sent
+/// signals that pass). The coordinator's
 /// end is dropped before the pool stops (`AuthState`'s `Drop`), so that a
 /// waiting worker ends.
 #[must_use]

@@ -245,6 +245,8 @@ pub struct AuthState {
     pool: Option<(Pool<PasswordFile>, ResultLane)>,
     sources: SourceCounts,
     waiting: HashMap<ConnectionGeneration, Waiting>,
+    /// A verdict may be on the lane (`lane_due`).
+    lane_due: bool,
     /// The decisions of finished checks, read by `connect_authorize`.
     decided: HashMap<ConnectionGeneration, Decision>,
     /// The cost of one PBKDF2 iteration, measured once by one hash.
@@ -268,6 +270,7 @@ impl AuthState {
             pool: None,
             sources: SourceCounts::default(),
             waiting: HashMap::new(),
+            lane_due: false,
             decided: HashMap::new(),
             per_iteration: Duration::ZERO,
             deadline,
@@ -401,23 +404,36 @@ impl AuthState {
             cancel: crate::sync::Arc::clone(&waiting.cancel),
         })
         // `Full` or `Stopped`: the CONNECT is answered busy.
-        .map_err(|_| ())
+        .map_err(|_| ())?;
+        self.lane_due = true;
+        Ok(())
     }
 
-    /// Reads the verdicts that came back.
-    ///
-    /// # Errors
-    /// Every worker has gone.
-    /// Whether a CONNECT waits for a verdict: without one, `settle` has
-    /// nothing to give (a verdict whose connection has gone is discarded),
-    /// and the turn does not call it. A verdict left in the lane meanwhile
-    /// is read, and discarded, by the next `settle`.
+    /// Whether a CONNECT waits for a verdict.
     #[inline]
     #[must_use]
     pub fn has_waiting(&self) -> bool {
         !self.waiting.is_empty()
     }
 
+    /// Whether a turn must read the lane (`settle`): a check was queued
+    /// since the last read, or was still pending at it. The connection of
+    /// that check may have gone since: its verdict decides nothing, but it
+    /// holds a place on the lane, and a lane full of such verdicts would
+    /// hold every worker, with no signal owed, while the next CONNECT waits.
+    /// Once a read left nothing pending, only a check past its last look at
+    /// its cancel flag can still send, one per worker: the lane never fills
+    /// with them.
+    #[inline]
+    #[must_use]
+    pub fn lane_due(&self) -> bool {
+        self.lane_due
+    }
+
+    /// Reads the verdicts that came back.
+    ///
+    /// # Errors
+    /// Every worker has gone.
     pub fn settle(&mut self) -> Result<Vec<Settled>, WorkersGone> {
         let mut settled = Vec::new();
         let Some((_, lane)) = &self.pool else {
@@ -462,6 +478,7 @@ impl AuthState {
                 decision,
             ));
         }
+        self.lane_due = !self.waiting.is_empty();
         Ok(settled)
     }
 

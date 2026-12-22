@@ -2642,8 +2642,9 @@ impl Runtime<'_> {
         if self.shards.is_some() {
             self.drain_shard_notices()?;
         }
-        // Without a password check waiting, no verdict can serve a CONNECT.
-        if self.auth.has_waiting() {
+        // No password check queued since the lane was last read: nothing is
+        // on it that would serve a CONNECT, or fill it.
+        if self.auth.lane_due() {
             self.drain_auth_results()?;
         }
         self.reload_if_asked()?;
