@@ -172,6 +172,65 @@ fn a_fenced_consumption_without_receipt_room_is_not_known() {
     assert_eq!(reopened.snapshot().unwrap(), before);
 }
 
+/// Retained replays the policy narrowed, one command after the other then
+/// in one group, and the process ends: recovery, which does not know the
+/// policy, serves what was served. The references have room for that and
+/// no more: a replay that also served the hidden value would be refused,
+/// and its subscription with it.
+#[test]
+fn the_log_replays_the_retained_replays_a_policy_narrowed() {
+    use mqttiumd_lab::store::retained_conformance::{hiding_policy, limits, narrowed_replays};
+    let mut world = World::with_limits(&VolatileStore::create, limits());
+    let commands = narrowed_replays(&mut world);
+    let mut bounded = limits();
+    let mut world = World::with_limits(&VolatileStore::create, limits());
+    world.store.set_access_policy(hiding_policy());
+    bounded.references = commands
+        .iter()
+        .map(|command| {
+            assert!(world.store.apply(command).committed_now());
+            world.store.snapshot().unwrap().accounts.references
+        })
+        .max()
+        .unwrap();
+    let mut world = World::with_limits(&VolatileStore::create, bounded);
+    narrowed_replays(&mut world);
+    let expected = world.store.snapshot().unwrap();
+    let directory = Directory::new();
+    for together in [false, true] {
+        let path = directory.database();
+        let mut store = World::with_limits(
+            &|incarnation, limits| {
+                LogStore::open_or_create(&path, incarnation, limits, None, false).unwrap()
+            },
+            bounded,
+        )
+        .store;
+        store.set_access_policy(hiding_policy());
+        let replies = if together {
+            store
+                .apply_group(&commands.iter().collect::<Vec<_>>())
+                .unwrap()
+        } else {
+            commands
+                .iter()
+                .map(|command| store.apply(command))
+                .collect()
+        };
+        assert!(replies.iter().all(|reply| reply.committed_now()));
+        assert_eq!(store.snapshot().unwrap(), expected, "together: {together}");
+        drop(store);
+        let reopened =
+            LogStore::open_or_create(&path, StoreIncarnation::new(999), bounded, None, true)
+                .unwrap();
+        assert_eq!(
+            reopened.snapshot().unwrap(),
+            expected,
+            "together: {together}"
+        );
+    }
+}
+
 /// The rows of this schema, and a purge, replayed from the log after a
 /// reopen without a checkpoint: the same state as before.
 #[test]
