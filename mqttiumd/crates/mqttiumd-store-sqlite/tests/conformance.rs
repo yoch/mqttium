@@ -169,6 +169,11 @@ fn recovery_reads_bounded_pages_of_durable_facts() {
 }
 
 #[test]
+fn a_new_first_page_ends_the_read_before_it() {
+    conformance::a_new_first_page_ends_the_read_before_it(&sqlite);
+}
+
+#[test]
 fn administration_refusals_change_nothing() {
     conformance::administration_refusals_change_nothing(&sqlite);
 }

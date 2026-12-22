@@ -220,6 +220,11 @@ fn log_passes_full_store_conformance_suite() {
 }
 
 #[test]
+fn a_new_first_page_ends_the_read_before_it() {
+    conformance::a_new_first_page_ends_the_read_before_it(&TempLogStore::create);
+}
+
+#[test]
 fn log_passes_full_retained_conformance_suite() {
     retained_conformance::all(&TempLogStore::create);
 }

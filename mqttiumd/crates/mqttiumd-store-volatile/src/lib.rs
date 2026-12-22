@@ -395,6 +395,9 @@ pub struct VolatileStore {
     pub(crate) purging: bool,
     /// The recovery under way, between two of its pages.
     pub(crate) recovery: std::cell::RefCell<Option<read::RecoveryRows>>,
+    /// The number of the current recovery read, 0 before the first
+    /// (`RecoveryCursor`); never part of durable state.
+    pub(crate) recovery_read: core::cell::Cell<u64>,
 }
 
 /// The access policy of the retained replay: allow-all until one is set.
@@ -765,6 +768,7 @@ impl VolatileStore {
             access: ReplayAccess::default(),
             purging: false,
             recovery: std::cell::RefCell::default(),
+            recovery_read: core::cell::Cell::new(0),
         }
     }
 
@@ -1070,6 +1074,7 @@ impl VolatileStore {
             access: ReplayAccess::default(),
             purging: false,
             recovery: std::cell::RefCell::default(),
+            recovery_read: core::cell::Cell::new(0),
         };
         if !dup_active_client
             && !dup_retained_pub

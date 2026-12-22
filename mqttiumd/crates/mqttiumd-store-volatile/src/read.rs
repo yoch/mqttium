@@ -902,12 +902,18 @@ pub(crate) fn recover_page(
         )
         .map_err(refused)?;
     let revision = store.revision;
-    let start = match cursor {
-        Some(cursor) if cursor.revision() != revision => {
+    let current = store.recovery_read.get();
+    let (read, start) = match cursor {
+        Some(cursor) if cursor.revision() != revision || cursor.read() != current => {
             return Err(RecoveryRefused::FrontierMoved);
         }
-        Some(cursor) => cursor.position(),
-        None => 0,
+        Some(cursor) => (current, cursor.position()),
+        None => (
+            current
+                .checked_add(1)
+                .ok_or_else(|| refused(ReadError::LimitExceeded))?,
+            0,
+        ),
     };
     // A recovery that starts reads the state again, whatever was held.
     let held = store
@@ -931,10 +937,11 @@ pub(crate) fn recover_page(
     let mut meter = ReadMeter::new(budget);
     rows.serve(store, start..end, &mut meter, &mut facts)
         .map_err(refused)?;
-    let next = (end < total).then(|| RecoveryCursor::new(revision, end));
+    let next = (end < total).then(|| RecoveryCursor::new(read, revision, end));
     if next.is_some() {
         store.recovery.replace(Some(rows));
     }
+    store.recovery_read.set(read);
     Ok(RecoveryPage { facts, next })
 }
 
@@ -1208,4 +1215,30 @@ pub(crate) fn build_snapshot(
         inbound: store.inbound.clone(),
         outbound,
     })
+}
+
+#[cfg(test)]
+mod recovery_read_tests {
+    use mqttiumd_contract::ids::StoreIncarnation;
+    use mqttiumd_store_api::DurableStore;
+
+    use super::*;
+
+    /// The last read number is used, and none after it: a first page is
+    /// then refused, and the current read goes on.
+    #[test]
+    fn an_exhausted_read_number_refuses_a_new_read() {
+        let store = VolatileStore::create(
+            StoreIncarnation::new(7),
+            mqttiumd_lab::store::conformance::fixture_limits(),
+        );
+        store.recovery_read.set(u64::MAX - 1);
+        let last = store.recover(None, 1).expect("the last read");
+        assert_eq!(last.next.map(RecoveryCursor::read), Some(u64::MAX));
+        assert_eq!(
+            store.recover(None, 1),
+            Err(RecoveryRefused::Read(ReadError::LimitExceeded))
+        );
+        store.recover(last.next, 1).expect("the read goes on");
+    }
 }

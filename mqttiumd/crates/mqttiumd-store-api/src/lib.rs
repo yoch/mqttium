@@ -907,20 +907,43 @@ pub struct Resolved {
     pub fenced_now: bool,
 }
 
-/// A position in the recovery inventory of one state revision.
+/// A position in the recovery inventory of one read of one store access.
+///
+/// A page asked without a cursor is a first page; answered, it begins a new
+/// read and ends the one before it. The cursors of a read are bound to that
+/// read and to the state it began in. A store continues only its current
+/// read, in that state: any other cursor is refused with
+/// `RecoveryRefused::FrontierMoved`, and the inventory is read again from
+/// the start. A refused page, first or not, begins and ends nothing.
+///
+/// Reads are numbered per access, from 1 since it was opened: a cursor means
+/// nothing to another access, or to the same store opened again. The number
+/// never wraps: once it is exhausted a first page is refused with
+/// `ReadError::LimitExceeded`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RecoveryCursor {
+    read: u64,
     revision: u64,
     position: usize,
 }
 
 impl RecoveryCursor {
-    /// The position `position` of the inventory read at state revision
-    /// `revision`. Built by a store for its next page; a cursor is only
-    /// ever handed back to the store that issued it.
+    /// The position `position` of the inventory that read number `read`
+    /// reads at state revision `revision`. Built by a store for its next
+    /// page; a cursor is only ever handed back to the store that issued it.
     #[must_use]
-    pub const fn new(revision: u64, position: usize) -> Self {
-        Self { revision, position }
+    pub const fn new(read: u64, revision: u64, position: usize) -> Self {
+        Self {
+            read,
+            revision,
+            position,
+        }
+    }
+
+    /// The number of the read the cursor continues.
+    #[must_use]
+    pub const fn read(self) -> u64 {
+        self.read
     }
 
     /// The state revision the inventory was read at.
@@ -945,8 +968,9 @@ pub struct RecoveryPage {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RecoveryRefused {
-    /// The state changed since the cursor was issued: the inventory is
-    /// not coherent any more and is read again from the start.
+    /// The state changed since the cursor was issued, or another read began
+    /// since (`RecoveryCursor`): the pages would not make one coherent
+    /// inventory, which is read again from the start.
     FrontierMoved,
     /// A page of zero facts makes no progress.
     EmptyPage,
@@ -1053,7 +1077,8 @@ pub trait DurableStore {
     fn admin(&mut self, command: AdminCommand) -> Result<AdminDone, AdminRefused>;
 
     /// Reads one bounded page of the recovery inventory, from durable
-    /// state only.
+    /// state only: the first page of a new read without a cursor, the next
+    /// one of the current read with its cursor (`RecoveryCursor`).
     fn recover(
         &self,
         cursor: Option<RecoveryCursor>,
