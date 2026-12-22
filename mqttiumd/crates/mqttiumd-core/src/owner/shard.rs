@@ -28,7 +28,7 @@ use crate::contract::ids::{
 use crate::contract::message_expiry::MessageExpiry;
 use crate::contract::packet::{Qos, SharedBytes};
 use crate::contract::properties::PublishProperties;
-use crate::contract::pubsub::{DeliveryClaim, Qos0DropReason, Qos0Origin, WorkCursor};
+use crate::contract::pubsub::{DeliveryClaim, Qos0DropReason, Qos0Origin};
 use crate::contract::session::SessionExpiry;
 use crate::contract::step::{CoreFault, Exhaustion, StepOutcome, TurnGrant};
 
@@ -739,7 +739,9 @@ impl Owner {
             await_pubcomp: false,
         };
         let mut delivery = Delivery::metadata(
-            WorkCursor::unordered(claim.delivery),
+            self.pubsub
+                .deliveries
+                .claim_place(claim.target, claim.delivery),
             claim.target,
             claim.target_revision,
             claim.qos,
@@ -776,15 +778,6 @@ impl Owner {
                     let _ = self.outbox.release(key);
                 }
                 return ShardStepOutcome::Fatal(fault);
-            }
-            if self
-                .pubsub
-                .connection(claim.generation)
-                .is_some_and(|i| self.pubsub.connections.as_slice()[i].caught_up)
-            {
-                self.pubsub
-                    .connections
-                    .advance_known_through(claim.generation, WorkCursor::unordered(claim.delivery));
             }
             self.counters = draft.counters;
             self.revision = next_revision;

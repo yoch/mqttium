@@ -4321,7 +4321,7 @@ impl Owner {
             index: u32::from(plan.target_index),
         };
         let mut d = Delivery::metadata(
-            WorkCursor::unordered(delivery_id),
+            self.pubsub.deliveries.claim_place(plan.target, delivery_id),
             plan.target,
             plan.target_revision,
             plan.qos,
@@ -4351,18 +4351,7 @@ impl Owner {
         d.topic = Some(topic);
         d.payload = Some(payload);
         d.properties = properties;
-        self.pubsub.deliveries.push(d)?;
-        if self.inline_claim_enabled
-            && self
-                .pubsub
-                .connection(plan.generation)
-                .is_some_and(|i| self.pubsub.connections.as_slice()[i].caught_up)
-        {
-            self.pubsub
-                .connections
-                .advance_known_through(plan.generation, WorkCursor::unordered(delivery_id));
-        }
-        Ok(())
+        self.pubsub.deliveries.push(d)
     }
 
     /// Fast O(1) check whether `session` definitely has no ready outbound work

@@ -452,3 +452,40 @@ fn a_claim_without_answer_holds_the_rows_after_it() {
     order.extend(sent_of_all_work(&mut owner));
     assert_eq!(order, [delivery_of(&claim), later.delivery]);
 }
+
+/// The answer of a claim made with its admission carries no revision: the
+/// claim takes its place after every row the session holds, and is sent
+/// again there. It says nothing of what the store holds below it: the next
+/// read begins where the last page ended.
+#[test]
+fn a_claim_goes_after_every_row_held() {
+    let mut owner = claimable(world());
+    owner.mark_session_dirty(TARGET, true);
+    let (read, _) = scan(&mut owner);
+    let first = at(7, stored(9));
+    let _ = page(&mut owner, read, &[item(first)], None);
+    assert_eq!(sent_of_all_work(&mut owner), [first.delivery]);
+
+    let (effect, claim) = publish(&mut owner, 1);
+    assert!(is_claimed(&claim));
+    let claimed = delivery_of(&claim);
+    let row = owner.pubsub.delivery(claimed).unwrap();
+    assert_eq!(
+        owner.pubsub.deliveries.row(row).cursor(),
+        at(7, claimed),
+        "the greatest order held, and its own identity"
+    );
+    assert_eq!(
+        owner.pubsub.connections.known_through_of(CONNECTION),
+        Some(first),
+        "a claim moves no read"
+    );
+    assert_eq!(sent(&admitted(&mut owner, effect, &claim)), [claimed]);
+
+    resume(&mut owner, ConnectionGeneration::new(12));
+    assert_eq!(
+        sent_of_all_work(&mut owner),
+        [first.delivery, claimed],
+        "sent again in the same order"
+    );
+}

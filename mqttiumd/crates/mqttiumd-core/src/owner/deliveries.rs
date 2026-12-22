@@ -915,6 +915,21 @@ impl Deliveries {
         }
     }
 
+    /// The place of the delivery `id` to `session`, claimed with its
+    /// admission: the answer of the store does not carry the revision of
+    /// its commit. After every row the session holds, and in the order of
+    /// the identities among such claims, which is that of their commits: a
+    /// claim is made only while the session owes no read and has no stored
+    /// publication open.
+    pub(super) fn claim_place(&self, session: SessionId, id: DeliveryId) -> WorkCursor {
+        WorkCursor {
+            order_rev: self
+                .session(session)
+                .map_or(NO_ORDER_REV, |sd| sd.max_order_rev),
+            delivery: id,
+        }
+    }
+
     pub(super) fn push(&mut self, delivery: Delivery) -> Result<(), CoreFault> {
         let index = self
             .rows
