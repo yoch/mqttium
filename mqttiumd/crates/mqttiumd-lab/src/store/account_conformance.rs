@@ -1041,6 +1041,29 @@ fn fill<S: DurableStore>(w: &mut World<S>, target: SessionId, first: u64) -> u64
     unreachable!()
 }
 
+/// A client is sent the queue of its session `target` and acknowledges it, by
+/// commands from the sequence `first` on; the sequence after the last.
+fn empty<S: DurableStore>(w: &mut World<S>, target: SessionId, first: u64) -> u64 {
+    let state = w.store.snapshot().unwrap();
+    let queue: Vec<DeliveryId> = state
+        .obligations
+        .iter()
+        .filter(|(_, record)| record.target == target)
+        .map(|(delivery, _)| *delivery)
+        .collect();
+    assert!(queue.len() > 2);
+    let mut sequence = first;
+    for (delivery, packet) in queue.into_iter().zip(1..) {
+        let claim = claim_of(w, sequence, delivery, target, packet);
+        assert!(w.store.apply(&claim).committed_now());
+        let claimed = w.store.snapshot().unwrap().outbound[&delivery];
+        let finish = finish_of(operation_id(w.epoch, sequence + 1), delivery, &claimed);
+        assert!(w.store.apply(&finish).committed_now());
+        sequence += 2;
+    }
+    sequence
+}
+
 /// What a message of `fill` is, as a Will.
 #[must_use]
 pub fn a_will() -> WillSpec {
@@ -1084,31 +1107,17 @@ pub fn a_full_store_takes_the_client_that_empties_it<S: DurableStore>(
         let back = w.store.apply(&connect(&w, sequence, Some(guard)));
         assert!(back.committed_now(), "{back:?}");
         let guard = opened(back.reply(), w.epoch, sequence);
-        let state = w.store.snapshot().unwrap();
-        let queue: Vec<DeliveryId> = state
-            .obligations
-            .iter()
-            .filter(|(_, record)| record.target == guard.session)
-            .map(|(delivery, _)| *delivery)
-            .collect();
-        assert!(queue.len() > 2);
-        for (delivery, packet) in queue.into_iter().zip(1..) {
-            sequence += 2;
-            let claim = claim_of(&w, sequence - 1, delivery, guard.session, packet);
-            assert!(w.store.apply(&claim).committed_now());
-            let claimed = w.store.snapshot().unwrap().outbound[&delivery];
-            let finish = finish_of(operation_id(w.epoch, sequence), delivery, &claimed);
-            assert!(w.store.apply(&finish).committed_now());
-        }
-        assert!(fill(&mut w, guard.session, sequence + 1) > sequence + 3);
+        sequence = empty(&mut w, guard.session, sequence + 1);
+        assert!(fill(&mut w, guard.session, sequence) > sequence + 2);
     }
 }
 
 /// Clients of a full store connect with a Will and vanish, one after the
 /// other. Each Will becomes a message in the place it had. When the messages
 /// have taken the places of the Wills too, no client connects with one: the
-/// store never passes its limits. The next run opens it under the same ones,
-/// and only what the messages leave is taken again.
+/// store never passes its limits. The next run opens it under the same ones.
+/// The client whose queue fills the store is taken without a Will, and empties
+/// it: there is room again, for Wills and for messages.
 fn wills_never_pass<S: DurableStore>(
     make: &dyn Fn(StoreIncarnation, Limits) -> S,
     reopen: Reopen<'_, S>,
@@ -1156,15 +1165,26 @@ fn wills_never_pass<S: DurableStore>(
     assert_eq!(after.payloads, before.payloads);
     w.epoch = open(&mut w.store);
     assert!(is_full(&w.store.apply(&connect(w.epoch, sequence + 1))));
-    let deleted = w
-        .store
-        .admin(AdminCommand::DeleteSession { session: target });
-    assert!(deleted.is_ok(), "{deleted:?}");
-    let connected = w.store.apply(&connect(w.epoch, sequence + 2));
+    let client = after.sessions[&target].client_id.as_slice();
+    let absent = SessionGuard {
+        session: target,
+        opened_by: None,
+    };
+    let back = open_command(
+        w.epoch,
+        sequence + 2,
+        client,
+        None,
+        Some(absent),
+        false,
+        None,
+    );
+    let back = w.store.apply(&back);
+    assert!(back.committed_now(), "{back:?}");
+    sequence = empty(&mut w, target, sequence + 3);
+    let connected = w.store.apply(&connect(w.epoch, sequence));
     assert!(connected.committed_now(), "{connected:?}");
-    w.route_revision = w.store.snapshot().unwrap().route_revision;
-    let next = w.c;
-    assert!(fill(&mut w, next, sequence + 3) > sequence + 4);
+    assert!(fill(&mut w, target, sequence + 1) > sequence + 2);
     let state = w.store.snapshot().unwrap();
     assert_eq!(accounts_match_what_is_held(&state), Ok(()));
 }
