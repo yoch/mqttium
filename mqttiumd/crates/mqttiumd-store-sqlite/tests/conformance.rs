@@ -8,9 +8,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use mqttiumd_contract::capacity::ReceiptSlots;
 use mqttiumd_contract::ids::StoreIncarnation;
 use mqttiumd_contract::opening::OpeningOutcome;
+use mqttiumd_contract::outcome::StoreReply;
 use mqttiumd_lab::store::durable::{DurableStore, Limits, ReadError, RecoveryRefused};
+use mqttiumd_lab::store::ownership_conformance::open_command;
 use mqttiumd_lab::store::{bounds_conformance, conformance};
 use mqttiumd_store_api::progress::Progress;
 use mqttiumd_store_sqlite::{SqliteStore, acquire_writer_lock, save_state_atomic};
@@ -151,17 +154,29 @@ fn the_last_opening_receipt_is_read_back() {
     );
 }
 
-/// The opening of a file is counted from its first statement, the check of
-/// its pages included, and the statements that follow it are not. A stop
+/// The opening of a file is counted from the check of its pages to the
+/// reading of its rows, and the statements that follow it are not. A stop
 /// ends it at the first step.
 #[test]
 fn the_opening_of_a_file_counts_its_steps() {
     let path = fresh_path();
-    drop(bounds_conformance::a_store_of_every_account(
-        &|incarnation, limits| {
-            SqliteStore::create(&path, incarnation, limits).expect("a new store")
-        },
-    ));
+    let limits = Limits {
+        receipt_slots: ReceiptSlots::new(1_024),
+        ..conformance::fixture_limits()
+    };
+    let mut world = conformance::World::with_limits(
+        &|incarnation, limits| SqliteStore::create(&path, incarnation, limits).expect("a store"),
+        limits,
+    );
+    // Enough rows that reading them takes a step, each the receipt of an open.
+    for sequence in 1..=200 {
+        let open = open_command(world.epoch, sequence, b"client", None, None, true, None);
+        assert!(matches!(
+            world.store.apply(&open).reply(),
+            StoreReply::Outcome(_)
+        ));
+    }
+    drop(world);
     let opening = Progress::default();
     opening.watch(|| {
         let mut store = SqliteStore::open(&path).expect("the file opens");

@@ -2909,20 +2909,20 @@ fn connect(path: &Path) -> Result<Connection, OpenError> {
     Ok(conn)
 }
 
-/// SQLite counts a step each time it ran this many of its own, or that
-/// `quick_check` read as many pages of a tree. A page of `payloads` leads to
-/// some six payloads read whole: the longest read between two steps is 24 MiB.
-const STATEMENT_STEPS: std::ffi::c_int = 4;
+/// The pages of a tree `quick_check` reads between two steps. One of
+/// `payloads` leads to some six payloads, read whole: 24 MiB at most.
+const CHECKED_PAGES: std::ffi::c_int = 4;
 
-/// While the work of this thread is watched, every statement of `conn` counts
-/// in it, and the one under way ends when the work must stop
-/// (`mqttiumd_store_api::progress`).
-fn count_steps(conn: &mut Connection) -> rusqlite::Result<()> {
+/// The instructions of SQLite a statement runs between two steps. A row takes
+/// four at least: 25 payloads at most, 25 MiB.
+const STATEMENT_STEPS: std::ffi::c_int = 100;
+
+/// While the work of this thread is watched, the statements of `conn` count a
+/// step every `every` instructions of SQLite, and the one under way ends when
+/// the work must stop (`mqttiumd_store_api::progress`).
+fn count_steps(conn: &mut Connection, every: std::ffi::c_int) -> rusqlite::Result<()> {
     if mqttiumd_store_api::progress::watched() {
-        conn.progress_handler(
-            STATEMENT_STEPS,
-            Some(|| !mqttiumd_store_api::progress::advance()),
-        )?;
+        conn.progress_handler(every, Some(|| !mqttiumd_store_api::progress::advance()))?;
     }
     Ok(())
 }
@@ -3447,7 +3447,7 @@ impl SqliteStore {
     // Parameters drop in reverse order on an early error: close/checkpoint
     // SQLite before releasing the lease, as the fields of a live store do.
     fn verified(lock: WriterLease, mut conn: Connection, expected: i64) -> Result<Self, OpenError> {
-        count_steps(&mut conn)?;
+        count_steps(&mut conn, CHECKED_PAGES)?;
         // Every statement of the store stays compiled: the default cache
         // of the binding is smaller than the set a single command uses.
         conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
@@ -3455,6 +3455,7 @@ impl SqliteStore {
         // Before an epoch is opened: every page of the file is checked,
         // not only those opening reads.
         let report = quick_check(&conn)?;
+        count_steps(&mut conn, STATEMENT_STEPS)?;
         if report != ["ok"] {
             return Err(OpenError::Integrity(report.join("\n")));
         }
