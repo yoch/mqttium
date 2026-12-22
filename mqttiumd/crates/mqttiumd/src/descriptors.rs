@@ -3,8 +3,8 @@
 //!
 //! A service commonly starts with a soft limit of 1,024 descriptors, fewer
 //! than the default `max_connections`. The start raises the soft limit to
-//! what the run needs, as far as the hard limit allows. Where that is not
-//! enough, the run serves the connections there is room for: the
+//! the hard limit before it opens anything. Where that is not enough, the
+//! run serves the connections there is room for: the
 //! descriptors reserved here stay out of the clients' reach, so that the
 //! store, the journal, a reload and the stop still open their files with
 //! every connection taken.
@@ -44,24 +44,30 @@ fn room(limit: rlim_t, reserved: usize, connections: usize) -> usize {
         .clamp(1, connections.max(1))
 }
 
-/// Raises the process's soft limit to what `connections` need with `polls`
-/// polls and `listeners` listening sockets, as far as the hard limit
-/// allows: the connections there is room for, and why they are fewer when
-/// they are.
-pub(crate) fn fit(connections: usize, polls: usize, listeners: usize) -> (usize, Option<String>) {
+/// Raises the process's soft limit to its hard limit: the limit in force,
+/// none known where the system does not tell it.
+pub(crate) fn raise() -> rlim_t {
+    let Ok((soft, hard)) = getrlimit(Resource::RLIMIT_NOFILE) else {
+        return rlim_t::MAX;
+    };
+    if soft < hard && setrlimit(Resource::RLIMIT_NOFILE, hard, hard).is_ok() {
+        hard
+    } else {
+        soft
+    }
+}
+
+/// The connections of the `connections` configured that `limit` leaves room
+/// for with `polls` polls and `listeners` listening sockets, and why they
+/// are fewer when they are.
+pub(crate) fn fit(
+    limit: rlim_t,
+    connections: usize,
+    polls: usize,
+    listeners: usize,
+) -> (usize, Option<String>) {
     let reserved = reserved(polls, listeners);
     let needed = connections.saturating_add(reserved);
-    let Ok((soft, hard)) = getrlimit(Resource::RLIMIT_NOFILE) else {
-        return (connections, None);
-    };
-    let wanted = rlim_t::try_from(needed).unwrap_or(rlim_t::MAX);
-    let mut limit = soft;
-    if soft < wanted {
-        let raised = wanted.min(hard);
-        if setrlimit(Resource::RLIMIT_NOFILE, raised, hard).is_ok() {
-            limit = raised;
-        }
-    }
     let room = room(limit, reserved, connections);
     let warning = (room < connections).then(|| {
         format!(

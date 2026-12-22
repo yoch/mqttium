@@ -561,7 +561,8 @@ fn reconcile_at_startup(runtime: &mut Runtime<'_>, cancel: &AtomicBool) -> Resul
 }
 
 pub fn run(config: Config) -> Result<(), Failure> {
-    // The privilege drop comes first: before any thread (the signal waiter
+    let descriptors = crate::descriptors::raise();
+    // The privilege drop comes next: before any thread (the signal waiter
     // below) and before anything is opened. The `pid_file` is written once
     // the listeners are bound and lives as long as the run.
     let mut pid_file = prepare_process(&config)?;
@@ -674,11 +675,11 @@ pub fn run(config: Config) -> Result<(), Failure> {
             return Err(failure);
         }
     };
-    // The connections of the run are those its descriptors leave room for:
-    // the limit is raised first, as far as it can be.
+    // The connections of the run are those its descriptors leave room for.
     let sockets = endpoints.iter().map(|e| e.bind.addresses.len()).sum();
+    let polls = crate::net::polls();
     let (connections, scarce) =
-        crate::descriptors::fit(limits.connections, crate::net::polls(), sockets);
+        crate::descriptors::fit(descriptors, limits.connections, polls, sockets);
     if let Some(warning) = scarce {
         crate::console::err(format_args!("mqttiumd: warning: {warning}"));
         events

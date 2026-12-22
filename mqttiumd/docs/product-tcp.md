@@ -500,8 +500,8 @@ in the single-owner mode), and 7 for each listening socket (a listener
 without an address has two, IPv4 and IPv6). The default `max_connections` on
 one address needs 4,096 + 32 + 2 + 7 = 4,137 descriptors. A service commonly
 starts with a soft limit of 1,024 and a hard limit of 524,288: the start
-raises the soft limit to what the run needs, and nothing has to be set. A
-hard limit below it does not refuse the start: the broker serves the
+raises the soft limit to the hard limit, and nothing has to be set. A hard
+limit below the need does not refuse the start: the broker serves the
 connections there is room for, refuses the next ones as above, and says so
 on standard error and in the journal (`startup_warning`, with both numbers;
 `max_connections` of the `ready` event is the number served). Raise the hard

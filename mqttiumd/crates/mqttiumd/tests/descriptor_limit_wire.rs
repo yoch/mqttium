@@ -238,9 +238,9 @@ fn connect_when_room(addr: SocketAddr, id: &str) -> TcpStream {
     }
 }
 
-/// A soft limit of 20 descriptors and a hard limit that leaves room for
-/// every connection: the soft one is raised, nothing is said, and more
-/// clients than the soft limit had room for are served.
+/// A soft limit of 8 descriptors, fewer than the start opens, and a hard
+/// limit that leaves room for every connection: the soft one is raised,
+/// nothing is said, and the clients are served.
 #[test]
 fn a_low_soft_limit_is_raised_for_the_configured_connections() {
     let dir = temp_dir("soft");
@@ -254,7 +254,7 @@ fn a_low_soft_limit_is_raised_for_the_configured_connections() {
     {
         return;
     }
-    let broker = Broker::start(&dir, "ulimit -S -n 20", "persistence false\n");
+    let broker = Broker::start(&dir, "ulimit -S -n 8", "persistence false\n");
     assert!(
         broker.soft_limit() >= CONFIGURED + 20,
         "{}",
