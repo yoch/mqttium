@@ -11,6 +11,8 @@
 //! `conformance-guard: <name>` names what must hold before a claim is
 //! graded, `conformance-assert: <name>` the claim's own observation.
 #![cfg(all(target_os = "linux", feature = "test-hooks"))]
+#[path = "support/journal.rs"]
+mod journal;
 
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -94,7 +96,9 @@ impl Broker {
         let deadline = Instant::now() + Duration::from_secs(5);
         let wanted = format!("\"point\":\"{point}\"");
         while Instant::now() < deadline {
-            let events = std::fs::read_to_string(self.dir.join("events.jsonl")).unwrap_or_default();
+            // Complete records only: the operation of one still being
+            // written would be cut short.
+            let events = journal::journal_file_text(self.dir.join("events.jsonl"));
             let hit = events
                 .lines()
                 .filter(|line| line.contains("barrier_hit") && line.contains(&wanted))
