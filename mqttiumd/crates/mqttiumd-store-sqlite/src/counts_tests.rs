@@ -453,13 +453,16 @@ fn an_operation_counts_no_stored_row() {
              WHERE id>unhex(printf('%016x',1<<40));"
         ));
         let session = bench.world.b;
+        // The opening of the store may count with the same statements.
+        let opened = bench.counting();
         let first = bench.open(b"new-0", None, false);
         assert!(bench.world.store.apply(&first).committed_now());
         let first = bench.update(session, &[("t/1", true)]);
         assert!(bench.world.store.apply(&first).committed_now());
         let counted = bench.counting();
-        for ([runs, steps], _) in counted.into_iter().zip([SESSIONS, ROUTES]) {
-            assert_eq!(runs, 1, "the first operation counts once");
+        for ([runs, steps], [runs_before, steps_before]) in counted.into_iter().zip(opened) {
+            assert_eq!(runs - runs_before, 1, "the first operation counts once");
+            let steps = steps - steps_before;
             assert!(steps > i32::try_from(stored).expect("small"), "{steps}");
         }
 
