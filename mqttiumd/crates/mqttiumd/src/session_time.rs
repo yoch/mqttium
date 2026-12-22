@@ -470,9 +470,18 @@ mod tests {
         let second = clock.read().unwrap();
         assert_eq!(first.domain, second.domain);
         assert!(second.tick >= first.tick);
-        assert_eq!(
-            clock.origin_is_recognized(),
-            clock.origin_status() == "boottime_origin_recognized"
-        );
+    }
+
+    /// Where the kernel has time namespaces, the evidence of the origin is
+    /// there. The thread of a test is not the first of its process.
+    #[test]
+    fn the_origin_of_this_machine_is_recognized() {
+        if !std::path::Path::new("/proc/self/timens_offsets").exists() {
+            eprintln!("no time namespaces in this kernel");
+            return;
+        }
+        let clock = SystemClock::new().unwrap();
+        assert_eq!(clock.origin_status(), "boottime_origin_recognized");
+        assert_eq!(clock.domain, SystemClock::new().unwrap().domain);
     }
 }
