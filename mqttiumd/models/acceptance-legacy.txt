@@ -16,7 +16,6 @@ m1/M1Answers
 m1/M1a
 m1/M1aAccept
 m1/M1b
-message-expiry/MMessageExpiry
 pi-reuse/MPacketReuse
 reactor-wake/MLaneOwed
 reactor-wake/MReactorWake
