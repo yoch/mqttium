@@ -23,8 +23,9 @@
 //! one of them, so an untried input is never hidden by the removal of a
 //! refused one, and an input removed is never counted again.
 
-use super::{Failure, Input};
+use super::{Failure, Input, closing_generation};
 use mqttiumd_contract::capacity::CapacityNeed;
+use mqttiumd_contract::flat_map::FlatSet;
 use mqttiumd_contract::ids::ConnectionGeneration;
 use std::collections::VecDeque;
 use std::ops::Deref;
@@ -154,6 +155,85 @@ impl From<VecDeque<Input>> for Lane {
 impl std::fmt::Debug for Lane {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.queue.fmt(f)
+    }
+}
+
+/// The lane of the transports' closes, at most one of a connection, which
+/// says in one look-up whether that of a connection waits, however many
+/// do.
+#[derive(Default)]
+pub(super) struct Closes {
+    lane: Lane,
+    of: FlatSet<ConnectionGeneration>,
+}
+
+impl Closes {
+    /// Whether the close of `generation` waits.
+    #[inline]
+    pub(super) fn holds(&self, generation: ConnectionGeneration) -> bool {
+        self.of.contains(&generation)
+    }
+
+    /// `Lane::push_back`.
+    pub(super) fn push_back(&mut self, input: Input) {
+        if let Some(generation) = closing_generation(&input) {
+            self.of.insert(generation);
+        }
+        self.lane.push_back(input);
+    }
+
+    /// `Lane::refuse_back`.
+    pub(super) fn refuse_back(&mut self, input: Input) {
+        if let Some(generation) = closing_generation(&input) {
+            self.of.insert(generation);
+        }
+        self.lane.refuse_back(input);
+    }
+
+    /// `Lane::pop_front`.
+    pub(super) fn pop_front(&mut self) -> Option<Input> {
+        let input = self.lane.pop_front()?;
+        if let Some(generation) = closing_generation(&input) {
+            self.of.remove(&generation);
+        }
+        Some(input)
+    }
+
+    /// `Lane::forget_refusals`.
+    #[inline]
+    pub(super) fn forget_refusals(&mut self) {
+        self.lane.forget_refusals();
+    }
+
+    /// `Lane::clear`.
+    pub(super) fn clear(&mut self) {
+        self.lane.clear();
+        self.of.clear();
+    }
+
+    /// `Lane::retain`. Tests.
+    #[cfg(test)]
+    pub(super) fn retain(&mut self, keep: impl FnMut(&Input) -> bool) {
+        self.lane.retain(keep);
+        self.of = FlatSet::new();
+        for generation in self.lane.iter().filter_map(closing_generation) {
+            self.of.insert(generation);
+        }
+    }
+}
+
+impl Deref for Closes {
+    type Target = Lane;
+
+    #[inline]
+    fn deref(&self) -> &Lane {
+        &self.lane
+    }
+}
+
+impl std::fmt::Debug for Closes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.lane.fmt(f)
     }
 }
 
@@ -667,5 +747,42 @@ mod tests {
                 .map(|(i, _)| i)
                 .eq([input(4), input(3)].iter())
         );
+    }
+
+    /// Whatever comes in, is refused, leaves or is dropped, the look-up of
+    /// a connection's close answers what a scan of the lane does.
+    #[test]
+    fn the_lane_of_closes_holds_what_a_scan_finds() {
+        let close = |n: u64| Input::ConnectionClosed {
+            connection: ConnectionGeneration::new(n),
+        };
+        let mut closes = Closes::default();
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..5_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let n = state >> 32 & 15;
+            let waits = closes.holds(ConnectionGeneration::new(n));
+            match state % 7 {
+                0..=2 if !waits => closes.push_back(close(n)),
+                3 | 4 => {
+                    if let Some(input) = closes.pop_front()
+                        && state >> 40 & 1 == 0
+                    {
+                        closes.refuse_back(input);
+                    }
+                }
+                5 if state >> 40 & 15 == 0 => closes.clear(),
+                _ => {}
+            }
+            for n in 0..16 {
+                assert_eq!(
+                    closes.holds(ConnectionGeneration::new(n)),
+                    closes.iter().any(|input| *input == close(n)),
+                    "connection {n} in {closes:?}"
+                );
+            }
+        }
     }
 }

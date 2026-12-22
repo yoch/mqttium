@@ -824,7 +824,7 @@ fn a_connack_takes_no_ordinary_place(mode: Mode) {
         );
         // The notification waits for a place, with the others.
         assert!(
-            runtime.pending_work_set.contains(&session) && runtime.pending_work.contains(&session),
+            runtime.pending_work.contains(&session),
             "{mode:?}: the CONNACK's notification is not waiting; {}",
             runtime.rest_report()
         );

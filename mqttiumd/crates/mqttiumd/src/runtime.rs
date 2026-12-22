@@ -415,6 +415,9 @@ thread_local! {
     /// The places the end of this thread's passes walked to find the
     /// connections whose deadlines it arms (`Runtime::settle_peer_deadlines`).
     pub(crate) static SETTLE_WALKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The rows of the coordinator's tables this thread visited for the
+    /// connections and the sessions that end (`note_end_visited`).
+    pub(crate) static END_VISITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Whether the coordinator of this thread skips a message-expiry sweep
     /// its store reports empty, as the product does: set only by the tests
     /// of that decision. Other tests keep every sweep.
@@ -425,6 +428,16 @@ thread_local! {
     /// decision. Other tests flush it at once.
     static THROTTLES_MAINTENANCE_IN_TESTS: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+}
+
+/// `rows` of a table are visited because a connection or a session ends:
+/// tests count them, the product does nothing.
+#[inline(always)]
+fn note_end_visited(rows: usize) {
+    #[cfg(test)]
+    END_VISITED.with(|visited| visited.set(visited.get() + rows as u64));
+    #[cfg(not(test))]
+    let _ = rows;
 }
 
 /// Whether receipt maintenance waits for a tick after the last flush
@@ -1953,7 +1966,7 @@ struct Runtime<'a> {
     /// The closes of transports that need no store work
     /// (`Input::ConnectionClosed`), first in first out: the lifecycle
     /// closes wait in `lifecycle`. Both take places of the closing bound.
-    closing_inputs: Lane,
+    closing_inputs: Closes,
     terminal_inputs: Lane,
     terminal_effects: ScopedSeqMap<EffectId, u32>,
     deferred_inputs: VecDeque<Input>,
@@ -2141,13 +2154,19 @@ struct Runtime<'a> {
     /// The sessions whose read of stored work the core selected while no
     /// page permit was free, each once, oldest first: one is offered its
     /// work again for each permit returned (`Runtime::wake_page_waiters`).
-    page_waiters: VecDeque<SessionId>,
-    page_waiting: FlatSet<SessionId>,
-    pending_work: VecDeque<SessionId>,
-    pending_work_set: BTreeSet<SessionId>,
+    page_waiters: Turns,
+    /// The sessions whose work turn found no place in the ordinary lane,
+    /// oldest first.
+    pending_work: Turns,
     queued_work_sessions: FlatSet<SessionId>,
     cached_bindings: FlatMap<SessionId, ConnectionGeneration>,
     bindings_dirty: bool,
+    /// The sessions whose binding may differ from the one cached: those
+    /// the owner bound or unbound (`learn_rebound`) and those that entered
+    /// or left the cache, since the bindings were last refreshed.
+    rebound: Vec<SessionId>,
+    /// The buffer of `learn_rebound`, empty between two calls.
+    scratch_rebound: Vec<ConnectionKey>,
     stale_frames_dirty: bool,
     timers_dirty: bool,
     receipt_pressure_blocked: bool,
@@ -2475,7 +2494,7 @@ impl Runtime<'_> {
         if !self.expiry_timers.is_empty() {
             let now = self.session_now()?;
             let mut budget = SESSION_EXPIRY_PER_TURN;
-            while let Some(session) = self.session_deadlines.due(now, &self.expiry_timers) {
+            while let Some(session) = self.session_deadlines.due(now) {
                 if budget == 0 {
                     // The next pass queues it: nothing else would.
                     self.session_scan_left = true;
@@ -4717,6 +4736,7 @@ impl Runtime<'_> {
             first, earliest,
             "the index's earliest deadline {first:?} is not the scan's {earliest:?}"
         );
+        self.session_deadlines.check_owed(&self.expiry_timers);
         self.session_deadlines
             .check_boot_arm(&*self.clock, self.clock_anchor);
     }
@@ -5185,6 +5205,7 @@ impl Runtime<'_> {
                 }
                 if let Some(timer) = self.expiry_timers.get_mut(&guard.session) {
                     timer.queued = true;
+                    self.session_deadlines.forget(guard.session, timer);
                 }
                 self.queue_expiry(input);
             }
@@ -5222,7 +5243,8 @@ impl Runtime<'_> {
             // lifecycle queue, under one bound.
             let lifecycle = !matches!(input, Input::ConnectionClosed { .. });
             if (lifecycle && self.lifecycle.holds(&input))
-                || (!lifecycle && self.closing_inputs.iter().any(|queued| queued == &input))
+                || (!lifecycle
+                    && closing_generation(&input).is_some_and(|g| self.closing_inputs.holds(g)))
             {
                 return Ok(());
             }
@@ -5543,39 +5565,6 @@ impl Runtime<'_> {
         Ok(self.pop_ordinary_input())
     }
 
-    /// Removes the deferred packets `keep` refuses. A removal of the head
-    /// exposes the packets behind it, which may have waited only for their
-    /// turn: a retry they were granted stopped at the head. They are tried
-    /// again from the oldest, as after any release, whatever the head
-    /// waited for. Each is tried once; the first still refused keeps its
-    /// place, stops the retries and waits for its own release.
-    fn retain_deferred(&mut self, mut keep: impl FnMut(&Input) -> bool) {
-        let counts = &mut self.deferred_by_conn;
-        let routes = &mut self.deferred_route_packets;
-        let mut head = true;
-        let mut head_removed = false;
-        self.deferred_inputs.retain(|input| {
-            let kept = keep(input);
-            head_removed |= head && !kept;
-            head = false;
-            if !kept && Self::is_route_packet(input) {
-                *routes -= 1;
-            }
-            if !kept
-                && let Some(conn) = deferral_connection(input)
-                && let Some(count) = counts.get_mut(&conn)
-            {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    counts.remove(&conn);
-                }
-            }
-            kept
-        });
-        if head_removed {
-            self.deferred_retries = self.deferred_inputs.len();
-        }
-    }
     /// Advances a SUBSCRIBE or UNSUBSCRIBE served as several requests of
     /// the core: gives the core the next unit request once the previous one
     /// is answered, then sends the one acknowledgement of the whole. What
@@ -5937,10 +5926,7 @@ impl Runtime<'_> {
         // `input` is it).
         let lifecycle_close = !matches!(input, Input::ConnectionClosed { .. });
         (!closing.opening
-            && !self
-                .closing_inputs
-                .iter()
-                .any(|queued| closing_generation(queued) == Some(generation))
+            && !self.closing_inputs.holds(generation)
             && (lifecycle_close || !self.lifecycle.has_close_of(generation)))
         .then_some(generation)
     }
@@ -5980,12 +5966,7 @@ impl Runtime<'_> {
             if let Some(closing) = self.closing_generations.get_mut(&generation) {
                 closing.opening = false;
             }
-            if !self
-                .closing_inputs
-                .iter()
-                .any(|queued| closing_generation(queued) == Some(generation))
-                && !self.lifecycle.has_close_of(generation)
-            {
+            if !self.closing_inputs.holds(generation) && !self.lifecycle.has_close_of(generation) {
                 self.retire_closing(generation);
             }
         }
@@ -6849,6 +6830,12 @@ impl Runtime<'_> {
             }
         }
         let origin = self.origin();
+        if let Some(session) = self.peers.get(&generation).and_then(|peer| peer.session) {
+            self.drop_outgoing_bindings(ConnectionKey {
+                session,
+                generation,
+            });
+        }
         if let Some(peer) = self.peers.remove(&generation) {
             self.pending_peers.remove(&generation);
             self.auth.forget(generation);
@@ -6999,8 +6986,6 @@ impl Runtime<'_> {
             // ordinary lane, the rest discarded (`seal_inputs`).
             self.seal_inputs(generation, &mut closing);
             self.closing_generations.insert(generation, closing);
-            self.outgoing_bindings
-                .retain(|(connection, _), _| connection.generation != generation);
             peer.io.close();
             self.retiring.retire(peer.listener, peer.io);
             crate::events::lifecycle::connection_closed(
@@ -7265,7 +7250,7 @@ impl Runtime<'_> {
                 self.bindings_dirty = true;
                 self.reload_session_opened(session);
                 if let Some(old) = retired {
-                    self.retire_session(old)?;
+                    self.retire_session(old, &client_id)?;
                 }
                 if self.sessions.len() >= crate::writer::SESSIONS
                     && !self.sessions.contains_key(client_id.as_slice())
@@ -7286,8 +7271,10 @@ impl Runtime<'_> {
                 ) {
                     self.session_ids.remove(&replaced.id);
                     self.session_revisions.remove(&replaced.id);
+                    self.rebound.push(replaced.id);
                 }
                 self.session_ids.insert(session);
+                self.rebound.push(session);
                 self.session_revisions.insert(session, revision);
                 let origin = self.origin();
                 if let Some(generation) = connection {
@@ -7374,7 +7361,7 @@ impl Runtime<'_> {
                 .map_err(event_failure)?;
                 self.rearm_ready_work(session, true);
             }
-            SessionChange::Closed { session, .. } => self.retire_session(session)?,
+            SessionChange::Closed { session, .. } => self.retire_session(session, &client_id)?,
             SessionChange::Detached {
                 session,
                 expiry,
@@ -7382,8 +7369,8 @@ impl Runtime<'_> {
             } => {
                 let value = self
                     .sessions
-                    .values_mut()
-                    .find(|s| s.id == session)
+                    .get_mut(client_id.as_slice())
+                    .filter(|s| s.id == session)
                     .ok_or_else(|| Failure::plain("detached_session_missing"))?;
                 value.expiry = expiry;
                 value.detached = Some(Box::new(detached));
@@ -7444,12 +7431,17 @@ impl Runtime<'_> {
             return Ok(());
         }
         let owner = self.owner.session_status();
-        let ready = self
-            .inputs
-            .iter()
-            .chain(self.deferred_inputs.iter())
-            .filter(|input| matches!(input, Input::WorkAvailable { .. }))
-            .count();
+        // One flag per work turn, those refused and set aside included:
+        // the record counts the turns of the lane.
+        let turn = |input: &Input| matches!(input, Input::WorkAvailable { .. });
+        let aside = self.inputs.aside().iter().filter(|(i, _)| turn(i)).count();
+        let ready = self.queued_work_sessions.len().saturating_sub(aside);
+        #[cfg(test)]
+        assert!(
+            KEEP_WORK_FLAG_AFTER_POP.with(std::cell::Cell::get)
+                || ready == self.inputs.iter().filter(|input| turn(input)).count(),
+            "a work turn and its flag disagree"
+        );
         let values = [
             self.sessions.len(),
             owner.sessions,
@@ -7519,10 +7511,11 @@ impl Runtime<'_> {
     /// Holds the expiry timer of a detached session and its deadline.
     fn arm_expiry(&mut self, session: SessionId, timer: ExpiryTimer) {
         let due = timer.detached.deadline;
-        self.expiry_timers.insert(session, timer);
+        if let Some(replaced) = self.expiry_timers.insert(session, timer) {
+            self.session_deadlines.forget(session, &replaced);
+        }
         if let Some(due) = due {
-            self.session_deadlines
-                .arm(session, due, &self.expiry_timers);
+            self.session_deadlines.arm(session, due);
         }
     }
 
@@ -7531,37 +7524,63 @@ impl Runtime<'_> {
     /// one left would be stale, and expiries of one session would
     /// accumulate.
     fn forget_expiry(&mut self, session: SessionId) {
-        if self.expiry_timers.remove(&session).is_some() {
-            self.session_deadlines.prune(&self.expiry_timers);
+        if let Some(timer) = self.expiry_timers.remove(&session) {
+            self.session_deadlines.forget(session, &timer);
         }
         self.lifecycle.cancel_expiries(session);
     }
 
-    fn retire_session(&mut self, retired: SessionId) -> Result<(), Failure> {
+    /// The session `retired` of `client_id` has ended: what the caches and
+    /// the queues hold of it goes, at the cost of what it holds.
+    fn retire_session(
+        &mut self,
+        retired: SessionId,
+        client_id: &SharedBytes,
+    ) -> Result<(), Failure> {
         self.bindings_dirty = true;
         self.forget_expiry(retired);
         self.session_cardinality_dirty = true;
-        self.sessions.retain(|_, cached| cached.id != retired);
+        if self
+            .sessions
+            .get(client_id.as_slice())
+            .is_some_and(|cached| cached.id == retired)
+        {
+            self.sessions.remove(client_id.as_slice());
+        }
+        #[cfg(test)]
+        assert!(
+            self.sessions.values().all(|cached| cached.id != retired),
+            "the session ended is cached under another ClientID than its change's"
+        );
         self.session_ids.remove(&retired);
+        self.rebound.push(retired);
         self.session_revisions.remove(&retired);
         self.pending_suback_notify.remove(&retired);
         if let Some(shards) = self.shards.as_mut() {
             shards.retire_session(retired);
         }
-        if self.pending_work_set.remove(&retired) {
-            self.pending_work.retain(|s| *s != retired);
-        }
-        self.outgoing_bindings
-            .retain(|(connection, _), _| connection.session != retired);
-        self.inputs.retain(
-            |input| !matches!(input, Input::WorkAvailable { session } if *session == retired),
+        self.pending_work.remove(&retired);
+        self.page_waiters.remove(&retired);
+        #[cfg(test)]
+        assert!(
+            self.outgoing_bindings
+                .iter()
+                .all(|((connection, _), _)| connection.session != retired),
+            "an outgoing binding outlived its session"
         );
-        self.queued_work_sessions.remove(&retired);
-        if self.page_waiting.remove(&retired) {
-            self.page_waiters.retain(|s| *s != retired);
+        // A turn waits in the lane only while its flag is set.
+        if self.queued_work_sessions.remove(&retired) {
+            note_end_visited(self.inputs.total());
+            self.inputs.retain(
+                |input| !matches!(input, Input::WorkAvailable { session } if *session == retired),
+            );
         }
-        self.retain_deferred(
-            |input| !matches!(input, Input::WorkAvailable { session } if *session == retired),
+        #[cfg(test)]
+        assert!(
+            !self.inputs.all().chain(self.deferred_inputs.iter()).any(
+                |input| matches!(input, Input::WorkAvailable { session } if *session == retired)
+            ),
+            "a work turn outlived its session"
         );
         #[cfg(feature = "test-hooks")]
         self.work_cache.retain(|_, item| item.target != retired);
@@ -8035,7 +8054,6 @@ impl Runtime<'_> {
                             inputs: &mut self.inputs,
                             queued_work_sessions: &mut self.queued_work_sessions,
                             pending_work: &mut self.pending_work,
-                            pending_work_set: &mut self.pending_work_set,
                             terminal_inputs: &mut self.terminal_inputs,
                             terminal_effects: &mut self.terminal_effects,
                             ordinary_reserved: self.deferred_inputs.len()
@@ -8291,6 +8309,11 @@ impl Runtime<'_> {
                     match facts.outgoing_binding_prune {
                         OutgoingPrune::None => {}
                         OutgoingPrune::Key(key) => self.prune_outgoing_binding_key(key),
+                        OutgoingPrune::Unbound => {
+                            self.learn_rebound();
+                            #[cfg(test)]
+                            self.check_outgoing_bindings();
+                        }
                         OutgoingPrune::Full => self.prune_outgoing_bindings(),
                     }
                     // A terminal result is consumed only after the exact input was
@@ -8690,7 +8713,7 @@ impl Runtime<'_> {
                         facts.may_change_bindings = true;
                         facts.may_change_timers = !self.timers.is_empty();
                         if !self.outgoing_bindings.is_empty() {
-                            facts.outgoing_binding_prune = OutgoingPrune::Full;
+                            facts.outgoing_binding_prune = OutgoingPrune::Unbound;
                         }
                         facts.ready_work = self
                             .sessions
@@ -8703,9 +8726,9 @@ impl Runtime<'_> {
                 }
             }
             Input::FrameResult {
+                effect,
                 connection,
                 progress,
-                ..
             } => {
                 facts.ready_work = Some((connection.session, false));
                 facts.returns_credit = !matches!(progress, FrameProgress::Started);
@@ -8715,8 +8738,10 @@ impl Runtime<'_> {
                 ) {
                     facts.fast_batch_step = true;
                     facts.zero_effect_step = !self.owner.has_held_answers();
-                } else if !self.outgoing_bindings.is_empty() {
-                    facts.outgoing_binding_prune = OutgoingPrune::Full;
+                } else if !self.outgoing_bindings.is_empty()
+                    && let Some(packet_id) = self.owner.outgoing_packet_id_of(*effect)
+                {
+                    facts.outgoing_binding_prune = OutgoingPrune::Key((*connection, packet_id));
                 }
             }
             _ => return self.classify_other_input(slot, facts),
@@ -8896,7 +8921,13 @@ impl Runtime<'_> {
                                             },
                                             *packet_id,
                                         )),
-                                        None => OutgoingPrune::Full,
+                                        None => {
+                                            // Its bindings go with the
+                                            // connection it had, while the
+                                            // owner still holds the row.
+                                            self.learn_rebound();
+                                            OutgoingPrune::None
+                                        }
                                     };
                             }
                         }
@@ -8931,7 +8962,13 @@ impl Runtime<'_> {
                                             },
                                             *packet_id,
                                         )),
-                                        None => OutgoingPrune::Full,
+                                        None => {
+                                            // Its bindings go with the
+                                            // connection it had, while the
+                                            // owner still holds the row.
+                                            self.learn_rebound();
+                                            OutgoingPrune::None
+                                        }
                                     };
                             }
                         }
@@ -8962,7 +8999,7 @@ impl Runtime<'_> {
                             facts.lifecycle_answered = true;
                             facts.may_change_bindings = true;
                             if has_outgoing_bindings {
-                                facts.outgoing_binding_prune = OutgoingPrune::Full;
+                                facts.outgoing_binding_prune = OutgoingPrune::Unbound;
                             }
                             facts.will_progress = matches!(
                                 self.owner.lifecycle_action_of(*operation),
@@ -9034,7 +9071,7 @@ impl Runtime<'_> {
                 facts.may_change_bindings = true;
                 facts.may_change_timers = has_timers;
                 if has_outgoing_bindings {
-                    facts.outgoing_binding_prune = OutgoingPrune::Full;
+                    facts.outgoing_binding_prune = OutgoingPrune::Unbound;
                 }
             }
             Input::OpenSessionWillAt { connection, .. }
@@ -9045,7 +9082,7 @@ impl Runtime<'_> {
                 facts.may_change_bindings = true;
                 facts.may_change_timers = has_timers;
                 if has_outgoing_bindings {
-                    facts.outgoing_binding_prune = OutgoingPrune::Full;
+                    facts.outgoing_binding_prune = OutgoingPrune::Unbound;
                 }
                 facts.previous_lifecycle = self.owner.lifecycle_op_for_connection(*connection);
             }
@@ -9057,7 +9094,7 @@ impl Runtime<'_> {
                 facts.may_change_bindings = true;
                 facts.may_change_timers = has_timers;
                 if has_outgoing_bindings {
-                    facts.outgoing_binding_prune = OutgoingPrune::Full;
+                    facts.outgoing_binding_prune = OutgoingPrune::Unbound;
                 }
                 if connection.is_some() {
                     facts.ready_work = Some((*session, true));
@@ -9067,7 +9104,7 @@ impl Runtime<'_> {
                 facts.may_change_bindings = true;
                 facts.may_change_timers = has_timers;
                 if has_outgoing_bindings {
-                    facts.outgoing_binding_prune = OutgoingPrune::Full;
+                    facts.outgoing_binding_prune = OutgoingPrune::Unbound;
                 }
             }
             Input::Recovery { .. } => {
@@ -9090,8 +9127,14 @@ impl Runtime<'_> {
                     facts.outgoing_binding_prune = OutgoingPrune::Full;
                 }
             }
-            Input::ConnectionSettings { .. } | Input::Deadline { .. } => {
-                facts.may_raise_lifecycle = matches!(&*input, Input::Deadline { .. });
+            Input::ConnectionSettings { .. } => {
+                facts.may_change_timers = has_timers;
+                if has_outgoing_bindings {
+                    facts.outgoing_binding_prune = OutgoingPrune::Unbound;
+                }
+            }
+            Input::Deadline { .. } => {
+                facts.may_raise_lifecycle = true;
                 facts.may_change_timers = has_timers;
                 if has_outgoing_bindings {
                     facts.outgoing_binding_prune = OutgoingPrune::Full;
@@ -9865,6 +9908,7 @@ impl Runtime<'_> {
     }
     fn prune_outgoing_bindings(&mut self) {
         let owner = &self.owner;
+        note_end_visited(self.outgoing_bindings.len());
         self.outgoing_bindings
             .retain(|(connection, packet_id), target| {
                 owner.outgoing_binding_is_live(*connection, *packet_id, *target)
@@ -9918,14 +9962,96 @@ impl Runtime<'_> {
         }
         Ok(())
     }
-    /// The connection of every cached session the owner has attached. One
-    /// pass over each side, reusing the existing map buffer in place.
+    /// Brings the cached bindings, the connection of every cached session
+    /// the owner has attached, up to now: only those of the sessions bound,
+    /// unbound, opened or ended since the last call are read again.
     fn refresh_bindings(&mut self) {
-        self.cached_bindings.clear();
-        for (session, generation) in self.owner.connections() {
-            if self.session_ids.contains(&session) {
-                self.cached_bindings.insert(session, generation);
+        self.learn_rebound();
+        for session in self.rebound.drain(..) {
+            note_end_visited(1);
+            match self.owner.connection_of(session) {
+                Some(generation) if self.session_ids.contains(&session) => {
+                    self.cached_bindings.insert(session, generation);
+                }
+                _ => {
+                    self.cached_bindings.remove(&session);
+                }
             }
+        }
+        #[cfg(test)]
+        self.check_bindings();
+    }
+
+    /// The cached bindings are those read from the owner for every session
+    /// (tests, at each refresh).
+    #[cfg(test)]
+    fn check_bindings(&self) {
+        let mut attached = 0;
+        for (session, generation) in self.owner.connections() {
+            let cached = self.session_ids.contains(&session);
+            attached += usize::from(cached);
+            assert_eq!(
+                self.cached_bindings.get(&session),
+                cached.then_some(&generation),
+                "the binding cached for session {}",
+                session.get()
+            );
+        }
+        assert_eq!(
+            self.cached_bindings.len(),
+            attached,
+            "a binding is cached for a session the owner has not attached"
+        );
+    }
+
+    /// Reads which connections the owner bound or unbound since the last
+    /// call; the outgoing bindings of those it unbound go.
+    fn learn_rebound(&mut self) {
+        let mut learned = std::mem::take(&mut self.scratch_rebound);
+        self.owner.take_rebound(&mut learned);
+        for connection in learned.drain(..) {
+            self.rebound.push(connection.session);
+            if self.owner.connection_of(connection.session) != Some(connection.generation) {
+                self.drop_outgoing_bindings(connection);
+            }
+        }
+        self.scratch_rebound = learned;
+    }
+
+    /// The outgoing bindings of `connection` go: those of the deliveries
+    /// its session holds.
+    fn drop_outgoing_bindings(&mut self, connection: ConnectionKey) {
+        if self.outgoing_bindings.is_empty() || !self.peers.contains_key(&connection.generation) {
+            // Those of a transport gone went with it (`finish_close`).
+            return;
+        }
+        if self.owner.session_client(connection.session).is_some() {
+            for packet_id in self.owner.outgoing_packet_ids(connection.session) {
+                note_end_visited(1);
+                self.outgoing_bindings.remove(&(connection, packet_id));
+            }
+        } else {
+            // Its session ended under an open transport, and its deliveries
+            // with it.
+            note_end_visited(self.outgoing_bindings.len());
+            self.outgoing_bindings
+                .retain(|(bound, _), _| *bound != connection);
+        }
+    }
+
+    /// Every outgoing binding stands for a delivery its connection still
+    /// waits for (tests, after each step that may unbind a connection).
+    #[cfg(test)]
+    fn check_outgoing_bindings(&self) {
+        for ((connection, packet_id), target) in self.outgoing_bindings.iter() {
+            assert!(
+                self.owner
+                    .outgoing_binding_is_live(*connection, *packet_id, *target),
+                "the binding of packet {} of session {} on connection {} outlived it",
+                packet_id.get(),
+                connection.session.get(),
+                connection.generation.get()
+            );
         }
     }
 
@@ -10018,7 +10144,6 @@ impl Runtime<'_> {
             inputs: &mut self.inputs,
             queued_work_sessions: &mut self.queued_work_sessions,
             pending_work: &mut self.pending_work,
-            pending_work_set: &mut self.pending_work_set,
             terminal_inputs: &mut self.terminal_inputs,
             terminal_effects: &mut self.terminal_effects,
             ordinary_reserved: self.deferred_inputs.len()
@@ -10759,7 +10884,7 @@ impl Runtime<'_> {
             let held_page = false;
             let woken = held_page
                 || self.pending_work.contains(&session)
-                || self.page_waiting.contains(&session)
+                || self.page_waiters.contains(&session)
                 || self.work_reads.values().any(|s| *s == session)
                 || self
                     .parked_pages
@@ -10793,9 +10918,7 @@ impl Runtime<'_> {
             if self.queued_work_sessions.insert(session) {
                 self.inputs.push_front(Input::WorkAvailable { session });
             }
-        } else if self.pending_work.len() < crate::writer::SESSIONS
-            && self.pending_work_set.insert(session)
-        {
+        } else if self.pending_work.len() < crate::writer::SESSIONS {
             self.pending_work.push_back(session);
         }
     }
@@ -10811,9 +10934,7 @@ impl Runtime<'_> {
             if self.queued_work_sessions.insert(session) {
                 self.inputs.push_back(Input::WorkAvailable { session });
             }
-        } else if self.pending_work.len() < crate::writer::SESSIONS
-            && self.pending_work_set.insert(session)
-        {
+        } else if self.pending_work.len() < crate::writer::SESSIONS {
             self.pending_work.push_back(session);
         }
     }
@@ -10835,9 +10956,7 @@ impl Runtime<'_> {
     /// Its other work is not held back: a step that names it offers its
     /// work again, and the core plans what needs no read.
     fn await_page_permit(&mut self, session: SessionId) {
-        if self.page_waiting.insert(session) {
-            self.page_waiters.push_back(session);
-        }
+        self.page_waiters.push_back(session);
     }
 
     /// The page of `effect` is disposed of (applied, discarded as stale or
@@ -10861,7 +10980,6 @@ impl Runtime<'_> {
             let Some(session) = self.page_waiters.pop_front() else {
                 break;
             };
-            self.page_waiting.remove(&session);
             self.queue_work(session);
             room -= 1;
         }
@@ -10879,7 +10997,6 @@ impl Runtime<'_> {
             let Some(session) = self.pending_work.pop_front() else {
                 break;
             };
-            self.pending_work_set.remove(&session);
             if self.queued_work_sessions.insert(session) {
                 self.inputs.push_back(Input::WorkAvailable { session });
             }
@@ -15185,6 +15302,8 @@ enum OutgoingPrune {
     #[default]
     None,
     Key((ConnectionKey, OutboundPacketId)),
+    /// Those of the connections the step unbound.
+    Unbound,
     Full,
 }
 /// What the step loop reads of the input it steps, classified once before
@@ -15266,8 +15385,7 @@ struct Sink<'a, 'b> {
     queued_work_sessions: &'a mut FlatSet<SessionId>,
     /// The work notifications that wait for an ordinary place
     /// (`Runtime::queue_work`): a CONNACK's, when the lane has none.
-    pending_work: &'a mut VecDeque<SessionId>,
-    pending_work_set: &'a mut BTreeSet<SessionId>,
+    pending_work: &'a mut Turns,
     terminal_inputs: &'a mut Lane,
     terminal_effects: &'a mut ScopedSeqMap<EffectId, u32>,
     ordinary_reserved: usize,
@@ -15664,8 +15782,9 @@ mod session_requests;
 mod sink;
 mod start;
 mod timers;
+pub(crate) mod turns;
 mod wait_bound;
-use lane::{Lane, Ordered, Park, Releases};
+use lane::{Closes, Lane, Ordered, Park, Releases};
 #[cfg(any(test, feature = "test-hooks"))]
 use peer_deadlines::PeerDeadline;
 use peer_deadlines::PeerDeadlines;
@@ -15674,6 +15793,7 @@ use session_deadlines::{CHECKPOINT_LATE, CHECKPOINT_PERIOD, SessionDeadlines};
 use session_requests::SessionRequests;
 pub use start::run;
 pub(crate) use start::{STARTUP_BOUND, WRITER_STOP_BUDGET_DEFAULT};
+use turns::Turns;
 
 #[cfg(all(test, not(loom)))]
 #[path = "runtime_tests/replay/mod.rs"]

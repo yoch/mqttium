@@ -384,6 +384,7 @@ fn with_runtime_at(
         outbox,
     )
     .unwrap();
+    owner.watch_bindings();
     owner.set_open_resolution_delay(open_resolution_delay());
     if shards != 0 {
         owner.enable_inline_claims();
@@ -481,7 +482,7 @@ fn with_runtime_at(
         ack_streak: 0,
         releases: Releases::default(),
         control_inputs: Lane::default(),
-        closing_inputs: Lane::default(),
+        closing_inputs: Closes::default(),
         terminal_inputs: Lane::default(),
         terminal_effects: ScopedSeqMap::new(),
         deferred_inputs: VecDeque::new(),
@@ -552,13 +553,13 @@ fn with_runtime_at(
         last_session_cardinality: None,
         work_reads: ScopedSeqMap::new(),
         page_permits: ScopedSeqMap::new(),
-        page_waiters: VecDeque::new(),
-        page_waiting: FlatSet::new(),
-        pending_work: VecDeque::new(),
-        pending_work_set: BTreeSet::new(),
+        page_waiters: Turns::default(),
+        pending_work: Turns::default(),
         queued_work_sessions: FlatSet::new(),
         cached_bindings: FlatMap::new(),
         bindings_dirty: true,
+        rebound: Vec::new(),
+        scratch_rebound: Vec::new(),
         stale_frames_dirty: false,
         timers_dirty: false,
         receipt_pressure_blocked: false,
@@ -11715,6 +11716,7 @@ fn direct_runtime<'a>(
         outbox,
     )
     .unwrap();
+    owner.watch_bindings();
     owner.set_open_resolution_delay(open_resolution_delay());
     owner.enable_inline_claims();
     let mut runtime = Runtime {
@@ -11809,7 +11811,7 @@ fn direct_runtime<'a>(
         ack_streak: 0,
         releases: Releases::default(),
         control_inputs: Lane::default(),
-        closing_inputs: Lane::default(),
+        closing_inputs: Closes::default(),
         terminal_inputs: Lane::default(),
         terminal_effects: ScopedSeqMap::new(),
         deferred_inputs: VecDeque::new(),
@@ -11880,13 +11882,13 @@ fn direct_runtime<'a>(
         last_session_cardinality: None,
         work_reads: ScopedSeqMap::new(),
         page_permits: ScopedSeqMap::new(),
-        page_waiters: VecDeque::new(),
-        page_waiting: FlatSet::new(),
-        pending_work: VecDeque::new(),
-        pending_work_set: BTreeSet::new(),
+        page_waiters: Turns::default(),
+        pending_work: Turns::default(),
         queued_work_sessions: FlatSet::new(),
         cached_bindings: FlatMap::new(),
         bindings_dirty: true,
+        rebound: Vec::new(),
+        scratch_rebound: Vec::new(),
         stale_frames_dirty: false,
         timers_dirty: false,
         receipt_pressure_blocked: false,
@@ -12397,6 +12399,8 @@ mod session_bounds;
 mod session_deadlines;
 #[path = "runtime_tests/session_debt.rs"]
 mod session_debt;
+#[path = "runtime_tests/session_end_size.rs"]
+mod session_end_size;
 #[path = "runtime_tests/set_up_connect.rs"]
 mod set_up_connect;
 #[path = "runtime_tests/settings_relations.rs"]

@@ -2995,6 +2995,7 @@ pub(super) fn runtime_on_boot<'a>(
         outbox,
     )
     .map_err(|_| Failure::plain("owner_creation"))?;
+    owner.watch_bindings();
     owner.set_open_resolution_delay(super::open_resolution_delay_for(
         limits.settings.bounds.connect,
     ));
@@ -3138,7 +3139,7 @@ pub(super) fn runtime_on_boot<'a>(
         ack_streak: 0,
         releases: Releases::default(),
         control_inputs: Lane::default(),
-        closing_inputs: Lane::default(),
+        closing_inputs: Closes::default(),
         terminal_inputs: Lane::default(),
         terminal_effects: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
         deferred_inputs: VecDeque::new(),
@@ -3213,13 +3214,13 @@ pub(super) fn runtime_on_boot<'a>(
         last_session_cardinality: None,
         work_reads: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
         page_permits: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
-        page_waiters: VecDeque::new(),
-        page_waiting: FlatSet::new(),
-        pending_work: VecDeque::new(),
-        pending_work_set: BTreeSet::new(),
+        page_waiters: Turns::default(),
+        pending_work: Turns::default(),
         queued_work_sessions: FlatSet::new(),
         cached_bindings: FlatMap::new(),
         bindings_dirty: true,
+        rebound: Vec::new(),
+        scratch_rebound: Vec::new(),
         stale_frames_dirty: false,
         timers_dirty: false,
         receipt_pressure_blocked: false,

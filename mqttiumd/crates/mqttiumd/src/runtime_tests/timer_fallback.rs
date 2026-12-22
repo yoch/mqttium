@@ -449,15 +449,10 @@ fn a_healthy_timer_fires_and_wakes_the_coordinator() {
         let _untick = Untick::on(Planted::None);
         let session = detached(runtime, b"healthy-fire", 3600);
         let due = runtime.session_now().unwrap() + SECOND;
-        runtime
-            .expiry_timers
-            .get_mut(&session)
-            .unwrap()
-            .detached
-            .deadline = Some(due);
-        runtime
-            .session_deadlines
-            .arm(session, due, &runtime.expiry_timers);
+        let mut timer = runtime.expiry_timers.remove(&session).unwrap();
+        runtime.session_deadlines.forget(session, &timer);
+        timer.detached.deadline = Some(due);
+        runtime.arm_expiry(session, timer);
         let fired = |runtime: &Runtime<'_>| runtime.session_deadlines.boot_timer_fired() >= 1;
         // The passes the coordinator runs until it decides a wait.
         let projected = Instant::now() + Duration::from_secs(1);

@@ -458,6 +458,9 @@ pub(super) struct Deliveries {
     by_window: FlatMap<ConnectionGeneration, UnorderedIndexSet>,
     control_candidates: BTreeSet<usize>,
     expiring: BTreeSet<usize>,
+    /// The rows retired and still held: those of sessions that ended, or
+    /// expired, while a command was in flight.
+    retired: BTreeSet<usize>,
     pubrec_pending_count: usize,
     /// The held QoS 0 deliveries (`Phase::Qos0Ready`) by the generation
     /// they are held for, each in the order of their identities: a close
@@ -481,6 +484,7 @@ impl Deliveries {
             by_window: FlatMap::new(),
             control_candidates: BTreeSet::new(),
             expiring: BTreeSet::new(),
+            retired: BTreeSet::new(),
             pubrec_pending_count: 0,
             qos0_ready: BTreeMap::new(),
             loaded_payload_bytes: 0,
@@ -699,12 +703,10 @@ impl Deliveries {
     }
 
     pub(super) fn retired_flights(&self) -> usize {
-        self.rows
-            .values()
-            .filter(|d| {
-                d.retired
-                    && (d.in_flight().is_some() || matches!(d.phase, Phase::InlineClaimPending(_)))
-            })
+        self.retired
+            .iter()
+            .map(|&index| &self.rows[index])
+            .filter(|d| d.in_flight().is_some() || matches!(d.phase, Phase::InlineClaimPending(_)))
             .count()
     }
 
@@ -772,6 +774,9 @@ impl Deliveries {
         if d.expiry.is_some() {
             self.expiring.insert(index);
         }
+        if d.retired {
+            self.retired.insert(index);
+        }
         if Self::is_pubrec_pending(d) {
             self.pubrec_pending_count += 1;
         }
@@ -823,6 +828,7 @@ impl Deliveries {
         let payload_len = d.payload.as_ref().map_or(0, |p| p.len() as u64);
         let was_ctrl = Self::is_control_candidate(d);
         let had_expiry = d.expiry.is_some();
+        let was_retired = d.retired;
         let was_pubrec = Self::is_pubrec_pending(d);
         let was_qos0_ready = Self::qos0_ready_key(d);
         if let Some(sd) = self.by_session.get_mut(&target) {
@@ -854,6 +860,9 @@ impl Deliveries {
         }
         if had_expiry {
             self.expiring.remove(&index);
+        }
+        if was_retired {
+            self.retired.remove(&index);
         }
         if was_pubrec {
             self.pubrec_pending_count = self.pubrec_pending_count.saturating_sub(1);
@@ -1683,6 +1692,7 @@ mod tests {
             self.by_window.clear();
             self.control_candidates.clear();
             self.expiring.clear();
+            self.retired.clear();
             self.pubrec_pending_count = 0;
             self.qos0_ready.clear();
             self.loaded_payload_bytes = 0;
@@ -1810,6 +1820,7 @@ mod tests {
                 windows,
                 one(&self.control_candidates),
                 one(&self.expiring),
+                one(&self.retired),
                 one(self.pubrec_pending_count),
                 one(&self.qos0_ready),
                 one(self.loaded_payload_bytes),

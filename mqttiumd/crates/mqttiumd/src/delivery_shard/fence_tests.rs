@@ -2902,7 +2902,7 @@ fn a_retired_session_leaves_the_read_waiters() {
         let reads = attach_all(&mut worker, &commands, &requests, &socket, &[session]);
         assert!(reads.is_empty(), "set-up: a read with no credit free");
         assert!(
-            worker.page_waiting.contains(&session),
+            worker.page_waiters.contains(&session),
             "set-up: the session does not wait for a credit"
         );
         let completed = Arc::<AtomicBool>::default();
@@ -2923,7 +2923,7 @@ fn a_retired_session_leaves_the_read_waiters() {
         commands.send(CoordToShard::Retire { session }).unwrap();
         worker.drain_coord_messages().unwrap();
         assert!(
-            !worker.page_waiting.contains(&session) && !worker.page_waiters.contains(&session),
+            !worker.page_waiters.contains(&session),
             "the retired session {n} still waits for a credit: {:?}",
             worker.page_waiters
         );
@@ -2932,7 +2932,7 @@ fn a_retired_session_leaves_the_read_waiters() {
     let live = SessionId::new(15);
     let reads = attach_all(&mut worker, &commands, &requests, &socket, &[live]);
     assert!(reads.is_empty(), "set-up: a read with no credit free");
-    assert!(worker.page_waiting.contains(&live));
+    assert!(worker.page_waiters.contains(&live));
 
     // A acknowledges its delivery.
     let key = ConnectionKey {
@@ -2992,7 +2992,7 @@ fn a_retired_session_leaves_the_read_waiters() {
         serve(&mut worker, &mut loads, &mut finish, &mut claims);
     }
     assert!(
-        !worker.page_waiting.contains(&live) && !worker.page_waiters.contains(&live),
+        !worker.page_waiters.contains(&live),
         "the live waiter was not offered its work once credits returned: {:?}",
         worker.page_waiters
     );
