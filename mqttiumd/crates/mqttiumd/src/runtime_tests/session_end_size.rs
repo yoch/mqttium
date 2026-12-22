@@ -22,7 +22,7 @@ fn quiet_connect(client: &[u8], expiry: SessionExpiry) -> codec::Connect {
     }
 }
 
-fn opened(
+pub(super) fn opened(
     runtime: &mut Runtime<'_>,
     client: &str,
     expiry: SessionExpiry,
@@ -38,7 +38,7 @@ fn opened(
 /// `count` detached sessions of other clients in the coordinator's
 /// caches, each with an expiry timer due far ahead. The owner does not
 /// hold them: nothing below names them.
-fn hold_others(runtime: &mut Runtime<'_>, count: u64) {
+pub(super) fn hold_others(runtime: &mut Runtime<'_>, count: u64) {
     for n in 0..count {
         let session = SessionId::new(1_000_000 + n);
         let client =

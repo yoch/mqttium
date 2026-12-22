@@ -454,7 +454,7 @@ fn with_runtime_at(
         retiring: Retiring::default(),
         session_ids: boot.sessions.values().map(|s| s.id).collect(),
         session_revisions: SegmentedMap::default(),
-        sessions: boot.sessions,
+        sessions: boot.sessions.into(),
         session_requests: SessionRequests::new(),
         will_connects: BTreeMap::new(),
         will_pending_connects: BTreeSet::new(),
@@ -561,7 +561,6 @@ fn with_runtime_at(
         bindings_dirty: true,
         rebound: Vec::new(),
         scratch_rebound: Vec::new(),
-        stale_frames_dirty: false,
         timers_dirty: false,
         receipt_pressure_blocked: false,
         last_work_scan: Instant::now(),
@@ -830,6 +829,7 @@ fn peer_with_budget(
             read_deferred: ReadDeferral::NONE,
             active_ns: now_ns,
             held: [0; PeerDeadline::ALL.len()],
+            last_frame: FrameLink::NONE,
             listener: crate::security::ListenerId(0),
             source: None,
             auth: crate::security::PeerAuth::Anonymous,
@@ -6933,7 +6933,7 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
         );
         runtime.drain_inputs().unwrap(); // submit the real closure, leave its reply unread
         assert_eq!(runtime.timers.len(), 1);
-        let collector_token = *runtime.timers.keys().next().unwrap();
+        let collector_token = runtime.timers.keys().next().unwrap();
         assert_eq!(read_frame(&mut client).0, 0x40);
         runtime.connections().unwrap();
         runtime.drain_inputs().unwrap();
@@ -6944,7 +6944,6 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
         let ordinary: Vec<_> = runtime
             .timers
             .keys()
-            .copied()
             .filter(|t| *t != collector_token)
             .collect();
         assert_eq!(
@@ -6973,7 +6972,7 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
             "ordinary retries demonstrably need the two business slots reserved for maintenance"
         );
         for token in ordinary {
-            runtime.timers.insert(token, Instant::now());
+            runtime.timers.rearm(token, Instant::now());
         }
         runtime.due_deadlines().unwrap();
         while runtime.ordinary_room() != 0 {
@@ -11785,7 +11784,7 @@ fn direct_runtime<'a>(
         retiring: Retiring::default(),
         session_ids: boot.sessions.values().map(|s| s.id).collect(),
         session_revisions: SegmentedMap::default(),
-        sessions: boot.sessions,
+        sessions: boot.sessions.into(),
         session_requests: SessionRequests::new(),
         will_connects: BTreeMap::new(),
         will_pending_connects: BTreeSet::new(),
@@ -11892,7 +11891,6 @@ fn direct_runtime<'a>(
         bindings_dirty: true,
         rebound: Vec::new(),
         scratch_rebound: Vec::new(),
-        stale_frames_dirty: false,
         timers_dirty: false,
         receipt_pressure_blocked: false,
         last_work_scan: Instant::now(),
@@ -12398,6 +12396,8 @@ mod scalar_waits;
 mod scalar_will_barrier;
 #[path = "runtime_tests/scalar_will_discovery.rs"]
 mod scalar_will_discovery;
+#[path = "runtime_tests/scan_size.rs"]
+mod scan_size;
 #[path = "runtime_tests/session_bounds.rs"]
 mod session_bounds;
 #[path = "runtime_tests/session_deadlines.rs"]

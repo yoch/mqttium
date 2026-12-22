@@ -989,11 +989,7 @@ fn a_timer_firing_releases_the_timer_limit() {
                     round(runtime, Instant::now());
                     thread::sleep(Duration::from_millis(1));
                 }
-                first = runtime
-                    .timers
-                    .iter()
-                    .next()
-                    .map(|(token, at)| (*token, *at));
+                first = runtime.timers.iter().next();
             }
         }
         let (token, fires) = first.unwrap();
@@ -1005,7 +1001,7 @@ fn a_timer_firing_releases_the_timer_limit() {
                     .pending()
                     .any(|effect| matches!(effect.effect(), Effect::ArmDeadline { .. }))
         };
-        let armed = |r: &Runtime<'_>| r.timers.keys().any(|other| *other != token);
+        let armed = |r: &Runtime<'_>| r.timers.keys().any(|other| other != token);
         let (mut waits, mut stood, mut ran_out_at_fire) = (0, false, false);
         while !armed(runtime) {
             let now = Instant::now();

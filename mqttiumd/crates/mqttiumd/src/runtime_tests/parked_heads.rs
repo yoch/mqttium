@@ -885,7 +885,7 @@ fn a_due_deadline_without_room_in_its_lane_waits_for_the_room() {
         );
         until(runtime, |r| !r.held_results.is_empty());
         quiesce(runtime);
-        let armed: Vec<DeadlineToken> = runtime.timers.keys().copied().collect();
+        let armed: Vec<DeadlineToken> = runtime.timers.keys().collect();
         runtime.hold_delivery_started = true;
         runtime
             .packet(
@@ -904,10 +904,8 @@ fn a_due_deadline_without_room_in_its_lane_waits_for_the_room() {
         let fifth = runtime
             .timers
             .keys()
-            .copied()
-            .find(|token| !armed.contains(token))
+            .find(|token| !armed.contains(token) && runtime.owner.deadline_is_live(*token))
             .expect("the deadline of the second command");
-        assert!(runtime.owner.deadline_is_live(fifth));
         runtime
             .requeue_needing_capacity(
                 result,
@@ -934,7 +932,7 @@ fn a_due_deadline_without_room_in_its_lane_waits_for_the_room() {
             });
         }
         let now = Instant::now();
-        runtime.timers.insert(fifth, now);
+        runtime.timers.rearm(fifth, now);
         runtime.selection_trace = Some(Vec::new());
         let before = runtime.progress;
         runtime.turn_at(now).unwrap();

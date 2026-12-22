@@ -78,7 +78,6 @@ fn issue_again(runtime: &mut Runtime<'_>) {
     let token = runtime
         .timers
         .keys()
-        .copied()
         .find(|token| runtime.owner.lifecycle_deadline_is_live(*token))
         .expect("fenced_session_end_forgotten");
     step(
@@ -288,7 +287,6 @@ fn a_fenced_detach_retry_leaves_its_turn_to_the_result_it_waits_for() {
         let token = runtime
             .timers
             .keys()
-            .copied()
             .find(|token| runtime.owner.lifecycle_deadline_is_live(*token))
             .expect("fenced_session_end_forgotten");
         runtime

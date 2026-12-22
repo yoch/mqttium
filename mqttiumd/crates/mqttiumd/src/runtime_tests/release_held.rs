@@ -327,7 +327,7 @@ fn fenced_pubrel(runtime: &mut Runtime<'_>, releaser: ConnectionGeneration) -> I
             outcome => panic!("{outcome:?}"),
         }
     }
-    let before: Vec<_> = runtime.timers.keys().copied().collect();
+    let before: Vec<_> = runtime.timers.keys().collect();
     let fenced_at = Instant::now();
     fence_pending_release(runtime);
     let applied_at = Instant::now();
@@ -339,7 +339,7 @@ fn fenced_pubrel(runtime: &mut Runtime<'_>, releaser: ConnectionGeneration) -> I
         .timers
         .iter()
         .filter(|(token, _)| !before.contains(token))
-        .map(|(_, due)| *due)
+        .map(|(_, due)| due)
         .max()
         .expect("the fence armed no deadline");
     assert!(

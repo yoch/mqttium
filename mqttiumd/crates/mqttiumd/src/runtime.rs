@@ -327,8 +327,6 @@ pub(crate) enum Blocked {
     Peers,
     /// CONNECTs waiting for their Will barrier.
     WillBarrier,
-    /// Frames of closed connections to fail.
-    StaleFrames,
     /// A message-expiry sweep the writer's control lane refused.
     WriterControlLane,
 }
@@ -416,8 +414,9 @@ thread_local! {
     /// The places the end of this thread's passes walked to find the
     /// connections whose deadlines it arms (`Runtime::settle_peer_deadlines`).
     pub(crate) static SETTLE_WALKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// The rows of the coordinator's tables this thread visited for the
-    /// connections and the sessions that end (`note_end_visited`).
+    /// The rows of the tables this thread visited for the connections, the
+    /// sessions and the deadlines that end, and for the stop
+    /// (`note_end_visited`).
     pub(crate) static END_VISITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Whether the coordinator of this thread skips a message-expiry sweep
     /// its store reports empty, as the product does: set only by the tests
@@ -431,10 +430,11 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
-/// `rows` of a table are visited because a connection or a session ends:
-/// tests count them, the product does nothing.
+/// `rows` of a table are visited because a connection, a session or a
+/// deadline ends, or because the broker stops: tests count them, the
+/// product does nothing.
 #[inline(always)]
-fn note_end_visited(rows: usize) {
+pub(crate) fn note_end_visited(rows: usize) {
     #[cfg(test)]
     END_VISITED.with(|visited| visited.set(visited.get() + rows as u64));
     #[cfg(not(test))]
@@ -877,6 +877,8 @@ struct Peer {
     /// The instant of the entry of each kind `armed`, in nanoseconds since
     /// `Runtime::started`.
     held: [u64; PeerDeadline::ALL.len()],
+    /// The last frame recorded for the connection in `Runtime::frames`.
+    last_frame: FrameLink,
     /// The listener that accepted the connection.
     listener: ListenerId,
     /// The address the connection came from (the per-source bound of
@@ -1437,6 +1439,8 @@ struct PendingFrame {
     terminal: Option<Terminal>,
     wire_released: bool,
     was_retained: bool,
+    /// The frame recorded before it on its connection (`Peer::last_frame`).
+    before: FrameLink,
 }
 struct PendingWillConnect {
     connect: codec::Connect,
@@ -1911,7 +1915,7 @@ struct Runtime<'a> {
     pending_peers: PendingPeers,
     capacity_waiters: usize,
     retiring: Retiring,
-    sessions: BTreeMap<SharedBytes, Session>,
+    sessions: Sessions,
     session_ids: BTreeSet<SessionId>,
     session_revisions: SegmentedMap<SessionId, Revision>,
     session_requests: SessionRequests,
@@ -2174,7 +2178,6 @@ struct Runtime<'a> {
     rebound: Vec<SessionId>,
     /// The buffer of `learn_rebound`, empty between two calls.
     scratch_rebound: Vec<ConnectionKey>,
-    stale_frames_dirty: bool,
     timers_dirty: bool,
     receipt_pressure_blocked: bool,
     last_work_scan: Instant,
@@ -2963,7 +2966,6 @@ impl Runtime<'_> {
             && self.deferred_inputs.is_empty()
             && self.pending_work.is_empty()
             && self.will_connects.is_empty()
-            && !self.stale_frames_dirty
             && self.owner.outbox_is_empty()
             && self.retained_output.is_empty()
     }
@@ -3980,7 +3982,7 @@ impl Runtime<'_> {
         };
         let stamp = self
             .session_requests
-            .sequence_of(client_id.as_slice(), connection)
+            .sequence_of(connection)
             .unwrap_or_else(|| {
                 self.next_session_request = self.next_session_request.saturating_add(1);
                 self.next_session_request
@@ -4459,9 +4461,6 @@ impl Runtime<'_> {
         if !self.will_connects.is_empty() {
             return Some(Blocked::WillBarrier);
         }
-        if self.stale_frames_dirty {
-            return Some(Blocked::StaleFrames);
-        }
         if self.message_expiry_blocked {
             return Some(Blocked::WriterControlLane);
         }
@@ -4489,7 +4488,7 @@ impl Runtime<'_> {
         let control_full = self.control_room() == 0;
         self.timers
             .iter()
-            .filter(|&(&token, &at)| {
+            .find(|&(token, at)| {
                 at > now
                     || !if self.maintenance_input(&Input::Deadline {
                         token,
@@ -4500,8 +4499,7 @@ impl Runtime<'_> {
                         ordinary_full
                     }
             })
-            .map(|(_, at)| *at)
-            .min()
+            .map(|(_, at)| at)
     }
 
     /// The instant a wait after a pass at `now` ends for the detached
@@ -4971,8 +4969,8 @@ impl Runtime<'_> {
             self.will_connects.len(),
             self.writer.results_pending(),
             self.timers
-                .values()
-                .map(|due| due.saturating_duration_since(now))
+                .iter()
+                .map(|(_, due)| due.saturating_duration_since(now))
                 .collect::<Vec<_>>(),
             self.untried_inputs(),
             self.after_pass(true, true, now),
@@ -5041,17 +5039,16 @@ impl Runtime<'_> {
                 .and_then(|required| required.checked_add(queued))
                 .is_none_or(|required| required > self.limits.closing_inputs)
         };
-        // Every pending request counted as departed bounds the departed
-        // ones: the scan runs only when that bound is short.
-        if !short(self.session_requests.len()) {
-            return false;
-        }
-        let departed = self
-            .session_requests
-            .values()
-            .filter(|pending| !self.peers.contains_key(&pending.connection))
-            .count();
-        short(departed)
+        #[cfg(test)]
+        assert_eq!(
+            self.session_requests.departed(),
+            self.session_requests
+                .values()
+                .filter(|pending| !self.peers.contains_key(&pending.connection))
+                .count(),
+            "the requests kept as departed are those whose connection left"
+        );
+        short(self.session_requests.departed())
     }
 
     fn accept(
@@ -5169,6 +5166,7 @@ impl Runtime<'_> {
                 read_deferred: ReadDeferral::NONE,
                 active_ns: now_ns,
                 held: [0; PeerDeadline::ALL.len()],
+                last_frame: FrameLink::NONE,
                 listener,
                 source,
                 auth: security::PeerAuth::Anonymous,
@@ -5958,30 +5956,19 @@ impl Runtime<'_> {
         }
     }
 
-    /// A sealed generation whose open was outstanding and is now resolved
-    /// with no commit, its closing facts all applied, retires (cold).
+    /// The request of `generation` left with the result of its open: if it
+    /// is sealed and its open was outstanding, the open is resolved with
+    /// no commit, and it retires once its closing facts are all applied
+    /// (cold).
     #[cold]
     #[inline(never)]
-    fn resolve_sealed_opens(&mut self) {
-        let resolved: Vec<_> = self
-            .closing_generations
-            .iter()
-            .filter(|(generation, closing)| {
-                closing.opening
-                    && !self
-                        .session_requests
-                        .values()
-                        .any(|request| request.connection == **generation)
-            })
-            .map(|(generation, _)| *generation)
-            .collect();
-        for generation in resolved {
-            if let Some(closing) = self.closing_generations.get_mut(&generation) {
-                closing.opening = false;
-            }
-            if !self.closing_inputs.holds(generation) && !self.lifecycle.has_close_of(generation) {
-                self.retire_closing(generation);
-            }
+    fn resolve_sealed_open(&mut self, generation: ConnectionGeneration) {
+        if let Some(closing) = self.closing_generations.get_mut(&generation)
+            && std::mem::take(&mut closing.opening)
+            && !self.closing_inputs.holds(generation)
+            && !self.lifecycle.has_close_of(generation)
+        {
+            self.retire_closing(generation);
         }
     }
 
@@ -6610,11 +6597,7 @@ impl Runtime<'_> {
             "client_disconnect",
             Some((expiry, Some(publish_will), observed_at)),
         )?;
-        if let Some(pending) = self
-            .session_requests
-            .values_mut()
-            .find(|pending| pending.connection == generation)
-        {
+        if let Some(pending) = self.session_requests.of_mut(generation) {
             pending.close_intent = Some(CloseIntent {
                 expiry: expiry.unwrap_or(connect_expiry),
                 observed_at,
@@ -6801,9 +6784,43 @@ impl Runtime<'_> {
     /// published): the close waits for the transport to finish rather than
     /// fail a frame the peer may have received.
     fn frames_of(&self, generation: ConnectionGeneration) -> bool {
-        self.frames
-            .values()
-            .any(|frame| frame.connection.generation == generation)
+        self.peers
+            .get(&generation)
+            .is_some_and(|peer| !self.waiting_frames(generation, peer.last_frame).is_empty())
+    }
+
+    /// The frames of `generation`, whose last recorded is `last`, that wait
+    /// for the report of their write, the first recorded first.
+    #[cfg_attr(not(any(test, feature = "test-hooks")), allow(unused_variables))]
+    #[cfg_attr(not(feature = "test-hooks"), allow(unused_mut))]
+    fn waiting_frames(&self, generation: ConnectionGeneration, last: FrameLink) -> Vec<EffectId> {
+        let mut waiting = waiting_frames(last, self.owner.outbox().id().into(), |id| {
+            self.frames.get(id).map(|frame| frame.before)
+        });
+        // A report a hook holds back leaves its frame waiting behind those
+        // reported since.
+        #[cfg(feature = "test-hooks")]
+        for (id, connection, ..) in [self.deferred_outgoing_written, self.deferred_ack]
+            .into_iter()
+            .flatten()
+        {
+            if connection.generation == generation
+                && self.frames.contains_key(&id)
+                && !waiting.contains(&id)
+            {
+                waiting.insert(0, id);
+            }
+        }
+        #[cfg(test)]
+        assert_eq!(
+            waiting.len(),
+            self.frames
+                .values()
+                .filter(|frame| frame.connection.generation == generation)
+                .count(),
+            "the frames of {generation:?} that wait are the last recorded"
+        );
+        waiting
     }
 
     /// Whether a frame result of `generation` waits in the terminal lane.
@@ -6868,7 +6885,6 @@ impl Runtime<'_> {
                 self.capacity_waiters = self.capacity_waiters.saturating_sub(1);
             }
             self.bindings_dirty = true;
-            self.stale_frames_dirty = true;
             let observed_monotonic_ns = peer
                 .io
                 .terminal_observed_ns()
@@ -6934,16 +6950,10 @@ impl Runtime<'_> {
                 })),
             };
             let mut opening = None;
-            for pending in self
-                .session_requests
-                .values_mut()
-                .filter(|p| p.connection == generation)
-            {
-                if pending.close_intent.is_none() {
-                    pending.close_intent = Some(intent);
-                }
+            if let Some(pending) = self.session_requests.of_mut(generation) {
+                let kept = *pending.close_intent.get_or_insert(intent);
                 if pending.operation.is_some() {
-                    opening = pending.close_intent;
+                    opening = Some(kept);
                 }
             }
             // The seal: the generation's identity is fixed here, its
@@ -6964,18 +6974,12 @@ impl Runtime<'_> {
                 closing.intent_queued = Self::intent_gates_successor(&input, peer.connect_expiry);
                 self.queue(input)?;
             }
-            self.session_requests
-                .retain(|pending| pending.connection != generation || pending.operation.is_some());
+            self.session_requests.remove_unsubmitted_of(generation);
+            self.session_requests.connection_left(generation);
             // Accepted writes may have completed or failed before their local
             // receipt was collected. Closure ends each exact attempt, never
             // granting a volatile retry or abandoning its bounded owner row.
-            let pending: Vec<_> = self
-                .frames
-                .iter()
-                .filter(|(_, frame)| frame.connection.generation == generation)
-                .map(|(id, _)| id)
-                .collect();
-            for id in pending {
+            for id in self.waiting_frames(generation, peer.last_frame) {
                 let frame = self
                     .frames
                     .remove(&id)
@@ -7079,11 +7083,7 @@ impl Runtime<'_> {
             // sharded, completion waits for it.
             let settled = !status.lifecycle_pending
                 && status.retired_flights == 0
-                && self.sessions.values().all(|session| {
-                    session.expiry == SessionExpiry::Never
-                        || (matches!(session.expiry, SessionExpiry::After(_))
-                            && session.detached.is_some())
-                })
+                && self.sessions.all_settled()
                 && self.inputs.total() == 0
                 && self.ack_inputs.is_empty()
                 && self.deferred_inputs.is_empty()
@@ -7307,12 +7307,10 @@ impl Runtime<'_> {
                         });
                     let close_intent = sealed.flatten().or_else(|| {
                         self.session_requests
-                            .values()
-                            .find(|pending| pending.connection == generation)
+                            .of(generation)
                             .and_then(|pending| pending.close_intent)
                     });
-                    self.session_requests
-                        .retain(|pending| pending.connection != generation);
+                    self.session_requests.remove_of(generation);
                     if let Some(peer) = self.peers.get_mut(&generation) {
                         if peer.session.is_some_and(|original| original != session)
                             || peer
@@ -7381,15 +7379,12 @@ impl Runtime<'_> {
                 expiry,
                 detached,
             } => {
-                let value = self
+                let opened_by = self
                     .sessions
-                    .get_mut(client_id.as_slice())
-                    .filter(|s| s.id == session)
-                    .ok_or_else(|| Failure::plain("detached_session_missing"))?;
-                value.expiry = expiry;
-                value.detached = Some(Box::new(detached));
+                    .detach(client_id.as_slice(), session, expiry, detached)
+                    .ok_or_else(|| Failure::plain("detached_session_missing"))?
+                    .opened_by;
                 if detached.deadline.is_some() {
-                    let opened_by = value.opened_by;
                     self.arm_expiry(
                         session,
                         ExpiryTimer {
@@ -8333,8 +8328,8 @@ impl Runtime<'_> {
                         OutgoingPrune::Full => self.prune_outgoing_bindings(),
                     }
                     // A terminal result is consumed only after the exact input was
-                    // applied. Defer the full timer sweep to the end of the pass
-                    // (or when `ArmDeadline` nears its cap) to avoid O(N) scans per step.
+                    // applied. The timers whose deadline ended are dropped at the
+                    // end of the pass, or before a dispatch that nears their bound.
                     if facts.may_change_timers {
                         self.timers_dirty = true;
                     }
@@ -8462,9 +8457,7 @@ impl Runtime<'_> {
                 self.trace_state_after_selection();
             }
             if self.timers_dirty {
-                self.timers_dirty = false;
-                self.timers
-                    .retain(|token, _| self.owner.deadline_is_live(*token));
+                self.drop_ended_timers();
             }
             self.dispatch()?;
             self.drain_pending_work();
@@ -8790,9 +8783,7 @@ impl Runtime<'_> {
             Input::OpenSession { connection, .. } => {
                 if self.connect_ended(*connection) {
                     let conn = *connection;
-                    self.session_requests.retain(|pending| {
-                        pending.connection != conn || pending.operation.is_some()
-                    });
+                    self.session_requests.remove_unsubmitted_of(conn);
                     self.closes_may_settle();
                     return Ok(false);
                 }
@@ -8809,9 +8800,7 @@ impl Runtime<'_> {
             } => {
                 if self.connect_ended(*connection) {
                     let conn = *connection;
-                    self.session_requests.retain(|pending| {
-                        pending.connection != conn || pending.operation.is_some()
-                    });
+                    self.session_requests.remove_unsubmitted_of(conn);
                     self.closes_may_settle();
                     return Ok(false);
                 }
@@ -9365,8 +9354,7 @@ impl Runtime<'_> {
             res?;
         }
         if !self.timers.is_empty() {
-            self.timers
-                .retain(|token, _| self.owner.deadline_is_live(*token));
+            self.drop_ended_timers();
         }
         Ok(())
     }
@@ -9544,12 +9532,8 @@ impl Runtime<'_> {
     ) {
         if let Some(operation) = self.owner.lifecycle_op_for_connection(connection)
             && previous_lifecycle != Some(operation)
-            && let Some(pending) = self
-                .session_requests
-                .values_mut()
-                .find(|pending| pending.connection == connection)
         {
-            pending.operation = Some(operation);
+            self.session_requests.submitted(connection, operation);
         }
     }
 
@@ -9560,10 +9544,18 @@ impl Runtime<'_> {
     #[inline(never)]
     fn lifecycle_result_applied(&mut self, operation: OperationId, settled: bool) {
         if settled {
-            self.session_requests
-                .retain(|pending| pending.operation != Some(operation));
-            if !self.closing_generations.is_empty() {
-                self.resolve_sealed_opens();
+            if let Some(generation) = self.session_requests.remove_submitted(operation) {
+                self.resolve_sealed_open(generation);
+            }
+            #[cfg(test)]
+            {
+                self.session_requests.check_consistent();
+                for (generation, closing) in &self.closing_generations {
+                    assert!(
+                        !closing.opening || self.session_requests.of(*generation).is_some(),
+                        "the sealed {generation:?} waits for an open already resolved"
+                    );
+                }
             }
         }
     }
@@ -9952,10 +9944,9 @@ impl Runtime<'_> {
         let due: Vec<_> = self
             .timers
             .iter()
-            .filter(|(_, due)| **due <= now)
-            .map(|(token, _)| *token)
+            .take_while(|(_, due)| *due <= now)
             .collect();
-        for token in due {
+        for (token, at) in due {
             let input = Input::Deadline {
                 token,
                 now: LogicalTime::new(
@@ -9972,11 +9963,18 @@ impl Runtime<'_> {
             };
             if !room {
                 continue;
-            } // The exact token remains in the bounded timer map.
+            } // The exact token remains among the bounded timers.
             self.queue(input)?;
-            self.timers.remove(&token);
+            self.timers.remove(token, at);
         }
         Ok(())
+    }
+    /// The timers whose deadline ended go (`Timers::drop_ended`).
+    fn drop_ended_timers(&mut self) {
+        self.timers_dirty = false;
+        let owner = &self.owner;
+        self.timers
+            .drop_ended(self.limits.timers, |token| owner.deadline_is_live(token));
     }
     /// Brings the cached bindings, the connection of every cached session
     /// the owner has attached, up to now: only those of the sessions bound,
@@ -10108,10 +10106,8 @@ impl Runtime<'_> {
         if self.owner.outbox_is_empty() && self.retained_output.is_empty() {
             return Ok(0);
         }
-        if self.timers_dirty && self.timers.len() >= self.limits.timers.saturating_sub(16) {
-            self.timers_dirty = false;
-            self.timers
-                .retain(|token, _| self.owner.deadline_is_live(*token));
+        if self.timers.crowded(self.limits.timers, self.timers_dirty) {
+            self.drop_ended_timers();
         }
         if self.bindings_dirty {
             self.refresh_bindings();
@@ -10314,8 +10310,7 @@ impl Runtime<'_> {
             res?;
         }
         if had_close_or_change && !self.timers.is_empty() {
-            self.timers
-                .retain(|token, _| self.owner.deadline_is_live(*token));
+            self.drop_ended_timers();
         }
         self.session_cardinality_dirty = true;
         self.emit_session_cardinality()?;
@@ -11904,10 +11899,7 @@ impl Runtime<'_> {
         if self.lifecycle.forget_open_of(generation) {
             self.lifecycle.clear_latch();
         }
-        let before = self.session_requests.len();
-        self.session_requests
-            .retain(|pending| pending.connection != generation || pending.operation.is_some());
-        if self.session_requests.len() != before {
+        if self.session_requests.remove_unsubmitted_of(generation) {
             self.closes_may_settle();
         }
     }
@@ -11926,10 +11918,10 @@ impl Runtime<'_> {
                     && !self.will_connects.contains_key(&generation)
                     && !self.will_pending_connects.contains(&generation)
                     && !self.reload_holds(generation)
-                    && !self
+                    && self
                         .session_requests
-                        .values()
-                        .any(|p| p.connection == generation && p.operation.is_none())
+                        .of(generation)
+                        .is_none_or(|request| request.operation.is_some())
                     && !self
                         .lifecycle
                         .all()
@@ -12219,16 +12211,10 @@ impl Runtime<'_> {
         {
             return false;
         }
-        let unsubmitted = {
-            let mut requests = self
-                .session_requests
-                .values()
-                .filter(|request| request.connection == generation);
-            requests
-                .next()
-                .is_some_and(|request| request.operation.is_none())
-                && requests.next().is_none()
-        };
+        let unsubmitted = self
+            .session_requests
+            .of(generation)
+            .is_some_and(|request| request.operation.is_none());
         unsubmitted && self.owner.lifecycle_op_for_connection(generation).is_none()
     }
 
@@ -12237,8 +12223,7 @@ impl Runtime<'_> {
         // Its session request goes with it, before its refusal is queued:
         // a later CONNECT of its Client Identifier, and the choice of an
         // assigned one, no longer wait for this connection's retirement.
-        self.session_requests
-            .retain(|pending| pending.connection != generation);
+        self.session_requests.remove_of(generation);
         if let Some(peer) = self.peers.get_mut(&generation) {
             peer.pending = false;
         }
@@ -14248,24 +14233,6 @@ impl Runtime<'_> {
         }
         self.peer_keys = keys;
         result?;
-        // Accepted frames whose socket closed still receive terminal failure; commits are separate.
-        if self.stale_frames_dirty {
-            self.stale_frames_dirty = false;
-            let stale: Vec<_> = self
-                .frames
-                .iter()
-                .filter(|(_, v)| !self.peers.contains_key(&v.connection.generation))
-                .map(|(id, v)| (id, v.connection))
-                .collect();
-            for (effect, connection) in stale {
-                self.frames.remove(&effect);
-                self.queue(Input::FrameResult {
-                    effect,
-                    connection,
-                    progress: FrameProgress::Failed,
-                })?;
-            }
-        }
         if !self.retiring.reap() {
             return Err(Failure::plain("socket_thread_panicked"));
         }
@@ -15374,7 +15341,7 @@ struct StepFacts {
 struct Sink<'a, 'b> {
     writer: &'a mut StoreHandle<'b>,
     peers: &'a mut PeerTable,
-    sessions: &'a BTreeMap<SharedBytes, Session>,
+    sessions: &'a Sessions,
     events: crate::events::Counted<'a>,
     inflight: &'a mut ScopedSeqMap<EffectId, OperationId>,
     inflight_route_ops: &'a mut ScopedSeqMap<EffectId, ()>,
@@ -15795,19 +15762,23 @@ mod retiring;
 mod scalar_deadlines;
 mod session_deadlines;
 mod session_requests;
+mod sessions;
 mod sink;
 mod start;
-mod timers;
+pub(crate) mod timers;
 pub(crate) mod turns;
 mod wait_bound;
+pub(crate) mod waiting_frames;
 use lane::{Closes, Lane, Ordered, Park, Releases};
 use peer_deadlines::{PeerDeadline, PeerDeadlines};
 use retiring::Retiring;
 use session_deadlines::{CHECKPOINT_LATE, CHECKPOINT_PERIOD, SessionDeadlines};
 use session_requests::SessionRequests;
+use sessions::Sessions;
 pub use start::run;
 pub(crate) use start::{STARTUP_BOUND, WRITER_STOP_BUDGET_DEFAULT};
 use turns::Turns;
+use waiting_frames::{FrameLink, waiting_frames};
 
 #[cfg(all(test, not(loom)))]
 #[path = "runtime_tests/replay/mod.rs"]
