@@ -38,17 +38,11 @@ are killed but one of whose claims lacks such a review is
 ## Claims by review status
 
 Each claim of `claims.json`, under the bar of `README.md` (*Certified*):
-certified by an independent reader; needing a correction (A: precondition,
-observed effect or mutant) or a completion (B: a second value or path of a
-parametric clause), with the reviewer's finding in the claim; fixed by its
-author and awaiting an independent review; or not read under the bar.
+certified by an independent reader, or not.
 
 | Review status | MQTT 5.0 | MQTT 3.1.1 |
 | - | -: | -: |
 | certified | 201 | 116 |
-| needs-A | 0 | 0 |
-| needs-B | 0 | 0 |
-| fixed, awaiting review | 0 | 0 |
 | unreviewed | 0 | 0 |
 | claims | 201 | 116 |
 

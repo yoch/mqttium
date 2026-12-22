@@ -673,7 +673,7 @@
         "code": [
           "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
         ],
-        "note": "Witnessed on the wire by `credentials_wire.rs::a_flagged_user_name_is_read`, fixed, awaiting review: on a listener that admits anonymous clients and has no password file, an MQTT 5 CONNECT with the User Name Flag clear is admitted (the guard); the same CONNECT with only the User Name Flag set, its payload ending where the User Name should be, is closed, after at most a CONNACK of reason 0x80 or above, read passively (`user-name-read`). The test then checks that a present User Name is the one a password-file listener judges. Runtime mutant `user-name-flag-ignored` (`codec::connect_user_name`) reads no User Name and admits the CONNECT."
+        "note": "Witnessed on the wire by `credentials_wire.rs::a_flagged_user_name_is_read`: on a listener that admits anonymous clients and has no password file, an MQTT 5 CONNECT with the User Name Flag clear is admitted (the guard); the same CONNECT with only the User Name Flag set, its payload ending where the User Name should be, is closed, after at most a CONNACK of reason 0x80 or above, read passively (`user-name-read`). The test then checks that a present User Name is the one a password-file listener judges. Runtime mutant `user-name-flag-ignored` (`codec::connect_user_name`) reads no User Name and admits the CONNECT."
       },
       {
         "id": "MQTT-3.1.2-18",
@@ -708,7 +708,7 @@
         "code": [
           "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
         ],
-        "note": "Witnessed on the wire by `credentials_wire.rs::a_flagged_password_is_read`, fixed, awaiting review: on a listener that admits anonymous clients and has no password file, an MQTT 5 CONNECT with a User Name and the Password Flag clear is admitted (the guard); the same CONNECT with the Password Flag set, its payload ending where the Password should be, is closed, after at most a CONNACK of reason 0x80 or above, read passively (`password-read`). The test then checks that a present Password is the one a password-file listener judges. Runtime mutant `password-flag-ignored` (`codec::connect_password`) reads no Password and admits the CONNECT."
+        "note": "Witnessed on the wire by `credentials_wire.rs::a_flagged_password_is_read`: on a listener that admits anonymous clients and has no password file, an MQTT 5 CONNECT with a User Name and the Password Flag clear is admitted (the guard); the same CONNECT with the Password Flag set, its payload ending where the Password should be, is closed, after at most a CONNACK of reason 0x80 or above, read passively (`password-read`). The test then checks that a present Password is the one a password-file listener judges. Runtime mutant `password-flag-ignored` (`codec::connect_password`) reads no Password and admits the CONNECT."
       },
       {
         "id": "MQTT-3.1.2-20",
@@ -754,7 +754,7 @@
         "code": [
           "mqttiumd/crates/mqttiumd/src/runtime.rs:connections"
         ],
-        "note": "With the broker's Keep Alive (`max_keepalive 1`, then 2, announced as the Server Keep Alive to an MQTT 5 client that asked for 60 s, and to one that asked for 0, each with a retained Will), each silent connection is closed at or after one and a half times that value and less than 1 s later, timed from before its TCP connect (1.5 to 2.5 s, then 3 to 4 s: twice the value is refused at 2), and its Will is then read by a later subscriber (`configured_connect_wire.rs::the_server_keep_alive_is_the_one_enforced`, `server-keep-alive-enforced`, runtime mutant `server-keep-alive-not-enforced`: the connection is held to the value its CONNECT asked; fixed, awaiting review). With the client's own value: With Keep Alive 1, a peer that sent one PINGREQ and then nothing for 1.7 s is closing with the code `keep_alive` at the next check, also while the core has not taken that packet (`keep_alive_expires_a_silent_peer_although_its_last_packet_is_still_held`), and a peer heard every 0.4 s is not closed (`keep_alive_does_not_expire_a_peer_the_broker_keeps_hearing`). Any threshold between 0.4 s and 1.7 s passes both tests: the factor one and a half is read in the code (`keep_alive * 1500` ms since the last complete packet heard, in `connections`), not established by a test. That the closure is handled as a network failure, with the Will published, is not asserted there; the wire witness asserts it. Both tests drive MQTT 5 connections. The compatibility scenario `connect/keepalive-timeout-v4` observes a closure within 5 s of silence on a MQTT 3.1.1 socket, not timed. The deadline belongs to the reception of a packet: a packet heard 1.2 s ago and taken by the core only now does not move it."
+        "note": "With the broker's Keep Alive (`max_keepalive 1`, then 2, announced as the Server Keep Alive to an MQTT 5 client that asked for 60 s, and to one that asked for 0, each with a retained Will), each silent connection is closed at or after one and a half times that value and less than 1 s later, timed from before its TCP connect (1.5 to 2.5 s, then 3 to 4 s: twice the value is refused at 2), and its Will is then read by a later subscriber (`configured_connect_wire.rs::the_server_keep_alive_is_the_one_enforced`, `server-keep-alive-enforced`, runtime mutant `server-keep-alive-not-enforced`: the connection is held to the value its CONNECT asked). With the client's own value: With Keep Alive 1, a peer that sent one PINGREQ and then nothing for 1.7 s is closing with the code `keep_alive` at the next check, also while the core has not taken that packet (`keep_alive_expires_a_silent_peer_although_its_last_packet_is_still_held`), and a peer heard every 0.4 s is not closed (`keep_alive_does_not_expire_a_peer_the_broker_keeps_hearing`). Any threshold between 0.4 s and 1.7 s passes both tests: the factor one and a half is read in the code (`keep_alive * 1500` ms since the last complete packet heard, in `connections`), not established by a test. That the closure is handled as a network failure, with the Will published, is not asserted there; the wire witness asserts it. Both tests drive MQTT 5 connections. The compatibility scenario `connect/keepalive-timeout-v4` observes a closure within 5 s of silence on a MQTT 3.1.1 socket, not timed. The deadline belongs to the reception of a packet: a packet heard 1.2 s ago and taken by the core only now does not move it."
       },
       {
         "id": "MQTT-3.1.2-23",
@@ -5522,7 +5522,7 @@
         "code": [
           "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
         ],
-        "note": "Witnessed on the wire by `credentials_wire.rs::a_legacy_flagged_user_name_is_read`, fixed, awaiting review: the MQTT 3.1.1 form of the MQTT 5 claim of MQTT-3.1.2-17; the CONNECT with the User Name Flag set and no User Name is closed without a CONNACK (`legacy-user-name-read`). Runtime mutant `legacy-user-name-flag-ignored`."
+        "note": "Witnessed on the wire by `credentials_wire.rs::a_legacy_flagged_user_name_is_read`: the MQTT 3.1.1 form of the MQTT 5 claim of MQTT-3.1.2-17; the CONNECT with the User Name Flag set and no User Name is closed without a CONNACK (`legacy-user-name-read`). Runtime mutant `legacy-user-name-flag-ignored`."
       },
       {
         "id": "MQTT-3.1.2-20",
@@ -5557,7 +5557,7 @@
         "code": [
           "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
         ],
-        "note": "Witnessed on the wire by `credentials_wire.rs::a_legacy_flagged_password_is_read`, fixed, awaiting review: the MQTT 3.1.1 form of the MQTT 5 claim of MQTT-3.1.2-19; the CONNECT with a User Name, the Password Flag set and no Password is closed without a CONNACK (`legacy-password-read`). Runtime mutant `legacy-password-flag-ignored`."
+        "note": "Witnessed on the wire by `credentials_wire.rs::a_legacy_flagged_password_is_read`: the MQTT 3.1.1 form of the MQTT 5 claim of MQTT-3.1.2-19; the CONNECT with a User Name, the Password Flag set and no Password is closed without a CONNACK (`legacy-password-read`). Runtime mutant `legacy-password-flag-ignored`."
       },
       {
         "id": "MQTT-3.1.2-22",

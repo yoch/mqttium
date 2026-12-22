@@ -263,7 +263,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave11 (b8aa7503)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave11",
         "at": "b8aa7503",
@@ -292,7 +291,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave11 (b8aa7503)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave11",
         "at": "b8aa7503",
@@ -321,7 +319,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave11 (b8aa7503)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave11",
         "at": "b8aa7503",
@@ -350,7 +347,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave11 (b8aa7503)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave11",
         "at": "b8aa7503",
@@ -566,7 +562,6 @@
         "verdict": "sound",
         "source": "audit:L15-CLAIMS"
       },
-      "severity": "S",
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "c0cc5918",
@@ -595,7 +590,6 @@
         "verdict": "sound",
         "source": "audit:L15-CLAIMS"
       },
-      "severity": "S",
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "c0cc5918",
@@ -708,7 +702,6 @@
         "verdict": "sound",
         "source": "audit:L15-CLAIMS"
       },
-      "severity": "S",
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "c0cc5918",
@@ -737,7 +730,6 @@
         "verdict": "sound",
         "source": "audit:L15-CLAIMS"
       },
-      "severity": "S",
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "c0cc5918",
@@ -878,7 +870,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave10 (217423fa)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave10",
         "at": "217423fa",
@@ -907,7 +898,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave10 (217423fa)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave10",
         "at": "217423fa",
@@ -964,7 +954,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave10 (217423fa)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave10",
         "at": "217423fa",
@@ -993,7 +982,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave10 (217423fa)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave10",
         "at": "217423fa",
@@ -1498,7 +1486,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave10 (217423fa)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave10",
         "at": "217423fa",
@@ -1590,7 +1577,6 @@
         "verdict": "sound",
         "source": "audit:L15-DRIFT5"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
@@ -1647,7 +1633,6 @@
         "verdict": "sound",
         "source": "audit:L15-DRIFT5"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
@@ -1915,7 +1900,6 @@
         "verdict": "sound",
         "source": "audit:L15-DRIFT5"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
@@ -1972,7 +1956,6 @@
         "verdict": "sound",
         "source": "audit:L15-DRIFT5"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
@@ -2091,7 +2074,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
@@ -2148,7 +2130,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
@@ -2177,7 +2158,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave16",
         "at": "f5aeefca",
@@ -2380,7 +2360,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave9 (7ee6d294)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave9",
         "at": "7ee6d294",
@@ -2409,7 +2388,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave9 (7ee6d294)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave9",
         "at": "7ee6d294",
@@ -2438,7 +2416,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave9 (7ee6d294)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave9",
         "at": "7ee6d294",
@@ -2495,7 +2472,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave9 (7ee6d294)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave9",
         "at": "7ee6d294",
@@ -3006,7 +2982,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave13 (80e8e6d9)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave13",
         "at": "80e8e6d9",
@@ -3063,7 +3038,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
@@ -3469,7 +3443,6 @@
         "verdict": "sound",
         "source": "audit:L15-DRIFT5"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
@@ -3868,7 +3841,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
@@ -3925,7 +3897,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave16",
         "at": "f5aeefca",
@@ -3954,7 +3925,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "severity": "L",
       "reference": {
         "mosquitto": "2.1.4",
         "result": "failed-at-assertion",
@@ -4023,7 +3993,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave16",
         "at": "f5aeefca",
@@ -4176,7 +4145,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave16",
         "at": "f5aeefca",
@@ -4233,7 +4201,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "severity": "L",
       "reference": {
         "mosquitto": "2.1.4",
         "result": "guard-not-reached",
@@ -4268,7 +4235,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "severity": "L",
       "reference": {
         "mosquitto": "2.1.4",
         "result": "failed-at-assertion",
@@ -4303,7 +4269,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
@@ -4444,7 +4409,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
@@ -4753,7 +4717,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
@@ -4782,7 +4745,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
@@ -4923,7 +4885,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave10 (217423fa)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave10",
         "at": "217423fa",
@@ -5082,7 +5043,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave13 (80e8e6d9)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave13",
         "at": "80e8e6d9",
@@ -5111,7 +5071,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave13 (80e8e6d9)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave13",
         "at": "80e8e6d9",
@@ -5140,7 +5099,6 @@
         "verdict": "sound",
         "source": "audit:L15-DRIFT5"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
@@ -5169,7 +5127,6 @@
         "verdict": "sound",
         "source": "audit:L15-DRIFT5"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
@@ -5226,7 +5183,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave13 (80e8e6d9)"
       },
-      "severity": "L",
       "reference": {
         "mosquitto": "2.1.4",
         "result": "failed-at-assertion",
@@ -5261,7 +5217,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
@@ -5486,7 +5441,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave16",
         "at": "f5aeefca",
@@ -5571,7 +5525,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "severity": "L",
       "reference": {
         "mosquitto": "2.1.4",
         "result": "failed-at-assertion",
@@ -5606,7 +5559,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave16",
         "at": "f5aeefca",
@@ -5663,7 +5615,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
@@ -5998,7 +5949,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave16",
         "at": "f5aeefca",
@@ -6027,7 +5977,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave16",
         "at": "f5aeefca",
@@ -6115,7 +6064,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
@@ -6536,7 +6484,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
@@ -6565,7 +6512,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave16",
         "at": "f5aeefca",
@@ -6768,7 +6714,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
@@ -6853,7 +6798,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
@@ -6910,7 +6854,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
@@ -6939,7 +6882,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave13 (80e8e6d9)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave13",
         "at": "80e8e6d9",
@@ -6968,7 +6910,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
@@ -7109,7 +7050,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
@@ -7222,7 +7162,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
@@ -7307,7 +7246,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
@@ -7336,7 +7274,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
@@ -7365,7 +7302,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
@@ -7394,7 +7330,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave20 (af27be70)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
@@ -7597,7 +7532,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
@@ -7626,7 +7560,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
