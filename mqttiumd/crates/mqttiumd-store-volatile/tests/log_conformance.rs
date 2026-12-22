@@ -5,13 +5,14 @@
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mqttiumd_contract::command::{ClaimDelivery, Command, FinishDelivery, FrozenRecipe, Recipe};
 use mqttiumd_contract::ids::{DeliveryId, OutboundPacketId, Revision, StoreIncarnation};
 use mqttiumd_contract::outcome::{StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::Qos;
+use mqttiumd_lab::store::child_spawns::{settle, spawning};
 use mqttiumd_lab::store::conformance::{self, World, fixture_limits, operation_id, publication_id};
 use mqttiumd_lab::store::retained_conformance;
 use mqttiumd_store_api::{AdminCommand, Durability, DurableStore, Limits};
@@ -30,6 +31,19 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
+/// Every open of this file: one that follows the close of the same store
+/// must not find it held by a child of a test beside it (`child_spawns`).
+fn open_log(
+    path: &Path,
+    incarnation: StoreIncarnation,
+    limits: Limits,
+    policy: Option<StoragePolicy>,
+    require_existing: bool,
+) -> Result<LogStore, OpenError> {
+    settle();
+    LogStore::open_or_create(path, incarnation, limits, policy, require_existing)
+}
+
 /// Wrapper that cleans up its temporary directory when dropped during the
 /// conformance suites (which instantiate hundreds of short-lived stores).
 struct TempLogStore {
@@ -41,8 +55,7 @@ impl TempLogStore {
     fn create(incarnation: StoreIncarnation, limits: Limits) -> Self {
         let dir = temp_dir("conf");
         let path = dir.join("store.sqlite");
-        let store =
-            LogStore::open_or_create(&path, incarnation, limits, None, false).expect("log store");
+        let store = open_log(&path, incarnation, limits, None, false).expect("log store");
         Self {
             inner: Some(store),
             dir,
@@ -230,9 +243,7 @@ fn log_apply_group_matches_sqlite_and_recovers_after_uncompacted_crash() {
     let limits = fixture_limits();
 
     let mut log_world = World::with_limits(
-        &|incarnation, lim| {
-            LogStore::open_or_create(&log_path, incarnation, lim, None, false).expect("log")
-        },
+        &|incarnation, lim| open_log(&log_path, incarnation, lim, None, false).expect("log"),
         limits,
     );
     let mut sql_world = World::with_limits(
@@ -314,9 +325,8 @@ fn log_apply_group_matches_sqlite_and_recovers_after_uncompacted_crash() {
 
     // Simulate sudden crash WITHOUT calling compact(): drop LogStore and reopen!
     drop(log_world);
-    let reopened =
-        LogStore::open_or_create(&log_path, StoreIncarnation::new(999), limits, None, true)
-            .expect("crash recovery reopen");
+    let reopened = open_log(&log_path, StoreIncarnation::new(999), limits, None, true)
+        .expect("crash recovery reopen");
     assert_eq!(
         reopened.snapshot().expect("recovered snapshot"),
         expected,
@@ -348,9 +358,7 @@ fn log_reopens_after_a_group_larger_than_one_frame() {
         ..fixture_limits()
     };
     let mut world = World::with_limits(
-        &|incarnation, lim| {
-            LogStore::open_or_create(&path, incarnation, lim, None, false).expect("log")
-        },
+        &|incarnation, lim| open_log(&path, incarnation, lim, None, false).expect("log"),
         limits,
     );
     let payload =
@@ -393,7 +401,7 @@ fn log_reopens_after_a_group_larger_than_one_frame() {
         .expect("the state that was acknowledged");
     drop(world);
 
-    let reopened = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
+    let reopened = open_log(&path, StoreIncarnation::new(9), limits, None, true)
         .expect("a log the store wrote and acknowledged opens again");
     assert_eq!(reopened.snapshot().unwrap(), expected);
     drop(reopened);
@@ -415,9 +423,7 @@ fn log_does_not_write_a_command_larger_than_one_frame() {
         ..fixture_limits()
     };
     let mut world = World::with_limits(
-        &|incarnation, lim| {
-            LogStore::open_or_create(&path, incarnation, lim, None, false).expect("log")
-        },
+        &|incarnation, lim| open_log(&path, incarnation, lim, None, false).expect("log"),
         limits,
     );
     let before = world.admission(1, 1, b"before", &[world.b]);
@@ -443,7 +449,7 @@ fn log_does_not_write_a_command_larger_than_one_frame() {
     assert_eq!(world.store.snapshot().expect("unchanged"), expected);
     drop(world);
 
-    let reopened = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
+    let reopened = open_log(&path, StoreIncarnation::new(9), limits, None, true)
         .expect("the log holds only frames the store reads back");
     assert_eq!(reopened.snapshot().unwrap(), expected);
     drop(reopened);
@@ -458,9 +464,7 @@ fn log_recovers_from_torn_tail_and_refuses_midfile_corruption() {
     let limits = fixture_limits();
 
     let mut world = World::with_limits(
-        &|incarnation, lim| {
-            LogStore::open_or_create(&path, incarnation, lim, None, false).expect("log")
-        },
+        &|incarnation, lim| open_log(&path, incarnation, lim, None, false).expect("log"),
         limits,
     );
     let a1 = world.admission(1, 7, b"first", &[world.b]);
@@ -480,9 +484,8 @@ fn log_recovers_from_torn_tail_and_refuses_midfile_corruption() {
         f.sync_all().unwrap();
     }
     {
-        let recovered =
-            LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
-                .expect("recover truncated tail");
+        let recovered = open_log(&path, StoreIncarnation::new(9), limits, None, true)
+            .expect("recover truncated tail");
         assert_eq!(recovered.snapshot().unwrap(), expected);
         assert_eq!(recovered.wal_len(), valid_len);
     }
@@ -499,9 +502,8 @@ fn log_recovers_from_torn_tail_and_refuses_midfile_corruption() {
         f.sync_all().unwrap();
     }
     {
-        let recovered =
-            LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
-                .expect("recover corrupt tail frame");
+        let recovered = open_log(&path, StoreIncarnation::new(9), limits, None, true)
+            .expect("recover corrupt tail frame");
         assert_eq!(recovered.snapshot().unwrap(), expected);
         assert_eq!(recovered.wal_len(), valid_len);
     }
@@ -522,7 +524,7 @@ fn log_recovers_from_torn_tail_and_refuses_midfile_corruption() {
         f.write_all(&byte).unwrap();
         f.sync_all().unwrap();
     }
-    let err = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
+    let err = open_log(&path, StoreIncarnation::new(9), limits, None, true)
         .expect_err("mid-file corruption must fail closed");
     assert!(matches!(err, OpenError::Corrupt), "got {err:?}");
 
@@ -547,9 +549,8 @@ fn log_compacts_automatically_and_handles_stale_wal_and_schema15_policy() {
 
     let mut world = World::with_limits(
         &|incarnation, lim| {
-            let mut s =
-                LogStore::open_or_create(&path, incarnation, lim, Some(policy.clone()), false)
-                    .expect("secured log store");
+            let mut s = open_log(&path, incarnation, lim, Some(policy.clone()), false)
+                .expect("secured log store");
             s.set_checkpoint_bytes(256);
             s
         },
@@ -608,6 +609,7 @@ fn log_compacts_automatically_and_handles_stale_wal_and_schema15_policy() {
     drop(world);
 
     // Plain SQLite open MUST be refused (Schema 15 on disk).
+    settle();
     assert!(matches!(
         SqliteStore::open(&path),
         Err(OpenError::SchemaVersion(
@@ -615,6 +617,7 @@ fn log_compacts_automatically_and_handles_stale_wal_and_schema15_policy() {
         ))
     ));
     // Secured SQLite open sees the exact compacted state.
+    settle();
     let sql = SqliteStore::open_secured(&path, &policy).expect("open_secured");
     assert_eq!(sql.snapshot().unwrap(), expected);
     drop(sql);
@@ -630,7 +633,7 @@ fn log_compacts_automatically_and_handles_stale_wal_and_schema15_policy() {
         raw.extend_from_slice(b"stale-pre-checkpoint-bytes");
         std::fs::write(&wal_path, &raw).unwrap();
     }
-    let mut reopened = LogStore::open_or_create(
+    let mut reopened = open_log(
         &path,
         StoreIncarnation::new(99),
         limits,
@@ -654,9 +657,8 @@ fn log_compacts_automatically_and_handles_stale_wal_and_schema15_policy() {
     assert!(reopened.wal_len() > V2_HEADER);
     drop(reopened);
 
-    let final_reopened =
-        LogStore::open_or_create(&path, StoreIncarnation::new(99), limits, Some(policy), true)
-            .expect("final reopen");
+    let final_reopened = open_log(&path, StoreIncarnation::new(99), limits, Some(policy), true)
+        .expect("final reopen");
     assert_eq!(final_reopened.snapshot().unwrap(), updated);
     drop(final_reopened);
 
@@ -674,8 +676,7 @@ fn claimed_publication_matches_sqlite_and_recovers_after_crash() {
 
     let mut log_world = World::with_limits(
         &|incarnation, lim| {
-            let mut s = LogStore::open_or_create(&log_path, incarnation, lim, None, false)
-                .expect("log store");
+            let mut s = open_log(&log_path, incarnation, lim, None, false).expect("log store");
             s.set_checkpoint_bytes(64 * 1024 * 1024);
             s
         },
@@ -762,9 +763,8 @@ fn claimed_publication_matches_sqlite_and_recovers_after_crash() {
     let target_b = log_world.b;
     let epoch = log_world.epoch;
     drop(log_world);
-    let mut reopened =
-        LogStore::open_or_create(&log_path, StoreIncarnation::new(999), limits, None, true)
-            .expect("reopen after crash");
+    let mut reopened = open_log(&log_path, StoreIncarnation::new(999), limits, None, true)
+        .expect("reopen after crash");
     assert_eq!(reopened.snapshot().unwrap(), expected);
 
     // Finishing the recovered inline-claimed delivery after crash releases all slots cleanly.
@@ -814,8 +814,7 @@ fn multi_claimed_publication_matches_sqlite_and_recovers_after_crash() {
 
     let mut log_world = World::with_limits(
         &|incarnation, lim| {
-            let mut s = LogStore::open_or_create(&log_path, incarnation, lim, None, false)
-                .expect("log store");
+            let mut s = open_log(&log_path, incarnation, lim, None, false).expect("log store");
             s.set_checkpoint_bytes(64 * 1024 * 1024);
             s
         },
@@ -947,9 +946,8 @@ fn multi_claimed_publication_matches_sqlite_and_recovers_after_crash() {
     // Crash and recover from uncompacted .mlog!
     let epoch = log_world.epoch;
     drop(log_world);
-    let mut reopened =
-        LogStore::open_or_create(&log_path, StoreIncarnation::new(999), limits, None, true)
-            .expect("reopen after crash");
+    let mut reopened = open_log(&log_path, StoreIncarnation::new(999), limits, None, true)
+        .expect("reopen after crash");
     assert_eq!(reopened.snapshot().unwrap(), expected);
 
     // Claim the unclaimed m1 target (sub_c, index 1) and finish m1's sub_d (index 2).
@@ -1005,9 +1003,7 @@ fn failed_wal_replacement_suspends_durable_writes_until_repaired() {
     let limits = fixture_limits();
 
     let mut world = World::with_limits(
-        &|incarnation, lim| {
-            LogStore::open_or_create(&path, incarnation, lim, None, false).expect("log store")
-        },
+        &|incarnation, lim| open_log(&path, incarnation, lim, None, false).expect("log store"),
         limits,
     );
     let a1 = world.admission(1, 7, b"before-compact", &[world.b]);
@@ -1047,7 +1043,7 @@ fn failed_wal_replacement_suspends_durable_writes_until_repaired() {
     let expected = world.store.snapshot().expect("snapshot after resume");
     drop(world);
 
-    let reopened = LogStore::open_or_create(&path, StoreIncarnation::new(1), limits, None, true)
+    let reopened = open_log(&path, StoreIncarnation::new(1), limits, None, true)
         .expect("reopen after repaired compaction");
     assert_eq!(reopened.snapshot().expect("recovered"), expected);
 
@@ -1074,9 +1070,7 @@ fn closed_log(name: &str) -> ClosedLog {
     let wal_path = dir.join("store.sqlite.mlog");
     let limits = fixture_limits();
     let mut world = World::with_limits(
-        &|incarnation, lim| {
-            LogStore::open_or_create(&path, incarnation, lim, None, false).expect("log")
-        },
+        &|incarnation, lim| open_log(&path, incarnation, lim, None, false).expect("log"),
         limits,
     );
     assert!(
@@ -1135,9 +1129,8 @@ fn log_recovers_from_a_torn_frame_whose_first_sector_was_lost() {
     let next_sector = (log.valid_len / SECTOR + 1) * SECTOR;
     leave_residue(&log, next_sector, &[0xa5; 3000]);
 
-    let recovered =
-        LogStore::open_or_create(&log.path, StoreIncarnation::new(9), log.limits, None, true)
-            .expect("a log cut by a power loss opens");
+    let recovered = open_log(&log.path, StoreIncarnation::new(9), log.limits, None, true)
+        .expect("a log cut by a power loss opens");
     assert_eq!(recovered.snapshot().unwrap(), log.expected);
     assert_eq!(recovered.wal_len(), log.valid_len);
     drop(recovered);
@@ -1161,12 +1154,12 @@ fn log_refuses_a_zero_length_that_no_torn_frame_explains() {
         "the fixture leaves room in the sector of the next frame"
     );
     leave_residue(&log, log.valid_len + 4, &[0xa5]);
-    let err = LogStore::open_or_create(&log.path, StoreIncarnation::new(9), log.limits, None, true)
+    let err = open_log(&log.path, StoreIncarnation::new(9), log.limits, None, true)
         .expect_err("damage inside the first sector");
     assert!(matches!(err, OpenError::Corrupt), "got {err:?}");
 
     leave_residue(&log, log.valid_len + 8 + FRAME_LIMIT + SECTOR, &[0xa5]);
-    let err = LogStore::open_or_create(&log.path, StoreIncarnation::new(9), log.limits, None, true)
+    let err = open_log(&log.path, StoreIncarnation::new(9), log.limits, None, true)
         .expect_err("bytes beyond the reach of one frame");
     assert!(matches!(err, OpenError::Corrupt), "got {err:?}");
     let _ = std::fs::remove_dir_all(&log.dir);
@@ -1187,9 +1180,7 @@ fn log_refuses_a_zeroed_first_sector_when_a_committed_frame_follows_within_one_f
     // committed Frame 3 completely past that sector.
     {
         let mut world = World::with_limits(
-            &|incarnation, lim| {
-                LogStore::open_or_create(&path, incarnation, lim, None, false).expect("log")
-            },
+            &|incarnation, lim| open_log(&path, incarnation, lim, None, false).expect("log"),
             limits,
         );
         assert!(
@@ -1220,7 +1211,7 @@ fn log_refuses_a_zeroed_first_sector_when_a_committed_frame_follows_within_one_f
             .unwrap();
         f.sync_all().unwrap();
 
-        let err = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
+        let err = open_log(&path, StoreIncarnation::new(9), limits, None, true)
             .expect_err("committed frame following zeroed first sector must fail closed");
         assert!(matches!(err, OpenError::Corrupt), "got {err:?}");
     }
@@ -1240,9 +1231,7 @@ fn log_refuses_a_zeroed_first_sector_when_a_committed_frame_follows_within_one_f
     };
     {
         let mut world = World::with_limits(
-            &|incarnation, lim| {
-                LogStore::open_or_create(&path2, incarnation, lim, None, false).expect("log")
-            },
+            &|incarnation, lim| open_log(&path2, incarnation, lim, None, false).expect("log"),
             wide_limits,
         );
         // Advance until `pos2` falls near the beginning of a 512-byte sector so
@@ -1278,11 +1267,8 @@ fn log_refuses_a_zeroed_first_sector_when_a_committed_frame_follows_within_one_f
             .unwrap();
         f.sync_all().unwrap();
 
-        let err =
-            LogStore::open_or_create(&path2, StoreIncarnation::new(9), wide_limits, None, true)
-                .expect_err(
-                    "shared zeroed sector wiping Frame 2 and Frame 3 header must fail closed",
-                );
+        let err = open_log(&path2, StoreIncarnation::new(9), wide_limits, None, true)
+            .expect_err("shared zeroed sector wiping Frame 2 and Frame 3 header must fail closed");
         assert!(matches!(err, OpenError::Corrupt), "got {err:?}");
     }
     let _ = std::fs::remove_dir_all(&dir2);
@@ -1296,9 +1282,7 @@ fn log_refuses_a_zeroed_first_sector_when_a_committed_frame_follows_within_one_f
     let wal_path2b = dir2b.join("store.sqlite.mlog");
     {
         let mut world = World::with_limits(
-            &|incarnation, lim| {
-                LogStore::open_or_create(&path2b, incarnation, lim, None, false).expect("log")
-            },
+            &|incarnation, lim| open_log(&path2b, incarnation, lim, None, false).expect("log"),
             wide_limits,
         );
         // Write one anchor admission so we have a committed prefix, then align
@@ -1363,11 +1347,8 @@ fn log_refuses_a_zeroed_first_sector_when_a_committed_frame_follows_within_one_f
         drop(f);
 
         let wal_before = std::fs::read(&wal_path2b).unwrap();
-        let err =
-            LogStore::open_or_create(&path2b, StoreIncarnation::new(9), wide_limits, None, true)
-                .expect_err(
-                    "straddling v2 footer ending 19 bytes past zeroed sector must fail closed",
-                );
+        let err = open_log(&path2b, StoreIncarnation::new(9), wide_limits, None, true)
+            .expect_err("straddling v2 footer ending 19 bytes past zeroed sector must fail closed");
         assert!(matches!(err, OpenError::Corrupt), "got {err:?}");
         let wal_after = std::fs::read(&wal_path2b).unwrap();
         assert_eq!(
@@ -1385,9 +1366,7 @@ fn log_refuses_a_zeroed_first_sector_when_a_committed_frame_follows_within_one_f
     let wal_path3 = dir3.join("store.sqlite.mlog");
     {
         let mut world = World::with_limits(
-            &|incarnation, lim| {
-                LogStore::open_or_create(&path3, incarnation, lim, None, false).expect("log")
-            },
+            &|incarnation, lim| open_log(&path3, incarnation, lim, None, false).expect("log"),
             limits,
         );
         assert!(
@@ -1415,9 +1394,8 @@ fn log_refuses_a_zeroed_first_sector_when_a_committed_frame_follows_within_one_f
             .unwrap();
         f.sync_all().unwrap();
 
-        let recovered =
-            LogStore::open_or_create(&path3, StoreIncarnation::new(9), limits, None, true)
-                .expect("single torn v2 tail frame with lost first sector still recovers");
+        let recovered = open_log(&path3, StoreIncarnation::new(9), limits, None, true)
+            .expect("single torn v2 tail frame with lost first sector still recovers");
         assert_eq!(recovered.snapshot().unwrap(), expected);
         assert_eq!(recovered.wal_len(), pos2);
     }
@@ -1435,7 +1413,7 @@ fn log_refuses_a_zeroed_first_sector_when_a_committed_frame_follows_within_one_f
         f.write_all(&[0, 1, 0, 0]).unwrap();
         f.sync_all().unwrap();
     }
-    let err = LogStore::open_or_create(
+    let err = open_log(
         &log_v1.path,
         StoreIncarnation::new(9),
         log_v1.limits,
@@ -1458,9 +1436,7 @@ fn log_refuses_a_damaged_nonzero_length_when_a_committed_frame_follows() {
     let limits = fixture_limits();
 
     let mut world = World::with_limits(
-        &|incarnation, lim| {
-            LogStore::open_or_create(&path, incarnation, lim, None, false).expect("log")
-        },
+        &|incarnation, lim| open_log(&path, incarnation, lim, None, false).expect("log"),
         limits,
     );
     let pos1 = world.store.wal_len();
@@ -1494,7 +1470,7 @@ fn log_refuses_a_damaged_nonzero_length_when_a_committed_frame_follows() {
         damaged[pos1 as usize..pos1 as usize + 4].copy_from_slice(&overshoot_len.to_be_bytes());
         std::fs::write(&wal_path, &damaged).unwrap();
 
-        let err = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
+        let err = open_log(&path, StoreIncarnation::new(9), limits, None, true)
             .expect_err("damaged length overshooting second committed frame must fail closed");
         assert!(matches!(err, OpenError::Corrupt), "got {err:?}");
         assert_eq!(
@@ -1511,7 +1487,7 @@ fn log_refuses_a_damaged_nonzero_length_when_a_committed_frame_follows() {
         damaged[pos1 as usize..pos1 as usize + 4].copy_from_slice(&past_eof_len.to_be_bytes());
         std::fs::write(&wal_path, &damaged).unwrap();
 
-        let err = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
+        let err = open_log(&path, StoreIncarnation::new(9), limits, None, true)
             .expect_err("damaged length past EOF hiding second committed frame must fail closed");
         assert!(matches!(err, OpenError::Corrupt), "got {err:?}");
         assert_eq!(
@@ -1528,7 +1504,7 @@ fn log_refuses_a_damaged_nonzero_length_when_a_committed_frame_follows() {
         damaged[pos1 as usize..pos1 as usize + 4].copy_from_slice(&u32::MAX.to_be_bytes());
         std::fs::write(&wal_path, &damaged).unwrap();
 
-        let err = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
+        let err = open_log(&path, StoreIncarnation::new(9), limits, None, true)
             .expect_err("out-of-range damaged length hiding second frame must fail closed");
         assert!(matches!(err, OpenError::Corrupt), "got {err:?}");
         assert_eq!(
@@ -1554,9 +1530,7 @@ fn log_v2_reopens_compacted_and_stale_v1_wal_and_refuses_uncompacted_v1() {
     let limits = fixture_limits();
 
     let mut world = World::with_limits(
-        &|incarnation, lim| {
-            LogStore::open_or_create(&path, incarnation, lim, None, false).expect("log")
-        },
+        &|incarnation, lim| open_log(&path, incarnation, lim, None, false).expect("log"),
         limits,
     );
     assert!(
@@ -1584,9 +1558,8 @@ fn log_v2_reopens_compacted_and_stale_v1_wal_and_refuses_uncompacted_v1() {
         hdr[6..8].copy_from_slice(&0u16.to_be_bytes());
         std::fs::write(&wal_path, &hdr).unwrap();
 
-        let reopened =
-            LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
-                .expect("header-only compacted v1 .mlog must reopen cleanly");
+        let reopened = open_log(&path, StoreIncarnation::new(9), limits, None, true)
+            .expect("header-only compacted v1 .mlog must reopen cleanly");
         assert_eq!(reopened.snapshot().unwrap(), expected);
         assert_eq!(reopened.wal_len(), V2_HEADER);
         drop(reopened);
@@ -1606,9 +1579,8 @@ fn log_v2_reopens_compacted_and_stale_v1_wal_and_refuses_uncompacted_v1() {
         raw.extend_from_slice(b"stale-v1-pre-checkpoint-frame-bytes");
         std::fs::write(&wal_path, &raw).unwrap();
 
-        let reopened =
-            LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
-                .expect("stale-base v1 .mlog behind checkpoint must reopen cleanly");
+        let reopened = open_log(&path, StoreIncarnation::new(9), limits, None, true)
+            .expect("stale-base v1 .mlog behind checkpoint must reopen cleanly");
         assert_eq!(reopened.snapshot().unwrap(), expected);
         assert_eq!(reopened.wal_len(), V2_HEADER);
         drop(reopened);
@@ -1628,7 +1600,7 @@ fn log_v2_reopens_compacted_and_stale_v1_wal_and_refuses_uncompacted_v1() {
         raw.extend_from_slice(&[0, 0, 0, 12, 1, 2, 3, 4, 5, 6, 7, 8]);
         std::fs::write(&wal_path, &raw).unwrap();
 
-        let err = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
+        let err = open_log(&path, StoreIncarnation::new(9), limits, None, true)
             .expect_err("uncompacted v1 .mlog with frames must stay refused");
         assert!(matches!(err, OpenError::Corrupt), "got {err:?}");
         assert_eq!(std::fs::read(&wal_path).unwrap(), raw);
@@ -1650,9 +1622,7 @@ fn log_refuses_last_frame_whose_nonzero_header_contradicts_its_own_footer() {
     let limits = fixture_limits();
 
     let mut world = World::with_limits(
-        &|incarnation, lim| {
-            LogStore::open_or_create(&path, incarnation, lim, None, false).expect("log")
-        },
+        &|incarnation, lim| open_log(&path, incarnation, lim, None, false).expect("log"),
         limits,
     );
     assert!(
@@ -1687,10 +1657,9 @@ fn log_refuses_last_frame_whose_nonzero_header_contradicts_its_own_footer() {
         damaged[pos2 as usize..pos2 as usize + 4].copy_from_slice(&overshoot_len.to_be_bytes());
         std::fs::write(&wal_path, &damaged).unwrap();
 
-        let err = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
-            .expect_err(
-                "last frame header contradicting its own footer (overshoot) must fail closed",
-            );
+        let err = open_log(&path, StoreIncarnation::new(9), limits, None, true).expect_err(
+            "last frame header contradicting its own footer (overshoot) must fail closed",
+        );
         assert!(matches!(err, OpenError::Corrupt), "got {err:?}");
         assert_eq!(std::fs::read(&wal_path).unwrap(), damaged);
     }
@@ -1702,10 +1671,9 @@ fn log_refuses_last_frame_whose_nonzero_header_contradicts_its_own_footer() {
         damaged[pos2 as usize..pos2 as usize + 4].copy_from_slice(&past_eof_len.to_be_bytes());
         std::fs::write(&wal_path, &damaged).unwrap();
 
-        let err = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
-            .expect_err(
-                "last frame header contradicting its own footer (past EOF) must fail closed",
-            );
+        let err = open_log(&path, StoreIncarnation::new(9), limits, None, true).expect_err(
+            "last frame header contradicting its own footer (past EOF) must fail closed",
+        );
         assert!(matches!(err, OpenError::Corrupt), "got {err:?}");
         assert_eq!(std::fs::read(&wal_path).unwrap(), damaged);
     }
@@ -1717,10 +1685,9 @@ fn log_refuses_last_frame_whose_nonzero_header_contradicts_its_own_footer() {
         damaged[pos2 as usize..pos2 as usize + 4].copy_from_slice(&u32::MAX.to_be_bytes());
         std::fs::write(&wal_path, &damaged).unwrap();
 
-        let err = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
-            .expect_err(
-                "last frame header contradicting its own footer (out-of-range) must fail closed",
-            );
+        let err = open_log(&path, StoreIncarnation::new(9), limits, None, true).expect_err(
+            "last frame header contradicting its own footer (out-of-range) must fail closed",
+        );
         assert!(matches!(err, OpenError::Corrupt), "got {err:?}");
         assert_eq!(std::fs::read(&wal_path).unwrap(), damaged);
     }
@@ -1763,9 +1730,7 @@ fn log_straddling_footer_detection_boundary_and_documented_limit() {
             let path = dir.join("store.sqlite");
             let wal_path = dir.join("store.sqlite.mlog");
             let mut world = World::with_limits(
-                &|incarnation, lim| {
-                    LogStore::open_or_create(&path, incarnation, lim, None, false).expect("log")
-                },
+                &|incarnation, lim| open_log(&path, incarnation, lim, None, false).expect("log"),
                 wide_limits,
             );
 
@@ -1854,8 +1819,7 @@ fn log_straddling_footer_detection_boundary_and_documented_limit() {
             drop(f);
 
             let wal_before = std::fs::read(&wal_path).unwrap();
-            let result =
-                LogStore::open_or_create(&path, StoreIncarnation::new(9), wide_limits, None, true);
+            let result = open_log(&path, StoreIncarnation::new(9), wide_limits, None, true);
             if surviving >= min_detected {
                 let err = result.expect_err(&format!(
                     "{label} surviving={surviving} (k={} wiped) must fail closed",
@@ -1893,8 +1857,7 @@ fn log_zeroes_what_lies_beyond_its_end_before_it_appends() {
     file.set_len(log.valid_len).unwrap();
     drop(file);
     let mut store =
-        LogStore::open_or_create(&log.path, StoreIncarnation::new(9), log.limits, None, true)
-            .expect("reopen");
+        open_log(&log.path, StoreIncarnation::new(9), log.limits, None, true).expect("reopen");
     {
         // One mebibyte of a frame that was neither committed nor cut.
         let mut file = OpenOptions::new().write(true).open(&log.wal_path).unwrap();
@@ -1918,9 +1881,8 @@ fn log_zeroes_what_lies_beyond_its_end_before_it_appends() {
         "{} bytes of the frame that failed are left beyond the end of the log",
         beyond.iter().filter(|&&byte| byte != 0).count()
     );
-    let reopened =
-        LogStore::open_or_create(&log.path, StoreIncarnation::new(9), log.limits, None, true)
-            .expect("the log opens");
+    let reopened = open_log(&log.path, StoreIncarnation::new(9), log.limits, None, true)
+        .expect("the log opens");
     assert_eq!(reopened.snapshot().unwrap(), expected);
     drop(reopened);
     let _ = std::fs::remove_dir_all(&log.dir);
@@ -1934,8 +1896,7 @@ fn log_zeroes_what_lies_beyond_its_end_before_it_appends() {
 fn log_resumes_a_rotation_that_failed_at_the_next_write() {
     let log = closed_log("rotation-resumed");
     let mut store =
-        LogStore::open_or_create(&log.path, StoreIncarnation::new(9), log.limits, None, true)
-            .expect("reopen");
+        open_log(&log.path, StoreIncarnation::new(9), log.limits, None, true).expect("reopen");
     std::fs::remove_file(&log.wal_path).expect("remove the log");
     std::fs::create_dir(&log.wal_path).expect("a directory in the way of the log");
     assert!(store.compact().is_err(), "the log cannot be replaced");
@@ -1954,9 +1915,8 @@ fn log_resumes_a_rotation_that_failed_at_the_next_write() {
         .snapshot()
         .expect("the state with the third admission");
     drop(store);
-    let reopened =
-        LogStore::open_or_create(&log.path, StoreIncarnation::new(9), log.limits, None, true)
-            .expect("the log opens");
+    let reopened = open_log(&log.path, StoreIncarnation::new(9), log.limits, None, true)
+        .expect("the log opens");
     assert_eq!(reopened.snapshot().unwrap(), expected);
     drop(reopened);
     let _ = std::fs::remove_dir_all(&log.dir);
@@ -1978,9 +1938,7 @@ fn log_does_not_retry_a_failed_checkpoint_at_every_commit() {
         ..fixture_limits()
     };
     let mut world = World::with_limits(
-        &|incarnation, lim| {
-            LogStore::open_or_create(&path, incarnation, lim, None, false).expect("log")
-        },
+        &|incarnation, lim| open_log(&path, incarnation, lim, None, false).expect("log"),
         limits,
     );
     world.store.set_checkpoint_bytes(THRESHOLD);
@@ -2056,8 +2014,8 @@ fn log_does_not_retry_a_failed_checkpoint_at_every_commit() {
     );
     let expected = world.store.snapshot().expect("state");
     drop(world);
-    let reopened = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
-        .expect("the log opens");
+    let reopened =
+        open_log(&path, StoreIncarnation::new(9), limits, None, true).expect("the log opens");
     assert_eq!(reopened.snapshot().unwrap(), expected);
     drop(reopened);
     let _ = std::fs::remove_dir_all(&dir);
@@ -2082,9 +2040,7 @@ fn multi_owner_admission_and_shard_finish_collect_and_recover_identically_in_log
     let limits = fixture_limits();
 
     let mut log_world = World::with_limits(
-        &|incarnation, lim| {
-            LogStore::open_or_create(&log_path, incarnation, lim, None, false).expect("log store")
-        },
+        &|incarnation, lim| open_log(&log_path, incarnation, lim, None, false).expect("log store"),
         limits,
     );
     let mut sql_world = World::with_limits(
@@ -2239,15 +2195,13 @@ fn multi_owner_admission_and_shard_finish_collect_and_recover_identically_in_log
 
     // Crash & recover uncompacted .mlog, then compact and re-verify against SQLite.
     drop(log_world);
-    let mut reopened =
-        LogStore::open_or_create(&log_path, StoreIncarnation::new(999), limits, None, true)
-            .expect("reopen uncompacted");
+    let mut reopened = open_log(&log_path, StoreIncarnation::new(999), limits, None, true)
+        .expect("reopen uncompacted");
     assert_eq!(reopened.snapshot().expect("reopened snapshot"), expected);
     reopened.compact().expect("compact multi-owner log");
     drop(reopened);
-    let reopened2 =
-        LogStore::open_or_create(&log_path, StoreIncarnation::new(999), limits, None, true)
-            .expect("reopen compacted");
+    let reopened2 = open_log(&log_path, StoreIncarnation::new(999), limits, None, true)
+        .expect("reopen compacted");
     assert_eq!(reopened2.snapshot().expect("compacted snapshot"), expected);
 
     drop(reopened2);
@@ -2301,7 +2255,7 @@ fn log_refuses_a_journal_admission_whose_topic_name_is_invalid() {
         assert!(pos < log.valid_len as usize, "the frame of the topic");
     }
     std::fs::write(&log.wal_path, &wal).unwrap();
-    let err = LogStore::open_or_create(&log.path, StoreIncarnation::new(9), log.limits, None, true)
+    let err = open_log(&log.path, StoreIncarnation::new(9), log.limits, None, true)
         .expect_err("an invalid topic name in the journal is refused");
     assert!(matches!(err, OpenError::Corrupt), "got {err:?}");
     assert_eq!(std::fs::read(&log.wal_path).unwrap(), wal, "nothing is cut");
@@ -2336,9 +2290,7 @@ fn log_cuts_a_torn_tail_whose_payload_carries_a_forged_footer() {
     let marker = [0x5au8; 1000];
     let (pos, expected) = {
         let mut world = World::with_limits(
-            &|incarnation, lim| {
-                LogStore::open_or_create(&path, incarnation, lim, None, false).expect("log")
-            },
+            &|incarnation, lim| open_log(&path, incarnation, lim, None, false).expect("log"),
             limits,
         );
         assert!(
@@ -2394,7 +2346,7 @@ fn log_cuts_a_torn_tail_whose_payload_carries_a_forged_footer() {
     wal[pos as usize..sector_end as usize].fill(0);
     std::fs::write(&wal_path, &wal).unwrap();
 
-    let recovered = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
+    let recovered = open_log(&path, StoreIncarnation::new(9), limits, None, true)
         .expect("a torn tail opens whatever its payload carries");
     assert_eq!(recovered.snapshot().unwrap(), expected);
     assert_eq!(recovered.wal_len(), pos, "the torn tail is cut");
@@ -2416,8 +2368,7 @@ fn log_refuses_a_damaged_header_secret_and_cuts_nothing() {
         let limits = fixture_limits();
         {
             let mut store =
-                LogStore::open_or_create(&path, StoreIncarnation::new(3), limits, None, false)
-                    .expect("log");
+                open_log(&path, StoreIncarnation::new(3), limits, None, false).expect("log");
             store
                 .admin(AdminCommand::CreateSession {
                     client_id: b"only-committed".to_vec(),
@@ -2428,7 +2379,7 @@ fn log_refuses_a_damaged_header_secret_and_cuts_nothing() {
         wal[damaged_at] ^= 0x01;
         std::fs::write(&wal_path, &wal).unwrap();
 
-        let err = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
+        let err = open_log(&path, StoreIncarnation::new(9), limits, None, true)
             .expect_err("a damaged header is refused");
         assert!(
             matches!(err, OpenError::Corrupt),
@@ -2454,6 +2405,7 @@ fn log_and_its_rotations_are_owner_only_under_umask_022() {
     use std::os::unix::fs::PermissionsExt;
     const CHILD: &str = "MQTTIUMD_LOG_UMASK_022_CHILD";
     if std::env::var_os(CHILD).is_none() {
+        let spawning = spawning();
         let status = std::process::Command::new("sh")
             .arg("-c")
             .arg("umask 022 && exec \"$0\" --exact log_and_its_rotations_are_owner_only_under_umask_022 --test-threads 1")
@@ -2461,6 +2413,7 @@ fn log_and_its_rotations_are_owner_only_under_umask_022() {
             .env(CHILD, "1")
             .status()
             .unwrap();
+        drop(spawning);
         assert!(status.success(), "the play under umask 022 failed");
         return;
     }
@@ -2468,7 +2421,7 @@ fn log_and_its_rotations_are_owner_only_under_umask_022() {
     let path = dir.join("store.sqlite");
     let wal_path = dir.join("store.sqlite.mlog");
     let mode = || std::fs::metadata(&wal_path).unwrap().permissions().mode() & 0o777;
-    let mut store = LogStore::open_or_create(
+    let mut store = open_log(
         &path,
         StoreIncarnation::new(3),
         fixture_limits(),
@@ -2487,7 +2440,7 @@ fn log_and_its_rotations_are_owner_only_under_umask_022() {
     drop(store);
     // A log behind its checkpoint is replaced when the store opens.
     std::fs::remove_file(&wal_path).unwrap();
-    let store = LogStore::open_or_create(
+    let store = open_log(
         &path,
         StoreIncarnation::new(9),
         fixture_limits(),
@@ -2514,10 +2467,7 @@ fn log_refuses_a_legacy_v2_whose_first_frame_satisfies_the_keyed_header_check() 
         let path = dir.join("store.sqlite");
         let wal_path = dir.join("store.sqlite.mlog");
         let limits = fixture_limits();
-        drop(
-            LogStore::open_or_create(&path, StoreIncarnation::new(3), limits, None, false)
-                .expect("log"),
-        );
+        drop(open_log(&path, StoreIncarnation::new(3), limits, None, false).expect("log"));
         let keyed = std::fs::read(&wal_path).unwrap();
         // The legacy header: magic, version 2, flags 0, incarnation,
         // base revision (those of the checkpoint).
@@ -2531,7 +2481,7 @@ fn log_refuses_a_legacy_v2_whose_first_frame_satisfies_the_keyed_header_check() 
         legacy.extend((0..trailing).map(|i| (i % 251) as u8 | 1));
         std::fs::write(&wal_path, &legacy).unwrap();
 
-        let err = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
+        let err = open_log(&path, StoreIncarnation::new(9), limits, None, true)
             .expect_err("a legacy v2 log is refused");
         assert!(
             matches!(err, OpenError::UnsupportedLogFormat),
@@ -2558,9 +2508,7 @@ fn log_reopens_after_a_group_whose_members_share_a_fresh_operation_with_differen
     let sql_path = dir.join("sql.sqlite");
     let limits = fixture_limits();
     let mut log_world = World::with_limits(
-        &|incarnation, lim| {
-            LogStore::open_or_create(&log_path, incarnation, lim, None, false).expect("log")
-        },
+        &|incarnation, lim| open_log(&log_path, incarnation, lim, None, false).expect("log"),
         limits,
     );
     let mut sql_world = World::with_limits(
@@ -2590,9 +2538,8 @@ fn log_reopens_after_a_group_whose_members_share_a_fresh_operation_with_differen
     drop(log_world);
     drop(sql_world);
 
-    let reopened =
-        LogStore::open_or_create(&log_path, StoreIncarnation::new(999), limits, None, true)
-            .expect("the log the store wrote opens again");
+    let reopened = open_log(&log_path, StoreIncarnation::new(999), limits, None, true)
+        .expect("the log the store wrote opens again");
     assert_eq!(reopened.snapshot().expect("recovered"), expected);
     assert!(
         matches!(

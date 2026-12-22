@@ -26,6 +26,7 @@ use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_contract::session::{
     SessionAction, SessionEndReason, SessionExpiry, SessionGuard, SessionLifecycle,
 };
+use mqttiumd_lab::store::child_spawns::{settle, spawning};
 use mqttiumd_lab::store::conformance::{
     World, accounts_match_what_is_held, altered, fixture_limits, operation_id, publication_id,
 };
@@ -263,6 +264,7 @@ impl Holder {
     }
 
     fn spawn_scenario(path: &Path, point: &str, scenario: &str) -> (Self, usize) {
+        let spawning = spawning();
         let mut child = Command::new(std::env::current_exe().expect("the test binary"))
             .args([
                 "--exact",
@@ -294,6 +296,8 @@ impl Holder {
             .recv_timeout(std::time::Duration::from_secs(15))
             .expect("kill point reported within 15 seconds");
         reader.join().expect("the bounded reader ended");
+        // The child reported: it runs its program, its copies are closed.
+        drop(spawning);
         let prefix = format!("{AT}{point} ");
         let index = said
             .as_deref()
@@ -490,6 +494,7 @@ fn full_state_equality_detects_a_missing_obligation_in_a_sound_sqlite_file() {
         "the physical check passes the partial business state"
     );
     drop(connection);
+    settle();
     let store = SqliteStore::open(&path).expect("physically sound file opens");
     let partial = store.try_snapshot().expect("partial state decodes");
     assert_ne!(

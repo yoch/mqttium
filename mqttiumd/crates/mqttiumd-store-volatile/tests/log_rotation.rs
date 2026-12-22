@@ -20,9 +20,10 @@ use std::sync::{Arc, Mutex};
 
 use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
 use mqttiumd_contract::ids::StoreIncarnation;
+use mqttiumd_lab::store::child_spawns::{settle, spawning};
 use mqttiumd_lab::store::conformance::{World, fixture_limits};
 use mqttiumd_store_api::{AdminCommand, DurableState, DurableStore, Limits};
-use mqttiumd_store_sqlite::OpenError;
+use mqttiumd_store_sqlite::{OpenError, StoragePolicy};
 use mqttiumd_store_volatile::LogStore;
 use mqttiumd_store_volatile::log::{CAP_WORKER_WAIT, ImageGate, StoreHook, StorePoint};
 
@@ -66,6 +67,39 @@ fn temp_dir(name: &str) -> TempDir {
     ));
     std::fs::create_dir_all(&dir).expect("isolated directory");
     TempDir(dir)
+}
+
+/// Every open of this file: one that follows the close of the same store
+/// must not find it held by a child of a test beside it (`child_spawns`).
+fn open_log(
+    path: &Path,
+    incarnation: StoreIncarnation,
+    limits: Limits,
+    policy: Option<StoragePolicy>,
+    require_existing: bool,
+) -> Result<LogStore, OpenError> {
+    settle();
+    LogStore::open_or_create(path, incarnation, limits, policy, require_existing)
+}
+
+/// `open_log`, with a hook at the store points.
+fn open_log_hooked(
+    path: &Path,
+    incarnation: StoreIncarnation,
+    limits: Limits,
+    policy: Option<StoragePolicy>,
+    require_existing: bool,
+    hook: StoreHook,
+) -> Result<LogStore, OpenError> {
+    settle();
+    LogStore::open_or_create_with_store_hook(
+        path,
+        incarnation,
+        limits,
+        policy,
+        require_existing,
+        hook,
+    )
 }
 
 fn limits() -> Limits {
@@ -300,9 +334,7 @@ impl Run {
         let dir = temp_dir(name);
         let path = dir.join("store.sqlite");
         let mut world = World::with_limits(
-            &|incarnation, lim| {
-                LogStore::open_or_create(&path, incarnation, lim, None, false).expect("log")
-            },
+            &|incarnation, lim| open_log(&path, incarnation, lim, None, false).expect("log"),
             limits(),
         );
         let start = world.store.wal_len();
@@ -532,7 +564,7 @@ const RECOVERY: [StorePoint; 6] = [
 /// `Err(None)`.
 fn open_scripted(path: &Path, script: &Arc<Mutex<Script>>) -> Result<LogStore, Option<OpenError>> {
     let opened = catch_unwind(AssertUnwindSafe(|| {
-        LogStore::open_or_create_with_store_hook(
+        open_log_hooked(
             path,
             StoreIncarnation::new(9),
             limits(),
@@ -581,8 +613,7 @@ impl Crashed {
     }
 
     fn open(&self) -> Result<LogStore, OpenError> {
-        settle();
-        LogStore::open_or_create(&self.path, StoreIncarnation::new(9), limits(), None, true)
+        open_log(&self.path, StoreIncarnation::new(9), limits(), None, true)
     }
 
     /// Opens, checks the state, writes once more and checks the reopen.
@@ -708,7 +739,7 @@ fn a_crash_at_every_rotation_boundary_and_again_during_recovery_recovers_the_ack
                     ..Script::default()
                 }));
                 let opened = catch_unwind(AssertUnwindSafe(|| {
-                    LogStore::open_or_create_with_store_hook(
+                    open_log_hooked(
                         &copy.path,
                         StoreIncarnation::new(9),
                         limits(),
@@ -1040,8 +1071,7 @@ fn a_temporary_directory_the_store_does_not_own_is_refused_and_kept() {
             inside
         };
         let error =
-            LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
-                .expect_err(case);
+            open_log(&path, StoreIncarnation::new(9), limits(), None, false).expect_err(case);
         assert!(
             matches!(error, OpenError::WriterLock(_)),
             "{case}: {error:?}"
@@ -1081,8 +1111,7 @@ fn a_temporary_directory_others_may_write_to_is_refused_and_kept() {
         std::fs::set_permissions(&temps, std::fs::Permissions::from_mode(mode)).unwrap();
         let before = names_with(&temps, "");
         let error =
-            LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
-                .expect_err(&case);
+            open_log(&path, StoreIncarnation::new(9), limits(), None, false).expect_err(&case);
         assert!(
             matches!(&error, OpenError::WriterLock(e) if e.to_string() == "log_temporary_directory_not_owned"),
             "{case}: {error:?}"
@@ -1093,10 +1122,10 @@ fn a_temporary_directory_others_may_write_to_is_refused_and_kept() {
     }
     let dir = temp_dir("temp-private");
     let path = dir.join("store.sqlite");
-    drop(LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false).unwrap());
+    drop(open_log(&path, StoreIncarnation::new(9), limits(), None, false).unwrap());
     let meta = std::fs::symlink_metadata(suffixed(&path, ".mqttiumd-tmp")).unwrap();
     assert_eq!(meta.permissions().mode() & 0o7777, 0o700);
-    drop(LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true).unwrap());
+    drop(open_log(&path, StoreIncarnation::new(9), limits(), None, true).unwrap());
 }
 
 /// The image of a checkpoint is installed through the identity of the
@@ -1324,7 +1353,7 @@ fn a_fresh_log_replaced_after_its_rename_takes_no_frame() {
         ..Script::default()
     }));
     let opened = catch_unwind(AssertUnwindSafe(|| {
-        LogStore::open_or_create_with_store_hook(
+        open_log_hooked(
             &path,
             StoreIncarnation::new(9),
             limits(),
@@ -1357,7 +1386,7 @@ fn a_fresh_log_replaced_after_its_rename_takes_no_frame() {
             .expect("acknowledged");
         let after = store.snapshot().unwrap();
         drop(store);
-        let again = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
+        let again = open_log(&path, StoreIncarnation::new(9), limits(), None, true)
             .unwrap_or_else(|e| panic!("the reopen: {e:?}"));
         assert_eq!(
             again.snapshot().unwrap(),
@@ -1648,9 +1677,8 @@ fn a_delayed_creator_opens_the_store_created_meanwhile() {
     let other = path.clone();
     let hook: StoreHook = Box::new(move |point| {
         if point == StorePoint::Creating && first.lock().unwrap().is_none() {
-            let mut store =
-                LogStore::open_or_create(&other, StoreIncarnation::new(9), limits(), None, false)
-                    .expect("the other process creates the store");
+            let mut store = open_log(&other, StoreIncarnation::new(9), limits(), None, false)
+                .expect("the other process creates the store");
             for n in 0..3 {
                 store
                     .admin(AdminCommand::CreateSession {
@@ -1662,7 +1690,7 @@ fn a_delayed_creator_opens_the_store_created_meanwhile() {
         }
         Ok(())
     });
-    let store = LogStore::open_or_create_with_store_hook(
+    let store = open_log_hooked(
         &path,
         StoreIncarnation::new(10),
         limits(),
@@ -1674,8 +1702,7 @@ fn a_delayed_creator_opens_the_store_created_meanwhile() {
     let acknowledged = created.lock().unwrap().clone().expect("created meanwhile");
     assert_eq!(store.snapshot().unwrap(), acknowledged);
     drop(store);
-    let again = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
-        .expect("reopen");
+    let again = open_log(&path, StoreIncarnation::new(9), limits(), None, true).expect("reopen");
     assert_eq!(again.snapshot().unwrap(), acknowledged);
     drop(again);
 }
@@ -1804,7 +1831,7 @@ fn an_unexplained_file_set_is_refused_and_kept() {
 
     let no_checkpoint = at_r0.copy("no-checkpoint");
     std::fs::remove_file(&no_checkpoint.path).unwrap();
-    let error = LogStore::open_or_create(
+    let error = open_log(
         &no_checkpoint.path,
         StoreIncarnation::new(9),
         limits(),
@@ -1949,7 +1976,7 @@ fn second_process_opener() {
     let Ok(path) = std::env::var(OPENER) else {
         return;
     };
-    let opened = LogStore::open_or_create(
+    let opened = open_log(
         Path::new(&path),
         StoreIncarnation::new(9),
         limits(),
@@ -1962,25 +1989,9 @@ fn second_process_opener() {
     }
 }
 
-// A child holds a copy of every descriptor of this process from its fork
-// until its `exec` closes them, and with it the lease of a store open at the
-// fork. A spawn holds `SPAWNS` shared until its child has ended; a reopen
-// of a store this process closed first takes it exclusively (`settle`).
-static SPAWNS: std::sync::RwLock<()> = std::sync::RwLock::new(());
-
-fn settle() {
-    drop(
-        SPAWNS
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    );
-}
-
 /// What a second process gets when it opens the store at `path` now.
 fn second_process_opens(path: &Path) -> String {
-    let spawning = SPAWNS
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let spawning = spawning();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -2496,9 +2507,8 @@ fn files_named_like_temporaries_of_the_store_are_not_removed() {
     let segment_like = suffixed(&path, ".mlog.rotate.7.8.tmp");
     std::fs::write(&segment_like, b"someone else's").unwrap();
     let other_path = suffixed(&path, ".snapshot.3.4.tmp");
-    let mut other =
-        LogStore::open_or_create(&other_path, StoreIncarnation::new(5), limits(), None, false)
-            .expect("another store at that name");
+    let mut other = open_log(&other_path, StoreIncarnation::new(5), limits(), None, false)
+        .expect("another store at that name");
     other
         .admin(AdminCommand::CreateSession {
             client_id: b"other".to_vec(),
@@ -2506,7 +2516,7 @@ fn files_named_like_temporaries_of_the_store_are_not_removed() {
         .expect("acknowledged by the other store");
     let other_state = other.snapshot().unwrap();
     for require_existing in [false, true] {
-        let store = LogStore::open_or_create(
+        let store = open_log(
             &path,
             StoreIncarnation::new(9),
             limits(),
@@ -2526,9 +2536,8 @@ fn files_named_like_temporaries_of_the_store_are_not_removed() {
         assert!(other_path.exists(), "the checkpoint of the other store");
     }
     drop(other);
-    let reopened =
-        LogStore::open_or_create(&other_path, StoreIncarnation::new(5), limits(), None, true)
-            .expect("the other store reopens");
+    let reopened = open_log(&other_path, StoreIncarnation::new(5), limits(), None, true)
+        .expect("the other store reopens");
     assert_eq!(reopened.snapshot().unwrap(), other_state);
     drop(reopened);
 }
@@ -2545,8 +2554,7 @@ fn files_named_like_temporaries_of_the_store_are_not_removed() {
 fn images_the_previous_binary_left_beside_the_database_are_kept_and_counted() {
     let dir = temp_dir("old-images");
     let path = dir.join("store.sqlite");
-    let mut store =
-        LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false).unwrap();
+    let mut store = open_log(&path, StoreIncarnation::new(9), limits(), None, false).unwrap();
     store
         .admin(AdminCommand::CreateSession {
             client_id: b"before".to_vec(),
@@ -2591,8 +2599,7 @@ fn images_the_previous_binary_left_beside_the_database_are_kept_and_counted() {
     std::fs::write(&target, &image).unwrap();
     std::os::unix::fs::symlink(&target, &linked).unwrap();
 
-    let mut store =
-        LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true).unwrap();
+    let mut store = open_log(&path, StoreIncarnation::new(9), limits(), None, true).unwrap();
     assert_eq!(store.snapshot().unwrap(), expected);
     assert_eq!(
         store.images_left_beside(),
@@ -2630,8 +2637,7 @@ fn images_the_previous_binary_left_beside_the_database_are_kept_and_counted() {
 fn a_standalone_backup_named_like_an_earlier_image_and_its_journal_survive_an_open() {
     let dir = temp_dir("backup");
     let path = dir.join("store.sqlite");
-    let mut store =
-        LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false).unwrap();
+    let mut store = open_log(&path, StoreIncarnation::new(9), limits(), None, false).unwrap();
     store
         .admin(AdminCommand::CreateSession {
             client_id: b"backed-up".to_vec(),
@@ -2646,7 +2652,7 @@ fn a_standalone_backup_named_like_an_earlier_image_and_its_journal_survive_an_op
     std::fs::write(&named, &backup).unwrap();
     std::fs::write(&journal, b"the operator's own bytes").unwrap();
     for require_existing in [true, false] {
-        let store = LogStore::open_or_create(
+        let store = open_log(
             &path,
             StoreIncarnation::new(9),
             limits(),
@@ -2702,8 +2708,7 @@ fn a_second_open_after_an_interrupted_ownership_record_recovers() {
         let temps = suffixed(&path, ".mqttiumd-tmp");
         let expected = existing.then(|| {
             let mut store =
-                LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
-                    .unwrap();
+                open_log(&path, StoreIncarnation::new(9), limits(), None, false).unwrap();
             store
                 .admin(AdminCommand::CreateSession {
                     client_id: b"before".to_vec(),
@@ -2719,7 +2724,7 @@ fn a_second_open_after_an_interrupted_ownership_record_recovers() {
             ..Script::default()
         }));
         let crashed = catch_unwind(AssertUnwindSafe(|| {
-            LogStore::open_or_create_with_store_hook(
+            open_log_hooked(
                 &path,
                 StoreIncarnation::new(9),
                 limits(),
@@ -2744,9 +2749,8 @@ fn a_second_open_after_an_interrupted_ownership_record_recovers() {
             let len = entry.metadata().unwrap().len();
             std::fs::write(entry.path(), vec![0u8; usize::try_from(len).unwrap()]).unwrap();
         }
-        let mut store =
-            LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
-                .unwrap_or_else(|e| panic!("existing {existing}: the second open: {e:?}"));
+        let mut store = open_log(&path, StoreIncarnation::new(9), limits(), None, false)
+            .unwrap_or_else(|e| panic!("existing {existing}: the second open: {e:?}"));
         if let Some(expected) = expected {
             assert_eq!(store.snapshot().unwrap(), expected);
         }
@@ -2783,7 +2787,7 @@ fn the_temporary_directory_is_published_whole_and_an_unmarked_one_is_refused() {
         ..Script::default()
     }));
     let crashed = catch_unwind(AssertUnwindSafe(|| {
-        LogStore::open_or_create_with_store_hook(
+        open_log_hooked(
             &path,
             StoreIncarnation::new(9),
             limits(),
@@ -2797,8 +2801,8 @@ fn the_temporary_directory_is_published_whole_and_an_unmarked_one_is_refused() {
     assert_eq!(listing(&temps), ["owner"], "published whole");
     // The rename's directory entry is lost with the power.
     std::fs::rename(&temps, dir.join("store.sqlite.mqttiumd-tmp.1.1.new")).unwrap();
-    let store = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
-        .expect("published again");
+    let store =
+        open_log(&path, StoreIncarnation::new(9), limits(), None, false).expect("published again");
     drop(store);
     assert_eq!(listing(&temps), ["owner"]);
 
@@ -2820,8 +2824,8 @@ fn the_temporary_directory_is_published_whole_and_an_unmarked_one_is_refused() {
         }
         std::fs::write(temps.join("snapshot.1.2.tmp"), b"kept").unwrap();
         let before = listing(&temps);
-        let error = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
-            .expect_err(case);
+        let error =
+            open_log(&path, StoreIncarnation::new(9), limits(), None, true).expect_err(case);
         assert!(
             matches!(&error, OpenError::WriterLock(e) if e.to_string() == "log_temporary_directory_unmarked"),
             "{case}: {error:?}"
@@ -2850,7 +2854,7 @@ fn an_unmarked_temporary_directory_is_refused_and_no_linked_file_is_written() {
     let operators = dir.join("operators-file");
     std::fs::write(&operators, b"").unwrap();
     std::fs::hard_link(&operators, temps.join("owner.staging")).unwrap();
-    let opened = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false);
+    let opened = open_log(&path, StoreIncarnation::new(9), limits(), None, false);
     assert_eq!(
         std::fs::read(&operators).unwrap(),
         b"",
@@ -2875,8 +2879,7 @@ fn an_open_syncs_the_temporary_directory_before_it_trusts_its_record() {
     let dir = temp_dir("temp-dir-sync");
     let path = dir.join("store.sqlite");
     let temps = suffixed(&path, ".mqttiumd-tmp");
-    let store =
-        LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false).unwrap();
+    let store = open_log(&path, StoreIncarnation::new(9), limits(), None, false).unwrap();
     drop(store);
     std::fs::remove_file(suffixed(&path, ".mlog")).unwrap();
     let listing = |dir: &Path| {
@@ -2919,7 +2922,7 @@ fn a_new_store_is_not_created_over_an_existing_log() {
     let dir = temp_dir("create-over-log");
     let path = dir.join("store.sqlite");
     std::fs::write(suffixed(&path, ".mlog"), FOREIGN).unwrap();
-    let opened = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false);
+    let opened = open_log(&path, StoreIncarnation::new(9), limits(), None, false);
     assert_eq!(
         std::fs::read(suffixed(&path, ".mlog")).unwrap(),
         FOREIGN,
@@ -3011,8 +3014,7 @@ fn a_promotion_that_leaves_a_file_at_the_new_segment_name_stops_the_store() {
             ..
         } = run;
         drop(world);
-        let reopened =
-            LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true);
+        let reopened = open_log(&path, StoreIncarnation::new(9), limits(), None, true);
         assert!(
             matches!(&reopened, Ok(store) if store.snapshot().unwrap() == expected),
             "a write acknowledged after the promotion and a reopen that refuses: {:?}",
@@ -3071,7 +3073,7 @@ fn a_built_directory_left_under_the_next_name_does_not_stop_the_open() {
         std::fs::write(name.join("owner"), b"left by an interrupted open").unwrap();
         left.push(name);
     }
-    let opened = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false);
+    let opened = open_log(&path, StoreIncarnation::new(9), limits(), None, false);
     assert!(
         opened.is_ok(),
         "the open stops on a leftover's name: {opened:?}"
@@ -3360,10 +3362,7 @@ fn a_flipped_bit_of_the_flags_is_damage_and_unknown_flags_are_a_format() {
             let dir = temp_dir("flags");
             path = dir.join("store.sqlite");
             wal = suffixed(&path, ".mlog");
-            drop(
-                LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
-                    .unwrap(),
-            );
+            drop(open_log(&path, StoreIncarnation::new(9), limits(), None, false).unwrap());
             _dir = dir;
         }
         if case == "unknown flags" {
@@ -3372,8 +3371,8 @@ fn a_flipped_bit_of_the_flags_is_damage_and_unknown_flags_are_a_format() {
             flip_bit(&wal, 7, 1);
         }
         let before = std::fs::read(&wal).unwrap();
-        let error = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
-            .expect_err(case);
+        let error =
+            open_log(&path, StoreIncarnation::new(9), limits(), None, true).expect_err(case);
         if case == "unknown flags" {
             assert!(
                 matches!(error, OpenError::UnsupportedLogFormat),
@@ -3462,10 +3461,10 @@ fn a_clean_checkpoint_leaves_no_uncommitted_frame_after_a_failed_cut() {
     } = run;
     drop(world);
     assert!(reported.is_ok(), "the cut can be made now: {reported:?}");
-    let log = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
-        .expect("log reopen");
+    let log = open_log(&path, StoreIncarnation::new(9), limits(), None, true).expect("log reopen");
     let by_log = log.snapshot().unwrap();
     drop(log);
+    settle();
     let by_checkpoint = mqttiumd_store_sqlite::SqliteStore::open(&path)
         .expect("checkpoint alone")
         .try_snapshot()
@@ -3577,9 +3576,8 @@ fn a_delayed_creator_recovers_a_rotation_left_meanwhile() {
     let next = suffixed(&path, ".mlog.next");
     let hook: StoreHook = Box::new(move |point| {
         if point == StorePoint::Creating && first.lock().unwrap().is_none() {
-            let mut store =
-                LogStore::open_or_create(&other, StoreIncarnation::new(9), limits(), None, false)
-                    .expect("the other process creates the store");
+            let mut store = open_log(&other, StoreIncarnation::new(9), limits(), None, false)
+                .expect("the other process creates the store");
             store.set_checkpoint_bytes(store.wal_len() + THRESHOLD);
             for n in 0..512 {
                 store
@@ -3597,7 +3595,7 @@ fn a_delayed_creator_recovers_a_rotation_left_meanwhile() {
         }
         Ok(())
     });
-    let store = LogStore::open_or_create_with_store_hook(
+    let store = open_log_hooked(
         &path,
         StoreIncarnation::new(10),
         limits(),

@@ -9,6 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
+use mqttiumd_lab::store::child_spawns::{settle, spawning};
 use mqttiumd_lab::store::conformance::{INCARNATION, World, fixture_limits};
 use mqttiumd_lab::store::durable::{DurableStore, Limits};
 use mqttiumd_store_sqlite::{OpenError, SqliteStore};
@@ -85,6 +86,7 @@ fn a_second_writer_in_the_same_process_is_refused() {
     drop(first);
     // The lock file stays; it alone holds nothing back.
     assert!(with_suffix(&path, ".writer-lock").exists());
+    settle();
     let again = SqliteStore::open(&path).expect("reopened once the first is gone");
     assert_eq!(again.snapshot().expect("healthy snapshot"), state);
     refused_as_alive(SqliteStore::open(&path));
@@ -133,6 +135,7 @@ struct Holder {
 impl Holder {
     /// The test binary itself, run again on `writer_lock_child` only.
     fn spawn(path: &Path) -> Self {
+        let spawning = spawning();
         let mut child = Command::new(std::env::current_exe().expect("the test binary"))
             .args([
                 "--exact",
@@ -150,6 +153,8 @@ impl Holder {
             .lines()
             .map_while(Result::ok)
             .any(|line| line.ends_with(READY));
+        // The child reported: it runs its program, its copies are closed.
+        drop(spawning);
         assert!(ready, "the child holds the store");
         Self { child }
     }
