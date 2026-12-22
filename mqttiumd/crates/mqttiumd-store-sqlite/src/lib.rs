@@ -3061,10 +3061,6 @@ pub struct SqliteStore {
     _writer_lock: WriterLease,
 }
 
-/// The rows the recount that ends a pass of the sweep reads, at most: a
-/// larger data set stays `Owed` and is swept as if something could expire.
-const EXPIRY_RECOUNT_ROWS: usize = 65_536;
-
 /// Whether a message-expiry sweep can find anything, without a query. The
 /// writer's lease makes this connection the only one that writes, so an
 /// exact count stays exact while every commit applies what its transaction
@@ -3072,7 +3068,7 @@ const EXPIRY_RECOUNT_ROWS: usize = 65_536;
 /// opening, after a commit whose call failed, on an impossible step) the
 /// summary owes one complete, contiguous pass of the sweep: the pass checks
 /// every stored publication, and the transaction of its last page counts
-/// them again, within `EXPIRY_RECOUNT_ROWS`.
+/// them again, as many as the limits of the data set admit.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ExpirySummary {
     /// The stored publications with a Message Expiry Interval.
@@ -4722,7 +4718,10 @@ impl DurableStore for SqliteStore {
                 .map_err(|fault| Abort::Read(fault.read_error()))?;
             // The count after this page's own deletions, as it commits.
             let recount = (ends_pass && !result.more)
-                .then(|| recount_expiring(conn, EXPIRY_RECOUNT_ROWS))
+                .then(|| {
+                    let held = InventoryRows::admitted_by(meta.limits).publications();
+                    recount_expiring(conn, held)
+                })
                 .flatten();
             if result.removed.is_empty() && result.retained_removed == 0 {
                 Err(Abort::Refused((result, recount)))
