@@ -307,6 +307,36 @@ fn a_stop_does_not_wait_for_a_will_to_be_tried_again() {
     ADMISSION_TARGETS.with(|targets| targets.set(None));
 }
 
+/// A clients' phase given up while it waits for the store, even for the
+/// one answer that is no command of a client: the store is stuck, and the
+/// next phases do not wait another bound for it.
+#[test]
+fn a_store_that_does_not_answer_a_clock_checkpoint_costs_one_bound() {
+    const BOUND: Duration = Duration::from_millis(2_500);
+    let gate = Arc::new(TurnGate::default());
+    with_runtime_layout(
+        128,
+        TestWriter::DurableGated(Arc::clone(&gate)),
+        Hooks::default(),
+        |runtime, _| {
+            gate.close();
+            runtime.clock_checkpoint = Some((sample(0), Instant::now()));
+            let mut stop = StopWait::for_test(&runtime.events, BOUND);
+            let stopped = runtime.shutdown_sessions(&mut stop);
+            assert_eq!(code(stopped), Err("shutdown_incomplete"));
+            stop.enter(StopPhase::Writer);
+            let started = Instant::now();
+            while stop.goes_on(0, 1) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let took = started.elapsed();
+            runtime.clock_checkpoint = None;
+            gate.free();
+            assert!(took < BOUND, "another bound: {took:?}");
+        },
+    );
+}
+
 /// The files of `directory` other than its journal and `store.sqlite`'s own
 /// sidecars: an image under way, or what one given up left.
 fn images_under_way(directory: &Path) -> usize {

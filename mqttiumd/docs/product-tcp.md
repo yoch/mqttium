@@ -1047,7 +1047,8 @@ the delivery shards, and the store with its last image (`log` and `volatile`
 modes); the journal has a `shutdown_step` for each one complete. A phase
 is given up once it has completed no step for `mqttiumd_stop_timeout`
 (60 s by default, settable from 5 to 600 s); one that waits for a store
-already found stuck is given one second. A step is something that
+already found stuck is given one second, unless the store completes something
+again. A step is something that
 cannot happen twice in one stop, so the stop always ends: a store that
 refuses every write completes none. Every five seconds, and at once when
 SIGINT or SIGTERM is received again, the journal says where the stop is:

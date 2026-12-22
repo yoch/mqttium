@@ -7254,8 +7254,11 @@ impl Runtime<'_> {
                 if barrier.is_some()
                     || !self.inflight.is_empty()
                     || !self.lifecycle_inflight.is_empty()
+                    || !self.work_reads.is_empty()
+                    || self.will_reads.is_some()
+                    || self.clock_checkpoint.is_some()
                 {
-                    wait.store_is_stuck();
+                    wait.store_is_silent();
                 }
                 wait.given_up();
                 let mut fields = json!({

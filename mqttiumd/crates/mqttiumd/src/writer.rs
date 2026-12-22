@@ -213,8 +213,10 @@ impl StoreBackend {
     }
 
     /// The image a stop writes, counted in `ending`: nobody asks it to give
-    /// up, whoever waits for it looks at its steps.
+    /// up, whoever waits for it looks at its steps. That it begins is one: a
+    /// writer that had nothing to do until now is not a stuck one.
     fn last_image(&mut self, events: &Events, ending: &Progress) -> Result<(), Failure> {
+        ending.completed();
         ending.watch(|| self.maybe_snapshot(events, true, crate::mono::now()))
     }
 
@@ -2244,6 +2246,9 @@ impl WriterLoop {
                 #[cfg(test)]
                 crate::wake::announce_answers_for_test(answers);
                 lane.wake.wake();
+                if *cancel_announced {
+                    ending.completed();
+                }
             }
             if !lane.pending_control.is_empty() {
                 any_control_pending = true;
@@ -2723,9 +2728,6 @@ impl WriterLoop {
                     worker_has_expiring.store(store.has_expiring_publications(), Ordering::Release);
                 }
                 None => {}
-            }
-            if *cancel_announced && !idle_turn {
-                ending.completed();
             }
             if coord_closed && lanes[0].pending.is_empty() {
                 return WriterTurn::Exit(store.last_image(events, ending));

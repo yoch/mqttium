@@ -17,6 +17,7 @@
 use crate::events::Events;
 use crate::service_manager::ServiceManager;
 use crate::wake::StopWaiter;
+use mqttiumd_store_api::progress::Progress;
 use serde_json::json;
 use std::time::{Duration, Instant};
 
@@ -70,7 +71,15 @@ pub(crate) struct StopWait {
     steps: u64,
     last_step: Instant,
     reported: Instant,
-    store_stuck: bool,
+    /// What the writer completes from the signal on, whatever the phase
+    /// waits for (`Writer::ending`).
+    store: Progress,
+    /// Its steps when the phase began or last advanced.
+    store_then: u64,
+    /// The store is stuck as long as its steps are these.
+    stuck_at: Option<u64>,
+    /// How long the service manager was last told to wait.
+    told: Duration,
     given_up: bool,
 }
 
@@ -95,7 +104,10 @@ impl StopWait {
             steps: 0,
             last_step: now,
             reported: now,
-            store_stuck: false,
+            store: Progress::default(),
+            store_then: 0,
+            stuck_at: None,
+            told: Duration::ZERO,
             given_up: false,
         }
     }
@@ -116,6 +128,11 @@ impl StopWait {
         self.asked.install(wake);
     }
 
+    /// The steps of the run's writer are `store`'s.
+    pub(super) fn follow(&mut self, store: &Progress) {
+        self.store = store.clone();
+    }
+
     pub(super) fn manager(&self) -> &ServiceManager {
         &self.manager
     }
@@ -134,16 +151,29 @@ impl StopWait {
         }
         self.phase = phase;
         self.steps = 0;
-        self.last_step = now;
         self.reported = now;
-        self.manager.extend(self.allowed());
+        self.advanced_at(now);
     }
 
-    /// The store completed no step for a whole bound: the phases that wait
-    /// for it as well are given a look, not another bound. A step gives
-    /// them another.
-    pub(super) fn store_is_stuck(&mut self) {
-        self.store_stuck = true;
+    /// The phase waits a whole bound from `now`, and the manager is told.
+    fn advanced_at(&mut self, now: Instant) {
+        self.last_step = now;
+        self.store_then = self.store.steps();
+        self.tell();
+    }
+
+    fn tell(&mut self) {
+        self.told = self.allowed();
+        self.manager.extend(self.told);
+    }
+
+    /// The phase was given up while it waited for the store. A dead medium
+    /// costs one bound: the phases that wait for it as well are given a
+    /// look, as long as the writer completes nothing more than it had when
+    /// this one last advanced. A writer that refused everything, or that
+    /// moves again, is not stuck, and they have their whole bound.
+    pub(super) fn store_is_silent(&mut self) {
+        self.stuck_at = Some(self.store_then);
     }
 
     /// A phase ended with something left that the journal reports unknown:
@@ -163,7 +193,7 @@ impl StopWait {
             // and holds nothing of a client or of the store.
             StopPhase::Listeners => true,
             StopPhase::Clients | StopPhase::Transports => false,
-            StopPhase::Shards | StopPhase::Writer => self.store_stuck,
+            StopPhase::Shards | StopPhase::Writer => self.stuck_at == Some(self.store.steps()),
         };
         if look {
             self.bound.min(LOOK)
@@ -181,8 +211,10 @@ impl StopWait {
     fn goes_on_at(&mut self, steps: u64, left: usize, now: Instant) -> bool {
         if steps > self.steps {
             self.steps = steps;
-            self.last_step = now;
-            self.manager.extend(self.allowed());
+            self.advanced_at(now);
+        } else if self.allowed() > self.told {
+            // The store moves again.
+            self.tell();
         }
         let quiet = now.saturating_duration_since(self.last_step);
         let asked = self.asked.asked();
@@ -317,22 +349,49 @@ mod tests {
     }
 
     /// A store that completed no step for a bound costs one bound: the
-    /// phases that wait for it as well are given a look. A step gives them
-    /// another, and the transports, which do not wait for it, keep theirs.
+    /// phases that wait for it as well are given a look, renewed by a step
+    /// of their own, and the transports, which do not wait for it, keep
+    /// theirs. Once it completes something, they have their bound again.
     #[test]
     fn a_stuck_store_costs_one_bound() {
         let mut stop = stopping("stuck");
+        let store = Progress::default();
+        stop.wait.follow(&store);
+        store.completed();
         stop.enter(StopPhase::Clients);
         assert!(!stop.goes_on_after(BOUND, 0));
-        stop.wait.store_is_stuck();
+        stop.wait.store_is_silent();
         stop.enter(StopPhase::Transports);
         assert!(stop.goes_on_after(BOUND - INSTANT, 0));
         for phase in [StopPhase::Shards, StopPhase::Writer] {
             stop.enter(phase);
             assert!(stop.goes_on_after(LOOK - INSTANT, 0));
-            assert!(stop.goes_on_after(LOOK - INSTANT, 1), "it moves again");
+            assert!(stop.goes_on_after(LOOK - INSTANT, 1), "a step of its own");
             assert!(!stop.goes_on_after(LOOK, 1));
         }
+        stop.enter(StopPhase::Writer);
+        assert!(stop.goes_on_after(LOOK - INSTANT, 0));
+        store.completed();
+        assert!(stop.goes_on_after(BOUND - LOOK, 0), "it moves again");
+        assert!(!stop.goes_on_after(INSTANT, 0), "a bound from the start");
+    }
+
+    /// A phase given up while the writer answered, by refusals only for
+    /// instance, says nothing of the medium: the next phases have their
+    /// bound.
+    #[test]
+    fn a_store_that_answers_is_not_stuck() {
+        let mut stop = stopping("answers");
+        let store = Progress::default();
+        stop.wait.follow(&store);
+        stop.enter(StopPhase::Clients);
+        assert!(stop.goes_on_after(BOUND - INSTANT, 0));
+        store.completed();
+        assert!(!stop.goes_on_after(INSTANT, 0));
+        stop.wait.store_is_silent();
+        stop.enter(StopPhase::Writer);
+        assert!(stop.goes_on_after(BOUND - INSTANT, 0));
+        assert!(!stop.goes_on_after(INSTANT, 0));
     }
 
     /// The operator reads where the stop is every five seconds, and at once

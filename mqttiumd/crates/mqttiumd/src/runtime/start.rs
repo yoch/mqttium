@@ -819,6 +819,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
         store_limits,
     )
     .map_err(|failure| refused(&events, failure))?;
+    stop.follow(&writer.ending);
     let result = run_inner_with(
         endpoints,
         config.hooks,
@@ -952,6 +953,11 @@ pub(super) fn finish_threaded_within(
 ) -> Result<(), Failure> {
     if let Err(failure) = &result {
         let _ = events.emit("startup_or_runtime_refused", failure.fields());
+    }
+    // A start refused because the store gave no answer for a whole bound:
+    // the same store is not waited for another.
+    if matches!(&result, Err(failure) if STORE_GAVE_NO_ANSWER.contains(&failure.code)) {
+        stop.store_is_silent();
     }
     cancel.store(true, Ordering::Relaxed);
     stop.enter(StopPhase::Writer);
@@ -3500,6 +3506,16 @@ pub(super) fn run_outcome(
             .and(flushed),
     }
 }
+
+/// The refusals of a start whose store completed no step for its bound.
+const STORE_GAVE_NO_ANSWER: [&str; 6] = [
+    "startup_deadline",
+    "recovery_deadline",
+    "queued_counts_deadline",
+    "startup_collection_deadline",
+    "receipt_registration_deadline",
+    "startup_reconcile_deadline",
+];
 
 /// The failure of a run that left a shard thread running.
 const SHARD_DEADLINE: &str = "shard_shutdown_deadline";
