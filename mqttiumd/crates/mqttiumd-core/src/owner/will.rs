@@ -5,6 +5,9 @@
 use super::*;
 use crate::contract::will::{WillIntent, WillPublication, WillState};
 
+/// The work a Will's page is charged besides the selection of its receivers.
+pub(super) const PAGE_WORK: u64 = 256;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WillDeferredReason {
     Fanout,
@@ -226,13 +229,7 @@ impl Owner {
         if !matches!(input, Input::WillPage { .. }) {
             return 0;
         }
-        let targets = self
-            .limits
-            .map_or(super::routing::MAX_TARGETS as u64, |limits| {
-                u64::from(limits.max_targets).min(super::routing::MAX_TARGETS as u64)
-            })
-            .min(capacity_of(self.routes.capacity()));
-        targets.saturating_mul(16).saturating_add(256)
+        self.selection_work().saturating_add(PAGE_WORK)
     }
     /// A subscription change removed or replaced a route: a Will deferred
     /// for its fan-out may fit now, so the inventory owes a read from its

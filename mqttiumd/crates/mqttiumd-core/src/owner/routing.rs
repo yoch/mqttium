@@ -8,18 +8,20 @@ use alloc::vec::Vec;
 pub(super) const MAX_TARGETS: usize = 1_024;
 const INLINE_TARGETS: usize = 8;
 
-/// The work a selection is charged (`Owner::routing_work_bound`): per
-/// target, more when wildcard filters may overlap on it; per wildcard
-/// filter; per route whose read right is checked; for the route table.
+/// The work a selection is charged (`Owner::selection_work`): per target,
+/// more when wildcard filters may overlap on it; per wildcard filter; per
+/// session whose read right is asked; for the route table.
 const TARGET_WORK: u64 = 8;
 const WILDCARD_TARGET_WORK: u64 = 16;
 const WILDCARD_WORK: u64 = 2;
 const READ_CHECK_WORK: u64 = 4;
 const TABLE_WORK: u64 = 16;
 /// The most a selection is charged: every subscription the broker can hold
-/// is a wildcard filter the access rules do not cover.
-pub(super) const MAX_ROUTING_WORK: u64 = MAX_TARGETS as u64 * WILDCARD_TARGET_WORK
-    + crate::contract::pubsub::MAX_SUBSCRIPTIONS as u64 * (WILDCARD_WORK + READ_CHECK_WORK)
+/// is a wildcard filter the access rules do not cover, and every session it
+/// can hold has one.
+pub(super) const MAX_SELECTION_WORK: u64 = MAX_TARGETS as u64 * WILDCARD_TARGET_WORK
+    + crate::contract::pubsub::MAX_SUBSCRIPTIONS as u64 * WILDCARD_WORK
+    + MAX_SESSIONS as u64 * READ_CHECK_WORK
     + TABLE_WORK;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -265,6 +267,29 @@ impl core::fmt::Debug for Access {
     }
 }
 
+/// The answers of the access policy during one selection. The right to read
+/// a topic is the client's, whatever filter matched it: each session is asked
+/// about once, for its first route that is not fully covered. The first
+/// sessions are kept in place, the others in a map.
+#[derive(Default)]
+struct ReadRights {
+    first: [Option<(SessionId, bool)>; INLINE_TARGETS],
+    others: FlatMap<SessionId, bool>,
+}
+
+impl ReadRights {
+    fn of(&mut self, session: SessionId, ask: impl FnOnce() -> bool) -> bool {
+        for place in &mut self.first {
+            match place {
+                Some((asked, answer)) if *asked == session => return *answer,
+                Some(_) => {}
+                None => return place.insert((session, ask())).1,
+            }
+        }
+        *self.others.get_or_insert_with(session, ask)
+    }
+}
+
 /// Deterministic hash-indexed exact-map + wildcard trie pointing at indices in
 /// `Owner::routes`.
 #[derive(Debug, Default)]
@@ -273,9 +298,8 @@ pub(super) struct RouteIndex {
     wildcard: TrieNode,
     wildcard_count: usize,
     total: usize,
-    /// The policy every selection checks a route that is not fully covered
-    /// against, and how many indexed routes are not (the read checks one
-    /// selection can make at most).
+    /// The policy every selection asks for the sessions of the routes that
+    /// are not fully covered, and how many indexed routes are not.
     access: Access,
     uncovered: usize,
     /// `message_size_limit`: the largest payload a PUBLISH may carry; a
@@ -442,6 +466,7 @@ impl RouteIndex {
             .unwrap_or(usize::MAX)
             .min(MAX_TARGETS);
         let mut wide_positions: Option<BTreeMap<SessionId, usize>> = None;
+        let mut read_rights = ReadRights::default();
         let mut refusal: Option<Refusal> = None;
 
         let mut apply_bucket = |indices: &[usize]| {
@@ -468,11 +493,13 @@ impl RouteIndex {
                 // fully covered route (every route under allow-all) pays
                 // this one branch.
                 if !route.fully_covered
-                    && !self.access.0.can_read(
-                        target_session.owner.as_ref().map(SharedBytes::as_slice),
-                        target_session.client_id.as_slice(),
-                        topic,
-                    )
+                    && !read_rights.of(route.target, || {
+                        self.access.0.can_read(
+                            target_session.owner.as_ref().map(SharedBytes::as_slice),
+                            target_session.client_id.as_slice(),
+                            topic,
+                        )
+                    })
                 {
                     continue;
                 }
@@ -895,6 +922,12 @@ impl Owner {
         {
             return 0;
         }
+        self.selection_work()
+    }
+
+    /// The most work one selection of receivers does now, for a PUBLISH as
+    /// for a Will: both are charged it.
+    pub(super) fn selection_work(&self) -> u64 {
         // Indexed exact lookup plus bounded wildcard trie walk (which may visit
         // up to `wildcard_count` overlapping filters that deduplicate onto a
         // single subscriber), per-target O(log S) session verification, and
@@ -912,10 +945,12 @@ impl Owner {
         } else {
             TARGET_WORK
         };
-        // Matching runs before deduplication: each matched route that is
-        // not fully covered costs one read check, overlapping filters of
-        // one subscriber included.
-        let read_checks = capacity_of(self.route_index.uncovered()).saturating_mul(READ_CHECK_WORK);
+        // One read check per session with a matched route that is not fully
+        // covered (`ReadRights`), those it refuses included: they are no
+        // targets.
+        let read_checks = capacity_of(self.route_index.uncovered())
+            .min(capacity_of(self.sessions.len()))
+            .saturating_mul(READ_CHECK_WORK);
         targets
             .saturating_mul(per_target)
             .saturating_add(wildcard_work)
@@ -1936,14 +1971,14 @@ mod tests {
     /// (`Runtime::drain_inputs`): an input refused for work by that grant
     /// would be refused for ever, as no turn grants more. The routing term
     /// is the largest: with `MAX_SUBSCRIPTIONS` filters the access rules do
-    /// not cover, four units per filter for its read check, two more per
-    /// wildcard filter, eight per target at `MAX_TARGETS` (sixteen with
-    /// wildcard filters) and sixteen for the route table.
+    /// not cover, two units per wildcard filter, four per session for its
+    /// read check, eight per target at `MAX_TARGETS` (sixteen with wildcard
+    /// filters) and sixteen for the route table.
     #[test]
     fn a_publication_at_the_largest_bounds_fits_the_runtime_turn_grant() {
         use core::fmt::Write;
         let subscriptions = crate::contract::pubsub::MAX_SUBSCRIPTIONS;
-        for (last_level, per_filter, per_target) in [("x", 4, 8), ("+", 4 + 2, 16)] {
+        for (last_level, per_filter, per_target) in [("x", 0, 8), ("+", 2, 16)] {
             let routes: Vec<Route> = (0..subscriptions)
                 .map(|n| {
                     let mut topic = alloc::string::String::new();
@@ -1960,7 +1995,10 @@ mod tests {
             let publish = || publish_on(b"w/1/x", Qos::ExactlyOnce, 1, 1);
             assert_eq!(
                 owner.routing_work_bound(&publish()),
-                per_filter * subscriptions as u64 + per_target * MAX_TARGETS as u64 + 16,
+                per_filter * subscriptions as u64
+                    + 4 * owner.sessions.len() as u64
+                    + per_target * MAX_TARGETS as u64
+                    + 16,
                 "w/N/{last_level}"
             );
             let charged = owner.cost(&publish()).get();
@@ -2517,7 +2555,8 @@ mod tests {
             allow.routing_work_bound(&probe),
             wide.routing_work_bound(&probe),
         );
-        assert!(after >= before + 64 * 4, "before {before}, after {after}");
+        // One read check for each session, not for each filter.
+        assert_eq!(after, before + 2 * 4);
         let outcome = wide.step(
             probe,
             TurnGrant {
@@ -2528,7 +2567,7 @@ mod tests {
             matches!(outcome, StepOutcome::Applied { .. }),
             "{outcome:?}"
         );
-        assert!(policy.reads.load(Relaxed) <= 64);
+        assert_eq!(policy.reads.load(Relaxed), 1);
         assert_eq!(admitted_targets(&drain(&mut wide)), 1);
     }
 
@@ -2655,6 +2694,27 @@ mod tests {
                 "{case:?}"
             );
         }
+    }
+
+    /// A Will's page is charged the selection a PUBLISH is charged.
+    #[test]
+    fn a_will_page_is_charged_the_selection_of_a_publish() {
+        let mut owner = bounded_owner(&[route(b"a/+", 2, Qos::AtLeastOnce, false)], 2);
+        owner.set_access(rules(b"a/", &[], None));
+        connect_source(&mut owner, 1, 1);
+        let publish = owner
+            .cost(&publish_on(b"a/x", Qos::AtLeastOnce, 1, 1))
+            .get();
+        let page = Input::WillPage {
+            effect: EffectId {
+                epoch: RunEpoch::new(2),
+                owner: LogicalOwnerId::new(0),
+                sequence: EffectSeq::new(1),
+            },
+            items: BoundedVec::from_slice(&[], 0).unwrap(),
+            next: None,
+        };
+        assert_eq!(owner.cost(&page).get(), publish + will::PAGE_WORK);
     }
 
     #[test]
