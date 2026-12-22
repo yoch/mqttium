@@ -128,6 +128,9 @@ fn build(
 /// Columns 0..=6 as before the Will QoS; 7 is the QoS, 8 the owner.
 const SELECT: &str = "SELECT id,session,state,client_id,topic,payload,retain,qos,owner \
                       FROM wills ORDER BY id LIMIT 1025";
+/// The columns of `SELECT`, for the Will of one client.
+const SELECT_OF: &str = "SELECT id,session,state,client_id,topic,payload,retain,qos,owner \
+                         FROM wills WHERE client_id=?1";
 
 pub(super) fn snapshot(
     conn: &Connection,
@@ -189,6 +192,19 @@ pub(super) fn page(
         .then(|| items.as_slice().last().map(|i| i.id))
         .flatten();
     Ok(WillPage { items, next })
+}
+
+/// The Will of `client`.
+pub(super) fn of(
+    conn: &Connection,
+    meta: &Meta,
+    client: &[u8],
+) -> Result<Option<WillIntent>, Fault> {
+    let mut statement = conn.prepare_cached(SELECT_OF)?;
+    let mut rows = statement.query([client])?;
+    rows.next()?
+        .map(|row| build(conn, row, meta, ReadBudget::PAGE))
+        .transpose()
 }
 
 /// Whether `client` still has a Will, every Will being checked on the way.

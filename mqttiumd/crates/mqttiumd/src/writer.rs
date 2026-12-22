@@ -17,6 +17,7 @@ use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, ReceiptCollection, ReceiptCollectionReply,
 };
 use mqttiumd_contract::session::{SessionAction, SessionDetachment, SessionExpiry};
+use mqttiumd_contract::will::WillIntent;
 use mqttiumd_store_api::progress::Progress;
 use mqttiumd_store_api::{
     AdminCommand, AdminDone, DurableState, DurableStore, ExpiryCursor, Held, Limits, OverLimit,
@@ -384,6 +385,14 @@ impl DurableStore for StoreBackend {
             Self::Durable(s) => s.read_wills(after, limit, budget),
             Self::Log(s) => s.read_wills(after, limit, budget),
             Self::Volatile { handle, .. } => handle.read_wills(after, limit, budget),
+        }
+    }
+
+    fn read_will_of(&self, client: &[u8]) -> Result<Option<WillIntent>, ReadError> {
+        match self {
+            Self::Durable(s) => s.read_will_of(client),
+            Self::Log(s) => s.read_will_of(client),
+            Self::Volatile { handle, .. } => handle.read_will_of(client),
         }
     }
 

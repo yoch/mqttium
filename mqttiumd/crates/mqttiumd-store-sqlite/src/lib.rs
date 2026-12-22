@@ -98,6 +98,7 @@ use mqttiumd_contract::outcome::{
 };
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::pubsub::{NO_ORDER_REV, WorkCursor};
+use mqttiumd_contract::will::WillIntent;
 use mqttiumd_store_api::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, Durability, DurableState,
     DurableStore, ExpiryCursor, Held, InboundRecord, InventoryRows, Limits, MAX_CLIENT_ID_BYTES,
@@ -4973,6 +4974,11 @@ impl DurableStore for SqliteStore {
     ) -> Result<mqttiumd_store_api::WillPage, ReadError> {
         let meta = read_meta(&self.conn).map_err(|e| e.read_error())?;
         will::page(&self.conn, &meta, after, limit, budget).map_err(|e| e.read_error())
+    }
+
+    fn read_will_of(&self, client: &[u8]) -> Result<Option<WillIntent>, ReadError> {
+        let meta = read_meta(&self.conn).map_err(|e| e.read_error())?;
+        will::of(&self.conn, &meta, client).map_err(|e| e.read_error())
     }
 
     fn expire_messages(

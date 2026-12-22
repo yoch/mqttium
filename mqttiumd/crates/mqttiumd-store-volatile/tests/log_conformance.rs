@@ -119,6 +119,13 @@ impl DurableStore for TempLogStore {
         self.store().read_wills(after, limit, budget)
     }
 
+    fn read_will_of(
+        &self,
+        client: &[u8],
+    ) -> Result<Option<mqttiumd_contract::will::WillIntent>, mqttiumd_store_api::ReadError> {
+        self.store().read_will_of(client)
+    }
+
     fn expire_messages(
         &mut self,
         now: mqttiumd_contract::message_expiry::MessageTime,

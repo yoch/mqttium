@@ -37,7 +37,7 @@ use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, ReceiptClosure, ReceiptCollection,
     ReceiptCollectionReply, ReceiptOrigin,
 };
-use mqttiumd_contract::will::WillSpec;
+use mqttiumd_contract::will::{WillIntent, WillSpec};
 
 /// The longest ClientID MQTT can carry: a UTF-8 string with a two-byte
 /// length. A session never holds a longer one, and a recovered session
@@ -1011,7 +1011,7 @@ pub struct WorkPage {
 
 #[derive(PartialEq, Eq, Debug)]
 pub struct WillPage {
-    pub items: BoundedVec<mqttiumd_contract::will::WillIntent>,
+    pub items: BoundedVec<WillIntent>,
     pub next: Option<OperationId>,
 }
 
@@ -1054,7 +1054,7 @@ pub struct QueuedCount {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct DurableState<P = PayloadRecord> {
     /// Independent intentions; Pending entries outlive their source session.
-    pub wills: BTreeMap<OperationId, mqttiumd_contract::will::WillIntent>,
+    pub wills: BTreeMap<OperationId, WillIntent>,
     pub ledger: EpochLedger,
     /// Closed epochs up to this one had their receipts collected; zero
     /// when nothing was collected.
@@ -1620,6 +1620,13 @@ pub trait DurableStore {
         budget: ReadBudget,
     ) -> Result<WillPage, ReadError> {
         let _ = (after, limit, budget);
+        Err(ReadError::Unavailable)
+    }
+
+    /// The Will of `client`, armed or pending; `None` when it has none. It has
+    /// one at most: its next session does not open before that one has left.
+    fn read_will_of(&self, client: &[u8]) -> Result<Option<WillIntent>, ReadError> {
+        let _ = client;
         Err(ReadError::Unavailable)
     }
 

@@ -18,7 +18,7 @@ use mqttiumd_contract::receipts::{MAX_RECEIPT_ORIGINS, ReceiptClosure, ReceiptOr
 use mqttiumd_contract::retained::MAX_RETAINED_TOPICS;
 use mqttiumd_contract::session::SessionExpiry;
 use mqttiumd_contract::will::{
-    MAX_WILL_INTENTS, MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillState,
+    MAX_WILL_INTENTS, MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillIntent, WillState,
 };
 use mqttiumd_store_api::{
     Decision, DurableState, InboundRecord, InventoryRows, MAX_CLIENT_ID_BYTES,
@@ -477,6 +477,17 @@ pub(crate) fn will_page(
         .then(|| items.as_slice().last().map(|i| i.id))
         .flatten();
     Ok(WillPage { items, next })
+}
+
+pub(crate) fn will_of(
+    store: &VolatileStore,
+    client: &[u8],
+) -> Result<Option<WillIntent>, ReadError> {
+    if !store.has_will_for_client(client)? {
+        return Ok(None);
+    }
+    let mut wills = store.wills.values();
+    Ok(wills.find(|w| w.client_id.as_slice() == client).cloned())
 }
 
 pub(crate) fn work_page(

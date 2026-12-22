@@ -81,6 +81,13 @@ pub(super) fn page(
         .flatten();
     Ok(WillPage { items, next })
 }
+
+pub(super) fn of(state: &DurableState, client: &[u8]) -> Result<Option<WillIntent>, ReadError> {
+    validate(state)?;
+    let mut wills = state.wills.values();
+    Ok(wills.find(|w| w.client_id.as_slice() == client).cloned())
+}
+
 pub(super) fn open(state: &mut DurableState, command: &SessionLifecycle) -> Guard<CommitFacts> {
     let failed = RejectReason::PreconditionFailed;
     let SessionAction::OpenWillAt {

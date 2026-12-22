@@ -4034,6 +4034,10 @@ impl DurableStore for VolatileStore {
         read::will_page(self, after, limit, budget)
     }
 
+    fn read_will_of(&self, client: &[u8]) -> Result<Option<WillIntent>, ReadError> {
+        read::will_of(self, client)
+    }
+
     fn expire_messages(
         &mut self,
         now: MessageTime,

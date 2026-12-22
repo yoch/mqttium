@@ -50,7 +50,7 @@ use mqttiumd_contract::session::{
     SessionAction, SessionCancellations, SessionChange, SessionDetachment, SessionEndReason,
     SessionExpiry, SessionGuard, SessionLifecycle,
 };
-use mqttiumd_contract::will::WillState;
+use mqttiumd_contract::will::{WillIntent, WillState};
 
 pub use mqttiumd_store_api::*;
 
@@ -2119,6 +2119,10 @@ impl DurableStore for MemoryStore {
         budget: ReadBudget,
     ) -> Result<WillPage, ReadError> {
         will_memory::page(&self.committed, after, limit, budget)
+    }
+
+    fn read_will_of(&self, client: &[u8]) -> Result<Option<WillIntent>, ReadError> {
+        will_memory::of(&self.committed, client)
     }
 
     fn expire_messages(

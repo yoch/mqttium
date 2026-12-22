@@ -13,6 +13,7 @@ use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, ReceiptClosure, ReceiptCollection,
     ReceiptCollectionReply, ReceiptOrigin,
 };
+use mqttiumd_contract::will::WillIntent;
 use mqttiumd_store_api::{
     AdminCommand, AdminDone, AdminRefused, Applied, DurableState, DurableStore, ExpiryCursor,
     Limits, MessageExpirySweep, ReadBudget, ReadError, RecoveryCursor, RecoveryPage,
@@ -160,6 +161,11 @@ impl DurableStore for VolatileHandle {
         budget: ReadBudget,
     ) -> Result<WillPage, ReadError> {
         self.store.read_wills(after, limit, budget)
+    }
+
+    #[inline]
+    fn read_will_of(&self, client: &[u8]) -> Result<Option<WillIntent>, ReadError> {
+        self.store.read_will_of(client)
     }
 
     #[inline]
