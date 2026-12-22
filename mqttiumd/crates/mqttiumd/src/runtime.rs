@@ -2161,6 +2161,12 @@ struct Runtime<'a> {
     queued_work_sessions: FlatSet<SessionId>,
     cached_bindings: FlatMap<SessionId, ConnectionGeneration>,
     bindings_dirty: bool,
+    /// The sessions whose binding may differ from the one cached: those
+    /// the owner bound or unbound (`learn_rebound`) and those that entered
+    /// or left the cache, since the bindings were last refreshed.
+    rebound: Vec<SessionId>,
+    /// The buffer of `learn_rebound`, empty between two calls.
+    scratch_rebound: Vec<ConnectionKey>,
     stale_frames_dirty: bool,
     timers_dirty: bool,
     receipt_pressure_blocked: bool,
@@ -7300,8 +7306,10 @@ impl Runtime<'_> {
                 ) {
                     self.session_ids.remove(&replaced.id);
                     self.session_revisions.remove(&replaced.id);
+                    self.rebound.push(replaced.id);
                 }
                 self.session_ids.insert(session);
+                self.rebound.push(session);
                 self.session_revisions.insert(session, revision);
                 let origin = self.origin();
                 if let Some(generation) = connection {
@@ -7574,6 +7582,7 @@ impl Runtime<'_> {
             "the session ended is cached under another ClientID than its change's"
         );
         self.session_ids.remove(&retired);
+        self.rebound.push(retired);
         self.session_revisions.remove(&retired);
         self.pending_suback_notify.remove(&retired);
         if let Some(shards) = self.shards.as_mut() {
@@ -9955,16 +9964,57 @@ impl Runtime<'_> {
         }
         Ok(())
     }
-    /// The connection of every cached session the owner has attached. One
-    /// pass over each side, reusing the existing map buffer in place.
+    /// Brings the cached bindings, the connection of every cached session
+    /// the owner has attached, up to now: only those of the sessions bound,
+    /// unbound, opened or ended since the last call are read again.
     fn refresh_bindings(&mut self) {
-        self.cached_bindings.clear();
-        for (session, generation) in self.owner.connections() {
+        self.learn_rebound();
+        for session in self.rebound.drain(..) {
             note_end_visited(1);
-            if self.session_ids.contains(&session) {
-                self.cached_bindings.insert(session, generation);
+            match self.owner.connection_of(session) {
+                Some(generation) if self.session_ids.contains(&session) => {
+                    self.cached_bindings.insert(session, generation);
+                }
+                _ => {
+                    self.cached_bindings.remove(&session);
+                }
             }
         }
+        #[cfg(test)]
+        self.check_bindings();
+    }
+
+    /// The cached bindings are those read from the owner for every session
+    /// (tests, at each refresh).
+    #[cfg(test)]
+    fn check_bindings(&self) {
+        let mut attached = 0;
+        for (session, generation) in self.owner.connections() {
+            let cached = self.session_ids.contains(&session);
+            attached += usize::from(cached);
+            assert_eq!(
+                self.cached_bindings.get(&session),
+                cached.then_some(&generation),
+                "the binding cached for session {}",
+                session.get()
+            );
+        }
+        assert_eq!(
+            self.cached_bindings.len(),
+            attached,
+            "a binding is cached for a session the owner has not attached"
+        );
+    }
+
+    /// Reads which connections the owner bound or unbound since the last
+    /// call.
+    fn learn_rebound(&mut self) {
+        let mut learned = std::mem::take(&mut self.scratch_rebound);
+        self.owner.take_rebound(&mut learned);
+        for connection in learned.drain(..) {
+            self.rebound.push(connection.session);
+        }
+        self.scratch_rebound = learned;
     }
 
     fn dispatch(&mut self) -> Result<(), Failure> {

@@ -2995,6 +2995,7 @@ pub(super) fn runtime_on_boot<'a>(
         outbox,
     )
     .map_err(|_| Failure::plain("owner_creation"))?;
+    owner.watch_bindings();
     owner.set_open_resolution_delay(super::open_resolution_delay_for(
         limits.settings.bounds.connect,
     ));
@@ -3220,6 +3221,8 @@ pub(super) fn runtime_on_boot<'a>(
         queued_work_sessions: FlatSet::new(),
         cached_bindings: FlatMap::new(),
         bindings_dirty: true,
+        rebound: Vec::new(),
+        scratch_rebound: Vec::new(),
         stale_frames_dirty: false,
         timers_dirty: false,
         receipt_pressure_blocked: false,

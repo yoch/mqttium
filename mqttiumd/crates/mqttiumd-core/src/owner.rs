@@ -1426,6 +1426,10 @@ pub struct Owner {
     session_by_id: FlatMap<SessionId, usize>,
     session_by_client: BTreeMap<SharedBytes, usize>,
     session_by_conn: FlatMap<ConnectionGeneration, usize>,
+    /// The connections bound to a session or unbound from one since they
+    /// were last taken (`take_rebound`); `None` until they are asked for
+    /// (`watch_bindings`), so that an owner nobody asks keeps none.
+    rebound: Option<alloc::vec::Vec<ConnectionKey>>,
     slots: BoundedSlab<Slot>,
     slot_by_key: FlatMap<(SessionId, InboundPacketId), usize>,
     slot_by_op: ScopedSeqMap<OperationId, usize>,
@@ -1710,6 +1714,7 @@ impl Owner {
             session_by_id: FlatMap::new(),
             session_by_client: BTreeMap::new(),
             session_by_conn: FlatMap::new(),
+            rebound: None,
             slots,
             slot_by_key: FlatMap::new(),
             slot_by_op: ScopedSeqMap::with_scope((id.incarnation(), id.epoch(), id.owner())),
@@ -2015,6 +2020,31 @@ impl Owner {
             })
     }
 
+    /// Keeps from now on the connections bound to a session or unbound
+    /// from one, for [`Owner::take_rebound`].
+    pub fn watch_bindings(&mut self) {
+        self.rebound.get_or_insert_default();
+    }
+
+    /// Moves to `into`, in the order they came, the connections bound to a
+    /// session or unbound from one since the last call: what
+    /// [`Owner::connection_of`] answers can differ for their sessions only.
+    pub fn take_rebound(&mut self, into: &mut alloc::vec::Vec<ConnectionKey>) {
+        if let Some(rebound) = self.rebound.as_mut() {
+            into.append(rebound);
+        }
+    }
+
+    /// `connection` was bound to `session`, or unbound from it.
+    fn note_rebound(&mut self, session: SessionId, generation: ConnectionGeneration) {
+        if let Some(rebound) = self.rebound.as_mut() {
+            rebound.push(ConnectionKey {
+                session,
+                generation,
+            });
+        }
+    }
+
     fn is_closed(&self, connection: ConnectionGeneration) -> bool {
         self.closed_set.contains(&connection)
     }
@@ -2073,8 +2103,10 @@ impl Owner {
         self.session_by_id.insert(session.id, index);
         self.session_by_client
             .insert(session.client_id.clone(), index);
+        let session_id = session.id;
         if let Some(conn) = session.connection {
             self.session_by_conn.insert(conn, index);
+            self.note_rebound(session_id, conn);
             self.bind_acks(index, conn);
         }
     }
@@ -2083,8 +2115,10 @@ impl Owner {
         let session = &self.sessions.as_slice()[index];
         self.session_by_id.remove(&session.id);
         self.session_by_client.remove(&session.client_id);
+        let session_id = session.id;
         if let Some(conn) = session.connection {
             self.session_by_conn.remove(&conn);
+            self.note_rebound(session_id, conn);
             self.unbind_acks(index, conn);
         }
     }
@@ -2126,6 +2160,7 @@ impl Owner {
         }
         held.connection = connection;
         if let Some(old) = unbound {
+            self.note_rebound(session, old);
             self.unbind_acks(index, old);
         }
         if let Some(old) = replaced {
@@ -2133,6 +2168,7 @@ impl Owner {
         }
         if let Some(new) = connection {
             self.session_by_conn.insert(new, index);
+            self.note_rebound(session, new);
             self.bind_acks(index, new);
             self.hand_discovery_owed(session);
         }

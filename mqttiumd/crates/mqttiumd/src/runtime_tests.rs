@@ -381,6 +381,7 @@ fn with_runtime_at(
         outbox,
     )
     .unwrap();
+    owner.watch_bindings();
     owner.set_open_resolution_delay(open_resolution_delay());
     if shards != 0 {
         owner.enable_inline_claims();
@@ -556,6 +557,8 @@ fn with_runtime_at(
         queued_work_sessions: FlatSet::new(),
         cached_bindings: FlatMap::new(),
         bindings_dirty: true,
+        rebound: Vec::new(),
+        scratch_rebound: Vec::new(),
         stale_frames_dirty: false,
         timers_dirty: false,
         receipt_pressure_blocked: false,
@@ -11712,6 +11715,7 @@ fn direct_runtime<'a>(
         outbox,
     )
     .unwrap();
+    owner.watch_bindings();
     owner.set_open_resolution_delay(open_resolution_delay());
     owner.enable_inline_claims();
     let mut runtime = Runtime {
@@ -11884,6 +11888,8 @@ fn direct_runtime<'a>(
         queued_work_sessions: FlatSet::new(),
         cached_bindings: FlatMap::new(),
         bindings_dirty: true,
+        rebound: Vec::new(),
+        scratch_rebound: Vec::new(),
         stale_frames_dirty: false,
         timers_dirty: false,
         receipt_pressure_blocked: false,
