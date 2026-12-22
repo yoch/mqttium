@@ -8,6 +8,20 @@ use alloc::vec::Vec;
 pub(super) const MAX_TARGETS: usize = 1_024;
 const INLINE_TARGETS: usize = 8;
 
+/// The work a selection is charged (`Owner::routing_work_bound`): per
+/// target, more when wildcard filters may overlap on it; per wildcard
+/// filter; per route whose read right is checked; for the route table.
+const TARGET_WORK: u64 = 8;
+const WILDCARD_TARGET_WORK: u64 = 16;
+const WILDCARD_WORK: u64 = 2;
+const READ_CHECK_WORK: u64 = 4;
+const TABLE_WORK: u64 = 16;
+/// The most a selection is charged: every subscription the broker can hold
+/// is a wildcard filter the access rules do not cover.
+pub(super) const MAX_ROUTING_WORK: u64 = MAX_TARGETS as u64 * WILDCARD_TARGET_WORK
+    + crate::contract::pubsub::MAX_SUBSCRIPTIONS as u64 * (WILDCARD_WORK + READ_CHECK_WORK)
+    + TABLE_WORK;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Selected {
     pub(super) session: SessionId,
@@ -891,21 +905,22 @@ impl Owner {
                 u64::from(limits.max_targets).min(MAX_TARGETS as u64)
             })
             .min(capacity_of(self.routes.capacity()));
-        let wildcard_work = capacity_of(self.route_index.wildcard_count()).saturating_mul(2);
+        let wildcard_work =
+            capacity_of(self.route_index.wildcard_count()).saturating_mul(WILDCARD_WORK);
         let per_target = if self.route_index.has_wildcards() {
-            16
+            WILDCARD_TARGET_WORK
         } else {
-            8
+            TARGET_WORK
         };
         // Matching runs before deduplication: each matched route that is
         // not fully covered costs one read check, overlapping filters of
         // one subscriber included.
-        let read_checks = capacity_of(self.route_index.uncovered()).saturating_mul(4);
+        let read_checks = capacity_of(self.route_index.uncovered()).saturating_mul(READ_CHECK_WORK);
         targets
             .saturating_mul(per_target)
             .saturating_add(wildcard_work)
             .saturating_add(read_checks)
-            .saturating_add(capacity_of(self.routes.capacity()).min(16))
+            .saturating_add(capacity_of(self.routes.capacity()).min(TABLE_WORK))
     }
 }
 
@@ -1917,59 +1932,54 @@ mod tests {
     }
 
     /// The work a PUBLISH is charged at the product's largest bounds fits
-    /// the grant the runtime gives every ordinary input (65 536 units,
-    /// `Runtime::drain_inputs`): an input refused for work by that grant
+    /// the grant the runtime gives every ordinary input
+    /// (`Runtime::drain_inputs`): an input refused for work by that grant
     /// would be refused for ever, as no turn grants more. The routing term
-    /// is the largest: two units per wildcard filter at `MAX_SUBSCRIPTIONS`,
-    /// sixteen per target at `MAX_TARGETS`, and sixteen for the route
-    /// table; the others are capped by capacities (connections 16, delivery
-    /// slots 32, sessions 32).
+    /// is the largest: with `MAX_SUBSCRIPTIONS` filters the access rules do
+    /// not cover, four units per filter for its read check, two more per
+    /// wildcard filter, eight per target at `MAX_TARGETS` (sixteen with
+    /// wildcard filters) and sixteen for the route table.
     #[test]
     fn a_publication_at_the_largest_bounds_fits_the_runtime_turn_grant() {
-        const TURN_GRANT: u64 = 65_536;
-        let subscriptions = crate::contract::pubsub::MAX_SUBSCRIPTIONS as u64;
-        let routing = 2 * subscriptions + 16 * MAX_TARGETS as u64 + 16;
-        assert_eq!(routing, 49_168);
-        let aggregate = 1 + (16 + 32) + 32 + routing;
-        assert!(
-            aggregate <= TURN_GRANT,
-            "{aggregate} units for a PUBLISH exceed the turn grant"
-        );
-        let routes: Vec<Route> = (0..crate::contract::pubsub::MAX_SUBSCRIPTIONS)
-            .map(|n| {
-                use core::fmt::Write;
-                let mut topic = alloc::string::String::new();
-                write!(topic, "w/{n}/+").unwrap();
-                route(topic.as_bytes(), 2, Qos::AtMostOnce, false)
-            })
-            .collect();
-        let mut owner = bounded_owner(&routes, 2);
-        owner.limits.as_mut().unwrap().max_targets = MAX_TARGETS as u32;
-        owner.lifecycle_enabled = true;
-        assert_eq!(
-            owner.route_index.wildcard_count(),
-            crate::contract::pubsub::MAX_SUBSCRIPTIONS
-        );
-        let publish = Input::Packet {
-            connection: ConnectionGeneration::new(1),
-            ingress_order: 1,
-            packet: InboundPacket::Publish {
-                topic: bytes(b"w/1/x"),
-                qos: Qos::ExactlyOnce,
-                retain: true,
-                dup: false,
-                packet_id: Some(InboundPacketId::new(1).unwrap()),
-                expiry: None,
-                properties: None,
-                payload: bytes(b"p"),
-            },
-        };
-        assert_eq!(owner.routing_work_bound(&publish), routing);
-        let charged = owner.cost(&publish).get();
-        assert!(
-            charged <= aggregate,
-            "a PUBLISH charged {charged} units, above the aggregate {aggregate}"
-        );
+        use core::fmt::Write;
+        let subscriptions = crate::contract::pubsub::MAX_SUBSCRIPTIONS;
+        for (last_level, per_filter, per_target) in [("x", 4, 8), ("+", 4 + 2, 16)] {
+            let routes: Vec<Route> = (0..subscriptions)
+                .map(|n| {
+                    let mut topic = alloc::string::String::new();
+                    write!(topic, "w/{n}/{last_level}").unwrap();
+                    route(topic.as_bytes(), 2, Qos::AtLeastOnce, false)
+                })
+                .collect();
+            let mut owner = bounded_owner(&routes, 2);
+            owner.limits.as_mut().unwrap().max_targets = MAX_TARGETS as u32;
+            owner.set_access(rules(b"w/", &[], None));
+            connect_source(&mut owner, 1, 1);
+            owner.lifecycle_enabled = true;
+            assert_eq!(owner.route_index.uncovered(), subscriptions);
+            let publish = || publish_on(b"w/1/x", Qos::ExactlyOnce, 1, 1);
+            assert_eq!(
+                owner.routing_work_bound(&publish()),
+                per_filter * subscriptions as u64 + per_target * MAX_TARGETS as u64 + 16,
+                "w/N/{last_level}"
+            );
+            let charged = owner.cost(&publish()).get();
+            assert!(
+                charged <= TURN_WORK.get(),
+                "w/N/{last_level}: {charged} units for a PUBLISH exceed the turn grant"
+            );
+            let outcome = owner.step(
+                publish(),
+                TurnGrant {
+                    work_limit: TURN_WORK,
+                },
+            );
+            assert!(
+                matches!(outcome, StepOutcome::Applied { .. }),
+                "w/N/{last_level}: {outcome:?}"
+            );
+            assert_eq!(admitted_targets(&drain(&mut owner)), 1);
+        }
     }
 
     #[test]

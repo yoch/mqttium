@@ -11,6 +11,8 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS;
+
 const V5: u8 = 5;
 
 struct Broker {
@@ -173,6 +175,27 @@ impl Client {
         assert_eq!(suback.last(), Some(&1), "granted");
     }
 
+    /// Subscribes to every filter, 512 a packet, each granted QoS 1.
+    fn subscribe_all(&mut self, filters: &[String]) {
+        for (n, part) in filters.chunks(512).enumerate() {
+            let mut body = (n as u16 + 1).to_be_bytes().to_vec();
+            if self.level == V5 {
+                body.push(0);
+            }
+            for filter in part {
+                text(filter, &mut body);
+                body.push(1);
+            }
+            self.send(&packet(0x82, &body));
+            let (first, suback) = self.read();
+            assert_eq!(first, 0x90, "a SUBACK");
+            assert!(
+                suback.ends_with(&vec![1; part.len()]),
+                "every filter granted"
+            );
+        }
+    }
+
     fn publish(&mut self, packet_id: u16, topic: &str, qos: u8) {
         let mut body = Vec::new();
         text(topic, &mut body);
@@ -264,4 +287,35 @@ fn each_subscriber_reads_by_its_own_client_id() {
     assert_eq!(received(&mut sb), b"own/sb/3");
     sa.alive();
     sb.alive();
+}
+
+/// One client holds as many filters as the broker accepts, which its rules
+/// do not cover: they allow some of the topics of a filter, or none. Every
+/// such filter counts in the work of any PUBLISH, which is served.
+fn a_publish_among_the_most_filters(name: &str, filters: &[String]) {
+    assert_eq!(filters.len(), MAX_SUBSCRIPTIONS);
+    let broker = Broker::start(name, "topic readwrite a/+/x\n");
+    let mut subscriber = Client::connect(broker.addr, V5, "subscriber");
+    subscriber.subscribe_all(filters);
+    let mut publisher = Client::connect(broker.addr, V5, "publisher");
+    publisher.publish(1, "a/7/x", 1);
+    let (first, puback) = publisher.read();
+    assert_eq!(first, 0x40, "a PUBACK");
+    assert!(puback.len() == 2 || puback[2] < 0x80, "{puback:?}");
+    assert_eq!(received(&mut subscriber), b"a/7/x");
+    publisher.alive();
+    subscriber.alive();
+}
+
+#[test]
+fn a_publish_is_served_among_the_most_wildcard_filters_the_rules_cover_in_part() {
+    let filters: Vec<String> = (0..MAX_SUBSCRIPTIONS).map(|n| format!("a/{n}/#")).collect();
+    a_publish_among_the_most_filters("wildcard", &filters);
+}
+
+#[test]
+fn a_publish_is_served_among_the_most_exact_filters_the_rules_do_not_cover() {
+    let mut filters: Vec<String> = (1..MAX_SUBSCRIPTIONS).map(|n| format!("a/{n}/y")).collect();
+    filters.push("a/7/x".to_owned());
+    a_publish_among_the_most_filters("exact", &filters);
 }
