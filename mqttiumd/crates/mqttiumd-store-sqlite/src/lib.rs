@@ -107,7 +107,7 @@ use mqttiumd_store_api::{
     ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved, RetainedRecord,
     RouteTarget, RunLimits, STORED_PAYLOAD_BYTES, STORED_TARGETS, STORED_TOPIC_BYTES,
     SessionClockAnchor, SessionClockReading, SessionRecord, SessionState, Settled, UnknownCause,
-    WorkPage, exceeds, message_bytes, publication_bytes, will_content,
+    WorkPage, exceeds, publication_bytes, will_content,
 };
 
 use mqttiumd_contract::receipts::{
@@ -4543,11 +4543,14 @@ fn check_row_counts(conn: &Connection, meta: &Meta) -> Result<counts::Messages, 
         return Err(Fault::Corrupt);
     }
     let (wills, will_bytes) = counts::wills(conn)?;
+    let (retained, retained_bytes) = counts::retained(conn)?;
     Ok(counts::Messages::of(&Accounts {
         payloads,
         publication_bytes,
         wills,
         will_bytes,
+        retained,
+        retained_bytes,
         ..meta.accounts
     }))
 }
@@ -4904,7 +4907,7 @@ fn read_snapshot<P: ReadPayload>(
             operations,
             fences,
             receipt_frontiers: receipts::all_frontiers(conn, &meta, budget)?,
-            retained: retained::snapshot(conn, budget)?,
+            retained: retained::snapshot(conn)?,
             wills: will::snapshot(conn, &meta, budget)?,
             publications,
             payloads,

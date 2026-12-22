@@ -63,7 +63,7 @@ use mqttiumd_store_api::{
     MessageExpirySweep, ObligationPhase, ObligationRecord, OpenReceipts, OutboundRecord,
     ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved, RetainedRecord,
     RouteTarget, RunLimits, SessionClockAnchor, SessionClockReading, SessionState, Settled,
-    UnknownCause, WillPage, WorkPage, exceeds, message_bytes, publication_bytes, will_content,
+    UnknownCause, WillPage, WorkPage, exceeds, publication_bytes, will_content,
 };
 
 pub use log::{LOG_MAX_GROUP, LogStore};
@@ -394,7 +394,6 @@ pub struct VolatileStore {
     pub(crate) inbound_by_pub: ScopedSeqMap<PublicationId, u32>,
     pub(crate) outbound_by_target_pi: SegmentedSet<(SessionId, OutboundPacketId)>,
     pub(crate) publications_by_payload: ScopedSeqMap<PayloadId, u32>,
-    pub(crate) retained_bytes: u64,
     pub(crate) retained_by_pub: ScopedSeqMap<PublicationId, Vec<u8>>,
     pub(crate) wills_by_client: BTreeMap<Vec<u8>, usize>,
     pub(crate) hot_witness: Option<(ReceiptOrigin, OriginWitness)>,
@@ -832,7 +831,6 @@ impl VolatileStore {
             inbound_by_pub: ScopedSeqMap::with_limit(rows),
             outbound_by_target_pi: SegmentedSet::with_limit(rows),
             publications_by_payload: ScopedSeqMap::with_limit(rows),
-            retained_bytes: 0,
             retained_by_pub: ScopedSeqMap::with_limit(MAX_RETAINED_TOPICS),
             wills_by_client: BTreeMap::new(),
             hot_witness: None,
@@ -1047,7 +1045,6 @@ impl VolatileStore {
             outbound_by_target_pi.insert((row.target, row.packet_id));
             outbound.insert(delivery, row);
         }
-        let mut retained_bytes = 0u64;
         let mut retained_by_pub = ScopedSeqMap::with_limit(MAX_RETAINED_TOPICS);
         let mut dup_retained_pub = false;
         for (topic, row) in &state.retained {
@@ -1056,12 +1053,6 @@ impl VolatileStore {
                 .is_some()
             {
                 dup_retained_pub = true;
-            }
-            if let Some(p) = publications.get(&row.publication)
-                && let Some(payload) = payloads.get(&p.payload)
-            {
-                retained_bytes =
-                    retained_bytes.saturating_add(payload.bytes.len() as u64 + p.own_bytes());
             }
         }
         let mut wills_by_client: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
@@ -1148,7 +1139,6 @@ impl VolatileStore {
             inbound_by_pub,
             outbound_by_target_pi,
             publications_by_payload,
-            retained_bytes,
             retained_by_pub,
             wills_by_client,
             hot_witness: None,
@@ -1194,8 +1184,6 @@ impl VolatileStore {
                 .max()
                 .unwrap_or(0) as u64,
             accounts: self.accounts,
-            retained: self.retained.len() as u64,
-            retained_bytes: self.retained_bytes,
         }
     }
 
@@ -1614,7 +1602,8 @@ impl VolatileStore {
                 payload.references -= 1;
                 (payload.bytes.len() as u64, payload.references == 0)
             };
-            self.retained_bytes -= payload_len + own_bytes;
+            self.accounts.retained -= 1;
+            self.accounts.retained_bytes -= payload_len + own_bytes;
             self.release_reference(payload_len, free_payload);
             if free_payload {
                 self.payloads.remove(&payload_id);
@@ -2024,8 +2013,6 @@ impl VolatileStore {
                     Resource::References,
                 )));
             }
-            let mut old_content = 0u64;
-            let mut old_holds = Accounts::NONE;
             if let Some(old) = existing {
                 let old_pub = self.publications.get(&old.publication).ok_or(failed)?;
                 let old_payload = self.payloads.get(&old_pub.payload).ok_or(failed)?;
@@ -2033,8 +2020,11 @@ impl VolatileStore {
                     return Err(failed);
                 }
                 let (length, own_bytes) = (old_payload.bytes.len() as u64, old_pub.own_bytes());
-                old_content = length + own_bytes;
-                old_holds = delivery_holds(length, old_payload.references == 1);
+                let mut old_holds = Accounts {
+                    retained: 1,
+                    retained_bytes: length + own_bytes,
+                    ..delivery_holds(length, old_payload.references == 1)
+                };
                 // Its deliveries, or its exchange, may keep the publication.
                 if !self.obligations_by_pub.contains_key(&old.publication)
                     && !self.inbound_by_pub.contains_key(&old.publication)
@@ -2042,21 +2032,14 @@ impl VolatileStore {
                     old_holds.publication_bytes = own_bytes;
                 }
                 release_old_retained = true;
+                accounts_after_release =
+                    accounts_after_release.released(old_holds).ok_or(failed)?;
             }
-            let base_retained_bytes = self.retained_bytes.checked_sub(old_content).ok_or(failed)?;
-            let others = self.retained.len() as u64 - u64::from(release_old_retained);
-            if let Some(new) = new
-                && exceeds(
-                    self.limits.retained_bytes(),
-                    message_bytes(self.retained.len() as u64, self.retained_bytes),
-                    message_bytes(others + 1, base_retained_bytes.saturating_add(new)),
-                )
-            {
-                return Err(CommitErr::Refused(RejectReason::CapacityExceeded(
-                    Resource::PayloadBytes,
-                )));
+            if let Some(new) = new {
+                accounts_after_release = self
+                    .charged(accounts_after_release, Accounts::retained(new))
+                    .map_err(CommitErr::Refused)?;
             }
-            accounts_after_release = accounts_after_release.released(old_holds).ok_or(failed)?;
         }
         // Target preflight.
         for target in targets {
@@ -2339,7 +2322,6 @@ impl VolatileStore {
                 },
             );
             self.retained_by_pub.insert(admit.publication, topic_vec);
-            self.retained_bytes += length + own_bytes;
         }
         Ok(match (remove_will, admit.inbound) {
             (Some(will), _) => CommitFacts::WillPublished {

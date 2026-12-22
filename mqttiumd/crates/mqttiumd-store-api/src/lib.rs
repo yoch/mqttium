@@ -563,29 +563,16 @@ pub struct Held {
     /// The subscribers of the filter that has the most.
     pub route_targets: u64,
     pub accounts: Accounts,
-    /// The retained messages, and their contents: payload, topic and
-    /// properties.
-    pub retained: u64,
-    pub retained_bytes: u64,
 }
 
 impl Held {
     /// What `state` holds.
     #[must_use]
-    pub fn of<P: StoredPayload>(state: &DurableState<P>) -> Self {
-        let content = |record: &RetainedRecord| {
-            let Some(publication) = state.publications.get(&record.publication) else {
-                return 0;
-            };
-            let payload = state.payloads.get(&publication.payload);
-            publication.own_bytes() + payload.map_or(0, StoredPayload::length)
-        };
+    pub fn of<P>(state: &DurableState<P>) -> Self {
         Self {
             sessions: state.sessions.len() as u64,
             route_targets: state.routes.values().map(Vec::len).max().unwrap_or(0) as u64,
             accounts: state.accounts,
-            retained: state.retained.len() as u64,
-            retained_bytes: state.retained.values().map(content).sum(),
         }
     }
 
@@ -600,7 +587,7 @@ impl Held {
             ),
             (
                 "retained_bytes",
-                message_bytes(self.retained, self.retained_bytes),
+                self.accounts.retained_share(),
                 limits.retained_bytes(),
             ),
             (
@@ -731,6 +718,10 @@ pub struct Accounts {
     /// contents (`will_content`).
     pub wills: u64,
     pub will_bytes: u64,
+    /// The retained messages, counted above with the others, and the bytes of
+    /// their contents: payload, topic and properties.
+    pub retained: u64,
+    pub retained_bytes: u64,
     pub exchange_slots: ExchangeSlots,
     pub receipt_slots: ReceiptSlots,
 }
@@ -743,6 +734,8 @@ impl Accounts {
         references: References::ZERO,
         wills: 0,
         will_bytes: 0,
+        retained: 0,
+        retained_bytes: 0,
         exchange_slots: ExchangeSlots::ZERO,
         receipt_slots: ReceiptSlots::ZERO,
     };
@@ -775,6 +768,17 @@ impl Accounts {
         Self {
             wills: 1,
             will_bytes: content,
+            ..Self::NONE
+        }
+    }
+
+    /// One message that becomes the retained value of its topic, and whose
+    /// content takes `content` bytes. The message itself is charged apart.
+    #[must_use]
+    pub const fn retained(content: u64) -> Self {
+        Self {
+            retained: 1,
+            retained_bytes: content,
             ..Self::NONE
         }
     }
@@ -827,6 +831,14 @@ impl Accounts {
         message_bytes(self.wills, self.will_bytes)
     }
 
+    /// What the retained messages take of what the messages do: each what a
+    /// message for one recipient does.
+    #[inline]
+    #[must_use]
+    pub const fn retained_share(&self) -> u64 {
+        message_bytes(self.retained, self.retained_bytes)
+    }
+
     /// These accounts with `more`, or the first resource without room for it
     /// under `limits` (`exceeds`). They are what the operation that charges
     /// left of `before`. Every store charges with this.
@@ -847,6 +859,8 @@ impl Accounts {
                 .ok_or(Resource::References)?,
             wills: sum(self.wills, more.wills, bytes)?,
             will_bytes: sum(self.will_bytes, more.will_bytes, bytes)?,
+            retained: sum(self.retained, more.retained, bytes)?,
+            retained_bytes: sum(self.retained_bytes, more.retained_bytes, bytes)?,
             exchange_slots: self
                 .exchange_slots
                 .checked_add(more.exchange_slots)
@@ -856,7 +870,13 @@ impl Accounts {
                 .checked_add(more.receipt_slots)
                 .ok_or(Resource::ReceiptSlots)?,
         };
-        if charged.bytes().over(limits.stored_bytes, before.bytes()) {
+        if charged.bytes().over(limits.stored_bytes, before.bytes())
+            || exceeds(
+                limits.retained_bytes(),
+                before.retained_share(),
+                charged.retained_share(),
+            )
+        {
             Err(bytes)
         } else if charged
             .recipients()
@@ -891,6 +911,8 @@ impl Accounts {
             references: self.references.checked_sub(less.references)?,
             wills: self.wills.checked_sub(less.wills)?,
             will_bytes: self.will_bytes.checked_sub(less.will_bytes)?,
+            retained: self.retained.checked_sub(less.retained)?,
+            retained_bytes: self.retained_bytes.checked_sub(less.retained_bytes)?,
             exchange_slots: self.exchange_slots.checked_sub(less.exchange_slots)?,
             receipt_slots: self.receipt_slots.checked_sub(less.receipt_slots)?,
         })
@@ -979,23 +1001,6 @@ pub struct PayloadRecord {
 pub struct PayloadSize {
     pub length: u64,
     pub references: u64,
-}
-
-/// What a state holds of a payload.
-pub trait StoredPayload {
-    fn length(&self) -> u64;
-}
-
-impl StoredPayload for PayloadRecord {
-    fn length(&self) -> u64 {
-        self.bytes.len() as u64
-    }
-}
-
-impl StoredPayload for PayloadSize {
-    fn length(&self) -> u64 {
-        self.length
-    }
 }
 
 /// Durable phase of an obligation. A guarded terminal operation removes it.
@@ -1946,6 +1951,35 @@ mod tests {
         assert_eq!(held.message_share(), limits.message_bytes());
     }
 
+    /// The retained messages keep to one half of the memory, and one that
+    /// replaces another takes its place.
+    #[test]
+    fn a_retained_message_takes_the_place_of_the_one_it_replaces() {
+        let limits = Limits {
+            stored_bytes: 8 * MESSAGE_BYTES,
+            ..limits()
+        };
+        let one = Accounts::retained(MESSAGE_BYTES);
+        let full = one.charged(one, &one, &limits).expect("a half is for two");
+        assert_eq!(full.retained_share(), limits.retained_bytes());
+        assert_eq!(full.stored_bytes(), 0, "the message is charged apart");
+        assert_eq!(
+            full.charged(one, &full, &limits),
+            Err(Resource::PayloadBytes)
+        );
+        let left = full.released(one).unwrap();
+        assert_eq!(left.charged(one, &full, &limits), Ok(full));
+        assert_eq!(
+            left.charged(Accounts::retained(MESSAGE_BYTES + 1), &full, &limits),
+            Err(Resource::PayloadBytes)
+        );
+        let lower = Limits {
+            stored_bytes: limits.stored_bytes / 2,
+            ..limits
+        };
+        assert_eq!(left.charged(one, &full, &lower), Ok(full));
+    }
+
     /// A store opens under the limits it had, or higher ones, and under a
     /// calculated budget whatever it holds. A lower amount, and a budget
     /// someone wrote, refuse one that holds more.
@@ -1955,9 +1989,11 @@ mod tests {
         let held = Held {
             sessions: u64::MAX,
             route_targets: 0,
-            accounts: Accounts::message(PayloadBytes::new(1_000), References::new(1)),
-            retained: 1,
-            retained_bytes: 1_000,
+            accounts: Accounts {
+                retained: 1,
+                retained_bytes: 1_000,
+                ..Accounts::message(PayloadBytes::new(1_000), References::new(1))
+            },
         };
         let run = |limits, calculated| RunLimits { limits, calculated };
         let higher = Limits {

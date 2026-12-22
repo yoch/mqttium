@@ -7,14 +7,17 @@ pub(super) const SESSIONS: &str =
 /// The routes, counted up to a bound.
 pub(super) const ROUTES: &str = "SELECT count(*) FROM (SELECT 1 FROM routes LIMIT ?1)";
 
-/// What the accounts count of the messages and of the Wills beside the
-/// payloads and those who hold them, and the file does not hold.
+/// What the accounts count of the messages, of the Wills and of the retained
+/// messages beside the payloads and those who hold them, and the file does not
+/// hold.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Messages {
     payloads: u64,
     publication_bytes: u64,
     wills: u64,
     will_bytes: u64,
+    retained: u64,
+    retained_bytes: u64,
 }
 
 impl Messages {
@@ -24,6 +27,8 @@ impl Messages {
             publication_bytes: accounts.publication_bytes,
             wills: accounts.wills,
             will_bytes: accounts.will_bytes,
+            retained: accounts.retained,
+            retained_bytes: accounts.retained_bytes,
         }
     }
 
@@ -32,6 +37,8 @@ impl Messages {
         accounts.publication_bytes = self.publication_bytes;
         accounts.wills = self.wills;
         accounts.will_bytes = self.will_bytes;
+        accounts.retained = self.retained;
+        accounts.retained_bytes = self.retained_bytes;
     }
 
     /// Counted in the file: after a commit whose call failed on a change of
@@ -42,11 +49,14 @@ impl Messages {
             conn.query_row("SELECT count(*) FROM payloads", [], |row| row.get(0))?;
         let (_, publication_bytes) = publications(conn, usize::MAX - 1)?;
         let (wills, will_bytes) = wills(conn)?;
+        let (retained, retained_bytes) = retained(conn)?;
         Ok(Self {
             payloads: u64::try_from(payloads).map_err(|_| Fault::Corrupt)?,
             publication_bytes,
             wills,
             will_bytes,
+            retained,
+            retained_bytes,
         })
     }
 }
@@ -69,13 +79,31 @@ pub(super) fn publications(conn: &Connection, bound: usize) -> Result<(usize, u6
 
 /// The Wills and the bytes of their contents (`will_content`).
 pub(super) fn wills(conn: &Connection) -> Result<(u64, u64), Fault> {
-    let (wills, bytes): (i64, i64) = conn
-        .prepare_cached(
-            "SELECT count(*), coalesce(sum(length(payload)+length(topic)), 0) FROM wills",
-        )?
+    whole(
+        conn,
+        "SELECT count(*), coalesce(sum(length(payload)+length(topic)), 0) FROM wills",
+    )
+}
+
+/// The retained messages and the bytes of their contents: payload, topic and
+/// properties.
+pub(super) fn retained(conn: &Connection) -> Result<(u64, u64), Fault> {
+    whole(
+        conn,
+        "SELECT count(*), \
+         coalesce(sum(length(y.bytes)+length(p.topic)+coalesce(length(p.properties),0)), 0) \
+         FROM retained r LEFT JOIN publications p ON p.id=r.publication \
+         LEFT JOIN payloads y ON y.id=p.payload",
+    )
+}
+
+/// The rows of a whole table and what they hold, by the statement `counts`.
+fn whole(conn: &Connection, counts: &str) -> Result<(u64, u64), Fault> {
+    let (rows, bytes): (i64, i64) = conn
+        .prepare_cached(counts)?
         .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
     Ok((
-        u64::try_from(wills).map_err(|_| Fault::Corrupt)?,
+        u64::try_from(rows).map_err(|_| Fault::Corrupt)?,
         u64::try_from(bytes).map_err(|_| Fault::Corrupt)?,
     ))
 }

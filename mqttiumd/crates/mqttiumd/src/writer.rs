@@ -23,7 +23,7 @@ use mqttiumd_store_api::{
     AdminCommand, AdminDone, DurableState, DurableStore, ExpiryCursor, Held, Limits, OverLimit,
     POLICY_PURGE_PAGE_ROWS, PolicyPurgePage, PurgeScope, ReadBudget, ReadError, ReadPhase,
     RecoveryCursor, RecoveryPage, RecoveryRefused, RunLimits, SessionClockAnchor,
-    SessionClockReading, SessionState, StoredPayload, WillPage, WorkPage,
+    SessionClockReading, SessionState, WillPage, WorkPage,
 };
 use mqttiumd_store_sqlite::SqliteStore;
 use serde_json::json;
@@ -6293,7 +6293,7 @@ struct Opened {
 }
 
 impl Opened {
-    fn of<P: StoredPayload>(state: &DurableState<P>, run: &RunLimits) -> Result<Self, Failure> {
+    fn of<P>(state: &DurableState<P>, run: &RunLimits) -> Result<Self, Failure> {
         let mut sessions = BTreeMap::new();
         for (id, s) in &state.sessions {
             if s.state != SessionState::Active {

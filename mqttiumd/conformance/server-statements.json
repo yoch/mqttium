@@ -1754,7 +1754,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::an_empty_retained_publish_removes_the_retained_message`, SQLite store): after a retained r/c then an empty retained r/c, a new subscriber reads first the live publication sent after its SUBACK, no retained message (`cleared-no-retained`). Store diff mutant `MQTT-3.3.1-10.mutant` (shared with the 3.1.1 row): the empty PUBLISH leaves the retained message. The live zero-length delivery to existing targets stays cited below. Previous note: Store level: an empty retained publication removes the stored value and is still published live."
       },
       {
@@ -6243,7 +6243,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_empty_retained_publish_removes_the_retained_message`, level 4, SQLite store): after a retained r/c then an empty retained r/c, a new level-4 subscriber reads first the live publication sent after its SUBACK (`legacy-cleared-no-retained`). Store diff mutant `MQTT-3.3.1-10.mutant`. Previous note: Store level: an empty retained publication removes the stored value and is still published live."
       },
       {

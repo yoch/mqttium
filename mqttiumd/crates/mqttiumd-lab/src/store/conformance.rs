@@ -1057,7 +1057,8 @@ pub fn a_release_ends_the_inbound_exchange<S: DurableStore>(
 /// Every account equals what the state holds: a receipt slot per receipt
 /// and per fence, an exchange slot per inbound marker or outgoing claim, a
 /// reference per obligation and retained value, the payloads kept and their
-/// bytes, the Wills and theirs. Returns the first account that differs.
+/// bytes, the Wills and the retained messages and theirs. Returns the first
+/// account that differs.
 pub fn accounts_match_what_is_held(state: &DurableState) -> Result<(), &'static str> {
     let count = |n: usize| u64::try_from(n).expect("a count fits u64");
     let held = Accounts {
@@ -1067,6 +1068,20 @@ pub fn accounts_match_what_is_held(state: &DurableState) -> Result<(), &'static 
             .wills
             .values()
             .map(|will| count(will.spec.payload.len() + will.spec.topic.len()))
+            .sum(),
+        retained: count(state.retained.len()),
+        retained_bytes: state
+            .retained
+            .values()
+            .map(|retained| {
+                let publication = &state.publications[&retained.publication];
+                let mut properties = Vec::new();
+                if let Some(some) = &publication.properties {
+                    some.encode_canonical(&mut properties).expect("well formed");
+                }
+                let payload = &state.payloads[&publication.payload];
+                count(payload.bytes.len() + publication.topic.len() + properties.len())
+            })
             .sum(),
         payload_bytes: PayloadBytes::new(
             state
@@ -1102,6 +1117,9 @@ pub fn accounts_match_what_is_held(state: &DurableState) -> Result<(), &'static 
     }
     if (accounts.wills, accounts.will_bytes) != (held.wills, held.will_bytes) {
         return Err("Wills");
+    }
+    if (accounts.retained, accounts.retained_bytes) != (held.retained, held.retained_bytes) {
+        return Err("retained messages");
     }
     if accounts.references != held.references {
         return Err("references");

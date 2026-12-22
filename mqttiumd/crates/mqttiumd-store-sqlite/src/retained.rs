@@ -87,16 +87,8 @@ pub(crate) fn set_witness_budget_for_test(budget: Option<ReadBudget>) {
 
 #[cfg(test)]
 thread_local! {
-    static INVENTORY_BUDGET_OVERRIDE: std::cell::Cell<Option<ReadBudget>> =
-        const { std::cell::Cell::new(None) };
     static REPLAY_PLAN_TOPIC_BYTES: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
-}
-
-/// Replaces the budget of the retained inventory read on this thread.
-#[cfg(test)]
-pub(crate) fn set_inventory_budget_for_test(budget: Option<ReadBudget>) {
-    INVENTORY_BUDGET_OVERRIDE.with(|cell| cell.set(budget));
 }
 
 /// The topic bytes the last replay plan of this thread owned when its
@@ -104,15 +96,6 @@ pub(crate) fn set_inventory_budget_for_test(budget: Option<ReadBudget>) {
 #[cfg(test)]
 pub(crate) fn take_replay_plan_topic_bytes_for_test() -> Option<usize> {
     REPLAY_PLAN_TOPIC_BYTES.with(std::cell::Cell::take)
-}
-
-/// The budget of the retained inventory read, cold or warm.
-fn inventory_budget() -> ReadBudget {
-    #[cfg(test)]
-    if let Some(budget) = INVENTORY_BUDGET_OVERRIDE.with(std::cell::Cell::get) {
-        return budget;
-    }
-    ReadBudget::complete()
 }
 
 fn witness_budget() -> ReadBudget {
@@ -495,17 +478,6 @@ pub(crate) enum RetainedDelta {
 pub(crate) struct RetainedCache {
     pub(crate) topics: BTreeMap<Vec<u8>, RetainedEntry>,
     pub(crate) by_pub: BTreeMap<PublicationId, usize>,
-    pub(crate) total_bytes: u64,
-    /// The logical bytes the cold inventory reader charges for these rows.
-    pub(crate) read_charge: usize,
-}
-
-/// What the cold inventory reader charges against its budget for one row.
-fn read_charge(topic: &[u8], entry: &RetainedEntry) -> usize {
-    256usize
-        .saturating_add(topic.len())
-        .saturating_add(entry.producer_client_id.len())
-        .saturating_add(entry.producer_owner.as_ref().map_or(0, |owner| owner.len()))
 }
 
 /// Whether the cold inventory reader accepts a row's topic and producer.
@@ -518,35 +490,17 @@ fn readable(topic: &[u8], client: &[u8]) -> bool {
         && std::str::from_utf8(client).is_ok()
 }
 
-/// The retained inventory as the current transaction sees it.
-#[derive(Clone, Copy)]
-struct Totals {
-    count: usize,
-    bytes: u64,
-    read_charge: usize,
-}
-
 impl RetainedCache {
     pub(crate) fn apply_set(&mut self, topic: Vec<u8>, entry: RetainedEntry) {
-        let charge = read_charge(&topic, &entry);
-        if let Some(old) = self.topics.get(&topic) {
-            let (old_publication, old_length) = (old.publication, old.content());
-            let old_charge = read_charge(&topic, old);
-            self.dec_pub(old_publication);
-            self.total_bytes = self.total_bytes.saturating_sub(old_length);
-            self.read_charge = self.read_charge.saturating_sub(old_charge);
-        }
         *self.by_pub.entry(entry.publication).or_insert(0) += 1;
-        self.total_bytes = self.total_bytes.saturating_add(entry.content());
-        self.read_charge = self.read_charge.saturating_add(charge);
-        self.topics.insert(topic, entry);
+        if let Some(old) = self.topics.insert(topic, entry) {
+            self.dec_pub(old.publication);
+        }
     }
 
     pub(crate) fn apply_remove(&mut self, topic: &[u8]) {
         if let Some(old) = self.topics.remove(topic) {
             self.dec_pub(old.publication);
-            self.total_bytes = self.total_bytes.saturating_sub(old.content());
-            self.read_charge = self.read_charge.saturating_sub(read_charge(topic, &old));
         }
     }
 
@@ -565,9 +519,8 @@ impl RetainedCache {
 
     /// Load and validate the full bounded `retained` inventory without copying
     /// payload bytes.
-    fn load(conn: &Connection, budget: ReadBudget) -> Result<Self, Fault> {
+    fn load(conn: &Connection) -> Result<Self, Fault> {
         let mut cache = Self::default();
-        let mut meter = reader::Meter::new(budget);
         let mut stmt = conn.prepare_cached(
             "SELECT \
              r.topic,r.publication,r.producer_client_id,p.topic,p.qos,p.retain,p.retained_version,\
@@ -584,18 +537,9 @@ impl RetainedCache {
             if cache.topics.len() >= MAX_RETAINED_TOPICS {
                 return Err(ReadError::LimitExceeded.into());
             }
-            let topic =
-                reader::borrow_blob(row, 0, STORED_TOPIC_BYTES.min(budget.max_field_bytes))?;
-            let client =
-                reader::borrow_blob(row, 2, MAX_CLIENT_ID_BYTES.min(budget.max_field_bytes))?;
+            let topic = reader::borrow_blob(row, 0, STORED_TOPIC_BYTES)?;
+            let client = reader::borrow_blob(row, 2, MAX_CLIENT_ID_BYTES)?;
             let producer_owner = sessions::owner(row, 15)?;
-            meter.charge(
-                256usize
-                    .checked_add(topic.len())
-                    .and_then(|n| n.checked_add(client.len()))
-                    .and_then(|n| n.checked_add(producer_owner.as_ref().map_or(0, Vec::len)))
-                    .ok_or(ReadError::LimitExceeded)?,
-            )?;
             if !readable(topic, client)
                 || reader::borrow_blob(row, 3, STORED_TOPIC_BYTES)? != topic
                 || row.get::<_, i64>(5)? != 1
@@ -647,7 +591,7 @@ pub(super) fn ensure_loaded<'a>(
     caches: &'a mut StoreCaches,
 ) -> Result<&'a RetainedCache, Fault> {
     if caches.retained.is_none() {
-        caches.retained = Some(RetainedCache::load(conn, inventory_budget())?);
+        caches.retained = Some(RetainedCache::load(conn)?);
     }
     Ok(caches.retained.as_ref().expect("retained cache loaded"))
 }
@@ -671,52 +615,6 @@ pub(super) fn current_entry<'a>(
         };
     }
     base.topics.get(topic)
-}
-
-/// The inventory a cold read inside this transaction would find: the
-/// cache, then the group's staged changes, then the member's. Its count and
-/// logical read charge are checked against the read budget exactly where
-/// the cold reader read the inventory, before the operation changes it.
-fn effective_totals(
-    base: &RetainedCache,
-    group_delta: &TxDelta,
-    member_delta: &TxDelta,
-) -> Result<Totals, Fault> {
-    let mut totals = Totals {
-        count: base.topics.len(),
-        bytes: base.total_bytes,
-        read_charge: base.read_charge,
-    };
-    let group = group_delta
-        .retained_changes
-        .iter()
-        .filter(|(topic, _)| !member_delta.retained_changes.contains_key(*topic));
-    for (topic, change) in group.chain(&member_delta.retained_changes) {
-        if let Some(old) = base.topics.get(topic) {
-            totals.count = totals.count.checked_sub(1).ok_or(Fault::Corrupt)?;
-            totals.bytes = totals
-                .bytes
-                .checked_sub(old.content())
-                .ok_or(Fault::Corrupt)?;
-            totals.read_charge = totals
-                .read_charge
-                .checked_sub(read_charge(topic, old))
-                .ok_or(Fault::Corrupt)?;
-        }
-        if let RetainedDelta::Set(new) = change {
-            totals.count = totals.count.checked_add(1).ok_or(Fault::Corrupt)?;
-            totals.bytes = totals
-                .bytes
-                .checked_add(new.content())
-                .ok_or(Fault::Corrupt)?;
-            totals.read_charge = totals
-                .read_charge
-                .checked_add(read_charge(topic, new))
-                .ok_or(Fault::Corrupt)?;
-        }
-    }
-    inventory_budget().check_totals(totals.count, totals.read_charge)?;
-    Ok(totals)
 }
 
 /// Returns `Some(true)` if `publication` is currently referenced by any live
@@ -813,13 +711,11 @@ where
     Ok(())
 }
 
-/// Materialize only bounded metadata. Payload lengths and reference counts are
-/// validated without copying payload bytes, and producer fields are checked first.
-pub(super) fn snapshot(
-    conn: &Connection,
-    budget: ReadBudget,
-) -> Result<BTreeMap<Vec<u8>, RetainedRecord>, Fault> {
-    let cache = RetainedCache::load(conn, budget)?;
+/// The retained messages of a snapshot, whose rows were read within its budget
+/// first (`reader::snapshot`). Payload lengths and reference counts are
+/// validated without copying payload bytes.
+pub(super) fn snapshot(conn: &Connection) -> Result<BTreeMap<Vec<u8>, RetainedRecord>, Fault> {
+    let cache = RetainedCache::load(conn)?;
     Ok(cache
         .topics
         .into_iter()
@@ -837,11 +733,22 @@ pub(super) fn snapshot(
         .collect())
 }
 
-/// Drop one retained-owned reference, never an obligation or another owner's ref.
+/// One retained message leaves its topic, and its content of `content` bytes
+/// the part of the retained ones.
+fn release_content(meta: &mut Meta, content: u64) -> Guard<()> {
+    meta.accounts = meta
+        .accounts
+        .released(Accounts::retained(content))
+        .ok_or(Abort::Fault)?;
+    Ok(())
+}
+
+/// The retained message `publication`, whose row left, ends: its content, and
+/// its reference, never an obligation's.
 pub(super) fn release(conn: &Connection, meta: &mut Meta, publication: PublicationId) -> Guard<()> {
     let row = conn
         .prepare_cached(
-            "SELECT p.payload,y.refs,y.length \
+            "SELECT p.payload,y.refs,y.length,length(p.topic)+coalesce(length(p.properties),0) \
              FROM publications p JOIN payloads y ON y.id=p.payload \
              WHERE p.id=?1",
         )?
@@ -850,10 +757,14 @@ pub(super) fn release(conn: &Connection, meta: &mut Meta, publication: Publicati
                 reader::copy_blob(row, 0, 32)?,
                 reader::copy_blob(row, 1, 8)?,
                 reader::copy_blob(row, 2, 8)?,
+                row.get::<_, i64>(3)?,
             ))
         })?;
     let refs = blob_u64(&row.1)?.checked_sub(1).ok_or(Abort::Fault)?;
-    release_reference(meta, blob_u64(&row.2)?, refs == 0).ok_or(Abort::Fault)?;
+    let length = blob_u64(&row.2)?;
+    let own_bytes = u64::try_from(row.3).map_err(|_| Abort::Fault)?;
+    release_content(meta, length + own_bytes)?;
+    release_reference(meta, length, refs == 0).ok_or(Abort::Fault)?;
     if refs == 0 {
         conn.prepare_cached("DELETE FROM payloads WHERE id=?1")?
             .execute([row.0.as_slice()])?;
@@ -918,22 +829,15 @@ pub(super) fn prepare_mutation(
     new: Option<u64>,
 ) -> Guard<()> {
     let base = ensure_loaded(conn, caches)?;
-    let totals = effective_totals(base, group_delta, member_delta)?;
     let old = current_entry(base, group_delta, member_delta, topic).cloned();
-    if new.is_some() && old.is_none() && totals.count >= MAX_RETAINED_TOPICS {
+    if new.is_some() && old.is_none() && meta.accounts.retained >= MAX_RETAINED_TOPICS as u64 {
         return refused(RejectReason::CapacityExceeded(Resource::References));
     }
-    let existing = old.as_ref().map_or(0, RetainedEntry::content);
-    let bytes = totals.bytes.checked_sub(existing).ok_or(Abort::Fault)?;
-    let others = totals.count as u64 - u64::from(old.is_some());
-    if let Some(new) = new
-        && exceeds(
-            meta.limits.retained_bytes(),
-            message_bytes(totals.count as u64, totals.bytes),
-            message_bytes(others + 1, bytes.saturating_add(new)),
-        )
-    {
-        return refused(RejectReason::CapacityExceeded(Resource::PayloadBytes));
+    if let Some(old) = &old {
+        release_content(meta, old.content())?;
+    }
+    if let Some(new) = new {
+        charge(meta, Accounts::retained(new))?;
     }
     if let Some(old) = old {
         // The overlay records only a row the statement removed.
@@ -980,11 +884,10 @@ pub(super) fn install(
         owner: producer_owner,
     } = producer;
     let client = producer_client_id.as_ref();
-    // The cold inventory reader's predicate, and its field limits.
-    let budget = inventory_budget();
+    // What the inventory reader accepts.
     if !readable(topic, client)
-        || topic.len() > budget.max_field_bytes.min(usize::from(u16::MAX))
-        || client.len() > MAX_CLIENT_ID_BYTES.min(budget.max_field_bytes)
+        || topic.len() > STORED_TOPIC_BYTES
+        || client.len() > MAX_CLIENT_ID_BYTES
     {
         return refused(RejectReason::PreconditionFailed);
     }
@@ -1059,8 +962,7 @@ pub(super) fn subscribe(
     )? {
         return refused(RejectReason::PreconditionFailed);
     }
-    let retained_count =
-        effective_totals(ensure_loaded(conn, caches)?, delta, &TxDelta::default())?.count;
+    ensure_loaded(conn, caches)?;
     // The producer filter of No Local reads the subscriber's client
     // identifier after the inventory, as the cold path did.
     let client = session_client_cached(conn, caches, delta, update.session)?;
@@ -1094,7 +996,8 @@ pub(super) fn subscribe(
     let mut plans = Vec::new();
     // Each replay has a publication of its own, on the payload it shares.
     let mut copied = 0u64;
-    let reserve = retained_count
+    let reserve = usize::try_from(meta.accounts.retained)
+        .unwrap_or(usize::MAX)
         .saturating_mul(update.changes.len())
         .min(MAX_REPLAYS);
     plans

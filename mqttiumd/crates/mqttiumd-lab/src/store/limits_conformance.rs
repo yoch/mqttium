@@ -89,7 +89,7 @@ fn of_every_share<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S)
 
 /// The lowest limits under which a store that holds `held` opens.
 fn tight(limits: Limits, held: &Held) -> Limits {
-    let retained = 2 * message_bytes(held.retained, held.retained_bytes);
+    let retained = 2 * held.accounts.retained_share();
     let wills = 8 * held.accounts.will_share();
     Limits {
         stored_bytes: held.accounts.stored_bytes().max(retained).max(wills),
@@ -117,7 +117,7 @@ pub fn a_limit_below_what_is_held_is_refused_by_name<S: DurableStore>(
         ..tight
     };
     let stored = held.accounts.stored_bytes();
-    let retained = message_bytes(held.retained, held.retained_bytes);
+    let retained = held.accounts.retained_share();
     let wills = held.accounts.will_share();
     let bounded = [
         (

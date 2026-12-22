@@ -998,6 +998,7 @@ impl Staging for DurableState {
         if retained_mask.is_some() {
             retained_memory::prepare_mutation(
                 self,
+                &before,
                 admit.topic.as_slice(),
                 (length > 0 && !expired).then_some(length + own_bytes),
             )?;

@@ -258,6 +258,8 @@ fn drawn(random: &mut Random) -> World<VolatileStore> {
                 });
             row.references += 1;
             state.accounts.references = References::new(state.accounts.references.get() + 1);
+            state.accounts.retained += 1;
+            state.accounts.retained_bytes += row.bytes.len() as u64 + publication.own_bytes();
             state.retained.insert(
                 publication.topic.clone(),
                 RetainedRecord {

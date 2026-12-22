@@ -1,8 +1,8 @@
 //! The retained inventory a connection keeps answers as a cold read of the
-//! same file would: over its read budget, with an entry the reader refuses,
-//! with a damaged session row, and when a statement it relies on does not
-//! do what it says. Each test drives the cached store and, where it says
-//! so, a store reopened before every command on a twin file.
+//! same file would: with an entry the reader refuses, with a damaged session
+//! row, and when a statement it relies on does not do what it says. Each test
+//! drives the cached store and, where it says so, a store reopened before
+//! every command on a twin file.
 use super::*;
 use mqttiumd_contract::capacity::BoundedVec;
 use mqttiumd_contract::command::{
@@ -44,15 +44,6 @@ impl Dir {
 impl Drop for Dir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Resets the inventory read budget when a test ends, even on a failure.
-struct BudgetGuard;
-
-impl Drop for BudgetGuard {
-    fn drop(&mut self) {
-        retained::set_inventory_budget_for_test(None);
     }
 }
 
@@ -217,91 +208,7 @@ fn subscribe(
     }
 }
 
-fn limit_exceeded() -> Applied {
-    Applied::unknown(UnknownCause::Read(ReadError::LimitExceeded))
-}
-
-/// The logical charge the cold inventory reader puts on one retained row.
-fn row_charge(topic: &[u8]) -> usize {
-    256 + topic.len() + PRODUCER_CLIENT.len()
-}
-
-// --- Finding 1: the inventory read budget -------------------------------
-
-/// Three rows cost three charges, one more than the budget allows: the
-/// write that crosses it commits (it read two rows), and every later
-/// retained write, clear or replay must refuse the read as a cold reader
-/// does, on a warm handle, inside a group and after a reopen.
-#[test]
-fn retained_inventory_over_its_read_budget_is_refused_warm_grouped_and_reopened() {
-    let dir = Dir::new("budget");
-    let _budget = BudgetGuard;
-    let topics: [&[u8]; 4] = [b"b/1", b"b/2", b"b/3", b"b/4"];
-    retained::set_inventory_budget_for_test(Some(ReadBudget {
-        max_bytes: 2 * row_charge(topics[0]),
-        ..ReadBudget::SNAPSHOT
-    }));
-
-    // Warm handle.
-    let path = dir.db("warm");
-    let (store, ids) = create(&path, roomy());
-    let mut store = Some(store);
-    let warm = store.as_mut().expect("store");
-    let rev = route(warm);
-    for (seq, topic) in (1..=3).zip(topics) {
-        assert!(
-            warm.apply(&retained(ids, rev, seq, topic, b"v"))
-                .committed_now(),
-            "write {seq} reads at most two rows"
-        );
-    }
-    assert!(
-        warm.caches.get_mut().retained.is_some(),
-        "the cache is warm"
-    );
-    let new_topic = retained(ids, rev, 4, topics[3], b"v");
-    assert_eq!(warm.apply(&new_topic), limit_exceeded(), "new topic");
-    let overwrite = retained(ids, rev, 5, topics[0], b"w");
-    assert_eq!(warm.apply(&overwrite), limit_exceeded(), "overwrite");
-    let clear = retained(ids, rev, 6, topics[1], b"");
-    assert_eq!(warm.apply(&clear), limit_exceeded(), "clear");
-    let replay = subscribe(ids, rev, 7, 100_000, ids.c, &[b"b/+"]);
-    assert_eq!(warm.apply(&replay), limit_exceeded(), "replay");
-    for command in [&new_topic, &overwrite, &clear, &replay] {
-        assert_eq!(warm.established(command.recipe.operation()), Ok(None));
-    }
-
-    // Reopened handle: the cold read refuses the same commands.
-    let cold = reopen(&mut store, &path);
-    for command in [&new_topic, &overwrite, &clear, &replay] {
-        assert_eq!(cold.apply(command), limit_exceeded(), "reopened");
-    }
-
-    // Same group: the member after the crossing write reads three rows.
-    let path = dir.db("group");
-    let (mut grouped, ids) = create(&path, roomy());
-    let rev = route(&grouped);
-    for (seq, topic) in (1..=2).zip(topics) {
-        assert!(
-            grouped
-                .apply(&retained(ids, rev, seq, topic, b"v"))
-                .committed_now()
-        );
-    }
-    let crossing = retained(ids, rev, 3, topics[2], b"v");
-    let after = retained(ids, rev, 4, topics[3], b"v");
-    let replay = subscribe(ids, rev, 5, 100_000, ids.c, &[b"b/+"]);
-    let replies = grouped
-        .apply_group(&[&crossing, &after, &replay])
-        .expect("group");
-    assert!(replies[0].committed_now(), "the crossing write commits");
-    assert_eq!(replies[1], limit_exceeded(), "next member");
-    assert_eq!(replies[2], limit_exceeded(), "replay member");
-    let state = grouped.snapshot().expect("snapshot");
-    assert_eq!(state.retained.len(), 3);
-}
-
-// --- Finding 2: replay plans copy topics before the reference check -----
+// --- Replay plans copy topics before the reference check ----------------
 
 use mqttiumd_contract::outcome::StoreReply;
 use mqttiumd_lab::store::conformance::accounts_match_what_is_held;
@@ -393,7 +300,7 @@ fn replay_refused_for_references_copies_no_topic_bytes() {
     assert_eq!(accounts_match_what_is_held(&state), Ok(()));
 }
 
-// --- Finding 3: an entry the cold reader refuses ------------------------
+// --- An entry the cold reader refuses -----------------------------------
 
 /// A typed retained admission can name a topic with a wildcard. The cold
 /// inventory reader refuses such a row as invalid data, so installing it
@@ -441,7 +348,7 @@ fn retained_topic_the_inventory_reader_refuses_is_never_installed() {
     assert_eq!(cold.snapshot().expect("snapshot").retained.len(), 3);
 }
 
-// --- Finding 4: a client identifier nobody needs ------------------------
+// --- A client identifier nobody needs -----------------------------------
 
 use mqttiumd_lab::store::conformance::{admission_in, altered};
 
@@ -518,7 +425,7 @@ fn stale_source_revision_is_rejected_despite_an_unreadable_client_id() {
     }
 }
 
-// --- Finding 5: a statement that touched no row -------------------------
+// --- A statement that touched no row ------------------------------------
 
 fn on_file(path: &Path, sql: &str) {
     Connection::open(path)

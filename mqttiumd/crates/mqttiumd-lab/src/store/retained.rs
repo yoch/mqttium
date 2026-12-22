@@ -226,6 +226,7 @@ pub(super) fn validate(state: &DurableState, budget: ReadBudget) -> Result<(), R
 /// bytes, or for none.
 pub(super) fn prepare_mutation(
     state: &mut DurableState,
+    before: &Accounts,
     topic: &[u8],
     new: Option<u64>,
 ) -> Guard<()> {
@@ -236,37 +237,12 @@ pub(super) fn prepare_mutation(
     {
         return Err(RejectReason::CapacityExceeded(Resource::References));
     }
-    let (mut others, mut old) = (0, 0);
-    for (name, record) in &state.retained {
-        let publication = state
-            .publications
-            .get(&record.publication)
-            .ok_or(RejectReason::PreconditionFailed)?;
-        let payload = state
-            .payloads
-            .get(&publication.payload)
-            .ok_or(RejectReason::PreconditionFailed)?;
-        let held = message_bytes(1, payload.bytes.len() as u64 + publication.own_bytes());
-        if name.as_slice() == topic {
-            old = held;
-        } else {
-            others += held;
-        }
-    }
-    if let Some(new) = new
-        && exceeds(
-            state.limits.retained_bytes(),
-            others + old,
-            others + message_bytes(1, new),
-        )
-    {
-        return Err(RejectReason::CapacityExceeded(Resource::PayloadBytes));
-    }
     if let Some(old) = state.retained.get(topic) {
         release(state, topic, old.publication)?;
     }
-
-    Ok(())
+    new.map_or(Ok(()), |new| {
+        state.charge_after(before, Accounts::retained(new))
+    })
 }
 pub(super) fn install(
     state: &mut DurableState,
@@ -464,6 +440,13 @@ pub(super) fn release(
         return Err(failed);
     }
     if let Some(old) = state.retained.remove(topic) {
+        let row = state.publications.get(&old.publication).ok_or(failed)?;
+        let payload = state.payloads.get(&row.payload).ok_or(failed)?;
+        let content = payload.bytes.len() as u64 + row.own_bytes();
+        state.accounts = state
+            .accounts
+            .released(Accounts::retained(content))
+            .ok_or(failed)?;
         state.release_reference(old.publication).ok_or(failed)?;
         state.discard_completed_publication(old.publication);
     }
