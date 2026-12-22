@@ -159,9 +159,9 @@ pub(crate) const READ_DEFER_GRACE: Duration = Duration::from_secs(5);
 /// stalled socket; healthy sockets retire immediately upon that frame's own
 /// `Written::Complete` receipt.
 pub(crate) const CLOSE_FLUSH_FALLBACK: Duration = Duration::from_secs(2);
-/// How long a maintenance request a `log` store deferred (its log at the
-/// cap of its second segment while the checkpoint image is written) waits
-/// before it is sent again.
+/// How long a maintenance request the store deferred (a `log` store at the
+/// cap of its second segment while the checkpoint image is written, or a
+/// medium that refused the write) waits before it is sent again.
 pub(crate) const MAINTENANCE_DEFERRED: Duration = Duration::from_millis(100);
 /// How long the owner waits for the answer to a session open before its
 /// one prompt resolution (ADR 0071): a third of [`CONNECT_DEADLINE`], so a
@@ -10315,7 +10315,8 @@ impl Runtime<'_> {
                 {
                     return Err(Failure::plain("clock_checkpoint_correlation"));
                 }
-                // Nothing was written: submitted again after a pause.
+                // Submitted again after a pause: were it written after all, the
+                // answer is the anchor held.
                 self.clock_checkpoint = None;
                 let judged = self.clock_now();
                 self.clock_checkpoint_deferred

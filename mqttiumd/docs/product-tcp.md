@@ -1064,9 +1064,11 @@ itself. A commit whose outcome is not known, or stored rows that do not
 decode, still stop the broker: such a page is never sent again.
 
 In `--storage-mode durable` a message-expiry page refused in one of those
-three ways is sent again every 100 ms, without a record of its own. A
-session-clock checkpoint refused there is not: it stops the broker with
-its error.
+three ways is sent again every 100 ms, without a record of its own. So is
+a session-clock checkpoint, and also when the outcome of its commit is not
+known: it names the clock it expects, and one already written is answered
+with the clock held. It is reported late (`session_clock_degraded`) as
+above. Stored rows that do not decode still stop the broker.
 
 A broker restarted while its second segment is at its cap and the image
 still cannot be written (the file system of `<db>.mqttiumd-tmp` full)

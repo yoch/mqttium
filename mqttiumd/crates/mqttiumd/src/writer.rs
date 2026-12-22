@@ -198,12 +198,6 @@ impl StoreBackend {
         }
     }
 
-    /// Whether the last write of a `log` store was refused at the cap of its
-    /// second segment: a temporary refusal (`LogStore::refused_at_cap`).
-    fn refused_at_cap(&self) -> bool {
-        matches!(self, Self::Log(store) if store.refused_at_cap())
-    }
-
     /// Reports once that a log store stalled: it writes nothing more until
     /// it is reopened. The stall can happen in a checkpoint the store
     /// started by itself, whose error no caller sees. Reports as well,
@@ -924,8 +918,8 @@ pub enum ControlResponse {
         now: MessageTime,
         after: Option<mqttiumd_contract::ids::PublicationId>,
     },
-    /// The same for a clock checkpoint a `log` store refused at its cap:
-    /// nothing was written, it is submitted again later.
+    /// The same for a clock checkpoint. One whose commit may be durable is
+    /// deferred as well: submitted again, it is answered by the anchor held.
     ClockCheckpointDeferred {
         expected: SessionClockAnchor,
         reading: SessionClockReading,
@@ -5577,7 +5571,7 @@ fn control_response(
         }
         ControlRequest::ClockCheckpoint { expected, reading } => {
             let result = store.checkpoint_session_clock(Some(expected), reading);
-            if matches!(result, Err(ReadError::Io)) && store.refused_at_cap() {
+            if matches!(result, Err(ReadError::Unavailable)) {
                 return ControlResponse::ClockCheckpointDeferred { expected, reading };
             }
             let result = result.map_err(|error| Failure::read(error, ReadPhase::Maintenance));

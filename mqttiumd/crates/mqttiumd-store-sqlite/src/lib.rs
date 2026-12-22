@@ -4775,7 +4775,7 @@ impl DurableStore for SqliteStore {
         expected: Option<SessionClockAnchor>,
         reading: SessionClockReading,
     ) -> Result<SessionClockAnchor, ReadError> {
-        match self.transact(|conn, _meta| {
+        let cause = match self.transact(|conn, _meta| {
             let current = sessions::clock(conn)?;
             if current != expected {
                 return Err(Abort::Refused(
@@ -4795,10 +4795,16 @@ impl DurableStore for SqliteStore {
             ])?;
             Ok::<_, Abort<SessionClockAnchor>>(next)
         }) {
-            Txn::Committed(anchor) | Txn::Refused(anchor) => Ok(anchor),
-            Txn::ReadFailed(error) => Err(error),
-            Txn::NotWritten(_) => Err(ReadError::Unavailable),
-        }
+            Txn::Committed(anchor) | Txn::Refused(anchor) => return Ok(anchor),
+            Txn::ReadFailed(error) => UnknownCause::Read(error),
+            Txn::NotWritten(cause) => cause,
+        };
+        // Unlike a page, a checkpoint whose commit may be durable is sent
+        // again as well: it is then answered by the anchor held.
+        Err(match self.page_refused(cause) {
+            ReadError::Io => ReadError::Unavailable,
+            error => error,
+        })
     }
 
     fn collect_receipts(

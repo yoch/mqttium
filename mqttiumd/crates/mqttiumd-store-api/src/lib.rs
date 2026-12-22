@@ -859,6 +859,8 @@ pub trait DurableStore {
     /// Compare-and-set the singleton clock anchor without creating a receipt.
     /// A repeated/lost reply is reconciled by its absolute returned anchor.
     /// A stale expectation returns the current anchor and performs no update.
+    /// `Unavailable`: the medium refused it, and it may be sent again whatever
+    /// became of it.
     fn checkpoint_session_clock(
         &mut self,
         _expected: Option<SessionClockAnchor>,

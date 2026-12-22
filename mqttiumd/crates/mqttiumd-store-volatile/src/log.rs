@@ -2950,10 +2950,10 @@ impl LogStore {
         }
     }
 
-    /// The answer to a page of a purge or of an expiry sweep whose frame
-    /// `flush_prepared_frame` just refused. Refused at the cap, it was not
-    /// written: the page is deferred. After any other failure it is not
-    /// sent again.
+    /// The answer to a page of a purge or of an expiry sweep, or to a clock
+    /// checkpoint, whose frame `flush_prepared_frame` just refused. Refused
+    /// at the cap, it was not written: the request is deferred. After any
+    /// other failure it is not sent again.
     fn page_refused(&self) -> ReadError {
         if self.cap_refused {
             ReadError::Unavailable
@@ -3178,7 +3178,7 @@ impl DurableStore for LogStore {
             encode_checkpoint_clock_record(buf, expected, reading);
         });
         let Ok(prev_len) = self.flush_prepared_frame() else {
-            return Err(ReadError::Io);
+            return Err(self.page_refused());
         };
         let res = self.store.checkpoint_session_clock(expected, reading);
         if res.is_err() {
