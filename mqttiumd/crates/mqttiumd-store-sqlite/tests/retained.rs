@@ -42,8 +42,13 @@ fn paged(i: StoreIncarnation, l: Limits) -> SqliteStore {
     store.set_inline_replays(InlineBounds::FORMAT);
     store
 }
-#[test]
-fn a_large_replay_comes_in_pages() {
+/// Calls `check` with a way to make such a store, and to reopen the last made.
+fn reopened(
+    check: impl Fn(
+        &dyn Fn(StoreIncarnation, Limits) -> SqliteStore,
+        &dyn Fn(SqliteStore) -> SqliteStore,
+    ),
+) {
     let file = std::cell::RefCell::new(PathBuf::new());
     let make = |i, l| {
         *file.borrow_mut() = path();
@@ -51,10 +56,20 @@ fn a_large_replay_comes_in_pages() {
         store.set_inline_replays(InlineBounds::FORMAT);
         store
     };
-    replay_conformance::a_large_replay_comes_in_pages(&make, &|store| {
+    check(&make, &|store| {
         drop(store);
-        SqliteStore::open(&file.borrow()).unwrap()
+        let mut store = SqliteStore::open(&file.borrow()).unwrap();
+        store.set_inline_replays(InlineBounds::FORMAT);
+        store
     });
+}
+#[test]
+fn a_large_replay_comes_in_pages() {
+    reopened(replay_conformance::a_large_replay_comes_in_pages);
+}
+#[test]
+fn a_store_replays_as_the_reference_does() {
+    reopened(replay_conformance::a_store_replays_as_the_reference_does);
 }
 #[test]
 fn a_page_serves_the_replay_it_was_asked_for() {

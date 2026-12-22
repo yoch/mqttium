@@ -12,6 +12,8 @@
 //! subset of an admission is ever admitted (ADM-002).
 
 use std::collections::{BTreeMap, BTreeSet};
+#[path = "replay.rs"]
+mod replay_memory;
 #[path = "retained.rs"]
 mod retained_memory;
 #[path = "will.rs"]
@@ -45,6 +47,7 @@ use mqttiumd_contract::receipts::{
     RECEIPT_CONTROL_RESERVE, RECEIPT_WINDOW, ReceiptClass, ReceiptClosure, ReceiptCollection,
     ReceiptCollectionRefusal, ReceiptCollectionReply, ReceiptOrigin,
 };
+use mqttiumd_contract::replay_page::InlineBounds;
 use mqttiumd_contract::session::{
     SessionAction, SessionCancellations, SessionChange, SessionDetachment, SessionEndReason,
     SessionExpiry, SessionGuard, SessionLifecycle,
@@ -67,6 +70,8 @@ pub struct MemoryStore {
     /// Meanwhile a claim or a consumption of a copy its target may no longer
     /// read under `access` is refused as fenced (`unfenced`).
     purging: bool,
+    /// What a SUBSCRIBE serves itself of the retained messages.
+    inline_replays: InlineBounds,
     /// The number of the current recovery read, 0 before the first
     /// (`RecoveryCursor`); never part of durable state.
     recovery_read: core::cell::Cell<u64>,
@@ -192,6 +197,7 @@ impl MemoryStore {
             durability: Durability::Available,
             access: ReplayAccess::default(),
             purging: false,
+            inline_replays: InlineBounds::default(),
             recovery_read: core::cell::Cell::new(0),
         }
     }
@@ -205,8 +211,15 @@ impl MemoryStore {
             durability: Durability::Available,
             access: ReplayAccess::default(),
             purging: false,
+            inline_replays: InlineBounds::default(),
             recovery_read: core::cell::Cell::new(0),
         }
+    }
+
+    /// Sets what a SUBSCRIBE serves itself of the retained messages; the
+    /// others come in pages.
+    pub fn set_inline_replays(&mut self, bounds: InlineBounds) {
+        self.inline_replays = bounds;
     }
 
     /// Sets whether the medium accepts writes.
@@ -277,6 +290,7 @@ enum FactRef<'a> {
     Table,
     Route(&'a [u8], &'a RouteTarget),
     Session(SessionId, &'a SessionRecord),
+    ReplayStream(SessionId, &'a [u8], Revision),
     Inbound(mqttiumd_contract::ids::InboundPacketId, &'a InboundRecord),
     Operation(OperationId, &'a OperationRecord),
     Fence(OperationId),
@@ -322,6 +336,7 @@ impl FactRef<'_> {
         let dynamic = match self {
             Self::Route(topic, _) => topic.len(),
             Self::Session(_, record) => record.client_id.len(),
+            Self::ReplayStream(_, filter, _) => filter.len(),
             _ => 0,
         };
         meter.charge(
@@ -382,6 +397,15 @@ impl FactRef<'_> {
                         })
                         .transpose()
                         .map_err(|_| ReadError::LimitExceeded)?,
+                }
+            }
+            Self::ReplayStream(session, filter, cutoff_rev) => {
+                meter.field(filter.len(), STORED_TOPIC_BYTES)?;
+                RecoveredFact::ReplayStream {
+                    session,
+                    filter: SharedBytes::copy_from(filter, STORED_TOPIC_BYTES)
+                        .map_err(|_| ReadError::LimitExceeded)?,
+                    cutoff_rev,
                 }
             }
             Self::Inbound(packet_id, marker) => {
@@ -552,6 +576,7 @@ fn check_inventory_bound(state: &DurableState) -> Result<(), ReadError> {
             return Err(ReadError::InvalidData);
         }
     }
+    replay_memory::validate(state)?;
     for delivery in state.outbound.keys() {
         let record = state
             .obligations
@@ -1231,11 +1256,15 @@ impl Staging for DurableState {
                         options,
                     });
                 }
-            } else if let Some(targets) = self.routes.get_mut(topic.as_slice()) {
-                targets.retain(|target| target.session != session);
-                if targets.is_empty() {
-                    self.routes.remove(topic.as_slice());
+            } else {
+                let filter = topic.as_slice();
+                if let Some(targets) = self.routes.get_mut(filter) {
+                    targets.retain(|target| target.session != session);
+                    if targets.is_empty() {
+                        self.routes.remove(filter);
+                    }
                 }
+                self.replay_streams.remove(&(session, filter.to_vec()));
             }
         }
         let after = subscriptions(self, session);
@@ -1889,7 +1918,8 @@ impl Staging for DurableState {
     /// The recovery inventory, in the order of record 0014: the epoch,
     /// the limits, the route table, its routes sorted by the bytes of
     /// their topic with the targets of one topic in the order they were
-    /// added, the active sessions, the inbound markers, then what is
+    /// added, the active sessions, the replays under way in the order they
+    /// are served, the inbound markers, then what is
     /// established about the operations of older epochs. A fact that
     /// cannot be built within its budget is an error in its place, never
     /// the end of the inventory.
@@ -1915,6 +1945,15 @@ impl Staging for DurableState {
             .iter()
             .filter(|(_, record)| record.state == SessionState::Active)
             .map(|(session, record)| FactRef::Session(*session, record));
+        let mut replays: Vec<_> = self
+            .replay_streams
+            .iter()
+            .map(|((session, filter), stream)| (*session, stream.cutoff_rev, filter))
+            .collect();
+        replays.sort();
+        let replays = replays.into_iter().map(|(session, cutoff_rev, filter)| {
+            FactRef::ReplayStream(session, filter, cutoff_rev)
+        });
         let inbound = self
             .inbound
             .iter()
@@ -1934,6 +1973,7 @@ impl Staging for DurableState {
             .chain([FactRef::Limits, FactRef::Table])
             .chain(routes)
             .chain(sessions)
+            .chain(replays)
             .chain(inbound)
             .chain(
                 self.obligations
@@ -2032,6 +2072,7 @@ fn cancel_session(
         targets.retain(|target| target.session != session);
     }
     state.routes.retain(|_, targets| !targets.is_empty());
+    state.replay_streams.retain(|(of, _), _| *of != session);
     if routes != 0 {
         state.route_revision = state
             .route_revision
@@ -2513,7 +2554,7 @@ impl DurableStore for MemoryStore {
             return settled(Settled::Retired);
         }
         let mut canonical = Vec::new();
-        if recipe.encode_canonical(&mut canonical).is_err() || recipe.is_wide_or_paged() {
+        if recipe.encode_canonical(&mut canonical).is_err() || recipe.is_wide() {
             // A frozen recipe is well formed; one that is not, or of a kind
             // this store does not have, never ran.
             return settled(Settled::Rejected(RejectReason::PreconditionFailed));
@@ -2683,14 +2724,19 @@ impl DurableStore for MemoryStore {
                 command.payload.as_ref(),
             ),
             Recipe::ReplaySubscriptions(value) => {
-                retained_memory::subscribe(&mut staged, value, None, self.access.0.as_deref())
+                let access = self.access.0.as_deref();
+                replay_memory::subscribe(&mut staged, value, None, access, self.inline_replays)
             }
-            Recipe::TimedReplaySubscriptions(value) => retained_memory::subscribe(
+            Recipe::TimedReplaySubscriptions(value) => replay_memory::subscribe(
                 &mut staged,
                 &value.replay,
                 Some(value.observed),
                 self.access.0.as_deref(),
+                self.inline_replays,
             ),
+            Recipe::ReplayPage(value) => {
+                replay_memory::page(&mut staged, value, self.access.0.as_deref())
+            }
             Recipe::ExpiringPublication(value) => {
                 let (mut admit, mask) = match &value.admission {
                     ExpiringAdmission::Qos12(v) => (
@@ -2715,10 +2761,9 @@ impl DurableStore for MemoryStore {
             Recipe::ConsumeDelivery(command) => staged.stage_consume(command, fence),
             Recipe::UpdateSubscriptions(command) => staged.stage_updates(command),
             Recipe::SessionLifecycle(command) => staged.stage_session(command),
-            Recipe::WideAdmit(_)
-            | Recipe::WideRetainedQos0(_)
-            | Recipe::WideWill(_)
-            | Recipe::ReplayPage(_) => Err(RejectReason::PreconditionFailed),
+            Recipe::WideAdmit(_) | Recipe::WideRetainedQos0(_) | Recipe::WideWill(_) => {
+                Err(RejectReason::PreconditionFailed)
+            }
         };
         match facts {
             Ok(facts) => {
@@ -2876,11 +2921,13 @@ impl DurableStore for MemoryStore {
         let mut items =
             BoundedVec::with_capacity(limit).map_err(|_| ReadError::AllocationFailed)?;
         let mut more = false;
+        let frontier = replay_memory::frontier(state, session);
         let mut rows: Vec<_> = state
             .obligations
             .iter()
             .map(|(delivery, record)| (record.place(*delivery), delivery, record))
             .filter(|(place, _, record)| record.target == session && Some(*place) > after)
+            .filter(|(place, ..)| frontier.is_none_or(|frontier| place.order_rev <= frontier))
             .collect();
         rows.sort_by_key(|(place, ..)| *place);
         for (_, delivery, record) in rows {
@@ -2940,7 +2987,7 @@ impl DurableStore for MemoryStore {
         Ok(WorkPage {
             items,
             next,
-            frontier: None,
+            frontier,
         })
     }
 

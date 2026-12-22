@@ -1,19 +1,22 @@
 //! The retained replays served in pages. A store given to these checks lets a
 //! SUBSCRIBE serve itself what `InlineBounds::FORMAT` allows.
+use super::account_conformance::{Random, finish_of};
 use super::conformance::{World, budget_for, operation_id, publication_id};
 use super::durable::*;
 use super::ownership_conformance::DenyTopic;
-use super::retained_conformance::expiry::{at, clock, retained_value};
+use super::retained_conformance::expiry::{at, clock, expiring, lifetime, retained_value, timed};
 use super::retained_conformance::{admitted, bytes, commit, consume, frozen, limits, subscribe};
 use mqttiumd_contract::capacity::{BoundedVec, References, Resource};
-use mqttiumd_contract::command::{Command, DeliveryCause, Recipe, UpdateSubscriptions};
+use mqttiumd_contract::command::{
+    ClaimDelivery, Command, ConsumeDelivery, DeliveryCause, Recipe, UpdateSubscriptions,
+};
 use mqttiumd_contract::effects::RecoveredFact;
-use mqttiumd_contract::ids::{Revision, SessionId, StoreIncarnation};
-use mqttiumd_contract::message_expiry::MessageTime;
+use mqttiumd_contract::ids::{OutboundPacketId, Revision, SessionId, StoreIncarnation};
+use mqttiumd_contract::message_expiry::{MarkDeliveryStarted, MessageTime};
 use mqttiumd_contract::outcome::{CommitFacts, RejectReason, StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::Qos;
 use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions};
-use mqttiumd_contract::replay_page::{PAGE_SIZE, ReplayPage};
+use mqttiumd_contract::replay_page::{InlineBounds, PAGE_SIZE, ReplayPage};
 
 type Make<'a, S> = &'a dyn Fn(StoreIncarnation, Limits) -> S;
 
@@ -45,6 +48,17 @@ impl<S: DurableStore> Replays<S> {
         }
     }
 
+    /// The same, once its store has been closed and opened again.
+    fn reopened(self, reopen: &dyn Fn(S) -> S) -> Self {
+        let Replays { w, seq, now } = self;
+        let store = reopen(w.store);
+        Replays {
+            w: World { store, ..w },
+            seq,
+            now,
+        }
+    }
+
     /// The number of a command, and of the message it brings.
     fn next(&mut self) -> u64 {
         self.seq += 1;
@@ -68,7 +82,7 @@ impl<S: DurableStore> Replays<S> {
             Resource::References => r.state().accounts.references.get(),
             _ => r.state().accounts.message_share(),
         };
-        let mut admit = |r: &mut Self, payload: usize| {
+        let admit = |r: &mut Self, payload: usize| {
             let seq = r.next();
             r.w.route_revision = r.state().route_revision;
             let live =
@@ -270,13 +284,7 @@ pub fn a_large_replay_comes_in_pages<S: DurableStore>(make: Make<'_, S>, reopen:
                 exhausted
             })
         );
-        let Replays { w, seq, now } = r;
-        let store = reopen(w.store);
-        r = Replays {
-            w: World { store, ..w },
-            seq,
-            now,
-        };
+        r = r.reopened(reopen);
         let state = r.state();
         for obligation in state.obligations.values() {
             assert!(
@@ -544,5 +552,417 @@ pub fn a_recovery_lists_the_replays_under_way<S: DurableStore>(make: Make<'_, S>
             })
             .collect();
         assert_eq!(listed, expected);
+    }
+}
+
+/// What a history does, on the reference and on the store it is compared with.
+#[derive(Debug)]
+enum Step {
+    /// Retains a message of `length` bytes, none to clear the topic. It
+    /// expires if `seconds` says when.
+    Retain {
+        topic: Vec<u8>,
+        qos: Qos,
+        length: usize,
+        seconds: Option<u32>,
+        to: Vec<SessionId>,
+    },
+    Subscribe(SessionId, Vec<(&'static [u8], Qos, u8)>),
+    Unsubscribe(SessionId, &'static [u8]),
+    Page(SessionId, Vec<u8>, Revision, u16),
+    /// A message that is not retained.
+    Live(SessionId, usize),
+    /// Sends the first messages of a session, as many as said; it waits for
+    /// the acknowledgement of those above QoS 0, or leaves them started.
+    Send(SessionId, usize, bool),
+    Later,
+}
+
+/// The topics of the histories: one level after another, one that is the
+/// beginning of others, and names whose order is not that of their bytes.
+const PARENTS: [&str; 5] = ["a", "a!", "a/7", "b//c", "$s"];
+const BELOW: usize = 40;
+const FILTERS: [&[u8]; 15] = [
+    b"#", b"+/#", b"+/+", b"a/#", b"a/+/+", b"a!/#", b"+/7/#", b"b/+/c/+", b"$s/#", b"none/#",
+    b"a", b"a/3", b"a/7", b"a!/5", b"$s/1",
+];
+
+impl<S: DurableStore> Replays<S> {
+    fn apply(&mut self, command: &Command) -> StoreReply {
+        self.w.route_revision = self.state().route_revision;
+        self.w.store.apply(command).reply()
+    }
+
+    /// The commands of `step`, and what they answered.
+    fn take(&mut self, step: &Step) -> Vec<StoreReply> {
+        let command = match step {
+            Step::Later => {
+                self.now.tick += 1_000_000_000;
+                return Vec::new();
+            }
+            Step::Send(session, count, acknowledged) => {
+                return self.send_some(*session, *count, *acknowledged);
+            }
+            Step::Unsubscribe(session, filter) => {
+                self.unsubscribe(*session, filter);
+                return Vec::new();
+            }
+            Step::Page(session, filter, cutoff, limit) => {
+                self.page(*session, filter, *cutoff, *limit)
+            }
+            Step::Retain {
+                topic,
+                qos,
+                length,
+                seconds,
+                to,
+            } => {
+                let seq = self.next();
+                let command = admitted(&self.w, seq, topic, &vec![b'v'; *length], *qos, to);
+                match seconds {
+                    Some(seconds) => expiring(command, lifetime(*seconds)),
+                    None => command,
+                }
+            }
+            Step::Subscribe(session, filters) => {
+                let seq = self.next();
+                let command = subscribe(&self.w, seq, *session, seq * 1_000_000, filters);
+                timed(command, self.now)
+            }
+            Step::Live(session, length) => {
+                let seq = self.next();
+                self.w.route_revision = self.state().route_revision;
+                self.w
+                    .admission(seq, seq as u16, &vec![b'l'; *length], &[*session])
+            }
+        };
+        vec![self.apply(&command)]
+    }
+
+    fn send_some(
+        &mut self,
+        session: SessionId,
+        count: usize,
+        acknowledged: bool,
+    ) -> Vec<StoreReply> {
+        let mut answers = Vec::new();
+        let page = self.w.store.read_work(session, None, count).expect("work");
+        for item in page.items.as_slice() {
+            let (delivery, target_revision) = (item.delivery, item.target_revision);
+            if item.qos == Qos::AtMostOnce {
+                let seq = self.next();
+                let consume = Recipe::ConsumeDelivery(ConsumeDelivery {
+                    operation: operation_id(self.w.epoch, seq),
+                    delivery,
+                    target: session,
+                    target_revision,
+                });
+                answers.push(self.apply(&frozen(consume, None)));
+                continue;
+            }
+            if item.claim.is_none() {
+                let seq = self.next();
+                let claim = Recipe::ClaimDelivery(ClaimDelivery {
+                    operation: operation_id(self.w.epoch, seq),
+                    delivery,
+                    target: session,
+                    target_revision,
+                    packet_id: OutboundPacketId::new(seq as u16).expect("a packet"),
+                });
+                answers.push(self.apply(&frozen(claim, None)));
+            }
+            let Some(claimed) = self.state().outbound.get(&delivery).copied() else {
+                continue;
+            };
+            let operation = operation_id(self.w.epoch, self.next());
+            let command = if acknowledged {
+                finish_of(operation, delivery, &claimed)
+            } else {
+                let started = Recipe::MarkDeliveryStarted(MarkDeliveryStarted {
+                    operation,
+                    delivery,
+                    target: session,
+                    target_revision,
+                    packet_id: claimed.packet_id,
+                    claim: claimed.claim,
+                });
+                frozen(started, None)
+            };
+            answers.push(self.apply(&command));
+        }
+        answers
+    }
+}
+
+/// How often the histories met what they are there to meet.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+struct Met {
+    replays: u32,
+    /// Pages of several messages refused for want of room, the next one of a
+    /// single message served.
+    one_after_a_refusal: u32,
+    /// Pages that took above its limits a store that others had filled.
+    above_the_limits: u32,
+    /// Subscriptions to at most three topics served in pages: a replay was
+    /// under way.
+    small_during_a_replay: u32,
+}
+
+/// The reference, the store it is compared with, and what comes next.
+struct Compared<'a, S> {
+    reference: Replays<MemoryStore>,
+    store: Replays<S>,
+    random: Random,
+    /// For each session, whether its last page was refused for want of room.
+    refused: [bool; 2],
+    reopen: &'a dyn Fn(S) -> S,
+    met: Met,
+}
+
+impl<S: DurableStore> Compared<'_, S> {
+    fn sessions(&self) -> [SessionId; 2] {
+        [self.reference.w.b, self.reference.w.c]
+    }
+
+    /// Takes `step` on both: the same answers, the same state and the same
+    /// work for each session.
+    fn take(&mut self, step: &Step) -> Vec<StoreReply> {
+        let answers = self.reference.take(step);
+        assert_eq!(self.store.take(step), answers, "{step:?}");
+        assert_eq!(self.store.state(), self.reference.state(), "{step:?}");
+        for session in self.sessions() {
+            let reference = self.reference.w.store.read_work(session, None, 16);
+            let work = self.store.w.store.read_work(session, None, 16);
+            assert_eq!(work, reference, "{step:?}");
+        }
+        answers
+    }
+
+    /// Asks for the next page of a session as its owner does: the lowest
+    /// cut-off, and one message alone after a refusal for want of room.
+    /// Returns whether it has a replay under way.
+    fn page(&mut self, index: usize) -> bool {
+        let session = self.sessions()[index];
+        let Some((filter, cutoff)) = self.reference.next_replay(session) else {
+            self.refused[index] = false;
+            return false;
+        };
+        let limit = if self.refused[index] {
+            1
+        } else {
+            [2, 7, PAGE_SIZE][self.random.below(3)]
+        };
+        let answers = self.take(&Step::Page(session, filter, cutoff, limit));
+        let state = self.reference.state();
+        match &answers[..] {
+            [
+                StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::ReplayPageServed {
+                    ..
+                })),
+            ] => {
+                self.met.one_after_a_refusal += u32::from(self.refused[index]);
+                let most = state.limits.references.get();
+                let above = state.accounts.references.get() > most - most / 8
+                    || state.accounts.message_share() > state.limits.message_bytes();
+                self.met.above_the_limits += u32::from(above);
+                self.refused[index] = false;
+            }
+            [
+                StoreReply::Outcome(StoreOutcome::RejectedCertain(RejectReason::CapacityExceeded(
+                    _,
+                ))),
+            ] => self.refused[index] = true,
+            other => panic!("not a decision on a page: {other:?}"),
+        }
+        true
+    }
+
+    fn subscribe(&mut self, session: SessionId) {
+        let count = 1 + self.random.below(3);
+        let filters: Vec<_> = (0..count)
+            .map(|_| {
+                let filter = FILTERS[self.random.below(FILTERS.len())];
+                let qos = [Qos::AtMostOnce, Qos::AtLeastOnce][self.random.below(2)];
+                // Retain Handling 0 mostly, 1 or 2, and No Local.
+                let options = [0, 0, 0, 1 << 4, NO_REPLAY, 1 << 2][self.random.below(6)];
+                (filter, qos, options)
+            })
+            .collect();
+        let small = filters.iter().all(|(filter, ..)| {
+            let wildcard = |byte: &u8| matches!(byte, b'+' | b'#');
+            !filter.iter().any(wildcard)
+        });
+        let answers = self.take(&Step::Subscribe(session, filters));
+        if let [
+            StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SubscriptionsChanged {
+                cutoff_rev: Some(_),
+                ..
+            })),
+        ] = &answers[..]
+        {
+            self.met.replays += 1;
+            self.met.small_during_a_replay += u32::from(small);
+        }
+    }
+
+    fn retain(&mut self, fresh: bool) {
+        let parent = PARENTS[self.random.below(PARENTS.len())];
+        let topic = match self.random.below(BELOW) {
+            0 => parent.to_owned(),
+            number => format!("{parent}/{number}"),
+        };
+        let to = match self.random.below(4) {
+            0 if !fresh => vec![self.sessions()[self.random.below(2)]],
+            _ => Vec::new(),
+        };
+        let cleared = !fresh && self.random.below(3) == 0;
+        let step = Step::Retain {
+            topic: topic.into_bytes(),
+            qos: [Qos::AtMostOnce, Qos::AtLeastOnce][self.random.below(2)],
+            length: if cleared {
+                0
+            } else {
+                1 + self.random.below(40)
+            },
+            seconds: (!cleared && self.random.below(5) == 0)
+                .then(|| 1 + self.random.below(9) as u32),
+            to,
+        };
+        self.take(&step);
+    }
+
+    fn step(&mut self) {
+        let index = self.random.below(2);
+        let session = self.sessions()[index];
+        match self.random.below(23) {
+            0..=2 => self.subscribe(session),
+            3 => {
+                let filter = FILTERS[self.random.below(FILTERS.len())];
+                self.take(&Step::Unsubscribe(session, filter));
+            }
+            4..=9 => {
+                self.page(index);
+            }
+            10..=12 => {
+                let count = 1 + self.random.below(16);
+                let acknowledged = self.random.below(4) > 0;
+                self.take(&Step::Send(session, count, acknowledged));
+            }
+            13..=18 => {
+                let length = 1 + self.random.below(400);
+                self.take(&Step::Live(session, length));
+            }
+            19..=21 => self.retain(false),
+            _ => {
+                self.take(&Step::Later);
+            }
+        }
+    }
+
+    /// Both stores are closed and opened again.
+    fn restarted(self) -> Self {
+        let reference = self.reference.reopened(&|store| {
+            let mut again = MemoryStore::reopen(store.snapshot().expect("snapshot"));
+            again.set_inline_replays(InlineBounds::FORMAT);
+            again
+        });
+        let store = self.store.reopened(self.reopen);
+        assert_eq!(store.state(), reference.state());
+        Self {
+            reference,
+            store,
+            ..self
+        }
+    }
+
+    /// Every replay ends, whatever fills the store, when each session sends
+    /// what it can.
+    fn end(&mut self) {
+        for _ in 0..2_000 {
+            let mut left = false;
+            for index in 0..2 {
+                left |= self.page(index);
+                self.take(&Step::Send(self.sessions()[index], 16, true));
+            }
+            if !left {
+                return;
+            }
+        }
+        panic!(
+            "the replays do not end: {:?}",
+            self.reference.state().replay_streams
+        );
+    }
+}
+
+fn paged_reference(incarnation: StoreIncarnation, limits: Limits) -> MemoryStore {
+    let mut store = MemoryStore::create(incarnation, limits);
+    store.set_inline_replays(InlineBounds::FORMAT);
+    store
+}
+
+/// Random histories of two sessions, on a store that the messages of the other
+/// one can fill: the store of `make` gives the answers of the reference, comes
+/// to the same state and has the same work for each session at every step, and
+/// every replay ends.
+pub fn a_store_replays_as_the_reference_does<S: DurableStore>(
+    make: Make<'_, S>,
+    reopen: &dyn Fn(S) -> S,
+) {
+    let mut met = Met::default();
+    for seed in 0..8 {
+        let mut limits = roomy();
+        if seed % 2 == 0 {
+            limits.references = References::new(budget_for(130));
+        } else {
+            limits.stored_bytes = budget_for(200_000);
+        }
+        let mut c = Compared {
+            reference: Replays::new(&paged_reference, limits),
+            store: Replays::new(make, limits),
+            random: Random(seed),
+            refused: [false; 2],
+            reopen,
+            met,
+        };
+        for _ in 0..110 {
+            c.retain(true);
+        }
+        for _ in 0..200 {
+            if c.random.below(24) == 0 {
+                c = c.restarted();
+            } else {
+                c.step();
+            }
+        }
+        c.end();
+        met = c.met;
+    }
+    assert!(
+        met.replays > 20
+            && met.one_after_a_refusal > 0
+            && met.above_the_limits > 0
+            && met.small_during_a_replay > 0,
+        "{met:?}"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_reference_serves_replays_in_pages() {
+        let make = &paged_reference;
+        a_large_replay_comes_in_pages(make, &|store| {
+            MemoryStore::reopen(store.snapshot().expect("snapshot"))
+        });
+        a_page_serves_the_replay_it_was_asked_for(make);
+        a_small_subscription_during_a_replay_comes_after_it(make);
+        a_replay_asked_for_again_without_a_topic_ends(make);
+        a_full_store_serves_one_message_at_a_time(make);
+        a_page_follows_what_holds_when_it_is_served(make);
+        the_end_of_a_session_ends_its_replays(make);
+        a_recovery_lists_the_replays_under_way(make);
     }
 }

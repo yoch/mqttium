@@ -1215,7 +1215,7 @@ pub mod expiry {
             None,
         )
     }
-    fn lifetime(seconds: u32) -> MessageExpiry {
+    pub(crate) fn lifetime(seconds: u32) -> MessageExpiry {
         MessageExpiry {
             observed: at(0),
             interval: seconds,
