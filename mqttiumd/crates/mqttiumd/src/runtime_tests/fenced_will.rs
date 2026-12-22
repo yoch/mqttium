@@ -78,7 +78,6 @@ fn next_frame(
         let tokens: Vec<_> = runtime
             .timers
             .keys()
-            .copied()
             .filter(|token| runtime.owner.deadline_is_live(*token))
             .collect();
         for token in tokens {

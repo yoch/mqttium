@@ -7,6 +7,79 @@ pub(super) const SESSIONS: &str =
 /// The routes, counted up to a bound.
 pub(super) const ROUTES: &str = "SELECT count(*) FROM (SELECT 1 FROM routes LIMIT ?1)";
 
+/// What the accounts count of the messages and of the Wills beside the
+/// payloads and those who hold them, and the file does not hold.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Messages {
+    payloads: u64,
+    publication_bytes: u64,
+    wills: u64,
+    will_bytes: u64,
+}
+
+impl Messages {
+    pub(super) const fn of(accounts: &Accounts) -> Self {
+        Self {
+            payloads: accounts.payloads,
+            publication_bytes: accounts.publication_bytes,
+            wills: accounts.wills,
+            will_bytes: accounts.will_bytes,
+        }
+    }
+
+    pub(super) fn complete(self, accounts: &mut Accounts) {
+        accounts.payloads = self.payloads;
+        accounts.publication_bytes = self.publication_bytes;
+        accounts.wills = self.wills;
+        accounts.will_bytes = self.will_bytes;
+    }
+
+    /// Counted in the file: after a commit whose call failed on a change of
+    /// them, or another connection's commit. The opening of a store has them
+    /// from the rows it reads.
+    pub(super) fn count(conn: &Connection) -> Result<Self, Fault> {
+        let payloads: i64 =
+            conn.query_row("SELECT count(*) FROM payloads", [], |row| row.get(0))?;
+        let (_, publication_bytes) = publications(conn, usize::MAX - 1)?;
+        let (wills, will_bytes) = wills(conn)?;
+        Ok(Self {
+            payloads: u64::try_from(payloads).map_err(|_| Fault::Corrupt)?,
+            publication_bytes,
+            wills,
+            will_bytes,
+        })
+    }
+}
+
+/// The publications, counted up to one more than `bound`, and what they hold
+/// beside their payloads (`publication_bytes`).
+pub(super) fn publications(conn: &Connection, bound: usize) -> Result<(usize, u64), Fault> {
+    let (rows, bytes): (i64, i64) = conn
+        .prepare_cached(
+            "SELECT count(*), coalesce(sum(held), 0) \
+             FROM (SELECT length(topic)+coalesce(length(properties),0) AS held \
+             FROM publications LIMIT ?1)",
+        )?
+        .query_row([past(bound)], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok((
+        usize::try_from(rows).map_err(|_| Fault::Corrupt)?,
+        u64::try_from(bytes).map_err(|_| Fault::Corrupt)?,
+    ))
+}
+
+/// The Wills and the bytes of their contents (`will_content`).
+pub(super) fn wills(conn: &Connection) -> Result<(u64, u64), Fault> {
+    let (wills, bytes): (i64, i64) = conn
+        .prepare_cached(
+            "SELECT count(*), coalesce(sum(length(payload)+length(topic)), 0) FROM wills",
+        )?
+        .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok((
+        u64::try_from(wills).map_err(|_| Fault::Corrupt)?,
+        u64::try_from(bytes).map_err(|_| Fault::Corrupt)?,
+    ))
+}
+
 /// What an exact durable count is after a `COMMIT` was called on a
 /// transaction that changed it by `staged`: moved when the call returned
 /// success; when it failed the transaction may be durable, and a count it

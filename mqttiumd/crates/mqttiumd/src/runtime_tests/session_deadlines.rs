@@ -134,8 +134,7 @@ fn ends_at(runtime: &Runtime<'_>, now: Instant, until: Option<Option<Instant>>, 
         runtime.tick_obligations(now),
         runtime
             .timers
-            .values()
-            .min()
+            .earliest()
             .map(|at| at.saturating_duration_since(now)),
         runtime
             .peer_deadlines

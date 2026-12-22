@@ -9,7 +9,8 @@
 //! - the message references and the payload bytes of the store, its
 //!   accounts and its retained inventory alike (the same refusal names
 //!   both): a stored delivery finished or consumed, a retained value
-//!   cleared or replaced, at QoS 0 or at QoS 1 and 2, or by a Will.
+//!   cleared or replaced, at QoS 0 or at QoS 1 and 2, or by a Will, a QoS 2
+//!   exchange released.
 //!
 //! The negative cases: a release owes no read with no Will waiting for
 //! that capacity, nor with one waiting for another.
@@ -411,13 +412,7 @@ fn clear_retained(owner: &mut Owner, qos: Qos, order: u64) {
             },
         },
     );
-    let Some((effect, Effect::Persist { command })) = effects
-        .iter()
-        .find(|(_, effect)| matches!(effect, Effect::Persist { .. }))
-    else {
-        panic!("no retained mutation: {effects:?}");
-    };
-    let facts = match command.recipe.get() {
+    commit(owner, &effects, |recipe| match recipe {
         Recipe::RetainedQos0(value) => CommitFacts::RetainedQos0Stored {
             publication: value.publication,
         },
@@ -426,13 +421,28 @@ fn clear_retained(owner: &mut Owner, qos: Qos, order: u64) {
             exchange: value.admission.source.exchange,
         },
         other => panic!("not a retained mutation: {other:?}"),
+    });
+}
+
+/// The commit of the only command among `effects`, with the facts `committed`
+/// gives of it.
+fn commit(
+    owner: &mut Owner,
+    effects: &[(EffectId, Effect)],
+    committed: impl FnOnce(&Recipe) -> CommitFacts,
+) {
+    let Some((effect, command)) = effects.iter().find_map(|(effect, value)| match value {
+        Effect::Persist { command } => Some((*effect, command)),
+        _ => None,
+    }) else {
+        panic!("no command: {effects:?}");
     };
     applied(
         owner,
         Input::StoreResult {
-            effect: *effect,
+            effect,
             operation: command.recipe.operation(),
-            reply: StoreReply::Outcome(StoreOutcome::Committed(facts)),
+            reply: StoreReply::Outcome(StoreOutcome::Committed(committed(command.recipe.get()))),
         },
     );
 }
@@ -510,6 +520,57 @@ fn a_retained_clear_reads_again_a_will_refused_for_the_retained_inventory() {
         clear_retained(&mut owner, qos, 1);
         admitted_at_once(&mut owner, "a retained value was cleared");
     }
+}
+
+/// A QoS 2 message keeps its topic and its properties in the store until its
+/// PUBREL, delivered or not.
+#[test]
+fn a_released_exchange_reads_again_a_will_refused_for_payload_bytes() {
+    let mut owner = world();
+    refused(
+        &mut owner,
+        RejectReason::CapacityExceeded(Resource::PayloadBytes),
+    );
+    let packet_id = InboundPacketId::new(7).unwrap();
+    let packet = |ingress_order, packet| Input::Packet {
+        connection: CONN,
+        ingress_order,
+        packet,
+    };
+    let published = applied(
+        &mut owner,
+        packet(
+            1,
+            InboundPacket::Publish {
+                expiry: None,
+                properties: None,
+                qos: Qos::ExactlyOnce,
+                retain: false,
+                dup: false,
+                packet_id: Some(packet_id),
+                topic: bytes(b"atelier/order"),
+                payload: bytes(b"open"),
+            },
+        ),
+    );
+    commit(&mut owner, &published, |recipe| {
+        let admission = recipe.admission().expect("an admission");
+        CommitFacts::PublicationAdmitted {
+            publication: admission.publication,
+            exchange: admission.source.exchange,
+        }
+    });
+    assert!(!owner.will_discovery_owed(), "the exchange is still there");
+    let released = applied(&mut owner, packet(2, InboundPacket::Pubrel { packet_id }));
+    commit(&mut owner, &released, |recipe| {
+        let Recipe::ReleaseInbound(release) = recipe else {
+            panic!("not a release: {recipe:?}");
+        };
+        CommitFacts::InboundReleased {
+            exchange: release.exchange,
+        }
+    });
+    admitted_at_once(&mut owner, "an exchange returned its topic");
 }
 
 /// A retained Will published clears or replaces a retained value too: one

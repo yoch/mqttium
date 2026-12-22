@@ -454,7 +454,7 @@ fn with_runtime_at(
         retiring: Retiring::default(),
         session_ids: boot.sessions.values().map(|s| s.id).collect(),
         session_revisions: SegmentedMap::default(),
-        sessions: boot.sessions,
+        sessions: boot.sessions.into(),
         session_requests: SessionRequests::new(),
         will_connects: BTreeMap::new(),
         will_pending_connects: BTreeSet::new(),
@@ -561,7 +561,6 @@ fn with_runtime_at(
         bindings_dirty: true,
         rebound: Vec::new(),
         scratch_rebound: Vec::new(),
-        stale_frames_dirty: false,
         timers_dirty: false,
         receipt_pressure_blocked: false,
         last_work_scan: Instant::now(),
@@ -830,6 +829,7 @@ fn peer_with_budget(
             read_deferred: ReadDeferral::NONE,
             active_ns: now_ns,
             held: [0; PeerDeadline::ALL.len()],
+            last_frame: FrameLink::NONE,
             listener: crate::security::ListenerId(0),
             source: None,
             auth: crate::security::PeerAuth::Anonymous,
@@ -1812,7 +1812,7 @@ fn at_capacity_fresh_open_and_detached_resume_share_one_log_group() {
             let store = mqttiumd_store_volatile::LogStore::open_or_create(
                 &reopen.join("store.sqlite"),
                 mqttiumd_contract::ids::StoreIncarnation::new(1),
-                crate::writer::limits(),
+                crate::writer::limits(crate::writer::STORED_BYTES),
                 None,
                 true,
             )
@@ -5310,7 +5310,8 @@ fn cancelled_startup_never_announces_ready_and_opens_no_epoch() {
             result,
             Err(Failure {
                 code: "startup_cancelled",
-                read: None
+                read: None,
+                ..
             })
         ),
         "an already cancelled startup must terminate as cancelled before declaring readiness"
@@ -5675,8 +5676,8 @@ fn established_typed_startup_failure_takes_precedence_over_cancellation() {
         matches!(
             result,
             Err(Failure {
-                code: "durable_read",
-                read: Some((ReadError::InvalidData, ReadPhase::Open))
+                code: "store_format_unsupported",
+                ..
             })
         ),
         "a typed failure already established by bootstrap must not be flattened into startup cancellation"
@@ -5752,7 +5753,8 @@ fn cancellation_during_unacknowledged_registration_never_announces_ready() {
         result,
         Err(Failure {
             code: "startup_cancelled",
-            read: None
+            read: None,
+            ..
         })
     ));
     let text = std::fs::read_to_string(event_path).unwrap();
@@ -6178,6 +6180,7 @@ fn the_first_refusal_stays_the_result_of_a_direct_run() {
             crate::writer::StorageMode::Volatile {
                 snapshot_interval: None,
             },
+            crate::writer::limits(crate::writer::STORED_BYTES).into(),
         )
         .unwrap();
         if failing == "events_dropped" {
@@ -6933,7 +6936,7 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
         );
         runtime.drain_inputs().unwrap(); // submit the real closure, leave its reply unread
         assert_eq!(runtime.timers.len(), 1);
-        let collector_token = *runtime.timers.keys().next().unwrap();
+        let collector_token = runtime.timers.keys().next().unwrap();
         assert_eq!(read_frame(&mut client).0, 0x40);
         runtime.connections().unwrap();
         runtime.drain_inputs().unwrap();
@@ -6944,7 +6947,6 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
         let ordinary: Vec<_> = runtime
             .timers
             .keys()
-            .copied()
             .filter(|t| *t != collector_token)
             .collect();
         assert_eq!(
@@ -6973,7 +6975,7 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
             "ordinary retries demonstrably need the two business slots reserved for maintenance"
         );
         for token in ordinary {
-            runtime.timers.insert(token, Instant::now());
+            runtime.timers.rearm(token, Instant::now());
         }
         runtime.due_deadlines().unwrap();
         while runtime.ordinary_room() != 0 {
@@ -11785,7 +11787,7 @@ fn direct_runtime<'a>(
         retiring: Retiring::default(),
         session_ids: boot.sessions.values().map(|s| s.id).collect(),
         session_revisions: SegmentedMap::default(),
-        sessions: boot.sessions,
+        sessions: boot.sessions.into(),
         session_requests: SessionRequests::new(),
         will_connects: BTreeMap::new(),
         will_pending_connects: BTreeSet::new(),
@@ -11892,7 +11894,6 @@ fn direct_runtime<'a>(
         bindings_dirty: true,
         rebound: Vec::new(),
         scratch_rebound: Vec::new(),
-        stale_frames_dirty: false,
         timers_dirty: false,
         receipt_pressure_blocked: false,
         last_work_scan: Instant::now(),
@@ -11975,6 +11976,7 @@ fn direct_volatile_store_commits_inline_and_saves_snapshot() {
         crate::writer::StorageMode::Volatile {
             snapshot_interval: Some(Duration::from_secs(60)),
         },
+        crate::writer::limits(crate::writer::STORED_BYTES).into(),
     )
     .unwrap();
     let mut runtime = direct_runtime(&mut direct, boot, events, 128, 128, Limits::BOUNDED);
@@ -12398,6 +12400,8 @@ mod scalar_waits;
 mod scalar_will_barrier;
 #[path = "runtime_tests/scalar_will_discovery.rs"]
 mod scalar_will_discovery;
+#[path = "runtime_tests/scan_size.rs"]
+mod scan_size;
 #[path = "runtime_tests/session_bounds.rs"]
 mod session_bounds;
 #[path = "runtime_tests/session_deadlines.rs"]

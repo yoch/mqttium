@@ -74,7 +74,7 @@ fn temp_dir(name: &str) -> PathBuf {
 
 fn limits() -> Limits {
     let mut limits = fixture_limits();
-    limits.payload_bytes = PayloadBytes::new(64 * 1024);
+    limits.stored_bytes = 64 * 1024;
     limits.references = References::new(64);
     limits.exchange_slots = ExchangeSlots::new(32);
     limits.receipt_slots = ReceiptSlots::new(1024);

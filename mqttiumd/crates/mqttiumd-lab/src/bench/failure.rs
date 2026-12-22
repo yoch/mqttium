@@ -5,19 +5,18 @@ use serde_json::{Value, json};
 
 pub const MAX_FAILURE_MESSAGE: usize = 1024;
 
-/// Effective reader budgets of a data set with these limits, copied into
-/// each campaign instead of inferred.
-pub fn read_budgets(limits: mqttiumd_store_api::Limits) -> Value {
+/// Effective reader budgets, copied into each campaign instead of inferred.
+pub fn read_budgets() -> Value {
     let describe = |budget: mqttiumd_store_api::ReadBudget| {
         json!({
             "max_rows": budget.max_rows.to_string(), "max_bytes": budget.max_bytes.to_string(),
             "max_field_bytes": budget.max_field_bytes.to_string(),
         })
     };
-    json!({"snapshot":describe(mqttiumd_store_api::ReadBudget::complete(limits)),
+    json!({"snapshot":describe(mqttiumd_store_api::ReadBudget::complete()),
         "page":describe(mqttiumd_store_api::ReadBudget::PAGE),
         "max_recovery_inventory_rows":
-            mqttiumd_store_api::InventoryRows::admitted_by(limits).facts().to_string()})
+            mqttiumd_store_api::InventoryRows::FORMAT.facts().to_string()})
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

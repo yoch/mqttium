@@ -52,7 +52,7 @@ pub const TOPIC: &[u8] = b"p1/example";
 #[must_use]
 pub fn fixture_limits() -> Limits {
     Limits {
-        payload_bytes: PayloadBytes::new(4096),
+        stored_bytes: 64 * 1024,
         references: References::new(16),
         exchange_slots: ExchangeSlots::new(4),
         receipt_slots: ReceiptSlots::new(8),
@@ -62,6 +62,13 @@ pub fn fixture_limits() -> Limits {
         max_sessions: 8,
         max_route_targets: 4,
     }
+}
+
+/// The least budget whose messages may take `bytes`: the Wills have an eighth
+/// of it.
+#[must_use]
+pub const fn budget_for(bytes: u64) -> u64 {
+    bytes + bytes / 7
 }
 
 /// A store prepared like the fixture, through commands only: three
@@ -667,10 +674,13 @@ pub fn an_admission_commits_everything_together<S: DurableStore>(
     assert_eq!(
         state.accounts,
         Accounts {
+            payloads: 1,
             payload_bytes: PayloadBytes::new(7),
+            publication_bytes: TOPIC.len() as u64,
             references: References::new(2),
             exchange_slots: ExchangeSlots::new(1),
             receipt_slots: ReceiptSlots::new(1),
+            ..Accounts::NONE
         }
     );
     let receipt = &state.operations[&operation_id(world.epoch, 1)];
@@ -770,7 +780,9 @@ pub fn each_account_is_checked<S: DurableStore>(make: &dyn Fn(StoreIncarnation, 
     type Tighten = fn(&mut Limits);
     let cases: [(Tighten, Resource); 3] = [
         (
-            |limits| limits.payload_bytes = PayloadBytes::new(6),
+            |limits| {
+                limits.stored_bytes = budget_for((7 + TOPIC.len()) as u64 + 1_024 + 256 - 1);
+            },
             Resource::PayloadBytes,
         ),
         (
@@ -815,7 +827,7 @@ pub fn each_account_is_checked<S: DurableStore>(make: &dyn Fn(StoreIncarnation, 
     );
     // An account at its limit exactly is not exceeded.
     let mut limits = fixture_limits();
-    limits.payload_bytes = PayloadBytes::new(7);
+    limits.stored_bytes = budget_for((7 + TOPIC.len()) as u64 + 1_024 + 256);
     limits.references = References::new(2);
     limits.exchange_slots = ExchangeSlots::new(1);
     limits.receipt_slots = ReceiptSlots::new(1);
@@ -1043,12 +1055,19 @@ pub fn a_release_ends_the_inbound_exchange<S: DurableStore>(
 }
 
 /// Every account equals what the state holds: a receipt slot per receipt
-/// and per fence, an exchange slot per inbound marker or outgoing claim, a reference per
-/// obligation, the bytes of the payloads kept. Returns the first account
-/// that differs.
+/// and per fence, an exchange slot per inbound marker or outgoing claim, a
+/// reference per obligation and retained value, the payloads kept and their
+/// bytes, the Wills and theirs. Returns the first account that differs.
 pub fn accounts_match_what_is_held(state: &DurableState) -> Result<(), &'static str> {
     let count = |n: usize| u64::try_from(n).expect("a count fits u64");
     let held = Accounts {
+        payloads: count(state.payloads.len()),
+        wills: count(state.wills.len()),
+        will_bytes: state
+            .wills
+            .values()
+            .map(|will| count(will.spec.payload.len() + will.spec.topic.len()))
+            .sum(),
         payload_bytes: PayloadBytes::new(
             state
                 .payloads
@@ -1056,13 +1075,33 @@ pub fn accounts_match_what_is_held(state: &DurableState) -> Result<(), &'static 
                 .map(|payload| count(payload.bytes.len()))
                 .sum(),
         ),
+        publication_bytes: state
+            .publications
+            .values()
+            .map(|publication| {
+                let mut properties = Vec::new();
+                if let Some(some) = &publication.properties {
+                    some.encode_canonical(&mut properties).expect("well formed");
+                }
+                count(publication.topic.len() + properties.len())
+            })
+            .sum(),
         references: References::new(count(state.obligations.len() + state.retained.len())),
         exchange_slots: ExchangeSlots::new(count(state.inbound.len() + state.outbound.len())),
         receipt_slots: ReceiptSlots::new(count(state.operations.len() + state.fences.len())),
     };
     let accounts = state.accounts;
+    if accounts.payloads != held.payloads {
+        return Err("payloads");
+    }
     if accounts.payload_bytes != held.payload_bytes {
         return Err("payload bytes");
+    }
+    if accounts.publication_bytes != held.publication_bytes {
+        return Err("topics and properties");
+    }
+    if (accounts.wills, accounts.will_bytes) != (held.wills, held.will_bytes) {
+        return Err("Wills");
     }
     if accounts.references != held.references {
         return Err("references");
@@ -1621,14 +1660,14 @@ pub fn administration_refusals_change_nothing<S: DurableStore>(
 }
 
 /// An admission towards no target, a topic without a route, keeps no
-/// payload: nothing would ever release its bytes. It is charged and
-/// released in the same transaction, so such admissions never exhaust
-/// the payload account.
+/// payload: nothing would ever release its bytes. It is charged its topic,
+/// while its exchange lasts, so such admissions never take the room of a
+/// message.
 pub fn an_admission_without_targets_holds_no_payload_bytes<S: DurableStore>(
     make: &dyn Fn(StoreIncarnation, Limits) -> S,
 ) {
     let mut limits = fixture_limits();
-    limits.payload_bytes = PayloadBytes::new(1500);
+    limits.stored_bytes = budget_for((1_000 + TOPIC.len()) as u64 + 1_024);
     limits.receipt_slots = ReceiptSlots::new(16);
     let mut world = World::with_limits(make, limits);
     let payload = [7u8; 1000];
@@ -1644,6 +1683,7 @@ pub fn an_admission_without_targets_holds_no_payload_bytes<S: DurableStore>(
         );
         let state = world.store.snapshot().expect("healthy durable snapshot");
         assert_eq!(state.accounts.payload_bytes, PayloadBytes::ZERO);
+        assert_eq!(state.accounts.stored_bytes(), TOPIC.len() as u64);
         assert!(state.payloads.is_empty());
         let release = world.release(admit + 1, packet, admit);
         assert!(world.store.apply(&release).committed_now(), "round {round}");
@@ -4030,7 +4070,7 @@ pub fn a_maximum_product_subscription_prefix_fits_the_collection_budget<S: Durab
         ReceiptOrigin,
     };
     let limits = Limits {
-        payload_bytes: PayloadBytes::new(4 * 1024 * 1024),
+        stored_bytes: 4 * 1024 * 1024,
         references: References::new(128),
         exchange_slots: ExchangeSlots::new(128),
         receipt_slots: ReceiptSlots::new(8192),

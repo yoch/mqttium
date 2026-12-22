@@ -993,8 +993,7 @@ impl Runtime<'_> {
         if !self.reload_touches(generation) {
             return Some(connect);
         }
-        self.session_requests
-            .retain(|pending| pending.connection != generation);
+        self.session_requests.remove_of(generation);
         self.will_connects.remove(&generation);
         self.will_pending_connects.remove(&generation);
         if let Some(peer) = self.peers.get_mut(&generation) {
@@ -1363,6 +1362,10 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
     );
     named |= check(s.max_keepalive != t.max_keepalive, "max_keepalive");
     named |= check(s.log_timestamp != t.log_timestamp, "log_timestamp");
+    named |= check(
+        s.stored_messages_limit != t.stored_messages_limit,
+        "mqttiumd_stored_messages_limit",
+    );
     for native in crate::settings::NATIVE {
         named |= check((native.get)(s) != (native.get)(t), native.directive);
     }

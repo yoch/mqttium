@@ -182,7 +182,7 @@ fn a_release_fenced_five_times_is_issued_again_after_its_delay_and_completes_onc
             }
         }
         for round in 1..=5u8 {
-            let before: BTreeSet<_> = runtime.timers.keys().copied().collect();
+            let before: BTreeSet<_> = runtime.timers.keys().collect();
             let fenced_at = Instant::now();
             fence_pending_release(runtime);
             // No release is issued again at the fence.
@@ -211,7 +211,6 @@ fn a_release_fenced_five_times_is_issued_again_after_its_delay_and_completes_onc
                 .timers
                 .iter()
                 .filter(|(token, _)| !before.contains(token))
-                .map(|(token, due)| (*token, *due))
                 .collect();
             assert!(
                 armed

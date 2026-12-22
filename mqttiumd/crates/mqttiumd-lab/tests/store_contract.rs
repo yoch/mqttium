@@ -5,6 +5,7 @@
 
 use mqttiumd_contract::ids::StoreIncarnation;
 use mqttiumd_contract::outcome::{StoreOutcome, StoreReply};
+use mqttiumd_lab::store::account_conformance;
 use mqttiumd_lab::store::conformance::{self, World};
 use mqttiumd_lab::store::durable::{
     DurableStore, Limits, MAX_CLIENT_ID_BYTES, MemoryStore, ReadBudget, ReadError, RecoveryRefused,
@@ -12,6 +13,21 @@ use mqttiumd_lab::store::durable::{
 
 fn memory(incarnation: StoreIncarnation, limits: Limits) -> MemoryStore {
     MemoryStore::create(incarnation, limits)
+}
+
+#[test]
+fn the_account_is_the_sum_of_the_messages() {
+    account_conformance::all(&memory, &|store| store, 1_500);
+}
+
+#[test]
+fn a_full_store_takes_the_client_that_empties_it() {
+    account_conformance::a_full_store_takes_the_client_that_empties_it(&memory);
+}
+
+#[test]
+fn wills_never_pass_the_budget() {
+    account_conformance::wills_never_pass_the_budget(&memory);
 }
 
 #[test]

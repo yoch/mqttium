@@ -264,9 +264,9 @@
         "source": "audit:certify-wave11 (b8aa7503)"
       },
       "reviewed": {
-        "by": "independent review, wave11",
-        "at": "b8aa7503",
-        "witness": "ae5873ac0daba1ddb4d8c98512bf855e1065459f122ff4e68b00896e1e3b6e0c",
+        "by": "independent review, stored-message budget",
+        "at": "d46c8ea0e",
+        "witness": "9284cfcd22a52e6be92bfb587f84c25e0c586034c60243f0a81223a668232b2b",
         "mutant": "42ad211ed2b2a828e42049f56d6790acd0d0e7af2fa6f81804125528b18028c6"
       },
       "excludes": "Excludes sending a Reason String that pushes either a successful or a quota-refused PUBACK over the receiver\u2019s Maximum Packet Size, including at the 38/39-byte boundary."
@@ -292,9 +292,9 @@
         "source": "audit:certify-wave11 (b8aa7503)"
       },
       "reviewed": {
-        "by": "independent review, wave11",
-        "at": "b8aa7503",
-        "witness": "7b7c18de0e2eb6b0d233e7aab2e97510852c527ae39b6f149bfbc6d7a2d8041a",
+        "by": "independent review, stored-message budget",
+        "at": "d46c8ea0e",
+        "witness": "af50236e492695d6762618e22421391747e9bb27a8ba90da0aab26f647df43a1",
         "mutant": "b178b65747121bc72d86b5f7f708d1efbf085d05a8315e089b322b278216034b"
       },
       "excludes": "Excludes sending a User Property that pushes either a successful or a quota-refused PUBACK over the receiver\u2019s Maximum Packet Size, including at the 36/37-byte boundary."
@@ -320,9 +320,9 @@
         "source": "audit:certify-wave11 (b8aa7503)"
       },
       "reviewed": {
-        "by": "independent review, wave11",
-        "at": "b8aa7503",
-        "witness": "eeb15577f3b38fb3d6668d4c036d16a935f8fc1f12186540e3fe1103ff45e9c3",
+        "by": "independent review, stored-message budget",
+        "at": "d46c8ea0e",
+        "witness": "9120b7bf7dcdb8efa7393e4a1816a0a76fc39920c3c0eeae0f0f6b66f771e698",
         "mutant": "40bc963ba35bafbe4c1fb76aaea07b1d93d8e6d84224bbce23c75d53949996c6"
       },
       "excludes": "Excludes sending a Reason String that pushes either a successful or a quota-refused PUBREC over the receiver\u2019s Maximum Packet Size, including at the 38/39-byte boundary."
@@ -348,9 +348,9 @@
         "source": "audit:certify-wave11 (b8aa7503)"
       },
       "reviewed": {
-        "by": "independent review, wave11",
-        "at": "b8aa7503",
-        "witness": "7fc04ae41511bf0b19131ddf6df5d75684eb85f54b94a3be629b19ccc4016e5f",
+        "by": "independent review, stored-message budget",
+        "at": "d46c8ea0e",
+        "witness": "2d238d3a8515816b443df2bc04be48551839663193fdabbcbe3c9298123844db",
         "mutant": "91ba34a4c5c701b85a864f9c425f4c4ac5cf7353a83a534d7f5df2c6e1ecd71e"
       },
       "excludes": "Excludes sending a User Property that pushes either a successful or a quota-refused PUBREC over the receiver\u2019s Maximum Packet Size, including at the 36/37-byte boundary."
@@ -4299,9 +4299,9 @@
       },
       "excludes": "Excludes answering an MQTT 5 SUBSCRIBE with a SUBACK carrying a different Packet Identifier.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "66b4d5c0c64257791b9af97a85ed9fabafd14f281ebd02170f9b2c0941cacccb",
+        "by": "independent review, stored-message budget",
+        "at": "d46c8ea0e",
+        "witness": "6bec930bc0f6286b1464c70380df332edf019b8a8744efd0711cbdb55266a238",
         "mutant": "6613c162e271c574a5b768f4a342b33ecfb012d0e119fe882dcc314b6366133d"
       }
     },
@@ -4327,9 +4327,9 @@
       },
       "excludes": "Excludes answering an MQTT 5 UNSUBSCRIBE with an UNSUBACK carrying a different Packet Identifier.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "b2325c61fdab2644a1ee888052bb4ba4b044e2ed70ffdcd14fa4bb70382c035f",
+        "by": "independent review, stored-message budget",
+        "at": "d46c8ea0e",
+        "witness": "a839c63b51fbbd9e6967e8b7c71dc32c47bd415ccd06e9e683e247b43de91867",
         "mutant": "155666c53f0fb4c17d5bb5411079bf20c0b9688db895ee61f5d3f6c5069961bf"
       }
     },
@@ -4355,9 +4355,9 @@
       },
       "excludes": "Excludes answering an MQTT 3.1.1 SUBSCRIBE with a SUBACK carrying a different Packet Identifier.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "92186628483d12893a64c605163bf1ebfa9ac55d973781d30ed84f50ab97df0b",
+        "by": "independent review, stored-message budget",
+        "at": "d46c8ea0e",
+        "witness": "ed53aecefd48603525207e06a712b431c5a07166a1889bfc5874c605c6fd09e2",
         "mutant": "91501c65c69486c93af9868dc712fb54fea1d85bea6374b74d306690cc8fa2d6"
       }
     },
@@ -4383,9 +4383,9 @@
       },
       "excludes": "Excludes answering an MQTT 3.1.1 UNSUBSCRIBE with an UNSUBACK carrying a different Packet Identifier.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "d2b7fc0c828e3b01027301a0da8ba042d2008c2468bffccb7ac5703a3fd586e4",
+        "by": "independent review, stored-message budget",
+        "at": "d46c8ea0e",
+        "witness": "155d5ad9a3cc7e380d00c6c01eda8f19e8d31733fa535c0650a94674b7263491",
         "mutant": "fdeb711011a8e7314d40d26e8628135060bf85ead9b79554b43292d7cc44f848"
       }
     },
@@ -4410,9 +4410,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "993fcf635733d86d6be62bc66f9bc10066c987698eb2e651acc269780183f8b1",
+        "by": "independent review, stored-message budget",
+        "at": "d46c8ea0e",
+        "witness": "f0bfebac9a3c201d7cb345c3e213208ccf8abe2936375359b19fed43337a3ac0",
         "mutant": "bbe0a25bada40bddadcdc69639c2184a99e2427b9b4e3f070ec889989876a452"
       },
       "excludes": "Excludes reversing or numerically sorting UNSUBACK reason codes by requiring 00 11 when the held filter comes first and 11 00 when the missing filter comes first."
@@ -4439,9 +4439,9 @@
       },
       "excludes": "Excludes sending an illegal explicit PUBREL reason on the observed QoS 2 exchange and correctly accepts the short form with implicit success.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "0ae595cd030df101d282cbd54f2712add5d1e512843ab91feabb121677a5c87b",
+        "by": "independent review, stored-message budget",
+        "at": "d46c8ea0e",
+        "witness": "45f90040f3208e595974f1303ea8813507bb1abde33e91a5ccd73e7daebc1a59",
         "mutant": "8eaf5aed382741f70e5430b9d81736b2cd2e74ba4a306b73c10d2ce8ed520176"
       }
     },
@@ -4466,9 +4466,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "4202f8a42e6e1c295646005ed76251919b443229101a42aa7e5c38043d370d56",
+        "by": "independent review, stored-message budget",
+        "at": "d46c8ea0e",
+        "witness": "ce5c839fb172bd65995d8555137c93581db6c53e850b4514e4d1e26a494af046",
         "mutant": "b05c60191124aac1fa1dc588a402f8a9a7bdd041fb581a6076bb07dec4737e7c"
       },
       "excludes": "Excludes a Reason String that takes PUBREL over the negotiated cap, including a 39-byte PUBREL at cap 38, while permitting it at 39."
@@ -4494,9 +4494,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "6018f330cbbb6ef589292382a4b90086558e708dcaff2be801427af16054fde1",
+        "by": "independent review, stored-message budget",
+        "at": "d46c8ea0e",
+        "witness": "995033a0cd592bb8cf37cabb5acbf27014712a11785038ea7f7d3a2b1ed8f1a3",
         "mutant": "6493ed7f4052e4c69d5800154a0ee2a803e6897519779f6a760d451b06a283af"
       },
       "excludes": "Excludes a User Property that takes PUBREL over the negotiated cap, including a 37-byte PUBREL at cap 36, while permitting it at 37."
@@ -4522,9 +4522,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "b262e034f4dc77aabdf56d703a2c402e9a6ef4dbec0e40fbe4b53c86b7f84122",
+        "by": "independent review, stored-message budget",
+        "at": "d46c8ea0e",
+        "witness": "8d4d5f04224db2cb10c83c77c4f3cd5089ba879dcfc945b62f4507ad6967bc06",
         "mutant": "d9558bec64b2394727d9980e96082f49ebbaec50ecac094ef82a32ed8d119787"
       },
       "excludes": "Excludes an oversized Reason String on either successful or 0x92 PUBCOMP, including the 38/39-byte boundary."
@@ -4550,9 +4550,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "229e19a2467e2ceaecae0a11bc9139a2bc1e658569335e905f09204ec7502dea",
+        "by": "independent review, stored-message budget",
+        "at": "d46c8ea0e",
+        "witness": "ac7919be887b361612c4d4ab4fa4f61eea3ae1d22a0155c365c98721eed918f1",
         "mutant": "e1176931cbd06a523706d752fc8fd81efa226834b8a760b45e9c55db52441deb"
       },
       "excludes": "Excludes an oversized User Property on either successful or 0x92 PUBCOMP, including the 36/37-byte boundary."
@@ -4578,9 +4578,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "2fa39c851b81c1713ed30384fea7f9eae5fec8f67a8ae61cbe22ab9af9b0348b",
+        "by": "independent review, stored-message budget",
+        "at": "d46c8ea0e",
+        "witness": "e18b4919fbb25b996e43c777a7baee13d0553feb0752a81bfd32ba9b8d559982",
         "mutant": "0863a0bec2004a68bba853c4a818a399d01d055808c1a3c23528394a3fd97c3e"
       },
       "excludes": "Excludes a Reason String that takes a successful or 0x11 UNSUBACK over the client\u2019s cap, counting the trailing reason code in the 38/39-byte boundary check."
@@ -4606,9 +4606,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "156f62bbddb1f448f39954131ef4c33f755fc76d4d401ef79a2951b5a0082bb6",
+        "by": "independent review, stored-message budget",
+        "at": "d46c8ea0e",
+        "witness": "4b9ef426d8ce9d07af0e562286c334ec1a54ae824218058599764df74c15d3c3",
         "mutant": "12e9f5236538bf4b8fa3cbc6f39e198c6a448b0e824be278826b9b4a450d0583"
       },
       "excludes": "Excludes a User Property that takes a successful or 0x11 UNSUBACK over the client\u2019s cap, counting the trailing reason code in the 36/37-byte boundary check."
@@ -6940,10 +6940,10 @@
       },
       "excludes": "Excludes storing a zero-byte retained publication on either a fresh topic or a previously seeded topic, even if the broker suppresses its replay.",
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
+        "by": "independent review, stored-message budget",
+        "at": "d46c8ea0e",
         "witness": "16be80fcb4241e0279f7261ba234c0660a0747f9b166007544fdfa482b4b53aa",
-        "mutant": "aa72db151717a2d5bf742dc6b1f1d57c95ebf001dcbafc9e2e4936b1e17d59bf"
+        "mutant": "405563405dba29e935bac62ea7ab43fe23d2e08f484b0ad16de40d5308fefda2"
       }
     },
     {
@@ -6968,10 +6968,10 @@
       },
       "excludes": "Excludes storing a zero-byte MQTT 3.1.1 retained publication on either a fresh topic or a previously seeded topic, even if the broker suppresses its replay.",
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
+        "by": "independent review, stored-message budget",
+        "at": "d46c8ea0e",
         "witness": "1ebc04e426cd71cd9adac8b94922f72780e98411edf072bfa9f07765cbe45198",
-        "mutant": "427027f688517d7eb9c5848a5f5d1be506fd6ed98c18ca652bbe1734fe24e510"
+        "mutant": "c92209f7f910765429b7ed98492c1a47fdfc88fcd3e98f7eeca53d77d55e0db1"
       }
     },
     {
@@ -6992,14 +6992,15 @@
       "mutant_does": "The Will of a session ended by a normal DISCONNECT is neither published nor deleted from the store",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:certify-wave22-drift (cb04a51e)",
+        "note": "The Will the mutant keeps is an armed Will of a session without a connection, which the store's reader refuses to read; the witness counts that as a Will not shown gone. It is the only cause of the refusal: a reader that admits it finds one Will stored, and the same assertion fails."
       },
       "excludes": "Excludes leaving the Will in the surviving session after DISCONNECT 0x00 or publishing it when that session later resumes without a Will and loses its connection.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
+        "by": "independent review, stored-message budget",
+        "at": "d46c8ea0e",
         "witness": "5d3657a03f58e2f6d95fa39e17ecc2badb84bbe8fad59ddeb283ff3f57a37385",
-        "mutant": "b652a0c5fe4f4d5c77afbdbdf6889928c16253ca60e31919fb96cf5329d22f58"
+        "mutant": "7128237c387ae0bf72c60858fa0bde76c49b109221e83737553bd746c342a9a8"
       }
     },
     {
@@ -7024,10 +7025,10 @@
       },
       "excludes": "Excludes retaining the published Will in session state before resumption or publishing it a second time across resumption and loss.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
+        "by": "independent review, stored-message budget",
+        "at": "d46c8ea0e",
         "witness": "a6054f649231ef9e75e0239af0303cb598a5d71a9af90076df73252914cf6f8b",
-        "mutant": "34ba9cc970daa8361bb8f0284e01ee64f2da8629aaf8128120b0ab7c7d10dacd"
+        "mutant": "f0389c47dc3cc5e7a77ec727acf4eee8ef08079f22cff44c4054b4ebe2be59ec"
       }
     },
     {
@@ -8504,14 +8505,15 @@
       "mutant_does": "After a 3.1.1 DISCONNECT the Will is neither published nor deleted from the stored Session State",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:certify-wave22-drift (cb04a51e)",
+        "note": "The Will the mutant keeps is an armed Will of a session without a connection, which the store's reader refuses to read; the witness counts that as a Will not shown gone. It is the only cause of the refusal: a reader that admits it finds one Will stored, and the same assertion fails."
       },
       "excludes": "Excludes leaving the Will stored in the persistent session after DISCONNECT, even if a later reconnect would clear it before publication.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
+        "by": "independent review, stored-message budget",
+        "at": "d46c8ea0e",
         "witness": "6452389afb657839ebdfd8a7ab2ec5e44bc9451143089569d993b00dc7e1f8ce",
-        "mutant": "c918b8876b4f3866bb769ac9f211e5728dca892dbe0eb9640ae1ab46aa252b3f"
+        "mutant": "b29b5878367c1f309c93c5793d1275c65b79ef6399ab71ca374c97dd21975e0c"
       }
     },
     {
@@ -8536,10 +8538,10 @@
       },
       "excludes": "Excludes retaining the published Will in the persistent 3.1.1 session before resumption or publishing it again after resumption and loss.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
+        "by": "independent review, stored-message budget",
+        "at": "d46c8ea0e",
         "witness": "632736896b4cfdc0f023d6ef4fe6d0f0e848c562392a5e0ada207f46e5af034b",
-        "mutant": "0532a01b8cc84d565045125d522309b94f188575ee077e0309e69f399d81dca7"
+        "mutant": "32a514416f58f6a0d340b575c3dbd174504dcb51b2cb147a6a4c5e66894466ab"
       }
     },
     {

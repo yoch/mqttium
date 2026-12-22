@@ -68,9 +68,14 @@ fn collect(store: &mut impl DurableStore, epoch: RunEpoch) -> usize {
 /// the epoch after it.
 fn filled(path: &Path) -> (VolatileHandle, RunEpoch) {
     let incarnation = mqttiumd_contract::ids::StoreIncarnation::new(7);
-    let mut store =
-        VolatileHandle::open_or_create(path, incarnation, crate::writer::limits(), None, false)
-            .unwrap();
+    let mut store = VolatileHandle::open_or_create(
+        path,
+        incarnation,
+        crate::writer::limits(crate::writer::STORED_BYTES),
+        None,
+        false,
+    )
+    .unwrap();
     let old = RunEpoch::new(1);
     let operation =
         |owner, sequence| OperationId::new(incarnation, old, owner, OperationSeq::new(sequence));

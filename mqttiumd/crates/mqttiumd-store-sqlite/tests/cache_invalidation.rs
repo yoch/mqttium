@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
+use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots, References};
 use mqttiumd_contract::command::{Command, FrozenRecipe, Recipe};
 use mqttiumd_contract::ids::{
     LogicalOwnerId, OperationId, OperationSeq, PayloadSeq, PublicationSeq, SessionId,
@@ -34,7 +34,7 @@ fn fresh_path(name: &str) -> PathBuf {
 fn fresh_world(name: &str) -> (World<SqliteStore>, PathBuf) {
     let path = fresh_path(name);
     let limits = Limits {
-        payload_bytes: PayloadBytes::new(1 << 20),
+        stored_bytes: 1 << 20,
         references: References::new(1024),
         exchange_slots: ExchangeSlots::new(256),
         receipt_slots: ReceiptSlots::new(1024),

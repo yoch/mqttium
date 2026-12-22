@@ -1293,11 +1293,12 @@ impl ValidPublish {
     /// Whether the payload keeps the frame's allocation instead of a copy.
     /// The bytes before the payload (topic, packet identifier, properties)
     /// then live as long as the payload does, in queues and retained
-    /// messages, while every budget counts payload bytes only. The frame
-    /// is shared only when they are at most `SHARED_PREFIX_BYTES` (64) or
-    /// at most a quarter of the payload, so the memory no budget counts is
-    /// at most max(64 bytes, 25 % of the payload) per message; otherwise
-    /// the payload is copied.
+    /// messages, and no budget counts them there: that of the stored messages
+    /// counts the topic and the properties a store keeps. The frame is shared
+    /// only when they are at most `SHARED_PREFIX_BYTES` (64) or at most a
+    /// quarter of the payload, so the memory no budget counts is at most
+    /// max(64 bytes, 25 % of the payload) per message; otherwise the payload
+    /// is copied.
     fn shares_frame(&self, frame_len: usize) -> bool {
         let prefix = self.payload_start;
         let payload = frame_len - prefix;

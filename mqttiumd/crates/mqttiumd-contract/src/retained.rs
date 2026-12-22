@@ -11,7 +11,6 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 pub const MAX_RETAINED_TOPICS: usize = 4_096;
-pub const MAX_RETAINED_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum destinations represented in a per-target RETAIN bitset (ADR 0051).
 pub const MAX_RETAIN_MASK_TARGETS: usize = 1_024;
 /// Historical target count threshold for legacy 16-bit RETAIN masks.
