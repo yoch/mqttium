@@ -305,6 +305,7 @@ pub(super) fn recover(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
 pub(super) fn open(
     conn: &Connection,
     meta: &mut Meta,
+    caches: &mut StoreCaches,
     command: &SessionLifecycle,
 ) -> Guard<CommitFacts> {
     let SessionAction::OpenWillAt {
@@ -356,7 +357,7 @@ pub(super) fn open(
             now: *now,
         },
     };
-    let facts = sessions::stage_owned(conn, meta, &legacy, owner, Some(current))?;
+    let facts = sessions::stage_owned(conn, meta, caches, &legacy, owner, Some(current))?;
     if let (Some(spec), CommitFacts::SessionLifecycle(SessionChange::Opened { session, .. })) =
         (will, facts)
     {

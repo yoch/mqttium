@@ -1174,7 +1174,7 @@ pub(super) fn subscribe(
         }
     }
     // Route update and every replay reference are one rollback-able decision.
-    let mut facts = pubsub::updates(conn, meta, update)?;
+    let mut facts = pubsub::updates(conn, meta, caches, update)?;
     #[cfg(test)]
     REPLAY_PLAN_TOPIC_BYTES.with(|cell| {
         // A plan borrows its topic: plans own no topic bytes.
