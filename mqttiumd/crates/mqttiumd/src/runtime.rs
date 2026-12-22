@@ -40,7 +40,7 @@ use mqttiumd_contract::session::{
 };
 use mqttiumd_contract::step::{StepOutcome, TurnGrant};
 use mqttiumd_core::filter_hash::FilterKey;
-use mqttiumd_core::owner::{Owner, OwnerConfig, TURN_WORK};
+use mqttiumd_core::owner::{InlineClaimOracle as _, Owner, OwnerConfig, TURN_WORK};
 use mqttiumd_store_api::{ReadError, ReadPhase, SessionClockAnchor, SessionClockReading};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -8983,7 +8983,7 @@ impl Runtime<'_> {
                         CommitFacts::RetainedQos0Stored { .. } => {}
                         CommitFacts::SubscriptionsChanged { session, .. } => {
                             facts.ready_work = Some((*session, false));
-                            if self.shards.is_some()
+                            if let Some(shards) = self.shards.as_mut()
                                 && self.session_ids.contains(session)
                                 && self.owner.subscribe_in_flight(*operation)
                             {
@@ -8994,6 +8994,12 @@ impl Runtime<'_> {
                                 // overtake it (MQTT-3.8.4-1). An
                                 // UNSUBACK consumes no notification.
                                 self.pending_suback_notify.insert(*session);
+                                // Its lease is taken back now: the SUBACK
+                                // may wait for a place, and a publication
+                                // claimed meanwhile would pass the
+                                // retained messages the shard has not
+                                // read.
+                                shards.mark_ineligible(*session);
                             }
                         }
                         CommitFacts::WillPublished { .. } => {
