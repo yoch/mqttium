@@ -148,3 +148,23 @@ obligations rather than claiming this model-only lot executed them.
 | `Crash` | Committed retained/replay/receipt facts survive a real process loss. | Separate product/store SIGKILL witnesses; the model assumes atomic storage. |
 | `Recover` | Reconstruct the same current value, frozen work and ownership accounts. | Typed recovery/inventory and same-file restart tests. |
 | `Idle` | No assumed fairness, bounded scheduling or permanent availability. | Every configuration; finite system evidence retains its own scope. |
+| `SubscribeF1` | Paged SUBSCRIBE spills filter 1 to `replay_streams` with `cutoff_rev` and sets `order_by_rev`, stamping `order_rev = 0` inline rows provisionally with `cutoff_rev - 1`. | to be written with the paged replay |
+| `AdmitPreInline` | Caught-up session sends a live inline claim with `ownerOrderRev = 0` without advancing `known_through`. | to be written with the paged replay |
+| `AdmitPreFallback` | Non-inline live fallback committed after an inline claim and before SUBSCRIBE, awaiting `read_work`. | to be written with the paged replay |
+| `LoadWorkPage` | Store `read_work` scans `obligations_by_target_order` up to the active frontier, loading visible obligations with durable `order_rev` and unconditionally replacing provisional `order_rev` on already-loaded rows. | to be written with the paged replay |
+| `SubscribeF2` | Overlapping filter 2 creates a second durable stream in frontier order. | to be written with the paged replay |
+| `SecondSubscribeF1` | Repeated RH=0 SUBSCRIBE restarts `(session, filter)` at the new `cutoff_rev` from the first topic. | to be written with the paged replay |
+| `UnsubscribeF1` | UNSUBSCRIBE deletes `replay_streams(session, filter)` atomically with `routes` (MQTT-3.10.4-2). | to be written with the paged replay |
+| `ReplaceRetained` | Retained replacement writes `stored_rev = R_commit` and deduplicated live delivery. | to be written with the paged replay |
+| `AdmitLive` | Live admission writes `order_rev = R_commit`, waiting behind active stream frontiers. | to be written with the paged replay |
+| `PlanReplayPage` | Owner plans at most one page per session gated on sendable replay copies, retrying a single-copy page after capacity refusal. | to be written with the paged replay |
+| `CommitReplayPage` | Store checks `expected_cutoff_rev` and route, walks bounded trie nodes, allows a single-copy page on a full store when no sendable replay copy is held, and advances `after_topic`. | to be written with the paged replay |
+| `SendNext` | Owner claims (without comparing an uncharged references account) and sends visible sendable obligations ordered by `(order_rev, pub)` while `order_by_rev` is set. | to be written with the paged replay |
+| `WriteReceiptUnderExcess` | Store writes a receipt (0 references, +1 receipt slot) while over budget without comparing the uncharged references account. | to be written with the paged replay |
+| `WriteFenceUnderExcess` | Store writes a fence (0 references, +1 receipt slot) while over budget without comparing the uncharged references account. | to be written with the paged replay |
+| `AdmitLiveQos0` | Live non-retained QoS 0 parks in the session queue only while a stream, in-flight page, or unsent sendable replay copy exists, else sends directly (record 0063). | to be written with the paged replay |
+| `DrainParkedQos0` | Clearing the QoS 0 hold condition marks the outbound lane ready and drains parked live QoS 0 messages even with a copy quarantined by a reboot. | to be written with the paged replay |
+| `AckDelivery` | Finished delivery frees its reference and clears `order_by_rev` only once no stream, in-flight page, or order-bearing unfinished replay copy remains. | to be written with the paged replay |
+| `Disconnect` | Transport loss returns unacknowledged sent copies to queued for resend on reconnect. | to be written with the paged replay |
+| `Reconnect` | Session resumes on a fresh connection without losing durable streams or replay order. | to be written with the paged replay |
+| `Reboot` | Restart in a new monotonic clock domain quarantines expiring copies from the prior boot (record 0033). | to be written with the paged replay |
