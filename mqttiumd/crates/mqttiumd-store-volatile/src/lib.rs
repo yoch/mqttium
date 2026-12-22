@@ -1,5 +1,5 @@
 //! High-throughput indexed in-memory store (`VolatileStore`, ADR 0052) with
-//! optional periodic atomic Schema-16 / Schema-17 SQLite snapshots.
+//! optional periodic atomic Schema-18 / Schema-19 SQLite snapshots.
 //!
 //! Preserves 100% of the `DurableStore` contract (including exact guards,
 //! accounting, receipt retirement, retained replay, message expiry, and Will
@@ -43,7 +43,7 @@ use mqttiumd_contract::outcome::{
     CommitFacts, OpeningOutcome, RejectReason, StoreOutcome, StoreViolation,
 };
 use mqttiumd_contract::packet::{Qos, SharedBytes};
-use mqttiumd_contract::pubsub::{MAX_SUBSCRIPTIONS, NO_ORDER_REV, SubscriptionOptions, WorkCursor};
+use mqttiumd_contract::pubsub::{NO_ORDER_REV, SubscriptionOptions, WorkCursor};
 use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, MAX_COLLECTION_ROWS, MAX_RECEIPT_ORIGINS,
     RECEIPT_CONTROL_RESERVE, RECEIPT_DATA_WINDOW, RECEIPT_WINDOW, ReceiptClass, ReceiptClosure,
@@ -55,7 +55,7 @@ use mqttiumd_contract::session::{
     SessionAction, SessionCancellations, SessionChange, SessionDetachment, SessionEndReason,
     SessionExpiry, SessionGuard, SessionLifecycle,
 };
-use mqttiumd_contract::will::{MAX_WILL_INTENTS, WillIntent, WillPublication, WillState};
+use mqttiumd_contract::will::{WillIntent, WillPublication, WillState};
 use mqttiumd_store_api::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, Durability, DurableState,
     DurableStore, ExpiredDelivery, ExpiryCursor, Held, InboundRecord, InventoryRows, Limits,
@@ -1177,6 +1177,13 @@ impl VolatileStore {
     fn held(&self) -> Held {
         Held {
             sessions: self.sessions.len() as u64,
+            subscriptions: self.total_routes as u64,
+            session_subscriptions: self
+                .routes_by_session
+                .values()
+                .map(BTreeSet::len)
+                .max()
+                .unwrap_or(0) as u64,
             route_targets: self
                 .routes
                 .values()
@@ -1185,6 +1192,12 @@ impl VolatileStore {
                 .unwrap_or(0) as u64,
             accounts: self.accounts,
         }
+    }
+
+    fn subscriptions_of(&self, session: SessionId) -> usize {
+        self.routes_by_session
+            .get(&session)
+            .map_or(0, BTreeSet::len)
     }
 
     /// `left`, what an operation leaves of the accounts, with `costs`.
@@ -2008,11 +2021,6 @@ impl VolatileStore {
             }
             let new = (length > 0 && !expired).then_some(length + own_bytes);
             let existing = self.retained.get(admit.topic.as_slice());
-            if new.is_some() && existing.is_none() && self.retained.len() >= MAX_RETAINED_TOPICS {
-                return Err(CommitErr::Refused(RejectReason::CapacityExceeded(
-                    Resource::References,
-                )));
-            }
             if let Some(old) = existing {
                 let old_pub = self.publications.get(&old.publication).ok_or(failed)?;
                 let old_payload = self.payloads.get(&old_pub.payload).ok_or(failed)?;
@@ -2655,7 +2663,13 @@ impl VolatileStore {
             .total_routes
             .checked_add_signed(delta_total)
             .ok_or(failed)?;
-        if next_total_routes > MAX_SUBSCRIPTIONS {
+        if delta_total > 0
+            && (next_total_routes > self.limits.max_subscriptions
+                || self
+                    .subscriptions_of(session)
+                    .saturating_add_signed(delta_total)
+                    > self.limits.max_subscriptions_per_session)
+        {
             return Err(CommitErr::Refused(RejectReason::CapacityExceeded(
                 Resource::References,
             )));
@@ -3353,14 +3367,8 @@ impl VolatileStore {
                         .map_or(Some(self.accounts), |(_, plan)| {
                             self.accounts.released(plan.holds)
                         });
-                    let charged = self
-                        .charged(left.ok_or(failed)?, Accounts::will(will_content(spec)))
+                    self.charged(left.ok_or(failed)?, Accounts::will(will_content(spec)))
                         .map_err(CommitErr::Refused)?;
-                    if charged.wills > MAX_WILL_INTENTS as u64 {
-                        return Err(CommitErr::Refused(RejectReason::CapacityExceeded(
-                            Resource::PayloadBytes,
-                        )));
-                    }
                 }
                 let _next_rev = self.next_revision()?;
 
@@ -4648,7 +4656,9 @@ impl DurableStore for VolatileStore {
                         return Err(AdminRefused::TableFull);
                     }
                 }
-                if self.total_routes >= MAX_SUBSCRIPTIONS {
+                if self.total_routes >= self.limits.max_subscriptions
+                    || self.subscriptions_of(session) >= self.limits.max_subscriptions_per_session
+                {
                     return Err(AdminRefused::TableFull);
                 }
                 let next_route_rev = self

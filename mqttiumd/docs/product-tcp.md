@@ -8,7 +8,7 @@ anonymous plain TCP listener (`--listen`, 127.0.0.1:1883 by default). The
 optional pinned-certificate listener uses TLS 1.3, explicit client certificate pins,
 ClientID ownership and static topic grants; for setup, see the [secure preview guide](../preview/SECURE.md)
 and [record 0035](decisions/0035-private-mtls-profile.md). It uses SQLite
-schema 17 and a database separate from the schema 16 of the other listeners.
+schema 19 and a database separate from the schema 18 of the other listeners.
 The sections below describe the MQTT behaviour all listeners share.
 Limits are those of the executable today; its readiness event lists the
 effective ones. [Bounds and transport](#bounds-and-transport) sets them beside
@@ -67,7 +67,7 @@ not matching filters. Exactly 1,024 is allowed. One more refuses the complete
 durable admission or explicitly drops the whole volatile occurrence before any
 output. The per-literal route limit, 1,024, and the total subscription limit,
 16,384, remain in force. [ADR 0031](decisions/0031-hierarchical-subscriptions.md) records
-the decision and versioned canonical options; current schema 16 and schema 17 (pinned certificates) refuse older formats
+the decision and versioned canonical options; current schema 18 and schema 19 (pinned certificates) refuse older formats
 without modification or implicit migration.
 
 ## Launch and external clients
@@ -156,9 +156,10 @@ shares `message_bytes`, `retained_bytes` and `will_bytes`. A limit above
 Higher ones never refuse a start. An amount the store holds more of does,
 `mqttiumd_stored_messages_limit` written as a size among them: the start is
 refused with `store_over_limit`, whose record names the `limit`
-(`max_sessions`, `max_route_targets`, `references`, `exchange_slots`,
-`receipt_slots`, `stored_bytes`, `retained_bytes` or `will_bytes`), what the
-store holds (`held`) and what is `allowed`. That is decided before the run
+(`max_sessions`, `max_subscriptions`, `max_subscriptions_per_session`,
+`max_route_targets`, `max_retained_topics`, `max_wills`, `references`,
+`exchange_slots`, `receipt_slots`, `stored_bytes`, `retained_bytes` or
+`will_bytes`), what the store holds (`held`) and what is `allowed`. That is decided before the run
 writes anything: a refused start changes nothing of what the store holds, a log
 whose end is torn or a checkpoint in progress included, and it opens again
 under limits that have room. Only a change of the file that a power cut
@@ -1506,7 +1507,7 @@ is unlimited, zero expires at reception and every positive value including
 The original domain/tick/interval is frozen at TCP frame completion before the
 reader channel, pending CONNECT or core input deferral and copied
 unchanged through retained replay and old owed versions. Tags13..16 preserve
-all historical tags1..12. Current SQLite schema 16/17 refuses older formats before modification.
+all historical tags1..12. Current SQLite schema 18/19 refuses older formats before modification.
 
 Known same-origin time can establish expiry across process restarts. Unknown
 continuity quarantines expiring state, with bounded references and no fresh

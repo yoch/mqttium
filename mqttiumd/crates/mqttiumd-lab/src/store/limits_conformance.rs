@@ -97,7 +97,11 @@ fn tight(limits: Limits, held: &Held) -> Limits {
         exchange_slots: held.accounts.exchange_slots,
         receipt_slots: held.accounts.receipt_slots,
         max_sessions: held.sessions as usize,
+        max_subscriptions: held.subscriptions as usize,
+        max_subscriptions_per_session: held.session_subscriptions as usize,
         max_route_targets: held.route_targets as usize,
+        max_retained_topics: held.accounts.retained as usize,
+        max_wills: held.accounts.wills as usize,
         ..limits
     }
 }
@@ -129,10 +133,42 @@ pub fn a_limit_below_what_is_held_is_refused_by_name<S: DurableStore>(
             },
         ),
         (
+            "max_subscriptions",
+            held.subscriptions,
+            Limits {
+                max_subscriptions: tight.max_subscriptions - 1,
+                ..tight
+            },
+        ),
+        (
+            "max_subscriptions_per_session",
+            held.session_subscriptions,
+            Limits {
+                max_subscriptions_per_session: tight.max_subscriptions_per_session - 1,
+                ..tight
+            },
+        ),
+        (
             "max_route_targets",
             held.route_targets,
             Limits {
                 max_route_targets: tight.max_route_targets - 1,
+                ..tight
+            },
+        ),
+        (
+            "max_retained_topics",
+            held.accounts.retained,
+            Limits {
+                max_retained_topics: tight.max_retained_topics - 1,
+                ..tight
+            },
+        ),
+        (
+            "max_wills",
+            held.accounts.wills,
+            Limits {
+                max_wills: tight.max_wills - 1,
                 ..tight
             },
         ),

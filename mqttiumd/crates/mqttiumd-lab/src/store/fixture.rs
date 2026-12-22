@@ -144,7 +144,11 @@ pub fn plan(fixture: &Value) -> Result<FixturePlan, FixtureError> {
             // data set holds the sessions it sets up, and a route has
             // at most the targets one admission may carry.
             max_sessions: sessions.len(),
+            max_subscriptions: 16_384,
+            max_subscriptions_per_session: 16_384,
             max_route_targets: max_targets_per_admission,
+            max_retained_topics: 4_096,
+            max_wills: 1_024,
         },
         operations_in_flight: size(capacities, "store_operations_in_flight")?,
         result_slots: size(capacities, "result_slots")?,

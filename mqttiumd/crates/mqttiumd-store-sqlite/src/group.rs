@@ -29,7 +29,7 @@ use mqttiumd_contract::outcome::RejectReason;
 use mqttiumd_store_api::{Applied, Durability, DurableStore, UnknownCause};
 
 use crate::{
-    Abort, Halt, Meta, Recognised, SqliteStore, StoreCaches, TxDelta, Txn, halt,
+    Abort, Halt, Meta, Recognised, SqliteStore, StoreCaches, TxDelta, Txn, halt, read_meta,
     recognise_with_meta, rejection_answer, stage_command, stage_rejection, unread, write_meta,
 };
 
@@ -175,7 +175,7 @@ fn member(
             }
             meta
         }
-        None => match caches.writable_meta(conn) {
+        None => match read_meta(conn) {
             Ok(loaded) => cached_meta.insert(loaded),
             Err(fault) => return Ok(unread(&fault)),
         },

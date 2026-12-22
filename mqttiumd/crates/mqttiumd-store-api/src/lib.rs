@@ -407,7 +407,13 @@ pub struct Limits {
     /// Active sessions at a time. Terminal ones are not counted: their
     /// identity is never used again, and they hold nothing.
     pub max_sessions: usize,
+    /// The subscriptions of every session, and of one.
+    pub max_subscriptions: usize,
+    pub max_subscriptions_per_session: usize,
+    /// The subscribers of one filter.
     pub max_route_targets: usize,
+    pub max_retained_topics: usize,
+    pub max_wills: usize,
 }
 
 impl Limits {
@@ -508,10 +514,34 @@ impl RunLimits {
                 last.max_sessions as u64,
             ),
             (
+                "max_subscriptions",
+                held.subscriptions,
+                limits.max_subscriptions as u64,
+                last.max_subscriptions as u64,
+            ),
+            (
+                "max_subscriptions_per_session",
+                held.session_subscriptions,
+                limits.max_subscriptions_per_session as u64,
+                last.max_subscriptions_per_session as u64,
+            ),
+            (
                 "max_route_targets",
                 held.route_targets,
                 limits.max_route_targets as u64,
                 last.max_route_targets as u64,
+            ),
+            (
+                "max_retained_topics",
+                accounts.retained,
+                limits.max_retained_topics as u64,
+                last.max_retained_topics as u64,
+            ),
+            (
+                "max_wills",
+                accounts.wills,
+                limits.max_wills as u64,
+                last.max_wills as u64,
             ),
             (
                 "references",
@@ -560,6 +590,9 @@ pub const STORED_PAYLOAD_BYTES: usize = 268_435_455;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Held {
     pub sessions: u64,
+    pub subscriptions: u64,
+    /// The subscriptions of the session that has the most.
+    pub session_subscriptions: u64,
     /// The subscribers of the filter that has the most.
     pub route_targets: u64,
     pub accounts: Accounts,
@@ -569,8 +602,14 @@ impl Held {
     /// What `state` holds.
     #[must_use]
     pub fn of<P>(state: &DurableState<P>) -> Self {
+        let mut subscriptions = BTreeMap::<SessionId, u64>::new();
+        for target in state.routes.values().flatten() {
+            *subscriptions.entry(target.session).or_default() += 1;
+        }
         Self {
             sessions: state.sessions.len() as u64,
+            subscriptions: subscriptions.values().sum(),
+            session_subscriptions: subscriptions.into_values().max().unwrap_or(0),
             route_targets: state.routes.values().map(Vec::len).max().unwrap_or(0) as u64,
             accounts: state.accounts,
         }
@@ -841,7 +880,9 @@ impl Accounts {
 
     /// These accounts with `more`, or the first resource without room for it
     /// under `limits` (`exceeds`). They are what the operation that charges
-    /// left of `before`. Every store charges with this.
+    /// left of `before`. Every store charges with this. The number of the
+    /// Wills is short as their memory is, and that of the retained messages as
+    /// the references are.
     #[inline]
     pub fn charged(self, more: Self, before: &Self, limits: &Limits) -> Result<Self, Resource> {
         let sum = |held: u64, more: u64, short| held.checked_add(more).ok_or(short);
@@ -876,11 +917,17 @@ impl Accounts {
                 before.retained_share(),
                 charged.retained_share(),
             )
+            || exceeds(limits.max_wills as u64, before.wills, charged.wills)
         {
             Err(bytes)
         } else if charged
             .recipients()
             .over(limits.references.get(), before.recipients())
+            || exceeds(
+                limits.max_retained_topics as u64,
+                before.retained,
+                charged.retained,
+            )
         {
             Err(Resource::References)
         } else if exceeds(
@@ -1740,7 +1787,11 @@ mod tests {
             max_topic_bytes: 1024,
             max_payload_bytes: 1024 * 1024,
             max_sessions: 4096,
+            max_subscriptions: 16_384,
+            max_subscriptions_per_session: 16_384,
             max_route_targets: 1024,
+            max_retained_topics: 4_096,
+            max_wills: 1_024,
         }
     }
 
@@ -1988,6 +2039,8 @@ mod tests {
         let last = limits();
         let held = Held {
             sessions: u64::MAX,
+            subscriptions: 0,
+            session_subscriptions: 0,
             route_targets: 0,
             accounts: Accounts {
                 retained: 1,

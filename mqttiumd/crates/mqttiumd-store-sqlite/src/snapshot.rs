@@ -1,4 +1,4 @@
-//! Atomic Schema-14 / Schema-15 snapshot writer for `DurableState`.
+//! Atomic snapshot writer for `DurableState`, in the schema of the store.
 //!
 //! Writes a complete, self-contained SQLite database image into a sibling
 //! temporary file in `journal_mode = DELETE`, syncs the file descriptor,
@@ -19,9 +19,9 @@ use mqttiumd_store_api::progress::{advance, watched};
 use mqttiumd_store_api::{DurableState, ReadError};
 
 use crate::{
-    FORMAT, Fault, Meta, OpenError, STATEMENT_STEPS, StoragePolicy, WriterLease, cause_code,
-    count_steps, exchange_blob, inbound_phase_code, insert_operation, obligation_phase_code,
-    qos_code, schema, security, session_state_code, sessions, u64_blob, write_meta,
+    Fault, Meta, OpenError, STATEMENT_STEPS, StoragePolicy, WriterLease, cause_code, count_steps,
+    create_meta, exchange_blob, inbound_phase_code, insert_operation, obligation_phase_code,
+    qos_code, schema, security, session_state_code, sessions, u64_blob,
 };
 
 static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -72,8 +72,8 @@ pub fn sync_parent_dir(path: &Path) -> Result<(), OpenError> {
         .map_err(OpenError::WriterLock)
 }
 
-/// Atomically writes `state` as a complete Schema-14 (or Schema-15 when
-/// `policy` is `Some`) SQLite database at `path`.
+/// Atomically writes `state` as a complete SQLite database at `path`, a
+/// secured one when `policy` is `Some`.
 ///
 /// The caller must hold the exclusive `WriterLease` for `path`.
 /// Preserves existing file permissions on `path` and verifies `fsync` of both
@@ -278,15 +278,6 @@ fn write_snapshot_file(
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(schema::CREATE)?;
-    tx.execute(
-        "INSERT INTO meta (one, format, incarnation, last_opened, collected_through, revision,
-             next_session, route_revision, limit_payload_bytes, limit_references,
-             limit_exchange_slots, limit_receipt_slots, max_targets_per_admission,
-             max_topic_bytes, max_payload_bytes, max_sessions, max_route_targets,
-             used_payload_bytes, used_references, used_exchange_slots, used_receipt_slots)
-         VALUES (1, ?1, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2)",
-        params![FORMAT, u64_blob(0).as_slice()],
-    )?;
     let meta = Meta {
         ledger: state.ledger,
         collected_through: state.collected_through,
@@ -300,7 +291,7 @@ fn write_snapshot_file(
         sessions_staged: 0,
         routes_staged: 0,
     };
-    write_meta(&tx, &meta).map_err(fault_to_open)?;
+    create_meta(&tx, &meta).map_err(fault_to_open)?;
 
     if let Some(policy) = policy {
         policy.install(&tx)?;
@@ -677,7 +668,11 @@ mod tests {
             max_topic_bytes: 128,
             max_payload_bytes: 32_768,
             max_sessions: 32,
+            max_subscriptions: 16_384,
+            max_subscriptions_per_session: 16_384,
             max_route_targets: 16,
+            max_retained_topics: 4_096,
+            max_wills: 1_024,
         }
     }
 

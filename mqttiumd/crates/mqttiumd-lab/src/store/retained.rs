@@ -231,12 +231,6 @@ pub(super) fn prepare_mutation(
     new: Option<u64>,
 ) -> Guard<()> {
     validate(state, ReadBudget::complete()).map_err(|_| RejectReason::PreconditionFailed)?;
-    if new.is_some()
-        && !state.retained.contains_key(topic)
-        && state.retained.len() >= MAX_RETAINED_TOPICS
-    {
-        return Err(RejectReason::CapacityExceeded(Resource::References));
-    }
     if let Some(old) = state.retained.get(topic) {
         release(state, topic, old.publication)?;
     }

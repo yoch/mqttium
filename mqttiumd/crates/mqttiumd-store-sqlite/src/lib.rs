@@ -102,12 +102,12 @@ use mqttiumd_contract::will::WillIntent;
 use mqttiumd_store_api::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, Durability, DurableState,
     DurableStore, ExpiryCursor, Held, InboundRecord, InventoryRows, Limits, MAX_CLIENT_ID_BYTES,
-    MessageExpirySweep, ObligationPhase, ObligationRecord, OpenReceipts, OperationRecord,
-    OutboundRecord, OverLimit, PayloadRecord, PayloadSize, PublicationRecord, ReadBudget,
-    ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved, RetainedRecord,
-    RouteTarget, RunLimits, STORED_PAYLOAD_BYTES, STORED_TARGETS, STORED_TOPIC_BYTES,
-    SessionClockAnchor, SessionClockReading, SessionRecord, SessionState, Settled, UnknownCause,
-    WorkPage, exceeds, publication_bytes, will_content,
+    MESSAGE_BYTES, MessageExpirySweep, ObligationPhase, ObligationRecord, OpenReceipts,
+    OperationRecord, OutboundRecord, OverLimit, PayloadRecord, PayloadSize, PublicationRecord,
+    RECIPIENT_BYTES, ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused,
+    Resolved, RetainedRecord, RouteTarget, RunLimits, STORED_PAYLOAD_BYTES, STORED_TARGETS,
+    STORED_TOPIC_BYTES, SessionClockAnchor, SessionClockReading, SessionRecord, SessionState,
+    Settled, UnknownCause, WorkPage, exceeds, publication_bytes, will_content,
 };
 
 use mqttiumd_contract::receipts::{
@@ -116,9 +116,9 @@ use mqttiumd_contract::receipts::{
 };
 
 use codec::{
-    Corrupt, attempt_blob, blob_attempt, blob_exchange, blob_u64, blob_usize, cause_code,
-    code_cause, code_inbound_phase, code_obligation_phase, code_qos, code_session_state,
-    codes_reason, exchange_blob, inbound_phase_code, obligation_phase_code, qos_code, reason_codes,
+    Corrupt, attempt_blob, blob_attempt, blob_exchange, blob_u64, cause_code, code_cause,
+    code_inbound_phase, code_obligation_phase, code_qos, code_session_state, codes_reason,
+    exchange_blob, inbound_phase_code, obligation_phase_code, qos_code, reason_codes,
     session_state_code, u64_blob, usize_blob,
 };
 
@@ -159,8 +159,6 @@ pub(crate) struct StoreCaches {
     /// The stored active sessions and routes, which their limits count.
     pub(crate) sessions: counts::Stored,
     pub(crate) routes: counts::Stored,
-    /// The counts of the accounts the file does not hold, when known.
-    messages: Option<counts::Messages>,
     /// The access policy the retained replay serves under (`None`: allow
     /// everything), installed by `DurableStore::set_access_policy`. Not a
     /// cache of the file: no invalidation clears it.
@@ -195,7 +193,6 @@ impl StoreCaches {
         self.retained = None;
         self.sessions = counts::Stored::default();
         self.routes = counts::Stored::default();
-        self.messages = None;
     }
 
     pub(crate) fn clear_receipt_caches(&mut self) {
@@ -209,22 +206,6 @@ impl StoreCaches {
     fn settle_counts(&mut self, meta: &Meta, committed: bool) {
         self.sessions.settle(meta.sessions_staged, committed);
         self.routes.settle(meta.routes_staged, committed);
-        let left = counts::Messages::of(&meta.accounts);
-        self.messages = (committed || self.messages == Some(left)).then_some(left);
-    }
-
-    /// The metadata a write transaction starts from, its accounts complete:
-    /// the counts the file does not hold are those this connection knows, or
-    /// are counted once more.
-    fn writable_meta(&mut self, conn: &Connection) -> Result<Meta, Fault> {
-        let mut meta = read_meta(conn)?;
-        let messages = match self.messages {
-            Some(messages) => messages,
-            None => *self.messages.insert(counts::Messages::count(conn)?),
-        };
-        messages.complete(&mut meta.accounts);
-        meta.before = meta.accounts;
-        Ok(meta)
     }
 
     pub(crate) fn clear_after_uncertain_commit(&mut self) {
@@ -969,74 +950,90 @@ fn blob(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Vec<u8>> {
     reader::copy_blob(row, index, ReadBudget::SNAPSHOT.max_field_bytes)
 }
 
-/// The row of the metadata. The file does not hold the counts of the messages
-/// and of the Wills (`counts::Messages`): they are 0 in the accounts read
-/// here, and `StoreCaches::writable_meta` gives them to what charges.
+/// The row of the metadata.
 fn read_meta(conn: &Connection) -> Result<Meta, Fault> {
     #[cfg(test)]
     if let Some(error) = transaction_read_tests::take_if_transaction(conn) {
         return Err(Fault::Read(error));
     }
     let mut statement = conn.prepare_cached(
-        "SELECT format, incarnation, last_opened, opened_by, collected_through, revision,
+        "SELECT format, opened_by, incarnation, last_opened, collected_through, revision,
                 next_session, route_revision,
-                limit_payload_bytes, limit_references, limit_exchange_slots,
+                limit_stored_budget, limit_references, limit_exchange_slots,
                 limit_receipt_slots, max_targets_per_admission, max_topic_bytes,
-                max_payload_bytes, max_sessions, max_route_targets,
-                used_payload_bytes, used_references, used_exchange_slots, used_receipt_slots
+                max_payload_bytes, max_sessions, max_subscriptions,
+                max_subscriptions_per_session, max_route_targets, max_retained_topics,
+                max_wills, limit_retained_budget, limit_wills_budget, budget_msg_overhead,
+                budget_extra_recipient,
+                used_payloads, used_payload_bytes, used_publication_bytes, used_references,
+                used_wills, used_will_bytes, used_retained, used_retained_bytes,
+                used_exchange_slots, used_receipt_slots
            FROM meta WHERE one = 1",
     )?;
     let mut rows = statement.query([])?;
     let row = rows.next()?.ok_or(Fault::Corrupt)?;
-    let format = match row.get_ref(0)? {
-        rusqlite::types::ValueRef::Text(bytes) if bytes == FORMAT.as_bytes() => FORMAT,
-        _ => return Err(Fault::Corrupt),
-    };
-    let mut b: [&[u8]; 20] = [&[]; 20];
-    for index in 1..21 {
-        if index == 3 && matches!(row.get_ref(index)?, rusqlite::types::ValueRef::Null) {
-            continue;
-        }
-        b[index - 1] = reader::borrow_blob(row, index, if index == 3 { 24 } else { 8 })?;
-    }
-    if format != FORMAT {
+    if !matches!(row.get_ref(0)?, rusqlite::types::ValueRef::Text(bytes) if bytes == FORMAT.as_bytes())
+    {
         return Err(Fault::Corrupt);
     }
-    let opened_by = if b[2].is_empty() {
-        None
-    } else {
-        Some(blob_attempt(b[2])?)
+    let opened_by = match row.get_ref(1)? {
+        rusqlite::types::ValueRef::Null => None,
+        _ => Some(blob_attempt(reader::borrow_blob(row, 1, 24)?)?),
     };
+    // Each number that follows, in the order of the columns.
+    let mut index = 1;
+    let mut next = || -> Result<u64, Fault> {
+        index += 1;
+        Ok(blob_u64(reader::borrow_blob(row, index, 8)?)?)
+    };
+    let size = |number: u64| usize::try_from(number).map_err(|_| Fault::Corrupt);
     let ledger = EpochLedger::from_durable(
-        StoreIncarnation::new(blob_u64(b[0])?),
-        RunEpoch::new(blob_u64(b[1])?),
+        StoreIncarnation::new(next()?),
+        RunEpoch::new(next()?),
         opened_by,
     )
     .map_err(|_| Fault::Corrupt)?;
+    let collected_through = RunEpoch::new(next()?);
+    let revision = next()?;
+    let next_session = SessionId::new(next()?);
+    let route_revision = Revision::new(next()?);
+    let limits = Limits {
+        stored_bytes: next()?,
+        references: References::new(next()?),
+        exchange_slots: ExchangeSlots::new(next()?),
+        receipt_slots: ReceiptSlots::new(next()?),
+        max_targets_per_admission: size(next()?)?,
+        max_topic_bytes: size(next()?)?,
+        max_payload_bytes: size(next()?)?,
+        max_sessions: size(next()?)?,
+        max_subscriptions: size(next()?)?,
+        max_subscriptions_per_session: size(next()?)?,
+        max_route_targets: size(next()?)?,
+        max_retained_topics: size(next()?)?,
+        max_wills: size(next()?)?,
+    };
+    if budget_rule(&limits) != [next()?, next()?, next()?, next()?] {
+        return Err(Fault::Corrupt);
+    }
     let accounts = Accounts {
-        payload_bytes: PayloadBytes::new(blob_u64(b[16])?),
-        references: References::new(blob_u64(b[17])?),
-        exchange_slots: ExchangeSlots::new(blob_u64(b[18])?),
-        receipt_slots: ReceiptSlots::new(blob_u64(b[19])?),
-        ..Accounts::NONE
+        payloads: next()?,
+        payload_bytes: PayloadBytes::new(next()?),
+        publication_bytes: next()?,
+        references: References::new(next()?),
+        wills: next()?,
+        will_bytes: next()?,
+        retained: next()?,
+        retained_bytes: next()?,
+        exchange_slots: ExchangeSlots::new(next()?),
+        receipt_slots: ReceiptSlots::new(next()?),
     };
     Ok(Meta {
         ledger,
-        collected_through: RunEpoch::new(blob_u64(b[3])?),
-        revision: blob_u64(b[4])?,
-        next_session: SessionId::new(blob_u64(b[5])?),
-        route_revision: Revision::new(blob_u64(b[6])?),
-        limits: Limits {
-            stored_bytes: blob_u64(b[7])?,
-            references: References::new(blob_u64(b[8])?),
-            exchange_slots: ExchangeSlots::new(blob_u64(b[9])?),
-            receipt_slots: ReceiptSlots::new(blob_u64(b[10])?),
-            max_targets_per_admission: blob_usize(b[11])?,
-            max_topic_bytes: blob_usize(b[12])?,
-            max_payload_bytes: blob_usize(b[13])?,
-            max_sessions: blob_usize(b[14])?,
-            max_route_targets: blob_usize(b[15])?,
-        },
+        collected_through,
+        revision,
+        next_session,
+        route_revision,
+        limits,
         accounts,
         before: accounts,
         expiring_staged: 0,
@@ -1045,30 +1042,63 @@ fn read_meta(conn: &Connection) -> Result<Meta, Fault> {
     })
 }
 
-fn write_meta(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
-    let limits = meta.limits;
-    let accounts = meta.accounts;
+/// What decides, with the limits, what the stored messages may take: the share
+/// of the retained ones, that of the Wills, and what a message and each other
+/// recipient take beside its content. The file records it with the limits,
+/// since what it holds was admitted under both.
+fn budget_rule(limits: &Limits) -> [u64; 4] {
+    [
+        limits.retained_bytes(),
+        limits.will_bytes(),
+        MESSAGE_BYTES,
+        RECIPIENT_BYTES,
+    ]
+}
+
+/// Writes the row of the metadata of a new file.
+fn create_meta(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
+    conn.execute(
+        "INSERT INTO meta (one, format, incarnation, last_opened, collected_through, revision,
+             next_session, route_revision, limit_stored_budget, limit_retained_budget,
+             limit_wills_budget, limit_references, limit_exchange_slots, limit_receipt_slots,
+             max_targets_per_admission, max_topic_bytes, max_payload_bytes, max_sessions,
+             max_subscriptions, max_subscriptions_per_session, max_route_targets,
+             max_retained_topics, max_wills, budget_msg_overhead, budget_extra_recipient,
+             used_payload_bytes, used_payloads, used_publication_bytes, used_references,
+             used_exchange_slots, used_receipt_slots, used_wills, used_will_bytes,
+             used_retained, used_retained_bytes)
+         VALUES (1, ?1, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2,
+             ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2)",
+        params![FORMAT, u64_blob(0).as_slice()],
+    )?;
+    write_run(conn, meta)?;
+    write_meta(conn, meta)
+}
+
+/// Writes what only the opening of an epoch changes: the ledger, and the
+/// limits of the run.
+fn write_run(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
+    let limits = &meta.limits;
     let opened_by = meta.ledger.opened_by().map(attempt_blob);
+    let [retained, wills, message, recipient] = budget_rule(limits);
     let changed = conn
         .prepare_cached(
             "UPDATE meta SET incarnation = ?1, last_opened = ?2, opened_by = ?3,
-                collected_through = ?4, revision = ?5, next_session = ?6, route_revision = ?7,
-                limit_payload_bytes = ?8, limit_references = ?9, limit_exchange_slots = ?10,
-                limit_receipt_slots = ?11, max_targets_per_admission = ?12,
-                max_topic_bytes = ?13, max_payload_bytes = ?14, max_sessions = ?15,
-                max_route_targets = ?16, used_payload_bytes = ?17, used_references = ?18,
-                used_exchange_slots = ?19, used_receipt_slots = ?20
+                limit_stored_budget = ?4, limit_retained_budget = ?5, limit_wills_budget = ?6,
+                limit_references = ?7, limit_exchange_slots = ?8, limit_receipt_slots = ?9,
+                max_targets_per_admission = ?10, max_topic_bytes = ?11, max_payload_bytes = ?12,
+                max_sessions = ?13, max_subscriptions = ?14, max_subscriptions_per_session = ?15,
+                max_route_targets = ?16, max_retained_topics = ?17, max_wills = ?18,
+                budget_msg_overhead = ?19, budget_extra_recipient = ?20
           WHERE one = 1",
         )?
         .execute(params![
             u64_blob(meta.ledger.incarnation().get()),
             u64_blob(meta.ledger.last_opened().get()),
             opened_by.as_ref().map(<[u8; 24]>::as_slice),
-            u64_blob(meta.collected_through.get()),
-            u64_blob(meta.revision),
-            u64_blob(meta.next_session.get()),
-            u64_blob(meta.route_revision.get()),
             u64_blob(limits.stored_bytes),
+            u64_blob(retained),
+            u64_blob(wills),
             u64_blob(limits.references.get()),
             u64_blob(limits.exchange_slots.get()),
             u64_blob(limits.receipt_slots.get()),
@@ -1076,9 +1106,46 @@ fn write_meta(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
             usize_blob(limits.max_topic_bytes)?,
             usize_blob(limits.max_payload_bytes)?,
             usize_blob(limits.max_sessions)?,
+            usize_blob(limits.max_subscriptions)?,
+            usize_blob(limits.max_subscriptions_per_session)?,
             usize_blob(limits.max_route_targets)?,
+            usize_blob(limits.max_retained_topics)?,
+            usize_blob(limits.max_wills)?,
+            u64_blob(message),
+            u64_blob(recipient),
+        ])?;
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(Fault::Corrupt)
+    }
+}
+
+/// Writes what every commit may change.
+fn write_meta(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
+    let accounts = &meta.accounts;
+    let changed = conn
+        .prepare_cached(
+            "UPDATE meta SET collected_through = ?1, revision = ?2, next_session = ?3,
+                route_revision = ?4, used_payloads = ?5, used_payload_bytes = ?6,
+                used_publication_bytes = ?7, used_references = ?8, used_wills = ?9,
+                used_will_bytes = ?10, used_retained = ?11, used_retained_bytes = ?12,
+                used_exchange_slots = ?13, used_receipt_slots = ?14
+          WHERE one = 1",
+        )?
+        .execute(params![
+            u64_blob(meta.collected_through.get()),
+            u64_blob(meta.revision),
+            u64_blob(meta.next_session.get()),
+            u64_blob(meta.route_revision.get()),
+            u64_blob(accounts.payloads),
             u64_blob(accounts.payload_bytes.get()),
+            u64_blob(accounts.publication_bytes),
             u64_blob(accounts.references.get()),
+            u64_blob(accounts.wills),
+            u64_blob(accounts.will_bytes),
+            u64_blob(accounts.retained),
+            u64_blob(accounts.retained_bytes),
             u64_blob(accounts.exchange_slots.get()),
             u64_blob(accounts.receipt_slots.get()),
         ])?;
@@ -2207,8 +2274,10 @@ fn stage_admin(
                 return admin_refused(AdminRefused::DuplicateTarget);
             }
             if targets.len() >= meta.limits.max_route_targets
-                || count_within(conn, "routes", mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS)?
-                    >= mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS
+                || count_within(conn, "routes", meta.limits.max_subscriptions)?
+                    >= meta.limits.max_subscriptions
+                || counts::session_routes(conn, &meta.limits, session)?
+                    >= meta.limits.max_subscriptions_per_session
             {
                 return admin_refused(AdminRefused::TableFull);
             }
@@ -3441,16 +3510,7 @@ impl SqliteStore {
         };
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(schema::CREATE)?;
-        tx.execute(
-            "INSERT INTO meta (one, format, incarnation, last_opened, collected_through, revision,
-                 next_session, route_revision, limit_payload_bytes, limit_references,
-                 limit_exchange_slots, limit_receipt_slots, max_targets_per_admission,
-                 max_topic_bytes, max_payload_bytes, max_sessions, max_route_targets,
-                 used_payload_bytes, used_references, used_exchange_slots, used_receipt_slots)
-             VALUES (1, ?1, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2)",
-            params![FORMAT, u64_blob(0).as_slice()],
-        )?;
-        write_meta(&tx, &meta).map_err(|_| OpenError::Corrupt)?;
+        create_meta(&tx, &meta).map_err(|_| OpenError::Corrupt)?;
         if let Some(policy) = policy {
             policy.install(&tx)?;
         }
@@ -3869,7 +3929,7 @@ impl SqliteStore {
                 })?;
             let mut meta = caches
                 .sync(&tx)
-                .and_then(|()| caches.writable_meta(&tx))
+                .and_then(|()| read_meta(&tx))
                 .map_err(|fault| Halt::Read(fault.read_error()))?;
             let value = match prepare(&tx, &mut meta) {
                 Ok(value) => value,
@@ -3961,7 +4021,7 @@ impl SqliteStore {
                 .map_err(|_| Halt::Unwritten(UnknownCause::Begin))?;
             let mut meta = caches
                 .sync(&tx)
-                .and_then(|()| caches.writable_meta(&tx))
+                .and_then(|()| read_meta(&tx))
                 .map_err(|fault| Halt::Read(fault.read_error()))?;
             let value = match prepare(&tx, &mut meta, caches, &mut delta) {
                 Ok(value) => value,
@@ -4386,7 +4446,7 @@ impl SqliteStore {
     /// The bounds of an inventory, and the soundness of the claims and of
     /// the expiries of the stored state: checked before any of its pages.
     fn check_inventory_bounds(&self, conn: &Connection, meta: &Meta) -> Result<(), Fault> {
-        self.learn_messages(conn, check_row_counts(conn, meta)?)?;
+        check_row_counts(conn, meta)?;
         let orphan: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM outbound c \
              LEFT JOIN obligations o ON o.publication=c.publication AND o.idx=c.idx \
@@ -4399,17 +4459,6 @@ impl SqliteStore {
         }
         let publications = InventoryRows::FORMAT.publications();
         message_expiry::validate(conn, publications, None)?;
-        Ok(())
-    }
-
-    /// The counts of the state `conn` reads, for the first transaction that
-    /// charges: the opening of a store counts them once, with its rows. Those
-    /// that the transactions since then moved are the same.
-    fn learn_messages(&self, conn: &Connection, messages: counts::Messages) -> Result<(), Fault> {
-        let mut caches = self.caches.borrow_mut();
-        caches.sync(conn)?;
-        debug_assert_eq!(caches.messages.unwrap_or(messages), messages);
-        caches.messages = Some(messages);
         Ok(())
     }
 
@@ -4502,17 +4551,16 @@ impl SqliteStore {
         // own connection: a state read in several snapshots is a trap.
         let read = self.conn.unchecked_transaction()?;
         let state = read_snapshot(&read, budget)?;
-        self.learn_messages(&read, counts::Messages::of(&state.accounts))?;
         read.commit()?;
         Ok(state)
     }
 }
 
 /// Counts every table before any row of it is read into memory: one that
-/// holds more rows than the format allows is refused. The messages and the
-/// Wills are weighed too, by the lengths their rows give: payloads that are
-/// not those the file counted are a damage.
-fn check_row_counts(conn: &Connection, meta: &Meta) -> Result<counts::Messages, Fault> {
+/// holds more rows than the format allows is refused. The messages, the
+/// retained ones and the Wills are weighed too, by the lengths their rows give:
+/// a file that counted others is damaged.
+fn check_row_counts(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
     let bounds = InventoryRows::FORMAT;
     count_within(conn, "routes", bounds.routes)?;
     count_within(conn, "sessions", bounds.sessions)?;
@@ -4539,20 +4587,23 @@ fn check_row_counts(conn: &Connection, meta: &Meta) -> Result<counts::Messages, 
     if payloads > bounds.obligations as u64 {
         return Err(Fault::Read(ReadError::LimitExceeded));
     }
-    if u64::try_from(bytes) != Ok(meta.accounts.payload_bytes.get()) {
-        return Err(Fault::Corrupt);
-    }
     let (wills, will_bytes) = counts::wills(conn)?;
     let (retained, retained_bytes) = counts::retained(conn)?;
-    Ok(counts::Messages::of(&Accounts {
+    let counted = Accounts {
         payloads,
+        payload_bytes: PayloadBytes::new(u64::try_from(bytes).map_err(|_| Fault::Corrupt)?),
         publication_bytes,
         wills,
         will_bytes,
         retained,
         retained_bytes,
         ..meta.accounts
-    }))
+    };
+    if counted == meta.accounts {
+        Ok(())
+    } else {
+        Err(Fault::Corrupt)
+    }
 }
 
 /// What a read of the whole state takes of each payload.
@@ -4598,8 +4649,8 @@ fn read_snapshot<P: ReadPayload>(
     budget: ReadBudget,
 ) -> Result<DurableState<P>, Fault> {
     {
-        let mut meta = read_meta(conn)?;
-        check_row_counts(conn, &meta)?.complete(&mut meta.accounts);
+        let meta = read_meta(conn)?;
+        check_row_counts(conn, &meta)?;
         reader::snapshot::<P>(conn, &meta, budget)?;
         let publications = InventoryRows::FORMAT.publications();
         message_expiry::validate(conn, publications, None)?;
@@ -5135,6 +5186,7 @@ impl DurableStore for SqliteStore {
                 meta.ledger = ledger;
                 // They admit what the file holds (`open_under`).
                 meta.limits = next_limits.unwrap_or(meta.limits);
+                write_run(conn, meta)?;
                 will::recover(conn, meta)?;
                 sessions::expire(conn, meta)?;
                 Ok::<(), Abort<()>>(())
@@ -5340,7 +5392,11 @@ mod writer_lease_tests {
                 max_topic_bytes: 256,
                 max_payload_bytes: 1024,
                 max_sessions: 8,
+                max_subscriptions: 16_384,
+                max_subscriptions_per_session: 16_384,
                 max_route_targets: 4,
+                max_retained_topics: 4_096,
+                max_wills: 1_024,
             },
         )
         .expect("healthy store");
@@ -5458,7 +5514,11 @@ mod transaction_read_tests {
                 max_topic_bytes: 256,
                 max_payload_bytes: 1024,
                 max_sessions: 8,
+                max_subscriptions: 16_384,
+                max_subscriptions_per_session: 16_384,
                 max_route_targets: 4,
+                max_retained_topics: 4_096,
+                max_wills: 1_024,
             },
         )
         .expect("healthy store");
@@ -6980,6 +7040,7 @@ mod recovery_scan_tests {
                  CAST((SELECT incarnation FROM meta) || (SELECT last_opened FROM meta)
                  || unhex('0000000000000004') || unhex(printf('%016x', i)) AS BLOB),
                  zeroblob(8), 1, 0, zeroblob(32), x'61' FROM n WHERE i <= 1500;
+        UPDATE meta SET used_publication_bytes = unhex(printf('%016x', 1500));
         INSERT INTO obligations(publication,idx,target,target_revision,qos,cause,phase)
           SELECT p.id, k.i - 1, unhex(printf('%016x', 1000 + ((2 * n.i + k.i) % 3000) + 1)),
                  (SELECT revision FROM sessions WHERE client_id = CAST('p1-b' AS BLOB)), 1, 1, 1

@@ -38,8 +38,7 @@ use mqttiumd_contract::outcome::{
 };
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::pubsub::{
-    DeliveryClaim, MAX_SUBSCRIPTIONS, NO_ORDER_REV, SubscriptionOptions, WORK_PAGE_LIMIT,
-    WorkCursor, WorkItem,
+    DeliveryClaim, NO_ORDER_REV, SubscriptionOptions, WORK_PAGE_LIMIT, WorkCursor, WorkItem,
 };
 use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, MAX_COLLECTION_ROWS, MAX_RECEIPT_ORIGINS,
@@ -800,6 +799,13 @@ pub(super) fn owner_mismatch(state: &DurableState, client_id: &[u8], owner: Opti
     })
 }
 
+/// All the subscriptions, and those of `session`.
+fn subscriptions(state: &DurableState, session: SessionId) -> (usize, usize) {
+    let targets = || state.routes.values().flatten();
+    let own = targets().filter(|target| target.session == session);
+    (targets().count(), own.count())
+}
+
 impl Staging for DurableState {
     fn established(&self, operation: OperationId) -> Established {
         if operation.incarnation() != self.ledger.incarnation() {
@@ -1192,6 +1198,7 @@ impl Staging for DurableState {
         if route_revision != self.route_revision {
             return Err(failed);
         }
+        let before = subscriptions(self, session);
         for (topic, granted, options) in changes {
             if (granted.is_some() && topic.len() > self.limits.max_topic_bytes)
                 || !mqttiumd_contract::topic::valid_filter(topic.as_slice())
@@ -1224,12 +1231,11 @@ impl Staging for DurableState {
                 }
             }
         }
-        let total = self
-            .routes
-            .values()
-            .try_fold(0usize, |n, t| n.checked_add(t.len()))
-            .ok_or(failed)?;
-        if total > MAX_SUBSCRIPTIONS {
+        let after = subscriptions(self, session);
+        if after.0 > before.0
+            && (after.0 > self.limits.max_subscriptions
+                || after.1 > self.limits.max_subscriptions_per_session)
+        {
             return Err(RejectReason::CapacityExceeded(Resource::References));
         }
         self.route_revision = self.route_revision.checked_next().map_err(|_| failed)?;
@@ -1554,12 +1560,15 @@ impl Staging for DurableState {
                     Some(record) if record.state == SessionState::Active => {}
                     _ => return Err(AdminRefused::UnknownSession),
                 }
-                let total: usize = self.routes.values().map(Vec::len).sum();
+                let (total, own) = subscriptions(self, session);
                 let targets = self.routes.entry(topic).or_default();
                 if targets.iter().any(|target| target.session == session) {
                     return Err(AdminRefused::DuplicateTarget);
                 }
-                if targets.len() >= self.limits.max_route_targets || total >= MAX_SUBSCRIPTIONS {
+                if targets.len() >= self.limits.max_route_targets
+                    || total >= self.limits.max_subscriptions
+                    || own >= self.limits.max_subscriptions_per_session
+                {
                     return Err(AdminRefused::TableFull);
                 }
                 targets.push(RouteTarget {

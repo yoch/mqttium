@@ -1,5 +1,5 @@
 //! Session ownership, the Will QoS, `PolicyRevoked`, the retained producer's
-//! owner and the policy purge (schema 16), on the SQLite store and the oracle;
+//! owner and the policy purge, on the SQLite store and the oracle;
 //! and what a reopened SQLite file gives back.
 use mqttiumd_contract::ids::StoreIncarnation;
 use mqttiumd_contract::packet::Qos;
@@ -135,13 +135,13 @@ fn will_qos_and_owners_survive_a_reopen() {
     assert!(owners.contains(&(b"w2".to_vec(), Some(b"alice".to_vec()))));
 }
 
-/// A schema-14 (plain) or schema-15 (pinned-certificate) file is refused by
-/// both open paths with its version, before anything is written.
+/// A file of an earlier schema, plain or with pinned certificates, is refused
+/// with its version, before anything is written.
 #[test]
 fn a_schema_before_the_session_owner_is_refused() {
-    assert_eq!((SCHEMA_VERSION, SECURE_SCHEMA_VERSION), (16, 17));
+    assert_eq!((SCHEMA_VERSION, SECURE_SCHEMA_VERSION), (18, 19));
     let directory = Directory::new();
-    for version in [14, 15] {
+    for version in [14, 15, 16, 17] {
         let path = directory.database();
         drop(SqliteStore::create(&path, StoreIncarnation::new(1), fixture_limits()).unwrap());
         {

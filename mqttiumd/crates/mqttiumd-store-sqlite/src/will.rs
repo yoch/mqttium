@@ -336,9 +336,6 @@ pub(super) fn open(
     {
         // The deliveries of the session this one replaces have left.
         charge(meta, Accounts::will(will_content(spec)))?;
-        if meta.accounts.wills > MAX_WILL_INTENTS as u64 {
-            return refused(RejectReason::CapacityExceeded(Resource::PayloadBytes));
-        }
         conn.prepare_cached(
             "INSERT INTO wills(id,session,state,retain,qos,owner,client_id,topic,payload) \
              VALUES(?1,?2,1,?3,?4,?5,?6,?7,?8)",

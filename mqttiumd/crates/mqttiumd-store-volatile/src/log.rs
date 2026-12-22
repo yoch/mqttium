@@ -1,6 +1,6 @@
 //! Log-first durable store (`LogStore`): CRC-32C-framed append-only decision
 //! journal (`.mlog`) paired with an indexed in-memory [`VolatileStore`] and
-//! atomic Schema-16 / Schema-17 SQLite checkpoints.
+//! atomic Schema-18 / Schema-19 SQLite checkpoints.
 //!
 //! # Architecture
 //! Every durable mutation in `mqttiumd` is already a deterministic, canonical
@@ -16,7 +16,7 @@
 //!    only after `sync_data()` succeeds. On any write/sync failure (or
 //!    `Durability::Failing`), `.mlog` is truncated back to its prior offset
 //!    and RAM remains untouched.
-//! 4. Periodically compacts `.mlog` into an atomic Schema-16 / Schema-17 SQLite
+//! 4. Periodically compacts `.mlog` into an atomic Schema-18 / Schema-19 SQLite
 //!    checkpoint at `<path>`, rotating `<path>.mlog` with `base_revision = R`
 //!    and `fsync`ing the parent directory.
 //!
@@ -1982,7 +1982,7 @@ impl LogStore {
         &self.store
     }
 
-    /// Checkpoints the full state into the Schema-16 / Schema-17 SQLite
+    /// Checkpoints the full state into the Schema-18 / Schema-19 SQLite
     /// database at `<path>` and leaves `<path>.mlog` an empty log rooted at
     /// its revision: completes a rotation in progress, then rotates again if
     /// anything was committed since its base.

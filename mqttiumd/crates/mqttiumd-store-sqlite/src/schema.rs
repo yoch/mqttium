@@ -1,11 +1,11 @@
-//! The schema of version 16. Every table is `STRICT`; identities and 64-bit
+//! The schema of version 18. Every table is `STRICT`; identities and 64-bit
 //! values are 8-byte big-endian BLOBs (32 bytes for an operation-scoped
 //! identity, 16 for an exchange, 24 for an opening attempt); large BLOBs
 //! come last in their row.
 
 /// `PRAGMA user_version` of the schema below. Any other version is
 /// refused before anything is written.
-pub const SCHEMA_VERSION: i64 = 16;
+pub const SCHEMA_VERSION: i64 = 18;
 
 /// The format named in `meta`.
 pub const FORMAT: &str = "mqttiumd-store-sqlite";
@@ -21,7 +21,9 @@ CREATE TABLE meta (
     revision BLOB NOT NULL CHECK (length(revision) = 8),
     next_session BLOB NOT NULL CHECK (length(next_session) = 8),
     route_revision BLOB NOT NULL CHECK (length(route_revision) = 8),
-    limit_payload_bytes BLOB NOT NULL CHECK (length(limit_payload_bytes) = 8),
+    limit_stored_budget BLOB NOT NULL CHECK (length(limit_stored_budget) = 8),
+    limit_retained_budget BLOB NOT NULL CHECK (length(limit_retained_budget) = 8),
+    limit_wills_budget BLOB NOT NULL CHECK (length(limit_wills_budget) = 8),
     limit_references BLOB NOT NULL CHECK (length(limit_references) = 8),
     limit_exchange_slots BLOB NOT NULL CHECK (length(limit_exchange_slots) = 8),
     limit_receipt_slots BLOB NOT NULL CHECK (length(limit_receipt_slots) = 8),
@@ -29,11 +31,24 @@ CREATE TABLE meta (
     max_topic_bytes BLOB NOT NULL CHECK (length(max_topic_bytes) = 8),
     max_payload_bytes BLOB NOT NULL CHECK (length(max_payload_bytes) = 8),
     max_sessions BLOB NOT NULL CHECK (length(max_sessions) = 8),
+    max_subscriptions BLOB NOT NULL CHECK (length(max_subscriptions) = 8),
+    max_subscriptions_per_session BLOB NOT NULL
+        CHECK (length(max_subscriptions_per_session) = 8),
     max_route_targets BLOB NOT NULL CHECK (length(max_route_targets) = 8),
+    max_retained_topics BLOB NOT NULL CHECK (length(max_retained_topics) = 8),
+    max_wills BLOB NOT NULL CHECK (length(max_wills) = 8),
+    budget_msg_overhead BLOB NOT NULL CHECK (length(budget_msg_overhead) = 8),
+    budget_extra_recipient BLOB NOT NULL CHECK (length(budget_extra_recipient) = 8),
     used_payload_bytes BLOB NOT NULL CHECK (length(used_payload_bytes) = 8),
+    used_payloads BLOB NOT NULL CHECK (length(used_payloads) = 8),
+    used_publication_bytes BLOB NOT NULL CHECK (length(used_publication_bytes) = 8),
     used_references BLOB NOT NULL CHECK (length(used_references) = 8),
     used_exchange_slots BLOB NOT NULL CHECK (length(used_exchange_slots) = 8),
-    used_receipt_slots BLOB NOT NULL CHECK (length(used_receipt_slots) = 8)
+    used_receipt_slots BLOB NOT NULL CHECK (length(used_receipt_slots) = 8),
+    used_wills BLOB NOT NULL CHECK (length(used_wills) = 8),
+    used_will_bytes BLOB NOT NULL CHECK (length(used_will_bytes) = 8),
+    used_retained BLOB NOT NULL CHECK (length(used_retained) = 8),
+    used_retained_bytes BLOB NOT NULL CHECK (length(used_retained_bytes) = 8)
 ) STRICT;
 
 CREATE TABLE sessions (
@@ -75,6 +90,8 @@ CREATE TABLE routes (
     options INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (topic, position)
 ) STRICT, WITHOUT ROWID;
+
+CREATE INDEX routes_by_session ON routes (session);
 
 CREATE TABLE operations (
     id BLOB PRIMARY KEY CHECK (length(id) = 32),

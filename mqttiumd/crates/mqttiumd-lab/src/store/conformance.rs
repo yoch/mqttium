@@ -60,7 +60,11 @@ pub fn fixture_limits() -> Limits {
         max_topic_bytes: 256,
         max_payload_bytes: 1024,
         max_sessions: 8,
+        max_subscriptions: 16_384,
+        max_subscriptions_per_session: 16_384,
         max_route_targets: 4,
+        max_retained_topics: 4_096,
+        max_wills: 1_024,
     }
 }
 
@@ -4097,7 +4101,11 @@ pub fn a_maximum_product_subscription_prefix_fits_the_collection_budget<S: Durab
         max_topic_bytes: 1024,
         max_payload_bytes: 32768,
         max_sessions: 128,
+        max_subscriptions: 16_384,
+        max_subscriptions_per_session: 16_384,
         max_route_targets: 16,
+        max_retained_topics: 4_096,
+        max_wills: 1_024,
     };
     let mut world = World::with_limits(make, limits);
     let empty = ReceiptClosure::empty(ReceiptOrigin::of(operation_id(world.epoch, 1)));

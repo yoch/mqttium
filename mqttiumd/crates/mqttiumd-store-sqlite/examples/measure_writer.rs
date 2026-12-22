@@ -116,7 +116,11 @@ fn limits(options: &Options) -> Limits {
         max_topic_bytes: 256,
         max_payload_bytes: options.payload.max(1),
         max_sessions: options.fanout + 1,
+        max_subscriptions: 16_384,
+        max_subscriptions_per_session: 16_384,
         max_route_targets: options.fanout.max(1),
+        max_retained_topics: 4_096,
+        max_wills: 1_024,
     }
 }
 

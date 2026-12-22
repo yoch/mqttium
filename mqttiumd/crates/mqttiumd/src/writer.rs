@@ -732,7 +732,11 @@ pub const fn limits(stored_bytes: u64) -> Limits {
         max_topic_bytes: MAX_TOPIC,
         max_payload_bytes: MAX_PAYLOAD,
         max_sessions: SESSIONS,
+        max_subscriptions: mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS,
+        max_subscriptions_per_session: mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS,
         max_route_targets: 1_024,
+        max_retained_topics: mqttiumd_contract::retained::MAX_RETAINED_TOPICS,
+        max_wills: mqttiumd_contract::will::MAX_WILL_INTENTS,
     }
 }
 /// The kind of a command, as the event records name it: a finite set.

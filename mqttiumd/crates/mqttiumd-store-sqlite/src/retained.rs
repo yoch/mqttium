@@ -830,9 +830,6 @@ pub(super) fn prepare_mutation(
 ) -> Guard<()> {
     let base = ensure_loaded(conn, caches)?;
     let old = current_entry(base, group_delta, member_delta, topic).cloned();
-    if new.is_some() && old.is_none() && meta.accounts.retained >= MAX_RETAINED_TOPICS as u64 {
-        return refused(RejectReason::CapacityExceeded(Resource::References));
-    }
     if let Some(old) = &old {
         release_content(meta, old.content())?;
     }

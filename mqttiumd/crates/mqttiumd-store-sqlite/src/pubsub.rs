@@ -5,9 +5,7 @@ use mqttiumd_contract::command::{
 };
 use mqttiumd_contract::ids::OutboundPacketId;
 use mqttiumd_contract::message_expiry::{ExpireDelivery, MarkDeliveryStarted};
-use mqttiumd_contract::pubsub::{
-    DeliveryClaim, MAX_SUBSCRIPTIONS, SubscriptionOptions, WORK_PAGE_LIMIT, WorkItem,
-};
+use mqttiumd_contract::pubsub::{DeliveryClaim, SubscriptionOptions, WORK_PAGE_LIMIT, WorkItem};
 
 /// Validate discriminants before a route can be selected or copied.
 pub(super) fn route_options(value: i64) -> Result<SubscriptionOptions, Fault> {
@@ -79,6 +77,7 @@ fn route_updates<'a>(
     if meta.route_revision != route_revision {
         return refused(failed);
     }
+    let staged = meta.routes_staged;
     for (topic, granted, options) in changes {
         if (granted.is_some() && topic.len() > meta.limits.max_topic_bytes)
             || !mqttiumd_contract::topic::valid_filter(topic.as_slice())
@@ -155,9 +154,14 @@ fn route_updates<'a>(
             meta.routes_staged -= i64::try_from(removed).map_err(|_| Abort::Fault)?;
         }
     }
-    let total = routes.rows(conn, counts::ROUTES, MAX_SUBSCRIPTIONS, meta.routes_staged)?;
-    if total > MAX_SUBSCRIPTIONS {
-        return refused(RejectReason::CapacityExceeded(Resource::References));
+    if meta.routes_staged > staged {
+        let most = meta.limits.max_subscriptions;
+        if routes.rows(conn, counts::ROUTES, most, meta.routes_staged)? > most
+            || counts::session_routes(conn, &meta.limits, session)?
+                > meta.limits.max_subscriptions_per_session
+        {
+            return refused(RejectReason::CapacityExceeded(Resource::References));
+        }
     }
     meta.route_revision = meta
         .route_revision
