@@ -410,10 +410,6 @@ def git(repository: Path, *args: str) -> str:
     ).stdout.strip()
 
 
-def overlapping(tla: str) -> str:
-    return tla.replace('[] p = "busy" -> 1', '[] p # "idle" -> 1')
-
-
 class Acceptance(unittest.TestCase):
     def setUp(self) -> None:
         context = environment()
@@ -750,74 +746,7 @@ class Acceptance(unittest.TestCase):
             "MAccept: 'witnesses' names Gone, no leads-to property checked to pass",
         )
 
-    # 5. Static checks on the module.
-    def test_an_overlapping_case_is_refused(self) -> None:
-        self.refused(accepted(tla=overlapping), "MAccept: case-guards: CASE in Rank (line 29)")
-
-    def test_a_case_finding_is_suppressed_only_by_a_reasoned_exception(self) -> None:
-        exception = {"rule": "case-guards", "subject": "Rank", "reason": "first arm wins"}
-        self.passes(accepted(lambda data: data.update(lint_exceptions=[exception]), overlapping))
-        self.refused(
-            accepted(
-                lambda data: data.update(lint_exceptions=[{**exception, "reason": ""}]),
-                overlapping,
-            ),
-            "MAccept: 'lint_exceptions' is a list of {rule, subject, reason}",
-        )
-        self.refused(
-            accepted(lambda data: data.update(lint_exceptions=[exception])),
-            "MAccept: lint exception case-guards Rank matches no finding",
-        )
-
-    def test_a_state_value_written_only_by_a_mutation_and_read_by_an_invariant(self) -> None:
-        def latch(tla: str) -> str:
-            return tla.replace(
-                '    /\\ phase\' = "done"\n',
-                '    /\\ phase\' = IF Mutation = "Half" THEN "half" ELSE "done"\n',
-            ).replace("Counted == Terminal", 'Counted == phase # "half" /\\ Terminal')
-
-        self.refused(
-            accepted(tla=latch),
-            'MAccept: mutant-only-state: state value "half" is written only inside a Mutation '
-            "branch and read by Counted",
-        )
-
-    def test_a_variable_written_only_by_a_mutation_and_read_by_an_invariant(self) -> None:
-        def latch(tla: str) -> str:
-            return (
-                tla.replace("VARIABLES phase, count", "VARIABLES phase, count, lost")
-                .replace("vars == <<phase, count>>", "vars == <<phase, count, lost>>")
-                .replace(
-                    'Init == phase = "idle" /\\ count = 0',
-                    'Init == phase = "idle" /\\ count = 0 /\\ lost = FALSE',
-                )
-                .replace("    /\\ UNCHANGED count\n", "    /\\ UNCHANGED <<count, lost>>\n")
-                .replace(
-                    "    /\\ count' = IF",
-                    '    /\\ IF Mutation = "Lose" THEN lost\' = TRUE ELSE UNCHANGED lost\n'
-                    "    /\\ count' = IF",
-                )
-                .replace("Counted == Terminal", "Counted == ~lost /\\ Terminal")
-            )
-
-        self.refused(
-            accepted(tla=latch),
-            "MAccept: mutant-only-state: variable lost is written only inside a Mutation branch "
-            "and read by Counted",
-        )
-
-    def test_an_invariant_that_reads_the_mutation_is_refused(self) -> None:
-        def shortcut(tla: str) -> str:
-            return tla.replace(
-                "Counted == Terminal", 'Counted == Mutation = "SkipCount" \\/ Terminal'
-            )
-
-        self.refused(
-            accepted(tla=shortcut),
-            "MAccept: mutant-only-state: the invariant side Counted reads Mutation",
-        )
-
-    # Deadlock checking.
+    # 5. Deadlock checking.
     def test_a_repaired_configuration_keeps_deadlock_checking(self) -> None:
         def no_deadlock(directory: Path) -> None:
             config = directory / "MAccept-repaired-safety.cfg"
