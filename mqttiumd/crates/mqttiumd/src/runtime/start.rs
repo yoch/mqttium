@@ -546,8 +546,17 @@ fn listener_mode(listener: &ListenerRuntime) -> String {
 /// timeout (`mqttiumd_startup_timeout`), it fails closed.
 fn reconcile_at_startup(runtime: &mut Runtime<'_>, cancel: &AtomicBool) -> Result<(), Failure> {
     runtime.reload_startup_begin()?;
-    let deadline = Instant::now() + runtime.limits.settings.bounds.startup;
+    let bound = runtime.limits.settings.bounds.startup;
+    let mut deadline = Instant::now() + bound;
+    let mut reached = runtime.reload_reached();
     while runtime.reload.event.is_some() {
+        // The queues it reads and the sessions it ends are as many as the
+        // store holds: it is given up for lack of progress.
+        let now = runtime.reload_reached();
+        if now != reached {
+            reached = now;
+            deadline = Instant::now() + bound;
+        }
         if Instant::now() >= deadline {
             return Err(Failure::plain("startup_reconcile_deadline"));
         }
@@ -1244,6 +1253,28 @@ fn startup_reply<T>(
         }
     }
 }
+/// Waits for the writer to open its store, however long that takes while it
+/// advances: refused with `startup_deadline` when it completed no step for
+/// `bound`, or when the run is asked to stop meanwhile.
+pub(super) fn opened_store<T>(
+    receiver: &std::sync::mpsc::Receiver<T>,
+    opening: &mqttiumd_store_api::progress::Progress,
+    cancel: &AtomicBool,
+    bound: Duration,
+) -> Result<T, Failure> {
+    let mut steps = opening.steps();
+    let mut deadline = Instant::now() + bound;
+    loop {
+        match startup_reply(receiver, cancel, deadline, "startup_deadline") {
+            Err(failure) if failure.code == "startup_deadline" && opening.steps() != steps => {
+                steps = opening.steps();
+                deadline = Instant::now() + bound;
+            }
+            settled => return settled,
+        }
+    }
+}
+
 /// What start-up has read of the recovery so far: where the next page
 /// starts, the facts counted, and whether the run's own epoch was among
 /// them.
@@ -1499,9 +1530,9 @@ pub(super) fn registration_pass(
     runtime.drain_inputs()?;
     runtime.dispatch()
 }
-/// How long the coordinator waits for the writer's boot (its store opened
-/// and its epoch written) before it refuses the start-up with
-/// `startup_deadline`, and for each answer it waits for after it (the
+/// How long the writer's boot (its store opened and its epoch written) may
+/// complete no step before the coordinator refuses the start-up with
+/// `startup_deadline`, and how long it waits for each answer it waits for after it (the
 /// default of `mqttiumd_startup_timeout`).
 pub(crate) const STARTUP_BOUND: Duration = Duration::from_secs(10);
 
@@ -2197,10 +2228,7 @@ pub(super) fn run_inner_with(
             let bound = STARTUP_BOUND_FOR_TEST
                 .with(std::cell::Cell::get)
                 .unwrap_or(bound);
-            let boot = w
-                .boot
-                .recv_timeout(bound)
-                .map_err(|_| Failure::plain("startup_deadline"))??;
+            let boot = opened_store(&w.boot, &w.opening, &cancel, bound)??;
             (boot, w.wake.clone())
         }
         _ => return Err(Failure::plain("startup_protocol")),

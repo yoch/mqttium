@@ -10,6 +10,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod progress;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use mqttiumd_contract::access::{AccessCheck, SharedAccess};

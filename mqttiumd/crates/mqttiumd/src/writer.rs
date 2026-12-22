@@ -1149,6 +1149,8 @@ pub struct Writer {
     pub control_sender: crate::wake::Signalled<ControlRequest>,
     pub control_receiver: crate::wake::LaneReceiver<ControlResponse>,
     pub boot: Receiver<Result<Boot, Failure>>,
+    /// What the opening of the store completed so far.
+    pub(crate) opening: mqttiumd_store_api::progress::Progress,
     /// Signalled after each reply the worker publishes.
     pub wake: crate::wake::Wake,
     /// Shared mirror of `StoreBackend::has_expiring_publications()` so the
@@ -1542,6 +1544,7 @@ impl Writer {
         let worker_has_expiring = Arc::clone(&has_expiring);
         let lifecycle_resolve_pending = Arc::new(AtomicUsize::new(0));
         let worker_resolve_pending = Arc::clone(&lifecycle_resolve_pending);
+        let opening = mqttiumd_store_api::progress::Progress::default();
         let entered = Arc::new(AtomicBool::new(false));
         let worker_entered = Arc::clone(&entered);
 
@@ -1596,6 +1599,7 @@ impl Writer {
                 control_sender: ctx,
                 control_receiver: ccrx,
                 boot: brx,
+                opening: opening.clone(),
                 wake,
                 has_expiring,
                 lifecycle_resolve_pending,
@@ -1614,6 +1618,7 @@ impl Writer {
                 require_existing,
                 storage_mode,
                 btx,
+                opening,
                 lanes,
                 requests,
                 events,
@@ -1671,6 +1676,8 @@ pub(crate) struct WriterStart {
     require_existing: bool,
     storage_mode: StorageMode,
     btx: mpsc::SyncSender<Result<Boot, Failure>>,
+    /// Counts what the opening of the store completes (`Writer::opening`).
+    opening: mqttiumd_store_api::progress::Progress,
     lanes: Vec<OwnerLane>,
     requests: crate::wake::Wake,
     events: Events,
@@ -1732,6 +1739,7 @@ impl WriterStart {
             require_existing,
             storage_mode,
             btx,
+            opening,
             lanes,
             requests,
             events,
@@ -1744,14 +1752,17 @@ impl WriterStart {
             access,
             log_checkpoint_bytes,
         } = self;
-        let (store, boot) = match bootstrap_bound(
-            &path,
-            clock,
-            system_clock,
-            policy,
-            require_existing,
-            storage_mode,
-        ) {
+        let opened = opening.watch(|| {
+            bootstrap_bound(
+                &path,
+                clock,
+                system_clock,
+                policy,
+                require_existing,
+                storage_mode,
+            )
+        });
+        let (store, boot) = match opened {
             Ok(value) => value,
             Err(error) => {
                 let _ = btx.send(Err(error));
