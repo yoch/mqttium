@@ -55,10 +55,8 @@ impl VolatileHandle {
         limits: Limits,
         policy: Option<StoragePolicy>,
     ) -> Result<Self, OpenError> {
-        if let Some(p) = policy.as_ref()
-            && (p.owners.is_empty() || p.owners.len() > 4_096)
-        {
-            return Err(OpenError::SecurityPolicyMismatch);
+        if let Some(policy) = &policy {
+            policy.validate()?;
         }
         let store = VolatileStore::create(incarnation, limits);
         Ok(Self {
@@ -95,10 +93,8 @@ impl VolatileHandle {
         } else if require_existing {
             Err(OpenError::Read(ReadError::Unavailable))
         } else {
-            if let Some(p) = policy.as_ref()
-                && (p.owners.is_empty() || p.owners.len() > 4_096)
-            {
-                return Err(OpenError::SecurityPolicyMismatch);
+            if let Some(policy) = &policy {
+                policy.validate()?;
             }
             let lease = acquire_writer_lock(path)?;
             let store = VolatileStore::create(incarnation, run.limits);

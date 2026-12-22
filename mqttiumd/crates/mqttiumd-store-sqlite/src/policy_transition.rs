@@ -16,8 +16,6 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const DATABASE_BYTES: i64 = 128 * 1024 * 1024;
-
 #[derive(Debug, PartialEq, Eq)]
 pub struct PolicyInventory {
     pub sha256: [u8; 32],
@@ -119,17 +117,6 @@ fn check_schema(conn: &Connection) -> Result<(), PolicyMaintenanceError> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version != SECURE_SCHEMA_VERSION {
         return Err(PolicyMaintenanceError::WrongSchema(version));
-    }
-    let pages: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
-    let size: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))?;
-    if pages < 1 || size < 1 {
-        return Err(PolicyMaintenanceError::Read(ReadError::InvalidData));
-    }
-    if pages
-        .checked_mul(size)
-        .is_none_or(|bytes| bytes > DATABASE_BYTES)
-    {
-        return Err(PolicyMaintenanceError::Read(ReadError::LimitExceeded));
     }
     let mut table = conn.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
