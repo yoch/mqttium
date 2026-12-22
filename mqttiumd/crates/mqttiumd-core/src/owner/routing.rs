@@ -406,59 +406,6 @@ impl RouteIndex {
         }
     }
 
-    /// Indexes the whole table `routes`. Tests.
-    #[cfg(test)]
-    pub(super) fn rebuild(&mut self, routes: &[Route]) {
-        for route in routes {
-            self.push(route);
-        }
-    }
-
-    /// An index of no route under the same access policy. Tests.
-    #[cfg(test)]
-    pub(super) fn empty(&self) -> Self {
-        Self {
-            access: Access::new(self.access.0.clone()),
-            ..Self::default()
-        }
-    }
-
-    /// Everything indexed: the routes of each filter and of each node of
-    /// the tree, in the order of the table, and the counts. Each route
-    /// stands where `places` says. Tests.
-    #[cfg(test)]
-    pub(super) fn listed(&self) -> (BTreeMap<Vec<u8>, Vec<usize>>, [usize; 3]) {
-        fn walk(node: &TrieNode, path: &[u8], all: &mut Vec<(Vec<u8>, Vec<usize>)>) {
-            all.push((path.to_vec(), node.terminal.clone()));
-            all.push(([path, b"#"].concat(), node.multi_wildcard.clone()));
-            if let Some(plus) = &node.plus {
-                walk(plus, &[path, b"+/"].concat(), all);
-            }
-            for (level, child) in &node.children {
-                walk(child, &[path, level, b"/"].concat(), all);
-            }
-        }
-        let mut all = Vec::new();
-        walk(&self.wildcard, b"tree:", &mut all);
-        for (_, bucket) in self.exact.iter() {
-            let entries = match bucket {
-                ExactBucket::Single(topic, routes) => alloc::vec![(topic, routes)],
-                ExactBucket::Collision(entries) => entries.iter().map(|(t, r)| (t, r)).collect(),
-            };
-            for (topic, routes) in entries {
-                all.push(([b"exact:", topic.as_slice()].concat(), routes.clone()));
-            }
-        }
-        for (filter, routes) in &mut all {
-            for (place, &route) in routes.iter().enumerate() {
-                assert_eq!(self.places[route], place, "{filter:?}");
-            }
-            routes.sort_unstable();
-        }
-        let counts = [self.wildcard_count, self.uncovered, self.places.len()];
-        (all.into_iter().collect(), counts)
-    }
-
     /// Removes what the index keeps for `filter`, which has no route left.
     fn prune(&mut self, filter: &[u8]) {
         if has_wildcard(filter) {
@@ -1137,6 +1084,60 @@ impl Owner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl RouteIndex {
+        /// Indexes the whole table `routes`.
+        pub(in crate::owner) fn rebuild(&mut self, routes: &[Route]) {
+            for route in routes {
+                self.push(route);
+            }
+        }
+
+        /// An index of no route under the same access policy.
+        pub(in crate::owner) fn empty(&self) -> Self {
+            Self {
+                access: Access::new(self.access.0.clone()),
+                ..Self::default()
+            }
+        }
+
+        /// Everything indexed: the routes of each filter and of each node of
+        /// the tree, in the order of the table, and the counts. Each route
+        /// stands where `places` says.
+        pub(in crate::owner) fn listed(&self) -> (BTreeMap<Vec<u8>, Vec<usize>>, [usize; 3]) {
+            fn walk(node: &TrieNode, path: &[u8], all: &mut Vec<(Vec<u8>, Vec<usize>)>) {
+                all.push((path.to_vec(), node.terminal.clone()));
+                all.push(([path, b"#"].concat(), node.multi_wildcard.clone()));
+                if let Some(plus) = &node.plus {
+                    walk(plus, &[path, b"+/"].concat(), all);
+                }
+                for (level, child) in &node.children {
+                    walk(child, &[path, level, b"/"].concat(), all);
+                }
+            }
+            let mut all = Vec::new();
+            walk(&self.wildcard, b"tree:", &mut all);
+            for (_, bucket) in self.exact.iter() {
+                let entries = match bucket {
+                    ExactBucket::Single(topic, routes) => alloc::vec![(topic, routes)],
+                    ExactBucket::Collision(entries) => {
+                        entries.iter().map(|(t, r)| (t, r)).collect()
+                    }
+                };
+                for (topic, routes) in entries {
+                    all.push(([b"exact:", topic.as_slice()].concat(), routes.clone()));
+                }
+            }
+            for (filter, routes) in &mut all {
+                for (place, &route) in routes.iter().enumerate() {
+                    assert_eq!(self.places[route], place, "{filter:?}");
+                }
+                routes.sort_unstable();
+            }
+            let counts = [self.wildcard_count, self.uncovered, self.places.len()];
+            (all.into_iter().collect(), counts)
+        }
+    }
 
     #[test]
     fn a_client_never_publishes_on_broker_topics() {
