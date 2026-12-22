@@ -3346,7 +3346,10 @@ fn a_policy_purge_page_refused_at_the_cap_is_deferred_then_removes_its_copies_on
     run.step_until(|r| r.next().exists());
     run.step_to_the_cap();
     let Run {
-        dir, path, world, ..
+        dir: _dir,
+        path,
+        world,
+        ..
     } = run;
     let mut store = world.store;
     let queued = store.snapshot().unwrap();
@@ -3407,7 +3410,7 @@ fn maintenance_whose_frame_found_no_room_is_deferred() {
     use mqttiumd_store_api::{PurgeScope, ReadError, SessionClockReading};
     let script = Arc::new(Mutex::new(Script::default()));
     let Run {
-        dir,
+        dir: _dir,
         path,
         mut world,
         ..
