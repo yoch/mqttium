@@ -1,0 +1,13 @@
+# The harnesses that must be verified and the mutants that must be killed
+# (proofs/prove.py).
+source = "crates/mqttiumd-core/src/leases.rs"
+harnesses = [
+    "lighten_preserves_the_other_lease_and_accounts_for_both",
+]
+
+# The restore charges the cost the lease held, not the lighter one.
+[[mutants]]
+name = "restore-charges-the-old-cost"
+find = "self.restore(lighter, cost).ok()?;"
+replace = "self.restore(lighter, held).ok()?;"
+fails = ["L1a total credits match the two live leases"]

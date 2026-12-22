@@ -7,8 +7,8 @@ new costs range over both integer dimensions, subject to the old costs
 fitting alongside the other lease. The checked outcomes include reducing
 to the one-slot, zero-byte obligation retained after PUBREC.
 
-For a decrease, the proof checks the exact total account charge, unchanged
-number of held slots, the other lease's identity, the new generation and
+For a decrease, the proof checks on that table the total account charge,
+the number of held slots, the other lease's identity, the new generation and
 invalidation of the old key. For growth, equality, an exhausted generation
 or a key outside the live entry, it checks the result and preserved state.
 Eight covers require a witness for each named branch. The unwind limit is
@@ -24,17 +24,10 @@ harness covers valid tables constructed through the public API. It
 establishes no property about a table of arbitrary size or asynchronous
 recovery.
 
-Run both proofs with the pinned toolchain from the broker workspace.
+`proof.toml` lists the harness and one mutant: the restore charges the
+original cost after issuing the new key, and the total credit assertion
+must fail.
 
 ~~~sh
-proofs/credits/run.sh
-python3 proofs/lease-lighten/run.py
+python3 proofs/prove.py lease-lighten
 ~~~
-
-The second command requires a verified harness and every listed witness.
-It then copies the source to a temporary directory, changes the restore to
-charge the original cost after issuing the new key, and requires the total
-credit assertion to fail. Compilation errors, timeouts, and failures at
-other assertions fail this control. Logs are written to
-`proofs/target/proof-lease-lighten` or the directory in `LIGHTEN_PROOF_OUT`.
-The pilot for `release_if_current` retains its separate scope and digest.
