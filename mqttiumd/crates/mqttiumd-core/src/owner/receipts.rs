@@ -574,6 +574,18 @@ mod tests {
     }
 
     #[test]
+    fn a_publication_finds_a_receipt_whatever_opens_and_continuations_take() {
+        let (mut state, mut next) = (state(), 0);
+        // Neither ever stops: they take at once what a collection returns.
+        for _ in 0..2 * RECEIPT_WINDOW / usize::from(MAX_COLLECTION_ROWS) {
+            fill(&mut state, &mut next, ReceiptClass::Open);
+            fill(&mut state, &mut next, ReceiptClass::Control);
+            assert!(state.free(ReceiptClass::Business) > 0);
+            collect(&mut state);
+        }
+    }
+
+    #[test]
     fn a_live_unknown_hole_prevents_closing_later_consumed_results() {
         let mut state = state();
         for sequence in 1..=RECEIPT_WINDOW as u64 {
