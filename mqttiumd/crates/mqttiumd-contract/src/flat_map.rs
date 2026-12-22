@@ -1037,13 +1037,14 @@ impl<K: FlatKey> SegmentedSet<K> {
 
 /// Prefix-stripped O(1) deterministic point-lookup map for scoped identifiers.
 ///
-/// Active-scope keys live in a compact `SegmentedMap<K::Local, V>` (8-byte keys,
-/// zero steady-state allocations, backward-shift deletion), while keys from
-/// recovered prior epochs fall back to a cold `BTreeMap<K, V>`.
+/// Active-scope keys live in a compact `SegmentedMap<K::Local, V>` (8-byte
+/// keys, zero steady-state allocations, backward-shift deletion); those of
+/// each other scope in a table of the same kind of its own, which goes with
+/// its last entry.
 ///
 /// The active scope is that of the first key received, until a key of a
-/// later run arrives: its scope then becomes the active one, and what the
-/// compact map held moves to the fallback. A table rebuilt after a restart
+/// later run arrives: its scope then becomes the active one, and the table
+/// of the one before is set aside whole. A table rebuilt after a restart
 /// receives what earlier runs left before the keys of its own run.
 #[derive(Clone, Debug)]
 pub struct ScopedFlatMap<K: ScopedKey, V>
@@ -1052,7 +1053,10 @@ where
 {
     hot_scope: Option<K::Scope>,
     hot: SegmentedMap<K::Local, V>,
-    cold: BTreeMap<K, V>,
+    /// What other scopes left, none of them empty.
+    older: BTreeMap<K::Scope, SegmentedMap<K::Local, V>>,
+    /// The entries of `older`.
+    older_len: usize,
 }
 
 impl<K: ScopedKey, V> Default for ScopedFlatMap<K, V>
@@ -1081,23 +1085,25 @@ where
         Self {
             hot_scope: None,
             hot: SegmentedMap::with_limit(limit),
-            cold: BTreeMap::new(),
+            older: BTreeMap::new(),
+            older_len: 0,
         }
     }
 
     #[must_use]
     pub fn len(&self) -> usize {
-        self.hot.len() + self.cold.len()
+        self.hot.len() + self.older_len
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.hot.is_empty() && self.cold.is_empty()
+        self.hot.is_empty() && self.older_len == 0
     }
 
     pub fn clear(&mut self) {
         self.hot.clear();
-        self.cold.clear();
+        self.older.clear();
+        self.older_len = 0;
     }
 
     #[must_use]
@@ -1105,7 +1111,7 @@ where
         if self.hot_scope == Some(key.scope()) {
             self.hot.contains_key(&key.local())
         } else {
-            self.cold.contains_key(key)
+            self.older_get(key).is_some()
         }
     }
 
@@ -1114,7 +1120,7 @@ where
         if self.hot_scope == Some(key.scope()) {
             self.hot.get(&key.local())
         } else {
-            self.cold.get(key)
+            self.older_get(key)
         }
     }
 
@@ -1123,7 +1129,7 @@ where
         if self.hot_scope == Some(key.scope()) {
             self.hot.get_mut(&key.local())
         } else {
-            self.cold.get_mut(key)
+            self.older_get_mut(key)
         }
     }
 
@@ -1131,7 +1137,7 @@ where
         let scope = key.scope();
         match self.hot_scope {
             Some(hot) if hot == scope => self.hot.insert(key.local(), value),
-            Some(hot) if !K::later_run(scope, hot) => self.cold.insert(key, value),
+            Some(hot) if !K::later_run(scope, hot) => self.older_insert(key, value),
             _ => {
                 self.activate(scope);
                 self.hot.insert(key.local(), value)
@@ -1139,15 +1145,72 @@ where
         }
     }
 
+    // The other scopes: earlier runs, and other owners. Rare on a hot path.
+    #[cold]
+    #[inline(never)]
+    fn older_get(&self, key: &K) -> Option<&V> {
+        self.older.get(&key.scope())?.get(&key.local())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn older_get_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.older.get_mut(&key.scope())?.get_mut(&key.local())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn older_remove(&mut self, key: &K) -> Option<V> {
+        let table = self.older.get_mut(&key.scope())?;
+        let removed = table.remove(&key.local())?;
+        if table.is_empty() {
+            self.older.remove(&key.scope());
+        }
+        self.older_len -= 1;
+        Some(removed)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn older_insert(&mut self, key: K, value: V) -> Option<V> {
+        let old = self.older_table(key.scope()).insert(key.local(), value);
+        self.older_len += usize::from(old.is_none());
+        old
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn older_get_or_insert_default(&mut self, key: K) -> &mut V
+    where
+        V: Default,
+    {
+        if !self.contains_key(&key) {
+            self.older_len += 1;
+        }
+        self.older_table(key.scope())
+            .get_or_insert_default(key.local())
+    }
+
+    /// The table of `scope`, which takes a key of it next.
+    fn older_table(&mut self, scope: K::Scope) -> &mut SegmentedMap<K::Local, V> {
+        let hot = &self.hot;
+        self.older.entry(scope).or_insert_with(|| hot.emptied())
+    }
+
     /// Makes `scope` the active one: none was, or `scope` is of a later
-    /// run. No key of `scope` is in the fallback, since the first of them
-    /// comes here.
+    /// run. What the active table held is set aside whole: no entry moves,
+    /// however many earlier runs left. No key of `scope` is set aside, since
+    /// the first of them comes here.
+    #[cold]
+    #[inline(never)]
     fn activate(&mut self, scope: K::Scope) {
-        if let Some(earlier) = self.hot_scope.replace(scope) {
+        if let Some(earlier) = self.hot_scope.replace(scope)
+            && !self.hot.is_empty()
+        {
             let emptied = self.hot.emptied();
-            for (local, value) in core::mem::replace(&mut self.hot, emptied).into_entries() {
-                self.cold.insert(K::from_parts(earlier, local), value);
-            }
+            let hot = core::mem::replace(&mut self.hot, emptied);
+            self.older_len += hot.len();
+            self.older.insert(earlier, hot);
         }
     }
 
@@ -1155,7 +1218,7 @@ where
         if self.hot_scope == Some(key.scope()) {
             self.hot.remove(&key.local())
         } else {
-            self.cold.remove(key)
+            self.older_remove(key)
         }
     }
 
@@ -1166,7 +1229,7 @@ where
         let scope = key.scope();
         match self.hot_scope {
             Some(hot) if hot == scope => self.hot.get_or_insert_default(key.local()),
-            Some(hot) if !K::later_run(scope, hot) => self.cold.entry(key).or_default(),
+            Some(hot) if !K::later_run(scope, hot) => self.older_get_or_insert_default(key),
             _ => {
                 self.activate(scope);
                 self.hot.get_or_insert_default(key.local())
@@ -1179,7 +1242,11 @@ where
             self.hot
                 .retain(|local, value| f(K::from_parts(scope, *local), value));
         }
-        self.cold.retain(|k, value| f(*k, value));
+        self.older.retain(|scope, table| {
+            table.retain(|local, value| f(K::from_parts(*scope, *local), value));
+            !table.is_empty()
+        });
+        self.older_len = self.older.values().map(SegmentedMap::len).sum();
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (K, &V)> + '_ {
@@ -1189,7 +1256,11 @@ where
             .filter_map(move |(local, value)| {
                 hot_scope.map(|scope| (K::from_parts(scope, *local), value))
             })
-            .chain(self.cold.iter().map(|(k, v)| (*k, v)))
+            .chain(self.older.iter().flat_map(|(scope, table)| {
+                table
+                    .iter()
+                    .map(|(local, value)| (K::from_parts(*scope, *local), value))
+            }))
     }
 
     pub fn keys(&self) -> impl Iterator<Item = K> + '_ {
@@ -1197,7 +1268,9 @@ where
     }
 
     pub fn values(&self) -> impl Iterator<Item = &V> + '_ {
-        self.hot.values().chain(self.cold.values())
+        self.hot
+            .values()
+            .chain(self.older.values().flat_map(SegmentedMap::values))
     }
 }
 
@@ -1538,8 +1611,9 @@ impl<K: SeqKey, V> SeqMap<K, V> {
 
 /// Prefix-stripped direct-indexed O(1) map for scoped monotonic identifiers.
 ///
-/// Active-scope keys use a zero-hash [`SeqMap<K::Local, V>`] ring; keys from
-/// recovered prior epochs fall back to a cold `BTreeMap<K, V>`.
+/// Active-scope keys use a zero-hash [`SeqMap<K::Local, V>`] ring; those of
+/// each other scope a [`SeqMap`] of their own, set aside whole when a later
+/// run begins (see [`ScopedFlatMap`]).
 #[derive(Clone, Debug)]
 pub struct ScopedSeqMap<K: ScopedKey, V>
 where
@@ -1547,7 +1621,10 @@ where
 {
     hot_scope: Option<K::Scope>,
     hot: SeqMap<K::Local, V>,
-    cold: BTreeMap<K, V>,
+    /// What other scopes left, none of them empty.
+    older: BTreeMap<K::Scope, SeqMap<K::Local, V>>,
+    /// The entries of `older`.
+    older_len: usize,
 }
 
 impl<K: ScopedKey, V> Default for ScopedSeqMap<K, V>
@@ -1576,7 +1653,8 @@ where
         Self {
             hot_scope: None,
             hot: SeqMap::with_limit(limit),
-            cold: BTreeMap::new(),
+            older: BTreeMap::new(),
+            older_len: 0,
         }
     }
 
@@ -1591,17 +1669,18 @@ where
 
     #[must_use]
     pub fn len(&self) -> usize {
-        self.hot.len() + self.cold.len()
+        self.hot.len() + self.older_len
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.hot.is_empty() && self.cold.is_empty()
+        self.hot.is_empty() && self.older_len == 0
     }
 
     pub fn clear(&mut self) {
         self.hot.clear();
-        self.cold.clear();
+        self.older.clear();
+        self.older_len = 0;
     }
 
     #[inline]
@@ -1610,7 +1689,7 @@ where
         if self.hot_scope == Some(key.scope()) {
             self.hot.contains_key(&key.local())
         } else {
-            self.cold_contains(key)
+            self.older_get(key).is_some()
         }
     }
 
@@ -1620,7 +1699,7 @@ where
         if self.hot_scope == Some(key.scope()) {
             self.hot.get(&key.local())
         } else {
-            self.cold_get(key)
+            self.older_get(key)
         }
     }
 
@@ -1630,7 +1709,7 @@ where
         if self.hot_scope == Some(key.scope()) {
             self.hot.get_mut(&key.local())
         } else {
-            self.cold_get_mut(key)
+            self.older_get_mut(key)
         }
     }
 
@@ -1643,14 +1722,14 @@ where
         }
     }
 
-    /// A key of an earlier run goes to the cold map; one of a later run
-    /// makes its run the hot one.
+    /// A key of another scope goes to the table of its own; one of a later
+    /// run makes its scope the hot one.
     #[cold]
     #[inline(never)]
     fn insert_other_scope(&mut self, key: K, value: V) -> Option<V> {
         let scope = key.scope();
         match self.hot_scope {
-            Some(hot) if !K::later_run(scope, hot) => self.cold.insert(key, value),
+            Some(hot) if !K::later_run(scope, hot) => self.older_insert(key, value),
             _ => {
                 self.activate(scope);
                 self.hot.insert(key.local(), value)
@@ -1658,39 +1737,72 @@ where
         }
     }
 
-    // The cold map holds the keys of earlier runs, rare on a hot path.
+    // The other scopes: earlier runs, and other owners. Rare on a hot path.
     #[cold]
     #[inline(never)]
-    fn cold_contains(&self, key: &K) -> bool {
-        self.cold.contains_key(key)
+    fn older_get(&self, key: &K) -> Option<&V> {
+        self.older.get(&key.scope())?.get(&key.local())
     }
 
     #[cold]
     #[inline(never)]
-    fn cold_get(&self, key: &K) -> Option<&V> {
-        self.cold.get(key)
+    fn older_get_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.older.get_mut(&key.scope())?.get_mut(&key.local())
     }
 
     #[cold]
     #[inline(never)]
-    fn cold_get_mut(&mut self, key: &K) -> Option<&mut V> {
-        self.cold.get_mut(key)
+    fn older_remove(&mut self, key: &K) -> Option<V> {
+        let table = self.older.get_mut(&key.scope())?;
+        let removed = table.remove(&key.local())?;
+        if table.is_empty() {
+            self.older.remove(&key.scope());
+        }
+        self.older_len -= 1;
+        Some(removed)
     }
 
     #[cold]
     #[inline(never)]
-    fn cold_remove(&mut self, key: &K) -> Option<V> {
-        self.cold.remove(key)
+    fn older_insert(&mut self, key: K, value: V) -> Option<V> {
+        let old = self.older_table(key.scope()).insert(key.local(), value);
+        self.older_len += usize::from(old.is_none());
+        old
     }
 
+    #[cold]
+    #[inline(never)]
+    fn older_get_or_insert_default(&mut self, key: K) -> &mut V
+    where
+        V: Default,
+    {
+        if !self.contains_key(&key) {
+            self.older_len += 1;
+        }
+        self.older_table(key.scope())
+            .get_or_insert_default(key.local())
+    }
+
+    /// The table of `scope`, which takes a key of it next.
+    fn older_table(&mut self, scope: K::Scope) -> &mut SeqMap<K::Local, V> {
+        let hot = &self.hot;
+        self.older.entry(scope).or_insert_with(|| hot.emptied())
+    }
+
+    /// Makes `scope` the active one: none was, or `scope` is of a later
+    /// run. What the active table held is set aside whole: no entry moves,
+    /// however many earlier runs left. No key of `scope` is set aside, since
+    /// the first of them comes here.
     #[cold]
     #[inline(never)]
     fn activate(&mut self, scope: K::Scope) {
-        if let Some(earlier) = self.hot_scope.replace(scope) {
+        if let Some(earlier) = self.hot_scope.replace(scope)
+            && !self.hot.is_empty()
+        {
             let emptied = self.hot.emptied();
-            for (local, value) in core::mem::replace(&mut self.hot, emptied).into_entries() {
-                self.cold.insert(K::from_parts(earlier, local), value);
-            }
+            let hot = core::mem::replace(&mut self.hot, emptied);
+            self.older_len += hot.len();
+            self.older.insert(earlier, hot);
         }
     }
 
@@ -1699,7 +1811,7 @@ where
         if self.hot_scope == Some(key.scope()) {
             self.hot.remove(&key.local())
         } else {
-            self.cold_remove(key)
+            self.older_remove(key)
         }
     }
 
@@ -1722,7 +1834,7 @@ where
     {
         let scope = key.scope();
         match self.hot_scope {
-            Some(hot) if !K::later_run(scope, hot) => self.cold.entry(key).or_default(),
+            Some(hot) if !K::later_run(scope, hot) => self.older_get_or_insert_default(key),
             _ => {
                 self.activate(scope);
                 self.hot.get_or_insert_default(key.local())
@@ -1735,7 +1847,11 @@ where
             self.hot
                 .retain(|local, value| f(K::from_parts(scope, *local), value));
         }
-        self.cold.retain(|k, value| f(*k, value));
+        self.older.retain(|scope, table| {
+            table.retain(|local, value| f(K::from_parts(*scope, *local), value));
+            !table.is_empty()
+        });
+        self.older_len = self.older.values().map(SeqMap::len).sum();
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (K, &V)> + '_ {
@@ -1745,7 +1861,11 @@ where
             .filter_map(move |(local, value)| {
                 hot_scope.map(|scope| (K::from_parts(scope, *local), value))
             })
-            .chain(self.cold.iter().map(|(k, v)| (*k, v)))
+            .chain(self.older.iter().flat_map(|(scope, table)| {
+                table
+                    .iter()
+                    .map(|(local, value)| (K::from_parts(*scope, *local), value))
+            }))
     }
 
     pub fn keys(&self) -> impl Iterator<Item = K> + '_ {
@@ -1753,7 +1873,9 @@ where
     }
 
     pub fn values(&self) -> impl Iterator<Item = &V> + '_ {
-        self.hot.values().chain(self.cold.values())
+        self.hot
+            .values()
+            .chain(self.older.values().flat_map(SeqMap::values))
     }
 
     /// The entries by value, in the order of `iter`.
@@ -1764,7 +1886,11 @@ where
             .filter_map(move |(local, value)| {
                 hot_scope.map(|scope| (K::from_parts(scope, local), value))
             })
-            .chain(self.cold)
+            .chain(self.older.into_iter().flat_map(|(scope, table)| {
+                table
+                    .into_entries()
+                    .map(move |(local, value)| (K::from_parts(scope, local), value))
+            }))
     }
 }
 
@@ -1967,6 +2093,54 @@ mod tests {
             let fullest = map.tables.iter().map(FlatMap::len).max().unwrap();
             assert!(fullest * 256 < 2 * 30_000, "{distance}: {fullest}");
         }
+    }
+
+    /// Where the values of `map` are, by key.
+    fn places<'a>(
+        map: impl Iterator<Item = (OperationId, &'a u64)>,
+    ) -> BTreeMap<OperationId, *const u64> {
+        map.map(|(key, value)| (key, core::ptr::from_ref(value)))
+            .collect()
+    }
+
+    /// The first key of a run moves nothing of what earlier runs left. Their
+    /// tables are dropped with their last entry, and those of the new run
+    /// are as many.
+    #[test]
+    fn the_first_key_of_a_run_moves_no_entry() {
+        let mut seq: ScopedSeqMap<OperationId, u64> = ScopedSeqMap::with_limit(100_000);
+        let mut flat: ScopedFlatMap<OperationId, u64> = ScopedFlatMap::with_limit(100_000);
+        for run in 1..=3 {
+            let (before, flat_before) = (places(seq.iter()), places(flat.iter()));
+            for sequence in 0..20_000 {
+                // Few share a place of the ring, then half of them do.
+                let key = operation(run, 0, sequence * 64 % 999_983);
+                seq.insert(key, sequence);
+                flat.insert(key, sequence);
+                if sequence == 0 {
+                    let (after, flat_after) = (places(seq.iter()), places(flat.iter()));
+                    assert_eq!(after.len(), before.len() + 1);
+                    assert!(before.iter().all(|(key, at)| after[key] == *at));
+                    assert!(flat_before.iter().all(|(key, at)| flat_after[key] == *at));
+                }
+            }
+            assert!(!seq.hot.overflow.is_empty());
+            assert_eq!(seq.hot.overflow.tables.len(), 32);
+            assert_eq!(flat.hot.tables.len(), 32);
+        }
+        assert_eq!((seq.len(), flat.len()), (60_000, 60_000));
+        assert_eq!((seq.older.len(), flat.older.len()), (2, 2));
+        for key in seq
+            .keys()
+            .filter(|key| key.epoch().get() == 1)
+            .collect::<Vec<_>>()
+        {
+            assert_eq!(seq.remove(&key), flat.remove(&key));
+        }
+        seq.retain(|key, _| key.epoch().get() == 3);
+        flat.retain(|key, _| key.epoch().get() == 3);
+        assert_eq!((seq.len(), flat.len()), (20_000, 20_000));
+        assert!(seq.older.is_empty() && flat.older.is_empty());
     }
 
     #[test]
