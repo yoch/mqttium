@@ -320,13 +320,7 @@ pub(super) fn open(
     {
         // The deliveries of the session this one replaces have left.
         charge(meta, Accounts::will(will_content(spec)))?;
-        if meta.accounts.wills > MAX_WILL_INTENTS as u64
-            || exceeds(
-                meta.limits.will_bytes(),
-                meta.before.will_share(),
-                meta.accounts.will_share(),
-            )
-        {
+        if meta.accounts.wills > MAX_WILL_INTENTS as u64 {
             return refused(RejectReason::CapacityExceeded(Resource::PayloadBytes));
         }
         conn.prepare_cached(

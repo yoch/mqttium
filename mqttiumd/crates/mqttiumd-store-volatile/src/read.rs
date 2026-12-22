@@ -178,7 +178,6 @@ pub(crate) fn validate_retained(
     if store.retained.len() > MAX_RETAINED_TOPICS {
         return Err(ReadError::LimitExceeded);
     }
-    let mut total = 0u64;
     let mut meter = ReadMeter::new(budget);
     for (topic, record) in &store.retained {
         meter.field(topic.len(), STORED_TOPIC_BYTES)?;
@@ -222,9 +221,6 @@ pub(crate) fn validate_retained(
         if payload.bytes.len() > STORED_PAYLOAD_BYTES {
             return Err(ReadError::LimitExceeded);
         }
-        total = total
-            .checked_add(payload.bytes.len() as u64 + publication.own_bytes())
-            .ok_or(ReadError::LimitExceeded)?;
     }
     Ok(())
 }

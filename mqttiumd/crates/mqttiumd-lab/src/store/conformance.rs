@@ -56,6 +56,13 @@ pub fn fixture_limits() -> Limits {
     }
 }
 
+/// The least budget whose messages may take `bytes`: the Wills have an eighth
+/// of it.
+#[must_use]
+pub const fn budget_for(bytes: u64) -> u64 {
+    bytes + bytes / 7
+}
+
 /// A store prepared like the fixture, through commands only: three
 /// persistent sessions, one exact route towards `b` and `c`, and one
 /// open epoch.
@@ -765,7 +772,9 @@ pub fn each_account_is_checked<S: DurableStore>(make: &dyn Fn(StoreIncarnation, 
     type Tighten = fn(&mut Limits);
     let cases: [(Tighten, Resource); 3] = [
         (
-            |limits| limits.stored_bytes = (7 + TOPIC.len()) as u64 + 1_024 + 256 - 1,
+            |limits| {
+                limits.stored_bytes = budget_for((7 + TOPIC.len()) as u64 + 1_024 + 256 - 1);
+            },
             Resource::PayloadBytes,
         ),
         (
@@ -810,7 +819,7 @@ pub fn each_account_is_checked<S: DurableStore>(make: &dyn Fn(StoreIncarnation, 
     );
     // An account at its limit exactly is not exceeded.
     let mut limits = fixture_limits();
-    limits.stored_bytes = (7 + TOPIC.len()) as u64 + 1_024 + 256;
+    limits.stored_bytes = budget_for((7 + TOPIC.len()) as u64 + 1_024 + 256);
     limits.references = References::new(2);
     limits.exchange_slots = ExchangeSlots::new(1);
     limits.receipt_slots = ReceiptSlots::new(1);
@@ -1650,7 +1659,7 @@ pub fn an_admission_without_targets_holds_no_payload_bytes<S: DurableStore>(
     make: &dyn Fn(StoreIncarnation, Limits) -> S,
 ) {
     let mut limits = fixture_limits();
-    limits.stored_bytes = (1_000 + TOPIC.len()) as u64 + 1_024;
+    limits.stored_bytes = budget_for((1_000 + TOPIC.len()) as u64 + 1_024);
     limits.receipt_slots = ReceiptSlots::new(16);
     let mut world = World::with_limits(make, limits);
     let payload = [7u8; 1000];

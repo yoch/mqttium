@@ -2,7 +2,7 @@
 use rusqlite::types::{Type, ValueRef};
 use rusqlite::{Connection, Row};
 
-use mqttiumd_store_api::{ReadBudget, ReadError, STORED_PAYLOAD_BYTES, STORED_TOPIC_BYTES};
+use mqttiumd_store_api::{ReadBudget, ReadError, STORED_TOPIC_BYTES};
 
 use super::{Fault, MAX_CLIENT_ID_BYTES, Meta};
 
@@ -208,7 +208,11 @@ impl Meter {
 
 /// Preflight the frozen read snapshot, with a stop at the first row or field
 /// beyond budget. Materialisation happens only after the whole preflight.
-pub(crate) fn snapshot(conn: &Connection, meta: &Meta, budget: ReadBudget) -> Result<(), Fault> {
+pub(super) fn snapshot<P: super::ReadPayload>(
+    conn: &Connection,
+    meta: &Meta,
+    budget: ReadBudget,
+) -> Result<(), Fault> {
     super::will::check_open_receipts(conn)?;
     let mut meter = Meter::new(budget);
     budget.check_field(8)?;
@@ -294,10 +298,7 @@ pub(crate) fn snapshot(conn: &Connection, meta: &Meta, budget: ReadBudget) -> Re
                 (3, mqttiumd_contract::session::MAX_SESSION_OWNER_BYTES),
             ],
         ),
-        (
-            "SELECT id, bytes, refs FROM payloads",
-            &[(0, 32), (1, STORED_PAYLOAD_BYTES), (2, 8)],
-        ),
+        (P::SELECT, P::BLOBS),
         (
             "SELECT publication, idx, target, target_revision, qos, cause, phase, retain \
              FROM obligations",

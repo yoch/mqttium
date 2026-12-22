@@ -125,13 +125,7 @@ pub(super) fn open(state: &mut DurableState, command: &SessionLifecycle) -> Guar
     {
         // The deliveries of the session this one replaces have left.
         state.charge_after(&before, Accounts::will(will_content(spec)))?;
-        if state.accounts.wills > MAX_WILL_INTENTS as u64
-            || exceeds(
-                state.limits.will_bytes(),
-                before.will_share(),
-                state.accounts.will_share(),
-            )
-        {
+        if state.accounts.wills > MAX_WILL_INTENTS as u64 {
             return Err(RejectReason::CapacityExceeded(Resource::PayloadBytes));
         }
         state.wills.insert(

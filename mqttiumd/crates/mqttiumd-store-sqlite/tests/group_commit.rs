@@ -41,8 +41,8 @@ use mqttiumd_contract::session::{
 use mqttiumd_contract::will::WillSpec;
 use mqttiumd_lab::store::child_spawns::settle;
 use mqttiumd_lab::store::conformance::{
-    TOPIC, World, accounts_match_what_is_held, admission_in, altered, fixture_limits, operation_id,
-    publication_id,
+    TOPIC, World, accounts_match_what_is_held, admission_in, altered, budget_for, fixture_limits,
+    operation_id, publication_id,
 };
 use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_store_api::{
@@ -1197,7 +1197,7 @@ fn the_largest_group_of_the_largest_admissions_is_bounded_by_the_accounts() {
     // The largest payload of the fixture; the product's is 32 768 bytes.
     const PAYLOAD: usize = 1024;
     let limits = Limits {
-        stored_bytes: message_bytes(MAX_GROUP as u64, (MAX_GROUP * PAYLOAD) as u64) - 1,
+        stored_bytes: budget_for(message_bytes(MAX_GROUP as u64, (MAX_GROUP * PAYLOAD) as u64) - 1),
         exchange_slots: ExchangeSlots::new(MAX_GROUP as u64),
         ..roomy()
     };

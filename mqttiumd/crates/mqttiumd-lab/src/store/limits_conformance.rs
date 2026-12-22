@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use super::account_conformance::Reopen;
 use super::conformance::{
-    TOPIC, World, admission_in, fixture_limits, open, operation_id, publication_id,
+    TOPIC, World, admission_in, budget_for, fixture_limits, open, operation_id, publication_id,
 };
 use super::durable::*;
 use super::ownership_conformance::{claim_of, open_command, opened};
@@ -70,7 +70,7 @@ fn filled<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S) -> Worl
 /// The lowest limits under which a store that holds `held` opens.
 fn tight(limits: Limits, held: &Held) -> Limits {
     Limits {
-        stored_bytes: held.accounts.stored_bytes(),
+        stored_bytes: budget_for(held.accounts.message_share()),
         references: held.accounts.references,
         exchange_slots: held.accounts.exchange_slots,
         receipt_slots: held.accounts.receipt_slots,
@@ -132,10 +132,10 @@ pub fn a_limit_below_what_is_held_is_refused_by_name<S: DurableStore>(
             },
         ),
         (
-            "stored_bytes",
-            tight.stored_bytes,
+            "message_bytes",
+            tight.message_bytes(),
             Limits {
-                stored_bytes: tight.stored_bytes - 1,
+                stored_bytes: budget_for(tight.message_bytes() - 1),
                 ..tight
             },
         ),
@@ -171,9 +171,9 @@ pub fn a_calculated_budget_refuses_no_start<S: DurableStore>(
 ) {
     let mut w = filled(make);
     let before = w.store.snapshot().unwrap();
-    let held = before.accounts.stored_bytes();
+    let held = before.accounts.message_share();
     let limits = Limits {
-        stored_bytes: held / 2,
+        stored_bytes: budget_for(held / 2),
         ..before.limits
     };
     let calculated = RunLimits {
@@ -197,9 +197,9 @@ pub fn a_calculated_budget_refuses_no_start<S: DurableStore>(
     assert_eq!(
         refused,
         Some(OverLimit {
-            limit: "stored_bytes",
+            limit: "message_bytes",
             held,
-            allowed: limits.stored_bytes,
+            allowed: limits.message_bytes(),
         })
     );
     w.store = reopen(None, calculated).expect("it starts");
@@ -353,7 +353,7 @@ pub fn a_refused_message<S: DurableStore>(
 ) -> Refusal<S> {
     let roomier = fixture_limits();
     let limits = Limits {
-        stored_bytes: 2 * message_bytes(1, (PAYLOAD.len() + TOPIC.len()) as u64),
+        stored_bytes: budget_for(2 * message_bytes(1, (PAYLOAD.len() + TOPIC.len()) as u64)),
         ..roomier
     };
     let mut w = World::with_limits(make, limits);

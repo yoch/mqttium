@@ -75,7 +75,8 @@ impl std::fmt::Display for StoredMessagesLimit {
 struct Medium {
     name: &'static str,
     total: u64,
-    /// What is free of it, where the start warns of too little.
+    /// What is free of it or holds the store already, where the start warns
+    /// of too little.
     available: Option<u64>,
 }
 
@@ -97,7 +98,7 @@ impl Sizing {
         db: &Path,
     ) -> Result<Self, Failure> {
         let medium = match mode {
-            StorageMode::Durable => file_system(db).map_err(|error| io_cause(error.kind())),
+            StorageMode::Durable => file_system(db),
             StorageMode::Log | StorageMode::Volatile { .. } => {
                 memory(Path::new("/")).ok_or(ReadError::Unavailable)
             }
@@ -148,6 +149,7 @@ impl Sizing {
         let mut details = json!({
             "setting": self.limit.to_string(),
             "stored_bytes": limits.stored_bytes.to_string(),
+            "message_bytes": limits.message_bytes().to_string(),
             "retained_bytes": limits.retained_bytes().to_string(),
             "will_bytes": limits.will_bytes().to_string(),
         });
@@ -168,7 +170,7 @@ impl Sizing {
     pub fn warning(&self) -> Option<String> {
         let medium = self.medium?;
         let (room, what) = match medium.available {
-            Some(available) => (available, "free"),
+            Some(available) => (available, "free or taken by the store"),
             None => (medium.total, "in all"),
         };
         (room < self.bytes).then(|| {
@@ -186,7 +188,7 @@ pub fn over_budget(over: &OverLimit) -> serde_json::Value {
     let what = match over.limit {
         "retained_bytes" => "retained messages",
         "will_bytes" => "Wills",
-        _ => "stored messages",
+        _ => "messages",
     };
     json!({
         "warning": format!(
@@ -199,24 +201,46 @@ pub fn over_budget(over: &OverLimit) -> serde_json::Value {
     })
 }
 
-/// The file system of the store at `db`.
-fn file_system(db: &Path) -> std::io::Result<Medium> {
-    let directory = match db.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
+/// The file system of the store at `db`: that of the file a link leads to, or
+/// of the directory where the store will be created.
+fn file_system(db: &Path) -> Result<Medium, ReadError> {
+    let failed = |error: std::io::Error| io_cause(error.kind());
+    let (place, held) = match db.canonicalize() {
+        Ok(file) => {
+            let held = held_by(&file).map_err(failed)?;
+            (file, held)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let directory = db.parent().filter(|path| !path.as_os_str().is_empty());
+            (directory.unwrap_or(Path::new(".")).to_path_buf(), 0)
+        }
+        Err(error) => return Err(failed(error)),
     };
-    let stat = nix::sys::statvfs::statvfs(directory).map_err(std::io::Error::from)?;
+    let stat = nix::sys::statvfs::statvfs(&place).map_err(|error| failed(error.into()))?;
     #[allow(clippy::useless_conversion)] // Their width differs between systems.
     let (fragment, blocks, available): (u64, u64, u64) = (
         stat.fragment_size().into(),
         stat.blocks().into(),
         stat.blocks_available().into(),
     );
+    // Some report no size, as a memory file system without a limit does.
+    if blocks == 0 {
+        return Err(ReadError::Unavailable);
+    }
     Ok(Medium {
         name: "file system",
         total: blocks.saturating_mul(fragment),
-        available: Some(available.saturating_mul(fragment)),
+        available: Some(available.saturating_mul(fragment).saturating_add(held)),
     })
+}
+
+/// What the store in `file` takes of its file system, its write-ahead log
+/// included.
+fn held_by(file: &Path) -> std::io::Result<u64> {
+    let mut log = file.as_os_str().to_owned();
+    log.push("-wal");
+    let logged = std::fs::metadata(log).map_or(0, |log| log.len());
+    Ok(std::fs::metadata(file)?.len().saturating_add(logged))
 }
 
 /// The memory of the machine under `root`, or that of its container when it
@@ -489,12 +513,12 @@ mod tests {
         let not_told = Err(ReadError::Unavailable);
         let quarter = Sizing::of(None, Ok(medium)).unwrap();
         assert_eq!(quarter.bytes, 250);
-        assert!(quarter.warning().unwrap().contains("100 bytes free"));
+        assert!(quarter.warning().unwrap().contains("has 100 bytes free"));
         assert_eq!(
             quarter.details(),
             json!({
                 "setting": "25%", "of": "file system", "total_bytes": "1000",
-                "available_bytes": "100", "stored_bytes": "250",
+                "available_bytes": "100", "stored_bytes": "250", "message_bytes": "219",
                 "retained_bytes": "125", "will_bytes": "31",
             })
         );
@@ -514,8 +538,8 @@ mod tests {
             fixed.details(),
             json!({
                 "setting": "268435456", "of": "a size the system does not tell",
-                "stored_bytes": "268435456", "retained_bytes": "134217728",
-                "will_bytes": "33554432",
+                "stored_bytes": "268435456", "message_bytes": "234881024",
+                "retained_bytes": "134217728", "will_bytes": "33554432",
             })
         );
         let whole = Medium {
@@ -536,6 +560,31 @@ mod tests {
         assert!(of(&directory.join("store.sqlite")) > 0);
         assert!(of(Path::new("store.sqlite")) > 0);
         let missing = file_system(&directory.join("missing/store.sqlite"));
-        assert_eq!(missing.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(missing, Err(ReadError::Unavailable));
+    }
+
+    /// What the store takes already is not missing from the room it needs.
+    #[test]
+    fn a_store_counts_its_own_files_as_room() {
+        let directory = std::env::temp_dir().join(format!("mqttiumd-held-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let store = directory.join("store.sqlite");
+        std::fs::write(&store, [0; 3]).unwrap();
+        assert_eq!(held_by(&store).unwrap(), 3);
+        std::fs::write(directory.join("store.sqlite-wal"), [0; 4]).unwrap();
+        assert_eq!(held_by(&store).unwrap(), 7);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A link is followed to the file system that holds the store, and one
+    /// that reports no block, as that of `/proc`, does not tell its size.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_link_leads_to_the_file_system_measured() {
+        let link = std::env::temp_dir().join(format!("mqttiumd-link-{}", std::process::id()));
+        std::os::unix::fs::symlink("/proc/version", &link).unwrap();
+        let measured = file_system(&link);
+        std::fs::remove_file(&link).unwrap();
+        assert_eq!(measured, Err(ReadError::Unavailable));
     }
 }

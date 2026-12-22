@@ -60,6 +60,16 @@ fn the_account_is_the_sum_of_the_messages() {
     );
 }
 
+#[test]
+fn a_full_store_takes_the_client_that_empties_it() {
+    account_conformance::a_full_store_takes_the_client_that_empties_it(&sqlite);
+}
+
+#[test]
+fn wills_never_pass_the_budget() {
+    account_conformance::wills_never_pass_the_budget(&sqlite);
+}
+
 /// Opens the file at `path` under other limits; a refusal leaves it, and its
 /// write-ahead log, as they were.
 fn open_under(path: &Path, run: impl Into<RunLimits>) -> Result<SqliteStore, OverLimit> {
@@ -67,7 +77,7 @@ fn open_under(path: &Path, run: impl Into<RunLimits>) -> Result<SqliteStore, Ove
     let before = every_file(dir);
     match SqliteStore::open_under(path, run, None) {
         Ok((store, state)) => {
-            assert_eq!(store.snapshot().expect("the state"), state);
+            assert_eq!(store.snapshot_sizes().expect("the state"), state);
             Ok(store)
         }
         Err(OpenError::OverLimit(over)) => {

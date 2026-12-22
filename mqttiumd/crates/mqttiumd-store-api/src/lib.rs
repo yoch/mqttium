@@ -361,9 +361,11 @@ pub const RECIPIENT_BYTES: u64 = 256;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Limits {
     /// The memory of the stored messages, content and what surrounds it:
-    /// `Accounts::stored_bytes` never goes above it. The retained messages
-    /// may take half of it (`retained_bytes`), the Wills an eighth
-    /// (`will_bytes`).
+    /// `Accounts::stored_bytes` never goes above it. The messages may take
+    /// seven eighths of it (`message_bytes`), the retained ones a half
+    /// (`retained_bytes`), and the Wills have the last eighth
+    /// (`will_bytes`): messages that fill their share keep no client with a
+    /// Will from connecting.
     pub stored_bytes: u64,
     pub references: References,
     pub exchange_slots: ExchangeSlots,
@@ -378,6 +380,14 @@ pub struct Limits {
 }
 
 impl Limits {
+    /// The most the messages may take, the retained ones among them: all that
+    /// the Wills may not.
+    #[inline]
+    #[must_use]
+    pub const fn message_bytes(&self) -> u64 {
+        self.stored_bytes - self.will_bytes()
+    }
+
     /// The most the retained messages may take, each its content and
     /// `MESSAGE_BYTES`.
     #[must_use]
@@ -386,6 +396,7 @@ impl Limits {
     }
 
     /// The most the Wills may take, each its content and `MESSAGE_BYTES`.
+    #[inline]
     #[must_use]
     pub const fn will_bytes(&self) -> u64 {
         self.stored_bytes / 8
@@ -495,13 +506,13 @@ pub struct Held {
 impl Held {
     /// What `state` holds.
     #[must_use]
-    pub fn of(state: &DurableState) -> Self {
+    pub fn of<P: StoredPayload>(state: &DurableState<P>) -> Self {
         let content = |record: &RetainedRecord| {
             let Some(publication) = state.publications.get(&record.publication) else {
                 return 0;
             };
             let payload = state.payloads.get(&publication.payload);
-            publication.own_bytes() + payload.map_or(0, |payload| payload.bytes.len() as u64)
+            publication.own_bytes() + payload.map_or(0, StoredPayload::length)
         };
         Self {
             sessions: state.sessions.len() as u64,
@@ -516,9 +527,9 @@ impl Held {
     pub fn over_budget(&self, limits: &Limits) -> impl Iterator<Item = OverLimit> {
         [
             (
-                "stored_bytes",
-                self.accounts.stored_bytes(),
-                limits.stored_bytes,
+                "message_bytes",
+                self.accounts.message_share(),
+                limits.message_bytes(),
             ),
             (
                 "retained_bytes",
@@ -701,13 +712,19 @@ impl Accounts {
         }
     }
 
-    /// The memory the stored messages take: for each one its payload, its
-    /// topic and its properties, `MESSAGE_BYTES`, and `RECIPIENT_BYTES` for
-    /// each one that holds it after the first. A Will takes what a message
-    /// for one recipient does, so that it can always become one.
+    /// The memory the stored messages take, Wills included.
     #[inline]
     #[must_use]
     pub const fn stored_bytes(&self) -> u64 {
+        self.message_share().saturating_add(self.will_share())
+    }
+
+    /// What the messages take of it: for each one its payload, its topic and
+    /// its properties, `MESSAGE_BYTES`, and `RECIPIENT_BYTES` for each one
+    /// that holds it after the first.
+    #[inline]
+    #[must_use]
+    pub const fn message_share(&self) -> u64 {
         let held = self
             .references
             .get()
@@ -718,10 +735,11 @@ impl Accounts {
             );
         held.saturating_add(self.payload_bytes.get())
             .saturating_add(self.publication_bytes)
-            .saturating_add(self.will_share())
     }
 
-    /// What the Wills take of it.
+    /// What the Wills take of it: each what a message for one recipient does.
+    /// The message it becomes leaves this share for the other, and waits
+    /// while that one is full.
     #[inline]
     #[must_use]
     pub const fn will_share(&self) -> u64 {
@@ -758,9 +776,13 @@ impl Accounts {
                 .ok_or(Resource::ReceiptSlots)?,
         };
         if exceeds(
-            limits.stored_bytes,
-            before.stored_bytes(),
-            charged.stored_bytes(),
+            limits.message_bytes(),
+            before.message_share(),
+            charged.message_share(),
+        ) || exceeds(
+            limits.will_bytes(),
+            before.will_share(),
+            charged.will_share(),
         ) {
             Err(bytes)
         } else if exceeds(
@@ -879,6 +901,31 @@ pub struct PayloadRecord {
     pub references: u64,
 }
 
+/// A payload without its bytes: what the start of a broker reads of each one,
+/// since a store on disk may hold more than the memory does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PayloadSize {
+    pub length: u64,
+    pub references: u64,
+}
+
+/// What a state holds of a payload.
+pub trait StoredPayload {
+    fn length(&self) -> u64;
+}
+
+impl StoredPayload for PayloadRecord {
+    fn length(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+}
+
+impl StoredPayload for PayloadSize {
+    fn length(&self) -> u64 {
+        self.length
+    }
+}
+
 /// Durable phase of an obligation. A guarded terminal operation removes it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ObligationPhase {
@@ -952,7 +999,7 @@ pub struct QueuedCount {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct DurableState {
+pub struct DurableState<P = PayloadRecord> {
     /// Independent intentions; Pending entries outlive their source session.
     pub wills: BTreeMap<OperationId, mqttiumd_contract::will::WillIntent>,
     pub ledger: EpochLedger,
@@ -978,7 +1025,7 @@ pub struct DurableState {
     pub receipt_frontiers: BTreeMap<ReceiptOrigin, ReceiptClosure>,
     pub retained: BTreeMap<Vec<u8>, RetainedRecord>,
     pub publications: BTreeMap<PublicationId, PublicationRecord>,
-    pub payloads: BTreeMap<PayloadId, PayloadRecord>,
+    pub payloads: BTreeMap<PayloadId, P>,
     pub obligations: BTreeMap<DeliveryId, ObligationRecord>,
     pub inbound: BTreeMap<(SessionId, InboundPacketId), InboundRecord>,
     pub outbound: BTreeMap<DeliveryId, OutboundRecord>,
@@ -1658,7 +1705,7 @@ mod tests {
     #[test]
     fn a_charge_names_the_first_resource_without_room() {
         let mut limits = limits();
-        limits.stored_bytes = 4_096;
+        limits.stored_bytes = 4_681;
         limits.references = References::new(3);
         limits.receipt_slots = ReceiptSlots::new(1);
         let one = Accounts::message(PayloadBytes::new(1_024), References::new(1));
@@ -1668,10 +1715,6 @@ mod tests {
         assert_eq!(two.stored_bytes(), 4_096);
         assert_eq!(two.payloads, 2);
         assert_eq!(two.charged(one, &two, &limits), Err(Resource::PayloadBytes));
-        assert_eq!(
-            two.charged(Accounts::will(0), &two, &limits),
-            Err(Resource::PayloadBytes)
-        );
         let small = Accounts::message(PayloadBytes::ZERO, References::new(4));
         assert_eq!(
             Accounts::NONE.charged(small, &Accounts::NONE, &limits),
@@ -1684,7 +1727,10 @@ mod tests {
             receipt.charged(Accounts::RECEIPT, &receipt, &limits),
             Err(Resource::ReceiptSlots)
         );
-        assert_eq!((limits.retained_bytes(), limits.will_bytes()), (2_048, 512));
+        assert_eq!(
+            (limits.message_bytes(), limits.retained_bytes()),
+            (4_096, 2_340)
+        );
         let over = Accounts {
             payload_bytes: PayloadBytes::new(u64::MAX),
             ..Accounts::NONE
@@ -1696,6 +1742,43 @@ mod tests {
         assert_eq!(over.stored_bytes(), u64::MAX);
     }
 
+    /// The Wills and the messages each have their share, and neither takes
+    /// from the other. A Will leaves its own when it becomes a message, which
+    /// waits for room as any other.
+    #[test]
+    fn a_full_share_leaves_the_other_alone() {
+        let mut limits = limits();
+        limits.stored_bytes = 16_384;
+        assert_eq!(
+            (limits.message_bytes(), limits.will_bytes()),
+            (14_336, 2_048)
+        );
+        let one = Accounts::message(PayloadBytes::new(1_024), References::new(1));
+        let will = Accounts::will(0);
+        let fill = |mut held: Accounts, more: Accounts| {
+            let mut times = 0;
+            while let Ok(charged) = held.charged(more, &held, &limits) {
+                (held, times) = (charged, times + 1);
+            }
+            (held, times)
+        };
+        for (first, second, expected) in [(one, will, (7, 2)), (will, one, (2, 7))] {
+            let (held, before) = fill(Accounts::NONE, first);
+            let (held, after) = fill(held, second);
+            assert_eq!((before, after), expected);
+            assert_eq!(held.stored_bytes(), limits.stored_bytes);
+            let message = Accounts::message(PayloadBytes::ZERO, References::new(1));
+            let left = held.released(will).unwrap();
+            assert_eq!(
+                left.charged(message, &held, &limits),
+                Err(Resource::PayloadBytes)
+            );
+            let room = held.released(one).unwrap();
+            let left = room.released(will).unwrap();
+            assert!(left.charged(message, &room, &limits).is_ok());
+        }
+    }
+
     /// A store over its limits refuses what takes more, and ends what it
     /// holds until there is room.
     #[test]
@@ -1705,15 +1788,11 @@ mod tests {
         let mut held = (0..3).fold(Accounts::NONE, |held, _| {
             held.charged(one, &held, &limits).unwrap()
         });
-        limits.stored_bytes = 4_096;
+        limits.stored_bytes = 4_681;
         limits.references = References::new(2);
         for _ in 0..2 {
             assert_eq!(
                 held.charged(one, &held, &limits),
-                Err(Resource::PayloadBytes)
-            );
-            assert_eq!(
-                held.charged(Accounts::will(0), &held, &limits),
                 Err(Resource::PayloadBytes)
             );
             held = held
@@ -1727,7 +1806,7 @@ mod tests {
         held = held
             .charged(one, &held, &limits)
             .expect("there is room again");
-        assert_eq!(held.stored_bytes(), limits.stored_bytes);
+        assert_eq!(held.message_share(), limits.message_bytes());
     }
 
     /// A store opens under the limits it had, or higher ones, and under a
@@ -1774,8 +1853,8 @@ mod tests {
         for (stored_bytes, over) in [
             (4_047, vec![("retained_bytes", 2_023)]),
             (
-                2_023,
-                vec![("stored_bytes", 2_023), ("retained_bytes", 1_011)],
+                2_312,
+                vec![("message_bytes", 2_023), ("retained_bytes", 1_156)],
             ),
         ] {
             let limits = budget(stored_bytes);

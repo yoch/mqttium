@@ -59,6 +59,16 @@ fn the_account_is_the_sum_of_the_messages() {
     );
 }
 
+#[test]
+fn a_full_store_takes_the_client_that_empties_it() {
+    account_conformance::a_full_store_takes_the_client_that_empties_it(&VolatileStore::create);
+}
+
+#[test]
+fn wills_never_pass_the_budget() {
+    account_conformance::wills_never_pass_the_budget(&VolatileStore::create);
+}
+
 /// Runs a case of a store opened under other limits on an image.
 fn under_other_limits(
     case: fn(

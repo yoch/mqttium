@@ -41,8 +41,8 @@ use mqttiumd_store_volatile::{LogStore, VolatileHandle};
 /// of the store and compared when it is opened, so a build that changed one
 /// would refuse the stores made before it.
 const STORED: Limits = Limits {
-    // What `EVERY_PAYLOAD_BYTE` holds.
-    stored_bytes: 256 * (1_048_576 + TOPIC.len() as u64 + 1_024),
+    // Messages may take seven eighths of it: what `EVERY_PAYLOAD_BYTE` holds.
+    stored_bytes: 256 * (1_048_576 + TOPIC.len() as u64 + 1_024) / 7 * 8 + 8,
     references: References::new(65_536),
     exchange_slots: ExchangeSlots::new(32_768),
     receipt_slots: ReceiptSlots::new(65_536),

@@ -10,7 +10,7 @@ use core::fmt;
 
 pub const MAX_WILL_TOPIC_BYTES: usize = 1024;
 pub const MAX_WILL_PAYLOAD_BYTES: usize = 32_768;
-/// A separate bounded reserve; existing message payload/receipt quotas do not change.
+/// The most Wills of a store, armed or waiting to be published.
 pub const MAX_WILL_INTENTS: usize = 1_024;
 
 /// The supported profile has delay=0 and no other properties. `qos` is the

@@ -3368,13 +3368,7 @@ impl VolatileStore {
                     let charged = self
                         .charged(left.ok_or(failed)?, Accounts::will(will_content(spec)))
                         .map_err(CommitErr::Refused)?;
-                    if charged.wills > MAX_WILL_INTENTS as u64
-                        || exceeds(
-                            self.limits.will_bytes(),
-                            self.accounts.will_share(),
-                            charged.will_share(),
-                        )
-                    {
+                    if charged.wills > MAX_WILL_INTENTS as u64 {
                         return Err(CommitErr::Refused(RejectReason::CapacityExceeded(
                             Resource::PayloadBytes,
                         )));

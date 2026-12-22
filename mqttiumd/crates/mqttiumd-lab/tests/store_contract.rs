@@ -21,6 +21,16 @@ fn the_account_is_the_sum_of_the_messages() {
 }
 
 #[test]
+fn a_full_store_takes_the_client_that_empties_it() {
+    account_conformance::a_full_store_takes_the_client_that_empties_it(&memory);
+}
+
+#[test]
+fn wills_never_pass_the_budget() {
+    account_conformance::wills_never_pass_the_budget(&memory);
+}
+
+#[test]
 fn opening_opens_the_next_epoch_and_closes_the_older_ones() {
     conformance::opening_opens_the_next_epoch_and_closes_the_older_ones(&memory);
 }

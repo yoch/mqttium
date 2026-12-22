@@ -18,10 +18,10 @@ use mqttiumd_contract::receipts::{
 use mqttiumd_contract::session::{SessionAction, SessionDetachment, SessionExpiry};
 use mqttiumd_store_api::progress::Progress;
 use mqttiumd_store_api::{
-    AdminCommand, AdminDone, DurableStore, Held, Limits, OverLimit, POLICY_PURGE_PAGE_ROWS,
-    PolicyPurgePage, PurgeScope, ReadBudget, ReadError, ReadPhase, RecoveryCursor, RecoveryPage,
-    RecoveryRefused, RunLimits, SessionClockAnchor, SessionClockReading, SessionState, WillPage,
-    WorkPage,
+    AdminCommand, AdminDone, DurableState, DurableStore, Held, Limits, OverLimit,
+    POLICY_PURGE_PAGE_ROWS, PolicyPurgePage, PurgeScope, ReadBudget, ReadError, ReadPhase,
+    RecoveryCursor, RecoveryPage, RecoveryRefused, RunLimits, SessionClockAnchor,
+    SessionClockReading, SessionState, StoredPayload, WillPage, WorkPage,
 };
 use mqttiumd_store_sqlite::SqliteStore;
 use serde_json::json;
@@ -693,14 +693,20 @@ pub fn message_expiry_details(
         "after": after.map(|id|format!("{}/{}/{}/{}",id.incarnation().get(),id.epoch().get(),id.owner().get(),id.sequence().get())).unwrap_or_default(),
     })
 }
+/// The most deliveries and retained values of a store, the most receipts, and
+/// the most receivers of one message.
+pub(crate) const MAX_REFERENCES: usize = 65_536;
+pub(crate) const MAX_RECEIPTS: u64 = 65_536;
+const MAX_TARGETS: usize = 1_024;
+
 /// The limits of a run whose stored messages may take `stored_bytes`.
 pub const fn limits(stored_bytes: u64) -> Limits {
     Limits {
         stored_bytes,
-        references: References::new(65_536),
+        references: References::new(MAX_REFERENCES as u64),
         exchange_slots: ExchangeSlots::new(32_768),
-        receipt_slots: ReceiptSlots::new(65_536),
-        max_targets_per_admission: 1_024,
+        receipt_slots: ReceiptSlots::new(MAX_RECEIPTS),
+        max_targets_per_admission: MAX_TARGETS,
         max_topic_bytes: MAX_TOPIC,
         max_payload_bytes: MAX_PAYLOAD,
         max_sessions: SESSIONS,
@@ -5299,9 +5305,8 @@ fn replay_controls(
             .get()
             .encode_canonical(&mut bytes)
             .map_err(|_| Failure::plain("receipt_replay_recipe"))?;
-        let mut recipe =
-            Recipe::decode_canonical(&bytes, limits(0).max_targets_per_admission, MAX_TOPIC)
-                .map_err(|_| Failure::plain("receipt_replay_recipe"))?;
+        let mut recipe = Recipe::decode_canonical(&bytes, MAX_TARGETS, MAX_TOPIC)
+            .map_err(|_| Failure::plain("receipt_replay_recipe"))?;
         let admission = match &mut recipe {
             Recipe::AdmitPublication(a) => a,
             Recipe::ClaimedPublication(a) => &mut a.admission,
@@ -5346,12 +5351,8 @@ fn replay_controls(
             // Refresh the unrelated identity above both the compact guard and
             // every retained recipe, even when its business object was freed.
             for record in before.operations.values() {
-                let known = Recipe::decode_canonical(
-                    &record.recipe,
-                    limits(0).max_targets_per_admission,
-                    MAX_TOPIC,
-                )
-                .map_err(|_| Failure::plain("receipt_replay_recipe"))?;
+                let known = Recipe::decode_canonical(&record.recipe, MAX_TARGETS, MAX_TOPIC)
+                    .map_err(|_| Failure::plain("receipt_replay_recipe"))?;
                 if mqttiumd_contract::receipts::ReceiptOrigin::of(known.operation()) != origin {
                     continue;
                 }
@@ -6071,7 +6072,7 @@ fn open_store_and_epoch(
 ) -> Result<(StoreBackend, Boot), Failure> {
     // The state of an existing store is read whole before anything is written:
     // an opened one read it already to compare it with the limits.
-    let mut held = None;
+    let mut session_clock = None;
     let mut store = match storage_mode {
         StorageMode::Durable => {
             // Existing files, including empty/truncated files, are never silently initialised.
@@ -6084,7 +6085,7 @@ fn open_store_and_epoch(
             let sqlite = if exists {
                 let (sqlite, state) = SqliteStore::open_under(path, limits, policy.as_ref())
                     .map_err(database_open_error)?;
-                held = Some(state);
+                session_clock = Some(state.session_clock);
                 sqlite
             } else {
                 create_store(path, limits.limits, policy.as_ref())?
@@ -6170,14 +6171,15 @@ fn open_store_and_epoch(
             }
         }
     };
-    // Dropped before the state that follows the opening is read.
-    let session_clock = match held {
-        Some(state) => state,
-        None => store
-            .snapshot()
-            .map_err(|e| Failure::read(e, ReadPhase::Snapshot))?,
-    }
-    .session_clock;
+    let session_clock = match session_clock {
+        Some(clock) => clock,
+        None => {
+            store
+                .snapshot()
+                .map_err(|e| Failure::read(e, ReadPhase::Snapshot))?
+                .session_clock
+        }
+    };
     // Establish the logical domain before new-epoch cleanup derives any
     // deadline. A new domain keeps only committed progress; existing detached
     // deadlines remain immutable. Typed snapshot validation above precedes it.
@@ -6213,35 +6215,17 @@ fn open_store_and_epoch(
         .map_err(|_| Failure::plain("opening_grant"))?;
     // Epoch opening atomically expires previous zero-retention transports.
     // The first snapshot validated all durable discriminants before cleanup;
-    // only the post-opening state supplies recovery/cache authority.
-    let state = store
-        .snapshot()
-        .map_err(|e| Failure::read(e, ReadPhase::Snapshot))?;
-    let mut sessions = BTreeMap::new();
-    for (id, s) in &state.sessions {
-        if s.state != SessionState::Active {
-            continue;
-        }
-        let client = SharedBytes::copy_from(&s.client_id, MAX_CLIENT)
-            .map_err(|_| Failure::read(ReadError::LimitExceeded, ReadPhase::Snapshot))?;
-        if sessions.len() >= SESSIONS {
-            return Err(Failure::read(ReadError::LimitExceeded, ReadPhase::Snapshot));
-        }
-        sessions.insert(
-            client.clone(),
-            Session {
-                id: *id,
-                revision: s.revision,
-                client,
-                present: true,
-                expiry: s.expiry,
-                opened_by: s.opened_by,
-                detached: s.detached.map(Box::new),
-            },
-        );
-    }
-    let collect_closed =
-        state.receipt_frontiers.len() >= 32 || state.accounts.receipt_slots.get() >= 4096;
+    // only the post-opening state supplies recovery/cache authority. A store
+    // on disk may hold more payloads than the memory does: they stay there.
+    let opened = match &store {
+        StoreBackend::Durable(s) => s.snapshot_sizes().map(|state| Opened::of(&state, &limits)),
+        _ => store.snapshot().map(|state| Opened::of(&state, &limits)),
+    };
+    let Opened {
+        sessions,
+        collect_closed,
+        over_budget,
+    } = opened.map_err(|e| Failure::read(e, ReadPhase::Snapshot))??;
     let sqlite = match &mut store {
         StoreBackend::Durable(s) => {
             s.end_opening()
@@ -6262,10 +6246,53 @@ fn open_store_and_epoch(
             clock,
             system_clock,
             clock_anchor,
-            over_budget: Held::of(&state).over_budget(&limits.limits).collect(),
+            over_budget,
         },
     ))
 }
+
+/// What a run takes of the state its epoch opened on (`Boot`).
+struct Opened {
+    sessions: BTreeMap<SharedBytes, Session>,
+    collect_closed: bool,
+    over_budget: Vec<OverLimit>,
+}
+
+impl Opened {
+    fn of<P: StoredPayload>(state: &DurableState<P>, run: &RunLimits) -> Result<Self, Failure> {
+        let mut sessions = BTreeMap::new();
+        for (id, s) in &state.sessions {
+            if s.state != SessionState::Active {
+                continue;
+            }
+            let client = SharedBytes::copy_from(&s.client_id, MAX_CLIENT)
+                .map_err(|_| Failure::read(ReadError::LimitExceeded, ReadPhase::Snapshot))?;
+            if sessions.len() >= SESSIONS {
+                return Err(Failure::read(ReadError::LimitExceeded, ReadPhase::Snapshot));
+            }
+            sessions.insert(
+                client.clone(),
+                Session {
+                    id: *id,
+                    revision: s.revision,
+                    client,
+                    present: true,
+                    expiry: s.expiry,
+                    opened_by: s.opened_by,
+                    detached: s.detached.map(Box::new),
+                },
+            );
+        }
+        let collect_closed =
+            state.receipt_frontiers.len() >= 32 || state.accounts.receipt_slots.get() >= 4096;
+        Ok(Self {
+            sessions,
+            collect_closed,
+            over_budget: Held::of(state).over_budget(&run.limits).collect(),
+        })
+    }
+}
+
 fn session(store: &mut StoreBackend, client: SharedBytes) -> Result<Session, Failure> {
     let state = store
         .snapshot()
@@ -6484,12 +6511,11 @@ mod tests {
 
             let refused = open(1_000, false).err().expect("it holds more");
             assert_eq!(refused.code, "store_over_limit", "{mode}");
-            let over = |limit, allowed| OverLimit {
-                limit,
+            let expected = [OverLimit {
+                limit: "will_bytes",
                 held: 1_034,
-                allowed,
-            };
-            let expected = [over("stored_bytes", 1_000), over("will_bytes", 125)];
+                allowed: 125,
+            }];
             // The second start finds the limits of the first in the store.
             for _ in 0..2 {
                 let (mut store, boot) = open(1_000, true).unwrap();

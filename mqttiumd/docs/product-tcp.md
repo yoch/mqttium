@@ -122,27 +122,37 @@ A percentage is that of the memory of the machine, or of the limit of its
 container (control groups, version 2 or 1) when that is lower, in the `log`
 and `volatile` modes; in the `durable` mode it is that of the file system that
 holds the store. It is read once, at the start. Where the system does not tell
-that size (the memory, on macOS), the stored messages may take 256 MiB if
-nothing is written, and a percentage that is written refuses the start
-(`stored_messages_limit_unmeasured`): a size must be given. A message counts
-its content (its payload, its topic and its properties) and 1,024 bytes, and
-256 bytes for each receiver after the first. A retained message sent to a new
-subscriber counts 256 bytes, its topic and its properties again, not its
-payload; a QoS 2 message that waits for its PUBREL once every receiver has it,
-its topic and its properties; a Will, its payload, its topic and 1,024 bytes.
-The retained messages may take half of the limit, the Wills an eighth.
-A new message past it is refused, those accepted are kept. The journal's
+that size (the memory, on macOS; a file system that reports none), the stored
+messages may take 256 MiB if nothing is written, and a percentage that is
+written refuses the start (`stored_messages_limit_unmeasured`): a size must be
+given. A message counts its content (its payload, its topic and its
+properties) and 1,024 bytes, and 256 bytes for each receiver after the first.
+A retained message sent to a new subscriber counts 256 bytes, its topic and
+its properties again, not its payload; a QoS 2 message that waits for its
+PUBREL once every receiver has it, its topic and its properties; a Will, its
+payload, its topic and 1,024 bytes.
+
+The limit has two shares. Seven eighths are for the messages, the retained
+ones included, which may take half of the limit; a new message past its share
+is refused, those accepted are kept. The last eighth is for the Wills of the
+clients that are connected or left without a DISCONNECT, and for nothing else:
+a CONNECT with a Will is refused only when that share is full, never because
+messages fill theirs: the client whose queue fills the store comes back and
+empties it, unless the Will of its last connection still waits for room, since
+a CONNECT waits for the last Will of its client. The message a Will becomes
+counts with the messages: it waits when their share is full. The journal's
 `stored_messages_limit` record gives what the run obtained: `setting`, `of`
-(what it is a part of), `total_bytes`, `available_bytes` (`durable` only),
-`stored_bytes`, `retained_bytes` and `will_bytes`. A limit above what is free
-draws a start-up warning.
+(what it is a part of), `total_bytes`, `available_bytes` (`durable` only: what
+is free, or taken by the store already), `stored_bytes`, the whole, and its
+shares `message_bytes`, `retained_bytes` and `will_bytes`. A limit above
+`available_bytes` draws a start-up warning.
 
 **A store under other limits.** The limits belong to the run, not to the store.
 Higher ones never refuse a start. An amount the store holds more of does,
 `mqttiumd_stored_messages_limit` written as a size among them: the start is
 refused with `store_over_limit`, whose record names the `limit`
 (`max_sessions`, `max_route_targets`, `references`, `exchange_slots`,
-`receipt_slots`, `stored_bytes`, `retained_bytes` or `will_bytes`), what the
+`receipt_slots`, `message_bytes`, `retained_bytes` or `will_bytes`), what the
 store holds (`held`) and what is `allowed`. That is decided before the store is
 opened for writing: a refused start changes nothing of what it holds, a log
 whose end is torn or a checkpoint in progress included, and it opens again
@@ -1549,9 +1559,9 @@ the saved producer ClientID; normal output QoS0/1 and durable Finish apply to it
 targets. Offline recipients remain responsible references after source expiry.
 Existing receipt retirement protects kind17 publication/payload identities.
 
-There are at most 1,024 intentions, which may take an eighth of
-`mqttiumd_stored_messages_limit`, 32,768 payload bytes and 1,024 topic bytes
-each. Large canonical Open receipts have a separate 8 MiB ceiling;
+There are at most 1,024 intentions, which have an eighth of
+`mqttiumd_stored_messages_limit` to themselves, 32,768 payload bytes and 1,024
+topic bytes each. Large canonical Open receipts have a separate 8 MiB ceiling;
 pressure returns Unknown without writes, so reserved Resolve/fence capacity can
 establish nonexecution. The session, message reference and receipt limits
 remain unchanged. Full intention storage refuses a new Will CONNECT.
@@ -1562,7 +1572,8 @@ resolution delay later (record 0071), or as soon as the core observes the capaci
 it waits for released, whichever comes first: a Will deferred for its fan-out when
 an UNSUBSCRIBE or a subscription replacement removes or replaces a route; one
 refused for message references or payload bytes, of the accounts or of the retained
-inventory, when a stored delivery ends or a retained value is cleared or replaced;
+inventory, when a stored delivery ends, a retained value is cleared or replaced, or
+a QoS 2 exchange is released;
 one refused for the receipt window when receipts are collected. A reconnect of its
 ClientID waiting behind it is then answered within the CONNECT deadline. A fenced
 Will keeps the delay. A retained value removed by message expiry, and a delivery

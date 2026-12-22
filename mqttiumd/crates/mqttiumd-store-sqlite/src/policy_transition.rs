@@ -5,7 +5,7 @@ use super::{
     StoragePolicy, TransactionBehavior, params, quick_check, read_snapshot, reader, writer_lock,
     writer_lock_path,
 };
-use mqttiumd_store_api::{DurableState, SessionState};
+use mqttiumd_store_api::{DurableState, PayloadSize, SessionState};
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::types::ValueRef;
 use sha2::{Digest, Sha256};
@@ -228,7 +228,10 @@ fn business_sha256(conn: &Connection) -> Result<[u8; 32], PolicyMaintenanceError
     Ok(hash.finalize().into())
 }
 
-fn check_references(conn: &Connection, state: &DurableState) -> Result<(), PolicyMaintenanceError> {
+fn check_references(
+    conn: &Connection,
+    state: &DurableState<PayloadSize>,
+) -> Result<(), PolicyMaintenanceError> {
     let invalid = PolicyMaintenanceError::Read(ReadError::InvalidData);
     let mut clients = std::collections::BTreeSet::new();
     if state
@@ -276,11 +279,7 @@ fn check_references(conn: &Connection, state: &DurableState) -> Result<(), Polic
     {
         return Err(invalid);
     }
-    let payload_bytes: u64 = state
-        .payloads
-        .values()
-        .map(|row| row.bytes.len() as u64)
-        .sum();
+    let payload_bytes: u64 = state.payloads.values().map(|row| row.length).sum();
     let references: u64 = refs.values().sum();
     let exchanges = (state.inbound.len() + state.outbound.len()) as u64;
     let receipts = (state.operations.len() + state.fences.len()) as u64;

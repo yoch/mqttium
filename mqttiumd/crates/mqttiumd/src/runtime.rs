@@ -121,7 +121,7 @@ pub(crate) const OWNER_EXCHANGE_SLOTS: usize = crate::writer::SESSIONS * crate::
 /// every reference the store admits, since a recovery hands the owner every
 /// stored delivery, those of absent sessions included. It is also the bound
 /// of the outgoing bindings (`Limits::outgoing_bindings`).
-pub(crate) const OWNER_DELIVERY_ROWS: usize = crate::writer::limits(0).references.get() as usize;
+pub(crate) const OWNER_DELIVERY_ROWS: usize = crate::writer::MAX_REFERENCES;
 /// Maximum concurrent distinct non-destructive session openings in flight on
 /// the reserved control lane (ADR 0048 amended for reserve R4 / MSessionOpenBatch).
 const LIFECYCLE_IN_FLIGHT: usize = 16;

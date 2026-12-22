@@ -101,11 +101,11 @@ use mqttiumd_store_api::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, Durability, DurableState,
     DurableStore, Held, InboundRecord, InventoryRows, Limits, MAX_CLIENT_ID_BYTES,
     MessageExpirySweep, ObligationPhase, ObligationRecord, OpenReceipts, OperationRecord,
-    OutboundRecord, OverLimit, PayloadRecord, PublicationRecord, ReadBudget, ReadError,
-    RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved, RetainedRecord, RouteTarget,
-    RunLimits, STORED_PAYLOAD_BYTES, STORED_TARGETS, STORED_TOPIC_BYTES, SessionClockAnchor,
-    SessionClockReading, SessionRecord, SessionState, Settled, UnknownCause, WorkPage, exceeds,
-    message_bytes, publication_bytes, will_content,
+    OutboundRecord, OverLimit, PayloadRecord, PayloadSize, PublicationRecord, ReadBudget,
+    ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved, RetainedRecord,
+    RouteTarget, RunLimits, STORED_PAYLOAD_BYTES, STORED_TARGETS, STORED_TOPIC_BYTES,
+    SessionClockAnchor, SessionClockReading, SessionRecord, SessionState, Settled, UnknownCause,
+    WorkPage, exceeds, message_bytes, publication_bytes, will_content,
 };
 
 use mqttiumd_contract::receipts::{
@@ -3126,6 +3126,13 @@ impl StoredState {
         path: &Path,
         policy: Option<&StoragePolicy>,
     ) -> Result<(DurableState, Self), OpenError> {
+        Self::read_as(path, policy)
+    }
+
+    fn read_as<P: ReadPayload>(
+        path: &Path,
+        policy: Option<&StoragePolicy>,
+    ) -> Result<(DurableState<P>, Self), OpenError> {
         let (stored, mut conn) = Self::checked(path, policy)?;
         count_steps(&mut conn, STATEMENT_STEPS)?;
         let read = conn.unchecked_transaction()?;
@@ -3426,15 +3433,15 @@ impl SqliteStore {
 
     /// Opens an existing data set under the limits of this run, which become
     /// its own if they admit what it holds, in the transaction that opens the
-    /// epoch of the run. Its whole state is read for that before
-    /// the file is opened for writing, and returned.
+    /// epoch of the run. Its whole state, without the bytes of its payloads,
+    /// is read for that before the file is opened for writing, and returned.
     pub fn open_under(
         path: &Path,
         run: impl Into<RunLimits>,
         policy: Option<&StoragePolicy>,
-    ) -> Result<(Self, DurableState), OpenError> {
+    ) -> Result<(Self, DurableState<PayloadSize>), OpenError> {
         let run = run.into();
-        let (state, stored) = StoredState::read(path, policy)?;
+        let (state, stored) = StoredState::read_as(path, policy)?;
         run.admit(&state.limits, &Held::of(&state))
             .map_err(OpenError::OverLimit)?;
         let mut store = stored.open()?;
@@ -3590,6 +3597,13 @@ impl SqliteStore {
     /// The durable state, with a stable read cause rather than a panic.
     pub fn try_snapshot(&self) -> Result<DurableState, ReadError> {
         self.snapshot()
+    }
+
+    /// The durable state without the bytes of its payloads, which may be more
+    /// than the memory holds.
+    pub fn snapshot_sizes(&self) -> Result<DurableState<PayloadSize>, ReadError> {
+        self.read_snapshot(ReadBudget::complete())
+            .map_err(|fault| fault.read_error())
     }
 
     /// Closes SQLite while retaining the exclusive writer lease, allowing
@@ -4350,10 +4364,12 @@ impl SqliteStore {
     }
 
     /// The counts of the state `conn` reads, for the first transaction that
-    /// charges: the opening of a store counts them once, with its rows.
+    /// charges: the opening of a store counts them once, with its rows. Those
+    /// that the transactions since then moved are the same.
     fn learn_messages(&self, conn: &Connection, messages: counts::Messages) -> Result<(), Fault> {
         let mut caches = self.caches.borrow_mut();
         caches.sync(conn)?;
+        debug_assert_eq!(caches.messages.unwrap_or(messages), messages);
         caches.messages = Some(messages);
         Ok(())
     }
@@ -4442,7 +4458,7 @@ impl SqliteStore {
         Ok(RecoveryPage { facts, next })
     }
 
-    fn read_snapshot(&self, budget: ReadBudget) -> Result<DurableState, Fault> {
+    fn read_snapshot<P: ReadPayload>(&self, budget: ReadBudget) -> Result<DurableState<P>, Fault> {
         // One read transaction for the whole state, even on the writer's
         // own connection: a state read in several snapshots is a trap.
         let read = self.conn.unchecked_transaction()?;
@@ -4494,13 +4510,52 @@ fn check_row_counts(conn: &Connection, meta: &Meta) -> Result<counts::Messages, 
     Ok(counts::Messages::of(&held))
 }
 
+/// What a read of the whole state takes of each payload.
+trait ReadPayload: Sized {
+    /// The rows, the identity and the references first.
+    const SELECT: &'static str;
+    /// The blobs of a row that a read checks, and the longest each may be.
+    const BLOBS: &'static [(usize, usize)];
+
+    fn read(row: &rusqlite::Row<'_>, references: u64, budget: ReadBudget) -> Result<Self, Fault>;
+}
+
+impl ReadPayload for PayloadRecord {
+    const SELECT: &'static str = "SELECT id, refs, bytes FROM payloads";
+    const BLOBS: &'static [(usize, usize)] = &[(0, 32), (1, 8), (2, STORED_PAYLOAD_BYTES)];
+
+    fn read(row: &rusqlite::Row<'_>, references: u64, budget: ReadBudget) -> Result<Self, Fault> {
+        let most = budget.max_field_bytes;
+        let bytes = SharedBytes::tail_of(reader::copy_blob(row, 2, most)?, 0, most)
+            .map_err(|_| Fault::Read(ReadError::LimitExceeded))?;
+        Ok(Self { bytes, references })
+    }
+}
+
+/// SQLite finds the length of a value without its pages.
+impl ReadPayload for PayloadSize {
+    const SELECT: &'static str = "SELECT id, refs, length(bytes) FROM payloads";
+    const BLOBS: &'static [(usize, usize)] = &[(0, 32), (1, 8)];
+
+    fn read(row: &rusqlite::Row<'_>, references: u64, _: ReadBudget) -> Result<Self, Fault> {
+        let length = u64::try_from(row.get::<_, i64>(2)?).map_err(|_| Fault::Corrupt)?;
+        if length > STORED_PAYLOAD_BYTES as u64 {
+            return Err(Fault::Read(ReadError::LimitExceeded));
+        }
+        Ok(Self { length, references })
+    }
+}
+
 /// Every table of the file, decoded, as one `DurableState`. The caller
 /// holds the read transaction.
-fn read_snapshot(conn: &Connection, budget: ReadBudget) -> Result<DurableState, Fault> {
+fn read_snapshot<P: ReadPayload>(
+    conn: &Connection,
+    budget: ReadBudget,
+) -> Result<DurableState<P>, Fault> {
     {
         let mut meta = read_meta(conn)?;
         check_row_counts(conn, &meta)?.complete(&mut meta.accounts);
-        reader::snapshot(conn, &meta, budget)?;
+        reader::snapshot::<P>(conn, &meta, budget)?;
         let publications = InventoryRows::FORMAT.publications();
         message_expiry::validate(conn, publications, None)?;
         let mut sessions = BTreeMap::new();
@@ -4648,19 +4703,13 @@ fn read_snapshot(conn: &Connection, budget: ReadBudget) -> Result<DurableState, 
         }
         let mut payloads = BTreeMap::new();
         {
-            let most = budget.max_field_bytes;
-            let mut statement = conn.prepare("SELECT id, bytes, refs FROM payloads")?;
+            let mut statement = conn.prepare(P::SELECT)?;
             let mut rows = statement.query([])?;
             while let Some(row) = rows.next()? {
-                payloads.insert(
-                    PayloadId::from_be_slice(reader::borrow_blob(row, 0, 32)?)
-                        .map_err(|_| Fault::Corrupt)?,
-                    PayloadRecord {
-                        bytes: SharedBytes::tail_of(reader::copy_blob(row, 1, most)?, 0, most)
-                            .map_err(|_| Fault::Read(ReadError::LimitExceeded))?,
-                        references: blob_u64(reader::borrow_blob(row, 2, 8)?)?,
-                    },
-                );
+                let id = PayloadId::from_be_slice(reader::borrow_blob(row, 0, 32)?)
+                    .map_err(|_| Fault::Corrupt)?;
+                let references = blob_u64(reader::borrow_blob(row, 1, 8)?)?;
+                payloads.insert(id, P::read(row, references, budget)?);
             }
         }
         let mut obligations = BTreeMap::new();

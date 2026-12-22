@@ -137,11 +137,11 @@ struct Broker {
 impl Broker {
     /// A broker that serves a store, and a client connected to it.
     fn start(args: &[String]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
-            .args(args)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+        Self::run(Command::new(env!("CARGO_BIN_EXE_mqttiumd")).args(args))
+    }
+
+    fn run(command: &mut Command) -> Self {
+        let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
         let mut line = String::new();
         BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut line)
@@ -254,9 +254,9 @@ fn a_store_over_the_limit_of_the_run_is_refused_and_opens_again() {
             details(&db, "startup_or_runtime_refused"),
             serde_json::json!({
                 "code": "store_over_limit",
-                "limit": "stored_bytes",
+                "limit": "message_bytes",
                 "held": HELD.to_string(),
-                "allowed": "1048576",
+                "allowed": "917504",
             }),
             "{mode}"
         );
@@ -267,6 +267,30 @@ fn a_store_over_the_limit_of_the_run_is_refused_and_opens_again() {
         broker.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// A `durable` store may hold more than the memory of the machine: the start
+/// needs what its rows take, not its payloads. An empty store starts in 64 MiB
+/// of data.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_durable_store_larger_than_the_memory_starts() {
+    let dir = temp_dir("larger");
+    let db = dir.join("store.sqlite");
+    let args = limited(&db, "durable", "256M");
+    let mut broker = Broker::start(&args);
+    for topic in b'0'..b'0' + 64 {
+        broker.retain(topic, 1_000_000);
+    }
+    broker.stop();
+    let script = "ulimit -d 98304 && exec \"$0\" \"$@\"";
+    Broker::run(
+        Command::new("sh")
+            .args(["-c", script, env!("CARGO_BIN_EXE_mqttiumd")])
+            .args(limited(&db, "durable", "256M")),
+    )
+    .stop();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A store of another format is refused by the name of its format, in every
@@ -319,6 +343,10 @@ fn a_start_records_what_the_stored_messages_may_take() {
         assert_eq!(bytes("stored_bytes"), bytes("total_bytes") / 10, "{share}");
         assert_eq!(bytes("retained_bytes"), bytes("stored_bytes") / 2);
         assert_eq!(bytes("will_bytes"), bytes("stored_bytes") / 8);
+        assert_eq!(
+            bytes("message_bytes"),
+            bytes("stored_bytes") - bytes("will_bytes")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -171,6 +171,9 @@ pub enum StorePoint {
     /// is ignored: the point exists for a change of the directory
     /// meanwhile.
     FreshLogRenamed,
+    /// An open under other limits saved the checkpoint that holds them, before
+    /// it starts a log of its own. An error: that log is not created.
+    LimitsChanged,
     /// The bytes of a frame are written and synced. An error: the sync is
     /// reported failed, and the bytes stay in the file.
     FrameSynced,
@@ -1708,6 +1711,9 @@ impl LogStore {
             self.policy.as_ref(),
             &self.lease,
         )?;
+        self.points
+            .pass(StorePoint::LimitsChanged)
+            .map_err(OpenError::WriterLock)?;
         (self.wal, self.footer_key) = write_fresh_wal_atomic(
             &mut self.points,
             &self.temp_dir,

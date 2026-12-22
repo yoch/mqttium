@@ -2674,7 +2674,7 @@ pub(super) fn run_inner_with(
                 "writer_slots": crate::writer::QUEUE,
                 "commands_in_flight": limits.in_flight,
                 "max_timers": limits.timers,
-                "receipt_slots": crate::writer::limits(0).receipt_slots.get(),
+                "receipt_slots": crate::writer::MAX_RECEIPTS,
                 "partial_packet_ms": limits.settings.bounds.partial_packet.as_millis() as u64,
                 "connect_ms": limits.settings.bounds.connect.as_millis() as u64,
                 "write_ms": 250,
