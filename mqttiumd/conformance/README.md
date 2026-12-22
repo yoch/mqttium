@@ -20,6 +20,7 @@ there by its `id`.
 | `witnesses/*.toml` | Wire witnesses, a strict TOML subset compiled into the compatibility bench's steps by `wire_witness.py` (its docstring is the format) |
 | `mutants/*.mutant` | Product-only patches, for claims whose decision point is in a pure crate, which admits no feature. The runtime crate's mutants are named deviations of its test-only feature `mutants` (`crates/mqttiumd/src/mutant.rs`) |
 | `run.py` | Plays a claim's witness on the product, on the mutants build with no mutant selected and under its mutant, and writes a receipt |
+| `review_hashes.py` | The digests that bind an independent review to its witness and mutant |
 | `test_gate.py` | Selftests of the loader, the checks, the runner's verdicts and the checker's certification rules |
 
 ## What it is not
@@ -171,46 +172,85 @@ and mutant with the clause text, finds that it meets this bar:
 > names. NOT required: excluding a broker whose violation depends on a
 > condition the clause does not mention.
 
-This is the text proposed for the owner's decision record. A full pass of
-an independent reader judged the 299 claims of revision `ff3547fe` against
-it; each claim records the outcome:
-
-| Field | Meaning |
-| - | - |
-| `review`, `excludes`, `reviewed` | Certified: the verdict `sound`, the violating behaviour the witness rules out, and who read it at which commit |
-| `needs: "A"`, `finding` | A correction: the witness misses (1), (2) or (3). `finding` is the reviewer's "violating broker => fix" |
-| `needs: "B"`, `finding` | A completion: the claim meets (1) to (3) and misses only (4) |
-| `needs: "review"` | Not judged under the bar (added after the pass); an earlier reading may be kept in `review.note` |
-| `fixed: {"at", "excludes"}` | Replaces `needs` once the author fixed the claim: the fixing commit and the violating behaviour the new witness rules out. It stays killed-unreviewed until an independent reader certifies it |
-| `severity` | The reviewer's rating of the gap: `S` (serious) or `L` (low); absent when the reviewer gave none |
-
-`check.py` refuses a `needs` or `fixed` beside a sound review, a need
-without its finding, and a malformed `fixed`, and `SUMMARY.md` counts the
-claims as certified, needs-A, needs-B, fixed awaiting review, and
-unreviewed.
+This is the text the readings were made against. It is a working text, not yet
+a signed decision. `SUMMARY.md` counts the claims certified and unreviewed.
 
 A killed mutant shows that the witness fails without one behaviour; it does
 not show that the witness tests what the statement requires. Review is
 therefore a condition of the grade. A claim may carry:
 
-- `review`: the reader's `verdict` (`sound`, `weaker`, `different` or
-  `off-target`), its `source` (an audit, `audit:<name>`, or the change that
+- `review`: the reader's `verdict`, always `sound` (a claim found otherwise
+  carries no review), its `source` (an audit, `audit:<name>`, or the change that
   fixed the claim) and an optional `note`;
 - `excludes`: one sentence naming the violating behaviour the witness rules
   out, in the reviews' form ("a broker that ... would fail this"); required
-  with a sound verdict; the witness's author may write it;
+  with a review; the witness's author may write it;
 - `reviewed`: `{"by": ..., "at": "<commit>", "witness": "<sha256>", "mutant": "<sha256>"}`,
   who compared the witness and mutant with the clause text, at which revision,
-  and the content digests of that witness (its wire file, or its native `#[test]`
+  and the content digests of that witness and mutant. The witness digest covers
+  a wire file and the evaluator of its assertion, or a native `#[test]`
   function together with all shared non-test helpers in the enclosing test file
-  or `#[cfg(test)]` module) and mutant (its diff patch, or its runtime mutant
-  declaration, transitive helpers in `mutant.rs` and `#[cfg(feature = "mutants")]`
-  sites). Editing either the witness or the mutant invalidates `reviewed` and
-  demotes the claim until an independent reader reviews it again. Only an
-  independent reader records it, never the author of the witness.
+  or `#[cfg(test)]` module, the sibling tests it names and the files it includes
+  (see *What a review is bound to*). The mutant digest covers its diff patch, or
+  its runtime mutant declaration, transitive helpers in `mutant.rs` and
+  `#[cfg(feature = "mutants")]` sites. Changing the code of the witness, or the
+  mutant, invalidates `reviewed` and demotes the claim until an independent
+  reader reviews it again. Only an independent reader records it, never the
+  author of the witness.
+
+#### What a review is bound to
+
+The witness digest follows the code of the witness, not its comments:
+
+- the Rust source it covers is read as tokens. Ordinary comments,
+  documentation written as prose (`///`, `//!`, `/** */`, `/*! */` or
+  `#[doc = "..."]`) and spacing that leaves the tokens unchanged do not count;
+  every identifier, literal, operator, attribute and path does, and so does
+  the order of the items;
+- documentation a macro can read as data counts: inside a macro's input, on or
+  inside an item under a derive, an attribute macro or `cfg_attr`, and
+  `doc(hidden)` or a computed `doc = ...`;
+- a file read by `include_str!` or `include_bytes!` is bound byte for byte,
+  also when the same file is compiled as code;
+- a wire file is bound by its values in their order, and the evaluator of its
+  assertion as it is written, comments included.
+
+The digest binds the selected test, the `#[cfg(test)]` module that holds it (the
+whole file when there is none) without the other tests it does not refer to,
+the `#[cfg(test)]` modules of the same file it names, the files these declare or
+include, and the `mod` declarations and manifest entry that lead to the file. It
+does not bind, and an edit there leaves the review standing:
+
+- the rest of the file: a helper reached through `use super::*`, an import, a
+  `macro_rules!` that takes the name of a standard one, an inner attribute such
+  as `#![cfg(...)]`;
+- the items of another module (`crate::...`) or of another crate;
+- a built-in attribute replaced through a glob import, a macro or another file;
+- a file named by a `mod` inside a `macro_rules!`, or read while the test runs;
+- for a wire witness, the loader of scenarios (`load`, `reason` and `Assertion`
+  in `wire_witness.py`) and the player in `tests/compat/`.
+
+The execution receipts cover part of that: they are made again on every change,
+from the whole tree, and a claim keeps its grade only if its witness fails at its
+own assertion under its mutant. An edit outside the selection that disarms the
+assertion leaves the mutant alive, and the gate refuses the claim. One that
+narrows what the witness checks and still kills that mutant passes both; only
+the review of the change can see it.
+
+Anything that cannot be read, resolved or parsed has no digest, and the claim
+is stale. That includes a `mod` or an `include!` under an attribute that may be
+a macro, and a built-in attribute whose name the same file binds to something
+else. The mutant digest and the execution receipts are exact: an edited
+comment needs another run of the gate, not another review.
+
+The register therefore does not vouch for comments. An author keeps them, and
+`excludes`, consistent with what the witness asserts, and a change to either is
+read like any other. The verdict of a witness must not depend on the position
+of its source (`line!()`) or on the wording of its documentation; the digest
+cannot detect that.
 
 A row is `certified` only when every claim it cites has a sound verdict,
-`excludes` and `reviewed`, and neither `needs` nor `fixed`; a row whose claims are all killed but one of them
+`excludes` and `reviewed`; a row whose claims are all killed but one of them
 lacks any of these is `killed-unreviewed`, and `check.py` refuses either
 grade where the other holds. A claim fixed by its author therefore stays
 killed-unreviewed until an independent review records it. `SUMMARY.md`
@@ -241,6 +281,11 @@ played beside a wire witness (`--reference`); agreement with it, a
 normalized transcript and an entry of `expectations-open.json` never certify
 a row.
 
+The checker and its selftests need the tokeniser of the review digests, built
+once with `cargo build --locked -p mqttiumd-lab --example review_tokens` from
+`mqttiumd/`. They look for it under `CARGO_TARGET_DIR`, else `mqttiumd/target`,
+or where `MQTTIUMD_REVIEW_TOKENS` says, and refuse one built from another source or another `Cargo.lock`.
+
 ```bash
 python3 mqttiumd/conformance/run.py --only 5.0:MQTT-3.1.2-28 --verify-mutants --out /tmp/certify
 python3 mqttiumd/conformance/run.py --all --verify-mutants --out /tmp/certify-all
@@ -250,8 +295,8 @@ python3 -m unittest discover -s mqttiumd/conformance -p "test_*.py"
 
 A receipt (`<out>/receipts/*.json`, beside the raw transcripts, test output
 and build logs) records HEAD, the git trees of `mqttiumd/crates` and
-`Cargo.lock`, the sha256 of the witness, the mutant, the claim, `run.py`
-and the helpers it imports, the build commands and `rustc -Vv`, and every
+`Cargo.lock`, the sha256 of the witness, the mutant, the claim, `run.py`,
+the helpers it imports and the tokeniser's source, the build commands and `rustc -Vv`, and every
 result with the seconds it took (`<out>/cost.json` sums the builds and the
 plays). `check.py --receipts DIR` recomputes the certification from those
 results (a hand-edited success flag is never read) and refuses a receipt
@@ -263,7 +308,8 @@ of a run, not committed; a product change makes them stale.
 
 ## Updating it
 
-Run the two commands from the repository root after any change:
+Run the two commands from the repository root after any change, with the
+tokeniser of the review digests built (see *Certification*):
 
 ```bash
 python3 mqttiumd/conformance/check.py           # check, rewrite SUMMARY.md
@@ -313,7 +359,10 @@ the summary counts the covered rows by kind.
   among the attribute lines just above it; for Python, `def name(`;
 - every `implemented-untested` and `profile-refused` entry cites code, and
   every cited file exists and contains the cited symbol;
-- `SUMMARY.md` is what the register generates.
+- `SUMMARY.md` is what the register generates;
+- every `reviewed` record holds the digests of the witness and mutant of this
+  tree; `by` and `at` are what the reader declared, and `git blame` says when the
+  record changed;
 - a `certification` sits on a `covered` `direct` row that cites at least one
   claim, every citation with an assertion matches a claim of `claims.json`,
   each claim's witness defines that assertion for its statement and protocol

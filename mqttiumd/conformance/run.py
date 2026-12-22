@@ -66,7 +66,7 @@ import wire_witness  # noqa: E402
 
 COMPAT = MQ / "tests" / "compat"
 CLAIMS = HERE / "claims.json"
-CLAIMS_SCHEMA = "mqttiumd-conformance-claims/2"
+CLAIMS_SCHEMA = "mqttiumd-conformance-claims/3"
 SCHEMA = "mqttiumd-conformance-receipt/2"
 MUTANT_SOURCE = "mqttiumd/crates/mqttiumd/src/mutant.rs"
 REACHED = "mqttiumd mutant reached: "
@@ -75,6 +75,7 @@ REACHED = "mqttiumd mutant reached: "
 PRODUCT = re.compile(r"mqttiumd/crates/[a-z0-9-]+/src/.+\.rs\Z")
 NOT_PRODUCT = re.compile(r"(^|/)(tests?\.rs|[a-z0-9_]*_tests?\.rs|tests/.*)\Z")
 HELPERS = ("conformance/run.py", "conformance/wire_witness.py", "conformance/review_hashes.py",
+           "crates/mqttiumd-lab/examples/review_tokens.rs",
            "tests/compat/harness.py", "tests/compat/mqttwire.py", "tests/compat/dsl.py",
            "tests/compat/expectations.py")
 NATIVE_TIMEOUT = 600

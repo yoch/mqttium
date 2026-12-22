@@ -1,5 +1,5 @@
 {
-  "schema": "mqttiumd-conformance-claims/2",
+  "schema": "mqttiumd-conformance-claims/3",
   "_comment": "Each claim is keyed (version, statement, witness, assertion). Its mutant is a runtime mutant of the test-only feature `mutants` (crates/mqttiumd/src/mutant.rs), selected at run time by MQTTIUMD_MUTANT, or a product-only diff (mutants/*.mutant) for the pure crates, which admit no feature. A register row is certified only when every certification citation it has is one of these claims and conformance/run.py --verify-mutants wrote a current receipt for it. See README.md.",
   "claims": [
     {
@@ -23,7 +23,7 @@
       "reviewed": {
         "by": "independent review, full pass",
         "at": "ff3547fe",
-        "witness": "da738d0f482b9dd0bbce731920e48b705f82df453f83d1e51b2a1fb54da91e78",
+        "witness": "59a348183c51309e2b5c5e34cec02237b7c4ffd931a32e52abdc565b5050f94c",
         "mutant": "75447e8f97782a54dda8779501cc57888c10f4452ca6b6df9d01dd5f30a86972"
       }
     },
@@ -48,7 +48,7 @@
       "reviewed": {
         "by": "independent review, full pass",
         "at": "ff3547fe",
-        "witness": "0f68fe47b473cd9974d7fb90d6eb012db5279e6acac470a31c547cbee8f70978",
+        "witness": "5d59fcb8ab4b49a7b6324affcfbe31cc269375ef576cce80fb42b9bfa0f01144",
         "mutant": "f37cdec2966a5835e54337b6e840a2af28c60dd02baa161cd7db42e41588d9ed"
       }
     },
@@ -73,7 +73,7 @@
       "reviewed": {
         "by": "independent review, full pass",
         "at": "ff3547fe",
-        "witness": "1272966a883219f0a0a58440973059951a3529541c413af8fa0fa7cf3ab985c3",
+        "witness": "9633a347177632a7f50c2d2432d9ca84f8d8ee8a3a91316424598b5834fbd8af",
         "mutant": "2137e30c6774738891c57646c3a862487cc5949c760c230802b4755e28c5240c"
       }
     },
@@ -98,7 +98,7 @@
       "reviewed": {
         "by": "independent review, full pass",
         "at": "ff3547fe",
-        "witness": "f4f437ace99c4aad87145cde7e1e1500724d4fd80c151d4004857b43eb2496d2",
+        "witness": "4eea9c50d1a89d3c74032e2196dbc4de41afb38ebe5b2ac519c56106cf6651c6",
         "mutant": "74f55b24168be5b005130d3470ab741ffa856d773d355e7dc29d81a180fe671f"
       }
     },
@@ -127,7 +127,7 @@
       "reviewed": {
         "by": "independent review, L17-CLAIMS",
         "at": "ddddfae4",
-        "witness": "8dd9614263e0933a229e1da617ddb030d18698ea396cdf3441a8a72011436a41",
+        "witness": "f371ac0f413aa5c664211ce6c81ebd543f749eb808714c6988ff70de953cbe46",
         "mutant": "295cca0066465c2c645662b337695e2e15dceb935d0a69398fc5b266cc3850c6"
       }
     },
@@ -152,7 +152,7 @@
       "reviewed": {
         "by": "independent review, full pass",
         "at": "ff3547fe",
-        "witness": "3f6fd680e6bdcc69a412fb698abac6448bdd5e409d9b51d76ed092120e2a4c26",
+        "witness": "90619468f9628a9612338e35672e7e084cd04a001595202144d93a6ae3a9522a",
         "mutant": "9dd7f645536a2563616cb0070f950052820fbbd10faada49fdb99f80c99d9212"
       },
       "reference": {
@@ -183,7 +183,7 @@
       "reviewed": {
         "by": "independent review, full pass",
         "at": "ff3547fe",
-        "witness": "9815130576474cba61e4d8a9d1a5524305a195204623e0a8b848fd6f660f37cd",
+        "witness": "ae75d8f18cc4821fecccd9e9e421c8a7423051b284a2fa1716c08d7e3ee64071",
         "mutant": "514c28739d39799d605cf9e654dec9ec4b765310954ea5b580bb2b340bc98c17"
       },
       "reference": {
@@ -214,7 +214,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "4790c6d5292ff6dd46f72c6b5b6720cc43ec670444bdd289357cbafefb8e4fde",
+        "witness": "5718cc1d0dc4b9d1708e302dcd4bd262b7c1d8e675e1249679d5c4d794ac6162",
         "mutant": "edb842827c09ce024eadbca430a892ffa6c0239c971bbaabae87bc63fed79bb3"
       }
     },
@@ -239,7 +239,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "3b9b640ed339615abb89332441f982f30a0b8eebe9ba52bf8abda5dca2ce73c9",
+        "witness": "c7f5428a61b76e26e36034c7eeb4f4becf84f5aad482a9d40d1fd64bf6300671",
         "mutant": "f640fc58f1106939417d7c02981a2fbbcdf134c86395338202d06f9bdc16cd78"
       }
     },
@@ -263,11 +263,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave11 (b8aa7503)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave11",
         "at": "b8aa7503",
-        "witness": "ad823fc51269fcfa4acd3be6b0a4a9066a6b067186bf7e9d735be5b3095e917a",
+        "witness": "ae5873ac0daba1ddb4d8c98512bf855e1065459f122ff4e68b00896e1e3b6e0c",
         "mutant": "42ad211ed2b2a828e42049f56d6790acd0d0e7af2fa6f81804125528b18028c6"
       },
       "excludes": "Excludes sending a Reason String that pushes either a successful or a quota-refused PUBACK over the receiver\u2019s Maximum Packet Size, including at the 38/39-byte boundary."
@@ -292,11 +291,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave11 (b8aa7503)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave11",
         "at": "b8aa7503",
-        "witness": "66479c8277b7f59a07a575b20f28cbbde39b2405d25d6a1198f042217ea3f339",
+        "witness": "7b7c18de0e2eb6b0d233e7aab2e97510852c527ae39b6f149bfbc6d7a2d8041a",
         "mutant": "b178b65747121bc72d86b5f7f708d1efbf085d05a8315e089b322b278216034b"
       },
       "excludes": "Excludes sending a User Property that pushes either a successful or a quota-refused PUBACK over the receiver\u2019s Maximum Packet Size, including at the 36/37-byte boundary."
@@ -321,11 +319,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave11 (b8aa7503)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave11",
         "at": "b8aa7503",
-        "witness": "659de9291187977ad3ee5685073697150b57e365fe6ff447fe4957bb3db33813",
+        "witness": "eeb15577f3b38fb3d6668d4c036d16a935f8fc1f12186540e3fe1103ff45e9c3",
         "mutant": "40bc963ba35bafbe4c1fb76aaea07b1d93d8e6d84224bbce23c75d53949996c6"
       },
       "excludes": "Excludes sending a Reason String that pushes either a successful or a quota-refused PUBREC over the receiver\u2019s Maximum Packet Size, including at the 38/39-byte boundary."
@@ -350,11 +347,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave11 (b8aa7503)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave11",
         "at": "b8aa7503",
-        "witness": "e2a953da56f7e9d15ca6793b7299284b6ce78ef66fbf00f565406336549308cb",
+        "witness": "7fc04ae41511bf0b19131ddf6df5d75684eb85f54b94a3be629b19ccc4016e5f",
         "mutant": "91ba34a4c5c701b85a864f9c425f4c4ac5cf7353a83a534d7f5df2c6e1ecd71e"
       },
       "excludes": "Excludes sending a User Property that pushes either a successful or a quota-refused PUBREC over the receiver\u2019s Maximum Packet Size, including at the 36/37-byte boundary."
@@ -380,7 +376,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "20cc71fee320eb6914d5934ff622621280352e8c213f3a2129d3f22bc00257d0",
+        "witness": "011a93f0d035c3ac8031bf4cc36520e0b775af73485e66eddf70a1c35f759405",
         "mutant": "59e9254bbb21550c884b92a90468edea1886d1be767bea893566e2e55bf6e58d"
       }
     },
@@ -405,7 +401,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "22535c320b8bc2db18d915f941733801b2695099632ca371fe8ab8026d78c5cd",
+        "witness": "dc0b02d1d38ffdbc8412c8f218f8f3802fbe1dd89daf9ab75b15b5087507382b",
         "mutant": "2179714991046c117a266b73babb6ec6045c278f88f3447b0c9f4e658e34a953"
       }
     },
@@ -430,7 +426,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "e4f4795a9cfd0c5fd41c536a7d9f05b10e6f20f7e3d0339f6afd7d4f73ea7c88",
+        "witness": "ac0b839527a214fc1e1d40ec87aaa9bf2c17d12c6eb779731e418997fdd75d19",
         "mutant": "3e61d396c059158ca7a23df70483cc86b19e0c06ef1365518e499144010e4959"
       }
     },
@@ -455,7 +451,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "13214df05a4740325b5bbba6a29b119111d6d627ea0663adc5520f4fd61e6847",
+        "witness": "d5bf20dc5f6f367090b6024a7aea23f1aedccbe2a20a2c03953774bf641d814b",
         "mutant": "42275b389c0209cb390fd35de85084555031f5efe3da4ab4d08a70759c6287ac"
       }
     },
@@ -486,7 +482,7 @@
       "reviewed": {
         "by": "independent review, wave5",
         "at": "69af8828",
-        "witness": "9f6f87e2aa33909ec9cd3d7fe9001d73a3b65fcd53fb5b93452345929029e93e",
+        "witness": "11027240fe39a2195e819d00716e18ceaa250eb66765d8e4454f5e69c043c5f8",
         "mutant": "38a6ed336b9d998d4b56ab18e14d6ed8f2d06a8899f1e0b021efc59c46b26ab2"
       }
     },
@@ -514,7 +510,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "ec549b60b8d26e6390f6930f1b32804a54ea81b4909d0c76e537f9ec2135fcec",
+        "witness": "917224e091d8957a671635e1d4c871fda9f62010c405bb80d959479e7fd88413",
         "mutant": "25e59c56ba90d08ca3cef85c0f9c91bf89c83f3233bb1fa6431301dd89532497"
       }
     },
@@ -542,7 +538,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "742a8275f6ebacbd2c1cb94f57d3eb983dd9822397e31e8d673d80758b919a42",
+        "witness": "f7aa035dea3ae67130e026acb0c05ef181a2c1acffb2140087e46b16cec14668",
         "mutant": "6667d85e03d4767f8d1ae67e4acc61ba7b02137a950f6dd2dc4cb23dea7db96e"
       }
     },
@@ -566,11 +562,10 @@
         "verdict": "sound",
         "source": "audit:L15-CLAIMS"
       },
-      "severity": "S",
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "c0cc5918",
-        "witness": "3eed246cb72fd31a98f11466f300eb37ce3e097b73c00171ad2cd31fc71f661c",
+        "witness": "8f887bab531b1eb5258793291b72634484e05c7d47e752f183750ce0fb9901c8",
         "mutant": "dcddcab773f42729b465893348c184c92529097c72d4ec36b1a15413b7fd9423"
       },
       "excludes": "Excludes abandoning a started QoS 2 delivery when its filter is removed: the broker must send same-ID PUBREL, replay it on resume before PUBCOMP, and retire the delivery after PUBCOMP."
@@ -595,11 +590,10 @@
         "verdict": "sound",
         "source": "audit:L15-CLAIMS"
       },
-      "severity": "S",
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "c0cc5918",
-        "witness": "323266307d0f78215d87899d5d8d3acb8443bfa062267a88ec572875d6bcbdb4",
+        "witness": "92b7250c741cab8c0db82f54e17eed6c86df6029f1ccae03355a3e24a9fa5d4b",
         "mutant": "6a8febec0cbfda55815d8e1f7dd66b096ed4f3fc4518cc8fd76f3040d67219bd"
       },
       "excludes": "Excludes ignoring PUBACK after unsubscribe or discarding the delivery on disconnect without PUBACK: the acknowledged claim retires while connected, and the unacknowledged control replays with DUP and its original identifier."
@@ -627,7 +621,7 @@
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "c0cc5918",
-        "witness": "e3e496eb9c01b26fbba30147b836d1d5555b8ab83ad031f8857405d35814dbae",
+        "witness": "4989f31f3dd77ef25e88c3ce11399f01987bdc0970c74722dd022527ff0a033e",
         "mutant": "c8b47d390f7f54d8c4cb18defa111e1422e31da1f9521ca59caa2f0036a0def0"
       },
       "excludes": "Excludes delivering or retaining queued work for either old/ or old/a after removal of old/+, while the surviving subscription still delivers before and after resume."
@@ -656,7 +650,7 @@
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "c0cc5918",
-        "witness": "c769e5bd0cfe00dafa7b43e771cd6b6e057cd81b8775c08921af302f065010aa",
+        "witness": "20a44889d42654aaf9d7de5afb631523edb6d021694ce834224f2ffe89c5c18c",
         "mutant": "46a8f1e25078c14c47926373a5adb45a6fc8afa2c708e31ba913081a6772aa83"
       }
     },
@@ -684,7 +678,7 @@
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "c0cc5918",
-        "witness": "c6af454db5a68ba4f9189bf9eb97a7ac26cbe86b9d60d721ded5e8f8fe6d7101",
+        "witness": "f7bcac2090cf7677023a8fb61d6bc657df788294e77f8ae2804639140502345b",
         "mutant": "07262f99a6c45979700fbae4da6f97043714fd8ffc30f5a69712056d5e04a409"
       }
     },
@@ -708,11 +702,10 @@
         "verdict": "sound",
         "source": "audit:L15-CLAIMS"
       },
-      "severity": "S",
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "c0cc5918",
-        "witness": "2e6f7bc6f176dfa9a8fb2fc092869890006e105ffb998556e6b818da0ab78fce",
+        "witness": "f194c0916336b9d92c5ad6b945635e2ba4ddb20302a9a1d7c660261d06a12ac5",
         "mutant": "3d1b135dcc8cb00401c18f9dd958f2caf028e9767c1c89c42419ebd61e549dae"
       },
       "excludes": "Excludes losing the started QoS 2 exchange at unsubscribe or before PUBCOMP on disconnect: the resumed session must replay same-ID PUBREL and retire the delivery after PUBCOMP."
@@ -737,11 +730,10 @@
         "verdict": "sound",
         "source": "audit:L15-CLAIMS"
       },
-      "severity": "S",
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "c0cc5918",
-        "witness": "629361aaa22f0283312e3b928f36f3641e74a8c1a91b40da6bd4e454b1dbb1e2",
+        "witness": "fd89cb159f8f559906b9692c18d05984861108e3600d589b1228b5ec12045493",
         "mutant": "c4a144b3670ff2dce3a4464599827fa8fb7f2f37b1f05d9baa74fd366aceddba"
       },
       "excludes": "Excludes leaving the acknowledged delivery outstanding until disconnect or losing the unacknowledged delivery that must replay with DUP and its original identifier."
@@ -769,7 +761,7 @@
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "c0cc5918",
-        "witness": "397c7ebbb6761a66532bdb19a82066d5fa91229c98b5441fdc252ef369411dbc",
+        "witness": "cdd3985291e86446a65e82fe1dfb3449540e3433a1c808ae6d19b7967723c181",
         "mutant": "01af9186904a9d130c8c91d7c186f3013813a3e141d4e2545992e7026d2fa8dd"
       },
       "excludes": "Excludes delivering or retaining queued work for either of two new publications matching the removed filter, including old/ with its empty final topic level."
@@ -798,7 +790,7 @@
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "c0cc5918",
-        "witness": "64bba6e7d38a775b5b4362ac0a4ab60fce3b879dc50fde4b4d222d2655c75334",
+        "witness": "79bbeb4b216455bf4e03d2ef135a28b8c5f5f71b27abfe2c1eab877e0c1bd551",
         "mutant": "989c7d1b850b85a489c8ed51f47c8437ea8e3c97f77b37c87fb8d52f4b07c6d5"
       }
     },
@@ -826,7 +818,7 @@
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "c0cc5918",
-        "witness": "789f0856e51de2aeed0f0630b882e6093f0b0401a0c314cbb385ac5cb6dd907f",
+        "witness": "16cdb72ad9782d384b971f9c36d25a9e8d5cbdf52d723670845bcfd2c4d94212",
         "mutant": "59de95bef0a26b4ef97d4e5fc70247bc106078d9ea7e6fb3360f6095e4006e0d"
       }
     },
@@ -854,7 +846,7 @@
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "c0cc5918",
-        "witness": "955f6e66e7765141e50e3c90f02ea6fa8d96d86ae5bf2ee42e29b358fb4a2b8d",
+        "witness": "073e1eb5261d77089cbefd787aee047de0dcac94eb1686e3d8cfa0348f8e8a51",
         "mutant": "20fb9e40c6786f678b44d46be9ef04fa27cca25fa4281e79b6404b396b994915"
       }
     },
@@ -878,11 +870,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave10 (217423fa)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave10",
         "at": "217423fa",
-        "witness": "f127feef38d01fbf6aa8f0f84e28e189895440fa90f6e024b8082166cc7a8b32",
+        "witness": "af0a2be3ea7a17da733e6e5335f539aee2be7f5415d0ce5bf18529e97ab7cecb",
         "mutant": "56813e7d3a128e76752ea1202a5e39350d8e2deef15ea18df94ee78edd669d9a"
       },
       "excludes": "Excludes retaining or replaying the QoS 1 publication refused by PUBACK 0x80 or 0x97, or retiring the other outstanding publication in its place."
@@ -907,11 +898,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave10 (217423fa)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave10",
         "at": "217423fa",
-        "witness": "6b065ddbf09857e8d64b2c2e821cedfac1b7fd92e9bc40686b59f01263a4a507",
+        "witness": "df1613d9bdcc5d78f3a71cf3301177d01e63525fc008b28ec30dd46c5fb1af1a",
         "mutant": "a584d48b7193d94b296c58687003d69be0bf6d31999f84b1e8d1dcd732d1acc9"
       },
       "excludes": "Excludes retaining or replaying the QoS 2 publication refused by PUBREC 0x80 or 0x97, or retiring the other outstanding publication in its place."
@@ -939,7 +929,7 @@
       "reviewed": {
         "by": "independent review, wave8",
         "at": "7ee6d294",
-        "witness": "03ea28c7868bf5c3148be21347b4f722e22c119623f90b10e4066fd79ac652c9",
+        "witness": "502c2f86f1480737baa35009ecedc4281ea2db80cb9fd633860e37e017be06b6",
         "mutant": "2dc086e8091fca8d009c00829ed21f2394df513bdc012ecd782e92b5f11e60ed"
       },
       "excludes": "Excludes retransmitting the refused PUBLISH or sending PUBREL after PUBREC 0x80 or 0x97, with a fresh marker first on resume and no remaining delivery debt."
@@ -964,11 +954,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave10 (217423fa)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave10",
         "at": "217423fa",
-        "witness": "198092f3407197a7007169b70f1d741bedeeca99d8c3ee175881af2679abdccd",
+        "witness": "c7b048c9167bc5c816967e974122884e832da0eaba86aacfdccb07dbe90bf951",
         "mutant": "4aec5aef72fd85929a994af591e44b1d87a47eaa6997c1dac2a791c79f0dd78d"
       },
       "excludes": "Excludes withholding the matching PUBREL at zero send quota or sending the queued QoS 1 PUBLISH before PUBCOMP restores quota."
@@ -993,11 +982,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave10 (217423fa)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave10",
         "at": "217423fa",
-        "witness": "7022f2b2385eb657454d8622422f6a80f303d097ff276b96be1f709c677e2921",
+        "witness": "64379a65a3044f44d4acbf37f202fe25cec29ae0682fde45d06ffdee5dd45152",
         "mutant": "eafea2fb4e3a06312df3566e3e94d1b274252d2aae299526d2992cf9f1fe8b0a"
       },
       "excludes": "Excludes deferring the response to an incoming PUBREC at zero send quota until further client traffic arrives."
@@ -1026,7 +1014,7 @@
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "c0cc5918",
-        "witness": "7b78178a0700e515fa36ebddacbf88caf4cd50f3f6252c60ef6fec397e8cd1bc",
+        "witness": "ad02b69b6bc4bf0c641f5f856d8f07b27a96bab66df6deedb17c82cd522e3bbd",
         "mutant": "48e3f67922bf3187babceeaf42f2b290671c920fe3a84936bf4d3d3422765c7c"
       }
     },
@@ -1054,7 +1042,7 @@
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "c0cc5918",
-        "witness": "007254da9d2b913e1a6018ed7b5207e01cc033f959eb3c269944b2f96367f9cc",
+        "witness": "65de726f54c8ebfcfb489bc23c4d435b08cf5508c4ea5531cfcce80b9eebda4b",
         "mutant": "14000e21bf09e0b506e48816b6d0d72271e341bd99b99fd2b606280f26476daa"
       }
     },
@@ -1082,7 +1070,7 @@
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "c0cc5918",
-        "witness": "0a9612b88d506af4469b8f7458c9ae675c48c4f77d259db08023c4e2d90f0e29",
+        "witness": "2b4fe6e2564feccb967578ed2aeefed9049c9d3db293038788fddccd2004b590",
         "mutant": "2f286bcab283efa9331a60f1587aeccbf5eca6b95439108ace76facc04ab0938"
       }
     },
@@ -1110,7 +1098,7 @@
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "c0cc5918",
-        "witness": "2a189895fb84676c959a783806a6c00fee9fa93302b1e68aa7d877fe2fa57ecb",
+        "witness": "955d4a21094ead5cfb0888379d4555a9d29149e3bcb5066d6dd317de65915efa",
         "mutant": "d77bf941f6cde5d6b188ba0924c15120c49f5c6fcb26ca9c6369b7a8c494bb94"
       }
     },
@@ -1138,7 +1126,7 @@
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "c0cc5918",
-        "witness": "205f8d1fdf8e919ff751a49754287ac07b571feb9d0529737d062e990ada0032",
+        "witness": "40e3f956749bdb30616dcb8ea9a032c1cbf0ca308bb7141e02fc90ca309a7001",
         "mutant": "ed3fdba11254634dc0f829e72a2057f34bb0d28930460ffc1e68c258ba5f5f4b"
       }
     },
@@ -1166,7 +1154,7 @@
       "reviewed": {
         "by": "independent review, l17-r2",
         "at": "883d6a99",
-        "witness": "7ba201d3f7700a12e9997ed702383b7e13ab88c319596acb52df56ade086efec",
+        "witness": "a5ca63d6809cb36e514f8a192c454a899f8ba999b5673e3d1dc47365f0b679bd",
         "mutant": "efb074a979c4b8826777857b54394bc601d0e7cc76647ebe10431d98cd1155a6"
       }
     },
@@ -1194,7 +1182,7 @@
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "c0cc5918",
-        "witness": "d1aa93a4c945537a8e143140d291e9095a9e426e00b6c3aea719437850f53b01",
+        "witness": "111c4ac5b4bc1b660aa493fe6d73506408e229bc541a0a607c1b614a495bb19a",
         "mutant": "bdab66d069eb97d1bf2d768fa1ca546fd06f9a18a2d6463cb5713fd537866d6e"
       }
     },
@@ -1222,7 +1210,7 @@
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "c0cc5918",
-        "witness": "793ed0e6a7722f03ecbe41b7067308fbc220760fd95156f1daf5bca997c35eed",
+        "witness": "9152b1f07c21fcf5fb8ed2aaae7604e2017a186fa8f7956fdcc6cdb5f654ce11",
         "mutant": "205a1224271c2f255bc989cdb6f5aaeb5799017dc7edddde82710fd1e402f165"
       }
     },
@@ -1250,7 +1238,7 @@
       "reviewed": {
         "by": "independent review, full pass",
         "at": "ff3547fe",
-        "witness": "24bb13d4f5e1f60eefab6a31dc740f901c05050fc8b914a3960cd2e0a9964c4f",
+        "witness": "3436c43ac7de0460c575d40f167063e36d1e729601b25957d140d993b830443b",
         "mutant": "a2a371650787e688344ab4956c02d350893d40ef8250eefa755c7a9b977ca01d"
       }
     },
@@ -1278,7 +1266,7 @@
       "reviewed": {
         "by": "independent review, full pass",
         "at": "ff3547fe",
-        "witness": "7e843bbb2e93dfa010f0a3df6a0249ad868abbef1819339aecc849434f690557",
+        "witness": "cf7b956ed6ecdc3b63e0e52086af95b514775cc7cd6d69b1321f536054c92c8f",
         "mutant": "52b7f65d669775c1794ce96b953da07737b8abb5a1e04a1ae240b4f2d4b8cd2d"
       }
     },
@@ -1306,7 +1294,7 @@
       "reviewed": {
         "by": "independent review, full pass",
         "at": "ff3547fe",
-        "witness": "e2bf31ac3828e27d53fea5148ab9e79ecc5ed5b2f54602c47490521422a2435b",
+        "witness": "20c5cf6dd990433f0119e2ffe8cc06b57660d1a1fd8d800e320f57fcc1601e89",
         "mutant": "3dc57dfa5b380ec79d80107939c50d2edf402060e2e137c3b3fedfcc27766757"
       }
     },
@@ -1334,7 +1322,7 @@
       "reviewed": {
         "by": "independent review, full pass",
         "at": "ff3547fe",
-        "witness": "06b4780a12dbd912e386f5023d9986606882fd52d6d8bb7f9e402b7bfb8985b5",
+        "witness": "5cffb8631822b01680aa4bcc393dd28a96b7ad855f3da9c662fa459be47f7a65",
         "mutant": "a55fdedd93f7026451c042b4f52ba63c6d1848ac1af0a26aed32af2baeb3f0da"
       }
     },
@@ -1362,7 +1350,7 @@
       "reviewed": {
         "by": "independent review, full pass",
         "at": "ff3547fe",
-        "witness": "170e1334654d2ae37c3a4a066578e067cfaf94ec6c53ed89383e4fa1b2143318",
+        "witness": "e9fa8c646b75d0d33963b27721a166166b433f2ce9a95db92b421c7fcbdd1743",
         "mutant": "ba9eaa0d61a279da3219a0d2cf9d5ab66f0cd1934d9fd0c8a059dc357bab1e14"
       }
     },
@@ -1390,7 +1378,7 @@
       "reviewed": {
         "by": "independent review, full pass",
         "at": "ff3547fe",
-        "witness": "edcb02fd137856b4147fca3a3a7b796784e989ea3323724187d48ed1a3995b8a",
+        "witness": "66a36db7380f1a4f63fa819d1d53bd141e2b8230570dc841113769ea05c74ce1",
         "mutant": "a142ac8d460bcf56cb0d5feecd3fce0162583ea1352f9be202f2f9fdca67e6bc"
       }
     },
@@ -1418,7 +1406,7 @@
       "reviewed": {
         "by": "independent review, full pass",
         "at": "ff3547fe",
-        "witness": "fb4ae09494479d4532ef2bc68e62877c6fd3363f97f7409eccea16573fa6f9f0",
+        "witness": "9111c4916911ed51196d84d6a3385f65727eeefe4d5db441409971bb80808254",
         "mutant": "e6b5f05935068c46fb1777023b9f091110964525f11480e26f7e9b5f16118a5d"
       }
     },
@@ -1446,7 +1434,7 @@
       "reviewed": {
         "by": "independent review, full pass",
         "at": "ff3547fe",
-        "witness": "8d076fae7bfd8c7338e52ee4ad484ad5ab89a5bb88b7116d0dc2fad9268dd229",
+        "witness": "fcfdfbd0abec9ea6662abb1e91d1d3aa7ae6a7e9f1d84110969e12795db1fec8",
         "mutant": "cd5fd6c084cea241fb5e65a341d0d8e1ecce18d0f1ef9c728dea6bf6c548ddd8"
       }
     },
@@ -1473,7 +1461,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "e68b48b6ab30e02343609fb9428ddc6a4c79824b022acb967baf87927e0cb10a",
+        "witness": "5efec1b79bfb4006aa9f78367c43aa25e23adce3bd1797188b9d0f0cf2d376d1",
         "mutant": "601dbb51169a62a9e711c427a8c759aa3e25328cf7e711685772cc7882d6c09f"
       },
       "excludes": "Excludes suppressing the successful same-identifier PUBCOMP after the message has demonstrably expired, or withholding it until the publisher sends another packet."
@@ -1498,11 +1486,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave10 (217423fa)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave10",
         "at": "217423fa",
-        "witness": "aa9b52746b4dfa5be1b991f4639357c7e87613ae7d7e9648b3311da8ca78314f",
+        "witness": "f126c9168d4759a676d860c1d04b44d006a28e70c6ae5d5639466eef225576bb",
         "mutant": "8f7b7b52d8d5f38a3716d8c7c6de7fbcd772d9fc0d6404f2e55b11f527342fec"
       },
       "excludes": "Excludes withholding the matching SUBACK at zero send quota or letting the queued QoS 1 PUBLISH through before PUBCOMP restores quota."
@@ -1530,7 +1517,7 @@
       "reviewed": {
         "by": "independent review, wave10",
         "at": "217423fa",
-        "witness": "43d403be3ca244d8bafd8488dd23629ce66637f47d8f79d3d450f21f7c8980d0",
+        "witness": "23e10bafc3744189d2158dc66fc61246a15512b424188de46513de95ab925e61",
         "mutant": "953daa355168a8cadbb795cb93fb0c6adb5fc7d978e3d24f58733fa93cd9b3ee"
       },
       "excludes": "Excludes withholding PUBACK or failing to deliver the incoming QoS 1 publication at zero send quota, and withholding PINGRESP while that quota remains zero."
@@ -1559,7 +1546,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "ffc7237d444d782bc0ec207001c31162661c089806c4bb9e65c8429f14eb6ee6",
+        "witness": "476dee9d9b51be7ea73660dc8e3c3d49a127cc00a9677e4fc8688f4c1326c7c8",
         "mutant": "c09d031ed51e8dfc9980631d009f24baeb215e736bc4448e67fcf70dc656d5cc"
       },
       "reading": "By the coordinator's arbitration: MQTT 5.0 MQTT-3.1.2-2 obliges the close (\"MAY send a CONNACK with 0x84 and then MUST close\"); the answer before it is the broker's. This broker answers a level-6 CONNECT with the 3.1.1 CONNACK of return code 0x01, what MQTT 3.1.1 MQTT-3.1.2-2 requires of a server for an unsupported level, then closes. The claim certifies the closure only: nothing, a complete MQTT 5 CONNACK 0x84 or the complete 3.1.1 CONNACK 0x01 is accepted before raw end of stream under the deadline; the mutant keeps the connection open.",
@@ -1590,11 +1577,10 @@
         "verdict": "sound",
         "source": "audit:L15-DRIFT5"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "b120b13a99c98265d292c4d8ad7da25513beff640eacc871de15499f50058882",
+        "witness": "98affa62f7d0657cb0031705ff90ce8b85e91066fe5e76b69d12978b8ee8cb5a",
         "mutant": "dc753e9fdba6e63a05a2a5eb19e2b4e39f4e2e1f98ec3ac44122fe849b57e759"
       },
       "excludes": "Excludes accepting a SUBSCRIBE User Property containing the UTF-8 encoding of U+D800, U+DBFF, U+DC00, or U+DFFF, with U+D7FF and U+E000 accepted as controls."
@@ -1623,7 +1609,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "166cce79ed5b7adfa3ecbfd4d5866c28c312e9b9773b5a60c782dc9d891def18",
+        "witness": "35c22806eea3d0874bee217027e33e21fb57e163ba3fedc5275ee8e9f842b20b",
         "mutant": "447b43deaa405bcde712e284bf00d84c608cb1f7bba64ffa96d71527f58b296c"
       }
     },
@@ -1647,11 +1633,10 @@
         "verdict": "sound",
         "source": "audit:L15-DRIFT5"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "87abc513350abab4ed9e31fad515c7a1f2908e07cf7cde9f250d3c0bad1d92d8",
+        "witness": "6214a21627f8393e4751cee233ed99dbea17a3078d0eaf93ab6e9aca49d7b053",
         "mutant": "eda19968f537e9e3df1568faccd348f8fdcfd4c651c01037349c1309020f4043"
       },
       "excludes": "Excludes accepting a Will-Flag CONNECT that ends before any required Will field or omits only the Will Properties length byte, while accepting a present zero-length Will Payload."
@@ -1680,7 +1665,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "8d74cf5305c2216c6610bfe7eae3c9d0141aad170234389581464aa85d3ea07c",
+        "witness": "5482838d641d237cb24e05aab14f306f6bf99879c3a00e9d736c565551acaa5b",
         "mutant": "fe2a88221a777c46710c39fadfd1b6476a6ed9b29a22b850bbaf93a926699d3e"
       }
     },
@@ -1708,7 +1693,7 @@
       "reviewed": {
         "by": "independent review, L17-CLAIMS",
         "at": "98ea27ac",
-        "witness": "95b29f3a3531d080077ca4c53a4b8f4a29236335487cd488b7f75561654eb21d",
+        "witness": "38371451d3c6c2a75126dd6406ef7bc32ae89437631633f3eeb5507cf8a2b7a2",
         "mutant": "6a55bd4196fecd66bf8d0a1a901176e0cac28830ac3a9f2094e58de20dd5ddc6"
       }
     },
@@ -1737,7 +1722,7 @@
       "reviewed": {
         "by": "independent review, L17-CLAIMS",
         "at": "df30315f",
-        "witness": "1db31b4621bb1b4155d5eea764f72e97e133d3bab2e1269e838de1d019f866f5",
+        "witness": "e2550afd584738798bd8728672387a51405566907d3e42cbf6600d8ac3dde02f",
         "mutant": "2d8ecd4855a412e5198c4dd212234c126eea06dc81c30b0769c46861915d04bb"
       }
     },
@@ -1766,7 +1751,7 @@
       "reviewed": {
         "by": "independent review, L17-CLAIMS",
         "at": "df30315f",
-        "witness": "cfdf8b21ca3741941a8645dd9fa30f8c5efbf6eead8cd8dac291bc9bc0618434",
+        "witness": "f3da26a95da71e060379ca91fa1a26b22be07d261348f5d9a11ff978f6f7549b",
         "mutant": "e5dd0e17683088b612cad891c33360f95a0ca3406f21c732c6a00c415af6086c"
       }
     },
@@ -1794,7 +1779,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "83e621766f4ef2fd74eee62ff58137267a2b66d5e44a47e29072c19b1eb2c4c0",
+        "witness": "74ff1377736fd8fb109c1ac389a6380a011e0c17391b2aa00d6f4a1fda72f35c",
         "mutant": "e2eb7fb9e4853b7586e3b2e07bee22d901daeda5238ed89d16caa4d7eb460e42"
       },
       "reference": {
@@ -1829,7 +1814,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "2fce12134b3437f0bd7791e44a3364740dd6a8422b7a5f186490b8f48e9889ae",
+        "witness": "7c3e1a50e371dd4a5687825bc12b7d490380683e04bc89b565f5e010199e552b",
         "mutant": "1d235159f83e992ab5f71bbd318e04b45584be828efc92e251f27431f45f30f0"
       },
       "reference": {
@@ -1863,7 +1848,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "e8f3f46cab4ba8d08283649378df42e7202bcc69c76f0f90a07c717e4c54a45a",
+        "witness": "ecb8bff4db0d3a794879b52e950904ec45aeeb68a67d94aa1de7d11ff327596d",
         "mutant": "0903299916dac7db9affc91e3e92d16a9f1f751ac6e302d618066d487fc70b60"
       }
     },
@@ -1891,7 +1876,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "a1362ca682929136c77296fba2896949381e85e3b1dc5f06eda4f05a290189ae",
+        "witness": "7f05fcac902c784401deb6306f9a0eed3094f0d30c89ee6e1d97ef7eb3ec690f",
         "mutant": "16aa5d2970a3ca2d6b297f4bf89d2c4556cc9744d49b56481f7ac0a760966a8b"
       }
     },
@@ -1915,11 +1900,10 @@
         "verdict": "sound",
         "source": "audit:L15-DRIFT5"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "2924f148fb7714df3363ed25f6562cd0a09b80a98b7ca5353ed842db405b302c",
+        "witness": "2218f737ad21a6ea42059457693ce13e54a0110f13680e8ed1ff2ede8667de82",
         "mutant": "b9a1f9f588312110618d01b97ccdf4310fdc9df7d8ff541ac42a522d26c4949a"
       },
       "excludes": "Excludes accepting or answering CONNECT when the Will Flag is clear and the Will QoS bits encode 1, 2, or 3."
@@ -1948,7 +1932,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "aa23c59a4818750782844e2aaa6fe50e421e2007f8270cf3de3c83a9582058dd",
+        "witness": "9734f8594da1ad7357ec0cb9bf4681091c56dfe657744be32ba245ae713a2473",
         "mutant": "62d23dfbf0aba2238562fea8eb6225c39a7f193575b88790b1bf18a62cbccf41"
       }
     },
@@ -1972,11 +1956,10 @@
         "verdict": "sound",
         "source": "audit:L15-DRIFT5"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "04f5f1b010f6277ca7972cc9f19b20179e9abba9cc736b080e1e3afe8adc72b3",
+        "witness": "c82f1b9e6694ea8d3423fc749e3879abf05df353f6df013b51d3fa1f6bd6116f",
         "mutant": "cfe642e1cdc461061d8f2a07317b29f2410a2e742de6aef96ed5b96bd1b009f0"
       },
       "excludes": "Excludes accepting or answering CONNECT with the Will Flag clear when Will QoS is 1, 2, or 3, Will Retain is set, or the payload contains a Will Topic alone or followed by a Will Message."
@@ -2005,7 +1988,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "34776be50535feae8e5ecbcc902b2f1768951c42c99ee406403fda4fb35fa734",
+        "witness": "2e52d1a66006545399a5d145c8f019bbef7437db03457765528475037c29118e",
         "mutant": "71cfb8a02d9bad9501dc568f9ccdb3fe2059bbac55d937ce1aef7103dd7fb708"
       }
     },
@@ -2033,7 +2016,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "177c05b7c4540e80a2e035d83985447ea4e0577f38e32e547a55c84964b02720",
+        "witness": "3066af6aca0c7bf88a536ce22b58c3906d951ab095d12e2b444c04eb92609cec",
         "mutant": "cb14eba6bf888c2b6c1aaf7bbf03c65afd9d3ee76a232ce253e015dd0e416298"
       },
       "reference": {
@@ -2067,7 +2050,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "2a9d079a8cc361609e6289218c65df5e57ddfc2f337e4eaa951596f3d7e7a2d0",
+        "witness": "8ff4745141dbb6a4cf5a4f3a27a3391ee5cdaf581c21d5de86bceabf6e6541bb",
         "mutant": "243129b1bd5af3264a162a8a328e7f4e6fa36216522ee8797155c267f1e397be"
       }
     },
@@ -2091,11 +2074,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "e3ab83bbe1b779a052d6f6cd02d6c18086e45d95e66d0172acfe59782724c59d",
+        "witness": "b3a04cb4b475c8a0dca11b21240c9929f57d006328cd594b6e1d5b0d7dda04e6",
         "mutant": "fea0945c215d60441381b30c29db0a17cc00440f7ee495ff75df0a85ef92375e"
       },
       "excludes": "Excludes accepting either # or + in a QoS 1 PUBLISH Topic Name when it stands alone, forms a final or interior level, or appears within a level."
@@ -2124,7 +2106,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "daca1d70bdc9bb470d3ec6c9e31d115ec9a02af8036505aefcbcef237bc0d2fb",
+        "witness": "3adfba33a92d81f30cb13419143998b522cc00bfacdc9b588357c2831206ff3e",
         "mutant": "4af3c9140ba624d672502e1b46a8c1d8c8cfb4e652aa00b2bd71c696f3c197c4"
       }
     },
@@ -2148,11 +2130,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "c39372d478207c90ddeb5edc202bba2729ce76e87ec20a3b6c06203cfc36bfd1",
+        "witness": "2b5f907ec638ce9b4c42301f4fb9c11f806b3ea680d0cb726bc3ed95a81bb46d",
         "mutant": "e59039166bdf3c9a843441f1b4611e30cf6e9cfca5318013e3cce78a8a182468"
       },
       "excludes": "Excludes accepting an embedded U+0000 in a PUBLISH Topic Name, a SUBSCRIBE Topic Filter, or an UNSUBSCRIBE Topic Filter."
@@ -2177,11 +2158,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave16",
         "at": "f5aeefca",
-        "witness": "b629eda6b89320c203619fa10d7e897e228d52bfab5a85b86e1323a8e5cc703e",
+        "witness": "e5fe4894fe6ecf6e7cccfa5ad49c105250747808edb20fef754f5fdf2c08a165",
         "mutant": "b9232c1cceb644b29bff064a20c13baf541c357a878086f16ab6d797e361a92d"
       },
       "excludes": "Excludes accepting the malformed UTF-8 or identifier-first QoS 1 PUBLISH and forwarding either tested ASCII or multibyte Topic Name anywhere other than the first length-prefixed field."
@@ -2210,7 +2190,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "714cbbc7099722dce8db5a9f870d777854a68b99145eb5d3053649fe0901780b",
+        "witness": "bae90b913b2d94569f8f4a5fbf7d080a16648da1f77d3e231e5feb66cc19dff2",
         "mutant": "587fa4174572d51534a788aa635089e0f524cc4e91d0c58eb8e8a1e69994490f"
       }
     },
@@ -2238,7 +2218,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "c1e534e8c2e0b54d4eccf46d5d445ef2f5cbcb62a94683be1e3d1603705379b4",
+        "witness": "1063b42a1698455e162897c526f8b1e9343df2938bc10dee56c2e934aaecc4c6",
         "mutant": "8c5d102617e9f8ce3cae7537109feaf1f3d34b6beb2123796d73b2b9cc3d3af1"
       }
     },
@@ -2266,7 +2246,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "6130a0a544dc6ea4ebef1b8f7b1b158ff0c955a3f45ade0234f740b8563a611d",
+        "witness": "1b59594a2f18b18443f5992d88fd0a6043a8255dfef37681a03bf763aac6f15d",
         "mutant": "00a387e9389b74d4b964f0f335b5f03fb2a2d11858de8d41f495b9ef6e626e13"
       }
     },
@@ -2294,7 +2274,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "972b4e0d69cf483d62558349b942c5d0f2b35d7838cd23951f32a80b299fae0a",
+        "witness": "13bc34a2125bc1b4134cfdfca480dc12f7c24689d8973f86c55bc22b11f1155f",
         "mutant": "84c19514e879c04dc3ae54b9a430ce1aa43f416db6e2fe427a1f227c6688579e"
       }
     },
@@ -2322,7 +2302,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "26cdc63052fe13452396bebaf68088afa574873ce72141b7a86e3b7e077e0f25",
+        "witness": "ab02fc752b87d81e3f5b40db58b5d0d8f8645dfc5b0972cf8be14300aea29428",
         "mutant": "ebee51e86ff25509b60ef66233043f7cf227831b336031add5bd507aebb21fd5"
       },
       "reference": {
@@ -2356,7 +2336,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "72d3007acf8c1103b473205e5b5794a59b993ec2987713bc709a728b9cdd0ba7",
+        "witness": "4b8bce31e840d3d64e496d1401770b0563798cf7b612925f11645ccd4efa4067",
         "mutant": "79f5f9b0d7a847525ffc529f71f6a1ac3ba4ae325e59ddb018bf055ea1aac822"
       }
     },
@@ -2380,11 +2360,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave9 (7ee6d294)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave9",
         "at": "7ee6d294",
-        "witness": "a29baf362a3dde6ee60a13ef402467754a659f5b9923ad62fa80ab95044a47d2",
+        "witness": "eaafa2b05ed4edd9fdcb5a6a872869ca13edb5487a16e6de33f79edc952d0aad",
         "mutant": "2e6caabc41ddc89456b06250ff3bf8e20b4f3be65e43b22d6d7f824c7f3bd482"
       },
       "excludes": "Excludes broadcasting the interleaved nonmatching publications to either subscriber or changing a forwarded Topic Name so it no longer matches that subscriber\u2019s f/+/x or g/+/x filter."
@@ -2409,11 +2388,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave9 (7ee6d294)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave9",
         "at": "7ee6d294",
-        "witness": "59462a62e7ff44d12b27ec74ad28ce5b935ab083a6a5c8b1a4ad0d1e5188ff04",
+        "witness": "8020c3c11c83c0dc8e5e2f2c4227cf95bfc4b3b337ef92c8b4194c4f6cd54a24",
         "mutant": "adec4bfbf2d0b84564210c29e9552a0edb8541a89e465171c0d76bc715896fb3"
       },
       "excludes": "Excludes delivering the interleaved publications to the wrong MQTT 3.1.1 subscriber or forwarding a Topic Name that fails its subscription\u2019s literal suffix."
@@ -2438,11 +2416,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave9 (7ee6d294)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave9",
         "at": "7ee6d294",
-        "witness": "a942f32cbabd37c55d19a0d9a1e02f77e8d96fb072df420fc8268aababdd4cd5",
+        "witness": "2e11b7ccd8235d2df2cc5bdd2d6a3211cbf2f62aaf856c434e6bb01b51d8c892",
         "mutant": "b78e6b1d8b3d2bdbeb626ab1e401a7b7486a44267cef70c6ec91dc2a5f8a06e1"
       },
       "excludes": "Excludes dropping, duplicating, or changing an explicit Payload Format Indicator of 0 or 1 on live delivery, retained replay, or queued delivery after session resume."
@@ -2471,7 +2448,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "6c6efb210cb6ab0b3b03b238e4965cc9e7d6987035813c87a8d9a6103938215e",
+        "witness": "f692f71f0bf7b26f73025f0298e0922832e989241f54cfdbb9225488df0037b4",
         "mutant": "9f14e99e5c737695cb74266f89db164d01ab2a8f03f3aacd77bbe5360f61c435"
       }
     },
@@ -2495,11 +2472,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave9 (7ee6d294)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave9",
         "at": "7ee6d294",
-        "witness": "c4ad1011d59ce24b4d808db86ef569b4b5e2cf4086b7bcdf2bf3561b5393229c",
+        "witness": "33cbc341cb9e7c2117575312fbda619362c4e19425dd0b173520a137ca09ef9b",
         "mutant": "a7b04db43f4b4b239e01e0d88c67367077475646ed80b277cf9079443563936a"
       },
       "excludes": "Excludes forwarding with RETAIN set to a RAP=0 subscriber for either incoming RETAIN value, with a RAP=1 subscription providing the comparison."
@@ -2528,7 +2504,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "dbe575c5c28e4213bd21ac22d49cabc60ce457fff0e0ce114b137cc88415e3fe",
+        "witness": "5399eba4e5d4704410c7fec2a4e84123d314d100c3080c16a7a05bd3bef9574a",
         "mutant": "0685abdfb54275c7336ce41c76ee36cdb756d0e754b14cd1e6bffadf28f1c815"
       }
     },
@@ -2556,7 +2532,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "3098d232b4b7123a626c547725aabe9f39894e660bbb1911057777b7c4a28c0a",
+        "witness": "c85b6bcf15a7fbd0f7167bc76228a47d074c7b88e9fa08e4f5370e315b49cd12",
         "mutant": "937f7f9172243a3ded97e6cafb164c327944504e934e5fdd338979976ac95957"
       }
     },
@@ -2584,7 +2560,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "200df8eaa516f3a20c2b6dceb041d2e87944b2e87e719893af534e46c3c0c8eb",
+        "witness": "875542ab53877d6361e7d34e2c68511c0e2276b6ab909ef3b04dde6fe980213b",
         "mutant": "ccb5af0484bc6b93cb7451799e7651ef899ce56c1ef057e8c33e4692f86097a5"
       }
     },
@@ -2612,7 +2588,7 @@
       "reviewed": {
         "by": "independent review, full pass",
         "at": "ff3547fe",
-        "witness": "4a2a17ffaa6cb0b22f243d6c97cf48064600bb14a5a25ec48e8b58ceb1fb3709",
+        "witness": "f9b0fc2eaa53f15eb91761f6956c918926bd16a665810a8d820ef496eeb4e22b",
         "mutant": "e5bf79e7bb14c10a84cdbeeb0f5e5f83e9692c01aaabcd381f1da323ea687f2f"
       }
     },
@@ -2639,7 +2615,7 @@
       "reviewed": {
         "by": "independent review, wave10",
         "at": "217423fa",
-        "witness": "0dfd6c08c7f47e3178b09cf7c13c9186d67ea31c17f0cd4c4f27d4d8b8d25822",
+        "witness": "3f2896b1bc5bdf1a6ca273438d80eb3b655c00a8d41ae31a6f28cb209ffe3aee",
         "mutant": "2eea9467bb737772c0d531487a52cededb712e775c75388cff1f6f235f930af7"
       },
       "excludes": "Excludes emitting a CONNACK reason code outside the permitted set on the success, refusal, and session-refusal paths."
@@ -2668,7 +2644,7 @@
       "reviewed": {
         "by": "independent review, full pass",
         "at": "ff3547fe",
-        "witness": "cf78f86500d7ffa2751d99f615a325fff41b394706b159fdd82b9326b667c3e4",
+        "witness": "9e4619070597a34316d8278c332f07a4cbf7ece4c023701f413b4397b5450fec",
         "mutant": "b9b96d098aa9d4da54aa5aa85466f827f946b8024ed889826999adf27cbf3433"
       }
     },
@@ -2696,7 +2672,7 @@
       "reviewed": {
         "by": "independent review, full pass",
         "at": "ff3547fe",
-        "witness": "4b9e8d99e382c9ce095e67cbbe1741fcc606922a4bed41b4d41ce291e66debc9",
+        "witness": "7c55d28c4840ccf92ea4bb8b59edb5d3e9aa60ee04c2092a2340b60da58b6cc6",
         "mutant": "45df35bcd4150439a2ed067ad56acc7f5d7dbd3dfd3c907885eb572a7848c52f"
       }
     },
@@ -2724,7 +2700,7 @@
       "reviewed": {
         "by": "independent review, full pass",
         "at": "ff3547fe",
-        "witness": "7a9826e825b0f41484ff2f12c3d879d7356bbf05742c7e85c8170c67160fe3bd",
+        "witness": "6b57a0b30d30c81fd2ec442546992fa99ff0a5b14c4a3599439887c80915f5bb",
         "mutant": "7b539855a47f4ff1fc27a12976849c0bc5ad82759504dbb76520007c4e7429ef"
       }
     },
@@ -2752,7 +2728,7 @@
       "reviewed": {
         "by": "independent review, full pass",
         "at": "ff3547fe",
-        "witness": "8a0454be2315f95d90bd61165d7de2d337c420c8f58f0c9ce59f87c43379d2b6",
+        "witness": "faee5ae04c0f5b35e7f959b17e07614c86a8c7c7ce2c314fb376cdcb1e834694",
         "mutant": "7ead86318558ba9412082e9f9410c84bb686176f599b3dbc52fe13aeb7c20a6e"
       }
     },
@@ -2780,7 +2756,7 @@
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "c0cc5918",
-        "witness": "d1fba9515db32af7b2891f05d14fd36a7b977dfedefc458e6af93a0b4a4f28ac",
+        "witness": "dcf58f1a725061044536177c8df5e221c3adb650acdd23cbc5fff01d55af6004",
         "mutant": "dfe38f4bbdce39fae4439a2164d076921e87cc50551dcfc63f55fe91d83eebe6"
       }
     },
@@ -2808,7 +2784,7 @@
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "c0cc5918",
-        "witness": "82d15dc535491d9c3bc26aee2489fef75375d22cb750f6db3568d656a3973d04",
+        "witness": "3f8871637f9e3cf393661b8afbb91a65c2e2741bbc7e00ee724f6f53e002bdb0",
         "mutant": "1fc7f92e3c6c53745c6c7a44d2bd7cfa4818c51e6535abad11a4a561ad4756e5"
       }
     },
@@ -2836,7 +2812,7 @@
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "c0cc5918",
-        "witness": "79e2d334bac9ff880e7e952ec4de1c7cce8b4464fedb818008a75ecf22a040cf",
+        "witness": "5be840676d3d9cbce4065ed29e3096e381111b83616afb3b031eec8a66e25a97",
         "mutant": "5dc76d340bcd5f150ccaa61cdfabdd3eb090108168d2d407903c35a2a4d023d7"
       }
     },
@@ -2864,7 +2840,7 @@
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "c0cc5918",
-        "witness": "75bba2f020bae8a1935a09fc96531fdbddc03ec6558b7dbb713ae72d0ceb6e06",
+        "witness": "87ed7a4e27db6c8dba633007730abbbd95c9dedaa5b1aa55df50e0c129815c17",
         "mutant": "d3d3564ff362b86be1a3b14c0e7831b22db8c1d4894e21e6c075d984b4e95d15"
       }
     },
@@ -2892,7 +2868,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "9849389e46fa91b6ac3575525354e3eeca97d9a628a18adeff83fff2bc11b24f",
+        "witness": "7d2853695ffb66dbeefdafbe9ebc4db94a1120300bac7d27681b9afb97c210b1",
         "mutant": "aa2161aa7e5c36065ee94890aca0de9bc778e992784c1800c9231fdbed4d71ab"
       }
     },
@@ -2923,7 +2899,7 @@
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "adff9f53",
-        "witness": "bcf8202867cd8d6db063b71a4f410fc44180a46cab1d4869a45909e180ae7678",
+        "witness": "e1513bb401d0eb86512f3fac6b1869f616d973923a55ca2b65af211c0bb65bce",
         "mutant": "a873f12bf47e151b9a07abf90c26ed87798e49b9dcdc07c3e8df009868f9cde0"
       }
     },
@@ -2954,7 +2930,7 @@
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "adff9f53",
-        "witness": "1830d6e51a51633aea2edd532f9649fe6b7399ab970c405051a0ed3702f9d768",
+        "witness": "addc942ed4f3a70f6c035b239fbe6449a2d44faeca7567009d644e4984bf34c8",
         "mutant": "19761e42ad688af365bc33c3c233701ff8397d58bc06b76b626104e8480874ff"
       }
     },
@@ -2981,7 +2957,7 @@
       "reviewed": {
         "by": "independent review, wave13",
         "at": "80e8e6d9",
-        "witness": "e186b9b8a9fef8318fe0d650a4add8576561733ff0a607495326e17be43688ca",
+        "witness": "0fdd6b7d694462df3c6202f2afdd56d2c2ad56b37d3889ceacf0a25fe5de3308",
         "mutant": "2232a8e243e53cee6bff3c2ab70bfd6d20eed6b9f451f780e1434f19f4037aaf"
       },
       "excludes": "Excludes conflating composed and decomposed \u00e9, or U+0378 and literal U+FFFD, when matching Topic Names against Topic Filters, with each subscriber receiving only its byte-exact spelling."
@@ -3006,11 +2982,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave13 (80e8e6d9)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave13",
         "at": "80e8e6d9",
-        "witness": "a16967be7100a41b7d159aa77cd08a8b1857700a750e9f0626ef8c557fb3a1a6",
+        "witness": "edd81f88318c08bf42358e5e9dabb093f1e66480df19b94bb934c8886039cad1",
         "mutant": "c3716a99009c4d48cec663ea5c6f55a671fed6048501544a5fe3e0db8cd275c4"
       },
       "excludes": "Excludes conflating composed and decomposed \u00e9, or U+0378 and literal U+FFFD, when matching Topic Names against Topic Filters, with each subscriber receiving only its byte-exact spelling."
@@ -3038,7 +3013,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "d7f5822b55f88a3ade1bf4e87f11cbd7d2b1c019257a91b5b3f3e0790e7a7858",
+        "witness": "0c644c21fbc7c3ef76fa778c2ae15e269ea4dd278a79722fcfa3f9113dd26eb6",
         "mutant": "e1209f3dedc1b016d225dca17d84fed66b1c3f8cb83cf35f15b2a0248d1e7813"
       },
       "excludes": "Excludes stripping leading or interior U+FEFF from the tested Topic Names or Topic Filters during matching, or from the forwarded Topic Name."
@@ -3063,11 +3038,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "6fed80ce653fd284515412527d555f2674f2d640112c806bdb844a981f21921f",
+        "witness": "373db253a1f0a35be555797e708d0a7ee879ea55d056f2b367d4d697fe17f650",
         "mutant": "ad632ab2366680238a844f9228da27abc77972f94aedc7bdfd97c5ca42f4e861"
       },
       "excludes": "Excludes keeping the connection open or returning a complete acknowledgement for identifier zero on SUBSCRIBE, UNSUBSCRIBE, QoS 1 PUBLISH, or QoS 2 PUBLISH."
@@ -3096,7 +3070,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "cb2bbb8baf64fa018646ad7adbe393275189ce334ae71fd03968cae6ad5d1332",
+        "witness": "9804e4de6703fdbb95f33659d1d4f6491a9f50a58ef5fac27c0bd051f09309fa",
         "mutant": "007acea5ede7756738c4043a07b79dfae11b98b4c5d48a375871cd64a74d64c4"
       }
     },
@@ -3124,7 +3098,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "e5e250e23ab9cfd3199cb1dcd7a8df3291cbbc55c7d914af59b26b6588ed024a",
+        "witness": "edcfc2e0ad2acc9f54639a2e879e7912b9abdf8285d4d522a7ddc7995e6750b9",
         "mutant": "3f5c5c07ae7f2cc49f7bb97e13994715eb3813fe70e5249daecebf5d6048136f"
       },
       "reading": "Scoped to the profile's only Will case: a non-zero Will Delay Interval is refused with CONNACK 0x83 (register, 5.0 MQTT-3.1.3-9), so the Will is due on the loss itself; the witness uses Session Expiry 0. Delay expiry, earlier session end and cancellation by a timely reconnect cannot arise here."
@@ -3153,7 +3127,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "b472af0fed5462b00d391ad6e11b35fe56cb2a0d0250fdff507fb90e3971f9c8",
+        "witness": "01e7d409539f8c9f9bbbe8c65b1f5c0a51ac1e449848cd1c9216fa81fd9fff97",
         "mutant": "d68548314e73a397a07b61a88cb7fdfa791b53f0a1f3d2d152c563f95d6216f1"
       }
     },
@@ -3181,7 +3155,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "03e1023814dd0f7bb26687b6d9d6117a0f49adfb707abce2e7abbc13cffff89e",
+        "witness": "44960577f32e6da01787545f5ef252905f7e6563762683aa7ba36c37ba5ad489",
         "mutant": "b4cba366753aac7ebdefc9818107088d014374645ff09171e5ed07da6fd4b32f"
       }
     },
@@ -3209,7 +3183,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "bd40b03f80227e7c5bc4bab5466e83358473a71ea2c11fb25ffabb185cfadbf2",
+        "witness": "5f8753c58e077c625587a1822e7170b3470e9a256ec914296ee8f5813b4457e2",
         "mutant": "04a5679a94658ee71dae20566802ff9586aad47463da14da09349a5a15579f27"
       }
     },
@@ -3237,7 +3211,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "07fda22a0d0783a814adecb54f135134a3b65c7129c98cb0a61158ea39a8770c",
+        "witness": "bfd695712c75e42995a25803411166373f962d7be2f1670b70001342432e0a05",
         "mutant": "e3b2dd911e1f5e7b487523eb1dea7903401b36b450c4fb68be659cf898bcbd85"
       }
     },
@@ -3265,7 +3239,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "a0c85d9a86fb1ca58eeb53a0444d58fa23c490403965e56786ef69a9f30ed29e",
+        "witness": "c3a5cc33ca6c7626725c729cbcc246fd0acc050952a4bab795eb8db98bbf15c0",
         "mutant": "59885aefbd8185110b7e566e9086119585f69b6a57fad940e05004436b1cd91a"
       }
     },
@@ -3293,7 +3267,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "0b0e1efff44083db744e22101b8c2d24284810dc9e19fdc04ae80d95430e0bc3",
+        "witness": "f77c54dac9eee0591e63af9d088d2d9c6b0814aab7d4de131ba21e601a5c4ec8",
         "mutant": "2070b43c09221b00ddf6798f97b27ab59991a4c64367d6a412fa5f40567a969e"
       }
     },
@@ -3321,7 +3295,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "abe0c40b18521dd12433946d237a059a3b0020cdf63ce59262e109d9708e4296",
+        "witness": "aaf0896f1821845638f622ef0c46591cd0574442440b63af9ebc48dedb035309",
         "mutant": "d912565c44d79584966eb54cda4f7bac46f64eb0ee9bf53ed259739390409ff5"
       }
     },
@@ -3349,7 +3323,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "663adc3b2370a5ceaf112433651e55b41d0cb1270ae431ce3fae7cf68006339c",
+        "witness": "86c27f1fec5a6816442e2e28ca0b93083ec415b70d9887626ae9023ecccbdbad",
         "mutant": "1943f8d41500e00a8b560bc90be8bc14e8a1879510d301632b438d669141d613"
       },
       "reference": {
@@ -3383,7 +3357,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "74c05655d51fefdfcb5a2cc818edbcf91c4a5f69a5b938b7ee1c0bc93eab3120",
+        "witness": "0361a7673c5b665b4ccebf9f86fa399aa9e1ed0ba74b66b917de191fd2480474",
         "mutant": "cd2ac25c244416c990d7811a6db51d346eb34f18f6bb474c43aa127df1bcdb23"
       },
       "reference": {
@@ -3417,7 +3391,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "e8930a18170590fe1c85ade89d53d7a01d4bf424f9cdf1cf2bcc9fe0ac4af1af",
+        "witness": "885f6cc66893de73a989dd4681837bd62353393893f941a355592766c7e29cb1",
         "mutant": "dde480b8be4c1ae5bba2c7ee56db45b3595e3bfc5b635e82ad603c771ef0c75f"
       }
     },
@@ -3445,7 +3419,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "ed6be526d204c24293fc13b9a7da0874a7deae1c5d7e83d44def14db7a8c8a47",
+        "witness": "2b96068d0d23204e0d10b3a98cf47975ceafdbcd20a0107c69ca24b5cbc500de",
         "mutant": "60650db1a2977ef11ea20a25dbd21ed6c085f2f49bc23161286b08cbc7088d96"
       }
     },
@@ -3469,11 +3443,10 @@
         "verdict": "sound",
         "source": "audit:L15-DRIFT5"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "8f975030f804249b28f5b2a4df65849ec7ef63140a365a7709ba4ca7758c1e7e",
+        "witness": "c28897104c328a28391a89a48e6e97c6128ae615fcee502cce34fb0137341586",
         "mutant": "53492472a4c52873e5f773d9379f62b23d10f6f2484f33e2aa83bfaba4eca893"
       },
       "excludes": "Excludes accepting a Will-Flag CONNECT that ends before the Will Topic or before the Will Message, while accepting a present zero-length Will Message."
@@ -3502,7 +3475,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "1541282a60ea631e79278a43558d2dd4f23ebc5225b3aa565feda08a223373b4",
+        "witness": "c4919c3c652e0f4ba10d98e66d0c1dc2d5123f4a021e777545a82c0394917059",
         "mutant": "1c041eda7b3ec679e8215ed157d0553d27aa83eaf7bb917a07d36670b05e293f"
       }
     },
@@ -3530,7 +3503,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "db7b3cc89b2d153fb346dda3240bba684409a3fe40ab8074077538e41f7e80da",
+        "witness": "658402fbf7dd6a0c680585c483559b04093633c0b8f253a865b1b2d24cfc483e",
         "mutant": "2cfd930cacba8ca7bc3caf8982fb8fc474145d5c275939bfc4c5f1ab0a0a3b8f"
       }
     },
@@ -3558,7 +3531,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "47e149a55e0f99a3838f9b2639522246c5fb867349c6e5c9bd8a2e8f49727151",
+        "witness": "c76e7a69002621e29201b564d63cbe55cb99f11f8acd0f538a28e95018465ec3",
         "mutant": "406d249802a319a06da61639d8de3362c48956c8cb605cd858992483d632c280"
       }
     },
@@ -3586,7 +3559,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "812c635de37a3b1fad7299201e222a747b96e956c1fb3987f847e208209144c9",
+        "witness": "fb2140d333af0cf78912b47e7851c65f5154959f981a74906183512fa07859fc",
         "mutant": "1c2afec2b898b93e3c897f170a3b5904d49d0d15dc8aa6bcd4c4c441f010f55f"
       }
     },
@@ -3614,7 +3587,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "bb653e04061c98b1295b81c4c05213fdf8691f365532c98ccfe31b0127593f49",
+        "witness": "ed9e43a4194d27fbaf70bad40d3e8c2405b585b35ce60a168184444727b6557a",
         "mutant": "bdbc12f6d66bb4d3a52e241f5adae64d5a6938afb237a31c2b2195ce16c46b27"
       }
     },
@@ -3642,7 +3615,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "650794b490fed30b7d172069c80e6dfc9873fd1b9b67c8d4e7fb211f754e3eb4",
+        "witness": "14437886561b3e8bcc4acf2e67fafc160bb268f78ca979ee829f1dccf774fe69",
         "mutant": "3cc2f74f3dca3c1dd0d349607a7c8e39706752abbb75d0343ae67f9c382bf588"
       }
     },
@@ -3670,7 +3643,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "a351108f50b6952ae7d2184ae2fd997e0cadddb50fa7204fd9ba34862c199c02",
+        "witness": "d9b8e59696e889c3597f169e9e5806ee8d3720fa1dad3b797aaf784a59a37fc8",
         "mutant": "cfaae3cdd326c47ce711490444e9a11c8568f73fb7f494d3b7265092e3eb3a52"
       }
     },
@@ -3698,7 +3671,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "691e4d5b06a75553f595e47c1972c479041bab7d220ee27bd2088d7a509d8e33",
+        "witness": "5c4ff11e7c52e5f034406204cbc6f212a0eab84a113d52c91d1df628532247fb",
         "mutant": "aebfe4c583cad0160d7170b7fe4f9883b3b395016d99731504a4039478d82b92"
       }
     },
@@ -3726,7 +3699,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "94e4d14b1677ae59fe1fbb69d21fb3e2e9ed4962cb1c4085a6061456b5ecdb35",
+        "witness": "4a61de9a453180607478f12afec453fd746823acd083f90ac94e35f55a148d30",
         "mutant": "ceab359e871495b40a526f374a910390956af3a390ebe477237776a51ccb5754"
       }
     },
@@ -3754,7 +3727,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "f5a4c20de0dec4c5eab4337224d0e9654e71dde519af8fc31c49a62145b5b40a",
+        "witness": "4fe67350d6e7d6b48a0dc2319fced39e70082fa422ef0100550a231c437f162b",
         "mutant": "7e94f8a2ede9a3d8dbb17cfd22bae94de8111c1ff16bc305c479e459e32d892c"
       }
     },
@@ -3782,7 +3755,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "27b356a0368b5a4c2cca81d5b54765ab8fb874cf4afd52659283ecec9bc5f5b9",
+        "witness": "dcfa44e6848c1e7c35ed4da6b7017b5235b3627060d0097d61bf114bc6a14dd5",
         "mutant": "fc786f7a5306e6d35ff8b157e23f3d95bfe11387edfde316a0fa160837e01ed4"
       }
     },
@@ -3810,7 +3783,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "62c4bcc74b5bcd6a428c0c84722a67177ef437781f8be552b92b381e0edd2439",
+        "witness": "f8a4ac52f1755e44f2b411fd2138f2dc19a6699f6396c9883c697d553dc16709",
         "mutant": "0a0425472e3887cbca772b233a7890d02a11e59dac09194a4fa22a836f71884a"
       },
       "reference": {
@@ -3843,7 +3816,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "3700e71077f7935bafce94b10597ecb42150b02bcecdc2a3d533bbfa6f282e44",
+        "witness": "994d6f2bf8d6f31902a31a5d31aa00773d2124145b666cdfc939a02a6372de86",
         "mutant": "10673afbbd19830e08263b427ecac589d57461eb3d5fc9e20d2aaa3b93d4a890"
       },
       "excludes": "Excludes answering SUBSCRIBE with SUBACK when the filter containing 0xFF is the sole filter or follows a valid first filter."
@@ -3868,11 +3841,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "7567f78fbb884aff33ce0602b6c2896be8fb9d3d4f2bb2d24166b9908dada18a",
+        "witness": "350b8ef0fef1dc241f19a3e8a25be2d830a40f545a06b7687fa6c4e800872e6e",
         "mutant": "370d2fa3f22b81324fd45ef0e53ab53b61929bffd51ac22e3d37b12446c78e37"
       },
       "excludes": "Excludes answering UNSUBSCRIBE with UNSUBACK when the filter containing 0xFF is the sole filter or follows a valid first filter."
@@ -3900,7 +3872,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "1181f1333711a03979def854624cb0067fa4b6ca4af68939cc3a0d864d299b67",
+        "witness": "01e23b48778c5b21cae9de82353ed9e1188c8cd432cac097583ba791bd409b86",
         "mutant": "f7aa2d6b9e9d59de56ba8edc80d800d2907c229cb2735faf62aa5743559b5224"
       },
       "excludes": "Excludes keeping the connection open or returning a complete SUBACK when the filter containing 0xFF is the sole filter or follows a valid first filter."
@@ -3925,11 +3897,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave16",
         "at": "f5aeefca",
-        "witness": "a59cd4868406f53615fa69c069317c1e9589fe7a61615681c7805dee71f36f5f",
+        "witness": "c667e307561b19a7466459dd71dfa6489fe51cd53fc6700b45a891d6e2470a0a",
         "mutant": "bb2ca15b809709122ba4a131ee7c03a96a9752cbe9c074acc4d9d640ab802898"
       },
       "excludes": "Excludes acknowledging an UNSUBSCRIBE with malformed UTF-8 in its sole or second filter, or with a padding byte between two valid filters, while accepting the contiguous control."
@@ -3954,7 +3925,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "severity": "L",
       "reference": {
         "mosquitto": "2.1.4",
         "result": "failed-at-assertion",
@@ -3964,7 +3934,7 @@
       "reviewed": {
         "by": "independent review, wave16",
         "at": "f5aeefca",
-        "witness": "64c5b05d51d853f22fb97ceae26f80db7a9731ccd85a5e21f29452b968722110",
+        "witness": "15e9270c49590ff5cc8340c6fb2549c34bd91b974b377162fbf4bd433b152ab9",
         "mutant": "9557e1223dc7b94baa8be04ef12eb2cbd7b299fc219d9958f5f01a1c32c54270"
       },
       "excludes": "Excludes accepting an empty SUBSCRIBE payload or supplying missing Subscription Options, while requiring a matching one-result SUBACK for one complete pair."
@@ -3993,7 +3963,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "8ff62bf153577e4a45fd30a843e82ad4743b8fc8c4cf7b0a84c9caab8379c2b2",
+        "witness": "378c4cead2cd2f7f6c9832583c04d2f13f20fc01fc13595c1da39b013a821318",
         "mutant": "18132b455d06c90ee4ae704917a9b62d336be00847491a78e0277987a0a98ccb"
       },
       "reference": {
@@ -4023,11 +3993,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave16",
         "at": "f5aeefca",
-        "witness": "9abd99548318a469ece39991f6bcc7ea20075f6771f7e9df5a0fcaa92c138465",
+        "witness": "1b723c3cb7189911545faa7f0459ef201ab1f300ad0bec4fa41dee265069730b",
         "mutant": "a4127f618441af4b247566120bc98925ce423c561f09bf331840baa779e0068c"
       },
       "excludes": "Excludes accepting an empty SUBSCRIBE payload or a lone filter missing its requested QoS, while accepting the same filter with its QoS byte present."
@@ -4056,7 +4025,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "4557eb7299a88e412c4f3f9f0003b957e1e806695f9f40016223563a6fb3b3c4",
+        "witness": "c63d3e30521b629064244846484c23300220632f520d5c6a8d73f72734ea7956",
         "mutant": "11edff23dc08fb3ae24fee62ce2d274bcf6f4a280c898c8a60b4f87d5eb1a6b8"
       }
     },
@@ -4084,7 +4053,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "50fc09f9740d9ac6886905e5ab4b352e91063f1276c1312c43eb22bbd5d12214",
+        "witness": "5b64236e1a59f73f5cf80c7ad4d9eeee639497bf9bd578f5054aafae3e92108a",
         "mutant": "4a84bb08d9353fd36b5fb8fd6ed5c8b4c2a750cf58d559ea6b5d7ef864320516"
       }
     },
@@ -4117,7 +4086,7 @@
       "reviewed": {
         "by": "independent review, wave16",
         "at": "f5aeefca",
-        "witness": "8717fc4ad119cc7dd18b15ddcb006d51dd848f7aa2d7a149fa027c2e74f2f8f2",
+        "witness": "648067393199e3b78fe4a803c20564238b233464ec882b13fe07a60b0f0ef491",
         "mutant": "6b8892c3d91049dcc03b899c74a8d68c145c6d5876f1ecb4db629133cc69bf65"
       },
       "excludes": "Excludes accepting # attached to preceding text, followed by text in the same level, or followed by another level, while granting # and a/#."
@@ -4146,7 +4115,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "c16680e7f07bd57ca20bbd5916c31a6ffcf56533036ad933a8c1d15195a73c76",
+        "witness": "3648d333eb8887d4b852444cf6ece4c7f1daaab46bfb58fd08cf2d9f29dd1372",
         "mutant": "baeb1c99ebe43b284611950d22062902e4e5ad8f1f5ed4dca9c2db8c15448b61"
       },
       "reference": {
@@ -4176,11 +4145,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave16",
         "at": "f5aeefca",
-        "witness": "4ce757bf7d338e00ba1b4e1d35d8eab4e0405dc65e6952d720da5b12321652e6",
+        "witness": "e35a4757ada0ca1da86f373e4ec2d8fb3dc391f6a210a894fea0374478ad573b",
         "mutant": "9cf259e9d8d8479dbf92f39772c3d6c8062fabdd718eb575b176176a006f718b"
       },
       "excludes": "Excludes returning SUBACK or keeping the connection open for the six misplaced # filters, including #x and a/#x, while granting # and a/#."
@@ -4209,7 +4177,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "5f2bd2ee32d33a19da24340f30425aa5e3fad8c637f9fda93ce6e00e78ba329d",
+        "witness": "37087d195b08c451c179aa28337e8989263dd683da1d85e269c0de2d6e1ab1cf",
         "mutant": "142549efc5ab562802b8367f500acf211f888e12b17332ba2f348c3091f8aa47"
       }
     },
@@ -4233,7 +4201,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "severity": "L",
       "reference": {
         "mosquitto": "2.1.4",
         "result": "guard-not-reached",
@@ -4243,7 +4210,7 @@
       "reviewed": {
         "by": "independent review, wave16",
         "at": "f5aeefca",
-        "witness": "4d2889a90ea24e29aa80ad55d7745e1565063aab21ceb1b48f8e5f636d78bfa7",
+        "witness": "cfaed5d80042e4c4714f6a16fbba47286a59bb5831295c717ce7db076d3f10a5",
         "mutant": "b284563cc5ee823642f5d59eb6a60e8872fd523c6b8938519c6cf67f82589ba4"
       },
       "excludes": "Excludes classifying a wildcard ShareName, missing separator, empty suffix, or malformed a/#/b suffix as a well-formed shared subscription."
@@ -4268,7 +4235,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "severity": "L",
       "reference": {
         "mosquitto": "2.1.4",
         "result": "failed-at-assertion",
@@ -4278,7 +4244,7 @@
       "reviewed": {
         "by": "independent review, wave16",
         "at": "f5aeefca",
-        "witness": "7619f8096b8d4a5a3077d74608fe59d581e821297b1f9fa634d780e0cb2ede26",
+        "witness": "194eaf0fb4f3ef5c9d415412bf75b6055dcb312281605614cd60520e58a8d971",
         "mutant": "db8dd553792d91d503d35bd43607eedf4b39259cf8b76402a4e606f0825d204b"
       },
       "excludes": "Excludes accepting an empty ShareName, treating the one-character g as malformed, or interpreting $Share/ as the shared-subscription prefix."
@@ -4303,11 +4269,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "c8aa6b1b7321c0f8ac2c4959eefd0bff28a1ad4dcdae4224fe55ee4ece007640",
+        "witness": "0f0b343ceffe9cb84fa0c3fc6a8ebbb26579842e1f95a7763d9fab58dd9944bd",
         "mutant": "52de953a5665186546feb39ef035b91d98167f5091a13fadce49f93210ffcbfb"
       },
       "excludes": "Excludes accepting a SUBSCRIBE User Property containing either 0xFF or embedded U+0000 in its name or value, with the other string valid."
@@ -4336,7 +4301,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "ca1aa40190f377e68b5a51c4777f76b850cfb94b8cbfbef4e02246b86324c837",
+        "witness": "66b4d5c0c64257791b9af97a85ed9fabafd14f281ebd02170f9b2c0941cacccb",
         "mutant": "6613c162e271c574a5b768f4a342b33ecfb012d0e119fe882dcc314b6366133d"
       }
     },
@@ -4364,7 +4329,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "ad1f3d2c0464b2d2439d77cf04ddbd29e15dac7390fffc5d1813594f1851ce0b",
+        "witness": "b2325c61fdab2644a1ee888052bb4ba4b044e2ed70ffdcd14fa4bb70382c035f",
         "mutant": "155666c53f0fb4c17d5bb5411079bf20c0b9688db895ee61f5d3f6c5069961bf"
       }
     },
@@ -4392,7 +4357,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "03657852f086ee2010990f6cb8f029b2fad46f97f704009042ce0c8821c9ee05",
+        "witness": "92186628483d12893a64c605163bf1ebfa9ac55d973781d30ed84f50ab97df0b",
         "mutant": "91501c65c69486c93af9868dc712fb54fea1d85bea6374b74d306690cc8fa2d6"
       }
     },
@@ -4420,7 +4385,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "7df288a85004050de0c8d69f0d9b3370279ac7eb47bbc5b4d344bad9b9446ab4",
+        "witness": "d2b7fc0c828e3b01027301a0da8ba042d2008c2468bffccb7ac5703a3fd586e4",
         "mutant": "fdeb711011a8e7314d40d26e8628135060bf85ead9b79554b43292d7cc44f848"
       }
     },
@@ -4444,11 +4409,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "fd6374c6bfc3de7267d28d0d5b2f87a4d5e7c0ea1490e0def04b7b932835658b",
+        "witness": "993fcf635733d86d6be62bc66f9bc10066c987698eb2e651acc269780183f8b1",
         "mutant": "bbe0a25bada40bddadcdc69639c2184a99e2427b9b4e3f070ec889989876a452"
       },
       "excludes": "Excludes reversing or numerically sorting UNSUBACK reason codes by requiring 00 11 when the held filter comes first and 11 00 when the missing filter comes first."
@@ -4477,7 +4441,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "0872a7691c6dd9a692506df831cc7e9c54e6ec6ad8de90977c089fa1c4f3e437",
+        "witness": "0ae595cd030df101d282cbd54f2712add5d1e512843ab91feabb121677a5c87b",
         "mutant": "8eaf5aed382741f70e5430b9d81736b2cd2e74ba4a306b73c10d2ce8ed520176"
       }
     },
@@ -4504,7 +4468,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "f564c572cacb5bae6abd2ba211c42e8e0e49cd0adaad7441e9d7a85b2972b283",
+        "witness": "4202f8a42e6e1c295646005ed76251919b443229101a42aa7e5c38043d370d56",
         "mutant": "b05c60191124aac1fa1dc588a402f8a9a7bdd041fb581a6076bb07dec4737e7c"
       },
       "excludes": "Excludes a Reason String that takes PUBREL over the negotiated cap, including a 39-byte PUBREL at cap 38, while permitting it at 39."
@@ -4532,7 +4496,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "3beb5780eb5b6cb664770dafad060189b2910b7de42a22b37bcd38c1b8f01c28",
+        "witness": "6018f330cbbb6ef589292382a4b90086558e708dcaff2be801427af16054fde1",
         "mutant": "6493ed7f4052e4c69d5800154a0ee2a803e6897519779f6a760d451b06a283af"
       },
       "excludes": "Excludes a User Property that takes PUBREL over the negotiated cap, including a 37-byte PUBREL at cap 36, while permitting it at 37."
@@ -4560,7 +4524,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "505685ccf529a859b397f04dd4ea6ad0b7c79504f236814f99e5f8f034f57c41",
+        "witness": "b262e034f4dc77aabdf56d703a2c402e9a6ef4dbec0e40fbe4b53c86b7f84122",
         "mutant": "d9558bec64b2394727d9980e96082f49ebbaec50ecac094ef82a32ed8d119787"
       },
       "excludes": "Excludes an oversized Reason String on either successful or 0x92 PUBCOMP, including the 38/39-byte boundary."
@@ -4588,7 +4552,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "d0540b9deb861df989e14c1dcce2a996b732e84fa4d439f233ab2451a5045c1a",
+        "witness": "229e19a2467e2ceaecae0a11bc9139a2bc1e658569335e905f09204ec7502dea",
         "mutant": "e1176931cbd06a523706d752fc8fd81efa226834b8a760b45e9c55db52441deb"
       },
       "excludes": "Excludes an oversized User Property on either successful or 0x92 PUBCOMP, including the 36/37-byte boundary."
@@ -4616,7 +4580,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "560af83c8da587077864bef798aeaea3f1bd01061069833941b049d6f9b13daa",
+        "witness": "2fa39c851b81c1713ed30384fea7f9eae5fec8f67a8ae61cbe22ab9af9b0348b",
         "mutant": "0863a0bec2004a68bba853c4a818a399d01d055808c1a3c23528394a3fd97c3e"
       },
       "excludes": "Excludes a Reason String that takes a successful or 0x11 UNSUBACK over the client\u2019s cap, counting the trailing reason code in the 38/39-byte boundary check."
@@ -4644,7 +4608,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "398c0a4be58eaaf00dbca1857d3458d38917d1b8c820338ff354f72c9f529bff",
+        "witness": "156f62bbddb1f448f39954131ef4c33f755fc76d4d401ef79a2951b5a0082bb6",
         "mutant": "12e9f5236538bf4b8fa3cbc6f39e198c6a448b0e824be278826b9b4a450d0583"
       },
       "excludes": "Excludes a User Property that takes a successful or 0x11 UNSUBACK over the client\u2019s cap, counting the trailing reason code in the 36/37-byte boundary check."
@@ -4673,7 +4637,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "5e8c9ba1ebe88d52c1520228ce7bf999f22aaa2207b750142183c5c5c2942e22",
+        "witness": "191f610d06664a02023b9bb28061991b6f779fdcc3ffadecfcc5db2a11ddc0b1",
         "mutant": "8408e02e43bb1211dcd8a9d8c7300bdde3a6f01900308ae61062cf21c1fdee5e"
       }
     },
@@ -4701,7 +4665,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "077dd419f4effe4e433e0eec6ce9dd53e85b72fe14a33c6ab4acbf739ae255fb",
+        "witness": "eab49fa9a97ad182f1e47f132f8e43abbf6c3fd3b58d708190276d921dbe0b41",
         "mutant": "0361d1066e285747a9427e1da8303dd3d8a679fb2a453e82453cca4596b1e619"
       }
     },
@@ -4729,7 +4693,7 @@
       "reviewed": {
         "by": "independent review, l17-r1",
         "at": "883d6a99",
-        "witness": "be5bc5b849c2c42d7c021066fb2d66c25f44f8a8c9127df1d5bc3fc055b5d88c",
+        "witness": "71cd9a837356b9cff7610dac57f5c34bb67a1fbf4e1403b9cfea0d627a1d4093",
         "mutant": "9fa1562284bd7d600bd9a388a845e30e3c92b79979495208bb1b58a10fba61d2"
       }
     },
@@ -4753,11 +4717,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "5e6d40ed0d853ccabf799e90b6ac50d4ecec1e979f3f9ebcd28c0e3400e17a07",
+        "witness": "3561def8123bc431308e2e548e3633364796a553bdc22745dec93ef15130c1e9",
         "mutant": "50787f9388b81b90629819d1d112a674abae5ef82793451517b67ba24fc058b8"
       },
       "excludes": "Excludes replacing or removing the seeded retained value with a RETAIN=0 publication, and creating a retained row or replay for that publication on a previously empty topic."
@@ -4782,11 +4745,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "dd22eccd96253eac82fd27a73aeb1085a1b33b8e26c4bc3211c8efe1c428ae28",
+        "witness": "ee06499dc9b2e2b50993222d59d5cfe8aa378bb8fec60a3fcab8678258a8d75f",
         "mutant": "210aab6f1c04466b5854717d2a664bc44764712fa4d8c29f6c44df3484ff724f"
       },
       "excludes": "Excludes losing the old retained value after a RETAIN=0 publication or storing and replaying the ordinary publication on a previously empty topic."
@@ -4815,7 +4777,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "e8294fa2f1c1e06ee239f677f6bbc7ab5c8d21727c4f37dd581c16f13bfc5dc5",
+        "witness": "7089d8e5a6458381239378798296c71d9c32c9162b0313fad07d340c170fb346",
         "mutant": "28d260338d5ef1872b7ef572d41b9afb3bdcaa4582baeaf0ffdb0110c8089615"
       }
     },
@@ -4843,7 +4805,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "55fcb2ab0a6c8fe56caad50f7e9e25dd5ddd263777b9759fd569e8c8d0c47dbc",
+        "witness": "f19f5ed2919e637e426d43c3944057ef5ad71c5846163c3a60b90231d4ef6f89",
         "mutant": "7ab4d6d62029043c52bdc7f3f3a0fa15137742fdd02f31245669c4ce0acd4405"
       }
     },
@@ -4871,7 +4833,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "a5231d88e5a276cb950183d87e5caf5e39a7aceda9f871c5d0a4317bb7d59812",
+        "witness": "bd344c8300a9e96a61f4d3fbc8fe69a326b990c990507e3ac15f9a099034f0cd",
         "mutant": "bc7cd4e0af811ce2b30b3996702e031548910237e1817c61300577a9a52710e9"
       }
     },
@@ -4899,7 +4861,7 @@
       "reviewed": {
         "by": "independent review, wave23",
         "at": "712f20e8",
-        "witness": "c01ea33fe72637814b5c4cf61561910d7800b4519ce99a3fd2a0802d91dc92e5",
+        "witness": "67b19e911e29d3952625e0c02227f7d05c3f4407752d714d181fb4146a8143d9",
         "mutant": "73b4a8e79b406215e57232e9879c18d9ff54dec9abc303ec2ae699db5bb0b52e"
       }
     },
@@ -4923,11 +4885,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave10 (217423fa)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave10",
         "at": "217423fa",
-        "witness": "6503fc1beafb064569ffcf5a7081046aebaaa3bb963d2d95f058db92c8f9e2bf",
+        "witness": "bc9356ac359249f1a7932d5f14ff932c5c003df8592e038cc88ca682e00027f5",
         "mutant": "699b7cb8d44a2a3ea4c8e105b8a65e938757cccf18569c72875ce0984324d8c7"
       },
       "excludes": "Excludes acknowledging a denied QoS 0 PUBLISH or keeping the connection open while withholding the normal PUBACK for denied QoS 1 or the PUBREC/PUBCOMP exchange for denied QoS 2."
@@ -4956,7 +4917,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "0ce53610e6783fd47ac16f977aa8461ee500adad037244a1d88a67c733c2da6e",
+        "witness": "d308c0486abb0a7ad05048f2ddf0b2e42129bc6cdb82d6c783143ecc1fe6942e",
         "mutant": "3243daa9d183ec251bc9d4f43dd5bee22fcbfa0bdef73afaad569d7bb42f5d58"
       },
       "reference": {
@@ -4990,7 +4951,7 @@
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "c0cc5918",
-        "witness": "8518c5737f8ad5dc13518e11fa890addf25d1d3a8404ab47f96427466eb89c8f",
+        "witness": "8b674325aac05a176213fc7444647625ad09b9c6a252d3e2ff9c46e01b878b48",
         "mutant": "a03be71694ce7f0128aace8246105c7a965da584f7914a78c2c59932ba375a0b"
       },
       "reference": {
@@ -5024,7 +4985,7 @@
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "c0cc5918",
-        "witness": "12f79317226e92bdfdf39d6ad7652ff700cc6d63165fc7c080c49091552a34ec",
+        "witness": "af2bb7bea0f4cb2b39a35da06bd49e663cbe13372e70d85643741e52bb197f40",
         "mutant": "095c52440c250fd118c90cb8a10d132ef939dd81d315fc4c70e29b62ac935843"
       }
     },
@@ -5058,7 +5019,7 @@
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "c0cc5918",
-        "witness": "fc39a4e5a616261f62e684438acb4253bc5a18b4e5bcbcaecea50a4b9932b63f",
+        "witness": "bce33479d72eaab0ddc4f0a38abf8cd8199f59504b3afc914399d0278f5d94ef",
         "mutant": "cae2aef14a47cbaec9c1140eb14217d42cbf0ff5697891d25ab029e240948893"
       }
     },
@@ -5082,11 +5043,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave13 (80e8e6d9)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave13",
         "at": "80e8e6d9",
-        "witness": "52450feb306cd7772f1fe42d5c287c4f4da60abcce3280b6ebfdcf3532e1e817",
+        "witness": "b9be97bd75ca65613dae61a9039814a5298efc93e98fb2cf3b7f18b8b72ed185",
         "mutant": "07c5f236421bc13805f94a8a764232e0c5c3201bce5a99645d45f4a42a9984de"
       },
       "excludes": "Excludes setting DUP on the first outgoing QoS 1 delivery or clearing it on same-ID retransmission after session resume, for both incoming DUP values."
@@ -5111,11 +5071,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave13 (80e8e6d9)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave13",
         "at": "80e8e6d9",
-        "witness": "7d6dc91136656d154d105d4d38eb79e461f9bc5a518b7f0e9cafc134fee1ff73",
+        "witness": "c9197fc8b9a8890d32cfbb6c23cc120d72b269af94c165c080bd233fbf7df088",
         "mutant": "77f68858df10b8a04887b9273d2e6e62cd2b45637c30334aed1a183f84eda803"
       },
       "excludes": "Excludes setting DUP on the first outgoing QoS 1 delivery or clearing it on same-ID retransmission after session resume, for both incoming DUP values."
@@ -5140,11 +5099,10 @@
         "verdict": "sound",
         "source": "audit:L15-DRIFT5"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "3c0b7adcdaf88ac05219d9e270994ef45c763df5f90d304f24c9ca715c66d170",
+        "witness": "8e909bb9645f40c1035ce336e9f5a1acceb5b691cf600038da5291f8957175dc",
         "mutant": "058ef065a5e46f82417d4c8fb5b4b6e8e055c597827366530f2b4232f8f633f6"
       },
       "excludes": "Excludes accepting a Will Topic containing FF, an encoded U+D800, an overlong slash, or U+0000, with passive closure required for each and a valid topic accepted."
@@ -5169,11 +5127,10 @@
         "verdict": "sound",
         "source": "audit:L15-DRIFT5"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "596ee1f3cfe3f2c8695afaab376a1515de8f4339e40be1d43c32e157c57ad8e5",
+        "witness": "3c5a265534df3a7cb6e299c1ef33092c96b0ad1647204b289471fbcf83c9f064",
         "mutant": "b47ddb92fd1e2ed43f6faa48e980f8f9dd2dbac235e32690f01643f49bacef2b"
       },
       "excludes": "Excludes accepting or sending CONNACK for a Will Topic containing FF, an encoded U+D800, an overlong slash, or U+0000."
@@ -5202,7 +5159,7 @@
       "reviewed": {
         "by": "independent review, l17-r2",
         "at": "883d6a99",
-        "witness": "f6c358f093a76ad4c61e10c4c5041f275ae4d8ec1d20a5c42f3ba2ba3f2c467d",
+        "witness": "b1a7a5732c5c76d641ef860922b40792b7cc5fcb554c9f809a81d49d78f99dd3",
         "mutant": "c7ba623a957ef2839c8fbf345155412762ea9807cffba04c45162278b574a146"
       }
     },
@@ -5226,7 +5183,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave13 (80e8e6d9)"
       },
-      "severity": "L",
       "reference": {
         "mosquitto": "2.1.4",
         "result": "failed-at-assertion",
@@ -5236,7 +5192,7 @@
       "reviewed": {
         "by": "independent review, wave13",
         "at": "80e8e6d9",
-        "witness": "c2a63008f46c200a1dfe94f377ce90fe7b67b168286ab6dedf11eed5218a67a1",
+        "witness": "c361e3f5f373f024db4c6bd96457d17a080c74d615b9845c3b5f3daeba215127",
         "mutant": "a829681e74ddcdc6cc9e70d50309e8b6b519253c13f6f090e41984e8cc5bb2f6"
       },
       "excludes": "Excludes setting outgoing RETAIN on either offline-queued or live deliveries after a level-4 client resumes a level-5 Retain As Published subscription, for both incoming RETAIN values."
@@ -5261,11 +5217,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "cb52b4eba2babe790d27e3ac55844caf2249806ec15926473a5cbe28fced246b",
+        "witness": "68c2a38912c62e80abe7eca8667113870ad7dee12ef569b0dbbf59d7f131b2e2",
         "mutant": "af0b16f88e8e4e45b280d8ee917c39dc26e51a6e02f09f3d54a860f451140298"
       },
       "excludes": "Excludes setting outgoing RETAIN on a live delivery through an established subscription for either incoming RETAIN value."
@@ -5294,7 +5249,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "7815f96d6026f82930558b0e506c914d4b8f20fb9ce6214ceb819d2858498593",
+        "witness": "edbf202f8ead92cc15ce1bd972ae67be9062cb1fd676b62e53488cbb41775ce9",
         "mutant": "276677e839cd13ec1e8e8168748b677a430b076f2209d1de0d27d2efa7a15dbf"
       }
     },
@@ -5322,7 +5277,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "06be2dd3918fc192a29d314506fbbec9753020c6db7c27e9426d9a429c9f2f4d",
+        "witness": "9fe649d7b2f3d4f13c5206f793d105c2c816f136dbe199e5ec97cd877525d0d4",
         "mutant": "b87b3783fcec4a8d783e9dc26902e8368422c1424692d97091efae8f816cd230"
       }
     },
@@ -5350,7 +5305,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "bdd0e20a8d4658f17b91fd387986407ff0e6e9973422ae3e3709cf6305eb6b87",
+        "witness": "da88f02a3d8802aa0b89d4cd59fbfb9fdc93ff00c99448fe6f11315d55144e21",
         "mutant": "b08746016139cf820fab50d13125b738d9c591b0f7f0f2438ea7df53ca72b2c4"
       }
     },
@@ -5378,7 +5333,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "3047ec1dc3371df1a7cf521e69ad5592684f05723d333448c10e3cc15548b0d6",
+        "witness": "d35461d7d460f4668be30d6d0e983b95d3c523cb200e80a0e361ab7360cfd9ce",
         "mutant": "ecbc853a7dbef0fc648b4696da2cbea28044fc415b5c01206462a8017f530887"
       }
     },
@@ -5406,7 +5361,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "23a8b9cce4c55f186ca037095bf724f437ff58d17367d3083597a7876a377930",
+        "witness": "dbb1681e4cf3446ee487c47ea3716aef4b982bc713050d4d1c53b02cf1d6365a",
         "mutant": "bd00446fe5c54e926d4ed0b5f95719d560e676fcbb71e0948c22806033076762"
       }
     },
@@ -5434,7 +5389,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "aa758a940ca28ad53b88dfe4269caa76f00848a65ed480885015985462ade985",
+        "witness": "25085b79093a22f691f4dcf7767f3442155df52c461691afd809dfc54e346400",
         "mutant": "8e7cbcacd334e65ec2f1de0bf9e3fd2417252eebc68bcc4dcf93d14ef709db9c"
       }
     },
@@ -5462,7 +5417,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "3ccc42d96abbf909ebf0cc820cfd259cf66f9be95aa48edcdd105713e87117f1",
+        "witness": "63d05de7864e29c9fec1e337580fe3fa0ea9339533d56936004a7c0b4288cf8f",
         "mutant": "e215472d6dff9adc79920abd348db8a1d216f9e0a0936a61e7c522f088231980"
       }
     },
@@ -5486,11 +5441,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave16",
         "at": "f5aeefca",
-        "witness": "7b2b01afbad174437d08b1924048236521cc781cf2058ab1a736409131aacdf9",
+        "witness": "9011166530252ccf89a189a734a78c127c01a0b7452a3d32e1b01851166f98a1",
         "mutant": "54d342f88684c950b39f02bbfda33b35b545617fc325134055d02bba78c9b08f"
       },
       "excludes": "Excludes dropping, duplicating, or changing either present zero-length Correlation Data or the bytes 41 00 FF 42 on live delivery, retained replay, or offline delivery after resume."
@@ -5519,7 +5473,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "19f7dce1de50fecf980b3b7a9e73ed3c3c51d8da7a4caf38badd0e159553b944",
+        "witness": "4fbc0eadf0661bac55360583bce83de21c155c774ec77f4c6bb905b6db365ed0",
         "mutant": "c79d51fc6f2c1715d46e118e7cae11a60c0b547b5fdacac7322824c597d60c62"
       }
     },
@@ -5547,7 +5501,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "3c205a9096fe6564fc728e06329cc16ec7f00352cc9f8061b89be2715285f1a4",
+        "witness": "690630ef8437b6d27c65093249d18e8a22a37daea3f8a94770a4a2801b0e248b",
         "mutant": "854861743b95b91b8362c7959c6d8b0a7ee008c3eb9f8a6363769c85160a7492"
       }
     },
@@ -5571,7 +5525,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "severity": "L",
       "reference": {
         "mosquitto": "2.1.4",
         "result": "failed-at-assertion",
@@ -5581,7 +5534,7 @@
       "reviewed": {
         "by": "independent review, wave16",
         "at": "f5aeefca",
-        "witness": "5f3309aefb496c4ff3cd91ae93215677dc55e22aedfb90f522585243e9471d1d",
+        "witness": "bf16cf5054f66ca65a20e2bfedc2710cc72ae71c3dcf9d1fe3dfd954bbc9afc9",
         "mutant": "d5a7b6f60af6e0115ded6d0b64f7d9b0df2c106a05c09ebfd234226bc305934e"
       },
       "excludes": "Excludes accepting an empty alias-free PUBLISH Topic Name or an empty SUBSCRIBE or UNSUBSCRIBE filter, while verifying subscription, delivery, and unsubscription on the one-character topic a."
@@ -5606,11 +5559,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave16",
         "at": "f5aeefca",
-        "witness": "f9e2adbf0040700e21c47a543df27630e400f493438e55f5e2752d2dd9db64c0",
+        "witness": "7fe4b96539d789d66161a197c6f6234f1bc0598eb63e34c474867e8ec27f9e8c",
         "mutant": "f8f768e9fa97371c6e9207c9385a460d1629fec0cc241863557bf531bd25f6e4"
       },
       "excludes": "Excludes accepting an empty PUBLISH Topic Name or an empty SUBSCRIBE or UNSUBSCRIBE filter, while verifying subscription, delivery, and unsubscription on a."
@@ -5639,7 +5591,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "9f9677b61da03e164a247c2e57737e955462d88e7d35af1c71bb0b39b7559bf3",
+        "witness": "b03778997e352d405bbd39423ee22bdcc19619aac6b4cce0a2cbe85dfb56b1cb",
         "mutant": "11f6190d8b15157d5895cec0a3debf10c14c81045dc4a818ebeba21c94a5a601"
       }
     },
@@ -5663,11 +5615,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "6fcb4cd1c6466f7ccb186a225e9e73a73fc1c342fc4af7149c06b7aa1afebe9d",
+        "witness": "7cd9aeb60dd9f458d4057ffa9f3dd4122da25f36193e705997d5c5dd66065ed4",
         "mutant": "6ccd53325916f8401763532da75a7e619eb213656daa249dfaf9ae2d71228a98"
       },
       "excludes": "Excludes sorting or reversing SUBACK return codes, or moving the 0x80 refusal away from its filter\u2019s position among successful grants."
@@ -5696,7 +5647,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "c1a4a000cccdcddf06a925d245bf579b628d67b39161ee826b0807e45edbbc3c",
+        "witness": "fefdbfbb772f995bd7aa4859993ddd48d5e53ae6996377fe0116f7a049c66b5b",
         "mutant": "eb75d8fe6c78f89488274b00c073914960fbf979246145cf494dac091df0548f"
       }
     },
@@ -5731,7 +5682,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "2e3d59a9ed733188716baf70e9eb245e25986e57c3881e55f3cf8da038fc586b",
+        "witness": "cbe76f5e45e7c42da6ec171013bcc45a25c2001febfde2c6c3ee35e6dd787d01",
         "mutant": "e37b4cce10510bc5a1b2325d70be9efdc0b516877cbf8d261f374e4a317a0505"
       }
     },
@@ -5760,7 +5711,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "f68221c87c2700c555d5c009b78bf31c59e80d8e7737b144b7becfb5ba7bf0fa",
+        "witness": "89f75261e2a690305ef17c0025f4b533e2914f36316061444d69be20347cb970",
         "mutant": "cdfaf7e30d94fb0cebcdda4b44dbf5c05c48053199e182844c56517b88693d85"
       }
     },
@@ -5788,7 +5739,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "70ae3cceb3c1a40bfa1d733c00826f445a9969e9670ca5cb4e312124490fac47",
+        "witness": "96687d92255268168d87905b3873e7cf133928780fa26921a247cf239cda9571",
         "mutant": "31fe5a14e14d22d197765793c92853a3b95aa7ab0c407521a270dec39adfac23"
       },
       "reference": {
@@ -5822,7 +5773,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "d205ac0c3972d5b1bf45c423b5dfe8a307d2b9bb17479812b804ee00b438e992",
+        "witness": "3627bbcd0d054e40db62e58c2c1521abb788fd3ecf1a156589b11f73d601ca79",
         "mutant": "1267df2b404d43e30c9c5fbf77d5e49b2d9ebd18617064e2f9869b583c378edd"
       },
       "reference": {
@@ -5856,7 +5807,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "c87f014fb7b3b548214ba0765acb236ddae9440dd462a9d0eacf3269a23acbd0",
+        "witness": "e7a9f1e2d183a91822af5dd01ec8baa74fcb9e6cda07e78cc078c4143d78509c",
         "mutant": "b5a0ada6e3e0f31f73120220a30c218d4820c3168c5ee61561e0920886d24777"
       }
     },
@@ -5884,7 +5835,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "9fcd6a8108710d05291c8a409ffb90b9f71c185a903e1b46e7c60fd97ea784df",
+        "witness": "4ae2f15ab618aebc04df33697699360e3d3961e18dbbb8c0cd21b18ee3ab3f34",
         "mutant": "a8d7669aed1c01ba40d716c1f7ac86a9161fdfd8b92082751276e008113e9ab1"
       }
     },
@@ -5915,7 +5866,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "9035c25abc58313c59c0d025225d9726079892a0b1eecea894f5a414647e4189",
+        "witness": "f220b164fe94cd8b94b9110f6412fbbbc44897102b161b58cd6cc593f219c631",
         "mutant": "1f9f8b472503f455b5bc0fec7afc9839520a53ca70de2bc7504d49854574a3c2"
       }
     },
@@ -5946,7 +5897,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "fcfd8bce32d06e50005a2b6060da3080dcf7cc2a5c20b4fa435d8eb532010900",
+        "witness": "9fc66a3b15db3d22fb3b01c7c833b888297f5c99dbcfe9d2c998020c3cd9f56b",
         "mutant": "0817830efd90eaeec671bfc73fea088864cf22be032293dcba4a24933df28661"
       }
     },
@@ -5974,7 +5925,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "194fba620b2143275132384c4ec5237abe42adbb38ec65708ff7f012131d174f",
+        "witness": "07347a3a828e10c295b9d0cd5215add9efae4e4947bdd9f6fec46e77ffa86237",
         "mutant": "4c128313c1a18689bf83b302460166a2e7dab227044d19c6de7fb791649865fe"
       }
     },
@@ -5998,11 +5949,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave16",
         "at": "f5aeefca",
-        "witness": "151ea31da45b5cc1ac68d5760cca2c52198bd437f7b1c9e21da03ec59443f3f4",
+        "witness": "06842537c20ca4576f84d6fd4e3409d3022f52b7afcd56bc6560083383fbf511",
         "mutant": "4fa9b70b3995ddd2f8c6349131a0d315e893c19f5b7968f0818eb1a9c1ffa5ec"
       },
       "excludes": "Excludes omitting PUBREL or returning the wrong identifier for either of two distinct outstanding QoS 2 PUBLISH packets, for both implicit PUBREC success and explicit reason 0x10."
@@ -6027,11 +5977,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave16",
         "at": "f5aeefca",
-        "witness": "54efb63ac8674731b641ad69892ce04427bf83a8407ab266932dcf19558e547a",
+        "witness": "a3d2c13d64d35461e3d3744a30ba5f6bee2169e2faf43eb4cc73e66246f6094e",
         "mutant": "13600a3ebee897dcf84b7e20831d5b79d31e9bdbafe4d8b477b045c144cb9f13"
       },
       "excludes": "Excludes answering QoS 1 or QoS 2 with the wrong packet type, or sending a QoS 0 acknowledgement before either expected PINGRESP, with subscriber delivery confirmed before the second PINGREQ."
@@ -6063,7 +6012,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "3a96144b6b3b2d289417a0139acd6ea79d7a77abf359c534064142097fdd2fd3",
+        "witness": "b0d82aa62c1c541445c0307ef9ef882cf4fd5104f63a45b65fe6aaaa76c69865",
         "mutant": "ac901e9dfdebfc9792f7a86b68514bddf49f68042a955af6f87748fbbb0800fc"
       }
     },
@@ -6091,7 +6040,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "8313a5a5d73878c69c660cd6f449247bfc7b57eb3453771a3c1bb8c136549cd5",
+        "witness": "5f795e22f915f4d5be0b8e694723682570dd0fddeb0f348947d2961a7846d7df",
         "mutant": "22f30fecf9442ad24de255d33a580e4ada8e0479e79447d8d949c20c9b807f36"
       }
     },
@@ -6115,11 +6064,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "4cdb054332f235d2cfaff27acc667fc01e6a076b7620884d8a09b3392797f793",
+        "witness": "6049f139f11a5b8d0f09c91b17c6fd0f759796db8b7d32f1e104f9f10b6f88f5",
         "mutant": "2b6f619d24eff1ca36e17fdac54068b4afcdc81e90561ce8b73399f32e640f00"
       },
       "excludes": "Excludes sorting or reversing SUBACK reasons, or moving the 0x97 refusal away from its filter\u2019s position among successful grants."
@@ -6148,7 +6096,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "a56b0c581fc6b1b3322641de4cba4bbbf03b7187ddaa1ebd453f76f4466290e7",
+        "witness": "06395ccd8defeaab8dd1a933d435c0af1a29aa3e956bcc69e3a7082447785ae7",
         "mutant": "4ca1bef75bd23bacae3913e39afc192145a13f73196cdb2a579dfebc05508204"
       }
     },
@@ -6176,7 +6124,7 @@
       "reviewed": {
         "by": "independent review, l14-s4d",
         "at": "4f558887",
-        "witness": "9021adb514ca4b9a92b526480e2a74c85dfa59e8e2caa377292773d29a7e561d",
+        "witness": "d6da9cc260cdc4362ae2ad7ccfb612f2a9c960b9141cca06044237b95f75fcf5",
         "mutant": "0842bf621a9636d73a9f2d76f6c2884c274f00c196fe2ecbe17e30e3f1e4fe93"
       }
     },
@@ -6204,7 +6152,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "549838ab96ac3b35b330d953cdeda1205be8fd89af8d6716b592fdb4bb5964ee",
+        "witness": "0280a52b5212567aa958a0a597228f272c4afa746614a758aa729fa3ffab9e5c",
         "mutant": "bbb7007e9013d34b10bd79c6320db5137c25a9c30f93bdb81dcd9840fd401826"
       }
     },
@@ -6232,7 +6180,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "fdadbc90deeffdd48f201e9e1029e6bc0b13cf7bc0aacd576e3546703ac8dc96",
+        "witness": "8e540b44d2792b7ed3ac151923b3541c14d5997711d76a5bd211187e88e8c78b",
         "mutant": "d97977824dbf81f5abb9ee2fc57f3dd77f79332dc0263e4db314cc7b393c900a"
       }
     },
@@ -6260,7 +6208,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "c873bce9f381c83284180d53975bbd2df8af892c4e2f626c78bb7fc419c18833",
+        "witness": "930ef3cd2162441871a1d45bbf76ca3f5941c40102a35b7d3b4292e95be37618",
         "mutant": "32c9249a87e0511f17983a6336484fc716b60121bdeddd37f75ab5c7df09a6f1"
       }
     },
@@ -6288,7 +6236,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "8e71be3d6520e87414804be43937a8b55799f080ab1f56c820e61052a19e7445",
+        "witness": "ed0b4000c65c652cf05cdce1063a135f45b1059e6d4730f16394a847183b9532",
         "mutant": "03f2a078ca84843885e479e5c36006c2f90cdea3b289f2d98dfe27ae5ad6bfe1"
       }
     },
@@ -6316,7 +6264,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "7e528ff1a0f582ab7287f3297f86d5d6d4584abd60978fe4f13948e77e4a68e5",
+        "witness": "ead836d2a2ddcf17ed7e47030843757faa02aa4e67e97b08e49645d32db1e07f",
         "mutant": "9103e6f4002977367d9fea5e741baa5b1366a075fff48983d642b8392729bf2e"
       }
     },
@@ -6344,7 +6292,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "40da37aa83bc29ba9f8d7c3ccf06edbd4fa4f96cff27c17eb24082c81de9cc2b",
+        "witness": "d2d92b3ad44210429150ab995128222bc8ddd91c2bc8062f8db77c9c8ee1e256",
         "mutant": "8bfd03e2dd9a10c32bb62024e40a5e8169f225a88273e34d6098e06f47833e26"
       }
     },
@@ -6372,7 +6320,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "c1ee9aa00322085196b788c523dc12a6dd03382b2af9a4097477c46b65c4ac35",
+        "witness": "6c69182202145ce225760c80108e7dbd95f7c0c003c958592f92fc5b499136db",
         "mutant": "376568492ececa2a291c9dfc6ff6cd2ab1ebb719e05478771cdd57f97ce6e7b8"
       }
     },
@@ -6400,7 +6348,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "ea3672a613f6f979a7975e49dfd805d58760f89d55ad53eeee8a56c7abfb104b",
+        "witness": "3aadeeebb71164c1066df4680156f1b7c98d1d552f51b125076b9dd58467a15f",
         "mutant": "60ecbd626d2c1ff4188ce543143b8df2117eb50a3d1be081b354866ca3d44f6f"
       }
     },
@@ -6428,7 +6376,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "5293939ab517caa2e83bdc0ccda0cea8aa726e126c217bbbe2ddc9e5ccdebcbb",
+        "witness": "be9ed2b25b1b57d8d2d0975072fa7ceb4e3d49ecc78c2feaa765d2b7ab679e78",
         "mutant": "5a7fa6599d6684c2e936f35e4918c7d342dd283168d631f0062b5a87ea521df6"
       }
     },
@@ -6456,7 +6404,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "0bb00977a77f1861c27421aefe43dfb7e842843b6acbcae38d626b392a896083",
+        "witness": "1736bf7bb7ab38d77d0689a94a22e420922cbc3327f8054ea8e4ff1e604b56a4",
         "mutant": "f424d349f8d6f8411f6d668d862953563d5b7b16a166c89701861c564bbf18d9"
       }
     },
@@ -6483,7 +6431,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "30a5b0a288de22405d865d4adb808ee61f1cf88c3da668e2c4ad06352b2d9d16",
+        "witness": "7d89add84695f797ee0935cbd3aeb786a527fb01b66c6354df2b8c5e4bd0b4c2",
         "mutant": "bddb6c0a43be6cc1635d38e385e98d5ae7c61e31f634c4ed0f013beabd0d88cd"
       },
       "excludes": "Excludes keeping the expired offline copy or its payload and reference charges until reconnect, or deleting the unexpired control copy with it."
@@ -6512,7 +6460,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "54dd1dbc4466696db2f5befdb862ffaeef52c2b4cfbe18d8c2e1649bfbf790a4",
+        "witness": "c2814294918f290d91885f6a3d4d217599ac9ccf07f47a901b225c193f4568f7",
         "mutant": "84940e4718eacdbcbe49478bf5344bed8a31388675c6c7f05ff7d8ccb5733943"
       }
     },
@@ -6536,11 +6484,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "df0c36ae5dfdc54f58529120c85f1afe2ba91d7c5448343ba67d548c70278060",
+        "witness": "a71ced53dc3bbe582ac09d287807b10c66c1a7fddcf962cd008d23253a1c1e8b",
         "mutant": "ebe9790ea2e74628e3cd685fa08c1c81904eaabf98b14e0479ab1a34b8002846"
       },
       "excludes": "Excludes accepting reserved-bit masks 0x40, 0x80, or 0xC0 on a sole or second filter, or classifying one with a DISCONNECT reason other than Malformed Packet."
@@ -6565,11 +6512,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, wave16",
         "at": "f5aeefca",
-        "witness": "2715929efb426da83d4d0ed608bed2ffa7972e118cdaa5a92c2dca2a7a5cf209",
+        "witness": "1385d938fab074322a518459448e2bbac6297792a3cf5406cb7154c36f029e1d",
         "mutant": "cc775f8b55fa9bb7e4c54e4aff1302a45dea810091f4ba76c8ff13b18d306a80"
       },
       "excludes": "Excludes accepting the malformed UTF-8 or identifier-first QoS 1 PUBLISH and forwarding an ASCII or multibyte Topic Name after the Packet Identifier."
@@ -6598,7 +6544,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "f713cc548b432a1239299099d0501fa66c9c8a2441a963b3e6096375a2bc5f97",
+        "witness": "c517909b19bfd687a5531199c96db1e464ca1e4b7ac47c16621c7a14ff1582c3",
         "mutant": "5da5747c67829c1476733ca76ff6b59d45f19d92e77701419ae8809f364f34aa"
       }
     },
@@ -6626,7 +6572,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "ac5c58f79befc2ec8061f98bbc9854546ced389737eec3557ebe692e9ada0639",
+        "witness": "6a1123e0049775e49ad81f5b73945a4416684ea899c154ce1123f998b1b069f0",
         "mutant": "d440e45302724ae1e62b0368e074a4af61dd463dee858dd2bf7ab10a0993361a"
       }
     },
@@ -6657,7 +6603,7 @@
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "adff9f53",
-        "witness": "f65cbd7524b5d6ab1cbad7750416a2835477137db20bf5b7c651f6bd985e8977",
+        "witness": "15d95b913b87651abe7d0ace9f3a45108fc327310775d795f7e837ad45eaf527",
         "mutant": "a83924a35fb17524f4c68f626cde88a68f570b15d16934201533e1766b31a0f5"
       }
     },
@@ -6688,7 +6634,7 @@
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "adff9f53",
-        "witness": "f62a823557fa8695f964fd64f3236328fb63869763f731ac6e59deeb08e3eeb8",
+        "witness": "9d2aa0628bd4f6b0ff36c98c849d6cdc69b2aefe903c84627217d6634f9a4ba7",
         "mutant": "7f1cf506eed25de8e630c86ec3cce45afdc9a6c421bbb915e72c831eac83757f"
       }
     },
@@ -6716,7 +6662,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "c6c2f9556cb0cd955664b41a4d2bd06820e76c084806e71e55fc63bca229d399",
+        "witness": "d47de4b6c3dc4fa1f31949e10efdc1570c352c9c0b78fb74edb5bd42dc879f56",
         "mutant": "5c85bf1d0c5982e231e161c7b499d05cd834996beedf8a2d6b0c0605dc710545"
       }
     },
@@ -6744,7 +6690,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "3fa43f416e3c5a65c7ce3bdb6a921ab267a9eab6ddfe1c3987ec8510847bbff1",
+        "witness": "0f51bb4dc9b4eb13d1935c1bed36d8f343c28b36318a2de21f2110f9718a988c",
         "mutant": "e974da27ac74ad714f1e12cdbb65370ab90312fbad0ad8ec65a85fab6e24b7e2"
       }
     },
@@ -6768,11 +6714,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "8358ccb559fcbe2f60d67328be7155841b23b90468a1ec488313cb7c4a14ed73",
+        "witness": "32232004bb0795d076c8bb6dff089adeabfbf9987d6ca725a3599c3dbf6a3384",
         "mutant": "ee6cd08f6cf444a230a0fbb074d7ecfdc69807df24ada729178e9a763edecaaf"
       },
       "excludes": "Excludes reporting Session Present as 0 for the stored session or 1 for the unseen ClientID on successful Clean Start=0 connections."
@@ -6801,7 +6746,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "4cc0e4fb7a2dbc1552c39efe2615017ba822ab0fa3ef143439ab9eab0687587c",
+        "witness": "f43e347f0eb73a658d4d949b5295622067ccfd2bcc248db17aba33048eb51d08",
         "mutant": "32884bbd96b5ea16cc4d18d139ecddabda49110d352ce1f29e1ec31b1853ab16"
       }
     },
@@ -6829,7 +6774,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "91f1719ccfda0b878622c343f51253ecab067a8dd79c82c349d77bf3d6e11bbe",
+        "witness": "a8c47442418c94d9c7b4d27b1e6c3b6a0957425470ac864d97f9d26da4002db2",
         "mutant": "8dc9186de18e0fac05dc837ab9e98308cf7253d02c4b3e7f15e94c3910023ac6"
       }
     },
@@ -6853,11 +6798,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "a4250a4e0900b9acd8b2d2f22736115179568f655362cea36cd3de99dd77f5de",
+        "witness": "ce3e7f5dc85f18482fce225686a2cdc02222406b6c75a83c83776257bd2498df",
         "mutant": "314a6161011bcd7144f9a19fb2fba70ec8392d225898cc1f88bbba0601646561"
       },
       "excludes": "Excludes sending a pipelined PINGRESP before a successful CONNACK on a fresh or resumed connection, or replaying a queued PUBLISH before the resumed CONNACK."
@@ -6886,7 +6830,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "4dcf60e156ea16f7dd008e4c666f530d415a93e2c13f348e97d58ac1d1bd8690",
+        "witness": "257da32b9e142a6c222718f4951faa707782f9d941a8b9d3a2e8a1aaf2c50960",
         "mutant": "dfdb3c614022369846f89b132a92799981195da1a76b477157e4619f0650578f"
       }
     },
@@ -6910,11 +6854,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "0ed9b590e65527bcb3ae2efe856a53a6a5dc9136cbaad9e2d591f9ea26eca65f",
+        "witness": "e7e396faab4bf39ef10461aefbf6b419b674d970ae681a56ace2d43c30b55d2e",
         "mutant": "13344395bdbc93b89745103a04ac400b73b1e9eac091e2222b99a3ae519df660"
       },
       "excludes": "Excludes replaying only one of two wildcard matches, replaying a superseded value, or including the seeded nonmatching topic in the observed RH=0 replay."
@@ -6939,11 +6882,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave13 (80e8e6d9)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave13",
         "at": "80e8e6d9",
-        "witness": "d4f50aa659b8d5876d8de650f398680c8f03ca0a3436c11890d078c4c41024ed",
+        "witness": "86948cd1ef7928d123d24f5fd4afc898ff21ef1cd46abc4203321d0559afb078",
         "mutant": "e9f8bec424e79d662a1b3cf4e40087b06aa2e64f992f2cb11c085db7ddabd964"
       },
       "excludes": "Excludes omitting either retained topic/payload pair on a new overlapping RH=1 wildcard subscription or replaying either pair before the live marker when that subscription is repeated."
@@ -6968,11 +6910,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "f933b480adf91ca23ebf6346abc417f280197726783961e5cd47f81e8b36e079",
+        "witness": "101301b58dfe06083ab52ba36a4d0de681a39ee84279811bbf6a343ed5b86182",
         "mutant": "650b6c727c83c8a4d93c5c4e303d56dad98ee5664e83409aba993508026876d0"
       },
       "excludes": "Excludes replaying the superseded payload on the overwritten topic or omitting either latest retained value when a new wildcard subscription matches both topics."
@@ -7001,7 +6942,7 @@
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "c0cc5918",
-        "witness": "651b84b93a6cbb55bc5876f25a36a77dae985b07520100ba0ee26241c5ba4dea",
+        "witness": "a65ba102ab2728568008d79f774e8d3cf243a6991349b09013e13e41cc5df9e6",
         "mutant": "aa72db151717a2d5bf742dc6b1f1d57c95ebf001dcbafc9e2e4936b1e17d59bf"
       }
     },
@@ -7029,7 +6970,7 @@
       "reviewed": {
         "by": "mqttium-reviewer (Codex)",
         "at": "c0cc5918",
-        "witness": "67bdf81fd3a8b823ac4adcc8c8bb2d8b37461ec44e3016af76d9a96648f5ae38",
+        "witness": "d8163e34fdc1e713ce0525f49a9bf7a81736a316012eef2852c4d9c5be8dbc65",
         "mutant": "427027f688517d7eb9c5848a5f5d1be506fd6ed98c18ca652bbe1734fe24e510"
       }
     },
@@ -7057,7 +6998,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "0b41ec78023c3559e9e2ad58d523f76686c5c2404ec8ca0fcc274bb470c82abb",
+        "witness": "5d3657a03f58e2f6d95fa39e17ecc2badb84bbe8fad59ddeb283ff3f57a37385",
         "mutant": "b652a0c5fe4f4d5c77afbdbdf6889928c16253ca60e31919fb96cf5329d22f58"
       }
     },
@@ -7085,7 +7026,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "9402b1020d5737ef58b0dc521821ce4e2562ca2c2984d6d3f9f7005c6fa98f8f",
+        "witness": "a6054f649231ef9e75e0239af0303cb598a5d71a9af90076df73252914cf6f8b",
         "mutant": "34ba9cc970daa8361bb8f0284e01ee64f2da8629aaf8128120b0ab7c7d10dacd"
       }
     },
@@ -7109,11 +7050,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "dc680aad8e34f5c8adc2983cffa4a3d9545df8c2ef83cb9e5a6dac10e82a9a65",
+        "witness": "4ce2cc784bd756b8338f80b92c0423fd3fbc254d2773fe373fd6c771a45ffeeb",
         "mutant": "18fcfa65962c7eee263dc6bf59b84bc395b2b243fada672d6d47b2b2429f8066"
       },
       "excludes": "Excludes stripping leading or interior U+FEFF during matching or forwarding, with separate subscribers for the marked and plain spellings and byte-exact delivery checks."
@@ -7142,7 +7082,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "bb3e1956f2638d29c93939446ec104dcd2bfa5cf74441ea32d79bac13a7bb8b0",
+        "witness": "4d80d99495abe6366a1cdd6fd1d3ab6fba8eb3b53cf74be9ed6541e20f711f2a",
         "mutant": "748be45f0f2f02648430be37fca6bf4bca1741e2fcafcc5666ad04c9a336cd99"
       }
     },
@@ -7170,7 +7110,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "147bdc65e097c8fbaa0a45c90d0447865489cb7c0da8df7397869b7be786e38d",
+        "witness": "27d624a4b6a7d4238783d3872b3af9d2ece87f2b9f622ce927f38f7b8d0a8f93",
         "mutant": "3422c8502fc7cb66b3c6cb2eee3ed905f523597ab764efdd9952876f6bd8e445"
       }
     },
@@ -7198,7 +7138,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "ca9b356b4d36626e6633fdddfc1b100d4600dfcdf64e676ca2db1256c6e4706c",
+        "witness": "9708c135c5ba8aeca2c7f1a35a46fedf4516bf20bd40b73757d92693602762d2",
         "mutant": "1270152ded4b431d436d207eff827445ea33664452b6615d7b4d818e875b1bbe"
       }
     },
@@ -7222,11 +7162,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "7b87c67b7e5d2ecea7266c5b9134a70bc1abfae62c1a52850dc05b741a598115",
+        "witness": "700352d3a4defe24fd29d67407d017673f93b6b2ffd2df2404ca0bc10899c745",
         "mutant": "7bc097e6f78a18eb9cc6a0d54144d9320f6ba865124716ae492750443d11d216"
       },
       "excludes": "Excludes successfully accepting CONNECT with the Will Flag clear for each nonzero Will QoS bit pattern, 1, 2, and 3."
@@ -7255,7 +7194,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "59b17b806582811e20c33711ad4daf340989347fe388480d95b4ba8d67c9ed6a",
+        "witness": "b3b4093ac8954ae32821e739bc923a5f5fa043efdbe6bca0d9c6fe43540d928c",
         "mutant": "d8fa144ff8b38f7c86b2ecf048430b234d1955c5150ffa248c20b4f8d782c4dc"
       }
     },
@@ -7283,7 +7222,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "56e490a0b98196f6bf33b5d1cb9bece6709693819d3e5aaaf5d42c0a7ae39d71",
+        "witness": "fdbe3e7253f6d66e62b635cbdc04ae7435d01876a812f18c5d0c3d06f41d27a4",
         "mutant": "9545ec28225319124e47e7de739866fafe6c473cb47850f16497c9b97e8de739"
       }
     },
@@ -7307,11 +7246,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "a80d8fab639e681970b696893c4c0fc4370bc99857d14d7127103fb36a713e78",
+        "witness": "176891e551b3f674a46fb48cf439b974c6fcbae586bd7ab29f7f5b6aba3b954d",
         "mutant": "129f470e8b3ade266eb42205e0f728c2d5ec47928abbc1ce8e3931a5fde8f4ae"
       },
       "excludes": "Excludes acknowledging a QoS 1 PUBLISH whose Response Topic contains 0xFF, U+0000, or the encoded surrogate U+D800."
@@ -7336,11 +7274,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "64c214415afbb4a06d93cd4fa0349b4ee2490c30a69c248dbe4ddf8c25c5538b",
+        "witness": "6ece31ae6576af49e34cd81b5219ae4357eb4547122a6fb26b2a92693d84c331",
         "mutant": "4950bea71f91f40cc6fb4cf5baaad3996c14217019108629c73486e4026a3a02"
       },
       "excludes": "Excludes acknowledging a QoS 1 PUBLISH whose Response Topic contains # or +, either as a whole level or embedded in a level."
@@ -7365,11 +7302,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "L",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "8b1da4f2663d26ceead403662533e56632fa985011c7acfa815f53033689f1f7",
+        "witness": "1c87aaa88c0d0f06f661350ffe829ed386f5fbd8ca1f3fb23dbc7cfc06cc8ffd",
         "mutant": "79def9ecc06953d5652551e63983142adaf2b38c215afa3d80f328f0e88e7a13"
       },
       "excludes": "Excludes acknowledging a QoS 1 PUBLISH whose Content Type contains 0xFF, U+0000, or the encoded surrogate U+D800."
@@ -7394,11 +7330,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave20 (af27be70)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "82bcefb48cce6c0dc04b0a56848fedd620fbea24b3e884bd1d9372e68f3a8e27",
+        "witness": "4c30f1d9e3033f999052df7824f64897740a922c5bebb91c36bb431d897b8beb",
         "mutant": "d6ce2a57a72d8d27116da89b68f42b4bbb658643f9a17dd59f89f460852e09b4"
       },
       "excludes": "Excludes sending the expected DISCONNECT for a malformed header, malformed body or protocol error and leaving the connection open past the deadline measured from the offending write."
@@ -7433,7 +7368,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "141f521c1d51c22262b90ebdd0c90824731edcbad16a66527735b98c18a94f72",
+        "witness": "3957f60f6257f89b50f5d3c0a3a7bf731f3b354dd4a8cdde377603d523fe0240",
         "mutant": "b4aa9d29337a021487f9b9252e13034e109a7ee499530c468febcf81ba3d516e"
       }
     },
@@ -7461,7 +7396,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "ddb314fc2b7b20759a9b6186d865616abae8866605b05330c31c7e57fe92ab01",
+        "witness": "55aef21b642fd2f4e63a1253254cbffc8c66cc03323e926776a707aee9a0e293",
         "mutant": "1ef2ec6366766b4d652fcd3eb72119295ba60f1fe36e7dc60a6e6627f2cf09b2"
       }
     },
@@ -7489,7 +7424,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "3f8bdb81b29d04d2857a58a8545d691da313fcbc1477f8d07f352ff9a6e7fc73",
+        "witness": "50411057b8b8147ba43df387f5d6e63c9f77415147feb6d1c665f61e04b4e1f2",
         "mutant": "c42dc9f0716e6726834d494b2633d1cc4b2c12233af4f414d2dcad473bc9e8dc"
       }
     },
@@ -7517,7 +7452,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "9bd688d00683cb8e61633050b530297349dadac1edaaa3481570e00f6cb95919",
+        "witness": "0e85f79b12caddfb27bc25914d60cc3a59da75d68246ff33a387c0caea77c7bf",
         "mutant": "accc683fffa9838801ed51fffad67a0f7f3e31500a2a7effce2287d5a2bc8761"
       }
     },
@@ -7544,7 +7479,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "2a3896afa7453203d53afb22312efd4f04b8a5fb7d9adff900f710a19fb5eb5e",
+        "witness": "d18617124a7261d04986a74de1324d766423a41069318bab87c9959f7abde7a4",
         "mutant": "80cf9b688e932f7a5150858130764a674d0d5ff4e2b4f202fa855e7629b857ca"
       },
       "excludes": "Excludes retaining the offline session, its matching subscription or its queued delivery until another publication or reconnect triggers cleanup, for both one-second and two-second expiry intervals."
@@ -7572,7 +7507,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "26c81464b52d7f34d33457f7efa2d6cf6de12afbf2ba970b927bf762d1b595b8",
+        "witness": "c9e6acf47a64f41467974dc9b5e8a93d6f9a548d657c7ee74dd25047665ff7a9",
         "mutant": "48dd35d92058c5508efe0ed7f11f7165afd0c754876397f22b5f6cb4ab888f09"
       },
       "excludes": "Excludes exceeding Receive Maximum 1 in either mixed-QoS order, sending a third PUBLISH while both slots at maximum 2 are occupied, or sending two replacements after PUBREC 0x80 or 0x97 while the QoS 1 delivery remains unanswered."
@@ -7597,11 +7532,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "081e985d7e79d04ec081cbfba3b5b97f1fcbeb579cb8510cf6fc9e92a2755cce",
+        "witness": "c8fc7271266b17da603efe34920be5853031323b25c62d6cb728aa0196002f98",
         "mutant": "1d4973665d4368e0ac4fbef8dbb20d3f2860d557d4d008052a12006186192c03"
       },
       "excludes": "Excludes releasing a QoS 2 slot on successful PUBREC before PUBCOMP at maxima 1 and 2, or releasing both occupied slots on one PUBCOMP."
@@ -7626,11 +7560,10 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "severity": "S",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "74dd9c1289f78422232d7e104e7f63c8a03aac4f830c0f0a010a7d16869407e1",
+        "witness": "16a5575e719330d306ce8cc77d7ed393ec8f071de6fbfe7fc5cc88ffc9b9d2aa",
         "mutant": "965a0c605200c614705d542319673e25554ab7176a7c93107da1c89779754385"
       },
       "excludes": "Excludes an initial send quota of zero or above the advertised Receive Maximum for maxima 1 and 2, with mixed QoS demand exceeding each limit."
@@ -7659,7 +7592,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "7f64e4c99d8fb4f007bce48af563f3f13599378bbd31cbd74c79c0d17aa6f8bf",
+        "witness": "fb83e3f887ffec7ea4fac0759b1f31515eb9db2578e5953b551242e6216867d9",
         "mutant": "fe469734a6de115f101ad6f40ab56c8fe71f9429fac97044989b0b4b689eb2ae"
       }
     },
@@ -7693,7 +7626,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "68480b0814833c11b85cb33124160b9b0d03ff9cab8a40059b9cb069e89d45ec",
+        "witness": "9cf67d463e2511eb2ea4e51a5dfd441e776d824736ca8b3113f173d008e7030c",
         "mutant": "2e10435480433c015eea00a26805958abe70528c823723eb91653bc055ae296f"
       }
     },
@@ -7721,7 +7654,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "7ae0543131ef20989306fe05b01d8982cd54871ed7d2cf16a3259d38db458d8f",
+        "witness": "87900e5a05fff80015cb3ec56f7949ecf1db6ed5ff92bc6f7f96fffd91719274",
         "mutant": "fc95302e7db015c1aea635504f165ddf6888c1fdd33089757ab55bb28752397e"
       }
     },
@@ -7750,7 +7683,7 @@
       "reviewed": {
         "by": "independent review, l17-r3",
         "at": "38a9895d6",
-        "witness": "daa5c612c87b556e560cbf7488b36b2de9393d2cdb0ce9e43b2e132a13b2a199",
+        "witness": "ee625a214469c0f9f6430e5784f1edf8c99dcc23c0f88607972e934667f81a31",
         "mutant": "153866d6a3b99f92456b276f70bece801fee2643eed690254dfe2da50f6b74ac"
       }
     },
@@ -7778,7 +7711,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "97df01b97b707153599723f524cd7634d52b5f0e4e63ca45eb0d36aab797b82d",
+        "witness": "4621dc84924fcd6c1560e74098be49fdcd43c9fa577d982e15c47fb982d1f90b",
         "mutant": "7bd60f394cac3c368824a47f9664fb971f4a5762bf46c8143bb9449c34defcef"
       }
     },
@@ -7806,7 +7739,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "625d4567c1c2260910cf055708f5bd37472711f5816cfd93bd2c7ffacdfe9e00",
+        "witness": "6d2b2c244f88505cf6094d28107bb3e0c9f78ea2a5c8dcd4215d756254a4ea18",
         "mutant": "efdce9d873fd94b6b87ae6faa941dee51a85f6a1438f84153666d4e82452126a"
       }
     },
@@ -7834,7 +7767,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "3aa91159b150f78ce05cec81790565f5604518424464e3bac38e8a2345e37fa3",
+        "witness": "b37caced0187cc6f76066c4dbcb74aa9041b8aae3ea4f68fe7c1534d8584ac06",
         "mutant": "766b1bf1876388cde990f8045234721d4ea5ba69366357311320ca98a8588da1"
       }
     },
@@ -7861,7 +7794,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "d220a59bfa9c41f076bcc7ab72333e251481af31ba1d3b0030f7da219f69fc55",
+        "witness": "ba4c3dfde91c4f9040d4309facded7952e3fee3ee891ac8435c4420f89a796f7",
         "mutant": "1a72be1507c2ca1fb4a096006305b94d156dc9d0d580b4d5ca57a022c1b6aad2"
       },
       "excludes": "Excludes sending identifier zero on any of four concurrently outstanding QoS 1 and QoS 2 deliveries to a persistent 3.1.1 session."
@@ -7889,7 +7822,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "578f2504c42d048949b9ca33f17668b428c1fed89db8c8c5f932d3ae5e3e7ef7",
+        "witness": "56635b550236605b0b188936f0791a9ad7f9bf09b9a4e500cafc8226642b65b1",
         "mutant": "8fec7662652d6f65bf371fd4f69eb1b238a76211fe7258ca4ad77c23541f020c"
       },
       "excludes": "Excludes sharing an outstanding identifier, sending a fresh QoS 1 payload at the wrong QoS or with DUP set, or replaying an unanswered payload with changed QoS, changed identifier or DUP clear."
@@ -7918,7 +7851,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "09a03e915ee36c07db0b799d2a26aef381ee8610526e585c97f49b8a2db7fe5e",
+        "witness": "c868915b2fb081fd78c3b98b4c3f74ba862afbb6375e8d625347ee9a1dea953d",
         "mutant": "a6b183ba3cfd0eee2fd2adc9dcd9a4652b1e8fcaa59c10324defa67367daa419"
       }
     },
@@ -7946,7 +7879,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "8d86d59796f01978bf7742a664bec7a323b2b701fc1aaadc552c8d9a71f8dd47",
+        "witness": "8b58119ba6a4d11654aa9f77da00157da55b279099a2698209a4db5e6506ca50",
         "mutant": "f2c50f22ea50bd50cf648051a9b8cc74cbc44f0e1c78f1ed6744e309413a8f37"
       }
     },
@@ -7974,7 +7907,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "899a0831aa30bc9e22aa2a70f08c44674d933ac77acc4d85cd55c50bc2277a87",
+        "witness": "13e23986bc9baef3ac3ce7162151a72fd03a16b86c91263c64ec2a21e8ace394",
         "mutant": "364f6f6ec419b81f4c0b3d9822b0e96f62ed339989e5186c8038b9978a5ffa58"
       }
     },
@@ -8002,7 +7935,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "0e7dfffeba9b6eb575ad385a7e323c137fbee036f44c0545029d0abb396777a0",
+        "witness": "e96785d038f8543ba00f17589d251696f8613954735fa547cdd19fdb32d72225",
         "mutant": "fbf028eb3f6da06201a1de5daa0647a19cc5c8db5165d99c2d7564f89e2064bb"
       }
     },
@@ -8030,7 +7963,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "7b0bb9a1166c6f0151ef1d1ecb9dbbccee84752b2117c72aae839868e7e54276",
+        "witness": "d138ec366e5a06ffe11b8711d57d6c257bd9dc5c02a9b31bc3e1e01e88288acb",
         "mutant": "08bb3e10e8230837bf36f585898ca87305509996df4a21ac5f428b3eee1c248a"
       }
     },
@@ -8058,7 +7991,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "65158d25e25f926622f7f3ab6ef6c4c5e9ccfe999302b57a6a477e614dea128e",
+        "witness": "13fd74632c94111e440d77d89185c0300de01f5574964b3e9570fd1a40041181",
         "mutant": "4331d3106931f8ad5a2a4be043eb38d018e9896ee347ad8f304d3b4b43e7ec6c"
       }
     },
@@ -8091,7 +8024,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "0f7a1291e5bf0137af800f8e58d198a625f86df5804064e87fb9ae98750719e5",
+        "witness": "9909b36cc09ae71ec14eb9f8bc0d95e4931d583662beb4bd78ba8f4d4e7d82d2",
         "mutant": "5303f55461be17ed0ac71c0c64e2edafc83e440c960afa5bf23a2c624bdb4030"
       },
       "excludes": "Excludes delivering a QoS 2 publication only at the lower of two overlapping grants when the higher grant is 1 or 2, in either filter order."
@@ -8125,7 +8058,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "59fd8969ccc2d578083f8b66f3f3aecb281d2573e42c69da7a312df4fd10c4a3",
+        "witness": "5abfa221c3e18404e78204c1848937dd497de38832426fe7cb87178132493b5b",
         "mutant": "1d2282a6895d5ece18ec9dd5bff903a3be4b570b967e5167b16f241708a30cd9"
       },
       "excludes": "Excludes delivering a QoS 2 publication to the 3.1.1 subscriber only at the lower overlapping grant, in either filter order."
@@ -8153,7 +8086,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "2c73314f51b7cc7d2efac1dd5dfbc52a5b6157e1640ea26c73e61420559fa3f4",
+        "witness": "2e8b370580799a476785069c33dab907a4c5fe1049e612046317543ac63cfed6",
         "mutant": "f571f57657b467a655015c73097a9b4f6f6a31211ac41da6e41fdd8a02dd603a"
       },
       "excludes": "Excludes reporting a successful SUBACK code different from the observed delivery grant at QoS 0, 1 or 2, or reporting success for the refused filter."
@@ -8182,7 +8115,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "044b85132d6daff7a0d79b6321f1996d77a204f66c73423c21b13ced1d2fe14e",
+        "witness": "7254393128c598c77d9234a0e4d776f6d9f3eab68e5dfb2024168916b0f43a91",
         "mutant": "04446084065f44f2b2ae1bb48067ebab4c36f6087a1db13a6ce6368dba5584d9"
       }
     },
@@ -8209,7 +8142,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "01e4e1e3e4365eaf39e81024fc6b4f2fe73e982a38e4d62d28a20e4191e0516f",
+        "witness": "856c5deccf2443ac4a6e94f0e83f5ff6221de1e2e911a66a6e0d696fbfeb6ee6",
         "mutant": "d47c3ec7c14454417e93f28ccecd5d828d812a59e086f8545d46177328e1abe5"
       },
       "excludes": "Excludes suppressing a new QoS 1 payload that reuses an acknowledged identifier, whether its DUP flag is clear or set."
@@ -8238,7 +8171,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "4f72b7818db2a20bd67845c69052daccfe27e1c4f4a1dbb3f79891c1dda9cfe9",
+        "witness": "8a9505d739f6e3a0df511ebbc246a86994c8b870fc14548575edbdc3d8c87ac2",
         "mutant": "a5244c363d9d0bdc34c2677c58efc8be4b7450a039849e7d0b4678d58f63775c"
       }
     },
@@ -8265,7 +8198,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "8305f0571b6c27d4dbbf72a56b04f4871097d1375cf4e389d7c3ea1424a3f73a",
+        "witness": "5d7d324c99e0fa0f480e3db05df0dff267d7f9d366d20c6a35da9fc44a1c6b52",
         "mutant": "90d84cf3928ce96f91c409ce8139a53a31b7b305c5ea2bde7ebe16bce537022a"
       },
       "excludes": "Excludes withholding the matching PUBREC from either of two repeats before PUBREL or delivering the repeated publication more than once to the onward subscriber."
@@ -8294,7 +8227,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "e1042853ffbb5018b6b0aea41d4a69c05c6923cc9065913afdf0cae97d9ebffa",
+        "witness": "cf74f4c81ea8120eee6df37a0c11f96bb4a42270bd404feaacd5c625e22cf30f",
         "mutant": "4a7985f1db784dc1af4f18a51ce82cc92ab28a7b4912cec6f71150566079ba3d"
       }
     },
@@ -8322,7 +8255,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "c39d98e2f6c7848eb87d279ed999b8b2f30e1e60322d3bab6b47dedf4ccd3ea8",
+        "witness": "d5614f09364fb813235561ab58fc68d3cb0923d40279d98bff12eaf5e58e0566",
         "mutant": "4e427c19ee202182e14eb29fd269005dfce42e8d2d2670d6ed3a101ef219f39a"
       }
     },
@@ -8350,7 +8283,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "663d672b3faf96c8f94fd376dac2b3eebe7945c53e7891d237cddd7f1970e16b",
+        "witness": "37d2d8b3a03a7ea5c09eeb16ab357a7d80fbbdaf666a2933ced615a05c92c23b",
         "mutant": "6d102a919c3f829f7024afc8055666594d0d9b40e2caacdd1cf9f4f4a62d47ca"
       }
     },
@@ -8377,7 +8310,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "50f030987aba6669a35a7afc4885cdfbd728f8387ab7fae3b75e56b663fdb6fc",
+        "witness": "0072469c0ec662bae10c1312f67bfc781630c9c273f45707d58ed0e17a50887f",
         "mutant": "a7bb5b0563390afd6dd72a3be1df70b4bac954efcff529beb2316a746846e5db"
       },
       "excludes": "Excludes sending another QoS 1 or QoS 2 PUBLISH while the sole slot is occupied, including a second QoS 2 PUBLISH queued directly behind an unanswered QoS 2 delivery."
@@ -8406,7 +8339,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "b1599608747675abc292888665bc8968643b010a6fe7b6a7210c90455acb2f7d",
+        "witness": "9a811255e4374e83663cae0bf121d71a25e719e3711f6b199f8386d4ce994d94",
         "mutant": "4bdd75bb3eb2f7538385a572971bb2a9be03d8fbc51cfd17030a8f16ca0d18ff"
       }
     },
@@ -8437,7 +8370,7 @@
       "reviewed": {
         "by": "independent review, wave6",
         "at": "69af8828",
-        "witness": "688f88a83d119502afe32fd3d8f1eb4c54d254b5720c120473c638a223cfdbf6",
+        "witness": "d5d24797a12bb8d287c3e855f099c2c92459072f43f104c0a137b905bb5b587e",
         "mutant": "99a2e07bb59f28803b1c05033dcf632379af6a3f6cb052ad33408f39cb356dbb"
       }
     },
@@ -8465,7 +8398,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "a67fa6e3ffba6b672c8b2b567d837667c1c30166f412454e74a88df1e871539c",
+        "witness": "7db42de7bda3acd1f073f674b4bf6ce8a0b0769ff11445767c017051c5507fe6",
         "mutant": "1b2c56d3659ffe2c842fa1e7edcba9f820d50e225712bfd1d45c710e77c26764"
       }
     },
@@ -8493,7 +8426,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "7d96894caa3fca186af50d10d3360fca2dbebee9cd8020154a21d7eb485861c9",
+        "witness": "7ad93b31145d9d982064b40089008f365382cfc2571495c96ca3c7b04964b5e9",
         "mutant": "dc98a8511f7cb07db394e9834647d2dffac2ad0aee1b10811dd13fa6f7789e5d"
       }
     },
@@ -8521,7 +8454,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "910f686a04253a894422a089077fd93db6b204826079713f15336783fdb8ae13",
+        "witness": "96e41a253f67ed49b27c690473d1ae101c0717375662a61d2daa197bc93e2000",
         "mutant": "4e0af7c22f63e8f34129b5c664ff5b50d949364c1c888d90c3e3e326563235c9"
       }
     },
@@ -8549,7 +8482,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "2b2f01144591d4debae9e667d946a0a39fc987a7a0b47c3a0c4dbc2532d12083",
+        "witness": "a256fabd669d52fd10460fe3f35e350ec30071201f516095a943ea0e3dc7fa82",
         "mutant": "77bfb87294c8d236ba9ee1cdfcfaa86868c9f0fbf43f15d12ef4622553c59bd6"
       }
     },
@@ -8577,7 +8510,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "02a0e5588cdbdb252bbbad071cef56d15558282bac8177739e78155cfe59f265",
+        "witness": "6452389afb657839ebdfd8a7ab2ec5e44bc9451143089569d993b00dc7e1f8ce",
         "mutant": "c918b8876b4f3866bb769ac9f211e5728dca892dbe0eb9640ae1ab46aa252b3f"
       }
     },
@@ -8605,7 +8538,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "d8bb0e2eb80175ee362fa7bc1e3fa2542c3507beb754f1d5f2893119776c1c6c",
+        "witness": "632736896b4cfdc0f023d6ef4fe6d0f0e848c562392a5e0ada207f46e5af034b",
         "mutant": "0532a01b8cc84d565045125d522309b94f188575ee077e0309e69f399d81dca7"
       }
     },
@@ -8633,7 +8566,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "a6ff2132b230cab55a7e517547beda5931b212ab6f3d43fb75806bd4cc0b2e0c",
+        "witness": "8fea9c812ad1aced639612642525226c05f7c5c25f790b5ac65206357de4731f",
         "mutant": "7b40a73e964f26b3ae2a2c014243f737fb814627ac33dbdd6726e17bb6c2c270"
       }
     },
@@ -8661,7 +8594,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "009a4508c671438b3a9fb56c973afc0396d1af94a7410200cb368ab5e8ff6a1a",
+        "witness": "426152022819dd509f463d491a4871bf455e74d6f5665d903dec100c3f523251",
         "mutant": "3d5cc751cfb8a981f19cbfc99ea23d29fb2eae67b3b5cb976701f5735ba5fe25"
       }
     },
@@ -8688,7 +8621,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "9a8c515f372c729b47818bdefae26a829c3516dac417e401561da9f06d95b6eb",
+        "witness": "8f7a70ab621365782853bfa16d52995ada2674c05c9e1c1f4e6f8eb152d7920f",
         "mutant": "6c716754c7e2dce6343cc8c7d3547d929e07719edecf8e71a0bc9d865e8a300a"
       },
       "excludes": "Excludes keeping the connection open or returning a complete acknowledgement for an embedded U+0000 in a PUBLISH Topic Name or a SUBSCRIBE or UNSUBSCRIBE Topic Filter."
@@ -8717,7 +8650,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "ed0f68a2ccb3760a61e3ba46338cb1c0f7cc0b3a42c10f7002aeefccf6e99429",
+        "witness": "25d97f17bd1d47a4ef712488df6f6388796097f791bec6c650e45ff55233c561",
         "mutant": "64976ea1d99e90f2bcc1fcb70e79130dca7d236cb8049c9a4f01ec0494a92e1d"
       }
     },
@@ -8745,7 +8678,7 @@
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
-        "witness": "95a0ded95b94ec74caaeac425f07e870e0124f5a99adbc033744b523fc140bb0",
+        "witness": "59890853d4e29a55224a09bf6027541702769e99c0d1afb83d326d902ee607ef",
         "mutant": "8c91b7b7c1eee0be20666980f865d1c461c7fc695dab5a2f136111c902ff1b05"
       }
     },
@@ -8773,7 +8706,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "fea94c31efd9f8fa30adfb310428b41c2b865959a011e6e1e747520fd544132c",
+        "witness": "116ae59ae7ac07065b60dea5d65541e2950595731f64b83176e6db685302ee34",
         "mutant": "3c6e6fad8fc8705f800c9f1a0a0f04b728f0f4dd4622b1abc49b2eb6a43b4ecd"
       }
     },
@@ -8801,7 +8734,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "9becc6b119884674969e93e86ec26dc5d326790a261ab8a20a57fb2716d2d9b2",
+        "witness": "3c0ef6ee07e5a1de53253f6cfb9e6ad889f6e57c95ce1044ea1eed803c61c9ba",
         "mutant": "364312082d6e04cb2cc5889be40495b2ec74b6d74fba4fa9e74ca9bdad6390e0"
       }
     },
@@ -8829,7 +8762,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "018b170cd7f822f0680ff11ad5f2e9884d34e82a88e2686b3f5d943e753eb61d",
+        "witness": "b7233fd947a0bd5f96ffdc472f8816855287a3ba9b902bddd1183fe99b59fed0",
         "mutant": "dd1181bdcd710d61901c5b0aae7af33d0dc1b2acb8c1def47b3cb3005130a807"
       }
     },
@@ -8856,7 +8789,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "26c5849abe0683b0e40a70584cfefa6c764d1bcbf3fa2d67e7a1250c89862bdc",
+        "witness": "392ef3fda7fc7093b89b02d9534c88664a14cbb1b2cec3c1d573f100fcda7f0c",
         "mutant": "4c5c72ccf66f8d684797acd1cde264cb42f5f186f7f6946e62e6a347abfaf8d0"
       },
       "excludes": "Excludes forwarding either the 10-second or 600-second publication with an expiry outside the remaining range calculated from its own interval and measured wait."
@@ -8884,7 +8817,7 @@
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
-        "witness": "9b92fca678d90006937334cd0d4a9eb1ffd7ba9d119d65d1db631766e4818664",
+        "witness": "09a366302679709974e1a5bf4cf9aa6614ac294d14f40b37bba15d22a3826970",
         "mutant": "abfbd026c9b28e2ad7f38335c0e223bfcdd27ac49ab14cdd4b6c2c4abdb8b049"
       },
       "excludes": "Excludes retiring the resumed QoS 1 delivery on a wrong-identifier PUBACK or retaining it after the matching PUBACK."
@@ -8913,7 +8846,7 @@
       "reviewed": {
         "by": "independent review, L17-CLAIMS",
         "at": "98ea27ac",
-        "witness": "033336c40c252bd09a9e5e42d0cb1c6d21e9abe026a6a57978cb268f4900113c",
+        "witness": "0f5318d924403820438fc3da5194f54c0b60745570381d6491ace8ac39003807",
         "mutant": "e14d14149231b8ecb66792feb4a5d5dfee09d2e6ddf54607ddda760fb70f66d7"
       }
     },
@@ -8941,7 +8874,7 @@
       "reviewed": {
         "by": "independent review, L17-CLAIMS",
         "at": "98ea27ac",
-        "witness": "917903031cda4d59815dd23d3f00a5ed20b8e9d241dd2d20e5df13446a943e3e",
+        "witness": "2869b2c1b6bb69dbec6bf6fee3c656cc09703c59715a744c357683c127ae95aa",
         "mutant": "c664a8e15e5d316baf205f50123c49aa50b4bc7566d45b74d3df4e3e3a2e4d55"
       }
     },
@@ -8970,7 +8903,7 @@
       "reviewed": {
         "by": "independent review, L17-CLAIMS",
         "at": "ddddfae4",
-        "witness": "c546c45512fc30c2e5caff248b19878110ebcd07c3ba1a0e6c7da14e7a447066",
+        "witness": "d763ae32117aeba009bbb9962924253019b56339e2c38f40268219cabec4ca0a",
         "mutant": "72f4c96d62cffb1cf23b467dec5fba87ecded2c46639a7f82ad8701e2980154c"
       }
     },
@@ -8998,7 +8931,7 @@
       "reviewed": {
         "by": "independent review, L17-CLAIMS",
         "at": "98ea27ac",
-        "witness": "526a9b1ec007a39e3dff03329254eb16482ab7eb9b39d08338d210c32d0c6c0a",
+        "witness": "6948d9cf671c9891f596538ddc69d9769a83e05f5803e49909193e137eb7854a",
         "mutant": "1638c1f75883843f2a6b8e8804a891891488e83bcaf194b0eacb872e09ff61e0"
       }
     },
@@ -9026,7 +8959,7 @@
       "reviewed": {
         "by": "independent review, L17-CLAIMS",
         "at": "98ea27ac",
-        "witness": "38be9012f465a3fbffa37855ba47bd283d5f19f5cee6b2bc3ea968400cb6bffd",
+        "witness": "bc978c33a6d93506d6dcf373a17cb56dd0919a75295af87ab9a4bde408a4cc5c",
         "mutant": "ca1058afd942fa13a9f97caaf3dcdd2b8248973048e66b5311b5fb1ab853e68e"
       }
     },
@@ -9054,7 +8987,7 @@
       "reviewed": {
         "by": "independent review, L17-CLAIMS",
         "at": "ddddfae4",
-        "witness": "eca4b7cb6bf84c3c071396bfdc9babc527467025b14ae4f7b6fa8c57cb34b0b1",
+        "witness": "de44b48424471df75938fd7494db18cf0a777c045cd1782f74d42587674a4368",
         "mutant": "7b2890c36235d0c8c2a6ea682543056f19a20c329e2e486594fac4e92be1fd58"
       }
     },
@@ -9082,7 +9015,7 @@
       "reviewed": {
         "by": "independent review, L17-CLAIMS",
         "at": "98ea27ac",
-        "witness": "30a343310792735ce7a31b78c0d9770f41b62a103b3690abd857b8872033b35a",
+        "witness": "1f200151833547e7cca3e4c04b280b08e2b371f8193c38985129916fde5a7882",
         "mutant": "3f7f37d798cc4a9c944bc0a0b1324778084b6a269320f1bb01e4ef01de20bff0"
       }
     },
@@ -9110,7 +9043,7 @@
       "reviewed": {
         "by": "independent review, L17-CLAIMS",
         "at": "98ea27ac",
-        "witness": "2f7d1107553c4e565119b862409746cc1d1806d607f2c0c4125ab6a600c89cd7",
+        "witness": "74c3292d54e25417f5e729c3608088161d429a36234658a059eba44438042fb2",
         "mutant": "7df1637673ccb936ce2b1907a62303e8df4a0016388f9f138a43cf46db2ce4bf"
       }
     }
