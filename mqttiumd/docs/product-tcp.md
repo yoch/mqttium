@@ -153,7 +153,8 @@ shares `message_bytes`, `retained_bytes` and `will_bytes`. A limit above
 `available_bytes` draws a start-up warning.
 
 **A store under other limits.** The limits belong to the run, not to the store.
-Higher ones never refuse a start. An amount the store holds more of does,
+The same or higher ones never refuse a start. An amount lower than at the last
+one does when the store holds more of it,
 `mqttiumd_stored_messages_limit` written as a size among them: the start is
 refused with `store_over_limit`, whose record names the `limit`
 (`max_sessions`, `max_subscriptions`, `max_subscriptions_per_session`,

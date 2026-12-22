@@ -504,10 +504,10 @@ impl From<Limits> for RunLimits {
 impl RunLimits {
     /// Whether a store that holds `held`, last under the limits `last`, opens
     /// under these; if not, the first one it is over. A limit is compared when
-    /// it is lower than the last one, under which what is held was admitted;
-    /// the budget always, since a store may have gone over a calculated one.
-    /// The bounds of one message are not compared: they are those of the next
-    /// ones.
+    /// it is lower than the last one. With the same or a higher one the store
+    /// opens also when it holds more, as a page of a replay may leave it, or a
+    /// calculated budget: it only goes down (`exceeds`). The bounds of one
+    /// message are not compared: they are those of the next ones.
     pub fn admit(&self, last: &Limits, held: &Held) -> Result<(), OverLimit> {
         let Self { limits, calculated } = self;
         let accounts = &held.accounts;
@@ -575,8 +575,9 @@ impl RunLimits {
                 });
             }
         }
+        let lower = limits.stored_bytes < last.stored_bytes;
         match held.over_budget(limits).next() {
-            Some(over) if !calculated => Err(over),
+            Some(over) if lower && !calculated => Err(over),
             _ => Ok(()),
         }
     }
@@ -2056,8 +2057,8 @@ mod tests {
     }
 
     /// A store opens under the limits it had, or higher ones, and under a
-    /// calculated budget whatever it holds. A lower amount, and a budget
-    /// someone wrote, refuse one that holds more.
+    /// calculated budget, whatever it holds. A lower amount that someone wrote
+    /// refuses one that holds more.
     #[test]
     fn a_calculated_budget_refuses_no_store() {
         let last = limits();
@@ -2115,11 +2116,10 @@ mod tests {
             });
             let over: Vec<_> = over.collect();
             assert_eq!(held.over_budget(&limits).collect::<Vec<_>>(), over);
-            // The last run may have opened it over the same budget.
-            for last in [&last, &limits] {
-                assert_eq!(run(limits, false).admit(last, &held), Err(over[0]));
-                assert_eq!(run(limits, true).admit(last, &held), Ok(()));
-            }
+            assert_eq!(run(limits, false).admit(&last, &held), Err(over[0]));
+            assert_eq!(run(limits, true).admit(&last, &held), Ok(()));
+            // The last run left the store over the same budget.
+            assert_eq!(run(limits, false).admit(&limits, &held), Ok(()));
         }
     }
 
