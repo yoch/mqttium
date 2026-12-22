@@ -348,10 +348,8 @@ jobs:
   proof-target:
     name: proof (${{ matrix.target }})
     runs-on: ubuntu-24.04
-    # Measured on the ARM board from an empty build directory
-    # (proofs/README.md): command 117 s, credits 57 s, lease-lighten 144 s.
-    # The hosted runner was not timed; the limit leaves room for the
-    # installation and a runner several times slower.
+    # Measured on the hosted runner, installation included: command 2 min,
+    # credits 1 min, lease-lighten 2.5 min.
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -387,7 +385,7 @@ jobs:
   proof-runner-selftest:
     name: the proof runner refuses what it claims to check
     runs-on: ubuntu-24.04
-    # Measured on the ARM board: 179 s.
+    # Measured on the hosted runner, installation included: 2 min.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -405,16 +403,28 @@ jobs:
       - name: Each refusal for its own reason, and a passing control
         run: python3 proofs/selftest.py
 
-  # The final check: one passing, claimable manifest per pinned target, all
-  # of the revision under test, run against the current pins, runner and
-  # inputs, in every mode; and the proved_by links of the models against
-  # the pins of the harnesses they name.
+  # The final check: one claimable result per pinned target, all of the
+  # revision under test, the transcripts of its commands judged again
+  # against the current pins; and the proved_by links of the models against
+  # the harnesses they name. It always runs and fails unless every proof job
+  # and the runner's selftest succeeded: a job this one needs that failed,
+  # was cancelled or did not run would otherwise leave this check skipped,
+  # which a required check counts as passed.
   proof-results:
     name: proof results
-    needs: [proof-target]
+    needs: [proof-target, proof-runner-selftest]
+    if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      - name: Every proof job and the selftest succeeded
+        working-directory: ${{ github.workspace }}
+        env:
+          PROOFS: ${{ needs.proof-target.result }}
+          SELFTEST: ${{ needs.proof-runner-selftest.result }}
+        run: |
+          echo "proof targets: $PROOFS; selftest: $SELFTEST"
+          test "$PROOFS" = success && test "$SELFTEST" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
