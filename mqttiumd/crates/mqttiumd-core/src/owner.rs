@@ -5628,14 +5628,9 @@ impl Owner {
         if let Some((operation, committed)) = draft.non_inline_resolved
             && let Some((publication, targets)) = self.non_inline_targets_by_op.remove(&operation)
         {
-            self.pubsub.pending_non_inline_pubs.remove(&publication);
+            self.pubsub
+                .close_stored(publication, targets.iter().copied());
             for target in targets {
-                if let Some(count) = self.pubsub.non_inline_by_session.get_mut(&target) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        self.pubsub.non_inline_by_session.remove(&target);
-                    }
-                }
                 if committed {
                     if self.delegated_deliveries
                         && let Some(oracle_ref) = oracle.as_deref_mut()
@@ -5876,13 +5871,10 @@ impl Owner {
                         {
                             oracle_ref.mark_ineligible(target);
                         }
-                        *self
-                            .pubsub
-                            .non_inline_by_session
-                            .get_or_insert_default(target) += 1;
                         self.mark_session_dirty(target, false);
                     }
-                    self.pubsub.pending_non_inline_pubs.insert(publication);
+                    self.pubsub
+                        .open_stored(publication, dirty_targets.iter().copied());
                     self.non_inline_targets_by_op
                         .insert(op, (publication, dirty_targets));
                 }

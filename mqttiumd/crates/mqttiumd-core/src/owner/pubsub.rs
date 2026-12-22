@@ -402,6 +402,9 @@ impl VolatileQueue {
 pub(super) struct State {
     pub(super) connections: Connections,
     pub(super) deliveries: Deliveries,
+    /// The sessions a publication submitted without a claim for them stores
+    /// a delivery for (`open_stored`), with their number of such
+    /// publications: none is claimed for them meanwhile.
     pub(super) non_inline_by_session: SegmentedMap<SessionId, u32>,
     /// Sessions owed a scan of their stored work that no connection's
     /// settings hold: an obligation committed or recovered for them while
@@ -412,6 +415,7 @@ pub(super) struct State {
     /// ends before a clean terminal page: the debt is the session's. At
     /// most one entry per session.
     pub(super) discovery_owed: BTreeSet<SessionId>,
+    /// These publications (`open_stored`).
     pub(super) pending_non_inline_pubs: BTreeSet<PublicationId>,
     pub(super) control: Option<Control>,
     pub(super) retained: Option<RetainedFlight>,
@@ -620,6 +624,37 @@ pub(super) enum Change {
 }
 
 impl State {
+    /// The publication `publication`, a Will's included, is submitted: it
+    /// stores a delivery without a claim for each of `targets`. Until
+    /// `close_stored`, no publication is claimed for them.
+    pub(super) fn open_stored(
+        &mut self,
+        publication: PublicationId,
+        targets: impl IntoIterator<Item = SessionId>,
+    ) {
+        for target in targets {
+            *self.non_inline_by_session.get_or_insert_default(target) += 1;
+        }
+        self.pending_non_inline_pubs.insert(publication);
+    }
+
+    /// The outcome of a publication `open_stored` counted is known.
+    pub(super) fn close_stored(
+        &mut self,
+        publication: PublicationId,
+        targets: impl IntoIterator<Item = SessionId>,
+    ) {
+        self.pending_non_inline_pubs.remove(&publication);
+        for target in targets {
+            if let Some(count) = self.non_inline_by_session.get_mut(&target) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.non_inline_by_session.remove(&target);
+                }
+            }
+        }
+    }
+
     pub(super) fn new(config: OwnerConfig) -> Result<Self, AllocationFailed> {
         let max_sessions = super::entries(config.max_sessions);
         Ok(Self {
@@ -4140,10 +4175,7 @@ impl Owner {
     }
 
     pub(super) fn inline_claims_globally_allowed(&self) -> bool {
-        self.inline_claim_enabled
-            && self.pubsub.control.is_none()
-            && self.pubsub.retained.is_none()
-            && !self.will_status().admission_pending
+        self.inline_claim_enabled && self.pubsub.control.is_none() && self.pubsub.retained.is_none()
     }
 
     /// Whether no other publication of `session` forbids to claim one with
@@ -4689,8 +4721,7 @@ impl Owner {
                 let no_pending_non_inline = page_session
                     .is_some_and(|s| !self.pubsub.non_inline_by_session.contains_key(&s))
                     && self.pubsub.control.is_none()
-                    && self.pubsub.retained.is_none()
-                    && !self.will_status().admission_pending;
+                    && self.pubsub.retained.is_none();
                 let page_items = match input {
                     Input::WorkPage { items, .. } => items.as_slice(),
                     _ => &[],
@@ -4749,7 +4780,6 @@ impl Owner {
                         && self.inline_claim_enabled
                         && self.pubsub.control.is_none()
                         && self.pubsub.retained.is_none()
-                        && !self.will_status().admission_pending
                         && let Some(high) = next.or(last)
                         && self
                             .pubsub

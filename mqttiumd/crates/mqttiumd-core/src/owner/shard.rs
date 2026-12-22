@@ -2077,6 +2077,87 @@ mod tests {
         assert_eq!(claims, 0, "the first may still commit");
     }
 
+    /// With shards, the commit of a Will takes the leases of its receivers
+    /// back in its own step: what is published next to them waits for the
+    /// read that brings the Will.
+    #[test]
+    fn a_will_takes_the_leases_of_its_receivers_back_at_its_commit() {
+        use crate::contract::will::{WillIntent, WillSpec, WillState};
+        let (mut coord, _, _) = build_cluster();
+        let mut oracle = TestOracle::new();
+        for (session, generation) in [(2, 20), (3, 30)] {
+            oracle.set_eligible(
+                SessionId::new(session),
+                ConnectionGeneration::new(generation),
+                4,
+                0,
+                [0; 8],
+            );
+        }
+        let step = |coord: &mut Owner, oracle: &mut TestOracle, input: Input| {
+            let mut sink = Taking(Vec::new());
+            let (out, _) = coord.step_and_dispatch_with_oracle(input, TURN, &mut sink, oracle);
+            assert!(matches!(out, StepOutcome::Applied { .. }), "{out:?}");
+            sink.0
+        };
+        let read = step(&mut coord, &mut oracle, Input::DiscoverWills);
+        let will = WillIntent {
+            id: OperationId::new(
+                StoreIncarnation::new(1),
+                RunEpoch::new(1),
+                LogicalOwnerId::new(0),
+                crate::contract::ids::OperationSeq::new(1),
+            ),
+            session: SessionId::new(99),
+            client_id: bytes(b"gone"),
+            owner: None,
+            spec: WillSpec {
+                retain: false,
+                qos: Qos::AtLeastOnce,
+                topic: bytes(b"t/a"),
+                payload: bytes(b"will"),
+            },
+            state: WillState::Pending,
+        };
+        let sent = step(
+            &mut coord,
+            &mut oracle,
+            Input::WillPage {
+                effect: read[0].id(),
+                items: crate::contract::capacity::BoundedVec::from_slice(&[will], 1).unwrap(),
+                next: None,
+            },
+        );
+        let (effect, operation, facts) = sent
+            .iter()
+            .find_map(|e| match e.effect() {
+                Effect::Persist { command } => match command.recipe.get() {
+                    Recipe::WillPublication(will) => Some((
+                        e.id(),
+                        will.operation,
+                        CommitFacts::WillPublished {
+                            will: will.will,
+                            publication: will.publication,
+                        },
+                    )),
+                    other => panic!("a Will: {other:?}"),
+                },
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(oracle.ineligible_marks, 0, "the Will may be refused");
+        let _ = step(
+            &mut coord,
+            &mut oracle,
+            Input::StoreResult {
+                effect,
+                operation,
+                reply: StoreReply::Outcome(StoreOutcome::Committed(facts)),
+            },
+        );
+        assert_eq!(oracle.ineligible_marks, 2, "one lease for each receiver");
+    }
+
     /// The absorption hint describes the last step only: a QoS 0 delivery
     /// a shard enqueues after an input it absorbed is not absorbed.
     #[test]

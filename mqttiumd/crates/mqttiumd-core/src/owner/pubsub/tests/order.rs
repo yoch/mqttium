@@ -20,18 +20,32 @@ fn claimable(mut owner: Owner) -> Owner {
             },
         },
     );
+    subscribe(&mut owner, (CONNECTION, TARGET), b"t/order", 1);
+    let (read, _) = scan(&mut owner);
+    let _ = page(&mut owner, read, &[], None);
+    owner
+}
+
+/// `subscriber` subscribed to `topic` at QoS 1, at the route revision
+/// `revision`.
+fn subscribe(
+    owner: &mut Owner,
+    subscriber: (ConnectionGeneration, SessionId),
+    topic: &[u8],
+    revision: u64,
+) {
     let filters = crate::contract::pubsub::FilterList::copy_from(&[
         crate::contract::pubsub::SubscriptionFilter {
-            filter: bytes(b"t/order"),
+            filter: bytes(topic),
             qos: Qos::AtLeastOnce,
             options: crate::contract::pubsub::SubscriptionOptions::DEFAULT,
         },
     ])
     .unwrap();
-    let subscribe = apply(
-        &mut owner,
+    let (effect, command) = persisted(apply(
+        owner,
         Input::Packet {
-            connection: CONNECTION,
+            connection: subscriber.0,
             ingress_order: 1,
             packet: InboundPacket::Subscribe {
                 packet_id: InboundPacketId::new(1).unwrap(),
@@ -39,26 +53,22 @@ fn claimable(mut owner: Owner) -> Owner {
                 denied: 0,
             },
         },
-    );
-    let (effect, command) = persisted(subscribe);
+    ));
     let _ = apply(
-        &mut owner,
+        owner,
         Input::StoreResult {
             effect,
             operation: command.recipe.operation(),
             reply: StoreReply::Outcome(StoreOutcome::Committed(
                 CommitFacts::SubscriptionsChanged {
-                    session: TARGET,
-                    route_revision: Revision::new(1),
+                    session: subscriber.1,
+                    route_revision: Revision::new(revision),
                     replayed: 0,
                     cutoff_rev: None,
                 },
             )),
         },
     );
-    let (read, _) = scan(&mut owner);
-    let _ = page(&mut owner, read, &[], None);
-    owner
 }
 
 /// The command an answer persists.
@@ -527,4 +537,57 @@ fn a_finish_spares_a_read_only_when_key_and_id_are_before_it() {
     );
     assert!(!spared(at(7, stored(5)), after), "where the read begins");
     assert!(!spared(at(6, stored(4)), None), "a read from the start");
+}
+
+/// A Will in flight forbids the claims of the sessions it is stored for,
+/// from its submission until the read that follows its commit, and those of
+/// no other session.
+#[test]
+fn a_pending_will_refuses_claims_of_its_receivers_only() {
+    for (topic, receiver) in [(b"t/order", true), (b"t/other", false)] {
+        for committed in [true, false] {
+            let mut owner = claimable(world());
+            let _ = apply(
+                &mut owner,
+                Input::ConnectionSettings {
+                    connection: PUBLISHER,
+                    receive_maximum: 8,
+                    maximum_packet_size: 65536,
+                },
+            );
+            subscribe(&mut owner, (PUBLISHER, OTHER), b"t/other", 2);
+            let read = apply(&mut owner, Input::DiscoverWills);
+            let [(read, Effect::LoadWills { .. })] = read.as_slice() else {
+                panic!("the pending Wills are read: {read:?}");
+            };
+            let (effect, will) = persisted(apply(&mut owner, will_page(*read, topic)));
+            let Recipe::WillPublication(planned) = will.recipe.get() else {
+                panic!("a Will: {will:?}");
+            };
+            assert_eq!(planned.targets.len(), 1);
+            let pending = publish(&mut owner, 2);
+            assert_eq!(is_claimed(&pending.1), !receiver, "{topic:?} in flight");
+            let _ = admitted(&mut owner, pending.0, &pending.1);
+
+            let outcome = if committed {
+                StoreOutcome::Committed(CommitFacts::WillPublished {
+                    will: planned.will,
+                    publication: planned.publication,
+                })
+            } else {
+                StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed)
+            };
+            let _ = apply(
+                &mut owner,
+                Input::StoreResult {
+                    effect,
+                    operation: planned.operation,
+                    reply: StoreReply::Outcome(outcome),
+                },
+            );
+            let after = publish(&mut owner, 3);
+            assert_eq!(is_claimed(&after.1), !receiver, "{topic:?} not read yet");
+            assert!(owner.pubsub.pending_non_inline_pubs.len() <= 1);
+        }
+    }
 }
