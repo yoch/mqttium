@@ -121,13 +121,13 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L17-CLAIMS",
-        "note": "Re-read at the stated commit: the only change to the witness since the previous reading is a field initialiser of the shared test helper's draft (queue_planned), with no effect on what the helper plans or applies."
+        "note": "Re-read at the stated commit: the witness is unchanged; the owner configurations of its file name one more bound, the deliveries."
       },
       "excludes": "Excludes treating a QoS 2 PUBLISH that reuses an identifier after a negative PUBREC as a duplicate of the refused exchange, with either value of DUP.",
       "reviewed": {
-        "by": "independent review, L17-CLAIMS",
-        "at": "ddddfae4",
-        "witness": "f371ac0f413aa5c664211ce6c81ebd543f749eb808714c6988ff70de953cbe46",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "71700513a80b09030b18b72772c994c2c69c9a137faa7bda59a630551c09c77c",
         "mutant": "295cca0066465c2c645662b337695e2e15dceb935d0a69398fc5b266cc3850c6"
       }
     },
@@ -508,9 +508,9 @@
       },
       "excludes": "Excludes sending the 129-byte or 312-byte PUBLISH under a 128-byte cap, with an exact-fit delivery before them and a fitting QoS 1 delivery afterward.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "917224e091d8957a671635e1d4c871fda9f62010c405bb80d959479e7fd88413",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "211b5793b73bcaa677ae767e9ab9d76452112e1f4b2b6d3140d66d9089eec91b",
         "mutant": "25e59c56ba90d08ca3cef85c0f9c91bf89c83f3233bb1fa6431301dd89532497"
       }
     },
@@ -536,9 +536,9 @@
       },
       "excludes": "Excludes letting an oversized delivery hold the subscriber\u2019s only Receive Maximum slot and block the next delivery that fits.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "f7aa035dea3ae67130e026acb0c05ef181a2c1acffb2140087e46b16cec14668",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "d937f36414be47827cab3c3875d8aedd0ec06cab04189e6afbdc3b583836d2ef",
         "mutant": "6667d85e03d4767f8d1ae67e4acc61ba7b02137a950f6dd2dc4cb23dea7db96e"
       }
     },
@@ -619,10 +619,10 @@
         "source": "audit:L15-CLAIMS"
       },
       "reviewed": {
-        "by": "mqttium-reviewer (Codex)",
-        "at": "c0cc5918",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
         "witness": "4989f31f3dd77ef25e88c3ce11399f01987bdc0970c74722dd022527ff0a033e",
-        "mutant": "c8b47d390f7f54d8c4cb18defa111e1422e31da1f9521ca59caa2f0036a0def0"
+        "mutant": "4ecd4b4ffc25ce6ea1ca3ff90349235e44888d60f8c5824bfbb37459e2db8d07"
       },
       "excludes": "Excludes delivering or retaining queued work for either old/ or old/a after removal of old/+, while the surviving subscription still delivers before and after resume."
     },
@@ -759,10 +759,10 @@
         "source": "audit:L15-CLAIMS"
       },
       "reviewed": {
-        "by": "mqttium-reviewer (Codex)",
-        "at": "c0cc5918",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
         "witness": "cdd3985291e86446a65e82fe1dfb3449540e3433a1c808ae6d19b7967723c181",
-        "mutant": "01af9186904a9d130c8c91d7c186f3013813a3e141d4e2545992e7026d2fa8dd"
+        "mutant": "9421972ebfabdb62b322a1192fac3a306d5b3d76fb4d2eb1a449f4985472f7d0"
       },
       "excludes": "Excludes delivering or retaining queued work for either of two new publications matching the removed filter, including old/ with its empty final topic level."
     },
@@ -1459,9 +1459,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "5efec1b79bfb4006aa9f78367c43aa25e23adce3bd1797188b9d0f0cf2d376d1",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "6e1f78a729bb0759b1c46f33c1b970b4bf52ceb91f0d730b11c865d9392347db",
         "mutant": "601dbb51169a62a9e711c427a8c759aa3e25328cf7e711685772cc7882d6c09f"
       },
       "excludes": "Excludes suppressing the successful same-identifier PUBCOMP after the message has demonstrably expired, or withholding it until the publisher sends another packet."
@@ -1746,12 +1746,12 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L17-CLAIMS",
-        "note": "The MUST of MQTT-3.1.3-8 has no exception for a loaded server. The guard holds the address's checks unqueueable before and after the judged CONNECT; a broker that queues the check first answers 3 while they cannot be queued, and if its check were queued it could answer 2 only after that check ran, by which time the address's pending checks have fallen below their bound and the guard after fails: no schedule lets such a broker pass. The failing-credentials claim passes under this mutant and fails under its own: the two mutants are distinct."
+        "note": "The MUST of MQTT-3.1.3-8 has no exception for a loaded server. The guard fills both bounds of the address, the checks under way and the CONNECTs that wait for one, before and after the judged CONNECT. A broker that queues the check first answers 3 while neither has room; if its check found room it could answer 2 only after that check ran, which frees a place, and the guard after, no longer answered busy, fails: no order of the turns lets such a broker pass. The failing-credentials claim passes under this mutant and fails under its own: the two mutants are distinct."
       },
       "reviewed": {
-        "by": "independent review, L17-CLAIMS",
-        "at": "df30315f",
-        "witness": "f3da26a95da71e060379ca91fa1a26b22be07d261348f5d9a11ff978f6f7549b",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "9d9b4dfa6cd93325d633ea662fcbfb0a581d44076b44449d75d01a72a14c2b1c",
         "mutant": "e5dd0e17683088b612cad891c33360f95a0ca3406f21c732c6a00c415af6086c"
       }
     },
@@ -2754,9 +2754,9 @@
       },
       "excludes": "Excludes replaying a confirmed retained message to a Retain Handling 2 subscriber before the subsequent live-delivery marker.",
       "reviewed": {
-        "by": "mqttium-reviewer (Codex)",
-        "at": "c0cc5918",
-        "witness": "dcf58f1a725061044536177c8df5e221c3adb650acdd23cbc5fff01d55af6004",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "398b869950e3ec45d8c8cf26763016fb1c30982a64e27e6ec64f4c290c15fcb5",
         "mutant": "dfe38f4bbdce39fae4439a2164d076921e87cc50551dcfc63f55fe91d83eebe6"
       }
     },
@@ -2782,9 +2782,9 @@
       },
       "excludes": "Excludes suppressing live delivery of the empty publication, keeping the old retained row, or replaying it to a fresh subscriber before or after restart.",
       "reviewed": {
-        "by": "mqttium-reviewer (Codex)",
-        "at": "c0cc5918",
-        "witness": "3f8871637f9e3cf393661b8afbb91a65c2e2741bbc7e00ee724f6f53e002bdb0",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "27fd41a48f45acdf452fcd091109b0a879d5e433fb6c695aa1a51b6788702fdc",
         "mutant": "1fc7f92e3c6c53745c6c7a44d2bd7cfa4818c51e6535abad11a4a561ad4756e5"
       }
     },
@@ -2810,9 +2810,9 @@
       },
       "excludes": "Excludes omitting the empty retained publication for the existing subscriber or replaying the old or empty value to the later subscriber before its marker.",
       "reviewed": {
-        "by": "mqttium-reviewer (Codex)",
-        "at": "c0cc5918",
-        "witness": "5be840676d3d9cbce4065ed29e3096e381111b83616afb3b031eec8a66e25a97",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "9cdb8e316bdb6536da7612ad53c5cd1f56cc3698a4bc88c18f425d20f6de14c9",
         "mutant": "5dc76d340bcd5f150ccaa61cdfabdd3eb090108168d2d407903c35a2a4d023d7"
       }
     },
@@ -2838,9 +2838,9 @@
       },
       "excludes": "A broker that caps retained replay at QoS 1 or always replays at the subscriber\u2019s QoS 2 grant would fail one of the two stored-QoS cases.",
       "reviewed": {
-        "by": "mqttium-reviewer (Codex)",
-        "at": "c0cc5918",
-        "witness": "87ed7a4e27db6c8dba633007730abbbd95c9dedaa5b1aa55df50e0c129815c17",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "277b4746b15735d72bb2e2dded5d969b133d154a4af0dac4a4886ad8081e00ec",
         "mutant": "d3d3564ff362b86be1a3b14c0e7831b22db8c1d4894e21e6c075d984b4e95d15"
       }
     },
@@ -2866,9 +2866,9 @@
       },
       "excludes": "Excludes clearing RETAIN on the QoS 1 replay of a known retained payload to a newly subscribed client.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "7d2853695ffb66dbeefdafbe9ebc4db94a1120300bac7d27681b9afb97c210b1",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "3d4ff3978379c1b037f135731322309deef2ef2252f6bc026b97d83fee47fe50",
         "mutant": "aa2161aa7e5c36065ee94890aca0de9bc778e992784c1800c9231fdbed4d71ab"
       }
     },
@@ -2897,9 +2897,9 @@
       },
       "excludes": "Excludes retaining the old QoS grant, omitting retained replay, or losing a numbered publication sent while replacement of the identical filter is held.",
       "reviewed": {
-        "by": "mqttium-reviewer (Codex)",
-        "at": "adff9f53",
-        "witness": "e1513bb401d0eb86512f3fac6b1869f616d973923a55ca2b65af211c0bb65bce",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "86013ab6ec56577fe19ffdf026f50937d9977db7232e6b862d00832bed4bf193",
         "mutant": "a873f12bf47e151b9a07abf90c26ed87798e49b9dcdc07c3e8df009868f9cde0"
       }
     },
@@ -2928,9 +2928,9 @@
       },
       "excludes": "Excludes omitting either matching retained publication or replaying it at the old QoS 1 grant after the identical wildcard filter is replaced at QoS 0.",
       "reviewed": {
-        "by": "mqttium-reviewer (Codex)",
-        "at": "adff9f53",
-        "witness": "addc942ed4f3a70f6c035b239fbe6449a2d44faeca7567009d644e4984bf34c8",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "bc5a271c5799f2667fd0882b3766559136727075a9302eef393f76d643cffec0",
         "mutant": "19761e42ad688af365bc33c3c233701ff8397d58bc06b76b626104e8480874ff"
       }
     },
@@ -4718,9 +4718,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "3561def8123bc431308e2e548e3633364796a553bdc22745dec93ef15130c1e9",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "5e02f65dac90ba93593c2f111ba518dda41156658f40d0cf6e73471f214ac377",
         "mutant": "50787f9388b81b90629819d1d112a674abae5ef82793451517b67ba24fc058b8"
       },
       "excludes": "Excludes replacing or removing the seeded retained value with a RETAIN=0 publication, and creating a retained row or replay for that publication on a previously empty topic."
@@ -4746,9 +4746,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "ee06499dc9b2e2b50993222d59d5cfe8aa378bb8fec60a3fcab8678258a8d75f",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "76277c17eb82c860c5e963ed8b8e80a5fd5dfcf87db80b0107ad8e6c23d1b8c2",
         "mutant": "210aab6f1c04466b5854717d2a664bc44764712fa4d8c29f6c44df3484ff724f"
       },
       "excludes": "Excludes losing the old retained value after a RETAIN=0 publication or storing and replaying the ordinary publication on a previously empty topic."
@@ -4775,9 +4775,9 @@
       },
       "excludes": "Excludes sending the first delivery of the known QoS 2 payload with DUP set or the wrong QoS and verifies the resulting exchange uses its wire identifier.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "7089d8e5a6458381239378798296c71d9c32c9162b0313fad07d340c170fb346",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "08be006ac4ee3372b98f0f484cfc73395e46e8e2997ab0247093211b72812a66",
         "mutant": "28d260338d5ef1872b7ef572d41b9afb3bdcaa4582baeaf0ffdb0110c8089615"
       }
     },
@@ -5044,9 +5044,9 @@
         "source": "audit:certify-wave13 (80e8e6d9)"
       },
       "reviewed": {
-        "by": "independent review, wave13",
-        "at": "80e8e6d9",
-        "witness": "b9be97bd75ca65613dae61a9039814a5298efc93e98fb2cf3b7f18b8b72ed185",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "ff02d0f27a80db9fc97f6dd72a5457b6389e1a20500302a0c5a9ae15f5107a15",
         "mutant": "07c5f236421bc13805f94a8a764232e0c5c3201bce5a99645d45f4a42a9984de"
       },
       "excludes": "Excludes setting DUP on the first outgoing QoS 1 delivery or clearing it on same-ID retransmission after session resume, for both incoming DUP values."
@@ -5072,9 +5072,9 @@
         "source": "audit:certify-wave13 (80e8e6d9)"
       },
       "reviewed": {
-        "by": "independent review, wave13",
-        "at": "80e8e6d9",
-        "witness": "c9197fc8b9a8890d32cfbb6c23cc120d72b269af94c165c080bd233fbf7df088",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "66f6fe80b24305778feaa58235ee430927e3090ea5193f26bee3ceabb76c25b7",
         "mutant": "77f68858df10b8a04887b9273d2e6e62cd2b45637c30334aed1a183f84eda803"
       },
       "excludes": "Excludes setting DUP on the first outgoing QoS 1 delivery or clearing it on same-ID retransmission after session resume, for both incoming DUP values."
@@ -5157,9 +5157,9 @@
       },
       "excludes": "Excludes replaying the previously confirmed retained value through the marker after a QoS 0 retained publication on the same topic.",
       "reviewed": {
-        "by": "independent review, l17-r2",
-        "at": "883d6a99",
-        "witness": "b1a7a5732c5c76d641ef860922b40792b7cc5fcb554c9f809a81d49d78f99dd3",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "b8f52f7c191723f87e2e0fe5bd325c3f24433b97668770794cb18b6936ffdad1",
         "mutant": "c7ba623a957ef2839c8fbf345155412762ea9807cffba04c45162278b574a146"
       }
     },
@@ -5190,9 +5190,9 @@
         "note": "Mosquitto 2.1.4 forwards the live retained publication with RETAIN 1 to a level-4 client on a subscription made at level 5 with Retain As Published; the statement requires RETAIN 0 on a 3.1.1 established subscription."
       },
       "reviewed": {
-        "by": "independent review, wave13",
-        "at": "80e8e6d9",
-        "witness": "c361e3f5f373f024db4c6bd96457d17a080c74d615b9845c3b5f3daeba215127",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "fa5656c70c9bf54f654135ee641d0415b15bfc688a5a219ef160b16a413f2162",
         "mutant": "a829681e74ddcdc6cc9e70d50309e8b6b519253c13f6f090e41984e8cc5bb2f6"
       },
       "excludes": "Excludes setting outgoing RETAIN on either offline-queued or live deliveries after a level-4 client resumes a level-5 Retain As Published subscription, for both incoming RETAIN values."
@@ -5218,9 +5218,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "68c2a38912c62e80abe7eca8667113870ad7dee12ef569b0dbbf59d7f131b2e2",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "4b604093e4e7d9882401fb70a96eb539dc3a7a8a0d896733432bcf577761e02a",
         "mutant": "af0b16f88e8e4e45b280d8ee917c39dc26e51a6e02f09f3d54a860f451140298"
       },
       "excludes": "Excludes setting outgoing RETAIN on a live delivery through an established subscription for either incoming RETAIN value."
@@ -5864,9 +5864,9 @@
       },
       "excludes": "Excludes sending PUBACK before the held QoS 1 admission commits or failing to return an accepting PUBACK with the original identifier after the committed store result is released.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "f220b164fe94cd8b94b9110f6412fbbbc44897102b161b58cd6cc593f219c631",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "05cfb8bddf7a27f8ce6211adf845359f874bbe9369de2390b65b622d7170fdad",
         "mutant": "1f9f8b472503f455b5bc0fec7afc9839520a53ca70de2bc7504d49854574a3c2"
       }
     },
@@ -5895,9 +5895,9 @@
       },
       "excludes": "Excludes sending PUBREC before the held QoS 2 admission commits or failing to return a successful PUBREC with the original identifier after the committed store result is released.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "9fc66a3b15db3d22fb3b01c7c833b888297f5c99dbcfe9d2c998020c3cd9f56b",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "eb4aafc260f5701a3900e1e3250a8201420a898b95eb8296daaaa3b481f37b30",
         "mutant": "0817830efd90eaeec671bfc73fea088864cf22be032293dcba4a24933df28661"
       }
     },
@@ -6010,9 +6010,9 @@
       },
       "excludes": "Excludes premature PUBREC, missing same-identifier PUBREC or duplicate onward delivery on a repeated PUBLISH before PUBREL, wrong PUBCOMP, and suppressing the new payload when the completed identifier is reused.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "b0d82aa62c1c541445c0307ef9ef882cf4fd5104f63a45b65fe6aaaa76c69865",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "190c9e7e9384e16160f24287fb66d7621d49defc5d18bf3c969e98088e8c3b49",
         "mutant": "ac901e9dfdebfc9792f7a86b68514bddf49f68042a955af6f87748fbbb0800fc"
       }
     },
@@ -6290,9 +6290,9 @@
       },
       "excludes": "Excludes answering the valid fresh CONNECT with a missing CONNACK or a nonzero reason by checking the first complete response on that socket.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "d2d92b3ad44210429150ab995128222bc8ddd91c2bc8062f8db77c9c8ee1e256",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "5d0634b7b87e530869a08791099379e18c9011261d7fc1cb3efd19a9b11c0566",
         "mutant": "8bfd03e2dd9a10c32bb62024e40a5e8169f225a88273e34d6098e06f47833e26"
       }
     },
@@ -6318,9 +6318,9 @@
       },
       "excludes": "Excludes sending DISCONNECT for the pipelined malformed SUBSCRIBE before a successful CONNACK, the exact packet order observed in the mutant receipt.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "6c69182202145ce225760c80108e7dbd95f7c0c003c958592f92fc5b499136db",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "606a251b8c67ff74ba6275ecf997e161c7fa03e40fd68a8dd7692bd67dd39b3c",
         "mutant": "376568492ececa2a291c9dfc6ff6cd2ab1ebb719e05478771cdd57f97ce6e7b8"
       }
     },
@@ -6346,9 +6346,9 @@
       },
       "excludes": "Excludes sending DISCONNECT before a successful CONNACK when the initial CONNECT has a reserved flag set or carries a Will with a Will Delay Interval.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "3aadeeebb71164c1066df4680156f1b7c98d1d552f51b125076b9dd58467a15f",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "bc6080b4f2ba6d4d529bfcedc85e2df4fcafe651bc538100be14e16278cb6e3d",
         "mutant": "60ecbd626d2c1ff4188ce543143b8df2117eb50a3d1be081b354866ca3d44f6f"
       }
     },
@@ -6374,9 +6374,9 @@
       },
       "excludes": "Excludes resuming the old subscription when the same MQTT 5 ClientId connects with Clean Start 1.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "be9ed2b25b1b57d8d2d0975072fa7ceb4e3d49ecc78c2feaa765d2b7ab679e78",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "de9903758512e8c0b2618d39d617f8470fdb753b27346ed3ef0e8a2f032506c2",
         "mutant": "5a7fa6599d6684c2e936f35e4918c7d342dd283168d631f0062b5a87ea521df6"
       }
     },
@@ -6402,9 +6402,9 @@
       },
       "excludes": "Excludes discarding the subscription on connection close and thereby losing a matching offline publication before the positive Session Expiry Interval elapses.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "1736bf7bb7ab38d77d0689a94a22e420922cbc3327f8054ea8e4ff1e604b56a4",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "482eff7ec8bbc51033669128adcbb86136bb95587374cd1b313b324dbecd9ca5",
         "mutant": "f424d349f8d6f8411f6d668d862953563d5b7b16a166c89701861c564bbf18d9"
       }
     },
@@ -6429,9 +6429,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "7d89add84695f797ee0935cbd3aeb786a527fb01b66c6354df2b8c5e4bd0b4c2",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "8de1e37df7712f51ebd86b182bc1f2e3ef00341ff3d16f2b2920bfdb1b96af45",
         "mutant": "bddb6c0a43be6cc1635d38e385e98d5ae7c61e31f634c4ed0f013beabd0d88cd"
       },
       "excludes": "Excludes keeping the expired offline copy or its payload and reference charges until reconnect, or deleting the unexpired control copy with it."
@@ -6458,9 +6458,9 @@
       },
       "excludes": "Excludes treating a returning MQTT 3.1.1 client with CleanSession 0 as a fresh session and losing delivery queued under its existing subscription.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "c2814294918f290d91885f6a3d4d217599ac9ccf07f47a901b225c193f4568f7",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "a8a82e2c272dc38e0aff77512cbaac6309c0f6cf987c6d7d4221e33759270836",
         "mutant": "84940e4718eacdbcbe49478bf5344bed8a31388675c6c7f05ff7d8ccb5733943"
       }
     },
@@ -6601,9 +6601,9 @@
       },
       "excludes": "Excludes omitting the retained replay at Retain Handling 0 or losing a numbered publication sent while replacement of the identical filter is held.",
       "reviewed": {
-        "by": "mqttium-reviewer (Codex)",
-        "at": "adff9f53",
-        "witness": "15d95b913b87651abe7d0ace9f3a45108fc327310775d795f7e837ad45eaf527",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "ea85c6bbd67149e52e8b2386cb42180b43236b9ebb4f4e0bd96e47c46fd20b6a",
         "mutant": "a83924a35fb17524f4c68f626cde88a68f570b15d16934201533e1766b31a0f5"
       }
     },
@@ -6632,9 +6632,9 @@
       },
       "excludes": "Excludes omitting either retained topic and payload when the identical wildcard filter is subscribed again with Retain Handling 0 and QoS 0.",
       "reviewed": {
-        "by": "mqttium-reviewer (Codex)",
-        "at": "adff9f53",
-        "witness": "9d2aa0628bd4f6b0ff36c98c849d6cdc69b2aefe903c84627217d6634f9a4ba7",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "a67b5c75174038b8e439d76066a646b07ddbe7ce1707032964476f26b3373de1",
         "mutant": "7f1cf506eed25de8e630c86ec3cce45afdc9a6c421bbb915e72c831eac83757f"
       }
     },
@@ -6660,9 +6660,9 @@
       },
       "excludes": "Excludes starting an empty session and losing the existing subscription when an MQTT 5 client reconnects with Clean Start 0.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "d47de4b6c3dc4fa1f31949e10efdc1570c352c9c0b78fb74edb5bd42dc879f56",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "222af1539c393f7d8b0d74bdb65ede338cd0d8398b37643e30f4c825446affd2",
         "mutant": "5c85bf1d0c5982e231e161c7b499d05cd834996beedf8a2d6b0c0605dc710545"
       }
     },
@@ -6688,9 +6688,9 @@
       },
       "excludes": "Excludes refusing an unknown ClientID at Clean Start 0 or reporting a new session without preserving the subscriptions needed for queued and live delivery on resume.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "0f51bb4dc9b4eb13d1935c1bed36d8f343c28b36318a2de21f2110f9718a988c",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "f52b083f42417696df9ae695f68ef8ce996901829a1b85a9877e1870a8e1cd2d",
         "mutant": "e974da27ac74ad714f1e12cdbb65370ab90312fbad0ad8ec65a85fab6e24b7e2"
       }
     },
@@ -6715,9 +6715,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "32232004bb0795d076c8bb6dff089adeabfbf9987d6ca725a3599c3dbf6a3384",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "a36060ca4d150a6ddf4df7ae05f3f41de8f2f1b89ff4ca807d13c84ce9095db3",
         "mutant": "ee6cd08f6cf444a230a0fbb074d7ecfdc69807df24ada729178e9a763edecaaf"
       },
       "excludes": "Excludes reporting Session Present as 0 for the stored session or 1 for the unseen ClientID on successful Clean Start=0 connections."
@@ -6744,9 +6744,9 @@
       },
       "excludes": "Excludes setting Session Present on a successful Clean Start=1 CONNACK both for a fresh ClientId and when replacing a stored session.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "f43e347f0eb73a658d4d949b5295622067ccfd2bcc248db17aba33048eb51d08",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "ed539896ba145a929ddec26befafd1a75d620b5c2d278b22a7b0352d4214848c",
         "mutant": "32884bbd96b5ea16cc4d18d139ecddabda49110d352ce1f29e1ec31b1853ab16"
       }
     },
@@ -6772,9 +6772,9 @@
       },
       "excludes": "Excludes leaving the old MQTT 5 connection open after sending it DISCONNECT 0x8E on ClientId takeover.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "a8c47442418c94d9c7b4d27b1e6c3b6a0957425470ac864d97f9d26da4002db2",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "359ff1d5932988485e4b3a405305858a7e9e8ac0957b0c4991fd0dced8e5bd1c",
         "mutant": "8dc9186de18e0fac05dc837ab9e98308cf7253d02c4b3e7f15e94c3910023ac6"
       }
     },
@@ -6799,9 +6799,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "ce3e7f5dc85f18482fce225686a2cdc02222406b6c75a83c83776257bd2498df",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "65114b8a8d7eee25831d174dc216b343b9a3e8656184a5538eedabb0f9596dbf",
         "mutant": "314a6161011bcd7144f9a19fb2fba70ec8392d225898cc1f88bbba0601646561"
       },
       "excludes": "Excludes sending a pipelined PINGRESP before a successful CONNACK on a fresh or resumed connection, or replaying a queued PUBLISH before the resumed CONNACK."
@@ -6828,9 +6828,9 @@
       },
       "excludes": "Excludes dropping or mis-typing the response to a standalone SUBSCRIBE by requiring a SUBACK with the request identifier before any further client input.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "257da32b9e142a6c222718f4951faa707782f9d941a8b9d3a2e8a1aaf2c50960",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "f98926fa64ac37c962bdbb608c8aff613fcb9305d0a99d0909b6356d9baef555",
         "mutant": "dfdb3c614022369846f89b132a92799981195da1a76b477157e4619f0650578f"
       }
     },
@@ -6855,9 +6855,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "e7e396faab4bf39ef10461aefbf6b419b674d970ae681a56ace2d43c30b55d2e",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "e74b4ffaeb4f8cdad343be02864a10c6286ad17659e86d93654671cb298e0343",
         "mutant": "13344395bdbc93b89745103a04ac400b73b1e9eac091e2222b99a3ae519df660"
       },
       "excludes": "Excludes replaying only one of two wildcard matches, replaying a superseded value, or including the seeded nonmatching topic in the observed RH=0 replay."
@@ -6883,9 +6883,9 @@
         "source": "audit:certify-wave13 (80e8e6d9)"
       },
       "reviewed": {
-        "by": "independent review, wave13",
-        "at": "80e8e6d9",
-        "witness": "86948cd1ef7928d123d24f5fd4afc898ff21ef1cd46abc4203321d0559afb078",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "5ebac5d53bbe548e61a445f34500cdba1320bdeb0b9789b319cdf1c7a060a487",
         "mutant": "e9f8bec424e79d662a1b3cf4e40087b06aa2e64f992f2cb11c085db7ddabd964"
       },
       "excludes": "Excludes omitting either retained topic/payload pair on a new overlapping RH=1 wildcard subscription or replaying either pair before the live marker when that subscription is repeated."
@@ -6911,9 +6911,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "101301b58dfe06083ab52ba36a4d0de681a39ee84279811bbf6a343ed5b86182",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "4903167ec663dfde4cdc7b2c69d134acd3fb762601a06f63927991879e85962d",
         "mutant": "650b6c727c83c8a4d93c5c4e303d56dad98ee5664e83409aba993508026876d0"
       },
       "excludes": "Excludes replaying the superseded payload on the overwritten topic or omitting either latest retained value when a new wildcard subscription matches both topics."
@@ -6940,9 +6940,9 @@
       },
       "excludes": "Excludes storing a zero-byte retained publication on either a fresh topic or a previously seeded topic, even if the broker suppresses its replay.",
       "reviewed": {
-        "by": "mqttium-reviewer (Codex)",
-        "at": "c0cc5918",
-        "witness": "a65ba102ab2728568008d79f774e8d3cf243a6991349b09013e13e41cc5df9e6",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "16be80fcb4241e0279f7261ba234c0660a0747f9b166007544fdfa482b4b53aa",
         "mutant": "aa72db151717a2d5bf742dc6b1f1d57c95ebf001dcbafc9e2e4936b1e17d59bf"
       }
     },
@@ -6968,9 +6968,9 @@
       },
       "excludes": "Excludes storing a zero-byte MQTT 3.1.1 retained publication on either a fresh topic or a previously seeded topic, even if the broker suppresses its replay.",
       "reviewed": {
-        "by": "mqttium-reviewer (Codex)",
-        "at": "c0cc5918",
-        "witness": "d8163e34fdc1e713ce0525f49a9bf7a81736a316012eef2852c4d9c5be8dbc65",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "1ebc04e426cd71cd9adac8b94922f72780e98411edf072bfa9f07765cbe45198",
         "mutant": "427027f688517d7eb9c5848a5f5d1be506fd6ed98c18ca652bbe1734fe24e510"
       }
     },
@@ -7163,9 +7163,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "700352d3a4defe24fd29d67407d017673f93b6b2ffd2df2404ca0bc10899c745",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "8e4e0d73f9df447b70f3f43e9db551c4f59401c335370d3f8d61ddb243d6ea17",
         "mutant": "7bc097e6f78a18eb9cc6a0d54144d9320f6ba865124716ae492750443d11d216"
       },
       "excludes": "Excludes successfully accepting CONNECT with the Will Flag clear for each nonzero Will QoS bit pattern, 1, 2, and 3."
@@ -7192,9 +7192,9 @@
       },
       "excludes": "Excludes accepting an otherwise valid CONNECT with Will Retain set and Will Flag clear.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "b3b4093ac8954ae32821e739bc923a5f5fa043efdbe6bca0d9c6fe43540d928c",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "5475d23c371d06a14abc21b72aefd2a6c4ebe3fbb9bd049315c27863337d15ec",
         "mutant": "d8fa144ff8b38f7c86b2ecf048430b234d1955c5150ffa248c20b4f8d782c4dc"
       }
     },
@@ -7220,9 +7220,9 @@
       },
       "excludes": "Excludes forwarding a client\u2019s own matching QoS 0 publication back to it through its No Local subscription.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "fdbe3e7253f6d66e62b635cbdc04ae7435d01876a812f18c5d0c3d06f41d27a4",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "4acc8a06656bc21a874f7c10b92242799f8dcaaab53eb7ebc6cc922e03807686",
         "mutant": "9545ec28225319124e47e7de739866fafe6c473cb47850f16497c9b97e8de739"
       }
     },
@@ -7247,9 +7247,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "176891e551b3f674a46fb48cf439b974c6fcbae586bd7ab29f7f5b6aba3b954d",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "1b28596e16773c1bccf000602724cde2acb1d027f0eb3433e93b3c08d6c5cfcc",
         "mutant": "129f470e8b3ade266eb42205e0f728c2d5ec47928abbc1ce8e3931a5fde8f4ae"
       },
       "excludes": "Excludes acknowledging a QoS 1 PUBLISH whose Response Topic contains 0xFF, U+0000, or the encoded surrogate U+D800."
@@ -7275,9 +7275,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "6ece31ae6576af49e34cd81b5219ae4357eb4547122a6fb26b2a92693d84c331",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "461f26941010d5ae17b69f6e94570091448ad0617e27ab731808688ea2973d3f",
         "mutant": "4950bea71f91f40cc6fb4cf5baaad3996c14217019108629c73486e4026a3a02"
       },
       "excludes": "Excludes acknowledging a QoS 1 PUBLISH whose Response Topic contains # or +, either as a whole level or embedded in a level."
@@ -7303,9 +7303,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "1c87aaa88c0d0f06f661350ffe829ed386f5fbd8ca1f3fb23dbc7cfc06cc8ffd",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "38639963100f5b29911f6df76adb77b9ceef6f8789163bf7ee72d30483ed1e6c",
         "mutant": "79def9ecc06953d5652551e63983142adaf2b38c215afa3d80f328f0e88e7a13"
       },
       "excludes": "Excludes acknowledging a QoS 1 PUBLISH whose Content Type contains 0xFF, U+0000, or the encoded surrogate U+D800."
@@ -7331,9 +7331,9 @@
         "source": "audit:certify-wave20 (af27be70)"
       },
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "4c30f1d9e3033f999052df7824f64897740a922c5bebb91c36bb431d897b8beb",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "afad8cb546160111f8a8ef72571156aed0598c38d13bd2fe597d2beaf9e24a8f",
         "mutant": "d6ce2a57a72d8d27116da89b68f42b4bbb658643f9a17dd59f89f460852e09b4"
       },
       "excludes": "Excludes sending the expected DISCONNECT for a malformed header, malformed body or protocol error and leaving the connection open past the deadline measured from the offending write."
@@ -7366,9 +7366,9 @@
       },
       "excludes": "Excludes sending DISCONNECT 0x82 for invalid subscription options and leaving the connection open until Keep Alive expires.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "3957f60f6257f89b50f5d3c0a3a7bf731f3b354dd4a8cdde377603d523fe0240",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "d7169462cdc57d9a34a7a5b7d79ab76aa8b14fa756372c1e3c0d3fb1be067db9",
         "mutant": "b4aa9d29337a021487f9b9252e13034e109a7ee499530c468febcf81ba3d516e"
       }
     },
@@ -7394,9 +7394,9 @@
       },
       "excludes": "Excludes including Session Expiry Interval in the broker\u2019s DISCONNECT for malformed SUBSCRIBE options.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "55aef21b642fd2f4e63a1253254cbffc8c66cc03323e926776a707aee9a0e293",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "cc30f5396797053e4e18cc3ea903c9e6e02759186b7cbea04902307901547bbd",
         "mutant": "1ef2ec6366766b4d652fcd3eb72119295ba60f1fe36e7dc60a6e6627f2cf09b2"
       }
     },
@@ -7422,9 +7422,9 @@
       },
       "excludes": "Excludes losing or reversing either of two MQTT 5 QoS 0 PUBLISH packets sent in a single TCP write.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "50411057b8b8147ba43df387f5d6e63c9f77415147feb6d1c665f61e04b4e1f2",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "6dc808b47a05a800f578a41777e4872789e27656191e55b7fd9adb01bddb9b12",
         "mutant": "c42dc9f0716e6726834d494b2633d1cc4b2c12233af4f414d2dcad473bc9e8dc"
       }
     },
@@ -7450,9 +7450,9 @@
       },
       "excludes": "Excludes conflating the queued deliveries of two persistent ClientIDs sharing a seven-byte prefix or reporting a session for a previously unseen third ID with that prefix.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "0e85f79b12caddfb27bc25914d60cc3a59da75d68246ff33a387c0caea77c7bf",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "9cc7177360e407d9591cc217bdf562442d0da748807a012aa505a3986d9a3c13",
         "mutant": "accc683fffa9838801ed51fffad67a0f7f3e31500a2a7effce2287d5a2bc8761"
       }
     },
@@ -7477,9 +7477,9 @@
         "source": "audit:certify-wave20 (af27be70)"
       },
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "d18617124a7261d04986a74de1324d766423a41069318bab87c9959f7abde7a4",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "802d90848e812f22465803af717759c7fe963b70a70d002d4c29fa5147286060",
         "mutant": "80cf9b688e932f7a5150858130764a674d0d5ff4e2b4f202fa855e7629b857ca"
       },
       "excludes": "Excludes retaining the offline session, its matching subscription or its queued delivery until another publication or reconnect triggers cleanup, for both one-second and two-second expiry intervals."
@@ -7505,9 +7505,9 @@
         "source": "audit:certify-wave21 (f9cd32a4)"
       },
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "c9e6acf47a64f41467974dc9b5e8a93d6f9a548d657c7ee74dd25047665ff7a9",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "a7bad6e3b707aa8d877f65ed1e0b5d603d8b9a6598a572c1f723dc4d7c49682b",
         "mutant": "48dd35d92058c5508efe0ed7f11f7165afd0c754876397f22b5f6cb4ab888f09"
       },
       "excludes": "Excludes exceeding Receive Maximum 1 in either mixed-QoS order, sending a third PUBLISH while both slots at maximum 2 are occupied, or sending two replacements after PUBREC 0x80 or 0x97 while the QoS 1 delivery remains unanswered."
@@ -7533,9 +7533,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "c8fc7271266b17da603efe34920be5853031323b25c62d6cb728aa0196002f98",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "4d87db86fef6c4d62ddb1bcf821f96dbe3a483b39cce6449be6fe1af4b552668",
         "mutant": "1d4973665d4368e0ac4fbef8dbb20d3f2860d557d4d008052a12006186192c03"
       },
       "excludes": "Excludes releasing a QoS 2 slot on successful PUBREC before PUBCOMP at maxima 1 and 2, or releasing both occupied slots on one PUBCOMP."
@@ -7561,9 +7561,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "16a5575e719330d306ce8cc77d7ed393ec8f071de6fbfe7fc5cc88ffc9b9d2aa",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "31a41ecdc7d0c731d343adff82c6bdeface3f7fa46a3a23f5a097644f472f31a",
         "mutant": "965a0c605200c614705d542319673e25554ab7176a7c93107da1c89779754385"
       },
       "excludes": "Excludes an initial send quota of zero or above the advertised Receive Maximum for maxima 1 and 2, with mixed QoS demand exceeding each limit."
@@ -7590,9 +7590,9 @@
       },
       "excludes": "Excludes replaying an unacknowledged QoS 1 PUBLISH with DUP clear when the MQTT 5 session resumes.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "fb83e3f887ffec7ea4fac0759b1f31515eb9db2578e5953b551242e6216867d9",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "e3267dc9f473eeec6c2bf8185811787d23a3dc6e55eaf233239c0d81c1f03d74",
         "mutant": "fe469734a6de115f101ad6f40ab56c8fe71f9429fac97044989b0b4b689eb2ae"
       }
     },
@@ -7624,9 +7624,9 @@
       },
       "excludes": "Excludes leaving the connection open after a CONNACK 0x83 refusing a Will Delay Interval, written or suppressed by Maximum Packet Size 4.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "9cf67d463e2511eb2ea4e51a5dfd441e776d824736ca8b3113f173d008e7030c",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "eb1445857e566513e0e8451d8377f2891dc81ac03a26d8e6095623590a5e1cc9",
         "mutant": "2e10435480433c015eea00a26805958abe70528c823723eb91653bc055ae296f"
       }
     },
@@ -7652,9 +7652,9 @@
       },
       "excludes": "Excludes leaving the connection open after the Will-table refusal when CONNACK 0x80 is sent or when Maximum Packet Size 4 suppresses it.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "87900e5a05fff80015cb3ec56f7949ecf1db6ed5ff92bc6f7f96fffd91719274",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "96d8d1df14906a2fa1d7fbebf7e4b11970e4fa7aabb41bfd028a24f80e578230",
         "mutant": "fc95302e7db015c1aea635504f165ddf6888c1fdd33089757ab55bb28752397e"
       }
     },
@@ -7709,9 +7709,9 @@
       },
       "excludes": "A broker that sends a PINGRESP after its DISCONNECT for malformed subscription options would fail this.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "4621dc84924fcd6c1560e74098be49fdcd43c9fa577d982e15c47fb982d1f90b",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "4004b68b2d44024998ae8aecec367de9dc246ea046ee129949188cca54aa314f",
         "mutant": "7bd60f394cac3c368824a47f9664fb971f4a5762bf46c8143bb9449c34defcef"
       }
     },
@@ -7737,9 +7737,9 @@
       },
       "excludes": "Excludes assigning identifier zero to the outstanding QoS 1 and QoS 2 publications exercised on the wire.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "6d2b2c244f88505cf6094d28107bb3e0c9f78ea2a5c8dcd4215d756254a4ea18",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "c9f0b727712f810dd21c4f44fb5e454e0e2a970b388ca6b799cd2c882012a191",
         "mutant": "efdce9d873fd94b6b87ae6faa941dee51a85f6a1438f84153666d4e82452126a"
       }
     },
@@ -7765,9 +7765,9 @@
       },
       "excludes": "Excludes reusing an outstanding identifier on the tested connection, including for two distinct consecutive QoS 1 deliveries before either PUBACK.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "b37caced0187cc6f76066c4dbcb74aa9041b8aae3ea4f68fe7c1534d8584ac06",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "157f63b9c857881482d119b3ff042c466b2152f12dcfe5a5ae296994d32a99aa",
         "mutant": "766b1bf1876388cde990f8045234721d4ea5ba69366357311320ca98a8588da1"
       }
     },
@@ -7792,9 +7792,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "ba4c3dfde91c4f9040d4309facded7952e3fee3ee891ac8435c4420f89a796f7",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "57323e68a3dc62a49e43351f6855023b7e74c802b22c1124e111fa12cfca91c9",
         "mutant": "1a72be1507c2ca1fb4a096006305b94d156dc9d0d580b4d5ca57a022c1b6aad2"
       },
       "excludes": "Excludes sending identifier zero on any of four concurrently outstanding QoS 1 and QoS 2 deliveries to a persistent 3.1.1 session."
@@ -7820,9 +7820,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "56635b550236605b0b188936f0791a9ad7f9bf09b9a4e500cafc8226642b65b1",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "55583990f44dedabc69424cf61e1abfee13bdcaf593b59ffbfc428aafd576685",
         "mutant": "8fec7662652d6f65bf371fd4f69eb1b238a76211fe7258ca4ad77c23541f020c"
       },
       "excludes": "Excludes sharing an outstanding identifier, sending a fresh QoS 1 payload at the wrong QoS or with DUP set, or replaying an unanswered payload with changed QoS, changed identifier or DUP clear."
@@ -7849,9 +7849,9 @@
       },
       "excludes": "Excludes deleting a held wildcard for a nonidentical literal or vice versa, and continuing to route after an exact removal of either filter.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "c868915b2fb081fd78c3b98b4c3f74ba862afbb6375e8d625347ee9a1dea953d",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "bd87e18aeeb32250756412f08cde36fd7053a7aa10cd61ecfb944d87a145d012",
         "mutant": "a6b183ba3cfd0eee2fd2adc9dcd9a4652b1e8fcaa59c10324defa67367daa419"
       }
     },
@@ -7877,9 +7877,9 @@
       },
       "excludes": "Excludes treating a literal and a wildcard as interchangeable on UNSUBSCRIBE in either direction, or continuing to route after an exact removal.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "8b58119ba6a4d11654aa9f77da00157da55b279099a2698209a4db5e6506ca50",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "65d70bb22e5a1cd430f036c9bb4ff63399ea96aa806318cd8eb1055294ad17f8",
         "mutant": "f2c50f22ea50bd50cf648051a9b8cc74cbc44f0e1c78f1ed6744e309413a8f37"
       }
     },
@@ -7905,9 +7905,9 @@
       },
       "excludes": "A broker that forwards $d/t through # or +/t ahead of the ordinary marker would fail this.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "13e23986bc9baef3ac3ce7162151a72fd03a16b86c91263c64ec2a21e8ace394",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "720d32bfd49f58c23fee9ab929403c08bc440b46927d25631f56baebcb8ca0cd",
         "mutant": "364f6f6ec419b81f4c0b3d9822b0e96f62ed339989e5186c8038b9978a5ffa58"
       }
     },
@@ -7933,9 +7933,9 @@
       },
       "excludes": "A broker that forwards $d/t to the level-4 wildcard subscriber ahead of the ordinary marker would fail this.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "e96785d038f8543ba00f17589d251696f8613954735fa547cdd19fdb32d72225",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "28f96b55ffb1820686a4ab9262878f33904c4b46ceda8ecd773b6bf21eddab2a",
         "mutant": "fbf028eb3f6da06201a1de5daa0647a19cc5c8db5165d99c2d7564f89e2064bb"
       }
     },
@@ -7961,9 +7961,9 @@
       },
       "excludes": "Excludes forwarding at the higher QoS when publication QoS and granted QoS differ, whichever is lower.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "d138ec366e5a06ffe11b8711d57d6c257bd9dc5c02a9b31bc3e1e01e88288acb",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "a5f338a67614863c788fcb813b90a05754cc708a8d30bea2ed0c998d4f3a3240",
         "mutant": "08bb3e10e8230837bf36f585898ca87305509996df4a21ac5f428b3eee1c248a"
       }
     },
@@ -7989,9 +7989,9 @@
       },
       "excludes": "Excludes forwarding to the 3.1.1 subscriber at the higher QoS when publication QoS and granted QoS differ, whichever is lower.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "13fd74632c94111e440d77d89185c0300de01f5574964b3e9570fd1a40041181",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "fc3fb39b57ef1f0b7391c9f04a2b792953100d23dd36610599fb22e147ce91c3",
         "mutant": "4331d3106931f8ad5a2a4be043eb38d018e9896ee347ad8f304d3b4b43e7ec6c"
       }
     },
@@ -8022,9 +8022,9 @@
         "note": "Mosquitto 2.1.4 sends one copy per matching subscription, QoS 0 for q/t first then QoS 1 for q/+, which MQTT 5.0 3.3.4 allows (further copies MAY be sent); the witness reads the first copy only, so it encodes this broker's single delivery at the maximum QoS."
       },
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "9909b36cc09ae71ec14eb9f8bc0d95e4931d583662beb4bd78ba8f4d4e7d82d2",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "9e77132e0125520e15a401d7b28b3e1445b12147fa712d0ab84df03f6494d418",
         "mutant": "5303f55461be17ed0ac71c0c64e2edafc83e440c960afa5bf23a2c624bdb4030"
       },
       "excludes": "Excludes delivering a QoS 2 publication only at the lower of two overlapping grants when the higher grant is 1 or 2, in either filter order."
@@ -8056,9 +8056,9 @@
         "note": "As MQTT 5.0 MQTT-3.3.4-2: Mosquitto 2.1.4 sends a QoS 0 copy then a QoS 1 copy (allowed, 3.1.1 section 3.3.5); the witness's first-copy reading encodes this broker's single delivery."
       },
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "5abfa221c3e18404e78204c1848937dd497de38832426fe7cb87178132493b5b",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "99d041ea65d335dd28a2bc3635bcb06d7e8ce883997f25354faf9fd1b7edfe81",
         "mutant": "1d2282a6895d5ece18ec9dd5bff903a3be4b570b967e5167b16f241708a30cd9"
       },
       "excludes": "Excludes delivering a QoS 2 publication to the 3.1.1 subscriber only at the lower overlapping grant, in either filter order."
@@ -8084,9 +8084,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "2e8b370580799a476785069c33dab907a4c5fe1049e612046317543ac63cfed6",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "8f978ebe49d2ca740cd071bac097e1f73185fb70f6af6cb0df77e6cc5230e776",
         "mutant": "f571f57657b467a655015c73097a9b4f6f6a31211ac41da6e41fdd8a02dd603a"
       },
       "excludes": "Excludes reporting a successful SUBACK code different from the observed delivery grant at QoS 0, 1 or 2, or reporting success for the refused filter."
@@ -8113,9 +8113,9 @@
       },
       "excludes": "Excludes reporting the expected Session Present bits while losing the queued delivery on Clean Start 0 or preserving the old route or debt on Clean Start 1.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "7254393128c598c77d9234a0e4d776f6d9f3eab68e5dfb2024168916b0f43a91",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "758d89b35029c0d0cf097d6ac84c3dffb65ba774b9f7850b39baa7457e71adca",
         "mutant": "04446084065f44f2b2ae1bb48067ebab4c36f6087a1db13a6ce6368dba5584d9"
       }
     },
@@ -8140,9 +8140,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "856c5deccf2443ac4a6e94f0e83f5ff6221de1e2e911a66a6e0d696fbfeb6ee6",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "1191c0a38cac69dfb420aa74e161e08e02c1836a8b26c4cc0ac5340bc2bae51a",
         "mutant": "d47c3ec7c14454417e93f28ccecd5d828d812a59e086f8545d46177328e1abe5"
       },
       "excludes": "Excludes suppressing a new QoS 1 payload that reuses an acknowledged identifier, whether its DUP flag is clear or set."
@@ -8169,9 +8169,9 @@
       },
       "excludes": "Excludes suppressing a new QoS 2 PUBLISH as a duplicate when it reuses the identifier of an exchange completed with PUBCOMP.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "8a9505d739f6e3a0df511ebbc246a86994c8b870fc14548575edbdc3d8c87ac2",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "d8074b8947fbedb890ea25c98d48c9bc4574700b3ae33d6441484cc905228336",
         "mutant": "a5244c363d9d0bdc34c2677c58efc8be4b7450a039849e7d0b4678d58f63775c"
       }
     },
@@ -8196,9 +8196,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "5d7d324c99e0fa0f480e3db05df0dff267d7f9d366d20c6a35da9fc44a1c6b52",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "d4fc5fb802b099416fcaa319c278f5bec7b0044eabb00960b99bb7556527efa3",
         "mutant": "90d84cf3928ce96f91c409ce8139a53a31b7b305c5ea2bde7ebe16bce537022a"
       },
       "excludes": "Excludes withholding the matching PUBREC from either of two repeats before PUBREL or delivering the repeated publication more than once to the onward subscriber."
@@ -8253,10 +8253,10 @@
       },
       "excludes": "Excludes delivering through the old QoS 1 subscription instead of, or alongside, its identical-filter QoS 0 replacement.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "d5614f09364fb813235561ab58fc68d3cb0923d40279d98bff12eaf5e58e0566",
-        "mutant": "4e427c19ee202182e14eb29fd269005dfce42e8d2d2670d6ed3a101ef219f39a"
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "a54392b295895998f3ea0e8b2fd8c36f36abcaec273bc83578a3d6543e0355c7",
+        "mutant": "2a4c326eb700d3035c827a7c59ab3aae1191f7b4edbf329fd81b9c5183bd74f2"
       }
     },
     {
@@ -8281,9 +8281,9 @@
       },
       "excludes": "A broker that omits an accepted QoS 1 publication from the matching disconnected session so it is missing on resume would fail this.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "37d2d8b3a03a7ea5c09eeb16ab357a7d80fbbdaf666a2933ced615a05c92c23b",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "fa29d04500d1a3c96848b882e417f5631b324384550f3b571abbbfe3526d915a",
         "mutant": "6d102a919c3f829f7024afc8055666594d0d9b40e2caacdd1cf9f4f4a62d47ca"
       }
     },
@@ -8308,9 +8308,9 @@
         "source": "audit:certify-wave20 (af27be70)"
       },
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "0072469c0ec662bae10c1312f67bfc781630c9c273f45707d58ed0e17a50887f",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "918489a82c727f695d4333b99cc0ce84959e48553a53700f603bfb9c327993f7",
         "mutant": "a7bb5b0563390afd6dd72a3be1df70b4bac954efcff529beb2316a746846e5db"
       },
       "excludes": "Excludes sending another QoS 1 or QoS 2 PUBLISH while the sole slot is occupied, including a second QoS 2 PUBLISH queued directly behind an unanswered QoS 2 delivery."
@@ -8337,9 +8337,9 @@
       },
       "excludes": "A broker that clears DUP when replaying the original unacknowledged QoS 1 identifier on session resume would fail this.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "9a811255e4374e83663cae0bf121d71a25e719e3711f6b199f8386d4ce994d94",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "66460d79b5f35f8519faf00a61d3fe4c8170758d7f958ed533a5ccb190d8dacd",
         "mutant": "4bdd75bb3eb2f7538385a572971bb2a9be03d8fbc51cfd17030a8f16ca0d18ff"
       }
     },
@@ -8368,9 +8368,9 @@
       },
       "excludes": "Excludes PUBACK before the held ownership commit and excludes dropping the new publication or failing to acknowledge its reused identifier with either DUP setting.",
       "reviewed": {
-        "by": "independent review, wave6",
-        "at": "69af8828",
-        "witness": "d5d24797a12bb8d287c3e855f099c2c92459072f43f104c0a137b905bb5b587e",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "f2890ecdc49d8048a9ba6b78c1d18686b1941d5ef8dc17c55b14d3fda7da50c7",
         "mutant": "99a2e07bb59f28803b1c05033dcf632379af6a3f6cb052ad33408f39cb356dbb"
       }
     },
@@ -8396,9 +8396,9 @@
       },
       "excludes": "A broker that answers the valid level-4 SUBSCRIBE with an UNSUBACK would fail this.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "7db42de7bda3acd1f073f674b4bf6ce8a0b0769ff11445767c017051c5507fe6",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "28cda6e2d697a906deb2956e3ca646bc05facd78a5112ba9e6240c5b9049b9a1",
         "mutant": "1b2c56d3659ffe2c842fa1e7edcba9f820d50e225712bfd1d45c710e77c26764"
       }
     },
@@ -8424,9 +8424,9 @@
       },
       "excludes": "A broker that answers the unmatched UNSUBSCRIBE with a SUBACK or an UNSUBACK carrying another identifier would fail this.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "7ad93b31145d9d982064b40089008f365382cfc2571495c96ca3c7b04964b5e9",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "20bc4b1778c2e36ea8ab514182e983c6f7b0f865aa54f5c343ad5504670aba00",
         "mutant": "dc98a8511f7cb07db394e9834647d2dffac2ad0aee1b10811dd13fa6f7789e5d"
       }
     },
@@ -8452,9 +8452,9 @@
       },
       "excludes": "A broker that accepts and acknowledges either a/+ or a/# as the Topic Name of the level-4 PUBLISH would fail this.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "96e41a253f67ed49b27c690473d1ae101c0717375662a61d2daa197bc93e2000",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "5914e2086f8197c40919305ff739e670be776baa23285763cfe7fd08fdc974bf",
         "mutant": "4e0af7c22f63e8f34129b5c664ff5b50d949364c1c888d90c3e3e326563235c9"
       }
     },
@@ -8480,9 +8480,9 @@
       },
       "excludes": "Excludes acknowledging a 3.1.1 publication while omitting its stored copy from either of two matching offline sessions, or failing to deliver either copy on resume.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "a256fabd669d52fd10460fe3f35e350ec30071201f516095a943ea0e3dc7fa82",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "5f90c89697ca75782abdb3a8ad5e183c615124d268c88abfa51ff89cec30c3f4",
         "mutant": "77bfb87294c8d236ba9ee1cdfcfaa86868c9f0fbf43f15d12ef4622553c59bd6"
       }
     },
@@ -8787,9 +8787,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "392ef3fda7fc7093b89b02d9534c88664a14cbb1b2cec3c1d573f100fcda7f0c",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "2f7929f70f1dd30100cd30b7be555ceaf60f8b5f7470372b5a32b94e15a351fe",
         "mutant": "4c5c72ccf66f8d684797acd1cde264cb42f5f186f7f6946e62e6a347abfaf8d0"
       },
       "excludes": "Excludes forwarding either the 10-second or 600-second publication with an expiry outside the remaining range calculated from its own interval and measured wait."
@@ -8815,9 +8815,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "09a366302679709974e1a5bf4cf9aa6614ac294d14f40b37bba15d22a3826970",
+        "by": "independent review, assembled repairs",
+        "at": "9f9e46e1f",
+        "witness": "fb965bf8bdc91cdd85c1212e453ba805f8c7842c554bcefc7f6cd3f32db9b0dc",
         "mutant": "abfbd026c9b28e2ad7f38335c0e223bfcdd27ac49ab14cdd4b6c2c4abdb8b049"
       },
       "excludes": "Excludes retiring the resumed QoS 1 delivery on a wrong-identifier PUBACK or retaining it after the matching PUBACK."
