@@ -4587,9 +4587,9 @@ impl Owner {
                 emission,
                 held_for,
             } => {
-                let (target, delivery_id) = {
+                let (target, place) = {
                     let d = self.pubsub.deliveries.get(slot).ok_or(stale)?;
-                    (d.target, d.id)
+                    (d.target, d.cursor())
                 };
                 if let Some(connection) = held_for {
                     self.pubsub.deliveries.mutate(slot, |d| {
@@ -4608,9 +4608,7 @@ impl Owner {
                         d.frame = emission;
                     });
                 }
-                self.pubsub
-                    .connections
-                    .invalidate_reads_for(target, delivery_id);
+                self.pubsub.connections.invalidate_reads_for(target, place);
             }
             Change::Settings { index, value } => {
                 match index {
@@ -4886,9 +4884,9 @@ impl Owner {
                 if self.pubsub.deliveries.get(slot).is_none() {
                     return Err(stale);
                 }
-                let (target, delivery_id, finished_pi) = {
+                let (target, place, finished_pi) = {
                     let row = self.pubsub.deliveries.row(slot);
-                    (row.target, row.id, row.claim.map(|c| c.packet_id))
+                    (row.target, row.cursor(), row.claim.map(|c| c.packet_id))
                 };
                 let claim_result = self.pubsub.deliveries.row(slot).claim_result.clone();
                 if let Some(known) = claim_result
@@ -4899,9 +4897,7 @@ impl Owner {
                 self.remember_finished(finished)?;
                 self.pubsub.deliveries.remove(slot);
                 self.last_finished_delivery = Some((target, finished_pi));
-                self.pubsub
-                    .connections
-                    .invalidate_reads_for(target, delivery_id);
+                self.pubsub.connections.invalidate_reads_for(target, place);
                 if self.session_provably_idle_work(target) {
                     self.last_step_may_unblock_work = false;
                 } else {

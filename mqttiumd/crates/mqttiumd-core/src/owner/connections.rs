@@ -2,7 +2,7 @@
 //! active work-page read, and sparse pagination watermarks.
 use crate::contract::capacity::{AllocationFailed, BoundedVec};
 use crate::contract::flat_map::{ScopedSeqMap, SegmentedMap};
-use crate::contract::ids::{ConnectionGeneration, DeliveryId, EffectId, PublicationId, SessionId};
+use crate::contract::ids::{ConnectionGeneration, EffectId, PublicationId, SessionId};
 use crate::contract::pubsub::{WorkCursor, WorkItem};
 use crate::contract::step::CoreFault;
 use alloc::vec::Vec;
@@ -95,6 +95,16 @@ pub(super) struct Read {
     pub(super) session: SessionId,
     pub(super) after: Option<WorkCursor>,
     pub(super) invalidated: bool,
+}
+
+/// Whether a read that begins after `after` may bring back the row that
+/// finished at `done`. The place of a claim made with its admission can be
+/// below its exact one, and a page can end on the exact one of another: the
+/// place alone does not tell that the row is before the read. Such claims
+/// commit in the order of their identities, and every other row has its
+/// exact place: before by both, it is before.
+fn read_may_hold(done: WorkCursor, after: Option<WorkCursor>) -> bool {
+    after.is_none_or(|after| done >= after || done.delivery >= after.delivery)
 }
 
 /// Per-connection outgoing delivery settings and catch-up flags.
@@ -515,21 +525,19 @@ impl Connections {
         self.invalidate_reads_matching(session, None);
     }
 
-    pub(super) fn invalidate_reads_for(&mut self, session: SessionId, finished_id: DeliveryId) {
-        self.invalidate_reads_matching(session, Some(finished_id));
+    pub(super) fn invalidate_reads_for(&mut self, session: SessionId, finished: WorkCursor) {
+        self.invalidate_reads_matching(session, Some(finished));
     }
 
-    fn invalidate_reads_matching(&mut self, session: SessionId, finished_id: Option<DeliveryId>) {
+    fn invalidate_reads_matching(&mut self, session: SessionId, finished: Option<WorkCursor>) {
         if self.loading_by_gen.is_empty() {
             return;
         }
         let mut invalidated_gens = alloc::vec::Vec::new();
         for (&generation, read) in self.loading_by_gen.iter_mut() {
-            let may_contain = match (finished_id, read.after) {
-                (Some(done), Some(cursor)) => done >= cursor.delivery,
-                _ => true,
-            };
-            if read.session == session && may_contain {
+            if read.session == session
+                && finished.is_none_or(|done| read_may_hold(done, read.after))
+            {
                 read.invalidated = true;
                 invalidated_gens.push(generation);
             }
