@@ -42,6 +42,13 @@ Rust is written by hand, not proved. The model's deadlines, history and
 transport are not proved here; neither is the owner that calls the
 function, nor any property of a sequence of steps.
 
+When `Submit`, `DeliverResult` or `Timeout` changes in `M1a.tla`, nothing
+here fails: compare the new action with `model_submit`,
+`model_deliver_result` or `model_timeout` in `src/lib.rs`, which are its
+transcription. Likewise, in the neighbouring proof `lease-lighten`, a new
+branch of `LeaseTable::lighten` that its harness cannot reach is not
+reported.
+
 Each of the 19 mutants in `proof.toml` changes one arm (or the order of two
 arms) of the function in a copy of the sources, and must make the checks it
 names fail.

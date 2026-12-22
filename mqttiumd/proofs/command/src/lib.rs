@@ -85,7 +85,9 @@ mod harnesses {
     // oracle:end
 
     /// The arm of the production `match` that decides a cell. The ledger is
-    /// written over the inputs, independently of the verdicts.
+    /// written over the inputs, independently of the verdicts. `arm` names
+    /// every class of store result, so a new one does not compile until it
+    /// is given its arm; it then belongs in `EVENTS` and `ORACLE` too.
     #[derive(Clone, Copy)]
     enum Arm {
         B01PreparedSubmit,
@@ -127,9 +129,13 @@ mod harnesses {
             StoreResult(OutcomeClass::Retired) if open => B09dOpenRetired,
             ResultTimeout if open => B10OpenTimeout,
             StoreResult(OutcomeClass::RejectedCertain) if committed => B11aCommittedContradiction,
-            StoreResult(_) if committed => B11bCommittedLate,
+            StoreResult(
+                OutcomeClass::Committed | OutcomeClass::Unknown | OutcomeClass::Retired,
+            ) if committed => B11bCommittedLate,
             StoreResult(OutcomeClass::Committed) => B12aRejectedContradiction,
-            StoreResult(_) => B12bRejectedLate,
+            StoreResult(
+                OutcomeClass::RejectedCertain | OutcomeClass::Unknown | OutcomeClass::Retired,
+            ) => B12bRejectedLate,
             ResultTimeout => B13TerminalTimeout,
         }
     }
