@@ -1178,7 +1178,9 @@ impl Acceptor {
                                         break;
                                     }
                                 }
-                                thread::sleep(ACCEPT_PAUSE);
+                                if !cancel.load(Ordering::Relaxed) {
+                                    thread::sleep(ACCEPT_PAUSE);
+                                }
                                 continue;
                             }
                             None => Err(AcceptFailure::Ended),
@@ -2793,6 +2795,9 @@ pub(super) fn run_inner_with(
             }
             Ok(())
         })();
+        // A run that ends on a failure stops its acceptors too: one in its
+        // pause reads the flag.
+        cancel.store(true, Ordering::Relaxed);
         for acceptor in acceptors {
             acceptor.stop();
         }
