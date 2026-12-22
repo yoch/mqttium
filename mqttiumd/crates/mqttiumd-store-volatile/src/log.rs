@@ -2873,9 +2873,10 @@ impl LogStore {
     ///
     /// The error is the answer to a page of a purge or of an expiry sweep,
     /// or to a clock checkpoint: `Unavailable`, sent again later, when the
-    /// frame was refused at the cap or cut off the log again; `Io` when the
-    /// cut failed, the frame being then perhaps in the file, and for a
-    /// stall, a repair or a directory sync owed.
+    /// frame was refused at the cap, or found no room and was cut off the
+    /// log again; `Io` when the cut failed, the frame being then perhaps in
+    /// the file, when the medium failed otherwise, and for a stall, a repair
+    /// or a directory sync owed.
     fn flush_prepared_frame(&mut self) -> Result<u64, ReadError> {
         self.cap_refused = false;
         if self.durability == Durability::Failing
@@ -2953,12 +2954,13 @@ impl LogStore {
                 self.wal_len = needed_end;
                 Ok(prev_len)
             }
-            Err(_) => {
+            Err(error) => {
                 self.rollback_wal_to(prev_len);
-                Err(if self.cut_pending {
-                    ReadError::Io
-                } else {
+                let no_room = error.kind() == std::io::ErrorKind::StorageFull;
+                Err(if no_room && !self.cut_pending {
                     ReadError::Unavailable
+                } else {
+                    ReadError::Io
                 })
             }
         }

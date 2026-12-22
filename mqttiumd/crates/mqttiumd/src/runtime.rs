@@ -161,7 +161,7 @@ pub(crate) const READ_DEFER_GRACE: Duration = Duration::from_secs(5);
 pub(crate) const CLOSE_FLUSH_FALLBACK: Duration = Duration::from_secs(2);
 /// How long a maintenance request the store deferred (a `log` store at the
 /// cap of its second segment while the checkpoint image is written, or a
-/// medium that refused the write) waits before it is sent again.
+/// medium with no room) waits before it is sent again.
 pub(crate) const MAINTENANCE_DEFERRED: Duration = Duration::from_millis(100);
 /// How long the owner waits for the answer to a session open before its
 /// one prompt resolution (ADR 0071): a third of [`CONNECT_DEADLINE`], so a

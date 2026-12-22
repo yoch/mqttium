@@ -190,7 +190,7 @@ pub(super) fn validate_by_scan(conn: &Connection, target: Option<SessionId>) -> 
 
 fn guard_failure(error: Abort<RejectReason>) -> Fault {
     match error {
-        Abort::Read(error) => Fault::Read(error),
+        Abort::Read(fault) => fault,
         Abort::Fault | Abort::Refused(_) => Fault::Corrupt,
     }
 }
@@ -492,7 +492,7 @@ pub(super) fn sweep(
                         i64::from(item.delivery.index),
                     )
                     .map_err(|error| match error {
-                        Abort::Read(error) => Fault::Read(error),
+                        Abort::Read(fault) => fault,
                         Abort::Fault | Abort::Refused(_) => Fault::Corrupt,
                     })?;
                 }

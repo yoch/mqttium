@@ -1042,37 +1042,38 @@ A first start interrupted while that directory is built leaves
 `<db>.mqttiumd-tmp.<pid>.<seq>.new` beside the database. No start uses or
 removes it, and none needs it; remove it at leisure.
 
-While the second segment is at its cap and the checkpoint image is still
-being written, or is retried after a failure, the broker's own maintenance
-writes (the session-clock checkpoint, a message-expiry page) are not
-failed: they are sent again every 100 ms until the image is written. A
+The broker's own maintenance writes are sent again when the store refuses
+them for a cause that can pass by itself, and only then: the pages of the
+purge of a policy reload (the queued messages the new access rules revoke)
+every 50 ms, the message-expiry pages and the session-clock checkpoint
+every 100 ms, until the store accepts them. Those causes are:
+
+- in `--storage-mode log`, the second segment at its cap while the
+  checkpoint image is still being written, or is retried after a failure
+  (which has its own records, above);
+- in `--storage-mode log`, a full disk, when the part of the record already
+  written was cut off the log again;
+- in `--storage-mode durable`, a full disk, whether a statement or the
+  commit meets it;
+- in `--storage-mode durable`, a database another program holds locked when
+  the transaction begins;
+- for the session-clock checkpoint in `--storage-mode durable`, also a
+  commit whose outcome is not known: it names the clock it expects, and one
+  already written is answered with the clock held.
+
+Anything else stops the broker with its error: a read or a write the
+medium fails otherwise, a file that became read-only, stored rows that do
+not decode, a page whose commit has an unknown outcome, and in
+`--storage-mode log` a record that could not be cut off again, a promotion
+that failed, a directory sync owed or a stall.
+
+While the purge of a reload waits, the new rules stay in force: a CONNECT
+the reload holds stays held up to its deadline, and
+`policy_reload_deferred` is recorded once per stall, not at each attempt;
+`policy_reload_completed` follows once the purge has ended by itself. A
 clock checkpoint deferred long enough is reported late
-(`session_clock_degraded`), as any late one. They are sent again in the
-same way when their record could not be appended, on a full disk for
-instance, and was cut off the log again. When that cut fails too, the
-record may still be in the file: the broker stops with its error. A
-promotion that failed, a directory sync owed or a stall is not waited for
-either.
-
-The purge of a policy reload (the queued messages the new access rules
-revoke) waits in the same way, in every storage mode: a page the store
-refuses with nothing written is sent again every 50 ms until it is
-accepted. That is one of the two refusals above here; in `--storage-mode
-durable`, a transaction that cannot begin, a statement the medium
-refuses, or a commit that finds no room. The new rules stay in force
-meanwhile: no revoked message is sent, and a CONNECT the reload holds
-stays held up to its deadline. `policy_reload_deferred` is recorded once
-per stall, not at each attempt, and `policy_reload_completed` once the
-purge has ended by itself. A commit whose outcome is not known, or
-stored rows that do not decode, still stop the broker: such a page is
-never sent again.
-
-In `--storage-mode durable` a message-expiry page refused in one of those
-three ways is sent again every 100 ms, without a record of its own. So is
-a session-clock checkpoint, and also when the outcome of its commit is not
-known: it names the clock it expects, and one already written is answered
-with the clock held. It is reported late (`session_clock_degraded`) as
-above. Stored rows that do not decode still stop the broker.
+(`session_clock_degraded`), as any late one. A message-expiry page that
+waits leaves no record of its own.
 
 A broker restarted while its second segment is at its cap and the image
 still cannot be written (the file system of `<db>.mqttiumd-tmp` full)
