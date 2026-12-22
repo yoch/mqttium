@@ -513,7 +513,10 @@ raises the soft limit to the hard limit, and nothing has to be set. A hard
 limit below the need does not refuse the start: the broker serves the
 connections there is room for, refuses the next ones as above, and says so
 on standard error and in the journal (`startup_warning`, with both numbers;
-`max_connections` of the `ready` event is the number served). Raise the hard
+`max_connections` of the `ready` event is the number served). The start also
+gives the kernel's table of the process's descriptors the size of the run, so
+that it does not grow while the clients come: 8,192 places and 66 KiB for
+4,096 connections, 131,072 places and 1 MiB for 100,000. Raise the hard
 limit of the service then, for example with systemd:
 
 ```ini

@@ -571,6 +571,12 @@ fn reconcile_at_startup(runtime: &mut Runtime<'_>, cancel: &AtomicBool) -> Resul
 
 pub fn run(config: Config) -> Result<(), Failure> {
     let descriptors = crate::descriptors::raise();
+    crate::descriptors::size_table(
+        descriptors,
+        config.limits.connections,
+        crate::net::polls(),
+        config.listeners.len(),
+    );
     // The privilege drop comes next: before any thread (the signal waiter
     // below) and before anything is opened. The `pid_file` is written once
     // the listeners are bound and lives as long as the run.
