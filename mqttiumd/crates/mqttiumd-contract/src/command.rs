@@ -574,7 +574,7 @@ impl AnnotatedPublication {
         let props_len = usize::try_from(reader.u32()?)
             .map_err(|_| RecipeError::InvalidField("publish_properties_size"))?;
         // Bounded canonical properties size: logical bytes + fixed framing overhead.
-        if props_len == 0 || props_len > crate::properties::MAX_PROPERTY_BYTES + 1024 {
+        if props_len == 0 || props_len > crate::properties::MAX_CANONICAL_PROPERTY_BYTES {
             return Err(RecipeError::InvalidField("publish_properties_size"));
         }
         let props_bytes = reader.take(props_len)?;
@@ -951,6 +951,32 @@ impl Recipe {
             }
         }
         Ok(())
+    }
+
+    /// The most bytes [`encode_canonical`](Self::encode_canonical) writes for a
+    /// recipe of at most `max_targets` targets whose topics and filters take at
+    /// most `max_topic_len` bytes: a store sizes the read of its receipts with
+    /// it.
+    #[must_use]
+    pub const fn max_canonical_len(max_targets: usize, max_topic_len: usize) -> usize {
+        // Identities, revisions, costs, lengths and the headers of the recipes
+        // nested in one another.
+        const FIXED: usize = 512;
+        // A target, its claim, and its bit of the retain mask.
+        const TARGET: usize = 22 + 4 + 1;
+        const fn wider(a: usize, b: usize) -> usize {
+            if a > b { a } else { b }
+        }
+        let publication = max_topic_len
+            .saturating_add(crate::properties::MAX_CANONICAL_PROPERTY_BYTES)
+            .saturating_add(max_targets.saturating_mul(TARGET));
+        // A filter with its length, its grant and its options.
+        let subscriptions = max_topic_len.saturating_add(4).saturating_mul(MAX_FILTERS);
+        let session = crate::session::MAX_SESSION_CLIENT_BYTES
+            + crate::session::MAX_SESSION_OWNER_BYTES
+            + crate::will::MAX_WILL_TOPIC_BYTES
+            + crate::will::MAX_WILL_PAYLOAD_BYTES;
+        FIXED.saturating_add(wider(wider(publication, subscriptions), session))
     }
 
     /// Decodes a canonical representation, refusing anything that is not the
@@ -2007,7 +2033,7 @@ mod tests {
                 exchange_slots: ExchangeSlots::new(1),
                 receipt_slots: ReceiptSlots::new(1),
             },
-            targets: TargetVec::from_slice(targets, 4).expect("fits"),
+            targets: TargetVec::from_slice(targets, targets.len().max(4)).expect("fits"),
         })
     }
 
@@ -2298,6 +2324,139 @@ mod tests {
             Recipe::decode_canonical(&will_bytes, 1024, 64).unwrap(),
             wide_will
         );
+    }
+
+    /// The widest recipe of each family, for 1,024 targets and topics of
+    /// 1,024 bytes, takes no more than the length a store reads it with, and
+    /// the widest of all takes nearly that.
+    #[test]
+    fn the_widest_recipes_are_within_the_canonical_length() {
+        const TARGETS: usize = 1024;
+        const TOPIC: usize = 1024;
+        let text = |length: usize| SharedBytes::copy_from(&vec![b'a'; length], length).unwrap();
+        let domain = crate::message_expiry::MessageTime {
+            domain: [1; 32],
+            tick: 1,
+        };
+        let list: Vec<Target> = (0..TARGETS)
+            .map(|index| target(100 + index as u64, index as u32))
+            .collect();
+        let Recipe::AdmitPublication(mut admit) = admission(&list) else {
+            panic!("kind changed");
+        };
+        admit.retain = true;
+        admit.topic = text(TOPIC);
+        // Sixty-four pairs that hold the whole property account.
+        let pair = crate::properties::MAX_PROPERTY_BYTES / crate::properties::MAX_USER_PROPERTIES;
+        let properties = Arc::new(crate::properties::PublishProperties {
+            user_properties: (0..crate::properties::MAX_USER_PROPERTIES)
+                .map(|_| (text(1), text(pair - 1)))
+                .collect(),
+            ..Default::default()
+        });
+        let retained = Recipe::AnnotatedPublication(AnnotatedPublication {
+            inner: Box::new(Recipe::ExpiringPublication(
+                crate::message_expiry::ExpiringPublication {
+                    admission: crate::message_expiry::ExpiringAdmission::Qos12(
+                        crate::retained::RetainedPublication {
+                            admission: admit,
+                            retain_targets: crate::retained::RetainMask::from_predicate(
+                                TARGETS,
+                                |_| true,
+                            )
+                            .unwrap(),
+                        },
+                    ),
+                    expiry: crate::message_expiry::MessageExpiry {
+                        observed: domain,
+                        interval: 1,
+                    },
+                },
+            )),
+            properties: properties.clone(),
+        });
+
+        let Recipe::AdmitPublication(mut admit) = admission(&list) else {
+            panic!("kind changed");
+        };
+        admit.topic = text(TOPIC);
+        let mut claims = BoundedVec::with_capacity(TARGETS).unwrap();
+        for index in 0..TARGETS {
+            claims
+                .try_push(InlineClaim {
+                    target_index: index as u16,
+                    packet_id: OutboundPacketId::new(index as u16 + 1).unwrap(),
+                })
+                .unwrap();
+        }
+        let claimed = Recipe::AnnotatedPublication(AnnotatedPublication {
+            inner: Box::new(Recipe::MultiClaimedPublication(MultiClaimedPublication {
+                admission: admit,
+                claims,
+            })),
+            properties,
+        });
+
+        let (incarnation, epoch, owner) = scope();
+        let operation = OperationId::new(incarnation, epoch, owner, OperationSeq::new(3));
+        let mut changes = BoundedVec::with_capacity(MAX_FILTERS).unwrap();
+        for _ in 0..MAX_FILTERS {
+            changes
+                .try_push(GrantedSubscriptionChange {
+                    topic: text(TOPIC),
+                    granted: Some(Qos::ExactlyOnce),
+                    options: crate::pubsub::SubscriptionOptions::from_bits(8).unwrap(),
+                })
+                .unwrap();
+        }
+        let subscriptions =
+            Recipe::TimedReplaySubscriptions(crate::message_expiry::TimedReplaySubscriptions {
+                replay: crate::retained::ReplaySubscriptions {
+                    update: UpdateSubscriptions {
+                        operation,
+                        session: SessionId::new(1),
+                        session_revision: Revision::new(1),
+                        route_revision: Revision::new(1),
+                        changes,
+                    },
+                    first_publication: publication(),
+                },
+                observed: domain,
+            });
+
+        let session = Recipe::SessionLifecycle(crate::session::SessionLifecycle {
+            operation,
+            action: crate::session::SessionAction::OpenWillAt {
+                client_id: text(crate::session::MAX_SESSION_CLIENT_BYTES),
+                expected: Some(crate::session::SessionGuard {
+                    session: SessionId::new(1),
+                    opened_by: Some(operation),
+                }),
+                clean_start: false,
+                expiry: crate::session::SessionExpiry::After(1),
+                now: 1,
+                will: Some(crate::will::WillSpec {
+                    retain: true,
+                    qos: Qos::ExactlyOnce,
+                    topic: text(crate::will::MAX_WILL_TOPIC_BYTES),
+                    payload: text(crate::will::MAX_WILL_PAYLOAD_BYTES),
+                }),
+                owner: Some(text(crate::session::MAX_SESSION_OWNER_BYTES)),
+            },
+        });
+
+        let most = Recipe::max_canonical_len(TARGETS, TOPIC);
+        let mut widest = 0;
+        for recipe in [retained, claimed, subscriptions, session] {
+            let bytes = encode(&recipe);
+            assert!(bytes.len() <= most, "{} > {most}", bytes.len());
+            assert_eq!(
+                Recipe::decode_canonical(&bytes, TARGETS, TOPIC).unwrap(),
+                recipe
+            );
+            widest = widest.max(bytes.len());
+        }
+        assert!(most - widest < 2 * 1024, "{most} for {widest}");
     }
 
     #[test]

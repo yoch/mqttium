@@ -525,8 +525,9 @@ fn check_inventory_bound(state: &DurableState) -> Result<(), ReadError> {
         receipts: state.operations.len().saturating_add(state.fences.len()),
         receipt_origins: state.receipt_frontiers.len(),
         claims: state.outbound.len(),
+        retained: state.retained.len(),
     };
-    if !held.within(InventoryRows::admitted_by(state.limits)) {
+    if !held.within(state.limits) {
         return Err(ReadError::LimitExceeded);
     }
     for (filter, targets) in &state.routes {
@@ -1941,7 +1942,7 @@ fn cancel_session(
         obligations: deliveries,
         ..InventoryRows::default()
     };
-    if !held.within(InventoryRows::admitted_by(state.limits)) {
+    if !held.within(state.limits) {
         return Err(broken);
     }
     let mut marker_keys = Vec::new();
@@ -2837,7 +2838,7 @@ impl DurableStore for MemoryStore {
             if props_bytes > 0 {
                 meter.field(
                     props_bytes,
-                    mqttiumd_contract::properties::MAX_PROPERTY_BYTES + 1024,
+                    mqttiumd_contract::properties::MAX_CANONICAL_PROPERTY_BYTES,
                 )?;
             }
             meter.charge(

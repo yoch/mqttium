@@ -4285,23 +4285,38 @@ impl SqliteStore {
 }
 
 /// Counts every table the limits bound before any row of it is read into
-/// memory: one that holds more rows than the limits admit is refused.
+/// memory: one that holds more rows than the limits admit is refused, two
+/// that share a limit are counted against it together, and the payloads are
+/// weighed too, by the lengths their rows give.
 fn check_row_counts(conn: &Connection, limits: Limits) -> Result<(), Fault> {
     let bounds = InventoryRows::admitted_by(limits);
-    for (table, bound) in [
-        ("routes", bounds.routes),
-        ("sessions", bounds.sessions),
-        ("inbound", bounds.inbound),
-        ("obligations", bounds.obligations),
-        ("receipt_origins", bounds.receipt_origins),
-        ("outbound", bounds.claims),
-        ("publications", bounds.publications()),
-        ("payloads", bounds.obligations),
-    ] {
-        count_within(conn, table, bound)?;
-    }
+    count_within(conn, "routes", bounds.routes)?;
+    count_within(conn, "sessions", bounds.sessions)?;
+    let inbound = count_within(conn, "inbound", bounds.inbound)?;
+    count_within(conn, "outbound", bounds.claims - inbound)?;
+    let obligations = count_within(conn, "obligations", bounds.obligations)?;
+    count_within(
+        conn,
+        "retained",
+        bounds.retained.min(bounds.obligations - obligations),
+    )?;
     let receipts = count_within(conn, "operations", bounds.receipts)?;
     count_within(conn, "fences", bounds.receipts - receipts)?;
+    count_within(conn, "receipt_origins", bounds.receipt_origins)?;
+    count_within(conn, "publications", bounds.publications())?;
+    let (payloads, bytes): (i64, i64) = conn
+        .prepare_cached(
+            "SELECT count(*), coalesce(sum(held), 0) \
+             FROM (SELECT length(bytes) AS held FROM payloads LIMIT ?1)",
+        )?
+        .query_row([past(bounds.obligations)], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+    if usize::try_from(payloads).map_err(|_| Fault::Corrupt)? > bounds.obligations
+        || u64::try_from(bytes).map_err(|_| Fault::Corrupt)? > limits.payload_bytes.get()
+    {
+        return Err(Fault::Read(ReadError::LimitExceeded));
+    }
     Ok(())
 }
 
@@ -4412,7 +4427,7 @@ fn read_snapshot(conn: &Connection, budget: ReadBudget) -> Result<DurableState, 
                  FROM publications",
             )?;
             let mut rows = statement.query([])?;
-            let max_props = mqttiumd_contract::properties::MAX_PROPERTY_BYTES + 1024;
+            let max_props = mqttiumd_contract::properties::MAX_CANONICAL_PROPERTY_BYTES;
             while let Some(row) = rows.next()? {
                 let properties =
                     match reader::optional_blob(row, 11, max_props.min(budget.max_field_bytes))? {

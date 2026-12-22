@@ -818,7 +818,7 @@ pub(super) fn work(
             budget.check_field(32)?;
             let topic = reader::topic_name(row, 3, meta.limits.max_topic_bytes)?;
             let payload = reader::borrow_blob(row, 4, meta.limits.max_payload_bytes)?;
-            let max_props = mqttiumd_contract::properties::MAX_PROPERTY_BYTES + 1024;
+            let max_props = mqttiumd_contract::properties::MAX_CANONICAL_PROPERTY_BYTES;
             let props_raw = match row.get_ref(19)? {
                 rusqlite::types::ValueRef::Null => None,
                 rusqlite::types::ValueRef::Blob(bytes) => {

@@ -297,8 +297,9 @@ pub(crate) fn check_inventory_bound(store: &VolatileStore) -> Result<(), ReadErr
         receipts: store.operations.len().saturating_add(store.fences.len()),
         receipt_origins: store.receipt_frontiers.len(),
         claims: store.outbound.len().saturating_add(inline),
+        retained: store.retained.len(),
     };
-    if !held.within(InventoryRows::admitted_by(store.limits)) {
+    if !held.within(store.limits) {
         return Err(ReadError::LimitExceeded);
     }
     for (filter, targets) in &store.routes {
@@ -534,7 +535,7 @@ pub(crate) fn work_page(
             if props_bytes > 0 {
                 meter.field(
                     props_bytes,
-                    mqttiumd_contract::properties::MAX_PROPERTY_BYTES + 1024,
+                    mqttiumd_contract::properties::MAX_CANONICAL_PROPERTY_BYTES,
                 )?;
             }
             meter.charge(
@@ -1054,7 +1055,7 @@ pub(crate) fn build_snapshot(
         if props_bytes > 0 {
             meter.field(
                 props_bytes,
-                mqttiumd_contract::properties::MAX_PROPERTY_BYTES + 1024,
+                mqttiumd_contract::properties::MAX_CANONICAL_PROPERTY_BYTES,
             )?;
         }
         meter.charge(

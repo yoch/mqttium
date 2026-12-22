@@ -15,7 +15,7 @@ use mqttiumd_contract::capacity::{
 };
 use mqttiumd_contract::command::{ClaimDelivery, Command, FinishDelivery, FrozenRecipe, Recipe};
 use mqttiumd_contract::effects::RecoveredFact;
-use mqttiumd_contract::ids::{DeliveryId, OutboundPacketId, SessionId, StoreIncarnation};
+use mqttiumd_contract::ids::{DeliveryId, OutboundPacketId, Revision, SessionId, StoreIncarnation};
 use mqttiumd_contract::outcome::{RejectReason, StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::Qos;
 
@@ -361,19 +361,45 @@ pub fn what_is_admitted_is_recovered<S: DurableStore>(
     }
 }
 
+/// A store that holds rows of every account: inbound exchanges and a claim,
+/// deliveries and a retained value.
+pub fn a_store_of_every_account<S: DurableStore>(
+    make: &dyn Fn(StoreIncarnation, Limits) -> S,
+) -> World<S> {
+    let mut world = World::with_limits(make, limits(Saturated::Sessions, 8));
+    let queued = world.admission(1, 1, b"payload", &[world.b, world.c]);
+    assert!(world.store.apply(&queued).committed_now());
+    let nobody: [SessionId; 0] = [];
+    let retained = retained_admission(&world, 2, b"kept", b"value", Qos::AtLeastOnce, &nobody);
+    assert!(world.store.apply(&retained).committed_now());
+    let claim = Recipe::ClaimDelivery(ClaimDelivery {
+        operation: operation_id(world.epoch, 3),
+        delivery: DeliveryId {
+            publication: publication_id(world.epoch, 1),
+            index: 0,
+        },
+        target: world.b,
+        target_revision: Revision::new(1),
+        packet_id: OutboundPacketId::new(1).expect("non-zero"),
+    });
+    assert!(world.store.apply(&command(claim)).committed_now());
+    world
+}
+
 /// A state with one more row of a kind than its limits admit, for each
-/// kind: what no admission makes, and what a store refuses to
-/// read.
+/// kind: what no admission makes, and what a store refuses to read. The
+/// kinds one limit covers count against it together.
 pub fn states_past_a_bound() -> Vec<(&'static str, DurableState)> {
-    let mut limits = limits(Saturated::Sessions, 8);
-    limits.references = References::new(2);
-    limits.exchange_slots = ExchangeSlots::new(1);
-    limits.receipt_slots = ReceiptSlots::new(1);
-    let mut world = World::with_limits(&MemoryStore::create, limits);
-    let first = world.admission(1, 1, b"payload", &[world.b, world.c]);
-    assert!(world.store.apply(&first).committed_now());
-    let full = world.store.snapshot().expect("within every bound");
+    let world = a_store_of_every_account(&MemoryStore::create);
+    let mut full = world.store.snapshot().expect("within every bound");
+    full.limits.references = full.accounts.references;
+    full.limits.exchange_slots = full.accounts.exchange_slots;
+    full.limits.receipt_slots = full.accounts.receipt_slots;
     assert!(MemoryStore::reopen(full.clone()).recover(None, 64).is_ok());
+    let delivery = |index| DeliveryId {
+        publication: publication_id(world.epoch, 1),
+        index,
+    };
     let mut past = Vec::new();
     let mut with = |name, change: &dyn Fn(&mut DurableState)| {
         let mut state = full.clone();
@@ -382,25 +408,30 @@ pub fn states_past_a_bound() -> Vec<(&'static str, DurableState)> {
     };
     with("a session", &|state| {
         let row = state.sessions[&world.producer].clone();
-        for extra in 0..limits.max_sessions as u64 {
+        for extra in 0..state.limits.max_sessions as u64 {
             let mut row = row.clone();
             row.client_id = format!("extra-{extra}").into_bytes();
             state.sessions.insert(SessionId::new(1_000 + extra), row);
         }
     });
     with("a delivery", &|state| {
-        let delivery = |index| DeliveryId {
-            publication: publication_id(world.epoch, 1),
-            index,
-        };
         let row = state.obligations[&delivery(0)];
         state.obligations.insert(delivery(2), row);
+    });
+    with("a retained value", &|state| {
+        let row = state.retained.first_key_value().expect("one").1.clone();
+        state.retained.insert(b"another".to_vec(), row);
     });
     with("an inbound exchange", &|state| {
         let ((session, _), marker) = state.inbound.first_key_value().expect("one");
         let (session, marker) = (*session, *marker);
-        let packet = mqttiumd_contract::ids::InboundPacketId::new(2).expect("non-zero");
+        let packet = mqttiumd_contract::ids::InboundPacketId::new(9).expect("non-zero");
         state.inbound.insert((session, packet), marker);
+    });
+    with("a claim", &|state| {
+        let mut row = state.outbound[&delivery(0)];
+        row.target = world.c;
+        state.outbound.insert(delivery(1), row);
     });
     with("a receipt", &|state| {
         state.fences.insert(operation_id(world.epoch, 9));

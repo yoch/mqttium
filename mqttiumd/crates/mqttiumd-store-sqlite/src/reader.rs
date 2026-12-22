@@ -280,7 +280,10 @@ pub(crate) fn snapshot(conn: &Connection, meta: &Meta, budget: ReadBudget) -> Re
                 (7, 32),
                 (8, 32),
                 (9, 8),
-                (11, mqttiumd_contract::properties::MAX_PROPERTY_BYTES + 1024),
+                (
+                    11,
+                    mqttiumd_contract::properties::MAX_CANONICAL_PROPERTY_BYTES,
+                ),
             ],
         ),
         (

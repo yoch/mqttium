@@ -62,6 +62,8 @@ pub struct InventoryRows {
     /// Claims of deliveries. They are no facts of their own: recovery hands
     /// each over with its delivery.
     pub claims: usize,
+    /// Retained values, no facts either.
+    pub retained: usize,
 }
 
 impl InventoryRows {
@@ -81,19 +83,24 @@ impl InventoryRows {
             receipts: count(limits.receipt_slots.get()),
             receipt_origins: mqttiumd_contract::receipts::MAX_RECEIPT_ORIGINS,
             claims: count(limits.exchange_slots.get()),
+            retained: mqttiumd_contract::retained::MAX_RETAINED_TOPICS
+                .min(count(limits.references.get())),
         }
     }
 
-    /// Whether no kind of row is above its count in `bound`.
+    /// Whether a data set with these limits can hold these rows: no kind is
+    /// above its count, and the kinds charged to one limit share it, inbound
+    /// exchanges with claims and obligations with retained values.
     #[must_use]
-    pub const fn within(self, bound: Self) -> bool {
+    pub fn within(self, limits: Limits) -> bool {
+        let bound = Self::admitted_by(limits);
         self.routes <= bound.routes
             && self.sessions <= bound.sessions
-            && self.inbound <= bound.inbound
-            && self.obligations <= bound.obligations
+            && self.inbound.saturating_add(self.claims) <= bound.claims
+            && self.obligations.saturating_add(self.retained) <= bound.obligations
             && self.receipts <= bound.receipts
             && self.receipt_origins <= bound.receipt_origins
-            && self.claims <= bound.claims
+            && self.retained <= bound.retained
     }
 
     /// The facts of an inventory of these rows, the fixed ones included.
@@ -278,15 +285,22 @@ impl ReadBudget {
     /// ceiling, not a size to reserve.
     #[must_use]
     pub fn complete(limits: Limits) -> Self {
-        use mqttiumd_contract::properties::MAX_PROPERTY_BYTES;
-        use mqttiumd_contract::retained::MAX_RETAINED_TOPICS;
+        use mqttiumd_contract::command::Recipe;
+        use mqttiumd_contract::properties::MAX_CANONICAL_PROPERTY_BYTES;
         use mqttiumd_contract::session::MAX_SESSION_OWNER_BYTES;
         use mqttiumd_contract::will::{MAX_WILL_BYTES, MAX_WILL_INTENTS, MAX_WILL_TOPIC_BYTES};
         // The fixed columns of a row and what a reader charges for it.
         const ROW: usize = 512;
         let held = InventoryRows::admitted_by(limits);
         let topic = limits.max_topic_bytes;
-        let field = Self::SNAPSHOT.max_field_bytes.max(limits.max_payload_bytes);
+        let recipe = Recipe::max_canonical_len(limits.max_targets_per_admission, topic);
+        // A command refused for being wider than the limits leaves its recipe
+        // in the receipt of the refusal: one field has room for the widest
+        // recipe of the format.
+        let format = usize::from(u16::MAX);
+        let field = Recipe::max_canonical_len(format, format)
+            .max(limits.max_payload_bytes)
+            .max(topic);
         let named = MAX_CLIENT_ID_BYTES + MAX_SESSION_OWNER_BYTES;
         let account = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
         // The header of the data set and its session clock, then each table:
@@ -296,13 +310,13 @@ impl ReadBudget {
             (held.sessions, named),
             (MAX_WILL_INTENTS, named + MAX_WILL_TOPIC_BYTES),
             (held.routes, topic),
-            (held.receipts, field),
+            (held.receipts, recipe),
             (held.receipt_origins, 0),
             (
                 held.publications(),
-                topic.saturating_add(MAX_PROPERTY_BYTES + 1024),
+                topic.saturating_add(MAX_CANONICAL_PROPERTY_BYTES),
             ),
-            (MAX_RETAINED_TOPICS, topic.saturating_add(named)),
+            (held.retained, topic.saturating_add(named)),
             // The payloads: each is held by an obligation or a retained value.
             (held.obligations, 0),
             (held.obligations, 0),
@@ -1201,38 +1215,67 @@ mod tests {
         assert_eq!(bound.receipts, 65_536);
         assert_eq!((bound.inbound, bound.claims), (32_768, 32_768));
         assert_eq!(bound.facts(), 184_387);
-        assert!(bound.within(bound));
+        // The two kinds of row a limit is shared by, each at its count, and
+        // the limit shared between them.
+        let deliveries = InventoryRows {
+            inbound: 0,
+            retained: 0,
+            ..bound
+        };
+        assert!(deliveries.within(limits()));
+        let shared = InventoryRows {
+            inbound: 1,
+            claims: bound.claims - 1,
+            retained: bound.retained,
+            obligations: bound.obligations - bound.retained,
+            ..bound
+        };
+        assert!(shared.within(limits()));
         for over in [
             InventoryRows {
                 routes: bound.routes + 1,
-                ..bound
+                ..deliveries
             },
             InventoryRows {
                 sessions: bound.sessions + 1,
-                ..bound
+                ..deliveries
             },
             InventoryRows {
+                inbound: 1,
+                ..deliveries
+            },
+            InventoryRows {
+                claims: 0,
                 inbound: bound.inbound + 1,
-                ..bound
+                ..deliveries
             },
             InventoryRows {
                 obligations: bound.obligations + 1,
-                ..bound
+                ..deliveries
+            },
+            InventoryRows {
+                retained: 1,
+                ..deliveries
+            },
+            InventoryRows {
+                obligations: 0,
+                retained: bound.retained + 1,
+                ..deliveries
             },
             InventoryRows {
                 receipts: bound.receipts + 1,
-                ..bound
+                ..deliveries
             },
             InventoryRows {
                 receipt_origins: bound.receipt_origins + 1,
-                ..bound
+                ..deliveries
             },
             InventoryRows {
                 claims: bound.claims + 1,
-                ..bound
+                ..deliveries
             },
         ] {
-            assert!(!over.within(bound), "{over:?}");
+            assert!(!over.within(limits()), "{over:?}");
         }
     }
 
@@ -1257,6 +1300,11 @@ mod tests {
         let wills = usize::try_from(mqttiumd_contract::will::MAX_WILL_BYTES).unwrap();
         assert!(budget.max_bytes > payloads + wills + rows * 512);
         assert!(budget.max_field_bytes >= limits.max_payload_bytes);
+        // The receipts count for the recipes these limits admit: gigabytes
+        // at most, not a payload each.
+        let recipe = mqttiumd_contract::command::Recipe::max_canonical_len(1024, 1024);
+        assert!(recipe < 64 * 1024, "{recipe}");
+        assert!(budget.max_bytes < payloads + wills + bound.receipts * 2 * recipe);
         let unbounded = Limits {
             payload_bytes: PayloadBytes::new(u64::MAX),
             references: References::new(u64::MAX),

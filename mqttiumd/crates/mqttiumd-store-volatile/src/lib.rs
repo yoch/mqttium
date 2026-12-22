@@ -1607,7 +1607,7 @@ impl VolatileStore {
             obligations: delivery_keys.len(),
             ..InventoryRows::default()
         };
-        if !held.within(InventoryRows::admitted_by(self.limits)) {
+        if !held.within(self.limits) {
             return Err(broken);
         }
         if routes_count != 0 {

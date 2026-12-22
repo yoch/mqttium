@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mqttiumd_contract::ids::StoreIncarnation;
-use mqttiumd_lab::store::durable::Limits;
+use mqttiumd_lab::store::durable::{DurableStore, Limits, ReadError, RecoveryRefused};
 use mqttiumd_lab::store::{bounds_conformance, conformance};
 use mqttiumd_store_sqlite::SqliteStore;
 
@@ -51,6 +51,59 @@ fn a_file_recovers_what_it_admitted() {
         },
         120,
     );
+}
+
+/// A file that holds more than one of its limits is refused, whole or by
+/// pages; at the limit it is read. The rows two kinds share a limit by and
+/// the bytes of the payloads count as they were charged.
+#[test]
+fn a_file_past_a_limit_is_not_read() {
+    let path = fresh_path();
+    let world = bounds_conformance::a_store_of_every_account(&|incarnation, limits| {
+        SqliteStore::create(&path, incarnation, limits).expect("a new store")
+    });
+    let state = world.store.snapshot().expect("within its limits");
+    let held = state.accounts;
+    drop(world);
+    for (column, held) in [
+        ("limit_payload_bytes", held.payload_bytes.get()),
+        ("limit_references", held.references.get()),
+        ("limit_exchange_slots", held.exchange_slots.get()),
+        ("limit_receipt_slots", held.receipt_slots.get()),
+        ("max_sessions", state.sessions.len() as u64),
+    ] {
+        let set = |limit: u64| {
+            rusqlite::Connection::open(&path)
+                .and_then(|raw| {
+                    raw.execute(
+                        &format!("UPDATE meta SET {column}=?1"),
+                        [limit.to_be_bytes().as_slice()],
+                    )
+                })
+                .expect("the limit is written");
+        };
+        let raw = rusqlite::Connection::open(&path).expect("the file");
+        let before: Vec<u8> = raw
+            .query_row(&format!("SELECT {column} FROM meta"), [], |row| row.get(0))
+            .expect("the limit");
+        drop(raw);
+        set(held);
+        let store = SqliteStore::open(&path).expect("the file opens");
+        assert!(store.snapshot().is_ok(), "{column}");
+        assert!(store.recover(None, 64).is_ok(), "{column}");
+        drop(store);
+        set(held - 1);
+        let store = SqliteStore::open(&path).expect("the file opens");
+        let past = ReadError::LimitExceeded;
+        assert_eq!(store.snapshot(), Err(past), "{column}");
+        assert_eq!(
+            store.recover(None, 64),
+            Err(RecoveryRefused::Read(past)),
+            "{column}"
+        );
+        drop(store);
+        set(u64::from_be_bytes(before.try_into().expect("eight bytes")));
+    }
 }
 
 #[test]
