@@ -172,7 +172,7 @@ impl StopWait {
     /// look, as long as the writer completes nothing more than it had when
     /// this one last advanced. A writer that refused everything, or that
     /// moves again, is not stuck, and they have their whole bound.
-    pub(super) fn store_is_silent(&mut self) {
+    pub(crate) fn store_is_silent(&mut self) {
         self.stuck_at = Some(self.store_then);
     }
 

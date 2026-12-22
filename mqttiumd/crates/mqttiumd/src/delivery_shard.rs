@@ -1755,10 +1755,10 @@ impl ShardPool {
         self.shutdown_reporting(&mut stop).0
     }
 
-    /// The shards from `first` on that have not ended, and the messages
-    /// their lanes still hold.
-    fn left_at_stop(&self, first: usize) -> [usize; 2] {
-        let running = self.shards[first..].iter().filter(|shard| !shard.ended());
+    /// The shards that have not ended, and the messages their lanes still
+    /// hold.
+    fn left_at_stop(&self) -> [usize; 2] {
+        let running = self.shards.iter().filter(|shard| !shard.ended());
         running.fold([0, 0], |[shards, messages], shard| {
             [shards + 1, messages + shard.tx.queued()]
         })
@@ -1773,18 +1773,21 @@ impl ShardPool {
     ) -> (Result<(), Failure>, Option<Failure>) {
         self.request_stop();
         stop.enter(StopPhase::Shards);
-        // A step: a shard ended, a message left a lane, or a shard holds
-        // less than it ever did since its lane is empty.
+        // One wait for all of them. A step: a shard ended, a message left a
+        // lane, or a shard holds less than it ever did since its lane is
+        // empty.
         let mut fewest = Fewest::new();
-        for index in 0..self.shards.len() {
-            while !self.shards[index].ended() {
-                let left = self.left_at_stop(index);
-                let steps = fewest.steps(left) + self.notices.ending.steps();
-                if !stop.goes_on(steps, left[0]) {
-                    break;
-                }
-                stop_wait_pause();
+        loop {
+            let left = self.left_at_stop();
+            if left[0] == 0 {
+                break;
             }
+            let steps = fewest.steps(left) + self.notices.ending.steps();
+            if !stop.goes_on(steps, left[0]) {
+                stop.store_is_silent();
+                break;
+            }
+            stop_wait_pause();
         }
         let mut first_err = None;
         let mut left_running = false;

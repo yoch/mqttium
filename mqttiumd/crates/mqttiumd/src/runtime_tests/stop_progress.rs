@@ -307,6 +307,32 @@ fn a_stop_does_not_wait_for_a_will_to_be_tried_again() {
     ADMISSION_TARGETS.with(|targets| targets.set(None));
 }
 
+/// Two shards held for good are waited for together: they cost one bound,
+/// and the first one given up is no step of the second.
+#[test]
+fn two_stuck_shards_cost_one_bound() {
+    const BOUND: Duration = Duration::from_millis(1_500);
+    with_runtime_layout(
+        128,
+        TestWriter::Sharded(NonZeroUsize::new(2).unwrap()),
+        Hooks::default(),
+        |runtime, _| {
+            let mut shards = runtime.take_shards().unwrap();
+            let held = [0, 1].map(|shard| {
+                let (open, gate) = std::sync::mpsc::channel::<()>();
+                shards.send_for_test(shard, ShardTest::Pause(gate));
+                open
+            });
+            let started = Instant::now();
+            let stopped = shards.shutdown(BOUND);
+            let took = started.elapsed();
+            drop(held);
+            assert_eq!(code(stopped), Err("shard_shutdown_deadline"));
+            assert!(took >= BOUND && took < 2 * BOUND, "{took:?}");
+        },
+    );
+}
+
 /// A clients' phase given up while it waits for the store, even for the
 /// one answer that is no command of a client: the store is stuck, and the
 /// next phases do not wait another bound for it.
