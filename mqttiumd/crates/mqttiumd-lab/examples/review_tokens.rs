@@ -102,7 +102,11 @@ fn inert(attr: &Attribute) -> bool {
     if path.leading_colon.is_some() {
         return false;
     }
-    let segments: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+    let segments: Vec<String> = path
+        .segments
+        .iter()
+        .map(|s| s.ident.unraw().to_string())
+        .collect();
     match segments.as_slice() {
         [one] => INERT.contains(&one.as_str()),
         [tool, _] => INERT_TOOLS.contains(&tool.as_str()),
@@ -179,7 +183,7 @@ impl<'ast> Visit<'ast> for Docs {
             self.unsupported("an attribute that may be a macro on a statement or an expression");
         }
         if let (true, Some(first)) = (inert(attr), attr.path().segments.first()) {
-            self.used.insert(first.ident.to_string());
+            self.used.insert(first.ident.unraw().to_string());
         }
         visit::visit_attribute(self, attr);
     }
