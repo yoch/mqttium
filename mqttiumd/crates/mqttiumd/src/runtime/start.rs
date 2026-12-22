@@ -3110,7 +3110,7 @@ pub(super) fn runtime_on_boot<'a>(
         retiring: Retiring::default(),
         session_ids: boot.sessions.values().map(|s| s.id).collect(),
         session_revisions,
-        sessions: boot.sessions,
+        sessions: boot.sessions.into(),
         session_requests: SessionRequests::new(),
         will_connects: BTreeMap::new(),
         will_pending_connects: BTreeSet::new(),

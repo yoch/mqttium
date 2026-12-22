@@ -1913,7 +1913,7 @@ struct Runtime<'a> {
     pending_peers: PendingPeers,
     capacity_waiters: usize,
     retiring: Retiring,
-    sessions: BTreeMap<SharedBytes, Session>,
+    sessions: Sessions,
     session_ids: BTreeSet<SessionId>,
     session_revisions: SegmentedMap<SessionId, Revision>,
     session_requests: SessionRequests,
@@ -7061,12 +7061,7 @@ impl Runtime<'_> {
             // sharded, completion waits for it.
             let settled = !status.lifecycle_pending
                 && status.retired_flights == 0
-                && self.sessions.values().all(|session| {
-                    note_end_visited(1);
-                    session.expiry == SessionExpiry::Never
-                        || (matches!(session.expiry, SessionExpiry::After(_))
-                            && session.detached.is_some())
-                })
+                && self.sessions.all_settled()
                 && self.inputs.total() == 0
                 && self.ack_inputs.is_empty()
                 && self.deferred_inputs.is_empty()
@@ -7362,15 +7357,12 @@ impl Runtime<'_> {
                 expiry,
                 detached,
             } => {
-                let value = self
+                let opened_by = self
                     .sessions
-                    .get_mut(client_id.as_slice())
-                    .filter(|s| s.id == session)
-                    .ok_or_else(|| Failure::plain("detached_session_missing"))?;
-                value.expiry = expiry;
-                value.detached = Some(Box::new(detached));
+                    .detach(client_id.as_slice(), session, expiry, detached)
+                    .ok_or_else(|| Failure::plain("detached_session_missing"))?
+                    .opened_by;
                 if detached.deadline.is_some() {
-                    let opened_by = value.opened_by;
                     self.arm_expiry(
                         session,
                         ExpiryTimer {
@@ -15346,7 +15338,7 @@ struct StepFacts {
 struct Sink<'a, 'b> {
     writer: &'a mut StoreHandle<'b>,
     peers: &'a mut PeerTable,
-    sessions: &'a BTreeMap<SharedBytes, Session>,
+    sessions: &'a Sessions,
     events: crate::events::Counted<'a>,
     inflight: &'a mut ScopedSeqMap<EffectId, OperationId>,
     inflight_route_ops: &'a mut ScopedSeqMap<EffectId, ()>,
@@ -15767,6 +15759,7 @@ mod retiring;
 mod scalar_deadlines;
 mod session_deadlines;
 mod session_requests;
+mod sessions;
 mod sink;
 mod start;
 mod timers;
@@ -15777,6 +15770,7 @@ use peer_deadlines::{PeerDeadline, PeerDeadlines};
 use retiring::Retiring;
 use session_deadlines::{CHECKPOINT_LATE, CHECKPOINT_PERIOD, SessionDeadlines};
 use session_requests::SessionRequests;
+use sessions::Sessions;
 pub use start::run;
 pub(crate) use start::{STARTUP_BOUND, WRITER_STOP_BUDGET_DEFAULT};
 use turns::Turns;

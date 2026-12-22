@@ -165,7 +165,7 @@ impl Sink<'_, '_> {
 #[cfg(feature = "model-trace")]
 fn trace_lifecycle_submission(
     effect: &Effect,
-    sessions: &BTreeMap<SharedBytes, Session>,
+    sessions: &Sessions,
 ) -> Option<crate::model_trace::Record> {
     use mqttiumd_contract::session::{SessionAction, SessionExpiry};
     let coord = crate::model_trace::Actor::Coord;
