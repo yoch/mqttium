@@ -360,3 +360,16 @@ fn a_check_that_was_too_slow_does_not_stop_the_next_ones() {
     assert_eq!(checks, [(0, false), (2, true), (3, true), (4, true)]);
     assert_eq!(unchecked, [1]);
 }
+
+/// Another client's check, of a line that costs fifteen times more, ends
+/// just before one that has 300 ms left for its 30 ms: that one is checked.
+/// Whoever names an unknown user costs the most the file can ask for.
+#[test]
+fn a_costly_check_does_not_decide_for_a_cheap_one() {
+    let costly = |due| Timed { cost: 450, due };
+    let cheap = |due| Timed { cost: 30, due };
+    let jobs = vec![costly(1_000), cheap(750), costly(1_100), cheap(1_230)];
+    let (checks, unchecked) = served(jobs);
+    assert_eq!(checks, [(0, true), (1, true), (2, true), (3, true)]);
+    assert!(unchecked.is_empty(), "{unchecked:?}");
+}
