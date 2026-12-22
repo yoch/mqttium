@@ -131,14 +131,18 @@ tools/run_loop_mutants.sh --backend sqlite
 ```
 
 `proofs/` is a workspace of its own, so the four commands above do not see
-it. Its scripts are its only verification, and CI runs them in the job
-`pilot proof`; they need Kani (`tools/install-tools.sh kani`):
+it. Its scripts are its only verification, and CI runs them in the jobs
+`pilot proof` and `proofs`; they need Kani (`tools/install-tools.sh kani`):
 
 ```bash
 proofs/credits/run.sh                    # preflight, harnesses, witnesses, coverage, digests
 python3 proofs/credits/mutants.py        # each mutant caught as aimed
 python3 proofs/credits/selftest.py       # the scripts refuse what they claim to check
+python3 proofs/prove.py command          # or lease-lighten; the job `proofs`
 ```
+
+`prove.py` runs the harnesses and the mutants listed in the crate's
+`proof.toml`. `proofs/selftest.py` tries on it what could make it lie.
 
 `run.sh` fails when `crates/mqttiumd-core/src/credits.rs`,
 `crates/mqttiumd-contract/src/capacity.rs` or `ids.rs`, or a file of the
