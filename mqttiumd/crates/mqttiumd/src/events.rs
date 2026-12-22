@@ -15,9 +15,11 @@ use std::time::{Duration, Instant};
 
 pub mod lifecycle;
 mod line;
+mod shorten;
 pub mod sink;
 mod wall_time;
 pub(crate) use line::Line;
+pub(crate) use shorten::insert_text;
 use sink::{Sink, Target};
 
 /// The mode of a journal file: the broker's records are its own.
@@ -73,7 +75,8 @@ pub(crate) fn monotonic_ns() -> Option<u64> {
         .checked_add(u64::try_from(now.tv_nsec()).ok()?)
 }
 
-/// The size of a record's line, without its `time` member.
+/// The size of a record's line, without its `time` member. A record whose
+/// text would pass it is shortened (`shorten`), never refused.
 const MAX_RECORD: usize = 2048;
 /// The bytes the `time` member adds to a line: `,"time":` and the quoted
 /// RFC 3339 instant, at its fixed width.
@@ -81,6 +84,10 @@ const TIME_MEMBER: usize = 37;
 /// The size of a record's line with its `time` member: the member only
 /// adds to a line the journal wrote before it existed.
 const MAX_TIMED_RECORD: usize = MAX_RECORD + TIME_MEMBER;
+/// The counts one `counters` record carries, in bytes: what its budget
+/// leaves beside the record's own members. A summary over it is written as
+/// several records, each count in one of them.
+const MAX_COUNTS: usize = MAX_RECORD - 256;
 /// The capacity the reusable line buffer keeps: a buffer grown past it by
 /// an oversized record is released.
 const LINE_CAPACITY: usize = 2 * MAX_TIMED_RECORD;
@@ -858,16 +865,26 @@ impl Events {
     }
 
     /// Writes the counts gathered since the previous call as one `counters`
-    /// record, or nothing when no suppressed observation was made.
+    /// record (more when they pass [`MAX_COUNTS`]), or nothing when no
+    /// suppressed observation was made.
     pub fn flush_tallies(&self) -> io::Result<()> {
-        let counts = self.tallies.drain()?;
+        let mut counts = serde_json::Map::new();
+        let mut bytes = 0;
+        for (kind, count) in self.tallies.drain()? {
+            let count = count.to_string();
+            // `"kind":"count",`
+            let member = kind.len() + count.len() + 6;
+            if bytes + member > MAX_COUNTS {
+                let full = std::mem::take(&mut counts);
+                self.write("counters", json!({"details":{"counts":full}}))?;
+                bytes = 0;
+            }
+            bytes += member;
+            counts.insert(kind, Value::String(count));
+        }
         if counts.is_empty() {
             return Ok(());
         }
-        let counts: serde_json::Map<String, Value> = counts
-            .into_iter()
-            .map(|(kind, count)| (kind, Value::String(count.to_string())))
-            .collect();
         self.write("counters", json!({"details":{"counts":counts}}))
     }
 
@@ -1276,8 +1293,7 @@ impl Events {
 
     /// A journal without a file: the record takes the next sequence and its
     /// time, under a lock held for these two reads alone, and is formatted
-    /// into a line of its own, which the sinks take. A record refused for
-    /// its size keeps its sequence: the gap shows it. A journal with no
+    /// into a line of its own, which the sinks take. A journal with no
     /// output at all (`log_dest none`) writes nothing.
     fn write_to_sinks(&self, kind: &str, fields: &dyn Fn(&mut Line<'_>)) -> io::Result<()> {
         if self.out.sinks.is_empty() {
@@ -1302,7 +1318,7 @@ impl Events {
             (next()?, self.out.clock.read())
         };
         let mut line = Vec::new();
-        event_bytes(&mut line, seq, time, kind, self.out.pid, fields)?;
+        event_bytes(&mut line, seq, time, kind, self.out.pid, fields);
         let severity = sink::severity(kind);
         let (last, others) = self
             .out
@@ -1318,8 +1334,8 @@ impl Events {
 
     /// A record after the file became unusable: it takes the next sequence
     /// and is formatted for the other destinations, and is not written to
-    /// the file, so its write fails. `bytes` is left empty when the record
-    /// cannot be formatted.
+    /// the file, so its write fails. `bytes` is left empty when no sequence
+    /// number is left.
     fn write_without_file(
         log: &mut Log,
         bytes: &mut Vec<u8>,
@@ -1332,9 +1348,7 @@ impl Events {
             .seq
             .checked_add(1)
             .ok_or_else(|| io::Error::other("event counter"))?;
-        if event_bytes(bytes, seq, time, kind, log.pid, fields).is_err() {
-            bytes.clear();
-        }
+        event_bytes(bytes, seq, time, kind, log.pid, fields);
         log.seq = seq;
         Err(io::Error::other("event file unusable"))
     }
@@ -1391,7 +1405,7 @@ impl Events {
             .seq
             .checked_add(1)
             .ok_or_else(|| io::Error::other("event counter"))?;
-        event_bytes(bytes, seq, time, kind, log.pid, fields)?;
+        event_bytes(bytes, seq, time, kind, log.pid, fields);
         if log
             .bytes
             .checked_add(bytes.len())
@@ -1402,10 +1416,6 @@ impl Events {
             let next = seq
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("event counter"))?;
-            // The record must fit the budget at the sequence it takes after
-            // the marker (a digit longer, perhaps): a refusal leaves both
-            // files as they are.
-            event_bytes(bytes, next, time, kind, log.pid, fields)?;
             let (first_seq, last_seq) = (log.first_seq, log.seq);
             event_bytes(bytes, seq, time, "log_rotated", log.pid, &|line| {
                 line.object("details", |details| {
@@ -1413,7 +1423,7 @@ impl Events {
                     details.u64_text("previous_last_seq", last_seq);
                     details.u64_text("retained_from", first_seq);
                 });
-            })?;
+            });
             // From the rename on, a failure leaves the files in a state no
             // longer known: the file is written no more.
             if let Err(error) = Self::rotate(log, bytes) {
@@ -1426,7 +1436,7 @@ impl Events {
             log.first_seq = seq;
             log.bytes = bytes.len();
             seq = next;
-            event_bytes(bytes, seq, time, kind, log.pid, fields)?;
+            event_bytes(bytes, seq, time, kind, log.pid, fields);
         }
         // A barrier is acknowledged only after its observation is outside the broker.
         #[cfg(test)]
@@ -1480,7 +1490,9 @@ fn count(tallies: &mut BTreeMap<String, u64>, kind: &str) {
     }
 }
 
-/// Formats one record, with its newline, into `bytes`.
+/// Formats one record, with its newline, into `bytes`, within the budget
+/// of a line whatever its fields hold: text that does not fit is cut, and
+/// the record names what was (`shorten`).
 fn event_bytes(
     bytes: &mut Vec<u8>,
     seq: u64,
@@ -1488,7 +1500,7 @@ fn event_bytes(
     kind: &str,
     pid: u32,
     fields: &dyn Fn(&mut Line<'_>),
-) -> io::Result<()> {
+) {
     let mut line = Line::start(bytes, seq, time, kind, pid);
     fields(&mut line);
     line.finish();
@@ -1499,9 +1511,23 @@ fn event_bytes(
         MAX_RECORD
     };
     if bytes.len() > budget {
-        return Err(io::Error::other("event record budget"));
+        fit(bytes, seq, time, kind, pid, budget);
     }
-    Ok(())
+}
+
+/// Brings a record formatted over its budget within it. One over it
+/// without any text keeps its own members alone.
+#[cold]
+fn fit(bytes: &mut Vec<u8>, seq: u64, time: Option<u64>, kind: &str, pid: u32, budget: usize) {
+    if let Some(line) = shorten::shortened(bytes, budget) {
+        *bytes = line;
+        return;
+    }
+    let mut line = Line::start(bytes, seq, time, kind, pid);
+    line.object("details", |details| {
+        details.str(shorten::MARK, shorten::EVERY_MEMBER);
+    });
+    line.finish();
 }
 pub fn operation(id: OperationId) -> Value {
     json!({
@@ -1619,38 +1645,127 @@ mod tests {
         );
     }
 
+    /// The line of a record of `fields` at sequence 7, without the clock.
+    fn line_of(fields: &Value) -> Vec<u8> {
+        let map = fields.as_object().unwrap();
+        let mut bytes = Vec::new();
+        event_bytes(&mut bytes, 7, None, "starting", 4242, &|line| {
+            line.members(map).unwrap();
+        });
+        bytes
+    }
+
+    /// Texts that do not fit are cut and named, whatever they hold and
+    /// wherever they are: the line stays within its budget and loses no
+    /// more than it must, a character is kept whole or not at all, and the
+    /// texts that fit keep every byte.
     #[test]
-    fn an_oversized_record_neither_rotates_nor_advances_the_event_sequence() {
+    fn a_text_that_does_not_fit_is_cut_and_the_record_names_it() {
+        let shortened = |fields: &Value| -> (Value, usize) {
+            let line = line_of(fields);
+            assert!(line.len() <= MAX_RECORD, "{} bytes", line.len());
+            assert_eq!(line.last(), Some(&b'\n'));
+            (serde_json::from_slice(&line).unwrap(), line.len())
+        };
+        for (text, character, width) in [
+            ("x", 'x', 1),
+            ("\"", '"', 2),
+            ("\u{1}", '\u{1}', 6),
+            ("\u{1D11E}", '\u{1D11E}', 4),
+        ] {
+            for length in [2_100, 65_535, 300_000] {
+                let whole = text.repeat(length);
+                let (record, bytes) = shortened(&json!({
+                    "client_id": whole, "details": {"dropped": 3}, "session": "12",
+                }));
+                assert!(bytes + width > MAX_RECORD, "{bytes} bytes of {text:?}");
+                assert_eq!(record["seq"], "7");
+                assert_eq!(record["session"], "12");
+                assert_eq!(
+                    record["details"],
+                    json!({"dropped": 3, "shortened": "client_id"})
+                );
+                let kept = record["client_id"].as_str().unwrap();
+                assert!(!kept.is_empty() && kept.chars().all(|c| c == character));
+            }
+        }
+        // Several texts share the room; one that fits its share is whole.
+        let (record, _) = shortened(&json!({"details": {
+            "errors": 2, "first": "\u{1}".repeat(900), "path": "p".repeat(2_000), "short": "whole",
+        }}));
+        let details = &record["details"];
+        assert_eq!(details["shortened"], "first,path");
+        assert_eq!(details["short"], "whole");
+        assert!(details["first"].as_str().unwrap().len() > 100);
+        assert!(details["path"].as_str().unwrap().len() > 600);
+        // Texts of a list; a record without `details`; a text its own bound
+        // cut before.
+        let list: Vec<String> = (0..40).map(|n| format!("{n}{}", "y".repeat(100))).collect();
+        let (record, _) = shortened(&json!({"details": {"directives": list}}));
+        assert_eq!(record["details"]["shortened"], "directives");
+        assert_eq!(
+            record["details"]["directives"].as_array().unwrap().len(),
+            40
+        );
+        let (record, _) = shortened(&json!({"client_id": "z".repeat(3_000)}));
+        assert_eq!(record["details"], json!({"shortened": "client_id"}));
+        let mut details = json!({"path": "p".repeat(3_000)});
+        insert_text(&mut details, "topic", "abc", 2);
+        let (record, _) = shortened(&json!({"details": details}));
+        assert_eq!(record["details"]["shortened"], "path,topic");
+        // Nothing to cut: the record's own members alone.
+        let numbers: Vec<u64> = (0..2_000).collect();
+        let (record, _) = shortened(&json!({"details": {"numbers": numbers}}));
+        assert_eq!(record["details"], json!({"shortened": "*"}));
+        assert_eq!(record["kind"], "starting");
+        // A record that fits says nothing.
+        let (record, _) = shortened(&json!({"details": {"path": "p".repeat(1_000)}}));
+        assert_eq!(record["details"], json!({"path": "p".repeat(1_000)}));
+    }
+
+    /// A record longer than its budget is written, in sequence, to the file
+    /// and to a journal without one: no record is lost, and the next one is
+    /// written whole.
+    #[test]
+    fn an_oversized_record_is_written_and_loses_nothing_else() {
         let directory = Directory::new();
         let path = directory.0.join("events.jsonl");
         let events = Events::open(&path).unwrap();
         events.emit("starting", json!({})).unwrap();
-        assert!(
-            events
-                .emit(
-                    "starting",
-                    json!({"details":{"oversized":"x".repeat(MAX_RECORD)}})
-                )
-                .is_err()
-        );
+        let long = json!({"details": {"first": "\"".repeat(MAX_LOG / 8)}});
+        events.emit("policy_reload_failed", long.clone()).unwrap();
         events.emit("stopped", json!({})).unwrap();
+        assert!(!events.lost_records());
         assert!(!directory.0.join("events.jsonl.previous").exists());
-        assert_eq!(read(&path).iter().map(sequence).collect::<Vec<_>>(), [1, 2]);
+        let rows = read(&path);
+        assert_eq!(rows.iter().map(sequence).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(rows[1]["details"]["shortened"], "first");
+        assert!(rows[2].get("details").is_none());
+        let released = events.log_for_test().lock().unwrap().line.capacity();
+        assert!(released <= LINE_CAPACITY, "{released} bytes kept");
+
+        let (mut reader, writer) = io::pipe().unwrap();
+        let sink = Sink::to_writer("stdout", Box::new(writer)).unwrap();
+        let events = Events::from_outputs(None, vec![sink], Level::Audit, Clock::System);
+        events.emit("policy_reload_failed", long).unwrap();
+        assert!(!events.lost_records());
+        drop(events);
+        let mut text = String::new();
+        reader.read_to_string(&mut text).unwrap();
+        assert!(text.len() <= MAX_TIMED_RECORD);
+        let row: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(row["details"]["shortened"], "first");
     }
 
     /// A record that fits the budget at its sequence number but, once a
     /// rotation took that number for its marker, no longer fits at the next
-    /// one (one more digit) is refused before the rotation: both files stay
-    /// as they were, the record is lost, and the next record takes the
-    /// number the refused one would have had.
+    /// one (one more digit) follows the marker, shortened.
     #[test]
-    fn a_record_over_the_budget_after_rotation_is_refused_before_it() {
+    fn a_record_over_the_budget_after_rotation_is_shortened_behind_the_marker() {
         let directory = Directory::new();
         let path = directory.0.join("events.jsonl");
-        let previous = directory.0.join("events.jsonl.previous");
         let events = Events::open(&path).unwrap();
         events.emit("starting", json!({})).unwrap();
-        let before = std::fs::read(&path).unwrap();
         let pid = std::process::id();
         let padded = |length: usize| json!({"details":{"pad":"x".repeat(length)}});
         let mut buffer = Vec::new();
@@ -1662,8 +1777,8 @@ mod tests {
                 // Any time: it is written at a fixed width.
                 event_bytes(&mut buffer, 9_999, Some(0), "starting", pid, &|line| {
                     line.members(map).unwrap();
-                })
-                .is_ok_and(|()| buffer.len() == MAX_TIMED_RECORD)
+                });
+                buffer.len() == MAX_TIMED_RECORD
             })
             .unwrap();
         {
@@ -1672,15 +1787,47 @@ mod tests {
             // The record does not fit in the current file: it rotates.
             log.bytes = MAX_LOG - MAX_TIMED_RECORD + 1;
         }
-        assert!(events.emit("starting", padded(length)).is_err());
-        assert!(events.lost_records());
-        assert!(!previous.exists(), "no rotation for a refused record");
-        assert_eq!(std::fs::read(&path).unwrap(), before);
-        events.emit("stopped", json!({})).unwrap();
+        events.emit("starting", padded(length)).unwrap();
+        assert!(!events.lost_records());
         let rows = read(&path);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[1]["kind"], "stopped");
-        assert_eq!(sequence(&rows[1]), 9_999);
+        assert_eq!(
+            rows.iter().map(sequence).collect::<Vec<_>>(),
+            [9_999, 10_000]
+        );
+        assert_eq!(rows[0]["kind"], "log_rotated");
+        assert_eq!(rows[1]["details"]["shortened"], "pad");
+    }
+
+    /// Counts of more kinds than one record holds are written as several,
+    /// each count once.
+    #[test]
+    fn a_long_summary_is_written_as_several_records() {
+        let directory = Directory::new();
+        let path = directory.0.join("events.jsonl");
+        let events = Events::open_at(&path, Level::Ops).unwrap();
+        for index in 0..MAX_TALLIES {
+            for _ in 0..=index {
+                events.tally(&format!(
+                    "a_kind_of_observation_with_a_long_name_{index:03}"
+                ));
+            }
+        }
+        events.flush_tallies().unwrap();
+        let rows = read(&path);
+        assert!(rows.len() > 1, "{} record", rows.len());
+        let mut counts = BTreeMap::new();
+        for row in &rows {
+            assert_eq!(row["kind"], "counters");
+            assert_eq!(row["details"].as_object().unwrap().len(), 1, "{row}");
+            for (kind, count) in row["details"]["counts"].as_object().unwrap() {
+                let count: usize = count.as_str().unwrap().parse().unwrap();
+                assert!(counts.insert(kind.clone(), count).is_none(), "{kind} twice");
+            }
+        }
+        assert_eq!(
+            counts.into_values().collect::<Vec<_>>(),
+            (1..=MAX_TALLIES).collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -2262,9 +2409,9 @@ mod tests {
     }
 
     /// The `time` member does not count against a record's budget: a line
-    /// of exactly the budget without it is written with and without it,
-    /// and one byte more is refused in both, so `log_timestamp` refuses no
-    /// record the journal wrote before `time` existed.
+    /// of exactly the budget without it is written whole with and without
+    /// it, and one byte more is cut in both, so `log_timestamp` shortens no
+    /// record.
     #[test]
     fn the_time_member_does_not_count_against_the_record_budget() {
         let pid = std::process::id();
@@ -2273,19 +2420,20 @@ mod tests {
             let fields = padded(length);
             let map = fields.as_object().unwrap().clone();
             let mut bytes = Vec::new();
-            let written = event_bytes(&mut bytes, 7, time, "starting", pid, &|line| {
+            event_bytes(&mut bytes, 7, time, "starting", pid, &|line| {
                 line.members(&map).unwrap();
             });
-            (written, bytes.len())
+            let record: Value = serde_json::from_slice(&bytes).unwrap();
+            (record["details"].get("shortened").is_none(), bytes.len())
         };
         let (_, untimed) = line(0, None);
         let (_, timed) = line(0, Some(KNOWN));
         assert_eq!(timed - untimed, TIME_MEMBER);
         let exact = MAX_RECORD - untimed;
-        assert!(line(exact, None).0.is_ok() && line(exact, None).1 == MAX_RECORD);
-        assert!(line(exact, Some(KNOWN)).0.is_ok());
-        assert!(line(exact + 1, None).0.is_err());
-        assert!(line(exact + 1, Some(KNOWN)).0.is_err());
+        assert_eq!(line(exact, None), (true, MAX_RECORD));
+        assert_eq!(line(exact, Some(KNOWN)), (true, MAX_TIMED_RECORD));
+        assert_eq!(line(exact + 1, None), (false, MAX_RECORD));
+        assert_eq!(line(exact + 1, Some(KNOWN)), (false, MAX_TIMED_RECORD));
     }
 
     /// At the stop, every drop not announced is announced, even within

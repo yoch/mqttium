@@ -985,8 +985,7 @@ destination's outstanding count. Drops after that count was taken (the
 announcement itself, on a full destination, or a write that fails later)
 are counted and not necessarily announced. A gap in `seq` alone does not show that a destination lost a
 record: a change of segment that fails consumes the marker's number and
-offers neither the marker nor the record, and a record refused for its
-size without a journal file keeps its number. With a journal file, each
+offers neither the marker nor the record. With a journal file, each
 destination receives the records in `seq` order; without one, two records
 written at once can reach two destinations in different orders, and each
 destination is put in order by `seq` once collected. After a write, a sync
@@ -1008,6 +1007,19 @@ removes only this incompatibility. A receiver requiring a complete long-run hist
 the run; bounded retention is not a permanent archive. Actual writer SQLite
 settings and receipt policy are emitted before readiness. WAL measurements in
 the receipt reception use the normal build and its normal autocheckpoint.
+
+A record's line is at most 2,048 bytes, 2,085 with `time`. A text that
+comes from outside the broker (a ClientID, a path, the error of a
+configuration line) can be longer, and longer still once escaped in JSON:
+the record is then written shortened, never refused. Each text that does not
+fit is cut to a prefix, in whole characters, and `details.shortened` names
+the members that were cut, separated by commas
+(`"details":{"dropped":3,"shortened":"client_id",...}`); `*` stands for all of
+them, where only the record's own members are left. The topic of a record is
+cut to 256 characters and named in the same way. A record without
+`shortened` carries every text whole: a reader that matches a ClientID or a
+path looks for the member before it compares. A `counters` summary too long
+for one line is written as several records, each count in one of them.
 
 In `--storage-mode log` five events report the state of the store's
 files, each at the `ops` level and once per occurrence

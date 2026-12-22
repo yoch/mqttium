@@ -12891,18 +12891,25 @@ impl Runtime<'_> {
                     return Err(Failure::plain("timed_publish_kind"));
                 };
                 *saved = Some(expiry);
-                self.events.emit("message_expiry_received", json!({
-                    "connection": generation.get().to_string(),
-                    "details": {
-                        "topic": std::str::from_utf8(topic.as_slice()).map_err(|_| Failure::plain("invalid_topic"))?.chars().take(256).collect::<String>(),
-                        "qos": qos.to_wire(),
-                        "retain": retain,
-                        "interval": interval,
-                        "authority": "reader_frame_completion",
-                        "domain": hex_domain(observed.domain),
-                        "tick": observed.tick.to_string(),
-                    },
-                })).map_err(event_failure)?;
+                let topic = std::str::from_utf8(topic.as_slice())
+                    .map_err(|_| Failure::plain("invalid_topic"))?;
+                self.events
+                    .emit_with("message_expiry_received", || {
+                        let mut details = json!({
+                            "qos": qos.to_wire(),
+                            "retain": retain,
+                            "interval": interval,
+                            "authority": "reader_frame_completion",
+                            "domain": hex_domain(observed.domain),
+                            "tick": observed.tick.to_string(),
+                        });
+                        crate::events::insert_text(&mut details, "topic", topic, TOPIC_CHARACTERS);
+                        json!({
+                            "connection": generation.get().to_string(),
+                            "details": details,
+                        })
+                    })
+                    .map_err(event_failure)?;
                 self.message_clock_needed = true;
                 Packet::Core(packet)
             }
@@ -15392,6 +15399,9 @@ fn expiry_json(expiry: SessionExpiry) -> serde_json::Value {
         SessionExpiry::After(seconds) => json!({"After":seconds}),
     }
 }
+/// The characters of a topic a record carries: the length the event schema
+/// gives a text of `details`.
+const TOPIC_CHARACTERS: usize = 256;
 fn recipe_details(recipe: &Recipe) -> serde_json::Value {
     let recipe = recipe.inner_publication();
     if let Recipe::ExpiringPublication(value) = recipe {
@@ -15403,13 +15413,15 @@ fn recipe_details(recipe: &Recipe) -> serde_json::Value {
                 (v.publication, &v.topic)
             }
         };
-        return json!({
+        let mut details = json!({
             "publication": format!("{:?}",publication),
-            "topic": String::from_utf8_lossy(topic.as_slice()).chars().take(256).collect::<String>(),
             "message_expiry_domain": hex_domain(value.expiry.observed.domain),
             "message_expiry_tick": value.expiry.observed.tick.to_string(),
             "message_expiry_interval": value.expiry.interval,
         });
+        let topic = String::from_utf8_lossy(topic.as_slice());
+        crate::events::insert_text(&mut details, "topic", &topic, TOPIC_CHARACTERS);
+        return details;
     }
     match recipe {
         Recipe::WillPublication(value) => {
