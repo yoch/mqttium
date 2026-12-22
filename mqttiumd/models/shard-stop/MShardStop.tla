@@ -25,9 +25,10 @@
 (* 6. The outcome is clean only when every shard was joined and the writer *)
 (*    consumed Stop and was joined; a shard left running makes it          *)
 (*    incomplete, whatever the writer did.                                 *)
-(* 7. The shards and the writer are stopped after the clients' phase, over *)
-(*    or given up without a step (Runtime::shutdown_sessions, StopWait).   *)
-(*    One given up makes the outcome incomplete, whatever they did.        *)
+(* 7. The shards and the writer are stopped after the clients' phase, over,*)
+(*    given up without a step or ended by a failure                        *)
+(*    (Runtime::shutdown_sessions, StopWait). One not over makes the       *)
+(*    outcome incomplete, whatever they did.                               *)
 (***************************************************************************)
 EXTENDS Integers
 
@@ -100,8 +101,9 @@ InitAt(phase) ==
 Init == InitAt("closing")
 
 \* The clients' phase ends: complete, or given up, at any moment (the model
-\* does not count time) because a whole bound passed without a step. Then
-\* the shards and the writer are given a look and stopped all the same.
+\* does not count time) because a whole bound passed without a step, or
+\* because it failed. Then the shards and the writer are stopped all the
+\* same, whether or not the store completes anything meanwhile.
 ClientsPhaseEnds ==
     /\ clients = "closing"
     /\ clients' \in {"closed", "given_up"}

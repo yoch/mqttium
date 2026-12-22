@@ -26,10 +26,13 @@ nothing once it began, and joins once every flag is stored), and most
 coordinator messages lead to no store submission (`ShardRecvMsg`).
 
 The stop later came to last as long as it advances. The model has no time,
-so a deadline "at any moment" already covers that rule; what it gained is the
-phase before the shards' (`clients`): complete, or given up because the store
-completed no step, after which the shards and the writer are stopped all the
-same and the outcome stays incomplete.
+so a deadline "at any moment" already covers that rule, and with it the one
+wait that all the shards share and a store found stuck that moves again
+(`StoreFinishOne` after a phase given up): how long each costs is a matter of
+tests. What it gained is the phase before the shards' (`clients`): complete,
+or given up because the store completed no step or because the phase failed,
+after which the shards and the writer are stopped all the same and the outcome
+stays incomplete.
 
 ## Questions
 
@@ -214,7 +217,7 @@ disconnected, a stopping shard that drains its lane again in a later pass
 
 | Model action | Code | Replay |
 | - | - | - |
-| `ClientsPhaseEnds` | `Runtime::shutdown_sessions`, over or given up by `StopWait::goes_on`; `StopWait::given_up` keeps the second from a clean report | `a_stop_whose_clients_were_given_up_leaves_no_clean_stopped` |
+| `ClientsPhaseEnds` | `Runtime::shutdown_sessions`, over, given up by `StopWait::goes_on` or failed; `StopWait::given_up` keeps the last two from a clean report | `a_stop_whose_clients_were_given_up_leaves_no_clean_stopped`, `a_clients_phase_that_fails_leaves_no_clean_stop` |
 | `CoordSend` | `ShardPool::send_to` | `a_shard_whose_lane_is_full_still_stops` |
 | `CoordRequestStop` | `ShardPool::request_stop`, called by `ShardPool::shutdown_reporting`: `shard.stop.store(true)`, one shard after the other | `a_shard_whose_lane_is_full_still_stops`, `r2_shards_stop_after_their_last_message_and_the_writer_after_its_accepted_work` (shard 1 stopped before shard 2) |
 | `ShardRecvMsg` | `DeliveryShardWorker::drain_coord_messages`, then possibly the shard's submission on its `ShardStoreHandle` lane (refused `Disconnected` once closed); a message may submit nothing | `a_shard_whose_lane_is_full_still_stops`, `a_shard_left_past_its_deadline_submits_nothing_once_the_writer_accepted_stop` |

@@ -7092,6 +7092,15 @@ impl Runtime<'_> {
     /// already accepted, for as long as it advances (`StopWait`). An
     /// unresolved command remains uncertain; startup has its durable policy.
     fn shutdown_sessions(&mut self, wait: &mut StopWait) -> Result<(), Failure> {
+        let closed = self.close_sessions(wait);
+        // Whatever ended the phase, ends may be left uncommitted.
+        if closed.is_err() {
+            wait.given_up();
+        }
+        closed
+    }
+
+    fn close_sessions(&mut self, wait: &mut StopWait) -> Result<(), Failure> {
         if self.owner.is_recovering() {
             return Ok(());
         }
@@ -7260,7 +7269,6 @@ impl Runtime<'_> {
                 {
                     wait.store_is_silent();
                 }
-                wait.given_up();
                 let mut fields = json!({
                     "details": {
                         "code": "pending_or_unknown",

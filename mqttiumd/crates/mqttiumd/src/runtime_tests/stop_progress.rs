@@ -363,6 +363,28 @@ fn a_store_that_does_not_answer_a_clock_checkpoint_costs_one_bound() {
     );
 }
 
+/// A clients' phase that ends on a failure leaves ends uncommitted as one
+/// that is given up does: the stop is not clean.
+#[test]
+fn a_clients_phase_that_fails_leaves_no_clean_stop() {
+    with_runtime_layout(
+        128,
+        TestWriter::Sharded(NonZeroUsize::MIN),
+        Hooks::default(),
+        |runtime, _| {
+            let _client = open(runtime, "held", HELD);
+            let shards = runtime.shards.as_mut().unwrap();
+            shards.send_for_test(0, ShardTest::Panic);
+            let mut stop = StopWait::for_test(&runtime.events, PATIENCE);
+            let stopped = runtime.shutdown_sessions(&mut stop);
+            assert_eq!(code(stopped), Err("delivery_shard_panicked"));
+            assert!(!stop.is_clean());
+            let shards = runtime.take_shards().unwrap();
+            assert!(shards.shutdown(PATIENCE).is_err());
+        },
+    );
+}
+
 /// The files of `directory` other than its journal and `store.sqlite`'s own
 /// sidecars: an image under way, or what one given up left.
 fn images_under_way(directory: &Path) -> usize {
