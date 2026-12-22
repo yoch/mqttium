@@ -396,15 +396,18 @@ impl<K: FlatKey, V> FlatMap<K, V> {
     }
 
     /// Whether the table doubles before it takes one more key, as number
-    /// `at` of two to the power of `bits`. It does some entries before it is
-    /// half full: none in the first table, up to an eighth of its places in
-    /// the last one. Keys that fill the tables evenly, as those of a counter
-    /// do, then double them one after the other.
+    /// `at` of two to the power of `bits`. The first table does at 17/32 of
+    /// its places, the last one close to 19/32. Keys that fill the tables
+    /// evenly, as those of a counter do, then double them one after the
+    /// other; and a map filled to its limit, whose tables are half full on
+    /// average, has as many places as a single table.
     #[inline]
     fn is_full(&self, at: usize, bits: u32) -> bool {
         let places = self.slots.len();
-        let early = places.wrapping_mul(at).wrapping_shr(bits.wrapping_add(2));
-        self.len.wrapping_mul(2).wrapping_add(early) >= places
+        let margin = places.wrapping_mul(at).wrapping_shr(bits);
+        // In 32nds of the places.
+        let most = places.wrapping_mul(17).wrapping_add(margin.wrapping_mul(2));
+        self.len.wrapping_mul(32) >= most
     }
 
     // Past `home`, which another key holds.
@@ -731,8 +734,8 @@ impl<K: FlatKey> FlatSet<K> {
     }
 }
 
-/// The most entries one insertion moves in a [`SegmentedMap`] made for a
-/// million at most, and the most a map made for `limit` has per segment.
+/// The most entries per segment, on average, in a [`SegmentedMap`] that holds
+/// as many as it was made for, up to a million.
 const SEGMENT_ENTRIES: usize = 4_096;
 
 /// 256 segments at most: enough for a million entries.
@@ -740,7 +743,11 @@ const MAX_SEGMENT_BITS: u32 = 8;
 
 /// A [`FlatMap`] for more entries than one insertion may move: up to 256
 /// tables, their number fixed from the limit of the map when it is made.
-/// Each doubles alone. A map made for 8,192 entries at most has one.
+/// Each doubles alone, between 17/32 and 19/32 full. A map made for 8,192
+/// entries at most has one, whose last doubling moves 4,352 entries. In a
+/// larger one, up to a million entries, an insertion moves 2,431 at most
+/// where the keys fill the tables evenly. Filled to its limit, a map has the
+/// places of a single table.
 #[derive(Clone, Debug)]
 pub struct SegmentedMap<K: FlatKey, V> {
     /// A power of two of them, made at the first insertion.
@@ -2052,8 +2059,9 @@ mod tests {
         }
     }
 
-    /// Up to a million entries, no insertion moves more than 4,096 of them,
-    /// nor any 1,000 successive ones more than 20,480.
+    /// Up to a million entries, no insertion moves more than 19/32 of 4,096
+    /// of them, nor any 1,000 successive ones more than 24,576. In a map of
+    /// one table, one insertion moves 17/32 of 8,192.
     #[test]
     fn no_insertion_moves_a_large_map() {
         for (limit, distance) in [
@@ -2075,8 +2083,36 @@ mod tests {
                 longest_burst = longest_burst.max(burst);
             }
             assert_eq!(map.len(), limit);
-            assert!(longest <= SEGMENT_ENTRIES, "{longest}");
-            assert!(longest_burst <= 5 * SEGMENT_ENTRIES, "{longest_burst}");
+            let most = if map.tables.len() == 1 {
+                8_192 * 17 / 32
+            } else {
+                4_096 * 19 / 32
+            };
+            assert!(longest <= most, "{limit}, {distance}: {longest}");
+            assert!(
+                longest_burst <= 24_576,
+                "{limit}, {distance}: {longest_burst}"
+            );
+        }
+    }
+
+    /// A map that holds as many entries as it was made for has the places of
+    /// a single table, whether its keys are a counter's or at a distance.
+    #[test]
+    fn a_map_filled_to_its_limit_has_the_places_of_one_table() {
+        for limit in [16_384, 65_536, 100_000, 262_144, 1_000_000] {
+            let mut one = FlatMap::new();
+            for key in 0..limit as u64 {
+                one.insert(key, ());
+            }
+            for distance in [1, 368, 11_554] {
+                let mut map = SegmentedMap::with_limit(limit);
+                for i in 0..limit as u64 {
+                    map.insert(i * distance, ());
+                }
+                assert_eq!(map.len(), limit);
+                assert_eq!(map.slots(), one.slots(), "{limit}, {distance}");
+            }
         }
     }
 
