@@ -47,6 +47,8 @@ use crate::will::{MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES};
 pub const MIN_WIDE_TARGETS: usize = MAX_RETAIN_MASK_TARGETS + 1;
 /// The most targets the format can express, whatever the limits of a store.
 pub const FORMAT_MAX_TARGETS: usize = 1_000_000;
+/// The longest payload of a wide publication, whatever the limits of a store.
+pub const FORMAT_MAX_PAYLOAD_BYTES: u64 = 32 * 1024 * 1024;
 
 pub(crate) const KIND_WIDE_ADMIT: u8 = 26;
 pub(crate) const KIND_WIDE_RETAINED_QOS0: u8 = 27;
@@ -214,15 +216,17 @@ pub struct WideMessage {
     pub topic: SharedBytes,
     pub payload: PayloadRef,
     /// Counts of what the publication adds, not a weighted budget: the bytes
-    /// of its payload, and one reference to it for each target and for the
-    /// retained value.
+    /// of its payload, one reference to it for each target and for the
+    /// retained value, one exchange if it was received at QoS 2, and one
+    /// receipt. The recipe is refused with any other value.
     pub costs: Costs,
     pub targets: WideTargets,
 }
 
 impl WideMessage {
-    /// Checks the message of a publication of this QoS and RETAIN flag.
-    fn check(&self, qos: Qos, retain: bool) -> Result<(), RecipeError> {
+    /// Checks the message of a publication of this QoS and RETAIN flag, which
+    /// opens `exchanges` inbound exchanges.
+    fn check(&self, qos: Qos, retain: bool, exchanges: u64) -> Result<(), RecipeError> {
         if !crate::topic::valid_name(self.topic.as_slice()) {
             return Err(RecipeError::InvalidField("topic_name"));
         }
@@ -234,8 +238,11 @@ impl WideMessage {
         }
         // An empty retained payload clears the value: nothing refers to it.
         let retained = retain && self.payload.length != PayloadBytes::ZERO;
-        if self.costs.payload_bytes != self.payload.length
+        if self.payload.length.get() > FORMAT_MAX_PAYLOAD_BYTES
+            || self.costs.payload_bytes != self.payload.length
             || self.costs.references.get() != self.targets.len() as u64 + u64::from(retained)
+            || self.costs.exchange_slots.get() != exchanges
+            || self.costs.receipt_slots.get() != 1
         {
             return Err(RecipeError::InvalidField("wide_costs"));
         }
@@ -301,7 +308,8 @@ impl WideAdmit {
         if self.qos == Qos::AtMostOnce {
             return Err(RecipeError::InvalidField("wide_admit_qos"));
         }
-        self.message.check(self.qos, self.retain)
+        let exchanges = u64::from(self.qos == Qos::ExactlyOnce);
+        self.message.check(self.qos, self.retain, exchanges)
     }
 
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
@@ -371,7 +379,7 @@ impl WideRetainedQos0 {
         if self.ingress_order == 0 {
             return Err(RecipeError::InvalidField("ingress_order"));
         }
-        self.message.check(Qos::AtMostOnce, true)
+        self.message.check(Qos::AtMostOnce, true, 0)
     }
 
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
@@ -428,7 +436,7 @@ impl WideWill {
         if self.message.payload.length.get() > MAX_WILL_PAYLOAD_BYTES as u64 {
             return Err(RecipeError::InvalidField("will_payload"));
         }
-        self.message.check(Qos::ExactlyOnce, self.retain)
+        self.message.check(Qos::ExactlyOnce, self.retain, 0)
     }
 
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {

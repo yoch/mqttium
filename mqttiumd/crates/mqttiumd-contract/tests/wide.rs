@@ -17,8 +17,8 @@ use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::properties::{MAX_PROPERTY_BYTES, MAX_USER_PROPERTIES, PublishProperties};
 use mqttiumd_contract::receipts::ReceiptClass;
 use mqttiumd_contract::wide::{
-    FORMAT_MAX_TARGETS, MIN_WIDE_TARGETS, WideAdmit, WideMessage, WideRetainedQos0, WideTarget,
-    WideTargets, WideWill,
+    FORMAT_MAX_PAYLOAD_BYTES, FORMAT_MAX_TARGETS, MIN_WIDE_TARGETS, WideAdmit, WideMessage,
+    WideRetainedQos0, WideTarget, WideTargets, WideWill,
 };
 
 const INCARNATION: StoreIncarnation = StoreIncarnation::new(1);
@@ -55,7 +55,7 @@ fn targets(count: usize, second: (Qos, bool)) -> impl Iterator<Item = WideTarget
 }
 
 /// "a/b", a payload of 5 bytes, 1,025 targets.
-fn message(second: (Qos, bool), retained: bool) -> WideMessage {
+fn message(second: (Qos, bool), retained: bool, exchanges: u64) -> WideMessage {
     WideMessage {
         topic: text(b"a/b"),
         payload: PayloadRef {
@@ -65,7 +65,7 @@ fn message(second: (Qos, bool), retained: bool) -> WideMessage {
         costs: Costs {
             payload_bytes: PayloadBytes::new(5),
             references: References::new(1_025 + u64::from(retained)),
-            exchange_slots: ExchangeSlots::new(0),
+            exchange_slots: ExchangeSlots::new(exchanges),
             receipt_slots: ReceiptSlots::new(1),
         },
         targets: WideTargets::pack(targets(1_025, second)).unwrap(),
@@ -88,7 +88,7 @@ fn admit() -> WideAdmit {
         route_revision: Revision::new(13),
         qos: Qos::ExactlyOnce,
         retain: true,
-        message: message((Qos::ExactlyOnce, true), true),
+        message: message((Qos::ExactlyOnce, true), true, 1),
     }
 }
 fn qos0() -> WideRetainedQos0 {
@@ -101,7 +101,7 @@ fn qos0() -> WideRetainedQos0 {
         connection: ConnectionGeneration::new(14),
         ingress_order: 15,
         route_revision: Revision::new(13),
-        message: message((Qos::AtMostOnce, true), true),
+        message: message((Qos::AtMostOnce, true), true, 0),
     }
 }
 fn will() -> WideWill {
@@ -111,7 +111,7 @@ fn will() -> WideWill {
         publication: publication(6),
         route_revision: Revision::new(13),
         retain: false,
-        message: message((Qos::AtLeastOnce, false), false),
+        message: message((Qos::AtLeastOnce, false), false, 0),
     }
 }
 fn expiry() -> MessageExpiry {
@@ -167,10 +167,10 @@ const COUNT: usize = COSTS + 32;
 const TARGETS: usize = COUNT + 4;
 
 /// The message of the examples, written from the layout.
-fn message_bytes(out: &mut Vec<u8>, references: u64, second_flags: u8) {
+fn message_bytes(out: &mut Vec<u8>, references: u64, exchanges: u64, second_flags: u8) {
     out.extend_from_slice(&[0, 3, b'a', b'/', b'b']);
     numbers(out, &[1, 2, 3, 7, 5]);
-    numbers(out, &[5, references, 0, 1]);
+    numbers(out, &[5, references, exchanges, 1]);
     out.extend_from_slice(&[0, 0, 4, 1]);
     for index in 0..1_025 {
         numbers(out, &[100 + index, 9]);
@@ -186,21 +186,21 @@ fn each_kind_has_the_bytes_of_its_layout() {
     bytes.extend_from_slice(&[0, 11]);
     numbers(&mut bytes, &[12, 13]);
     bytes.extend_from_slice(&[2, 1]);
-    message_bytes(&mut bytes, 1_026, 0b110);
+    message_bytes(&mut bytes, 1_026, 1, 0b110);
     assert_eq!(encode(&Recipe::WideAdmit(admit())), bytes);
     let admit_bytes = bytes;
 
     let mut bytes = b"MQDR\0\x01\x1b".to_vec();
     numbers(&mut bytes, &[1, 2, 3, 4, 1, 2, 3, 5, 1, 2, 3, 6]);
     numbers(&mut bytes, &[8, 10, 14, 15, 13]);
-    message_bytes(&mut bytes, 1_026, 0b100);
+    message_bytes(&mut bytes, 1_026, 0, 0b100);
     assert_eq!(encode(&Recipe::WideRetainedQos0(qos0())), bytes);
 
     let mut bytes = b"MQDR\0\x01\x1c".to_vec();
     numbers(&mut bytes, &[1, 2, 3, 4, 1, 2, 3, 3, 1, 2, 3, 6]);
     numbers(&mut bytes, &[13]);
     bytes.push(0);
-    message_bytes(&mut bytes, 1_025, 0b001);
+    message_bytes(&mut bytes, 1_025, 0, 0b001);
     assert_eq!(encode(&Recipe::WideWill(will())), bytes);
 
     // Kind 13 around kind 26, and kind 23 around both.
@@ -270,7 +270,7 @@ impl Random {
     fn below(&mut self, bound: u64) -> u64 {
         self.next() % bound
     }
-    fn message(&mut self, qos: Qos, retain: bool) -> WideMessage {
+    fn message(&mut self, qos: Qos, retain: bool, exchanges: u64) -> WideMessage {
         let mut session = self.next();
         let list: Vec<WideTarget> = (0..MIN_WIDE_TARGETS as u64 + self.below(500))
             .map(|_| {
@@ -296,7 +296,7 @@ impl Random {
                 references: References::new(
                     list.len() as u64 + u64::from(retain && length != PayloadBytes::ZERO),
                 ),
-                exchange_slots: ExchangeSlots::new(self.below(2)),
+                exchange_slots: ExchangeSlots::new(exchanges),
                 receipt_slots: ReceiptSlots::new(1),
             },
             targets: WideTargets::pack(list).unwrap(),
@@ -312,7 +312,7 @@ impl Random {
                     operation: operation(self.next()),
                     qos,
                     retain,
-                    message: self.message(qos, retain),
+                    message: self.message(qos, retain, u64::from(qos == Qos::ExactlyOnce)),
                     ..admit()
                 };
                 if timed {
@@ -324,7 +324,7 @@ impl Random {
             1 => {
                 let value = WideRetainedQos0 {
                     ingress_order: 1 + self.next(),
-                    message: self.message(Qos::AtMostOnce, true),
+                    message: self.message(Qos::AtMostOnce, true, 0),
                     ..qos0()
                 };
                 if timed {
@@ -336,7 +336,7 @@ impl Random {
             _ => {
                 return Recipe::WideWill(WideWill {
                     retain,
-                    message: self.message(Qos::ExactlyOnce, retain),
+                    message: self.message(Qos::ExactlyOnce, retain, 0),
                     ..will()
                 });
             }
@@ -420,6 +420,9 @@ fn the_message_of_each_kind_is_refused_for_the_same_reasons() {
             (LENGTH + 7, &[6], field("wide_costs")),
             (COSTS + 7, &[6], field("wide_costs")),
             (COSTS + 15, &[3], field("wide_costs")),
+            (COSTS + 23, &[2], field("wide_costs")),
+            (COSTS + 31, &[0], field("wide_costs")),
+            (COSTS + 31, &[2], field("wide_costs")),
             // 1,024 targets belong to the other kinds.
             (COUNT, &[0, 0, 4, 0], field("noncanonical_wide_targets")),
             (COUNT, &[0, 0, 0, 0], field("noncanonical_wide_targets")),
@@ -507,6 +510,50 @@ fn an_admission_is_refused_outside_its_domain() {
         FrozenRecipe::freeze(Recipe::WideAdmit(foreign)),
         Err(RecipeError::ForeignExchange)
     );
+}
+
+/// Only an admission at QoS 2 opens an exchange.
+#[test]
+fn the_exchange_of_a_publication_is_counted_once_and_only_at_qos2() {
+    let costs = Err(RecipeError::InvalidField("wide_costs"));
+    for (qos, exchanges, expected) in [
+        (Qos::ExactlyOnce, 1, Ok(())),
+        (Qos::ExactlyOnce, 0, costs),
+        (Qos::AtLeastOnce, 0, Ok(())),
+        (Qos::AtLeastOnce, 1, costs),
+    ] {
+        let message = message((qos, true), true, exchanges);
+        let value = WideAdmit {
+            qos,
+            message,
+            ..admit()
+        };
+        assert_eq!(Recipe::WideAdmit(value).check(), expected);
+    }
+    let mut value = qos0();
+    value.message.costs.exchange_slots = ExchangeSlots::new(1);
+    assert_eq!(Recipe::WideRetainedQos0(value).check(), costs);
+    let mut value = will();
+    value.message.costs.exchange_slots = ExchangeSlots::new(1);
+    assert_eq!(Recipe::WideWill(value).check(), costs);
+}
+
+#[test]
+fn a_payload_is_no_longer_than_the_format_allows() {
+    let costs = Err(RecipeError::InvalidField("wide_costs"));
+    for (length, expected) in [
+        (FORMAT_MAX_PAYLOAD_BYTES, Ok(())),
+        (FORMAT_MAX_PAYLOAD_BYTES + 1, costs),
+    ] {
+        let length = PayloadBytes::new(length);
+        let (mut admit, mut qos0) = (admit(), qos0());
+        for message in [&mut admit.message, &mut qos0.message] {
+            message.payload.length = length;
+            message.costs.payload_bytes = length;
+        }
+        assert_eq!(Recipe::WideAdmit(admit).check(), expected);
+        assert_eq!(Recipe::WideRetainedQos0(qos0).check(), expected);
+    }
 }
 
 #[test]

@@ -4581,11 +4581,12 @@ pub fn wide_and_paged<S>(world: &World<S>, sequence: u64) -> Vec<Command> {
     let Recipe::AdmitPublication(admit) = command.recipe.get() else {
         unreachable!("an admission")
     };
-    let message = |retained: bool| WideMessage {
+    let message = |retained: u64, exchanges: u64| WideMessage {
         topic: admit.topic.clone(),
         payload: admit.payload,
         costs: Costs {
-            references: References::new(MIN_WIDE_TARGETS as u64 + u64::from(retained)),
+            references: References::new(MIN_WIDE_TARGETS as u64 + retained),
+            exchange_slots: ExchangeSlots::new(exchanges),
             ..admit.costs
         },
         targets: WideTargets::pack((1..=MIN_WIDE_TARGETS as u64).map(|session| WideTarget {
@@ -4604,7 +4605,7 @@ pub fn wide_and_paged<S>(world: &World<S>, sequence: u64) -> Vec<Command> {
         route_revision: admit.route_revision,
         qos: admit.qos,
         retain: false,
-        message: message(false),
+        message: message(0, 1),
     };
     let wide_qos0 = || WideRetainedQos0 {
         operation: admit.operation,
@@ -4615,7 +4616,7 @@ pub fn wide_and_paged<S>(world: &World<S>, sequence: u64) -> Vec<Command> {
         connection: ConnectionGeneration::new(1),
         ingress_order: 1,
         route_revision: admit.route_revision,
-        message: message(true),
+        message: message(1, 0),
     };
     let observed = MessageTime {
         domain: [1; 32],
@@ -4655,7 +4656,7 @@ pub fn wide_and_paged<S>(world: &World<S>, sequence: u64) -> Vec<Command> {
         publication: admit.publication,
         route_revision: admit.route_revision,
         retain: false,
-        message: message(false),
+        message: message(0, 0),
     });
     let mut commands = vec![Command {
         recipe: FrozenRecipe::freeze(page).expect("well formed"),
