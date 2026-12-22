@@ -43,6 +43,9 @@ impl DurableStore for FailingStore {
     fn ledger(&self) -> Result<EpochLedger, ReadError> {
         self.inner.ledger()
     }
+    fn limits(&self) -> Result<mqttiumd_store_api::Limits, ReadError> {
+        self.inner.limits()
+    }
     fn open_epoch(&mut self, command: &OpenEpoch) -> Result<OpeningOutcome, ReadError> {
         self.inner.open_epoch(command)
     }

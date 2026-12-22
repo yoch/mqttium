@@ -477,6 +477,13 @@ impl DurableStore for StoreBackend {
             Self::Volatile { handle, .. } => handle.ledger(),
         }
     }
+    fn limits(&self) -> Result<Limits, ReadError> {
+        match self {
+            Self::Durable(s) => s.limits(),
+            Self::Log(s) => s.limits(),
+            Self::Volatile { handle, .. } => handle.limits(),
+        }
+    }
 
     fn open_epoch(
         &mut self,
@@ -5903,13 +5910,11 @@ fn create_store(
 }
 
 fn database_open_error(error: mqttiumd_store_sqlite::OpenError) -> Failure {
-    if matches!(
-        error,
-        mqttiumd_store_sqlite::OpenError::SecurityPolicyMismatch
-    ) {
-        Failure::plain("security_policy_mismatch")
-    } else {
-        Failure::read(error.read_error(), ReadPhase::Open)
+    use mqttiumd_store_sqlite::OpenError;
+    match error {
+        OpenError::SecurityPolicyMismatch => Failure::plain("security_policy_mismatch"),
+        OpenError::LimitsMismatch => Failure::plain("durable_profile_mismatch"),
+        error => Failure::read(error.read_error(), ReadPhase::Open),
     }
 }
 
@@ -6031,26 +6036,25 @@ fn bootstrap_bound(
             }
         }
     };
-    let state = store
-        .snapshot()
+    // The limits bound the read of everything else: they are checked first.
+    let stored = store
+        .limits()
         .map_err(|e| Failure::read(e, ReadPhase::Snapshot))?;
-    if state.limits != limits() {
+    if stored != limits() {
         return Err(Failure::plain("durable_profile_mismatch"));
     }
-    let route_count = state
-        .routes
-        .values()
-        .try_fold(0usize, |n, targets| n.checked_add(targets.len()))
-        .ok_or_else(|| Failure::read(ReadError::LimitExceeded, ReadPhase::Snapshot))?;
-    if route_count > mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS {
-        return Err(Failure::read(ReadError::LimitExceeded, ReadPhase::Snapshot));
-    }
+    // The whole state is decoded once before anything is written, and
+    // dropped before the state that follows the opening is read.
+    let session_clock = store
+        .snapshot()
+        .map_err(|e| Failure::read(e, ReadPhase::Snapshot))?
+        .session_clock;
     // Establish the logical domain before new-epoch cleanup derives any
     // deadline. A new domain keeps only committed progress; existing detached
     // deadlines remain immutable. Typed snapshot validation above precedes it.
     let reading = clock.read().map_err(|error| Failure::plain(error.code()))?;
     let clock_anchor = store
-        .checkpoint_session_clock(state.session_clock, reading)
+        .checkpoint_session_clock(session_clock, reading)
         .map_err(|error| Failure::read(error, ReadPhase::Maintenance))?;
     if clock_anchor.reading != reading {
         return Err(Failure::plain("session_clock_startup_cas"));

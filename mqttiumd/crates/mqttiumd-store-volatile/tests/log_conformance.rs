@@ -147,6 +147,10 @@ impl DurableStore for TempLogStore {
         self.store().ledger()
     }
 
+    fn limits(&self) -> Result<mqttiumd_store_api::Limits, mqttiumd_store_api::ReadError> {
+        self.store().limits()
+    }
+
     fn open_epoch(
         &mut self,
         command: &mqttiumd_contract::command::OpenEpoch,

@@ -892,6 +892,19 @@ impl<S: DurableStore> Process<S> {
         let mut cursor = None;
         let mut page_number = 0u64;
         let mut inventory_rows = 0_usize;
+        let bound = self
+            .store
+            .store()
+            .limits()
+            .map(|limits| mqttiumd_store_api::InventoryRows::admitted_by(limits).facts())
+            .map_err(|error| {
+                Stop::read(
+                    error,
+                    ReadPhase::Recovery,
+                    collector.incarnation(Origin::StoreAdapter),
+                    None,
+                )
+            })?;
         loop {
             let page = self
                 .store
@@ -906,7 +919,7 @@ impl<S: DurableStore> Process<S> {
                 })?;
             inventory_rows = inventory_rows
                 .checked_add(page.facts.as_slice().len())
-                .filter(|total| *total <= mqttiumd_store_api::MAX_RECOVERY_INVENTORY_ROWS)
+                .filter(|total| *total <= bound)
                 .ok_or_else(|| {
                     Stop::read(
                         mqttiumd_store_api::ReadError::LimitExceeded,

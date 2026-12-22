@@ -40,9 +40,80 @@ use mqttiumd_contract::receipts::{
 /// fact is built within this budget.
 pub const MAX_CLIENT_ID_BYTES: usize = 65_535;
 
-/// Finite S0 ceiling for a recovery inventory, including its fixed facts.
-/// Positional cursors can scan a prefix; they never enumerate an unbounded one.
-pub const MAX_RECOVERY_INVENTORY_ROWS: usize = 65_536;
+/// The rows of a data set, by the section of the recovery inventory they
+/// fill: what a store holds, or the most it may hold (`admitted_by`).
+///
+/// Admission charges every row to a limit, so the rows a store holds and the
+/// rows recovery accepts have one source: a state the limits admitted is
+/// never refused for its size, and a file that holds more rows of a kind
+/// than its limits admit is refused before they are read into memory.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct InventoryRows {
+    /// Route memberships: a filter counts once per target.
+    pub routes: usize,
+    pub sessions: usize,
+    pub inbound: usize,
+    pub obligations: usize,
+    /// Receipts and fences together: each holds one receipt slot.
+    pub receipts: usize,
+    pub receipt_origins: usize,
+    /// Claims of deliveries. They are no facts of their own: recovery hands
+    /// each over with its delivery.
+    pub claims: usize,
+}
+
+impl InventoryRows {
+    /// The facts every inventory starts with: the open epoch, the limits and
+    /// the route table.
+    pub const FIXED_FACTS: usize = 3;
+
+    /// The most rows of each kind a data set with these limits holds.
+    #[must_use]
+    pub fn admitted_by(limits: Limits) -> Self {
+        let count = |slots: u64| usize::try_from(slots).unwrap_or(usize::MAX);
+        Self {
+            routes: mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS,
+            sessions: limits.max_sessions,
+            inbound: count(limits.exchange_slots.get()),
+            obligations: count(limits.references.get()),
+            receipts: count(limits.receipt_slots.get()),
+            receipt_origins: mqttiumd_contract::receipts::MAX_RECEIPT_ORIGINS,
+            claims: count(limits.exchange_slots.get()),
+        }
+    }
+
+    /// Whether no kind of row is above its count in `bound`.
+    #[must_use]
+    pub const fn within(self, bound: Self) -> bool {
+        self.routes <= bound.routes
+            && self.sessions <= bound.sessions
+            && self.inbound <= bound.inbound
+            && self.obligations <= bound.obligations
+            && self.receipts <= bound.receipts
+            && self.receipt_origins <= bound.receipt_origins
+            && self.claims <= bound.claims
+    }
+
+    /// The facts of an inventory of these rows, the fixed ones included.
+    #[must_use]
+    pub const fn facts(self) -> usize {
+        Self::FIXED_FACTS
+            .saturating_add(self.routes)
+            .saturating_add(self.sessions)
+            .saturating_add(self.inbound)
+            .saturating_add(self.obligations)
+            .saturating_add(self.receipts)
+            .saturating_add(self.receipt_origins)
+    }
+
+    /// The publications these rows can keep: each is held by an inbound
+    /// exchange, an obligation or a retained value, and a retained value is
+    /// charged as an obligation is.
+    #[must_use]
+    pub const fn publications(self) -> usize {
+        self.obligations.saturating_add(self.inbound)
+    }
+}
 
 /// A sweep visits at most four publications and returns at most 4096 deliveries.
 pub const MESSAGE_EXPIRY_SWEEP_PUBLICATIONS: u32 = 4;
@@ -164,6 +235,9 @@ impl ReadPhase {
 }
 
 /// Independent limits on rows, copied field bytes and aggregate logical bytes.
+/// `PAGE` and `COLLECTION` bound one page; `SNAPSHOT` is the limit of an
+/// inspection; `complete` is that of a reader of the store itself, which must
+/// read every state its limits admit.
 /// Checks precede application-owned copies; field-specific limits still apply.
 /// These bound the reader's work, not SQLite's internal page cache or allocator.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -194,6 +268,60 @@ impl ReadBudget {
         max_bytes: 24 * 1024 * 1024,
         max_field_bytes: 2 * 1024 * 1024,
     };
+
+    /// The budget of a read of the whole state of a data set with these
+    /// limits: every state its admissions can build fits in it. The rows are
+    /// those of `InventoryRows` and what they keep; the bytes are the widest
+    /// row of each kind, the payload and Will accounts apart. It is a
+    /// ceiling, not a size to reserve.
+    #[must_use]
+    pub fn complete(limits: Limits) -> Self {
+        use mqttiumd_contract::properties::MAX_PROPERTY_BYTES;
+        use mqttiumd_contract::retained::MAX_RETAINED_TOPICS;
+        use mqttiumd_contract::session::MAX_SESSION_OWNER_BYTES;
+        use mqttiumd_contract::will::{MAX_WILL_BYTES, MAX_WILL_INTENTS, MAX_WILL_TOPIC_BYTES};
+        // The fixed columns of a row and what a reader charges for it.
+        const ROW: usize = 512;
+        let held = InventoryRows::admitted_by(limits);
+        let topic = limits.max_topic_bytes;
+        let field = Self::SNAPSHOT.max_field_bytes.max(limits.max_payload_bytes);
+        let named = MAX_CLIENT_ID_BYTES + MAX_SESSION_OWNER_BYTES;
+        let account = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
+        // The header of the data set and its session clock, then each table:
+        // its rows and the bytes one holds beside its fixed columns.
+        let (rows, bytes) = [
+            (2, 0),
+            (held.sessions, named),
+            (MAX_WILL_INTENTS, named + MAX_WILL_TOPIC_BYTES),
+            (held.routes, topic),
+            (held.receipts, field),
+            (held.receipt_origins, 0),
+            (
+                held.publications(),
+                topic.saturating_add(MAX_PROPERTY_BYTES + 1024),
+            ),
+            (MAX_RETAINED_TOPICS, topic.saturating_add(named)),
+            // The payloads: each is held by an obligation or a retained value.
+            (held.obligations, 0),
+            (held.obligations, 0),
+            (held.claims, 0),
+            (held.inbound, 0),
+        ]
+        .into_iter()
+        .fold((0usize, 0usize), |(rows, bytes), (count, variable)| {
+            (
+                rows.saturating_add(count),
+                bytes.saturating_add(count.saturating_mul(variable.saturating_add(ROW))),
+            )
+        });
+        Self {
+            max_rows: rows,
+            max_bytes: bytes
+                .saturating_add(account(limits.payload_bytes.get()))
+                .saturating_add(account(MAX_WILL_BYTES)),
+            max_field_bytes: field,
+        }
+    }
 
     pub fn check_field(self, bytes: usize) -> Result<(), ReadError> {
         if bytes > self.max_field_bytes || bytes > self.max_bytes {
@@ -896,6 +1024,9 @@ pub trait DurableStore {
     /// what start-up reads before it opens anything.
     fn ledger(&self) -> Result<EpochLedger, ReadError>;
 
+    /// The limits the data set was created with. They bound its reads.
+    fn limits(&self) -> Result<Limits, ReadError>;
+
     /// Opens the epoch after the one the command expects and closes
     /// every older one, atomically, or changes nothing. The command
     /// that opened the last epoch, presented again, gets the same
@@ -998,9 +1129,9 @@ pub trait DurableStore {
     /// At most one entry per stored session.
     fn queued_counts(&self) -> Result<Vec<QueuedCount>, ReadError>;
 
-    /// The durable state, for inspection.
+    /// The whole durable state: every state the limits admit is read.
     fn snapshot(&self) -> Result<DurableState, ReadError> {
-        self.snapshot_with_budget(ReadBudget::SNAPSHOT)
+        self.snapshot_with_budget(ReadBudget::complete(self.limits()?))
     }
 
     fn snapshot_with_budget(&self, budget: ReadBudget) -> Result<DurableState, ReadError>;
@@ -1018,6 +1149,100 @@ pub enum Durability {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn limits() -> Limits {
+        Limits {
+            payload_bytes: PayloadBytes::new(256 * 1024 * 1024),
+            references: References::new(65_536),
+            exchange_slots: ExchangeSlots::new(32_768),
+            receipt_slots: ReceiptSlots::new(65_536),
+            max_targets_per_admission: 1024,
+            max_topic_bytes: 1024,
+            max_payload_bytes: 1024 * 1024,
+            max_sessions: 4096,
+            max_route_targets: 1024,
+        }
+    }
+
+    /// The bounds of a data set follow from its limits, each kind of row on
+    /// its own: the store that is full of deliveries, of receipts and of
+    /// routes at once is within them.
+    #[test]
+    fn the_rows_of_a_data_set_are_bounded_by_its_limits() {
+        let bound = InventoryRows::admitted_by(limits());
+        assert_eq!(bound.obligations, 65_536);
+        assert_eq!(bound.receipts, 65_536);
+        assert_eq!((bound.inbound, bound.claims), (32_768, 32_768));
+        assert_eq!(bound.facts(), 184_387);
+        assert!(bound.within(bound));
+        for over in [
+            InventoryRows {
+                routes: bound.routes + 1,
+                ..bound
+            },
+            InventoryRows {
+                sessions: bound.sessions + 1,
+                ..bound
+            },
+            InventoryRows {
+                inbound: bound.inbound + 1,
+                ..bound
+            },
+            InventoryRows {
+                obligations: bound.obligations + 1,
+                ..bound
+            },
+            InventoryRows {
+                receipts: bound.receipts + 1,
+                ..bound
+            },
+            InventoryRows {
+                receipt_origins: bound.receipt_origins + 1,
+                ..bound
+            },
+            InventoryRows {
+                claims: bound.claims + 1,
+                ..bound
+            },
+        ] {
+            assert!(!over.within(bound), "{over:?}");
+        }
+    }
+
+    /// A read of the whole state has room for the payload account, and for
+    /// the Wills, which are not charged to it, beside every row; and for the
+    /// longest value of a row.
+    #[test]
+    fn a_complete_read_has_room_for_every_admitted_state() {
+        let limits = limits();
+        let bound = InventoryRows::admitted_by(limits);
+        let budget = ReadBudget::complete(limits);
+        let rows = bound.sessions
+            + bound.routes
+            + bound.receipts
+            + bound.receipt_origins
+            + bound.publications()
+            + 2 * bound.obligations
+            + bound.claims
+            + bound.inbound;
+        assert!(budget.max_rows > rows);
+        let payloads = usize::try_from(limits.payload_bytes.get()).unwrap();
+        let wills = usize::try_from(mqttiumd_contract::will::MAX_WILL_BYTES).unwrap();
+        assert!(budget.max_bytes > payloads + wills + rows * 512);
+        assert!(budget.max_field_bytes >= limits.max_payload_bytes);
+        let unbounded = Limits {
+            payload_bytes: PayloadBytes::new(u64::MAX),
+            references: References::new(u64::MAX),
+            exchange_slots: ExchangeSlots::new(u64::MAX),
+            receipt_slots: ReceiptSlots::new(u64::MAX),
+            max_payload_bytes: usize::MAX,
+            max_topic_bytes: usize::MAX,
+            max_sessions: usize::MAX,
+            ..limits
+        };
+        assert_eq!(InventoryRows::admitted_by(unbounded).facts(), usize::MAX);
+        assert_eq!(ReadBudget::complete(unbounded).max_bytes, usize::MAX);
+    }
 
     #[test]
     fn an_undecided_answer_and_only_it_names_a_cause() {

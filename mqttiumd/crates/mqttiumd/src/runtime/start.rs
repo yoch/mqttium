@@ -1275,7 +1275,11 @@ impl Recovery {
         self.rows = self
             .rows
             .checked_add(page.facts.as_slice().len())
-            .filter(|v| *v <= 65536)
+            .filter(|rows| {
+                *rows
+                    <= mqttiumd_store_api::InventoryRows::admitted_by(crate::writer::limits())
+                        .facts()
+            })
             .ok_or_else(|| Failure::read(ReadError::LimitExceeded, ReadPhase::Recovery))?;
         for fact in page.facts.as_slice() {
             if let RecoveredFact::Epoch {

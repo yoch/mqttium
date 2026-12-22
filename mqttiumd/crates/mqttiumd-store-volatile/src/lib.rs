@@ -59,12 +59,11 @@ use mqttiumd_contract::will::{
 };
 use mqttiumd_store_api::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, Durability, DurableState,
-    DurableStore, ExpiredDelivery, InboundRecord, Limits, MAX_CLIENT_ID_BYTES,
-    MAX_RECOVERY_INVENTORY_ROWS, MESSAGE_EXPIRY_SWEEP_DELIVERIES,
-    MESSAGE_EXPIRY_SWEEP_PUBLICATIONS, MessageExpirySweep, ObligationPhase, ObligationRecord,
-    OutboundRecord, ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved,
-    RetainedRecord, RouteTarget, SessionClockAnchor, SessionClockReading, SessionState, Settled,
-    UnknownCause, WillPage, WorkPage,
+    DurableStore, ExpiredDelivery, InboundRecord, InventoryRows, Limits, MAX_CLIENT_ID_BYTES,
+    MESSAGE_EXPIRY_SWEEP_DELIVERIES, MESSAGE_EXPIRY_SWEEP_PUBLICATIONS, MessageExpirySweep,
+    ObligationPhase, ObligationRecord, OutboundRecord, ReadBudget, ReadError, RecoveryCursor,
+    RecoveryPage, RecoveryRefused, Resolved, RetainedRecord, RouteTarget, SessionClockAnchor,
+    SessionClockReading, SessionState, Settled, UnknownCause, WillPage, WorkPage,
 };
 
 pub use log::{LOG_MAX_GROUP, LogStore};
@@ -1072,7 +1071,7 @@ impl VolatileStore {
             && !dup_retained_pub
             && all_receipts_valid
             && read::check_inventory_bound(&store).is_ok()
-            && read::validate_retained(&store, ReadBudget::SNAPSHOT).is_ok()
+            && read::validate_retained(&store, ReadBudget::complete(store.limits)).is_ok()
         {
             store.validated = true;
         }
@@ -1290,7 +1289,8 @@ impl VolatileStore {
         if !self.validated {
             // Re-scan operations in origin when reopened from unvalidated state.
             let scope = operation.scope();
-            let mut meter = read::ReadMeter::new(ReadBudget::SNAPSHOT);
+            let budget = ReadBudget::complete(self.limits);
+            let mut meter = read::ReadMeter::new(budget);
             let mut found = false;
             self.operations.for_each_in_scope_range(
                 scope,
@@ -1301,7 +1301,7 @@ impl VolatileStore {
                         return Ok(());
                     }
                     let rlen = record.canonical_len as usize;
-                    meter.field(rlen, ReadBudget::SNAPSHOT.max_field_bytes)?;
+                    meter.field(rlen, budget.max_field_bytes)?;
                     meter.charge(256usize.checked_add(rlen).ok_or(ReadError::LimitExceeded)?)?;
                     let bounds = match record.cached_bounds.resolve(op.scope()) {
                         Some(cached) => cached,
@@ -1590,15 +1590,15 @@ impl VolatileStore {
             .get(&session)
             .map_or(0, BTreeSet::len);
         let markers = marker_keys.len();
-        let deliveries = delivery_keys.len();
-        let total = markers
-            .checked_add(deliveries)
-            .and_then(|n| n.checked_add(routes_count))
-            .ok_or(broken)?;
-        if total > MAX_RECOVERY_INVENTORY_ROWS
-            || u64::try_from(markers).map_err(|_| broken)? > self.limits.exchange_slots.get()
-            || u64::try_from(deliveries).map_err(|_| broken)? > self.limits.references.get()
-        {
+        // Each kind of row has its own bound: a session may hold every
+        // reference of the store and its routes besides.
+        let held = InventoryRows {
+            routes: routes_count,
+            inbound: markers,
+            obligations: delivery_keys.len(),
+            ..InventoryRows::default()
+        };
+        if !held.within(InventoryRows::admitted_by(self.limits)) {
             return Err(broken);
         }
         if routes_count != 0 {
@@ -1826,7 +1826,8 @@ impl VolatileStore {
         let mut release_old_retained = false;
         if retained_mask.is_some() {
             if !self.validated {
-                read::validate_retained(self, ReadBudget::SNAPSHOT).map_err(|_| failed)?;
+                read::validate_retained(self, ReadBudget::complete(self.limits))
+                    .map_err(|_| failed)?;
             }
             let new_len = if expired { 0 } else { length };
             let existing = self.retained.get(admit.topic.as_slice());
@@ -2260,7 +2261,7 @@ impl VolatileStore {
         self.active_session(session, revision)
             .map_err(CommitErr::Refused)?;
         if replay.is_some() && !self.validated {
-            read::validate_retained(self, ReadBudget::SNAPSHOT).map_err(|_| failed)?;
+            read::validate_retained(self, ReadBudget::complete(self.limits)).map_err(|_| failed)?;
         }
         // Compute retained replay plans BEFORE checking route_revision?
         // Wait: MemoryStore computes plans first (checking observation, active_session,
@@ -3408,7 +3409,8 @@ impl VolatileStore {
         {
             return Ok(false);
         }
-        let mut meter = read::ReadMeter::new(ReadBudget::SNAPSHOT);
+        let budget = ReadBudget::complete(self.limits);
+        let mut meter = read::ReadMeter::new(budget);
         let scope = (origin.incarnation, origin.epoch, origin.owner);
         let mut compatible = true;
         self.operations.for_each_in_scope_range(
@@ -3420,7 +3422,7 @@ impl VolatileStore {
                     return Ok(());
                 }
                 let rlen = record.canonical_len as usize;
-                meter.field(rlen, ReadBudget::SNAPSHOT.max_field_bytes)?;
+                meter.field(rlen, budget.max_field_bytes)?;
                 meter.charge(128usize.checked_add(rlen).ok_or(ReadError::LimitExceeded)?)?;
                 let admit = match record.cached_bounds.resolve(operation.scope()) {
                     Some(cached) => cached,
@@ -4268,15 +4270,17 @@ impl DurableStore for VolatileStore {
         Ok(self.ledger)
     }
 
+    fn limits(&self) -> Result<Limits, ReadError> {
+        Ok(self.limits)
+    }
+
     fn open_epoch(&mut self, command: &OpenEpoch) -> Result<OpeningOutcome, ReadError> {
         if let LedgerOpening::Opens { ledger } = self.ledger.open(command) {
             self.spill_inline_live();
             if !self.validated {
                 read::check_inventory_bound(self)?;
             }
-            if self.sessions.len() > self.limits.max_sessions
-                || self.sessions.len() > MAX_RECOVERY_INVENTORY_ROWS
-            {
+            if self.sessions.len() > self.limits.max_sessions {
                 return Err(ReadError::LimitExceeded);
             }
             let now = self.session_clock.map(|anchor| anchor.logical);
@@ -4453,6 +4457,9 @@ impl DurableStore for VolatileStore {
                     if targets.len() >= self.limits.max_route_targets {
                         return Err(AdminRefused::TableFull);
                     }
+                }
+                if self.total_routes >= MAX_SUBSCRIPTIONS {
+                    return Err(AdminRefused::TableFull);
                 }
                 let next_route_rev = self
                     .route_revision

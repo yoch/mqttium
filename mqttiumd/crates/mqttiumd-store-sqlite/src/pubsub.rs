@@ -718,8 +718,9 @@ pub(super) fn work(
     let read = conn.unchecked_transaction()?;
     caches.sync(&read)?;
     let meta = read_meta(&read)?;
-    let counts_bounded = meta.accounts.references.get() <= MAX_RECOVERY_INVENTORY_ROWS as u64
-        && meta.accounts.exchange_slots.get() <= MAX_RECOVERY_INVENTORY_ROWS as u64;
+    let bounds = InventoryRows::admitted_by(meta.limits);
+    let counts_bounded = meta.accounts.references <= meta.limits.references
+        && meta.accounts.exchange_slots <= meta.limits.exchange_slots;
     if !(counts_bounded && caches.work_verified.contains(&session)) {
         sessions::validate_metadata(&read, &meta, Some(session))?;
         // The target's obligations are counted first, through the index by
@@ -731,16 +732,13 @@ pub(super) fn work(
                 "SELECT count(*) FROM (SELECT 1 FROM obligations WHERE target=?1 LIMIT ?2)",
             )?
             .query_row(
-                params![
-                    session.to_be_bytes().as_slice(),
-                    i64::try_from(MAX_RECOVERY_INVENTORY_ROWS + 1).map_err(|_| Fault::Corrupt)?
-                ],
+                params![session.to_be_bytes().as_slice(), past(bounds.obligations)],
                 |row| row.get(0),
             )?;
-        if usize::try_from(obligations).map_err(|_| Fault::Corrupt)? > MAX_RECOVERY_INVENTORY_ROWS {
+        if usize::try_from(obligations).map_err(|_| Fault::Corrupt)? > bounds.obligations {
             return Err(Fault::Read(ReadError::LimitExceeded));
         }
-        message_expiry::validate(&read, Some(session))?;
+        message_expiry::validate(&read, bounds.publications(), Some(session))?;
         // Check the target's finite metadata domain before either the QoS or
         // cursor selection can turn an invalid obligation into apparent absence.
         // SQL inspects scalars only; no offending value or payload is copied.
@@ -769,13 +767,10 @@ pub(super) fn work(
                 "SELECT count(*) FROM (SELECT 1 FROM outbound WHERE target=?1 LIMIT ?2)",
             )?
             .query_row(
-                params![
-                    session.to_be_bytes().as_slice(),
-                    i64::try_from(MAX_RECOVERY_INVENTORY_ROWS + 1).map_err(|_| Fault::Corrupt)?
-                ],
+                params![session.to_be_bytes().as_slice(), past(bounds.claims)],
                 |row| row.get(0),
             )?;
-        if usize::try_from(claims).map_err(|_| Fault::Corrupt)? > MAX_RECOVERY_INVENTORY_ROWS {
+        if usize::try_from(claims).map_err(|_| Fault::Corrupt)? > bounds.claims {
             return Err(Fault::Read(ReadError::LimitExceeded));
         }
         let broken: bool = read

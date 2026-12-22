@@ -181,14 +181,15 @@ fn initial_compatible(
     {
         return Ok(false);
     }
-    let mut meter = reader::Meter::new(ReadBudget::SNAPSHOT);
+    let budget = ReadBudget::complete(meta.limits);
+    let mut meter = reader::Meter::new(budget);
     let mut statement = conn.prepare_cached("SELECT \
                                              id,recipe,decision,publication,exchange,reason,resource,facts \
                                              FROM operations WHERE id>=?1 AND id<=?2 \
                                              ORDER BY id")?;
     let mut rows = statement.query(params![first.as_slice(), last.as_slice()])?;
     while let Some(row) = rows.next()? {
-        let bytes = reader::borrow_blob(row, 1, ReadBudget::SNAPSHOT.max_field_bytes)?;
+        let bytes = reader::borrow_blob(row, 1, budget.max_field_bytes)?;
         meter.charge(
             128usize
                 .checked_add(bytes.len())
@@ -197,7 +198,7 @@ fn initial_compatible(
         let operation = OperationId::from_be_slice(reader::borrow_blob(row, 0, 32)?)
             .map_err(|_| Fault::Corrupt)?;
         let record = OperationRecord {
-            recipe: reader::copy_blob(row, 1, ReadBudget::SNAPSHOT.max_field_bytes)?,
+            recipe: reader::copy_blob(row, 1, budget.max_field_bytes)?,
             decision: decision_of(row, 2)?.decode()?,
         };
         if let Some(admit) = retained::receipt_bounds(meta, operation, &record)?

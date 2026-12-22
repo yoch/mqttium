@@ -160,9 +160,12 @@ pub(super) fn identity_was_used(state: &DurableState, recipe: &Recipe) -> Result
             OperationSeq::new(seq),
         )
     };
-    let mut meter = ReadMeter::new(ReadBudget::SNAPSHOT);
+    let mut meter = ReadMeter::new(ReadBudget::complete(state.limits));
     for (op, record) in state.operations.range(id(0)..=id(u64::MAX)) {
-        meter.field(record.recipe.len(), ReadBudget::SNAPSHOT.max_field_bytes)?;
+        meter.field(
+            record.recipe.len(),
+            ReadBudget::complete(state.limits).max_field_bytes,
+        )?;
         meter.charge(
             256usize
                 .checked_add(record.recipe.len())
@@ -244,7 +247,8 @@ pub(super) fn prepare_mutation(
     topic: &[u8],
     new_length: u64,
 ) -> Guard<()> {
-    validate(state, ReadBudget::SNAPSHOT).map_err(|_| RejectReason::PreconditionFailed)?;
+    validate(state, ReadBudget::complete(state.limits))
+        .map_err(|_| RejectReason::PreconditionFailed)?;
     if new_length > 0
         && !state.retained.contains_key(topic)
         && state.retained.len() >= MAX_RETAINED_TOPICS
@@ -327,7 +331,8 @@ pub(super) fn subscribe(
         check_message_observation(state, now).map_err(|_| RejectReason::PreconditionFailed)?;
     }
     state.active_session(update.session, update.session_revision)?;
-    validate(state, ReadBudget::SNAPSHOT).map_err(|_| RejectReason::PreconditionFailed)?;
+    validate(state, ReadBudget::complete(state.limits))
+        .map_err(|_| RejectReason::PreconditionFailed)?;
     let subscriber = state
         .sessions
         .get(&update.session)

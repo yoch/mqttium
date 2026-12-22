@@ -20,7 +20,7 @@ use mqttiumd_contract::will::{
     MAX_WILL_BYTES, MAX_WILL_INTENTS, MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillState,
 };
 use mqttiumd_store_api::{
-    Decision, DurableState, InboundRecord, MAX_CLIENT_ID_BYTES, MAX_RECOVERY_INVENTORY_ROWS,
+    Decision, DurableState, InboundRecord, InventoryRows, MAX_CLIENT_ID_BYTES,
     MESSAGE_EXPIRY_SWEEP_DELIVERIES, ObligationPhase, ObligationRecord, OperationRecord,
     PayloadRecord, PublicationRecord, ReadBudget, ReadError, RecoveryCursor, RecoveryPage,
     RecoveryRefused, RouteTarget, SessionState, WillPage, WorkPage,
@@ -285,39 +285,21 @@ pub(crate) fn check_inventory_bound(store: &VolatileStore) -> Result<(), ReadErr
             return Err(ReadError::InvalidData);
         }
     }
-    let mut rows = 3usize;
-    for size in [
-        store.routes.len(),
-        store.sessions.len(),
-        store.inbound.len(),
-        store
-            .obligations
-            .len()
-            .checked_add(store.inline_live.len())
-            .ok_or(ReadError::LimitExceeded)?,
-        store
-            .outbound
-            .len()
-            .checked_add(store.inline_live.len())
-            .ok_or(ReadError::LimitExceeded)?,
-        store.operations.len(),
-        store.fences.len(),
-        store.receipt_frontiers.len(),
-    ] {
-        if size > MAX_RECOVERY_INVENTORY_ROWS {
-            return Err(ReadError::LimitExceeded);
-        }
-    }
-    for size in [
-        store.sessions.len(),
-        store.inbound.len(),
-        store.obligations.len(),
-        store.inline_live.len(),
-        store.operations.len(),
-        store.fences.len(),
-        store.receipt_frontiers.len(),
-    ] {
-        rows = rows.checked_add(size).ok_or(ReadError::LimitExceeded)?;
+    let inline = store.inline_live.len();
+    let held = InventoryRows {
+        routes: store
+            .routes
+            .values()
+            .fold(0usize, |rows, targets| rows.saturating_add(targets.len())),
+        sessions: store.sessions.len(),
+        inbound: store.inbound.len(),
+        obligations: store.obligations.len().saturating_add(inline),
+        receipts: store.operations.len().saturating_add(store.fences.len()),
+        receipt_origins: store.receipt_frontiers.len(),
+        claims: store.outbound.len().saturating_add(inline),
+    };
+    if !held.within(InventoryRows::admitted_by(store.limits)) {
+        return Err(ReadError::LimitExceeded);
     }
     for (filter, targets) in &store.routes {
         if filter.len() > store.limits.max_topic_bytes {
@@ -330,15 +312,6 @@ pub(crate) fn check_inventory_bound(store: &VolatileStore) -> Result<(), ReadErr
         {
             return Err(ReadError::InvalidData);
         }
-        rows = rows
-            .checked_add(targets.len())
-            .ok_or(ReadError::LimitExceeded)?;
-        if rows > MAX_RECOVERY_INVENTORY_ROWS {
-            return Err(ReadError::LimitExceeded);
-        }
-    }
-    if rows > MAX_RECOVERY_INVENTORY_ROWS {
-        return Err(ReadError::LimitExceeded);
     }
     for (delivery, _) in store.outbound.iter() {
         let record = store
@@ -829,7 +802,7 @@ pub(crate) fn recover_page(
         Some(cursor) => cursor.position(),
         None => 0,
     };
-    if start > MAX_RECOVERY_INVENTORY_ROWS {
+    if start > InventoryRows::admitted_by(store.limits).facts() {
         return Err(refused(ReadError::LimitExceeded));
     }
     let total = inventory(store).count();

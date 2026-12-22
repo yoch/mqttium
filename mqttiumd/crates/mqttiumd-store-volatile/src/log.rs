@@ -1542,6 +1542,9 @@ impl LogStore {
             Some(p) => SqliteStore::open_secured(path, p)?,
             None => SqliteStore::open(path)?,
         };
+        if sqlite.limits().map_err(OpenError::Read)? != limits {
+            return Err(OpenError::LimitsMismatch);
+        }
         let (state, settings, lease) = sqlite.into_state_and_lease()?;
         let checkpoint_rev = state.revision;
         let checkpoint_incarnation = state.ledger.incarnation();
@@ -3243,6 +3246,10 @@ impl DurableStore for LogStore {
 
     fn ledger(&self) -> Result<EpochLedger, ReadError> {
         self.store.ledger()
+    }
+
+    fn limits(&self) -> Result<Limits, ReadError> {
+        self.store.limits()
     }
 
     fn open_epoch(&mut self, command: &OpenEpoch) -> Result<OpeningOutcome, ReadError> {
