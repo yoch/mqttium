@@ -1718,6 +1718,11 @@
           "type": "string",
           "maxLength": 256
         },
+        "auth_per_source": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64
+        },
         "commands_in_flight": {
           "$ref": "#/$defs/count_integer"
         },

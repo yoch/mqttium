@@ -51,8 +51,9 @@ fn cheap_auth(runtime: &mut Runtime<'_>, directory: &Path) -> AuthState {
 }
 
 /// Queues alice's checks, as the takes of one pass do, until `until`
-/// holds; a full queue is retried after the workers took a job. Returns
-/// the connections queued.
+/// holds; past a full queue, where a CONNECT would wait for the next read,
+/// the next one comes after the workers took a job. Returns the connections
+/// queued.
 fn queue_checks(
     auth: &mut AuthState,
     runtime: &Runtime<'_>,
@@ -70,9 +71,10 @@ fn queue_checks(
         );
         *next = next.checked_next().unwrap();
         let connect = alice(format!("c{}", next.get()).as_bytes(), codec::Version::V5);
-        if auth
-            .submit(*next, 0, connect, None, deadline, &runtime.wake)
-            .is_ok()
+        if auth.queued_checks() < auth.depth()
+            && auth
+                .submit(*next, 0, connect, None, deadline, &runtime.wake)
+                .is_ok()
         {
             queued.push(*next);
         } else {

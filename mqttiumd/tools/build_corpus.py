@@ -3849,6 +3849,7 @@ ok("product-hierarchical-capabilities.json", capabilities)
 # Current diagnostics and historic subsets share the v1 event envelope. The
 # limits example names every readiness field at once (decision 0077).
 ready_limits = env("mqttiumd.product-event", seq="1", pid=1, kind="ready", details={'address': '127.0.0.1:1883',
+ 'auth_per_source': 4,
  'commands_in_flight': 512,
  'connect_ms': 3000,
  'delivery_shards': 0,

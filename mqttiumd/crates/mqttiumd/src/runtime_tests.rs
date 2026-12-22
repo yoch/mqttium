@@ -12250,6 +12250,8 @@ mod check_pool_shutdown;
 mod check_retry_busy;
 #[path = "runtime_tests/check_retry_order.rs"]
 mod check_retry_order;
+#[path = "runtime_tests/check_wait.rs"]
+mod check_wait;
 #[path = "runtime_tests/client_id_before_check.rs"]
 mod client_id_before_check;
 #[path = "runtime_tests/closing_coverage.rs"]
