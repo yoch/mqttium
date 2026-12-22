@@ -16,7 +16,7 @@
 // without it. It forwards every call to the system allocator.
 #![allow(unsafe_code)]
 
-use mqttiumd::codec::{Connect, Version};
+use mqttiumd::codec::{Connect, Credentials, Version};
 use mqttiumd::events::{Events, Level, lifecycle, operation};
 use mqttiumd_contract::ids::{
     ConnectionGeneration, LogicalOwnerId, OperationId, OperationSeq, Revision, RunEpoch, SessionId,
@@ -300,6 +300,7 @@ fn connect(version: Version, expiry: SessionExpiry, max: bool, flags: bool) -> C
         receive_maximum: if max { u16::MAX } else { 1 },
         topic_alias_maximum: if max { u16::MAX } else { 0 },
         request_problem_information: !flags,
+        credentials: Credentials::default(),
     }
 }
 

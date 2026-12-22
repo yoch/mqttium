@@ -107,7 +107,7 @@ impl Bench {
 
     fn stop(&self) -> io::Result<()> {
         self.events.announce_owed_drops();
-        self.events.emit_stopped(&Map::new())
+        self.events.emit_stopped(Map::new())
     }
 
     fn end(self) -> Ended {
