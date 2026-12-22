@@ -3,6 +3,9 @@
 Status: **Accepted** (21 November 2026, by the repository owner). This implements the bounded producer-prefix direction of
 ARC-019 within ARC-021, without hot epoch rotation or a global broker proof.
 
+Amended 22 December 2026, by the project owner (the budget of the
+compatibility reading, the sweep at start).
+
 Amended by 0029 and 0030 (record 0047): the business threshold of the
 receipt window is 640, then 512, where this record says 768.
 
@@ -65,13 +68,16 @@ existing collected_through ledger, without deleting live business records or
 inventing current-origin consumption. It does not reset an incomplete recovery.
 The product retains a bounded diagnostic history on short healthy restarts;
 at 32 retained origins or 4096 physical receipts it sweeps closed scopes before
-readiness, leaving headroom under the 64-origin and 8192-receipt bounds.
+readiness, leaving headroom under the 64-origin and 8192-receipt bounds. The
+sweep goes on until no closed receipt is left, whatever their number. A pass
+that removes nothing and leaves more is a fault; one whose outcome is unknown
+is asked again, and only a removal extends the time allowed.
 SQLite schema 4 refuses older formats before write-affecting pragmas; no implicit
 migration/reset. Readers preserve typed failures and bounded rows/bytes.
 One-time opt-in compatibility may inspect retained legacy-origin admission
-receipts under the snapshot budget (65536 rows/32 MiB) to reject historical
-zero identities. Normal product origins register fresh and empty; ordinary
-collection validation and sweeps retain the smaller per-pass bounds.
+receipts under the budget of a read of the whole state (record 0021) to reject
+historical zero identities. Normal product origins register fresh and empty;
+ordinary collection validation and sweeps retain the smaller per-pass bounds.
 
 The receipt budget ceases to be a cumulative live-process traffic ceiling.
 Outgoing QoS 1 Packet Identifiers, finite session/epoch identities, storage

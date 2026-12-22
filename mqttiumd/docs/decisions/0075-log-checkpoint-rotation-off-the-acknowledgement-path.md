@@ -5,6 +5,10 @@ Status: **Accepted** (13 December 2026, by the project owner; proposed 6 Decembe
 apart from its installation) and `mqttiumd` (the events path may not take
 `<path>.mlog.next`).
 
+Amended 22 December 2026, by the project owner (maintenance refused for want
+of room, in the `log` and `durable` modes; a rotation that fails to start is
+reported).
+
 ## Context
 
 In `--storage-mode log` the store appends each committed group to
@@ -251,9 +255,9 @@ frame is never undone by a failed checkpoint.
   less than `CHECKPOINT_RETRY_AFTER` (1 s) ago, the frame is refused too.
   In every case the refusal is a failed write (`Commit` unknown for a
   command): nothing is acknowledged that the store could not hold.
-  Three cases, one rule: a refusal at the cap that a later write can
-  overcome without anything else done is temporary; anything else fails at
-  once.
+  Three cases, one rule: a refusal at the cap that a later write can overcome
+  without anything else done is temporary; anything else fails at once, except
+  a maintenance write that found no room (below).
   - An ordinary stall: the image is still being written, no attempt has
     failed. Temporary. Reported once per episode as `log_checkpoint_stalled`
     (`recovery: automatic`); the coordinator's maintenance refused there is
@@ -275,8 +279,9 @@ frame is never undone by a failed checkpoint.
     `log_checkpoint_stalled` is not written while a failure is the cause.
     The run ends with the next completed rotation, or a completed repair,
     reported once as `log_checkpoint_saved` (`forced: false`).
-  - Immediate failures: what is not a recoverable refusal at the cap fails
-    as before. A promotion that failed or whose outcome is uncertain, a
+  - Immediate failures: what is neither a recoverable refusal at the cap nor a
+    maintenance write that found no room fails as before. A promotion that
+    failed or whose outcome is uncertain, a
     repair due, a directory sync owed (each reported once per run as
     `log_checkpoint_failed` with its cause), a stall (`log_store_stalled`),
     a failure of the event journal itself: a client write is answered
@@ -321,18 +326,18 @@ frame is never undone by a failed checkpoint.
   mutations, inbound QoS 2 releases) and a Will publication are issued
   again under a fresh operation one `resolution_delay` later; a receipt
   collection collects nothing in that pass and is attempted again. None
-  of these client-side answers stops the broker. The coordinator's
-  maintenance writes follow the three cases above: during an ordinary
-  stall or a run of failed images (a recoverable refusal) a
-  session-clock checkpoint or a message-expiry page refused at the cap
-  (`LogStore::refused_at_cap`) is answered `ClockCheckpointDeferred` /
-  `MessageExpiryDeferred`, nothing written, and sent again 100 ms later
-  (`MAINTENANCE_DEFERRED`) as often as needed, never counted as a failed
-  attempt, and a clock checkpoint deferred long enough is reported late
-  (`session_clock_degraded`) as any late one; in the immediate cases
-  (a failed or uncertain promotion, a repair, a directory sync owed, a
-  stall) it takes the failure path, and the coordinator stops with that
-  error.
+  of these client-side answers stops the broker. The coordinator's maintenance
+  writes are the pages of a policy purge, the message-expiry pages and the
+  session-clock checkpoint. One that the store refuses for a cause that can
+  pass by itself, nothing of it being durable, is sent again until the store
+  accepts it, never counted as a failed attempt, and the broker keeps serving.
+  Those causes are a recoverable refusal at the cap; a file system without
+  room, once what was written of the frame is cut off the log again; and, in
+  the `durable` mode, a file system without room or a database another program
+  holds when the transaction begins. A clock checkpoint deferred long enough
+  is reported late (`session_clock_degraded`) as any late one. For any other
+  cause, a commit whose outcome is not known included, the coordinator stops
+  with that error.
 - When it happens: at a threshold T (`mqttiumd_log_checkpoint_bytes`,
   128 MiB by default, settable from 16 MiB to 1 GiB) the cap is reached
   only when 2 x T of frames (256 MiB at the default), each synced, were
@@ -364,8 +369,8 @@ frame is never undone by a failed checkpoint.
   them. The sealed segment is the threshold and one frame when the rotation
   starts at its first attempt; a rotation that fails to start (no seal, or
   `.mlog.next` not created) waits for as much log again, and `.mlog` grows
-  meanwhile as it did before this record, by the threshold per failed
-  start.
+  meanwhile as it did before this record, by the threshold per failed start.
+  The first failed start of a run is reported as `log_checkpoint_failed`.
 - `LogStore::checkpoint_stats` counts and times, on the writer, rotations,
   harvests (install and promotion), failures (of checkpoints and repairs),
   the steps taken at the cap (`cap_waits`, now never a wait for the

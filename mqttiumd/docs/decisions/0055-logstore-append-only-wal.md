@@ -2,6 +2,8 @@
 
 Status: **Accepted with amendments** (27 November 2026, by the repository owner after the validation of `9dfd568`, which corrected the text where the code contradicted it, report 0043; proposed on 23 November 2026). Applied to `mqttiumd-store-volatile`, `mqttiumd-store-sqlite`, and `mqttiumd`.
 
+Amended 22 December 2026, by the project owner (the record tags of today, what the log holds of the access policy, and the groups committed as several).
+
 Note (21 December 2026, by the project owner). The formats named in this record are those of its date. Today the SQLite checkpoint is Schema 16 (17 with the access policy) and the log's header is the 44-byte version 2.
 
 ## Context
@@ -18,9 +20,9 @@ Because `mqttiumd-core` already freezes every irreversible state transition into
    - Binary `.mlog` format (`v1`):
      - 24-byte file header: magic `b"MQLG"`, version `u16` (`1`), reserved `u16` (`0`), store incarnation `u64`, checkpoint `base_revision: u64` (big-endian).
      - Each committed transaction/group appends a single framed record: `[body_len: u32][record_count: u16][records...][crc32c: u32]` written via sequential `pwrite`/`write_all` followed by a single `fdatasync` before returning outcomes to callers.
-     - A frame body holds at most 64 MiB (`MAX_FRAME_BYTES`), the bound recovery applies. A group whose frame would exceed it is committed as two groups, the first half before the second, each all-or-nothing; one command that would exceed it is not written and is answered `PendingOrUnknown`. The product cannot form such a command (payloads are limited to one mebibyte).
+     - A frame body holds at most 64 MiB (`MAX_FRAME_BYTES`), the bound recovery applies. A group whose frame would exceed it is committed as two groups, the first half before the second, each all-or-nothing; one command that would exceed it is not written and is answered `PendingOrUnknown`. The product cannot form such a command (payloads are limited to one mebibyte). A group is committed as several, in order, as well when a member may change the answer of a later one or what the access policy decides of it.
      - Integrity checksums use Castagnoli CRC32C implemented in `#![forbid(unsafe_code)]` Rust with a compile-time Slice-by-8 lookup table (`CRC32C_TABLES`).
-     - Supported record tags cover the complete `DurableStore` mutation surface: `Command` (canonical recipe + payload bytes), `ResolveAndFence`, `OpenEpoch`, `AdminCommand`, `CollectReceipts`, `CollectClosedReceipts`, and `CheckpointClock`.
+     - Supported record tags cover the complete `DurableStore` mutation surface: `Command` (canonical recipe + payload bytes), `ResolveAndFence`, `OpenEpoch`, `AdminCommand`, `CollectReceipts`, `CollectClosedReceipts`, `CheckpointClock`, `ExpireMessages`, `EndDeliveries` (the deliveries one page of a policy purge ended) and `ServedReplay` (a subscription whose retained replay the access policy narrowed, with the publications it was served, in order). Recovery does not consult the access policy: where the policy decided what a command did, the log holds what was decided. A claim or a consumption refused by the fence of a purge is recorded as `ResolveAndFence`.
 2. **Crash recovery, torn-tail handling, and automatic compaction**:
    - On startup, `LogStore::open_or_create` loads the latest atomic SQLite checkpoint (Schema-14, or Schema-15 when secured by a `StoragePolicy`) at revision `R_ckpt`, then validates `<db>.mlog`.
    - If the `.mlog` header's `base_revision < R_ckpt` (crash after checkpoint rename before WAL rotation), the stale WAL is discarded and a fresh header at `R_ckpt` is created and synced. The parent directory is synced under the lease before the stale WAL is replaced: the checkpoint's name may be one whose directory sync failed before a restart, and until it is durable the stale WAL is the only durable copy of the writes since the checkpoint before. If that sync fails the open fails and leaves the WAL as it was (added on 7 December 2026; a power loss after the replacement could keep the empty WAL and restore the previous checkpoint).

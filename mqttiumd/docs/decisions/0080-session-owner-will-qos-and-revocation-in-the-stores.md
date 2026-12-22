@@ -8,6 +8,9 @@ Will QoS, `PolicyRevoked` and the policy purge (mission
 `mqttiumd-store-api`, `mqttiumd-store-sqlite`, `mqttiumd-store-volatile`, the
 oracle of `mqttiumd-lab` and the session planner of `mqttiumd-core`.
 
+Point 6 amended 22 December 2026, by the project owner (the fence held while
+the purge lasts).
+
 ## Context
 
 With password files a session must belong to the user who opened it, a Will
@@ -47,9 +50,12 @@ access rules a password file implies forbid it.
 6. **The policy purge.** Receiptless pages of at most 512 deliveries visited
    in key order, no time guard: a copy with an outbound claim finishes; every
    other copy the policy no longer lets its target read ends and is returned
-   with its payload length. A page run again ends nothing more. The log
-   store records the identities a page ended and replays exactly them; the
-   policy is not part of the log.
+   with its payload length. A page run again ends nothing more. From the
+   moment the policy is installed until the purge ends, a claim or a
+   consumption of a copy its target may no longer read is refused as fenced:
+   no such copy starts to be sent while a page waits. The log store records
+   the identities a page ended and the refusals of that fence, and replays
+   exactly them; the policy is not part of the log.
 7. **Recovery count.** Per target, the durable QoS 1/2 obligations and their
    payload bytes, from one ordered read (the length is an 8-byte BLOB SQL
    cannot sum).

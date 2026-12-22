@@ -6,6 +6,9 @@ Status: **Accepted** (21 December 2026, by the project owner; proposed
 and the journal of `crates/mqttiumd` (`src/events.rs`,
 `src/events/wall_time.rs`).
 
+Amended 22 December 2026, by the project owner (a record over its line's limit
+is written shortened).
+
 ## Context
 
 Mosquitto writes a timestamp on each log line when `log_timestamp` is on,
@@ -68,10 +71,9 @@ the amendment keep satisfying it.
 - The journal offers each line it wrote successfully to every queued
   destination. Each can lose its own copy of a record (a full queue of
   4,096 lines, a failed write). A failed rotation can consume a sequence
-  number. A size refusal without a file can do so too. A gap in `seq`
-  alone does not identify a loss on one destination. Without a file, two
-  destinations can receive two records in different arrival orders; `seq`
-  orders them once collected.
+  number. A gap in `seq` alone does not identify a loss on one destination.
+  Without a file, two destinations can receive two records in different
+  arrival orders; `seq` orders them once collected.
 - With `log_timestamp false` and no file, the sequence number is taken
   without a lock, as before this record.
 - A change of `log_timestamp` at a reload is named in `restart_required`
@@ -85,6 +87,9 @@ the amendment keep satisfying it.
 - The member adds 37 bytes (`,"time":"…"`). The 2,048-byte limit of a line
   includes the newline and excludes those 37 bytes. For identical fields,
   `pid` and `seq`, the same lines fit. Rotation counts all bytes and can
-  change `seq`. The journal writes an oversized mandatory record nowhere
-  and treats it as lost. Formatting needs no separate string: the time is
-  written into the line buffer the record already uses.
+  change `seq`. A record whose line would pass that limit is written
+  shortened, never refused: each of its texts longer than 256 characters is
+  cut to its first 256, and `details.shortened` names the members that were
+  cut. Should the line still pass the limit, only the record's own members are
+  left and `details.shortened` is `*`. Formatting needs no separate string:
+  the time is written into the line buffer the record already uses.

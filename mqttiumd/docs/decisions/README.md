@@ -98,6 +98,7 @@ its source; a test fails when the register and the records drift apart.
 | [0081](0081-access-rules.md) | Accepted | Access rules: the `acl_file` read as Mosquitto reads it with its two tiers, the read check at receiver selection with `fully_covered`, the refused PUBLISH answered with `NotAuthorized` (0x87) after the earlier answers, the topics reserved for the broker | L17 |
 | [0082](0082-tls-handshake-budget-backlog.md) | Accepted | A TLS connection past the handshake budget waits in its listener's TCP backlog: at most `mqttiumd_tls_max_handshakes` handshakes at once per TLS listener (64 by default), hold-back instead of refusal, every place freed within the handshake timeout | Runtime |
 | [0083](0083-product-event-wall-clock-time.md) | Accepted | The v1 product-event schema admits `time`, the wall clock of a record in RFC 3339 UTC with microseconds, written when `log_timestamp` is on; `seq` keeps ordering the records; a journal file that failed is written no more; `schema_version` stays 1 | Contract, runtime |
+| [0084](0084-claim-reading-follows-the-witness-code.md) | Accepted | The reading of a conformance claim is bound to the code of its witness, not to its comments or layout, and to its mutant as written; present digests only, no history | Conformance register |
 
 What each record leaves open is tracked in
 [`../reception/open-conditions.md`](../reception/open-conditions.md).

@@ -7,6 +7,9 @@ the core, and a table sized for the sessions.
 [Report 0035](../reports/0035-session-exchange-bound.md) holds the
 evidence.
 
+Amended 22 December 2026, by the project owner (the deliveries have a table of
+their own).
+
 It changes one public type of the core tier: `OwnerConfig` has a new field,
 `session_qos2_exchanges`. `LeaseTable` has a new method, `lighten`. No durable
 encoding, injection point, schema or contract file changes; the contract
@@ -115,6 +118,10 @@ hold can owe its eight PUBREL at once and an entry is left for none of
 them to take from another. It is the size the default limit of 4,096
 connections already gave, and the size of the exchange account of the
 store. `max(128, connections × 8)` of record 0051 is replaced.
+
+The deliveries the owner tracks have a table of their own, sized for the
+references the store admits: a stored delivery keeps its place whether or not
+it holds an exchange.
 
 ### MQTT 5 is told why
 

@@ -7,6 +7,9 @@ Status: **Accepted** (19 December 2026, by the project owner; proposed 15 Decemb
 acknowledgement reasons of `mqttiumd-contract` and
 `contracts/schema/v1/trace-record.schema.json`.
 
+Point 6 amended 22 December 2026, by the project owner (the policy is asked
+once per session and message).
+
 ## Context
 
 An ordinary `mosquitto.conf` names an `acl_file`. Mosquitto 2.1.4 was run on
@@ -63,10 +66,13 @@ from it needs a requirement: conformity, or a named higher standard.
    (`RouteIndex::select_client_into`), through which the QoS 0, QoS 1/2,
    delegated QoS 0 and Will selections all pass. Each route carries
    `fully_covered`, computed by the policy's conservative `covers` when the
-   route is created, at the end of recovery and at each swap; a covered
-   route pays one predicted branch, another route one allocation-free check
-   per matched route. Delivery shards hold no policy. The routing work
-   bound charges one check per route that is not covered.
+   route is created, at the end of recovery and at each swap; a covered route
+   pays one predicted branch. For the other routes the policy is asked once
+   per session and message, since the right to read a topic does not depend on
+   the filter that matched; the answer, refusals included, is kept for the
+   rest of the selection. Delivery shards hold no policy. The work bound of a
+   selection, the same for a PUBLISH and for a Will, charges one check per
+   session the broker holds, at most one per route that is not covered.
 7. **Refused PUBLISH.** A PUBLISH without the write right, or on a topic
    reserved for the broker (`$SYS…` except
    `$SYS/broker/connection/+/state`, and `$share…`, with or without access

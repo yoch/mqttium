@@ -4,6 +4,9 @@ Status: **Accepted** (21 November 2026, by the repository owner). Written as a
 working choice of S0; its acceptance is no permission to merge the
 integration branch into main.
 
+Amended 22 December 2026, by the project owner (the bounds of a read of the
+whole state, the recovery inventory, the time an opening may take).
+
 ## Problem
 
 SQLite physical consistency does not establish semantic validity. A route
@@ -32,24 +35,31 @@ adds Read(ReadError). No later page substitutes for a failed page. A refused
 frontier cannot cause an unlimited retry or silently reuse partial inventory.
 
 ReadBudget bounds rows, aggregate logical bytes and each copied field.
-Default snapshot: 65,536 rows, 32 MiB aggregate, 8 MiB per field. Default page:
-4,096 rows, 1 MiB aggregate/per field. Field-specific durable/protocol limits
+A read of the whole state (a start, a checkpoint, a snapshot) takes its bounds
+from the limits the data set was created with: every state that admission
+accepted fits in them and is read again. A page and an inspection of a file
+have fixed budgets of their own. Field-specific durable/protocol limits
 apply in addition, including MAX_CLIENT_ID_BYTES=65,535. Explicit
 snapshot_with_budget/recover_with_budget allow smaller bounded calls. Sizes
 and checked arithmetic are verified against borrowed SQLite values before
 application-owned copies, within the same read transaction. Row count and
 logical bytes do not claim a bound on SQLite's internal page cache.
 
-The positional recovery cursor retains a finite S0 inventory ceiling of
-65,536 facts (`MAX_RECOVERY_INVENTORY_ROWS`), including fixed facts. A bounded
-count can discover one extra row to refuse a larger inventory; prior facts
-are not constructed or copied while skipping a prefix. This avoids an
-unbounded scan without introducing a keyset-cursor redesign in this increment.
+The recovery inventory has no ceiling of its own: each kind of row is bounded
+by the limit that admits it, and the kinds charged to one limit are counted
+together. A store that holds more rows of a kind is refused before any of them
+is loaded; prior facts are not constructed or copied while skipping a prefix.
+The limits of the data set are compared with those of the run before anything
+they bound is read.
 Snapshot accounting charges one 256-byte metadata row, then 128 bytes per
 durable row plus encoded cell bytes; page accounting charges 128 bytes per
 fact plus dynamic field bytes. All counters use checked arithmetic. Opening
 does not prevalidate later inventory facts, so a valid first page can be
 observed before an error on the next page.
+
+The opening of a store is bounded by the time it spends without completing a
+step, not by its duration: an opening that advances is not refused. A stop
+asked for meanwhile ends it at the next step, and no epoch is opened after it.
 
 ## Observation and lifecycle contract
 

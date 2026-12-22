@@ -127,7 +127,7 @@
     {
       "decision": "0021",
       "path": "docs/decisions/0021-typed-bounded-durable-reads.md",
-      "sha256": "e32ff2a160a055f2561d7ec6079870af4bab162722d3213fe2e2fd13abb01e25"
+      "sha256": "cc4ef1ca21f5829532043f00592e2d4c39942fc2596c9a42f37807c1d8135410"
     },
     {
       "decision": "0022",
@@ -157,7 +157,7 @@
     {
       "decision": "0027",
       "path": "docs/decisions/0027-live-receipt-retirement.md",
-      "sha256": "bd2215b96e85b53ea5150bbc1442a9863900f426764d6fc0f6cf28ffea4c24f2"
+      "sha256": "1f2af14300abbbc700e6478ba52b10c850b8568178f5b7c433ec64030803db2c"
     },
     {
       "decision": "0028",
@@ -297,7 +297,7 @@
     {
       "decision": "0055",
       "path": "docs/decisions/0055-logstore-append-only-wal.md",
-      "sha256": "e84b26b45835d7bc0eb3020bd470dc3d5c0b5e6f91fc7b656bad07ba758c7e32"
+      "sha256": "9983da1a9687b39cbac0e4ea2084c6feb8d3bdaf7a1287d574beea894337d71f"
     },
     {
       "decision": "0056",
@@ -327,7 +327,7 @@
     {
       "decision": "0061",
       "path": "docs/decisions/0061-session-exchange-bound.md",
-      "sha256": "9257d7690f825e43e261ec8f1d37f15bb02ad93627922b7031a9a8e32fc8e729"
+      "sha256": "71dd0116d6a4bfc4defd3762a10007dd19ded2d5ade810ac3fe5d041339cf855"
     },
     {
       "decision": "0062",
@@ -382,7 +382,7 @@
     {
       "decision": "0075",
       "path": "docs/decisions/0075-log-checkpoint-rotation-off-the-acknowledgement-path.md",
-      "sha256": "640557c2d82f943886c2ba7c87030312e63a9d158907f60a6d8840a357a0aa75"
+      "sha256": "a1abadbe439e48f4a3aba088404c5c2c34aa0f139f179fbd9a854e3e94662a99"
     },
     {
       "decision": "0076",
@@ -407,12 +407,12 @@
     {
       "decision": "0080",
       "path": "docs/decisions/0080-session-owner-will-qos-and-revocation-in-the-stores.md",
-      "sha256": "97671177e643938750ac106e1f965847c3b54bf5c598582293dc4296d020dc6e"
+      "sha256": "30fd7f3eaec39876fcb39992baf2da0f6acdc39e2575c0e8803c33164d284b0f"
     },
     {
       "decision": "0081",
       "path": "docs/decisions/0081-access-rules.md",
-      "sha256": "08e69c3f5b6db3be505662e73067f4bf27e5fcfc3567cec6655858e447de8514"
+      "sha256": "67dc8740db5b18fc6db9a758906d6aebf85073d4a3456860034e681f54b138fc"
     },
     {
       "decision": "0082",
@@ -422,7 +422,12 @@
     {
       "decision": "0083",
       "path": "docs/decisions/0083-product-event-wall-clock-time.md",
-      "sha256": "4521178be72e505a530e3a046eaf27d385071fcc2a9af4a185fd8b663716d995"
+      "sha256": "5cba0c193223e46667965888d1cd4bc35aa5339197f29c1852999a815577319c"
+    },
+    {
+      "decision": "0084",
+      "path": "docs/decisions/0084-claim-reading-follows-the-witness-code.md",
+      "sha256": "47d923440c11cbde7799f40bafd17900f9c1620abe33a2b7bfdb918c8f87aa6f"
     }
   ],
   "entries": [
