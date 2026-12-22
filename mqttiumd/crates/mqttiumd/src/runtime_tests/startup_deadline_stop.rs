@@ -124,12 +124,14 @@ fn start_up_past_its_bound_with_a_stop_past_its_budget(
     super::super::start::STARTUP_BOUND_FOR_TEST.with(|bound| bound.set(None));
     super::super::start::WRITER_STOP_BUDGET.with(|budget| budget.set(None));
     let left_behind = !writer.is_finished();
+    // The stop of this run is not that of the starts that follow it.
+    let others = Arc::new(AtomicBool::new(false));
     // What the store looks like to another start while the writer that
     // overran is still alive.
     let contender = match held {
         Held::BeforeOpen => None,
         Held::AfterOpen => {
-            let (other, other_start) = stepped(&path, &events, &cancel, mode);
+            let (other, other_start) = stepped(&path, &events, &others, mode);
             let opened = other_start.boot().is_some();
             Some((opened, other.boot.try_recv().unwrap().err()))
         }
@@ -183,7 +185,7 @@ fn start_up_past_its_bound_with_a_stop_past_its_budget(
         "{mode:?} {held:?}: the writer released after the run: {:?}",
         exit.lock().unwrap()
     );
-    let (next, next_start) = stepped(&path, &events, &cancel, mode);
+    let (next, next_start) = stepped(&path, &events, &others, mode);
     let next_loop = next_start.boot();
     assert!(
         next_loop.is_some() && next.boot.try_recv().unwrap().is_ok(),

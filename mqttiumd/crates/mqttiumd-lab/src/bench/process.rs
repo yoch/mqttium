@@ -91,6 +91,7 @@ pub fn owner_config(
     max_sessions: u32,
     max_routes: u32,
     max_exchanges: u32,
+    max_deliveries: u32,
     payload_bytes: u64,
     resolution_delay: u64,
 ) -> Result<OwnerConfig, Stop> {
@@ -101,6 +102,7 @@ pub fn owner_config(
         max_sessions: bound(max_sessions, "session")?,
         max_routes: bound(max_routes, "route target")?,
         max_exchanges: bound(max_exchanges, "exchange slot")?,
+        max_deliveries: bound(max_deliveries, "reference")?,
         // No bound of its own: the table of the fixture bounds a scenario.
         session_qos2_exchanges: NonZeroU32::MAX,
         account: AccountId::new(1),
@@ -890,6 +892,19 @@ impl<S: DurableStore> Process<S> {
         let mut cursor = None;
         let mut page_number = 0u64;
         let mut inventory_rows = 0_usize;
+        let bound = self
+            .store
+            .store()
+            .limits()
+            .map(|limits| mqttiumd_store_api::InventoryRows::admitted_by(limits).facts())
+            .map_err(|error| {
+                Stop::read(
+                    error,
+                    ReadPhase::Recovery,
+                    collector.incarnation(Origin::StoreAdapter),
+                    None,
+                )
+            })?;
         loop {
             let page = self
                 .store
@@ -904,7 +919,7 @@ impl<S: DurableStore> Process<S> {
                 })?;
             inventory_rows = inventory_rows
                 .checked_add(page.facts.as_slice().len())
-                .filter(|total| *total <= mqttiumd_store_api::MAX_RECOVERY_INVENTORY_ROWS)
+                .filter(|total| *total <= bound)
                 .ok_or_else(|| {
                     Stop::read(
                         mqttiumd_store_api::ReadError::LimitExceeded,

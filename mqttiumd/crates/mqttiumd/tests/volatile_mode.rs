@@ -324,7 +324,7 @@ fn failed_final_volatile_snapshot_exits_nonzero_and_preserves_prior_snapshot() {
         .expect("v1 retained entry preserved")
         .publication;
     let payload_id = inspected.publications[&retained_pub].payload;
-    assert_eq!(inspected.payloads[&payload_id].bytes, b"v1");
+    assert_eq!(inspected.payloads[&payload_id].bytes.as_slice(), b"v1");
     assert_eq!(
         std::fs::metadata(&db).unwrap().permissions().mode() & 0o777,
         0o600

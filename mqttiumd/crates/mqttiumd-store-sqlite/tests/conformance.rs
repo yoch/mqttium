@@ -3,13 +3,20 @@
 //! case is a test of its own, on a file of its own. A case that fails is
 //! a finding about this store, never a case to remove.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use mqttiumd_contract::capacity::ReceiptSlots;
 use mqttiumd_contract::ids::StoreIncarnation;
-use mqttiumd_lab::store::conformance;
-use mqttiumd_lab::store::durable::Limits;
-use mqttiumd_store_sqlite::SqliteStore;
+use mqttiumd_contract::opening::OpeningOutcome;
+use mqttiumd_contract::outcome::StoreReply;
+use mqttiumd_lab::store::durable::{DurableStore, Limits, ReadError, RecoveryRefused};
+use mqttiumd_lab::store::ownership_conformance::open_command;
+use mqttiumd_lab::store::{bounds_conformance, conformance};
+use mqttiumd_store_api::progress::Progress;
+use mqttiumd_store_sqlite::{SqliteStore, acquire_writer_lock, save_state_atomic};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -33,6 +40,160 @@ fn fresh_path() -> PathBuf {
 
 fn sqlite(incarnation: StoreIncarnation, limits: Limits) -> SqliteStore {
     SqliteStore::create(&fresh_path(), incarnation, limits).expect("a new store")
+}
+
+/// A file closed and opened again gives back every state its limits admit.
+#[test]
+fn a_file_recovers_what_it_admitted() {
+    let path = RefCell::new(PathBuf::new());
+    bounds_conformance::what_is_admitted_is_recovered(
+        &|incarnation, limits| {
+            *path.borrow_mut() = fresh_path();
+            SqliteStore::create(&path.borrow(), incarnation, limits).expect("a new store")
+        },
+        &|store| {
+            drop(store);
+            SqliteStore::open(&path.borrow()).expect("the file opens")
+        },
+        120,
+    );
+}
+
+/// A file that holds more than one of its limits is refused, whole or by
+/// pages; at the limit it is read. The rows two kinds share a limit by and
+/// the bytes of the payloads count as they were charged.
+#[test]
+fn a_file_past_a_limit_is_not_read() {
+    let path = fresh_path();
+    let world = bounds_conformance::a_store_of_every_account(&|incarnation, limits| {
+        SqliteStore::create(&path, incarnation, limits).expect("a new store")
+    });
+    let state = world.store.snapshot().expect("within its limits");
+    let held = state.accounts;
+    drop(world);
+    for (column, held) in [
+        ("limit_payload_bytes", held.payload_bytes.get()),
+        ("limit_references", held.references.get()),
+        ("limit_exchange_slots", held.exchange_slots.get()),
+        ("limit_receipt_slots", held.receipt_slots.get()),
+        ("max_sessions", state.sessions.len() as u64),
+    ] {
+        let set = |limit: u64| {
+            rusqlite::Connection::open(&path)
+                .and_then(|raw| {
+                    raw.execute(
+                        &format!("UPDATE meta SET {column}=?1"),
+                        [limit.to_be_bytes().as_slice()],
+                    )
+                })
+                .expect("the limit is written");
+        };
+        let raw = rusqlite::Connection::open(&path).expect("the file");
+        let before: Vec<u8> = raw
+            .query_row(&format!("SELECT {column} FROM meta"), [], |row| row.get(0))
+            .expect("the limit");
+        drop(raw);
+        set(held);
+        let store = SqliteStore::open(&path).expect("the file opens");
+        assert!(store.snapshot().is_ok(), "{column}");
+        assert!(store.recover(None, 64).is_ok(), "{column}");
+        drop(store);
+        set(held - 1);
+        let store = SqliteStore::open(&path).expect("the file opens");
+        let past = ReadError::LimitExceeded;
+        assert_eq!(store.snapshot(), Err(past), "{column}");
+        assert_eq!(
+            store.recover(None, 64),
+            Err(RecoveryRefused::Read(past)),
+            "{column}"
+        );
+        drop(store);
+        set(u64::from_be_bytes(before.try_into().expect("eight bytes")));
+    }
+}
+
+/// Opening an epoch takes memory for the sessions a file holds, not for the
+/// number it says it may hold.
+#[test]
+fn an_epoch_opens_whatever_number_of_sessions_a_file_allows() {
+    let path = fresh_path();
+    let world = bounds_conformance::a_store_of_every_account(&|incarnation, limits| {
+        SqliteStore::create(&path, incarnation, limits).expect("a new store")
+    });
+    drop(world);
+    rusqlite::Connection::open(&path)
+        .and_then(|raw| {
+            raw.execute(
+                "UPDATE meta SET max_sessions=?1",
+                [(1u64 << 60).to_be_bytes().as_slice()],
+            )
+        })
+        .expect("the limit is written");
+    let mut store = SqliteStore::open(&path).expect("the file opens");
+    let opening = conformance::opening_command(&store);
+    assert!(matches!(
+        store.open_epoch(&opening),
+        Ok(OpeningOutcome::Committed(_))
+    ));
+}
+
+#[test]
+fn the_last_opening_receipt_is_read_back() {
+    let path = fresh_path();
+    bounds_conformance::the_last_opening_receipt_is_read_back(
+        &|state| {
+            let lease = acquire_writer_lock(&path).expect("the lock");
+            save_state_atomic(&path, state, None, &lease).expect("the image is written");
+            drop(lease);
+            SqliteStore::open(&path).expect("the file opens")
+        },
+        &|store| {
+            drop(store);
+            SqliteStore::open(&path).expect("the file opens")
+        },
+    );
+}
+
+/// The opening of a file is counted from the check of its pages to the
+/// reading of its rows, and the statements that follow it are not. A stop
+/// ends it at the first step.
+#[test]
+fn the_opening_of_a_file_counts_its_steps() {
+    let path = fresh_path();
+    let limits = Limits {
+        receipt_slots: ReceiptSlots::new(1_024),
+        ..conformance::fixture_limits()
+    };
+    let mut world = conformance::World::with_limits(
+        &|incarnation, limits| SqliteStore::create(&path, incarnation, limits).expect("a store"),
+        limits,
+    );
+    // Enough rows that reading them takes a step, each the receipt of an open.
+    for sequence in 1..=200 {
+        let open = open_command(world.epoch, sequence, b"client", None, None, true, None);
+        assert!(matches!(
+            world.store.apply(&open).reply(),
+            StoreReply::Outcome(_)
+        ));
+    }
+    drop(world);
+    let opening = Progress::default();
+    opening.watch(|| {
+        let mut store = SqliteStore::open(&path).expect("the file opens");
+        let opened = opening.steps();
+        assert!(opened > 0);
+        store.snapshot().expect("the state is read");
+        let read = opening.steps();
+        assert!(read > opened);
+        store.end_opening().expect("no more steps");
+        store.snapshot().expect("the state is read");
+        assert_eq!(opening.steps(), read);
+    });
+    let stopped = Progress::until(Arc::new(AtomicBool::new(true)));
+    assert!(stopped.watch(|| SqliteStore::open(&path)).is_err());
+    assert!(stopped.gave_up());
+    assert_eq!(stopped.steps(), 1);
+    assert!(SqliteStore::open(&path).is_ok());
 }
 
 #[test]

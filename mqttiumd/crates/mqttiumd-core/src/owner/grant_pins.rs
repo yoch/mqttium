@@ -126,6 +126,7 @@ fn product(routes: u32) -> Owner {
         max_sessions: bound(SESSIONS),
         max_routes: bound(ROUTES),
         max_exchanges: bound(EXCHANGES),
+        max_deliveries: bound(EXCHANGES),
         session_qos2_exchanges: bound(16),
         account: AccountId::new(1),
         payload_bytes: PayloadBytes::new(64 * 1024 * 1024),

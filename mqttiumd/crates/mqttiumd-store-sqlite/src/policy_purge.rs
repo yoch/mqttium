@@ -164,9 +164,10 @@ pub(super) fn purge(
 /// One grouped read: per target, its durable QoS 1/2 obligations and the
 /// payload bytes they hold. A stored session has at most one entry.
 pub(super) fn queued_counts(conn: &Connection, meta: &Meta) -> Result<Vec<QueuedCount>, Fault> {
-    let bound = meta.limits.max_sessions.min(MAX_RECOVERY_INVENTORY_ROWS);
+    let sessions = meta.limits.max_sessions;
+    let deliveries = InventoryRows::admitted_by(meta.limits).obligations;
     let mut out = Vec::new();
-    out.try_reserve_exact(bound.min(4_096))
+    out.try_reserve_exact(sessions.min(4_096))
         .map_err(|_| ReadError::AllocationFailed)?;
     // The payload length is an 8-byte big-endian BLOB, which SQL cannot
     // sum: one scan ordered by target (index `obligations_by_target`) is
@@ -177,12 +178,11 @@ pub(super) fn queued_counts(conn: &Connection, meta: &Meta) -> Result<Vec<Queued
          JOIN payloads y ON y.id=p.payload \
          WHERE o.qos>0 ORDER BY o.target LIMIT ?1",
     )?;
-    let mut rows =
-        statement.query([i64::try_from(MAX_RECOVERY_INVENTORY_ROWS + 1).map_err(|_| Corrupt)?])?;
+    let mut rows = statement.query([past(deliveries)])?;
     let mut seen = 0usize;
     while let Some(row) = rows.next()? {
         seen += 1;
-        if seen > MAX_RECOVERY_INVENTORY_ROWS {
+        if seen > deliveries {
             return Err(ReadError::LimitExceeded.into());
         }
         let target =
@@ -198,7 +198,7 @@ pub(super) fn queued_counts(conn: &Connection, meta: &Meta) -> Result<Vec<Queued
                 *payload_bytes = payload_bytes.checked_add(length).ok_or(Corrupt)?;
             }
             _ => {
-                if out.len() >= bound {
+                if out.len() >= sessions {
                     return Err(ReadError::LimitExceeded.into());
                 }
                 out.push(QueuedCount {

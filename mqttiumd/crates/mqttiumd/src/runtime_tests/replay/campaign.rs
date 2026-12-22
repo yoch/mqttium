@@ -2568,7 +2568,7 @@ fn quiescent(world: &World, wire: &Wire, unfinished: usize) -> ActionResult {
                                 .is_some_and(|payload| {
                                     runner::message_may_have_expired(
                                         wire,
-                                        &String::from_utf8_lossy(&payload.bytes),
+                                        &String::from_utf8_lossy(payload.bytes.as_slice()),
                                     )
                                 })
                     })

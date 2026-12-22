@@ -546,8 +546,17 @@ fn listener_mode(listener: &ListenerRuntime) -> String {
 /// timeout (`mqttiumd_startup_timeout`), it fails closed.
 fn reconcile_at_startup(runtime: &mut Runtime<'_>, cancel: &AtomicBool) -> Result<(), Failure> {
     runtime.reload_startup_begin()?;
-    let deadline = Instant::now() + runtime.limits.settings.bounds.startup;
+    let bound = runtime.limits.settings.bounds.startup;
+    let mut deadline = Instant::now() + bound;
+    let mut reached = runtime.reload_reached();
     while runtime.reload.event.is_some() {
+        // The queues it reads and the sessions it ends are as many as the
+        // store holds: it is given up for lack of progress.
+        let now = runtime.reload_reached();
+        if now != reached {
+            reached = now;
+            deadline = Instant::now() + bound;
+        }
         if Instant::now() >= deadline {
             return Err(Failure::plain("startup_reconcile_deadline"));
         }
@@ -1382,6 +1391,41 @@ fn startup_reply<T>(
         }
     }
 }
+/// Waits for the writer to open its store, however long that takes while it
+/// advances: refused with `startup_deadline` once it completed no step for
+/// `bound`. A stop asked for meanwhile does not hide what the opening finds:
+/// its answer is still awaited, but its steps no longer extend the wait.
+pub(super) fn opened_store<T>(
+    receiver: &std::sync::mpsc::Receiver<T>,
+    opening: &mqttiumd_store_api::progress::Progress,
+    cancel: &AtomicBool,
+    bound: Duration,
+) -> Result<T, Failure> {
+    const LOOK: Duration = Duration::from_millis(100);
+    let mut steps = opening.steps();
+    let mut deadline = Instant::now() + bound;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match receiver.recv_timeout(left.min(LOOK)) {
+            Ok(opened) => return Ok(opened),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(Failure::plain("startup_deadline"));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        let now = Instant::now();
+        let reached = opening.steps();
+        if reached != steps && !cancel.load(Ordering::Relaxed) {
+            steps = reached;
+            deadline = now + bound;
+        }
+        if now >= deadline {
+            check_startup_cancel(cancel)?;
+            return Err(Failure::plain("startup_deadline"));
+        }
+    }
+}
+
 /// What start-up has read of the recovery so far: where the next page
 /// starts, the facts counted, and whether the run's own epoch was among
 /// them.
@@ -1413,7 +1457,11 @@ impl Recovery {
         self.rows = self
             .rows
             .checked_add(page.facts.as_slice().len())
-            .filter(|v| *v <= 65536)
+            .filter(|rows| {
+                *rows
+                    <= mqttiumd_store_api::InventoryRows::admitted_by(crate::writer::limits())
+                        .facts()
+            })
             .ok_or_else(|| Failure::read(ReadError::LimitExceeded, ReadPhase::Recovery))?;
         for fact in page.facts.as_slice() {
             if let RecoveredFact::Epoch {
@@ -1450,29 +1498,82 @@ impl Recovery {
     }
 }
 
-/// The collection of the receipts of every epoch before the run's.
-pub(super) fn closed_collection(
-    epoch: mqttiumd_contract::ids::RunEpoch,
-) -> Result<ClosedReceiptCollection, Failure> {
-    Ok(ClosedReceiptCollection {
-        through: mqttiumd_contract::ids::RunEpoch::new(
-            epoch
-                .get()
-                .checked_sub(1)
-                .ok_or_else(|| Failure::plain("epoch_underflow"))?,
-        ),
-        limit: 128,
-    })
+/// The start-up collection of the receipts of every epoch before the run's,
+/// asked again as long as the store holds more. Its number of passes is not
+/// bounded here: each removes some of the receipts and origins the store
+/// holds, or is the last one. One whose outcome is unknown removed nothing
+/// that is known, and does not move the deadline.
+pub(super) struct ClosedCollector {
+    collection: ClosedReceiptCollection,
+    bound: Duration,
+    deadline: Instant,
+}
+
+/// What an answer to the start-up collection leaves to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CollectionStep {
+    Complete,
+    /// Ask again: some were removed, more are left.
+    More,
+    /// Ask again after a pause: the outcome is unknown.
+    Undecided,
+}
+
+impl ClosedCollector {
+    /// The pause before a pass whose outcome is unknown is asked again.
+    pub(super) const PAUSE: Duration = Duration::from_millis(2);
+
+    pub(super) fn new(
+        epoch: mqttiumd_contract::ids::RunEpoch,
+        bound: Duration,
+        now: Instant,
+    ) -> Result<Self, Failure> {
+        Ok(Self {
+            collection: ClosedReceiptCollection {
+                through: mqttiumd_contract::ids::RunEpoch::new(
+                    epoch
+                        .get()
+                        .checked_sub(1)
+                        .ok_or_else(|| Failure::plain("epoch_underflow"))?,
+                ),
+                limit: mqttiumd_contract::receipts::MAX_COLLECTION_ROWS,
+            },
+            bound,
+            deadline: now + bound,
+        })
+    }
+
+    /// The next pass to ask for, and when its answer is given up.
+    pub(super) fn ask(&self, now: Instant) -> Result<(ClosedReceiptCollection, Instant), Failure> {
+        if now >= self.deadline {
+            return Err(Failure::plain("startup_collection_deadline"));
+        }
+        Ok((self.collection, self.deadline))
+    }
+
+    /// The writer's answer to the pass asked for, journalled.
+    pub(super) fn answered(
+        &mut self,
+        events: &Events,
+        reply: ControlResponse,
+        now: Instant,
+    ) -> Result<CollectionStep, Failure> {
+        let step = closed_collection_reply(events, self.collection, reply)?;
+        if step == CollectionStep::More {
+            self.deadline = now + self.bound;
+        }
+        Ok(step)
+    }
 }
 
 /// The writer's answer to one step of the start-up collection of closed
-/// receipts, journalled: `Some(true)` when it is complete, `Some(false)`
-/// when more is left, `None` when undecided (asked again after a pause).
-pub(super) fn closed_collection_reply(
+/// receipts, journalled. One that removed nothing and leaves more would be
+/// asked again for ever: it is refused.
+fn closed_collection_reply(
     events: &Events,
     collection: ClosedReceiptCollection,
     reply: ControlResponse,
-) -> Result<Option<bool>, Failure> {
+) -> Result<CollectionStep, Failure> {
     let ControlResponse::Closed {
         collection: found,
         result,
@@ -1505,9 +1606,15 @@ pub(super) fn closed_collection_reply(
                     }),
                 )
                 .map_err(event_failure)?;
-            Ok(Some(!more))
+            if !more {
+                Ok(CollectionStep::Complete)
+            } else if removed > 0 || removed_origins > 0 {
+                Ok(CollectionStep::More)
+            } else {
+                Err(Failure::plain("startup_collection_stalled"))
+            }
         }
-        ClosedReceiptReply::PendingOrUnknown => Ok(None),
+        ClosedReceiptReply::PendingOrUnknown => Ok(CollectionStep::Undecided),
         ClosedReceiptReply::Refused(_) => Err(Failure::plain("startup_collection_refused")),
     }
 }
@@ -1574,9 +1681,9 @@ pub(super) fn registration_pass(
     runtime.drain_inputs()?;
     runtime.dispatch()
 }
-/// How long the coordinator waits for the writer's boot (its store opened
-/// and its epoch written) before it refuses the start-up with
-/// `startup_deadline`, and for each answer it waits for after it (the
+/// How long the writer's boot (its store opened and its epoch written) may
+/// complete no step before the coordinator refuses the start-up with
+/// `startup_deadline`, and how long it waits for each answer it waits for after it (the
 /// default of `mqttiumd_startup_timeout`).
 pub(crate) const STARTUP_BOUND: Duration = Duration::from_secs(10);
 
@@ -2279,10 +2386,7 @@ pub(super) fn run_inner_with(
             let bound = STARTUP_BOUND_FOR_TEST
                 .with(std::cell::Cell::get)
                 .unwrap_or(bound);
-            let boot = w
-                .boot
-                .recv_timeout(bound)
-                .map_err(|_| Failure::plain("startup_deadline"))??;
+            let boot = opened_store(&w.boot, &w.opening, &cancel, bound)??;
             (boot, w.wake.clone())
         }
         _ => return Err(Failure::plain("startup_protocol")),
@@ -2295,7 +2399,7 @@ pub(super) fn run_inner_with(
     // Every session can hold a window of exchanges only its client ends:
     // the table is sized for the sessions, not for the connections (record
     // 0061).
-    let max_exchanges = super::OWNER_DELIVERY_ROWS;
+    let max_exchanges = super::OWNER_EXCHANGE_SLOTS;
     let mut runtime = runtime_on_boot(
         writer,
         boot,
@@ -2375,14 +2479,14 @@ pub(super) fn run_inner_with(
                 .map_err(|_| Failure::plain("queued_counts_unknown_session"))?;
         }
         if collect_closed {
-            let collection = closed_collection(epoch)?;
-            let deadline = Instant::now() + runtime.limits.settings.bounds.startup;
-            let mut completed = false;
-            for _ in 0..128 {
+            let mut collector = ClosedCollector::new(
+                epoch,
+                runtime.limits.settings.bounds.startup,
+                Instant::now(),
+            )?;
+            loop {
                 check_startup_cancel(&cancel)?;
-                if Instant::now() >= deadline {
-                    return Err(Failure::plain("startup_collection_deadline"));
-                }
+                let (collection, deadline) = collector.ask(Instant::now())?;
                 let reply = match runtime.writer.exec_closed_collection(collection)? {
                     Some(reply) => reply,
                     None => {
@@ -2397,17 +2501,11 @@ pub(super) fn run_inner_with(
                         )?
                     }
                 };
-                match closed_collection_reply(events, collection, reply)? {
-                    Some(true) => {
-                        completed = true;
-                        break;
-                    }
-                    Some(false) => {}
-                    None => thread::sleep(Duration::from_millis(2)),
+                match collector.answered(events, reply, Instant::now())? {
+                    CollectionStep::Complete => break,
+                    CollectionStep::More => {}
+                    CollectionStep::Undecided => thread::sleep(ClosedCollector::PAUSE),
                 }
-            }
-            if !completed {
-                return Err(Failure::plain("startup_collection_budget"));
             }
         }
         // Empty-prefix registration is itself an exact owner transition. No
@@ -2530,7 +2628,7 @@ pub(super) fn run_inner_with(
             "tcp-will-pubsub-v1"
         };
         let pi_candidate_limit =
-            mqttiumd_core::owner::outgoing_pi_candidate_limit(max_exchanges, u16::MAX);
+            mqttiumd_core::owner::outgoing_pi_candidate_limit(super::OWNER_DELIVERY_ROWS, u16::MAX);
         let pi_bitmap_bits = mqttiumd_core::owner::OUTGOING_PI_BITMAP_BITS;
         let mut readiness = json!({
             "details": {
@@ -2875,12 +2973,13 @@ pub(super) fn runtime_on_boot<'a>(
     // Every session can hold a window of exchanges only its client ends:
     // the table is sized for the sessions, not for the connections (record
     // 0061).
-    let max_exchanges = super::OWNER_DELIVERY_ROWS;
+    let max_exchanges = super::OWNER_EXCHANGE_SLOTS;
     let mut owner = Owner::new(
         OwnerConfig {
             max_sessions: nz(crate::writer::SESSIONS as u32),
             max_routes: nz(mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS as u32),
             max_exchanges: nz(max_exchanges as u32),
+            max_deliveries: nz(super::OWNER_DELIVERY_ROWS as u32),
             session_qos2_exchanges: nz(crate::receiving::MAXIMUM as u32),
             account: AccountId::new(1),
             payload_bytes: PayloadBytes::new(64 * 1024 * 1024),

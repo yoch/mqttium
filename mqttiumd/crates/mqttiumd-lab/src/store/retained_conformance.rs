@@ -40,7 +40,7 @@ fn frozen(recipe: Recipe, payload: Option<&[u8]>) -> Command {
         payload: payload.map(bytes),
     }
 }
-fn admitted<S: DurableStore>(
+pub(super) fn admitted<S: DurableStore>(
     world: &World<S>,
     seq: u64,
     topic: &[u8],

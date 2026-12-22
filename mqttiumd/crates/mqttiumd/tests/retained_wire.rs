@@ -139,7 +139,7 @@ fn retained_row(dir: &Path, topic: &[u8]) -> RetainedRow {
     let bytes = state
         .payloads
         .get(&publication.payload)
-        .map(|p| p.bytes.clone())
+        .map(|p| p.bytes.as_slice().to_vec())
         .unwrap_or_default();
     RetainedRow::Present(bytes)
 }

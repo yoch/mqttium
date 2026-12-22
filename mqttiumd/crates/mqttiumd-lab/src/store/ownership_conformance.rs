@@ -81,20 +81,33 @@ pub fn open_as(
     clean_start: bool,
     will: Option<WillSpec>,
 ) -> StoreReply {
-    store
-        .apply(&lifecycle(
-            operation_id(epoch, sequence),
-            SessionAction::OpenWillAt {
-                client_id: bytes(client),
-                expected,
-                clean_start,
-                expiry: SessionExpiry::Never,
-                now: 0,
-                will,
-                owner: owner.map(bytes),
-            },
-        ))
-        .reply()
+    let open = open_command(epoch, sequence, client, owner, expected, clean_start, will);
+    store.apply(&open).reply()
+}
+
+/// The command of [`open_as`].
+#[must_use]
+pub fn open_command(
+    epoch: RunEpoch,
+    sequence: u64,
+    client: &[u8],
+    owner: Option<&[u8]>,
+    expected: Option<SessionGuard>,
+    clean_start: bool,
+    will: Option<WillSpec>,
+) -> Command {
+    lifecycle(
+        operation_id(epoch, sequence),
+        SessionAction::OpenWillAt {
+            client_id: bytes(client),
+            expected,
+            clean_start,
+            expiry: SessionExpiry::Never,
+            now: 0,
+            will,
+            owner: owner.map(bytes),
+        },
+    )
 }
 
 /// The guard of a committed Open.

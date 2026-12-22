@@ -284,6 +284,7 @@ fn owner(choice: &mut Choice) -> Owner {
         max_sessions: table(choice),
         max_routes: table(choice),
         max_exchanges: table(choice),
+        max_deliveries: table(choice),
         session_qos2_exchanges: NonZeroU32::MAX,
         account: AccountId::new(9),
         payload_bytes: PayloadBytes::new(16),

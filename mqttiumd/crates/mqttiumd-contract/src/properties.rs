@@ -24,6 +24,10 @@ pub const MAX_USER_PROPERTIES: usize = 64;
 /// (sum of string/binary value lengths plus Payload Format Indicator byte).
 pub const MAX_PROPERTY_BYTES: usize = 16_384;
 
+/// The most bytes the canonical form of these properties takes: their logical
+/// bytes, and the flags, the counts and the lengths beside them.
+pub const MAX_CANONICAL_PROPERTY_BYTES: usize = MAX_PROPERTY_BYTES + 1024;
+
 const FLAG_PAYLOAD_FORMAT: u8 = 0x01;
 const FLAG_CONTENT_TYPE: u8 = 0x02;
 const FLAG_RESPONSE_TOPIC: u8 = 0x04;

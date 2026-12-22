@@ -288,7 +288,7 @@ pub(super) fn run_seed(spec: Spec, seed: u64, mutant: Mutant) -> SeedOutcome {
         .filter_map(|delivery| {
             let publication = state.publications.get(&delivery.publication)?;
             let payload = state.payloads.get(&publication.payload)?;
-            Some(String::from_utf8_lossy(&payload.bytes).into_owned())
+            Some(String::from_utf8_lossy(payload.bytes.as_slice()).into_owned())
         })
         .collect();
     // The expiry family resumes some of its sessions, maybe none: the
@@ -745,7 +745,7 @@ fn stored_payloads(state: &DurableState) -> BTreeMap<String, Vec<String>> {
         stored
             .entry(String::from_utf8_lossy(&session.client_id).into_owned())
             .or_default()
-            .push(String::from_utf8_lossy(&payload.bytes).into_owned());
+            .push(String::from_utf8_lossy(payload.bytes.as_slice()).into_owned());
     }
     stored
 }
@@ -1187,7 +1187,7 @@ fn retained_oracle(wire: &Wire, state: &DurableState, violations: &mut Vec<Strin
         let held = state.retained.get(topic.as_bytes()).and_then(|record| {
             let publication = state.publications.get(&record.publication)?;
             let payload = state.payloads.get(&publication.payload)?;
-            Some(String::from_utf8_lossy(&payload.bytes).into_owned())
+            Some(String::from_utf8_lossy(payload.bytes.as_slice()).into_owned())
         });
         let expected = (!last.payload.is_empty()).then(|| last.payload.clone());
         if held != expected && !(held.is_none() && message_may_have_expired(wire, &last.payload)) {

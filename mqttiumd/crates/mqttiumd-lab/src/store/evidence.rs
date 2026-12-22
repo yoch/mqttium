@@ -377,7 +377,7 @@ pub fn snapshot(state: &DurableState, context: SnapshotContext<'_>) -> Value {
             json!({
                 "payload_id": payload_id(*id),
                 "length": usize_decimal(record.bytes.len()),
-                "sha256": hex(&Sha256::digest(&record.bytes)),
+                "sha256": hex(&Sha256::digest(record.bytes.as_slice())),
                 "references": decimal(record.references),
             })
         })

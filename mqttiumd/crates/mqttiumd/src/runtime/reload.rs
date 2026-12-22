@@ -504,6 +504,15 @@ impl Runtime<'_> {
             .collect()
     }
 
+    /// How far the event has come: whether its policy is in force, the last
+    /// delivery its purge read, whether that is over, and the sessions left.
+    /// Any step of the start-up pass changes it.
+    pub(super) fn reload_reached(&self) -> Option<(bool, Option<DeliveryId>, bool, usize)> {
+        let event = self.reload.event.as_deref()?;
+        let sessions = self.owner.session_owners().count();
+        Some((event.swapped, event.cursor, event.purge_done, sessions))
+    }
+
     /// One step of the event, every turn while it lasts: the request is
     /// sent once everything the owner drafted before it is with the
     /// writer, its pages follow one another, the purged deliveries reach

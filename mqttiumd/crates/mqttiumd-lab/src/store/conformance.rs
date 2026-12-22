@@ -639,7 +639,7 @@ pub fn an_admission_commits_everything_together<S: DurableStore>(
     assert_eq!(record.source, world.producer);
     assert_eq!(record.topic, TOPIC);
     assert_eq!(record.qos, Qos::ExactlyOnce);
-    assert_eq!(state.payloads[&record.payload].bytes, b"payload");
+    assert_eq!(state.payloads[&record.payload].bytes.as_slice(), b"payload");
     assert_eq!(state.payloads[&record.payload].references, 2);
     let obligations: Vec<_> = state
         .obligations
