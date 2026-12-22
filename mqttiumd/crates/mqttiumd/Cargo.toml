@@ -52,6 +52,11 @@ unsafe_code = "forbid"
 unused_must_use = "deny"
 unexpected_cfgs = { level = "deny", check-cfg = ['cfg(loom)'] }
 
+# The spawns listed in clippy.toml concern the tests of the library, which
+# deny them (src/lib.rs); each integration test is a process of its own.
+[lints.clippy]
+disallowed_methods = "allow"
+
 # Signals sent to the process before a run routes them: its own process,
 # every thread blocking them, so without the test harness.
 [[test]]

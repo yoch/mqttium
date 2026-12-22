@@ -1,0 +1,7 @@
+# The tests of the library spawn a child only through `child_spawns::output`
+# (src/lib.rs), so that a test reopening a locked file can wait for it.
+disallowed-methods = [
+    { path = "std::process::Command::output", reason = "in a library test, use `crate::child_spawns::output`" },
+    { path = "std::process::Command::spawn", reason = "in a library test, use `crate::child_spawns::output`" },
+    { path = "std::process::Command::status", reason = "in a library test, use `crate::child_spawns::output`" },
+]
