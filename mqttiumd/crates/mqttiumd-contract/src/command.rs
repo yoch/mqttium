@@ -962,8 +962,9 @@ impl Recipe {
         // Identities, revisions, costs, lengths and the headers of the recipes
         // nested in one another.
         const FIXED: usize = 512;
-        // A target, its claim, and its bit of the retain mask.
-        const TARGET: usize = 22 + 4 + 1;
+        // A target and its claim. A publication with claims has no retain mask,
+        // whose bit for each target takes less.
+        const TARGET: usize = 22 + 4;
         const fn wider(a: usize, b: usize) -> usize {
             if a > b { a } else { b }
         }
