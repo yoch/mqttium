@@ -249,11 +249,20 @@ fn a_cancelled_check_stops_while_running() {
 }
 
 /// What a check costs and when its CONNECT is due, in milliseconds after
-/// the start.
+/// the start, and how long the system holds its thread as it begins.
 #[derive(Clone, Copy)]
 struct Timed {
     cost: u64,
     due: u64,
+    pause: u64,
+}
+
+fn timed(cost: u64, due: u64) -> Timed {
+    Timed {
+        cost,
+        due,
+        pause: 0,
+    }
 }
 
 /// Its checks take no real time: job `n` moves the frozen clock of the
@@ -269,7 +278,7 @@ struct Virtual {
 impl Verifier for Virtual {
     fn check(&self, user: &str, _password: &[u8], stop: &dyn Fn(u32, u32) -> bool) -> Option<bool> {
         let n: usize = user.parse().unwrap();
-        let begun = crate::mono::now();
+        let begun = crate::mono::now() + Duration::from_millis(self.jobs[n].pause);
         let cost = Duration::from_millis(self.jobs[n].cost);
         if n + 1 == self.jobs.len() {
             self.pool.upgrade().unwrap().lock().stopped = true;
@@ -328,12 +337,7 @@ fn served(jobs: Vec<Timed>) -> (Vec<(usize, bool)>, Vec<usize>) {
 /// CONNECTs.
 #[test]
 fn a_worker_behind_spends_its_time_on_checks_that_end() {
-    let jobs: Vec<Timed> = (1..=60)
-        .map(|n| Timed {
-            cost: 90,
-            due: 50 * n,
-        })
-        .collect();
+    let jobs = (1..=60).map(|n| timed(90, 50 * n)).collect();
     let (checks, unchecked) = served(jobs);
     let ended = checks.iter().filter(|(_, ended)| *ended).count();
     assert!(
@@ -343,16 +347,17 @@ fn a_worker_behind_spends_its_time_on_checks_that_end() {
     assert_eq!(ended + unchecked.len(), 60, "{unchecked:?}");
 }
 
-/// A check too slow for the time it has is given up after a sixty-fourth of
-/// it, and says nothing of the next ones.
+/// A check too slow for the time it has is given up as it begins, and says
+/// nothing of the next ones.
 #[test]
 fn a_check_that_was_too_slow_does_not_stop_the_next_ones() {
-    let slow = Timed {
-        cost: 5_000,
-        due: 3_000,
-    };
-    let quick = |due| Timed { cost: 20, due };
-    let (checks, unchecked) = served(vec![slow, quick(100), quick(120), quick(5_000)]);
+    let jobs = vec![
+        timed(5_000, 3_000),
+        timed(20, 220),
+        timed(20, 240),
+        timed(20, 5_000),
+    ];
+    let (checks, unchecked) = served(jobs);
     assert_eq!(checks, [(0, false), (1, true), (2, true), (3, true)]);
     assert_eq!(unchecked, [0]);
 }
@@ -362,10 +367,26 @@ fn a_check_that_was_too_slow_does_not_stop_the_next_ones() {
 /// Whoever names an unknown user costs the most the file can ask for.
 #[test]
 fn a_costly_check_does_not_decide_for_a_cheap_one() {
-    let costly = |due| Timed { cost: 450, due };
-    let cheap = |due| Timed { cost: 30, due };
-    let jobs = vec![costly(1_000), cheap(750), costly(1_100), cheap(1_230)];
+    let jobs = vec![
+        timed(450, 1_000),
+        timed(30, 750),
+        timed(450, 1_100),
+        timed(30, 1_230),
+    ];
     let (checks, unchecked) = served(jobs);
     assert_eq!(checks, [(0, true), (1, true), (2, true), (3, true)]);
     assert!(unchecked.is_empty(), "{unchecked:?}");
+}
+
+/// The system holds the thread for 6 ms as a check of 16 ms begins, 200 ms
+/// before its deadline: the check has the time, and ends.
+#[test]
+fn a_pause_does_not_make_a_check_too_slow() {
+    let paused = Timed {
+        pause: 6,
+        ..timed(16, 200)
+    };
+    let (checks, unchecked) = served(vec![paused]);
+    assert_eq!(checks, [(0, true)]);
+    assert!(unchecked.is_empty());
 }
