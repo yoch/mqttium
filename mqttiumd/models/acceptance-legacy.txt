@@ -8,7 +8,6 @@ flow-pressure/MQos0Window
 flow-pressure/MReadBehind
 flow-pressure/MReadBehindEnd
 flow-pressure/MSessionQuota
-gc/MReceiptClosure
 group-commit/MGroupCommit
 inline-lease/MInlineLease
 lifecycle-batch/MLifecycleBatch
