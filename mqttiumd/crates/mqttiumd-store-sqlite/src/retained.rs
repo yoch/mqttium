@@ -109,20 +109,20 @@ pub(crate) fn take_replay_plan_topic_bytes_for_test() -> Option<usize> {
 }
 
 /// The budget of the retained inventory read, cold or warm.
-fn inventory_budget() -> ReadBudget {
+fn inventory_budget(meta: &Meta) -> ReadBudget {
     #[cfg(test)]
     if let Some(budget) = INVENTORY_BUDGET_OVERRIDE.with(std::cell::Cell::get) {
         return budget;
     }
-    ReadBudget::SNAPSHOT
+    ReadBudget::complete(meta.limits)
 }
 
-fn witness_budget() -> ReadBudget {
+fn witness_budget(meta: &Meta) -> ReadBudget {
     #[cfg(test)]
     if let Some(budget) = WITNESS_BUDGET_OVERRIDE.with(std::cell::Cell::get) {
         return budget;
     }
-    ReadBudget::SNAPSHOT
+    ReadBudget::complete(meta.limits)
 }
 
 impl OriginWitness {
@@ -181,7 +181,7 @@ impl OriginWitness {
              ORDER BY id",
         )?;
         let mut rows = statement.query(params![op(0).as_slice(), op(u64::MAX).as_slice()])?;
-        let budget = witness_budget();
+        let budget = witness_budget(meta);
         let mut meter = reader::Meter::new(budget);
         let mut witness = Self::default();
         while let Some(row) = rows.next()? {
@@ -656,7 +656,7 @@ pub(super) fn ensure_loaded<'a>(
     caches: &'a mut StoreCaches,
 ) -> Result<&'a RetainedCache, Fault> {
     if caches.retained.is_none() {
-        caches.retained = Some(RetainedCache::load(conn, meta, inventory_budget())?);
+        caches.retained = Some(RetainedCache::load(conn, meta, inventory_budget(meta))?);
     }
     Ok(caches.retained.as_ref().expect("retained cache loaded"))
 }
@@ -687,6 +687,7 @@ pub(super) fn current_entry<'a>(
 /// logical read charge are checked against the read budget exactly where
 /// the cold reader read the inventory, before the operation changes it.
 fn effective_totals(
+    meta: &Meta,
     base: &RetainedCache,
     group_delta: &TxDelta,
     member_delta: &TxDelta,
@@ -718,7 +719,7 @@ fn effective_totals(
                 .ok_or(Fault::Corrupt)?;
         }
     }
-    inventory_budget().check_totals(totals.count, totals.read_charge)?;
+    inventory_budget(meta).check_totals(totals.count, totals.read_charge)?;
     Ok(totals)
 }
 
@@ -943,7 +944,7 @@ pub(super) fn prepare_mutation(
     new_length: u64,
 ) -> Guard<()> {
     let base = ensure_loaded(conn, meta, caches)?;
-    let totals = effective_totals(base, group_delta, member_delta)?;
+    let totals = effective_totals(meta, base, group_delta, member_delta)?;
     let old = current_entry(base, group_delta, member_delta, topic).cloned();
     if new_length > 0 && old.is_none() && totals.count >= MAX_RETAINED_TOPICS {
         return refused(RejectReason::CapacityExceeded(Resource::References));
@@ -985,6 +986,7 @@ pub(super) fn prepare_mutation(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn install(
     conn: &Connection,
+    meta: &Meta,
     member_delta: &mut TxDelta,
     topic: &[u8],
     publication: PublicationId,
@@ -1001,7 +1003,7 @@ pub(super) fn install(
     } = producer;
     let client = producer_client_id.as_ref();
     // The cold inventory reader's predicate, and its field limits.
-    let budget = inventory_budget();
+    let budget = inventory_budget(meta);
     if !readable(topic, client)
         || topic.len() > budget.max_field_bytes.min(usize::from(u16::MAX))
         || client.len() > MAX_CLIENT_ID_BYTES.min(budget.max_field_bytes)
@@ -1079,6 +1081,7 @@ pub(super) fn subscribe(
         return refused(RejectReason::PreconditionFailed);
     }
     let retained_count = effective_totals(
+        meta,
         ensure_loaded(conn, meta, caches)?,
         delta,
         &TxDelta::default(),

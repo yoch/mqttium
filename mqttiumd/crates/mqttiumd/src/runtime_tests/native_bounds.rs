@@ -79,6 +79,54 @@ fn the_startup_timeout_bounds_the_wait_for_the_writer() {
     );
 }
 
+/// The bound of the start-up is on the store's progress: one that goes on
+/// completing steps is waited for past it, and one that completes none is
+/// refused at it. After a stop is asked for, its steps extend nothing.
+#[test]
+fn a_store_that_advances_is_waited_for_past_the_start_up_bound() {
+    use super::super::start::opened_store;
+    use mqttiumd_store_api::progress::{Progress, advance};
+    let bound = Duration::from_secs(2);
+    let cancel = AtomicBool::new(false);
+    let opening = Progress::default();
+    let (boot, waited) = std::sync::mpsc::channel();
+    let started = Instant::now();
+    let opened = thread::scope(|scope| {
+        scope.spawn(|| {
+            opening.watch(|| {
+                for _ in 0..30 {
+                    thread::sleep(Duration::from_millis(100));
+                    assert!(advance());
+                }
+            });
+            boot.send(()).unwrap();
+        });
+        opened_store(&waited, &opening, &cancel, bound)
+    });
+    assert!(opened.is_ok(), "{opened:?}");
+    assert!(started.elapsed() > bound);
+    let started = Instant::now();
+    let refused = opened_store(&waited, &opening, &cancel, Duration::from_millis(50));
+    assert_eq!(refused.unwrap_err().code, "startup_deadline");
+    assert!(started.elapsed() >= Duration::from_millis(50));
+    cancel.store(true, Ordering::Relaxed);
+    let ended = AtomicBool::new(false);
+    let stopped = thread::scope(|scope| {
+        scope.spawn(|| {
+            opening.watch(|| {
+                while !ended.load(Ordering::Relaxed) {
+                    assert!(advance());
+                    thread::sleep(Duration::from_millis(1));
+                }
+            });
+        });
+        let stopped = opened_store(&waited, &opening, &cancel, Duration::from_millis(300));
+        ended.store(true, Ordering::Relaxed);
+        stopped
+    });
+    assert_eq!(stopped.unwrap_err().code, "startup_cancelled");
+}
+
 /// `mqttiumd_stop_timeout`: a writer that does not answer its Stop is
 /// reported incomplete at the configured budget (6 s), not at the default
 /// (5 s).

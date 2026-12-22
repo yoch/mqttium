@@ -12,7 +12,7 @@
 //! (each recovered session's revision and each detached session's expiry
 //! timer included), each recovery page asked for and applied by
 //! `Recovery::apply` with its epoch check, the conditional collection of
-//! closed receipts (`closed_collection_reply`), then the coordinator's own
+//! closed receipts (`ClosedCollector`), then the coordinator's own
 //! receipt registration (`Input::MaintainReceipts`, then
 //! `registration_pass` until the owner's collection is ready, a pause of
 //! 1 ms between passes), then the shards and their readiness, taken in
@@ -95,6 +95,7 @@
 //! fairness, lock contention, the check-to-park race of `Wake::wait`, or the
 //! delivery of wake-ups by the kernel. The real-thread tests and the Loom
 //! harnesses keep those.
+use super::start::CollectionStep;
 use super::*;
 use crate::delivery_shard::{Registration, ShardPass, SteppedShard};
 use crate::wake::Wake;
@@ -418,7 +419,7 @@ pub(super) struct World {
     collect_closed: bool,
     /// The collection in progress: what it collects, its deadline and the
     /// attempts made.
-    collection: Option<(ClosedReceiptCollection, Instant, usize)>,
+    collection: Option<super::start::ClosedCollector>,
     /// The deadline of the coordinator's receipt registration, once asked.
     registration_deadline: Option<Instant>,
     /// The shard whose readiness the coordinator takes next.
@@ -1399,11 +1400,15 @@ impl World {
             return self.coord_fails(failure);
         }
         if self.collect_closed {
-            let collection = match super::start::closed_collection(runtime.epoch) {
-                Ok(collection) => collection,
+            let collector = super::start::ClosedCollector::new(
+                runtime.epoch,
+                COLLECTION_WAIT,
+                crate::mono::now(),
+            );
+            match collector {
+                Ok(collector) => self.collection = Some(collector),
                 Err(failure) => return self.coord_fails(failure),
-            };
-            self.collection = Some((collection, crate::mono::now() + COLLECTION_WAIT, 0));
+            }
             self.coord_phase = CoordPhase::Collect;
             Ok("recovered; closed receipts to collect".into())
         } else {
@@ -1414,17 +1419,14 @@ impl World {
 
     /// One attempt of the start-up collection of closed receipts.
     fn coord_collect(&mut self) -> ActionResult {
-        let (collection, deadline, attempts) = self.collection.ok_or("no collection")?;
-        if attempts == 128 {
-            return self.coord_fails(Failure::plain("startup_collection_budget"));
-        }
+        let collector = self.collection.as_ref().ok_or("no collection")?;
         if let Err(failure) = super::start::check_startup_cancel(&self.cancel) {
             return self.coord_fails(failure);
         }
-        if crate::mono::now() >= deadline {
-            return self.coord_fails(Failure::plain("startup_collection_deadline"));
-        }
-        self.collection = Some((collection, deadline, attempts + 1));
+        let (collection, deadline) = match collector.ask(crate::mono::now()) {
+            Ok(asked) => asked,
+            Err(failure) => return self.coord_fails(failure),
+        };
         let runtime = self.runtime.as_mut().ok_or("no runtime")?;
         match runtime.writer.exec_closed_collection(collection) {
             Ok(None) => {}
@@ -1440,32 +1442,29 @@ impl World {
     }
 
     fn coord_collected(&mut self) -> ActionResult {
-        let (collection, _, attempts) = self.collection.ok_or("no collection")?;
+        let collector = self.collection.as_mut().ok_or("no collection")?;
         let runtime = self.runtime.as_mut().ok_or("no runtime")?;
         let answered = Self::startup_reply(
             &threaded(runtime).control_receiver,
             &self.cancel,
             "startup_collection_deadline",
         )
-        .and_then(|reply| super::start::closed_collection_reply(&self.events, collection, reply));
+        .and_then(|reply| collector.answered(&self.events, reply, crate::mono::now()));
         match answered {
-            Ok(Some(true)) => {
+            Ok(CollectionStep::Complete) => {
                 self.coord_phase = CoordPhase::Register;
                 self.coord_state = State::Ready;
                 Ok("closed receipts collected".into())
             }
-            Ok(_) if attempts == 128 => {
-                self.coord_fails(Failure::plain("startup_collection_budget"))
-            }
-            Ok(Some(false)) => {
+            Ok(CollectionStep::More) => {
                 self.coord_phase = CoordPhase::Collect;
                 self.coord_state = State::Ready;
                 Ok("closed receipts collected in part".into())
             }
-            Ok(None) => {
+            Ok(CollectionStep::Undecided) => {
                 self.coord_phase = CoordPhase::Collect;
                 self.coord_state = State::Sleeping {
-                    until: crate::mono::now() + Duration::from_millis(2),
+                    until: crate::mono::now() + super::start::ClosedCollector::PAUSE,
                 };
                 Ok("collection undecided; pause 2ms".into())
             }

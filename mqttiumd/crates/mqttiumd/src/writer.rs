@@ -16,6 +16,7 @@ use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, ReceiptCollection, ReceiptCollectionReply,
 };
 use mqttiumd_contract::session::{SessionAction, SessionDetachment, SessionExpiry};
+use mqttiumd_store_api::progress::Progress;
 use mqttiumd_store_api::{
     AdminCommand, AdminDone, DurableStore, Limits, POLICY_PURGE_PAGE_ROWS, PolicyPurgePage,
     PurgeScope, ReadBudget, ReadError, ReadPhase, RecoveryCursor, RecoveryPage, RecoveryRefused,
@@ -477,6 +478,13 @@ impl DurableStore for StoreBackend {
             Self::Volatile { handle, .. } => handle.ledger(),
         }
     }
+    fn limits(&self) -> Result<Limits, ReadError> {
+        match self {
+            Self::Durable(s) => s.limits(),
+            Self::Log(s) => s.limits(),
+            Self::Volatile { handle, .. } => handle.limits(),
+        }
+    }
 
     fn open_epoch(
         &mut self,
@@ -687,7 +695,7 @@ pub fn message_expiry_details(
         "after": after.map(|id|format!("{}/{}/{}/{}",id.incarnation().get(),id.epoch().get(),id.owner().get(),id.sequence().get())).unwrap_or_default(),
     })
 }
-pub fn limits() -> Limits {
+pub const fn limits() -> Limits {
     Limits {
         payload_bytes: PayloadBytes::new(256 * 1024 * 1024),
         references: References::new(65_536),
@@ -1142,6 +1150,8 @@ pub struct Writer {
     pub control_sender: crate::wake::Signalled<ControlRequest>,
     pub control_receiver: crate::wake::LaneReceiver<ControlResponse>,
     pub boot: Receiver<Result<Boot, Failure>>,
+    /// What the opening of the store completed so far.
+    pub(crate) opening: Progress,
     /// Signalled after each reply the worker publishes.
     pub wake: crate::wake::Wake,
     /// Shared mirror of `StoreBackend::has_expiring_publications()` so the
@@ -1535,6 +1545,7 @@ impl Writer {
         let worker_has_expiring = Arc::clone(&has_expiring);
         let lifecycle_resolve_pending = Arc::new(AtomicUsize::new(0));
         let worker_resolve_pending = Arc::clone(&lifecycle_resolve_pending);
+        let opening = Progress::until(Arc::clone(&cancel));
         let entered = Arc::new(AtomicBool::new(false));
         let worker_entered = Arc::clone(&entered);
 
@@ -1589,6 +1600,7 @@ impl Writer {
                 control_sender: ctx,
                 control_receiver: ccrx,
                 boot: brx,
+                opening: opening.clone(),
                 wake,
                 has_expiring,
                 lifecycle_resolve_pending,
@@ -1607,6 +1619,7 @@ impl Writer {
                 require_existing,
                 storage_mode,
                 btx,
+                opening,
                 lanes,
                 requests,
                 events,
@@ -1664,6 +1677,8 @@ pub(crate) struct WriterStart {
     require_existing: bool,
     storage_mode: StorageMode,
     btx: mpsc::SyncSender<Result<Boot, Failure>>,
+    /// Counts what the opening of the store completes (`Writer::opening`).
+    opening: Progress,
     lanes: Vec<OwnerLane>,
     requests: crate::wake::Wake,
     events: Events,
@@ -1725,6 +1740,7 @@ impl WriterStart {
             require_existing,
             storage_mode,
             btx,
+            opening,
             lanes,
             requests,
             events,
@@ -1737,14 +1753,16 @@ impl WriterStart {
             access,
             log_checkpoint_bytes,
         } = self;
-        let (store, boot) = match bootstrap_bound(
+        let opened = bootstrap_bound(
+            &opening,
             &path,
             clock,
             system_clock,
             policy,
             require_existing,
             storage_mode,
-        ) {
+        );
+        let (store, boot) = match opened {
             Ok(value) => value,
             Err(error) => {
                 let _ = btx.send(Err(error));
@@ -2742,6 +2760,7 @@ impl DirectWriter {
         #[cfg(not(test))]
         let system_clock = true;
         let (store, boot) = bootstrap_bound(
+            &Progress::until(Arc::clone(&cancel)),
             &path,
             clock,
             system_clock,
@@ -5885,7 +5904,16 @@ fn bootstrap_with_clock(
 ) -> Result<(StoreBackend, Boot), Failure> {
     // A test may reopen the store it just closed (`crate::child_spawns`).
     crate::child_spawns::settle();
-    bootstrap_bound(path, clock, false, None, false, StorageMode::Durable)
+    let opening = Progress::default();
+    bootstrap_bound(
+        &opening,
+        path,
+        clock,
+        false,
+        None,
+        false,
+        StorageMode::Durable,
+    )
 }
 
 fn create_store(
@@ -5903,13 +5931,11 @@ fn create_store(
 }
 
 fn database_open_error(error: mqttiumd_store_sqlite::OpenError) -> Failure {
-    if matches!(
-        error,
-        mqttiumd_store_sqlite::OpenError::SecurityPolicyMismatch
-    ) {
-        Failure::plain("security_policy_mismatch")
-    } else {
-        Failure::read(error.read_error(), ReadPhase::Open)
+    use mqttiumd_store_sqlite::OpenError;
+    match error {
+        OpenError::SecurityPolicyMismatch => Failure::plain("security_policy_mismatch"),
+        OpenError::LimitsMismatch => Failure::plain("durable_profile_mismatch"),
+        error => Failure::read(error.read_error(), ReadPhase::Open),
     }
 }
 
@@ -5927,7 +5953,48 @@ pub fn initialize_secured(
     Ok(())
 }
 
+/// Opens the store and the epoch of this run, counted in `opening`. Told to
+/// stop, the opening gives up at its next step and says so, whatever the
+/// step it left was doing.
 fn bootstrap_bound(
+    opening: &Progress,
+    path: &Path,
+    clock: Arc<dyn SessionClock>,
+    system_clock: bool,
+    policy: Option<mqttiumd_store_sqlite::StoragePolicy>,
+    require_existing: bool,
+    storage_mode: StorageMode,
+) -> Result<(StoreBackend, Boot), Failure> {
+    opening
+        .watch(|| {
+            open_store_and_epoch(
+                path,
+                clock,
+                system_clock,
+                policy,
+                require_existing,
+                storage_mode,
+            )
+        })
+        .map_err(|error| {
+            if opening.gave_up() {
+                Failure::plain("startup_cancelled")
+            } else {
+                error
+            }
+        })
+}
+
+/// A run asked to stop writes nothing more to the store it opens.
+fn still_starting() -> Result<(), Failure> {
+    if mqttiumd_store_api::progress::advance() {
+        Ok(())
+    } else {
+        Err(Failure::plain("startup_cancelled"))
+    }
+}
+
+fn open_store_and_epoch(
     path: &Path,
     clock: Arc<dyn SessionClock>,
     system_clock: bool,
@@ -6031,26 +6098,26 @@ fn bootstrap_bound(
             }
         }
     };
-    let state = store
-        .snapshot()
+    // The limits bound the read of everything else: they are checked first.
+    let stored = store
+        .limits()
         .map_err(|e| Failure::read(e, ReadPhase::Snapshot))?;
-    if state.limits != limits() {
+    if stored != limits() {
         return Err(Failure::plain("durable_profile_mismatch"));
     }
-    let route_count = state
-        .routes
-        .values()
-        .try_fold(0usize, |n, targets| n.checked_add(targets.len()))
-        .ok_or_else(|| Failure::read(ReadError::LimitExceeded, ReadPhase::Snapshot))?;
-    if route_count > mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS {
-        return Err(Failure::read(ReadError::LimitExceeded, ReadPhase::Snapshot));
-    }
+    // The whole state is decoded once before anything is written, and
+    // dropped before the state that follows the opening is read.
+    let session_clock = store
+        .snapshot()
+        .map_err(|e| Failure::read(e, ReadPhase::Snapshot))?
+        .session_clock;
     // Establish the logical domain before new-epoch cleanup derives any
     // deadline. A new domain keeps only committed progress; existing detached
     // deadlines remain immutable. Typed snapshot validation above precedes it.
     let reading = clock.read().map_err(|error| Failure::plain(error.code()))?;
+    still_starting()?;
     let clock_anchor = store
-        .checkpoint_session_clock(state.session_clock, reading)
+        .checkpoint_session_clock(session_clock, reading)
         .map_err(|error| Failure::read(error, ReadPhase::Maintenance))?;
     if clock_anchor.reading != reading {
         return Err(Failure::plain("session_clock_startup_cas"));
@@ -6064,6 +6131,7 @@ fn bootstrap_bound(
     let command = opening
         .submit(ledger.last_opened())
         .map_err(|_| Failure::plain("opening_submit"))?;
+    still_starting()?;
     let outcome = store
         .open_epoch(&command)
         .map_err(|e| Failure::read(e, ReadPhase::Opening))?;
@@ -6107,8 +6175,12 @@ fn bootstrap_bound(
     }
     let collect_closed =
         state.receipt_frontiers.len() >= 32 || state.accounts.receipt_slots.get() >= 4096;
-    let sqlite = match &store {
-        StoreBackend::Durable(s) => Some(s.effective_settings().clone()),
+    let sqlite = match &mut store {
+        StoreBackend::Durable(s) => {
+            s.end_opening()
+                .map_err(|e| Failure::read(e, ReadPhase::Opening))?;
+            Some(s.effective_settings().clone())
+        }
         StoreBackend::Log(s) => s.sqlite_settings().cloned(),
         StoreBackend::Volatile { handle, .. } => handle.sqlite_settings().cloned(),
     };
@@ -6194,6 +6266,71 @@ mod tests {
     use std::sync::atomic::AtomicU64;
     use std::time::Instant;
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    /// A stop asked for while the store opens is heard at the next step, and
+    /// the epoch of the run is not opened after it: neither when it comes
+    /// first nor when it comes just before the first write of the run.
+    #[test]
+    fn a_stop_during_the_opening_opens_no_epoch() {
+        /// Asks for the stop when it is read, once the store has been.
+        struct Stopping(Arc<AtomicBool>, SystemClock);
+        impl SessionClock for Stopping {
+            fn read(&self) -> Result<SessionClockReading, crate::session_time::TimeError> {
+                self.0.store(true, Ordering::Relaxed);
+                self.1.read()
+            }
+        }
+        let snapshot_interval = Some(Duration::from_secs(3600));
+        for (mode, storage_mode) in [
+            ("durable", StorageMode::Durable),
+            ("log", StorageMode::Log),
+            ("volatile", StorageMode::Volatile { snapshot_interval }),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "mqttiumd-stopped-opening-{mode}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            let path = dir.join("store.sqlite");
+            let clock = || Arc::new(SystemClock::new().unwrap());
+            let open = |opening: &Progress, clock: Arc<dyn SessionClock>| {
+                crate::child_spawns::settle();
+                bootstrap_bound(opening, &path, clock, false, None, false, storage_mode)
+            };
+            let last_opened = |store: &StoreBackend| store.ledger().unwrap().last_opened();
+            let opening = Progress::default();
+            let (mut store, _) = open(&opening, clock()).unwrap();
+            assert!(opening.steps() > 0 && !opening.gave_up(), "{mode}");
+            let first = last_opened(&store);
+            if let StoreBackend::Volatile { handle, .. } = &mut store {
+                handle.save_snapshot().unwrap();
+            }
+            drop(store);
+
+            let opening = Progress::until(Arc::new(AtomicBool::new(true)));
+            let refused = open(&opening, clock()).err().expect("told to stop");
+            assert_eq!(refused.code, "startup_cancelled", "{mode}");
+            assert_eq!(opening.steps(), 1, "{mode}: the first step is the last");
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let opening = Progress::until(Arc::clone(&stop));
+            let stopping = Stopping(stop, SystemClock::new().unwrap());
+            let refused = open(&opening, Arc::new(stopping))
+                .err()
+                .expect("told to stop");
+            assert_eq!(refused.code, "startup_cancelled", "{mode}");
+
+            let (store, _) = open(&Progress::default(), clock()).unwrap();
+            assert_eq!(
+                last_opened(&store).get(),
+                first.get() + 1,
+                "{mode}: the two runs told to stop opened no epoch"
+            );
+            drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     #[test]
     fn real_will_install_cancel_pending_and_read_barriers_are_correlated() {
         use mqttiumd_contract::command::{Command, FrozenRecipe};

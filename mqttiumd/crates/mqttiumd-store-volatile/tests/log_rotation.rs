@@ -1450,6 +1450,11 @@ fn a_failing_repair_is_attempted_again_after_a_time_not_on_every_write() {
             .count()
     };
     assert_eq!(attempts(&script), 1, "the repair failed once");
+    assert_eq!(
+        run.world.store.take_checkpoint_failure_notice(),
+        Some("Io"),
+        "reported at the failure"
+    );
     let held = run.world.store.snapshot().unwrap();
     for _ in 0..5 {
         assert_eq!(run.step(), Ok(false), "refused while the repair is due");
@@ -1475,6 +1480,46 @@ fn a_failing_repair_is_attempted_again_after_a_time_not_on_every_write() {
         expected,
     }
     .recovers("after a failing repair");
+}
+
+/// A rotation that cannot begin leaves the log growing past its threshold.
+/// It is reported at the write that met the failure, once for the run of
+/// failures, and its end when a later rotation completes; every write
+/// acknowledged meanwhile is recovered.
+#[test]
+fn a_rotation_that_cannot_begin_is_reported_at_once() {
+    for point in [StorePoint::Sealing, StorePoint::NextWritten] {
+        let script = Arc::new(Mutex::new(Script {
+            fail_while_broken: vec![point],
+            broken: true,
+            ..Script::default()
+        }));
+        let mut run = Run::new("not-begun", &script);
+        run.worker_first = true;
+        run.step_until(|r| r.world.store.checkpoint_stats().failures == 1);
+        assert!(!run.next().exists(), "{point:?}: no rotation");
+        let store = &mut run.world.store;
+        assert_eq!(store.take_checkpoint_failure_notice(), Some("Io"));
+        assert_eq!(store.take_checkpoint_failure_notice(), None);
+        run.step_until(|r| r.world.store.checkpoint_stats().failures == 2);
+        let store = &mut run.world.store;
+        assert_eq!(store.take_checkpoint_failure_notice(), None, "{point:?}");
+        assert!(!store.take_recovery_notice(), "{point:?}: not over");
+        script.lock().unwrap().broken = false;
+        run.step_until(|r| r.world.store.checkpoint_stats().rotations == 1 && !r.next().exists());
+        assert!(run.world.store.take_recovery_notice(), "{point:?}: over");
+        let expected = run.world.store.snapshot().unwrap();
+        let Run {
+            dir, path, world, ..
+        } = run;
+        drop(world);
+        Crashed {
+            dir,
+            path,
+            expected,
+        }
+        .recovers("after rotations that could not begin");
+    }
 }
 
 /// What the binaries before the seal (`05f28734`) do with the header of a

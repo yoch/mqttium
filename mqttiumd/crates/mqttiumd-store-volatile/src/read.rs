@@ -7,7 +7,7 @@ use std::ops::Bound;
 use mqttiumd_contract::capacity::{BoundedVec, PayloadBytes};
 use mqttiumd_contract::command::DeliveryCause;
 use mqttiumd_contract::effects::RecoveredFact;
-use mqttiumd_contract::ids::{DeliveryId, OperationId, PublicationId, SessionId};
+use mqttiumd_contract::ids::{DeliveryId, InboundPacketId, OperationId, PublicationId, SessionId};
 use mqttiumd_contract::message_expiry::MessageTime;
 use mqttiumd_contract::outcome::{CommitFacts, Knowledge, RejectReason};
 use mqttiumd_contract::packet::SharedBytes;
@@ -20,7 +20,7 @@ use mqttiumd_contract::will::{
     MAX_WILL_BYTES, MAX_WILL_INTENTS, MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillState,
 };
 use mqttiumd_store_api::{
-    Decision, DurableState, InboundRecord, MAX_CLIENT_ID_BYTES, MAX_RECOVERY_INVENTORY_ROWS,
+    Decision, DurableState, InboundRecord, InventoryRows, MAX_CLIENT_ID_BYTES,
     MESSAGE_EXPIRY_SWEEP_DELIVERIES, ObligationPhase, ObligationRecord, OperationRecord,
     PayloadRecord, PublicationRecord, ReadBudget, ReadError, RecoveryCursor, RecoveryPage,
     RecoveryRefused, RouteTarget, SessionState, WillPage, WorkPage,
@@ -51,6 +51,15 @@ impl ReadMeter {
             .checked_add(bytes)
             .ok_or(ReadError::LimitExceeded)?;
         self.budget.check_totals(self.rows, self.bytes)
+    }
+
+    /// Charges a row of a read of the whole state: a step of the opening that
+    /// reads it.
+    fn step(&mut self, bytes: usize) -> Result<(), ReadError> {
+        if !mqttiumd_store_api::progress::advance() {
+            return Err(ReadError::Unavailable);
+        }
+        self.charge(bytes)
     }
 
     pub(crate) fn field(&self, bytes: usize, maximum: usize) -> Result<(), ReadError> {
@@ -123,10 +132,7 @@ pub(crate) fn check_delivery_metadata(
 }
 
 pub(crate) fn validate_wills(store: &VolatileStore) -> Result<(), ReadError> {
-    const MAX_WILL_RECEIPT_BYTES: usize = 8 * 1024 * 1024;
-    if store.open_will_receipt_bytes > MAX_WILL_RECEIPT_BYTES {
-        return Err(ReadError::LimitExceeded);
-    }
+    store.open_receipts.within()?;
     if store.wills.len() > MAX_WILL_INTENTS {
         return Err(ReadError::LimitExceeded);
     }
@@ -285,39 +291,22 @@ pub(crate) fn check_inventory_bound(store: &VolatileStore) -> Result<(), ReadErr
             return Err(ReadError::InvalidData);
         }
     }
-    let mut rows = 3usize;
-    for size in [
-        store.routes.len(),
-        store.sessions.len(),
-        store.inbound.len(),
-        store
-            .obligations
-            .len()
-            .checked_add(store.inline_live.len())
-            .ok_or(ReadError::LimitExceeded)?,
-        store
-            .outbound
-            .len()
-            .checked_add(store.inline_live.len())
-            .ok_or(ReadError::LimitExceeded)?,
-        store.operations.len(),
-        store.fences.len(),
-        store.receipt_frontiers.len(),
-    ] {
-        if size > MAX_RECOVERY_INVENTORY_ROWS {
-            return Err(ReadError::LimitExceeded);
-        }
-    }
-    for size in [
-        store.sessions.len(),
-        store.inbound.len(),
-        store.obligations.len(),
-        store.inline_live.len(),
-        store.operations.len(),
-        store.fences.len(),
-        store.receipt_frontiers.len(),
-    ] {
-        rows = rows.checked_add(size).ok_or(ReadError::LimitExceeded)?;
+    let inline = store.inline_live.len();
+    let held = InventoryRows {
+        routes: store
+            .routes
+            .values()
+            .fold(0usize, |rows, targets| rows.saturating_add(targets.len())),
+        sessions: store.sessions.len(),
+        inbound: store.inbound.len(),
+        obligations: store.obligations.len().saturating_add(inline),
+        receipts: store.operations.len().saturating_add(store.fences.len()),
+        receipt_origins: store.receipt_frontiers.len(),
+        claims: store.outbound.len().saturating_add(inline),
+        retained: store.retained.len(),
+    };
+    if !held.within(store.limits) {
+        return Err(ReadError::LimitExceeded);
     }
     for (filter, targets) in &store.routes {
         if filter.len() > store.limits.max_topic_bytes {
@@ -330,15 +319,6 @@ pub(crate) fn check_inventory_bound(store: &VolatileStore) -> Result<(), ReadErr
         {
             return Err(ReadError::InvalidData);
         }
-        rows = rows
-            .checked_add(targets.len())
-            .ok_or(ReadError::LimitExceeded)?;
-        if rows > MAX_RECOVERY_INVENTORY_ROWS {
-            return Err(ReadError::LimitExceeded);
-        }
-    }
-    if rows > MAX_RECOVERY_INVENTORY_ROWS {
-        return Err(ReadError::LimitExceeded);
     }
     for (delivery, _) in store.outbound.iter() {
         let record = store
@@ -561,7 +541,7 @@ pub(crate) fn work_page(
             if props_bytes > 0 {
                 meter.field(
                     props_bytes,
-                    mqttiumd_contract::properties::MAX_PROPERTY_BYTES + 1024,
+                    mqttiumd_contract::properties::MAX_CANONICAL_PROPERTY_BYTES,
                 )?;
             }
             meter.charge(
@@ -723,82 +703,190 @@ impl FactRef<'_> {
     }
 }
 
-fn inventory(store: &VolatileStore) -> impl Iterator<Item = FactRef<'_>> {
-    let incarnation = store.ledger.incarnation();
-    let open = store.ledger.open_epoch();
-    let older = move |operation: &OperationId| {
-        Some(operation.epoch()) != open
-            && !(operation.epoch().get() != 0 && operation.epoch() <= store.collected_through)
-            && !store
-                .receipt_frontiers
-                .get(&ReceiptOrigin::of(*operation))
-                .is_some_and(|closure| operation.sequence() <= closure.through)
-    };
-    let epoch = open.map(|epoch| FactRef::Epoch(incarnation, epoch));
-    let routes = store.routes.iter().flat_map(|(topic, targets)| {
-        targets
-            .iter()
-            .map(move |target| FactRef::Route(topic, target))
-    });
-    let mut sessions: Vec<(SessionId, &VSession)> = store
-        .sessions
-        .iter()
-        .filter(|(_, record)| record.state == SessionState::Active)
-        .map(|(session, record)| (*session, record))
-        .collect();
-    sessions.sort_unstable_by_key(|(id, _)| *id);
-    let sessions = sessions
-        .into_iter()
-        .map(|(session, record)| FactRef::Session(session, record));
-    let inbound = store
-        .inbound
-        .iter()
-        .map(|((_, packet), marker)| FactRef::Inbound(*packet, marker));
-    let mut obligations: Vec<(DeliveryId, ObligationRecord)> = store
-        .obligations
-        .iter()
-        .map(|(id, record)| (id, *record))
-        .chain(store.inline_live.iter().map(|(publication, row)| {
-            (
-                DeliveryId {
-                    publication,
-                    index: 0,
-                },
-                row.obligation(),
-            )
-        }))
-        .collect();
-    obligations.sort_unstable_by_key(|(id, _)| *id);
-    let obligations = obligations
-        .into_iter()
-        .map(|(id, record)| FactRef::Outbound(id, record));
-    let operations = store
-        .operations
-        .iter_ordered()
-        .into_iter()
-        .filter(move |(operation, _)| older(operation))
-        .map(|(operation, record)| FactRef::Operation(operation, record));
-    let fences = store
-        .fences
-        .iter()
-        .filter(move |operation| older(operation))
-        .map(|operation| FactRef::Fence(*operation));
-    epoch
-        .into_iter()
-        .chain([FactRef::Limits, FactRef::Table])
-        .chain(routes)
-        .chain(sessions)
-        .chain(inbound)
-        .chain(obligations)
-        .chain(
+/// Names one row a recovery serves after the routes. A recovery serves
+/// them in the order of this type.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum RowKey {
+    Session(SessionId),
+    Inbound(SessionId, InboundPacketId),
+    Outbound(DeliveryId),
+    ReceiptFrontier(ReceiptOrigin),
+    Operation(OperationId),
+    Fence(OperationId),
+}
+
+impl RowKey {
+    fn row(self, store: &VolatileStore) -> Option<FactRef<'_>> {
+        Some(match self {
+            Self::Session(id) => FactRef::Session(id, store.sessions.get(&id)?),
+            Self::Inbound(session, packet) => {
+                FactRef::Inbound(packet, store.inbound.get(&(session, packet))?)
+            }
+            Self::Outbound(id) => FactRef::Outbound(id, store.obligation_view(&id)?),
+            Self::ReceiptFrontier(origin) => {
+                FactRef::ReceiptFrontier(*store.receipt_frontiers.get(&origin)?)
+            }
+            Self::Operation(id) => FactRef::Operation(id, store.operations.get(&id)?),
+            Self::Fence(id) => FactRef::Fence(id),
+        })
+    }
+}
+
+/// What a recovery serves of one revision, established by the page that
+/// starts it: the state is within its bounds, and the rows after the routes
+/// are in their order, which the tables that hold them do not keep. A page
+/// then costs what it serves, wherever it starts. The last page drops it.
+#[derive(Debug)]
+pub(crate) struct RecoveryRows {
+    revision: u64,
+    /// The facts before the routes: the open epoch, if any, the limits and
+    /// the revision of the route table.
+    fixed: usize,
+    routes: usize,
+    rows: Vec<RowKey>,
+    /// The first route no page has served: its place among the routes, its
+    /// topic and its place among the targets of the topic.
+    next_route: (usize, Vec<u8>, usize),
+}
+
+impl RecoveryRows {
+    fn of(store: &VolatileStore) -> Result<Self, ReadError> {
+        check_inventory_bound(store)?;
+        let open = store.ledger.open_epoch();
+        let older = |operation: &OperationId| {
+            Some(operation.epoch()) != open
+                && !(operation.epoch().get() != 0 && operation.epoch() <= store.collected_through)
+                && !store
+                    .receipt_frontiers
+                    .get(&ReceiptOrigin::of(*operation))
+                    .is_some_and(|closure| operation.sequence() <= closure.through)
+        };
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(
+            store.sessions.len()
+                + store.inbound.len()
+                + store.obligations.len()
+                + store.inline_live.len()
+                + store.receipt_frontiers.len()
+                + store.operations.len()
+                + store.fences.len(),
+        )
+        .map_err(|_| ReadError::AllocationFailed)?;
+        rows.extend(
+            store
+                .sessions
+                .iter()
+                .filter(|(_, record)| record.state == SessionState::Active)
+                .map(|(id, _)| RowKey::Session(*id)),
+        );
+        rows.extend(
+            store
+                .inbound
+                .keys()
+                .map(|(session, packet)| RowKey::Inbound(*session, *packet)),
+        );
+        rows.extend(store.obligations.iter().map(|(id, _)| RowKey::Outbound(id)));
+        rows.extend(store.inline_live.iter().map(|(publication, _)| {
+            RowKey::Outbound(DeliveryId {
+                publication,
+                index: 0,
+            })
+        }));
+        rows.extend(
             store
                 .receipt_frontiers
-                .values()
-                .copied()
-                .map(FactRef::ReceiptFrontier),
-        )
-        .chain(operations)
-        .chain(fences)
+                .keys()
+                .map(|origin| RowKey::ReceiptFrontier(*origin)),
+        );
+        rows.extend(
+            store
+                .operations
+                .iter_ordered()
+                .into_iter()
+                .filter(|(id, _)| older(id))
+                .map(|(id, _)| RowKey::Operation(id)),
+        );
+        rows.extend(
+            store
+                .fences
+                .iter()
+                .filter(|id| older(id))
+                .map(|id| RowKey::Fence(*id)),
+        );
+        rows.sort_unstable();
+        Ok(Self {
+            revision: store.revision,
+            fixed: 2 + usize::from(open.is_some()),
+            routes: store.routes.values().map(Vec::len).sum(),
+            rows,
+            next_route: (0, Vec::new(), 0),
+        })
+    }
+
+    fn total(&self) -> usize {
+        self.fixed + self.routes + self.rows.len()
+    }
+
+    /// The routes from the one at `place` on, each with its place among the
+    /// targets of its topic.
+    fn routes_from<'a>(
+        &self,
+        store: &'a VolatileStore,
+        place: usize,
+    ) -> impl Iterator<Item = (&'a [u8], usize, &'a RouteTarget)> + use<'a> {
+        let (served, topic, target) = &self.next_route;
+        let (topic, skip) = match place.checked_sub(*served) {
+            Some(past) => (topic.as_slice(), target + past),
+            None => (&[][..], place),
+        };
+        store
+            .routes
+            .range::<[u8], _>((Bound::Included(topic), Bound::Unbounded))
+            .flat_map(|(topic, targets)| {
+                targets
+                    .iter()
+                    .enumerate()
+                    .map(move |(place, target)| (topic.as_slice(), place, target))
+            })
+            .skip(skip)
+    }
+
+    /// The facts at the positions `page`, which are within `total`.
+    fn serve(
+        &mut self,
+        store: &VolatileStore,
+        page: core::ops::Range<usize>,
+        meter: &mut ReadMeter,
+        facts: &mut BoundedVec<RecoveredFact>,
+    ) -> Result<(), ReadError> {
+        let after_routes = self.fixed + self.routes;
+        let mut routes = self.routes_from(store, page.start.saturating_sub(self.fixed));
+        for position in page.clone() {
+            let fact = if position < self.fixed {
+                match (self.fixed - position, store.ledger.open_epoch()) {
+                    (1, _) => FactRef::Table,
+                    (2, _) => FactRef::Limits,
+                    (_, Some(epoch)) => FactRef::Epoch(store.ledger.incarnation(), epoch),
+                    (_, None) => return Err(ReadError::InvalidData),
+                }
+            } else if position < after_routes {
+                let (topic, _, target) = routes.next().ok_or(ReadError::InvalidData)?;
+                FactRef::Route(topic, target)
+            } else {
+                self.rows[position - after_routes]
+                    .row(store)
+                    .ok_or(ReadError::InvalidData)?
+            };
+            facts
+                .try_push(fact.build(store, meter)?)
+                .map_err(|_| ReadError::LimitExceeded)?;
+        }
+        if (self.fixed..after_routes).contains(&page.end) {
+            let (topic, target, _) = routes.next().ok_or(ReadError::InvalidData)?;
+            self.next_route = (page.end - self.fixed, topic.to_vec(), target);
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn recover_page(
@@ -820,7 +908,6 @@ pub(crate) fn recover_page(
                 .ok_or_else(|| refused(ReadError::LimitExceeded))?,
         )
         .map_err(refused)?;
-    check_inventory_bound(store).map_err(refused)?;
     let revision = store.revision;
     let current = store.recovery_read.get();
     let (read, start) = match cursor {
@@ -835,35 +922,32 @@ pub(crate) fn recover_page(
             0,
         ),
     };
-    if start > MAX_RECOVERY_INVENTORY_ROWS {
+    // A recovery that starts reads the state again, whatever was held.
+    let held = store
+        .recovery
+        .take()
+        .filter(|rows| start > 0 && rows.revision == revision);
+    let mut rows = match held {
+        Some(rows) => rows,
+        None => RecoveryRows::of(store).map_err(refused)?,
+    };
+    if start > InventoryRows::admitted_by(store.limits).facts() {
         return Err(refused(ReadError::LimitExceeded));
     }
-    let total = inventory(store).count();
+    let total = rows.total();
     if start > total {
         return Err(refused(ReadError::InvalidData));
     }
+    let end = total.min(start.saturating_add(limit));
     let mut facts =
         BoundedVec::with_capacity(limit).map_err(|_| refused(ReadError::AllocationFailed))?;
     let mut meter = ReadMeter::new(budget);
-    let mut iter = inventory(store).skip(start);
-    let mut position = start;
-    while !facts.is_full() {
-        let Some(raw) = iter.next() else {
-            store.recovery_read.set(read);
-            return Ok(RecoveryPage { facts, next: None });
-        };
-        let fact = raw.build(store, &mut meter).map_err(refused)?;
-        facts
-            .try_push(fact)
-            .map_err(|_| refused(ReadError::LimitExceeded))?;
-        position = position
-            .checked_add(1)
-            .ok_or_else(|| refused(ReadError::LimitExceeded))?;
+    rows.serve(store, start..end, &mut meter, &mut facts)
+        .map_err(refused)?;
+    let next = (end < total).then(|| RecoveryCursor::new(read, revision, end));
+    if next.is_some() {
+        store.recovery.replace(Some(rows));
     }
-    let next = iter
-        .next()
-        .is_some()
-        .then_some(RecoveryCursor::new(read, revision, position));
     store.recovery_read.set(read);
     Ok(RecoveryPage { facts, next })
 }
@@ -879,16 +963,16 @@ pub(crate) fn build_snapshot(
     if store.ledger.opened_by().is_some() {
         budget.check_field(24)?;
     }
-    meter.charge(256)?;
+    meter.step(256)?;
     if store.session_clock.is_some() {
         budget.check_field(32)?;
-        meter.charge(176)?;
+        meter.step(176)?;
     }
     for intent in store.wills.values() {
         for field in [&intent.client_id, &intent.spec.topic, &intent.spec.payload] {
             budget.check_field(field.len())?;
         }
-        meter.charge(
+        meter.step(
             128usize
                 .checked_add(intent.client_id.len())
                 .and_then(|n| n.checked_add(intent.spec.topic.len()))
@@ -899,7 +983,7 @@ pub(crate) fn build_snapshot(
     }
     for record in store.sessions.values() {
         meter.field(record.client_id.len(), MAX_CLIENT_ID_BYTES)?;
-        meter.charge(
+        meter.step(
             160usize
                 .checked_add(if record.detached.is_some() { 40 } else { 0 })
                 .and_then(|n| n.checked_add(if record.has_opened_by() { 32 } else { 0 }))
@@ -911,7 +995,7 @@ pub(crate) fn build_snapshot(
     for (topic, targets) in &store.routes {
         meter.field(topic.len(), store.limits.max_topic_bytes)?;
         for _ in targets {
-            meter.charge(
+            meter.step(
                 152usize
                     .checked_add(topic.len())
                     .ok_or(ReadError::LimitExceeded)?,
@@ -929,7 +1013,7 @@ pub(crate) fn build_snapshot(
             Decision::Rejected(RejectReason::CapacityExceeded(_)) => 24,
             Decision::Rejected(_) => 16,
         };
-        meter.charge(
+        meter.step(
             160usize
                 .checked_add(decision_bytes)
                 .and_then(|n| n.checked_add(rlen))
@@ -938,14 +1022,14 @@ pub(crate) fn build_snapshot(
     }
     for _ in &store.fences {
         meter.field(32, 32)?;
-        meter.charge(160)?;
+        meter.step(160)?;
     }
     if store.receipt_frontiers.len() > MAX_RECEIPT_ORIGINS {
         return Err(ReadError::LimitExceeded);
     }
     for (origin, closure) in &store.receipt_frontiers {
         meter.field(8, 8)?;
-        meter.charge(168)?;
+        meter.step(168)?;
         if *origin != closure.origin
             || origin.incarnation != store.ledger.incarnation()
             || origin.epoch.get() == 0
@@ -957,7 +1041,7 @@ pub(crate) fn build_snapshot(
     for (topic, record) in &store.retained {
         meter.field(topic.len(), store.limits.max_topic_bytes)?;
         meter.field(record.producer_client_id.len(), MAX_CLIENT_ID_BYTES)?;
-        meter.charge(
+        meter.step(
             256usize
                 .checked_add(topic.len())
                 .and_then(|n| n.checked_add(record.producer_client_id.len()))
@@ -977,10 +1061,10 @@ pub(crate) fn build_snapshot(
         if props_bytes > 0 {
             meter.field(
                 props_bytes,
-                mqttiumd_contract::properties::MAX_PROPERTY_BYTES + 1024,
+                mqttiumd_contract::properties::MAX_CANONICAL_PROPERTY_BYTES,
             )?;
         }
-        meter.charge(
+        meter.step(
             248usize
                 .checked_add(if expiry.is_some() { 44 } else { 0 })
                 .and_then(|n| n.checked_add(record.topic.len()))
@@ -1005,7 +1089,7 @@ pub(crate) fn build_snapshot(
     for (id, row) in store.inline_live.iter() {
         meter.field(32, 32)?;
         meter.field(row.topic.len(), store.limits.max_topic_bytes)?;
-        meter.charge(
+        meter.step(
             248usize
                 .checked_add(row.topic.len())
                 .ok_or(ReadError::LimitExceeded)?,
@@ -1030,7 +1114,7 @@ pub(crate) fn build_snapshot(
     for (id, record) in store.payloads.iter() {
         meter.field(32, 32)?;
         meter.field(record.bytes.len(), store.limits.max_payload_bytes)?;
-        meter.charge(
+        meter.step(
             168usize
                 .checked_add(record.bytes.len())
                 .ok_or(ReadError::LimitExceeded)?,
@@ -1046,7 +1130,7 @@ pub(crate) fn build_snapshot(
     for (_, row) in store.inline_live.iter() {
         meter.field(32, 32)?;
         meter.field(row.payload.len(), store.limits.max_payload_bytes)?;
-        meter.charge(
+        meter.step(
             168usize
                 .checked_add(row.payload.len())
                 .ok_or(ReadError::LimitExceeded)?,
@@ -1063,7 +1147,7 @@ pub(crate) fn build_snapshot(
     for (delivery, record) in store.obligations.iter() {
         check_delivery_metadata(store, delivery, record)?;
         meter.field(32, 32)?;
-        meter.charge(208)?;
+        meter.step(208)?;
         obligations.insert(delivery, *record);
     }
     for (publication, row) in store.inline_live.iter() {
@@ -1074,13 +1158,13 @@ pub(crate) fn build_snapshot(
         let record = row.obligation();
         check_delivery_metadata(store, delivery, &record)?;
         meter.field(32, 32)?;
-        meter.charge(208)?;
+        meter.step(208)?;
         obligations.insert(delivery, record);
     }
     let mut outbound = BTreeMap::new();
     for (delivery, out) in store.outbound.iter() {
         meter.field(32, 32)?;
-        meter.charge(232)?;
+        meter.step(232)?;
         let record = store
             .obligations
             .get(&delivery)
@@ -1094,13 +1178,13 @@ pub(crate) fn build_snapshot(
             index: 0,
         };
         meter.field(32, 32)?;
-        meter.charge(232)?;
+        meter.step(232)?;
         delivery_claim(store, delivery, &row.obligation())?;
         outbound.insert(delivery, row.outbound());
     }
     for _ in store.inbound.values() {
         meter.field(32, 32)?;
-        meter.charge(200)?;
+        meter.step(200)?;
     }
     let mut operations = BTreeMap::new();
     for (op, record) in store.operations.iter_ordered() {

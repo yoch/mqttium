@@ -101,7 +101,8 @@ pub(super) fn validate_metadata(
     only: Option<SessionId>,
 ) -> Result<(), Fault> {
     // One session is read through its key, every session by a scan.
-    let ceiling = i64::try_from(MAX_RECOVERY_INVENTORY_ROWS + 1).map_err(|_| Corrupt)?;
+    let bound = meta.limits.max_sessions;
+    let ceiling = past(bound);
     let mut statement;
     let mut rows = match only {
         Some(id) => {
@@ -122,7 +123,7 @@ pub(super) fn validate_metadata(
     let mut count = 0usize;
     while let Some(row) = rows.next()? {
         count = count.checked_add(1).ok_or(ReadError::LimitExceeded)?;
-        if count > MAX_RECOVERY_INVENTORY_ROWS {
+        if count > bound {
             return Err(Fault::Read(ReadError::LimitExceeded));
         }
         code_session_state(row.get(0)?)?;
@@ -184,14 +185,12 @@ pub(super) fn owner(row: &rusqlite::Row<'_>, index: usize) -> Result<Option<Vec<
     Ok(owner)
 }
 
-fn count(conn: &Connection, sql: &str, key: &[u8], maximum: u64) -> Result<usize, Fault> {
-    let maximum = maximum.min(MAX_RECOVERY_INVENTORY_ROWS as u64);
-    let number: i64 = conn.prepare_cached(sql)?.query_row(
-        params![key, i64::try_from(maximum + 1).map_err(|_| Corrupt)?],
-        |row| row.get(0),
-    )?;
+fn count(conn: &Connection, sql: &str, key: &[u8], bound: usize) -> Result<usize, Fault> {
+    let number: i64 = conn
+        .prepare_cached(sql)?
+        .query_row(params![key, past(bound)], |row| row.get(0))?;
     let number = usize::try_from(number).map_err(|_| Corrupt)?;
-    if number as u64 > maximum {
+    if number > bound {
         return Err(Fault::Read(ReadError::LimitExceeded));
     }
     Ok(number)
@@ -233,35 +232,39 @@ pub(super) fn erase(
         .checked_next()
         .map_err(|_| Abort::Refused(AdminRefused::Exhausted))?;
     let key = session.to_be_bytes();
+    // Each kind of row has its own bound: a session may hold every
+    // reference of the store and its routes besides.
+    let bounds = InventoryRows::admitted_by(meta.limits);
     let markers = count(
         conn,
         "SELECT count(*) FROM (SELECT 1 FROM inbound WHERE session=?1 LIMIT ?2)",
         &key,
-        meta.limits.exchange_slots.get(),
+        bounds.inbound,
     )?;
     let deliveries = count(
         conn,
         "SELECT count(*) FROM (SELECT 1 FROM obligations WHERE target=?1 LIMIT ?2)",
         &key,
-        meta.limits.references.get(),
+        bounds.obligations,
     )?;
     let routes = count(
         conn,
         "SELECT count(*) FROM (SELECT 1 FROM routes WHERE session=?1 LIMIT ?2)",
         &key,
-        MAX_RECOVERY_INVENTORY_ROWS as u64,
+        bounds.routes,
     )?;
     let total = markers
         .checked_add(deliveries)
         .and_then(|n| n.checked_add(routes))
         .ok_or(Fault::Read(ReadError::LimitExceeded))?;
-    ReadBudget::SNAPSHOT
+    let budget = ReadBudget::complete(meta.limits);
+    budget
         .check_totals(
             total,
             total.checked_mul(256).ok_or(ReadError::LimitExceeded)?,
         )
         .map_err(Fault::Read)?;
-    let mut meter = reader::Meter::new(ReadBudget::SNAPSHOT);
+    let mut meter = reader::Meter::new(budget);
     {
         let mut stmt = conn.prepare_cached(
             "SELECT publication,exchange,packet_id,phase FROM inbound WHERE session=?1",
@@ -341,9 +344,7 @@ pub(super) fn erase(
             let topic = reader::borrow_blob(
                 row,
                 0,
-                meta.limits
-                    .max_topic_bytes
-                    .min(ReadBudget::SNAPSHOT.max_field_bytes),
+                meta.limits.max_topic_bytes.min(budget.max_field_bytes),
             )?;
             meter.charge(
                 128usize
@@ -765,19 +766,18 @@ pub(super) fn expire(conn: &Connection, meta: &mut Meta) -> Result<(), Abort<()>
         ])?;
     let mut expired = Vec::new();
     let mut detach = Vec::new();
-    let bound = meta.limits.max_sessions.min(MAX_RECOVERY_INVENTORY_ROWS);
-    expired
-        .try_reserve_exact(bound)
-        .map_err(|_| ReadError::AllocationFailed)?;
-    detach
-        .try_reserve_exact(bound)
-        .map_err(|_| ReadError::AllocationFailed)?;
+    let bound = meta.limits.max_sessions;
     let mut count = 0usize;
     while let Some(row) = rows.next()? {
         count = count.checked_add(1).ok_or(Corrupt)?;
         if count > bound {
             return Err(ReadError::LimitExceeded.into());
         }
+        // Room for the rows read, not for a number the file gives.
+        expired
+            .try_reserve(1)
+            .and_then(|()| detach.try_reserve(1))
+            .map_err(|_| ReadError::AllocationFailed)?;
         let id = SessionId::from_be_slice(reader::borrow_blob(row, 0, 8)?).map_err(|_| Corrupt)?;
         code_session_state(row.get(1)?)?;
         let expiry = decode_expiry(row.get(2)?)?;

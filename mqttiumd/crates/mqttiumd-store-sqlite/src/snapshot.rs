@@ -18,9 +18,9 @@ use mqttiumd_contract::will::WillState;
 use mqttiumd_store_api::DurableState;
 
 use crate::{
-    FORMAT, Fault, Meta, OpenError, StoragePolicy, WriterLease, cause_code, exchange_blob,
-    inbound_phase_code, insert_operation, obligation_phase_code, qos_code, schema, security,
-    session_state_code, sessions, u64_blob, write_meta,
+    FORMAT, Fault, Meta, OpenError, STATEMENT_STEPS, StoragePolicy, WriterLease, cause_code,
+    count_steps, exchange_blob, inbound_phase_code, insert_operation, obligation_phase_code,
+    qos_code, schema, security, session_state_code, sessions, u64_blob, write_meta,
 };
 
 static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -217,6 +217,7 @@ fn write_snapshot_file(
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    count_steps(&mut conn, STATEMENT_STEPS)?;
     conn.busy_timeout(std::time::Duration::ZERO)?;
     // Standalone self-contained image (no -wal/-shm sidecars). Durability is
     // enforced explicitly via File::sync_all on the closed temp file before

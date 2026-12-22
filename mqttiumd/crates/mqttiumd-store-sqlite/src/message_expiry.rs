@@ -84,16 +84,20 @@ pub(super) fn guard_observation(conn: &Connection, now: MessageTime) -> Guard<()
 }
 
 /// Preflight metadata before a cursor or QoS filter can hide corruption. No
-/// payload BLOB is selected, and the inspection has a finite row ceiling.
+/// payload BLOB is selected, and at most `bound` publications are inspected.
 ///
 /// For one target, the publications are those its obligations reach, each
 /// once and in the order of their identities, and the claims are its own:
 /// both are found through the indexes by target, so the check reads the
 /// rows of that target only. Without a target, every publication and
 /// every claim.
-pub(super) fn validate(conn: &Connection, target: Option<SessionId>) -> Result<(), Fault> {
+pub(super) fn validate(
+    conn: &Connection,
+    bound: usize,
+    target: Option<SessionId>,
+) -> Result<(), Fault> {
     let target = target.map(|s| s.to_be_bytes());
-    let ceiling = i64::try_from(MAX_RECOVERY_INVENTORY_ROWS + 1).map_err(|_| Fault::Corrupt)?;
+    let ceiling = past(bound);
     let mut statement;
     let mut rows = match &target {
         None => {
@@ -115,7 +119,7 @@ pub(super) fn validate(conn: &Connection, target: Option<SessionId>) -> Result<(
     let mut count = 0usize;
     while let Some(row) = rows.next()? {
         count = count.checked_add(1).ok_or(ReadError::LimitExceeded)?;
-        if count > MAX_RECOVERY_INVENTORY_ROWS {
+        if count > bound {
             return Err(ReadError::LimitExceeded.into());
         }
         decode(row, 0)?;
@@ -152,7 +156,11 @@ pub(super) fn validate(conn: &Connection, target: Option<SessionId>) -> Result<(
 /// indexes by target: one statement for both forms, every publication
 /// and every claim visited. The reference of the tests.
 #[cfg(test)]
-pub(super) fn validate_by_scan(conn: &Connection, target: Option<SessionId>) -> Result<(), Fault> {
+pub(super) fn validate_by_scan(
+    conn: &Connection,
+    bound: usize,
+    target: Option<SessionId>,
+) -> Result<(), Fault> {
     let target = target.map(|s| s.to_be_bytes());
     let mut statement = conn.prepare_cached(
         "SELECT p.expiry_domain,p.expiry_tick,p.expiry_interval \
@@ -160,14 +168,11 @@ pub(super) fn validate_by_scan(conn: &Connection, target: Option<SessionId>) -> 
          FROM obligations o WHERE o.publication=p.id AND o.target=?1) \
          LIMIT ?2",
     )?;
-    let mut rows = statement.query(params![
-        target.as_ref().map(|b| b.as_slice()),
-        i64::try_from(MAX_RECOVERY_INVENTORY_ROWS + 1).map_err(|_| Fault::Corrupt)?
-    ])?;
+    let mut rows = statement.query(params![target.as_ref().map(|b| b.as_slice()), past(bound)])?;
     let mut count = 0usize;
     while let Some(row) = rows.next()? {
         count = count.checked_add(1).ok_or(ReadError::LimitExceeded)?;
-        if count > MAX_RECOVERY_INVENTORY_ROWS {
+        if count > bound {
             return Err(ReadError::LimitExceeded.into());
         }
         decode(row, 0)?;
@@ -506,6 +511,9 @@ pub(super) fn sweep(
 mod target_validation_tests {
     use super::*;
 
+    /// The most publications the checks compared here inspect.
+    const BOUND: usize = 65_536;
+
     const A: u64 = 1;
     const B: u64 = 2;
     const C: u64 = 3;
@@ -578,8 +586,8 @@ mod target_validation_tests {
                 let session = target.map(SessionId::new);
                 (
                     target,
-                    format!("{:?}", validate(conn, session)),
-                    format!("{:?}", validate_by_scan(conn, session)),
+                    format!("{:?}", validate(conn, BOUND, session)),
+                    format!("{:?}", validate_by_scan(conn, BOUND, session)),
                 )
             })
             .collect()
@@ -694,7 +702,7 @@ mod target_validation_tests {
     #[test]
     fn the_ceiling_of_the_check_of_a_target_counts_publications() {
         let conn = store();
-        let rows = u64::try_from(MAX_RECOVERY_INVENTORY_ROWS).expect("fits");
+        let rows = u64::try_from(BOUND).expect("fits");
         conn.execute_batch("BEGIN").expect("begin");
         // A reaches exactly the ceiling, one publication twice; B one more
         // publication, so the whole store is over.

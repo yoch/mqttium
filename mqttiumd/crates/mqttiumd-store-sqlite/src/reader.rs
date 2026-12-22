@@ -209,7 +209,7 @@ impl Meter {
 /// Preflight the frozen read snapshot, with a stop at the first row or field
 /// beyond budget. Materialisation happens only after the whole preflight.
 pub(crate) fn snapshot(conn: &Connection, meta: &Meta, budget: ReadBudget) -> Result<(), Fault> {
-    super::will::receipt_capacity(conn, &[])?;
+    super::will::check_open_receipts(conn)?;
     let mut meter = Meter::new(budget);
     budget.check_field(8)?;
     if meta.ledger.opened_by().is_some() {
@@ -279,7 +279,10 @@ pub(crate) fn snapshot(conn: &Connection, meta: &Meta, budget: ReadBudget) -> Re
                 (7, 32),
                 (8, 32),
                 (9, 8),
-                (11, mqttiumd_contract::properties::MAX_PROPERTY_BYTES + 1024),
+                (
+                    11,
+                    mqttiumd_contract::properties::MAX_CANONICAL_PROPERTY_BYTES,
+                ),
             ],
         ),
         (

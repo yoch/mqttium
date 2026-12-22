@@ -776,6 +776,7 @@ mod tests {
                 max_sessions: nz(24),
                 max_routes: nz(24),
                 max_exchanges: nz(8),
+                max_deliveries: nz(8),
                 session_qos2_exchanges: NonZeroU32::MAX,
                 account: AccountId::new(1),
                 payload_bytes: PayloadBytes::new(1024),

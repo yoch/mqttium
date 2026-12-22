@@ -89,6 +89,7 @@ fn world() -> Owner {
         max_sessions: bound(8),
         max_routes: bound(8),
         max_exchanges: bound(16),
+        max_deliveries: bound(16),
         session_qos2_exchanges: NonZeroU32::MAX,
         account: AccountId::new(1),
         payload_bytes: PayloadBytes::new(4096),

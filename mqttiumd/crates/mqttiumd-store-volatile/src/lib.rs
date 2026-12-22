@@ -59,12 +59,12 @@ use mqttiumd_contract::will::{
 };
 use mqttiumd_store_api::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, Durability, DurableState,
-    DurableStore, ExpiredDelivery, InboundRecord, Limits, MAX_CLIENT_ID_BYTES,
-    MAX_RECOVERY_INVENTORY_ROWS, MESSAGE_EXPIRY_SWEEP_DELIVERIES,
-    MESSAGE_EXPIRY_SWEEP_PUBLICATIONS, MessageExpirySweep, ObligationPhase, ObligationRecord,
-    OutboundRecord, ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved,
-    RetainedRecord, RouteTarget, SessionClockAnchor, SessionClockReading, SessionState, Settled,
-    UnknownCause, WillPage, WorkPage,
+    DurableStore, ExpiredDelivery, InboundRecord, InventoryRows, Limits, MAX_CLIENT_ID_BYTES,
+    MESSAGE_EXPIRY_SWEEP_DELIVERIES, MESSAGE_EXPIRY_SWEEP_PUBLICATIONS, MessageExpirySweep,
+    ObligationPhase, ObligationRecord, OpenReceipts, OutboundRecord, ReadBudget, ReadError,
+    RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved, RetainedRecord, RouteTarget,
+    SessionClockAnchor, SessionClockReading, SessionState, Settled, UnknownCause, WillPage,
+    WorkPage,
 };
 
 pub use log::{LOG_MAX_GROUP, LogStore};
@@ -372,7 +372,7 @@ pub struct VolatileStore {
     pub(crate) wills_by_client: BTreeMap<Vec<u8>, usize>,
     pub(crate) hot_witness: Option<(ReceiptOrigin, OriginWitness)>,
     pub(crate) witnesses: BTreeMap<ReceiptOrigin, OriginWitness>,
-    pub(crate) open_will_receipt_bytes: usize,
+    pub(crate) open_receipts: OpenReceipts,
     pub(crate) expiring_publications: usize,
     /// Monotonic identity high-water mark for the single active scope when
     /// created cleanly; any strictly larger `(pub_seq, payload_seq)` in this
@@ -394,6 +394,8 @@ pub struct VolatileStore {
     /// Meanwhile a claim of a copy its target may no longer read under
     /// `access` is refused (`exec_claim`).
     pub(crate) purging: bool,
+    /// The recovery under way, between two of its pages.
+    pub(crate) recovery: std::cell::RefCell<Option<read::RecoveryRows>>,
     /// The number of the current recovery read, 0 before the first
     /// (`RecoveryCursor`); never part of durable state.
     pub(crate) recovery_read: core::cell::Cell<u64>,
@@ -755,7 +757,7 @@ impl VolatileStore {
             wills_by_client: BTreeMap::new(),
             hot_witness: None,
             witnesses: BTreeMap::new(),
-            open_will_receipt_bytes: 0,
+            open_receipts: OpenReceipts::default(),
             expiring_publications: 0,
             hot_scope_clean: true,
             hot_scope: None,
@@ -766,6 +768,7 @@ impl VolatileStore {
             paths: AdmissionPaths::default(),
             access: ReplayAccess::default(),
             purging: false,
+            recovery: std::cell::RefCell::default(),
             recovery_read: core::cell::Cell::new(0),
         }
     }
@@ -982,13 +985,14 @@ impl VolatileStore {
                 .or_insert(0) += 1;
         }
         let mut witnesses: BTreeMap<ReceiptOrigin, OriginWitness> = BTreeMap::new();
-        let mut open_will_receipt_bytes = 0usize;
+        let mut open_receipts = OpenReceipts::default();
         let mut all_receipts_valid = true;
         let mut operations = OriginOpTable::new();
         for (op, record) in state.operations {
+            // Counted only: a stop is heard at the step that follows.
+            let _ = mqttiumd_store_api::progress::advance();
             if witness::is_open_will_recipe(&record.recipe) {
-                open_will_receipt_bytes =
-                    open_will_receipt_bytes.saturating_add(record.recipe.len());
+                open_receipts = open_receipts.and(record.recipe.len());
             }
             let cached_bounds =
                 match witness::receipt_bounds(&state.limits, op, &record.recipe, record.decision) {
@@ -1060,7 +1064,7 @@ impl VolatileStore {
             wills_by_client,
             hot_witness: None,
             witnesses,
-            open_will_receipt_bytes,
+            open_receipts,
             expiring_publications,
             hot_scope_clean: false,
             hot_scope: None,
@@ -1071,13 +1075,14 @@ impl VolatileStore {
             paths: AdmissionPaths::default(),
             access: ReplayAccess::default(),
             purging: false,
+            recovery: std::cell::RefCell::default(),
             recovery_read: core::cell::Cell::new(0),
         };
         if !dup_active_client
             && !dup_retained_pub
             && all_receipts_valid
             && read::check_inventory_bound(&store).is_ok()
-            && read::validate_retained(&store, ReadBudget::SNAPSHOT).is_ok()
+            && read::validate_retained(&store, ReadBudget::complete(store.limits)).is_ok()
         {
             store.validated = true;
         }
@@ -1224,16 +1229,8 @@ impl VolatileStore {
         &self,
         frozen: &mqttiumd_contract::command::FrozenRecipe,
     ) -> Result<bool, ReadError> {
-        const MAX_BYTES: usize = 8 * 1024 * 1024;
-        if self.open_will_receipt_bytes > MAX_BYTES {
-            return Err(ReadError::LimitExceeded);
-        }
-        let is_open = tables::is_open_will(frozen.get());
-        Ok(!is_open
-            || self
-                .open_will_receipt_bytes
-                .checked_add(frozen.canonical_len())
-                .is_some_and(|n| n <= MAX_BYTES))
+        let opening = tables::is_open_will(frozen.get()).then(|| frozen.canonical_len());
+        self.open_receipts.has_room(opening)
     }
 
     fn identity_was_used(&mut self, recipe: &Recipe) -> Result<bool, ReadError> {
@@ -1295,7 +1292,8 @@ impl VolatileStore {
         if !self.validated {
             // Re-scan operations in origin when reopened from unvalidated state.
             let scope = operation.scope();
-            let mut meter = read::ReadMeter::new(ReadBudget::SNAPSHOT);
+            let budget = ReadBudget::complete(self.limits);
+            let mut meter = read::ReadMeter::new(budget);
             let mut found = false;
             self.operations.for_each_in_scope_range(
                 scope,
@@ -1306,7 +1304,7 @@ impl VolatileStore {
                         return Ok(());
                     }
                     let rlen = record.canonical_len as usize;
-                    meter.field(rlen, ReadBudget::SNAPSHOT.max_field_bytes)?;
+                    meter.field(rlen, budget.max_field_bytes)?;
                     meter.charge(256usize.checked_add(rlen).ok_or(ReadError::LimitExceeded)?)?;
                     let bounds = match record.cached_bounds.resolve(op.scope()) {
                         Some(cached) => cached,
@@ -1340,8 +1338,7 @@ impl VolatileStore {
     ) {
         let canonical_len = recipe.canonical_len();
         if recipe.is_open_will() {
-            self.open_will_receipt_bytes =
-                self.open_will_receipt_bytes.saturating_add(canonical_len);
+            self.open_receipts = self.open_receipts.and(canonical_len);
         }
         if let Some(bounds) = witness_bounds {
             self.record_witness(ReceiptOrigin::of(operation), bounds);
@@ -1360,15 +1357,14 @@ impl VolatileStore {
     fn remove_operation(&mut self, operation: &OperationId) {
         // Read in place: a VOperation (160 bytes) is not moved out to be
         // dropped.
-        let mut open_will_bytes = 0usize;
+        let mut opening = None;
         self.operations.discard_with(operation, |record| {
             if record.recipe.is_open_will() {
-                open_will_bytes = record.canonical_len as usize;
+                opening = Some(record.canonical_len as usize);
             }
         });
-        if open_will_bytes != 0 {
-            self.open_will_receipt_bytes =
-                self.open_will_receipt_bytes.saturating_sub(open_will_bytes);
+        if let Some(bytes) = opening {
+            self.open_receipts = self.open_receipts.without(bytes);
         }
     }
 
@@ -1595,15 +1591,15 @@ impl VolatileStore {
             .get(&session)
             .map_or(0, BTreeSet::len);
         let markers = marker_keys.len();
-        let deliveries = delivery_keys.len();
-        let total = markers
-            .checked_add(deliveries)
-            .and_then(|n| n.checked_add(routes_count))
-            .ok_or(broken)?;
-        if total > MAX_RECOVERY_INVENTORY_ROWS
-            || u64::try_from(markers).map_err(|_| broken)? > self.limits.exchange_slots.get()
-            || u64::try_from(deliveries).map_err(|_| broken)? > self.limits.references.get()
-        {
+        // Each kind of row has its own bound: a session may hold every
+        // reference of the store and its routes besides.
+        let held = InventoryRows {
+            routes: routes_count,
+            inbound: markers,
+            obligations: delivery_keys.len(),
+            ..InventoryRows::default()
+        };
+        if !held.within(self.limits) {
             return Err(broken);
         }
         if routes_count != 0 {
@@ -1831,7 +1827,8 @@ impl VolatileStore {
         let mut release_old_retained = false;
         if retained_mask.is_some() {
             if !self.validated {
-                read::validate_retained(self, ReadBudget::SNAPSHOT).map_err(|_| failed)?;
+                read::validate_retained(self, ReadBudget::complete(self.limits))
+                    .map_err(|_| failed)?;
             }
             let new_len = if expired { 0 } else { length };
             let existing = self.retained.get(admit.topic.as_slice());
@@ -2265,7 +2262,7 @@ impl VolatileStore {
         self.active_session(session, revision)
             .map_err(CommitErr::Refused)?;
         if replay.is_some() && !self.validated {
-            read::validate_retained(self, ReadBudget::SNAPSHOT).map_err(|_| failed)?;
+            read::validate_retained(self, ReadBudget::complete(self.limits)).map_err(|_| failed)?;
         }
         // Compute retained replay plans BEFORE checking route_revision?
         // Wait: MemoryStore computes plans first (checking observation, active_session,
@@ -3413,7 +3410,8 @@ impl VolatileStore {
         {
             return Ok(false);
         }
-        let mut meter = read::ReadMeter::new(ReadBudget::SNAPSHOT);
+        let budget = ReadBudget::complete(self.limits);
+        let mut meter = read::ReadMeter::new(budget);
         let scope = (origin.incarnation, origin.epoch, origin.owner);
         let mut compatible = true;
         self.operations.for_each_in_scope_range(
@@ -3425,7 +3423,7 @@ impl VolatileStore {
                     return Ok(());
                 }
                 let rlen = record.canonical_len as usize;
-                meter.field(rlen, ReadBudget::SNAPSHOT.max_field_bytes)?;
+                meter.field(rlen, budget.max_field_bytes)?;
                 meter.charge(128usize.checked_add(rlen).ok_or(ReadError::LimitExceeded)?)?;
                 let admit = match record.cached_bounds.resolve(operation.scope()) {
                     Some(cached) => cached,
@@ -4273,15 +4271,17 @@ impl DurableStore for VolatileStore {
         Ok(self.ledger)
     }
 
+    fn limits(&self) -> Result<Limits, ReadError> {
+        Ok(self.limits)
+    }
+
     fn open_epoch(&mut self, command: &OpenEpoch) -> Result<OpeningOutcome, ReadError> {
         if let LedgerOpening::Opens { ledger } = self.ledger.open(command) {
             self.spill_inline_live();
             if !self.validated {
                 read::check_inventory_bound(self)?;
             }
-            if self.sessions.len() > self.limits.max_sessions
-                || self.sessions.len() > MAX_RECOVERY_INVENTORY_ROWS
-            {
+            if self.sessions.len() > self.limits.max_sessions {
                 return Err(ReadError::LimitExceeded);
             }
             let now = self.session_clock.map(|anchor| anchor.logical);
@@ -4458,6 +4458,9 @@ impl DurableStore for VolatileStore {
                     if targets.len() >= self.limits.max_route_targets {
                         return Err(AdminRefused::TableFull);
                     }
+                }
+                if self.total_routes >= MAX_SUBSCRIPTIONS {
+                    return Err(AdminRefused::TableFull);
                 }
                 let next_route_rev = self
                     .route_revision

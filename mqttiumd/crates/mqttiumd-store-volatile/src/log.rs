@@ -1542,6 +1542,9 @@ impl LogStore {
             Some(p) => SqliteStore::open_secured(path, p)?,
             None => SqliteStore::open(path)?,
         };
+        if sqlite.limits().map_err(OpenError::Read)? != limits {
+            return Err(OpenError::LimitsMismatch);
+        }
         let (state, settings, lease) = sqlite.into_state_and_lease()?;
         let checkpoint_rev = state.revision;
         let checkpoint_incarnation = state.ledger.incarnation();
@@ -2491,12 +2494,25 @@ impl LogStore {
     fn checkpoint_failed(&mut self, error: &OpenError) {
         self.stats.failures += 1;
         self.retry_after = Some(Instant::now() + CHECKPOINT_RETRY_AFTER);
-        // Reported once per run of failures, with the cause of its first.
+        self.note_failure_run(error);
+    }
+
+    /// Reported once per run of failures, with the cause of its first.
+    fn note_failure_run(&mut self, error: &OpenError) {
         if !self.image_failed {
             self.image_failed = true;
             let cause = error.read_error().code();
             self.failure_notice = Some(cause);
             self.failure_cause = Some(cause);
+        }
+    }
+
+    /// A checkpoint could not be begun, or a repair not made: reported as a
+    /// failed one. A stall and a directory sync still due have their own
+    /// reports.
+    fn note_not_begun(&mut self, error: &OpenError) {
+        if !self.stalled && !self.sync_failure_reported {
+            self.note_failure_run(error);
         }
     }
 
@@ -2722,8 +2738,9 @@ impl LogStore {
     /// durably, then replaces `.mlog` with a fresh log rooted there.
     fn repair_now(&mut self) -> Result<(), OpenError> {
         let repaired = self.repair_steps();
-        if repaired.is_err() {
+        if let Err(error) = &repaired {
             self.stats.failures += 1;
+            self.note_not_begun(error);
             if self.repair == Some(Repair::Checkpoint) {
                 self.repair_after = Some(Instant::now() + CHECKPOINT_RETRY_AFTER);
             }
@@ -2830,6 +2847,14 @@ impl LogStore {
                 &mut s.rotation_us_max,
                 elapsed_us(started),
             );
+        }
+        if let Err(error) = &rotated
+            && self.repair.is_none()
+        {
+            // The log goes on growing: the operator hears of it now, not at
+            // the stop or the start that needs the checkpoint.
+            self.stats.failures += 1;
+            self.note_not_begun(error);
         }
         if rotated.is_err() || self.rotation.is_none() {
             // A rotation that could not start waits for as much log again.
@@ -3243,6 +3268,10 @@ impl DurableStore for LogStore {
 
     fn ledger(&self) -> Result<EpochLedger, ReadError> {
         self.store.ledger()
+    }
+
+    fn limits(&self) -> Result<Limits, ReadError> {
+        self.store.limits()
     }
 
     fn open_epoch(&mut self, command: &OpenEpoch) -> Result<OpeningOutcome, ReadError> {
@@ -3935,6 +3964,9 @@ fn replay_wal(
     let mut pos = WAL_HEADER_LEN;
     let mut frame_buf = Vec::new();
     while pos < file_len {
+        if !mqttiumd_store_api::progress::advance() {
+            return Err(OpenError::Read(ReadError::Unavailable));
+        }
         let remaining = file_len - pos;
         if remaining < FRAME_HEADER_LEN {
             let clean = remaining_is_all_zero(file, pos, file_len)?;

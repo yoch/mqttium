@@ -98,8 +98,8 @@ use mqttiumd_contract::outcome::{
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_store_api::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, Durability, DurableState,
-    DurableStore, InboundRecord, Limits, MAX_CLIENT_ID_BYTES, MAX_RECOVERY_INVENTORY_ROWS,
-    MessageExpirySweep, ObligationPhase, ObligationRecord, OperationRecord, OutboundRecord,
+    DurableStore, InboundRecord, InventoryRows, Limits, MAX_CLIENT_ID_BYTES, MessageExpirySweep,
+    ObligationPhase, ObligationRecord, OpenReceipts, OperationRecord, OutboundRecord,
     PayloadRecord, PublicationRecord, ReadBudget, ReadError, RecoveryCursor, RecoveryPage,
     RecoveryRefused, Resolved, RetainedRecord, RouteTarget, SessionClockAnchor,
     SessionClockReading, SessionRecord, SessionState, Settled, UnknownCause, WorkPage,
@@ -146,7 +146,7 @@ pub(crate) struct StoreCaches {
     data_version: Option<i64>,
     pub(crate) work_verified: BTreeSet<SessionId>,
     pub(crate) witnesses: BTreeMap<ReceiptOrigin, retained::OriginWitness>,
-    pub(crate) open_receipts: Option<(usize, u64)>,
+    pub(crate) open_receipts: Option<OpenReceipts>,
     pub(crate) frontiers: BTreeMap<ReceiptOrigin, Option<ReceiptClosure>>,
     pub(crate) origin_max_op: BTreeMap<ReceiptOrigin, Option<u64>>,
     pub(crate) active_sessions: BTreeMap<SessionId, ActiveSession>,
@@ -257,8 +257,7 @@ impl StoreCaches {
 #[derive(Default)]
 pub(crate) struct TxDelta {
     pub(crate) witnesses: Vec<(ReceiptOrigin, retained::IdentityBounds)>,
-    pub(crate) open_rows: usize,
-    pub(crate) open_bytes: u64,
+    pub(crate) open_receipts: OpenReceipts,
     pub(crate) max_op: Vec<(ReceiptOrigin, u64)>,
     pub(crate) sessions_invalidated: bool,
     pub(crate) retained_changes: BTreeMap<Vec<u8>, retained::RetainedDelta>,
@@ -282,8 +281,7 @@ impl TxDelta {
 
     pub(crate) fn extend_from(&mut self, other: Self) {
         self.witnesses.extend(other.witnesses);
-        self.open_rows = self.open_rows.saturating_add(other.open_rows);
-        self.open_bytes = self.open_bytes.saturating_add(other.open_bytes);
+        self.open_receipts = self.open_receipts.plus(other.open_receipts);
         for (origin, seq) in other.max_op {
             self.record_op(origin, seq);
         }
@@ -299,9 +297,8 @@ impl TxDelta {
                 witness.record(bounds);
             }
         }
-        if let Some((rows, bytes)) = &mut caches.open_receipts {
-            *rows = rows.saturating_add(self.open_rows);
-            *bytes = bytes.saturating_add(self.open_bytes);
+        if let Some(held) = &mut caches.open_receipts {
+            *held = held.plus(self.open_receipts);
         }
         for (origin, seq) in self.max_op {
             if let Some(entry) = caches.origin_max_op.get_mut(&origin) {
@@ -516,6 +513,9 @@ pub enum OpenError {
     SchemaVersion(i64),
     /// The configured owner registry or authorization rules differ from disk.
     SecurityPolicyMismatch,
+    /// The data set was created with other limits than those asked for. The
+    /// limits bound what is read of it: found before any of it is.
+    LimitsMismatch,
     /// The file names another format, or a durable value does not decode.
     Corrupt,
     /// The `.mlog` journal of a log store has a layout this build does not
@@ -720,14 +720,11 @@ impl Section {
         )
     }
 
-    /// Its rows, counted up to the ceiling.
+    /// Its rows, counted up to `?3`.
     fn count_sql(&self) -> String {
         format!(
-            "SELECT count(*) FROM (SELECT {} FROM {} ORDER BY {} LIMIT {})",
-            self.columns,
-            self.from,
-            self.keys,
-            MAX_RECOVERY_INVENTORY_ROWS + 1
+            "SELECT count(*) FROM (SELECT {} FROM {} ORDER BY {} LIMIT ?3)",
+            self.columns, self.from, self.keys
         )
     }
 
@@ -752,6 +749,39 @@ impl Section {
     fn offset_sql(&self) -> String {
         format!("{} LIMIT ?3 OFFSET ?4", self.ordered(""))
     }
+}
+
+/// The most rows of the section `index` of `INVENTORY`.
+const fn section_bound(bounds: InventoryRows, index: usize) -> usize {
+    match index {
+        0 => bounds.routes,
+        1 => bounds.sessions,
+        2 => bounds.inbound,
+        3 => bounds.obligations,
+        4 => bounds.receipt_origins,
+        _ => bounds.receipts,
+    }
+}
+
+/// The `LIMIT` of a query that reads or counts at most `bound` rows and must
+/// see one more.
+fn past(bound: usize) -> i64 {
+    i64::try_from(bound.saturating_add(1)).unwrap_or(i64::MAX)
+}
+
+/// The rows of `table`, counted no further than one past `bound`: a table
+/// that holds more is refused.
+fn count_within(conn: &Connection, table: &str, bound: usize) -> Result<usize, Fault> {
+    let rows: i64 = conn
+        .prepare_cached(&format!(
+            "SELECT count(*) FROM (SELECT 1 FROM {table} LIMIT ?1)"
+        ))?
+        .query_row([past(bound)], |row| row.get(0))?;
+    let rows = usize::try_from(rows).map_err(|_| Fault::Corrupt)?;
+    if rows > bound {
+        return Err(Fault::Read(ReadError::LimitExceeded));
+    }
+    Ok(rows)
 }
 
 const INVENTORY: [Section; SECTIONS] = [
@@ -1867,6 +1897,7 @@ fn stage_publication_with_claim(
         };
         retained::install(
             conn,
+            meta,
             member_delta,
             admit.topic.as_slice(),
             admit.publication,
@@ -2148,7 +2179,10 @@ fn stage_admin(
             {
                 return admin_refused(AdminRefused::DuplicateTarget);
             }
-            if targets.len() >= meta.limits.max_route_targets {
+            if targets.len() >= meta.limits.max_route_targets
+                || count_within(conn, "routes", mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS)?
+                    >= mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS
+            {
                 return admin_refused(AdminRefused::TableFull);
             }
             let position = match targets.last() {
@@ -2593,10 +2627,7 @@ fn stage_command(
             .push((ReceiptOrigin::of(operation), bounds));
     }
     if will::is_open_will_recipe(canonical) {
-        member_delta.open_rows = member_delta.open_rows.saturating_add(1);
-        member_delta.open_bytes = member_delta
-            .open_bytes
-            .saturating_add(canonical.len() as u64);
+        member_delta.open_receipts = member_delta.open_receipts.and(canonical.len());
     }
     Ok(facts)
 }
@@ -2623,10 +2654,7 @@ fn stage_rejection(
             .push((ReceiptOrigin::of(operation), bounds));
     }
     if will::is_open_will_recipe(canonical) {
-        member_delta.open_rows = member_delta.open_rows.saturating_add(1);
-        member_delta.open_bytes = member_delta
-            .open_bytes
-            .saturating_add(canonical.len() as u64);
+        member_delta.open_receipts = member_delta.open_receipts.and(canonical.len());
     }
     Ok(())
 }
@@ -2881,6 +2909,24 @@ fn connect(path: &Path) -> Result<Connection, OpenError> {
     Ok(conn)
 }
 
+/// The pages of a tree `quick_check` reads between two steps. One of
+/// `payloads` leads to some six payloads, read whole: 24 MiB at most.
+const CHECKED_PAGES: std::ffi::c_int = 4;
+
+/// The instructions of SQLite a statement runs between two steps. A row takes
+/// four at least: 25 payloads at most, 25 MiB.
+const STATEMENT_STEPS: std::ffi::c_int = 100;
+
+/// While the work of this thread is watched, the statements of `conn` count a
+/// step every `every` instructions of SQLite, and the one under way ends when
+/// the work must stop (`mqttiumd_store_api::progress`).
+fn count_steps(conn: &mut Connection, every: std::ffi::c_int) -> rusqlite::Result<()> {
+    if mqttiumd_store_api::progress::watched() {
+        conn.progress_handler(every, Some(|| !mqttiumd_store_api::progress::advance()))?;
+    }
+    Ok(())
+}
+
 /// Sets WAL and `synchronous=FULL`, then reads back what is in force, the
 /// engine version and its compile options.
 fn settle(conn: &Connection) -> Result<Settings, OpenError> {
@@ -3024,10 +3070,6 @@ pub struct SqliteStore {
     _writer_lock: WriterLease,
 }
 
-/// The rows the recount that ends a pass of the sweep reads, at most: a
-/// larger data set stays `Owed` and is swept as if something could expire.
-const EXPIRY_RECOUNT_ROWS: usize = MAX_RECOVERY_INVENTORY_ROWS;
-
 /// Whether a message-expiry sweep can find anything, without a query. The
 /// writer's lease makes this connection the only one that writes, so an
 /// exact count stays exact while every commit applies what its transaction
@@ -3035,7 +3077,7 @@ const EXPIRY_RECOUNT_ROWS: usize = MAX_RECOVERY_INVENTORY_ROWS;
 /// opening, after a commit whose call failed, on an impossible step) the
 /// summary owes one complete, contiguous pass of the sweep: the pass checks
 /// every stored publication, and the transaction of its last page counts
-/// them again, within `EXPIRY_RECOUNT_ROWS`.
+/// them again, as many as the limits of the data set admit.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ExpirySummary {
     /// The stored publications with a Message Expiry Interval.
@@ -3404,7 +3446,8 @@ impl SqliteStore {
 
     // Parameters drop in reverse order on an early error: close/checkpoint
     // SQLite before releasing the lease, as the fields of a live store do.
-    fn verified(lock: WriterLease, conn: Connection, expected: i64) -> Result<Self, OpenError> {
+    fn verified(lock: WriterLease, mut conn: Connection, expected: i64) -> Result<Self, OpenError> {
+        count_steps(&mut conn, CHECKED_PAGES)?;
         // Every statement of the store stays compiled: the default cache
         // of the binding is smaller than the set a single command uses.
         conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
@@ -3412,6 +3455,7 @@ impl SqliteStore {
         // Before an epoch is opened: every page of the file is checked,
         // not only those opening reads.
         let report = quick_check(&conn)?;
+        count_steps(&mut conn, STATEMENT_STEPS)?;
         if report != ["ok"] {
             return Err(OpenError::Integrity(report.join("\n")));
         }
@@ -3435,6 +3479,13 @@ impl SqliteStore {
             autocheckpoint_before_hook: None,
             _writer_lock: lock,
         })
+    }
+
+    /// The start-up is over: the statements that follow are not counted.
+    pub fn end_opening(&mut self) -> Result<(), ReadError> {
+        self.conn
+            .progress_handler(0, None::<fn() -> bool>)
+            .map_err(|error| reader::sql_error(&error))
     }
 
     /// The durable state, with a stable read cause rather than a panic.
@@ -3857,6 +3908,7 @@ impl SqliteStore {
             }));
         }
         let max_topic_bytes = meta.limits.max_topic_bytes;
+        let bounds = InventoryRows::admitted_by(meta.limits);
         let active = session_state_code(SessionState::Active);
         let epoch_bytes = open
             .map(|epoch| epoch.to_be_bytes().to_vec())
@@ -3877,11 +3929,13 @@ impl SqliteStore {
             let total = match scan.totals[index] {
                 Some(total) => total,
                 None => {
-                    let total: i64 = conn
-                        .prepare_cached(&query.count_sql())?
-                        .query_row(params![active, epoch_bytes.as_slice()], |row| row.get(0))?;
+                    let bound = section_bound(bounds, index);
+                    let total: i64 = conn.prepare_cached(&query.count_sql())?.query_row(
+                        params![active, epoch_bytes.as_slice(), past(bound)],
+                        |row| row.get(0),
+                    )?;
                     let total = usize::try_from(total).map_err(|_| Fault::Corrupt)?;
-                    if total > MAX_RECOVERY_INVENTORY_ROWS {
+                    if total > bound {
                         return Err(Fault::Read(ReadError::LimitExceeded));
                     }
                     scan.totals[index] = Some(total);
@@ -3935,7 +3989,7 @@ impl SqliteStore {
             *position = position
                 .checked_add(total)
                 .ok_or(ReadError::LimitExceeded)?;
-            if *position > MAX_RECOVERY_INVENTORY_ROWS {
+            if *position > bounds.facts() {
                 return Err(Fault::Read(ReadError::LimitExceeded));
             }
             Ok(())
@@ -4133,40 +4187,8 @@ impl SqliteStore {
 
     /// The bounds of an inventory, and the soundness of the claims and of
     /// the expiries of the stored state: checked before any of its pages.
-    fn check_inventory_bounds(conn: &Connection) -> Result<(), Fault> {
-        let mut total_rows = 3usize;
-        for table in [
-            "routes",
-            "sessions",
-            "inbound",
-            "obligations",
-            "operations",
-            "fences",
-            "receipt_origins",
-        ] {
-            let count: i64 = conn.query_row(
-                &format!(
-                    "SELECT count(*) FROM (SELECT 1 FROM {table} LIMIT {})",
-                    MAX_RECOVERY_INVENTORY_ROWS + 1
-                ),
-                [],
-                |row| row.get(0),
-            )?;
-            total_rows = total_rows
-                .checked_add(usize::try_from(count).map_err(|_| Fault::Corrupt)?)
-                .ok_or(ReadError::LimitExceeded)?;
-            if total_rows > MAX_RECOVERY_INVENTORY_ROWS {
-                return Err(Fault::Read(ReadError::LimitExceeded));
-            }
-        }
-        let claims: i64 = conn.query_row(
-            "SELECT count(*) FROM (SELECT 1 FROM outbound LIMIT ?1)",
-            [i64::try_from(MAX_RECOVERY_INVENTORY_ROWS + 1).map_err(|_| Fault::Corrupt)?],
-            |row| row.get(0),
-        )?;
-        if usize::try_from(claims).map_err(|_| Fault::Corrupt)? > MAX_RECOVERY_INVENTORY_ROWS {
-            return Err(Fault::Read(ReadError::LimitExceeded));
-        }
+    fn check_inventory_bounds(conn: &Connection, limits: Limits) -> Result<(), Fault> {
+        check_row_counts(conn, limits)?;
         let orphan: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM outbound c \
              LEFT JOIN obligations o ON o.publication=c.publication AND o.idx=c.idx \
@@ -4177,7 +4199,8 @@ impl SqliteStore {
         if orphan {
             return Err(Fault::Corrupt);
         }
-        message_expiry::validate(conn, None)?;
+        let publications = InventoryRows::admitted_by(limits).publications();
+        message_expiry::validate(conn, publications, None)?;
         Ok(())
     }
 
@@ -4224,7 +4247,7 @@ impl SqliteStore {
                 0,
             ),
         };
-        if start > MAX_RECOVERY_INVENTORY_ROWS {
+        if start > InventoryRows::admitted_by(meta.limits).facts() {
             return Err(refused(ReadError::LimitExceeded));
         }
         let mut facts =
@@ -4237,7 +4260,8 @@ impl SqliteStore {
                 issued: scan.issued,
                 ..RecoveryScan::default()
             };
-            Self::check_inventory_bounds(&read).map_err(|fault| refused(fault.read_error()))?;
+            Self::check_inventory_bounds(&read, meta.limits)
+                .map_err(|fault| refused(fault.read_error()))?;
             scan.validated = Some(token);
         }
         // Positions of another state, even with the revision unchanged
@@ -4274,13 +4298,51 @@ impl SqliteStore {
     }
 }
 
+/// Counts every table the limits bound before any row of it is read into
+/// memory: one that holds more rows than the limits admit is refused, two
+/// that share a limit are counted against it together, and the payloads are
+/// weighed too, by the lengths their rows give.
+fn check_row_counts(conn: &Connection, limits: Limits) -> Result<(), Fault> {
+    let bounds = InventoryRows::admitted_by(limits);
+    count_within(conn, "routes", bounds.routes)?;
+    count_within(conn, "sessions", bounds.sessions)?;
+    let inbound = count_within(conn, "inbound", bounds.inbound)?;
+    count_within(conn, "outbound", bounds.claims - inbound)?;
+    let obligations = count_within(conn, "obligations", bounds.obligations)?;
+    count_within(
+        conn,
+        "retained",
+        bounds.retained.min(bounds.obligations - obligations),
+    )?;
+    let receipts = count_within(conn, "operations", bounds.receipts)?;
+    count_within(conn, "fences", bounds.receipts - receipts)?;
+    count_within(conn, "receipt_origins", bounds.receipt_origins)?;
+    count_within(conn, "publications", bounds.publications())?;
+    let (payloads, bytes): (i64, i64) = conn
+        .prepare_cached(
+            "SELECT count(*), coalesce(sum(held), 0) \
+             FROM (SELECT length(bytes) AS held FROM payloads LIMIT ?1)",
+        )?
+        .query_row([past(bounds.obligations)], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+    if usize::try_from(payloads).map_err(|_| Fault::Corrupt)? > bounds.obligations
+        || u64::try_from(bytes).map_err(|_| Fault::Corrupt)? > limits.payload_bytes.get()
+    {
+        return Err(Fault::Read(ReadError::LimitExceeded));
+    }
+    Ok(())
+}
+
 /// Every table of the file, decoded, as one `DurableState`. The caller
 /// holds the read transaction.
 fn read_snapshot(conn: &Connection, budget: ReadBudget) -> Result<DurableState, Fault> {
     {
         let meta = read_meta(conn)?;
+        check_row_counts(conn, meta.limits)?;
         reader::snapshot(conn, &meta, budget)?;
-        message_expiry::validate(conn, None)?;
+        let publications = InventoryRows::admitted_by(meta.limits).publications();
+        message_expiry::validate(conn, publications, None)?;
         let mut sessions = BTreeMap::new();
         {
             let mut statement = conn.prepare(
@@ -4379,7 +4441,7 @@ fn read_snapshot(conn: &Connection, budget: ReadBudget) -> Result<DurableState, 
                  FROM publications",
             )?;
             let mut rows = statement.query([])?;
-            let max_props = mqttiumd_contract::properties::MAX_PROPERTY_BYTES + 1024;
+            let max_props = mqttiumd_contract::properties::MAX_CANONICAL_PROPERTY_BYTES;
             while let Some(row) = rows.next()? {
                 let properties =
                     match reader::optional_blob(row, 11, max_props.min(budget.max_field_bytes))? {
@@ -4674,7 +4736,10 @@ impl DurableStore for SqliteStore {
                 .map_err(|fault| Abort::Read(fault.read_error()))?;
             // The count after this page's own deletions, as it commits.
             let recount = (ends_pass && !result.more)
-                .then(|| recount_expiring(conn, EXPIRY_RECOUNT_ROWS))
+                .then(|| {
+                    let held = InventoryRows::admitted_by(meta.limits).publications();
+                    recount_expiring(conn, held)
+                })
                 .flatten();
             if result.removed.is_empty() && result.retained_removed == 0 {
                 Err(Abort::Refused((result, recount)))
@@ -4808,6 +4873,12 @@ impl DurableStore for SqliteStore {
 
     fn ledger(&self) -> Result<EpochLedger, ReadError> {
         self.read_ledger()
+    }
+
+    fn limits(&self) -> Result<Limits, ReadError> {
+        Ok(read_meta(&self.conn)
+            .map_err(|fault| fault.read_error())?
+            .limits)
     }
 
     fn open_epoch(&mut self, command: &OpenEpoch) -> Result<OpeningOutcome, ReadError> {
@@ -6309,7 +6380,7 @@ mod recovery_scan_tests {
                    SELECT CAST(zeroblob(16) || unhex(printf('%016x', 1 << 40)) || unhex(printf('%016x', i)) AS BLOB),
                           0, s.id, s.revision, 1, 1, 1
                      FROM n, sessions s WHERE s.client_id = CAST('p1-b' AS BLOB);",
-                2 * MAX_RECOVERY_INVENTORY_ROWS
+                2 * 65_536
             ),
         );
         let store = SqliteStore::open(&path).expect("store");
@@ -6652,8 +6723,9 @@ mod recovery_scan_tests {
         }
     }
 
-    /// A store of the conformance fixture, in a directory of its own: one
-    /// left by an earlier process of the same identifier is removed first.
+    /// A store of the conformance fixture, with limits that admit the rows
+    /// of `BULK`, in a directory of its own: one left by an earlier process
+    /// of the same identifier is removed first.
     fn fixture(name: &str) -> (Scratch, PathBuf) {
         let directory = std::env::temp_dir().join(format!(
             "mqttiumd-recovery-scan-{name}-{}-{}",
@@ -6664,9 +6736,18 @@ mod recovery_scan_tests {
         std::fs::create_dir(&directory).expect("isolated directory");
         let scratch = Scratch(directory.clone());
         let path = directory.join("store.sqlite");
-        let world = mqttiumd_lab::store::conformance::World::new(&|incarnation, limits| {
-            SqliteStore::create(&path, incarnation, limits).expect("store created")
-        });
+        let limits = Limits {
+            references: References::new(4_096),
+            exchange_slots: ExchangeSlots::new(512),
+            max_sessions: 4_096,
+            ..mqttiumd_lab::store::conformance::fixture_limits()
+        };
+        let world = mqttiumd_lab::store::conformance::World::with_limits(
+            &|incarnation, limits| {
+                SqliteStore::create(&path, incarnation, limits).expect("store created")
+            },
+            limits,
+        );
         drop(world);
         (scratch, path)
     }

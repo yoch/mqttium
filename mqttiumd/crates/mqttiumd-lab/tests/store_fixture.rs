@@ -149,6 +149,9 @@ impl DurableStore for CommandsOnly {
     fn ledger(&self) -> Result<mqttiumd_contract::command::EpochLedger, ReadError> {
         self.inner.ledger()
     }
+    fn limits(&self) -> Result<mqttiumd_store_api::Limits, ReadError> {
+        self.inner.limits()
+    }
     fn open_epoch(
         &mut self,
         _: &mqttiumd_contract::command::OpenEpoch,

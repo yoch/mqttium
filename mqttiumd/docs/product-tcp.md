@@ -102,7 +102,7 @@ in its `restart_required` record.
 | - | - | - | - | - |
 | `mqttiumd_events_max_bytes` | Size of the event journal's file before it rotates to `.previous` | 16,777,216 bytes | 1,048,576 to 1,073,741,824 bytes | Raising keeps a longer history on disk, at up to twice the value; lowering rotates sooner and keeps less |
 | `mqttiumd_log_checkpoint_bytes` | Size of the log of `mqttiumd_storage_mode log` before a checkpoint compacts it into a new image | 134,217,728 bytes | 16,777,216 to 1,073,741,824 bytes | Raising checkpoints less often, at the cost of more disk (while an image is written, the next segment may reach twice the value) and a longer start-up replay; lowering bounds both, at the cost of more frequent image writes |
-| `mqttiumd_startup_timeout` | Wait for the store to open and the broker epoch to be written before the start is refused with `startup_deadline`, and for each later step of the start-up, each from its own start: a recovery page (`recovery_deadline`), the queued counts (`queued_counts_deadline`), the collection of closed receipts (`startup_collection_deadline`), the registration of the run's receipts (`receipt_registration_deadline`), the access policy's reconciliation (`startup_reconcile_deadline`) and, with delivery shards, the registration of every shard's receipts, one bound for them all (`shard_startup_deadline`, `shard_receipt_registration_deadline`) | 10 s | 10 to 600 s | Raising lets a large `log` replay or a slow disk finish its start-up; it also delays the refusal of a start-up that cannot end |
+| `mqttiumd_startup_timeout` | Time the store may take to open, and the broker epoch to be written, without completing a step (pages checked, a row read, a record of the log replayed) before the start is refused with `startup_deadline`, and bound of each later step of the start-up, each from its own start: a recovery page (`recovery_deadline`), the queued counts (`queued_counts_deadline`), the collection of closed receipts (`startup_collection_deadline`, from the last pass that removed some), the registration of the run's receipts (`receipt_registration_deadline`), the access policy's reconciliation (`startup_reconcile_deadline`, from the last page it read or session it ended) and, with delivery shards, the registration of every shard's receipts, one bound for them all (`shard_startup_deadline`, `shard_receipt_registration_deadline`) | 10 s | 10 to 600 s | A large store or a long `log` replay does not need it raised: it advances. Raising tolerates a disk that stops answering for longer; it also delays the refusal of a start-up that cannot end |
 | `mqttiumd_stop_timeout` | Wait for the store to stop (in `log` mode, a final checkpoint) before the stop is reported incomplete (`shutdown_incomplete`, `writer_deadline`) | 5 s | 5 to 600 s | Raising lets a large final checkpoint end cleanly; it also delays the exit of a broker whose store does not answer |
 | `mqttiumd_connect_timeout` | Time from a connection's acceptance to the reception of its CONNECT, and then, from the instant the broker takes that CONNECT, the budget of what the broker does for it until its CONNACK enters the connection's output, judged at the start of the broker's first turn past it; a connection still pending past either is closed (`connect_deadline`, or `server_busy` after a busy CONNACK). The session open's prompt resolution waits a third of it, and at most the fixed 10 s resolution delay (from a CONNECT timeout of 30 s up it is that delay), and a CONNECT past it is never advanced: with no takeover begun for it (no live connection of its ClientID selected for closure), one whose password check or its verdict, reload hold, Will lookup or session open not yet with the owner still waits is answered Server busy at it; one whose takeover began, or whose open was planned or may still commit in the store, is closed without a CONNACK | 3 s | 1 to 60 s | Raising lets a burst of reconnections on a slow disk complete, at the cost of holding unauthenticated connections longer; lowering closes slow or silent clients sooner. A CONNECT for which a takeover began has that budget extended once by a fixed 2 s (the close-flush fallback of the connection it replaces), the total measured from the take, with no part of it reserved for the store |
 | `mqttiumd_credit_timeout` | Silence of the broker (no credit returned, no store answer applied) a publication waiting for a credit tolerates before its connection is closed (`input_capacity`) | 5 s | 1 to 60 s | Raising keeps a publisher waiting through a longer store stall; lowering closes it sooner, its session kept |
@@ -140,14 +140,19 @@ observations cannot be overwritten. Readiness follows exclusive writer startup,
 one durable broker epoch and complete owner recovery, not exhaustion of every
 recipient queue. An epoch belongs to the broker lifetime, not each connection.
 
-The coordinator waits at most 10 seconds for the writer's start-up (the
-store opened and the broker epoch written); past that bound the start is
-refused with `startup_deadline`. Each later step of the start-up that waits
-for the store (a recovery page, the queued counts, the collection of closed
+The coordinator waits for the writer's start-up (the store opened and the
+broker epoch written) as long as it advances: once it has completed no step
+for 10 seconds, neither pages checked, a row read nor a record of the log
+replayed, the start is refused with `startup_deadline`. The time a store
+takes to open grows with what it holds, up to its limits, and is not bounded.
+A stop asked for meanwhile is heard at the next step: the start ends with
+`startup_cancelled`, and no epoch is opened after it. Each later step of the start-up that
+waits for the store (a recovery page, the queued counts, the collection of closed
 receipts, the registration of the run's receipts, the access policy's
 reconciliation, and with delivery shards the registration of every
 shard's receipts, one bound for them all) has the same bound from its own
-start and its own refusal (`recovery_deadline`, `queued_counts_deadline`,
+start, or from its last progress for the two whose work grows with the store
+(the closed receipts and the reconciliation), and its own refusal (`recovery_deadline`, `queued_counts_deadline`,
 `startup_collection_deadline`, `receipt_registration_deadline`,
 `startup_reconcile_deadline`, `shard_startup_deadline` or
 `shard_receipt_registration_deadline`).
@@ -570,9 +575,11 @@ reservations, would close it without slowing anyone.
 There are 32,768 incoming exchange entries, eight for each session the
 broker can hold whatever `--max-connections`
 ([ADR 0061](decisions/0061-session-exchange-bound.md)), and a separate
-outgoing delivery table of the same size with 64 MiB of loaded payload. The
-outgoing identifier bindings (a PUBREL's packet identifier bound to its
-delivery until PUBCOMP) are bounded by that table: 32,768 per owner, the
+outgoing delivery table of 65,536 entries with 64 MiB of loaded payload: one
+entry for every reference the durable account admits, since a restart hands
+that table every stored delivery, those queued for absent sessions included.
+The outgoing identifier bindings (a PUBREL's packet identifier bound to its
+delivery until PUBCOMP) are bounded by that table: 65,536 per owner, the
 coordinator and each delivery shard alike, whatever `--max-connections`, since
 each binding names a distinct live delivery row. They are not the PUBLISH
 window: PUBRELs a resumed session is sent again take no place of the new
@@ -1061,7 +1068,7 @@ files, each at the `ops` level and once per occurrence
 | - | - | - |
 | `log_store_stalled` | `cause: checkpoint_rename_undetermined`, `recovery: reopen` | a rename's effect could not be told: nothing more is written (writes answered unknown) until the broker is restarted, which reads which checkpoint holds |
 | `log_checkpoint_stalled` | `cause: image_write_pending`, `recovery: automatic` | the log reached twice the checkpoint size while the checkpoint image was still being written: writes are refused at once (operations stay undecided, are resolved later, and are refused or issued again) until the image is written, then the store writes again by itself. At the default size this needs 256 MiB of log during one image write (an overloaded or hung medium); a small configured checkpoint size makes it ordinary |
-| `log_checkpoint_failed` | `cause: <read error>`, `forced: false`, and `refusing_since_ms` while writes are refused | an attempt of the automatic checkpoint failed (no space, an error of the medium in `<db>.mqttiumd-tmp`; or a promotion or directory sync that failed): reported once at the failure, without `refusing_since_ms`. After a failed image, if the second segment then reaches its cap, writes are refused there: reported again at that moment with `refusing_since_ms: 0`, then every 30 s with the milliseconds since; attempts go on once a second and the broker keeps serving, its own maintenance writes waiting. A failed promotion or directory sync is not waited for at the cap (see below). Free the space or repair the medium: the end of every run so reported is reported by `log_checkpoint_saved` |
+| `log_checkpoint_failed` | `cause: <read error>`, `forced: false`, and `refusing_since_ms` while writes are refused | an attempt of the automatic checkpoint failed (no space, an error of the medium in `<db>.mqttiumd-tmp`; a promotion or directory sync that failed; or a checkpoint that could not begin, after which the log keeps growing and the next attempt waits for one more checkpoint size of it): reported once at the failure, without `refusing_since_ms`. After a failed image, if the second segment then reaches its cap, writes are refused there: reported again at that moment with `refusing_since_ms: 0`, then every 30 s with the milliseconds since; attempts go on once a second and the broker keeps serving, its own maintenance writes waiting. A failed promotion or directory sync is not waited for at the cap (see below). Free the space or repair the medium: the end of every run so reported is reported by `log_checkpoint_saved` |
 | `log_checkpoint_saved` | `forced: false` | the automatic checkpoint completed after a run of failures (with `forced: true`, the checkpoint of a clean stop) |
 
 The checkpoint of a clean stop that fails is reported as
@@ -1155,8 +1162,8 @@ covering identifiers 1 through 512. When the cached bitmap has collisions,
 the owner rebuilds it from live claims. If the low range is full, the
 owner builds a set of distinct occupied identifiers from the session and
 tests candidates from 513 through the smaller of 65,535 and the number
-of occupied identifiers plus one. The owner can hold 32,768 deliveries,
-so at most 32,257 individual set lookups reach candidate 32,769. The
+of occupied identifiers plus one. The owner can hold 65,536 deliveries,
+so at most 65,023 individual set lookups reach candidate 65,535. The
 `ready` field `outgoing_packet_identifier_probe_limit` reports that candidate
 ceiling. `outgoing_packet_identifier_fallback_probes` reports the maximum
 number of individual set lookups. The broker stores no per-historical-message

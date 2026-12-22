@@ -622,7 +622,7 @@ impl State {
     pub(super) fn new(config: OwnerConfig) -> Result<Self, AllocationFailed> {
         Ok(Self {
             connections: Connections::new(config.max_sessions)?,
-            deliveries: Deliveries::new(config.max_exchanges)?,
+            deliveries: Deliveries::new(config.max_deliveries)?,
             non_inline_by_session: FlatMap::new(),
             discovery_owed: BTreeSet::new(),
             pending_non_inline_pubs: BTreeSet::new(),

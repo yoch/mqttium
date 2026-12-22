@@ -85,6 +85,9 @@ impl VolatileHandle {
                 Some(p) => SqliteStore::open_secured(path, p)?,
                 None => SqliteStore::open(path)?,
             };
+            if sqlite.limits().map_err(OpenError::Read)? != limits {
+                return Err(OpenError::LimitsMismatch);
+            }
             let (state, settings, lease) = sqlite.into_state_and_lease()?;
             let store = VolatileStore::reopen(state);
             Ok(Self {
@@ -215,6 +218,11 @@ impl DurableStore for VolatileHandle {
     #[inline]
     fn ledger(&self) -> Result<EpochLedger, ReadError> {
         self.store.ledger()
+    }
+
+    #[inline]
+    fn limits(&self) -> Result<Limits, ReadError> {
+        self.store.limits()
     }
 
     #[inline]

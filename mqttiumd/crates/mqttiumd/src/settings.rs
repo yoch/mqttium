@@ -114,9 +114,9 @@ impl Default for Settings {
 /// to the value this version fixed before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bounds {
-    /// How long the coordinator waits for the writer's start-up (its store
-    /// opened and its epoch written) before `startup_deadline`, and for
-    /// each answer the start-up waits for after it: a recovery page, the
+    /// How long the writer's start-up (its store opened and its epoch
+    /// written) may complete no step before `startup_deadline`, and how
+    /// long the coordinator waits for each answer the start-up waits for after it: a recovery page, the
     /// queued counts, the collection of closed receipts, the access
     /// policy's reconciliation.
     pub startup: Duration,
@@ -212,7 +212,7 @@ pub const NATIVE: &[Native] = &[
         min: 10,
         max: 600,
         unit: "seconds",
-        bounds: "wait for the store to open and the broker epoch to be written before `startup_deadline`, and for each later start-up step (recovery, queued counts, closed receipts, access reconciliation) before its own refusal",
+        bounds: "time without progress of the opening of the store before `startup_deadline`, and wait for each later start-up step (recovery, queued counts, closed receipts, access reconciliation) before its own refusal",
         set: |settings, value| settings.bounds.startup = Duration::from_secs(value),
         get: |settings| settings.bounds.startup.as_secs(),
     },

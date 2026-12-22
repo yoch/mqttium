@@ -2,8 +2,8 @@
 
 use super::{
     Connection, OpenError, OpenFlags, ReadBudget, ReadError, SECURE_SCHEMA_VERSION, SqliteStore,
-    StoragePolicy, TransactionBehavior, params, quick_check, read_snapshot, reader, writer_lock,
-    writer_lock_path,
+    StoragePolicy, TransactionBehavior, params, quick_check, read_meta, read_snapshot, reader,
+    writer_lock, writer_lock_path,
 };
 use mqttiumd_store_api::{DurableState, SessionState};
 use rusqlite::backup::{Backup, StepResult};
@@ -186,8 +186,14 @@ const BUSINESS_ROWS: [(&str, &str); 16] = [
     ),
 ];
 
+fn complete_budget(conn: &Connection) -> Result<ReadBudget, PolicyMaintenanceError> {
+    read_meta(conn)
+        .map(|meta| ReadBudget::complete(meta.limits))
+        .map_err(|fault| PolicyMaintenanceError::Read(fault.read_error()))
+}
+
 fn business_sha256(conn: &Connection) -> Result<[u8; 32], PolicyMaintenanceError> {
-    let mut meter = reader::Meter::new(ReadBudget::SNAPSHOT);
+    let mut meter = reader::Meter::new(complete_budget(conn)?);
     let mut hash = Sha256::new();
     hash.update(b"mqttiumd/policy-business-state/schema15/v1\0");
     for (name, sql) in BUSINESS_ROWS {
@@ -327,7 +333,7 @@ fn inventory(conn: &Connection) -> Result<PolicyInventory, PolicyMaintenanceErro
     if quick_check(conn)? != ["ok"] {
         return Err(PolicyMaintenanceError::Read(ReadError::InvalidData));
     }
-    let state = read_snapshot(conn, ReadBudget::SNAPSHOT)
+    let state = read_snapshot(conn, complete_budget(conn)?)
         .map_err(|fault| PolicyMaintenanceError::Read(fault.read_error()))?;
     check_references(conn, &state)?;
     let (exact, wildcard) =

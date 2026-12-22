@@ -254,19 +254,14 @@ pub(super) fn publish(
 }
 
 pub(super) fn receipt_capacity(state: &DurableState, canonical: &[u8]) -> Result<bool, ReadError> {
-    let bytes = state
+    let opening = |recipe: &[u8]| {
+        (recipe.get(6) == Some(&8) && matches!(recipe.get(39), Some(5 | 7 | 8)))
+            .then_some(recipe.len())
+    };
+    state
         .operations
         .values()
-        .filter(|r| r.recipe.get(6) == Some(&8) && matches!(r.recipe.get(39), Some(5 | 7 | 8)))
-        .try_fold(0usize, |n, r| n.checked_add(r.recipe.len()))
-        .ok_or(ReadError::LimitExceeded)?;
-    const MAX_BYTES: usize = 8 * 1024 * 1024;
-    if bytes > MAX_BYTES {
-        return Err(ReadError::LimitExceeded);
-    }
-    let is_open = canonical.get(6) == Some(&8) && matches!(canonical.get(39), Some(5 | 7 | 8));
-    Ok(!is_open
-        || bytes
-            .checked_add(canonical.len())
-            .is_some_and(|n| n <= MAX_BYTES))
+        .filter_map(|receipt| opening(&receipt.recipe))
+        .fold(OpenReceipts::default(), OpenReceipts::and)
+        .has_room(opening(canonical))
 }
