@@ -133,6 +133,11 @@ impl WideTargets {
         })
     }
 
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&(self.len() as u32).to_be_bytes());
+        out.extend_from_slice(self.as_bytes());
+    }
+
     fn decode(r: &mut Reader<'_>, max_targets: usize) -> Result<Self, RecipeError> {
         let count = r.u32()? as usize;
         check_count(count, max_targets)?;
@@ -176,7 +181,7 @@ impl WideTargets {
     }
 }
 
-fn check_count(count: usize, max_targets: usize) -> Result<(), RecipeError> {
+pub(crate) fn check_count(count: usize, max_targets: usize) -> Result<(), RecipeError> {
     if count < MIN_WIDE_TARGETS {
         return Err(RecipeError::InvalidField("noncanonical_wide_targets"));
     }
@@ -236,20 +241,17 @@ impl WideMessage {
         if self.targets.any_retain && !retain {
             return Err(RecipeError::InvalidField("final_retain"));
         }
-        // An empty retained payload clears the value: nothing refers to it.
-        let retained = retain && self.payload.length != PayloadBytes::ZERO;
-        if self.payload.length.get() > FORMAT_MAX_PAYLOAD_BYTES
-            || self.costs.payload_bytes != self.payload.length
-            || self.costs.references.get() != self.targets.len() as u64 + u64::from(retained)
-            || self.costs.exchange_slots.get() != exchanges
-            || self.costs.receipt_slots.get() != 1
-        {
-            return Err(RecipeError::InvalidField("wide_costs"));
-        }
-        Ok(())
+        check_payload(
+            self.payload,
+            &self.costs,
+            self.targets.len(),
+            retain,
+            exchanges,
+        )
     }
 
-    fn encode(&self, out: &mut Vec<u8>) {
+    /// All but the targets.
+    fn encode_head(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&(self.topic.len() as u16).to_be_bytes());
         out.extend_from_slice(self.topic.as_slice());
         out.extend_from_slice(&self.payload.id.to_be_bytes());
@@ -258,8 +260,6 @@ impl WideMessage {
         out.extend_from_slice(&self.costs.references.get().to_be_bytes());
         out.extend_from_slice(&self.costs.exchange_slots.get().to_be_bytes());
         out.extend_from_slice(&self.costs.receipt_slots.get().to_be_bytes());
-        out.extend_from_slice(&(self.targets.len() as u32).to_be_bytes());
-        out.extend_from_slice(self.targets.as_bytes());
     }
 
     fn decode(
@@ -270,20 +270,77 @@ impl WideMessage {
         let topic_len = usize::from(r.u16()?);
         let topic = SharedBytes::copy_from(r.take(topic_len)?, max_topic)
             .map_err(|error| RecipeError::TopicTooLong(error.len))?;
+        let (payload, costs) = decode_payload(r)?;
         Ok(Self {
             topic,
-            payload: PayloadRef {
-                id: PayloadId::from_be_slice(r.take(32)?).map_err(|_| RecipeError::Truncated)?,
-                length: PayloadBytes::new(r.u64()?),
-            },
-            costs: Costs {
-                payload_bytes: PayloadBytes::new(r.u64()?),
-                references: References::new(r.u64()?),
-                exchange_slots: ExchangeSlots::new(r.u64()?),
-                receipt_slots: ReceiptSlots::new(r.u64()?),
-            },
+            payload,
+            costs,
             targets: WideTargets::decode(r, max_targets)?,
         })
+    }
+}
+
+/// Checks the payload and the costs of a publication to `targets` targets,
+/// which opens `exchanges` inbound exchanges.
+pub(crate) fn check_payload(
+    payload: PayloadRef,
+    costs: &Costs,
+    targets: usize,
+    retain: bool,
+    exchanges: u64,
+) -> Result<(), RecipeError> {
+    // An empty retained payload clears the value: nothing refers to it.
+    let retained = retain && payload.length != PayloadBytes::ZERO;
+    if payload.length.get() > FORMAT_MAX_PAYLOAD_BYTES
+        || costs.payload_bytes != payload.length
+        || costs.references.get() != targets as u64 + u64::from(retained)
+        || costs.exchange_slots.get() != exchanges
+        || costs.receipt_slots.get() != 1
+    {
+        return Err(RecipeError::InvalidField("wide_costs"));
+    }
+    Ok(())
+}
+
+pub(crate) fn decode_payload(r: &mut Reader<'_>) -> Result<(PayloadRef, Costs), RecipeError> {
+    let payload = PayloadRef {
+        id: PayloadId::from_be_slice(r.take(32)?).map_err(|_| RecipeError::Truncated)?,
+        length: PayloadBytes::new(r.u64()?),
+    };
+    let costs = Costs {
+        payload_bytes: PayloadBytes::new(r.u64()?),
+        references: References::new(r.u64()?),
+        exchange_slots: ExchangeSlots::new(r.u64()?),
+        receipt_slots: ReceiptSlots::new(r.u64()?),
+    };
+    Ok((payload, costs))
+}
+
+/// A publication of the kinds 26 to 28, whatever wraps it.
+#[derive(Clone, Copy, Debug)]
+pub enum Wide<'a> {
+    Admit(&'a WideAdmit),
+    RetainedQos0(&'a WideRetainedQos0),
+    Will(&'a WideWill),
+}
+
+impl<'a> Wide<'a> {
+    #[must_use]
+    pub const fn message(self) -> &'a WideMessage {
+        match self {
+            Self::Admit(value) => &value.message,
+            Self::RetainedQos0(value) => &value.message,
+            Self::Will(value) => &value.message,
+        }
+    }
+
+    #[must_use]
+    pub const fn publication(self) -> PublicationId {
+        match self {
+            Self::Admit(value) => value.publication,
+            Self::RetainedQos0(value) => value.publication,
+            Self::Will(value) => value.publication,
+        }
     }
 }
 
@@ -313,6 +370,12 @@ impl WideAdmit {
     }
 
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+        self.encode_head(out);
+        self.message.targets.encode(out);
+    }
+
+    /// The recipe from its kind to its costs.
+    pub(crate) fn encode_head(&self, out: &mut Vec<u8>) {
         out.push(KIND_WIDE_ADMIT);
         out.extend_from_slice(&self.operation.to_be_bytes());
         out.extend_from_slice(&self.request.to_be_bytes());
@@ -324,7 +387,7 @@ impl WideAdmit {
         out.extend_from_slice(&self.route_revision.to_be_bytes());
         out.push(self.qos.to_wire());
         out.push(u8::from(self.retain));
-        self.message.encode(out);
+        self.message.encode_head(out);
     }
 
     pub(crate) fn decode(
@@ -383,6 +446,12 @@ impl WideRetainedQos0 {
     }
 
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+        self.encode_head(out);
+        self.message.targets.encode(out);
+    }
+
+    /// The recipe from its kind to its costs.
+    pub(crate) fn encode_head(&self, out: &mut Vec<u8>) {
         out.push(KIND_WIDE_RETAINED_QOS0);
         out.extend_from_slice(&self.operation.to_be_bytes());
         out.extend_from_slice(&self.request.to_be_bytes());
@@ -392,7 +461,7 @@ impl WideRetainedQos0 {
         out.extend_from_slice(&self.connection.to_be_bytes());
         out.extend_from_slice(&self.ingress_order.to_be_bytes());
         out.extend_from_slice(&self.route_revision.to_be_bytes());
-        self.message.encode(out);
+        self.message.encode_head(out);
     }
 
     pub(crate) fn decode(
@@ -440,13 +509,19 @@ impl WideWill {
     }
 
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+        self.encode_head(out);
+        self.message.targets.encode(out);
+    }
+
+    /// The recipe from its kind to its costs.
+    pub(crate) fn encode_head(&self, out: &mut Vec<u8>) {
         out.push(KIND_WIDE_WILL);
         out.extend_from_slice(&self.operation.to_be_bytes());
         out.extend_from_slice(&self.will.to_be_bytes());
         out.extend_from_slice(&self.publication.to_be_bytes());
         out.extend_from_slice(&self.route_revision.to_be_bytes());
         out.push(u8::from(self.retain));
-        self.message.encode(out);
+        self.message.encode_head(out);
     }
 
     pub(crate) fn decode(

@@ -33,6 +33,7 @@ pub mod replay_page;
 pub mod session;
 pub mod step;
 pub mod wide;
+pub mod wide_receipt;
 pub mod will;
 
 pub mod topic;

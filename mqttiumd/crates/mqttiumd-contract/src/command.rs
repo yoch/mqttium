@@ -67,7 +67,8 @@ use crate::packet::{Qos, SharedBytes};
 use crate::pubsub::{GrantedSubscriptionChange, MAX_FILTERS, SubscriptionChange};
 use crate::replay_page::{KIND_REPLAY_PAGE, ReplayPage};
 use crate::wide::{
-    KIND_WIDE_ADMIT, KIND_WIDE_RETAINED_QOS0, KIND_WIDE_WILL, WideAdmit, WideRetainedQos0, WideWill,
+    KIND_WIDE_ADMIT, KIND_WIDE_RETAINED_QOS0, KIND_WIDE_WILL, Wide, WideAdmit, WideRetainedQos0,
+    WideWill,
 };
 
 const MAGIC: &[u8; 4] = b"MQDR";
@@ -742,16 +743,32 @@ impl Recipe {
     pub fn is_wide_or_paged(&self) -> bool {
         self.is_wide() || matches!(self, Self::ReplayPage(_))
     }
+    /// The publication of the kinds 26 to 28 that this recipe is, or wraps.
+    #[must_use]
+    pub fn wide(&self) -> Option<Wide<'_>> {
+        match self.inner_publication() {
+            Self::WideAdmit(value) => Some(Wide::Admit(value)),
+            Self::WideRetainedQos0(value) => Some(Wide::RetainedQos0(value)),
+            Self::WideWill(value) => Some(Wide::Will(value)),
+            Self::ExpiringPublication(value) => match &value.admission {
+                ExpiringAdmission::WideQos12(value) => Some(Wide::Admit(value)),
+                ExpiringAdmission::WideQos0(value) => Some(Wide::RetainedQos0(value)),
+                ExpiringAdmission::Qos12(_) | ExpiringAdmission::Qos0(_) => None,
+            },
+            _ => None,
+        }
+    }
     /// Whether this is a recipe of the kinds 26 to 28, or a wrapper of one.
     #[must_use]
     pub fn is_wide(&self) -> bool {
+        self.wide().is_some()
+    }
+    /// The expiry of the message this recipe publishes, if it has one.
+    #[must_use]
+    pub fn expiry(&self) -> Option<crate::message_expiry::MessageExpiry> {
         match self.inner_publication() {
-            Self::WideAdmit(_) | Self::WideRetainedQos0(_) | Self::WideWill(_) => true,
-            Self::ExpiringPublication(value) => matches!(
-                value.admission,
-                ExpiringAdmission::WideQos12(_) | ExpiringAdmission::WideQos0(_)
-            ),
-            _ => false,
+            Self::ExpiringPublication(value) => Some(value.expiry),
+            _ => None,
         }
     }
     /// Subscription plus frozen replay, including its timed envelope.

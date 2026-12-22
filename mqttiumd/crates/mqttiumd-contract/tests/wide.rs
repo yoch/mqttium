@@ -17,9 +17,10 @@ use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::properties::{MAX_PROPERTY_BYTES, MAX_USER_PROPERTIES, PublishProperties};
 use mqttiumd_contract::receipts::ReceiptClass;
 use mqttiumd_contract::wide::{
-    FORMAT_MAX_PAYLOAD_BYTES, FORMAT_MAX_TARGETS, MIN_WIDE_TARGETS, WideAdmit, WideMessage,
+    FORMAT_MAX_PAYLOAD_BYTES, FORMAT_MAX_TARGETS, MIN_WIDE_TARGETS, Wide, WideAdmit, WideMessage,
     WideRetainedQos0, WideTarget, WideTargets, WideWill,
 };
+use mqttiumd_contract::wide_receipt::{WideReceipt, WideSource};
 
 const INCARNATION: StoreIncarnation = StoreIncarnation::new(1);
 const EPOCH: RunEpoch = RunEpoch::new(2);
@@ -152,6 +153,29 @@ fn numbers(out: &mut Vec<u8>, values: &[u64]) {
     for value in values {
         out.extend_from_slice(&value.to_be_bytes());
     }
+}
+
+/// The receipt of `recipe`, with [9; 32] for a digest of exactly what the
+/// format says it covers.
+fn receipt(recipe: &Recipe) -> Vec<u8> {
+    let wide = recipe.wide().unwrap();
+    let kind = match wide {
+        Wide::Admit(_) => 26,
+        Wide::RetainedQos0(_) => 27,
+        Wide::Will(_) => 28,
+    };
+    let targets = wide.message().targets.as_bytes();
+    let covered = [
+        b"mqttiumd-wide-targets-v1\0".as_slice(),
+        &[kind, 0, 0, 4, 1],
+        targets,
+    ]
+    .concat();
+    let sha256 = |parts: &[&[u8]]| {
+        assert!(parts.concat() == covered);
+        [9; 32]
+    };
+    recipe.wide_receipt(sha256).unwrap().unwrap()
 }
 
 const HEADER: usize = 7;
@@ -652,4 +676,159 @@ fn the_longest_recipe_is_within_the_canonical_length() {
         }),
     });
     assert!(encode(&recipe).len() <= Recipe::max_canonical_len(1_025, MAX_TOPIC));
+}
+
+#[test]
+fn a_receipt_holds_the_recipe_without_its_targets() {
+    use ExpiringAdmission::{WideQos0, WideQos12};
+    let exchange = WideSource::Exchange(admit().source.exchange);
+    let bare = |inner: Recipe| encode(&inner)[6..].to_vec();
+    let expiry = [
+        [7; 32].as_slice(),
+        &100u64.to_be_bytes(),
+        &2u32.to_be_bytes(),
+    ]
+    .concat();
+    let mut properties = Vec::new();
+    let annotation = annotated(Recipe::WideAdmit(admit()));
+    let annotation = annotation.properties().unwrap();
+    annotation.encode_canonical(&mut properties).unwrap();
+    let properties_len = (properties.len() as u32).to_be_bytes();
+    let properties = [properties_len.as_slice(), &properties].concat();
+    for (recipe, wrappers, before, inner, source) in [
+        (
+            Recipe::WideAdmit(admit()),
+            0,
+            Vec::new(),
+            bare(Recipe::WideAdmit(admit())),
+            exchange,
+        ),
+        (
+            Recipe::WideRetainedQos0(qos0()),
+            0,
+            Vec::new(),
+            bare(Recipe::WideRetainedQos0(qos0())),
+            WideSource::RetainedQos0,
+        ),
+        (
+            Recipe::WideWill(will()),
+            0,
+            Vec::new(),
+            bare(Recipe::WideWill(will())),
+            WideSource::Will(operation(3)),
+        ),
+        (
+            annotated(Recipe::WideRetainedQos0(qos0())),
+            1,
+            properties.clone(),
+            bare(Recipe::WideRetainedQos0(qos0())),
+            WideSource::RetainedQos0,
+        ),
+        (
+            expiring(WideQos0(qos0())),
+            2,
+            expiry.clone(),
+            bare(Recipe::WideRetainedQos0(qos0())),
+            WideSource::RetainedQos0,
+        ),
+        (
+            annotated(expiring(WideQos12(admit()))),
+            3,
+            [properties, expiry].concat(),
+            bare(Recipe::WideAdmit(admit())),
+            exchange,
+        ),
+    ] {
+        let without_targets = &inner[..inner.len() - 1_025 * 17];
+        let expected = [
+            b"MQDD\0\x01".as_slice(),
+            &[wrappers],
+            &before,
+            without_targets,
+            &[9; 32],
+        ]
+        .concat();
+        let bytes = receipt(&recipe);
+        assert_eq!(bytes, expected);
+        assert!(WideReceipt::begins(&bytes) && !WideReceipt::begins(&encode(&recipe)));
+        assert_eq!(
+            WideReceipt::decode(&bytes, 3),
+            Ok(WideReceipt {
+                operation: operation(4),
+                publication: publication(6),
+                payload: message((Qos::AtMostOnce, false), false, 0).payload.id,
+                source,
+            })
+        );
+        assert_eq!(
+            WideReceipt::decode(&bytes, 2),
+            Err(RecipeError::TopicTooLong(3))
+        );
+        for len in 0..bytes.len() {
+            assert!(WideReceipt::decode(&bytes[..len], 3).is_err(), "{len}");
+        }
+        let longer = [&*bytes, &[0]].concat();
+        assert_eq!(
+            WideReceipt::decode(&longer, 3),
+            Err(RecipeError::TrailingBytes)
+        );
+    }
+    let narrow = Recipe::ReplayPage(mqttiumd_contract::replay_page::ReplayPage {
+        operation: operation(1),
+        session: SessionId::new(1),
+        session_revision: Revision::new(1),
+        filter: text(b"#"),
+        expected_cutoff_rev: Revision::new(1),
+        first_publication: publication(1),
+        limit: 1,
+        observed: self::expiry().observed,
+    });
+    assert_eq!(narrow.wide_receipt(|_| unreachable!()), Ok(None));
+}
+
+#[test]
+fn a_damaged_receipt_of_a_wide_publication_is_refused() {
+    let field = RecipeError::InvalidField;
+    let costs = ADMIT_MESSAGE + 2 + 3 + 32 + 8;
+    let admit = receipt(&Recipe::WideAdmit(admit()));
+    let qos0 = receipt(&Recipe::WideRetainedQos0(qos0()));
+    let will = receipt(&Recipe::WideWill(will()));
+    // The kind of a receipt without a wrapper follows its seventh byte.
+    let kind = HEADER;
+    for (bytes, at, with, expected) in [
+        (&admit, 3, b"R".as_slice(), RecipeError::BadMagic),
+        (&admit, 5, &[2], RecipeError::UnknownFormat(2)),
+        (&admit, 6, &[4], field("wide_receipt_wrappers")),
+        (&admit, kind, &[25], RecipeError::UnknownKind(25)),
+        (&admit, kind, &[29], RecipeError::UnknownKind(29)),
+        (&admit, ADMIT_MESSAGE + 1 - 2, &[0], field("wide_admit_qos")),
+        (&admit, ADMIT_MESSAGE + 1 - 1, &[2], field("retain")),
+        (&admit, ADMIT_MESSAGE + 1 + 2, b"+", field("topic_name")),
+        // One reference less than there are targets and a retained value.
+        (&admit, costs + 1 + 15, &[1], field("wide_costs")),
+        (&admit, costs + 1 + 23, &[0], field("wide_costs")),
+        // 1,024 targets.
+        (
+            &admit,
+            costs + 1 + 32,
+            &[0, 0, 4, 0],
+            field("noncanonical_wide_targets"),
+        ),
+        (&qos0, QOS0_MESSAGE + 1 - 9, &[0], field("ingress_order")),
+        (&will, will.len() - 37, &[2], field("wide_costs")),
+    ] {
+        let mut bytes = bytes.clone();
+        bytes[at..at + with.len()].copy_from_slice(with);
+        assert_eq!(WideReceipt::decode(&bytes, 3), Err(expected), "{at}");
+    }
+    // A Will has neither properties nor an expiry of its own.
+    let mut wrapped = will;
+    wrapped.splice(
+        6..7,
+        [[2].as_slice(), &[7; 32], &[0; 8], &[0, 0, 0, 1]].concat(),
+    );
+    assert_eq!(
+        WideReceipt::decode(&wrapped, 3),
+        Err(RecipeError::UnknownKind(28))
+    );
 }
