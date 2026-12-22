@@ -67,6 +67,9 @@ struct Shape {
     /// Filters of each session, the topic of the publications included.
     filters: usize,
     publications: u64,
+    /// The last publications, those a `log` store starts with in its log:
+    /// each is one write to the medium. The others are in its image.
+    logged: u64,
     payload_bytes: usize,
 }
 
@@ -78,6 +81,7 @@ const PAST_THE_EXCHANGE_SLOTS: Shape = Shape {
     idle: 0,
     filters: 1,
     publications: 993,
+    logged: 64,
     payload_bytes: 8,
 };
 /// A start collects the receipts of the runs before it 128 rows at a time,
@@ -88,6 +92,7 @@ const MANY_RECEIPTS: Shape = Shape {
     idle: 0,
     filters: 1,
     publications: 8,
+    logged: 8,
     payload_bytes: 8,
 };
 /// Every reference, every session (the producer is one), every subscription
@@ -98,6 +103,7 @@ const EVERY_ROW: Shape = Shape {
     idle: 4_095 - 64,
     filters: 4,
     publications: 1_024,
+    logged: 1_024,
     payload_bytes: 8,
 };
 /// The whole payload account, for one absent session.
@@ -107,6 +113,7 @@ const EVERY_PAYLOAD_BYTE: Shape = Shape {
     idle: 0,
     filters: 1,
     publications: 256,
+    logged: 256,
     payload_bytes: 1_048_576,
 };
 
@@ -226,10 +233,17 @@ fn subscribe(store: &mut impl DurableStore, shape: &Shape) -> Subscribed {
     }
 }
 
-/// Queues the publications of `shape` for the sessions it names.
-fn publish(store: &mut impl DurableStore, shape: &Shape, subscribed: &Subscribed) {
-    let epoch = open_epoch(store, 2);
-    for sequence in 1..=shape.publications {
+/// Queues `publications` of `shape`, admitted in `epoch`, for the sessions
+/// it names.
+fn publish(
+    store: &mut impl DurableStore,
+    shape: &Shape,
+    epoch: RunEpoch,
+    subscribed: &Subscribed,
+    publications: std::ops::RangeInclusive<u64>,
+) {
+    let last = *publications.end();
+    for sequence in publications {
         let payload = shape.payload(sequence);
         let command = admission(epoch, subscribed, sequence, &payload);
         match store.apply(&command).reply() {
@@ -240,7 +254,7 @@ fn publish(store: &mut impl DurableStore, shape: &Shape, subscribed: &Subscribed
     let accounts = store.snapshot().unwrap().accounts;
     assert_eq!(
         accounts.references.get(),
-        shape.queued as u64 * shape.publications,
+        shape.queued as u64 * last,
         "every delivery is queued"
     );
 }
@@ -398,15 +412,16 @@ fn starts_again(mode: &str, name: &str, shape: &Shape) {
     let mut image = VolatileHandle::open_or_create(&db, INCARNATION, STORED, None, false).unwrap();
     leave_receipts(&mut *image, shape.receipts);
     let subscribed = subscribe(&mut *image, shape);
-    if mode == "log" {
-        image.save_snapshot().unwrap();
-        drop(image);
+    let epoch = open_epoch(&mut *image, 2);
+    let logged = if mode == "log" { shape.logged } else { 0 };
+    let imaged = shape.publications - logged;
+    publish(&mut *image, shape, epoch, &subscribed, 1..=imaged);
+    image.save_snapshot().unwrap();
+    drop(image);
+    if logged > 0 {
         let mut log = LogStore::open_or_create(&db, INCARNATION, STORED, None, true).unwrap();
-        publish(&mut log, shape, &subscribed);
-    } else {
-        publish(&mut *image, shape, &subscribed);
-        image.save_snapshot().unwrap();
-        drop(image);
+        let rest = imaged + 1..=shape.publications;
+        publish(&mut log, shape, epoch, &subscribed, rest);
     }
     eprintln!("{mode} {name}: filled in {:?}", started.elapsed());
     for start in 0..2 {
