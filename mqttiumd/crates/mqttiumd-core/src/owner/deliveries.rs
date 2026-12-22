@@ -467,18 +467,19 @@ pub(super) struct Deliveries {
 }
 
 impl Deliveries {
-    pub(super) fn new(bound: NonZeroU32) -> Result<Self, AllocationFailed> {
+    pub(super) fn new(bound: NonZeroU32, max_sessions: usize) -> Result<Self, AllocationFailed> {
+        let limit = super::entries(bound);
         Ok(Self {
             rows: super::slab(bound)?,
-            by_id: ScopedSeqMap::new(),
-            by_op: ScopedSeqMap::new(),
-            by_deadline: SeqMap::new(),
-            by_frame: ScopedSeqMap::new(),
-            by_claim_op: ScopedSeqMap::new(),
-            by_claim_result_op: ScopedSeqMap::new(),
-            by_target_pi: FlatMap::new(),
-            by_session: FlatMap::new(),
-            by_window: FlatMap::new(),
+            by_id: ScopedSeqMap::with_limit(limit),
+            by_op: ScopedSeqMap::with_limit(limit),
+            by_deadline: SeqMap::with_limit(limit),
+            by_frame: ScopedSeqMap::with_limit(limit),
+            by_claim_op: ScopedSeqMap::with_limit(limit),
+            by_claim_result_op: ScopedSeqMap::with_limit(limit),
+            by_target_pi: FlatMap::with_limit(limit),
+            by_session: FlatMap::with_limit(max_sessions),
+            by_window: FlatMap::with_limit(max_sessions),
             control_candidates: BTreeSet::new(),
             expiring: BTreeSet::new(),
             pubrec_pending_count: 0,
@@ -1874,7 +1875,7 @@ mod tests {
     /// Moving another of its rows to a new identifier does not add one.
     #[test]
     fn a_new_identifier_counts_no_collision_it_does_not_make() {
-        let mut deliveries = Deliveries::new(NonZeroU32::new(8).unwrap()).unwrap();
+        let mut deliveries = Deliveries::new(NonZeroU32::new(8).unwrap(), 8).unwrap();
         for (index, packet_id) in [(0, 1), (1, 1), (2, 2)] {
             deliveries.push(claimed(index, packet_id)).unwrap();
         }

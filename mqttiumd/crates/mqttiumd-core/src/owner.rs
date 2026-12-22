@@ -1578,6 +1578,11 @@ fn ring<T>(bound: NonZeroU32) -> Result<BoundedQueue<T>, AllocationFailed> {
     BoundedQueue::with_capacity(usize::try_from(bound.get()).map_err(|_| AllocationFailed)?)
 }
 
+/// A bound of the configuration as a number of entries.
+fn entries(bound: NonZeroU32) -> usize {
+    usize::try_from(bound.get()).unwrap_or(usize::MAX)
+}
+
 fn capacity_of(bound: usize) -> u64 {
     u64::try_from(bound).unwrap_or(u64::MAX)
 }
@@ -1700,6 +1705,9 @@ impl Owner {
             let reason = OwnerRefusal::AllocationFailed;
             return Err(OwnerRefused { outbox, reason });
         };
+        let max_sessions = entries(config.max_sessions);
+        let max_exchanges = entries(config.max_exchanges);
+        let operations = (id.incarnation(), id.epoch(), id.owner());
         Ok(Self {
             id: id.owner(),
             incarnation: id.incarnation(),
@@ -1712,19 +1720,19 @@ impl Owner {
             limits: None,
             route_revision: None,
             routes,
-            route_index: routing::RouteIndex::new(config.filter_key),
+            route_index: routing::RouteIndex::new(config.filter_key, entries(config.max_routes)),
             route_by_key: BTreeMap::new(),
             sessions,
-            session_by_id: FlatMap::new(),
+            session_by_id: FlatMap::with_limit(max_sessions),
             session_by_client: BTreeMap::new(),
-            session_by_conn: FlatMap::new(),
+            session_by_conn: FlatMap::with_limit(max_sessions),
             slots,
-            slot_by_key: FlatMap::new(),
-            slot_by_op: ScopedSeqMap::with_scope((id.incarnation(), id.epoch(), id.owner())),
-            slot_by_deadline: SeqMap::new(),
-            slot_by_effect: ScopedSeqMap::with_scope((id.epoch(), id.owner())),
-            slots_by_session: FlatMap::new(),
-            slots_by_closing: FlatMap::new(),
+            slot_by_key: FlatMap::with_limit(max_exchanges),
+            slot_by_op: ScopedSeqMap::with_scope(operations, max_exchanges),
+            slot_by_deadline: SeqMap::with_limit(max_exchanges),
+            slot_by_effect: ScopedSeqMap::with_scope((id.epoch(), id.owner()), max_exchanges),
+            slots_by_session: FlatMap::with_limit(max_sessions),
+            slots_by_closing: FlatMap::with_limit(max_exchanges),
             work: alloc::boxed::Box::new(crate::work::Unobserved),
             held_answers: 0,
             unanswered_slots: 0,
@@ -1742,7 +1750,7 @@ impl Owner {
             leases,
             finished,
             finished_by_op: (config.retained_operations.get() > 256)
-                .then(|| ScopedSeqMap::with_scope((id.incarnation(), id.epoch(), id.owner()))),
+                .then(|| ScopedSeqMap::with_scope(operations, entries(config.retained_operations))),
             closed,
             closed_set: BTreeSet::new(),
             resolution_delay: config.resolution_delay,
@@ -1764,24 +1772,16 @@ impl Owner {
             lifecycle_enabled: false,
             inline_claim_enabled: false,
             delegated_deliveries: false,
-            delegated_inline_by_op: ScopedSeqMap::with_scope((
-                id.incarnation(),
-                id.epoch(),
-                id.owner(),
-            )),
-            delegated_inline_by_session: FlatMap::new(),
-            delegated_inline_unknown: FlatSet::new(),
-            scan_fences: FlatSet::new(),
+            delegated_inline_by_op: ScopedSeqMap::with_scope(operations, max_exchanges),
+            delegated_inline_by_session: FlatMap::with_limit(max_sessions),
+            delegated_inline_unknown: FlatSet::with_limit(max_exchanges),
+            scan_fences: FlatSet::with_limit(max_sessions),
             last_delegated_committed: None,
             last_delegated_rejected: None,
             last_delegated_qos0: None,
             last_finished_delivery: None,
-            non_inline_targets_by_op: ScopedSeqMap::with_scope((
-                id.incarnation(),
-                id.epoch(),
-                id.owner(),
-            )),
-            queue: queue_bound::QueueBound::default(),
+            non_inline_targets_by_op: ScopedSeqMap::with_scope(operations, max_exchanges),
+            queue: queue_bound::QueueBound::new(max_sessions, max_exchanges),
             message_now: None,
             release_continuation: None,
             release_continuations_started: false,

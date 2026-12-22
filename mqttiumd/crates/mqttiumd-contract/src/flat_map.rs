@@ -8,10 +8,13 @@
 //! - Uses backward-shift deletion instead of tombstones so high-churn steady-
 //!   state tables (in-flight slots, deliveries, frames, obligations) never
 //!   degrade or allocate after warm-up.
-//! - Its iteration order is that of the table, not of the keys: a reader
+//! - Divides a map that may pass 8,192 entries into segments, each a table
+//!   that doubles alone: no insertion moves a whole large map.
+//! - Its iteration order is that of the tables, not of the keys: a reader
 //!   whose output depends on order sorts what it reads, and a table that
 //!   needs range queries stays in `BTreeMap` / `ScopedMap`.
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
@@ -256,47 +259,35 @@ impl FlatKey for EffectId {
     }
 }
 
-/// Deterministic open-addressed hash map using linear probing and
-/// backward-shift deletion (zero tombstones, zero steady-state allocations).
+/// A place of a table.
+type Place<K, V> = Option<(K, V)>;
+
+/// The empty places a table grows into, or none when they were refused.
+fn room<K, V>(places: usize) -> Option<Vec<Place<K, V>>> {
+    let mut slots = Vec::new();
+    slots.try_reserve_exact(places).ok()?;
+    slots.resize_with(places, || None);
+    Some(slots)
+}
+
+/// One open-addressed table: linear probing and backward-shift deletion
+/// (zero tombstones, zero steady-state allocations). One place at least
+/// stays empty, where every lookup ends.
 #[derive(Clone, Debug)]
-pub struct FlatMap<K: FlatKey, V> {
-    slots: Vec<Option<(K, V)>>,
+struct Table<K: FlatKey, V> {
+    slots: Vec<Place<K, V>>,
     len: usize,
 }
 
-impl<K: FlatKey, V> Default for FlatMap<K, V> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<K: FlatKey, V> FlatMap<K, V> {
-    #[must_use]
-    pub const fn new() -> Self {
+impl<K: FlatKey, V> Table<K, V> {
+    const fn new() -> Self {
         Self {
             slots: Vec::new(),
             len: 0,
         }
     }
 
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// The places a walk (`iter`, `keys`, `values`) visits: the capacity
-    /// the table grew to, whatever it holds now.
-    #[must_use]
-    pub fn slots(&self) -> usize {
-        self.slots.len()
-    }
-
-    pub fn clear(&mut self) {
+    fn clear(&mut self) {
         if self.len != 0 {
             for slot in &mut self.slots {
                 *slot = None;
@@ -305,13 +296,23 @@ impl<K: FlatKey, V> FlatMap<K, V> {
         }
     }
 
+    /// Doubles the table, if `room` gives the places. Refused, the table
+    /// goes on as it is while an entry more leaves a place empty, and each
+    /// insertion asks again; only a full table cannot do without them.
     #[cold]
     #[inline(never)]
-    fn grow(&mut self, min_cap: usize) {
-        let new_cap = min_cap.max(MIN_CAPACITY).next_power_of_two();
+    fn grow(&mut self, room: impl FnOnce(usize) -> Option<Vec<Place<K, V>>>) {
+        let new_cap = (self.slots.len() * 2).max(MIN_CAPACITY);
+        let mut new_slots = match room(new_cap) {
+            Some(slots) => slots,
+            None if self.len + 1 < self.slots.len() => return,
+            None => {
+                let mut slots = Vec::with_capacity(new_cap);
+                slots.resize_with(new_cap, || None);
+                slots
+            }
+        };
         let mask = new_cap - 1;
-        let mut new_slots: Vec<Option<(K, V)>> = Vec::with_capacity(new_cap);
-        new_slots.resize_with(new_cap, || None);
         for (k, v) in self.slots.drain(..).flatten() {
             let mut idx = (k.flat_hash() as usize) & mask;
             while new_slots[idx].is_some() {
@@ -322,24 +323,23 @@ impl<K: FlatKey, V> FlatMap<K, V> {
         self.slots = new_slots;
     }
 
+    /// Makes room for one entry more: the table doubles when it would be
+    /// more than half full, `early` entries before that.
     #[inline]
-    fn ensure_capacity_for_insert(&mut self) {
-        let cap = self.slots.len();
-        if cap == 0 {
-            self.grow(MIN_CAPACITY);
-        } else if (self.len + 1) * 2 > cap {
-            self.grow(cap * 2);
+    fn ensure_room(&mut self, early: usize, room: impl FnOnce(usize) -> Option<Vec<Place<K, V>>>) {
+        if (self.len + 1 + early) * 2 > self.slots.len() {
+            self.grow(room);
         }
     }
 
     #[inline]
-    fn find_slot(&self, key: K) -> Option<usize> {
+    fn find_slot(&self, hash: u64, key: K) -> Option<usize> {
         let cap = self.slots.len();
         if cap == 0 || self.len == 0 {
             return None;
         }
         let mask = cap - 1;
-        let mut idx = (key.flat_hash() as usize) & mask;
+        let mut idx = (hash as usize) & mask;
         loop {
             match &self.slots[idx] {
                 Some((k, _)) if *k == key => return Some(idx),
@@ -349,15 +349,11 @@ impl<K: FlatKey, V> FlatMap<K, V> {
         }
     }
 
-    /// The places a lookup of `key` visits, the last one included: its own,
-    /// or the empty one that shows it is absent. None in a table that never
-    /// held anything.
-    #[must_use]
-    pub fn visited(&self, key: &K) -> usize {
+    fn visited(&self, hash: u64, key: &K) -> usize {
         let Some(mask) = self.slots.len().checked_sub(1) else {
             return 0;
         };
-        let home = (key.flat_hash() as usize) & mask;
+        let home = (hash as usize) & mask;
         let mut visited = 1;
         while matches!(&self.slots[(home + visited - 1) & mask], Some((k, _)) if k != key) {
             visited += 1;
@@ -366,30 +362,29 @@ impl<K: FlatKey, V> FlatMap<K, V> {
     }
 
     #[inline]
-    #[must_use]
-    pub fn contains_key(&self, key: &K) -> bool {
-        self.find_slot(*key).is_some()
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn get(&self, key: &K) -> Option<&V> {
-        let idx = self.find_slot(*key)?;
+    fn get(&self, hash: u64, key: K) -> Option<&V> {
+        let idx = self.find_slot(hash, key)?;
         self.slots[idx].as_ref().map(|(_, v)| v)
     }
 
     #[inline]
-    #[must_use]
-    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
-        let idx = self.find_slot(*key)?;
+    fn get_mut(&mut self, hash: u64, key: K) -> Option<&mut V> {
+        let idx = self.find_slot(hash, key)?;
         self.slots[idx].as_mut().map(|(_, v)| v)
     }
 
     #[inline]
-    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
-        self.ensure_capacity_for_insert();
+    fn insert(
+        &mut self,
+        hash: u64,
+        key: K,
+        value: V,
+        early: usize,
+        room: impl FnOnce(usize) -> Option<Vec<Place<K, V>>>,
+    ) -> Option<V> {
+        self.ensure_room(early, room);
         let mask = self.slots.len() - 1;
-        let mut idx = (key.flat_hash() as usize) & mask;
+        let mut idx = (hash as usize) & mask;
         loop {
             match &mut self.slots[idx] {
                 Some((k, v)) if *k == key => {
@@ -406,10 +401,17 @@ impl<K: FlatKey, V> FlatMap<K, V> {
     }
 
     #[inline]
-    pub fn get_or_insert_with(&mut self, key: K, f: impl FnOnce() -> V) -> &mut V {
-        self.ensure_capacity_for_insert();
+    fn get_or_insert_with(
+        &mut self,
+        hash: u64,
+        key: K,
+        f: impl FnOnce() -> V,
+        early: usize,
+        room: impl FnOnce(usize) -> Option<Vec<Place<K, V>>>,
+    ) -> &mut V {
+        self.ensure_room(early, room);
         let mask = self.slots.len() - 1;
-        let mut idx = (key.flat_hash() as usize) & mask;
+        let mut idx = (hash as usize) & mask;
         loop {
             match &self.slots[idx] {
                 Some((k, _)) if *k == key => break,
@@ -427,16 +429,9 @@ impl<K: FlatKey, V> FlatMap<K, V> {
         }
     }
 
-    pub fn get_or_insert_default(&mut self, key: K) -> &mut V
-    where
-        V: Default,
-    {
-        self.get_or_insert_with(key, V::default)
-    }
-
     #[inline]
-    pub fn remove(&mut self, key: &K) -> Option<V> {
-        let idx = self.find_slot(*key)?;
+    fn remove(&mut self, hash: u64, key: K) -> Option<V> {
+        let idx = self.find_slot(hash, key)?;
         let removed = self.slots[idx].take().map(|(_, v)| v);
         self.len -= 1;
         // At the load the map keeps, the next place is mostly empty and
@@ -465,8 +460,7 @@ impl<K: FlatKey, V> FlatMap<K, V> {
         }
     }
 
-    /// Keeps the entries `f` accepts. `f` sees every entry once.
-    pub fn retain(&mut self, mut f: impl FnMut(&K, &mut V) -> bool) {
+    fn retain(&mut self, f: &mut impl FnMut(&K, &mut V) -> bool) {
         if self.len == 0 {
             return;
         }
@@ -494,64 +488,360 @@ impl<K: FlatKey, V> FlatMap<K, V> {
             }
         }
     }
+}
+
+/// The entries one segment holds in a map at its limit, a few in a hundred
+/// more or less: no insertion moves more of them.
+const SEGMENT_ENTRIES: usize = 4_096;
+/// 256 segments at most: enough for a million entries.
+const MAX_SEGMENT_BITS: u32 = 8;
+
+/// The tables of a map that may pass 8,192 entries. Each doubles alone.
+#[derive(Clone, Debug)]
+struct Segments<K: FlatKey, V> {
+    /// `1 << bits` tables, made at the first insertion.
+    tables: Vec<Table<K, V>>,
+    /// Never 0.
+    bits: u32,
+    len: usize,
+}
+
+impl<K: FlatKey, V> Segments<K, V> {
+    /// The segment of a key by its hash. The hash alone spreads some keys
+    /// at a fixed distance from one another over a few segments only, and
+    /// its low bits already choose the place in the segment: one more
+    /// multiplication separates the two.
+    #[inline]
+    fn at(bits: u32, hash: u64) -> usize {
+        (hash.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - bits)) as usize
+    }
+
+    #[inline]
+    fn table(&self, hash: u64) -> Option<&Table<K, V>> {
+        self.tables.get(Self::at(self.bits, hash))
+    }
+
+    /// The table that takes a key, and how many entries before it is half
+    /// full it doubles: from none in the first segment to an eighth of its
+    /// places in the last one. Keys that fill the segments evenly, as those
+    /// of a counter do, then double them one after the other.
+    #[inline]
+    fn table_to_fill(
+        tables: &mut Vec<Table<K, V>>,
+        bits: u32,
+        hash: u64,
+    ) -> (&mut Table<K, V>, usize) {
+        if tables.is_empty() {
+            *tables = (0..1usize << bits).map(|_| Table::new()).collect();
+        }
+        let at = Self::at(bits, hash);
+        let table = &mut tables[at];
+        let early = (table.slots.len() * at) >> (bits + 3);
+        (table, early)
+    }
+
+    fn insert(
+        &mut self,
+        hash: u64,
+        key: K,
+        value: V,
+        room: impl FnOnce(usize) -> Option<Vec<Place<K, V>>>,
+    ) -> Option<V> {
+        let (table, early) = Self::table_to_fill(&mut self.tables, self.bits, hash);
+        let old = table.insert(hash, key, value, early, room);
+        self.len += usize::from(old.is_none());
+        old
+    }
+
+    fn get_or_insert_with(
+        &mut self,
+        hash: u64,
+        key: K,
+        f: impl FnOnce() -> V,
+        room: impl FnOnce(usize) -> Option<Vec<Place<K, V>>>,
+    ) -> &mut V {
+        let Self { tables, bits, len } = self;
+        let (table, early) = Self::table_to_fill(tables, *bits, hash);
+        let f = || {
+            *len += 1;
+            f()
+        };
+        table.get_or_insert_with(hash, key, f, early, room)
+    }
+
+    fn remove(&mut self, hash: u64, key: K) -> Option<V> {
+        let at = Self::at(self.bits, hash);
+        let removed = self.tables.get_mut(at)?.remove(hash, key);
+        self.len -= usize::from(removed.is_some());
+        removed
+    }
+}
+
+/// Deterministic open-addressed hash map (zero tombstones, zero
+/// steady-state allocations).
+///
+/// A map made for more than 8,192 entries (`with_limit`) is divided into
+/// segments, whose number is fixed then: an insertion moves the entries of
+/// one segment at most, never those of the whole map.
+#[derive(Clone, Debug)]
+pub struct FlatMap<K: FlatKey, V> {
+    parts: Parts<K, V>,
+}
+
+#[derive(Clone, Debug)]
+enum Parts<K: FlatKey, V> {
+    One(Table<K, V>),
+    Many(Box<Segments<K, V>>),
+}
+
+impl<K: FlatKey, V> Default for FlatMap<K, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K: FlatKey, V> FlatMap<K, V> {
+    /// A map of a few thousand entries at most, in one table.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            parts: Parts::One(Table::new()),
+        }
+    }
+
+    /// A map its user keeps at `limit` entries at most. It holds no place
+    /// before its first entry.
+    #[must_use]
+    pub fn with_limit(limit: usize) -> Self {
+        if limit <= 2 * SEGMENT_ENTRIES {
+            return Self::new();
+        }
+        let segments = limit.div_ceil(SEGMENT_ENTRIES).next_power_of_two();
+        Self::of_segments(segments.trailing_zeros().min(MAX_SEGMENT_BITS))
+    }
+
+    fn of_segments(bits: u32) -> Self {
+        Self {
+            parts: Parts::Many(Box::new(Segments {
+                tables: Vec::new(),
+                bits,
+                len: 0,
+            })),
+        }
+    }
+
+    /// An empty map for as many entries as this one.
+    fn emptied(&self) -> Self {
+        match &self.parts {
+            Parts::One(_) => Self::new(),
+            Parts::Many(parts) => Self::of_segments(parts.bits),
+        }
+    }
+
+    fn tables(&self) -> &[Table<K, V>] {
+        match &self.parts {
+            Parts::One(table) => core::slice::from_ref(table),
+            Parts::Many(parts) => &parts.tables,
+        }
+    }
+
+    fn tables_mut(&mut self) -> &mut [Table<K, V>] {
+        match &mut self.parts {
+            Parts::One(table) => core::slice::from_mut(table),
+            Parts::Many(parts) => &mut parts.tables,
+        }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match &self.parts {
+            Parts::One(table) => table.len,
+            Parts::Many(parts) => parts.len,
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The places a walk (`iter`, `keys`, `values`) visits: the capacity
+    /// the map grew to, whatever it holds now.
+    #[must_use]
+    pub fn slots(&self) -> usize {
+        self.tables().iter().map(|table| table.slots.len()).sum()
+    }
+
+    pub fn clear(&mut self) {
+        for table in self.tables_mut() {
+            table.clear();
+        }
+        if let Parts::Many(parts) = &mut self.parts {
+            parts.len = 0;
+        }
+    }
+
+    /// The places a lookup of `key` visits, the last one included: its own,
+    /// or the empty one that shows it is absent. None in a table that never
+    /// held anything.
+    #[must_use]
+    pub fn visited(&self, key: &K) -> usize {
+        let hash = key.flat_hash();
+        match &self.parts {
+            Parts::One(table) => table.visited(hash, key),
+            Parts::Many(parts) => parts
+                .table(hash)
+                .map_or(0, |table| table.visited(hash, key)),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn contains_key(&self, key: &K) -> bool {
+        self.get(key).is_some()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn get(&self, key: &K) -> Option<&V> {
+        let hash = key.flat_hash();
+        match &self.parts {
+            Parts::One(table) => table.get(hash, *key),
+            Parts::Many(parts) => parts.table(hash)?.get(hash, *key),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        let hash = key.flat_hash();
+        match &mut self.parts {
+            Parts::One(table) => table.get_mut(hash, *key),
+            Parts::Many(parts) => {
+                let at = Segments::<K, V>::at(parts.bits, hash);
+                parts.tables.get_mut(at)?.get_mut(hash, *key)
+            }
+        }
+    }
+
+    #[inline]
+    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
+        self.insert_in(key, value, room)
+    }
+
+    /// `insert`, the places of a table that grows given by `room`.
+    #[inline]
+    fn insert_in(
+        &mut self,
+        key: K,
+        value: V,
+        room: impl FnOnce(usize) -> Option<Vec<Place<K, V>>>,
+    ) -> Option<V> {
+        let hash = key.flat_hash();
+        match &mut self.parts {
+            Parts::One(table) => table.insert(hash, key, value, 0, room),
+            Parts::Many(parts) => parts.insert(hash, key, value, room),
+        }
+    }
+
+    #[inline]
+    pub fn get_or_insert_with(&mut self, key: K, f: impl FnOnce() -> V) -> &mut V {
+        self.get_or_insert_in(key, f, room)
+    }
+
+    /// `get_or_insert_with`, the places of a table that grows given by
+    /// `room`.
+    #[inline]
+    fn get_or_insert_in(
+        &mut self,
+        key: K,
+        f: impl FnOnce() -> V,
+        room: impl FnOnce(usize) -> Option<Vec<Place<K, V>>>,
+    ) -> &mut V {
+        let hash = key.flat_hash();
+        match &mut self.parts {
+            Parts::One(table) => table.get_or_insert_with(hash, key, f, 0, room),
+            Parts::Many(parts) => parts.get_or_insert_with(hash, key, f, room),
+        }
+    }
+
+    pub fn get_or_insert_default(&mut self, key: K) -> &mut V
+    where
+        V: Default,
+    {
+        self.get_or_insert_with(key, V::default)
+    }
+
+    #[inline]
+    pub fn remove(&mut self, key: &K) -> Option<V> {
+        let hash = key.flat_hash();
+        match &mut self.parts {
+            Parts::One(table) => table.remove(hash, *key),
+            Parts::Many(parts) => parts.remove(hash, *key),
+        }
+    }
+
+    /// Keeps the entries `f` accepts. `f` sees every entry once.
+    pub fn retain(&mut self, mut f: impl FnMut(&K, &mut V) -> bool) {
+        for table in self.tables_mut() {
+            table.retain(&mut f);
+        }
+        if let Parts::Many(parts) = &mut self.parts {
+            parts.len = parts.tables.iter().map(|table| table.len).sum();
+        }
+    }
 
     pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> + '_ {
-        self.slots
+        self.tables()
             .iter()
+            .flat_map(|table| &table.slots)
             .filter_map(|slot| slot.as_ref().map(|(k, v)| (k, v)))
     }
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (&K, &mut V)> + '_ {
-        self.slots
+        self.tables_mut()
             .iter_mut()
+            .flat_map(|table| &mut table.slots)
             .filter_map(|slot| slot.as_mut().map(|(k, v)| (&*k, v)))
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &K> + '_ {
-        self.slots
-            .iter()
-            .filter_map(|slot| slot.as_ref().map(|(k, _)| k))
+        self.iter().map(|(k, _)| k)
     }
 
     pub fn values(&self) -> impl Iterator<Item = &V> + '_ {
-        self.slots
-            .iter()
-            .filter_map(|slot| slot.as_ref().map(|(_, v)| v))
+        self.iter().map(|(_, v)| v)
     }
 
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> + '_ {
-        self.slots
-            .iter_mut()
-            .filter_map(|slot| slot.as_mut().map(|(_, v)| v))
+        self.iter_mut().map(|(_, v)| v)
     }
 
     pub fn into_entries(self) -> impl Iterator<Item = (K, V)> {
-        self.slots.into_iter().flatten()
+        let (one, many) = match self.parts {
+            Parts::One(table) => (Some(table), Vec::new()),
+            Parts::Many(parts) => (None, parts.tables),
+        };
+        one.into_iter()
+            .chain(many)
+            .flat_map(|table| table.slots)
+            .flatten()
     }
 }
 
 impl<K: FlatKey + Ord, V: PartialEq> PartialEq<BTreeMap<K, V>> for FlatMap<K, V> {
     fn eq(&self, other: &BTreeMap<K, V>) -> bool {
-        self.len == other.len() && self.iter().all(|(k, v)| other.get(k) == Some(v))
+        self.len() == other.len() && self.iter().all(|(k, v)| other.get(k) == Some(v))
     }
 }
 
 impl<K: FlatKey, V: PartialEq> PartialEq for FlatMap<K, V> {
     fn eq(&self, other: &Self) -> bool {
-        self.len == other.len && self.iter().all(|(k, v)| other.get(k) == Some(v))
+        self.len() == other.len() && self.iter().all(|(k, v)| other.get(k) == Some(v))
     }
 }
 
 impl<K: FlatKey, V: Eq> Eq for FlatMap<K, V> {}
-
-impl<K: FlatKey, V> IntoIterator for FlatMap<K, V> {
-    type Item = (K, V);
-    type IntoIter = core::iter::Flatten<alloc::vec::IntoIter<Option<(K, V)>>>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.slots.into_iter().flatten()
-    }
-}
 
 impl<K: FlatKey, V> core::ops::Index<&K> for FlatMap<K, V> {
     type Output = V;
@@ -587,6 +877,14 @@ impl<K: FlatKey> FlatSet<K> {
     pub const fn new() -> Self {
         Self {
             inner: FlatMap::new(),
+        }
+    }
+
+    /// A set its user keeps at `limit` keys at most (`FlatMap::with_limit`).
+    #[must_use]
+    pub fn with_limit(limit: usize) -> Self {
+        Self {
+            inner: FlatMap::with_limit(limit),
         }
     }
 
@@ -671,6 +969,17 @@ where
         }
     }
 
+    /// A map its user keeps at `limit` entries at most
+    /// (`FlatMap::with_limit`).
+    #[must_use]
+    pub fn with_limit(limit: usize) -> Self {
+        Self {
+            hot_scope: None,
+            hot: FlatMap::with_limit(limit),
+            cold: BTreeMap::new(),
+        }
+    }
+
     #[must_use]
     pub const fn with_scope(scope: K::Scope) -> Self {
         Self {
@@ -739,7 +1048,8 @@ where
     /// comes here.
     fn activate(&mut self, scope: K::Scope) {
         if let Some(earlier) = self.hot_scope.replace(scope) {
-            for (local, value) in core::mem::take(&mut self.hot).into_entries() {
+            let emptied = self.hot.emptied();
+            for (local, value) in core::mem::replace(&mut self.hot, emptied).into_entries() {
                 self.cold.insert(K::from_parts(earlier, local), value);
             }
         }
@@ -831,6 +1141,26 @@ impl<K: SeqKey, V> SeqMap<K, V> {
         }
     }
 
+    /// A map its user keeps at `limit` entries at most, which the overflow
+    /// may all have to hold (`FlatMap::with_limit`).
+    #[must_use]
+    pub fn with_limit(limit: usize) -> Self {
+        Self {
+            ring: Vec::new(),
+            ring_len: 0,
+            overflow: FlatMap::with_limit(limit),
+        }
+    }
+
+    /// An empty map for as many entries as this one.
+    fn emptied(&self) -> Self {
+        Self {
+            ring: Vec::new(),
+            ring_len: 0,
+            overflow: self.overflow.emptied(),
+        }
+    }
+
     #[must_use]
     pub fn len(&self) -> usize {
         self.ring_len + self.overflow.len()
@@ -860,7 +1190,7 @@ impl<K: SeqKey, V> SeqMap<K, V> {
         let mask = cap - 1;
         let mut new_ring: Vec<Option<(K, V)>> = Vec::with_capacity(cap);
         new_ring.resize_with(cap, || None);
-        let mut new_overflow = FlatMap::new();
+        let mut new_overflow = self.overflow.emptied();
         let mut new_ring_len = 0usize;
         for (k, v) in self.ring.drain(..).flatten() {
             let idx = (k.seq_u64() as usize) & mask;
@@ -1149,12 +1479,23 @@ where
         }
     }
 
+    /// A map its user keeps at `limit` entries at most
+    /// (`SeqMap::with_limit`).
     #[must_use]
-    pub const fn with_scope(scope: K::Scope) -> Self {
+    pub fn with_limit(limit: usize) -> Self {
+        Self {
+            hot_scope: None,
+            hot: SeqMap::with_limit(limit),
+            cold: BTreeMap::new(),
+        }
+    }
+
+    /// `with_limit`, for a map whose keys are those of `scope` first.
+    #[must_use]
+    pub fn with_scope(scope: K::Scope, limit: usize) -> Self {
         Self {
             hot_scope: Some(scope),
-            hot: SeqMap::new(),
-            cold: BTreeMap::new(),
+            ..Self::with_limit(limit)
         }
     }
 
@@ -1256,7 +1597,8 @@ where
     #[inline(never)]
     fn activate(&mut self, scope: K::Scope) {
         if let Some(earlier) = self.hot_scope.replace(scope) {
-            for (local, value) in core::mem::take(&mut self.hot).into_entries() {
+            let emptied = self.hot.emptied();
+            for (local, value) in core::mem::replace(&mut self.hot, emptied).into_entries() {
                 self.cold.insert(K::from_parts(earlier, local), value);
             }
         }
@@ -1429,6 +1771,150 @@ mod tests {
         flat.clear();
         assert!(flat.is_empty());
         assert_eq!(flat.get(&0), None);
+    }
+
+    /// Operations at random on maps of 1, 4, 32 and 256 segments, in
+    /// stretches where every doubling is refused and stretches where none
+    /// is: every answer is that of an ordered map.
+    #[test]
+    fn segments_match_an_ordered_map_whatever_doubling_is_refused() {
+        for (limit, segments) in [(8_192, 1), (16_384, 4), (100_000, 32), (1_000_000, 256)] {
+            let mut map: FlatMap<u64, u64> = FlatMap::with_limit(limit);
+            let mut oracle: BTreeMap<u64, u64> = BTreeMap::new();
+            let mut rng: u64 = 0x5e9_3e47 ^ limit as u64;
+            let mut next = || {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                rng >> 20
+            };
+            assert_eq!(map.slots(), 0);
+            let (mut refused, mut fullest) = (0, 0);
+            for step in 0..60_000u64 {
+                // A counter's latest keys, and keys from anywhere.
+                let key = match next() % 3 {
+                    0 => next() % 40_000,
+                    _ => 1 << 40 | step.saturating_sub(next() % 20_000),
+                };
+                let refuses = step / 3_000 % 2 == 1;
+                let grant = |places| if refuses { None } else { room(places) };
+                let mut asked = false;
+                match next() % 8 {
+                    0..=3 => {
+                        let ask = |places| {
+                            asked = true;
+                            grant(places)
+                        };
+                        assert_eq!(map.insert_in(key, step, ask), oracle.insert(key, step));
+                    }
+                    4 => {
+                        let ask = |places| {
+                            asked = true;
+                            grant(places)
+                        };
+                        let value = map.get_or_insert_in(key, || step, ask);
+                        assert_eq!(value, oracle.entry(key).or_insert(step));
+                        *value += 1;
+                        *oracle.get_mut(&key).unwrap() += 1;
+                    }
+                    5 => assert_eq!(map.remove(&key), oracle.remove(&key)),
+                    6 => assert_eq!(map.get_mut(&key), oracle.get_mut(&key)),
+                    _ => assert_eq!(map.contains_key(&key), oracle.contains_key(&key)),
+                }
+                assert_eq!(map.len(), oracle.len());
+                refused += usize::from(asked && refuses);
+                if step % 1_000 == 0 {
+                    for table in map.tables().iter().filter(|table| table.len > 0) {
+                        fullest = fullest.max(100 * table.len / table.slots.len());
+                    }
+                    assert!(map == oracle);
+                }
+                if step % 20_000 == 19_999 {
+                    map.retain(|k, v| (k + *v) % 3 == 0);
+                    oracle.retain(|k, v| (k + *v) % 3 == 0);
+                    assert!(map == oracle);
+                }
+            }
+            assert_eq!(map.tables().len(), segments);
+            // A refused table went on past its load limit.
+            assert!(refused > 0 && fullest > 60, "{refused} {fullest}");
+            let mut entries: Vec<(u64, u64)> = map.clone().into_entries().collect();
+            entries.sort_unstable();
+            assert_eq!(entries, oracle.into_iter().collect::<Vec<_>>());
+            map.clear();
+            assert!(map.is_empty() && map.iter().next().is_none());
+        }
+    }
+
+    /// The entries the insertion of `key` moved: those its table held when
+    /// it doubled.
+    fn moved_by(map: &mut FlatMap<u64, u64>, key: u64) -> usize {
+        let mut doubled = false;
+        map.insert_in(key, key, |places| {
+            doubled = true;
+            room(places)
+        });
+        let table = match &map.parts {
+            Parts::One(table) => table,
+            Parts::Many(parts) => parts.table(key.flat_hash()).unwrap(),
+        };
+        if doubled { table.len - 1 } else { 0 }
+    }
+
+    /// Up to a million entries, no insertion moves more than 4,096 of them,
+    /// nor any 1,000 successive ones more than 20,480: for the keys of a
+    /// counter, and for keys at a distance that the high bits of the hash
+    /// alone gather in a few segments.
+    #[test]
+    fn no_insertion_moves_a_large_map() {
+        for (limit, distance) in [
+            (8_192, 1),
+            (16_384, 1),
+            (65_536, 832_040),
+            (100_000, 2_178_309),
+            (1_000_000, 1),
+            (1_000_000, 256),
+        ] {
+            let mut map = FlatMap::with_limit(limit);
+            let mut last = [0; 1_000];
+            let (mut longest, mut burst, mut longest_burst) = (0, 0, 0);
+            for i in 0..limit {
+                let moved = moved_by(&mut map, i as u64 * distance);
+                burst += moved;
+                burst -= core::mem::replace(&mut last[i % 1_000], moved);
+                longest = longest.max(moved);
+                longest_burst = longest_burst.max(burst);
+            }
+            assert_eq!(map.len(), limit);
+            assert!(longest <= SEGMENT_ENTRIES, "{longest}");
+            assert!(longest_burst <= 5 * SEGMENT_ENTRIES, "{longest_burst}");
+        }
+    }
+
+    /// A map keeps its number of segments when its ring grows and when the
+    /// keys of a later run empty it.
+    #[test]
+    fn a_ring_or_a_run_that_changes_keeps_the_segments() {
+        let segments = |map: &ScopedSeqMap<OperationId, u64>| match &map.hot.overflow.parts {
+            Parts::One(_) => 1,
+            Parts::Many(parts) => 1 << parts.bits,
+        };
+        let mut map: ScopedSeqMap<OperationId, u64> = ScopedSeqMap::with_limit(100_000);
+        let mut flat: ScopedFlatMap<OperationId, u64> = ScopedFlatMap::with_limit(100_000);
+        assert_eq!(segments(&map), 32);
+        for sequence in 0..100 {
+            map.insert(operation(1, 0, sequence * 64), sequence);
+            flat.insert(operation(1, 0, sequence * 64), sequence);
+        }
+        assert!(map.hot.ring.len() > SEQ_RING_MIN);
+        assert_eq!(segments(&map), 32);
+        for sequence in 0..100 {
+            map.insert(operation(2, 0, sequence), sequence);
+            flat.insert(operation(2, 0, sequence), sequence);
+        }
+        assert_eq!((map.len(), flat.len()), (200, 200));
+        assert_eq!(segments(&map), 32);
+        assert_eq!(flat.hot.tables().len(), 32);
     }
 
     #[test]

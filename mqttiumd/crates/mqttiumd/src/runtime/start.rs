@@ -3143,7 +3143,10 @@ pub(super) fn runtime_on_boot<'a>(
         control_inputs: Lane::default(),
         closing_inputs: Lane::default(),
         terminal_inputs: Lane::default(),
-        terminal_effects: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
+        terminal_effects: ScopedSeqMap::with_scope(
+            (epoch, LogicalOwnerId::new(0)),
+            super::OWNER_DELIVERY_ROWS,
+        ),
         deferred_inputs: VecDeque::new(),
         parked_pages: Vec::new(),
         parked_room: (0, 0),
@@ -3196,8 +3199,11 @@ pub(super) fn runtime_on_boot<'a>(
         #[cfg(feature = "model-trace")]
         takeover_trace: None,
         timers: super::timers::Timers::default(),
-        inflight: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
-        inflight_route_ops: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
+        inflight: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0)), super::WRITER_INPUTS),
+        inflight_route_ops: ScopedSeqMap::with_scope(
+            (epoch, LogicalOwnerId::new(0)),
+            super::WRITER_INPUTS,
+        ),
         lifecycle_inflight: BTreeMap::new(),
         reply_pools: crate::writer::permits::ReplyPools::new(),
         answer_permits: Vec::new(),
@@ -3214,8 +3220,11 @@ pub(super) fn runtime_on_boot<'a>(
         batch_session_changes: Vec::new(),
         session_cardinality_dirty: false,
         last_session_cardinality: None,
-        work_reads: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
-        page_permits: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
+        work_reads: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0)), super::WRITER_INPUTS),
+        page_permits: ScopedSeqMap::with_scope(
+            (epoch, LogicalOwnerId::new(0)),
+            super::WRITER_INPUTS,
+        ),
         page_waiters: VecDeque::new(),
         page_waiting: FlatSet::new(),
         pending_work: VecDeque::new(),
@@ -3250,7 +3259,10 @@ pub(super) fn runtime_on_boot<'a>(
         #[cfg(feature = "test-hooks")]
         deferred_ack_used: false,
         retained_output: Default::default(),
-        frames: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
+        frames: ScopedSeqMap::with_scope(
+            (epoch, LogicalOwnerId::new(0)),
+            super::OWNER_DELIVERY_ROWS,
+        ),
         outgoing_bindings: FlatMap::new(),
         puback_observation: 0,
         #[cfg(feature = "test-hooks")]

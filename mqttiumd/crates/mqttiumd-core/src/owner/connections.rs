@@ -126,14 +126,15 @@ pub(super) struct Connections {
 
 impl Connections {
     pub(super) fn new(bound: NonZeroU32) -> Result<Self, AllocationFailed> {
+        let limit = super::entries(bound);
         Ok(Self {
             rows: super::table(bound)?,
-            by_generation: FlatMap::new(),
-            by_loading_effect: ScopedSeqMap::new(),
-            after_by_gen: FlatMap::new(),
-            known_through_by_gen: FlatMap::new(),
-            loading_by_gen: FlatMap::new(),
-            dirty_by_gen: FlatMap::new(),
+            by_generation: FlatMap::with_limit(limit),
+            by_loading_effect: ScopedSeqMap::with_limit(limit),
+            after_by_gen: FlatMap::with_limit(limit),
+            known_through_by_gen: FlatMap::with_limit(limit),
+            loading_by_gen: FlatMap::with_limit(limit),
+            dirty_by_gen: FlatMap::with_limit(limit),
         })
     }
 

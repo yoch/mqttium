@@ -28,7 +28,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 /// The owner's state of the bound.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct QueueBound {
     /// `max_queued_messages`; 0: no bound.
     limit: u32,
@@ -40,6 +40,18 @@ pub(super) struct QueueBound {
     dropped: FlatMap<SessionId, u64>,
     /// A shard's completions not yet taken by its runtime, per session.
     completed: FlatMap<SessionId, u32>,
+}
+
+impl QueueBound {
+    pub(super) fn new(max_sessions: usize, max_exchanges: usize) -> Self {
+        Self {
+            limit: 0,
+            reports: false,
+            reserved: FlatMap::with_limit(max_exchanges),
+            dropped: FlatMap::with_limit(max_sessions),
+            completed: FlatMap::with_limit(max_sessions),
+        }
+    }
 }
 
 /// What choosing the receivers of one publication did to the bound: the

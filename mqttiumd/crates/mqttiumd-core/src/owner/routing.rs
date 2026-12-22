@@ -337,9 +337,9 @@ fn has_wildcard(filter: &[u8]) -> bool {
 }
 
 impl RouteIndex {
-    pub(super) fn new(key: FilterKey) -> Self {
+    pub(super) fn new(key: FilterKey, max_routes: usize) -> Self {
         Self {
-            exact: FlatMap::new(),
+            exact: FlatMap::with_limit(max_routes),
             key,
             wildcard: TrieNode::default(),
             wildcard_count: 0,
@@ -1093,7 +1093,7 @@ mod tests {
 
     impl Default for RouteIndex {
         fn default() -> Self {
-            Self::new(FilterKey::new([7; 16]))
+            Self::new(FilterKey::new([7; 16]), 0)
         }
     }
 
@@ -1109,7 +1109,7 @@ mod tests {
         pub(in crate::owner) fn empty(&self) -> Self {
             Self {
                 access: Access::new(self.access.0.clone()),
-                ..Self::new(self.key)
+                ..Self::new(self.key, 0)
             }
         }
 
@@ -1229,7 +1229,7 @@ mod tests {
     fn visited(key: FilterKey, routes: &[Route]) -> [usize; 3] {
         let topics: Vec<SharedBytes> = (0..1_000).map(|n| numbered("sensor/", n)).collect();
         [32, 128, 512].map(|filters| {
-            let mut index = RouteIndex::new(key);
+            let mut index = RouteIndex::new(key, filters);
             index.rebuild(&routes[..filters]);
             let all: usize = topics
                 .iter()
