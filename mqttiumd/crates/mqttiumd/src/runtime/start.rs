@@ -1314,7 +1314,7 @@ fn journal_stopped(events: &Events) -> Result<(), Failure> {
     let mut details = serde_json::Map::new();
     details.insert("writer_released".into(), true.into());
     details.insert("accepted_commands_certainly_rejected".into(), false.into());
-    let stopped = events.emit_stopped(&details).map_err(event_failure);
+    let stopped = events.emit_stopped(details).map_err(event_failure);
     if let Err(failure) = &stopped {
         let _ = events.emit("startup_or_runtime_refused", failure.fields());
     }
