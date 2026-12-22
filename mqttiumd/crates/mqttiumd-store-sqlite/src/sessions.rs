@@ -492,7 +492,7 @@ pub(super) fn stage_owned(
             if matches!(expiry, SessionExpiry::After(_)) && clock(conn)?.is_none() {
                 return refused(failed);
             }
-            if will::has_client(conn, meta, client_id.as_slice())? {
+            if will::has_client(conn, client_id.as_slice())? {
                 return refused(failed);
             }
             if current

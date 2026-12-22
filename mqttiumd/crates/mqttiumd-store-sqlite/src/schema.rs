@@ -77,6 +77,10 @@ CREATE TABLE wills (
     payload BLOB NOT NULL
 ) STRICT, WITHOUT ROWID;
 
+CREATE INDEX wills_by_client ON wills (client_id);
+CREATE INDEX wills_by_session ON wills (session);
+CREATE INDEX wills_pending ON wills (id) WHERE state = 2;
+
 CREATE TABLE session_clock (
     one INTEGER PRIMARY KEY CHECK (one = 1),
     domain BLOB NOT NULL CHECK (length(domain) = 32),

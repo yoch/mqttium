@@ -535,6 +535,7 @@ fn check_inventory_bound(state: &DurableState) -> Result<(), ReadError> {
         receipt_origins: state.receipt_frontiers.len(),
         claims: state.outbound.len(),
         retained: state.retained.len(),
+        wills: state.wills.len(),
     };
     if !held.within_format() {
         return Err(ReadError::LimitExceeded);

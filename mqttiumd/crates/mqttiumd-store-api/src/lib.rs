@@ -66,6 +66,8 @@ pub struct InventoryRows {
     pub claims: usize,
     /// Retained values, no facts either.
     pub retained: usize,
+    /// Wills, read on their own (`DurableStore::read_wills`).
+    pub wills: usize,
 }
 
 impl InventoryRows {
@@ -86,6 +88,8 @@ impl InventoryRows {
         receipt_origins: mqttiumd_contract::receipts::MAX_RECEIPT_ORIGINS,
         claims: STORED_ROWS,
         retained: mqttiumd_contract::retained::MAX_RETAINED_TOPICS,
+        // A client has one at most.
+        wills: 1_000_000,
     };
 
     /// Whether the format of a store allows these rows.
@@ -101,6 +105,7 @@ impl InventoryRows {
             && self.receipt_origins <= most.receipt_origins
             && self.claims <= most.claims
             && self.retained <= most.retained
+            && self.wills <= most.wills
     }
 
     /// The facts of an inventory of these rows, the fixed ones included.

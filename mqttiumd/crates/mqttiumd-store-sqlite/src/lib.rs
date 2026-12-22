@@ -4582,6 +4582,7 @@ fn check_row_counts(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
     count_within(conn, "outbound", bounds.claims)?;
     count_within(conn, "obligations", bounds.obligations)?;
     count_within(conn, "retained", bounds.retained)?;
+    count_within(conn, "wills", bounds.wills)?;
     count_within(conn, "replay_streams", bounds.replay_streams)?;
     let receipts = count_within(conn, "operations", bounds.receipts)?;
     count_within(conn, "fences", bounds.receipts - receipts)?;
@@ -5048,8 +5049,7 @@ impl SqliteStore {
 
     /// Bounded attachment barrier, independent of mutable ClientID caches.
     pub fn has_will_for_client(&self, client: &[u8]) -> Result<bool, ReadError> {
-        let meta = read_meta(&self.conn).map_err(|e| e.read_error())?;
-        will::has_client(&self.conn, &meta, client).map_err(|e| e.read_error())
+        will::has_client(&self.conn, client).map_err(|e| e.read_error())
     }
 }
 

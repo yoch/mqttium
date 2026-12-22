@@ -1,12 +1,9 @@
 //! Same bounded intent authority as SQLite; no source-session lifetime dependency.
 use super::*;
-use mqttiumd_contract::will::{MAX_WILL_INTENTS, WillIntent, WillPublication, WillState};
+use mqttiumd_contract::will::{WillIntent, WillPublication, WillState};
 
 pub(super) fn validate(state: &DurableState) -> Result<(), ReadError> {
     receipt_capacity(state, &[])?;
-    if state.wills.len() > MAX_WILL_INTENTS {
-        return Err(ReadError::LimitExceeded);
-    }
     for (id, intent) in &state.wills {
         if intent.client_id.len() > mqttiumd_contract::session::MAX_SESSION_CLIENT_BYTES
             || intent.spec.topic.len() > mqttiumd_contract::will::MAX_WILL_TOPIC_BYTES
@@ -49,7 +46,7 @@ pub(super) fn page(
     budget: ReadBudget,
 ) -> Result<WillPage, ReadError> {
     validate(state)?;
-    if limit == 0 || limit > MAX_WILL_INTENTS || limit > budget.max_rows {
+    if limit == 0 || limit > budget.max_rows {
         return Err(ReadError::LimitExceeded);
     }
     let mut items = BoundedVec::with_capacity(limit).map_err(|_| ReadError::AllocationFailed)?;

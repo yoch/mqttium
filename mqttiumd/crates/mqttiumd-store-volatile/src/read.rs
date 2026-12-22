@@ -18,7 +18,7 @@ use mqttiumd_contract::receipts::{MAX_RECEIPT_ORIGINS, ReceiptClosure, ReceiptOr
 use mqttiumd_contract::retained::MAX_RETAINED_TOPICS;
 use mqttiumd_contract::session::SessionExpiry;
 use mqttiumd_contract::will::{
-    MAX_WILL_INTENTS, MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillIntent, WillState,
+    MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillIntent, WillState,
 };
 use mqttiumd_store_api::{
     Decision, DurableState, InboundRecord, InventoryRows, MAX_CLIENT_ID_BYTES,
@@ -135,9 +135,6 @@ pub(crate) fn check_delivery_metadata(
 
 pub(crate) fn validate_wills(store: &VolatileStore) -> Result<(), ReadError> {
     store.open_receipts.within()?;
-    if store.wills.len() > MAX_WILL_INTENTS {
-        return Err(ReadError::LimitExceeded);
-    }
     for (id, intent) in &store.wills {
         if intent.client_id.len() > mqttiumd_contract::session::MAX_SESSION_CLIENT_BYTES
             || intent.spec.topic.len() > MAX_WILL_TOPIC_BYTES
@@ -290,6 +287,7 @@ pub(crate) fn check_inventory_bound(store: &VolatileStore) -> Result<(), ReadErr
         receipt_origins: store.receipt_frontiers.len(),
         claims: store.outbound.len().saturating_add(inline),
         retained: store.retained.len(),
+        wills: store.wills.len(),
     };
     if !held.within_format() {
         return Err(ReadError::LimitExceeded);
@@ -442,7 +440,7 @@ pub(crate) fn will_page(
     if !store.validated {
         validate_wills(store)?;
     }
-    if limit == 0 || limit > MAX_WILL_INTENTS || limit > budget.max_rows {
+    if limit == 0 || limit > budget.max_rows {
         return Err(ReadError::LimitExceeded);
     }
     let mut items = BoundedVec::with_capacity(limit).map_err(|_| ReadError::AllocationFailed)?;
