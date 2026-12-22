@@ -2532,6 +2532,131 @@ mod tests {
         assert_eq!(admitted_targets(&drain(&mut wide)), 1);
     }
 
+    /// The sessions whose ClientID ends with an even digit read every topic,
+    /// the others none; counts the calls and covers the filters it is told.
+    struct EvenClients {
+        covered: fn(&[u8]) -> bool,
+        reads: AtomicUsize,
+    }
+    impl EvenClients {
+        fn reads(client: &[u8]) -> bool {
+            client.last().is_some_and(|digit| digit % 2 == 0)
+        }
+    }
+    impl AccessCheck for EvenClients {
+        fn can_read(&self, _: Option<&[u8]>, client: &[u8], _: &[u8]) -> bool {
+            self.reads.fetch_add(1, Relaxed);
+            Self::reads(client)
+        }
+        fn can_write(&self, _: Option<&[u8]>, _: &[u8], _: &[u8]) -> bool {
+            true
+        }
+        fn covers(&self, _: Option<&[u8]>, client: &[u8], filter: &[u8]) -> bool {
+            Self::reads(client) && (self.covered)(filter)
+        }
+    }
+
+    /// The policy is asked once for each session that has a matched filter
+    /// not fully covered, however many of its filters match: as many as a
+    /// broker holds, of one session or shared among more than the selection
+    /// keeps in place, some of the filters covered or none. What is selected
+    /// is what the linear selector gives for the routes of the sessions that
+    /// may read: the same receivers, at the same QoS, retain flag included.
+    #[test]
+    fn a_session_is_asked_about_once_whatever_the_filters_that_match() {
+        const LEVELS: usize = 14;
+        let topic = b"a/a/a/a/a/a/a/a/a/a/a/a/a/a/x";
+        // Every choice of `a` or `+` at each level, then `#`.
+        let filters: Vec<Vec<u8>> = (0..crate::contract::pubsub::MAX_SUBSCRIPTIONS)
+            .map(|mask| {
+                let mut filter = Vec::new();
+                for level in 0..LEVELS {
+                    filter.push(if mask & (1 << level) == 0 { b'a' } else { b'+' });
+                    filter.push(b'/');
+                }
+                filter.push(b'#');
+                filter
+            })
+            .collect();
+        let nothing: fn(&[u8]) -> bool = |_| false;
+        // Half of the filters of each session below.
+        let some: fn(&[u8]) -> bool = |filter| filter[8] == b'a';
+        // The first session of the routes, how many hold them, the filters
+        // covered for those that may read, and the calls expected.
+        for (first, holders, covered, asked) in [
+            (2, 1, nothing, 1),
+            (3, 1, nothing, 1),
+            (2, 40, nothing, 40),
+            (2, 1, some, 1),
+            (2, 40, some, 40),
+        ] {
+            let sessions: Vec<Session> = (1..first + holders).map(session).collect();
+            let policy = alloc::sync::Arc::new(EvenClients {
+                covered,
+                reads: AtomicUsize::new(0),
+            });
+            let routes: Vec<Route> = filters
+                .iter()
+                .enumerate()
+                .map(|(n, filter)| {
+                    let target = first + n as u64 % holders;
+                    let client = &sessions[target as usize - 1].client_id;
+                    let mut route = route(filter, target, Qos::AtMostOnce, false);
+                    // Few routes ask for the highest QoS and for the retain
+                    // flag, and not the first of their session.
+                    if n / holders as usize % 97 == 50 {
+                        route.max_qos = Qos::ExactlyOnce;
+                        route.options = SubscriptionOptions::from_bits(8).unwrap();
+                    }
+                    route.fully_covered = policy.covers(None, client.as_slice(), filter);
+                    route
+                })
+                .collect();
+            let mut index = RouteIndex {
+                access: Access::new(policy.clone()),
+                ..RouteIndex::default()
+            };
+            index.rebuild(&routes);
+            let mut session_by_id = FlatMap::new();
+            for (position, session) in sessions.iter().enumerate() {
+                session_by_id.insert(session.id, position);
+            }
+            let source = SessionId::new(1);
+            let qos = Qos::ExactlyOnce;
+            let selected = index
+                .select(
+                    &routes,
+                    &sessions,
+                    &session_by_id,
+                    source,
+                    topic,
+                    qos,
+                    1_024,
+                )
+                .unwrap();
+            let case = (first, holders, asked);
+            assert_eq!(policy.reads.load(Relaxed), asked, "{case:?}");
+            let readable: Vec<Route> = routes
+                .iter()
+                .filter(|route| route.target.get() % 2 == 0)
+                .cloned()
+                .collect();
+            let expected =
+                reference::select(&readable, &sessions, source, topic, qos, 1_024).unwrap();
+            assert_eq!(
+                selected.iter().collect::<Vec<_>>(),
+                expected.iter().collect::<Vec<_>>(),
+                "{case:?}"
+            );
+            assert!(
+                selected
+                    .iter()
+                    .all(|target| target.qos == Qos::ExactlyOnce && target.rap),
+                "{case:?}"
+            );
+        }
+    }
+
     #[test]
     fn publish_without_write_answered_not_routed_not_closed() {
         let routes = [route(b"#", 2, Qos::AtLeastOnce, false)];
