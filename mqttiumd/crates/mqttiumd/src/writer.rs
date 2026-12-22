@@ -911,9 +911,8 @@ pub enum ControlResponse {
     },
     /// The store refused the page for now (`ReadError::Unavailable`): a
     /// `log` store at the cap of its second segment while its checkpoint
-    /// image is written, or a durable store whose medium refused the page
-    /// before its commit. Nothing was written; the same page is sent again
-    /// later.
+    /// image is written, or a medium that refused the page. Nothing of it is
+    /// left; the same page is sent again later.
     MessageExpiryDeferred {
         now: MessageTime,
         after: Option<mqttiumd_contract::ids::PublicationId>,

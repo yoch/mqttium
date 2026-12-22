@@ -1047,21 +1047,25 @@ being written, or is retried after a failure, the broker's own maintenance
 writes (the session-clock checkpoint, a message-expiry page) are not
 failed: they are sent again every 100 ms until the image is written. A
 clock checkpoint deferred long enough is reported late
-(`session_clock_degraded`), as any late one. A promotion that failed, a
-directory sync owed or a stall is not waited for: such a refusal stops
-the broker with its error.
+(`session_clock_degraded`), as any late one. They are sent again in the
+same way when their record could not be appended, on a full disk for
+instance, and was cut off the log again. When that cut fails too, the
+record may still be in the file: the broker stops with its error. A
+promotion that failed, a directory sync owed or a stall is not waited for
+either.
 
 The purge of a policy reload (the queued messages the new access rules
 revoke) waits in the same way, in every storage mode: a page the store
 refuses with nothing written is sent again every 50 ms until it is
-accepted. That is a refusal at the cap here; in `--storage-mode durable`,
-a transaction that cannot begin, a statement the medium refuses, or a
-commit that finds no room. The new rules stay in force meanwhile: no
-revoked message is sent, and a CONNECT the reload holds stays held up to
-its deadline. `policy_reload_deferred` is recorded once per stall, not at
-each attempt, and `policy_reload_completed` once the purge has ended by
-itself. A commit whose outcome is not known, or stored rows that do not
-decode, still stop the broker: such a page is never sent again.
+accepted. That is one of the two refusals above here; in `--storage-mode
+durable`, a transaction that cannot begin, a statement the medium
+refuses, or a commit that finds no room. The new rules stay in force
+meanwhile: no revoked message is sent, and a CONNECT the reload holds
+stays held up to its deadline. `policy_reload_deferred` is recorded once
+per stall, not at each attempt, and `policy_reload_completed` once the
+purge has ended by itself. A commit whose outcome is not known, or
+stored rows that do not decode, still stop the broker: such a page is
+never sent again.
 
 In `--storage-mode durable` a message-expiry page refused in one of those
 three ways is sent again every 100 ms, without a record of its own. So is

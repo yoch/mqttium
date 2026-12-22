@@ -2867,10 +2867,16 @@ impl LogStore {
 
     /// Appends the prepared frame to `.mlog` and calls `sync_data()`.
     /// On any I/O failure (or `Durability::Failing`), cuts `.mlog` back to
-    /// `prev_len` and returns `Err(())`. A frame recovery would refuse is
-    /// never written, nothing is written to a log under repair, and no
-    /// frame is acknowledged before every rename it relies on is durable.
-    fn flush_prepared_frame(&mut self) -> Result<u64, ()> {
+    /// `prev_len`. A frame recovery would refuse is never written, nothing is
+    /// written to a log under repair, and no frame is acknowledged before
+    /// every rename it relies on is durable.
+    ///
+    /// The error is the answer to a page of a purge or of an expiry sweep,
+    /// or to a clock checkpoint: `Unavailable`, sent again later, when the
+    /// frame was refused at the cap or cut off the log again; `Io` when the
+    /// cut failed, the frame being then perhaps in the file, and for a
+    /// stall, a repair or a directory sync owed.
+    fn flush_prepared_frame(&mut self) -> Result<u64, ReadError> {
         self.cap_refused = false;
         if self.durability == Durability::Failing
             || !self.prepared_frame_is_readable()
@@ -2878,7 +2884,7 @@ impl LogStore {
             || (self.repair.is_some() && self.repair_paced().is_err())
             || self.settle_directory().is_err()
         {
-            return Err(());
+            return Err(ReadError::Io);
         }
         let prev_len = self.wal_len;
         let body_len = u32::try_from(self.encode_buf.len() - FRAME_OVERHEAD as usize)
@@ -2908,7 +2914,11 @@ impl LogStore {
                     self.refusal_report_at = None;
                 }
                 self.encode_buf.clear();
-                return Err(());
+                return Err(if self.cap_refused {
+                    ReadError::Unavailable
+                } else {
+                    ReadError::Io
+                });
             }
         }
         #[cfg(feature = "log-write-points")]
@@ -2945,20 +2955,12 @@ impl LogStore {
             }
             Err(_) => {
                 self.rollback_wal_to(prev_len);
-                Err(())
+                Err(if self.cut_pending {
+                    ReadError::Io
+                } else {
+                    ReadError::Unavailable
+                })
             }
-        }
-    }
-
-    /// The answer to a page of a purge or of an expiry sweep, or to a clock
-    /// checkpoint, whose frame `flush_prepared_frame` just refused. Refused
-    /// at the cap, it was not written: the request is deferred. After any
-    /// other failure it is not sent again.
-    fn page_refused(&self) -> ReadError {
-        if self.cap_refused {
-            ReadError::Unavailable
-        } else {
-            ReadError::Io
         }
     }
 
@@ -3149,9 +3151,7 @@ impl DurableStore for LogStore {
         self.prepare_frame(1, |buf| {
             encode_expire_messages_record(buf, now, after, limit);
         });
-        let Ok(prev_len) = self.flush_prepared_frame() else {
-            return Err(self.page_refused());
-        };
+        let prev_len = self.flush_prepared_frame()?;
         let rev_before = self.store.revision;
         let res = self.store.expire_messages(now, after, limit);
         if self.store.revision == rev_before {
@@ -3177,9 +3177,7 @@ impl DurableStore for LogStore {
         self.prepare_frame(1, |buf| {
             encode_checkpoint_clock_record(buf, expected, reading);
         });
-        let Ok(prev_len) = self.flush_prepared_frame() else {
-            return Err(self.page_refused());
-        };
+        let prev_len = self.flush_prepared_frame()?;
         let res = self.store.checkpoint_session_clock(expected, reading);
         if res.is_err() {
             self.rollback_wal_to(prev_len);
@@ -3417,9 +3415,7 @@ impl DurableStore for LogStore {
         self.prepare_frame(1, |buf| {
             encode_end_deliveries_record(buf, &selection.removed);
         });
-        let Ok(prev_len) = self.flush_prepared_frame() else {
-            return Err(self.page_refused());
-        };
+        let prev_len = self.flush_prepared_frame()?;
         match self.store.end_unclaimed(&selection.removed) {
             Ok(()) => {
                 self.maybe_compact();
