@@ -68,7 +68,7 @@ pilot kits are frozen evidence of the executable built from `51be4079`
 | `tools/check_schemas.py` | A second, independent reader of the schemas, with pinned versions |
 | `tools/install-tools.sh` | Installs the proof, model and fuzzing tools at pinned versions |
 | `docs/reception/open-conditions.md` | What is deliberately not done yet, and which lot closes it |
-| `docs/missions/` | The mission of each lot of the first wave: deliverables, reception, ownership |
+| `docs/missions/` | What each lot set out to deliver, kept as history |
 | `contracts/schema/v1/` | JSON Schema 2020-12 files of every v1 format |
 | `contracts/v1/` | Catalogues, requirement register, seed transition registry |
 | `contracts/examples/v1/` | Valid and invalid examples with the reason each invalid one must be refused for |
@@ -114,6 +114,4 @@ See `docs/reception/durable-read-journal.md` for the current continuation.
 2. `docs/decisions/README.md` for what was decided and what is proposed.
 3. `contracts/README.md` for the formats and the example corpus.
 4. `docs/reception/open-conditions.md` for what later lots must close.
-5. `docs/missions/README.md` for the lots of the first wave and how their
-   contract changes are coordinated.
-6. `AGENTS.md` before changing anything.
+5. `AGENTS.md` before changing anything.
