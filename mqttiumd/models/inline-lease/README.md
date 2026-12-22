@@ -177,6 +177,18 @@ and `Owner::shard_fence_scans` with
 | `Ack` | the shard's finish of a delivery, `InlineClaimLease::release_pi` | `a_read_of_the_store_does_not_deliver_a_claim_the_coordinator_still_owes` |
 | `TryPublish` | `DeliveryShardWorker::try_publish_lease`, `InlineClaimLease::publish_eligible` | `a_published_lease_keeps_the_identifier_of_a_waiting_committed_claim` |
 | `Done` | none: the run is over | none |
+| `StoreApplyPub` | Store writer applies the next queued live publication in FIFO lane order (`MShardReplayHold`). | to be written with sharded replay hold |
+| `SubscribeCommit` | Store commits a paged SUBSCRIBE on the route lane (`MShardReplayHold`). | to be written with sharded replay hold |
+| `ReplayCommit` | Store commits a bounded replay page for an active stream (`MShardReplayHold`). | to be written with sharded replay hold |
+| `AdmitQos0` | Coordinator forwards a post-subscribe live QoS 0 message on the shard's ordered channel (`MShardReplayHold`). | to be written with sharded replay hold |
+| `ReplyPub` | Coordinator steps a live publication reply (`MShardReplayHold`). | to be written with sharded replay hold |
+| `ResolvePub` | Coordinator resolves an unknown live publication from its receipt (`MShardReplayHold`). | to be written with sharded replay hold |
+| `CoordApplySub` | Coordinator commits paged SUBSCRIBE, marks lease dirty, and queues replay hold ahead of subsequent live QoS 0 (`MShardReplayHold`). | to be written with sharded replay hold |
+| `CoordApplyReplay` | Coordinator applies replay page exhaustion, marking dirty and pairing hold release with the scan sequence (`MShardReplayHold`). | to be written with sharded replay hold |
+| `BeginRead` | Delivery shard starts an asynchronous work-page read (`MShardReplayHold`). | to be written with sharded replay hold |
+| `StoreRead` | Store executes `read_work` computing active replay frontier inside the same read (`MShardReplayHold`). | to be written with sharded replay hold |
+| `CompleteRead` | Delivery shard applies `WorkPage` with exact `order_rev` and store-computed frontier (`MShardReplayHold`). | to be written with sharded replay hold |
+| `DrainQos0` | Delivery shard wakes and drains parked live QoS 0 once stream hold, post-clear scan, and unsent replay copies clear (`MShardReplayHold`). | to be written with sharded replay hold |
 
 ## Trace check
 
