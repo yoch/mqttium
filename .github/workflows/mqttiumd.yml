@@ -79,6 +79,20 @@ jobs:
       # (`log_rotation`).
       - name: Fault points of the log store
         run: cargo test -p mqttiumd-store-volatile --features log-write-points --locked
+      # Two tests need features of the SQLite store that no run above turns
+      # on alone: the statement profile (`stmt-trace`), and the refusal of a
+      # bench whose store carries kill points through Cargo's feature
+      # unification, without the bench's own feature. One build serves both.
+      - name: Statement profile and feature unification
+        # Each named test must execute.
+        run: |
+          cargo test -p mqttiumd-store-sqlite -p mqttiumd-lab --locked \
+            --features mqttiumd-store-sqlite/stmt-trace,mqttiumd-store-sqlite/kill-points \
+            --test stmt_profile --test bench_inflight -- \
+            profile_ retained_hot_paths_ dependency_feature_unification_ \
+            2>&1 | tee "$RUNNER_TEMP/store-features.log"
+          grep -q '^test result: ok. 3 passed' "$RUNNER_TEMP/store-features.log"
+          grep -q '^test result: ok. 1 passed' "$RUNNER_TEMP/store-features.log"
       - name: Validate the contracts and scenario P1-02
         run: >-
           cargo run --quiet --locked -p mqttiumd-lab -- validate
@@ -400,6 +414,16 @@ jobs:
       # JDK; run_tlc.py pins and hash-checks TLC.
       - name: The traces recorded from R2 and R1 refine their models
         run: python3 -B models/check_trace.py --record
+      # The tests of the same build that record no kept trace, so that the
+      # step above does not name them. Each must execute.
+      - name: The other tests of the recording build
+        run: |
+          cargo test -p mqttiumd --lib --features model-trace,test-hooks --locked -- --exact \
+            net::tests::credit_trace::credit_fixture_gives_up_at_its_deadline \
+            net::tests::credit_trace::credit_hands_two_runs_of_one_reactor_over_apart \
+            net::tests::q1_names_a_completion_by_its_whole_correlation \
+            2>&1 | tee "$RUNNER_TEMP/recording-build.log"
+          grep -q '^test result: ok. 3 passed' "$RUNNER_TEMP/recording-build.log"
       # The gate itself needs a quiet machine and is run by hand; its
       # arithmetic, its rule and the packets it writes are checked here.
       - name: Tests of the performance gate's tools
@@ -419,6 +443,12 @@ jobs:
       # The receipts and raw transcripts are kept as an artifact.
       - name: The runtime mutants build is lint-clean
         run: cargo clippy -p mqttiumd --all-targets --features mutants --locked -- -D warnings
+      # The gate below reuses this build of the library's tests.
+      - name: The table of the runtime mutants is well formed
+        run: |
+          cargo test -p mqttiumd --lib --features mutants --locked -- mutant::tests:: \
+            2>&1 | tee "$RUNNER_TEMP/mutant-table.log"
+          grep -q '^test result: ok. 2 passed' "$RUNNER_TEMP/mutant-table.log"
       - name: The conformance gate certifies every claim
         working-directory: ${{ github.workspace }}
         run: |
