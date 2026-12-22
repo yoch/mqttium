@@ -3,7 +3,7 @@
   "status": "specification",
   "acceptance": 2,
   "applies_to": "proposed",
-  "summary": "The one order (order_rev, publication) of a session's deliveries (records 0032, 0051, 0063, and 0079), against the claims made inline, which the owner orders before their commit is known: groups of commands committed with one revision each, answers lost and resolved at any later time, a Will on a lane that overtakes the ordinary one, a retained value copied after live messages of a greater revision, a bounded window and payload cache, the loss of the connection and of the process. First sendings follow the commits, and messages sent again follow their first sending (MQTT-4.6.0-1).",
+  "summary": "The one order (order_rev, publication) of a session's deliveries (records 0032, 0051, 0063, and 0079), against the claims made inline, which the owner orders before their commit is known: groups of commands committed with one revision each, answers lost and resolved at any later time, a Will on a lane that overtakes the ordinary one, a retained value copied after live messages of a greater revision, a bounded window and payload cache, the loss of the connection and of the process, and rows that lose their bytes and keep their place, after a restart or while the session is absent. First sendings follow the commits, and messages sent again follow their first sending (MQTT-4.6.0-1).",
   "issues": [
     648
   ],
@@ -27,7 +27,8 @@
         "AnswerWill": "tested in repaired-will-and-crash",
         "PlanSubscribe": "tested in repaired-replay",
         "PlanPage": "tested in repaired-replay",
-        "Crash": "tested in repaired-will-and-crash"
+        "Crash": "tested in repaired-will-and-crash",
+        "Evict": "tested in repaired-evicted"
       }
     },
     {
@@ -48,7 +49,8 @@
         "PlanPage": "tested in repaired-replay",
         "Crash": "tested in repaired-will-and-crash",
         "Disconnect": "tested in repaired-claims",
-        "Reconnect": "tested in repaired-claims"
+        "Reconnect": "tested in repaired-claims",
+        "Evict": "tested in repaired-evicted"
       }
     },
     {
@@ -63,7 +65,8 @@
       ],
       "disabled_actions": {
         "PlanSubscribe": "tested in repaired-replay",
-        "PlanPage": "tested in repaired-replay"
+        "PlanPage": "tested in repaired-replay",
+        "Evict": "tested in repaired-evicted"
       }
     },
     {
@@ -80,7 +83,8 @@
         "PlanWill": "tested in repaired-will-and-crash",
         "CommitWill": "tested in repaired-will-and-crash",
         "AnswerWill": "tested in repaired-will-and-crash",
-        "Crash": "tested in repaired-will-and-crash"
+        "Crash": "tested in repaired-will-and-crash",
+        "Evict": "tested in repaired-evicted"
       }
     },
     {
@@ -98,7 +102,27 @@
         "CommitWill": "tested in repaired-will-and-crash",
         "AnswerWill": "tested in repaired-will-and-crash",
         "Resolve": "tested in repaired-claims",
-        "Disconnect": "tested in repaired-claims"
+        "Disconnect": "tested in repaired-claims",
+        "Evict": "tested in repaired-evicted"
+      }
+    },
+    {
+      "config": "MDeliveryOrder-repaired-evicted.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "WireFollowsCommits",
+        "ResentInOriginalOrder",
+        "OneOrder"
+      ],
+      "disabled_actions": {
+        "PlanWill": "tested in repaired-will-and-crash",
+        "CommitWill": "tested in repaired-will-and-crash",
+        "AnswerWill": "tested in repaired-will-and-crash",
+        "PlanSubscribe": "tested in repaired-replay",
+        "PlanPage": "tested in repaired-replay",
+        "Crash": "tested in repaired-will-and-crash"
       }
     },
     {
@@ -194,6 +218,16 @@
       }
     },
     {
+      "config": "MDeliveryOrder-mut-page-rewrites-key.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ResentInOriginalOrder",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The order by commit revision is not yet built; tests to be written with it."
+      }
+    },
+    {
       "config": "MDeliveryOrder-reach-late-resolution.cfg",
       "kind": "reach",
       "expect": "violation",
@@ -210,6 +244,12 @@
       "kind": "reach",
       "expect": "violation",
       "invariant": "NoRecoveredClaimWitness"
+    },
+    {
+      "config": "MDeliveryOrder-reach-evicted-claim.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoEvictedClaimWitness"
     }
   ]
 }

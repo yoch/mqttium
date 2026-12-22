@@ -17,7 +17,10 @@
 (*   messages of the meantime;                                             *)
 (* - work pages that load the committed rows in the order of the store,    *)
 (*   a window of unacknowledged messages and a bound on the loaded bytes;  *)
-(* - the loss of the connection and of the process.                        *)
+(* - the loss of the connection and of the process;                        *)
+(* - rows that lose their bytes and keep their place: every row a restart  *)
+(*   recovers, and, while the session is absent, some of its rows, whose   *)
+(*   bytes give way to the page of another session.                        *)
 (*                                                                         *)
 (* `Claims` selects how the owner orders an inline claim:                  *)
 (* - "place": the claim takes, when it is planned, the greatest order_rev  *)
@@ -40,6 +43,7 @@ CONSTANTS
     AllowLost,          \* BOOLEAN: the answers of a group may be lost
     AllowCut,           \* BOOLEAN: the connection is lost once
     AllowCrash,         \* BOOLEAN: the process is lost once
+    AllowEvict,         \* BOOLEAN: rows of the absent session may lose their bytes
     Window,             \* Receive Maximum of the connection
     Cache,              \* Rows whose bytes the owner may hold
     PageLimit,          \* Rows of one work page
@@ -53,7 +57,8 @@ Mutations == {
     "will-overtakes-claim",
     "claim-under-pending-will",
     "claim-behind-open-publication",
-    "claim-during-replay"
+    "claim-during-replay",
+    "page-rewrites-key"
 }
 
 Ids == 1..Max
@@ -331,13 +336,21 @@ ServeRead ==
     /\ UNCHANGED <<nextId, kind, store, status, own, key, replaying, connected,
                    wire, faults>>
 
-\* A page whose bytes do not fit waits, whole, for bytes to be released.
+\* A row that has no key yet: new in memory, or, with the other rule, resolved
+\* from a receipt that gave none.
+WithoutKey(p) == own[p] = "absent" \/ (Claims = "read-again" /\ key[p] = 0)
+
+\* A page whose bytes do not fit waits, whole, for bytes to be released. It
+\* gives a key to the rows new in memory only: to a row that is there without
+\* its bytes it gives the bytes, and the row keeps the key it has.
 ApplyPage ==
     /\ read = "answered"
     /\ Cardinality(Bytes) + Cardinality(page \ done) <= Cache
     /\ LET rows == {p \in page \ done : own[p] \in {"absent", "bare"}}
        IN /\ own' = [p \in Ids |-> IF p \in rows THEN "loaded" ELSE own[p]]
-          /\ key' = [p \in Ids |-> IF p \in rows THEN rev[p] ELSE key[p]]
+          /\ key' = [p \in Ids |->
+                 IF p \in rows /\ (WithoutKey(p) \/ Mutation = "page-rewrites-key")
+                 THEN rev[p] ELSE key[p]]
     /\ read' = "none" /\ page' = {}
     /\ UNCHANGED <<nextId, kind, store, status, replaying, connected, dirty,
                    wire, faults>>
@@ -390,6 +403,17 @@ Reconnect ==
     /\ UNCHANGED <<nextId, kind, store, status, own, key, replaying, scan,
                    wire, faults>>
 
+\* The page of another session needs the room: a row of the absent session, whose
+\* outcome is known, gives its bytes up. The scan that the session owes since it
+\* left will bring them back. Its neighbours may keep theirs.
+Evict ==
+    /\ AllowEvict /\ ~connected
+    /\ \E p \in InMemory :
+        /\ own[p] = "loaded"
+        /\ own' = [own EXCEPT ![p] = "bare"]
+    /\ UNCHANGED <<nextId, kind, store, status, key, replaying, connected, scan,
+                   wire, faults>>
+
 \* The process is lost and recovers: every stored row is known again, with
 \* its order_rev and without its bytes. What was not committed never will be;
 \* a Will not published yet is planned again under a new identity.
@@ -436,6 +460,7 @@ Next ==
     \/ Acknowledge
     \/ Disconnect
     \/ Reconnect
+    \/ Evict
     \/ Crash
     \/ Done
 
@@ -461,10 +486,12 @@ WireFollowsCommits ==
 ResentInOriginalOrder == ~resentBad
 
 \* The key the owner orders by agrees with the order of the store, for every
-\* pair of committed rows it holds, a claim without an answer included.
+\* pair of committed rows it holds, a claim without an answer and a row without
+\* its bytes included.
 OneOrder ==
     \A p, q \in InMemory :
-        (p # q /\ rev[p] > 0 /\ rev[q] > 0 /\ own[p] # "bare" /\ own[q] # "bare")
+        (p # q /\ rev[p] > 0 /\ rev[q] > 0
+         /\ (Claims = "read-again" => own[p] # "bare" /\ own[q] # "bare"))
         => IF Claims = "read-again" /\ (own[p] = "pending" \/ own[q] = "pending")
            THEN (p < q) <=> Before(rev[p], p, rev[q], q)
            ELSE Before(key[p], p, key[q], q) <=> Before(rev[p], p, rev[q], q)
@@ -487,4 +514,13 @@ NoCrossedWillWitness ==
 NoRecoveredClaimWitness ==
     ~(crashes = 1 /\ \E p \in sent : kind[p] = "claim" /\ p \in Range(first)
           /\ Len(first) >= 2)
+
+\* The bytes of a claim made inline and sent come back, those of the claim after
+\* it never left: their keys are equal, or the first would lie above the second.
+NoEvictedClaimWitness ==
+    ~(/\ connected /\ cuts = 1 /\ crashes = 0
+      /\ \E p, q \in InMemory :
+            /\ p < q /\ kind[p] = "claim" /\ kind[q] = "claim"
+            /\ p \in Range(first) /\ q \in Range(first)
+            /\ own[p] = "bare" /\ own[q] = "loaded" /\ read = "answered" /\ p \in page)
 =============================================================================

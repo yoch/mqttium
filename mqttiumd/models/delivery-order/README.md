@@ -47,6 +47,19 @@ every other row, so no row needs a mark. `MWorkCursorFrontier`, in
 (`repaired-inline-claims`), and fails with either half alone
 (`mut-finish-by-key`, `mut-finish-by-delivery-id`).
 
+## Rows without their bytes
+
+A row can stay in memory without its topic and payload, which the store still
+has: every row a restart recovers, and, while a session has no connection,
+some of its rows, whose bytes made room for the page of another session
+(`Evict`). The page that brings the bytes back gives the row its bytes and
+nothing else: the row keeps the key it has. The page does carry the exact
+revision, and taking it would break the order: of two claims with one place,
+the first, its bytes evicted, would take its revision and go behind the second,
+which kept its bytes and its place (`mut-page-rewrites-key`,
+`reach-evicted-claim`). Only a row new in memory takes its key from the page. A
+row without its bytes still holds the rows after it.
+
 ## Why a resolved claim is not read again
 
 The other rule compares the claim by publication until its answer, takes the
@@ -72,6 +85,7 @@ holds (`comparison-*`), but a delivery can wait for ever:
 | `repaired-will-and-crash` | Two publications and a Will, lost answers, one disconnect, one crash | the same |
 | `repaired-replay` | Two publications around a SUBSCRIBE and its replay page, lost answers, one disconnect | the same |
 | `repaired-replay-and-crash` | The same with a crash | the same |
+| `repaired-evicted` | Three publications, lost answers, one disconnect, the bytes of any row evicted while the session is absent | the same |
 | `comparison-read-again-with-room`, `comparison-read-again-with-room-and-will` | The other rule, with a window and a cache that never fill | the same |
 | `mut-claim-read-again` | The other rule, window of one | deadlock |
 | `mut-claim-read-again-by-publication` | The other rule with the place of the window given back, cache of two rows | deadlock |
@@ -80,9 +94,11 @@ holds (`comparison-*`), but a delivery can wait for ever:
 | `mut-claim-under-pending-will` | A claim is planned while a Will is pending | `ResentInOriginalOrder` violated |
 | `mut-claim-behind-open-publication` | A claim is planned while a publication stored for the session is not answered | `ResentInOriginalOrder` violated |
 | `mut-claim-during-replay` | A claim is planned while a replay stream is active | `WireFollowsCommits` violated |
+| `mut-page-rewrites-key` | A page gives its key to a row that is in memory without its bytes | `ResentInOriginalOrder` violated |
 | `reach-late-resolution` | An unknown claim, committed, while a later row is loaded and waits for it | reached |
 | `reach-crossed-will` | A Will committed after a publication planned after it | reached |
 | `reach-recovered-claim` | An inline claim recovered after a crash is sent again | reached |
+| `reach-evicted-claim` | Two claims sent, the bytes of the first evicted, those of the second kept, when the page that carries the first arrives | reached |
 
 A state from which nothing more can happen, other than everything delivered,
 is a deadlock: the model needs no fairness to find a delivery that waits for
@@ -110,22 +126,23 @@ python ../tools/formal/run_tlc.py --models-dir models/delivery-order
 
 | Model action | Code | Replay |
 | - | - | - |
-| `PlanClaim` | `Owner::plan_inline_claim_target` (the conditions), `Owner::apply_inline_claim_insert` (the row, its place, its place of the window) | to be written with the order by commit revision |
+| `PlanClaim` | `Owner::plan_inline_claim_target` (the conditions), `Owner::apply_inline_claim_insert` (the row, its place, its place of the window) | `a_claim_goes_after_every_row_held`, `no_claim_behind_a_stored_publication`, to be written with the order by commit revision |
 | `PlanLive` | An admission stored for the session (`Owner::plan_admission`, `non_inline_by_session`) | to be written with the order by commit revision |
-| `PlanWill` | `Owner::plan_will_page`; no inline claim while its admission is pending (`Owner::inline_claims_globally_allowed`) | to be written with the order by commit revision |
+| `PlanWill` | `Owner::plan_will_page`; no inline claim while its admission is pending (`Owner::inline_claims_globally_allowed`) | `a_pending_will_refuses_claims_of_its_receivers_only`, to be written with the order by commit revision |
 | `PlanSubscribe` | A SUBSCRIBE whose retained values spill to a replay stream | to be written with the paged replay |
-| `PlanPage` | The replay page of the active stream, one in flight | to be written with the paged replay |
+| `PlanPage` | The replay page of the active stream, one in flight | `no_claim_before_the_last_copy_is_sent`, to be written with the paged replay |
 | `CommitGroup` | The writer commits consecutive commands of the ordinary lane in one transaction, one revision each | to be written with the order by commit revision |
-| `CommitWill` | The control lane; `Owner::has_pending_route_admissions` keeps the Will back | to be written with the order by commit revision |
-| `Answer` | `Owner::plan_inline_claim_result`, `Deliveries::commit_inline_emitted`; a lost answer makes the outcome unknown (`CommandPhase::Indeterminate`) | to be written with the order by commit revision |
+| `CommitWill` | The control lane; `Owner::has_pending_route_admissions` keeps the Will back | `a_will_waits_for_every_admission_answer`, to be written with the order by commit revision |
+| `Answer` | `Owner::plan_inline_claim_result`, `Deliveries::commit_inline_emitted`; a lost answer makes the outcome unknown (`CommandPhase::Indeterminate`) | `a_claim_without_answer_holds_the_rows_after_it`, to be written with the order by commit revision |
 | `Resolve` | `Effect::ResolveAndFence` answered from the receipt, or fenced | to be written with the order by commit revision |
 | `AnswerWill` | `Owner::stored_targets_committed` | to be written with the order by commit revision |
 | `BeginRead` | `Owner::plan_work`: a scan is owed and the window has room | to be written with the order by commit revision |
 | `ServeRead` | The store answers `Effect::LoadWork` in commit order, up to the frontier of the active stream | to be written with the order by commit revision |
-| `ApplyPage` | `Owner::plan_work_page`: a page that does not fit the payload cache waits whole | to be written with the order by commit revision |
-| `Send` | `Owner::plan_delivery_emit`, `Deliveries::next_send` | to be written with the order by commit revision |
+| `ApplyPage` | `Owner::plan_work_page`: a page that does not fit the payload cache waits whole; a row in memory keeps its key | `a_page_that_brings_bytes_back_keeps_the_key`, to be written with the order by commit revision |
+| `Send` | `Owner::plan_delivery_emit`, `Deliveries::next_send` | `rows_are_resent_in_commit_order`, to be written with the order by commit revision |
 | `Acknowledge` | The PUBACK of a sent row, its place of the window and its bytes released | to be written with the order by commit revision |
 | `Disconnect` | `Deliveries::close_generation`; a claim without its answer stays | to be written with the order by commit revision |
 | `Reconnect` | The new connection starts with a scan | to be written with the order by commit revision |
+| `Evict` | `Deliveries::evict_detached_payloads`: the bytes of a stored row of a session without connection, while no command of the row is in flight | `a_page_that_brings_bytes_back_keeps_the_key`, to be written with the order by commit revision |
 | `Crash` | Recovery adds every stored row with its `order_rev`, without its bytes (`Owner::add_outbound_fact`) | to be written with the order by commit revision |
 | `Done` | Everything delivered | every configuration |
