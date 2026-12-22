@@ -3013,6 +3013,7 @@ pub struct SqliteStore {
     /// engine reports it for a write to the log it could not make, and the
     /// commit record is the last it makes. Read after a commit answered as
     /// failed.
+    /// This rests on the default VFS without `psow=0`.
     commit_full: bool,
     /// Whether a message-expiry sweep can find anything, known without a
     /// query: read at opening, then moved only by committed transactions.
