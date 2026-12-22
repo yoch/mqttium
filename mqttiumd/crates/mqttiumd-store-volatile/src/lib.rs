@@ -12,6 +12,8 @@
 pub mod log;
 mod policy_purge;
 mod read;
+#[cfg(test)]
+mod session_end_size;
 mod snapshot;
 mod tables;
 mod witness;
@@ -326,6 +328,23 @@ fn check_charge(used: Accounts, limits: Limits, costs: Accounts) -> Result<Accou
         exchange_slots,
         receipt_slots,
     })
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// The rows of the store's tables this thread visited for the sessions
+    /// that end (`note_end_visited`).
+    static END_VISITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// `rows` of a table are visited because a session ends: tests count them,
+/// the product does nothing.
+#[inline(always)]
+fn note_end_visited(rows: usize) {
+    #[cfg(test)]
+    END_VISITED.with(|visited| visited.set(visited.get() + rows as u64));
+    #[cfg(not(test))]
+    let _ = rows;
 }
 
 /// Indexed, zero-clone in-memory realisation of `DurableStore`.
@@ -1699,6 +1718,7 @@ impl VolatileStore {
         delivery_keys: Vec<DeliveryId>,
         routes_count: usize,
     ) -> SessionCancellations {
+        note_end_visited(self.wills.len());
         for intent in self.wills.values_mut().filter(|i| i.session == session) {
             intent.state = WillState::Pending;
         }
@@ -1719,6 +1739,7 @@ impl VolatileStore {
             for topic in topics {
                 if let Some(targets) = self.routes.get_mut(&topic) {
                     let before = targets.len();
+                    note_end_visited(before);
                     targets.retain(|t| t.session != session);
                     let removed = before - targets.len();
                     self.total_routes -= removed;
