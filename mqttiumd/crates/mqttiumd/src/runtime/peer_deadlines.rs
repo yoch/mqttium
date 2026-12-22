@@ -24,7 +24,7 @@
 //! The strict checks (`now - base > span`) fire at `base + span + 1 ns`
 //! (`fire_instant`): on the nanosecond clock of `Instant` the two are the
 //! same condition, and a wake at exactly `base + span` does not spin.
-use super::{CLOSE_FLUSH_FALLBACK, ConnectionGeneration, Peer, PeerTable};
+use super::{CLOSE_FLUSH_FALLBACK, ConnectionGeneration, Peer, PeerTable, note_end_visited};
 use crate::settings::Bounds;
 use mqttiumd_contract::packet::InboundPacket;
 use std::cmp::Reverse;
@@ -637,6 +637,7 @@ impl PeerDeadlines {
             && !peers.contains_key(&generation)
         {
             self.heap.pop();
+            note_end_visited(1);
             peers.dead_entries -= 1;
         }
     }
@@ -660,6 +661,7 @@ impl PeerDeadlines {
             }
             self.heap.pop();
             let Some(peer) = peers.get_mut(&generation) else {
+                note_end_visited(1);
                 peers.dead_entries = peers.dead_entries.saturating_sub(1);
                 continue;
             };
@@ -701,6 +703,7 @@ impl PeerDeadlines {
         // Entries of closed connections: dropped once they outnumber the
         // live ones (at most one per kind and connection).
         if self.heap.len() > PeerDeadline::ALL.len() * peers.len() + 64 {
+            note_end_visited(self.heap.len());
             self.heap
                 .retain(|Reverse((_, generation, _))| peers.contains_key(generation));
             peers.dead_entries = 0;

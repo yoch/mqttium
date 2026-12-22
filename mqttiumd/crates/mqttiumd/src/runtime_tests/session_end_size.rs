@@ -1,8 +1,9 @@
-//! What the end of one session visits in the coordinator's tables: what
-//! that session holds, not what the other sessions, connections and
-//! deliveries hold. Counted in rows on the real runtime
+//! What the end of one session, or of one connection, visits in the
+//! coordinator's tables: what it holds, not what the other sessions,
+//! connections and deliveries hold. Counted in rows on the real runtime
 //! (`note_end_visited`), never timed.
 use super::*;
+use crate::runtime::peer_deadlines::PeerDeadline;
 use crate::session_time::testing::FakeClock;
 
 fn sample(tick: u64) -> SessionClockReading {
@@ -229,6 +230,33 @@ fn a_deadline_forgotten_visits_no_other_deadline() {
         assert!(
             most <= 1,
             "one change of a timer visited {most} deadlines among {OTHERS} others"
+        );
+    });
+}
+
+/// Connections that close one after the other: neither the close of one
+/// nor the turn that follows visits the deadlines of the others, whatever
+/// closed before it.
+#[test]
+fn a_connection_that_closes_visits_no_deadline_of_another() {
+    const CLOSED: usize = 100;
+    with_runtime(128, |runtime, _| {
+        // The first to be accepted stays: its deadline is the earliest.
+        let (live, _socket) = peer(runtime);
+        let mut most = 0;
+        for _ in 0..CLOSED {
+            let (closing, _socket) = peer(runtime);
+            let before = END_VISITED.with(std::cell::Cell::get);
+            runtime.close(closing, "test_end").unwrap();
+            until(runtime, |r| !r.peers.contains_key(&closing));
+            runtime.turn_at(crate::mono::now()).unwrap();
+            most = most.max(END_VISITED.with(std::cell::Cell::get) - before);
+        }
+        println!("deadlines visited by one of {CLOSED} closes: {most}");
+        assert!(runtime.peers.contains_key(&live));
+        assert!(
+            most <= PeerDeadline::ALL.len() as u64,
+            "one close visited {most} deadlines, {CLOSED} connections closing in turn"
         );
     });
 }
