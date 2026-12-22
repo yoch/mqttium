@@ -626,17 +626,21 @@ At most `mqttiumd_auth_per_source` password checks of one source address (4 by
 default) are queued or run at once, and the queue of checks is bounded. A
 CONNECT past either bound waits its turn for a check: in the order the broker
 takes them within one address, the addresses one after the other, and a new
-CONNECT never before those that wait. What may wait is bounded too: in all, twice the length
-of the queue of checks, at least 128 and at most 4,096 CONNECTs; of one
-address, four times `mqttiumd_auth_per_source`, at least 64 and at most half of
-that total. A CONNECT past one of these two bounds is answered Server busy at
-once, without waiting for the deadline; one that waits is checked in its turn,
-or answered Server busy at the end of its budget. The new CONNECTs of one
-address therefore never take more than half of what may wait, and those of
-another address still wait and get their turn. Several addresses together can
-fill it: the excess is then answered Server busy until a place frees. A CONNECT
-whose check a reload makes run again, and that finds the queue full, waits
-again whatever these bounds, before those of its address taken after it.
+CONNECT never before those that wait. What may wait is bounded too: in all,
+twice the length of the queue of checks, at least 128 and at most 4,096
+CONNECTs; of one address, four times `mqttiumd_auth_per_source`, at least 64 and
+at most half of that total. A CONNECT past one of these two bounds is answered
+Server busy at once, without waiting for the deadline; one that waits is checked
+in its turn, or answered Server busy at the end of its budget, or shortly
+before: a check that could not end in the time left, judged by how long the last
+ones took, is not begun, and its CONNECT is answered at once. With more CONNECTs
+than the broker can check, its time then goes to checks that end. The new
+CONNECTs of one address therefore never take more than half of what may wait,
+and those of another address still wait and get their turn. Several addresses
+together can fill it: the excess is then answered Server busy until a place
+frees. A CONNECT whose check a reload makes run again, and that finds the queue
+full, waits again whatever these bounds, before those of its address taken after
+it.
 
 The budget is a cutoff: a CONNECT past it is
 never advanced, even when what would advance it (its check's verdict or a

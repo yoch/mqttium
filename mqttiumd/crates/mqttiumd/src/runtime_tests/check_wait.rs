@@ -2,7 +2,7 @@
 //! it is, what ends the wait, and what a CONNECT that waits holds. The
 //! workers take checks only when a case lets them (a test hook), so every
 //! step is the case's own.
-use super::check_pool_schedules::{dave_costing, reinstall};
+use super::check_pool_schedules::{dave_costing, queue_dave, reinstall};
 use super::check_pool_shutdown::cheap_line;
 use super::reconcile_schedules::{alice, configure, journal_of, turns_until, write_config_of};
 use super::*;
@@ -361,6 +361,51 @@ fn the_slot_of_a_check_ended_by_its_budget_goes_to_a_connect_that_waits() {
             |r| !r.auth.is_waiting(second) && r.session_requests.is_empty(),
         );
         assert_eq!(answer(&mut client), Ok((0x20, Some(0))));
+    });
+}
+
+/// A CONNECT whose check could not end before its deadline is answered busy
+/// at once: the clock of the run stands still, so its deadline does not
+/// come. Its slot goes to the CONNECT of its address that waits, which has
+/// the time for a check.
+#[test]
+fn a_connect_without_the_time_for_a_check_is_answered_busy_before_its_deadline() {
+    with_runtime(128, |runtime, directory| {
+        held(runtime, directory);
+        per_source(runtime, 1);
+        let costly = dave_costing(runtime, Duration::from_secs(60));
+        let lines = [&cheap_line("alice", "alice-pw"), &costly];
+        reinstall(runtime, directory, &lines.map(String::as_str));
+        let start = Instant::now();
+        let clock = crate::mono::Frozen::at(start);
+        // Each worker has a check that lasts, stopped after a second.
+        assert_eq!(queue_dave(runtime, WORKERS), [true; WORKERS]);
+        runtime.auth.allow_checks(None);
+        while runtime.auth.check_progress().0 < WORKERS as u64 {
+            assert!(start.elapsed() < PATIENCE, "the workers took no check");
+            thread::sleep(Duration::from_millis(1));
+        }
+        thread::sleep(Duration::from_secs(1));
+        let last = runtime.generation.get();
+        for dave in [last - 1, last] {
+            runtime.auth.forget(ConnectionGeneration::new(dave));
+        }
+        // Its budget began before them: a second is left at most.
+        thread::sleep(Duration::from_secs(1));
+        let (late, mut late_client) = taken_on_budget(runtime, A, "late", codec::Version::V5);
+        clock.advance(start.elapsed());
+        let (next, mut next_client) = taken_on_budget(runtime, A, "next", codec::Version::V5);
+        assert!(!runtime.auth.in_pool(next));
+        turns_until(
+            runtime,
+            || clock.now(),
+            |r| !r.auth.is_waiting(next) && r.session_requests.is_empty(),
+        );
+        assert_eq!(answer(&mut late_client), Ok((0x20, Some(0x89))));
+        assert_eq!(busy_stages(directory, late), ["check_deadline"]);
+        assert_eq!(answer(&mut next_client), Ok((0x20, Some(0))));
+        assert_eq!(runtime.auth.counters().busy_deadline, 1);
+        assert_eq!(runtime.auth.source_held(A), 0);
     });
 }
 

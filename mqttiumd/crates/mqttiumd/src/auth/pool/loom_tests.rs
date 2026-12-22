@@ -38,7 +38,7 @@ fn verdict(n: u64) -> Verdict {
     Verdict {
         connection: ConnectionGeneration::new(n),
         table_generation: 1,
-        accepted: true,
+        accepted: Some(true),
     }
 }
 
@@ -271,6 +271,7 @@ fn gate(planted: bool) {
                             break 'turns decision;
                         }
                         Settled::Retry(_) => panic!("one table generation"),
+                        Settled::Busy(..) => panic!("a minute is enough"),
                     }
                 }
             }
@@ -337,6 +338,7 @@ fn pool_stop(stop: Stop, job: bool) {
                     user: "alice".into(),
                     password: Zeroizing::new(b"alice-pw".to_vec()),
                     deadline: crate::mono::now() + Duration::from_secs(60),
+                    budget: Duration::from_secs(60),
                     cancel: Arc::new(AtomicBool::new(false)),
                 })
                 .is_ok()
@@ -393,6 +395,7 @@ fn job(n: u64, cancel: &Arc<AtomicBool>) -> Job<AtOnce> {
         user: "alice".into(),
         password: Zeroizing::new(b"alice-pw".to_vec()),
         deadline: crate::mono::now() + Duration::from_secs(60),
+        budget: Duration::from_secs(60),
         cancel: Arc::clone(cancel),
     }
 }

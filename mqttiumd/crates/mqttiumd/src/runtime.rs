@@ -11130,8 +11130,9 @@ impl Runtime<'_> {
     /// Reads the verdicts of the credential workers; every turn
     /// (`turn_from`) drains it. A verdict serves its CONNECT under the
     /// decision it gives; one judged under a table a reload has replaced is
-    /// checked once more. The places they leave in the pool go to the
-    /// CONNECTs that wait for one.
+    /// checked once more, and one not checked for want of time is answered
+    /// busy. The places they leave in the pool go to the CONNECTs that wait
+    /// for one.
     fn drain_auth_results(&mut self) -> Result<(), Failure> {
         let settled = self
             .auth
@@ -11157,6 +11158,11 @@ impl Runtime<'_> {
                 }
                 crate::auth::gate::Settled::Decided(generation, connect, decision) => {
                     self.connect_decided(generation, *connect, decision)?;
+                }
+                crate::auth::gate::Settled::Busy(generation, busy) => {
+                    if self.end_authenticating(generation) {
+                        self.connect_busy(generation, &busy)?;
+                    }
                 }
             }
         }
@@ -11918,7 +11924,7 @@ impl Runtime<'_> {
             }
             return self.expire_busy(
                 generation,
-                "check_deadline",
+                crate::auth::gate::STAGE_CHECK_DEADLINE,
                 connect.version,
                 connect.max_packet_size as usize,
             );

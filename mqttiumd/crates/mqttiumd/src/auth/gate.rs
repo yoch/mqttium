@@ -48,6 +48,8 @@ pub const STAGE_SOURCE_WAIT_FULL: &str = "auth_source_wait_full";
 pub const STAGE_QUEUE_WAIT_FULL: &str = "auth_queue_wait_full";
 /// The pool takes no check at all, and holds none that would end a wait.
 pub const STAGE_POOL_UNAVAILABLE: &str = "auth_pool_unavailable";
+/// Its deadline came before its verdict, or was too near for a check.
+pub const STAGE_CHECK_DEADLINE: &str = "check_deadline";
 
 /// The authentication settings of one listener scope.
 #[derive(Clone, Debug, Default)]
@@ -268,7 +270,8 @@ pub struct AuthCounters {
     pub busy_source_cap: u64,
     /// CONNECTs answered busy: as many waited as may.
     pub busy_global_cap: u64,
-    /// CONNECTs whose deadline came before their verdict.
+    /// CONNECTs whose deadline came before their verdict, or was too near
+    /// for a check.
     pub busy_deadline: u64,
 }
 
@@ -294,6 +297,8 @@ pub enum Settled {
     /// The verdict came from a table a reload replaced: the check runs
     /// again under the current one, or the CONNECT is answered busy.
     Retry(ConnectionGeneration),
+    /// Not checked, the time left being too short: answered busy.
+    Busy(ConnectionGeneration, Busy),
 }
 
 /// The coordinator's side of authentication: the listeners' settings, the
@@ -572,6 +577,7 @@ impl AuthState {
             user,
             password,
             deadline: waiting.deadline,
+            budget: self.deadline,
             cancel: crate::sync::Arc::clone(cancel),
         })
         .map_err(|(refused, _)| refused)?;
@@ -730,7 +736,18 @@ impl AuthState {
                 continue;
             }
             self.leave_pool(waiting.source);
-            let decision = after_check(&waiting.connect.credentials, verdict.accepted);
+            let Some(accepted) = verdict.accepted else {
+                self.counters.busy_deadline += 1;
+                settled.push(Settled::Busy(
+                    verdict.connection,
+                    Busy {
+                        connect: Box::new(waiting.connect),
+                        stage: STAGE_CHECK_DEADLINE,
+                    },
+                ));
+                continue;
+            };
+            let decision = after_check(&waiting.connect.credentials, accepted);
             settled.push(Settled::Decided(
                 verdict.connection,
                 Box::new(waiting.connect),

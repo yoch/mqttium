@@ -167,7 +167,7 @@ pub(super) fn dave_costing(runtime: &Runtime<'_>, cost: Duration) -> String {
 }
 
 /// Queues `count` checks of dave from no source; whether each was queued.
-fn queue_dave(runtime: &mut Runtime<'_>, count: usize) -> Vec<bool> {
+pub(super) fn queue_dave(runtime: &mut Runtime<'_>, count: usize) -> Vec<bool> {
     let deadline = Instant::now() + Duration::from_secs(3600);
     (0..count)
         .map(|_| {
@@ -523,6 +523,9 @@ fn a_lane_refilled_during_its_drain_yields_every_verdict_once() {
                     }
                     crate::auth::gate::Settled::Retry(generation) => {
                         panic!("{generation:?} retried without a reload")
+                    }
+                    crate::auth::gate::Settled::Busy(generation, _) => {
+                        panic!("{generation:?} not checked")
                     }
                 }
             }

@@ -74,14 +74,18 @@ The branches of `Take` and of `Settle` are nested IF in the code's order of
 tests, so that exactly one applies.
 
 A worker (`auth::pool::work`) dequeues a job under the pool's lock
-(`WorkerPop`), then, as a step of its own, reads the job's cancel flag and
-the clock (`WorkerCheck`): a job whose connection has gone or whose deadline
-has passed is dropped unhashed, and NOTHING is sent. Otherwise it hashes
-(`WorkerHash`). A cancel seen by the check's `stop` or by the load after it
-drops the verdict. `ResultSender::send` then pushes the verdict
-(`WorkerPush`), waiting while the lane is full, and wakes the coordinator
-after the push: `pending.swap(true)` (`WorkerSwap`), then, on the
-clear-to-set edge only, the notification (`WorkerNotify`).
+(`WorkerPop`), then, as a step of its own, reads the job's cancel flag and the
+clock (`WorkerCheck`): a job whose connection has gone or whose deadline has
+passed is dropped unhashed, and NOTHING is sent. Otherwise it hashes
+(`WorkerHash`). In the code a job whose check could not end in the time left
+is not hashed either, but it is answered: the same message, with no verdict in
+it (`Verdict::accepted`), takes the same way, and its CONNECT is answered busy
+when it is read. The model has neither the content of a verdict nor the
+duration of a check, so that job is one it sees hashed. A cancel seen by the
+check's `stop` or by the load after it drops the verdict. `ResultSender::send`
+then pushes the verdict (`WorkerPush`), waiting while the lane is full, and
+wakes the coordinator after the push: `pending.swap(true)` (`WorkerSwap`),
+then, on the clear-to-set edge only, the notification (`WorkerNotify`).
 
 A coordinator pass (`Runtime::turn_at`, `Runtime::turn_from`) reads the
 clock once (`passNow`) and runs in the code's order:

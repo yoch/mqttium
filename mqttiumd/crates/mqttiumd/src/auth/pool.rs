@@ -6,11 +6,14 @@
 //! drain inside the CONNECT deadline at the table's costliest check, so a
 //! job that is accepted can be answered in time: a full queue refuses the
 //! job, and its CONNECT waits for a place on the coordinator's side
-//! (`AuthState::submit`). A job whose connection has gone
-//! (its cancel flag) or whose deadline has passed is dropped unhashed. The
-//! verdict names the connection generation and the table generation it was
-//! judged under; the coordinator resubmits once a verdict from a table that
-//! a reload has replaced.
+//! (`AuthState::submit`). A job whose connection has gone (its cancel flag)
+//! or whose deadline has passed is dropped unhashed, and one whose check
+//! could not end before its deadline is answered without a hash
+//! (`Verdict::accepted`): under more CONNECTs than the workers can check,
+//! they spend their time on checks that end. The verdict names the
+//! connection generation and the table generation it was judged under; the
+//! coordinator resubmits once a verdict from a table that a reload has
+//! replaced.
 
 use std::collections::VecDeque;
 use std::sync::mpsc::TryRecvError;
@@ -71,6 +74,8 @@ pub struct Job<V> {
     pub password: Zeroizing<Vec<u8>>,
     /// The CONNECT deadline: past it the job is dropped unhashed.
     pub deadline: Instant,
+    /// The whole time a CONNECT has, from its take to its deadline.
+    pub budget: Duration,
     /// Set by the coordinator when the connection has gone.
     pub cancel: Arc<AtomicBool>,
 }
@@ -80,7 +85,9 @@ pub struct Job<V> {
 pub struct Verdict {
     pub connection: ConnectionGeneration,
     pub table_generation: u64,
-    pub accepted: bool,
+    /// `None`: not checked, the time left before the deadline being too
+    /// short for a check.
+    pub accepted: Option<bool>,
 }
 
 /// Why a job was not queued.
@@ -106,7 +113,7 @@ struct Shared<V> {
     ready: Condvar,
     /// Hashes computed, for the tests and the statistics.
     hashed: AtomicU64,
-    /// Jobs dropped unhashed (connection gone or deadline passed).
+    /// Jobs dropped unhashed (connection gone, deadline passed or too near).
     dropped: AtomicU64,
     /// Hashes begun, and verdicts on the lane (tests).
     #[cfg(test)]
@@ -288,6 +295,9 @@ impl<V: Verifier> Drop for Pool<V> {
 }
 
 fn work<V: Verifier>(shared: &Shared<V>, results: &ResultSender) {
+    // How long this worker's last check took, or had run when it was
+    // stopped: what the next one is expected to take.
+    let mut last = Duration::ZERO;
     loop {
         let job = {
             let mut queue = shared.lock();
@@ -312,23 +322,38 @@ fn work<V: Verifier>(shared: &Shared<V>, results: &ResultSender) {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         };
-        if job.cancel.load(Ordering::Acquire) || crate::mono::now() >= job.deadline {
+        let begun = crate::mono::now();
+        let left = job.deadline.saturating_duration_since(begun);
+        if job.cancel.load(Ordering::Acquire) || left.is_zero() {
             shared.dropped.fetch_add(1, Ordering::Relaxed);
             continue;
         }
-        // The connection may go while its check runs: the check stops.
-        let cancel = Arc::clone(&job.cancel);
-        let stop = move || cancel.load(Ordering::Acquire);
-        #[cfg(test)]
-        shared.progress.0.fetch_add(1, Ordering::AcqRel);
-        let Some(accepted) = job.table.check(&job.user, &job.password, &stop) else {
+        // Half as long again as the last check: they vary, and the verdict
+        // is still to be read. Three quarters of the whole budget are always
+        // enough, or a check that slow would never be tried again.
+        let accepted = if left < (last * 3 / 2).min(job.budget * 3 / 4) {
             shared.dropped.fetch_add(1, Ordering::Relaxed);
-            continue;
+            None
+        } else {
+            // The connection may go while its check runs: the check stops.
+            let cancel = Arc::clone(&job.cancel);
+            let stop = move || cancel.load(Ordering::Acquire);
+            #[cfg(test)]
+            shared.progress.0.fetch_add(1, Ordering::AcqRel);
+            let accepted = job.table.check(&job.user, &job.password, &stop);
+            let took = crate::mono::since(begun);
+            if accepted.is_none() {
+                last = last.max(took);
+                shared.dropped.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            last = took;
+            shared.hashed.fetch_add(1, Ordering::Relaxed);
+            if job.cancel.load(Ordering::Acquire) {
+                continue;
+            }
+            accepted
         };
-        shared.hashed.fetch_add(1, Ordering::Relaxed);
-        if job.cancel.load(Ordering::Acquire) {
-            continue;
-        }
         let verdict = Verdict {
             connection: job.connection,
             table_generation: job.table_generation,

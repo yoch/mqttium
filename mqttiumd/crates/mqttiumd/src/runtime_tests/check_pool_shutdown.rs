@@ -160,6 +160,7 @@ fn orphaned_verdicts_and_a_wave_fill_the_lane_until_the_next_read() {
                         assert!(decided.insert(generation), "{generation:?} decided twice");
                     }
                     Settled::Retry(generation) => panic!("{generation:?} retried without a reload"),
+                    Settled::Busy(generation, _) => panic!("{generation:?} not checked"),
                 }
             }
             thread::sleep(Duration::from_millis(1));
