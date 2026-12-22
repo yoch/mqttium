@@ -9,6 +9,9 @@ and the journal of `crates/mqttiumd` (`src/events.rs`,
 Amended 22 December 2026, by the project owner (a record over its line's limit
 is written shortened).
 
+Amended 22 December 2026, by the project owner (at `ops` a run goes on without
+a journal file that refuses its lines).
+
 ## Context
 
 Mosquitto writes a timestamp on each log line when `log_timestamp` is on,
@@ -54,20 +57,31 @@ the amendment keep satisfying it.
   records that carry `time`: validating readers are upgraded first.
   Turning time off removes only this incompatibility. The product guide
   and the migration guide say so.
-- A journal file whose write, sync or segment change failed is written no
-  more: no sequence number is ever written twice to it. A failed segment
-  change can omit the record that caused it. The journal still offers
-  later ordinary lines to the other destinations. A mandatory journal
-  failure fails the run. Journal loss alone returns `events_unavailable`.
-  An existing run error survives the writer's shutdown and the journal's
-  settlement.
-- A run journals `stopped` only when its journal lost no mandatory record.
-  Before `stopped` the broker takes each destination's outstanding drop
-  count once and attempts one announcement per count that is not zero.
-  Later drops, the loss of that announcement included, are counted and may
-  go unannounced. A `stopped` the file refused is offered to no
-  destination. The broker attempts a refusal instead, on the destinations
-  still accepting lines.
+- At `audit`, a journal file whose write, sync or segment change failed is
+  written no more: no sequence number is ever written twice to it. A failed
+  segment change can omit the record that caused it. The journal still offers
+  later ordinary lines to the other destinations. A mandatory journal failure
+  fails the run. Journal loss alone returns `events_unavailable`. An existing
+  run error survives the writer's shutdown and the journal's settlement.
+- At `audit`, a run journals `stopped` only when its journal lost no mandatory
+  record. Before `stopped` the broker takes each destination's outstanding
+  drop count once and attempts one announcement per count that is not zero.
+  Later drops, the loss of that announcement included, are counted and may go
+  unannounced. A `stopped` the file refused is offered to no destination. The
+  broker attempts a refusal instead, on the destinations still accepting
+  lines.
+- At `ops`, a journal file whose write, sync or segment change failed is
+  suspended and the run goes on. Each record takes its sequence number and is
+  offered to the other destinations, which are warned once per suspension
+  (standard error without any). The journal's own thread tries the file again
+  once a second; no other thread waits for a try. No number is written twice
+  and no partial line is left before the next one. The first record the file
+  takes again, after the marker of a new segment, says how many lines it
+  lacks, from which number and since when; their counts by kind follow. The
+  numbers it lacks are exactly those it announces. The file is tried once more
+  at the stop. The run ends cleanly, and `stopped` gives the total in
+  `events_lost`; it goes to the other destinations if the file is still
+  suspended.
 - The journal offers each line it wrote successfully to every queued
   destination. Each can lose its own copy of a record (a full queue of
   4,096 lines, a failed write). A failed rotation can consume a sequence
