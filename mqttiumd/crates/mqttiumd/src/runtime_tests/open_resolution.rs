@@ -806,9 +806,7 @@ fn four_permanently_lost_probe_replies_do_not_starve_a_fifth_open_or_delivery() 
 
         // Trigger the 5th open's resolution deadline AND send an unrelated
         // QoS 1 publish at the same time: both must progress without starving.
-        for due in runtime.timers.values_mut() {
-            *due = Instant::now();
-        }
+        runtime.timers.all_due_at(Instant::now());
         runtime.packet(pub_gen, 0x32, publish_body(7)).unwrap();
 
         let (puback_kind, _) = served_frame_timed(runtime, &mut pub_client);
@@ -882,9 +880,7 @@ fn held_writer_caps_distinct_probes_at_four_across_late_persists_and_retries() {
             // unfinished inside the writer / its control queue.
             std::fs::write(&hold_file, b"").unwrap();
             let hold_guard = RemoveOnDrop(hold_file.clone());
-            for due in runtime.timers.values_mut() {
-                *due = Instant::now();
-            }
+            runtime.timers.all_due_at(Instant::now());
             let deadline = Instant::now() + PATIENCE;
             while runtime.writer.lifecycle_resolve_pending() < LIFECYCLE_RESOLVE_IN_FLIGHT
                 || !held_marker.exists()
@@ -909,9 +905,7 @@ fn held_writer_caps_distinct_probes_at_four_across_late_persists_and_retries() {
 
             // Check 1 (second retry deadline while writer still holds all 4):
             // firing the 10 s retry timers must NOT admit retries 5..8.
-            for due in runtime.timers.values_mut() {
-                *due = Instant::now();
-            }
+            runtime.timers.all_due_at(Instant::now());
             runtime.due_deadlines().unwrap();
             runtime.drain_inputs().unwrap();
             runtime.dispatch().unwrap();
@@ -933,9 +927,7 @@ fn held_writer_caps_distinct_probes_at_four_across_late_persists_and_retries() {
                 relay_control_reply(runtime, reply);
             }
             runtime.drain_inputs().unwrap();
-            for due in runtime.timers.values_mut() {
-                *due = Instant::now();
-            }
+            runtime.timers.all_due_at(Instant::now());
             runtime.due_deadlines().unwrap();
             runtime.drain_inputs().unwrap();
             runtime.dispatch().unwrap();
@@ -1081,9 +1073,7 @@ fn stale_lifecycle_probe_stays_off_business_lane_after_finished_ring_eviction() 
 
             std::fs::write(&hold_probe, b"").unwrap();
             let hold_guard = RemoveOnDrop(hold_probe.clone());
-            for due in runtime.timers.values_mut() {
-                *due = Instant::now();
-            }
+            runtime.timers.all_due_at(Instant::now());
             let deadline = Instant::now() + PATIENCE;
             while runtime.writer.lifecycle_resolve_pending() < LIFECYCLE_RESOLVE_IN_FLIGHT
                 || !held_probe.exists()
@@ -1115,9 +1105,7 @@ fn stale_lifecycle_probe_stays_off_business_lane_after_finished_ring_eviction() 
             let first_reply = by_op.remove(&first_probed).unwrap();
             relay_control_reply(runtime, first_reply);
             runtime.drain_inputs().unwrap();
-            for due in runtime.timers.values_mut() {
-                *due = Instant::now();
-            }
+            runtime.timers.all_due_at(Instant::now());
             runtime.due_deadlines().unwrap();
             runtime.drain_inputs().unwrap();
             runtime.dispatch().unwrap();
@@ -1376,9 +1364,7 @@ fn next_held_answer(runtime: &mut Runtime<'_>, held: &mut Vec<ControlResponse>) 
         thread::sleep(Duration::from_millis(1));
     }
     // Once: the deadline the resolution arms must not fire as well.
-    for due in runtime.timers.values_mut() {
-        *due = Instant::now();
-    }
+    runtime.timers.all_due_at(Instant::now());
     while held.len() == before {
         assert!(Instant::now() < deadline, "no resolution was answered");
         runtime.due_deadlines().unwrap();
@@ -1763,9 +1749,7 @@ fn a_late_answer_of_a_published_will_moves_no_will_work() {
         let will = *will;
         assert!(runtime.owner.will_operation_is_live(will));
         // Its resolution publishes it from the receipt and settles it.
-        for due in runtime.timers.values_mut() {
-            *due = Instant::now();
-        }
+        runtime.timers.all_due_at(Instant::now());
         until_timed(runtime, |r| !r.owner.will_operation_is_live(will));
         until_timed(runtime, |r| {
             r.control_inputs.is_empty()
@@ -2077,9 +2061,7 @@ fn a_resolution_answered_across_shutdown_reaches_the_owner() {
             // Its resolution is submitted and held inside the writer.
             std::fs::write(&hold_file, b"").unwrap();
             let hold_guard = RemoveOnDrop(hold_file.clone());
-            for due in runtime.timers.values_mut() {
-                *due = Instant::now();
-            }
+            runtime.timers.all_due_at(Instant::now());
             while runtime.writer.lifecycle_resolve_pending() == 0 || !held_marker.exists() {
                 assert!(
                     Instant::now() < deadline,

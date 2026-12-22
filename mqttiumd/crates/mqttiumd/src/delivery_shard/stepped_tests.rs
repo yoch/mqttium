@@ -207,7 +207,8 @@ fn a_stepped_shard_waits_its_idle_tick_and_exits_after_stop() {
             .worker
             .as_ref()
             .unwrap()
-            .next_timer_due;
+            .timers
+            .earliest();
         let bound = |now: Instant| {
             timer
                 .map_or(IDLE_TICK, |due| due.saturating_duration_since(now))

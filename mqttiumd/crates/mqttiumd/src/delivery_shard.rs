@@ -57,6 +57,7 @@ use crate::net::{
     self, OutgoingHandle, ShardInbox, ShardIoEvent, ShardIoRoute, Write, WriteExpiry, WriteReport,
     Written,
 };
+use crate::runtime::timers::Timers;
 use crate::runtime::turns::Turns;
 use crate::runtime::{FrameKind, Limits};
 use crate::session_time::SessionClock;
@@ -814,7 +815,7 @@ impl SteppedShard {
     pub(crate) fn first_timer_for_test(&self) -> Option<Instant> {
         self.worker
             .as_ref()
-            .and_then(|worker| worker.timers.values().min().copied())
+            .and_then(|worker| worker.timers.earliest())
     }
 
     /// The committed inline claims the shard holds in `pending_inline`.
@@ -1978,8 +1979,7 @@ struct DeliveryShardWorker {
     frames: ScopedFlatMap<EffectId, ShardPendingFrame>,
     inflight: ScopedFlatMap<EffectId, OperationId>,
     work_reads: ScopedFlatMap<EffectId, SessionId>,
-    timers: BTreeMap<DeadlineToken, Instant>,
-    next_timer_due: Option<Instant>,
+    timers: Timers,
 
     inputs: VecDeque<Input>,
     store_inputs: VecDeque<Input>,
@@ -2079,8 +2079,7 @@ impl DeliveryShardWorker {
             frames: ScopedFlatMap::with_limit(crate::runtime::OWNER_DELIVERY_ROWS),
             inflight: ScopedFlatMap::new(),
             work_reads: ScopedFlatMap::new(),
-            timers: BTreeMap::new(),
-            next_timer_due: None,
+            timers: Timers::default(),
             inputs: VecDeque::new(),
             store_inputs: VecDeque::new(),
             parked_pages: VecDeque::new(),
@@ -2274,7 +2273,8 @@ impl DeliveryShardWorker {
     }
 
     fn idle_wait(&self, now: Instant) -> Duration {
-        self.next_timer_due
+        self.timers
+            .earliest()
             .map_or(IDLE_TICK, |due| due.saturating_duration_since(now))
             .min(IDLE_TICK)
     }
@@ -3315,7 +3315,6 @@ impl DeliveryShardWorker {
                 work_reads: &mut self.work_reads,
                 planned_reads: &mut self.planned_reads,
                 timers: &mut self.timers,
-                next_timer_due: &mut self.next_timer_due,
                 inputs: &mut self.inputs,
                 terminal_inputs: &mut self.terminal_inputs,
                 terminal_by_conn: &mut self.terminal_by_conn,
@@ -3430,7 +3429,6 @@ impl DeliveryShardWorker {
                 work_reads: &mut self.work_reads,
                 planned_reads: &mut self.planned_reads,
                 timers: &mut self.timers,
-                next_timer_due: &mut self.next_timer_due,
                 inputs: &mut self.inputs,
                 terminal_inputs: &mut self.terminal_inputs,
                 terminal_by_conn: &mut self.terminal_by_conn,
@@ -3500,16 +3498,15 @@ impl DeliveryShardWorker {
     }
 
     fn due_deadlines(&mut self, now: Instant) -> Result<(), Failure> {
-        if self.next_timer_due.is_none_or(|next| now < next) {
+        if self.timers.earliest().is_none_or(|next| now < next) {
             return Ok(());
         }
-        let due: Vec<DeadlineToken> = self
+        let due: Vec<(DeadlineToken, Instant)> = self
             .timers
             .iter()
-            .filter(|(_, d)| **d <= now)
-            .map(|(t, _)| *t)
+            .take_while(|(_, at)| *at <= now)
             .collect();
-        for token in due {
+        for (token, at) in due {
             let logical = LogicalTime::new(
                 crate::mono::since(self.started)
                     .as_millis()
@@ -3525,9 +3522,8 @@ impl DeliveryShardWorker {
             } else {
                 self.inputs.push_back(input);
             }
-            self.timers.remove(&token);
+            self.timers.remove(token, at);
         }
-        self.next_timer_due = self.timers.values().min().copied();
         Ok(())
     }
 
@@ -3728,7 +3724,6 @@ impl DeliveryShardWorker {
                 work_reads: &mut self.work_reads,
                 planned_reads: &mut self.planned_reads,
                 timers: &mut self.timers,
-                next_timer_due: &mut self.next_timer_due,
                 inputs: &mut self.inputs,
                 terminal_inputs: &mut self.terminal_inputs,
                 terminal_by_conn: &mut self.terminal_by_conn,
@@ -3934,11 +3929,11 @@ impl DeliveryShardWorker {
             }
         }
 
-        if self.timers_dirty && self.timers.len() >= 1024 {
-            self.timers_dirty = false;
+        let dirty = std::mem::take(&mut self.timers_dirty);
+        if dirty && !self.timers.is_empty() || self.timers.crowded(self.limits.timers, dirty) {
+            let owner = &self.owner;
             self.timers
-                .retain(|token, _| self.owner.deadline_is_live(*token));
-            self.next_timer_due = self.timers.values().min().copied();
+                .drop_ended(self.limits.timers, |token| owner.deadline_is_live(token));
         }
         Ok(())
     }
@@ -3957,7 +3952,6 @@ impl DeliveryShardWorker {
             work_reads: &mut self.work_reads,
             planned_reads: &mut self.planned_reads,
             timers: &mut self.timers,
-            next_timer_due: &mut self.next_timer_due,
             inputs: &mut self.inputs,
             terminal_inputs: &mut self.terminal_inputs,
             terminal_by_conn: &mut self.terminal_by_conn,
@@ -4120,8 +4114,7 @@ struct ShardSink<'a> {
     inflight: &'a mut ScopedFlatMap<EffectId, OperationId>,
     work_reads: &'a mut ScopedFlatMap<EffectId, SessionId>,
     planned_reads: &'a mut usize,
-    timers: &'a mut BTreeMap<DeadlineToken, Instant>,
-    next_timer_due: &'a mut Option<Instant>,
+    timers: &'a mut Timers,
     inputs: &'a mut VecDeque<Input>,
     terminal_inputs: &'a mut VecDeque<Input>,
     terminal_by_conn: &'a mut SegmentedMap<ConnectionKey, usize>,
@@ -4308,10 +4301,6 @@ impl EffectSink for ShardSink<'_> {
                     return refused(effect, SubmitBlock::Closed);
                 };
                 self.timers.insert(*token, due);
-                *self.next_timer_due = Some(match *self.next_timer_due {
-                    Some(cur) => cur.min(due),
-                    None => due,
-                });
                 let _ = effect.into_parts();
                 SubmitResult::Accepted
             }

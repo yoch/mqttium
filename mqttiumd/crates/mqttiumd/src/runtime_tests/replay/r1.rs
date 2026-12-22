@@ -422,8 +422,7 @@ fn r1_actions(live: &Live) -> Actions {
                 let now = crate::mono::now();
                 let next = runtime
                     .timers
-                    .values()
-                    .min()
+                    .earliest()
                     .map(|due| due.saturating_duration_since(now).as_millis());
                 Some(Ok(match next {
                     Some(next) => {

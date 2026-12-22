@@ -62,7 +62,7 @@ fn fence_pending_retained(runtime: &mut Runtime<'_>) {
 
 /// Every deadline the runtime has armed, brought forward and stepped.
 fn deadlines_now(runtime: &mut Runtime<'_>) {
-    let tokens: Vec<_> = runtime.timers.keys().copied().collect();
+    let tokens: Vec<_> = runtime.timers.keys().collect();
     for token in tokens {
         let outcome = runtime.owner.step(
             Input::Deadline {

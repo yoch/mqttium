@@ -563,7 +563,7 @@ impl Runtime<'_> {
             )),
             self.message_expiry_request.is_some(),
             self.message_expiry_blocked,
-            self.timers.values().filter(|at| **at <= now).count(),
+            self.timers.iter().take_while(|(_, at)| *at <= now).count(),
         )
     }
 }

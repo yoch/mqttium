@@ -4491,7 +4491,7 @@ impl Runtime<'_> {
         let control_full = self.control_room() == 0;
         self.timers
             .iter()
-            .filter(|&(&token, &at)| {
+            .find(|&(token, at)| {
                 at > now
                     || !if self.maintenance_input(&Input::Deadline {
                         token,
@@ -4502,8 +4502,7 @@ impl Runtime<'_> {
                         ordinary_full
                     }
             })
-            .map(|(_, at)| *at)
-            .min()
+            .map(|(_, at)| at)
     }
 
     /// The instant a wait after a pass at `now` ends for the detached
@@ -4973,8 +4972,8 @@ impl Runtime<'_> {
             self.will_connects.len(),
             self.writer.results_pending(),
             self.timers
-                .values()
-                .map(|due| due.saturating_duration_since(now))
+                .iter()
+                .map(|(_, due)| due.saturating_duration_since(now))
                 .collect::<Vec<_>>(),
             self.untried_inputs(),
             self.after_pass(true, true, now),
@@ -8306,8 +8305,8 @@ impl Runtime<'_> {
                         OutgoingPrune::Full => self.prune_outgoing_bindings(),
                     }
                     // A terminal result is consumed only after the exact input was
-                    // applied. Defer the full timer sweep to the end of the pass
-                    // (or when `ArmDeadline` nears its cap) to avoid O(N) scans per step.
+                    // applied. The timers whose deadline ended are dropped at the
+                    // end of the pass, or before a dispatch that nears their bound.
                     if facts.may_change_timers {
                         self.timers_dirty = true;
                     }
@@ -8435,9 +8434,7 @@ impl Runtime<'_> {
                 self.trace_state_after_selection();
             }
             if self.timers_dirty {
-                self.timers_dirty = false;
-                self.timers
-                    .retain(|token, _| self.owner.deadline_is_live(*token));
+                self.drop_ended_timers();
             }
             self.dispatch()?;
             self.drain_pending_work();
@@ -9334,8 +9331,7 @@ impl Runtime<'_> {
             res?;
         }
         if !self.timers.is_empty() {
-            self.timers
-                .retain(|token, _| self.owner.deadline_is_live(*token));
+            self.drop_ended_timers();
         }
         Ok(())
     }
@@ -9925,10 +9921,9 @@ impl Runtime<'_> {
         let due: Vec<_> = self
             .timers
             .iter()
-            .filter(|(_, due)| **due <= now)
-            .map(|(token, _)| *token)
+            .take_while(|(_, due)| *due <= now)
             .collect();
-        for token in due {
+        for (token, at) in due {
             let input = Input::Deadline {
                 token,
                 now: LogicalTime::new(
@@ -9945,11 +9940,18 @@ impl Runtime<'_> {
             };
             if !room {
                 continue;
-            } // The exact token remains in the bounded timer map.
+            } // The exact token remains among the bounded timers.
             self.queue(input)?;
-            self.timers.remove(&token);
+            self.timers.remove(token, at);
         }
         Ok(())
+    }
+    /// The timers whose deadline ended go (`Timers::drop_ended`).
+    fn drop_ended_timers(&mut self) {
+        self.timers_dirty = false;
+        let owner = &self.owner;
+        self.timers
+            .drop_ended(self.limits.timers, |token| owner.deadline_is_live(token));
     }
     /// Brings the cached bindings, the connection of every cached session
     /// the owner has attached, up to now: only those of the sessions bound,
@@ -10081,10 +10083,8 @@ impl Runtime<'_> {
         if self.owner.outbox_is_empty() && self.retained_output.is_empty() {
             return Ok(0);
         }
-        if self.timers_dirty && self.timers.len() >= self.limits.timers.saturating_sub(16) {
-            self.timers_dirty = false;
-            self.timers
-                .retain(|token, _| self.owner.deadline_is_live(*token));
+        if self.timers.crowded(self.limits.timers, self.timers_dirty) {
+            self.drop_ended_timers();
         }
         if self.bindings_dirty {
             self.refresh_bindings();
@@ -10287,8 +10287,7 @@ impl Runtime<'_> {
             res?;
         }
         if had_close_or_change && !self.timers.is_empty() {
-            self.timers
-                .retain(|token, _| self.owner.deadline_is_live(*token));
+            self.drop_ended_timers();
         }
         self.session_cardinality_dirty = true;
         self.emit_session_cardinality()?;
@@ -15762,7 +15761,7 @@ mod session_requests;
 mod sessions;
 mod sink;
 mod start;
-mod timers;
+pub(crate) mod timers;
 pub(crate) mod turns;
 mod wait_bound;
 use lane::{Closes, Lane, Ordered, Park, Releases};

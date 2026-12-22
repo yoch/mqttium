@@ -6933,7 +6933,7 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
         );
         runtime.drain_inputs().unwrap(); // submit the real closure, leave its reply unread
         assert_eq!(runtime.timers.len(), 1);
-        let collector_token = *runtime.timers.keys().next().unwrap();
+        let collector_token = runtime.timers.keys().next().unwrap();
         assert_eq!(read_frame(&mut client).0, 0x40);
         runtime.connections().unwrap();
         runtime.drain_inputs().unwrap();
@@ -6944,7 +6944,6 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
         let ordinary: Vec<_> = runtime
             .timers
             .keys()
-            .copied()
             .filter(|t| *t != collector_token)
             .collect();
         assert_eq!(
@@ -6973,7 +6972,7 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
             "ordinary retries demonstrably need the two business slots reserved for maintenance"
         );
         for token in ordinary {
-            runtime.timers.insert(token, Instant::now());
+            runtime.timers.rearm(token, Instant::now());
         }
         runtime.due_deadlines().unwrap();
         while runtime.ordinary_room() != 0 {
