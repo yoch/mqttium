@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mqttiumd_contract::command::{ClaimDelivery, Command, FinishDelivery, FrozenRecipe, Recipe};
@@ -14,9 +14,13 @@ use mqttiumd_lab::store::conformance::{self, World, fixture_limits, operation_id
 use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_lab::store::retained_conformance;
 use mqttiumd_lab::store::{account_conformance, bounds_conformance, limits_conformance};
-use mqttiumd_store_api::{AdminCommand, Durability, DurableStore, Limits, RunLimits};
-use mqttiumd_store_sqlite::{OpenError, SqliteStore, StoragePolicy};
-use mqttiumd_store_volatile::{GroupRefused, MAX_GROUP, VolatileHandle, VolatileStore};
+use mqttiumd_store_api::{
+    AdminCommand, Durability, DurableState, DurableStore, Limits, ReadError, RunLimits,
+};
+use mqttiumd_store_sqlite::{
+    OpenError, SqliteStore, StoragePolicy, acquire_writer_lock, save_state_atomic,
+};
+use mqttiumd_store_volatile::{GroupRefused, LogStore, MAX_GROUP, VolatileHandle, VolatileStore};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -349,6 +353,73 @@ fn volatile_handle_snapshot_round_trips_through_sqlite_and_enforces_writer_lock(
 
     assert_eq!(SqliteStore::inspect(&path).expect("re-inspect"), updated);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The start of a `durable` run turns an image into a file with a write-ahead
+/// log, through a rollback journal that a power cut may leave. Every mode takes
+/// the last committed content back from it, and leaves none itself: the others
+/// write nothing in an image they only read.
+#[test]
+fn a_change_cut_short_is_undone_at_the_next_opening() {
+    let durable = |path: &Path| {
+        let limits = fixture_limits();
+        let (store, _) = SqliteStore::open_under(path, limits, None).expect("the file");
+        store.snapshot()
+    };
+    let log = |path: &Path| {
+        let (incarnation, limits) = (StoreIncarnation::new(1), fixture_limits());
+        LogStore::open_or_create(path, incarnation, limits, None, true)
+            .expect("the log")
+            .snapshot()
+    };
+    let volatile = |path: &Path| {
+        let (incarnation, limits) = (StoreIncarnation::new(1), fixture_limits());
+        VolatileHandle::open_or_create(path, incarnation, limits, None, true)
+            .expect("the image")
+            .snapshot()
+    };
+    type Open<'a> = &'a dyn Fn(&Path) -> Result<DurableState, ReadError>;
+    let modes: [(&str, Open<'_>); 3] = [
+        ("durable", &durable),
+        ("log", &log),
+        ("volatile", &volatile),
+    ];
+    for (mode, open) in modes {
+        let dir = temp_dir(&format!("cut-short-{mode}"));
+        let path = dir.join("store.sqlite");
+        let world = World::prepare(MemoryStore::create(
+            StoreIncarnation::new(1),
+            fixture_limits(),
+        ));
+        let state = world.store.snapshot().expect("the state");
+        let lease = acquire_writer_lock(&path).expect("the lock");
+        save_state_atomic(&path, &state, None, &lease).expect("the image is written");
+        drop(lease);
+        let image = std::fs::read(&path).unwrap();
+
+        // The change is in the file, and its journal with it.
+        let changed = dir.join("changed.sqlite");
+        std::fs::copy(&path, &changed).unwrap();
+        let conn = rusqlite::Connection::open(&changed).unwrap();
+        conn.execute_batch("BEGIN; DELETE FROM routes; DELETE FROM sessions")
+            .unwrap();
+        conn.cache_flush().unwrap();
+        for suffix in ["", "-journal"] {
+            let named = |name: &str| dir.join(format!("{name}{suffix}"));
+            std::fs::copy(named("changed.sqlite"), named("store.sqlite")).unwrap();
+        }
+        drop(conn);
+        assert!(std::fs::read(&path).unwrap() != image);
+
+        for run in 0..2 {
+            assert_eq!(open(&path).as_ref(), Ok(&state), "{mode}, run {run}");
+            assert!(!dir.join("store.sqlite-journal").exists(), "{mode}");
+            if mode != "durable" {
+                assert!(std::fs::read(&path).unwrap() == image, "{mode}, run {run}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[test]

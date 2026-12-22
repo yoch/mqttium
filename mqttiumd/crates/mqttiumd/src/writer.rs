@@ -6232,8 +6232,7 @@ fn open_store_and_epoch(
                 .map_err(|e| Failure::read(e, ReadPhase::Opening))?;
             Some(s.effective_settings().clone())
         }
-        StoreBackend::Log(s) => s.sqlite_settings().cloned(),
-        StoreBackend::Volatile { handle, .. } => handle.sqlite_settings().cloned(),
+        StoreBackend::Log(_) | StoreBackend::Volatile { .. } => None,
     };
     Ok((
         store,

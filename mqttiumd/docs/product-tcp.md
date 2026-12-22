@@ -153,10 +153,11 @@ Higher ones never refuse a start. An amount the store holds more of does,
 refused with `store_over_limit`, whose record names the `limit`
 (`max_sessions`, `max_route_targets`, `references`, `exchange_slots`,
 `receipt_slots`, `message_bytes`, `retained_bytes` or `will_bytes`), what the
-store holds (`held`) and what is `allowed`. That is decided before the store is
-opened for writing: a refused start changes nothing of what it holds, a log
+store holds (`held`) and what is `allowed`. That is decided before the run
+writes anything: a refused start changes nothing of what the store holds, a log
 whose end is torn or a checkpoint in progress included, and it opens again
-under limits that have room.
+under limits that have room. Only a change of the file that a power cut
+stopped halfway is undone first, which gives back its last committed content.
 
 A percentage never refuses a start: the machine may be smaller than at the last
 one, or measure its memory otherwise, with nothing changed in the

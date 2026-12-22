@@ -3117,6 +3117,8 @@ pub struct SqliteStore {
 pub struct StoredState {
     path: PathBuf,
     expected: i64,
+    /// Whether the file has a write-ahead log.
+    logged: bool,
     lock: WriterLease,
 }
 
@@ -3155,12 +3157,22 @@ impl StoredState {
     ) -> Result<(Self, Connection), OpenError> {
         let expected = security::version(policy);
         let lock = writer_lock(path)?;
-        let mut conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        conn.busy_timeout(std::time::Duration::ZERO)?;
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let read_only = || version_of(path, OpenFlags::SQLITE_OPEN_READ_ONLY);
+        let (mut conn, version) = match read_only() {
+            // A run stopped in the middle of a change of the file, as that of
+            // its journal mode (`settle`). A connection that may write takes
+            // the last committed content back from the journal, and no other
+            // reads the file before.
+            Err(error)
+                if error.sqlite_error().is_some_and(|error| {
+                    error.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK
+                }) =>
+            {
+                drop(version_of(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?);
+                read_only()?
+            }
+            read => read?,
+        };
         if version != expected {
             return Err(OpenError::SchemaVersion(version));
         }
@@ -3172,9 +3184,11 @@ impl StoredState {
         if report != ["ok"] {
             return Err(OpenError::Integrity(report.join("\n")));
         }
+        let journal: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
         let stored = Self {
             path: path.to_path_buf(),
             expected,
+            logged: journal.eq_ignore_ascii_case("wal"),
             lock,
         };
         Ok((stored, conn))
@@ -3190,10 +3204,24 @@ impl StoredState {
         SqliteStore::verified(self.lock, conn, self.expected)
     }
 
-    /// Hands the file over to another engine, under the same lease.
-    pub fn into_lease(self) -> Result<(Settings, WriterLease), OpenError> {
-        self.open()?.into_lease()
+    /// Hands the file over to another engine, under the same lease, with what
+    /// a killed run left in its write-ahead log. A file that has no such log,
+    /// as an image, is not opened for writing: that would give it one, through
+    /// a journal, for nothing.
+    pub fn into_lease(self) -> Result<WriterLease, OpenError> {
+        if self.logged {
+            return self.open()?.into_lease();
+        }
+        Ok(self.lock)
     }
+}
+
+/// A connection to the file at `path`, and the version the file holds.
+fn version_of(path: &Path, access: OpenFlags) -> rusqlite::Result<(Connection, i64)> {
+    let conn = Connection::open_with_flags(path, access | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    conn.busy_timeout(std::time::Duration::ZERO)?;
+    let version = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    Ok((conn, version))
 }
 
 /// Whether a message-expiry sweep can find anything, without a query. The
@@ -3614,12 +3642,9 @@ impl SqliteStore {
     /// log. The log is therefore emptied into the file first: the close
     /// does it only when no other connection, a reader, is open. A reader
     /// that holds the log back makes the hand-over fail as unavailable.
-    fn into_lease(self) -> Result<(Settings, WriterLease), OpenError> {
+    fn into_lease(self) -> Result<WriterLease, OpenError> {
         let Self {
-            conn,
-            settings,
-            _writer_lock,
-            ..
+            conn, _writer_lock, ..
         } = self;
         let held_back: i64 =
             conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
@@ -3627,7 +3652,7 @@ impl SqliteStore {
             return Err(OpenError::Read(ReadError::Unavailable));
         }
         conn.close().map_err(|(_, error)| OpenError::Sql(error))?;
-        Ok((settings, _writer_lock))
+        Ok(_writer_lock)
     }
 
     /// Sets the function the store calls at each kill point, or removes it.

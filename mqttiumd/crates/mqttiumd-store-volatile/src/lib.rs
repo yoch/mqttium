@@ -67,7 +67,7 @@ use mqttiumd_store_api::{
 };
 
 pub use log::{LOG_MAX_GROUP, LogStore};
-pub use mqttiumd_store_sqlite::{GroupRefused, MAX_GROUP, OpenError, Settings, StoragePolicy};
+pub use mqttiumd_store_sqlite::{GroupRefused, MAX_GROUP, OpenError, StoragePolicy};
 pub use snapshot::VolatileHandle;
 
 use order::{NumberSet, PublicationOrder};

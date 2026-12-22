@@ -18,8 +18,7 @@ use mqttiumd_store_api::{
     Resolved, RunLimits, SessionClockAnchor, SessionClockReading, WillPage, WorkPage,
 };
 use mqttiumd_store_sqlite::{
-    OpenError, Settings, StoragePolicy, StoredState, WriterLease, acquire_writer_lock,
-    save_state_atomic,
+    OpenError, StoragePolicy, StoredState, WriterLease, acquire_writer_lock, save_state_atomic,
 };
 
 use crate::VolatileStore;
@@ -33,7 +32,6 @@ pub struct VolatileHandle {
     store: VolatileStore,
     path: Option<PathBuf>,
     policy: Option<StoragePolicy>,
-    sqlite_settings: Option<Settings>,
     lease: Option<WriterLease>,
 }
 
@@ -64,7 +62,6 @@ impl VolatileHandle {
             store,
             path: None,
             policy,
-            sqlite_settings: None,
             lease: None,
         })
     }
@@ -85,12 +82,11 @@ impl VolatileHandle {
             let (state, stored) = StoredState::read(path, policy.as_ref())?;
             let mut store = VolatileStore::reopen(state);
             store.adopt(&run)?;
-            let (settings, lease) = stored.into_lease()?;
+            let lease = stored.into_lease()?;
             Ok(Self {
                 store,
                 path: Some(path.to_path_buf()),
                 policy,
-                sqlite_settings: Some(settings),
                 lease: Some(lease),
             })
         } else if require_existing {
@@ -107,7 +103,6 @@ impl VolatileHandle {
                 store,
                 path: Some(path.to_path_buf()),
                 policy,
-                sqlite_settings: None,
                 lease: Some(lease),
             })
         }
@@ -127,12 +122,6 @@ impl VolatileHandle {
     #[must_use]
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
-    }
-
-    /// SQLite settings from initial load, if loaded from an existing file.
-    #[must_use]
-    pub fn sqlite_settings(&self) -> Option<&Settings> {
-        self.sqlite_settings.as_ref()
     }
 }
 

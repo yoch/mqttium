@@ -58,7 +58,7 @@ use mqttiumd_store_api::{
     SessionClockAnchor, SessionClockReading, UnknownCause, WillPage, WorkPage,
 };
 use mqttiumd_store_sqlite::{
-    GroupRefused, OpenError, PreparedImage, Settings, StoragePolicy, StoredState, WriterLease,
+    GroupRefused, OpenError, PreparedImage, StoragePolicy, StoredState, WriterLease,
     acquire_writer_lock, prepare_state_image_in, remove_state_sidecars, sync_parent_dir,
 };
 
@@ -1298,7 +1298,6 @@ pub struct LogStore {
     cut_pending: bool,
     checkpoint_bytes: u64,
     policy: Option<StoragePolicy>,
-    sqlite_settings: Option<Settings>,
     /// Shared with the checkpoint worker, which holds it until it exits.
     lease: Arc<WriterLease>,
     durability: Durability,
@@ -1509,7 +1508,6 @@ impl LogStore {
                     cut_pending: false,
                     checkpoint_bytes: DEFAULT_CHECKPOINT_BYTES,
                     policy,
-                    sqlite_settings: None,
                     lease: Arc::new(lease),
                     durability: Durability::Available,
                     compact_at: DEFAULT_CHECKPOINT_BYTES,
@@ -1569,7 +1567,7 @@ impl LogStore {
         store.check(&run)?;
         // The first write: what a killed `durable` run left in the write-ahead
         // log of its file goes into the file, before that name is removed.
-        let (settings, lease) = checkpoint.into_lease()?;
+        let lease = checkpoint.into_lease()?;
         // Under the lease, before recovery or a rotation writes any.
         let temp_dir = own_temp_dir(&mut points, path)?;
         remove_leftover_temps(&temp_dir);
@@ -1648,7 +1646,6 @@ impl LogStore {
             cut_pending: false,
             checkpoint_bytes: DEFAULT_CHECKPOINT_BYTES,
             policy,
-            sqlite_settings: Some(settings),
             lease: Arc::new(lease),
             durability: Durability::Available,
             compact_at: DEFAULT_CHECKPOINT_BYTES,
@@ -1959,12 +1956,6 @@ impl LogStore {
     pub fn wal_len(&self) -> u64 {
         self.wal_len
             .saturating_add(self.rotation.as_ref().map_or(0, |r| r.sealed_len))
-    }
-
-    /// SQLite settings from initial checkpoint load, if loaded from an existing file.
-    #[must_use]
-    pub fn sqlite_settings(&self) -> Option<&Settings> {
-        self.sqlite_settings.as_ref()
     }
 
     /// Sets whether the medium accepts durable writes (used by conformance and

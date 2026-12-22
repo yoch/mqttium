@@ -613,7 +613,7 @@ mod tests {
         let incarnation = StoreIncarnation::new(3);
         let store = SqliteStore::create(&db, incarnation, test_limits()).unwrap();
         let mut state = store.snapshot().unwrap();
-        let (_settings, lease) = store.into_lease().unwrap();
+        let lease = store.into_lease().unwrap();
         let owner = LogicalOwnerId::new(0);
         let mut wills = state.clone();
         for sequence in 1..=40 {
@@ -698,7 +698,7 @@ mod tests {
         let db = dir.join("state.sqlite");
         let store = SqliteStore::create(&db, StoreIncarnation::new(1), test_limits()).unwrap();
         let state = store.snapshot().unwrap();
-        let (_settings, lease) = store.into_lease().unwrap();
+        let lease = store.into_lease().unwrap();
 
         for mode in [0o600u32, 0o640u32] {
             std::fs::set_permissions(&db, Permissions::from_mode(mode)).unwrap();
@@ -750,7 +750,7 @@ mod tests {
         let db = dir.join("state.sqlite");
         let store = SqliteStore::create(&db, StoreIncarnation::new(2), test_limits()).unwrap();
         let state = store.snapshot().unwrap();
-        let (_settings, lease) = store.into_lease().unwrap();
+        let lease = store.into_lease().unwrap();
         save_state_atomic(&db, &state, None, &lease).unwrap();
         let before = std::fs::read(&db).unwrap();
 
@@ -798,7 +798,7 @@ mod tests {
             .unwrap();
 
         let state = store.snapshot().unwrap();
-        let (_settings, lease) = store.into_lease().unwrap();
+        let lease = store.into_lease().unwrap();
         let log = sidecar_path(&db, "-wal");
         let left = std::fs::metadata(&log).map_or(0, |meta| meta.len());
         assert_eq!(left, 0, "bytes left in the write-ahead log");
