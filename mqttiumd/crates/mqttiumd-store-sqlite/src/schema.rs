@@ -202,4 +202,6 @@ CREATE TABLE replay_streams (
     after_topic BLOB CHECK (after_topic IS NULL OR length(after_topic) BETWEEN 1 AND 65535),
     PRIMARY KEY (session, filter)
 ) STRICT, WITHOUT ROWID;
+
+CREATE INDEX replay_streams_by_cutoff ON replay_streams (session, cutoff_rev);
 ";

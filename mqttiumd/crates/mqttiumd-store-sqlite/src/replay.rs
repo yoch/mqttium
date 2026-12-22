@@ -507,15 +507,54 @@ pub(super) fn stop_all(conn: &Connection, session: SessionId) -> Result<(), Faul
     Ok(())
 }
 
+const OLDEST: &str = "SELECT min(cutoff_rev) FROM replay_streams \
+     INDEXED BY replay_streams_by_cutoff WHERE session=?1";
+
 /// The cut-off of the oldest replay of `session` under way. The messages
 /// committed after it wait for its end.
 pub(super) fn frontier(conn: &Connection, session: SessionId) -> Result<Option<Revision>, Fault> {
     let cutoff = conn
-        .prepare_cached("SELECT min(cutoff_rev) FROM replay_streams WHERE session=?1")?
+        .prepare_cached(OLDEST)?
         .query_row([session.to_be_bytes().as_slice()], |row| {
             reader::optional_blob(row, 0, 8)
         })?;
     cutoff
         .map(|cutoff| Ok(Revision::new(blob_u64(&cutoff)?)))
         .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The oldest replay of a session is read without the others: a client may
+    /// have one for each of its filters.
+    #[test]
+    fn the_oldest_replay_is_the_first_of_its_index() {
+        use rusqlite::StatementStatus;
+        let conn = Connection::open_in_memory().expect("database");
+        conn.execute_batch(schema::CREATE).expect("schema");
+        let session = SessionId::new(7);
+        let steps = |filters: std::ops::Range<u64>| {
+            for filter in filters {
+                conn.execute(
+                    "INSERT INTO replay_streams (session,filter,cutoff_rev) VALUES (?1,?2,?3)",
+                    params![
+                        session.to_be_bytes().as_slice(),
+                        filter.to_be_bytes().as_slice(),
+                        u64_blob(1_000 - filter).as_slice(),
+                    ],
+                )
+                .expect("a replay");
+            }
+            let oldest = frontier(&conn, session).ok().flatten();
+            let statement = conn.prepare_cached(OLDEST).expect("statement");
+            (oldest, statement.reset_status(StatementStatus::VmStep))
+        };
+        let (oldest, few) = steps(0..2);
+        assert_eq!(oldest, Some(Revision::new(999)));
+        let (oldest, many) = steps(2..500);
+        assert_eq!(oldest, Some(Revision::new(501)));
+        assert_eq!(few, many);
+    }
 }
