@@ -53,9 +53,10 @@ ASSUME Mode \in {"released", "repaired"}
 ASSUME Mutation \in Mutations
 ASSUME Mutation /= "none" => Mode = "repaired"
 
-\* The rows of the design's table, as initial stages. auth_queued,
-\* auth_running, auth_verdict, auth_stale: the password check queued,
-\* running, its verdict unread, a stale Retry unread; reload_hold: held by
+\* The rows of the design's table, as initial stages. auth_deferred,
+\* auth_queued, auth_running, auth_verdict, auth_stale: the CONNECT waiting
+\* for a place in the password check pool, its check queued, running, its
+\* verdict unread, a stale Retry unread; reload_hold: held by
 \* a policy reload; will_wait: waiting for the Will barrier; open_queue:
 \* the open unplanned or parked in the lifecycle queue; open_owner: the open
 \* with the owner or the writer (Persist unsent, reply unread or undecided);
@@ -68,7 +69,7 @@ ASSUME Mutation /= "none" => Mode = "repaired"
 \* an earlier turn (latched, or retired with its TLS close unfinished), by
 \* its budget or by another cause. The planned row is empty at the start
 \* of a turn and is no initial stage.
-AuthStages == {"auth_queued", "auth_running", "auth_verdict", "auth_stale"}
+AuthStages == {"auth_deferred", "auth_queued", "auth_running", "auth_verdict", "auth_stale"}
 LocalStages == {"reload_hold", "will_wait", "open_queue"}
 \* result_fresh: as result_input with a certain rejection, the CONNECT not
 \* yet due (a reload victim whose refusal a nested drain queues).
