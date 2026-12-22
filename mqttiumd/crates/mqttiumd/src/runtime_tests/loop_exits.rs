@@ -712,10 +712,10 @@ fn one_release_facing_two_refused_requests_serves_one_and_a_second_release_the_o
 
 /// The writer's business lane replaced by one of one place that the test
 /// reads, signalling the coordinator for space, as the writer builds it
-/// (`writer::owner_request_lanes`); what the set-up still sends is passed
-/// on to the writer until the lane stays empty, so that the case's first
-/// request is the first the lane holds. The writer's own sender is
-/// returned.
+/// (`writer::owner_request_lanes`). What the set-up still sends is passed
+/// on to the writer until the set-up owes the lane nothing more, so that
+/// the case's first request is the first the lane holds, and no other
+/// takes a place the case frees. The writer's own sender is returned.
 fn hold_business_lane(
     runtime: &mut Runtime<'_>,
 ) -> (
@@ -727,19 +727,41 @@ fn hold_business_lane(
         crate::writer::owner_request_lanes(1, 1, &requests, &runtime.wake);
     let original = std::mem::replace(&mut runtime.writer.threaded_mut().sender, held);
     let deadline = Instant::now() + PATIENCE;
-    let mut quiet = 0;
-    while quiet < 5 {
-        assert!(Instant::now() < deadline, "the set-up does not settle");
-        let _ = pass(runtime, Instant::now());
-        quiet += 1;
+    loop {
+        let idle = pass(runtime, Instant::now());
+        let mut sent = false;
         while let Ok(request) = lane.try_recv() {
-            quiet = 0;
+            sent = true;
             assert!(original.try_send(request).is_ok());
         }
-        thread::sleep(Duration::from_millis(2));
+        if idle && !sent && owes_the_business_lane_nothing(runtime) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the set-up does not settle");
+        thread::sleep(Duration::from_millis(1));
     }
     let _ = runtime.wake.take();
     (lane, original)
+}
+
+/// No request of the set-up is still to come on the business lane, however
+/// long the set-up took: the first read of the Will inventory, which the
+/// broker owes from its start and asks for a tenth of a second later, is
+/// made, and no answer, no frame and no input that could ask for another
+/// request is awaited.
+fn owes_the_business_lane_nothing(runtime: &Runtime<'_>) -> bool {
+    !runtime.owner.will_discovery_owed()
+        && runtime.will_reads.is_none()
+        && runtime.work_reads.is_empty()
+        && runtime.inflight.is_empty()
+        && runtime.lifecycle_inflight.is_empty()
+        && runtime.frames.is_empty()
+        && runtime.pending_work.is_empty()
+        && runtime.inputs.total() == 0
+        && runtime.ack_inputs.is_empty()
+        && runtime.control_inputs.is_empty()
+        && runtime.deferred_inputs.is_empty()
+        && runtime.owner.outbox_is_empty()
 }
 
 /// The served loop's passes until one ends in a wait (`Runtime::served_end`:

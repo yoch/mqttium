@@ -39,6 +39,7 @@ use mqttiumd_contract::session::{
     SessionAction, SessionChange, SessionEndReason, SessionExpiry, SessionGuard, SessionLifecycle,
 };
 use mqttiumd_contract::will::WillSpec;
+use mqttiumd_lab::store::child_spawns::settle;
 use mqttiumd_lab::store::conformance::{
     TOPIC, World, accounts_match_what_is_held, admission_in, altered, fixture_limits, operation_id,
     publication_id,
@@ -303,6 +304,7 @@ fn a_group_survives_reopening_like_its_sequential_twin() {
         ..
     } = twin;
     drop(grouped);
+    settle();
     let mut reopened = SqliteStore::open(&grouped_path).expect("reopened");
     assert_eq!(reopened.snapshot().expect("healthy"), expected);
     // Presented again, every member is answered from its durable record.
@@ -726,6 +728,7 @@ fn a_refused_member_is_recorded_and_its_neighbours_still_apply() {
         ..
     } = twin;
     drop(grouped);
+    settle();
     let reopened = SqliteStore::open(&grouped_path).expect("reopened");
     let state = reopened.snapshot().expect("healthy");
     assert_eq!(state, expected);
@@ -1783,6 +1786,7 @@ mod killed {
         /// The test binary itself, run again on `group_kill_child` only;
         /// it returns once the child stands at `point`.
         fn spawn(path: &Path, point: &str) -> Self {
+            let spawning = mqttiumd_lab::store::child_spawns::spawning();
             let mut child = Process::new(std::env::current_exe().expect("the test binary"))
                 .args([
                     "--exact",
@@ -1813,6 +1817,8 @@ mod killed {
                 .recv_timeout(std::time::Duration::from_secs(30))
                 .expect("the kill point reported within 30 seconds");
             reader.join().expect("the bounded reader ended");
+            // The child reported: it runs its program, its copies are closed.
+            drop(spawning);
             assert!(
                 said.as_deref()
                     .is_some_and(|line| line.ends_with(&format!("{AT}{point}"))),
