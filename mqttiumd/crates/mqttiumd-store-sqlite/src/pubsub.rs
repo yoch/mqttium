@@ -26,11 +26,13 @@ pub(super) fn route_filter(bytes: &[u8]) -> Result<(), Fault> {
 pub(super) fn subscriptions(
     conn: &Connection,
     meta: &mut Meta,
+    routes: &mut counts::Stored,
     command: &ChangeSubscriptions,
 ) -> Guard<CommitFacts> {
     route_updates(
         conn,
         meta,
+        routes,
         command.session,
         command.session_revision,
         command.route_revision,
@@ -46,11 +48,13 @@ pub(super) fn subscriptions(
 pub(super) fn updates(
     conn: &Connection,
     meta: &mut Meta,
+    routes: &mut counts::Stored,
     command: &UpdateSubscriptions,
 ) -> Guard<CommitFacts> {
     route_updates(
         conn,
         meta,
+        routes,
         command.session,
         command.session_revision,
         command.route_revision,
@@ -64,6 +68,7 @@ pub(super) fn updates(
 fn route_updates<'a>(
     conn: &Connection,
     meta: &mut Meta,
+    routes: &mut counts::Stored,
     session: SessionId,
     session_revision: Revision,
     route_revision: Revision,
@@ -141,19 +146,17 @@ fn route_updates<'a>(
                     qos_code(qos),
                     i64::from(options.bits())
                 ])?;
+                meta.routes_staged += 1;
             }
         } else {
-            conn.prepare_cached("DELETE FROM routes WHERE topic=?1 AND session=?2")?
+            let removed = conn
+                .prepare_cached("DELETE FROM routes WHERE topic=?1 AND session=?2")?
                 .execute(params![topic, target.as_slice()])?;
+            meta.routes_staged -= i64::try_from(removed).map_err(|_| Abort::Fault)?;
         }
     }
-    let total: i64 = conn
-        .prepare_cached("SELECT count(*) FROM (SELECT 1 FROM routes LIMIT ?1)")?
-        .query_row(
-            [i64::try_from(MAX_SUBSCRIPTIONS + 1).map_err(|_| Abort::Fault)?],
-            |row| row.get(0),
-        )?;
-    if usize::try_from(total).map_err(|_| Abort::Fault)? > MAX_SUBSCRIPTIONS {
+    let total = routes.rows(conn, counts::ROUTES, MAX_SUBSCRIPTIONS, meta.routes_staged)?;
+    if total > MAX_SUBSCRIPTIONS {
         return refused(RejectReason::CapacityExceeded(Resource::References));
     }
     meta.route_revision = meta

@@ -245,6 +245,8 @@ fn write_snapshot_file(
         next_session: state.next_session,
         route_revision: state.route_revision,
         expiring_staged: 0,
+        sessions_staged: 0,
+        routes_staged: 0,
     };
     write_meta(&tx, &meta).map_err(fault_to_open)?;
 

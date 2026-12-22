@@ -390,6 +390,7 @@ pub(super) fn erase(
     if removed != routes {
         return Err(broken);
     }
+    meta.routes_staged -= i64::try_from(removed).map_err(|_| Corrupt)?;
     if routes != 0 {
         meta.route_revision = meta
             .route_revision
@@ -403,6 +404,7 @@ pub(super) fn erase(
     {
         return Err(broken);
     }
+    meta.sessions_staged -= 1;
     Ok(SessionCancellations {
         inbound: u32::try_from(markers).map_err(|_| Corrupt)?,
         deliveries: u32::try_from(deliveries).map_err(|_| Corrupt)?,
@@ -444,9 +446,10 @@ pub(super) fn owned_session(
 pub(super) fn stage(
     conn: &Connection,
     meta: &mut Meta,
+    sessions: &mut counts::Stored,
     command: &SessionLifecycle,
 ) -> Guard<CommitFacts> {
-    stage_owned(conn, meta, command, None, None)
+    stage_owned(conn, meta, sessions, command, None, None)
 }
 
 /// `owner` is that of the Will-aware Open this legacy form stands for; the
@@ -456,16 +459,17 @@ pub(super) fn stage(
 pub(super) fn stage_owned(
     conn: &Connection,
     meta: &mut Meta,
+    sessions: &mut counts::Stored,
     command: &SessionLifecycle,
     owner: Option<&[u8]>,
     known: Option<Option<CurrentSession>>,
 ) -> Guard<CommitFacts> {
     let failed = RejectReason::PreconditionFailed;
     if matches!(command.action, SessionAction::OpenWillAt { .. }) {
-        return will::open(conn, meta, command);
+        return will::open(conn, meta, sessions, command);
     }
     if matches!(command.action, SessionAction::EndWill { .. }) {
-        return will::end(conn, meta, command);
+        return will::end(conn, meta, sessions, command);
     }
     let change = match &command.action {
         SessionAction::OpenWillAt { .. } | SessionAction::EndWill { .. } => return refused(failed),
@@ -542,15 +546,13 @@ pub(super) fn stage_owned(
                 ])?;
                 (session, revision, true)
             } else {
-                let active: i64 = conn.query_row(
-                    "SELECT count(*) FROM (SELECT 1 FROM sessions WHERE state=1 LIMIT ?1)",
-                    [
-                        i64::try_from(meta.limits.max_sessions.checked_add(1).ok_or(Corrupt)?)
-                            .map_err(|_| Corrupt)?,
-                    ],
-                    |row| row.get(0),
+                let active = sessions.rows(
+                    conn,
+                    counts::SESSIONS,
+                    meta.limits.max_sessions,
+                    meta.sessions_staged,
                 )?;
-                if usize::try_from(active).map_err(|_| Corrupt)? >= meta.limits.max_sessions {
+                if active >= meta.limits.max_sessions {
                     return refused(RejectReason::SessionCapacityExceeded);
                 }
                 let session = meta.next_session;
@@ -570,7 +572,7 @@ pub(super) fn stage_owned(
                         owner
                     ]);
                 match inserted {
-                    Ok(_) => {}
+                    Ok(_) => meta.sessions_staged += 1,
                     // On a secured data set the only trigger of this insert
                     // refuses a ClientID its owner registry does not list
                     // (`security.rs`): the statement and the transaction
