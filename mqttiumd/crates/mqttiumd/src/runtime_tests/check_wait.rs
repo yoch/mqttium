@@ -9,6 +9,7 @@ use super::*;
 use crate::auth::gate::{
     AuthState, STAGE_POOL_UNAVAILABLE, STAGE_QUEUE_WAIT_FULL, STAGE_SOURCE_WAIT_FULL,
 };
+use crate::auth::passwd::{MAX_ITERATIONS, pbkdf2_sha512};
 use crate::auth::pool::{PER_SOURCE, WORKERS};
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -375,8 +376,18 @@ fn a_connect_without_the_time_for_its_check_is_answered_busy_before_its_deadline
         let costly = dave_costing(runtime, Duration::from_secs(60));
         let lines = [&cheap_line("alice", "alice-pw"), &costly];
         reinstall(runtime, directory, &lines.map(String::as_str));
-        // It has a second left, by the clock of the workers.
-        let spent = CONNECT_DEADLINE - Duration::from_secs(1);
+        runtime.auth.allow_checks(None);
+        // By the clock of the workers it has a quarter of the time its check
+        // takes on this machine.
+        let sixtieth = (0..5)
+            .map(|_| {
+                let begun = Instant::now();
+                std::hint::black_box(pbkdf2_sha512(b"pw", b"salt", MAX_ITERATIONS / 60));
+                begun.elapsed()
+            })
+            .min()
+            .unwrap();
+        let spent = CONNECT_DEADLINE.saturating_sub(sixtieth * 15);
         let clock = crate::mono::Frozen::at(Instant::now() - spent);
         let (late, mut late_client) = accepted_peer(runtime);
         runtime.peers.get_mut(&late).unwrap().source = Some(A);
@@ -386,7 +397,6 @@ fn a_connect_without_the_time_for_its_check_is_answered_busy_before_its_deadline
         clock.advance(spent);
         let (next, mut next_client) = taken_on_budget(runtime, A, "next", codec::Version::V5);
         assert!(!runtime.auth.in_pool(next));
-        runtime.auth.allow_checks(None);
         turns_until(
             runtime,
             || clock.now(),

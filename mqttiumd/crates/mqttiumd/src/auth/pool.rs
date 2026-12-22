@@ -16,6 +16,7 @@
 //! coordinator resubmits once a verdict from a table that a reload has
 //! replaced.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
@@ -295,11 +296,38 @@ impl<V: Verifier> Drop for Pool<V> {
     }
 }
 
-/// Whether a check that did `done` of `all` in `took` ends, at that pace, more
-/// than `left` after it began. A pace is judged from a sixty-fourth of the
-/// work on: that is what a check too late costs.
-fn ends_after(left: Duration, took: Duration, done: u32, all: u32) -> bool {
-    done >= all / 64 && took * all / done.max(1) > left
+/// The pace of a running check, read each time it asks whether to stop.
+struct Pace {
+    asked: Instant,
+    done: u32,
+    /// The least time an iteration took between two questions.
+    fastest: Duration,
+}
+
+impl Pace {
+    fn new(begun: Instant) -> Self {
+        Self {
+            asked: begun,
+            done: 0,
+            fastest: Duration::MAX,
+        }
+    }
+
+    /// Whether a check that has done `done` iterations of `all` ends after
+    /// `deadline`, were the others all as fast as the fastest so far: a pause
+    /// of the thread slows those it falls on, not the next ones. Judged from
+    /// the second question and a sixty-fourth of the work on: that is what a
+    /// check too late costs.
+    fn ends_after(&mut self, deadline: Instant, done: u32, all: u32) -> bool {
+        let now = crate::mono::now();
+        let first = self.done == 0;
+        let took = now.saturating_duration_since(self.asked);
+        self.fastest = self.fastest.min(took / (done - self.done).max(1));
+        (self.asked, self.done) = (now, done);
+        !first
+            && done >= all / 64
+            && self.fastest * (all - done) > deadline.saturating_duration_since(now)
+    }
 }
 
 fn work<V: Verifier>(shared: &Shared<V>, results: &ResultSender) {
@@ -328,16 +356,16 @@ fn work<V: Verifier>(shared: &Shared<V>, results: &ResultSender) {
             }
         };
         let begun = crate::mono::now();
-        let left = job.deadline.saturating_duration_since(begun);
-        if job.cancel.load(Ordering::Acquire) || left.is_zero() {
+        if job.cancel.load(Ordering::Acquire) || begun >= job.deadline {
             shared.dropped.fetch_add(1, Ordering::Relaxed);
             continue;
         }
         // The connection may go while its check runs, or the check prove too
         // slow for the time left: it stops.
+        let pace = RefCell::new(Pace::new(begun));
         let stop = |done, all| {
             job.cancel.load(Ordering::Acquire)
-                || ends_after(left, crate::mono::since(begun), done, all)
+                || pace.borrow_mut().ends_after(job.deadline, done, all)
         };
         #[cfg(test)]
         shared.progress.0.fetch_add(1, Ordering::AcqRel);

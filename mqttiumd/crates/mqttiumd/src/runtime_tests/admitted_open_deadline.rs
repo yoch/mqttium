@@ -1501,7 +1501,10 @@ fn reach(
         configure(runtime, &write_config_of(directory, &[ALICE], None));
     }
     let mut incumbent = takeover.then(|| incumbent_of(runtime, &client_id, as_alice));
-    let clock = crate::mono::Frozen::at(Instant::now());
+    // The workers read the real clock. A check that runs up to the end of the
+    // budget has the time to end by it, or they would give it up.
+    let ahead = Duration::from_secs(if row == Row::CheckRunning { 60 } else { 0 });
+    let clock = crate::mono::Frozen::at(Instant::now() + ahead);
     if row == Row::CheckQueued {
         let (generation, client) =
             super::check_pool_schedules::taken_with_workers_held(runtime, directory);
@@ -1522,7 +1525,7 @@ fn reach(
         };
     }
     if row == Row::CheckRunning {
-        // dave's check outlasts the budget many times over.
+        // dave's check outlasts the row.
         let dave = super::check_pool_schedules::dave_costing(runtime, Duration::from_secs(60));
         super::check_pool_schedules::reinstall(runtime, directory, &[ALICE, &dave]);
     }
