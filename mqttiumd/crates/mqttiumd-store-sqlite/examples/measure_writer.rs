@@ -109,7 +109,7 @@ fn limits(options: &Options) -> Limits {
             message_bytes(total, total * (options.payload + TOPIC.len()) as u64)
                 + total * options.fanout as u64 * RECIPIENT_BYTES,
         ),
-        references: References::new(total * options.fanout as u64 + 1),
+        references: References::new(budget_for(total * options.fanout as u64 + 1)),
         exchange_slots: ExchangeSlots::new(4),
         receipt_slots: ReceiptSlots::new(2 * total + 1),
         max_targets_per_admission: options.fanout.max(1),

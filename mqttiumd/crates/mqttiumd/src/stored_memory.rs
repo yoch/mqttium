@@ -191,7 +191,7 @@ pub fn over_budget(over: &OverLimit) -> serde_json::Value {
             "clients clear enough of them: they do not leave by themselves",
         ),
         "will_bytes" => ("Wills", "enough is released"),
-        _ => ("messages", "enough is released"),
+        _ => ("stored messages, Wills included,", "enough is released"),
     };
     json!({
         "warning": format!(

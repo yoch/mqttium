@@ -201,25 +201,24 @@ fn read_bounded<const N: usize>(path: &str) -> Result<([u8; N], usize), &'static
     }
 }
 
+/// The time namespace of the calling thread, the one it gives its children,
+/// and the one the first thread of the process gives its children. The
+/// kernel has `timens_offsets` for a process only, not for a thread, and it
+/// shows the offsets of the last one.
+fn time_namespaces() -> Result<[NamespaceIdentity; 3], &'static str> {
+    Ok([
+        namespace("/proc/thread-self/ns/time")?,
+        namespace("/proc/thread-self/ns/time_for_children")?,
+        namespace("/proc/self/ns/time_for_children")?,
+    ])
+}
+
 fn recognize_domain() -> Result<[u8; 32], &'static str> {
-    let current = namespace("/proc/thread-self/ns/time")?;
-    let children = namespace("/proc/thread-self/ns/time_for_children")?;
-    // timens_offsets belongs to the children namespace. Without this equality
-    // its offset cannot establish the calling thread's BOOTTIME origin.
-    if current != children {
-        return Err("boottime_namespace_mismatch");
-    }
+    let namespaces = time_namespaces()?;
     let (boot, boot_length) = read_bounded::<BOOT_ID_BYTES>("/proc/sys/kernel/random/boot_id")?;
-    let (offset, offset_length) = read_bounded::<OFFSET_BYTES>("/proc/thread-self/timens_offsets")?;
-    let domain = domain_from_evidence(
-        &boot[..boot_length],
-        &offset[..offset_length],
-        current,
-        children,
-    )?;
-    if namespace("/proc/thread-self/ns/time")? != current
-        || namespace("/proc/thread-self/ns/time_for_children")? != children
-    {
+    let (offset, offset_length) = read_bounded::<OFFSET_BYTES>("/proc/self/timens_offsets")?;
+    let domain = domain_from_evidence(&boot[..boot_length], &offset[..offset_length], namespaces)?;
+    if time_namespaces()? != namespaces {
         return Err("boottime_namespace_changed");
     }
     let (second_boot, second_length) =
@@ -233,10 +232,12 @@ fn recognize_domain() -> Result<[u8; 32], &'static str> {
 fn domain_from_evidence(
     boot: &[u8],
     offsets: &[u8],
-    current: NamespaceIdentity,
-    children: NamespaceIdentity,
+    namespaces: [NamespaceIdentity; 3],
 ) -> Result<[u8; 32], &'static str> {
-    if current != children {
+    // Without these equalities the offset cannot establish the calling
+    // thread's BOOTTIME origin.
+    let [current, children, described] = namespaces;
+    if current != children || current != described {
         return Err("boottime_namespace_mismatch");
     }
     let boot = std::str::from_utf8(boot).map_err(|_| "boottime_boot_invalid")?;
@@ -413,30 +414,29 @@ mod tests {
 
     #[test]
     fn boot_and_effective_namespace_offset_identify_the_clock_origin() {
-        let domain = domain_from_evidence(BOOT, OFFSETS, ns(10), ns(10)).unwrap();
+        let domain = domain_from_evidence(BOOT, OFFSETS, [ns(10); 3]).unwrap();
         assert_eq!(&domain[28..], b"BT01");
-        assert_eq!(
-            domain_from_evidence(BOOT, OFFSETS, ns(11), ns(11)),
-            Ok(domain)
-        );
+        assert_eq!(domain_from_evidence(BOOT, OFFSETS, [ns(11); 3]), Ok(domain));
         let shifted = b"monotonic 0 0\nboottime -5 123\n";
         assert_ne!(
-            domain_from_evidence(BOOT, shifted, ns(10), ns(10)).unwrap(),
+            domain_from_evidence(BOOT, shifted, [ns(10); 3]).unwrap(),
             domain
         );
         let other_boot = b"94220b48-8eaf-49a1-87de-18b0392e1095\n";
         assert_ne!(
-            domain_from_evidence(other_boot, OFFSETS, ns(10), ns(10)).unwrap(),
+            domain_from_evidence(other_boot, OFFSETS, [ns(10); 3]).unwrap(),
             domain
         );
     }
 
     #[test]
     fn children_namespace_offset_is_not_misattributed_to_the_current_clock() {
-        assert_eq!(
-            domain_from_evidence(BOOT, OFFSETS, ns(10), ns(11)),
-            Err("boottime_namespace_mismatch")
-        );
+        for [children, described] in [[11, 11], [11, 10], [10, 11]] {
+            assert_eq!(
+                domain_from_evidence(BOOT, OFFSETS, [ns(10), ns(children), ns(described)]),
+                Err("boottime_namespace_mismatch")
+            );
+        }
     }
 
     #[test]
@@ -448,9 +448,9 @@ mod tests {
             b"monotonic 0 0\nboottime 0 0 trailing\n",
             b"monotonic 0 0\nboottime 9223372036854775808 0\n",
         ] {
-            assert!(domain_from_evidence(BOOT, offset, ns(10), ns(10)).is_err());
+            assert!(domain_from_evidence(BOOT, offset, [ns(10); 3]).is_err());
         }
-        assert!(domain_from_evidence(b"not-a-boot-id", OFFSETS, ns(10), ns(10)).is_err());
+        assert!(domain_from_evidence(b"not-a-boot-id", OFFSETS, [ns(10); 3]).is_err());
     }
 
     #[test]
@@ -470,9 +470,18 @@ mod tests {
         let second = clock.read().unwrap();
         assert_eq!(first.domain, second.domain);
         assert!(second.tick >= first.tick);
-        assert_eq!(
-            clock.origin_is_recognized(),
-            clock.origin_status() == "boottime_origin_recognized"
-        );
+    }
+
+    /// Where the kernel has time namespaces, the evidence of the origin is
+    /// there. The thread of a test is not the first of its process.
+    #[test]
+    fn the_origin_of_this_machine_is_recognized() {
+        if !std::path::Path::new("/proc/self/timens_offsets").exists() {
+            eprintln!("no time namespaces in this kernel");
+            return;
+        }
+        let clock = SystemClock::new().unwrap();
+        assert_eq!(clock.origin_status(), "boottime_origin_recognized");
+        assert_eq!(clock.domain, SystemClock::new().unwrap().domain);
     }
 }
