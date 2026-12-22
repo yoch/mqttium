@@ -1487,6 +1487,57 @@ pub fn recovery_reads_bounded_pages_of_durable_facts<S: DurableStore>(
     );
 }
 
+/// A first page begins a read and ends the one before it: a cursor of the
+/// earlier read is refused, whatever the length of the new first page and
+/// with the state unchanged, and the new read goes on to its end. A first
+/// page that is refused begins nothing.
+pub fn a_new_first_page_ends_the_read_before_it<S: DurableStore>(
+    make: &dyn Fn(StoreIncarnation, Limits) -> S,
+) {
+    let world = World::new(make);
+    let whole = world.store.recover(None, 64).expect("one page");
+    assert!(whole.next.is_none());
+    let whole = whole.facts.as_slice();
+    // The new first page is shorter, as long as the earlier one, or the
+    // whole inventory, which leaves no cursor of its own.
+    for length in [1, 2, 64] {
+        let first = world.store.recover(None, 2).expect("a page");
+        let earlier = first.next.expect("more than two facts");
+        assert_eq!(
+            world.store.recover(None, 0),
+            Err(RecoveryRefused::EmptyPage)
+        );
+        let nothing = ReadBudget {
+            max_rows: 0,
+            ..ReadBudget::PAGE
+        };
+        assert_eq!(
+            world.store.recover_with_budget(None, 2, nothing),
+            Err(RecoveryRefused::Read(ReadError::LimitExceeded))
+        );
+        let second = world.store.recover(Some(earlier), 1).expect("its read");
+        assert_eq!(second.facts.as_slice(), &whole[2..3]);
+        let later = second.next.expect("more than three facts");
+
+        let again = world.store.recover(None, length).expect("a new first page");
+        for cursor in [earlier, later] {
+            assert_eq!(
+                world.store.recover(Some(cursor), 64),
+                Err(RecoveryRefused::FrontierMoved),
+                "after a first page of {length}"
+            );
+        }
+        let mut read = again.facts.as_slice().to_vec();
+        let mut next = again.next;
+        while let Some(cursor) = next {
+            let page = world.store.recover(Some(cursor), 2).expect("the new read");
+            read.extend_from_slice(page.facts.as_slice());
+            next = page.next;
+        }
+        assert_eq!(read, whole, "after a first page of {length}");
+    }
+}
+
 /// Administration refuses what it cannot do, and changes nothing then.
 pub fn administration_refusals_change_nothing<S: DurableStore>(
     make: &dyn Fn(StoreIncarnation, Limits) -> S,
@@ -2321,6 +2372,7 @@ pub fn all<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S) {
     a_collected_identity_is_retired_not_rejected(make);
     an_identity_of_another_data_set_is_refused(make);
     recovery_reads_bounded_pages_of_durable_facts(make);
+    a_new_first_page_ends_the_read_before_it(make);
     administration_refusals_change_nothing(make);
     an_admission_without_targets_holds_no_payload_bytes(make);
     a_completed_unrouted_exchange_releases_its_publication(make);
