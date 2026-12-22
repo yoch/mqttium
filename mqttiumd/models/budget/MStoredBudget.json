@@ -1,0 +1,239 @@
+{
+  "module": "MStoredBudget.tla",
+  "status": "specification",
+  "acceptance": 2,
+  "applies_to": "proposed",
+  "summary": "Stored-message budget telescoping and read-only limit- and constant-change opening (records 0032, 0034, 0048, 0055, and 0075): raw meta counters and (M, E) formula, retained and will sub-caps, net-zero will fire while over budget, a limit comparing only what an operation raises, read-only fit_check for lowered explicit limits, changed (M, E), secured client owners, and lowered calculated budgets, plus append-only log recovery with half-done .mlog.next rotation, valid trailing unreceipted frames, SQLite WAL checkpointing before sidecar removal, R_lim = R2 + 1, and crashes at every step.",
+  "issues": [
+    648
+  ],
+  "tests": [],
+  "mutant_actions": {},
+  "witnesses": {},
+  "configs": [
+    {
+      "config": "MStoredBudget-repaired-budget-ops.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "BudgetExact",
+        "SubCapsHold",
+        "AckedSurvivesCrash",
+        "NoRefusedAccepted",
+        "RefusedOpenWritesNothing",
+        "NeverCorrupt",
+        "CalculatedDrainsDown"
+      ],
+      "disabled_actions": {
+        "AttemptRefusedCmd2": "tested in repaired-open-raise and repaired-open-noreceipt",
+        "CheckpointClean": "tested in repaired-open-noreceipt",
+        "StartRotation": "tested in repaired-open-raise",
+        "AdmitPostRotCmd5": "tested in repaired-open-raise",
+        "PersistStateForOpen": "tested in repaired-open-lower and repaired-open-calculated",
+        "Crash": "isolated in-memory budget telescoping configuration",
+        "OpenReadOnlyPass": "isolated in-memory budget telescoping configuration",
+        "RetryAfterRefusal": "tested in repaired-open-lower",
+        "Step2_0_WalCheckpoint": "isolated in-memory budget telescoping configuration",
+        "Step2a_WriteImgR1": "tested in repaired-open-raise",
+        "Step2a_RenameNext": "tested in repaired-open-raise",
+        "Step2b_CleanLog": "isolated in-memory budget telescoping configuration",
+        "Step2c_RemoveSidecars": "isolated in-memory budget telescoping configuration",
+        "Step2c_WriteImgRlim": "isolated in-memory budget telescoping configuration",
+        "Step2d_FreshMlog": "isolated in-memory budget telescoping configuration",
+        "Step2e_OpenEpoch": "isolated in-memory budget telescoping configuration"
+      }
+    },
+    {
+      "config": "MStoredBudget-repaired-open-raise.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "BudgetExact",
+        "SubCapsHold",
+        "AckedSurvivesCrash",
+        "NoRefusedAccepted",
+        "RefusedOpenWritesNothing",
+        "NeverCorrupt",
+        "CalculatedDrainsDown"
+      ],
+      "disabled_actions": {
+        "CheckpointClean": "tested in repaired-open-noreceipt",
+        "AdmitRetainedV1": "tested in repaired-budget-ops and repaired-open-lower",
+        "EmergencyReplayOverBudget": "tested in repaired-budget-ops and repaired-open-lower",
+        "ReplaceRetainedSmaller": "tested in repaired-budget-ops",
+        "ArmWill": "tested in repaired-budget-ops",
+        "FireWill": "tested in repaired-budget-ops",
+        "FinishOneRef": "tested in repaired-budget-ops and repaired-open-calculated",
+        "PersistStateForOpen": "tested in repaired-open-lower and repaired-open-calculated",
+        "RetryAfterRefusal": "tested in repaired-open-lower"
+      }
+    },
+    {
+      "config": "MStoredBudget-repaired-open-noreceipt.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "BudgetExact",
+        "SubCapsHold",
+        "AckedSurvivesCrash",
+        "NoRefusedAccepted",
+        "RefusedOpenWritesNothing",
+        "NeverCorrupt",
+        "CalculatedDrainsDown"
+      ],
+      "disabled_actions": {
+        "AdmitRetainedV1": "isolated trailing unreceipted frame configuration",
+        "EmergencyReplayOverBudget": "isolated trailing unreceipted frame configuration",
+        "ReplaceRetainedSmaller": "isolated trailing unreceipted frame configuration",
+        "ArmWill": "isolated trailing unreceipted frame configuration",
+        "FireWill": "isolated trailing unreceipted frame configuration",
+        "FinishOneRef": "isolated trailing unreceipted frame configuration",
+        "StartRotation": "tested in repaired-open-raise",
+        "AdmitPostRotCmd5": "tested in repaired-open-raise",
+        "PersistStateForOpen": "isolated trailing unreceipted frame configuration",
+        "RetryAfterRefusal": "tested in repaired-open-lower",
+        "Step2a_WriteImgR1": "tested in repaired-open-raise",
+        "Step2a_RenameNext": "tested in repaired-open-raise"
+      }
+    },
+    {
+      "config": "MStoredBudget-repaired-open-lower.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "BudgetExact",
+        "SubCapsHold",
+        "AckedSurvivesCrash",
+        "NoRefusedAccepted",
+        "RefusedOpenWritesNothing",
+        "NeverCorrupt",
+        "CalculatedDrainsDown"
+      ],
+      "disabled_actions": {
+        "CheckpointClean": "tested in repaired-open-noreceipt",
+        "ReplaceRetainedSmaller": "tested in repaired-budget-ops",
+        "ArmWill": "tested in repaired-budget-ops",
+        "FireWill": "tested in repaired-budget-ops",
+        "FinishOneRef": "tested in repaired-budget-ops and repaired-open-calculated",
+        "StartRotation": "tested in repaired-open-raise",
+        "AdmitPostRotCmd5": "tested in repaired-open-raise",
+        "Step2a_WriteImgR1": "tested in repaired-open-raise",
+        "Step2a_RenameNext": "tested in repaired-open-raise"
+      }
+    },
+    {
+      "config": "MStoredBudget-repaired-open-calculated.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "BudgetExact",
+        "SubCapsHold",
+        "AckedSurvivesCrash",
+        "NoRefusedAccepted",
+        "RefusedOpenWritesNothing",
+        "NeverCorrupt",
+        "CalculatedDrainsDown"
+      ],
+      "disabled_actions": {
+        "CheckpointClean": "tested in repaired-open-noreceipt",
+        "AdmitRetainedV1": "isolated lowered calculated-budget configuration",
+        "EmergencyReplayOverBudget": "isolated lowered calculated-budget configuration",
+        "ReplaceRetainedSmaller": "isolated lowered calculated-budget configuration",
+        "ArmWill": "isolated lowered calculated-budget configuration",
+        "FireWill": "isolated lowered calculated-budget configuration",
+        "StartRotation": "tested in repaired-open-raise",
+        "AdmitPostRotCmd5": "tested in repaired-open-raise",
+        "RetryAfterRefusal": "lowered calculated budget never refuses start-up",
+        "Step2a_WriteImgR1": "tested in repaired-open-raise",
+        "Step2a_RenameNext": "tested in repaired-open-raise"
+      }
+    },
+    {
+      "config": "MStoredBudget-repaired-open-sqlite-wal.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "BudgetExact",
+        "SubCapsHold",
+        "AckedSurvivesCrash",
+        "NoRefusedAccepted",
+        "RefusedOpenWritesNothing",
+        "NeverCorrupt",
+        "CalculatedDrainsDown"
+      ],
+      "disabled_actions": {
+        "AdmitCmd1": "starts from crashed SQLite file with cmd 1 in -wal",
+        "AttemptRefusedCmd2": "isolated SQLite WAL checkpoint configuration",
+        "CheckpointClean": "isolated SQLite WAL checkpoint configuration",
+        "AdmitRetainedV1": "isolated SQLite WAL checkpoint configuration",
+        "EmergencyReplayOverBudget": "isolated SQLite WAL checkpoint configuration",
+        "ReplaceRetainedSmaller": "isolated SQLite WAL checkpoint configuration",
+        "ArmWill": "isolated SQLite WAL checkpoint configuration",
+        "FireWill": "isolated SQLite WAL checkpoint configuration",
+        "FinishOneRef": "isolated SQLite WAL checkpoint configuration",
+        "StartRotation": "isolated SQLite WAL checkpoint configuration",
+        "AdmitPostRotCmd5": "isolated SQLite WAL checkpoint configuration",
+        "PersistStateForOpen": "isolated SQLite WAL checkpoint configuration",
+        "RetryAfterRefusal": "isolated SQLite WAL checkpoint configuration",
+        "Step2a_WriteImgR1": "isolated SQLite WAL checkpoint configuration",
+        "Step2a_RenameNext": "isolated SQLite WAL checkpoint configuration"
+      }
+    },
+    {
+      "config": "MStoredBudget-mut-replay-under-new-limits.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoRefusedAccepted",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Stored budget and limit-change opening not yet built; tests to be written with the stored budget."
+      }
+    },
+    {
+      "config": "MStoredBudget-mut-rotation-after-image.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NeverCorrupt",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Stored budget and limit-change opening not yet built; tests to be written with the stored budget."
+      }
+    },
+    {
+      "config": "MStoredBudget-mut-rlim-equals-r2.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoRefusedAccepted",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Stored budget and limit-change opening not yet built; tests to be written with the stored budget."
+      }
+    },
+    {
+      "config": "MStoredBudget-mut-refused-open-writes.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "RefusedOpenWritesNothing",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Stored budget and limit-change opening not yet built; tests to be written with the stored budget."
+      }
+    },
+    {
+      "config": "MStoredBudget-mut-skip-wal-checkpoint.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AckedSurvivesCrash",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Stored budget and limit-change opening not yet built; tests to be written with the stored budget."
+      }
+    }
+  ]
+}
