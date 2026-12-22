@@ -917,8 +917,7 @@ pub enum ControlResponse {
         now: MessageTime,
         after: Option<mqttiumd_contract::ids::PublicationId>,
     },
-    /// The same for a clock checkpoint. One whose commit may be durable is
-    /// deferred as well: submitted again, it is answered by the anchor held.
+    /// The same for a clock checkpoint.
     ClockCheckpointDeferred {
         expected: SessionClockAnchor,
         reading: SessionClockReading,

@@ -2720,6 +2720,24 @@ impl VolatileStore {
             && self.ledger.phase_of(recipe.operation().epoch()) == EpochPhase::Open
     }
 
+    /// Whether the fence of a purge may refuse `recipe` after other commands
+    /// of its group: it refuses the copy now, or the store does not hold the
+    /// session or the publication yet, which one of them may bring. No other
+    /// command changes the answer: an identity is never used again, and
+    /// neither the owner nor the ClientID of a session changes, nor the
+    /// topic of a publication.
+    pub(crate) fn may_be_fenced(&self, recipe: &Recipe) -> bool {
+        let (target, delivery) = match recipe {
+            Recipe::ClaimDelivery(claim) => (claim.target, claim.delivery),
+            Recipe::ConsumeDelivery(consume) => (consume.target, consume.delivery),
+            _ => return false,
+        };
+        self.purging
+            && (self.sessions.get(&target).is_none()
+                || !self.publications.contains_key(&delivery.publication)
+                || self.unfenced(target, delivery).is_err())
+    }
+
     /// What the rows, then the fence of a purge, say of a claim.
     fn check_claim(&self, command: &ClaimDelivery) -> Result<(), RejectReason> {
         let failed = RejectReason::PreconditionFailed;

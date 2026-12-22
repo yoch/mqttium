@@ -551,7 +551,8 @@ pub fn policy_revoked_erases_detached_without_will<S: DurableStore>(
 }
 
 /// The claim of `delivery` for `target` (revision 1) as `sequence`.
-fn claim_of(
+#[must_use]
+pub fn claim_of(
     w: &World<impl DurableStore>,
     sequence: u64,
     delivery: DeliveryId,

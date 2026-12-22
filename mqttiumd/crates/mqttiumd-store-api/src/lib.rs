@@ -860,8 +860,9 @@ pub trait DurableStore {
     /// Compare-and-set the singleton clock anchor without creating a receipt.
     /// A repeated/lost reply is reconciled by its absolute returned anchor.
     /// A stale expectation returns the current anchor and performs no update.
-    /// `ReadError::Unavailable`: it is sent again, for the same causes or after
-    /// a commit whose outcome is not known, which that anchor then settles.
+    /// `ReadError::Unavailable` says what it says of a page of
+    /// `expire_messages`: the checkpoint is sent again, and after any other
+    /// error it is not.
     fn checkpoint_session_clock(
         &mut self,
         _expected: Option<SessionClockAnchor>,

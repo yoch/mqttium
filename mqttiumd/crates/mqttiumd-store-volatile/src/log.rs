@@ -3009,7 +3009,7 @@ impl LogStore {
     /// one with a retained replay the access policy rules on after a member
     /// that may change what it serves, split before the replay; and while a
     /// purge is under way, the members of a group with a claim or a
-    /// consumption are committed one by one.
+    /// consumption its fence may refuse are committed one by one.
     pub fn apply_group(&mut self, commands: &[&Command]) -> Result<Vec<Applied>, GroupRefused> {
         if commands.len() > LOG_MAX_GROUP {
             return Err(GroupRefused::TooLarge {
@@ -3035,13 +3035,9 @@ impl LogStore {
             let replies = self.on_failing_medium(commands);
             return Ok(crate::collapse_on_failing_medium(replies));
         }
-        if self.store.purging
-            && to_log.iter().any(|command| {
-                matches!(
-                    command.recipe.get(),
-                    Recipe::ClaimDelivery(_) | Recipe::ConsumeDelivery(_)
-                )
-            })
+        if to_log
+            .iter()
+            .any(|command| self.store.may_be_fenced(command.recipe.get()))
         {
             // Whether the fence refuses a member, which decides its record,
             // depends on the state the members before it leave.

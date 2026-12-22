@@ -10320,8 +10320,7 @@ impl Runtime<'_> {
                 {
                     return Err(Failure::plain("clock_checkpoint_correlation"));
                 }
-                // Submitted again after a pause: were it written after all, the
-                // answer is the anchor held.
+                // Nothing was written: submitted again after a pause.
                 self.clock_checkpoint = None;
                 let judged = self.clock_now();
                 self.clock_checkpoint_deferred
