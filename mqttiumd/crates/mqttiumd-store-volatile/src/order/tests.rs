@@ -1,6 +1,6 @@
-//! The pages of the purge against their definition, read off the tables, on
-//! states and command sequences drawn at random; and the size of the part of
-//! a large state that a page reads.
+//! The pages of the purge and of the message expiry sweep against their
+//! definition, read off the tables, on states and command sequences drawn at
+//! random; and the size of the part of a large state that a page reads.
 use std::collections::BTreeSet;
 
 use mqttiumd_contract::access::AccessCheck;
@@ -12,11 +12,13 @@ use mqttiumd_contract::command::{
 use mqttiumd_contract::ids::{
     OperationId, OutboundPacketId, PayloadId, PayloadSeq, Revision, SessionId,
 };
+use mqttiumd_contract::message_expiry::{ExpiryState, MessageExpiry, MessageTime};
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_lab::store::conformance::{World, altered, operation_id};
 use mqttiumd_store_api::{
-    DurableState, DurableStore, Limits, ObligationPhase, ObligationRecord, OutboundRecord,
-    POLICY_PURGE_PAGE_ROWS, PayloadRecord, PublicationRecord, PurgeScope, RetainedRecord,
+    DurableState, DurableStore, Limits, MESSAGE_EXPIRY_SWEEP_PUBLICATIONS, ObligationPhase,
+    ObligationRecord, OutboundRecord, POLICY_PURGE_PAGE_ROWS, PayloadRecord, PublicationRecord,
+    PurgeScope, RetainedRecord, SessionClockAnchor, SessionClockReading,
 };
 
 use super::*;
@@ -107,6 +109,23 @@ fn packet(number: u64) -> OutboundPacketId {
     OutboundPacketId::new(u16::try_from(number % 65_535 + 1).unwrap()).unwrap()
 }
 
+/// The time of the sweeps.
+const NOW: MessageTime = MessageTime {
+    domain: [7; 32],
+    tick: 10_000_000_000,
+};
+
+/// An expiry of one second, observed at `tick` by the clock of `domain`.
+fn expiry(domain: u8, tick: u64) -> MessageExpiry {
+    MessageExpiry {
+        observed: MessageTime {
+            domain: [domain; 32],
+            tick,
+        },
+        interval: 1,
+    }
+}
+
 /// Adds to `state` the publication `id` with a live delivery at each of
 /// `indexes`, towards `target`.
 fn hold(state: &mut DurableState, id: PublicationId, indexes: &[u32], target: SessionId) {
@@ -157,16 +176,25 @@ fn hold(state: &mut DurableState, id: PublicationId, indexes: &[u32], target: Se
     }
 }
 
-fn world() -> World<VolatileStore> {
-    World::with_limits(&VolatileStore::create, limits())
+/// A world and its state, whose clock is that of `NOW`.
+fn world() -> (World<VolatileStore>, DurableState) {
+    let world = World::with_limits(&VolatileStore::create, limits());
+    let mut state = world.store.snapshot().unwrap();
+    state.session_clock = Some(SessionClockAnchor {
+        reading: SessionClockReading {
+            domain: NOW.domain,
+            tick: 1,
+        },
+        logical: 1,
+    });
+    (world, state)
 }
 
 /// A world whose store holds publications of several scopes, their sequences
 /// and the indexes of their deliveries with gaps, some claimed, some
-/// retained, some with nothing left to deliver.
+/// retained, some expired, some with nothing left to deliver.
 fn drawn(random: &mut Random) -> World<VolatileStore> {
-    let mut world = world();
-    let mut state = world.store.snapshot().unwrap();
+    let (mut world, mut state) = world();
     let spread = [30, 300, 5_000][random.below(3) as usize];
     for _ in 0..random.below(80) {
         let id = PublicationId::new(
@@ -182,6 +210,15 @@ fn drawn(random: &mut Random) -> World<VolatileStore> {
         indexes.retain(|_| random.one_in(3));
         let target = if random.one_in(2) { world.b } else { world.c };
         hold(&mut state, id, &indexes, target);
+        let publication = state.publications.get_mut(&id).unwrap();
+        publication.expiry = match random.below(8) {
+            0..4 => Some(expiry(7, 1)),
+            4 => Some(expiry(7, NOW.tick)),
+            5 => Some(expiry(9, 1)),
+            6 => Some(expiry(7, NOW.tick + 1)),
+            _ => None,
+        };
+        let timed = publication.expiry.is_some();
         for &index in &indexes {
             if random.one_in(4) {
                 let packet_id = packet(state.outbound.len() as u64);
@@ -195,7 +232,7 @@ fn drawn(random: &mut Random) -> World<VolatileStore> {
                         target_revision: Revision::new(1),
                         packet_id,
                         claim: operation_id(id.epoch(), id.sequence().get()),
-                        started: false,
+                        started: timed && random.one_in(2),
                     },
                 );
             }
@@ -430,15 +467,110 @@ fn a_purge_page_is_the_one_its_definition_selects() {
     assert!(removed > 500, "{removed} deliveries purged");
 }
 
-/// `deliveries` live deliveries, four to a publication.
+/// The page of a sweep as it is defined: of the publications after the
+/// cursor, the first `limit` in order; of those that expired, the unclaimed
+/// deliveries, the retained values, the claims not seen started. A
+/// publication timed by another clock counts as uncertain itself.
+fn sweep_by_definition(
+    store: &VolatileStore,
+    after: Option<PublicationId>,
+    limit: usize,
+) -> (Vec<DeliveryId>, u32, u32, Option<PublicationId>) {
+    let mut ids: Vec<_> = store
+        .publications
+        .keys()
+        .filter(|id| after.is_none_or(|after| *id > after))
+        .collect();
+    ids.sort_unstable();
+    let more = ids.len() > limit;
+    ids.truncate(limit);
+    let (mut removed, mut retained, mut uncertain) = (Vec::new(), 0, 0);
+    for &id in &ids {
+        match store
+            .publications
+            .get(&id)
+            .and_then(|publication| publication.expiry()?.state(NOW).ok())
+        {
+            Some(ExpiryState::TemporalUncertain) => uncertain += 1,
+            Some(ExpiryState::Expired) => {
+                retained += store
+                    .retained
+                    .values()
+                    .filter(|value| value.publication == id)
+                    .count() as u32;
+                uncertain += store
+                    .outbound
+                    .iter()
+                    .filter(|(delivery, claim)| delivery.publication == id && !claim.started)
+                    .count() as u32;
+                removed.extend(store.obligations.keys().filter(|delivery| {
+                    delivery.publication == id && !store.outbound.contains_key(delivery)
+                }));
+            }
+            _ => (),
+        }
+    }
+    removed.sort_unstable();
+    let next = ids.last().copied().filter(|_| more);
+    (removed, retained, uncertain, next)
+}
+
+/// Whole passes, commands between their pages.
+#[test]
+fn a_sweep_page_is_the_one_its_definition_selects() {
+    let mut random = Random(0x2545_f491_4f6c_dd1d);
+    let (mut removed, mut retained, mut uncertain) = (0, 0, 0);
+    for _ in 0..200 {
+        let mut world = drawn(&mut random);
+        assert!(world.store.validated);
+        let mut run = Run::new();
+        let mut after = None;
+        loop {
+            for _ in 0..random.below(4) {
+                run.step(&mut world, &mut random);
+            }
+            world.store.spill_inline_live();
+            let limit = 1 + random.below(u64::from(MESSAGE_EXPIRY_SWEEP_PUBLICATIONS)) as u32;
+            let expected = sweep_by_definition(&world.store, after, limit as usize);
+            let page = world.store.expire_messages(NOW, after, limit).unwrap();
+            let ended: Vec<_> = page
+                .removed
+                .as_slice()
+                .iter()
+                .map(|item| item.delivery)
+                .collect();
+            removed += ended.len();
+            retained += page.retained_removed;
+            uncertain += page.quarantined;
+            assert_eq!(page.more, expected.3.is_some());
+            assert_eq!(
+                (ended, page.retained_removed, page.quarantined, page.next),
+                expected
+            );
+            check_order(&world.store);
+            after = page.next;
+            if !page.more {
+                break;
+            }
+        }
+    }
+    assert!(
+        removed > 500 && retained > 100 && uncertain > 500,
+        "{removed} deliveries, {retained} retained values, {uncertain} uncertain"
+    );
+}
+
+/// `deliveries` live deliveries, four to a publication, all expired.
 fn large(deliveries: u64) -> VolatileStore {
-    let world = world();
-    let mut state = world.store.snapshot().unwrap();
+    let (world, mut state) = world();
     for sequence in 1..=deliveries / 4 {
         let id = mqttiumd_lab::store::conformance::publication_id(world.epoch, sequence);
         hold(&mut state, id, &[0, 1, 2, 3], world.c);
+        state.publications.get_mut(&id).unwrap().expiry = Some(expiry(7, 1));
     }
-    VolatileStore::reopen(state)
+    let store = VolatileStore::reopen(state);
+    assert!(store.validated);
+    store
 }
 
 /// The walk steps of one call, and that call's result.
@@ -471,5 +603,20 @@ fn a_purge_page_of_a_large_state_walks_its_own_deliveries() {
         if pages == DELIVERIES / POLICY_PURGE_PAGE_ROWS {
             break;
         }
+    }
+}
+
+/// So does a page of a sweep, for its four publications.
+#[test]
+fn a_sweep_page_of_a_large_state_walks_its_own_publications() {
+    let mut store = large(200_000);
+    for sequence in (0..50_000).step_by(997) {
+        let after = mqttiumd_lab::store::conformance::publication_id(RunEpoch::new(1), sequence);
+        let (walked, page) = steps(|| store.expire_messages(NOW, Some(after), 4).unwrap());
+        assert_eq!((page.removed.len(), page.more), (16, true));
+        assert!(
+            (16..=64).contains(&walked),
+            "the page after {sequence} walked {walked} steps"
+        );
     }
 }

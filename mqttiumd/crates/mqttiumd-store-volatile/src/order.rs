@@ -161,7 +161,7 @@ impl VolatileStore {
 
     /// The live deliveries of `publication` in the general tables whose index
     /// is `first` or more, in order.
-    fn deliveries_of(
+    pub(crate) fn deliveries_of(
         &self,
         publication: PublicationId,
         first: u64,

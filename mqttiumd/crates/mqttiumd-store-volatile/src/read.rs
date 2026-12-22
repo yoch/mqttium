@@ -371,14 +371,12 @@ pub(crate) fn check_message_candidate(
     {
         return Err(ReadError::InvalidData);
     }
-    let mut matching_obligations: Vec<(DeliveryId, &ObligationRecord)> = store
-        .obligations
-        .iter()
-        .filter(|(delivery, _)| delivery.publication == id)
-        .collect();
-    matching_obligations.sort_unstable_by_key(|(delivery, _)| *delivery);
     let mut references = 0u64;
-    for (delivery, record) in matching_obligations {
+    for delivery in store.deliveries_of(id, 0) {
+        let record = store
+            .obligations
+            .get(&delivery)
+            .ok_or(ReadError::InvalidData)?;
         references = references.checked_add(1).ok_or(ReadError::LimitExceeded)?;
         if references > MESSAGE_EXPIRY_SWEEP_DELIVERIES as u64 {
             return Err(ReadError::LimitExceeded);

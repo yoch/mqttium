@@ -4011,35 +4011,21 @@ impl DurableStore for VolatileStore {
                 .map_err(|_| ReadError::AllocationFailed)?,
             ..MessageExpirySweep::default()
         };
-        let cap = limit as usize;
-        let mut ordered_pubs: Vec<(PublicationId, Option<MessageExpiry>)> =
-            Vec::with_capacity(cap + 1);
-        let mut more = false;
-        for (id, publication) in self.publications.iter() {
-            if after.is_some_and(|prev| id <= prev) {
-                continue;
-            }
-            if ordered_pubs.len() == cap {
-                if id >= ordered_pubs[cap - 1].0 {
-                    more = true;
-                    continue;
-                }
-                more = true;
-            }
-            let pos = ordered_pubs.partition_point(|(existing, _)| *existing < id);
-            ordered_pubs.insert(pos, (id, publication.expiry()));
-            if ordered_pubs.len() > cap {
-                ordered_pubs.pop();
-            }
-        }
-        result.more = more;
-        let mut candidates = Vec::new();
+        let limit = limit as usize;
+        let mut candidates: Vec<(PublicationId, Option<MessageExpiry>)> = Vec::new();
         candidates
-            .try_reserve_exact(ordered_pubs.len())
+            .try_reserve_exact(limit)
             .map_err(|_| ReadError::AllocationFailed)?;
-        for (id, expiry) in ordered_pubs {
-            read::check_message_candidate(self, id)?;
-            candidates.push((id, expiry));
+        let mut following = self
+            .publication_order
+            .from(after)
+            .filter(|id| after != Some(*id))
+            .filter_map(|id| Some((id, self.publications.get(&id)?.expiry())));
+        candidates.extend(following.by_ref().take(limit));
+        result.more = following.next().is_some();
+        drop(following);
+        for (id, _) in &candidates {
+            read::check_message_candidate(self, *id)?;
         }
         result.next = result
             .more
@@ -4048,7 +4034,6 @@ impl DurableStore for VolatileStore {
 
         // Preflight all mutations before touching `self`.
         let mut retained_topics_to_release: Vec<Vec<u8>> = Vec::new();
-        let mut deliveries_to_end: Vec<(DeliveryId, SessionId)> = Vec::new();
         for (id, expiry) in candidates {
             let Some(expiry) = expiry else {
                 continue;
@@ -4062,41 +4047,30 @@ impl DurableStore for VolatileStore {
                     result.quarantined += 1;
                 }
                 ExpiryState::Expired => {
-                    let uncertain = self
-                        .outbound
-                        .iter()
-                        .filter(|(delivery, record)| delivery.publication == id && !record.started)
-                        .count();
-                    result.quarantined = result
-                        .quarantined
-                        .checked_add(
-                            u32::try_from(uncertain).map_err(|_| ReadError::LimitExceeded)?,
-                        )
-                        .ok_or(ReadError::LimitExceeded)?;
                     if let Some(topic) = self.retained_by_pub.get(&id).cloned() {
                         retained_topics_to_release.push(topic);
                         result.retained_removed += 1;
                     }
-                    let mut pub_obligations: Vec<(DeliveryId, SessionId, Qos)> = self
-                        .obligations
-                        .iter()
-                        .filter(|(delivery, _)| {
-                            delivery.publication == id && !self.outbound.contains_key(delivery)
-                        })
-                        .map(|(delivery, record)| (delivery, record.target, record.qos))
-                        .collect();
-                    pub_obligations.sort_unstable_by_key(|(d, _, _)| *d);
-                    for (delivery, target, qos) in pub_obligations {
+                    for delivery in self.deliveries_of(id, 0) {
+                        if let Some(claim) = self.outbound.get(&delivery) {
+                            // A claimed copy stays; one not seen started may
+                            // have been sent or not.
+                            result.quarantined += u32::from(!claim.started);
+                            continue;
+                        }
+                        let record = self
+                            .obligations
+                            .get(&delivery)
+                            .ok_or(ReadError::InvalidData)?;
                         result
                             .removed
                             .try_push(ExpiredDelivery {
                                 delivery,
-                                target,
+                                target: record.target,
                                 payload_len: 0,
-                                qos,
+                                qos: record.qos,
                             })
                             .map_err(|_| ReadError::LimitExceeded)?;
-                        deliveries_to_end.push((delivery, target));
                     }
                 }
             }
@@ -4108,8 +4082,8 @@ impl DurableStore for VolatileStore {
         for topic in retained_topics_to_release {
             self.release_retained_in_place(&topic);
         }
-        for (delivery, _) in deliveries_to_end {
-            self.end_obligation_in_place(delivery);
+        for ended in result.removed.as_slice() {
+            self.end_obligation_in_place(ended.delivery);
         }
         self.revision = next_rev;
         Ok(result)
