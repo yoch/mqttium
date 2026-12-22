@@ -1013,7 +1013,7 @@ fn decode_wal_header(header: &[u8; 24]) -> Result<(u16, bool, StoreIncarnation, 
     let sealed = flags == WAL_FLAG_KEYED_FOOTERS | WAL_FLAG_SEALED;
     if version == WAL_VERSION {
         if flags != WAL_FLAG_KEYED_FOOTERS && !sealed {
-            return Err(OpenError::UnsupportedLogFormat);
+            return Err(OpenError::UnsupportedLogFormat(version));
         }
     } else if version != WAL_VERSION_V1 || flags != 0 {
         return Err(OpenError::Corrupt);
@@ -1042,10 +1042,11 @@ fn unknown_flags(
     file: &mut File,
     file_len: u64,
     prefix: &[u8; WAL_HEADER_V1_LEN as usize],
+    version: u16,
 ) -> OpenError {
     let mut rest = [0u8; (WAL_HEADER_LEN - WAL_HEADER_V1_LEN) as usize];
     if file_len < WAL_HEADER_LEN || file.read_exact(&mut rest).is_err() {
-        return OpenError::UnsupportedLogFormat;
+        return OpenError::UnsupportedLogFormat(version);
     }
     let stored = u32::from_be_bytes([rest[16], rest[17], rest[18], rest[19]]);
     let mut covered = [0u8; 40];
@@ -1060,7 +1061,7 @@ fn unknown_flags(
             return OpenError::Corrupt;
         }
     }
-    OpenError::UnsupportedLogFormat
+    OpenError::UnsupportedLogFormat(version)
 }
 
 /// The prefix of the header of `file` decoded, a v2 header with unknown
@@ -1071,7 +1072,9 @@ fn decode_header_of(
     prefix: &[u8; WAL_HEADER_V1_LEN as usize],
 ) -> Result<(u16, bool, StoreIncarnation, u64), OpenError> {
     match decode_wal_header(prefix) {
-        Err(OpenError::UnsupportedLogFormat) => Err(unknown_flags(file, file_len, prefix)),
+        Err(OpenError::UnsupportedLogFormat(version)) => {
+            Err(unknown_flags(file, file_len, prefix, version))
+        }
         decoded => decoded,
     }
 }
@@ -4692,7 +4695,7 @@ mod tests {
         let flags = u16::from_be_bytes([header[6], header[7]]);
         if version == 2 {
             if flags != 0x0001 {
-                return Err(OpenError::UnsupportedLogFormat);
+                return Err(OpenError::UnsupportedLogFormat(version));
             }
         } else if version != 1 || flags != 0 {
             return Err(OpenError::Corrupt);
@@ -4755,7 +4758,7 @@ mod tests {
             }
             match older_binary_reads(&mix) {
                 Ok(()) => assert_eq!(mix, unsealed),
-                Err(OpenError::UnsupportedLogFormat) => assert!(sealed_flag, "{mix:02x?}"),
+                Err(OpenError::UnsupportedLogFormat(2)) => assert!(sealed_flag, "{mix:02x?}"),
                 Err(OpenError::Corrupt) => assert!(!sealed_flag && mix != unsealed),
                 Err(error) => panic!("{error:?}"),
             }
@@ -4809,7 +4812,7 @@ mod tests {
         assert!(reads(&header).expect("sealed header"));
         assert!(matches!(
             older_binary_reads(&header),
-            Err(OpenError::UnsupportedLogFormat)
+            Err(OpenError::UnsupportedLogFormat(2))
         ));
         // Sealing again changes nothing.
         seal_segment(&file).expect("seal again");

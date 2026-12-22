@@ -6023,7 +6023,7 @@ fn database_open_error(error: mqttiumd_store_sqlite::OpenError) -> Failure {
         ) => Failure::plain("security_policy_mismatch"),
         OpenError::OverLimit(over) => Failure::over_limit(&over),
         OpenError::SchemaVersion(version) => Failure::other_format(format!("schema {version}")),
-        OpenError::UnsupportedLogFormat => Failure::other_format("log".to_owned()),
+        OpenError::UnsupportedLogFormat(version) => Failure::other_format(format!("log {version}")),
         error => Failure::read(error.read_error(), ReadPhase::Open),
     }
 }

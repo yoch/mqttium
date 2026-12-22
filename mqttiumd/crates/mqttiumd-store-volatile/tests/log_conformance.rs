@@ -2505,7 +2505,7 @@ fn log_refuses_a_legacy_v2_whose_first_frame_satisfies_the_keyed_header_check() 
         let err = open_log(&path, StoreIncarnation::new(9), limits, None, true)
             .expect_err("a legacy v2 log is refused");
         assert!(
-            matches!(err, OpenError::UnsupportedLogFormat),
+            matches!(err, OpenError::UnsupportedLogFormat(2)),
             "{trailing} trailing bytes: {err:?}"
         );
         assert_eq!(
