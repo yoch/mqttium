@@ -656,7 +656,7 @@ fn a_boot_timer_not_armed_at_the_earliest_deadline_leaves_it_to_the_tick() {
     for (session, due, flake) in [(8, 300, Flake::Fails), (9, 100, Flake::Foreign)] {
         let due = due * SECOND;
         timers.insert(SessionId::new(session), finite_timer(session, due));
-        deadlines.arm(SessionId::new(session), due, &timers);
+        deadlines.arm(SessionId::new(session), due);
         clock.set(flake);
         deadlines.settle(&clock, anchor, &wake);
         assert!(
@@ -808,9 +808,7 @@ fn the_oracle_rejects_a_missing_session_deadline() {
         );
         // Held, the same state passes.
         let due = deadline_of(runtime, session);
-        runtime
-            .session_deadlines
-            .arm(session, due, &runtime.expiry_timers);
+        runtime.session_deadlines.arm(session, due);
         runtime.after_pass(true, true, now);
     });
 }
@@ -855,9 +853,7 @@ fn the_oracle_rejects_a_missing_overdue_session_deadline() {
                     "refused {refused}: the overdue missing expiry passed the oracle: {message:?}"
                 );
                 let due = deadline_of(runtime, session);
-                runtime
-                    .session_deadlines
-                    .arm(session, due, &runtime.expiry_timers);
+                runtime.session_deadlines.arm(session, due);
                 assert_eq!(runtime.session_wait_until(now), Some(now));
                 runtime.after_pass(true, true, now);
             };
@@ -885,7 +881,7 @@ fn the_oracle_rejects_a_zero_wait_with_no_session_due() {
     with_runtime_clock(128, clock.clone(), |runtime, _| {
         let session = detached(runtime, b"oracle-stale", 1);
         let due = deadline_of(runtime, session);
-        plant(crate::runtime::session_deadlines::Planted::NoPrune);
+        plant(crate::runtime::session_deadlines::Planted::NoForget);
         runtime.forget_expiry(session);
         clock.set(reading(START + 2 * SECOND));
         let now = crate::mono::now();
@@ -906,8 +902,8 @@ fn the_oracle_rejects_a_zero_wait_with_no_session_due() {
                 .entries()
                 .any(|(at, s)| at == due && s == session)
         );
-        // Pruned, the entry is dropped and the same state passes.
-        runtime.session_deadlines.prune(&runtime.expiry_timers);
+        // The entry forgotten, the same state passes.
+        runtime.session_deadlines.taken();
         runtime.after_pass(true, true, now);
         assert_eq!(runtime.session_deadlines.earliest(), None);
     });

@@ -2494,7 +2494,7 @@ impl Runtime<'_> {
         if !self.expiry_timers.is_empty() {
             let now = self.session_now()?;
             let mut budget = SESSION_EXPIRY_PER_TURN;
-            while let Some(session) = self.session_deadlines.due(now, &self.expiry_timers) {
+            while let Some(session) = self.session_deadlines.due(now) {
                 if budget == 0 {
                     // The next pass queues it: nothing else would.
                     self.session_scan_left = true;
@@ -4736,6 +4736,7 @@ impl Runtime<'_> {
             first, earliest,
             "the index's earliest deadline {first:?} is not the scan's {earliest:?}"
         );
+        self.session_deadlines.check_owed(&self.expiry_timers);
         self.session_deadlines
             .check_boot_arm(&*self.clock, self.clock_anchor);
     }
@@ -5204,6 +5205,7 @@ impl Runtime<'_> {
                 }
                 if let Some(timer) = self.expiry_timers.get_mut(&guard.session) {
                     timer.queued = true;
+                    self.session_deadlines.forget(guard.session, timer);
                 }
                 self.queue_expiry(input);
             }
@@ -7544,10 +7546,11 @@ impl Runtime<'_> {
     /// Holds the expiry timer of a detached session and its deadline.
     fn arm_expiry(&mut self, session: SessionId, timer: ExpiryTimer) {
         let due = timer.detached.deadline;
-        self.expiry_timers.insert(session, timer);
+        if let Some(replaced) = self.expiry_timers.insert(session, timer) {
+            self.session_deadlines.forget(session, &replaced);
+        }
         if let Some(due) = due {
-            self.session_deadlines
-                .arm(session, due, &self.expiry_timers);
+            self.session_deadlines.arm(session, due);
         }
     }
 
@@ -7556,8 +7559,8 @@ impl Runtime<'_> {
     /// one left would be stale, and expiries of one session would
     /// accumulate.
     fn forget_expiry(&mut self, session: SessionId) {
-        if self.expiry_timers.remove(&session).is_some() {
-            self.session_deadlines.prune(&self.expiry_timers);
+        if let Some(timer) = self.expiry_timers.remove(&session) {
+            self.session_deadlines.forget(session, &timer);
         }
         self.lifecycle.cancel_expiries(session);
     }

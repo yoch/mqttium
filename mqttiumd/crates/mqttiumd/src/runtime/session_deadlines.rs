@@ -3,11 +3,11 @@
 //!
 //! A detached session with a finite Session Expiry Interval holds an
 //! expiry timer (`Runtime::expiry_timers`) whose deadline is a logical
-//! instant of the session clock. A min-heap orders the deadlines; an entry
-//! is live while its session's timer still holds that deadline and has
-//! not queued its expiry. Each change of a timer prunes the entries that
-//! are no longer live from the top of the heap, so that the earliest entry
-//! is always a deadline still owed: the wait after a pass ends there, and
+//! instant of the session clock. An ordered set holds the deadline of each
+//! timer that has not queued its expiry, and nothing else: a timer that
+//! goes, is replaced or queues its expiry takes its own entry with it,
+//! whatever the others hold. The earliest entry is thus always a deadline
+//! still owed: the wait after a pass ends there, and
 //! `Runtime::expire_sessions` takes the due ones earliest first.
 //!
 //! The session clock is `CLOCK_BOOTTIME`, which advances while the system
@@ -39,8 +39,7 @@ use mqttiumd_store_api::{SessionClockAnchor, SessionClockReading};
 use nix::errno::Errno;
 use nix::sys::time::TimeSpec;
 use nix::sys::timerfd::{ClockId, Expiration, TimerFd, TimerFlags, TimerSetTimeFlags};
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -84,20 +83,12 @@ fn boot_timed(clock: &dyn SessionClock) -> bool {
     clock.reads_boottime()
 }
 
-/// Whether the heap entry `(due, session)` is still a deadline owed.
-#[inline]
-fn live(timers: &BTreeMap<SessionId, ExpiryTimer>, due: u64, session: SessionId) -> bool {
-    timers
-        .get(&session)
-        .is_some_and(|timer| !timer.queued && timer.detached.deadline == Some(due))
-}
-
 /// The expiry deadlines of the detached sessions, earliest first, and
 /// the state of the durable clock checkpoint's submission (module
 /// documentation).
 #[derive(Default)]
 pub(super) struct SessionDeadlines {
-    heap: BinaryHeap<Reverse<(u64, SessionId)>>,
+    owed: BTreeSet<(u64, SessionId)>,
     /// The checkpoint request the last pass offered was refused for want
     /// of room in the writer's control lane: its submission waits for the
     /// lane's space signal, not for an instant. Cleared by each pass.
@@ -188,49 +179,40 @@ impl Fallback {
 impl SessionDeadlines {
     /// The deadlines of the timers recovered at start-up.
     pub(super) fn restored(timers: &BTreeMap<SessionId, ExpiryTimer>) -> Self {
-        let mut deadlines = Self::default();
-        for (session, timer) in timers {
-            if let Some(due) = timer.detached.deadline.filter(|_| !timer.queued) {
-                deadlines.heap.push(Reverse((due, *session)));
-            }
+        Self {
+            owed: Self::owed_by(timers).collect(),
+            ..Self::default()
         }
-        deadlines
     }
 
-    /// Holds the deadline `due` of `session`, whose timer `timers` now
-    /// holds; the entry of a deadline it replaced is no longer live.
-    pub(super) fn arm(
-        &mut self,
-        session: SessionId,
-        due: u64,
+    /// The deadlines `timers` owe.
+    fn owed_by(
         timers: &BTreeMap<SessionId, ExpiryTimer>,
-    ) {
+    ) -> impl Iterator<Item = (u64, SessionId)> + '_ {
+        timers
+            .iter()
+            .filter(|(_, timer)| !timer.queued)
+            .filter_map(|(session, timer)| Some((timer.detached.deadline?, *session)))
+    }
+
+    /// Holds the deadline `due` of `session`.
+    pub(super) fn arm(&mut self, session: SessionId, due: u64) {
         #[cfg(test)]
         if PLANTED.with(std::cell::Cell::get) == Planted::NoArm {
             return;
         }
-        self.heap.push(Reverse((due, session)));
-        self.prune(timers);
+        self.owed.insert((due, session));
     }
 
-    /// Drops the entries no longer live from the top of the heap, so that
-    /// the earliest entry is a deadline owed; the others once they
-    /// outnumber the timers.
-    pub(super) fn prune(&mut self, timers: &BTreeMap<SessionId, ExpiryTimer>) {
+    /// The deadline of `timer`, that of `session`, is no longer waited for:
+    /// the timer is gone, or its expiry is queued.
+    pub(super) fn forget(&mut self, session: SessionId, timer: &ExpiryTimer) {
         #[cfg(test)]
-        if PLANTED.with(std::cell::Cell::get) == Planted::NoPrune {
+        if PLANTED.with(std::cell::Cell::get) == Planted::NoForget {
             return;
         }
-        while let Some(&Reverse((due, session))) = self.heap.peek() {
-            if live(timers, due, session) {
-                break;
-            }
-            self.heap.pop();
-        }
-        if self.heap.len() > 2 * timers.len() + 64 {
-            super::note_end_visited(self.heap.len());
-            self.heap
-                .retain(|Reverse((due, session))| live(timers, *due, *session));
+        if let Some(due) = timer.detached.deadline {
+            self.owed.remove(&(due, session));
         }
     }
 
@@ -251,7 +233,7 @@ impl SessionDeadlines {
     /// `fallback_changed` finds unchanged).
     #[inline]
     pub(super) fn at_rest(&self) -> bool {
-        self.heap.is_empty()
+        self.owed.is_empty()
             && self.page.is_none()
             && matches!(self.boot, Boot::Unopened)
             && self.reported.is_none()
@@ -259,33 +241,28 @@ impl SessionDeadlines {
 
     /// What the boot-time timer is owed now.
     #[inline]
-    fn owed(&self) -> Owed {
+    fn earliest_owed(&self) -> Owed {
         (self.earliest(), self.page)
     }
 
     /// The earliest deadline owed, a logical instant.
     #[inline]
     pub(super) fn earliest(&self) -> Option<u64> {
-        self.heap.peek().map(|Reverse((due, _))| *due)
+        self.owed.first().map(|(due, _)| *due)
     }
 
     /// The session whose deadline is the earliest owed, if it is due at
     /// the logical instant `now`. `taken` removes it.
-    pub(super) fn due(
-        &mut self,
-        now: u64,
-        timers: &BTreeMap<SessionId, ExpiryTimer>,
-    ) -> Option<SessionId> {
-        self.prune(timers);
-        self.heap
-            .peek()
-            .filter(|Reverse((due, _))| *due <= now)
-            .map(|Reverse((_, session))| *session)
+    pub(super) fn due(&self, now: u64) -> Option<SessionId> {
+        self.owed
+            .first()
+            .filter(|(due, _)| *due <= now)
+            .map(|(_, session)| *session)
     }
 
     /// Removes the earliest entry, whose expiry was queued.
     pub(super) fn taken(&mut self) {
-        self.heap.pop();
+        self.owed.pop_first();
     }
 
     /// Arms the boot-time timer at the earliest deadline or parked page's
@@ -299,7 +276,7 @@ impl SessionDeadlines {
         anchor: SessionClockAnchor,
         wake: &Wake,
     ) {
-        let owed = self.owed();
+        let owed = self.earliest_owed();
         if let Boot::Open(timer) = &self.boot
             && timer.armed == Some(owed)
             && !timer.shared.ended.load(Ordering::Acquire)
@@ -380,7 +357,7 @@ impl SessionDeadlines {
     /// nothing to signal the coordinator. Evaluated after `settle`, which
     /// arms the timer when it can.
     pub(super) fn fallback(&self, clock: &dyn SessionClock) -> Option<Fallback> {
-        let owed = self.owed();
+        let owed = self.earliest_owed();
         if owed == (None, None) || !boot_timed(clock) {
             return None;
         }
@@ -525,7 +502,7 @@ impl SessionDeadlines {
     /// The earliest entry, `(deadline, session)` (tests).
     #[cfg(test)]
     pub(super) fn first(&self) -> Option<(u64, SessionId)> {
-        self.heap.peek().map(|Reverse(entry)| *entry)
+        self.owed.first().copied()
     }
 
     /// The oracle of the boot-time timer's arm (tests), the earliest
@@ -543,7 +520,7 @@ impl SessionDeadlines {
         if timer.shared.ended.load(Ordering::Acquire) {
             return;
         }
-        let owed = self.owed();
+        let owed = self.earliest_owed();
         if timer.armed != Some(owed) {
             assert!(
                 owed == (None, None) || self.needs_tick(clock),
@@ -582,10 +559,20 @@ impl SessionDeadlines {
         }
     }
 
-    /// The entries, in no order (tests).
+    /// The deadlines held are those `timers` owe, one each (tests).
+    #[cfg(test)]
+    pub(super) fn check_owed(&self, timers: &BTreeMap<SessionId, ExpiryTimer>) {
+        let owed = Self::owed_by(timers).collect::<BTreeSet<_>>();
+        assert_eq!(
+            self.owed, owed,
+            "the index holds other deadlines than the timers"
+        );
+    }
+
+    /// The entries, earliest first (tests).
     #[cfg(test)]
     pub(super) fn entries(&self) -> impl Iterator<Item = (u64, SessionId)> {
-        self.heap.iter().map(|Reverse(entry)| *entry)
+        self.owed.iter().copied()
     }
 }
 
@@ -789,9 +776,9 @@ pub(super) enum Planted {
     /// A detached session's deadline is never held: a finite deadline is
     /// missing.
     NoArm,
-    /// Entries no longer live are kept: a genuinely idle broker would
-    /// wait zero.
-    NoPrune,
+    /// The entries of timers that are gone are kept: a genuinely idle
+    /// broker would wait zero.
+    NoForget,
     /// The boot-time timer cannot be created.
     OpenFails,
     /// Each arm of the boot-time timer fails.
