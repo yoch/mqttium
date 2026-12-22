@@ -70,6 +70,16 @@ class OperationalEventDetailsTests(unittest.TestCase):
             ("log_checkpoint_failed",
              {"cause": "Io", "forced": False, "refusing_since_ms": 30000}, "PASS"),
             ("log_checkpoint_saved", {"forced": False}, "PASS"),
+            # A journal file that refuses its lines at `ops`: the warning, the
+            # first record written once it takes them again, and the end of a
+            # run whose file lacks some.
+            ("events_dropped", {"cause": "ENOSPC", "dropped": "1", "sink": "file",
+                                "state": "suspended", "step": "append"}, "PASS"),
+            ("events_dropped", {"cause": "EMFILE", "dropped": "18446744073709551615",
+                                "since_ms": 4294967295, "since_seq": "18446744073709551615",
+                                "sink": "file", "state": "resumed", "step": "rotation"}, "PASS"),
+            ("stopped", {"accepted_commands_certainly_rejected": False, "events_lost": "52",
+                         "writer_released": True}, "PASS"),
         )
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "events.jsonl"

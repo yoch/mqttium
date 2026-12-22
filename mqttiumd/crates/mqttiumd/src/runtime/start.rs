@@ -1305,11 +1305,10 @@ fn settle_journal(events: &Events, writer_result: Result<(), Failure>) -> Result
 /// or written by a journal that lost a record, is not a clean stop: no
 /// destination receives it, and they receive the refusal instead.
 fn journal_stopped(events: &Events) -> Result<(), Failure> {
-    let stopped = events
-        .emit_stopped(json!({
-            "details": {"writer_released": true, "accepted_commands_certainly_rejected": false},
-        }))
-        .map_err(event_failure);
+    let mut details = serde_json::Map::new();
+    details.insert("writer_released".into(), true.into());
+    details.insert("accepted_commands_certainly_rejected".into(), false.into());
+    let stopped = events.emit_stopped(&details).map_err(event_failure);
     if let Err(failure) = &stopped {
         let _ = events.emit("startup_or_runtime_refused", failure.fields());
     }

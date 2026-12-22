@@ -12311,6 +12311,8 @@ mod inflight_release;
 mod inline_notifications;
 #[path = "runtime_tests/input_end_flush.rs"]
 mod input_end_flush;
+#[path = "runtime_tests/journal_refused.rs"]
+mod journal_refused;
 #[path = "runtime_tests/lifecycle_batch.rs"]
 mod lifecycle_batch;
 #[path = "runtime_tests/lifecycle_plan.rs"]
