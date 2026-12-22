@@ -1122,7 +1122,7 @@ pub(crate) fn build_snapshot(
         payloads.insert(
             id,
             PayloadRecord {
-                bytes: record.bytes.as_slice().to_vec(),
+                bytes: record.bytes.clone(),
                 references: record.references,
             },
         );
@@ -1138,7 +1138,7 @@ pub(crate) fn build_snapshot(
         payloads.insert(
             row.payload_id,
             PayloadRecord {
-                bytes: row.payload.as_slice().to_vec(),
+                bytes: row.payload.clone(),
                 references: 1,
             },
         );

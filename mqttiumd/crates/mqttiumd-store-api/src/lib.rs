@@ -554,7 +554,8 @@ pub struct PublicationRecord {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct PayloadRecord {
-    pub bytes: Vec<u8>,
+    /// Shared with the store that holds the payload in memory.
+    pub bytes: SharedBytes,
     /// Live obligations plus the current retained entry. Never zero: a
     /// payload with no responsibility is not kept, and its bytes are
     /// not charged.

@@ -4491,6 +4491,7 @@ fn read_snapshot(conn: &Connection, budget: ReadBudget) -> Result<DurableState, 
         }
         let mut payloads = BTreeMap::new();
         {
+            let most = budget.max_field_bytes;
             let mut statement = conn.prepare("SELECT id, bytes, refs FROM payloads")?;
             let mut rows = statement.query([])?;
             while let Some(row) = rows.next()? {
@@ -4498,7 +4499,8 @@ fn read_snapshot(conn: &Connection, budget: ReadBudget) -> Result<DurableState, 
                     PayloadId::from_be_slice(reader::borrow_blob(row, 0, 32)?)
                         .map_err(|_| Fault::Corrupt)?,
                     PayloadRecord {
-                        bytes: reader::copy_blob(row, 1, budget.max_field_bytes)?,
+                        bytes: SharedBytes::tail_of(reader::copy_blob(row, 1, most)?, 0, most)
+                            .map_err(|_| Fault::Read(ReadError::LimitExceeded))?,
                         references: blob_u64(reader::borrow_blob(row, 2, 8)?)?,
                     },
                 );

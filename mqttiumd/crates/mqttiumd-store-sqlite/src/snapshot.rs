@@ -566,6 +566,7 @@ mod tests {
     use mqttiumd_contract::ids::{
         LogicalOwnerId, PayloadId, PayloadSeq, RunEpoch, StoreIncarnation,
     };
+    use mqttiumd_contract::packet::SharedBytes;
     use mqttiumd_store_api::progress::Progress;
     use mqttiumd_store_api::{Limits, PayloadRecord};
     use std::cell::RefCell;
@@ -605,7 +606,7 @@ mod tests {
             let owner = LogicalOwnerId::new(0);
             let sequence = PayloadSeq::new(sequence);
             let row = PayloadRecord {
-                bytes: vec![FILL; PAYLOAD],
+                bytes: SharedBytes::copy_from(&[FILL; PAYLOAD], PAYLOAD).unwrap(),
                 references: 1,
             };
             let id = PayloadId::new(incarnation, RunEpoch::new(1), owner, sequence);

@@ -992,7 +992,7 @@ impl Staging for DurableState {
             self.payloads.insert(
                 admit.payload.id,
                 PayloadRecord {
-                    bytes: bytes.as_slice().to_vec(),
+                    bytes: bytes.clone(),
                     references: reference_count,
                 },
             );
@@ -2489,7 +2489,7 @@ impl DurableStore for MemoryStore {
                                 .and_then(|b| b.payload)
                                 .expect("guarded publication payload"),
                         )
-                        .is_none_or(|stored| stored.bytes == bytes.as_slice())
+                        .is_none_or(|stored| stored.bytes == *bytes)
                 }
                 _ => true,
             };
@@ -2862,8 +2862,7 @@ impl DurableStore for MemoryStore {
                     properties: publication.properties.clone(),
                     topic: SharedBytes::copy_from(&publication.topic, state.limits.max_topic_bytes)
                         .map_err(|_| ReadError::LimitExceeded)?,
-                    payload: SharedBytes::copy_from(&payload.bytes, state.limits.max_payload_bytes)
-                        .map_err(|_| ReadError::LimitExceeded)?,
+                    payload: payload.bytes.clone(),
                     claim,
                 })
                 .map_err(|_| ReadError::LimitExceeded)?;

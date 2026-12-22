@@ -930,12 +930,10 @@ impl VolatileStore {
         }
         let mut payloads = ScopedSeqMap::new();
         for (id, row) in state.payloads {
-            let bytes = SharedBytes::copy_from(&row.bytes, row.bytes.len())
-                .expect("in-memory payload fits its own length");
             payloads.insert(
                 id,
                 VPayload {
-                    bytes,
+                    bytes: row.bytes,
                     references: row.references,
                 },
             );

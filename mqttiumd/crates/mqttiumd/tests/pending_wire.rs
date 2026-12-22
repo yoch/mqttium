@@ -139,7 +139,7 @@ fn session_view(state: &DurableState, session: SessionId) -> StoreView {
         .filter(|(_, r)| r.target == session)
         .map(|(delivery, _)| {
             let payload = state.publications[&delivery.publication].payload;
-            state.payloads[&payload].bytes.clone()
+            state.payloads[&payload].bytes.as_slice().to_vec()
         })
         .collect();
     owed.sort();
