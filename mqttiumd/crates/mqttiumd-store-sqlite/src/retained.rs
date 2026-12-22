@@ -2,6 +2,7 @@
 use super::*;
 use mqttiumd_contract::ids::PublicationSeq;
 use mqttiumd_contract::retained::{MAX_REPLAYS, ReplaySubscriptions};
+use mqttiumd_contract::retained_trie::RetainedTrie;
 
 #[derive(Clone, Copy)]
 pub(super) struct IdentityBounds {
@@ -87,15 +88,14 @@ pub(crate) fn set_witness_budget_for_test(budget: Option<ReadBudget>) {
 
 #[cfg(test)]
 thread_local! {
-    static REPLAY_PLAN_TOPIC_BYTES: std::cell::Cell<Option<usize>> =
-        const { std::cell::Cell::new(None) };
+    static NODES_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The topic bytes the last replay plan of this thread owned when its
-/// references were charged.
+/// The nodes of the topic tree the replays of this thread have visited since
+/// the last call.
 #[cfg(test)]
-pub(crate) fn take_replay_plan_topic_bytes_for_test() -> Option<usize> {
-    REPLAY_PLAN_TOPIC_BYTES.with(std::cell::Cell::take)
+pub(crate) fn take_nodes_visited() -> usize {
+    NODES_VISITED.with(std::cell::Cell::take)
 }
 
 fn witness_budget() -> ReadBudget {
@@ -478,7 +478,7 @@ pub(crate) enum RetainedDelta {
 /// Connection-local derived cache of the bounded `retained` inventory.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RetainedCache {
-    pub(crate) topics: BTreeMap<Vec<u8>, RetainedEntry>,
+    pub(crate) topics: RetainedTrie<RetainedEntry>,
     pub(crate) by_pub: BTreeMap<PublicationId, usize>,
 }
 
@@ -493,7 +493,7 @@ fn readable(topic: &[u8], client: &[u8]) -> bool {
 }
 
 impl RetainedCache {
-    pub(crate) fn apply_set(&mut self, topic: Vec<u8>, entry: RetainedEntry) {
+    pub(crate) fn apply_set(&mut self, topic: &[u8], entry: RetainedEntry) {
         *self.by_pub.entry(entry.publication).or_insert(0) += 1;
         if let Some(old) = self.topics.insert(topic, entry) {
             self.dec_pub(old.publication);
@@ -504,6 +504,30 @@ impl RetainedCache {
         if let Some(old) = self.topics.remove(topic) {
             self.dec_pub(old.publication);
         }
+    }
+
+    /// What `read` finds in the topics as an open group has left them, which
+    /// holds `changes` until it is committed.
+    fn with_changes<T>(
+        &mut self,
+        changes: &BTreeMap<Vec<u8>, RetainedDelta>,
+        read: impl FnOnce(&RetainedTrie<RetainedEntry>) -> T,
+    ) -> T {
+        let committed: Vec<_> = changes
+            .iter()
+            .map(|(topic, change)| match change {
+                RetainedDelta::Set(entry) => self.topics.insert(topic, entry.clone()),
+                RetainedDelta::Remove => self.topics.remove(topic),
+            })
+            .collect();
+        let found = read(&self.topics);
+        for (topic, entry) in changes.keys().zip(committed) {
+            match entry {
+                Some(entry) => self.topics.insert(topic, entry),
+                None => self.topics.remove(topic),
+            };
+        }
+        found
     }
 
     fn dec_pub(&mut self, publication: PublicationId) {
@@ -530,8 +554,7 @@ impl RetainedCache {
              p.source,p.payload,r.producer_owner,coalesce(length(p.properties),0),r.stored_rev \
              FROM retained r LEFT JOIN publications p \
              ON p.id=r.publication \
-             LEFT JOIN payloads y ON y.id=p.payload \
-             ORDER BY r.topic",
+             LEFT JOIN payloads y ON y.id=p.payload",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
@@ -564,10 +587,9 @@ impl RetainedCache {
             let payload = PayloadId::from_be_slice(reader::borrow_blob(row, 14, 32)?)
                 .map_err(|_| Fault::Corrupt)?;
             let stored_rev = Revision::new(blob_u64(reader::borrow_blob(row, 17, 8)?)?);
-            let topic_owned = reader::copy_blob(row, 0, STORED_TOPIC_BYTES)?;
             let producer_client_id: std::sync::Arc<[u8]> = std::sync::Arc::from(client);
             cache.apply_set(
-                topic_owned,
+                topic,
                 RetainedEntry {
                     publication,
                     stored_rev,
@@ -658,59 +680,6 @@ pub(super) fn holds_publication(
     Some(count > 0)
 }
 
-fn for_each_retained<'a, F>(
-    base: &'a RetainedCache,
-    group_delta: &'a TxDelta,
-    mut f: F,
-) -> Guard<()>
-where
-    F: FnMut(&'a [u8], &'a RetainedEntry) -> Guard<()>,
-{
-    if group_delta.retained_changes.is_empty() {
-        for (topic, entry) in &base.topics {
-            f(topic.as_slice(), entry)?;
-        }
-        return Ok(());
-    }
-    let mut base_it = base.topics.iter().peekable();
-    let mut delta_it = group_delta.retained_changes.iter().peekable();
-    loop {
-        match (base_it.peek(), delta_it.peek()) {
-            (Some(&(bt, be)), Some(&(dt, dc))) => match bt.cmp(dt) {
-                std::cmp::Ordering::Less => {
-                    f(bt.as_slice(), be)?;
-                    base_it.next();
-                }
-                std::cmp::Ordering::Greater => {
-                    if let RetainedDelta::Set(entry) = dc {
-                        f(dt.as_slice(), entry)?;
-                    }
-                    delta_it.next();
-                }
-                std::cmp::Ordering::Equal => {
-                    if let RetainedDelta::Set(entry) = dc {
-                        f(dt.as_slice(), entry)?;
-                    }
-                    base_it.next();
-                    delta_it.next();
-                }
-            },
-            (Some(&(bt, be)), None) => {
-                f(bt.as_slice(), be)?;
-                base_it.next();
-            }
-            (None, Some(&(dt, dc))) => {
-                if let RetainedDelta::Set(entry) = dc {
-                    f(dt.as_slice(), entry)?;
-                }
-                delta_it.next();
-            }
-            (None, None) => break,
-        }
-    }
-    Ok(())
-}
-
 /// The retained messages of a snapshot, whose rows were read within its budget
 /// first (`reader::snapshot`). Payload lengths and reference counts are
 /// validated without copying payload bytes.
@@ -718,10 +687,10 @@ pub(super) fn snapshot(conn: &Connection) -> Result<BTreeMap<Vec<u8>, RetainedRe
     let cache = RetainedCache::load(conn)?;
     Ok(cache
         .topics
-        .into_iter()
+        .iter()
         .map(|(topic, entry)| {
             (
-                topic,
+                topic.to_vec(),
                 RetainedRecord {
                     publication: entry.publication,
                     stored_rev: entry.stored_rev,
@@ -966,12 +935,45 @@ pub(super) fn subscribe(
     // The producer filter of No Local reads the subscriber's client
     // identifier after the inventory, as the cold path did.
     let client = session_client_cached(conn, caches, delta, update.session)?;
-    let base = caches.retained.as_ref().ok_or(Abort::Fault)?;
+    let StoreCaches {
+        retained,
+        routes,
+        access,
+        ..
+    } = caches;
+    let retained = retained.as_mut().ok_or(Abort::Fault)?;
+    retained.with_changes(&delta.retained_changes, |topics| {
+        replay(
+            conn,
+            meta,
+            topics,
+            routes,
+            access.as_deref(),
+            &client,
+            command,
+            observed,
+        )
+    })
+}
+
+/// Changes the routes of `client` and queues for it the values of `topics`
+/// that its new subscriptions ask for.
+#[allow(clippy::too_many_arguments)]
+fn replay(
+    conn: &Connection,
+    meta: &mut Meta,
+    topics: &RetainedTrie<RetainedEntry>,
+    routes: &mut counts::Stored,
+    access: Option<&(dyn mqttiumd_contract::access::AccessCheck + Send + Sync)>,
+    client: &SessionIdentity,
+    command: &ReplaySubscriptions,
+    observed: Option<MessageTime>,
+) -> Guard<CommitFacts> {
+    let update = &command.update;
     // A retained message is served only if the subscriber may read it and
     // its producer may still write it (`check_retain_source`, which the
     // writer's policy answers through `can_write`), under the rights in
     // force at the replay.
-    let access = caches.access.as_deref();
     let served = |topic: &[u8], entry: &RetainedEntry| {
         access.is_none_or(|policy| {
             policy.can_read(client.owner.as_deref(), &client.client_id, topic)
@@ -996,8 +998,8 @@ pub(super) fn subscribe(
     let mut plans = Vec::new();
     // Each replay has a publication of its own, on the payload it shares.
     let mut copied = 0u64;
-    let reserve = usize::try_from(meta.accounts.retained)
-        .unwrap_or(usize::MAX)
+    let reserve = topics
+        .len()
         .saturating_mul(update.changes.len())
         .min(MAX_REPLAYS);
     plans
@@ -1023,46 +1025,43 @@ pub(super) fn subscribe(
             && (change.options.retain_handling() == 0
                 || change.options.retain_handling() == 1 && !existed)
         {
-            for_each_retained(base, delta, |topic, entry| {
-                if mqttiumd_contract::topic::matches(name, topic)
-                    && !(change.options.no_local()
-                        && entry.producer_client_id.as_ref() == client.client_id.as_ref())
-                    && served(topic, entry)
+            for node in topics.walk(name, None) {
+                #[cfg(test)]
+                NODES_VISITED.with(|nodes| nodes.set(nodes.get() + 1));
+                let Some(entry) = node.value else { continue };
+                if change.options.no_local()
+                    && entry.producer_client_id.as_ref() == client.client_id.as_ref()
+                    || !served(node.path, entry)
                 {
-                    let eligible = match (entry.expiry, observed) {
-                        (None, _) => true,
-                        (Some(expiry), Some(now)) => matches!(
-                            expiry
-                                .state(now)
-                                .map_err(|_| Abort::Refused(RejectReason::PreconditionFailed))?,
-                            ExpiryState::Fresh { .. }
-                        ),
-                        (Some(_), None) => false,
-                    };
-                    if eligible {
-                        plans.push(ReplayPlan {
-                            topic,
-                            version: entry.publication,
-                            source: entry.source,
-                            pub_qos: entry.qos,
-                            payload: entry.payload,
-                            has_expiry: entry.expiry.is_some(),
-                            granted,
-                        });
-                        copied += entry.own_bytes;
-                    }
+                    continue;
                 }
-                Ok(())
-            })?;
+                let eligible = match (entry.expiry, observed) {
+                    (None, _) => true,
+                    (Some(expiry), Some(now)) => matches!(
+                        expiry
+                            .state(now)
+                            .map_err(|_| Abort::Refused(RejectReason::PreconditionFailed))?,
+                        ExpiryState::Fresh { .. }
+                    ),
+                    (Some(_), None) => false,
+                };
+                if eligible {
+                    plans.push(ReplayPlan {
+                        topic: node.path,
+                        version: entry.publication,
+                        source: entry.source,
+                        pub_qos: entry.qos,
+                        payload: entry.payload,
+                        has_expiry: entry.expiry.is_some(),
+                        granted,
+                    });
+                    copied += entry.own_bytes;
+                }
+            }
         }
     }
     // Route update and every replay reference are one rollback-able decision.
-    let mut facts = pubsub::updates(conn, meta, &mut caches.routes, update)?;
-    #[cfg(test)]
-    REPLAY_PLAN_TOPIC_BYTES.with(|cell| {
-        // A plan borrows its topic: plans own no topic bytes.
-        cell.set(Some(0));
-    });
+    let mut facts = pubsub::updates(conn, meta, routes, update)?;
     charge(
         meta,
         Accounts {

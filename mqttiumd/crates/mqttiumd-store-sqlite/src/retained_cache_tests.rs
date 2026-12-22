@@ -208,7 +208,7 @@ fn subscribe(
     }
 }
 
-// --- Replay plans copy topics before the reference check ----------------
+// --- What a replay visits, and what it refuses --------------------------
 
 use mqttiumd_contract::outcome::StoreReply;
 use mqttiumd_lab::store::conformance::accounts_match_what_is_held;
@@ -217,22 +217,11 @@ fn rejected(reason: RejectReason) -> StoreReply {
     StoreReply::Outcome(StoreOutcome::RejectedCertain(reason))
 }
 
-/// Clears the replay plan measurement when a test ends.
-struct PlanGuard;
-
-impl Drop for PlanGuard {
-    fn drop(&mut self) {
-        let _ = retained::take_replay_plan_topic_bytes_for_test();
-    }
-}
-
 /// Eight overlapping filters select every retained topic up to eight
 /// times; the replay needs more references than remain and is refused.
-/// Planning it must not copy the selected topic bytes.
 #[test]
-fn replay_refused_for_references_copies_no_topic_bytes() {
+fn a_replay_without_room_for_its_references_is_refused_whole() {
     let dir = Dir::new("plans");
-    let _plans = PlanGuard;
     let path = dir.db("store");
     let (mut store, ids) = create(
         &path,
@@ -264,16 +253,10 @@ fn replay_refused_for_references_copies_no_topic_bytes() {
         topics[0].as_slice(),
     ];
     let replay = subscribe(ids, rev, 10, 100_000, ids.c, &filters);
-    let _ = retained::take_replay_plan_topic_bytes_for_test();
     let reply = store.apply(&replay);
     assert_eq!(
         reply.reply(),
         rejected(RejectReason::CapacityExceeded(Resource::References))
-    );
-    assert_eq!(
-        retained::take_replay_plan_topic_bytes_for_test(),
-        Some(0),
-        "29 planned replays of 4 topics must not own copies of their topics"
     );
 
     // The same replay with room for every reference still replays each
@@ -298,6 +281,37 @@ fn replay_refused_for_references_copies_no_topic_bytes() {
         .collect();
     assert_eq!(replayed.len(), 7 * 4 + 1);
     assert_eq!(accounts_match_what_is_held(&state), Ok(()));
+}
+
+/// A replay visits the levels its filter accepts, and not the retained
+/// messages beside them.
+#[test]
+fn a_replay_visits_the_levels_its_filter_accepts() {
+    let dir = Dir::new("visited");
+    let (mut store, ids) = create(&dir.db("store"), roomy());
+    let rev = route(&store);
+    for k in 0..200 {
+        let topic = format!("site/{k}/state").into_bytes();
+        let value = retained(ids, rev, 1 + k, &topic, b"v");
+        assert!(store.apply(&value).committed_now());
+    }
+    let _ = retained::take_nodes_visited();
+    let cases: [(&[u8], usize, usize); 5] = [
+        (b"site/7/state", 3, 1),
+        (b"site/7/#", 3, 1),
+        (b"site/7/other", 2, 0),
+        (b"other/#", 0, 0),
+        (b"+/+/state", 1 + 2 * 200, 200),
+    ];
+    for (k, (filter, nodes, copies)) in (0..).zip(cases) {
+        let first = 100_000 * (k + 1);
+        let replay = subscribe(ids, route(&store), 1_000 + k, first, ids.c, &[filter]);
+        let before = store.snapshot().expect("snapshot").obligations.len();
+        assert!(store.apply(&replay).committed_now());
+        assert_eq!(retained::take_nodes_visited(), nodes);
+        let after = store.snapshot().expect("snapshot").obligations.len();
+        assert_eq!(after - before, copies);
+    }
 }
 
 // --- An entry the cold reader refuses -----------------------------------
@@ -722,6 +736,53 @@ fn refused_overwrite_after_removal_leaves_old_value_for_same_group_replay() {
     );
     assert_eq!(state.payloads[&payload_id(ids, 1)].references, 3);
     twin.same_receipts(&[&seed, &refused, &replay, &later]);
+}
+
+/// A replay of a group serves what the members before it retained, replaced and
+/// cleared, and leaves the inventory of the connection as it was: a refused one
+/// too.
+#[test]
+fn a_replay_serves_what_its_group_has_retained_so_far() {
+    let mut twin = Twin::new("group-replay");
+    let (ids, rev) = (twin.ids, twin.route());
+    let old: [&[u8]; 3] = [b"g/replaced", b"g/cleared", b"g/kept"];
+    for (seq, topic) in (1..).zip(old) {
+        assert!(
+            twin.apply(&retained(ids, rev, seq, topic, b"old"))
+                .committed_now()
+        );
+    }
+    let commands = [
+        retained(ids, rev, 4, b"g/replaced", b"new"),
+        retained(ids, rev, 5, b"g/cleared", b""),
+        retained(ids, rev, 6, b"g/new/below", b"new"),
+        // Its session is not at this revision of the routes.
+        subscribe(
+            ids,
+            Revision::new(rev.get() + 7),
+            7,
+            100_000,
+            ids.b,
+            &[b"g/#"],
+        ),
+        subscribe(ids, rev, 8, 200_000, ids.c, &[b"g/#"]),
+    ];
+    let applied = twin.group(&commands.iter().collect::<Vec<_>>());
+    let committed: Vec<bool> = applied.iter().map(Applied::committed_now).collect();
+    assert_eq!(committed, [true, true, true, false, true]);
+    let state = twin.same_state();
+    let served: Vec<&[u8]> = state
+        .obligations
+        .keys()
+        .map(|delivery| state.publications[&delivery.publication].topic.as_slice())
+        .collect();
+    assert_eq!(
+        served,
+        [b"g/kept".as_slice(), b"g/new/below", b"g/replaced"]
+    );
+    let next = subscribe(ids, twin.route(), 9, 300_000, ids.b, &[b"g/#"]);
+    assert!(twin.apply(&next).committed_now());
+    twin.same_state();
 }
 
 fn lifecycle(ids: Ids, seq: u64, action: SessionAction) -> Command {

@@ -2,6 +2,7 @@
 use super::*;
 use mqttiumd_contract::command::DeliveryCause;
 use mqttiumd_contract::retained::{MAX_REPLAYS, ReplaySubscriptions};
+use mqttiumd_contract::retained_trie::RetainedTrie;
 
 #[derive(Clone, Copy)]
 pub(super) struct IdentityBounds {
@@ -300,6 +301,10 @@ pub(super) fn subscribe(
                 )
         })
     };
+    let mut topics = RetainedTrie::default();
+    for (topic, value) in &state.retained {
+        topics.insert(topic, value);
+    }
     let mut plans = Vec::new();
     // Each replay has a publication of its own, on the payload it shares.
     let mut copied = 0u64;
@@ -328,33 +333,35 @@ pub(super) fn subscribe(
             && (change.options.retain_handling() == 0
                 || change.options.retain_handling() == 1 && !existed)
         {
-            for (topic, value) in &state.retained {
-                if mqttiumd_contract::topic::matches(change.topic.as_slice(), topic)
-                    && !(change.options.no_local() && value.producer_client_id == client)
-                    && served(topic, value)
+            for node in topics.walk(change.topic.as_slice(), None) {
+                let Some(value) = node.value else { continue };
+                if change.options.no_local() && value.producer_client_id == client
+                    || !served(node.path, value)
                 {
-                    let publication = state
-                        .publications
-                        .get(&value.publication)
-                        .ok_or(RejectReason::PreconditionFailed)?;
-                    let eligible = match (publication.expiry, observed) {
-                        (None, _) => true,
-                        (Some(expiry), Some(now)) => matches!(
-                            expiry
-                                .state(now)
-                                .map_err(|_| RejectReason::PreconditionFailed)?,
-                            ExpiryState::Fresh { .. }
-                        ),
-                        (Some(_), None) => false,
-                    };
-                    if eligible {
-                        plans.push((value.publication, granted));
-                        copied += publication.own_bytes();
-                    }
+                    continue;
+                }
+                let publication = state
+                    .publications
+                    .get(&value.publication)
+                    .ok_or(RejectReason::PreconditionFailed)?;
+                let eligible = match (publication.expiry, observed) {
+                    (None, _) => true,
+                    (Some(expiry), Some(now)) => matches!(
+                        expiry
+                            .state(now)
+                            .map_err(|_| RejectReason::PreconditionFailed)?,
+                        ExpiryState::Fresh { .. }
+                    ),
+                    (Some(_), None) => false,
+                };
+                if eligible {
+                    plans.push((value.publication, granted));
+                    copied += publication.own_bytes();
                 }
             }
         }
     }
+    drop(topics);
     let mut facts = state.stage_updates(update)?;
     state.charge(Accounts {
         publication_bytes: copied,

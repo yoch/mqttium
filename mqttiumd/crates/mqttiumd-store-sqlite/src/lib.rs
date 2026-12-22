@@ -327,7 +327,7 @@ impl TxDelta {
         if let Some(retained) = &mut caches.retained {
             for (topic, change) in self.retained_changes {
                 match change {
-                    retained::RetainedDelta::Set(entry) => retained.apply_set(topic, entry),
+                    retained::RetainedDelta::Set(entry) => retained.apply_set(&topic, entry),
                     retained::RetainedDelta::Remove => retained.apply_remove(&topic),
                 }
             }
