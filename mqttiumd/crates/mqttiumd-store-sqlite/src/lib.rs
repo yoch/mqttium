@@ -6691,8 +6691,9 @@ mod recovery_scan_tests {
         }
     }
 
-    /// A store of the conformance fixture, in a directory of its own: one
-    /// left by an earlier process of the same identifier is removed first.
+    /// A store of the conformance fixture, with limits that admit the rows
+    /// of `BULK`, in a directory of its own: one left by an earlier process
+    /// of the same identifier is removed first.
     fn fixture(name: &str) -> (Scratch, PathBuf) {
         let directory = std::env::temp_dir().join(format!(
             "mqttiumd-recovery-scan-{name}-{}-{}",
@@ -6703,9 +6704,18 @@ mod recovery_scan_tests {
         std::fs::create_dir(&directory).expect("isolated directory");
         let scratch = Scratch(directory.clone());
         let path = directory.join("store.sqlite");
-        let world = mqttiumd_lab::store::conformance::World::new(&|incarnation, limits| {
-            SqliteStore::create(&path, incarnation, limits).expect("store created")
-        });
+        let limits = Limits {
+            references: References::new(4_096),
+            exchange_slots: ExchangeSlots::new(512),
+            max_sessions: 4_096,
+            ..mqttiumd_lab::store::conformance::fixture_limits()
+        };
+        let world = mqttiumd_lab::store::conformance::World::with_limits(
+            &|incarnation, limits| {
+                SqliteStore::create(&path, incarnation, limits).expect("store created")
+            },
+            limits,
+        );
         drop(world);
         (scratch, path)
     }

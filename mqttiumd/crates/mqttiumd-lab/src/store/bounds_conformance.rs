@@ -105,18 +105,22 @@ impl<S: DurableStore> Pair<S> {
     fn apply(&mut self, command: &Command, saturated: Saturated) {
         let reply = self.tested.store.apply(command);
         assert_eq!(reply, self.reference.store.apply(command), "{command:?}");
-        if let StoreReply::Outcome(StoreOutcome::RejectedCertain(RejectReason::CapacityExceeded(
-            resource,
-        ))) = reply.reply()
-        {
-            self.refused += usize::from(matches!(
+        let short = match reply.reply() {
+            StoreReply::Outcome(StoreOutcome::RejectedCertain(RejectReason::CapacityExceeded(
+                resource,
+            ))) => matches!(
                 (saturated, resource),
                 (Saturated::PayloadBytes, Resource::PayloadBytes)
                     | (Saturated::References, Resource::References)
                     | (Saturated::ExchangeSlots, Resource::ExchangeSlots)
-                    | (Saturated::ReceiptSlots, Resource::ReceiptSlots)
-            ));
-        }
+            ),
+            // With no slot for a receipt a refusal is not recorded either.
+            _ => {
+                saturated == Saturated::ReceiptSlots
+                    && reply.unknown_cause() == Some(UnknownCause::NoReceiptRoom)
+            }
+        };
+        self.refused += usize::from(short);
     }
 
     fn admin(&mut self, command: &AdminCommand) -> Result<AdminDone, AdminRefused> {
