@@ -1,6 +1,7 @@
 //! Indexed per-destination routing projection, shared by durable and volatile
 //! admission (ADR 0051).
 use super::*;
+use crate::filter_hash::FilterHash;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -315,7 +316,7 @@ impl ReadRights {
 pub(super) struct RouteIndex {
     /// Under the hash of their filter by `key`; only looked up, never
     /// walked, so that nothing depends on the key.
-    exact: FlatMap<u64, ExactBucket>,
+    exact: SegmentedMap<FilterHash, ExactBucket>,
     key: FilterKey,
     wildcard: TrieNode,
     wildcard_count: usize,
@@ -337,9 +338,9 @@ fn has_wildcard(filter: &[u8]) -> bool {
 }
 
 impl RouteIndex {
-    pub(super) fn new(key: FilterKey) -> Self {
+    pub(super) fn new(key: FilterKey, max_routes: usize) -> Self {
         Self {
-            exact: FlatMap::new(),
+            exact: SegmentedMap::with_limit(max_routes),
             key,
             wildcard: TrieNode::default(),
             wildcard_count: 0,
@@ -428,72 +429,11 @@ impl RouteIndex {
         clippy::too_many_arguments,
         reason = "shared indexed selector accepts read-only owner tables without cloning"
     )]
-    pub(super) fn select(
-        &self,
-        routes: &[Route],
-        sessions: &[Session],
-        session_by_id: &FlatMap<SessionId, usize>,
-        source: SessionId,
-        topic: &[u8],
-        qos: Qos,
-        maximum: u32,
-    ) -> Result<Selection, Refusal> {
-        let mut selected = Selection::empty();
-        self.select_into(
-            routes,
-            sessions,
-            session_by_id,
-            source,
-            topic,
-            qos,
-            maximum,
-            &mut selected,
-        )
-        .map(|()| selected)
-    }
-
-    /// [`Self::select`] into the empty `selected` of the caller, where the
-    /// selection is built: it is not moved out of a return value.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "shared indexed selector accepts read-only owner tables without cloning"
-    )]
-    pub(super) fn select_into(
-        &self,
-        routes: &[Route],
-        sessions: &[Session],
-        session_by_id: &FlatMap<SessionId, usize>,
-        source: SessionId,
-        topic: &[u8],
-        qos: Qos,
-        maximum: u32,
-        selected: &mut Selection,
-    ) -> Result<(), Refusal> {
-        let client = session_by_id
-            .get(&source)
-            .and_then(|&idx| sessions.get(idx))
-            .map(|session| session.client_id.as_slice());
-        self.select_client_into(
-            routes,
-            sessions,
-            session_by_id,
-            client,
-            topic,
-            qos,
-            maximum,
-            selected,
-        )
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "shared indexed selector accepts read-only owner tables without cloning"
-    )]
     pub(super) fn select_client(
         &self,
         routes: &[Route],
         sessions: &[Session],
-        session_by_id: &FlatMap<SessionId, usize>,
+        session_by_id: &SegmentedMap<SessionId, usize>,
         source: Option<&[u8]>,
         topic: &[u8],
         qos: Qos,
@@ -513,15 +453,17 @@ impl RouteIndex {
         .map(|()| selected)
     }
 
+    /// [`Self::select_client`] into the empty `selected` of the caller, where
+    /// the selection is built: it is not moved out of a return value.
     #[expect(
         clippy::too_many_arguments,
         reason = "shared indexed selector accepts read-only owner tables without cloning"
     )]
-    fn select_client_into(
+    pub(super) fn select_client_into(
         &self,
         routes: &[Route],
         sessions: &[Session],
-        session_by_id: &FlatMap<SessionId, usize>,
+        session_by_id: &SegmentedMap<SessionId, usize>,
         source: Option<&[u8]>,
         topic: &[u8],
         qos: Qos,
@@ -1093,7 +1035,7 @@ mod tests {
 
     impl Default for RouteIndex {
         fn default() -> Self {
-            Self::new(FilterKey::new([7; 16]))
+            Self::new(FilterKey::new([7; 16]), 0)
         }
     }
 
@@ -1105,11 +1047,33 @@ mod tests {
             }
         }
 
+        /// [`Self::select_client`] for the session `source`.
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "shared indexed selector accepts read-only owner tables without cloning"
+        )]
+        pub(in crate::owner) fn select(
+            &self,
+            routes: &[Route],
+            sessions: &[Session],
+            session_by_id: &SegmentedMap<SessionId, usize>,
+            source: SessionId,
+            topic: &[u8],
+            qos: Qos,
+            maximum: u32,
+        ) -> Result<Selection, Refusal> {
+            let client = session_by_id
+                .get(&source)
+                .and_then(|&idx| sessions.get(idx))
+                .map(|session| session.client_id.as_slice());
+            self.select_client(routes, sessions, session_by_id, client, topic, qos, maximum)
+        }
+
         /// An index of no route under the same access policy.
         pub(in crate::owner) fn empty(&self) -> Self {
             Self {
                 access: Access::new(self.access.0.clone()),
-                ..Self::new(self.key)
+                ..Self::new(self.key, 0)
             }
         }
 
@@ -1215,10 +1179,9 @@ mod tests {
     /// The routes of 512 filters picked to land, under `hash`, in the first
     /// place of a table of 1,024, hence of a smaller one too.
     fn picked(hash: impl Fn(&[u8]) -> u64) -> Vec<Route> {
-        use crate::contract::flat_map::FlatKey;
         (0..)
             .map(|n| numbered("p/", n))
-            .filter(|filter| hash(filter.as_slice()).flat_hash().is_multiple_of(1_024))
+            .filter(|filter| hash(filter.as_slice()).is_multiple_of(1_024))
             .take(512)
             .map(|filter| route(filter.as_slice(), 1, Qos::AtMostOnce, false))
             .collect()
@@ -1229,7 +1192,7 @@ mod tests {
     fn visited(key: FilterKey, routes: &[Route]) -> [usize; 3] {
         let topics: Vec<SharedBytes> = (0..1_000).map(|n| numbered("sensor/", n)).collect();
         [32, 128, 512].map(|filters| {
-            let mut index = RouteIndex::new(key);
+            let mut index = RouteIndex::new(key, filters);
             index.rebuild(&routes[..filters]);
             let all: usize = topics
                 .iter()
@@ -1252,8 +1215,9 @@ mod tests {
     /// for one key are ordinary filters under another.
     #[test]
     fn filters_picked_for_one_key_are_ordinary_under_another() {
+        use crate::contract::flat_map::FlatKey;
         let known = FilterKey::new([1; 16]);
-        let routes = picked(|filter| known.hash(filter));
+        let routes = picked(|filter| known.hash(filter).flat_hash());
         let grown = visited(known, &routes);
         assert!(grown[0] > 4 && grown[2] > 100, "{grown:?}");
         for other in [2, 3] {
@@ -1295,7 +1259,7 @@ mod tests {
     ) -> Result<Selection, Refusal> {
         let mut index = RouteIndex::default();
         index.rebuild(routes);
-        let mut session_by_id = FlatMap::new();
+        let mut session_by_id = SegmentedMap::default();
         for (position, session) in sessions.iter().enumerate() {
             session_by_id.insert(session.id, position);
         }
@@ -2145,7 +2109,7 @@ mod tests {
             b"A",
         ];
         let mut sessions = Vec::new();
-        let mut session_by_id = FlatMap::new();
+        let mut session_by_id = SegmentedMap::default();
         for id in 1..=20u64 {
             session_by_id.insert(SessionId::new(id), sessions.len());
             sessions.push(session(id));
@@ -2209,7 +2173,7 @@ mod tests {
     fn wide_fanout_1024_targets_selects_in_canonical_order() {
         let count = MAX_TARGETS;
         let mut sessions = Vec::with_capacity(count);
-        let mut session_by_id = FlatMap::new();
+        let mut session_by_id = SegmentedMap::default();
         let mut routes = Vec::with_capacity(count);
         for i in (1..=count as u64).rev() {
             session_by_id.insert(SessionId::new(i), sessions.len());
@@ -2949,7 +2913,7 @@ mod tests {
                 ..RouteIndex::default()
             };
             index.rebuild(&routes);
-            let mut session_by_id = FlatMap::new();
+            let mut session_by_id = SegmentedMap::default();
             for (position, session) in sessions.iter().enumerate() {
                 session_by_id.insert(session.id, position);
             }

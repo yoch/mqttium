@@ -17,7 +17,7 @@ use mqttiumd_contract::effects::{
     CloseReason, Effect, EffectSink, FrameProgress, Input, OwnedEffect, OwnerAuthority,
     RecoveredFact, SubmitBlock, SubmitResult,
 };
-use mqttiumd_contract::flat_map::{FlatMap, FlatSet, ScopedSeqMap};
+use mqttiumd_contract::flat_map::{ScopedSeqMap, SegmentedMap, SegmentedSet};
 #[cfg(test)]
 use mqttiumd_contract::ids::DeadlineToken;
 use mqttiumd_contract::ids::{
@@ -657,14 +657,23 @@ pub struct Config {
 pub(crate) const QUEUE_DROPPED_INTERVAL: Duration = Duration::from_secs(10);
 
 /// See `Runtime::journal_queue_dropped`.
-#[derive(Default)]
 pub(crate) struct QueueDroppedJournal {
     taken: Vec<(SessionId, u64)>,
     /// Per session: when its last record was written, and the skips since.
-    pending: FlatMap<SessionId, (Option<Instant>, u64)>,
+    pending: SegmentedMap<SessionId, (Option<Instant>, u64)>,
     /// When the earliest pending count is due (`Self::due_recomputed`),
     /// written with `pending`: a bound of the coordinator's wait.
     due: wait_bound::OwedInstant<{ wait_bound::DeadlineSource::QueueDropped as u8 }>,
+}
+
+impl Default for QueueDroppedJournal {
+    fn default() -> Self {
+        Self {
+            taken: Vec::new(),
+            pending: SegmentedMap::with_limit(crate::writer::SESSIONS),
+            due: wait_bound::OwedInstant::NONE,
+        }
+    }
 }
 
 impl QueueDroppedJournal {
@@ -1550,13 +1559,13 @@ struct AppliedSessionChange {
     change: SessionChange,
 }
 /// Dense slab storage for live `Peer` records indexed by a compact
-/// `FlatMap<ConnectionGeneration, u32>`, so empty hash slots cost 16 B instead
+/// `SegmentedMap<ConnectionGeneration, u32>`, so empty hash slots cost 16 B instead
 /// of `size_of::<Peer>()`.
 #[derive(Default)]
 struct PeerTable {
     entries: Vec<Option<(ConnectionGeneration, Peer)>>,
     free: Vec<u32>,
-    index: FlatMap<ConnectionGeneration, u32>,
+    index: SegmentedMap<ConnectionGeneration, u32>,
     len: usize,
 }
 
@@ -1565,7 +1574,7 @@ impl PeerTable {
         Self {
             entries: Vec::new(),
             free: Vec::new(),
-            index: FlatMap::new(),
+            index: SegmentedMap::with_limit(crate::writer::SESSIONS),
             len: 0,
         }
     }
@@ -1700,14 +1709,14 @@ impl std::ops::IndexMut<&ConnectionGeneration> for PeerTable {
 #[derive(Default)]
 struct PendingPeers {
     listed: Vec<ConnectionGeneration>,
-    places: FlatMap<ConnectionGeneration, u32>,
+    places: SegmentedMap<ConnectionGeneration, u32>,
 }
 
 impl PendingPeers {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             listed: Vec::new(),
-            places: FlatMap::new(),
+            places: SegmentedMap::with_limit(crate::writer::SESSIONS),
         }
     }
 
@@ -1890,7 +1899,7 @@ struct Runtime<'a> {
     _authority: OwnerAuthority,
     shards: Option<crate::delivery_shard::ShardPool>,
     shard_notices: Vec<crate::delivery_shard::ShardToCoord>,
-    pending_suback_notify: FlatSet<SessionId>,
+    pending_suback_notify: SegmentedSet<SessionId>,
     incarnation: StoreIncarnation,
     epoch: RunEpoch,
     writer: StoreHandle<'a>,
@@ -1904,7 +1913,7 @@ struct Runtime<'a> {
     retiring: Retiring,
     sessions: BTreeMap<SharedBytes, Session>,
     session_ids: BTreeSet<SessionId>,
-    session_revisions: FlatMap<SessionId, Revision>,
+    session_revisions: SegmentedMap<SessionId, Revision>,
     session_requests: SessionRequests,
     will_connects: BTreeMap<ConnectionGeneration, PendingWillConnect>,
     /// The CONNECTs of `will_connects` whose last Will check answered that
@@ -1916,7 +1925,7 @@ struct Runtime<'a> {
     /// The incumbent generation of each session, from the commit of its
     /// open to the retirement of its closing record or the commit of a
     /// successor's open: an unbind does not clear it.
-    incumbents: FlatMap<SessionId, ConnectionGeneration>,
+    incumbents: SegmentedMap<SessionId, ConnectionGeneration>,
     will_reads: Option<EffectId>,
     /// The answers the writer's business lane owes outside the queues of
     /// inputs, kept where they change: the store requests in flight, the
@@ -1968,7 +1977,7 @@ struct Runtime<'a> {
     terminal_inputs: Lane,
     terminal_effects: ScopedSeqMap<EffectId, u32>,
     deferred_inputs: VecDeque<Input>,
-    deferred_by_conn: FlatMap<ConnectionGeneration, usize>,
+    deferred_by_conn: SegmentedMap<ConnectionGeneration, usize>,
     /// The places of the ordinary lane a business packet leaves free
     /// (`business_waits`): the profile's control reserve, or every place
     /// while a policy reload has not swapped, so that no business packet
@@ -2156,8 +2165,8 @@ struct Runtime<'a> {
     /// The sessions whose work turn found no place in the ordinary lane,
     /// oldest first.
     pending_work: Turns,
-    queued_work_sessions: FlatSet<SessionId>,
-    cached_bindings: FlatMap<SessionId, ConnectionGeneration>,
+    queued_work_sessions: SegmentedSet<SessionId>,
+    cached_bindings: SegmentedMap<SessionId, ConnectionGeneration>,
     bindings_dirty: bool,
     /// The sessions whose binding may differ from the one cached: those
     /// the owner bound or unbound (`learn_rebound`) and those that entered
@@ -2199,7 +2208,7 @@ struct Runtime<'a> {
     deferred_ack_used: bool,
     retained_output: crate::retained_output::RetainedOutput,
     frames: ScopedSeqMap<EffectId, PendingFrame>,
-    outgoing_bindings: FlatMap<(ConnectionKey, OutboundPacketId), PubackTarget>,
+    outgoing_bindings: SegmentedMap<(ConnectionKey, OutboundPacketId), PubackTarget>,
     puback_observation: u64,
     #[cfg(feature = "test-hooks")]
     copied_puback: Option<CopiedPuback>,
@@ -3868,6 +3877,8 @@ impl Runtime<'_> {
             *count > 0 || last.is_some_and(|at| now.duration_since(at) < QUEUE_DROPPED_INTERVAL)
         });
         journal.due.set(journal.due_recomputed());
+        // In the order of the sessions, whatever that of the table.
+        due.sort_unstable();
         for (session, count) in due {
             let client = self.client_of_session(session);
             self.events
@@ -5314,8 +5325,9 @@ impl Runtime<'_> {
     /// behind one of them.
     fn business_waits(&self, generation: ConnectionGeneration) -> bool {
         self.ordinary_room() < self.business_reserve
-            || self.deferred_by_conn.get(&generation).copied().unwrap_or(0)
-                >= crate::receiving::MAXIMUM
+            || (!self.deferred_by_conn.is_empty()
+                && self.deferred_by_conn.get(&generation).copied().unwrap_or(0)
+                    >= crate::receiving::MAXIMUM)
     }
 
     /// Whether a packet of this connection that its broker answers with a
@@ -8223,7 +8235,9 @@ impl Runtime<'_> {
                         if facts.is_receipt_collected {
                             self.receipt_pressure_blocked = false;
                         }
-                        if let Some(peer) = facts.business.and_then(|key| self.peers.get_mut(&key))
+                        if self.capacity_waiters != 0
+                            && let Some(peer) =
+                                facts.business.and_then(|key| self.peers.get_mut(&key))
                             && let Some(cold) = peer.cold.as_mut()
                             && cold.capacity_wait.take().is_some()
                         {
@@ -15373,7 +15387,7 @@ struct Sink<'a, 'b> {
     work_reads: &'a mut ScopedSeqMap<EffectId, SessionId>,
     /// `Runtime::writer_pending`, kept as the sink submits requests.
     writer_pending: &'a mut usize,
-    bindings: &'a FlatMap<SessionId, ConnectionGeneration>,
+    bindings: &'a SegmentedMap<SessionId, ConnectionGeneration>,
     #[cfg(feature = "test-hooks")]
     work_cache: &'a BTreeMap<DeliveryId, WorkItem>,
     #[cfg(feature = "test-hooks")]
@@ -15384,7 +15398,7 @@ struct Sink<'a, 'b> {
     releasing_qos0: bool,
     timers: &'a mut timers::Timers,
     inputs: &'a mut Ordered,
-    queued_work_sessions: &'a mut FlatSet<SessionId>,
+    queued_work_sessions: &'a mut SegmentedSet<SessionId>,
     /// The work notifications that wait for an ordinary place
     /// (`Runtime::queue_work`): a CONNACK's, when the lane has none.
     pending_work: &'a mut Turns,
@@ -15392,7 +15406,7 @@ struct Sink<'a, 'b> {
     terminal_effects: &'a mut ScopedSeqMap<EffectId, u32>,
     ordinary_reserved: usize,
     frames: &'a mut ScopedSeqMap<EffectId, PendingFrame>,
-    outgoing_bindings: &'a mut FlatMap<(ConnectionKey, OutboundPacketId), PubackTarget>,
+    outgoing_bindings: &'a mut SegmentedMap<(ConnectionKey, OutboundPacketId), PubackTarget>,
     shards_active: bool,
     shard_attach_ready: &'a mut Vec<ConnectionKey>,
     shard_suback_ready: &'a mut Vec<SessionId>,

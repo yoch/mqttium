@@ -3019,7 +3019,7 @@ pub(super) fn runtime_on_boot<'a>(
     if delivery_shards > 0 {
         owner.enable_delegated_deliveries();
     }
-    let mut session_revisions = FlatMap::new();
+    let mut session_revisions = SegmentedMap::with_limit(crate::writer::SESSIONS);
     for s in boot.sessions.values() {
         session_revisions.insert(s.id, s.revision);
     }
@@ -3096,7 +3096,7 @@ pub(super) fn runtime_on_boot<'a>(
         _authority: authority,
         shards: None,
         shard_notices: Vec::new(),
-        pending_suback_notify: FlatSet::new(),
+        pending_suback_notify: SegmentedSet::with_limit(crate::writer::SESSIONS),
         incarnation,
         epoch,
         writer,
@@ -3115,7 +3115,7 @@ pub(super) fn runtime_on_boot<'a>(
         will_connects: BTreeMap::new(),
         will_pending_connects: BTreeSet::new(),
         closing_generations: BTreeMap::new(),
-        incumbents: FlatMap::new(),
+        incumbents: SegmentedMap::with_limit(crate::writer::SESSIONS),
         will_reads: None,
         // No request in flight yet, and no delivery shards before
         // `set_shards`: the pages' share is reserved whole.
@@ -3143,13 +3143,16 @@ pub(super) fn runtime_on_boot<'a>(
         control_inputs: Lane::default(),
         closing_inputs: Closes::default(),
         terminal_inputs: Lane::default(),
-        terminal_effects: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
+        terminal_effects: ScopedSeqMap::with_scope(
+            (epoch, LogicalOwnerId::new(0)),
+            super::OWNER_DELIVERY_ROWS,
+        ),
         deferred_inputs: VecDeque::new(),
         parked_pages: Vec::new(),
         parked_room: (0, 0),
         parked_page_due: super::wait_bound::OwedInstant::NONE,
         owner_message_time: None,
-        deferred_by_conn: FlatMap::new(),
+        deferred_by_conn: SegmentedMap::with_limit(crate::writer::SESSIONS),
         business_reserve: limits.control_reserve(),
         deferred_route_packets: 0,
         effects_awaited: false,
@@ -3196,8 +3199,11 @@ pub(super) fn runtime_on_boot<'a>(
         #[cfg(feature = "model-trace")]
         takeover_trace: None,
         timers: super::timers::Timers::default(),
-        inflight: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
-        inflight_route_ops: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
+        inflight: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0)), super::WRITER_INPUTS),
+        inflight_route_ops: ScopedSeqMap::with_scope(
+            (epoch, LogicalOwnerId::new(0)),
+            super::WRITER_INPUTS,
+        ),
         lifecycle_inflight: BTreeMap::new(),
         reply_pools: crate::writer::permits::ReplyPools::new(),
         answer_permits: Vec::new(),
@@ -3214,12 +3220,15 @@ pub(super) fn runtime_on_boot<'a>(
         batch_session_changes: Vec::new(),
         session_cardinality_dirty: false,
         last_session_cardinality: None,
-        work_reads: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
-        page_permits: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
+        work_reads: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0)), super::WRITER_INPUTS),
+        page_permits: ScopedSeqMap::with_scope(
+            (epoch, LogicalOwnerId::new(0)),
+            super::WRITER_INPUTS,
+        ),
         page_waiters: Turns::default(),
         pending_work: Turns::default(),
-        queued_work_sessions: FlatSet::new(),
-        cached_bindings: FlatMap::new(),
+        queued_work_sessions: SegmentedSet::with_limit(crate::writer::SESSIONS),
+        cached_bindings: SegmentedMap::with_limit(crate::writer::SESSIONS),
         bindings_dirty: true,
         rebound: Vec::new(),
         scratch_rebound: Vec::new(),
@@ -3250,8 +3259,11 @@ pub(super) fn runtime_on_boot<'a>(
         #[cfg(feature = "test-hooks")]
         deferred_ack_used: false,
         retained_output: Default::default(),
-        frames: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
-        outgoing_bindings: FlatMap::new(),
+        frames: ScopedSeqMap::with_scope(
+            (epoch, LogicalOwnerId::new(0)),
+            super::OWNER_DELIVERY_ROWS,
+        ),
+        outgoing_bindings: SegmentedMap::with_limit(super::OWNER_DELIVERY_ROWS),
         puback_observation: 0,
         #[cfg(feature = "test-hooks")]
         copied_puback: None,

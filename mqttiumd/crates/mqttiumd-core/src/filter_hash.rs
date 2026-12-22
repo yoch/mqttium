@@ -6,6 +6,8 @@
 //! client cannot predict where a filter lands. Nothing more is asked of it:
 //! two filters of one hash are told apart by their bytes.
 
+use crate::contract::flat_map::FlatKey;
+
 /// The secret of a run that places the topic filters. The runtime draws it,
 /// since the core has no source of randomness, and gives it to the owner in
 /// its configuration. No effect depends on it.
@@ -27,7 +29,7 @@ impl FilterKey {
     }
 
     /// The SipHash-1-3 of `bytes` under this key.
-    pub(crate) fn hash(self, bytes: &[u8]) -> u64 {
+    pub(crate) fn hash(self, bytes: &[u8]) -> FilterHash {
         let [k0, k1] = self.0;
         let mut state = State([
             k0 ^ 0x736f_6d65_7073_6575,
@@ -45,7 +47,17 @@ impl FilterKey {
             last |= u64::from(byte) << (8 * at);
         }
         state.absorb(last);
-        state.finish()
+        FilterHash(state.finish())
+    }
+}
+
+/// The hash of a filter. It is spread already: a map takes it as it is.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(crate) struct FilterHash(u64);
+
+impl FlatKey for FilterHash {
+    fn flat_hash(self) -> u64 {
+        self.0
     }
 }
 
@@ -106,7 +118,7 @@ mod tests {
             (16, 0xcc4f_dd1a_7d90_8b66),
             (63, 0x9d19_9062_b7bb_b3a8),
         ] {
-            assert_eq!(key.hash(&bytes[..length]), hash, "{length} bytes");
+            assert_eq!(key.hash(&bytes[..length]).0, hash, "{length} bytes");
         }
     }
 }

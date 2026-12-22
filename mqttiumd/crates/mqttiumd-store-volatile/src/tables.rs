@@ -5,7 +5,7 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use mqttiumd_contract::command::{FrozenRecipe, Recipe};
-use mqttiumd_contract::flat_map::FlatMap;
+use mqttiumd_contract::flat_map::{FlatMap, SegmentedMap};
 use mqttiumd_contract::ids::{
     DeliveryId, LogicalOwnerId, OperationId, OperationSeq, Revision, RunEpoch, SessionId,
     StoreIncarnation,
@@ -128,24 +128,24 @@ impl VSession {
     }
 }
 
-/// Dense session storage indexed by a compact `FlatMap<SessionId, u32>` so
+/// Dense session storage indexed by a compact `SegmentedMap<SessionId, u32>` so
 /// empty hash slots cost 16 B instead of `size_of::<VSession>()`.
 #[derive(Debug)]
 pub(crate) struct SessionTable {
     entries: Vec<Option<(SessionId, VSession)>>,
     free: Vec<u32>,
-    index: FlatMap<SessionId, u32>,
+    index: SegmentedMap<SessionId, u32>,
     len: usize,
     hot_scope: Option<(StoreIncarnation, RunEpoch, LogicalOwnerId)>,
     foreign_opened_by: BTreeMap<SessionId, OperationId>,
 }
 
 impl SessionTable {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(max_sessions: usize) -> Self {
         Self {
             entries: Vec::new(),
             free: Vec::new(),
-            index: FlatMap::new(),
+            index: SegmentedMap::with_limit(max_sessions),
             len: 0,
             hot_scope: None,
             foreign_opened_by: BTreeMap::new(),
