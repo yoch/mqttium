@@ -57,6 +57,9 @@ pub struct Settings {
     /// `mqttiumd_tls_chain_certificates` and
     /// `mqttiumd_tls_certificate_bytes`: the bounds of a client's chain.
     pub client_chain: crate::security::ClientChain,
+    /// `mqttiumd_auth_per_source`: password checks one source address has
+    /// in the pool at once; its next CONNECTs wait.
+    pub auth_per_source: u8,
     /// `persistent_client_expiration`: the longest a session outlives its
     /// connection, in seconds; `None`: as the client asked.
     pub persistent_client_expiration: Option<u32>,
@@ -102,6 +105,7 @@ impl Default for Settings {
             bounds: Bounds::DEFAULT,
             tls_max_handshakes: crate::security::MAX_UNAUTHENTICATED,
             client_chain: crate::security::ClientChain::DEFAULT,
+            auth_per_source: crate::auth::pool::PER_SOURCE,
             persistent_client_expiration: None,
             max_keepalive: 0,
             log_dest_none: false,
@@ -294,6 +298,17 @@ pub const NATIVE: &[Native] = &[
         },
         get: |settings| settings.client_chain.certificate_bytes as u64,
     },
+    Native {
+        directive: "mqttiumd_auth_per_source",
+        min: 1,
+        max: 64,
+        unit: "checks",
+        bounds: "password checks of one source address queued or running at once (its next CONNECTs wait their turn)",
+        set: |settings, value| {
+            settings.auth_per_source = u8::try_from(value).unwrap_or(u8::MAX);
+        },
+        get: |settings| settings.auth_per_source.into(),
+    },
 ];
 
 /// The native setting named `directive`, if any.
@@ -315,6 +330,7 @@ impl Settings {
             bounds: self.bounds,
             tls_max_handshakes: self.tls_max_handshakes,
             client_chain: self.client_chain,
+            auth_per_source: self.auth_per_source,
             persistent_client_expiration: self.persistent_client_expiration,
             max_keepalive: self.max_keepalive,
         }
@@ -454,6 +470,7 @@ pub struct Applied {
     pub bounds: Bounds,
     pub tls_max_handshakes: usize,
     pub client_chain: crate::security::ClientChain,
+    pub auth_per_source: u8,
     pub persistent_client_expiration: Option<u32>,
     pub max_keepalive: u16,
 }
@@ -469,6 +486,7 @@ impl Applied {
         bounds: Bounds::DEFAULT,
         tls_max_handshakes: crate::security::MAX_UNAUTHENTICATED,
         client_chain: crate::security::ClientChain::DEFAULT,
+        auth_per_source: crate::auth::pool::PER_SOURCE,
         persistent_client_expiration: None,
         max_keepalive: 0,
     };

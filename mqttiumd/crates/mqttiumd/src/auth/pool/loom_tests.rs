@@ -1,5 +1,5 @@
 //! Loom harnesses of the credential checks off the coordinator (ADR 0072):
-//! the verdict lane and its wake, the coordinator's gate (`has_waiting`)
+//! the verdict lane and its wake, the coordinator's gate (`lane_due`)
 //! and drain (`AuthState::settle`), and the pool's stop. A Loom condvar
 //! wait never times out, so a verdict or a stop lost between a waiter's
 //! last check and its sleep is a deadlock, which Loom reports; a mutant
@@ -38,7 +38,7 @@ fn verdict(n: u64) -> Verdict {
     Verdict {
         connection: ConnectionGeneration::new(n),
         table_generation: 1,
-        accepted: true,
+        accepted: Some(true),
     }
 }
 
@@ -230,8 +230,8 @@ fn connect() -> crate::codec::Connect {
 
 /// Two CONNECTs of one source are checked by the pool's two workers; the
 /// first connection goes (`forget`) while its check may be queued, running
-/// or answered. The coordinator reads the lane only while a CONNECT waits
-/// (`has_waiting`), settles what it reads, and waits on the wake with no
+/// or answered. The coordinator reads the lane only while a verdict may be
+/// on it (`lane_due`), settles what it reads, and waits on the wake with no
 /// time bound otherwise. The second connection's check is decided in every
 /// interleaving, though its verdict may come before its `waiting` entry is
 /// written (`AuthState::submit` queues the job first); the first one's
@@ -263,7 +263,7 @@ fn gate(planted: bool) {
         auth.forget(gone);
         PLANTED_STOP_AT_GONE.with(|cell| cell.set(planted));
         let decided = 'turns: loop {
-            if auth.has_waiting() {
+            if auth.lane_due() {
                 for settled in auth.settle().unwrap() {
                     match settled {
                         Settled::Decided(connection, _, decision) => {
@@ -271,6 +271,7 @@ fn gate(planted: bool) {
                             break 'turns decision;
                         }
                         Settled::Retry(_) => panic!("one table generation"),
+                        Settled::Busy(..) => panic!("a minute is enough"),
                     }
                 }
             }
@@ -337,6 +338,7 @@ fn pool_stop(stop: Stop, job: bool) {
                     user: "alice".into(),
                     password: Zeroizing::new(b"alice-pw".to_vec()),
                     deadline: crate::mono::now() + Duration::from_secs(60),
+                    budget: Duration::from_secs(60),
                     cancel: Arc::new(AtomicBool::new(false)),
                 })
                 .is_ok()
@@ -393,6 +395,7 @@ fn job(n: u64, cancel: &Arc<AtomicBool>) -> Job<AtOnce> {
         user: "alice".into(),
         password: Zeroizing::new(b"alice-pw".to_vec()),
         deadline: crate::mono::now() + Duration::from_secs(60),
+        budget: Duration::from_secs(60),
         cancel: Arc::clone(cancel),
     }
 }

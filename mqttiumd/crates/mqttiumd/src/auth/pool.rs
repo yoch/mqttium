@@ -4,12 +4,16 @@
 //! The coordinator submits one job per CONNECT that carries a user name and
 //! a password; it never hashes. The queue is bounded by what the workers
 //! drain inside the CONNECT deadline at the table's costliest check, so a
-//! job that is accepted can be answered in time: a full queue is refused at
-//! once and the coordinator answers "busy". A job whose connection has gone
-//! (its cancel flag) or whose deadline has passed is dropped unhashed. The
-//! verdict names the connection generation and the table generation it was
-//! judged under; the coordinator resubmits once a verdict from a table that
-//! a reload has replaced.
+//! job that is accepted can be answered in time: a full queue refuses the
+//! job, and its CONNECT waits for a place on the coordinator's side
+//! (`AuthState::submit`). A job whose connection has gone (its cancel flag)
+//! or whose deadline has passed is dropped unhashed, and one whose check
+//! could not end before its deadline is answered without a hash
+//! (`Verdict::accepted`): under more CONNECTs than the workers can check,
+//! they spend their time on checks that end. The verdict names the
+//! connection generation and the table generation it was judged under; the
+//! coordinator resubmits once a verdict from a table that a reload has
+//! replaced.
 
 use std::collections::VecDeque;
 use std::sync::mpsc::TryRecvError;
@@ -41,7 +45,8 @@ use crate::wake::Wake;
 
 /// Two workers: a flood of costly CONNECTs takes two cores at most.
 pub const WORKERS: usize = 2;
-/// The most hashes one source address may have waiting or running.
+/// The most checks one source address may have queued or running, by default
+/// (`mqttiumd_auth_per_source`).
 pub const PER_SOURCE: u8 = 4;
 /// The queue is never deeper than this, whatever the calibration says.
 pub const MAX_DEPTH: usize = 4_096;
@@ -69,6 +74,8 @@ pub struct Job<V> {
     pub password: Zeroizing<Vec<u8>>,
     /// The CONNECT deadline: past it the job is dropped unhashed.
     pub deadline: Instant,
+    /// The whole time a CONNECT has, from its take to its deadline.
+    pub budget: Duration,
     /// Set by the coordinator when the connection has gone.
     pub cancel: Arc<AtomicBool>,
 }
@@ -78,7 +85,9 @@ pub struct Job<V> {
 pub struct Verdict {
     pub connection: ConnectionGeneration,
     pub table_generation: u64,
-    pub accepted: bool,
+    /// `None`: not checked, the time left before the deadline being too
+    /// short for a check.
+    pub accepted: Option<bool>,
 }
 
 /// Why a job was not queued.
@@ -104,7 +113,7 @@ struct Shared<V> {
     ready: Condvar,
     /// Hashes computed, for the tests and the statistics.
     hashed: AtomicU64,
-    /// Jobs dropped unhashed (connection gone or deadline passed).
+    /// Jobs dropped unhashed (connection gone, deadline passed or too near).
     dropped: AtomicU64,
     /// Hashes begun, and verdicts on the lane (tests).
     #[cfg(test)]
@@ -286,6 +295,9 @@ impl<V: Verifier> Drop for Pool<V> {
 }
 
 fn work<V: Verifier>(shared: &Shared<V>, results: &ResultSender) {
+    // How long this worker's last check took, or had run when it was
+    // stopped: what the next one is expected to take.
+    let mut last = Duration::ZERO;
     loop {
         let job = {
             let mut queue = shared.lock();
@@ -310,23 +322,38 @@ fn work<V: Verifier>(shared: &Shared<V>, results: &ResultSender) {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         };
-        if job.cancel.load(Ordering::Acquire) || crate::mono::now() >= job.deadline {
+        let begun = crate::mono::now();
+        let left = job.deadline.saturating_duration_since(begun);
+        if job.cancel.load(Ordering::Acquire) || left.is_zero() {
             shared.dropped.fetch_add(1, Ordering::Relaxed);
             continue;
         }
-        // The connection may go while its check runs: the check stops.
-        let cancel = Arc::clone(&job.cancel);
-        let stop = move || cancel.load(Ordering::Acquire);
-        #[cfg(test)]
-        shared.progress.0.fetch_add(1, Ordering::AcqRel);
-        let Some(accepted) = job.table.check(&job.user, &job.password, &stop) else {
+        // Half as long again as the last check: they vary, and the verdict
+        // is still to be read. Three quarters of the whole budget are always
+        // enough, or a check that slow would never be tried again.
+        let accepted = if left < (last * 3 / 2).min(job.budget * 3 / 4) {
             shared.dropped.fetch_add(1, Ordering::Relaxed);
-            continue;
+            None
+        } else {
+            // The connection may go while its check runs: the check stops.
+            let cancel = Arc::clone(&job.cancel);
+            let stop = move || cancel.load(Ordering::Acquire);
+            #[cfg(test)]
+            shared.progress.0.fetch_add(1, Ordering::AcqRel);
+            let accepted = job.table.check(&job.user, &job.password, &stop);
+            let took = crate::mono::since(begun);
+            if accepted.is_none() {
+                last = last.max(took);
+                shared.dropped.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            last = took;
+            shared.hashed.fetch_add(1, Ordering::Relaxed);
+            if job.cancel.load(Ordering::Acquire) {
+                continue;
+            }
+            accepted
         };
-        shared.hashed.fetch_add(1, Ordering::Relaxed);
-        if job.cancel.load(Ordering::Acquire) {
-            continue;
-        }
         let verdict = Verdict {
             connection: job.connection,
             table_generation: job.table_generation,
@@ -342,18 +369,35 @@ fn work<V: Verifier>(shared: &Shared<V>, results: &ResultSender) {
     }
 }
 
-/// The hashes each source address has waiting or running, kept by the
-/// coordinator: a source at `PER_SOURCE` is answered "busy" without a job.
-#[derive(Debug, Default)]
+/// The checks each source address has queued or running, kept by the
+/// coordinator: the next CONNECT of a source at its limit waits for one of
+/// them to end (`room::Room`).
+#[derive(Debug)]
 pub struct SourceCounts {
     counts: std::collections::HashMap<std::net::IpAddr, u8>,
+    limit: u8,
 }
 
 impl SourceCounts {
+    /// At most `limit` slots per source.
+    #[must_use]
+    pub fn new(limit: u8) -> Self {
+        Self {
+            counts: std::collections::HashMap::new(),
+            limit,
+        }
+    }
+
+    /// The slots one source may hold.
+    #[must_use]
+    pub fn limit(&self) -> u8 {
+        self.limit
+    }
+
     /// Takes one slot for `source`, or answers false at the cap.
     pub fn try_take(&mut self, source: std::net::IpAddr) -> bool {
         let count = self.counts.entry(source).or_insert(0);
-        if *count >= PER_SOURCE {
+        if *count >= self.limit {
             return false;
         }
         *count += 1;
@@ -393,10 +437,10 @@ pub struct ResultSender {
 /// A lane of `capacity` verdicts that wakes `wake` on each one. A worker
 /// waits while the lane is full, so no verdict is lost. `MAX_DEPTH +
 /// WORKERS` holds what a stalled coordinator finds (a full queue and a
-/// check per worker), but the coordinator reads the lane only while a
-/// CONNECT waits for its check: verdicts of connections that went stay on
-/// it until then, and a pass takes CONNECTs while the workers hash, so a
-/// worker can wait until the next pass reads the lane. The coordinator's
+/// check per worker), but the coordinator reads the lane once a pass, and a
+/// pass takes CONNECTs while the workers hash, so a worker can wait until
+/// the next pass reads the lane (`AuthState::lane_due`; each verdict sent
+/// signals that pass). The coordinator's
 /// end is dropped before the pool stops (`AuthState`'s `Drop`), so that a
 /// waiting worker ends.
 #[must_use]

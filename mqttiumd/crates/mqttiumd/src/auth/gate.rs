@@ -27,7 +27,8 @@ use mqttiumd_contract::access::{AccessCheck, SharedAccess};
 use mqttiumd_contract::ids::ConnectionGeneration;
 
 use super::passwd::{self, PasswordFile};
-use super::pool::{self, Job, Pool, ResultLane, SourceCounts, Verdict};
+use super::pool::{self, Job, Pool, Refused, ResultLane, SourceCounts, Verdict};
+use super::room::{Bounds, Room};
 use crate::codec::{Connect, Credentials};
 use crate::security::PeerAuth;
 
@@ -38,6 +39,17 @@ pub const REFUSAL: u8 = 0x87;
 /// The reason code of a CONNECT whose check cannot start in time: MQTT 5
 /// Server busy (0x89), MQTT 3.1.1 return code 3 (Server unavailable).
 pub const BUSY: u8 = 0x89;
+
+/// Why a CONNECT is answered busy before its deadline, as the journal names
+/// it (`connect_busy`): as many CONNECTs of its address wait for a place in
+/// the pool as may.
+pub const STAGE_SOURCE_WAIT_FULL: &str = "auth_source_wait_full";
+/// As many CONNECTs, of every address, wait for a place as may.
+pub const STAGE_QUEUE_WAIT_FULL: &str = "auth_queue_wait_full";
+/// The pool takes no check at all, and holds none that would end a wait.
+pub const STAGE_POOL_UNAVAILABLE: &str = "auth_pool_unavailable";
+/// Its deadline came before its verdict, or was too near for a check.
+pub const STAGE_CHECK_DEADLINE: &str = "check_deadline";
 
 /// The authentication settings of one listener scope.
 #[derive(Clone, Debug, Default)]
@@ -197,27 +209,81 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// A CONNECT whose password is being checked.
-pub struct Waiting {
-    pub connect: Connect,
-    pub listener: usize,
-    pub source: Option<IpAddr>,
-    pub deadline: Instant,
-    cancel: crate::sync::Arc<AtomicBool>,
+/// A CONNECT whose password is not checked yet.
+struct Waiting {
+    connect: Connect,
+    listener: usize,
+    source: Option<IpAddr>,
+    deadline: Instant,
+    /// Its rank among the CONNECTs submitted: the order of a source's queue.
+    rank: u64,
+    place: Place,
 }
 
-/// Why a CONNECT could not be queued for its check: it is answered
-/// `BUSY` at once.
-pub struct Busy(pub Box<Connect>);
+/// Where a waiting CONNECT's check is.
+enum Place {
+    /// In the pool, queued or running: it holds a slot of its source.
+    Pool {
+        cancel: crate::sync::Arc<AtomicBool>,
+    },
+    /// Nowhere yet: the CONNECT waits for a place in the pool (`Room`) and
+    /// holds nothing.
+    Room,
+}
+
+/// What an attempt to give a check a place in the pool came to.
+enum Admission {
+    /// Queued.
+    Admitted,
+    /// Its source has as many checks in the pool as it may.
+    SourceFull,
+    /// The queue is full; a check in the pool will end and free a place.
+    PoolFull,
+    /// The pool takes nothing, and no check in it will change that.
+    Unavailable,
+}
+
+/// A CONNECT that can neither be queued nor wait: it is answered `BUSY` at
+/// once, for the reason `stage` names.
+pub struct Busy {
+    pub connect: Box<Connect>,
+    pub stage: &'static str,
+}
+
+/// What became of a CONNECT that waited for a place in the pool and got its
+/// turn, when it was not queued.
+pub enum Promoted {
+    /// Decided without a hash: a reload changed its listener's settings.
+    Decided(ConnectionGeneration, Box<Connect>, Decision),
+    /// The pool takes nothing any more: answered busy.
+    Busy(ConnectionGeneration, Busy),
+}
+
+/// How the bounded wait for a check was used, since the start.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AuthCounters {
+    /// CONNECTs that waited for a place in the pool.
+    pub deferred_enqueued: u64,
+    /// Those of them that were given one.
+    pub deferred_promoted: u64,
+    /// CONNECTs answered busy: as many of their address waited as may.
+    pub busy_source_cap: u64,
+    /// CONNECTs answered busy: as many waited as may.
+    pub busy_global_cap: u64,
+    /// CONNECTs whose deadline came before their verdict, or was too near
+    /// for a check.
+    pub busy_deadline: u64,
+}
 
 /// What a check sent again after a reload became.
 pub enum Retried {
-    /// Queued under the current table (or nothing waited).
+    /// Queued under the current table, or waiting for a place again (or
+    /// nothing waited).
     Queued,
     /// Decided without a hash under the current settings.
     Decided(Box<Connect>, Decision),
-    /// It cannot be queued: answered busy.
-    Busy(Box<Connect>),
+    /// It can neither be queued nor wait: answered busy.
+    Busy(Busy),
 }
 
 /// Every hashing worker has gone: the broker cannot check a password.
@@ -231,11 +297,21 @@ pub enum Settled {
     /// The verdict came from a table a reload replaced: the check runs
     /// again under the current one, or the CONNECT is answered busy.
     Retry(ConnectionGeneration),
+    /// Not checked, the time left being too short: answered busy.
+    Busy(ConnectionGeneration, Busy),
 }
 
 /// The coordinator's side of authentication: the listeners' settings, the
 /// hashing pool (started with the first password file), the CONNECTs
-/// waiting for a verdict and the per-source count of pending hashes.
+/// waiting for a verdict or for a place in the pool, and the per-source
+/// count of the checks in it.
+///
+/// Admission has one point (`admit`): a CONNECT submitted, and one whose
+/// turn came after waiting, get a place in the pool there, or not. A CONNECT
+/// that gets none waits while a check in the pool will end its wait, up to
+/// its deadline: first in, first out for one address, the addresses in
+/// turn. Every place given back owes a promotion (`promote_needed`), and
+/// the coordinator never sleeps owing one.
 pub struct AuthState {
     scopes: Vec<ListenerAuth>,
     /// `claimed_name_is_principal` of `scopes`.
@@ -243,8 +319,25 @@ pub struct AuthState {
     /// Incremented by every reload that installs new tables.
     table_generation: u64,
     pool: Option<(Pool<PasswordFile>, ResultLane)>,
+    /// The checks in the pool, of each source and of all.
     sources: SourceCounts,
+    in_pool: usize,
+    /// Every CONNECT that waits, wherever its check is.
     waiting: HashMap<ConnectionGeneration, Waiting>,
+    /// Those that wait for a place in the pool, in the order they get one.
+    room: Room,
+    /// A place was given back, or the settings changed, while some wait:
+    /// `promote` is owed.
+    promote_needed: bool,
+    /// A CONNECT waits because the queue was full, whatever its address has
+    /// in the pool: a place there is for the one whose turn it is, before
+    /// any new one.
+    room_awaited: bool,
+    /// The rank of the next CONNECT submitted.
+    next_rank: u64,
+    counters: AuthCounters,
+    /// A verdict may be on the lane (`lane_due`).
+    lane_due: bool,
     /// The decisions of finished checks, read by `connect_authorize`.
     decided: HashMap<ConnectionGeneration, Decision>,
     /// The cost of one PBKDF2 iteration, measured once by one hash.
@@ -266,8 +359,15 @@ impl AuthState {
             claimed: true,
             table_generation: 0,
             pool: None,
-            sources: SourceCounts::default(),
+            sources: SourceCounts::new(pool::PER_SOURCE),
+            in_pool: 0,
             waiting: HashMap::new(),
+            room: Room::default(),
+            promote_needed: false,
+            room_awaited: false,
+            next_rank: 0,
+            counters: AuthCounters::default(),
+            lane_due: false,
             decided: HashMap::new(),
             per_iteration: Duration::ZERO,
             deadline,
@@ -278,8 +378,17 @@ impl AuthState {
         state
     }
 
+    /// The checks one source address may have in the pool
+    /// (`mqttiumd_auth_per_source`), set before any is queued.
+    #[must_use]
+    pub fn with_per_source(mut self, per_source: u8) -> Self {
+        self.sources = SourceCounts::new(per_source);
+        self
+    }
+
     /// Installs the settings of a (re)load: a new table generation, the
-    /// queue depth recomputed from the new costliest count.
+    /// queue depth recomputed from the new costliest count. The CONNECTs
+    /// that wait for a place are owed a promotion under them.
     pub fn install(&mut self, scopes: Vec<ListenerAuth>) {
         let iterations = max_iterations(&scopes);
         if self.per_iteration.is_zero() && scopes.iter().any(|s| s.passwords.is_some()) {
@@ -291,6 +400,7 @@ impl AuthState {
         if let Some((pool, _)) = &self.pool {
             pool.set_depth(self.depth());
         }
+        self.promote_needed = !self.room.is_empty();
     }
 
     /// The queue depth in force: what two workers drain inside the CONNECT
@@ -332,11 +442,14 @@ impl AuthState {
         decide(self.scope(listener), self.claimed, credentials)
     }
 
-    /// Queues `connect`'s password check.
+    /// Queues `connect`'s password check, or has it wait for a place in the
+    /// pool: its source has as many checks there as it may, the queue is
+    /// full, or others wait already (`promote_first` tells whether `promote`
+    /// must run before).
     ///
     /// # Errors
-    /// `Busy` when its source already has `PER_SOURCE` checks pending, the
-    /// queue is full, or the pool cannot start.
+    /// `Busy` when as many CONNECTs wait as may, of its source or in all, or
+    /// when the pool takes nothing.
     pub fn submit(
         &mut self,
         connection: ConnectionGeneration,
@@ -346,27 +459,92 @@ impl AuthState {
         deadline: Instant,
         wake: &crate::wake::Wake,
     ) -> Result<(), Busy> {
-        if source.is_some_and(|source| !self.sources.try_take(source)) {
-            return Err(Busy(Box::new(connect)));
-        }
-        let waiting = Waiting {
+        let mut waiting = Waiting {
             connect,
             listener,
             source,
             deadline,
-            cancel: crate::sync::Arc::new(AtomicBool::new(false)),
+            rank: self.next_rank,
+            place: Place::Room,
         };
-        match self.enqueue(connection, &waiting, wake) {
-            Ok(()) => {
-                self.waiting.insert(connection, waiting);
-                Ok(())
-            }
-            Err(()) => {
-                if let Some(source) = waiting.source {
-                    self.sources.release(source);
+        self.next_rank = self.next_rank.wrapping_add(1);
+        debug_assert!(!self.promote_needed, "a promotion is owed first");
+        // A CONNECT never passes those that wait already: its source's own,
+        // nor the one whose turn it is when a worker takes a check from the
+        // full queue meanwhile.
+        let behind = !self.room.is_empty() && (self.room_awaited || self.room.held(source) > 0);
+        if !behind {
+            match self.admit(connection, &mut waiting, wake) {
+                Admission::Admitted => {
+                    self.waiting.insert(connection, waiting);
+                    return Ok(());
                 }
-                Err(Busy(Box::new(waiting.connect)))
+                Admission::SourceFull => {}
+                Admission::PoolFull => self.room_awaited = true,
+                Admission::Unavailable => {
+                    return Err(Busy {
+                        connect: Box::new(waiting.connect),
+                        stage: STAGE_POOL_UNAVAILABLE,
+                    });
+                }
             }
+        }
+        self.defer(connection, waiting)
+    }
+
+    /// `waiting` gets no place in the pool now: it waits for one, unless as
+    /// many wait as may.
+    #[cold]
+    fn defer(&mut self, connection: ConnectionGeneration, waiting: Waiting) -> Result<(), Busy> {
+        let bounds = Bounds::of(self.depth(), self.sources.limit());
+        let stage = if self.room.held(waiting.source) >= bounds.per_source {
+            self.counters.busy_source_cap += 1;
+            STAGE_SOURCE_WAIT_FULL
+        } else if self.room.total() >= bounds.total {
+            self.counters.busy_global_cap += 1;
+            STAGE_QUEUE_WAIT_FULL
+        } else {
+            self.room.push(waiting.source, connection);
+            self.waiting.insert(connection, waiting);
+            self.counters.deferred_enqueued += 1;
+            return Ok(());
+        };
+        Err(Busy {
+            connect: Box::new(waiting.connect),
+            stage,
+        })
+    }
+
+    /// The one point where a check gets its place in the pool: a slot of its
+    /// source, then a place in the queue.
+    fn admit(
+        &mut self,
+        connection: ConnectionGeneration,
+        waiting: &mut Waiting,
+        wake: &crate::wake::Wake,
+    ) -> Admission {
+        if let Some(source) = waiting.source
+            && !self.sources.try_take(source)
+        {
+            return Admission::SourceFull;
+        }
+        let cancel = crate::sync::Arc::new(AtomicBool::new(false));
+        let refused = match self.enqueue(connection, waiting, &cancel, wake) {
+            Ok(()) => {
+                waiting.place = Place::Pool { cancel };
+                self.in_pool += 1;
+                return Admission::Admitted;
+            }
+            Err(refused) => refused,
+        };
+        if let Some(source) = waiting.source {
+            self.sources.release(source);
+        }
+        // Without a check in the pool, nothing would end the wait.
+        if refused == Refused::Full && self.in_pool > 0 {
+            Admission::PoolFull
+        } else {
+            Admission::Unavailable
         }
     }
 
@@ -374,23 +552,24 @@ impl AuthState {
         &mut self,
         connection: ConnectionGeneration,
         waiting: &Waiting,
+        cancel: &crate::sync::Arc<AtomicBool>,
         wake: &crate::wake::Wake,
-    ) -> Result<(), ()> {
+    ) -> Result<(), Refused> {
         let (Some(table), Some(user), Some(password)) = (
             self.scope(waiting.listener).passwords.clone(),
             waiting.connect.credentials.user_name.clone(),
             waiting.connect.credentials.password.clone(),
         ) else {
-            return Err(());
+            return Err(Refused::Stopped);
         };
         if self.pool.is_none() {
             let (results, lane) = pool::result_lane(pool::MAX_DEPTH + pool::WORKERS, wake.clone());
-            let started = Pool::start(self.depth(), results).map_err(|_| ())?;
+            let started = Pool::start(self.depth(), results).map_err(|_| Refused::Stopped)?;
             #[cfg(test)]
             started.allow_pops(self.allowed_checks);
             self.pool = Some((started, lane));
         }
-        let (pool, _) = self.pool.as_ref().ok_or(())?;
+        let (pool, _) = self.pool.as_ref().ok_or(Refused::Stopped)?;
         pool.submit(Job {
             connection,
             table_generation: self.table_generation,
@@ -398,26 +577,130 @@ impl AuthState {
             user,
             password,
             deadline: waiting.deadline,
-            cancel: crate::sync::Arc::clone(&waiting.cancel),
+            budget: self.deadline,
+            cancel: crate::sync::Arc::clone(cancel),
         })
-        // `Full` or `Stopped`: the CONNECT is answered busy.
-        .map_err(|_| ())
+        .map_err(|(refused, _)| refused)?;
+        self.lane_due = true;
+        Ok(())
     }
 
-    /// Reads the verdicts that came back.
-    ///
-    /// # Errors
-    /// Every worker has gone.
-    /// Whether a CONNECT waits for a verdict: without one, `settle` has
-    /// nothing to give (a verdict whose connection has gone is discarded),
-    /// and the turn does not call it. A verdict left in the lane meanwhile
-    /// is read, and discarded, by the next `settle`.
+    /// Gives the free places of the pool to the CONNECTs that wait for one:
+    /// one turn per source address, its oldest CONNECT first, until no
+    /// address below its bound waits or the queue is full (the address in
+    /// turn then keeps it). A CONNECT that the settings in force decide
+    /// without a hash, or that the pool can no longer serve, is given back:
+    /// the caller answers it and calls again, until `None`.
+    pub fn promote(&mut self, wake: &crate::wake::Wake) -> Option<Promoted> {
+        self.promote_needed = false;
+        self.room_awaited = false;
+        // The addresses that let the others go first since the last CONNECT
+        // queued: once every one did, all are at their bound.
+        let mut passed = 0;
+        while passed < self.room.sources() {
+            let connection = self.room.next()?;
+            let mut waiting = self.waiting.remove(&connection)?;
+            let decision = self.decide(waiting.listener, &waiting.connect.credentials);
+            if decision != Decision::Check {
+                self.room.pop();
+                return Some(Promoted::Decided(
+                    connection,
+                    Box::new(waiting.connect),
+                    decision,
+                ));
+            }
+            let admission = self.admit(connection, &mut waiting, wake);
+            if matches!(admission, Admission::Unavailable) {
+                self.room.pop();
+                return Some(Promoted::Busy(
+                    connection,
+                    Busy {
+                        connect: Box::new(waiting.connect),
+                        stage: STAGE_POOL_UNAVAILABLE,
+                    },
+                ));
+            }
+            self.waiting.insert(connection, waiting);
+            match admission {
+                Admission::Admitted => {
+                    self.room.pop();
+                    self.counters.deferred_promoted += 1;
+                    passed = 0;
+                }
+                Admission::SourceFull => {
+                    self.room.pass();
+                    passed += 1;
+                }
+                Admission::PoolFull | Admission::Unavailable => {
+                    self.room_awaited = true;
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether `promote` comes before the next `submit`: it is owed, or the
+    /// queue was full when a CONNECT began to wait, or at the last turn, and
+    /// a worker, which signals nothing then, may have taken a check since.
+    /// Otherwise every address that has a CONNECT waiting is at its bound.
+    #[inline]
+    #[must_use]
+    pub fn promote_first(&self) -> bool {
+        self.promote_needed || self.room_awaited
+    }
+
+    /// Whether `promote` is owed before the coordinator sleeps: a place was
+    /// given back, or the settings changed, since the last one, while
+    /// CONNECTs wait.
+    #[inline]
+    #[must_use]
+    pub fn promote_needed(&self) -> bool {
+        self.promote_needed
+    }
+
+    /// How the bounded wait was used since the start.
+    #[must_use]
+    pub fn counters(&self) -> AuthCounters {
+        self.counters
+    }
+
+    /// A check leaves the pool: its source's slot is given back, which owes
+    /// those that wait a promotion.
+    fn leave_pool(&mut self, source: Option<IpAddr>) {
+        self.in_pool -= 1;
+        if let Some(source) = source {
+            self.sources.release(source);
+        }
+        self.promote_needed = !self.room.is_empty();
+    }
+
+    /// Whether a CONNECT waits for its password check, or for a place in
+    /// the pool.
     #[inline]
     #[must_use]
     pub fn has_waiting(&self) -> bool {
         !self.waiting.is_empty()
     }
 
+    /// Whether a turn must read the lane (`settle`): a check was queued
+    /// since the last read, or was still pending at it. The connection of
+    /// that check may have gone since: its verdict decides nothing, but it
+    /// holds a place on the lane, and a lane full of such verdicts would
+    /// hold every worker, with no signal owed, while the next CONNECT waits.
+    /// Once a read left nothing pending, only a check past its last look at
+    /// its cancel flag can still send, one per worker: the lane never fills
+    /// with them.
+    #[inline]
+    #[must_use]
+    pub fn lane_due(&self) -> bool {
+        self.lane_due
+    }
+
+    /// Reads the verdicts that came back.
+    ///
+    /// # Errors
+    /// Every worker has gone.
     pub fn settle(&mut self) -> Result<Vec<Settled>, WorkersGone> {
         let mut settled = Vec::new();
         let Some((_, lane)) = &self.pool else {
@@ -452,41 +735,76 @@ impl AuthState {
                 settled.push(Settled::Retry(verdict.connection));
                 continue;
             }
-            if let Some(source) = waiting.source {
-                self.sources.release(source);
-            }
-            let decision = after_check(&waiting.connect.credentials, verdict.accepted);
+            self.leave_pool(waiting.source);
+            let Some(accepted) = verdict.accepted else {
+                self.counters.busy_deadline += 1;
+                settled.push(Settled::Busy(
+                    verdict.connection,
+                    Busy {
+                        connect: Box::new(waiting.connect),
+                        stage: STAGE_CHECK_DEADLINE,
+                    },
+                ));
+                continue;
+            };
+            let decision = after_check(&waiting.connect.credentials, accepted);
             settled.push(Settled::Decided(
                 verdict.connection,
                 Box::new(waiting.connect),
                 decision,
             ));
         }
+        self.lane_due = self.in_pool > 0;
         Ok(settled)
     }
 
     /// Checks `connection`'s CONNECT again under the current settings: a
     /// reload may have replaced its listener's table, or removed
-    /// it, in which case the CONNECT is decided without a hash.
+    /// it, in which case the CONNECT is decided without a hash. A full queue
+    /// has it give its place up and wait again, before the CONNECTs of its
+    /// source taken after it, whatever the bounds of the wait: it was
+    /// admitted once.
     pub fn retry(&mut self, connection: ConnectionGeneration, wake: &crate::wake::Wake) -> Retried {
-        let Some(waiting) = self.waiting.remove(&connection) else {
+        let Some(mut waiting) = self.waiting.remove(&connection) else {
             return Retried::Queued;
         };
-        let decision = self.decide(waiting.listener, &waiting.connect.credentials);
-        if decision != Decision::Check {
-            if let Some(source) = waiting.source {
-                self.sources.release(source);
-            }
-            return Retried::Decided(Box::new(waiting.connect), decision);
-        }
-        if self.enqueue(connection, &waiting, wake).is_ok() {
+        let Place::Pool { cancel } = &waiting.place else {
+            // No verdict comes for a CONNECT whose check is not in the pool.
             self.waiting.insert(connection, waiting);
             return Retried::Queued;
+        };
+        let cancel = crate::sync::Arc::clone(cancel);
+        let decision = self.decide(waiting.listener, &waiting.connect.credentials);
+        if decision != Decision::Check {
+            self.leave_pool(waiting.source);
+            return Retried::Decided(Box::new(waiting.connect), decision);
         }
-        if let Some(source) = waiting.source {
-            self.sources.release(source);
+        match self.enqueue(connection, &waiting, &cancel, wake) {
+            Ok(()) => {
+                self.waiting.insert(connection, waiting);
+                Retried::Queued
+            }
+            // Another check in the pool will end and free a place.
+            Err(Refused::Full) if self.in_pool > 1 => {
+                self.leave_pool(waiting.source);
+                waiting.place = Place::Room;
+                let (all, rank) = (&self.waiting, waiting.rank);
+                self.room.put_back(waiting.source, connection, |other| {
+                    all.get(&other).is_some_and(|other| other.rank > rank)
+                });
+                self.waiting.insert(connection, waiting);
+                self.room_awaited = true;
+                self.counters.deferred_enqueued += 1;
+                Retried::Queued
+            }
+            Err(_) => {
+                self.leave_pool(waiting.source);
+                Retried::Busy(Busy {
+                    connect: Box::new(waiting.connect),
+                    stage: STAGE_POOL_UNAVAILABLE,
+                })
+            }
         }
-        Retried::Busy(Box::new(waiting.connect))
     }
 
     /// Keeps a finished check's decision for `connect_authorize`.
@@ -499,22 +817,32 @@ impl AuthState {
         self.decided.remove(&connection)
     }
 
-    /// Whether `connection` waits for a verdict.
+    /// Whether `connection` waits for its password check, in the pool or
+    /// for a place there.
     #[must_use]
     pub fn is_waiting(&self, connection: ConnectionGeneration) -> bool {
         self.waiting.contains_key(&connection)
     }
 
     /// The connection has gone: its check is cancelled (dropped unhashed if
-    /// not started) and its source's slot released.
+    /// not started) and its source's slot released, or its wait for a place
+    /// ends.
     pub fn forget(&mut self, connection: ConnectionGeneration) {
         self.decided.remove(&connection);
-        if let Some(waiting) = self.waiting.remove(&connection) {
-            waiting.cancel.store(true, Ordering::Release);
-            if let Some(source) = waiting.source {
-                self.sources.release(source);
+        self.let_go(connection);
+    }
+
+    /// `connection` waits no more: it gives back whatever it holds.
+    fn let_go(&mut self, connection: ConnectionGeneration) -> Option<Waiting> {
+        let waiting = self.waiting.remove(&connection)?;
+        match &waiting.place {
+            Place::Pool { cancel } => {
+                cancel.store(true, Ordering::Release);
+                self.leave_pool(waiting.source);
             }
+            Place::Room => self.room.remove(waiting.source, connection),
         }
+        Some(waiting)
     }
 
     /// The checks `source` has waiting or running (tests).
@@ -524,15 +852,12 @@ impl AuthState {
     }
 
     /// The CONNECT deadline of `connection` came while its check was
-    /// pending: the check is cancelled (a job not started is dropped
-    /// unhashed), its source's slot released, and its CONNECT given back
-    /// to be answered busy. None when it does not wait for a verdict.
+    /// pending, or while it waited for a place in the pool: it gives back
+    /// what it holds (`forget`), and its CONNECT is given back to be answered
+    /// busy. None when it does not wait for a verdict.
     pub fn expire(&mut self, connection: ConnectionGeneration) -> Option<Box<Connect>> {
-        let waiting = self.waiting.remove(&connection)?;
-        waiting.cancel.store(true, Ordering::Release);
-        if let Some(source) = waiting.source {
-            self.sources.release(source);
-        }
+        let waiting = self.let_go(connection)?;
+        self.counters.busy_deadline += 1;
         Some(Box::new(waiting.connect))
     }
 
@@ -570,6 +895,29 @@ impl AuthState {
         if let Some((pool, _)) = &self.pool {
             pool.allow_pops(checks);
         }
+    }
+
+    /// Whether `connection`'s check is in the pool, queued or running.
+    #[cfg(test)]
+    #[must_use]
+    pub fn in_pool(&self, connection: ConnectionGeneration) -> bool {
+        self.waiting
+            .get(&connection)
+            .is_some_and(|waiting| matches!(waiting.place, Place::Pool { .. }))
+    }
+
+    /// The CONNECTs of `source` that wait for a place in the pool.
+    #[cfg(test)]
+    #[must_use]
+    pub fn deferred_of(&self, source: IpAddr) -> usize {
+        self.room.held(Some(source))
+    }
+
+    /// How many CONNECTs may wait for a place now.
+    #[cfg(test)]
+    #[must_use]
+    pub fn wait_bounds(&self) -> Bounds {
+        Bounds::of(self.depth(), self.sources.limit())
     }
 
     /// The checks `source` holds now.

@@ -68,10 +68,11 @@ fn costly_line(user: &str, iterations: u32) -> String {
 /// the queue holds the two jobs the workers' floor allows. Two checks of
 /// that user from no source are taken by the workers and two more fill the
 /// queue. The next read retries alice's verdict of the replaced table: the
-/// queue refuses it, she is answered busy, and her source's count is back
-/// to what it was before her CONNECT.
+/// queue refuses it, she waits for a place again, nothing is answered, and
+/// her source's count is back to what it was before her CONNECT. A place
+/// freed is hers: she is checked under the table in force and admitted.
 #[test]
-fn a_retry_refused_by_a_full_queue_gives_back_its_sources_slot() {
+fn a_retry_that_finds_the_queue_full_waits_again_and_gives_back_its_sources_slot() {
     with_runtime(128, |runtime, directory| {
         let conf = write_config_of(directory, &[ALICE], None);
         configure(runtime, &conf);
@@ -94,6 +95,7 @@ fn a_retry_refused_by_a_full_queue_gives_back_its_sources_slot() {
         let deadline = Instant::now() + Duration::from_secs(3600);
         let mut dave = |runtime: &mut Runtime<'_>| {
             next = next.checked_next().unwrap();
+            let generation = next;
             let mut connect = alice(
                 format!("dave-{}", next.get()).as_bytes(),
                 codec::Version::V5,
@@ -101,33 +103,45 @@ fn a_retry_refused_by_a_full_queue_gives_back_its_sources_slot() {
             connect.credentials.user_name = Some("dave".into());
             runtime
                 .auth
-                .submit(next, 0, connect, None, deadline, &runtime.wake)
+                .submit(generation, 0, connect, None, deadline, &runtime.wake)
                 .is_ok()
+                .then_some(generation)
         };
         for _ in 0..crate::auth::pool::WORKERS {
-            assert!(dave(runtime), "a check for a worker was refused");
+            assert!(dave(runtime).is_some(), "a check for a worker was refused");
         }
         eventually("the workers did not take dave's checks", || {
             runtime.auth.queued_checks() == 0
         });
-        for _ in 0..runtime.auth.depth() {
-            assert!(dave(runtime), "a check for the queue was refused");
-        }
-        assert!(!dave(runtime), "the queue is not full");
+        let queued: Vec<_> = (0..runtime.auth.depth())
+            .map(|_| dave(runtime).expect("a check for the queue was refused"))
+            .collect();
+        assert_eq!(runtime.auth.queued_checks(), runtime.auth.depth());
         runtime.drain_auth_results().unwrap();
-        assert!(!runtime.auth.is_waiting(generation));
-        runtime.turn_at(Instant::now()).unwrap();
-        let frame = try_read_frame(&mut client).map(|(first, body)| (first, body.get(1).copied()));
-        assert_eq!(
-            frame.map_err(|e| e.kind()),
-            Ok((0x20, Some(0x89))),
-            "the retry refused by the full queue was not answered busy"
-        );
+        assert!(runtime.auth.is_waiting(generation) && !runtime.auth.in_pool(generation));
         assert_eq!(
             runtime.auth.source_held(SOURCE),
             0,
             "the retry refused by the full queue kept its source's slot"
         );
+        client.set_nonblocking(true).unwrap();
+        let read = client.read(&mut [0; 8]).map_err(|e| e.kind());
+        assert_eq!(read, Err(std::io::ErrorKind::WouldBlock), "answered");
+        client.set_nonblocking(false).unwrap();
+        runtime.auth.forget(queued[0]);
+        runtime.turn_at(Instant::now()).unwrap();
+        assert!(runtime.auth.in_pool(generation));
+        assert_eq!(runtime.auth.source_held(SOURCE), 1);
+        // The other checks of dave stop when their connections go.
+        for n in 0..next.get() - generation.get() {
+            let dave = ConnectionGeneration::new(generation.get() + 1 + n);
+            runtime.auth.forget(dave);
+        }
+        turns_until(runtime, Instant::now, |r| {
+            !r.auth.is_waiting(generation) && r.session_requests.is_empty()
+        });
+        let frame = try_read_frame(&mut client).map(|(first, body)| (first, body.get(1).copied()));
+        assert_eq!(frame.map_err(|e| e.kind()), Ok((0x20, Some(0))));
     });
 }
 
@@ -153,7 +167,7 @@ pub(super) fn dave_costing(runtime: &Runtime<'_>, cost: Duration) -> String {
 }
 
 /// Queues `count` checks of dave from no source; whether each was queued.
-fn queue_dave(runtime: &mut Runtime<'_>, count: usize) -> Vec<bool> {
+pub(super) fn queue_dave(runtime: &mut Runtime<'_>, count: usize) -> Vec<bool> {
     let deadline = Instant::now() + Duration::from_secs(3600);
     (0..count)
         .map(|_| {
@@ -208,7 +222,11 @@ fn a_retry_takes_the_place_of_a_cancelled_job_in_a_full_queue() {
             .wait_for_credentials(c, alice(b"queued-c", codec::Version::V5))
             .unwrap();
         assert!(runtime.auth.is_waiting(b) && runtime.auth.is_waiting(c));
-        assert_eq!(queue_dave(runtime, 1), [false], "the queue is not full");
+        assert_eq!(
+            runtime.auth.queued_checks(),
+            runtime.auth.depth(),
+            "the queue is not full"
+        );
         assert!(runtime.auth.expire(b).is_some());
         runtime.drain_auth_results().unwrap();
         a_client.set_nonblocking(true).unwrap();
@@ -456,10 +474,12 @@ fn a_lane_refilled_during_its_drain_yields_every_verdict_once() {
                 format!("c{}", generation.get()).as_bytes(),
                 codec::Version::V5,
             );
-            if runtime
-                .auth
-                .submit(generation, 0, connect, None, deadline, &runtime.wake)
-                .is_ok()
+            // Past a full queue a CONNECT would wait for the drain.
+            if runtime.auth.queued_checks() < runtime.auth.depth()
+                && runtime
+                    .auth
+                    .submit(generation, 0, connect, None, deadline, &runtime.wake)
+                    .is_ok()
             {
                 queued.insert(generation);
             } else {
@@ -503,6 +523,9 @@ fn a_lane_refilled_during_its_drain_yields_every_verdict_once() {
                     }
                     crate::auth::gate::Settled::Retry(generation) => {
                         panic!("{generation:?} retried without a reload")
+                    }
+                    crate::auth::gate::Settled::Busy(generation, _) => {
+                        panic!("{generation:?} not checked")
                     }
                 }
             }
