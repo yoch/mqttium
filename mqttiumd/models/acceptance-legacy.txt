@@ -8,7 +8,6 @@ flow-pressure/MQos0Window
 flow-pressure/MReadBehind
 flow-pressure/MReadBehindEnd
 flow-pressure/MSessionQuota
-gc/MReceiptClosure
 group-commit/MGroupCommit
 inline-lease/MInlineLease
 lifecycle-batch/MLifecycleBatch
@@ -16,14 +15,12 @@ m1/M1Answers
 m1/M1a
 m1/M1aAccept
 m1/M1b
-message-expiry/MMessageExpiry
 pi-reuse/MPacketReuse
 reactor-wake/MLaneOwed
 reactor-wake/MReactorWake
 reactor-wake/MWake
 reactor-wake/MWakeHold
 ready-deadline/MReadyWork
-retained/MRetainedOwnership
 scan-frontier/MScanFrontier
 session-expiry/MSessionExpiry
 session-lifecycle/MSessionLifecycle

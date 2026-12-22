@@ -120,6 +120,8 @@ providing a product history table.
 | `mut-reexecute-retired` | `NoReexecution` fails when replay of a collected operation materializes its previously unused reserved identities. |
 | `mut-producer-ownership` | `RetainedIndependentOfProducer` fails when destroying the producer clears the retained reference. |
 | `reach-ownership` | `NoOwnershipWitness` is intentionally violated after receipt collection, replacement and producer destruction while B and both admitted V1 replays still own V1, and the topic independently retains V2. |
+| `repaired-inline-clears-stream` | Starting with a stale paged `replay_streams` row and one crash, inline `RH=0` replay clears the stale stream atomically while keeping `CountersMatchTables` (`used_retained`, `used_retained_bytes`, `used_publication_bytes`) exact. |
+| `mut-stale-paged-on-inline-restart` | `NoStaleStreamDuplicate` fails when inline `RH=0` replay leaves an existing `replay_streams` row behind, allowing duplicate replay. |
 
 Each negative configuration must fail its exact declared invariant. Parsing,
 compilation, timeouts, other invariants and incomplete exploration are not
@@ -155,7 +157,8 @@ obligations rather than claiming this model-only lot executed them.
 | Model action | Implementation predicate | Replay |
 | - | - | - |
 | `SubmitReplay` | Freeze one canonical subscription request and reserved causal range before persistence; uncertainty keeps that request identity. | Canonical replay recipe and operation-correlation tests. |
-| `CommitReplay` | In one store cut, evaluate ordered eligible filter occurrences against the retained inventory and create distinct immutable replay publications/deliveries. | Both-store ordered RH/overlap/frozen-version tests and commit barriers. |
+| `CommitReplay` | In one store cut, evaluate ordered eligible filter occurrences against the retained inventory, delete any stale `replay_streams` row for the filter, and create distinct immutable replay publications/deliveries. | Both-store ordered RH/overlap/frozen-version tests and commit barriers; stream-clear test to be written with paged retained replay. |
+| `ServeStaleStreamPage` | A pre-existing paged `replay_streams` row may complete before an inline restart, but must not survive after inline `CommitReplay` to emit a duplicate copy. | to be written with paged retained replay |
 | `ResolveSameOperation` | Return the original committed replay result without reading the latest slot as a new selection. | Authentic held/lost subscription-result reception. |
 | `ConsumeResult` | Known correlated result is applied before confirmation/retirement. | Owner projection/SUBACK and receipt-hole tests. |
 | `CollectReceipt` | Detailed receipt collection preserves independent retained/delivery state and closes the entire reserved identity range. | Both-store collection/range non-reexecution tests; detailed frontier mechanics remain in the receipt model. |
