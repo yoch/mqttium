@@ -35,16 +35,12 @@ impl VolatileStore {
         }
         self.spill_inline_live();
         let mut keys: Vec<DeliveryId> = Vec::new();
-        keys.try_reserve_exact(self.obligations.len())
+        keys.try_reserve_exact(limit.min(self.obligations.len()))
             .map_err(|_| ReadError::AllocationFailed)?;
-        keys.extend(
-            self.obligations
-                .keys()
-                .filter(|delivery| after.is_none_or(|after| *delivery > after)),
-        );
-        keys.sort_unstable();
-        let more = keys.len() > limit;
-        keys.truncate(limit);
+        let mut following = self.deliveries_after(after);
+        keys.extend(following.by_ref().take(limit));
+        let more = following.next().is_some();
+        drop(following);
         let mut removed = Vec::new();
         removed
             .try_reserve_exact(keys.len())
