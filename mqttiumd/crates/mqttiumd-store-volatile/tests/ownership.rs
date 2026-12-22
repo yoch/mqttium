@@ -63,6 +63,73 @@ fn ownership_conformance_on_the_log_store() {
     ownership_conformance::all(&log_store(&directory));
 }
 
+/// A consumption of a QoS 0 copy meets the fence of a purge as a claim
+/// does, in both stores.
+#[test]
+fn a_purge_that_waits_fences_consumptions() {
+    let directory = Directory::new();
+    ownership_conformance::purge_fences_consumptions_until_its_last_page(
+        &mut World::with_limits(&VolatileStore::create, limits()),
+        &VolatileStore::set_durability,
+    );
+    ownership_conformance::purge_fences_consumptions_until_its_last_page(
+        &mut World::with_limits(&log_store(&directory), limits()),
+        &LogStore::set_durability,
+    );
+}
+
+/// The process ends while a purge waits, after the fence refused claims
+/// and consumptions, one of them in the group that queued its copy:
+/// recovery, which knows neither the policy nor the purge, refuses them as
+/// well and holds the same rows. So it does once the purge has ended the
+/// copies they named.
+#[test]
+fn the_log_replays_what_the_fence_of_a_purge_refused() {
+    use ownership_conformance::{consumption, copy_of, qos0_copy};
+    let directory = Directory::new();
+    let path = directory.database();
+    let mut world = World::with_limits(
+        &|incarnation, limits| {
+            LogStore::open_or_create(&path, incarnation, limits, None, false).unwrap()
+        },
+        limits(),
+    );
+    let narrowed = ownership_conformance::purge_page_refused_with_copies_fenced(
+        &mut world,
+        &LogStore::set_durability,
+    );
+    let group = [
+        qos0_copy(&world, 230, ownership_conformance::ALLOWED),
+        qos0_copy(&world, 231, mqttiumd_lab::store::conformance::TOPIC),
+        consumption(&world, 232, 230),
+        consumption(&world, 233, 231),
+        consumption(&world, 234, 202),
+    ];
+    let replies = world
+        .store
+        .apply_group(&group.iter().collect::<Vec<_>>())
+        .unwrap();
+    let committed: Vec<bool> = replies.iter().map(|reply| reply.committed_now()).collect();
+    assert_eq!(committed, [true, true, true, false, false]);
+    let held = [200, 202, 203, 231].map(|sequence| copy_of(&world, sequence));
+    let reopen = || {
+        LogStore::open_or_create(&path, StoreIncarnation::new(999), limits(), None, true).unwrap()
+    };
+    let before = world.store.snapshot().unwrap();
+    assert!(before.obligations.keys().eq(&held));
+    drop(world);
+    let mut store = reopen();
+    assert_eq!(store.snapshot().unwrap(), before);
+    assert_eq!(
+        purge_all(&mut store, narrowed.as_ref(), &PurgeScope::All, 2).len(),
+        held.len()
+    );
+    let purged = store.snapshot().unwrap();
+    assert!(purged.obligations.is_empty());
+    drop(store);
+    assert_eq!(reopen().snapshot().unwrap(), purged);
+}
+
 /// The rows of this schema, and a purge, replayed from the log after a
 /// reopen without a checkpoint: the same state as before.
 #[test]
