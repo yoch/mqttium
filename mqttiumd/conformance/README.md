@@ -270,8 +270,7 @@ product-only patch, applied with `git apply` in a detached worktree of HEAD
 (never in the working tree; product source only, never a test, a witness or
 the gate) and built there, in a target directory of its own; it is the only
 kind the pure crates can have, since `crates/mqttiumd-lab/tests/boundary.rs`
-admits no feature and no `cfg` on an item there. One runtime mutant serves
-one claim.
+admits no feature there. One runtime mutant serves one claim.
 
 The witness and the judge always come from the checkout. A certified row cites its
 claims as `{"wire": "<scenario>", "assertion": "..."}` or `{"file": ...,

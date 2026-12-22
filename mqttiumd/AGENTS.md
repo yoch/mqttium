@@ -162,15 +162,12 @@ python tools/check_schemas.py
 ## Load-bearing rules
 
 1. **The pure crates stay pure.** `mqttiumd-contract` and `mqttiumd-core`
-   are `no_std + alloc`, forbid `unsafe`, have no unlisted dependency, use
-   conditional compilation only as `cfg(test)` or `cfg(kani)` on a module,
-   and contain no async. They invoke only the macros and use only the
-   attributes listed in `crates/mqttiumd-lab/tests/boundary.rs`, and a
-   local macro captures only identifiers and literals: a macro or
-   attribute name is always written, never passed in. Extending a list is
-   a decision (ADR 0007). The same core code runs in simulation
-   and against SQLite. That test enforces all of this and states what it
-   does not cover.
+   are `no_std + alloc`, forbid `unsafe` and have no unlisted dependency, no
+   build script and no feature. The compiler and
+   `crates/mqttiumd-lab/tests/boundary.rs` enforce it. A review refuses a
+   `static` with state and a macro that reads a file or the environment while
+   the crate is compiled (ADR 0007). The same core code runs in simulation
+   and against SQLite.
 2. **An input is applied or handed back intact.** A transition computes a
    single-use plan against `&State`, then applies it (ADR 0006). Reserve
    before mutating; a plan carries the owner and state revision it was

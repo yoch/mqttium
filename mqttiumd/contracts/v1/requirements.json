@@ -62,7 +62,7 @@
     {
       "decision": "0007",
       "path": "docs/decisions/0007-pure-crate-boundary.md",
-      "sha256": "a3a5a0c943d96b0f92c9308dc29061d60e00a6d052ec4188341624693a4b9eec"
+      "sha256": "6114eeb80eb22f5aca7fababbb2c5a57df16b80b6fae4015cde0786f40998c1d"
     },
     {
       "decision": "0008",
@@ -302,7 +302,7 @@
     {
       "decision": "0056",
       "path": "docs/decisions/0056-claimed-publication-and-core-optimizations.md",
-      "sha256": "0bef6f10fe06c05b4effd49b7bfcaecbdb9b1f8f6c07e6c597448588c350d99d"
+      "sha256": "c8afc2807b0a8ad58a99d06e2f6987c78c668ae9e487ca1b98786ed64aaa31ec"
     },
     {
       "decision": "0057",

@@ -2,6 +2,8 @@
 
 Status: **Accepted with amendments** (27 November 2026, by the repository owner after the validation of `9dfd568`, which corrected the text where the code contradicted it, report 0043; proposed on 23 November 2026). Applied to `mqttiumd-contract`, `mqttiumd-core`, `mqttiumd-store-sqlite`, `mqttiumd-store-volatile`, `mqttiumd-lab`, and `mqttiumd`.
 
+Amended 22 December 2026, by the project owner (the hash of the exact routes has a secret).
+
 ## Context
 
 In the received exact-delivery pipeline, a single online 1-to-1 QoS 1 publication required three separate durable commands (`AdmitPublication`, `ClaimDelivery`, `FinishDelivery`), one durable store read (`LoadWork` → `WorkPage`), two synchronous disk `fdatasync` hops on the publish-to-deliver critical path, and roughly nine `Owner::step()` transitions. Under high concurrency (64–256 connections) on ARM64, profiling (`perf`) additionally identified structural overhead in:
@@ -30,7 +32,7 @@ In the received exact-delivery pipeline, a single online 1-to-1 QoS 1 publicatio
    - `ScopedMap<K, V>` (`crates/mqttiumd-contract/src/scoped_map.rs`, `#![forbid(unsafe_code)]`, `no_std + alloc`) prefix-strips active-scope 32-byte IDs to `u64` local keys with canonical `Ord` merge iteration across hot and cold scopes.
    - Prefix-stripped 88-byte `Answers` in `Owner`, a `FrozenRecipe` that shares the decoded recipe (`Arc<Recipe>`) and encodes its canonical bytes only when a durable medium or a snapshot needs them, single-pass `AdmitPublication::encode_body`, and zero-copy `VolatileStore` operation receipts.
    - Redis-inspired compact structures: inline 8-slot `Receiving` table, `SmallIndexSet` sorted `Vec<usize>`, `u64` bitmask `free_packet_id()`, `pubrec_pending_count` fast skip, 1-slot inline `LaneState` without `Condvar` outside tests, and demand-allocated TLS/read/write buffers (reducing idle footprint from 71.1 KiB → 8.6 KiB plain and 50.2 KiB → 19.7 KiB mTLS per connection).
-   - O(1) `Outbox` `ControlCounts` (`u32`) and `Runtime::drain_inputs` dispatch-block gating eliminating the 54 % CPU quadratic spin, plus deterministic 64-bit FNV-1a hash-indexed exact `RouteIndex` (`crates/mqttiumd-core/src/owner/routing.rs`) with exact byte verification.
+   - O(1) `Outbox` `ControlCounts` (`u32`) and `Runtime::drain_inputs` dispatch-block gating eliminating the 54 % CPU quadratic spin, plus hash-indexed exact `RouteIndex` (`crates/mqttiumd-core/src/owner/routing.rs`) with exact byte verification. The 64-bit hash is SipHash-1-3 under a secret the runtime draws at each start (`OwnerConfig::filter_key`): a client cannot choose filters that land in one place, and no effect of the core depends on the secret.
 
 ## Consequences
 
