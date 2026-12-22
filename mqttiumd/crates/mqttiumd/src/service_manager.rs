@@ -30,7 +30,7 @@ pub struct ServiceManager(Option<Arc<Manager>>);
 struct Manager {
     socket: UnixDatagram,
     address: SocketAddr,
-    extended: Mutex<Option<Instant>>,
+    extended: Mutex<Option<(Instant, Duration)>>,
 }
 
 impl ServiceManager {
@@ -85,10 +85,14 @@ impl ServiceManager {
             .extended
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if extended.is_some_and(|last| now.duration_since(last) < EXTENSION_INTERVAL) {
+        // One a while, unless this one lasts longer: a phase of a second must
+        // not hide the minute the next one is given.
+        if extended.is_some_and(|(last, told)| {
+            now.duration_since(last) < EXTENSION_INTERVAL && bound <= told
+        }) {
             return;
         }
-        *extended = Some(now);
+        *extended = Some((now, bound));
         drop(extended);
         let within = bound.saturating_add(EXTENSION_MARGIN);
         self.send(&format!("EXTEND_TIMEOUT_USEC={}", within.as_micros()));
@@ -148,6 +152,27 @@ mod tests {
         let listening = UnixDatagram::bind_addr(&address).unwrap();
         let manager = ServiceManager::at(OsStr::new(&format!("@{name}")));
         says_everything_once(&manager, &listening);
+    }
+
+    /// A phase of a second, then one of a minute, begun at once: the manager
+    /// must not go on counting from the first.
+    #[test]
+    fn a_longer_extension_is_told_at_once() {
+        let path = std::env::temp_dir().join(format!("mqttiumd-longer-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listening = UnixDatagram::bind(&path).unwrap();
+        let manager = ServiceManager::at(path.as_os_str());
+        for seconds in [1, 60, 60, 1] {
+            manager.extend(Duration::from_secs(seconds));
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            received(&listening),
+            [
+                "EXTEND_TIMEOUT_USEC=6000000",
+                "EXTEND_TIMEOUT_USEC=65000000"
+            ]
+        );
     }
 
     #[test]
