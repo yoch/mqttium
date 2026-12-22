@@ -1,5 +1,6 @@
-//! A subscription change moves the route table once at most, and not at
-//! all when it replaces no route. Apart from `tests.rs`, whose text
+//! A subscription change and the end of a session touch their own routes
+//! only, whatever the others hold, and leave the indexes as the table alone
+//! makes them. Apart from `tests.rs`, whose text
 //! between its tests is bound into the digest of a conformance witness it
 //! holds.
 
@@ -12,8 +13,9 @@ use crate::contract::pubsub::{FilterList, SubscriptionFilter, SubscriptionOption
 use crate::work::Work;
 use alloc::vec::Vec;
 
-/// The routes of session 2, after the eight of session 1.
-const OTHERS: u32 = 16_000;
+/// The routes of session 2, after the eight of session 1: the work of
+/// session 1 is the same beside either.
+const OTHERS: [u32; 2] = [16, 16_000];
 const CONN: u64 = 1;
 const WHOLE: TurnGrant = TurnGrant {
     work_limit: WorkUnits::new(u64::MAX),
@@ -81,7 +83,7 @@ fn subscribed(mine: &[SharedBytes], others: u32) -> Owner {
             bound(64),
         )
         .expect("first box");
-    let routes = u32::try_from(mine.len()).expect("few") + others + 32;
+    let routes = u32::try_from(mine.len()).expect("few") + others + 1_024;
     let config = OwnerConfig {
         max_sessions: bound(4),
         max_routes: bound(routes),
@@ -130,33 +132,42 @@ fn subscribed(mine: &[SharedBytes], others: u32) -> Owner {
         last: true,
     };
     assert!(applied(&mut owner, page).is_empty());
+    connect(&mut owner, CONN, bytes(b"1"));
+    owner
+}
+
+/// Binds the session of `client_id` to the connection `connection`.
+fn connect(owner: &mut Owner, connection: u64, client_id: SharedBytes) {
+    let connection = ConnectionGeneration::new(connection);
     applied(
-        &mut owner,
+        owner,
         Input::Packet {
-            connection: ConnectionGeneration::new(CONN),
+            connection,
             ingress_order: 0,
-            packet: InboundPacket::ConnectResume {
-                client_id: bytes(b"1"),
-            },
+            packet: InboundPacket::ConnectResume { client_id },
         },
     );
     applied(
-        &mut owner,
+        owner,
         Input::ConnectionSettings {
-            connection: ConnectionGeneration::new(CONN),
+            connection,
             receive_maximum: 8,
             maximum_packet_size: 65536,
         },
     );
-    owner
 }
 
 /// Commits the subscription change in flight at route revision
 /// `revision`.
 fn commit(owner: &mut Owner, revision: u64) -> Vec<(EffectId, Effect)> {
-    let (effect, operation) = {
-        let flight = &owner.pubsub.control.as_ref().expect("in flight").in_flight;
-        (flight.answers.persist_id(), flight.operation)
+    let (session, effect, operation) = {
+        let control = owner.pubsub.control.as_ref().expect("in flight");
+        let flight = &control.in_flight;
+        (
+            control.session,
+            flight.answers.persist_id(),
+            flight.operation,
+        )
     };
     applied(
         owner,
@@ -165,7 +176,7 @@ fn commit(owner: &mut Owner, revision: u64) -> Vec<(EffectId, Effect)> {
             operation,
             reply: StoreReply::Outcome(StoreOutcome::Committed(
                 CommitFacts::SubscriptionsChanged {
-                    session: SessionId::new(1),
+                    session,
                     route_revision: Revision::new(revision),
                     replayed: 0,
                 },
@@ -174,53 +185,48 @@ fn commit(owner: &mut Owner, revision: u64) -> Vec<(EffectId, Effect)> {
     )
 }
 
-fn unsubscribe(owner: &mut Owner, order: u64, filters: &[SharedBytes]) {
-    let packet = InboundPacket::Unsubscribe {
-        packet_id: InboundPacketId::new(u16::try_from(order).expect("small")).expect("non-zero"),
+/// Sends `packet` on `connection`, as its request number `order`.
+fn request(owner: &mut Owner, connection: u64, order: u64, packet: InboundPacket) {
+    applied(
+        owner,
+        Input::Packet {
+            connection: ConnectionGeneration::new(connection),
+            ingress_order: order,
+            packet,
+        },
+    );
+}
+
+fn at(filter: SharedBytes, qos: Qos) -> SubscriptionFilter {
+    SubscriptionFilter {
+        filter,
+        qos,
+        options: SubscriptionOptions::DEFAULT,
+    }
+}
+
+fn packet_id(order: u64) -> InboundPacketId {
+    InboundPacketId::new(u16::try_from(order).expect("small")).expect("non-zero")
+}
+
+fn unsubscribe(filters: &[SharedBytes], order: u64) -> InboundPacket {
+    InboundPacket::Unsubscribe {
+        packet_id: packet_id(order),
         filters: FilterList::copy_from(filters).expect("few"),
-    };
-    applied(
-        owner,
-        Input::Packet {
-            connection: ConnectionGeneration::new(CONN),
-            ingress_order: order,
-            packet,
-        },
-    );
+    }
 }
 
-fn subscribe(owner: &mut Owner, order: u64, filters: &[(SharedBytes, Qos)]) {
-    let filters: Vec<SubscriptionFilter> = filters
-        .iter()
-        .map(|(filter, qos)| SubscriptionFilter {
-            filter: filter.clone(),
-            qos: *qos,
-            options: SubscriptionOptions::DEFAULT,
-        })
-        .collect();
-    let packet = InboundPacket::Subscribe {
+fn subscribe(filters: &[SubscriptionFilter], order: u64) -> InboundPacket {
+    InboundPacket::Subscribe {
         denied: 0,
-        packet_id: InboundPacketId::new(u16::try_from(order).expect("small")).expect("non-zero"),
-        filters: FilterList::copy_from(&filters).expect("few"),
-    };
-    applied(
-        owner,
-        Input::Packet {
-            connection: ConnectionGeneration::new(CONN),
-            ingress_order: order,
-            packet,
-        },
-    );
+        packet_id: packet_id(order),
+        filters: FilterList::copy_from(filters).expect("few"),
+    }
 }
 
-/// The routes read, moved, and index rebuilds since the last call.
-fn take(counts: &Counts) -> [usize; 3] {
-    [
-        Work::RouteInspected,
-        Work::RouteMoved,
-        Work::RouteIndexRebuilt,
-    ]
-    .map(|work| counts.take(work))
+/// The routes read and moved since the last call.
+fn take(counts: &Counts) -> [usize; 2] {
+    [Work::RouteInspected, Work::RouteMoved].map(|work| counts.take(work))
 }
 
 /// The eight filters of session 1.
@@ -228,137 +234,194 @@ fn mine() -> Vec<SharedBytes> {
     (0..8).map(|n| named("mine/", n)).collect()
 }
 
-/// Among 16 000 routes of session 2, an UNSUBSCRIBE of the eight filters
-/// of session 1, whose routes head the table, reads each route once and
-/// moves each of the 16 000 others once, not once per filter, and
-/// rebuilds the indexes once.
+/// An UNSUBSCRIBE of the eight filters of session 1 reads its eight routes
+/// and moves one route for each at most.
 #[test]
-fn an_unsubscribe_moves_the_route_table_once() {
-    let mut owner = subscribed(&mine(), OTHERS);
-    let counts = Counts::watch(&mut owner);
-    unsubscribe(&mut owner, 1, &mine());
-    let _ = take(&counts);
-    commit(&mut owner, 2);
-    let removal = take(&counts);
-    assert_eq!(owner.routes.len(), OTHERS as usize);
-    let others = OTHERS as usize;
-    assert_eq!(
-        removal,
-        [others + 8, others, 1],
-        "unsubscribe: read, moved, rebuilt"
-    );
+fn an_unsubscribe_reads_its_own_routes_only() {
+    for others in OTHERS {
+        let mut owner = subscribed(&mine(), others);
+        let counts = Counts::watch(&mut owner);
+        request(&mut owner, CONN, 1, unsubscribe(&mine(), 1));
+        commit(&mut owner, 2);
+        assert_eq!(owner.routes.len(), others as usize);
+        assert_eq!(take(&counts), [8, 8], "read, moved beside {others}");
+    }
 }
 
-/// A SUBSCRIBE of filters session 1 has no route for leaves the table of
-/// 16 008 routes unread and its indexes as they are; one that replaces a
-/// route of session 1 reads it and moves those after it once.
+/// A SUBSCRIBE of a new filter adds its route. One of a filter session 1
+/// holds sets the route in its place: the index stays as it is.
 #[test]
-fn a_subscription_reads_the_route_table_only_when_it_replaces_a_route() {
-    let mut owner = subscribed(&mine(), OTHERS);
-    let counts = Counts::watch(&mut owner);
-    subscribe(
-        &mut owner,
-        1,
-        &[
-            (named("new/", 1), Qos::AtLeastOnce),
-            (named("new/", 2), Qos::AtMostOnce),
-        ],
-    );
-    let _ = take(&counts);
-    commit(&mut owner, 2);
-    let fresh = take(&counts);
-    assert_eq!(owner.routes.len(), OTHERS as usize + 10);
-    subscribe(&mut owner, 2, &[(named("mine/", 3), Qos::ExactlyOnce)]);
-    let _ = take(&counts);
-    commit(&mut owner, 3);
-    let replaced = take(&counts);
-    assert_eq!(owner.routes.len(), OTHERS as usize + 10);
-    let all = OTHERS as usize + 10;
-    assert_eq!(
-        (fresh, replaced),
-        ([0, 0, 0], [all, all - 4, 1]),
-        "fresh, replaced: read, moved, rebuilt"
-    );
+fn a_subscription_moves_no_route() {
+    for others in OTHERS {
+        let mut owner = subscribed(&mine(), others);
+        let counts = Counts::watch(&mut owner);
+        request(
+            &mut owner,
+            CONN,
+            1,
+            subscribe(&[at(named("new/", 1), Qos::AtLeastOnce)], 1),
+        );
+        commit(&mut owner, 2);
+        let all = others as usize + 9;
+        assert_eq!(owner.routes.len(), all);
+        let before = (owner.route_index.listed(), owner.route_by_key.clone());
+        for (order, qos) in [(2, Qos::AtLeastOnce), (3, Qos::ExactlyOnce)] {
+            let filter = at(named("mine/", 3), qos);
+            request(&mut owner, CONN, order, subscribe(&[filter], order));
+            commit(&mut owner, order + 1);
+            assert_eq!(owner.routes.as_slice()[3].max_qos, qos);
+        }
+        assert_eq!(owner.routes.len(), all);
+        let after = (owner.route_index.listed(), owner.route_by_key.clone());
+        assert_eq!(after, before);
+        assert_eq!(take(&counts), [0, 0], "read, moved beside {others}");
+    }
 }
 
-/// On random tables of three sessions, a random subscription change of
-/// session 1 (filters subscribed, replaced or removed, some twice in one
-/// request) leaves the routes in the order the removal of each route in
-/// turn left, each granted filter appended once, in the order of its last
-/// occurrence, and the indexes as a rebuild from that order makes them.
+/// Rules under which the filters of `b` are asked about per message, and
+/// even clients may read them.
+struct AsksAboutB;
+
+impl crate::contract::access::AccessCheck for AsksAboutB {
+    fn can_read(&self, _: Option<&[u8]>, client: &[u8], topic: &[u8]) -> bool {
+        !topic.starts_with(b"b") || client.last().is_some_and(|digit| digit % 2 == 0)
+    }
+    fn can_write(&self, _: Option<&[u8]>, _: &[u8], _: &[u8]) -> bool {
+        true
+    }
+    fn covers(&self, _: Option<&[u8]>, _: &[u8], filter: &[u8]) -> bool {
+        filter.starts_with(b"a")
+    }
+}
+
+/// Four sessions subscribe, repeat, unsubscribe and end at random, over
+/// filters they share, some of them never seen before. All along, the
+/// indexes are those the table alone makes, no node left behind, and so are
+/// the receivers of a publication: who, in which order, their QoS and their
+/// retain flag.
 #[test]
-fn a_subscription_change_keeps_the_order_of_the_other_routes() {
+fn the_route_index_is_the_one_its_table_makes() {
     let mut seed = 0x1b87_3593_u32;
-    let mut next = move || {
+    let mut next = move |below: usize| {
         seed ^= seed << 13;
         seed ^= seed >> 17;
         seed ^= seed << 5;
-        seed
+        seed as usize % below
     };
-    for round in 0..48 {
-        let topics: Vec<SharedBytes> = (0..12).map(|n| named("t/", n)).collect();
-        let mut mine = Vec::new();
-        for topic in &topics {
-            if next() % 2 == 0 {
-                mine.push(topic.clone());
-            }
+    const LEVELS: [&str; 5] = ["a", "b", "c", "+", "#"];
+    let mut owner = subscribed(&[], 0);
+    owner.set_access(alloc::sync::Arc::new(AsksAboutB));
+    let model = owner.sessions.as_slice()[0].clone();
+    owner.retire_session(SessionId::new(1)).expect("held");
+    owner.retire_session(SessionId::new(2)).expect("held");
+    // Each session has the number of its connection, and its requests.
+    let mut live: Vec<(u64, u64)> = Vec::new();
+    let mut last = 10;
+    let mut revision = 1;
+    let (mut ended, mut repeated, mut removed, mut widest) = (0, 0, 0, 0);
+    for round in 0..2_000_u32 {
+        while live.len() < 4 {
+            last += 1;
+            let client_id = named("client-", last);
+            let id = u64::from(last);
+            owner
+                .push_session(Session {
+                    id: SessionId::new(id),
+                    client_id: client_id.clone(),
+                    connection: None,
+                    ..model.clone()
+                })
+                .expect("room");
+            connect(&mut owner, id, client_id);
+            live.push((id, 0));
         }
-        let mut owner = subscribed(&mine, 0);
-        // Routes of sessions 1 and 2 interleaved after recovery.
-        for _ in 0..next() % 24 {
-            let topic = topics[(next() % 12) as usize].clone();
-            let target = SessionId::new(u64::from(next() % 2 + 1));
-            if !owner.route_by_key.contains_key(&(target, topic.clone())) {
-                owner
-                    .push_route(Route {
-                        fully_covered: true,
-                        topic,
-                        target,
-                        target_revision: Revision::new(1),
-                        max_qos: Qos::AtMostOnce,
-                        options: SubscriptionOptions::DEFAULT,
-                    })
-                    .expect("room");
-            }
-        }
-        let chosen: Vec<SharedBytes> = (0..next() % 4 + 1)
-            .map(|_| topics[(next() % 12) as usize].clone())
-            .collect();
-        let session = SessionId::new(1);
-        let mut expected: Vec<Route> = owner
-            .routes
-            .as_slice()
-            .iter()
-            .filter(|route| route.target != session || !chosen.contains(&route.topic))
-            .cloned()
-            .collect();
-        if round % 2 == 0 {
-            unsubscribe(&mut owner, 1, &chosen);
+        let turn = next(4);
+        let kind = next(24);
+        if kind == 0 {
+            let (id, _) = live.swap_remove(turn);
+            owner.retire_session(SessionId::new(id)).expect("held");
+            ended += 1;
         } else {
-            let granted: Vec<(SharedBytes, Qos)> = chosen
-                .iter()
-                .map(|topic| (topic.clone(), Qos::AtLeastOnce))
+            let filters: Vec<SharedBytes> = (0..next(4) + 1)
+                .map(|n| {
+                    if next(8) == 0 {
+                        let new = named(["a/new/", "b/+/new/"][n % 2], round);
+                        return new;
+                    }
+                    let mut filter = alloc::string::String::new();
+                    for depth in 0..next(3) + 1 {
+                        let level = LEVELS[next(5)];
+                        if depth > 0 {
+                            filter.push('/');
+                        }
+                        filter.push_str(level);
+                        if level == "#" {
+                            break;
+                        }
+                    }
+                    bytes(filter.as_bytes())
+                })
                 .collect();
-            subscribe(&mut owner, 1, &granted);
-            for (position, topic) in chosen.iter().enumerate() {
-                if !chosen[position + 1..].contains(topic) {
-                    expected.push(Route {
-                        fully_covered: true,
-                        topic: topic.clone(),
-                        target: session,
-                        target_revision: Revision::new(1),
-                        max_qos: Qos::AtLeastOnce,
-                        options: SubscriptionOptions::DEFAULT,
-                    });
-                }
-            }
+            let (id, order) = &mut live[turn];
+            *order += 1;
+            let session = SessionId::new(*id);
+            let held = filters
+                .iter()
+                .filter(|f| owner.route_by_key.contains_key(&(session, (*f).clone())))
+                .count();
+            let packet = if kind < 13 {
+                repeated += held;
+                let filters: Vec<_> = filters
+                    .iter()
+                    .map(|filter| SubscriptionFilter {
+                        filter: filter.clone(),
+                        qos: [Qos::AtMostOnce, Qos::AtLeastOnce, Qos::ExactlyOnce][next(3)],
+                        // No Local, Retain As Published, both or neither.
+                        options: [0, 4, 8, 12]
+                            .map(|bits| SubscriptionOptions::from_bits(bits).expect("valid"))
+                            [next(4)],
+                    })
+                    .collect();
+                subscribe(&filters, *order)
+            } else {
+                removed += held;
+                unsubscribe(&filters, *order)
+            };
+            request(&mut owner, *id, *order, packet);
+            revision += 1;
+            commit(&mut owner, revision);
         }
-        commit(&mut owner, 2);
-        assert_eq!(owner.routes.as_slice(), expected.as_slice());
-        let by_key = owner.route_by_key.clone();
-        let by_session = owner.routes_by_session.clone();
-        owner.rebuild_route_index();
-        assert_eq!(owner.route_by_key, by_key);
-        assert_eq!(owner.routes_by_session, by_session);
+        let routes = owner.routes.as_slice();
+        let mut made = owner.route_index.empty();
+        made.rebuild(routes);
+        assert_eq!(owner.route_index.listed(), made.listed());
+        let keys: BTreeMap<_, _> = routes
+            .iter()
+            .enumerate()
+            .map(|(at, route)| ((route.target, route.topic.clone()), at))
+            .collect();
+        assert_eq!(owner.route_by_key, keys);
+        let topic = [["a", "b", "c"][next(3)], ["a", "b", "new"][next(3)]].join("/");
+        let receivers = |index: &routing::RouteIndex| {
+            let selected = index
+                .select(
+                    routes,
+                    owner.sessions.as_slice(),
+                    &owner.session_by_id,
+                    SessionId::new(live[0].0),
+                    topic.as_bytes(),
+                    Qos::ExactlyOnce,
+                    16,
+                )
+                .expect("few");
+            selected.iter().copied().collect::<Vec<_>>()
+        };
+        let selected = receivers(&owner.route_index);
+        assert_eq!(selected, receivers(&made));
+        widest = widest.max(selected.len());
     }
+    assert!(
+        ended > 40 && repeated > 150 && removed > 150 && widest == 4,
+        "{ended} {repeated} {removed} {widest}"
+    );
 }

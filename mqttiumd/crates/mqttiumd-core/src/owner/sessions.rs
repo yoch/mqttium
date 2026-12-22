@@ -813,6 +813,13 @@ impl Owner {
             )
         })
     }
+    /// The held session `guard` names, in the incarnation it names.
+    fn guarded(&self, guard: &SessionGuard) -> Option<&Session> {
+        self.session_by_id
+            .get(&guard.session)
+            .and_then(|&idx| self.sessions.as_slice().get(idx))
+            .filter(|held| held.opened_by == guard.opened_by)
+    }
     /// The owner of the held session `session` (`Some(None)`: the shared
     /// anonymous principal); `None` when it is not held.
     #[must_use]
@@ -1561,12 +1568,10 @@ impl Owner {
         else {
             return Ok(None);
         };
-        let Some(previous) = self.sessions.as_slice().iter().find(|s| {
-            s.id == guard.session
-                && s.opened_by == guard.opened_by
-                && s.expiry == SessionExpiry::OnDisconnect
-                && s.connection.is_none()
-        }) else {
+        let Some(previous) = self
+            .guarded(&guard)
+            .filter(|s| s.expiry == SessionExpiry::OnDisconnect && s.connection.is_none())
+        else {
             return Ok(None);
         };
         // The earlier takeover closed this ephemeral transport before Open.
@@ -1850,12 +1855,7 @@ impl Owner {
                     ..
                 },
             ) => {
-                let old = expected.and_then(|guard| {
-                    self.sessions
-                        .as_slice()
-                        .iter()
-                        .find(|s| s.id == guard.session && s.opened_by == guard.opened_by)
-                });
+                let old = expected.and_then(|guard| self.guarded(&guard));
                 let now = match flight.command.action {
                     SessionAction::OpenAt { now, .. } | SessionAction::OpenWillAt { now, .. } => {
                         Some(now)
@@ -1882,7 +1882,7 @@ impl Owner {
                             && (retired.is_some() || self.sessions.len() < self.sessions.capacity())
                             && revision == Revision::new(1)
                             && session.get() > 0
-                            && !self.sessions.as_slice().iter().any(|s| s.id == session)
+                            && !self.session_by_id.contains_key(&session)
                     }
             }
             (
@@ -1908,11 +1908,8 @@ impl Owner {
                     && reported == *expiry
                     && expiry.deadline(*observed_at) == Some(detached.deadline)
                     && detached.operation == flight.command.operation
-                    && self.sessions.as_slice().iter().any(|s| {
-                        s.id == guard.session
-                            && s.opened_by == guard.opened_by
-                            && s.detached.is_none()
-                            && s.connection.is_none_or(|g| g == flight.connection)
+                    && self.guarded(guard).is_some_and(|s| {
+                        s.detached.is_none() && s.connection.is_none_or(|g| g == flight.connection)
                     })
             }
             (
@@ -1930,11 +1927,7 @@ impl Owner {
             ) => {
                 session == guard.session
                     && route_revision >= submitted
-                    && self
-                        .sessions
-                        .as_slice()
-                        .iter()
-                        .any(|s| s.id == guard.session && s.opened_by == guard.opened_by)
+                    && self.guarded(guard).is_some()
             }
             (
                 SessionAction::Expire {
@@ -1950,10 +1943,8 @@ impl Owner {
             ) => {
                 session == guard.session
                     && route_revision >= submitted
-                    && self.sessions.as_slice().iter().any(|s| {
-                        s.id == guard.session
-                            && s.opened_by == guard.opened_by
-                            && s.connection.is_none()
+                    && self.guarded(guard).is_some_and(|s| {
+                        s.connection.is_none()
                             && s.detached() == Some(*detached)
                             && detached.deadline.is_some_and(|deadline| *now >= deadline)
                     })
@@ -2288,10 +2279,7 @@ impl Owner {
             }
             let _ = self.remove_session_at(index)?;
         }
-        // A session without a route leaves the table as it is.
-        if self.routes_by_session.contains_key(&session) {
-            self.remove_routes_of(session);
-        }
+        self.remove_routes_of(session);
         let mut slot_indices: alloc::vec::Vec<usize> = self
             .slots_by_session
             .get(&session)
@@ -2953,28 +2941,6 @@ mod tests {
         assert_eq!(owner.lifecycle.as_slice(), &[flight]);
         assert!(drain(&mut owner).is_empty());
     }
-    #[test]
-    fn retiring_a_session_preserves_the_order_of_other_targets_routes() {
-        let mut owner = world();
-        for (topic, target) in [
-            (b"a".as_slice(), 1),
-            (b"b".as_slice(), 2),
-            (b"c".as_slice(), 3),
-        ] {
-            owner
-                .push_route(Route {
-                    fully_covered: true,
-                    topic: bytes(topic),
-                    target: SessionId::new(target),
-                    target_revision: Revision::new(1),
-                    max_qos: Qos::AtLeastOnce,
-                    options: crate::contract::pubsub::SubscriptionOptions::DEFAULT,
-                })
-                .unwrap();
-        }
-        owner.retire_session(SessionId::new(1)).unwrap();
-        assert_eq!(owner.routes.as_slice()[0].topic, bytes(b"b"));
-    }
     fn wide_world(max_routes: u32) -> Owner {
         Owner::new(
             OwnerConfig {
@@ -3009,88 +2975,35 @@ mod tests {
             options: crate::contract::pubsub::SubscriptionOptions::DEFAULT,
         }
     }
-    /// Retiring a session reads and moves the routes of the table once at
-    /// most, and none for a session that has no route. Among 16 000 routes
-    /// of another session, a publisher without a route retires without a
-    /// route read or an index rebuilt; a subscriber with 8 routes at the
-    /// head of the table reads each of the 16 008 routes once, moves each
-    /// of the 16 000 others once, not once per route it had, and rebuilds
-    /// the indexes once.
+    /// Retiring a session reads its own routes and moves one route for each
+    /// at most, whatever the number of routes of the others; the end of a
+    /// session without a route reads none.
     #[test]
-    fn retiring_a_session_touches_the_route_table_once_and_not_without_a_route() {
-        const OTHERS: u32 = 16_000;
-        let mut owner = wide_world(OTHERS + 8);
-        for n in 0..8 {
-            owner.push_route(route_of(&named("mine/", n), 3)).unwrap();
-        }
-        for n in 0..OTHERS {
-            owner.push_route(route_of(&named("other/", n), 2)).unwrap();
-        }
-        use crate::work::Work;
-        let counts = super::super::close_work::Counts::watch(&mut owner);
-        let take = |counts: &super::super::close_work::Counts| {
-            [
-                Work::RouteInspected,
-                Work::RouteMoved,
-                Work::RouteIndexRebuilt,
-            ]
-            .map(|work| counts.take(work))
-        };
-        owner.retire_session(SessionId::new(1)).unwrap();
-        let publisher = take(&counts);
-        owner.retire_session(SessionId::new(3)).unwrap();
-        let subscriber = take(&counts);
-        assert_eq!(owner.routes.len(), OTHERS as usize);
-        assert!(
-            owner
-                .routes
-                .as_slice()
-                .iter()
-                .all(|route| route.target == SessionId::new(2))
-        );
-        assert_eq!(publisher, [0, 0, 0], "publisher: read, moved, rebuilt");
-        assert_eq!(
-            subscriber,
-            [OTHERS as usize + 8, OTHERS as usize, 1],
-            "subscriber: read, moved, rebuilt"
-        );
-    }
-    /// Retiring a session leaves the other routes in the order they had,
-    /// and their keys indexed as a rebuild from that order makes them:
-    /// random tables of four targets, two of them retired in turn.
-    #[test]
-    fn retiring_a_session_keeps_the_order_of_the_other_routes() {
-        let mut seed = 0x2545_f491_u32;
-        let mut next = move || {
-            seed ^= seed << 13;
-            seed ^= seed >> 17;
-            seed ^= seed << 5;
-            seed
-        };
-        for _ in 0..64 {
-            let mut owner = wide_world(48);
-            let len = next() % 48;
-            for _ in 0..len {
-                let target = u64::from(next() % 4 + 1);
-                owner
-                    .push_route(route_of(&named("t/", next() % 64), target))
-                    .unwrap();
+    fn retiring_a_session_reads_its_own_routes_only() {
+        for others in [16, 16_000] {
+            let mut owner = wide_world(others + 8);
+            for n in 0..8 {
+                owner.push_route(route_of(&named("mine/", n), 3)).unwrap();
             }
-            for retired in [next() % 4 + 1, next() % 4 + 1] {
-                let retired = SessionId::new(u64::from(retired));
-                let expected: Vec<Route> = owner
+            for n in 0..others {
+                owner.push_route(route_of(&named("other/", n), 2)).unwrap();
+            }
+            use crate::work::Work;
+            let counts = super::super::close_work::Counts::watch(&mut owner);
+            let mut retire = |session: u64| {
+                owner.retire_session(SessionId::new(session)).unwrap();
+                [Work::RouteInspected, Work::RouteMoved].map(|work| counts.take(work))
+            };
+            assert_eq!(retire(1), [0, 0], "publisher: read, moved");
+            assert_eq!(retire(3), [8, 8], "subscriber: read, moved");
+            assert_eq!(owner.routes.len(), others as usize);
+            assert!(
+                owner
                     .routes
                     .as_slice()
                     .iter()
-                    .filter(|route| route.target != retired)
-                    .cloned()
-                    .collect();
-                owner.retire_session(retired).unwrap();
-                assert_eq!(owner.routes.as_slice(), expected.as_slice());
-                let by_key = owner.route_by_key.clone();
-                owner.rebuild_route_index();
-                assert_eq!(owner.route_by_key, by_key);
-            }
+                    .all(|route| route.target == SessionId::new(2))
+            );
         }
     }
     /// A lifecycle `Persist` is emitted only with room for its answer

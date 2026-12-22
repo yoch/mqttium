@@ -13,12 +13,10 @@ pub(crate) enum Work {
     /// A slot examined because a connection was bound to its session or
     /// unbound from it.
     BindingSlotExamined,
-    /// A route read while the routes of a retired session are removed.
+    /// A route read to be removed.
     RouteInspected,
-    /// A route moved to its new place while those routes are removed.
+    /// A route moved to the place of a removed one.
     RouteMoved,
-    /// One rebuild of the route indexes, which reads the whole table.
-    RouteIndexRebuilt,
     /// A delivery examined for the held QoS 0 messages a close or a shard
     /// transition drops.
     ReadyRowExamined,

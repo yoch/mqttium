@@ -4604,35 +4604,34 @@ impl Owner {
                 let control = self.pubsub.control.take().ok_or(stale)?;
                 if let Some(revision) = revision {
                     let changes = control.changes.as_slice();
-                    // A change that replaces or removes no route of the
-                    // session leaves the table and its indexes as they are.
-                    let replaces = changes.iter().any(|c| {
-                        self.route_by_key
-                            .contains_key(&(control.session, c.topic.clone()))
-                    });
-                    if replaces {
-                        // One compaction keeps the others in their order.
-                        self.remove_routes_where(|r| {
-                            r.target == control.session
-                                && changes.iter().any(|c| c.topic == r.topic)
-                        });
-                    }
+                    let mut replaces = false;
                     for (i, change) in changes.iter().enumerate() {
-                        if change.granted.is_none()
-                            || changes[i + 1..]
-                                .iter()
-                                .any(|later| later.topic == change.topic)
+                        // The last change of a filter is the one that holds.
+                        if changes[i + 1..]
+                            .iter()
+                            .any(|later| later.topic == change.topic)
                         {
                             continue;
                         }
-                        self.push_route(Route {
+                        let held = self
+                            .route_by_key
+                            .get(&(control.session, change.topic.clone()))
+                            .copied();
+                        replaces |= held.is_some();
+                        let granted = change.granted.map(|max_qos| Route {
                             fully_covered: true,
                             topic: change.topic.clone(),
                             target: control.session,
                             target_revision: control.session_revision,
-                            max_qos: change.granted.ok_or(stale)?,
+                            max_qos,
                             options: change.options,
-                        })?;
+                        });
+                        match (held, granted) {
+                            (Some(index), Some(route)) => self.replace_route(index, route),
+                            (None, Some(route)) => self.push_route(route)?,
+                            (Some(index), None) => self.remove_route(index),
+                            (None, None) => {}
+                        }
                     }
                     self.route_revision = Some(revision);
                     // A route removed or replaced may bring a Will
