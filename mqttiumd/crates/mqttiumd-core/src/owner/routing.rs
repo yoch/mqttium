@@ -139,12 +139,12 @@ struct TrieNode {
 }
 
 impl TrieNode {
-    fn insert(&mut self, filter: &[u8], route_idx: usize) {
+    /// The routes of `filter`, on a path made where it is missing.
+    fn bucket(&mut self, filter: &[u8]) -> &mut Vec<usize> {
         let mut node = self;
         for level in filter.split(|&b| b == b'/') {
             if level == b"#" {
-                node.multi_wildcard.push(route_idx);
-                return;
+                return &mut node.multi_wildcard;
             } else if level == b"+" {
                 node = node
                     .plus
@@ -156,7 +156,29 @@ impl TrieNode {
                 node = node.children.get_mut(level).expect("inserted");
             }
         }
-        node.terminal.push(route_idx);
+        &mut node.terminal
+    }
+
+    /// Removes the nodes of the path `levels` that lead to no route.
+    /// Returns whether this one is such a node.
+    fn prune(&mut self, levels: &mut dyn Iterator<Item = &[u8]>) -> bool {
+        if let Some(level) = levels.next() {
+            if level == b"+" {
+                if self.plus.as_mut().is_some_and(|node| node.prune(levels)) {
+                    self.plus = None;
+                }
+            } else if self
+                .children
+                .get_mut(level)
+                .is_some_and(|node| node.prune(levels))
+            {
+                self.children.remove(level);
+            }
+        }
+        self.children.is_empty()
+            && self.plus.is_none()
+            && self.terminal.is_empty()
+            && self.multi_wildcard.is_empty()
     }
 
     fn visit<'a, F>(&'a self, levels: &[&[u8]], depth: usize, dollar_topic: bool, f: &mut F)
@@ -213,29 +235,36 @@ impl ExactBucket {
         }
     }
 
-    fn insert(&mut self, topic: SharedBytes, route_idx: usize) {
+    /// The routes of `topic`, in an entry made where it is missing.
+    fn bucket(&mut self, topic: &SharedBytes) -> &mut Vec<usize> {
+        if let Self::Single(key, indices) = self
+            && key != topic
+        {
+            let first = (key.clone(), core::mem::take(indices));
+            *self = Self::Collision(alloc::vec![first]);
+        }
         match self {
-            Self::Single(key, indices) => {
-                if key.as_slice() == topic.as_slice() {
-                    indices.push(route_idx);
-                } else {
-                    let prev_key = key.clone();
-                    let prev_indices = core::mem::take(indices);
-                    *self = Self::Collision(alloc::vec![
-                        (prev_key, prev_indices),
-                        (topic, alloc::vec![route_idx]),
-                    ]);
-                }
-            }
+            Self::Single(_, indices) => indices,
             Self::Collision(entries) => {
-                if let Some((_, indices)) = entries
-                    .iter_mut()
-                    .find(|(key, _)| key.as_slice() == topic.as_slice())
-                {
-                    indices.push(route_idx);
-                } else {
-                    entries.push((topic, alloc::vec![route_idx]));
-                }
+                let at = entries
+                    .iter()
+                    .position(|(key, _)| key == topic)
+                    .unwrap_or_else(|| {
+                        entries.push((topic.clone(), Vec::new()));
+                        entries.len() - 1
+                    });
+                &mut entries[at].1
+            }
+        }
+    }
+
+    /// Removes the topics without a route. Returns whether none is left.
+    fn prune(&mut self) -> bool {
+        match self {
+            Self::Single(_, indices) => indices.is_empty(),
+            Self::Collision(entries) => {
+                entries.retain(|(_, indices)| !indices.is_empty());
+                entries.is_empty()
             }
         }
     }
@@ -297,7 +326,9 @@ pub(super) struct RouteIndex {
     exact: FlatMap<u64, ExactBucket>,
     wildcard: TrieNode,
     wildcard_count: usize,
-    total: usize,
+    /// Where each route of the table stands among the routes of its filter:
+    /// a removal finds its own entry, however many share the filter.
+    places: Vec<usize>,
     /// The policy every selection asks for the sessions of the routes that
     /// are not fully covered, and how many indexed routes are not.
     access: Access,
@@ -307,15 +338,12 @@ pub(super) struct RouteIndex {
     payload_limit: Option<u32>,
 }
 
-impl RouteIndex {
-    pub(super) fn clear(&mut self) {
-        self.exact.clear();
-        self.wildcard = TrieNode::default();
-        self.wildcard_count = 0;
-        self.total = 0;
-        self.uncovered = 0;
-    }
+/// Whether a filter has a wildcard: it is indexed by its levels.
+fn has_wildcard(filter: &[u8]) -> bool {
+    filter.contains(&b'+') || filter.contains(&b'#')
+}
 
+impl RouteIndex {
     pub(super) fn uncovered(&self) -> usize {
         self.uncovered
     }
@@ -328,30 +356,65 @@ impl RouteIndex {
         self.wildcard_count
     }
 
-    pub(super) fn insert(&mut self, index: usize, route: &Route) {
-        self.uncovered += usize::from(!route.fully_covered);
-        let bytes = route.topic.as_slice();
-        if bytes.contains(&b'+') || bytes.contains(&b'#') {
-            self.wildcard.insert(bytes, index);
-            self.wildcard_count += 1;
-        } else {
-            let hash = topic_hash64(bytes);
-            if let Some(bucket) = self.exact.get_mut(&hash) {
-                bucket.insert(route.topic.clone(), index);
-            } else {
-                self.exact.insert(
-                    hash,
-                    ExactBucket::Single(route.topic.clone(), alloc::vec![index]),
-                );
-            }
+    /// The routes of `filter`, made where it is missing.
+    fn bucket(&mut self, filter: &SharedBytes) -> &mut Vec<usize> {
+        let bytes = filter.as_slice();
+        if has_wildcard(bytes) {
+            return self.wildcard.bucket(bytes);
         }
-        self.total += 1;
+        self.exact
+            .get_or_insert_with(topic_hash64(bytes), || {
+                ExactBucket::Single(filter.clone(), Vec::with_capacity(1))
+            })
+            .bucket(filter)
     }
 
-    pub(super) fn rebuild(&mut self, routes: &[Route]) {
-        self.clear();
-        for (index, route) in routes.iter().enumerate() {
-            self.insert(index, route);
+    /// Adds the route the table just took at its end.
+    fn push(&mut self, route: &Route) {
+        self.uncovered += usize::from(!route.fully_covered);
+        self.wildcard_count += usize::from(has_wildcard(route.topic.as_slice()));
+        let index = self.places.len();
+        let bucket = self.bucket(&route.topic);
+        let place = bucket.len();
+        bucket.push(index);
+        self.places.push(place);
+    }
+
+    /// Removes the route at `index` of `routes`, where the last one is
+    /// about to take its place.
+    fn swap_remove(&mut self, routes: &[Route], index: usize) {
+        let filter = &routes[index].topic;
+        self.uncovered -= usize::from(!routes[index].fully_covered);
+        self.wildcard_count -= usize::from(has_wildcard(filter.as_slice()));
+        let place = self.places[index];
+        let bucket = self.bucket(filter);
+        bucket.swap_remove(place);
+        if bucket.is_empty() {
+            self.prune(filter.as_slice());
+        } else {
+            // The room of a crowd that left is given back.
+            if bucket.len() < bucket.capacity() / 4 {
+                bucket.shrink_to(2 * bucket.len());
+            }
+            if let Some(&moved) = bucket.get(place) {
+                self.places[moved] = place;
+            }
+        }
+        self.places.swap_remove(index);
+        if let Some(&place) = self.places.get(index) {
+            self.bucket(&routes[routes.len() - 1].topic)[place] = index;
+        }
+    }
+
+    /// Removes what the index keeps for `filter`, which has no route left.
+    fn prune(&mut self, filter: &[u8]) {
+        if has_wildcard(filter) {
+            self.wildcard.prune(&mut filter.split(|&b| b == b'/'));
+            return;
+        }
+        let hash = topic_hash64(filter);
+        if self.exact.get_mut(&hash).is_some_and(ExactBucket::prune) {
+            self.exact.remove(&hash);
         }
     }
 
@@ -868,6 +931,65 @@ impl Owner {
         self.recompute_coverage();
     }
 
+    /// Adds a route its target does not hold yet.
+    pub(super) fn push_route(&mut self, mut route: Route) -> Result<(), CoreFault> {
+        route.fully_covered = self.route_covered(&route);
+        let index = self.routes.len();
+        let key = (route.target, route.topic.clone());
+        self.routes
+            .try_push(route)
+            .map_err(|_| CoreFault::StalePlan)?;
+        self.route_index.push(&self.routes.as_slice()[index]);
+        self.route_by_key.insert(key, index);
+        Ok(())
+    }
+
+    /// Sets the route at `index` to `route`, of the same target and filter:
+    /// the indexes name it already.
+    pub(super) fn replace_route(&mut self, index: usize, route: Route) {
+        let fully_covered = self.route_covered(&route);
+        let held = &mut self.routes.as_mut_slice()[index];
+        self.route_index.uncovered += usize::from(held.fully_covered);
+        self.route_index.uncovered -= usize::from(fully_covered);
+        *held = Route {
+            // The allocation the indexes share.
+            topic: held.topic.clone(),
+            fully_covered,
+            ..route
+        };
+    }
+
+    /// Removes the route at `index`. The last one takes its place: nothing
+    /// reads an order in the table, a selection sorts its receivers.
+    pub(super) fn remove_route(&mut self, index: usize) {
+        self.work.note(crate::work::Work::RouteInspected, 1);
+        self.route_index.swap_remove(self.routes.as_slice(), index);
+        let last = self.routes.len() - 1;
+        self.routes.as_mut_slice().swap(index, last);
+        if let Some(removed) = self.routes.pop() {
+            self.route_by_key.remove(&(removed.target, removed.topic));
+        }
+        if let Some(moved) = self.routes.as_slice().get(index) {
+            self.work.note(crate::work::Work::RouteMoved, 1);
+            self.route_by_key
+                .insert((moved.target, moved.topic.clone()), index);
+        }
+    }
+
+    /// Removes the routes of `session`, which follow one another in
+    /// `route_by_key`.
+    pub(super) fn remove_routes_of(&mut self, session: SessionId) {
+        let least = (session, SharedBytes::copy_from(&[], 0).expect("empty"));
+        while let Some((_, &index)) = self
+            .route_by_key
+            .range(&least..)
+            .next()
+            .filter(|((target, _), _)| *target == session)
+        {
+            self.remove_route(index);
+        }
+    }
+
     /// Whether the route's target may read every topic its filter matches
     /// under the policy in force. A route whose target is not (yet) known
     /// is not covered: it is checked per message until recomputed.
@@ -963,6 +1085,60 @@ impl Owner {
 mod tests {
     use super::*;
 
+    impl RouteIndex {
+        /// Indexes the whole table `routes`.
+        pub(in crate::owner) fn rebuild(&mut self, routes: &[Route]) {
+            for route in routes {
+                self.push(route);
+            }
+        }
+
+        /// An index of no route under the same access policy.
+        pub(in crate::owner) fn empty(&self) -> Self {
+            Self {
+                access: Access::new(self.access.0.clone()),
+                ..Self::default()
+            }
+        }
+
+        /// Everything indexed: the routes of each filter and of each node of
+        /// the tree, in the order of the table, and the counts. Each route
+        /// stands where `places` says.
+        pub(in crate::owner) fn listed(&self) -> (BTreeMap<Vec<u8>, Vec<usize>>, [usize; 3]) {
+            fn walk(node: &TrieNode, path: &[u8], all: &mut Vec<(Vec<u8>, Vec<usize>)>) {
+                all.push((path.to_vec(), node.terminal.clone()));
+                all.push(([path, b"#"].concat(), node.multi_wildcard.clone()));
+                if let Some(plus) = &node.plus {
+                    walk(plus, &[path, b"+/"].concat(), all);
+                }
+                for (level, child) in &node.children {
+                    walk(child, &[path, level, b"/"].concat(), all);
+                }
+            }
+            let mut all = Vec::new();
+            walk(&self.wildcard, b"tree:", &mut all);
+            for (_, bucket) in self.exact.iter() {
+                let entries = match bucket {
+                    ExactBucket::Single(topic, routes) => alloc::vec![(topic, routes)],
+                    ExactBucket::Collision(entries) => {
+                        entries.iter().map(|(t, r)| (t, r)).collect()
+                    }
+                };
+                for (topic, routes) in entries {
+                    all.push(([b"exact:", topic.as_slice()].concat(), routes.clone()));
+                }
+            }
+            for (filter, routes) in &mut all {
+                for (place, &route) in routes.iter().enumerate() {
+                    assert_eq!(self.places[route], place, "{filter:?}");
+                }
+                routes.sort_unstable();
+            }
+            let counts = [self.wildcard_count, self.uncovered, self.places.len()];
+            (all.into_iter().collect(), counts)
+        }
+    }
+
     #[test]
     fn a_client_never_publishes_on_broker_topics() {
         for topic in [
@@ -988,6 +1164,45 @@ mod tests {
     use crate::contract::effects::SubmitResult;
     use crate::contract::pubsub::SubscriptionOptions;
     use alloc::vec;
+
+    /// Two topics of one hash share an entry of the map, and each leaves it
+    /// with its last route.
+    #[test]
+    fn topics_of_one_hash_leave_the_index_one_by_one() {
+        let (one, two) = (bytes(b"one"), bytes(b"two"));
+        let mut entry = ExactBucket::Single(one.clone(), vec![4]);
+        entry.bucket(&two).push(7);
+        assert_eq!(
+            (entry.get(b"one"), entry.get(b"two")),
+            (Some(&[4][..]), Some(&[7][..]))
+        );
+        entry.bucket(&one).clear();
+        assert!(!entry.prune());
+        assert_eq!(
+            (entry.get(b"one"), entry.get(b"two")),
+            (None, Some(&[7][..]))
+        );
+        entry.bucket(&two).clear();
+        assert!(entry.prune());
+    }
+
+    /// The routes a filter had take no room once they are gone.
+    #[test]
+    fn a_filter_gives_back_the_room_of_the_routes_it_lost() {
+        for filter in [&b"all"[..], b"all/+", b"all/#"] {
+            let mut routes: Vec<Route> = (1..=1_000)
+                .map(|n| route(filter, n, Qos::AtLeastOnce, false))
+                .collect();
+            let mut index = RouteIndex::default();
+            index.rebuild(&routes);
+            while routes.len() > 1 {
+                index.swap_remove(&routes, 0);
+                routes.swap_remove(0);
+            }
+            assert_eq!(index.bucket(&bytes(filter)).as_slice(), [0]);
+            assert!(index.bucket(&bytes(filter)).capacity() <= 8);
+        }
+    }
 
     /// The selection the product makes: the tests of this module state
     /// their rules of the route index, not of the linear selector of

@@ -1,19 +1,16 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-index 0db15fc3..52f2ffc3 100644
+index 1152f5961..d4124dd78 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-@@ -4550,8 +4550,13 @@ impl Owner {
-                     if replaces {
-                         // One compaction keeps the others in their order.
-                         self.remove_routes_where(|r| {
+@@ -4629,7 +4629,10 @@ impl Owner {
+                         match (held, granted) {
+                             (Some(index), Some(route)) => self.replace_route(index, route),
+                             (None, Some(route)) => self.push_route(route)?,
+-                            (Some(index), None) => self.remove_route(index),
 +                            // MUTANT MQTT-3.10.4-2: an UNSUBSCRIBE leaves the route
 +                            // of the filter it removes, so later publications still
 +                            // match it.
-                             r.target == control.session
--                                && changes.iter().any(|c| c.topic == r.topic)
-+                                && changes
-+                                    .iter()
-+                                    .any(|c| c.topic == r.topic && c.granted.is_some())
-                         });
++                            (Some(_), None) => {}
+                             (None, None) => {}
+                         }
                      }
-                     for (i, change) in changes.iter().enumerate() {
