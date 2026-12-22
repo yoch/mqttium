@@ -4146,6 +4146,16 @@ impl Owner {
             && !self.will_status().admission_pending
     }
 
+    /// Whether no other publication of `session` forbids to claim one with
+    /// its admission. One stored without a claim is open: it is read from
+    /// the store after its commit, and the claim would pass it. An earlier
+    /// claim has an unknown outcome: it may still commit, and a claim that
+    /// commits after it is sent only once it is known.
+    pub(super) fn session_claimable(&self, session: SessionId) -> bool {
+        !self.pubsub.non_inline_by_session.contains_key(&session)
+            && !self.delegated_inline_unknown(session)
+    }
+
     pub(super) fn plan_inline_claim(
         &self,
         selected: routing::Selected,
@@ -4169,12 +4179,7 @@ impl Owner {
         &self,
         selected: routing::Selected,
     ) -> Option<(ConnectionGeneration, OutboundPacketId)> {
-        if selected.qos == Qos::AtMostOnce
-            || self
-                .pubsub
-                .non_inline_by_session
-                .contains_key(&selected.session)
-        {
+        if selected.qos == Qos::AtMostOnce || !self.session_claimable(selected.session) {
             return None;
         }
         let generation = self.connection_of(selected.session)?;

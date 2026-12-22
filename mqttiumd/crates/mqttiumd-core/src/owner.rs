@@ -4375,9 +4375,9 @@ impl Owner {
     }
 
     /// The inline claims the shards reserve for an admission: one for
-    /// each QoS 1 or 2 target that no unresolved non-inline admission
-    /// names and whose shard grants the reservation. The other targets
-    /// are read from the store after the commit.
+    /// each QoS 1 or 2 target that may be claimed (`session_claimable`)
+    /// and whose shard grants the reservation. The other targets are read
+    /// from the store after the commit.
     fn delegated_claims(
         &self,
         selected: &routing::Selection,
@@ -4388,10 +4388,7 @@ impl Owner {
         let mut unclaimed = alloc::vec::Vec::new();
         for (idx, target) in selected.iter().enumerate() {
             if target.qos != Qos::AtMostOnce
-                && !self
-                    .pubsub
-                    .non_inline_by_session
-                    .contains_key(&target.session)
+                && self.session_claimable(target.session)
                 && let Ok(target_index) = u16::try_from(idx)
                 && let Some((target_gen, out_packet_id)) =
                     oracle.try_reserve(target.session, target.qos, length)

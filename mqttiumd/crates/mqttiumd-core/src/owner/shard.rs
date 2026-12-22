@@ -2004,6 +2004,79 @@ mod tests {
         shard2.pubsub.assert_indices_kept();
     }
 
+    /// A claim whose outcome is unknown may still commit: until it is known,
+    /// a later publication to its sessions is stored without a claim.
+    #[test]
+    fn no_delegated_claim_after_an_unknown_one() {
+        let (mut coord, _, _) = build_cluster();
+        let mut oracle = TestOracle::new();
+        for (session, generation) in [(2, 20), (3, 30)] {
+            oracle.set_eligible(
+                SessionId::new(session),
+                ConnectionGeneration::new(generation),
+                4,
+                0,
+                [0; 8],
+            );
+        }
+        let publish = |coord: &mut Owner, oracle: &mut TestOracle, seq: u16| {
+            let mut sink = Taking(Vec::new());
+            let (out, _) = coord.step_and_dispatch_with_oracle(
+                Input::Packet {
+                    connection: ConnectionGeneration::new(10),
+                    ingress_order: u64::from(seq) + 1,
+                    packet: InboundPacket::Publish {
+                        qos: Qos::AtLeastOnce,
+                        dup: false,
+                        retain: false,
+                        packet_id: Some(InboundPacketId::new(seq).unwrap()),
+                        topic: bytes(b"t/a"),
+                        payload: bytes(b"value"),
+                        expiry: None,
+                        properties: None,
+                    },
+                },
+                TURN,
+                &mut sink,
+                oracle,
+            );
+            assert!(matches!(out, StepOutcome::Applied { .. }), "{out:?}");
+            sink.0
+                .iter()
+                .find_map(|e| match e.effect() {
+                    Effect::Persist { command } => Some((
+                        e.id(),
+                        command.recipe.operation(),
+                        match command.recipe.get() {
+                            Recipe::MultiClaimedPublication(claimed) => claimed.claims.len(),
+                            Recipe::AdmitPublication(_) => 0,
+                            other => panic!("an admission: {other:?}"),
+                        },
+                    )),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let (effect, operation, claims) = publish(&mut coord, &mut oracle, 1);
+        assert_eq!(claims, 2);
+        let (_, _, claims) = publish(&mut coord, &mut oracle, 2);
+        assert_eq!(claims, 2, "an answer not come yet is not unknown");
+        let (out, _) = coord.step_and_dispatch_with_oracle(
+            Input::StoreResult {
+                effect,
+                operation,
+                reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
+            },
+            TURN,
+            &mut Taking(Vec::new()),
+            &mut oracle,
+        );
+        assert!(matches!(out, StepOutcome::Applied { .. }), "{out:?}");
+        assert!(coord.delegated_inline_unknown(SessionId::new(2)));
+        let (_, _, claims) = publish(&mut coord, &mut oracle, 3);
+        assert_eq!(claims, 0, "the first may still commit");
+    }
+
     /// The absorption hint describes the last step only: a QoS 0 delivery
     /// a shard enqueues after an input it absorbed is not absorbed.
     #[test]
