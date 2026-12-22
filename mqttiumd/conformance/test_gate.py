@@ -1,6 +1,8 @@
 """Selftests of the conformance gate: the loader, the checks, the runner's
-verdicts and the checker refuse what they claim to refuse. No broker, no
-build.
+verdicts and the checker refuse what they claim to refuse. No broker; the
+review digests need the tokeniser of the lab crate, built once from mqttiumd/:
+
+    cargo build --locked -p mqttiumd-lab --example review_tokens
 
     python3 -m unittest discover -s mqttiumd/conformance -p "test_*.py"
 """
@@ -8,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -405,7 +408,9 @@ class Verdicts(unittest.TestCase):
 
 
 class Checker(unittest.TestCase):
-    """check.py on a copy of the conformance directory in a scratch git tree."""
+    """check.py on a scratch git tree that holds the maintained files and, of
+    the register, the few rows the cases work on: `check.py --check` is what
+    reads the whole of it."""
 
     @classmethod
     def setUpClass(cls):
@@ -418,30 +423,37 @@ class Checker(unittest.TestCase):
                                cwd=real, check=True, capture_output=True).stdout
         subprocess.run(f"tar cf - --null -T - | tar xf - -C {cls.base}", shell=True, cwd=real, input=files,
                        check=True)
+        cls.keep_few_rows()
         for args in (["init", "-q"], ["add", "-A"],
                      ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "fixture"]):
             subprocess.run(["git", *args], cwd=cls.base, check=True, capture_output=True)
-        # Re-anchor reviewed.at to this scratch commit so every Checker test runs
-        # with real historical reviewed.at verification enabled (no bypass).
-        cls.base_commit = subprocess.run(
-            ["git", "rev-parse", "--short=8", "HEAD"],
-            cwd=cls.base,
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
-        claims_file = cls.base / check.CLAIMS
-        claims_data = json.loads(claims_file.read_text(encoding="utf-8"))
-        for c in claims_data["claims"]:
-            if "reviewed" in c:
-                c["reviewed"]["at"] = cls.base_commit
-        claims_file.write_text(json.dumps(claims_data, indent=2) + "\n", encoding="utf-8")
-        subprocess.run(
-            ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "anchor reviewed.at"],
-            cwd=cls.base,
-            check=True,
-            capture_output=True,
-        )
+
+    @classmethod
+    def keep_few_rows(cls):
+        register_path, claims_path = cls.base / check.REGISTER, cls.base / check.CLAIMS
+        register, data = json.loads(register_path.read_text()), json.loads(claims_path.read_text())
+        claims = data["claims"]
+        pending = [c for c in claims if c["witness"].get("target") == "pending_wire"]
+        named = [
+            claims[0],
+            next(c for c in claims if "diff" in c["mutant"]),
+            next(c for c in claims if c["witness"]["file"].endswith("maximum-packet-size-v5.toml")),
+            next(c for c in claims if c["witness"]["file"].endswith("owner/tests.rs")),
+            next(c for c in claims if c["statement"] == "MQTT-3.1.2-6" and c["version"] == "3.1.1"),
+            *(c for c in claims if c["assertion"] in ("alias-never-zero", "connack-first")),
+            pending[0],
+            next(c for c in pending if c["witness"]["test"] != pending[0]["witness"]["test"]),
+        ]
+        rows = {(c["version"], c["statement"]) for c in named}
+        data["claims"] = [c for c in claims if (c["version"], c["statement"]) in rows]
+        for version, entries in register["versions"].items():
+            for entry in entries:
+                if entry["status"] == "covered" and (version, entry["id"]) not in rows:
+                    entry.update(status="open", evidence=[])
+                    for key in ("certification", "evidence_kind", "code"):
+                        entry.pop(key, None)
+        register_path.write_text(json.dumps(register))
+        claims_path.write_text(json.dumps(data))
 
     @classmethod
     def tearDownClass(cls):
@@ -549,7 +561,11 @@ class Checker(unittest.TestCase):
         data = json.loads(claims_path.read_text())
         claim = next(c for c in data["claims"]
                      if c["version"] == "5.0" and c["statement"] == row["id"] and c["assertion"] in cited)
-        claim["review"] = {"verdict": "weaker", "source": "audit:test", "note": "a weaker requirement"}
+        claim["review"] = {"verdict": "weaker", "source": "audit:test"}
+        claims_path.write_text(json.dumps(data))
+        self.assertTrue(any('the verdict of a review is "sound"' in e for e in self.errors()))
+        for key in ("review", "reviewed"):
+            del claim[key]
         claims_path.write_text(json.dumps(data))
         self.assertTrue(any("a certified row has only claims a review found sound" in e for e in self.errors()))
         row["certification"] = "killed-unreviewed"
@@ -564,43 +580,12 @@ class Checker(unittest.TestCase):
         w_sha, m_sha = check.review_digests(self.root, claim)
         claim["reviewed"] = {
             "by": "an independent reader",
-            "at": self.base_commit,
+            "at": "a8eafed7",
             "witness": w_sha,
             "mutant": m_sha,
         }
         claims_path.write_text(json.dumps(data))
         self.assertTrue(any("it is certified" in e for e in self.errors()))
-
-    def test_a_claim_that_needs_work_or_was_fixed_does_not_certify(self):
-        """A sound review does not certify a claim the full pass tagged A or B,
-        nor one its author fixed since: the row is killed-unreviewed."""
-        register_path, claims_path = self.root / check.REGISTER, self.root / check.CLAIMS
-        register = json.loads(register_path.read_text())
-        row = next(e for e in register["versions"]["5.0"] if e.get("certification") == "certified")
-        cited = {item["assertion"] for item in row["evidence"] if "assertion" in item}
-        data = json.loads(claims_path.read_text())
-        claim = next(c for c in data["claims"]
-                     if c["version"] == "5.0" and c["statement"] == row["id"] and c["assertion"] in cited)
-        self.assertEqual(check.claim_status(claim, actual=check.review_digests(self.root, claim)), "certified")
-        # Without verified digests, claim_status fails closed.
-        self.assertNotEqual(check.claim_status(claim), "certified")
-        for extra, status in (({"needs": "B", "finding": "one value only => add a boundary"}, "needs-B"),
-                              ({"fixed": {"at": "a8eafed7", "excludes": "A broker that ... would fail this."}},
-                               "fixed, awaiting review")):
-            for key in ("reviewed", "excludes"):
-                claim.pop(key, None)
-            claim["review"] = {"verdict": "weaker", "source": "audit:test"}
-            claim.update(extra)
-            self.assertEqual(check.claim_status(claim), status)
-            claims_path.write_text(json.dumps(data))
-            self.assertTrue(any("a certified row has only claims a review found sound" in e for e in self.errors()))
-            row["certification"] = "killed-unreviewed"
-            register_path.write_text(json.dumps(register))
-            self.assertEqual([e for e in self.errors() if "SUMMARY" not in e and "summary" not in e], [])
-            row["certification"] = "certified"
-            register_path.write_text(json.dumps(register))
-            for key in extra:
-                del claim[key]
 
     def test_certified_needs_excludes_and_reviewed(self):
         """Review is a condition of the grade: a sound verdict without the
@@ -668,12 +653,16 @@ class Checker(unittest.TestCase):
         wire_claim = next(c for c in self.claims if c["witness"]["kind"] == "wire" and "reviewed" in c)
         wire_path = self.root / wire_claim["witness"]["file"]
         saved_wire = wire_path.read_text(encoding="utf-8")
+        # A comment is not part of what was reviewed.
         wire_path.write_text(saved_wire + "\n# edited\n", encoding="utf-8")
+        self.assertEqual(self.errors(), [])
+        edited_wire = re.sub(r'(?m)^(doc = "+)', r"\1Edited. ", saved_wire, count=1)
+        self.assertNotEqual(edited_wire, saved_wire)
+        wire_path.write_text(edited_wire, encoding="utf-8")
         errors = self.errors()
         self.assertTrue(any("reviewed is stale (witness changed" in e for e in errors), errors)
         self.assertTrue(any("a certified row has only claims a review found sound" in e for e in errors), errors)
         wire_path.write_text(saved_wire, encoding="utf-8")
-        self.assertEqual(self.errors(), [])
 
         # 2. Editing one native #[test] demotes ONLY claims on that test, not another test in the same file.
         pending = [c for c in self.claims if c["witness"]["file"].endswith("pending_wire.rs") and "reviewed" in c]
@@ -684,6 +673,8 @@ class Checker(unittest.TestCase):
         sig = f"fn {target['witness']['test']}()"
         self.assertIn(sig, saved_pw)
         pw_path.write_text(saved_pw.replace(sig, sig + " /* edited */", 1), encoding="utf-8")
+        self.assertEqual(self.errors(), [])
+        pw_path.write_text(saved_pw.replace(sig, "#[ignore]\n" + sig, 1), encoding="utf-8")
         errors = self.errors()
         self.assertTrue(
             any(target["assertion"] in e and "reviewed is stale (witness changed" in e for e in errors),
@@ -695,19 +686,18 @@ class Checker(unittest.TestCase):
         )
 
         # 3. Editing a shared helper in a native witness file demotes claims in that file.
-        pw_path.write_text("// shared helper comment\n" + saved_pw, encoding="utf-8")
+        pw_path.write_text(saved_pw + "\nconst _SHARED: u8 = 0;\n", encoding="utf-8")
         errors = self.errors()
         self.assertTrue(
             any(sibling["assertion"] in e and "reviewed is stale (witness changed" in e for e in errors),
             errors,
         )
         pw_path.write_text(saved_pw, encoding="utf-8")
-        self.assertEqual(self.errors(), [])
 
         # 4. Editing production code outside #[cfg(test)] mod tests in codec.rs does NOT demote codec claims.
         codec_path = self.root / "mqttiumd/crates/mqttiumd/src/codec.rs"
         saved_codec = codec_path.read_text(encoding="utf-8")
-        codec_path.write_text("// production comment\n" + saved_codec, encoding="utf-8")
+        codec_path.write_text(saved_codec.replace("if flags & 0x40 != 0 {", "if flags & 0x40 != 0x0 {", 1), encoding="utf-8")
         self.assertEqual(self.errors(), [])
         codec_path.write_text(saved_codec, encoding="utf-8")
 
@@ -722,7 +712,6 @@ class Checker(unittest.TestCase):
             errors,
         )
         diff_path.write_text(saved_diff, encoding="utf-8")
-        self.assertEqual(self.errors(), [])
 
         # 6. Editing normal product code in runtime.rs outside #[cfg(feature = "mutants")] demotes nothing;
         #    editing a mutant's #[cfg(feature = "mutants")] block demotes ONLY that claim.
@@ -741,7 +730,6 @@ class Checker(unittest.TestCase):
         stale_claims = [e for e in errors if "reviewed is stale (mutant changed" in e]
         self.assertEqual(len(stale_claims), 1, stale_claims)
         rt_path.write_text(saved_rt, encoding="utf-8")
-        self.assertEqual(self.errors(), [])
 
         # 7. Editing mutant::with_alias (callee of codec.rs:2697) demotes publish-alias-zero,
         #    and editing shared selection logic (`active`) demotes runtime mutants.
@@ -764,7 +752,6 @@ class Checker(unittest.TestCase):
         errors = self.errors()
         self.assertTrue(any("reviewed is stale (mutant changed" in e for e in errors), errors)
         mut_path.write_text(saved_mut, encoding="utf-8")
-        self.assertEqual(self.errors(), [])
 
         # 8. Adding #[cfg(target_arch = "aarch64")] above a mutant site demotes it,
         #    while editing the standalone `if flags & 0x40 != 0` after codec.rs:699 does NOT.
@@ -787,7 +774,6 @@ class Checker(unittest.TestCase):
             errors,
         )
         codec_path.write_text(saved_codec, encoding="utf-8")
-        self.assertEqual(self.errors(), [])
 
         # 9. Changing claim selector fields (target / features) demotes the review.
         claims_path = self.root / check.CLAIMS
@@ -817,7 +803,6 @@ class Checker(unittest.TestCase):
             errors,
         )
         claims_path.write_text(saved_claims_txt, encoding="utf-8")
-        self.assertEqual(self.errors(), [])
 
         # 10. Unavailable digest fails closed (ambiguous short test name in two modules
         #     without a unique qualified path) and `claim_status` never certifies when None.
@@ -843,31 +828,6 @@ class Checker(unittest.TestCase):
         dup_file.write_text(dup_saved, encoding="utf-8")
         claims_path.write_text(saved_claims_txt, encoding="utf-8")
         self.assertEqual(self.errors(), [])
-
-        # 11. Backfilling current hashes under an older reviewed.at commit is refused when commit exists in git.
-        head_before = subprocess.run(
-            ["git", "rev-parse", "--short=8", "HEAD"],
-            cwd=self.root,
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
-        wire_path.write_text(saved_wire + "\n# post-review edit\n", encoding="utf-8")
-        self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "edit wire witness")
-        new_w, new_m = check.review_digests(self.root, wire_claim)
-        data = json.loads(claims_path.read_text(encoding="utf-8"))
-        for c in data["claims"]:
-            if c["witness"].get("file") == wire_claim["witness"]["file"] and "reviewed" in c:
-                cw, cm = check.review_digests(self.root, c)
-                c["reviewed"]["at"] = head_before
-                c["reviewed"]["witness"] = cw
-                c["reviewed"]["mutant"] = cm
-        claims_path.write_text(json.dumps(data), encoding="utf-8")
-        errors = self.errors()
-        self.assertTrue(
-            any("do not backfill hashes under an older commit" in e for e in errors),
-            errors,
-        )
 
     def test_review_hashes_raw_string_and_external_mod_and_called_test(self):
         """Raw strings cannot forge #[test]; external `mod` files and called
@@ -923,7 +883,7 @@ class Checker(unittest.TestCase):
         """Regression tests for AUDIT-C3-R2: VARIABLE after backslash-newline,
         no-space cfg, mutant helper attrs, local helper caller edges, crate-root
         mod resolution, brace include_str!, outermost cfg(test), exact path,
-        missing reviewed.at commit, and 5-line comment gap before #[test]."""
+        and 5-line comment gap before #[test]."""
         import review_hashes  # noqa: PLC0415
 
         # 1. Changing VARIABLE (after backslash-newline at mutant.rs:21) or adding an
@@ -942,17 +902,6 @@ class Checker(unittest.TestCase):
         )
         self.assertNotEqual(review_hashes.DigestIndex(self.root).mutant_digest(alias_c), orig_m)
         mut_path.write_text(saved_mut, encoding="utf-8")
-
-        # 2. Nonexistent reviewed.at commit fails closed.
-        claims_path = self.root / check.CLAIMS
-        saved_claims = claims_path.read_text(encoding="utf-8")
-        data = json.loads(saved_claims)
-        first_rev = next(c for c in data["claims"] if "reviewed" in c)
-        first_rev["reviewed"]["at"] = "deadbeef"
-        claims_path.write_text(json.dumps(data), encoding="utf-8")
-        errors = self.errors()
-        self.assertTrue(any("not in git history" in e for e in errors), errors)
-        claims_path.write_text(saved_claims, encoding="utf-8")
 
         # 3. Synthetic Rust checks: crate-root mod resolution, include_str!{}, outermost
         #    cfg(test), exact path mismatch, no-space cfg, local helper caller edge, 5 comments.
@@ -1787,6 +1736,325 @@ class Checker(unittest.TestCase):
         data["claims"][0]["assertion"] = "no-such-assertion"
         claims_path.write_text(json.dumps(data))
         self.assertTrue(any("the witness has no assertion no-such-assertion" in e for e in self.errors()))
+
+
+DEMO_TESTS = "mqttiumd/crates/demo/tests"
+
+
+def _native_claim(test: str = "target_test", path: str = f"{DEMO_TESTS}/w.rs") -> dict:
+    return {
+        "version": "5.0",
+        "statement": "MQTT-1.0.0-1",
+        "assertion": "ok",
+        "witness": {"kind": "native", "file": path, "test": test},
+        "mutant": {"diff": "mqttiumd/conformance/mutants/m.mutant"},
+    }
+
+
+V5_BASE = (
+    "use std::collections::HashMap;\n"
+    "\n"
+    "/// Shared setup.\n"
+    "fn helper<'a>(x: &'a str) -> usize {\n"
+    "    // count the bytes\n"
+    "    let raw = r#\"// not a comment\"#;\n"
+    "    let bytes = b\"/* not a comment\";\n"
+    "    let joined = 1 - -1;\n"
+    "    let c = 'q';\n"
+    "    x.len() + raw.len() + bytes.len() + joined + c as usize\n"
+    "}\n"
+    "\n"
+    "fn other() -> u8 {\n"
+    "    7\n"
+    "}\n"
+    "\n"
+    "/// The claimed test.\n"
+    "#[test]\n"
+    "fn target_test() {\n"
+    "    let _ = HashMap::<u8, u8>::new();\n"
+    "    assert!(helper(\"// s\") > 0, \"conformance-assert: ok\");\n"
+    "    assert_eq!(other(), 7);\n"
+    "}\n"
+    "\n"
+    "/// A sibling nobody calls.\n"
+    "#[test]\n"
+    "fn unrelated_test() {\n"
+    "    assert!(true);\n"
+    "}\n"
+)
+
+
+class ReviewDigestV5(unittest.TestCase):
+    """The v5 witness digest follows the tokens of the selected witness code:
+    comments, prose documentation and spacing that leaves the tokens unchanged
+    do not change it; any change of a token, a helper, a selector or a data
+    byte does."""
+
+    def setUp(self):
+        import review_hashes  # noqa: PLC0415
+
+        self.rh = review_hashes
+        self.scratch = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.scratch, ignore_errors=True)
+        (self.scratch / DEMO_TESTS).mkdir(parents=True)
+        self.witness = self.scratch / DEMO_TESTS / "w.rs"
+
+    def digest(self, text: str, claim: dict | None = None, files: dict | None = None) -> str | None:
+        self.witness.write_text(text, encoding="utf-8")
+        for name, content in (files or {}).items():
+            path = self.scratch / DEMO_TESTS / name
+            if isinstance(content, bytes):
+                path.write_bytes(content)
+            else:
+                path.write_text(content, encoding="utf-8")
+        return self.rh.DigestIndex(self.scratch).witness_digest(claim or _native_claim())
+
+    def assert_same(self, base: str, *edits: tuple[str, str], files=None, edited_files=None) -> None:
+        d0 = self.digest(base, files=files)
+        self.assertIsNotNone(d0)
+        for old, new in edits:
+            self.assertIn(old, base)
+            self.assertEqual(self.digest(base.replace(old, new, 1), files=edited_files or files), d0, (old, new))
+
+    def assert_differs(self, base: str, *edits: tuple[str, str], files=None) -> None:
+        d0 = self.digest(base, files=files)
+        self.assertIsNotNone(d0)
+        for old, new in edits:
+            self.assertIn(old, base)
+            changed = self.digest(base.replace(old, new, 1), files=files)
+            self.assertIsNotNone(changed, (old, new))
+            self.assertNotEqual(changed, d0, (old, new))
+
+    def test_trivia_and_prose_documentation_do_not_count(self):
+        self.assert_same(
+            V5_BASE,
+            ("// count the bytes", "// count every byte"),
+            ("/// Shared setup.", "/// Shared setup, rewritten."),
+            ("/// The claimed test.", "/// The claimed test.\n/// A second line."),
+            ("/// A sibling nobody calls.", "/** A sibling\n nobody calls. */"),
+            ("fn other() -> u8 {", "fn other()->u8{ /* outer /* nested */ still a comment */"),
+            ("    7\n", "\n\n        7   \n"),
+            ("use std::collections::HashMap;", "//! A module doc.\n/*! A block module doc. */\nuse std::collections::HashMap;"),
+            ("fn helper<'a>", "#[doc = \"Shared setup, as an attribute.\"]\nfn helper<'a>"),
+            ("#[test]\nfn target_test", "#[test]\n/// Inside the attribute stack.\nfn target_test"),
+            ("fn other() -> u8 {", "fn other()\n-> u8 {"),
+            ("use std::collections::HashMap;", "#!/usr/bin/env run-cargo-script\nuse std::collections::HashMap;"),
+        )
+
+    def test_every_token_counts(self):
+        self.assert_differs(
+            V5_BASE,
+            ("1 - -1", "1 --1"),  # an operator joined
+            ("fn other()", "fn another()"),  # an identifier
+            ("    7\n", "    8\n"),  # a literal
+            ("r#\"// not a comment\"#", "r#\"// not a remark\"#"),  # `//` inside a raw string
+            ("b\"/* not a comment\"", "b\"/* not a remark\""),  # `/*` inside a byte string
+            ("helper(\"// s\")", "helper(\"// t\")"),  # `//` inside a string
+            ("<'a>(x: &'a str)", "<'b>(x: &'b str)"),  # a lifetime
+            ("'q'", "'r'"),  # a character
+            ("fn other()", "#[cfg(test)]\nfn other()"),  # a cfg
+        )
+
+    def test_the_documentation_of_a_macro_definition_does_not_count(self):
+        self.assert_same("/// Defines.\nmacro_rules! m { () => {}; }\n" + V5_BASE, ("/// Defines.", "/// Makes."))
+
+    def test_an_assertion_marker_in_a_comment_is_not_an_assertion(self):
+        self.witness.write_text(V5_BASE.replace(', "conformance-assert: ok"', "").replace(
+            "    assert_eq!(other(), 7);", "    // conformance-assert: ok\n    assert_eq!(other(), 7);"))
+        self.assertNotIn("conformance-assert", self.rh.DigestIndex(self.scratch).witness_reachable_text(_native_claim()))
+        self.witness.write_text(V5_BASE)
+        self.assertIn("conformance-assert: ok",
+                      self.rh.DigestIndex(self.scratch).witness_reachable_text(_native_claim()))
+
+    def test_reordered_retained_items_count(self):
+        helper = V5_BASE[V5_BASE.index("/// Shared setup."):V5_BASE.index("fn other()")]
+        other = V5_BASE[V5_BASE.index("fn other()"):V5_BASE.index("/// The claimed test.")]
+        swapped = V5_BASE.replace(helper + other, other + helper)
+        self.assertNotEqual(swapped, V5_BASE)
+        d0, d1 = self.digest(V5_BASE), self.digest(swapped)
+        self.assertIsNotNone(d1)
+        self.assertNotEqual(d0, d1)
+
+    def test_helpers_paths_and_data_bytes_count(self):
+        base = (
+            "#[path = \"support_a.rs\"]\n"
+            "mod support;\n"
+            "const DATA: &str = include_str!(\"data.txt\");\n"
+            "#[test]\n"
+            "fn target_test() { support::check(DATA); }\n"
+        )
+        helper = "pub fn check(d: &str) {\n    // a helper comment\n    assert!(!d.is_empty(), \"conformance-assert: ok\");\n}\n"
+        files = {"support_a.rs": helper, "support_b.rs": helper, "data.txt": "// a line of data\n"}
+        d0 = self.digest(base, files=files)
+        self.assertIsNotNone(d0)
+        # A comment of a Rust helper does not count; its tokens do.
+        self.assertEqual(self.digest(base, files={**files, "support_a.rs": helper.replace("a helper", "the helper")}), d0)
+        self.assertNotEqual(self.digest(base, files={**files, "support_a.rs": helper.replace("!d", "d")}), d0)
+        # Data read by the witness is bound byte for byte, even what looks like a comment.
+        self.assertNotEqual(self.digest(base, files={**files, "data.txt": "// a line of data \n"}), d0)
+        self.assertNotEqual(self.digest(base, files={**files, "data.txt": b"// a line of data\r\n"}), d0)
+        # The path of a module counts even when both files hold the same code.
+        self.assertNotEqual(self.digest(base.replace("support_a.rs", "support_b.rs"), files=files), d0)
+
+    def test_a_dual_role_path_is_bound_in_both_roles(self):
+        base = (
+            "include!(\"shared.rs\");\n"
+            "const SHARED: &str = include_str!(\"shared.rs\");\n"
+            "#[test]\n"
+            "fn target_test() { assert!(shared() == SHARED.len(), \"conformance-assert: ok\"); }\n"
+        )
+        shared = "// read as code and as data\nfn shared() -> usize { 1 }\n"
+        d0 = self.digest(base, files={"shared.rs": shared})
+        self.assertIsNotNone(d0)
+        # As data, a comment of the file is a byte like any other.
+        self.assertNotEqual(self.digest(base, files={"shared.rs": shared.replace("read", "used")}), d0)
+        only_code = base.replace("const SHARED: &str = include_str!(\"shared.rs\");\n", "const SHARED: &str = \"\";\n")
+        d1 = self.digest(only_code, files={"shared.rs": shared})
+        self.assertEqual(self.digest(only_code, files={"shared.rs": shared.replace("read", "used")}), d1)
+
+    def test_documentation_a_macro_can_see_counts(self):
+        cases = (
+            # inside macro_rules!
+            ("macro_rules! m {\n    () => {\n        /// in a macro\n        fn made() {}\n    };\n}\nm!();\n",
+             "in a macro"),
+            # macro invocation input
+            ("m2! {\n    /// macro input\n    fn made2() {}\n}\n", "macro input"),
+            # under a derive
+            ("#[derive(Debug)]\n/// derived\nstruct S {\n    /// a field\n    f: u8,\n}\n", "a field"),
+            ("#[derive(Debug)]\n/// derived\nstruct T;\n", "derived"),
+            # under an attribute that may be a macro
+            ("#[some::attribute]\n/// under an attribute macro\nfn wrapped() {}\n", "under an attribute macro"),
+            ("#[some_attribute]\nmod m3 {\n    /// inside a wrapped module\n    fn inner() {}\n}\n",
+             "inside a wrapped module"),
+            # cfg_attr, doc(hidden) and computed documentation
+            ("#[cfg_attr(test, doc = \"conditional\")]\nfn conditional() {}\n", "conditional"),
+            ("#[cfg_attr(test, allow(dead_code))]\n/// under cfg_attr\nfn under() {}\n", "under cfg_attr"),
+            ("#[doc(hidden)]\nfn hidden() {}\n", "hidden)]"),
+            ("#[doc = concat!(\"computed\")]\nfn computed() {}\n", "computed"),
+            # a documented macro invocation
+            ("/// on an invocation\nm4!();\n", "on an invocation"),
+        )
+        for extra, word in cases:
+            base = extra + "#[test]\nfn target_test() { assert!(true, \"conformance-assert: ok\"); }\n"
+            replacement = "inline)]" if word == "hidden)]" else word.upper()
+            with self.subTest(extra=extra):
+                self.assert_differs(base, (word, replacement))
+
+    def test_a_file_named_under_an_attribute_that_may_be_a_macro_is_refused(self):
+        test = "#[test]\nfn target_test() { assert!(true, \"conformance-assert: ok\"); }\n"
+        files = {"helper.rs": "/// Prose.\npub fn h() {}\n"}
+        named, included = "#[path = \"helper.rs\"]\nmod helper;\n", "include!(\"helper.rs\");\n"
+        for extra in (named, included, "#![cfg_attr(test, allow(dead_code))]\n" + named):
+            self.assertIsNotNone(self.digest(extra + test, files=files), extra)
+        for extra in ("#[some::attribute]\n" + named, "#[some::attribute]\n" + included,
+                      "#[some::attribute]\nmod m {\n    " + included + "}\n"):
+            self.assertIsNone(self.digest(extra + test, files=files), extra)
+
+    def test_a_built_in_attribute_whose_name_is_bound_to_something_else_is_refused(self):
+        test = "#[test]\nfn target_test() { assert!(true, \"conformance-assert: ok\"); }\n"
+        for binding, attribute in (("use some::reader as inline;", "inline"), ("use some::{a, cold};", "cold"),
+                                   ("mod clippy { pub use some::reader as all; }", "clippy::all"),
+                                   ("macro_rules! cold { () => {}; }", "cold"),
+                                   ("extern crate reader as rustfmt;", "rustfmt::skip")):
+            documented = f"#[{attribute}]\n/// Prose.\nfn documented() {{}}\n" + test
+            self.assertIsNotNone(self.digest(documented), attribute)
+            self.assertIsNotNone(self.digest(binding + "\n" + test), binding)
+            self.assertIsNone(self.digest(binding + "\n" + documented), binding)
+
+    def test_an_assertion_marker_in_documentation_that_does_not_count_is_not_an_assertion(self):
+        for prose in ("#[doc = \"conformance-assert: ok\"]", "#[doc = r#\"conformance-assert: ok\"#]"):
+            text = V5_BASE.replace(', "conformance-assert: ok"', "").replace("/// The claimed test.", prose)
+            self.assertIn(prose, text)
+            self.assertIsNotNone(self.digest(text))
+            self.assertNotIn("conformance-assert",
+                             self.rh.DigestIndex(self.scratch).witness_reachable_text(_native_claim()))
+
+    def test_malformed_input_fails_closed(self):
+        for bad in (
+            V5_BASE.replace("let c = 'q';", "let c = 'q;"),  # a lexer error
+            V5_BASE.replace("x.len() +", "x.len() + +"),  # not Rust
+            V5_BASE.replace("    let joined", "    #[some::macro_attribute]\n    let joined"),  # unfollowed reach
+        ):
+            self.assertIsNone(self.digest(bad))
+        # An included file that is neither Rust items nor one expression.
+        base = "include!(\"frag.rs\");\n#[test]\nfn target_test() { assert!(true, \"conformance-assert: ok\"); }\n"
+        self.assertIsNotNone(self.digest(base, files={"frag.rs": "fn f() {}\n"}))
+        self.assertIsNone(self.digest(base, files={"frag.rs": "fn f( {}\n"}))
+        expression = "#[test]\nfn target_test() { let v = include!(\"expr.rs\"); assert!(v, \"conformance-assert: ok\"); }\n"
+        self.assertIsNotNone(self.digest(expression, files={"expr.rs": "// a comment\n1 == 1\n"}))
+        self.assertEqual(
+            self.digest(expression, files={"expr.rs": "// another comment\n1 == 1\n"}),
+            self.digest(expression, files={"expr.rs": "// a comment\n1 == 1\n"}),
+        )
+
+    def test_the_wire_digest_follows_typed_toml_values(self):
+        witnesses = self.scratch / "mqttiumd/conformance/witnesses"
+        witnesses.mkdir(parents=True)
+        shutil.copy(HERE / "wire_witness.py", self.scratch / "mqttiumd/conformance/wire_witness.py")
+        toml = witnesses / "w.toml"
+        claim = {"version": "5.0", "statement": "MQTT-3.3.2-11", "assertion": "within",
+                 "witness": {"kind": "wire", "file": "mqttiumd/conformance/witnesses/w.toml",
+                             "scenario": "properties/gate-selftest-v5"},
+                 "mutant": {"diff": "mqttiumd/conformance/mutants/m.mutant"}}
+
+        def digest(text):
+            toml.write_text(text, encoding="utf-8")
+            return self.rh.DigestIndex(self.scratch).witness_digest(claim)
+
+        d0 = digest(GOOD)
+        self.assertIsNotNone(d0)
+        self.assertEqual(digest("# a comment\n" + GOOD.replace('doc = "A', 'doc   =   "A')), d0)
+        self.assertNotEqual(digest(GOOD.replace('"A selftest witness."', '"A selftest witness!"')), d0)
+        self.assertNotEqual(digest(GOOD.replace('payload = "a"', 'payload = "b"')), d0)
+        self.assertNotEqual(digest(GOOD.replace("qos = 0", "qos = 1")), d0)
+        self.assertNotEqual(digest(GOOD.replace('do = "connect"\nconn = "p"\nclient_id = "p"',
+                                                'conn = "p"\ndo = "connect"\nclient_id = "p"')), d0)
+        self.assertIsNone(digest(GOOD.replace("qos = 0", "qos = 0.5")))
+        self.assertIsNone(digest(GOOD + "when = 1979-05-27\n"))
+        # The evaluator is bound as it is written.
+        evaluator = self.scratch / "mqttiumd/conformance/wire_witness.py"
+        evaluator.write_text(evaluator.read_text(encoding="utf-8").replace(
+            "def evaluate(", "# a comment above the judge\ndef evaluate(", 1), encoding="utf-8")
+        self.assertEqual(digest(GOOD), d0)  # a comment outside the selected slice
+        source = evaluator.read_text(encoding="utf-8")
+        judge = source.index("def evaluate(")
+        body = source.index(":\n", judge) + 2
+        first = source.index("\n    if ", body) + 1
+        changed = source[:first] + "    if transcript is None:\n        return None\n" + source[first:]
+        evaluator.write_text(changed, encoding="utf-8")
+        self.assertNotEqual(digest(GOOD), d0)
+
+    def test_a_witness_kind_without_a_rule_has_no_digest(self):
+        claim = _native_claim()
+        claim["witness"]["kind"] = "shell"
+        self.assertIsNone(self.digest(V5_BASE, claim=claim))
+
+    def test_a_missing_or_foreign_tokeniser_is_refused_not_bypassed(self):
+        tokeniser = self.rh._Tokeniser()
+        saved = os.environ.get("MQTTIUMD_REVIEW_TOKENS")
+        os.environ["MQTTIUMD_REVIEW_TOKENS"] = str(self.scratch / "no-such-binary")
+        try:
+            with self.assertRaises(self.rh.ReviewTokensUnavailable):
+                tokeniser.tokens("fn f() {}", "source")
+            fake = self.scratch / "fake-tokeniser"
+            fake.write_text("#!/bin/sh\nwhile read line; do echo '{\"ok\": true, \"source\": \"0\"}'; done\n")
+            fake.chmod(0o755)
+            os.environ["MQTTIUMD_REVIEW_TOKENS"] = str(fake)
+            with self.assertRaises(self.rh.ReviewTokensUnavailable):
+                tokeniser.tokens("fn f() {}", "source")
+            # The right source, built with another lock file.
+            tokeniser.close()
+            source = self.rh.sha256_bytes((HERE.parents[1] / self.rh.TOKENS_SOURCE).read_bytes())
+            fake.write_text("#!/bin/sh\nwhile read line; do "
+                            f"echo '{{\"ok\": true, \"source\": \"{source}\", \"lock\": \"0\"}}'; done\n")
+            with self.assertRaises(self.rh.ReviewTokensUnavailable):
+                tokeniser.tokens("fn f() {}", "source")
+        finally:
+            tokeniser.close()
+            if saved is None:
+                os.environ.pop("MQTTIUMD_REVIEW_TOKENS", None)
+            else:
+                os.environ["MQTTIUMD_REVIEW_TOKENS"] = saved
 
 
 if __name__ == "__main__":

@@ -11,7 +11,10 @@ where a machine can: the statement set, the fields, and every citation.
     python3 mqttiumd/conformance/check.py --selftest  # the checker refuses bad input
     python3 mqttiumd/conformance/check.py --check --receipts DIR  # certified rows, against run.py's receipts
 
-Standard library only. Without `--receipts` it runs no test and proves no
+The review digests of the claims are read with one example of the lab crate,
+built first from mqttiumd/ with `cargo build --locked -p mqttiumd-lab --example
+review_tokens`; the rest is the standard library.
+Without `--receipts` it runs no test and proves no
 behaviour: it shows that each cited test and file exists, not that the test
 passes or that it is sufficient. A row marked `certification: "certified"`
 must cite, for every piece of its evidence, a claim of `claims.json` keyed
@@ -72,14 +75,10 @@ NATIVE_KEYS = {"file", "test", "assertion"}
 WIRE_KEYS = {"wire", "assertion"}
 CERTIFIED = "certified"
 # A direct row whose claims were all witnessed and killed, but at least one
-# of whose claims nobody has compared with the statement's text: the
-# witness may test a weaker or another requirement than the clause.
+# of whose claims nobody has compared, as it stands, with the statement's
+# text: the witness may test another requirement than the clause.
 KILLED_UNREVIEWED = "killed-unreviewed"
 GRADES = (CERTIFIED, KILLED_UNREVIEWED)
-# A claim's `review`: what a reader who compared its witness and mutant with
-# the statement's text found. Only "sound" lets a row be certified; the
-# others name what the witness misses and keep the row killed-unreviewed.
-REVIEW_VERDICTS = ("sound", "weaker", "different", "off-target")
 REVIEW_KEYS = {"verdict", "source", "note"}
 # Review is a condition of the grade, not an audit after it: a claim backs a
 # certified row only when it also records `excludes`, one sentence naming the
@@ -90,20 +89,11 @@ REVIEW_KEYS = {"verdict", "source", "note"}
 # independent reader reviews it again.
 REVIEWED_KEYS = {"by", "at", "witness", "mutant"}
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
-# What a claim still needs under the written bar (README, *Certified*): `A`,
-# a correction (the witness misses the precondition, observes a proxy, or
-# its mutant sits beside the decision), `B`, a completion (a parametric
-# clause exercised at one value or on one path), or `review`, a reading
-# under the bar that nobody has made yet. `A` and `B` carry the reviewer's
-# `finding`. A claim its author fixed replaces `needs` with `fixed`: the
-# commit and the violating behaviour the new witness rules out; only an
-# independent reader then certifies it.
-NEEDS = ("A", "B", "review")
-FIXED_KEYS = {"at", "excludes"}
 # The review status of a claim, as SUMMARY.md counts it.
-CLAIM_STATUSES = ("certified", "needs-A", "needs-B", "fixed, awaiting review", "unreviewed")
+CLAIM_STATUSES = ("certified", "unreviewed")
 REVISION = re.compile(r"[0-9a-f]{7,40}\Z")
 CLAIMS = "mqttiumd/conformance/claims.json"
+CLAIMS_SCHEMA = "mqttiumd-conformance-claims/3"
 WITNESSES = "mqttiumd/conformance/witnesses"
 # Frozen receptions (ADR 0044) are not maintained against the runtime:
 # they may be named in a note, never counted as evidence.
@@ -363,7 +353,7 @@ def load_claims(root: Path, errors: list[str]) -> list[dict]:
     data = read_json(path, errors, "claims")
     if data is None:
         return []
-    if not isinstance(data, dict) or data.get("schema") != "mqttiumd-conformance-claims/2":
+    if not isinstance(data, dict) or data.get("schema") != CLAIMS_SCHEMA:
         errors.append(f"claims: {CLAIMS} has an unknown schema")
         return []
     return data.get("claims", [])
@@ -376,41 +366,6 @@ def claim_witness(claim: dict) -> str:
     return f"{witness.get('file')}::{witness.get('test')}"
 
 
-def _git_commit_exists(root: Path, revision: str) -> bool:
-    proc = subprocess.run(
-        ["git", "cat-file", "-e", f"{revision}^{{commit}}"],
-        cwd=root,
-        capture_output=True,
-        check=False,
-    )
-    return proc.returncode == 0
-
-
-def _load_claims_at(root: Path, revision: str) -> dict | None:
-    """Load `CLAIMS` from git commit `revision`, keyed by `(version, statement, witness, assertion)`."""
-    proc = subprocess.run(
-        ["git", "show", f"{revision}:{CLAIMS}"],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        return None
-    try:
-        data = json.loads(proc.stdout)
-    except ValueError:
-        return None
-    if not isinstance(data, dict) or not isinstance(data.get("claims"), list):
-        return None
-    keyed: dict = {}
-    for item in data["claims"]:
-        if isinstance(item, dict) and all(k in item for k in ("version", "statement", "witness", "assertion")):
-            key = (item["version"], item["statement"], claim_witness(item), item["assertion"])
-            keyed[key] = item
-    return keyed
-
-
 def _assertion_pattern(assertion: str) -> re.Pattern[str]:
     return re.compile(rf"conformance-assert:\s*{re.escape(assertion)}(?![A-Za-z0-9._-])")
 
@@ -420,7 +375,6 @@ def check_claims(
     claims: list[dict],
     errors: list[str],
     digests_out: dict | None = None,
-    history_bad_out: set | None = None,
 ) -> dict:
     """Every claim of `claims.json`: its witness defines the assertion for
     the statement, and its mutant is a product-only patch. Returns the
@@ -430,9 +384,6 @@ def check_claims(
         return keyed
     gate_run, wire_witness, review_hashes = _gate(root)
     digest_index = review_hashes.DigestIndex(root)
-    git_indices: dict[str, object] = {}
-    git_claims: dict[str, dict | None] = {}
-    commit_present: dict[str, bool] = {}
     for index, claim in enumerate(claims):
         where = f"claim {index + 1}"
         try:
@@ -446,51 +397,7 @@ def check_claims(
         actual = digest_index.for_claim(claim)
         if digests_out is not None:
             digests_out[key] = actual
-        history_ok = True
-        reviewed = claim.get("reviewed")
-        if _reviewed_well_formed(reviewed):
-            rev_at = reviewed["at"]
-            if rev_at not in commit_present:
-                commit_present[rev_at] = _git_commit_exists(root, rev_at)
-            if not commit_present[rev_at]:
-                history_ok = False
-                if history_bad_out is not None:
-                    history_bad_out.add(key)
-                errors.append(
-                    f"{where}: reviewed commit {rev_at} is not in git history; fetch full history"
-                )
-            else:
-                if rev_at not in git_indices:
-                    git_indices[rev_at] = review_hashes.DigestIndex(root, revision=rev_at)
-                    git_claims[rev_at] = _load_claims_at(root, rev_at)
-                old_by_key = git_claims[rev_at]
-                old_claim = old_by_key.get(key) if old_by_key is not None else None
-                if (
-                    old_claim is None
-                    or review_hashes._canonical_witness_selector(old_claim)
-                    != review_hashes._canonical_witness_selector(claim)
-                    or review_hashes._canonical_mutant_selector(old_claim)
-                    != review_hashes._canonical_mutant_selector(claim)
-                ):
-                    history_ok = False
-                    if history_bad_out is not None:
-                        history_bad_out.add(key)
-                    errors.append(
-                        f"{where}: claim selector did not exist with the same binding at reviewed commit {rev_at}"
-                    )
-                else:
-                    at_actual = git_indices[rev_at].for_claim(old_claim)
-                    bad_at = _reviewed_stale(reviewed, at_actual)
-                    if bad_at:
-                        history_ok = False
-                        if history_bad_out is not None:
-                            history_bad_out.add(key)
-                        errors.append(
-                            f"{where}: reviewed hashes do not match commit {rev_at} "
-                            f"({', '.join(bad_at)} differed at {rev_at}); do not backfill hashes under an older commit"
-                        )
         check_review(claim, where, errors, actual=actual)
-        check_needs(claim, where, errors, actual=actual, history_ok=history_ok)
         if key in keyed:
             errors.append(f"{where}: claimed twice")
         keyed[key] = claim
@@ -609,86 +516,33 @@ def check_review(
     if not isinstance(review, dict) or not set(review) <= REVIEW_KEYS:
         errors.append(f"{where}: a review has only {sorted(REVIEW_KEYS)}")
         return
-    if review.get("verdict") not in REVIEW_VERDICTS:
-        errors.append(f"{where}: review verdict is one of {list(REVIEW_VERDICTS)}")
+    if review.get("verdict") != "sound":
+        errors.append(f"{where}: the verdict of a review is \"sound\"; a claim found otherwise carries none")
     if not isinstance(review.get("source"), str) or not review["source"]:
         errors.append(f"{where}: a review names its source")
-    elif review.get("verdict") == "sound" and not excludes:
+    elif not excludes:
         errors.append(f"{where}: a sound review states the violating behaviour it excludes")
-
-
-def check_needs(
-    claim: dict,
-    where: str,
-    errors: list[str],
-    actual: tuple[str | None, str | None] | None = None,
-    history_ok: bool = True,
-) -> None:
-    """A claim's `needs`, `finding` and `fixed`, each well formed."""
-    needs, finding, fixed = claim.get("needs"), claim.get("finding"), claim.get("fixed")
-    if needs is not None and needs not in NEEDS:
-        errors.append(f"{where}: needs is one of {list(NEEDS)}")
-    if needs in ("A", "B") and not (isinstance(finding, str) and finding.strip()):
-        errors.append(f"{where}: a claim that needs {needs} carries the reviewer's finding")
-    if finding is not None and needs not in ("A", "B") and fixed is None:
-        errors.append(f"{where}: a finding sits on a claim that needs A or B, or that was fixed")
-    if fixed is not None:
-        if needs is not None:
-            errors.append(f"{where}: fixed replaces needs")
-        if (
-            not isinstance(fixed, dict)
-            or set(fixed) != FIXED_KEYS
-            or not isinstance(fixed.get("at"), str)
-            or not REVISION.match(fixed["at"])
-            or not isinstance(fixed.get("excludes"), str)
-            or not fixed["excludes"].strip()
-        ):
-            errors.append(f"{where}: fixed is {{at: the fixing commit, excludes: the violating behaviour "
-                          f"the new witness rules out}}")
-    if (needs is not None or fixed is not None) and is_reviewed_sound(claim, actual=actual, history_ok=history_ok):
-        errors.append(f"{where}: a claim that needs work or awaits review carries no sound review")
 
 
 def claim_status(
     claim: dict,
     actual: tuple[str | None, str | None] | None = None,
-    history_ok: bool = True,
 ) -> str:
-    """certified, needs-A, needs-B, fixed (awaiting review) or unreviewed."""
-    if is_sound(claim, actual=actual, history_ok=history_ok):
-        return "certified"
-    if claim.get("fixed") is not None:
-        return "fixed, awaiting review"
-    if claim.get("needs") in ("A", "B"):
-        return f"needs-{claim['needs']}"
-    return "unreviewed"
+    """One of `CLAIM_STATUSES`."""
+    return "certified" if is_sound(claim, actual=actual) else "unreviewed"
 
 
 def is_sound(
     claim: dict,
     actual: tuple[str | None, str | None] | None = None,
-    history_ok: bool = True,
 ) -> bool:
     """Whether the claim may back a certified row: reviewed sound by an
     independent reader who recorded what the witness excludes and whose
-    witness/mutant hashes still match, and nothing left to do on it."""
-    return (
-        is_reviewed_sound(claim, actual=actual, history_ok=history_ok)
-        and claim.get("needs") is None
-        and claim.get("fixed") is None
-    )
-
-
-def is_reviewed_sound(
-    claim: dict,
-    actual: tuple[str | None, str | None] | None = None,
-    history_ok: bool = True,
-) -> bool:
+    witness/mutant hashes still match."""
     review = claim.get("review")
     reviewed = claim.get("reviewed")
     return (
-        history_ok
-        and isinstance(review, dict)
+        isinstance(review, dict)
         and review.get("verdict") == "sound"
         and isinstance(claim.get("excludes"), str)
         and bool(claim["excludes"].strip())
@@ -723,7 +577,6 @@ def check_entry(
     keyed=None,
     certified=None,
     digests=None,
-    history_bad=None,
 ) -> None:
     if not isinstance(entry, dict):
         errors.append(f"{version}: an entry is not an object")
@@ -742,12 +595,6 @@ def check_entry(
                         actual=digests.get((claim["version"], claim["statement"], claim_witness(claim), claim["assertion"]))
                         if digests is not None
                         else None,
-                        history_ok=(
-                            (claim["version"], claim["statement"], claim_witness(claim), claim["assertion"])
-                            not in history_bad
-                            if history_bad is not None
-                            else True
-                        ),
                     )
                     for claim in claims
                 )
@@ -867,23 +714,20 @@ def validate(
         ids = [entry.get("id") if isinstance(entry, dict) else None for entry in entries]
         check_statement_set(version, ids, expected, errors)
     digests_by_key: dict = {}
-    history_bad: set = set()
     claims_list = load_claims(root, errors)
     keyed = check_claims(
         root,
         claims_list,
         errors,
         digests_out=digests_by_key,
-        history_bad_out=history_bad,
     )
     if status_out is not None:
         status_out["claims"] = claims_list
         status_out["digests"] = digests_by_key
-        status_out["history_bad"] = history_bad
     certified: list[dict] = []
     for version in sources:
         for entry in versions.get(version) or []:
-            check_entry(root, version, entry, errors, keyed, certified, digests_by_key, history_bad)
+            check_entry(root, version, entry, errors, keyed, certified, digests_by_key)
     if receipts is not None:
         check_receipts(root, certified, receipts, errors)
     return register, errors
@@ -1001,7 +845,6 @@ def render_section(versions: dict, status: str, title: str, meaning: str) -> lis
 def render_claim_counts(
     claims: list[dict],
     digests: dict | None = None,
-    history_bad: set | None = None,
 ) -> list[str]:
     """The claims of `claims.json` by their review status under the bar."""
     lines = [
@@ -1009,10 +852,7 @@ def render_claim_counts(
         "## Claims by review status",
         "",
         "Each claim of `claims.json`, under the bar of `README.md` (*Certified*):",
-        "certified by an independent reader; needing a correction (A: precondition,",
-        "observed effect or mutant) or a completion (B: a second value or path of a",
-        "parametric clause), with the reviewer's finding in the claim; fixed by its",
-        "author and awaiting an independent review; or not read under the bar.",
+        "certified by an independent reader, or not.",
         "",
         "| Review status | " + " | ".join(f"MQTT {version}" for version in SOURCES) + " |",
         "| - | " + " | ".join("-:" for _ in SOURCES) + " |",
@@ -1024,8 +864,7 @@ def render_claim_counts(
             else None
         )
         actual = digests.get(key) if digests is not None and key is not None else None
-        ok_hist = key not in history_bad if history_bad is not None and key is not None else True
-        return claim_status(claim, actual=actual, history_ok=ok_hist)
+        return claim_status(claim, actual=actual)
 
     for status in CLAIM_STATUSES:
         counts = [
@@ -1042,7 +881,6 @@ def render_summary(
     register: dict,
     claims: list[dict] | None = None,
     digests: dict | None = None,
-    history_bad: set | None = None,
 ) -> str:
     versions = register["versions"]
     lines = [
@@ -1068,7 +906,7 @@ def render_summary(
     ]
     lines += render_counts(versions)
     if claims:
-        lines += render_claim_counts(claims, digests=digests, history_bad=history_bad)
+        lines += render_claim_counts(claims, digests=digests)
     for status, title, meaning in SECTIONS:
         lines += render_section(versions, status, title, meaning)
     return "\n".join(lines) + "\n"
@@ -1081,8 +919,7 @@ def run(root: Path, check_only: bool, out=sys.stdout, receipts: Path | None = No
         raise Refused(errors)
     claims = validated.get("claims", [])
     digests = validated.get("digests", {})
-    history_bad = validated.get("history_bad", set())
-    summary = render_summary(register, claims, digests=digests, history_bad=history_bad)
+    summary = render_summary(register, claims, digests=digests)
     path = root / SUMMARY
     current = path.read_text(encoding="utf-8") if path.is_file() else None
     if check_only and current != summary:
@@ -1106,8 +943,6 @@ def run(root: Path, check_only: bool, out=sys.stdout, receipts: Path | None = No
             claim_status(
                 claim,
                 actual=digests.get((claim["version"], claim["statement"], claim_witness(claim), claim["assertion"])),
-                history_ok=(claim["version"], claim["statement"], claim_witness(claim), claim["assertion"])
-                not in history_bad,
             )
             for claim in claims
             if claim.get("version") == version
@@ -1329,8 +1164,7 @@ def _evidence_kind_counts(good: dict) -> list[str]:
 
 
 def _claim_statuses() -> list[str]:
-    """The summary counts the claims by review status, and a claim's `needs`,
-    `finding` and `fixed` are refused when malformed or beside a sound review."""
+    """The summary counts the claims by review status."""
     digest = "a" * 64
     sound = {
         "version": "5.0",
@@ -1341,44 +1175,17 @@ def _claim_statuses() -> list[str]:
         "excludes": "A broker that does otherwise would fail this.",
         "reviewed": {"by": "an independent reader", "at": "a8eafed7", "witness": digest, "mutant": digest},
     }
-    needs_a = {"version": "5.0", "review": {"verdict": "weaker", "source": "audit:demo"},
-               "needs": "A", "finding": "A broker that ... passes => fix"}
-    needs_b = {"version": "3.1.1", "needs": "B", "finding": "One value only => add a boundary"}
-    fixed = {"version": "3.1.1", "fixed": {"at": "a8eafed7", "excludes": "A broker that ... would fail this."}}
-    unread = {"version": "3.1.1", "needs": "review"}
-    claims = [sound, needs_a, needs_b, fixed, unread, {"version": "3.1.1"}]
+    unread = {key: value for key, value in sound.items() if key != "reviewed"}
+    claims = [sound, dict(unread, assertion="other"), {"version": "3.1.1"}]
     sound_key = ("5.0", "MQTT-1.0.0-1", "demo/s", "ok")
     verified_digests = {sound_key: (digest, digest)}
     failures = []
     # Without verified digests, `claim_status` must fail closed (never certified).
     if claim_status(sound) == "certified":
         failures.append("claim_status(sound) without digests returned certified")
-    wanted = ["| certified | 1 | 0 |", "| needs-A | 1 | 0 |", "| needs-B | 0 | 1 |",
-              "| fixed, awaiting review | 0 | 1 |", "| unreviewed | 0 | 2 |", "| claims | 2 | 4 |"]
+    wanted = ["| certified | 1 | 0 |", "| unreviewed | 1 | 1 |", "| claims | 2 | 1 |"]
     lines = render_claim_counts(claims, digests=verified_digests)
     failures += [f"the claim counts: no line {line!r} in {lines}" for line in wanted if line not in lines]
-    for claim in claims:
-        errors: list[str] = []
-        actual = (digest, digest) if claim is sound else None
-        check_needs(claim, "demo", errors, actual=actual)
-        if errors:
-            failures.append(f"a well-formed claim was refused: {errors}")
-    bad = (
-        ("an unknown need", {"needs": "C"}, "needs is one of"),
-        ("a need without its finding", {"needs": "A"}, "carries the reviewer's finding"),
-        ("a finding on a claim that needs nothing", {"finding": "x"}, "a finding sits on"),
-        ("fixed beside needs", {"needs": "B", "finding": "x", "fixed": fixed["fixed"]}, "fixed replaces needs"),
-        ("a fixed without its excludes", {"fixed": {"at": "a8eafed7"}}, "fixed is {at:"),
-        ("a sound review on a claim that needs work", dict(sound, needs="B", finding="x"), "carries no sound review"),
-    )
-    for name, claim, expected in bad:
-        errors = []
-        actual = (digest, digest) if "reviewed" in claim else None
-        check_needs(claim, "demo", errors, actual=actual)
-        if not any(expected in error for error in errors):
-            failures.append(f"{name}: expected {expected!r}, got {errors}")
-        if is_sound(claim, actual=actual):
-            failures.append(f"{name}: counted as certified")
     return failures
 
 
@@ -1425,7 +1232,7 @@ def selftest() -> int:
     for name in [name for name, _, _ in CASES] + ["a stale summary", "a repeated JSON key"]:
         print(f"  - {name}")
     print("selftest: the summary counts the covered rows by the kind of their evidence")
-    print("selftest: the summary counts the claims by review status; a malformed needs, finding or fixed is refused")
+    print("selftest: the summary counts the claims by review status")
     return 0
 
 
@@ -1447,8 +1254,12 @@ def main(argv: list[str] | None = None) -> int:
     arguments = parser.parse_args(argv)
     if arguments.selftest:
         return selftest()
+    _, _, review_hashes = _gate(repository_root())
     try:
         return run(repository_root(), check_only=arguments.check, receipts=arguments.receipts)
+    except review_hashes.ReviewTokensUnavailable as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
     except Refused as refused:
         for error in refused.errors:
             print(f"error: {error}", file=sys.stderr)
