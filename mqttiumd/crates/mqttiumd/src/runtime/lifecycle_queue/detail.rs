@@ -5,9 +5,10 @@
 //! stamp, operations parked out of the classes while their session has a
 //! blocking close and promoted when the count of blocking closes reaches
 //! zero on any departure, connection identity, a room of a few
-//! operations instead of a yes or no, and the receipts free for an open: an
-//! open that finds none waits, and the operations that do not open, which
-//! have receipts of their own behind them, go on.
+//! operations instead of a yes or no, and the receipts: one kept for opens,
+//! and those the rest of the traffic takes or gives back, the last of which
+//! no open takes. An operation that finds none waits, and those that open,
+//! or those that do not, go on past it.
 //!
 //! Every state reachable from the empty one within the depth is explored
 //! breadth first; the cycle search then looks for a reachable cycle, every
@@ -24,8 +25,11 @@ const LIMITS: Limits = Limits {
     open_reserve: 1,
 };
 
-/// The most receipts free for an open.
+/// The most receipts free beside the one kept for opens.
 const RECEIPTS: u8 = 3;
+
+/// Of these, the last ones, that no open takes.
+const LAST: u8 = 1;
 
 /// The rules of parking under exploration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +43,8 @@ enum Rules {
     /// Nothing is parked and nothing re-keyed: a blocked operation stays
     /// visible in its class.
     VisibleBlocked,
+    /// No receipt is kept for opens.
+    NoOpenPart,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -118,7 +124,10 @@ struct D {
     route: bool,
     retry: bool,
     room: u8,
-    /// Receipts free for an open; every live operation holds one.
+    /// Receipts kept for opens, whatever the rest of the traffic takes.
+    part: u8,
+    /// Receipts free beside them; every live operation holds one of these,
+    /// or of the part.
     receipts: u8,
     turn: Turn,
     /// The next set formed is executed up to this many members less one.
@@ -161,7 +170,7 @@ struct Violation {
 }
 
 impl D {
-    fn new() -> Self {
+    fn new(rules: Rules) -> Self {
         D {
             closes: Vec::new(),
             opens: Vec::new(),
@@ -172,11 +181,20 @@ impl D {
             route: false,
             retry: false,
             room: 3,
+            part: u8::from(rules != Rules::NoOpenPart),
             receipts: RECEIPTS,
             turn: Turn::default(),
             cut: 0,
             hit: false,
         }
+    }
+    /// The part of the opens that none of them holds.
+    fn held(&self) -> u8 {
+        let live = self.live.iter().filter(|o| o.opens()).count();
+        self.part - self.part.min(live as u8)
+    }
+    fn open_receipts(&self) -> u8 {
+        self.held() + self.receipts.saturating_sub(LAST)
     }
     fn interactive(&self) -> Vec<Op> {
         let mut v: Vec<Op> = self.closes.iter().chain(&self.opens).copied().collect();
@@ -298,15 +316,19 @@ impl std::fmt::Display for D {
 
 // ---- The oracle.
 
-/// An open that finds no receipt: the owner refuses it, and what lets it
-/// go is a receipt, not an operation admitted or answered before it.
+/// An operation that finds no receipt: the owner refuses it, and what lets
+/// it go is a receipt, not an operation admitted or answered before it.
 fn lacks_receipt(d: &D, op: &Op) -> bool {
-    op.opens() && d.receipts == 0
+    if op.opens() {
+        d.open_receipts() == 0
+    } else {
+        d.receipts == 0
+    }
 }
 
 /// `Owner::lifecycle_admits` (no fenced end in this model) with the
 /// persistence room, `taken` operations already stepped in this set, and
-/// the receipts of an open.
+/// the receipts.
 fn owner_admits(d: &D, op: &Op, taken: usize) -> bool {
     if usize::from(d.room) <= taken || lacks_receipt(d, op) {
         return false;
@@ -481,6 +503,14 @@ fn check_admit(d: &D, op: &Op, taken: usize, first: bool) -> Result<(), Violatio
 }
 
 fn check_idle(d: &D, decision: &Planned) -> Result<(), Violation> {
+    if d.live.is_empty()
+        && let Some(o) = d.opens.iter().find(|o| lacks_receipt(d, o))
+    {
+        return Err(Violation {
+            property: "no hold for ever: the rest of the traffic alone keeps an open out",
+            detail: format!("{o:?}"),
+        });
+    }
     // Work conservation, with its exemptions written down.
     let closed = !d.live.is_empty() && other_waits(d);
     if closed || (d.live.is_empty() && d.retry) {
@@ -571,6 +601,9 @@ fn admit(d: &mut D, op: &Op) -> Result<(), Violation> {
     } else if let Some(p) = found(&d.bg) {
         d.bg.remove(p);
     }
+    if !op.opens() || d.held() == 0 {
+        d.receipts = d.receipts.saturating_sub(1);
+    }
     d.live.push(Op {
         stamp: 0,
         seq: 0,
@@ -580,7 +613,6 @@ fn admit(d: &mut D, op: &Op) -> Result<(), Violation> {
         watched: false,
         ..*op
     });
-    d.receipts = d.receipts.saturating_sub(1);
     if was_empty {
         d.turn = d.turn.on_first(class);
     }
@@ -612,9 +644,9 @@ fn settle(mut d: D) -> Result<D, Violation> {
             will_read_startable: false,
             route_retry_ready: d.retry,
             persist_room: d.room > 0,
-            control_receipts: true,
             room: usize::from(d.room),
-            open_receipts: usize::from(d.receipts),
+            control_receipts: usize::from(d.receipts),
+            open_receipts: usize::from(d.open_receipts()),
             fresh_room: 3,
         };
         let planned = plan(&ie, &be, &ue, d.turn, &live, &ext, LIMITS);
@@ -772,7 +804,9 @@ fn apply(mut d: D, ev: Ev, rules: Rules) -> D {
             for k in (0..d.live.len()).rev() {
                 if mask & (1 << k) != 0 {
                     let f = d.live.remove(k);
-                    d.receipts = (d.receipts + 1).min(RECEIPTS);
+                    if !f.opens() || d.held() == 0 {
+                        d.receipts = (d.receipts + 1).min(RECEIPTS);
+                    }
                     if f.kind == K::Close {
                         d.promote(f.session());
                     }
@@ -921,8 +955,8 @@ const MAX_STATES: usize = 3_000_000;
 /// Breadth first from the empty state.
 fn explore(cfg: &Cfg) -> (Report, Vec<(D, usize, Option<Ev>)>) {
     let start = Instant::now();
-    let mut nodes: Vec<(D, usize, Option<Ev>)> = vec![(D::new(), usize::MAX, None)];
-    let mut index: HashMap<D, usize> = HashMap::from([(D::new(), 0)]);
+    let mut nodes: Vec<(D, usize, Option<Ev>)> = vec![(D::new(cfg.rules), usize::MAX, None)];
+    let mut index: HashMap<D, usize> = HashMap::from([(D::new(cfg.rules), 0)]);
     let mut report = Report {
         states: 0,
         transitions: 0,
@@ -1181,9 +1215,10 @@ fn run(rules: Rules, clients: u8, depth: usize, cycles: bool) -> (Option<String>
     (found, cycle)
 }
 
-/// The set-forming rules with unsettled closes, re-keying, parking, connections, a room
-/// of 0 to 3 and 0 to 3 receipts free for an open: every sequence from the empty state up to the depth, and the
-/// cycle search over what it reaches.
+/// The set-forming rules with unsettled closes, re-keying, parking,
+/// connections, a room of 0 to 3, one receipt kept for opens and 0 to 3
+/// others free: every sequence from the empty state up to the depth, and
+/// the cycle search over what it reaches.
 #[test]
 fn the_set_forming_function_with_closes_parking_and_room() {
     // Three clients to depth 4; two clients deeper, and the cycle search
@@ -1214,4 +1249,13 @@ fn finds_a_blocked_operation_left_visible() {
         found.contains("causal order") || found.contains("no hold for ever"),
         "{found}"
     );
+}
+
+/// Without a part of their own, an open waits for ever while the rest of
+/// the traffic takes every receipt.
+#[test]
+fn finds_an_open_kept_out_without_its_part() {
+    let (found, _) = run(Rules::NoOpenPart, 1, 4, false);
+    let found = found.expect("found");
+    assert!(found.contains("keeps an open out"), "{found}");
 }

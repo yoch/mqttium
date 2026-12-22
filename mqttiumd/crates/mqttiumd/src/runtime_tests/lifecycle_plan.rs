@@ -215,10 +215,10 @@ fn room_below_the_set_size_admits_what_fits() {
     });
 }
 
-/// The receipts in use reach what the owner keeps from session opens
-/// (`RECEIPT_DATA_WINDOW`), by QoS 1 publications whose collection the test
-/// holds back: ends still find a receipt, opens find none. Two connections:
-/// one to end, and the publisher.
+/// QoS 1 publications, then clients that come and go, take every receipt
+/// that a session open may take, while the test holds the collections back:
+/// ends still find a receipt, opens find none. Two connections: one to end,
+/// and the publisher.
 fn no_receipt_for_an_open(
     runtime: &mut Runtime<'_>,
 ) -> (ConnectionGeneration, TcpStream, TcpStream) {
@@ -231,7 +231,11 @@ fn no_receipt_for_an_open(
     let (publisher, client) = connected(runtime, b"receipts");
     let deadline = Instant::now() + PATIENCE;
     let mut id = 0;
-    while used(runtime) < mqttiumd_contract::receipts::RECEIPT_DATA_WINDOW {
+    // The two opens are of the part kept for them.
+    let published = mqttiumd_contract::receipts::RECEIPT_DATA_WINDOW
+        - mqttiumd_contract::receipts::RECEIPT_OPEN_PART
+        + 2;
+    while used(runtime) < published {
         let before = used(runtime);
         id += 1;
         runtime.packet(publisher, 0x32, publish_body(id)).unwrap();
@@ -244,6 +248,14 @@ fn no_receipt_for_an_open(
         }
     }
     until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
+    while runtime.owner.lifecycle_room().open_receipts > 0 {
+        let sessions = runtime.owner.session_status().bindings;
+        let (passing, _client) = connected(runtime, b"passing");
+        runtime.close(passing, "test_lost").unwrap();
+        until(runtime, |r| {
+            r.owner.session_status().bindings == sessions && r.lifecycle_inflight.is_empty()
+        });
+    }
     (leaving, left, client)
 }
 

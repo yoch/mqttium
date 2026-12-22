@@ -959,11 +959,7 @@ impl LifecycleQueue {
         let live: Vec<Sim> = owner.lifecycle_profiles().map(Sim::from).collect();
         let fenced: Vec<Option<SessionId>> = owner.fenced_end_sessions().collect();
         let empty = live.is_empty();
-        if !ext.persist_room
-            || !ext.control_receipts
-            || ext.room == 0
-            || fenced.len() >= limits.places
-        {
+        if ext.full() || fenced.len() >= limits.places {
             return Decided::new(Decision::Hold, walked, reads);
         }
         if empty && ((ext.will_connect_waits && ext.will_read_startable) || ext.route_retry_ready) {
@@ -978,10 +974,11 @@ impl LifecycleQueue {
             let mut cursor_i = None;
             let mut cursor_b = None;
             loop {
+                let closes = ext.receipt(false, 0);
                 let next = if other_bg {
-                    self.next_background(cursor_b)
+                    closes.then(|| self.next_background(cursor_b)).flatten()
                 } else {
-                    self.next_interactive(cursor_i, true, ext.open_receipts > 0)
+                    self.next_interactive(cursor_i, closes, ext.receipt(true, 0))
                 };
                 let Some((place, w)) = next else { break };
                 Self::walk(&mut walked);
@@ -1016,16 +1013,17 @@ impl LifecycleQueue {
             std::slice::from_ref(&bg_leads)
         };
         'set: while out.len() < cap {
-            let ends_full = sim.iter().filter(|f| !f.opens).count() >= end_places;
+            let ends = sim.iter().filter(|f| !f.opens).count() < end_places
+                && ext.receipt(false, out.len());
             for &bg in classes {
-                if bg && ends_full {
+                if bg && !ends {
                     continue;
                 }
                 loop {
                     let next = if bg {
                         self.next_background(cursor_b)
                     } else {
-                        self.next_interactive(cursor_i, !ends_full, out.len() < ext.open_receipts)
+                        self.next_interactive(cursor_i, ends, ext.receipt(true, out.len()))
                     };
                     let Some((place, w)) = next else { break };
                     Self::walk(&mut walked);
@@ -1137,10 +1135,11 @@ impl LifecycleQueue {
         }
         let live: Vec<Sim> = owner.lifecycle_profiles().map(Sim::from).collect();
         let fenced: Vec<Option<SessionId>> = owner.fenced_end_sessions().collect();
+        let room = owner.lifecycle_room();
+        let (ends, opens) = (room.control_receipts > 0, room.open_receipts > 0);
         if self.turn.cohort_bg {
-            let opens = owner.lifecycle_room().open_receipts > 0;
             let mut cursor = None;
-            while let Some((place, w)) = self.next_interactive(cursor, true, opens) {
+            while let Some((place, w)) = self.next_interactive(cursor, ends, opens) {
                 if self.eligible(place, w, &live, &fenced) {
                     return true;
                 }
@@ -1151,7 +1150,8 @@ impl LifecycleQueue {
             }
             false
         } else {
-            self.expiries
+            ends && self
+                .expiries
                 .iter()
                 .any(|(due, w)| self.eligible(Place::Expiry(*due), w, &live, &fenced))
         }

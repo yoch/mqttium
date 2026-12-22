@@ -46,8 +46,8 @@ use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::pubsub::{MAX_SUBSCRIPTIONS, SubscriptionOptions};
 use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, MAX_COLLECTION_ROWS, MAX_RECEIPT_ORIGINS,
-    RECEIPT_CONTROL_RESERVE, RECEIPT_DATA_WINDOW, RECEIPT_WINDOW, ReceiptClass, ReceiptClosure,
-    ReceiptCollection, ReceiptCollectionRefusal, ReceiptCollectionReply, ReceiptOrigin,
+    RECEIPT_CONTROL_RESERVE, RECEIPT_WINDOW, ReceiptClass, ReceiptClosure, ReceiptCollection,
+    ReceiptCollectionRefusal, ReceiptCollectionReply, ReceiptOrigin,
 };
 use mqttiumd_contract::retained::{MAX_RETAINED_BYTES, MAX_RETAINED_TOPICS, RetainMask};
 use mqttiumd_contract::scoped_map::ScopedKey;
@@ -1307,16 +1307,12 @@ impl VolatileStore {
                 .sequence()
                 .get()
                 .checked_sub(closure.through.get());
-            let window = if class == Some(ReceiptClass::Business) {
-                RECEIPT_DATA_WINDOW
-            } else {
-                RECEIPT_WINDOW
-            };
+            let window = class.map_or(RECEIPT_WINDOW, ReceiptClass::window);
             if span.is_none_or(|span| span > window as u64) {
                 return false;
             }
         }
-        class != Some(ReceiptClass::Business)
+        !class.is_some_and(ReceiptClass::starts_work)
             || self.receipt_frontiers.is_empty()
             || self.accounts.receipt_slots.get()
                 < self

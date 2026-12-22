@@ -1,8 +1,8 @@
 //! Bounded producer confirmations. Business objects do not retain receipts.
 use super::*;
 use crate::contract::receipts::{
-    MAX_COLLECTION_ROWS, RECEIPT_COLLECTION_TRIGGER, RECEIPT_DATA_WINDOW, RECEIPT_WINDOW,
-    ReceiptClass, ReceiptClosure, ReceiptCollection, ReceiptCollectionReply, ReceiptOrigin,
+    MAX_COLLECTION_ROWS, RECEIPT_COLLECTION_TRIGGER, RECEIPT_WINDOW, ReceiptClass, ReceiptClosure,
+    ReceiptCollection, ReceiptCollectionReply, ReceiptOrigin,
 };
 use alloc::collections::VecDeque;
 
@@ -13,6 +13,8 @@ const MUTANT_CONFIRM_UNKNOWN: bool = false;
 pub(super) struct Entry {
     boundary: ReceiptClosure,
     consumed: bool,
+    /// Whether a session open took it.
+    open: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -30,6 +32,8 @@ pub(super) struct State {
     acknowledged: ReceiptClosure,
     entries: VecDeque<Entry>,
     unconsumed: usize,
+    /// The entries that session opens took.
+    opens: usize,
     pending: Option<Flight>,
     sweep: bool,
 }
@@ -52,6 +56,7 @@ impl State {
             acknowledged: ReceiptClosure::empty(origin),
             entries,
             unconsumed: 0,
+            opens: 0,
             pending: None,
             sweep: false,
         })
@@ -72,11 +77,7 @@ impl State {
         if !self.registered {
             return 0;
         }
-        let bound = match class {
-            ReceiptClass::Business => RECEIPT_DATA_WINDOW,
-            ReceiptClass::Control => RECEIPT_WINDOW,
-        };
-        bound.saturating_sub(self.entries.len())
+        class.free(self.entries.len(), self.opens)
     }
 
     fn check(&self, class: ReceiptClass) -> Result<(), Stop> {
@@ -100,7 +101,7 @@ impl State {
             closure = entry.boundary;
             consumed += 1;
         }
-        let pressured = self.entries.len() >= RECEIPT_DATA_WINDOW;
+        let pressured = self.free(ReceiptClass::Business) == 0;
         if self.registered
             && !self.sweep
             && consumed < RECEIPT_COLLECTION_TRIGGER
@@ -122,6 +123,7 @@ impl State {
             if !entry.consumed {
                 self.unconsumed += 1;
             }
+            self.opens += usize::from(entry.open);
             self.entries.push_back(entry);
         }
         Ok(())
@@ -178,6 +180,7 @@ impl State {
                     if !front.consumed {
                         self.unconsumed = self.unconsumed.saturating_sub(1);
                     }
+                    self.opens -= usize::from(front.open);
                     let _ = self.entries.pop_front();
                 }
                 self.acknowledged = closure;
@@ -427,7 +430,8 @@ impl Owner {
         recipe: &Recipe,
         draft: &mut Draft,
     ) -> Result<(), Stop> {
-        self.receipts.check(ReceiptClass::of(recipe))?;
+        let class = ReceiptClass::of(recipe);
+        self.receipts.check(class)?;
         if self.receipts.enabled {
             let operation = recipe.operation();
             draft.receipt_issued = Some(Entry {
@@ -448,6 +452,7 @@ impl Owner {
                     ),
                 },
                 consumed: false,
+                open: class == ReceiptClass::Open,
             });
         }
         Ok(())
@@ -468,6 +473,7 @@ mod test_support {
                         ..first
                     },
                     consumed: true,
+                    open: false,
                 });
             }
         }
@@ -492,6 +498,7 @@ mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::contract::receipts::{RECEIPT_DATA_WINDOW, RECEIPT_OPEN_PART};
 
     fn state() -> State {
         let mut state = State::new(ReceiptOrigin {
@@ -514,7 +521,56 @@ mod tests {
                 ..state.acknowledged
             },
             consumed,
+            open: false,
         }
+    }
+
+    /// Issues commands of `class` until the window refuses one, each
+    /// already consumed; how many it took.
+    fn fill(state: &mut State, next: &mut u64, class: ReceiptClass) -> usize {
+        let before = state.entries.len();
+        while state.check(class).is_ok() {
+            *next += 1;
+            let open = class == ReceiptClass::Open;
+            let entry = Entry {
+                open,
+                ..entry(state, *next, true)
+            };
+            state.apply_issued(Some(entry)).unwrap();
+        }
+        state.entries.len() - before
+    }
+
+    fn collect(state: &mut State) {
+        let closure = state.next_collection().expect("a collection").closure;
+        state
+            .apply(Change::Confirm {
+                closure,
+                more: false,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_session_open_finds_its_part_whatever_the_rest_takes() {
+        let (mut state, mut next) = (state(), 0);
+        let part = RECEIPT_OPEN_PART;
+        let business = fill(&mut state, &mut next, ReceiptClass::Business);
+        assert_eq!(business, RECEIPT_DATA_WINDOW - part);
+        let control = fill(&mut state, &mut next, ReceiptClass::Control);
+        assert_eq!(control, RECEIPT_WINDOW - RECEIPT_DATA_WINDOW);
+        assert_eq!(fill(&mut state, &mut next, ReceiptClass::Open), part);
+        assert_eq!(state.entries.len(), RECEIPT_WINDOW);
+        // Continuations take back at once whatever a collection returns:
+        // the part comes back with the opens that hold it, and stays.
+        for _ in 0..RECEIPT_WINDOW / usize::from(MAX_COLLECTION_ROWS) {
+            assert_eq!(state.free(ReceiptClass::Open), 0);
+            collect(&mut state);
+            fill(&mut state, &mut next, ReceiptClass::Control);
+        }
+        assert_eq!(state.free(ReceiptClass::Control), 0);
+        assert_eq!(state.free(ReceiptClass::Open), part);
+        assert_eq!(fill(&mut state, &mut next, ReceiptClass::Open), part);
     }
 
     #[test]
@@ -562,7 +618,7 @@ mod tests {
     #[test]
     fn business_cannot_spend_the_continuation_window() {
         let mut state = state();
-        for sequence in 1..=RECEIPT_DATA_WINDOW as u64 {
+        for sequence in 1..=(RECEIPT_DATA_WINDOW - RECEIPT_OPEN_PART) as u64 {
             state
                 .apply_issued(Some(entry(&state, sequence, false)))
                 .unwrap();
@@ -602,7 +658,7 @@ mod tests {
     #[test]
     fn pressure_can_close_a_short_known_prefix_without_crossing_its_next_hole() {
         let mut state = state();
-        for sequence in 1..=RECEIPT_DATA_WINDOW as u64 {
+        for sequence in 1..=(RECEIPT_DATA_WINDOW - RECEIPT_OPEN_PART) as u64 {
             state
                 .apply_issued(Some(entry(&state, sequence, sequence == 1)))
                 .unwrap();

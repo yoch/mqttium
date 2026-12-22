@@ -872,7 +872,7 @@ mod tests {
                 expiry: SessionExpiry::Never,
             },
         });
-        assert_eq!(ReceiptClass::of(&open), ReceiptClass::Business);
+        assert_eq!(ReceiptClass::of(&open), ReceiptClass::Open);
         assert_eq!(RECEIPT_WINDOW - RECEIPT_DATA_WINDOW, 128 + 128 + 256);
     }
 

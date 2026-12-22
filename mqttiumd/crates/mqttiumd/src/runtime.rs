@@ -4068,17 +4068,14 @@ impl Runtime<'_> {
             will_read_startable: self.owner.will_discovery_startable(),
             route_retry_ready: self.deferred_retries.min(self.deferred_inputs.len()) > 0,
             persist_room: persist > 0,
-            control_receipts: room.control_receipts > 0,
-            // Neither count beyond a whole set changes a decision: it
-            // must not change the signature either.
+            // No count beyond a whole set changes a decision: it must not
+            // change the signature either.
             room: if room.control_pending {
                 0
             } else {
-                persist
-                    .min(room.control_receipts)
-                    .min(outbox_ops)
-                    .min(LIFECYCLE_LIMITS.places)
+                persist.min(outbox_ops).min(LIFECYCLE_LIMITS.places)
             },
+            control_receipts: room.control_receipts.min(LIFECYCLE_LIMITS.places),
             open_receipts: room.open_receipts.min(LIFECYCLE_LIMITS.places),
             fresh_room: room.fresh_sessions,
         }

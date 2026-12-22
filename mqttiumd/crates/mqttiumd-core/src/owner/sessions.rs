@@ -136,8 +136,8 @@ pub struct LifecycleRoom {
     pub persist: usize,
     /// Receipts free for the lifecycle operations that do not open.
     pub control_receipts: usize,
-    /// Receipts free for the opens: fewer, the last of the window being
-    /// kept from them.
+    /// Receipts free for the opens, which have a part of their own and
+    /// none of the last of the window.
     pub open_receipts: usize,
     /// Sessions that can still be created.
     pub fresh_sessions: usize,
