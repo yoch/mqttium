@@ -89,6 +89,7 @@ fn resumed() -> Owner {
         resolution_delay: LogicalDuration::new(10_000),
         retained_operations: bound(16),
         remembered_connections: bound(8),
+        filter_key: FilterKey::new([7; 16]),
     };
     let mut owner = Owner::new(config, outbox).expect("large enough");
     let mut facts = alloc::vec![

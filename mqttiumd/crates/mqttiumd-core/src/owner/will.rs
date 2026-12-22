@@ -780,6 +780,7 @@ mod tests {
                 resolution_delay: LogicalDuration::new(1),
                 retained_operations: nz(32),
                 remembered_connections: nz(4),
+                filter_key: FilterKey::new([7; 16]),
             },
             outbox,
         )

@@ -380,6 +380,7 @@ fn with_runtime_at(
             resolution_delay: LogicalDuration::new(10000),
             retained_operations: nz(128),
             remembered_connections: nz(8),
+            filter_key: FilterKey::new([7; 16]),
         },
         outbox,
     )
@@ -11712,6 +11713,7 @@ fn direct_runtime<'a>(
             resolution_delay: LogicalDuration::new(10000),
             retained_operations: nz(128),
             remembered_connections: nz(8),
+            filter_key: FilterKey::new([7; 16]),
         },
         outbox,
     )

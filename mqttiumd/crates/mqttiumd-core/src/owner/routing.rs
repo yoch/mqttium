@@ -206,18 +206,8 @@ impl TrieNode {
     }
 }
 
-/// Deterministic 64-bit FNV-1a hash for exact-topic bucket lookup.
-/// Buckets always verify full byte equality so collisions are handled exactly
-/// with deterministic ordering (FlashMQ/Redis-inspired fast exact routing).
-fn topic_hash64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
+/// The routes of the exact filters of one hash. The filter is compared in
+/// full: one that shares the hash of another has its own routes.
 #[derive(Debug)]
 enum ExactBucket {
     Single(SharedBytes, Vec<usize>),
@@ -321,9 +311,12 @@ impl ReadRights {
 
 /// Deterministic hash-indexed exact-map + wildcard trie pointing at indices in
 /// `Owner::routes`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct RouteIndex {
+    /// Under the hash of their filter by `key`; only looked up, never
+    /// walked, so that nothing depends on the key.
     exact: FlatMap<u64, ExactBucket>,
+    key: FilterKey,
     wildcard: TrieNode,
     wildcard_count: usize,
     /// Where each route of the table stands among the routes of its filter:
@@ -344,6 +337,19 @@ fn has_wildcard(filter: &[u8]) -> bool {
 }
 
 impl RouteIndex {
+    pub(super) fn new(key: FilterKey) -> Self {
+        Self {
+            exact: FlatMap::new(),
+            key,
+            wildcard: TrieNode::default(),
+            wildcard_count: 0,
+            places: Vec::new(),
+            access: Access::default(),
+            uncovered: 0,
+            payload_limit: None,
+        }
+    }
+
     pub(super) fn uncovered(&self) -> usize {
         self.uncovered
     }
@@ -363,7 +369,7 @@ impl RouteIndex {
             return self.wildcard.bucket(bytes);
         }
         self.exact
-            .get_or_insert_with(topic_hash64(bytes), || {
+            .get_or_insert_with(self.key.hash(bytes), || {
                 ExactBucket::Single(filter.clone(), Vec::with_capacity(1))
             })
             .bucket(filter)
@@ -412,7 +418,7 @@ impl RouteIndex {
             self.wildcard.prune(&mut filter.split(|&b| b == b'/'));
             return;
         }
-        let hash = topic_hash64(filter);
+        let hash = self.key.hash(filter);
         if self.exact.get_mut(&hash).is_some_and(ExactBucket::prune) {
             self.exact.remove(&hash);
         }
@@ -615,7 +621,7 @@ impl RouteIndex {
 
         if let Some(exact_indices) = self
             .exact
-            .get(&topic_hash64(topic))
+            .get(&self.key.hash(topic))
             .and_then(|bucket| bucket.get(topic))
         {
             apply_bucket(exact_indices);
@@ -1085,6 +1091,12 @@ impl Owner {
 mod tests {
     use super::*;
 
+    impl Default for RouteIndex {
+        fn default() -> Self {
+            Self::new(FilterKey::new([7; 16]))
+        }
+    }
+
     impl RouteIndex {
         /// Indexes the whole table `routes`.
         pub(in crate::owner) fn rebuild(&mut self, routes: &[Route]) {
@@ -1097,7 +1109,7 @@ mod tests {
         pub(in crate::owner) fn empty(&self) -> Self {
             Self {
                 access: Access::new(self.access.0.clone()),
-                ..Self::default()
+                ..Self::new(self.key)
             }
         }
 
@@ -1184,6 +1196,70 @@ mod tests {
         );
         entry.bucket(&two).clear();
         assert!(entry.prune());
+    }
+
+    /// The FNV-1a hash of `bytes`, which anyone can compute.
+    fn public_hash(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+    }
+
+    fn numbered(prefix: &str, n: u32) -> SharedBytes {
+        use core::fmt::Write;
+        let mut name = alloc::string::String::new();
+        write!(name, "{prefix}{n}").expect("written");
+        bytes(name.as_bytes())
+    }
+
+    /// The routes of 512 filters picked to land, under `hash`, in the first
+    /// place of a table of 1,024, hence of a smaller one too.
+    fn picked(hash: impl Fn(&[u8]) -> u64) -> Vec<Route> {
+        use crate::contract::flat_map::FlatKey;
+        (0..)
+            .map(|n| numbered("p/", n))
+            .filter(|filter| hash(filter.as_slice()).flat_hash().is_multiple_of(1_024))
+            .take(512)
+            .map(|filter| route(filter.as_slice(), 1, Qos::AtMostOnce, false))
+            .collect()
+    }
+
+    /// With 32, 128 and 512 of `routes` indexed under `key`: the mean of the
+    /// places visited for a topic without a route.
+    fn visited(key: FilterKey, routes: &[Route]) -> [usize; 3] {
+        let topics: Vec<SharedBytes> = (0..1_000).map(|n| numbered("sensor/", n)).collect();
+        [32, 128, 512].map(|filters| {
+            let mut index = RouteIndex::new(key);
+            index.rebuild(&routes[..filters]);
+            let all: usize = topics
+                .iter()
+                .map(|topic| index.exact.visited(&index.key.hash(topic.as_slice())))
+                .sum();
+            all / topics.len()
+        })
+    }
+
+    /// A client that knows a hash picks filters it sends to one place of
+    /// the table. The topics of the others then cost no more than among as
+    /// many ordinary filters, however many it subscribes.
+    #[test]
+    fn a_lookup_visits_no_more_places_for_the_filters_a_client_picks() {
+        let visited = visited(FilterKey::new([7; 16]), &picked(public_hash));
+        assert!(visited.iter().all(|&mean| mean < 4), "{visited:?}");
+    }
+
+    /// Only the key of the run says where a filter lands: filters picked
+    /// for one key are ordinary filters under another.
+    #[test]
+    fn filters_picked_for_one_key_are_ordinary_under_another() {
+        let known = FilterKey::new([1; 16]);
+        let routes = picked(|filter| known.hash(filter));
+        let grown = visited(known, &routes);
+        assert!(grown[0] > 4 && grown[2] > 100, "{grown:?}");
+        for other in [2, 3] {
+            let visited = visited(FilterKey::new([other; 16]), &routes);
+            assert!(visited.iter().all(|&mean| mean < 4), "{visited:?}");
+        }
     }
 
     /// The routes a filter had take no room once they are gone.
@@ -1498,6 +1574,7 @@ mod tests {
                 resolution_delay: LogicalDuration::new(10000),
                 retained_operations: bound(128),
                 remembered_connections: bound(8),
+                filter_key: FilterKey::new([7; 16]),
             },
             outbox,
         )

@@ -2425,6 +2425,7 @@ mod tests {
                 resolution_delay: LogicalDuration::new(1),
                 retained_operations: bound(16),
                 remembered_connections: bound(4),
+                filter_key: FilterKey::new([7; 16]),
             },
             outbox,
         )
@@ -2453,6 +2454,7 @@ mod tests {
             resolution_delay: LogicalDuration::new(DELAY),
             retained_operations: bound(16),
             remembered_connections: bound(4),
+            filter_key: FilterKey::new([7; 16]),
         };
         let mut owner = Owner::new(config, outbox).unwrap();
         owner.set_open_resolution_delay(LogicalDuration::new(OPEN_DELAY));
@@ -2967,6 +2969,7 @@ mod tests {
                 resolution_delay: LogicalDuration::new(1),
                 retained_operations: bound(16),
                 remembered_connections: bound(4),
+                filter_key: FilterKey::new([7; 16]),
             },
             fresh_outbox(32),
         )
@@ -3974,6 +3977,7 @@ mod tests {
                 resolution_delay: LogicalDuration::new(1),
                 retained_operations: bound(16),
                 remembered_connections: bound(8),
+                filter_key: FilterKey::new([7; 16]),
             },
             outbox,
         )
@@ -4213,6 +4217,7 @@ mod tests {
                 resolution_delay: LogicalDuration::new(1),
                 retained_operations: bound(16),
                 remembered_connections: bound(8),
+                filter_key: FilterKey::new([7; 16]),
             },
             outbox,
         )

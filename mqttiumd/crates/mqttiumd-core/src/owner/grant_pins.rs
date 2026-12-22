@@ -135,6 +135,7 @@ fn product(routes: u32) -> Owner {
         resolution_delay: LogicalDuration::new(10_000),
         retained_operations: bound(128),
         remembered_connections: bound(8),
+        filter_key: FilterKey::new([7; 16]),
     };
     let mut owner = Owner::new(config, outbox).expect("large enough");
     owner.enable_session_lifecycle();

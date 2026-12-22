@@ -207,6 +207,7 @@ fn recovering(max_exchanges: u32, max_deliveries: u32) -> (Owner, Vec<RecoveredF
         resolution_delay: LogicalDuration::new(1),
         retained_operations: nonzero(max_exchanges.max(16) * 2),
         remembered_connections: nonzero(4),
+        filter_key: FilterKey::new([7; 16]),
     };
     let owner = Owner::new(config, outbox).unwrap();
     let facts = alloc::vec![
@@ -6112,6 +6113,7 @@ fn multi_target_inline_claim_full_partial_rollback_and_retire() {
         resolution_delay: LogicalDuration::new(1),
         retained_operations: nonzero(16),
         remembered_connections: nonzero(8),
+        filter_key: FilterKey::new([7; 16]),
     };
     let mut owner = Owner::new(config, outbox).unwrap();
     owner.enable_inline_claims();

@@ -41,6 +41,7 @@ use mqttiumd_contract::outcome::{
 };
 use mqttiumd_contract::packet::OutboundFrame;
 use mqttiumd_contract::step::{StepOutcome, TurnGrant};
+use mqttiumd_core::filter_hash::FilterKey;
 use mqttiumd_core::owner::{Owner, OwnerConfig};
 
 use super::collector::{Cause, Collector, Origin};
@@ -110,6 +111,7 @@ pub fn owner_config(
         resolution_delay: LogicalDuration::new(resolution_delay),
         retained_operations: bound(16, "retained operation")?,
         remembered_connections: bound(16, "remembered connection")?,
+        filter_key: FilterKey::new([7; 16]),
     })
 }
 

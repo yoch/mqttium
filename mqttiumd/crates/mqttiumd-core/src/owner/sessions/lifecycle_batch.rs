@@ -94,6 +94,7 @@ fn world(sessions: u32) -> Owner {
             resolution_delay: LogicalDuration::new(DELAY),
             retained_operations: bound(64),
             remembered_connections: bound(32),
+            filter_key: FilterKey::new([7; 16]),
         },
         outbox,
     )

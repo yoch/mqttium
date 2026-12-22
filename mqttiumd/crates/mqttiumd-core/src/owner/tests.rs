@@ -285,6 +285,7 @@ fn config() -> OwnerConfig {
         resolution_delay: LogicalDuration::new(5),
         retained_operations: bound(4),
         remembered_connections: bound(4),
+        filter_key: FilterKey::new([7; 16]),
     }
 }
 

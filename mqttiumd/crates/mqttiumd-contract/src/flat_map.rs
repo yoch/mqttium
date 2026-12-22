@@ -349,6 +349,22 @@ impl<K: FlatKey, V> FlatMap<K, V> {
         }
     }
 
+    /// The places a lookup of `key` visits, the last one included: its own,
+    /// or the empty one that shows it is absent. None in a table that never
+    /// held anything.
+    #[must_use]
+    pub fn visited(&self, key: &K) -> usize {
+        let Some(mask) = self.slots.len().checked_sub(1) else {
+            return 0;
+        };
+        let home = (key.flat_hash() as usize) & mask;
+        let mut visited = 1;
+        while matches!(&self.slots[(home + visited - 1) & mask], Some((k, _)) if k != key) {
+            visited += 1;
+        }
+        visited
+    }
+
     #[inline]
     #[must_use]
     pub fn contains_key(&self, key: &K) -> bool {

@@ -54,6 +54,7 @@ use crate::contract::packet::{
 };
 use crate::contract::step::{CoreFault, Exhaustion, Progress, StepOutcome, TurnGrant};
 use crate::credits::{Credits, ReleaseOutcome};
+use crate::filter_hash::FilterKey;
 use crate::leases::{LeaseRefused, LeaseTable};
 
 use crate::contract::message_expiry::{
@@ -163,6 +164,9 @@ pub struct OwnerConfig {
     /// absorbed and cannot resume a session. A connection closed before
     /// them is no longer known as closed.
     pub remembered_connections: NonZeroU32,
+    /// What places the topic filters in the route index: drawn for each run
+    /// of a broker, so that no client knows it.
+    pub filter_key: FilterKey,
 }
 
 /// Why an owner was not constructed.
@@ -1350,6 +1354,7 @@ impl Draft {
 /// # use mqttiumd_core::contract::outcome::{
 /// #     EpochOpened, EpochOpening, OpeningOutcome, OpeningReply,
 /// # };
+/// # use mqttiumd_core::filter_hash::FilterKey;
 /// # use mqttiumd_core::owner::{Owner, OwnerConfig};
 /// # let one = NonZeroU32::new(1).unwrap();
 /// # let incarnation = StoreIncarnation::new(1);
@@ -1370,6 +1375,7 @@ impl Draft {
 /// #     resolution_delay: LogicalDuration::new(5),
 /// #     retained_operations: one,
 /// #     remembered_connections: one,
+/// #     filter_key: FilterKey::new([1; 16]),
 /// # };
 /// let mut authority = OwnerAuthority::from_grant(grant, one).unwrap();
 /// let slots = NonZeroUsize::new(8).unwrap();
@@ -1392,6 +1398,7 @@ impl Draft {
 /// # use mqttiumd_core::contract::outcome::{
 /// #     EpochOpened, EpochOpening, OpeningOutcome, OpeningReply,
 /// # };
+/// # use mqttiumd_core::filter_hash::FilterKey;
 /// # use mqttiumd_core::owner::{Owner, OwnerConfig};
 /// # let one = NonZeroU32::new(1).unwrap();
 /// # let incarnation = StoreIncarnation::new(1);
@@ -1412,6 +1419,7 @@ impl Draft {
 /// #     resolution_delay: LogicalDuration::new(5),
 /// #     retained_operations: one,
 /// #     remembered_connections: one,
+/// #     filter_key: FilterKey::new([1; 16]),
 /// # };
 /// let mut authority = OwnerAuthority::from_grant(grant, one).unwrap();
 /// let slots = NonZeroUsize::new(8).unwrap();
@@ -1728,7 +1736,7 @@ impl Owner {
             limits: None,
             route_revision: None,
             routes,
-            route_index: routing::RouteIndex::default(),
+            route_index: routing::RouteIndex::new(config.filter_key),
             route_by_key: BTreeMap::new(),
             sessions,
             session_by_id: FlatMap::new(),
