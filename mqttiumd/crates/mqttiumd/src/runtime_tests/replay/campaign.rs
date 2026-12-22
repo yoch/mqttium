@@ -1663,7 +1663,7 @@ impl World {
             .chain(
                 self.runtime
                     .as_ref()
-                    .and_then(|runtime| runtime.timers.values().min().copied()),
+                    .and_then(|runtime| runtime.timers.earliest()),
             )
             .filter(|at| *at > now)
             .min()
@@ -3339,7 +3339,7 @@ impl Generator {
         let first = world
             .runtime
             .as_ref()
-            .and_then(|runtime| runtime.timers.values().min().copied())
+            .and_then(|runtime| runtime.timers.earliest())
             .into_iter()
             .chain(
                 world
@@ -3489,8 +3489,8 @@ impl Generator {
             // actor runs in between, as when the machine stalls.
             if self.faults.time
                 && let Some(runtime) = world.runtime.as_ref()
-                && let Some(due) = runtime.timers.values().min()
-                && *due > crate::mono::now()
+                && let Some(due) = runtime.timers.earliest()
+                && due > crate::mono::now()
             {
                 let ms = due
                     .saturating_duration_since(crate::mono::now())

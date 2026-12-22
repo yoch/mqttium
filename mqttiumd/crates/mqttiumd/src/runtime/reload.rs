@@ -993,8 +993,7 @@ impl Runtime<'_> {
         if !self.reload_touches(generation) {
             return Some(connect);
         }
-        self.session_requests
-            .retain(|pending| pending.connection != generation);
+        self.session_requests.remove_of(generation);
         self.will_connects.remove(&generation);
         self.will_pending_connects.remove(&generation);
         if let Some(peer) = self.peers.get_mut(&generation) {

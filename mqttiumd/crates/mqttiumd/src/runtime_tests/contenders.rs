@@ -263,6 +263,9 @@ fn the_will_barriers_cost_one_lookup_per_pending_connect() {
         assert!(runtime.will_barrier_blocked, "the lane was not full");
         lane.release(runtime);
         runtime.will_connects.clear();
-        runtime.session_requests.retain(|_| false);
+        for index in 0..PENDING {
+            let connection = ConnectionGeneration::new(10_000 + index as u64);
+            runtime.session_requests.remove_of(connection);
+        }
     });
 }

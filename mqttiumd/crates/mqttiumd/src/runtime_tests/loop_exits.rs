@@ -126,7 +126,7 @@ fn deadline_input(token: DeadlineToken) -> Input {
 /// deadline into `Runtime::timers`: a source of the wait's bound like any
 /// other.
 fn arm(runtime: &mut Runtime<'_>, token: u64, at: Instant) {
-    runtime.timers.insert(DeadlineToken::new(token), at);
+    runtime.timers.rearm(DeadlineToken::new(token), at);
 }
 
 /// `pass_runnable`, progress: a productive pass that left input queued at
@@ -572,7 +572,6 @@ fn a_due_maintenance_deadline_without_control_room_is_queued_once_room_returns()
             if let Some(token) = runtime
                 .timers
                 .keys()
-                .copied()
                 .find(|token| runtime.owner.lifecycle_deadline_is_live(*token))
             {
                 break token;

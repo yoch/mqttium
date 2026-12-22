@@ -13,13 +13,13 @@ use std::time::Instant;
 
 /// A delivery shard worker built by hand, driven by the test: nothing runs
 /// its loop. The ends of its lanes are kept so that none reads as closed.
-struct Harness {
-    incarnation: StoreIncarnation,
-    epoch: RunEpoch,
-    worker: DeliveryShardWorker,
-    commands: Signalled<CoordToShard>,
-    events: std::path::PathBuf,
-    _lanes: (
+pub(super) struct Harness {
+    pub(super) incarnation: StoreIncarnation,
+    pub(super) epoch: RunEpoch,
+    pub(super) worker: DeliveryShardWorker,
+    pub(super) commands: Signalled<CoordToShard>,
+    pub(super) events: std::path::PathBuf,
+    pub(super) _lanes: (
         crate::wake::LaneReceiver<Request>,
         crate::wake::LaneSender<Response>,
         crate::wake::LaneReceiver<ControlRequest>,
@@ -27,7 +27,7 @@ struct Harness {
     ),
 }
 
-fn harness(name: &str) -> Harness {
+pub(super) fn harness(name: &str) -> Harness {
     harness_with(name, PayloadBytes::new(4096))
 }
 
@@ -201,6 +201,8 @@ fn submitted_ack_precedes_detach_even_when_the_writer_withholds_credit() {
         ),
         StepOutcome::Applied { .. }
     ));
+    // The worker forgets the binding with the acknowledgement it steps.
+    worker.outgoing_bindings.remove(&(key, pi));
     let is_finish = |effect: &OwnedEffect| matches!(effect.effect(), Effect::Persist {command} if matches!(command.recipe.get(), Recipe::FinishDelivery(f) if f.delivery == claim.delivery));
     assert!(worker.owner.outbox().pending().any(is_finish));
 
@@ -923,7 +925,6 @@ fn a_pubrel_binding_is_checked_and_bounded_as_the_coordinator_does() {
             work_reads: &mut worker.work_reads,
             planned_reads: &mut worker.planned_reads,
             timers: &mut worker.timers,
-            next_timer_due: &mut worker.next_timer_due,
             inputs: &mut worker.inputs,
             terminal_inputs: &mut worker.terminal_inputs,
             terminal_by_conn: &mut worker.terminal_by_conn,
@@ -1049,7 +1050,6 @@ fn a_stale_pubrel_fails_before_the_shards_full_binding_table() {
         work_reads: &mut worker.work_reads,
         planned_reads: &mut worker.planned_reads,
         timers: &mut worker.timers,
-        next_timer_due: &mut worker.next_timer_due,
         inputs: &mut worker.inputs,
         terminal_inputs: &mut worker.terminal_inputs,
         terminal_by_conn: &mut worker.terminal_by_conn,
@@ -1642,6 +1642,7 @@ fn shard_write_report_for_another_connection_is_frame_connection_mismatch() {
                 packet_kind: "PUBREL",
                 packet_id: 3,
                 was_retained: false,
+                before: FrameLink::NONE,
             },
         );
         let written = if complete {
@@ -1767,6 +1768,7 @@ fn shard_write_report_is_checked_before_it_changes_anything() {
                 packet_kind: "PUBREL",
                 packet_id: 3,
                 was_retained: true,
+                before: FrameLink::NONE,
             },
         );
         let before = std::fs::read_to_string(&events).unwrap();

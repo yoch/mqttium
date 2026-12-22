@@ -186,7 +186,7 @@ fn a_committed_will_whose_next_read_finds_the_control_lane_full_leaves_it_owed()
         );
         clock.advance(resolution);
         let now = clock.now();
-        let due = runtime.timers.iter().filter(|(_, at)| **at <= now).count();
+        let due = runtime.timers.iter().filter(|(_, at)| *at <= now).count();
         assert!(due >= CONTROL_QUEUE, "{due} deadlines fill the lane");
         assert!(runtime.control_inputs.is_empty());
         runtime.apply_control_response(committed).unwrap();
