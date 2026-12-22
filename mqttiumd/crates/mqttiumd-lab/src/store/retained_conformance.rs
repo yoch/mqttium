@@ -1067,6 +1067,19 @@ pub mod expiry {
             payload: command.payload,
         }
     }
+    /// The admission of a retained value on `topic`, with no target, that
+    /// expires `seconds` after `at(0)`.
+    pub fn retained_value<S: DurableStore>(
+        w: &World<S>,
+        seq: u64,
+        topic: &[u8],
+        seconds: u32,
+    ) -> Command {
+        expiring(
+            admitted(w, seq, topic, b"value", Qos::AtLeastOnce, &[]),
+            lifetime(seconds),
+        )
+    }
     fn timed(command: Command, observed: MessageTime) -> Command {
         let mut canonical = Vec::new();
         command

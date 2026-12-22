@@ -3246,8 +3246,7 @@ impl mqttiumd_contract::access::AccessCheck for ReadsNothing {
 
 /// A page of a policy purge refused at the cap while the image is written
 /// is a deferral: nothing was written, and the same page removes the same
-/// copies, each once, when the image is written. A page whose frame was
-/// written and reported failed is no deferral. The store opened again
+/// copies, each once, when the image is written. The store opened again
 /// holds none of the copies.
 #[test]
 fn a_policy_purge_page_refused_at_the_cap_is_deferred_then_removes_its_copies_once() {
@@ -3280,15 +3279,6 @@ fn a_policy_purge_page_refused_at_the_cap_is_deferred_then_removes_its_copies_on
     }
     open.send(()).unwrap();
     await_image(&store);
-    // The next frame is written, and its sync reported failed.
-    script.lock().unwrap().fail = vec![StorePoint::FrameSynced];
-    assert_eq!(
-        page(&mut store, None).map(|page| page.removed.len()),
-        Err(ReadError::Io),
-        "a write whose outcome is not known is taken for a deferral"
-    );
-    assert!(script.lock().unwrap().fail.is_empty(), "the frame was met");
-    assert_eq!(store.snapshot().unwrap(), queued);
     let (mut after, mut removed) = (None, 0);
     loop {
         match page(&mut store, after) {
@@ -3314,6 +3304,85 @@ fn a_policy_purge_page_refused_at_the_cap_is_deferred_then_removes_its_copies_on
     let reopened = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
         .expect("reopens");
     assert_eq!(reopened.snapshot().unwrap(), purged, "the state reopened");
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A page of a policy purge or of an expiry sweep, or a clock checkpoint,
+/// whose frame could not be appended is a deferral when the frame was cut
+/// off the log again: nothing of it is left, and the same request is served
+/// later. When the cut failed too, the frame may still be in the file: that
+/// is no deferral.
+#[test]
+fn maintenance_whose_frame_was_cut_off_again_is_deferred() {
+    use mqttiumd_lab::store::retained_conformance::expiry::{at, retained_value};
+    use mqttiumd_store_api::{PurgeScope, ReadError, SessionClockReading};
+    let script = Arc::new(Mutex::new(Script::default()));
+    let Run {
+        dir,
+        path,
+        mut world,
+        ..
+    } = Run::new("append-refused", &script);
+    world.store.set_checkpoint_bytes(1 << 20);
+    let checkpoint = |store: &mut LogStore, seconds| {
+        let expected = store.snapshot()?.session_clock;
+        let reading = SessionClockReading {
+            domain: at(seconds).domain,
+            tick: at(seconds).tick,
+        };
+        store.checkpoint_session_clock(expected, reading).map(drop)
+    };
+    checkpoint(&mut world.store, 0).unwrap();
+    let queued = world.admission(1, 1, b"queued", &[world.b]);
+    assert!(world.store.apply(&queued).committed_now());
+    let value = retained_value(&world, 2, b"expires", 1);
+    assert!(world.store.apply(&value).committed_now());
+    let mut store = world.store;
+    store.begin_policy_purge();
+    type Ask<'a> = &'a dyn Fn(&mut LogStore) -> Result<(), ReadError>;
+    let asks: [(&str, Ask<'_>); 3] = [
+        ("the clock", &|store| checkpoint(store, 1)),
+        ("the sweep", &|store| {
+            store.expire_messages(at(1), None, 4).map(drop)
+        }),
+        ("the purge", &|store| {
+            store
+                .purge_unreadable(&ReadsNothing, &PurgeScope::All, None, 8)
+                .map(drop)
+        }),
+    ];
+    let (mut cut_off, mut left) = (Vec::new(), Vec::new());
+    for (what, ask) in asks {
+        let before = store.snapshot().unwrap();
+        for (fail, answers) in [
+            (vec![StorePoint::FrameSynced], &mut cut_off),
+            (
+                vec![StorePoint::FrameSynced, StorePoint::FrameCut],
+                &mut left,
+            ),
+        ] {
+            let cut = fail.len() == 1;
+            script.lock().unwrap().fail = fail;
+            answers.push((what, ask(&mut store)));
+            assert!(script.lock().unwrap().fail.is_empty(), "{what}");
+            assert_eq!(store.snapshot().unwrap(), before, "{what}");
+            let length = std::fs::metadata(suffixed(&path, ".mlog")).unwrap().len();
+            assert_eq!(length == store.wal_len(), cut, "{what}");
+        }
+        assert_eq!(ask(&mut store), Ok(()), "{what}");
+        assert_ne!(store.snapshot().unwrap(), before, "{what}");
+    }
+    let all = |error| asks.map(|(what, _)| (what, Err(error)));
+    assert_eq!(left, all(ReadError::Io));
+    assert_eq!(cut_off, all(ReadError::Unavailable));
+    let served = store.snapshot().unwrap();
+    assert!(served.retained.is_empty() && served.obligations.is_empty());
+    drop(store);
+    settle();
+    let reopened = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
+        .expect("reopens");
+    assert_eq!(reopened.snapshot().unwrap(), served, "the state reopened");
     drop(reopened);
     let _ = std::fs::remove_dir_all(&dir);
 }
