@@ -1066,8 +1066,19 @@ pub struct ObligationRecord {
     pub qos: Qos,
     pub cause: DeliveryCause,
     pub phase: ObligationPhase,
-    /// Its place among those of its target (`WorkCursor::order_rev`).
+    /// The revision of its commit (`WorkCursor::order_rev`).
     pub order_rev: Revision,
+}
+
+impl ObligationRecord {
+    /// The place of `delivery`, whose record it is, in the work of its target.
+    #[must_use]
+    pub const fn place(&self, delivery: DeliveryId) -> WorkCursor {
+        WorkCursor {
+            order_rev: self.order_rev,
+            delivery,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

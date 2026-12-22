@@ -304,8 +304,7 @@ pub(super) fn erase(
                                             o.publication,o.idx,o.target_revision,o.qos,o.cause,o.phase,c.packet_id,c.claim,c.target,c.target_revision \
                                             FROM obligations o \
                                             LEFT JOIN outbound c ON c.publication=o.publication \
-                                            AND c.idx=o.idx WHERE o.target=?1 \
-                                            ORDER BY o.publication,o.idx")?;
+                                            AND c.idx=o.idx WHERE o.target=?1")?;
         let mut rows = stmt.query([key.as_slice()])?;
         while let Some(row) = rows.next()? {
             meter.charge(256)?;

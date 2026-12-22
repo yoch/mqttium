@@ -435,6 +435,11 @@ fn recovery_reads_bounded_pages_of_durable_facts() {
 }
 
 #[test]
+fn a_session_is_served_in_the_order_of_the_commits() {
+    conformance::a_session_is_served_in_the_order_of_the_commits(&sqlite);
+}
+
+#[test]
 fn a_new_first_page_ends_the_read_before_it() {
     conformance::a_new_first_page_ends_the_read_before_it(&sqlite);
 }

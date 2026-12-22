@@ -38,7 +38,7 @@ use mqttiumd_contract::outcome::{
 };
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::pubsub::{
-    DeliveryClaim, NO_ORDER_REV, SubscriptionOptions, WORK_PAGE_LIMIT, WorkCursor, WorkItem,
+    DeliveryClaim, SubscriptionOptions, WORK_PAGE_LIMIT, WorkCursor, WorkItem,
 };
 use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, MAX_COLLECTION_ROWS, MAX_RECEIPT_ORIGINS,
@@ -806,6 +806,12 @@ fn subscriptions(state: &DurableState, session: SessionId) -> (usize, usize) {
     (targets().count(), own.count())
 }
 
+/// The revision of the state once the staged command is committed: the place of
+/// what it stores in the order of the commits.
+pub(super) const fn commit_revision(state: &DurableState) -> Revision {
+    Revision::new(state.revision.saturating_add(1))
+}
+
 impl Staging for DurableState {
     fn established(&self, operation: OperationId) -> Established {
         if operation.incarnation() != self.ledger.incarnation() {
@@ -1053,7 +1059,7 @@ impl Staging for DurableState {
                 qos: target.effective_qos,
                 cause: target.cause,
                 phase: ObligationPhase::Pending,
-                order_rev: NO_ORDER_REV,
+                order_rev: commit_revision(self),
             };
             if self
                 .obligations
@@ -2872,10 +2878,14 @@ impl DurableStore for MemoryStore {
         let mut items =
             BoundedVec::with_capacity(limit).map_err(|_| ReadError::AllocationFailed)?;
         let mut more = false;
-        for (delivery, record) in &state.obligations {
-            if after.is_some_and(|after| *delivery <= after.delivery) || record.target != session {
-                continue;
-            }
+        let mut rows: Vec<_> = state
+            .obligations
+            .iter()
+            .map(|(delivery, record)| (record.place(*delivery), delivery, record))
+            .filter(|(place, _, record)| record.target == session && Some(*place) > after)
+            .collect();
+        rows.sort_by_key(|(place, ..)| *place);
+        for (_, delivery, record) in rows {
             if items.len() == limit {
                 more = true;
                 break;

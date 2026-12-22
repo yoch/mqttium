@@ -161,20 +161,21 @@ pub(super) fn purge(
     })
 }
 
-/// One grouped read: per target, its durable QoS 1/2 obligations and the
-/// payload bytes they hold. A stored session has at most one entry.
+/// The payload length is an 8-byte big-endian BLOB, which SQL cannot sum. The
+/// rows come in the order of the table, which is that of the publications and
+/// of most payloads: in the order of the targets each would be read far from
+/// the one before.
+pub(super) const QUEUED: &str = "SELECT o.target,y.length FROM obligations o \
+     JOIN publications p ON p.id=o.publication \
+     JOIN payloads y ON y.id=p.payload WHERE o.qos>0 LIMIT ?1";
+
+/// Per target, in order, its durable QoS 1/2 obligations and the payload bytes
+/// they hold, from one read of the table. A stored session has at most one
+/// entry.
 pub(super) fn queued_counts(conn: &Connection) -> Result<Vec<QueuedCount>, Fault> {
     let deliveries = InventoryRows::FORMAT.obligations;
-    let mut out = Vec::new();
-    // The payload length is an 8-byte big-endian BLOB, which SQL cannot
-    // sum: one scan ordered by target (index `obligations_by_target`) is
-    // grouped here instead.
-    let mut statement = conn.prepare_cached(
-        "SELECT o.target,y.length FROM obligations o \
-         JOIN publications p ON p.id=o.publication \
-         JOIN payloads y ON y.id=p.payload \
-         WHERE o.qos>0 ORDER BY o.target LIMIT ?1",
-    )?;
+    let mut counts = BTreeMap::new();
+    let mut statement = conn.prepare_cached(QUEUED)?;
     let mut rows = statement.query([past(deliveries)])?;
     let mut seen = 0usize;
     while let Some(row) = rows.next()? {
@@ -185,25 +186,13 @@ pub(super) fn queued_counts(conn: &Connection) -> Result<Vec<QueuedCount>, Fault
         let target =
             SessionId::from_be_slice(reader::borrow_blob(row, 0, 8)?).map_err(|_| Corrupt)?;
         let length = blob_u64(reader::borrow_blob(row, 1, 8)?)?;
-        match out.last_mut() {
-            Some(QueuedCount {
-                target: last,
-                messages,
-                payload_bytes,
-            }) if *last == target => {
-                *messages += 1;
-                *payload_bytes = payload_bytes.checked_add(length).ok_or(Corrupt)?;
-            }
-            _ => {
-                out.try_reserve(1)
-                    .map_err(|_| ReadError::AllocationFailed)?;
-                out.push(QueuedCount {
-                    target,
-                    messages: 1,
-                    payload_bytes: length,
-                });
-            }
-        }
+        let count = counts.entry(target).or_insert(QueuedCount {
+            target,
+            messages: 0,
+            payload_bytes: 0,
+        });
+        count.messages += 1;
+        count.payload_bytes = count.payload_bytes.checked_add(length).ok_or(Corrupt)?;
     }
-    Ok(out)
+    Ok(counts.into_values().collect())
 }

@@ -265,7 +265,7 @@ pub(super) fn install(
         topic.to_vec(),
         RetainedRecord {
             publication,
-            stored_rev: NO_ORDER_REV,
+            stored_rev: commit_revision(state),
             producer_client_id: client,
             producer_owner: owner,
         },
@@ -365,6 +365,7 @@ pub(super) fn subscribe(
         ..Accounts::default()
     })?;
     let first = command.first_publication;
+    let order_rev = commit_revision(state);
     for (index, (version, granted)) in plans.into_iter().enumerate() {
         let failed = RejectReason::PreconditionFailed;
         let publication = PublicationId::new(
@@ -409,7 +410,7 @@ pub(super) fn subscribe(
                     qos,
                     cause: DeliveryCause::RetainedReplay,
                     phase: ObligationPhase::Pending,
-                    order_rev: NO_ORDER_REV,
+                    order_rev,
                 },
             )
             .is_some()

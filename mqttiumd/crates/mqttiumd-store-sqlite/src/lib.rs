@@ -97,7 +97,7 @@ use mqttiumd_contract::outcome::{
     CommitFacts, Knowledge, OpeningOutcome, RejectReason, StoreOutcome, StoreViolation,
 };
 use mqttiumd_contract::packet::{Qos, SharedBytes};
-use mqttiumd_contract::pubsub::{NO_ORDER_REV, WorkCursor};
+use mqttiumd_contract::pubsub::WorkCursor;
 use mqttiumd_contract::will::WillIntent;
 use mqttiumd_store_api::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, Durability, DurableState,
@@ -105,9 +105,9 @@ use mqttiumd_store_api::{
     MESSAGE_BYTES, MessageExpirySweep, ObligationPhase, ObligationRecord, OpenReceipts,
     OperationRecord, OutboundRecord, OverLimit, PayloadRecord, PayloadSize, PublicationRecord,
     RECIPIENT_BYTES, ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused,
-    Resolved, RetainedRecord, RouteTarget, RunLimits, STORED_PAYLOAD_BYTES, STORED_TARGETS,
-    STORED_TOPIC_BYTES, SessionClockAnchor, SessionClockReading, SessionRecord, SessionState,
-    Settled, UnknownCause, WorkPage, exceeds, publication_bytes, will_content,
+    ReplayStreamRecord, Resolved, RetainedRecord, RouteTarget, RunLimits, STORED_PAYLOAD_BYTES,
+    STORED_TARGETS, STORED_TOPIC_BYTES, SessionClockAnchor, SessionClockReading, SessionRecord,
+    SessionState, Settled, UnknownCause, WorkPage, exceeds, publication_bytes, will_content,
 };
 
 use mqttiumd_contract::receipts::{
@@ -537,6 +537,9 @@ pub enum OpenError {
     /// read (a v2 log written before its footers were keyed): refused from
     /// its header, whose version this is, before anything is replayed or cut.
     UnsupportedLogFormat(u16),
+    /// The data set has retained replays under way, which a store in memory
+    /// does not finish yet: refused before anything is written.
+    UnsupportedReplays,
     /// A bounded semantic read refused the file without exposing its value.
     Read(ReadError),
     /// `PRAGMA quick_check` found the file damaged; its first lines.
@@ -721,6 +724,15 @@ struct Meta {
     routes_staged: i64,
 }
 
+impl Meta {
+    /// The revision of the state once the command under way is committed: the
+    /// place of what it stores in the order of the commits. At the end of the
+    /// counter no commit follows.
+    const fn commit_revision(&self) -> Revision {
+        Revision::new(self.revision.saturating_add(1))
+    }
+}
+
 type Guard<T> = Result<T, Abort<RejectReason>>;
 
 /// Builds one recovered fact from a row; an inner error is a fact that
@@ -834,7 +846,7 @@ const INVENTORY: [Section; SECTIONS] = [
     Section {
         columns: "o.publication,o.idx,o.target,o.target_revision,c.packet_id,c.claim,c.target,\
                   c.target_revision,o.qos,s.revision,s.state,p.expiry_domain,p.expiry_tick,\
-                  p.expiry_interval,c.started,o.phase,o.cause",
+                  p.expiry_interval,c.started,o.phase,o.cause,o.order_rev",
         from: "obligations o LEFT JOIN publications p ON p.id=o.publication \
                LEFT JOIN outbound c ON c.publication=o.publication AND c.idx=o.idx \
                LEFT JOIN sessions s ON s.id=o.target \
@@ -1878,8 +1890,8 @@ fn stage_publication_with_claim(
         );
         if conn
             .prepare_cached(
-                "INSERT INTO obligations (publication, idx, target, target_revision, qos, cause, phase, retain)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                "INSERT INTO obligations (publication, idx, target, target_revision, qos, cause, phase, retain, order_rev)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(publication, idx) DO NOTHING",
             )?
             .execute(params![
@@ -1891,6 +1903,7 @@ fn stage_publication_with_claim(
                 cause_code(target.cause),
                 obligation_phase_code(mqttiumd_store_api::ObligationPhase::Pending),
                 i64::from(retained_mask.is_some_and(|mask| mask.is_set(target_index))),
+                meta.commit_revision().to_be_bytes().as_slice(),
             ])?
             == 0
         {
@@ -2010,6 +2023,7 @@ fn stage_publication_with_claim(
             member_delta,
             admit.topic.as_slice(),
             admit.publication,
+            meta.commit_revision(),
             admit.source_session,
             admit.qos,
             admit.payload.id,
@@ -4400,7 +4414,7 @@ impl SqliteStore {
                 started: claim.is_some_and(|c| c.started),
                 claim,
                 cause: code_cause(row.get(16)?)?,
-                order_rev: NO_ORDER_REV,
+                order_rev: Revision::new(blob_u64(reader::borrow_blob(row, 17, 8)?)?),
             }))
         })?;
         section(4, scan, &mut out, &mut position, &mut |row| {
@@ -4568,6 +4582,7 @@ fn check_row_counts(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
     count_within(conn, "outbound", bounds.claims)?;
     count_within(conn, "obligations", bounds.obligations)?;
     count_within(conn, "retained", bounds.retained)?;
+    count_within(conn, "replay_streams", bounds.replay_streams)?;
     let receipts = count_within(conn, "operations", bounds.receipts)?;
     count_within(conn, "fences", bounds.receipts - receipts)?;
     count_within(conn, "receipt_origins", bounds.receipt_origins)?;
@@ -4811,8 +4826,8 @@ fn read_snapshot<P: ReadPayload>(
         let mut obligations = BTreeMap::new();
         {
             let mut statement = conn.prepare(
-                "SELECT publication, idx, target, target_revision, qos, cause, phase, retain \
-                 FROM obligations",
+                "SELECT publication, idx, target, target_revision, qos, cause, phase, retain, \
+                 order_rev FROM obligations",
             )?;
             let mut rows = statement.query([])?;
             while let Some(row) = rows.next()? {
@@ -4835,7 +4850,7 @@ fn read_snapshot<P: ReadPayload>(
                         qos: code_qos(row.get(4)?)?,
                         cause: code_cause(row.get(5)?)?,
                         phase: code_obligation_phase(row.get(6)?)?,
-                        order_rev: NO_ORDER_REV,
+                        order_rev: Revision::new(blob_u64(reader::borrow_blob(row, 8, 8)?)?),
                     },
                 );
             }
@@ -4932,6 +4947,25 @@ fn read_snapshot<P: ReadPayload>(
                 );
             }
         }
+        let mut replay_streams = BTreeMap::new();
+        {
+            let mut statement = conn
+                .prepare("SELECT session, filter, cutoff_rev, after_topic FROM replay_streams")?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let session = SessionId::from_be_slice(reader::borrow_blob(row, 0, 8)?)
+                    .map_err(|_| Fault::Corrupt)?;
+                let filter = reader::copy_blob(row, 1, STORED_TOPIC_BYTES)?;
+                pubsub::route_filter(&filter)?;
+                replay_streams.insert(
+                    (session, filter),
+                    ReplayStreamRecord {
+                        cutoff_rev: Revision::new(blob_u64(reader::borrow_blob(row, 2, 8)?)?),
+                        after_topic: reader::optional_blob(row, 3, STORED_TOPIC_BYTES)?,
+                    },
+                );
+            }
+        }
         let session_clock = sessions::clock(conn)?;
         if session_clock.is_none()
             && sessions.values().any(|row| {
@@ -4954,7 +4988,7 @@ fn read_snapshot<P: ReadPayload>(
             route_revision: meta.route_revision,
             sessions,
             routes,
-            replay_streams: BTreeMap::new(),
+            replay_streams,
             operations,
             fences,
             receipt_frontiers: receipts::all_frontiers(conn, &meta, budget)?,
@@ -7041,9 +7075,10 @@ mod recovery_scan_tests {
                  || unhex('0000000000000004') || unhex(printf('%016x', i)) AS BLOB),
                  zeroblob(8), 1, 0, zeroblob(32), x'61' FROM n WHERE i <= 1500;
         UPDATE meta SET used_publication_bytes = unhex(printf('%016x', 1500));
-        INSERT INTO obligations(publication,idx,target,target_revision,qos,cause,phase)
+        INSERT INTO obligations(publication,idx,target,target_revision,qos,cause,phase,order_rev)
           SELECT p.id, k.i - 1, unhex(printf('%016x', 1000 + ((2 * n.i + k.i) % 3000) + 1)),
-                 (SELECT revision FROM sessions WHERE client_id = CAST('p1-b' AS BLOB)), 1, 1, 1
+                 (SELECT revision FROM sessions WHERE client_id = CAST('p1-b' AS BLOB)), 1, 1, 1,
+                 (SELECT revision FROM meta)
             FROM n JOIN publications p
               ON p.id = CAST((SELECT incarnation FROM meta) || (SELECT last_opened FROM meta)
                  || unhex('0000000000000004') || unhex(printf('%016x', n.i)) AS BLOB),
@@ -7159,6 +7194,19 @@ mod recovery_scan_tests {
         assert_eq!(store.recover(past, 64), refused);
     }
 
+    /// The steps of the plan of `sql`.
+    fn plan(conn: &Connection, sql: &str) -> Vec<String> {
+        let mut statement = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("plan");
+        let unbound = vec![rusqlite::types::Value::Null; statement.parameter_count()];
+        statement
+            .query_map(rusqlite::params_from_iter(unbound), |row| row.get(3))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("details")
+    }
+
     /// A page after a key seeks the key in the ordering index of its
     /// section: it reads no row before it.
     #[test]
@@ -7166,17 +7214,7 @@ mod recovery_scan_tests {
         let (_scratch, path) = fixture("plans");
         let conn = Connection::open(&path).expect("raw reader");
         for section in &INVENTORY {
-            let mut statement = conn
-                .prepare(&format!("EXPLAIN QUERY PLAN {}", section.after_sql()))
-                .expect("plan");
-            let unbound = vec![rusqlite::types::Value::Null; statement.parameter_count()];
-            let details: Vec<String> = statement
-                .query_map(rusqlite::params_from_iter(unbound), |row| {
-                    row.get::<_, String>(3)
-                })
-                .expect("rows")
-                .collect::<Result<_, _>>()
-                .expect("details");
+            let details = plan(&conn, &section.after_sql());
             assert!(
                 details
                     .first()
@@ -7186,6 +7224,20 @@ mod recovery_scan_tests {
                 section.keys
             );
         }
+    }
+
+    /// The count of the queued messages reads every delivery, in the order of
+    /// their table and not through an index.
+    #[test]
+    fn the_queued_messages_are_counted_in_the_order_of_their_table() {
+        let (_scratch, path) = fixture("queued-plan");
+        let conn = Connection::open(&path).expect("raw reader");
+        let details = plan(&conn, policy_purge::QUEUED);
+        assert_eq!(details[0], "SCAN o", "{details:?}");
+        assert!(
+            details[1..].iter().all(|d| d.starts_with("SEARCH")),
+            "{details:?}"
+        );
     }
 
     /// The statements of the inventory and of the expiry sweep, each run with

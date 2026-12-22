@@ -162,10 +162,11 @@ pub(super) fn validate_by_scan(
     target: Option<SessionId>,
 ) -> Result<(), Fault> {
     let target = target.map(|s| s.to_be_bytes());
+    // `+`: by the few deliveries of the publication, not the many of the target.
     let mut statement = conn.prepare_cached(
         "SELECT p.expiry_domain,p.expiry_tick,p.expiry_interval \
          FROM publications p WHERE ?1 IS NULL OR EXISTS(SELECT 1 \
-         FROM obligations o WHERE o.publication=p.id AND o.target=?1) \
+         FROM obligations o WHERE o.publication=p.id AND +o.target=?1) \
          LIMIT ?2",
     )?;
     let mut rows = statement.query(params![target.as_ref().map(|b| b.as_slice()), past(bound)])?;
@@ -550,8 +551,8 @@ mod target_validation_tests {
 
     fn obligation(conn: &Connection, seq: u64, idx: i64, target: u64) {
         conn.prepare_cached(
-            "INSERT INTO obligations(publication,idx,target,target_revision,qos,cause,phase) \
-             VALUES (?1,?2,?3,?4,1,1,1)",
+            "INSERT INTO obligations(publication,idx,target,target_revision,qos,cause,phase,order_rev) \
+             VALUES (?1,?2,?3,?4,1,1,1,zeroblob(8))",
         )
         .expect("statement")
         .execute(params![

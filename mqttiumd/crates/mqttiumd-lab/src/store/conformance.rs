@@ -31,6 +31,7 @@ use mqttiumd_contract::outcome::{
 };
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::properties::PublishProperties;
+use mqttiumd_contract::pubsub::{WorkCursor, WorkItem};
 use mqttiumd_contract::replay_page::ReplayPage;
 use mqttiumd_contract::wide::{
     MIN_WIDE_TARGETS, WideAdmit, WideMessage, WideRetainedQos0, WideTarget, WideTargets, WideWill,
@@ -2415,6 +2416,7 @@ pub fn all<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S) {
     subscriptions_replace_and_remove_without_duplicate_or_hole(make);
     qos1_claim_and_finish_are_conditional_and_idempotent(make);
     outgoing_work_is_bounded_and_independent_of_notifications(make);
+    a_session_is_served_in_the_order_of_the_commits(make);
     outgoing_capacity_and_filter_guards_are_atomic(make);
     deleting_a_claimed_target_releases_only_its_resources(make);
     outgoing_packet_reuse_preserves_claim_identity(make);
@@ -3240,6 +3242,98 @@ pub fn outgoing_work_is_bounded_and_independent_of_notifications<S: DurableStore
             .claim,
         Some(claim)
     );
+}
+
+/// The work of a session is in the order of the commits, not in that of the
+/// identities, one of which can be chosen long before it is published. The
+/// pages, whatever their length, and a restart give each delivery its place.
+pub fn a_session_is_served_in_the_order_of_the_commits<S: DurableStore>(
+    make: &dyn Fn(StoreIncarnation, Limits) -> S,
+) {
+    use mqttiumd_contract::command::{ClaimDelivery, FinishDelivery};
+    use mqttiumd_contract::ids::OutboundPacketId;
+    let mut limits = fixture_limits();
+    limits.receipt_slots = ReceiptSlots::new(32);
+    let mut world = World::with_limits(make, limits);
+    let mut places = Vec::new();
+    for sequence in [4, 1, 5, 2] {
+        let command = altered(
+            &world.admission(sequence, 7, b"payload", &[world.b]),
+            |admit| {
+                admit.qos = Qos::AtLeastOnce;
+                admit.costs.exchange_slots = ExchangeSlots::ZERO;
+            },
+        );
+        assert!(world.store.apply(&command).committed_now());
+        places.push(WorkCursor {
+            order_rev: Revision::new(world.store.snapshot().unwrap().revision),
+            delivery: DeliveryId {
+                publication: publication_id(world.epoch, sequence),
+                index: 0,
+            },
+        });
+    }
+    let read = |store: &S, limit: usize| {
+        let (mut seen, mut after) = (Vec::new(), None);
+        loop {
+            let page = store.read_work(world.b, after, limit).expect("a page");
+            seen.extend(page.items.as_slice().iter().map(WorkItem::cursor));
+            after = page.next;
+            if after.is_none() {
+                return seen;
+            }
+        }
+    };
+    for limit in 1..=5 {
+        assert_eq!(read(&world.store, limit), places, "pages of {limit}");
+    }
+    // The second leaves from between the others.
+    let ended = places.remove(1).delivery;
+    let (claim, target_revision) = (operation_id(world.epoch, 20), Revision::new(1));
+    let packet_id = OutboundPacketId::new(7).unwrap();
+    for recipe in [
+        Recipe::ClaimDelivery(ClaimDelivery {
+            operation: claim,
+            delivery: ended,
+            target: world.b,
+            target_revision,
+            packet_id,
+        }),
+        Recipe::FinishDelivery(FinishDelivery {
+            operation: operation_id(world.epoch, 21),
+            delivery: ended,
+            target: world.b,
+            target_revision,
+            packet_id,
+            claim,
+        }),
+    ] {
+        let command = Command {
+            recipe: FrozenRecipe::freeze(recipe).unwrap(),
+            payload: None,
+        };
+        assert!(world.store.apply(&command).committed_now());
+    }
+    let _ = open(&mut world.store);
+    assert_eq!(read(&world.store, 2), places, "after a restart");
+    let facts = world.store.recover(None, 64).unwrap().facts;
+    let mut recovered: Vec<_> = facts
+        .as_slice()
+        .iter()
+        .filter_map(|fact| match fact {
+            RecoveredFact::OutboundDelivery {
+                delivery,
+                order_rev,
+                ..
+            } => Some(WorkCursor {
+                order_rev: *order_rev,
+                delivery: *delivery,
+            }),
+            _ => None,
+        })
+        .collect();
+    recovered.sort_unstable();
+    assert_eq!(recovered, places, "the inventory");
 }
 
 /// Subscription and slot capacity guards are atomic. A failed batch cannot

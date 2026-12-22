@@ -244,6 +244,7 @@ pub fn retained_replacement_clear_and_replay_freeze<S: DurableStore>(
     commit(&mut w.store, &sub);
     let b = admitted(&w, 3, b"atelier/x", b"new", Qos::AtLeastOnce, &[]);
     commit(&mut w.store, &b);
+    let stored_rev = Revision::new(w.store.snapshot().unwrap().revision);
     // An old known operation and its resolver return knowledge, never another mutation.
     assert_eq!(
         w.store.apply(&a).reply(),
@@ -260,6 +261,11 @@ pub fn retained_replacement_clear_and_replay_freeze<S: DurableStore>(
         state.retained[b"atelier/x".as_slice()].publication,
         publication_id(w.epoch, 3),
         "old_retained_operation_remutated"
+    );
+    assert_eq!(
+        state.retained[b"atelier/x".as_slice()].stored_rev,
+        stored_rev,
+        "the revision of the commit that stored it"
     );
     let page = w.store.read_work(w.b, None, 8).unwrap();
     assert_eq!(

@@ -1566,7 +1566,7 @@ impl LogStore {
         let (state, checkpoint) = StoredState::read(path, policy.as_ref())?;
         let checkpoint_rev = state.revision;
         let incarnation = state.ledger.incarnation();
-        let mut store = VolatileStore::reopen(state);
+        let mut store = VolatileStore::import(state)?;
         let paths = LogPaths {
             path,
             wal_path: &wal_path,

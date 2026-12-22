@@ -43,7 +43,7 @@ use mqttiumd_contract::outcome::{
     CommitFacts, OpeningOutcome, RejectReason, StoreOutcome, StoreViolation,
 };
 use mqttiumd_contract::packet::{Qos, SharedBytes};
-use mqttiumd_contract::pubsub::{NO_ORDER_REV, SubscriptionOptions, WorkCursor};
+use mqttiumd_contract::pubsub::{SubscriptionOptions, WorkCursor};
 use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, MAX_COLLECTION_ROWS, MAX_RECEIPT_ORIGINS,
     RECEIPT_CONTROL_RESERVE, RECEIPT_DATA_WINDOW, RECEIPT_WINDOW, ReceiptClass, ReceiptClosure,
@@ -140,6 +140,7 @@ pub(crate) struct InlineLive {
     pub target: SessionId,
     pub target_revision: Revision,
     pub packet_id: OutboundPacketId,
+    pub order_rev: Revision,
     pub topic: SharedBytes,
     pub payload: SharedBytes,
 }
@@ -195,7 +196,7 @@ impl InlineLive {
             qos: Qos::AtLeastOnce,
             cause: DeliveryCause::LiveExact,
             phase: ObligationPhase::Pending,
-            order_rev: NO_ORDER_REV,
+            order_rev: self.order_rev,
         }
     }
 
@@ -952,9 +953,22 @@ impl VolatileStore {
         self.witnesses.remove(origin);
     }
 
-    /// Reopens a store from a `DurableState` (such as a SQLite snapshot).
+    /// `import`, for a state without retained replays under way.
+    ///
+    /// # Panics
+    ///
+    /// If there is one: it is not left out of the store without a word.
     #[must_use]
     pub fn reopen(state: DurableState) -> Self {
+        Self::import(state).expect("a state without retained replays under way")
+    }
+
+    /// A store of all `state` holds (such as a SQLite snapshot), or none: it
+    /// has no place for a retained replay under way.
+    pub(crate) fn import(state: DurableState) -> Result<Self, OpenError> {
+        if !state.replay_streams.is_empty() {
+            return Err(OpenError::UnsupportedReplays);
+        }
         let mut active_sessions = 0usize;
         let mut active_by_client = BTreeMap::new();
         let mut dup_active_client = false;
@@ -1028,7 +1042,7 @@ impl VolatileStore {
         for (delivery, row) in state.obligations {
             obligations_by_target
                 .get_or_insert_default(row.target)
-                .insert(delivery);
+                .insert(row.place(delivery));
             publication_order.insert(delivery.publication);
             obligations_by_pub
                 .get_or_insert_default(delivery.publication)
@@ -1165,7 +1179,7 @@ impl VolatileStore {
         {
             store.validated = true;
         }
-        store
+        Ok(store)
     }
 
     /// Sets whether the medium accepts writes.
@@ -1273,6 +1287,12 @@ impl VolatileStore {
             return Err(UnknownCause::FailingMedium);
         }
         Ok(next)
+    }
+
+    /// The revision of the state once the command under way is committed: the
+    /// place of what it stores in the order of the commits.
+    const fn commit_revision(&self) -> Revision {
+        Revision::new(self.revision.saturating_add(1))
     }
 
     fn established_inner(&self, operation: OperationId) -> Established {
@@ -1643,7 +1663,7 @@ impl VolatileStore {
             .remove(&delivery)
             .expect("preflighted obligation");
         if let Some(set) = self.obligations_by_target.get_mut(&record.target) {
-            set.remove(&delivery);
+            set.remove(&record.place(delivery));
         }
         let no_more_obligations = self.end_delivery_of_pub(delivery);
         if let Some(claim) = self.outbound.remove(&delivery) {
@@ -1715,7 +1735,7 @@ impl VolatileStore {
         let delivery_keys: Vec<_> = self
             .obligations_by_target
             .get(&session)
-            .map_or_else(Vec::new, SessionObligations::collect_all);
+            .map_or_else(Vec::new, SessionObligations::deliveries);
         let routes_count = self
             .routes_by_session
             .get(&session)
@@ -1746,11 +1766,11 @@ impl VolatileStore {
         for key in &marker_keys {
             left.entry(self.inbound[key].publication).or_default().0 += 1;
         }
-        for &delivery in &delivery_keys {
-            if !self.obligations.contains_key(&delivery) {
+        for delivery in &delivery_keys {
+            if !self.obligations.contains_key(delivery) {
                 return Err(broken);
             }
-            if self.outbound.contains_key(&delivery) {
+            if self.outbound.contains_key(delivery) {
                 ex_sub = ex_sub.checked_add(1).ok_or(broken)?;
             }
             ref_sub = ref_sub.checked_add(1).ok_or(broken)?;
@@ -2200,6 +2220,7 @@ impl VolatileStore {
             let packet_id = inline_claims[0].packet_id;
             self.note_identities(admit.publication, admit.payload.id);
             self.paths.compact += 1;
+            let order_rev = self.commit_revision();
             self.inline_live.insert(
                 admit.publication,
                 InlineLive {
@@ -2209,13 +2230,17 @@ impl VolatileStore {
                     target: target.session,
                     target_revision: target.session_revision,
                     packet_id,
+                    order_rev,
                     topic: admit.topic.clone(),
                     payload: payload.take().expect("preflighted payload"),
                 },
             );
             self.obligations_by_target
                 .get_or_insert_default(target.session)
-                .insert(target.delivery);
+                .insert(WorkCursor {
+                    order_rev,
+                    delivery: target.delivery,
+                });
             self.outbound_by_target_pi
                 .insert((target.session, packet_id));
             self.accounts = final_accounts;
@@ -2274,12 +2299,12 @@ impl VolatileStore {
                     qos: target.effective_qos,
                     cause: target.cause,
                     phase: ObligationPhase::Pending,
-                    order_rev: NO_ORDER_REV,
+                    order_rev: self.commit_revision(),
                 };
                 self.obligations.insert(target.delivery, obligation);
                 self.obligations_by_target
                     .get_or_insert_default(target.session)
-                    .insert(target.delivery);
+                    .insert(obligation.place(target.delivery));
                 if target.delivery.publication != admit.publication {
                     self.publication_order.insert(target.delivery.publication);
                 }
@@ -2324,7 +2349,7 @@ impl VolatileStore {
                 topic_vec.clone(),
                 RetainedRecord {
                     publication: admit.publication,
-                    stored_rev: NO_ORDER_REV,
+                    stored_rev: self.commit_revision(),
                     producer_client_id,
                     producer_owner,
                 },
@@ -2776,21 +2801,19 @@ impl VolatileStore {
                     publication: pub_id,
                     index: 0,
                 };
-                self.obligations.insert(
-                    delivery,
-                    ObligationRecord {
-                        retain: true,
-                        target: session,
-                        target_revision: revision,
-                        qos,
-                        cause: DeliveryCause::RetainedReplay,
-                        phase: ObligationPhase::Pending,
-                        order_rev: NO_ORDER_REV,
-                    },
-                );
+                let obligation = ObligationRecord {
+                    retain: true,
+                    target: session,
+                    target_revision: revision,
+                    qos,
+                    cause: DeliveryCause::RetainedReplay,
+                    phase: ObligationPhase::Pending,
+                    order_rev: self.commit_revision(),
+                };
+                self.obligations.insert(delivery, obligation);
                 self.obligations_by_target
                     .get_or_insert_default(session)
-                    .insert(delivery);
+                    .insert(obligation.place(delivery));
                 self.obligations_by_pub
                     .get_or_insert_default(pub_id)
                     .insert(u64::from(delivery.index));
@@ -2959,7 +2982,10 @@ impl VolatileStore {
             .remove(&command.delivery.publication)
             .expect("checked inline row");
         if let Some(set) = self.obligations_by_target.get_mut(&row.target) {
-            set.remove(&command.delivery);
+            set.remove(&WorkCursor {
+                order_rev: row.order_rev,
+                delivery: command.delivery,
+            });
         }
         self.outbound_by_target_pi
             .remove(&(command.target, command.packet_id));
@@ -2990,11 +3016,7 @@ impl VolatileStore {
         {
             return Err(failed);
         }
-        let target = self
-            .obligations
-            .get(&command.delivery)
-            .ok_or(failed)?
-            .target;
+        let obligation = *self.obligations.get(&command.delivery).ok_or(failed)?;
         let payload_id = self
             .publications
             .get(&command.delivery.publication)
@@ -3018,8 +3040,8 @@ impl VolatileStore {
 
         // --- Infallible single-pass mutation ---
         self.obligations.remove(&command.delivery);
-        if let Some(set) = self.obligations_by_target.get_mut(&target) {
-            set.remove(&command.delivery);
+        if let Some(set) = self.obligations_by_target.get_mut(&obligation.target) {
+            set.remove(&obligation.place(command.delivery));
         }
         let no_more_obligations = self.end_delivery_of_pub(command.delivery);
         self.outbound.remove(&command.delivery);

@@ -446,6 +446,8 @@ pub(super) fn single_identity_was_used(
 #[derive(Clone, Debug)]
 pub(crate) struct RetainedEntry {
     pub(crate) publication: PublicationId,
+    /// The revision of the commit that stored it.
+    pub(crate) stored_rev: Revision,
     pub(crate) producer_client_id: std::sync::Arc<[u8]>,
     /// The producer's user; None is the shared anonymous principal.
     pub(crate) producer_owner: Option<std::sync::Arc<[u8]>>,
@@ -525,7 +527,7 @@ impl RetainedCache {
             "SELECT \
              r.topic,r.publication,r.producer_client_id,p.topic,p.qos,p.retain,p.retained_version,\
              y.length,y.refs,length(y.bytes),p.expiry_domain,p.expiry_tick,p.expiry_interval,\
-             p.source,p.payload,r.producer_owner,coalesce(length(p.properties),0) \
+             p.source,p.payload,r.producer_owner,coalesce(length(p.properties),0),r.stored_rev \
              FROM retained r LEFT JOIN publications p \
              ON p.id=r.publication \
              LEFT JOIN payloads y ON y.id=p.payload \
@@ -565,12 +567,14 @@ impl RetainedCache {
                 .map_err(|_| Fault::Corrupt)?;
             let payload = PayloadId::from_be_slice(reader::borrow_blob(row, 14, 32)?)
                 .map_err(|_| Fault::Corrupt)?;
+            let stored_rev = Revision::new(blob_u64(reader::borrow_blob(row, 17, 8)?)?);
             let topic_owned = reader::copy_blob(row, 0, STORED_TOPIC_BYTES)?;
             let producer_client_id: std::sync::Arc<[u8]> = std::sync::Arc::from(client);
             cache.apply_set(
                 topic_owned,
                 RetainedEntry {
                     publication,
+                    stored_rev,
                     producer_client_id,
                     producer_owner: producer_owner.map(Into::into),
                     source,
@@ -724,7 +728,7 @@ pub(super) fn snapshot(conn: &Connection) -> Result<BTreeMap<Vec<u8>, RetainedRe
                 topic,
                 RetainedRecord {
                     publication: entry.publication,
-                    stored_rev: NO_ORDER_REV,
+                    stored_rev: entry.stored_rev,
                     producer_client_id: entry.producer_client_id.to_vec(),
                     producer_owner: entry.producer_owner.as_deref().map(<[u8]>::to_vec),
                 },
@@ -868,6 +872,7 @@ pub(super) fn install(
     member_delta: &mut TxDelta,
     topic: &[u8],
     publication: PublicationId,
+    stored_rev: Revision,
     source: SessionId,
     qos: Qos,
     payload: PayloadId,
@@ -891,12 +896,13 @@ pub(super) fn install(
     // The overlay records only a row the statement inserted.
     if conn
         .prepare_cached(
-            "INSERT INTO retained(topic,publication,producer_client_id,producer_owner) \
-             VALUES(?1,?2,?3,?4)",
+            "INSERT INTO retained(topic,publication,stored_rev,producer_client_id,producer_owner) \
+             VALUES(?1,?2,?3,?4,?5)",
         )?
         .execute(params![
             topic,
             publication.to_be_bytes().as_slice(),
+            stored_rev.to_be_bytes().as_slice(),
             client,
             producer_owner.as_deref()
         ])?
@@ -908,6 +914,7 @@ pub(super) fn install(
         topic.to_vec(),
         RetainedDelta::Set(RetainedEntry {
             publication,
+            stored_rev,
             producer_client_id,
             producer_owner,
             source,
@@ -1111,14 +1118,15 @@ pub(super) fn subscribe(
         }
         conn.prepare_cached(
             "INSERT INTO \
-             obligations(publication,idx,target,target_revision,qos,cause,phase,retain) \
-             VALUES(?1,0,?2,?3,?4,2,1,1)",
+             obligations(publication,idx,target,target_revision,qos,cause,phase,retain,order_rev) \
+             VALUES(?1,0,?2,?3,?4,2,1,1,?5)",
         )?
         .execute(params![
             publication.to_be_bytes().as_slice(),
             update.session.to_be_bytes().as_slice(),
             update.session_revision.to_be_bytes().as_slice(),
             qos_code(qos),
+            meta.commit_revision().to_be_bytes().as_slice(),
         ])?;
         let refs: Vec<u8> = conn
             .prepare_cached("SELECT refs FROM payloads WHERE id=?1")?

@@ -6037,6 +6037,7 @@ fn database_open_error(error: mqttiumd_store_sqlite::OpenError) -> Failure {
         OpenError::OverLimit(over) => Failure::over_limit(&over),
         OpenError::SchemaVersion(version) => Failure::other_format(format!("schema {version}")),
         OpenError::UnsupportedLogFormat(version) => Failure::other_format(format!("log {version}")),
+        OpenError::UnsupportedReplays => Failure::other_format("retained replays".to_owned()),
         error => Failure::read(error.read_error(), ReadPhase::Open),
     }
 }

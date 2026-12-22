@@ -183,8 +183,8 @@ pub struct PubackTarget {
     pub frame: EffectId,
 }
 
-/// The `order_rev` of every row of a store that does not record the order of
-/// its commits. It is the lowest one, and that of no commit.
+/// The `order_rev` of a delivery whose commit is not known. It is the lowest
+/// one, and that of no commit.
 pub const NO_ORDER_REV: Revision = Revision::new(0);
 
 /// The place of a delivery in the work of its session. A session is served in

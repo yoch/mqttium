@@ -43,7 +43,7 @@ use mqttiumd_contract::outcome::{
     CommitFacts, RejectReason, StoreOutcome, StoreReply, StoreViolation,
 };
 use mqttiumd_contract::packet::{Qos, SharedBytes};
-use mqttiumd_contract::pubsub::{SubscriptionChange, WorkCursor};
+use mqttiumd_contract::pubsub::{SubscriptionChange, WorkCursor, WorkItem};
 use mqttiumd_contract::retained::{RetainMask, RetainedPublication};
 use mqttiumd_contract::session::{
     SessionAction, SessionEndReason, SessionExpiry, SessionGuard, SessionLifecycle,
@@ -403,7 +403,7 @@ impl Trio {
 
     /// Pages the work of `session` at `limit`, comparing each page, and
     /// returns every item's delivery in page order.
-    fn page_all_work(&self, session: SessionId, limit: usize) -> Vec<DeliveryId> {
+    fn page_all_work(&self, session: SessionId, limit: usize) -> Vec<WorkCursor> {
         let mut seen = Vec::new();
         let mut after = None;
         loop {
@@ -411,12 +411,18 @@ impl Trio {
                 .work(session, after, limit, ReadBudget::PAGE)
                 .expect("work page");
             assert!(page.items.len() <= limit);
-            seen.extend(page.items.as_slice().iter().map(|item| item.delivery));
+            seen.extend(page.items.as_slice().iter().map(WorkItem::cursor));
             match page.next {
                 Some(next) => after = Some(next),
                 None => return seen,
             }
         }
+    }
+
+    /// The deliveries of [`Self::page_all_work`].
+    fn deliveries(&self, session: SessionId) -> Vec<DeliveryId> {
+        let work = self.page_all_work(session, 1);
+        work.iter().map(|cursor| cursor.delivery).collect()
     }
 
     /// Scans byte and row budgets around the edge of the first work page
@@ -559,8 +565,7 @@ fn live_inline_claims_page_recover_and_snapshot_like_sqlite_and_memory() {
             assert_eq!(all, t.page_all_work(b, 8));
             let _ = t.page_all_work(c, limit);
             let mut edges = 0;
-            let places = all.iter().copied().map(WorkCursor::unordered);
-            let starts = std::iter::once(None).chain(places.map(Some));
+            let starts = std::iter::once(None).chain(all.iter().copied().map(Some));
             for after in starts.take(all.len()) {
                 if t.work_budget_edge(b, after, limit) {
                     edges += 1;
@@ -950,7 +955,7 @@ fn other_delivery_commands_on_a_live_inline_claim_are_refused_like_sqlite() {
     for command in &commands {
         t.refuse(command, RejectReason::PreconditionFailed);
     }
-    assert_eq!(t.page_all_work(b, 1), vec![d]);
+    assert_eq!(t.deliveries(b), vec![d]);
     t.commit(&frozen(Recipe::FinishDelivery(fin), None));
 }
 
@@ -1318,7 +1323,7 @@ fn each_other_delivery_command_meets_a_compact_row_and_is_refused_like_sqlite() 
             "command {index}: no compact row to refuse on"
         );
         t.refuse(&command, RejectReason::PreconditionFailed);
-        assert_eq!(t.page_all_work(b, 1), vec![d], "command {index}");
+        assert_eq!(t.deliveries(b), vec![d], "command {index}");
         t.commit(&frozen(Recipe::FinishDelivery(fin), None));
         assert!(t.page_all_work(b, 1).is_empty());
     }

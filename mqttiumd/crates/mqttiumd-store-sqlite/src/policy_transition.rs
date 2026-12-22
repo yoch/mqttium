@@ -149,7 +149,7 @@ fn check_schema(conn: &Connection) -> Result<(), PolicyMaintenanceError> {
 // Fixed queries for the secure schema. Include the semantic schema and owner rows that
 // must stay fixed. Exclude only the two authority tables that can change. Do
 // not depend on page layout, checkpoints, query planner or row insertion order.
-const BUSINESS_ROWS: [(&str, &str); 16] = [
+const BUSINESS_ROWS: [(&str, &str); 17] = [
     (
         "sqlite_schema",
         "SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name",
@@ -179,6 +179,10 @@ const BUSINESS_ROWS: [(&str, &str); 16] = [
     (
         "inbound",
         "SELECT * FROM inbound ORDER BY session,packet_id",
+    ),
+    (
+        "replay_streams",
+        "SELECT * FROM replay_streams ORDER BY session,filter",
     ),
     (
         "security_session_owners",
@@ -242,6 +246,12 @@ fn check_references(
             !state
                 .sessions
                 .get(&target.session)
+                .is_some_and(|session| session.state == SessionState::Active)
+        })
+        || state.replay_streams.keys().any(|(session, _)| {
+            !state
+                .sessions
+                .get(session)
                 .is_some_and(|session| session.state == SessionState::Active)
         })
         || state.inbound.iter().any(|((source, _), exchange)| {

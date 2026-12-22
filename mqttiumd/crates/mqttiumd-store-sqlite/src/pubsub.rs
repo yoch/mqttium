@@ -802,22 +802,22 @@ pub(super) fn work(
         caches.work_verified.insert(session);
     }
     const SQL_FIRST: &str = "SELECT \
-                             o.publication,o.idx,o.target_revision,p.topic,y.bytes,c.packet_id,c.claim,c.target,c.target_revision,s.revision,s.state,o.qos,o.retain,p.expiry_domain,p.expiry_tick,p.expiry_interval,c.started,o.cause,o.phase,p.properties \
+                             o.publication,o.idx,o.target_revision,p.topic,y.bytes,c.packet_id,c.claim,c.target,c.target_revision,s.revision,s.state,o.qos,o.retain,p.expiry_domain,p.expiry_tick,p.expiry_interval,c.started,o.cause,o.phase,p.properties,o.order_rev \
                              FROM obligations o LEFT JOIN publications p ON p.id=o.publication \
                              LEFT JOIN payloads y ON y.id=p.payload \
                              LEFT JOIN outbound c ON c.publication=o.publication AND c.idx=o.idx \
                              LEFT JOIN sessions s ON s.id=o.target \
-                             WHERE o.target=?1 ORDER BY o.publication,o.idx \
+                             WHERE o.target=?1 ORDER BY o.order_rev,o.publication,o.idx \
                              LIMIT ?2";
     const SQL_AFTER: &str = "SELECT \
-                             o.publication,o.idx,o.target_revision,p.topic,y.bytes,c.packet_id,c.claim,c.target,c.target_revision,s.revision,s.state,o.qos,o.retain,p.expiry_domain,p.expiry_tick,p.expiry_interval,c.started,o.cause,o.phase,p.properties \
+                             o.publication,o.idx,o.target_revision,p.topic,y.bytes,c.packet_id,c.claim,c.target,c.target_revision,s.revision,s.state,o.qos,o.retain,p.expiry_domain,p.expiry_tick,p.expiry_interval,c.started,o.cause,o.phase,p.properties,o.order_rev \
                              FROM obligations o LEFT JOIN publications p ON p.id=o.publication \
                              LEFT JOIN payloads y ON y.id=p.payload \
                              LEFT JOIN outbound c ON c.publication=o.publication AND c.idx=o.idx \
                              LEFT JOIN sessions s ON s.id=o.target \
-                             WHERE o.target=?1 AND (o.publication,o.idx)>(?2,?3) \
-                             ORDER BY o.publication,o.idx \
-                             LIMIT ?4";
+                             WHERE o.target=?1 AND (o.order_rev,o.publication,o.idx)>(?2,?3,?4) \
+                             ORDER BY o.order_rev,o.publication,o.idx \
+                             LIMIT ?5";
     let mut items = BoundedVec::with_capacity(limit).map_err(|_| ReadError::AllocationFailed)?;
     let mut meter = reader::Meter::new(budget);
     let mut more = false;
@@ -914,7 +914,7 @@ pub(super) fn work(
             }
             items
                 .try_push(WorkItem {
-                    order_rev: NO_ORDER_REV,
+                    order_rev: Revision::new(blob_u64(reader::borrow_blob(row, 20, 8)?)?),
                     delivery,
                     target: session,
                     target_revision: revision,
@@ -938,15 +938,13 @@ pub(super) fn work(
         Ok(())
     };
     let fetch_limit = i64::try_from(limit + 1).map_err(|_| Fault::Corrupt)?;
-    if let Some(WorkCursor {
-        delivery: after, ..
-    }) = after
-    {
+    if let Some(after) = after {
         let mut statement = read.prepare_cached(SQL_AFTER)?;
         let rows = statement.query(params![
             session.to_be_bytes().as_slice(),
-            after.publication.to_be_bytes().as_slice(),
-            i64::from(after.index),
+            after.order_rev.to_be_bytes().as_slice(),
+            after.delivery.publication.to_be_bytes().as_slice(),
+            i64::from(after.delivery.index),
             fetch_limit
         ])?;
         decode_rows(rows)?;

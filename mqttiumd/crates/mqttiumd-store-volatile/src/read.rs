@@ -514,7 +514,11 @@ pub(crate) fn work_page(
     let mut items = BoundedVec::with_capacity(limit).map_err(|_| ReadError::AllocationFailed)?;
     let mut more = false;
     if let Some(set) = store.obligations_by_target.get(&session) {
-        for delivery in set.iter_after(after.map(|after| after.delivery)) {
+        for WorkCursor {
+            order_rev,
+            delivery,
+        } in set.iter_after(after)
+        {
             if items.len() == limit {
                 more = true;
                 break;
@@ -551,7 +555,7 @@ pub(crate) fn work_page(
             let claim = delivery_claim(store, delivery, record)?;
             items
                 .try_push(WorkItem {
-                    order_rev: record.order_rev,
+                    order_rev,
                     delivery,
                     target: record.target,
                     target_revision: record.target_revision,

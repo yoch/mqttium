@@ -63,6 +63,8 @@ CREATE TABLE sessions (
     client_id BLOB NOT NULL
 ) STRICT, WITHOUT ROWID;
 
+CREATE INDEX sessions_by_client ON sessions (client_id);
+
 CREATE TABLE wills (
     id BLOB PRIMARY KEY CHECK (length(id)=32),
     session BLOB NOT NULL CHECK (length(session)=8),
@@ -141,6 +143,7 @@ CREATE INDEX publications_by_payload ON publications (payload);
 CREATE TABLE retained (
     topic BLOB PRIMARY KEY,
     publication BLOB NOT NULL CHECK(length(publication)=32),
+    stored_rev BLOB NOT NULL CHECK (length(stored_rev) = 8),
     producer_client_id BLOB NOT NULL,
     producer_owner BLOB CHECK (producer_owner IS NULL OR length(producer_owner) <= 1024)
 ) STRICT, WITHOUT ROWID;
@@ -161,11 +164,11 @@ CREATE TABLE obligations (
     cause INTEGER NOT NULL,
     retain INTEGER NOT NULL DEFAULT 0,
     phase INTEGER NOT NULL,
+    order_rev BLOB NOT NULL CHECK (length(order_rev) = 8),
     PRIMARY KEY (publication, idx)
 ) STRICT, WITHOUT ROWID;
 
-CREATE INDEX obligations_by_target ON obligations (target, qos, publication, idx);
-CREATE INDEX obligations_by_target_order ON obligations (target, publication, idx);
+CREATE INDEX obligations_by_target_order ON obligations (target, order_rev, publication, idx);
 
 CREATE TABLE outbound (
     publication BLOB NOT NULL CHECK(length(publication)=32),
@@ -186,5 +189,13 @@ CREATE TABLE inbound (
     publication BLOB NOT NULL CHECK (length(publication) = 32),
     phase INTEGER NOT NULL,
     PRIMARY KEY (session, packet_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE replay_streams (
+    session BLOB NOT NULL CHECK (length(session) = 8),
+    filter BLOB NOT NULL CHECK (length(filter) BETWEEN 1 AND 65535),
+    cutoff_rev BLOB NOT NULL CHECK (length(cutoff_rev) = 8),
+    after_topic BLOB CHECK (after_topic IS NULL OR length(after_topic) BETWEEN 1 AND 65535),
+    PRIMARY KEY (session, filter)
 ) STRICT, WITHOUT ROWID;
 ";

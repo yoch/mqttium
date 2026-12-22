@@ -456,13 +456,14 @@ fn write_snapshot_file(
 
     {
         let mut stmt = tx.prepare(
-            "INSERT INTO retained (topic, publication, producer_client_id, producer_owner)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO retained (topic, publication, stored_rev, producer_client_id, producer_owner)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
         for (topic, row) in &state.retained {
             stmt.execute(params![
                 topic.as_slice(),
                 row.publication.to_be_bytes().as_slice(),
+                row.stored_rev.to_be_bytes().as_slice(),
                 row.producer_client_id.as_slice(),
                 row.producer_owner.as_deref(),
             ])?;
@@ -487,8 +488,8 @@ fn write_snapshot_file(
 
     {
         let mut stmt = tx.prepare(
-            "INSERT INTO obligations (publication, idx, target, target_revision, qos, cause, retain, phase)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO obligations (publication, idx, target, target_revision, qos, cause, retain, phase, order_rev)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
         for (delivery, row) in &state.obligations {
             stmt.execute(params![
@@ -500,6 +501,22 @@ fn write_snapshot_file(
                 cause_code(row.cause),
                 i64::from(row.retain),
                 obligation_phase_code(row.phase),
+                row.order_rev.to_be_bytes().as_slice(),
+            ])?;
+        }
+    }
+
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO replay_streams (session, filter, cutoff_rev, after_topic)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for ((session, filter), row) in &state.replay_streams {
+            stmt.execute(params![
+                session.to_be_bytes().as_slice(),
+                filter.as_slice(),
+                row.cutoff_rev.to_be_bytes().as_slice(),
+                row.after_topic.as_deref(),
             ])?;
         }
     }
