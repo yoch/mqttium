@@ -244,6 +244,7 @@ impl St {
             persist_room: self.persist,
             control_receipts: self.control,
             room: P,
+            open_receipts: P,
             fresh_room: usize::from(self.fresh_room),
         }
     }
@@ -2208,6 +2209,7 @@ fn f7_a_scan_reads_the_whole_class() {
         persist_room: true,
         control_receipts: true,
         room: 16,
+        open_receipts: 16,
         fresh_room: 1,
     };
     let turn = Turn {

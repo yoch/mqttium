@@ -121,18 +121,16 @@ pub enum ReceiptClass {
 }
 
 impl ReceiptClass {
+    /// The class of a session open, or of any other lifecycle operation.
+    #[must_use]
+    pub const fn of_lifecycle(opens: bool) -> Self {
+        if opens { Self::Business } else { Self::Control }
+    }
+
     #[must_use]
     pub const fn of(recipe: &Recipe) -> Self {
         match recipe {
-            Recipe::SessionLifecycle(change) => match change.action {
-                crate::session::SessionAction::Open { .. }
-                | crate::session::SessionAction::OpenAt { .. }
-                | crate::session::SessionAction::OpenWillAt { .. } => Self::Business,
-                crate::session::SessionAction::Close { .. }
-                | crate::session::SessionAction::Detach { .. }
-                | crate::session::SessionAction::Expire { .. }
-                | crate::session::SessionAction::EndWill { .. } => Self::Control,
-            },
+            Recipe::SessionLifecycle(change) => Self::of_lifecycle(change.action.opens()),
             Recipe::AnnotatedPublication(_)
             | Recipe::ExpiringPublication(_)
             | Recipe::TimedReplaySubscriptions(_)

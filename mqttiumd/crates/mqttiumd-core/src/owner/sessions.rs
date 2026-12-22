@@ -1,6 +1,7 @@
 //! Receipted session incarnations; transport loss alone is not business completion.
 
 use super::*;
+use crate::contract::receipts::ReceiptClass;
 use crate::contract::session::{
     SessionAction, SessionChange, SessionDetachment, SessionEndReason, SessionExpiry, SessionGuard,
     SessionLifecycle,
@@ -133,8 +134,11 @@ pub struct LifecycleProfile {
 pub struct LifecycleRoom {
     /// Lifecycle `Persist`s the room admits beside those in the box.
     pub persist: usize,
-    /// Control receipts that can still be issued.
+    /// Receipts free for the lifecycle operations that do not open.
     pub control_receipts: usize,
+    /// Receipts free for the opens: fewer, the last of the window being
+    /// kept from them.
+    pub open_receipts: usize,
     /// Sessions that can still be created.
     pub fresh_sessions: usize,
     /// A subscription change holds every lifecycle command.
@@ -259,12 +263,7 @@ impl<'a> Joining<'a> {
 impl Flight {
     /// Whether the flight is a session open (any of its forms).
     fn opens(&self) -> bool {
-        matches!(
-            self.command.action,
-            SessionAction::Open { .. }
-                | SessionAction::OpenAt { .. }
-                | SessionAction::OpenWillAt { .. }
-        )
+        self.command.action.opens()
     }
 }
 
@@ -907,7 +906,7 @@ impl Owner {
     /// What bounds the number of lifecycle operations that can be
     /// admitted one after the other before a dispatch (ADR 0069): the
     /// `Persist`s the room set before the step admits beside those
-    /// waiting in the box (`persist_admitted`), the control receipts, the
+    /// waiting in the box (`persist_admitted`), the receipts, the
     /// sessions that can still be created, and whether a subscription
     /// change holds every lifecycle command.
     #[must_use]
@@ -921,7 +920,8 @@ impl Owner {
         };
         LifecycleRoom {
             persist,
-            control_receipts: self.receipts.control_free(),
+            control_receipts: self.receipts.free(ReceiptClass::of_lifecycle(false)),
+            open_receipts: self.receipts.free(ReceiptClass::of_lifecycle(true)),
             fresh_sessions: self.sessions.capacity().saturating_sub(self.sessions.len()),
             control_pending: self.pubsub.control_pending(),
         }

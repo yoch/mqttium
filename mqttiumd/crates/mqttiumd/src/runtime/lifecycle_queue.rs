@@ -132,6 +132,10 @@ pub(super) struct External {
     /// The set-forming rules: operations that fit in the persistence, the
     /// control receipts and the outbox (the least of the three).
     pub(super) room: usize,
+    /// The set-forming rules: operations that leave a receipt for an open
+    /// after them. An open beyond them is not eligible: it waits for a
+    /// receipt, and the operations that do not open go past it.
+    pub(super) open_receipts: usize,
     /// Sessions that can still be created: the session capacity less the
     /// sessions held.
     pub(super) fresh_room: usize,
@@ -579,10 +583,10 @@ pub(super) fn plan<C: PartialEq + Copy, S: PartialEq + Copy, K: PartialEq + Copy
     };
     if !empty {
         let (other, ops) = class_of(!turn.cohort_bg);
-        if ops
-            .iter()
-            .any(|op| live.eligible_set(op, other, interactive, unsettled))
-        {
+        if ops.iter().any(|op| {
+            (!op.opens || ext.open_receipts > 0)
+                && live.eligible_set(op, other, interactive, unsettled)
+        }) {
             return Planned::Hold;
         }
     }
@@ -691,6 +695,7 @@ impl<C: PartialEq, S: PartialEq + Copy, K: PartialEq + Copy> Live<'_, C, S, K> {
         limits: Limits,
     ) -> Decision {
         let ends_full = self.non_opens() >= limits.places - limits.open_reserve;
+        let opens_wait = picked.len() >= ext.open_receipts;
         for bg in [bg_leads, !bg_leads] {
             let (class, ops) = if bg {
                 (Class::Background, background)
@@ -703,6 +708,7 @@ impl<C: PartialEq, S: PartialEq + Copy, K: PartialEq + Copy> Live<'_, C, S, K> {
             for op in ops {
                 if picked.contains(&(class, op.key))
                     || (!bg && ends_full && !op.opens)
+                    || (opens_wait && op.opens)
                     || !self.eligible_set(op, class, interactive, unsettled)
                 {
                     continue;

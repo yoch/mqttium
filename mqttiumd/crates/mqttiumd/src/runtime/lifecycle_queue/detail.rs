@@ -614,6 +614,7 @@ fn settle(mut d: D) -> Result<D, Violation> {
             persist_room: d.room > 0,
             control_receipts: true,
             room: usize::from(d.room),
+            open_receipts: usize::from(d.receipts),
             fresh_room: 3,
         };
         let planned = plan(&ie, &be, &ue, d.turn, &live, &ext, LIMITS);

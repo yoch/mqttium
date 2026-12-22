@@ -901,16 +901,21 @@ impl LifecycleQueue {
             || (needs.may_fence && fenced + fencing >= limits.places)
     }
 
-    /// The next interactive candidate after `after`: closes and opens in
-    /// one key order, the opens alone when `opens_only`.
-    fn next_interactive(&self, after: Option<Key>, opens_only: bool) -> Option<(Place, &Waiting)> {
+    /// The next interactive candidate after `after`: the closes when
+    /// `closes`, the opens when `opens`, in one key order.
+    fn next_interactive(
+        &self,
+        after: Option<Key>,
+        closes: bool,
+        opens: bool,
+    ) -> Option<(Place, &Waiting)> {
         let from = after.map_or(Bound::Unbounded, Bound::Excluded);
-        let open = self.opens.range((from, Bound::Unbounded)).next();
-        let close = if opens_only {
-            None
-        } else {
-            self.closes.range((from, Bound::Unbounded)).next()
-        };
+        let open = opens
+            .then(|| self.opens.range((from, Bound::Unbounded)).next())
+            .flatten();
+        let close = closes
+            .then(|| self.closes.range((from, Bound::Unbounded)).next())
+            .flatten();
         match (close, open) {
             (Some((ck, cw)), Some((ok, _))) if ck < ok => Some((Place::Close(*ck), cw)),
             (_, Some((ok, ow))) => Some((Place::Open(*ok), ow)),
@@ -976,7 +981,7 @@ impl LifecycleQueue {
                 let next = if other_bg {
                     self.next_background(cursor_b)
                 } else {
-                    self.next_interactive(cursor_i, false)
+                    self.next_interactive(cursor_i, true, ext.open_receipts > 0)
                 };
                 let Some((place, w)) = next else { break };
                 Self::walk(&mut walked);
@@ -1020,7 +1025,7 @@ impl LifecycleQueue {
                     let next = if bg {
                         self.next_background(cursor_b)
                     } else {
-                        self.next_interactive(cursor_i, ends_full)
+                        self.next_interactive(cursor_i, !ends_full, out.len() < ext.open_receipts)
                     };
                     let Some((place, w)) = next else { break };
                     Self::walk(&mut walked);
@@ -1133,8 +1138,9 @@ impl LifecycleQueue {
         let live: Vec<Sim> = owner.lifecycle_profiles().map(Sim::from).collect();
         let fenced: Vec<Option<SessionId>> = owner.fenced_end_sessions().collect();
         if self.turn.cohort_bg {
+            let opens = owner.lifecycle_room().open_receipts > 0;
             let mut cursor = None;
-            while let Some((place, w)) = self.next_interactive(cursor, false) {
+            while let Some((place, w)) = self.next_interactive(cursor, true, opens) {
                 if self.eligible(place, w, &live, &fenced) {
                     return true;
                 }

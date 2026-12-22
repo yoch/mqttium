@@ -58,30 +58,29 @@ impl State {
     }
 
     pub(super) fn control_available(&self) -> bool {
-        self.check(ReceiptClass::Control).is_ok()
+        self.free(ReceiptClass::Control) > 0
     }
 
-    /// The control receipts that can still be issued: one per lifecycle
-    /// or Will command (`check`), `usize::MAX` without receipts.
-    pub(super) fn control_free(&self) -> usize {
+    /// The receipts that commands of `class` can still take, `usize::MAX`
+    /// without receipts: the one bound of `check`, which refuses the
+    /// command that finds none, and of the lifecycle choice, which offers
+    /// none (`Owner::lifecycle_room`).
+    pub(super) fn free(&self, class: ReceiptClass) -> usize {
         if !self.enabled {
             return usize::MAX;
         }
         if !self.registered {
             return 0;
         }
-        RECEIPT_WINDOW.saturating_sub(self.entries.len())
-    }
-
-    fn check(&self, class: ReceiptClass) -> Result<(), Stop> {
-        if !self.enabled {
-            return Ok(());
-        }
         let bound = match class {
             ReceiptClass::Business => RECEIPT_DATA_WINDOW,
             ReceiptClass::Control => RECEIPT_WINDOW,
         };
-        if !self.registered || self.entries.len() >= bound {
+        bound.saturating_sub(self.entries.len())
+    }
+
+    fn check(&self, class: ReceiptClass) -> Result<(), Stop> {
+        if self.free(class) == 0 {
             return Err(Stop::Need(CapacityNeed {
                 resource: Resource::ReceiptSlots,
                 amount: 1,
@@ -570,6 +569,11 @@ mod tests {
         }
         assert!(state.check(ReceiptClass::Business).is_err());
         assert!(state.check(ReceiptClass::Control).is_ok());
+        assert_eq!(state.free(ReceiptClass::Business), 0);
+        assert_eq!(
+            state.free(ReceiptClass::Control),
+            RECEIPT_WINDOW - RECEIPT_DATA_WINDOW
+        );
         assert!(state.next_collection().is_none());
     }
 
