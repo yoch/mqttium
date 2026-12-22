@@ -220,7 +220,7 @@ impl Delivery {
 }
 
 /// Per-session delivery index and O(1) counters consolidated into a single
-/// `FlatMap` entry and kept warm across 0<->1 steady-state transitions until
+/// `SegmentedMap` entry and kept warm across 0<->1 steady-state transitions until
 /// session removal.
 #[derive(Default, Debug)]
 pub(super) struct SessionDeliveries {
@@ -453,9 +453,9 @@ pub(super) struct Deliveries {
     by_frame: ScopedSeqMap<EffectId, usize>,
     by_claim_op: ScopedSeqMap<OperationId, ClaimSlots>,
     by_claim_result_op: ScopedSeqMap<OperationId, usize>,
-    by_target_pi: FlatMap<(SessionId, OutboundPacketId), usize>,
-    by_session: FlatMap<SessionId, SessionDeliveries>,
-    by_window: FlatMap<ConnectionGeneration, UnorderedIndexSet>,
+    by_target_pi: SegmentedMap<(SessionId, OutboundPacketId), usize>,
+    by_session: SegmentedMap<SessionId, SessionDeliveries>,
+    by_window: SegmentedMap<ConnectionGeneration, UnorderedIndexSet>,
     control_candidates: BTreeSet<usize>,
     expiring: BTreeSet<usize>,
     pubrec_pending_count: usize,
@@ -477,9 +477,9 @@ impl Deliveries {
             by_frame: ScopedSeqMap::with_limit(limit),
             by_claim_op: ScopedSeqMap::with_limit(limit),
             by_claim_result_op: ScopedSeqMap::with_limit(limit),
-            by_target_pi: FlatMap::with_limit(limit),
-            by_session: FlatMap::with_limit(max_sessions),
-            by_window: FlatMap::with_limit(max_sessions),
+            by_target_pi: SegmentedMap::with_limit(limit),
+            by_session: SegmentedMap::with_limit(max_sessions),
+            by_window: SegmentedMap::with_limit(max_sessions),
             control_candidates: BTreeSet::new(),
             expiring: BTreeSet::new(),
             pubrec_pending_count: 0,

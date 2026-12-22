@@ -401,7 +401,7 @@ impl VolatileQueue {
 pub(super) struct State {
     pub(super) connections: Connections,
     pub(super) deliveries: Deliveries,
-    pub(super) non_inline_by_session: FlatMap<SessionId, u32>,
+    pub(super) non_inline_by_session: SegmentedMap<SessionId, u32>,
     /// Sessions owed a scan of their stored work that no connection's
     /// settings hold: an obligation committed or recovered for them while
     /// they had no connection, or no installed settings, or a connection
@@ -624,7 +624,7 @@ impl State {
         Ok(Self {
             connections: Connections::new(config.max_sessions)?,
             deliveries: Deliveries::new(config.max_deliveries, max_sessions)?,
-            non_inline_by_session: FlatMap::with_limit(max_sessions),
+            non_inline_by_session: SegmentedMap::with_limit(max_sessions),
             discovery_owed: BTreeSet::new(),
             pending_non_inline_pubs: BTreeSet::new(),
             control: None,

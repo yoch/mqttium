@@ -27,7 +27,7 @@ use mqttiumd_contract::command::{
     ReleaseInbound, UpdateSubscriptions,
 };
 use mqttiumd_contract::effects::InboundPhase;
-use mqttiumd_contract::flat_map::{FlatMap, FlatSet, ScopedSeqMap};
+use mqttiumd_contract::flat_map::{ScopedSeqMap, SegmentedMap, SegmentedSet};
 use mqttiumd_contract::ids::{
     DeliveryId, InboundPacketId, LogicalOwnerId, OperationId, OperationSeq, OutboundPacketId,
     PayloadId, PayloadSeq, PublicationId, PublicationSeq, Revision, RunEpoch, SessionId,
@@ -365,10 +365,10 @@ pub struct VolatileStore {
     pub(crate) active_by_client: BTreeMap<SharedBytes, SessionId>,
     pub(crate) total_routes: usize,
     pub(crate) routes_by_session: BTreeMap<SessionId, BTreeSet<Vec<u8>>>,
-    pub(crate) obligations_by_target: FlatMap<SessionId, SessionObligations>,
+    pub(crate) obligations_by_target: SegmentedMap<SessionId, SessionObligations>,
     pub(crate) obligations_by_pub: ScopedSeqMap<PublicationId, u32>,
     pub(crate) inbound_by_pub: ScopedSeqMap<PublicationId, u32>,
-    pub(crate) outbound_by_target_pi: FlatSet<(SessionId, OutboundPacketId)>,
+    pub(crate) outbound_by_target_pi: SegmentedSet<(SessionId, OutboundPacketId)>,
     pub(crate) publications_by_payload: ScopedSeqMap<PayloadId, u32>,
     pub(crate) retained_bytes: u64,
     pub(crate) retained_by_pub: ScopedSeqMap<PublicationId, Vec<u8>>,
@@ -795,10 +795,10 @@ impl VolatileStore {
             active_by_client: BTreeMap::new(),
             total_routes: 0,
             routes_by_session: BTreeMap::new(),
-            obligations_by_target: FlatMap::with_limit(limits.max_sessions),
+            obligations_by_target: SegmentedMap::with_limit(limits.max_sessions),
             obligations_by_pub: ScopedSeqMap::with_limit(rows),
             inbound_by_pub: ScopedSeqMap::with_limit(rows),
-            outbound_by_target_pi: FlatSet::with_limit(rows),
+            outbound_by_target_pi: SegmentedSet::with_limit(rows),
             publications_by_payload: ScopedSeqMap::with_limit(rows),
             retained_bytes: 0,
             retained_by_pub: ScopedSeqMap::new(),
@@ -990,8 +990,8 @@ impl VolatileStore {
             );
         }
         let mut obligations = ScopedSeqMap::with_limit(rows);
-        let mut obligations_by_target: FlatMap<SessionId, SessionObligations> =
-            FlatMap::with_limit(state.limits.max_sessions);
+        let mut obligations_by_target: SegmentedMap<SessionId, SessionObligations> =
+            SegmentedMap::with_limit(state.limits.max_sessions);
         let mut obligations_by_pub: ScopedSeqMap<PublicationId, u32> =
             ScopedSeqMap::with_limit(rows);
         for (delivery, row) in state.obligations {
@@ -1005,7 +1005,7 @@ impl VolatileStore {
         for row in state.inbound.values() {
             *inbound_by_pub.get_or_insert_default(row.publication) += 1;
         }
-        let mut outbound_by_target_pi = FlatSet::with_limit(rows);
+        let mut outbound_by_target_pi = SegmentedSet::with_limit(rows);
         let mut outbound = ScopedSeqMap::with_limit(rows);
         for (delivery, row) in state.outbound {
             outbound_by_target_pi.insert((row.target, row.packet_id));

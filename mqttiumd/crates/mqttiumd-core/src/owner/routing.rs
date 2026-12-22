@@ -316,7 +316,7 @@ impl ReadRights {
 pub(super) struct RouteIndex {
     /// Under the hash of their filter by `key`; only looked up, never
     /// walked, so that nothing depends on the key.
-    exact: FlatMap<FilterHash, ExactBucket>,
+    exact: SegmentedMap<FilterHash, ExactBucket>,
     key: FilterKey,
     wildcard: TrieNode,
     wildcard_count: usize,
@@ -340,7 +340,7 @@ fn has_wildcard(filter: &[u8]) -> bool {
 impl RouteIndex {
     pub(super) fn new(key: FilterKey, max_routes: usize) -> Self {
         Self {
-            exact: FlatMap::with_limit(max_routes),
+            exact: SegmentedMap::with_limit(max_routes),
             key,
             wildcard: TrieNode::default(),
             wildcard_count: 0,
@@ -433,7 +433,7 @@ impl RouteIndex {
         &self,
         routes: &[Route],
         sessions: &[Session],
-        session_by_id: &FlatMap<SessionId, usize>,
+        session_by_id: &SegmentedMap<SessionId, usize>,
         source: SessionId,
         topic: &[u8],
         qos: Qos,
@@ -463,7 +463,7 @@ impl RouteIndex {
         &self,
         routes: &[Route],
         sessions: &[Session],
-        session_by_id: &FlatMap<SessionId, usize>,
+        session_by_id: &SegmentedMap<SessionId, usize>,
         source: SessionId,
         topic: &[u8],
         qos: Qos,
@@ -494,7 +494,7 @@ impl RouteIndex {
         &self,
         routes: &[Route],
         sessions: &[Session],
-        session_by_id: &FlatMap<SessionId, usize>,
+        session_by_id: &SegmentedMap<SessionId, usize>,
         source: Option<&[u8]>,
         topic: &[u8],
         qos: Qos,
@@ -522,7 +522,7 @@ impl RouteIndex {
         &self,
         routes: &[Route],
         sessions: &[Session],
-        session_by_id: &FlatMap<SessionId, usize>,
+        session_by_id: &SegmentedMap<SessionId, usize>,
         source: Option<&[u8]>,
         topic: &[u8],
         qos: Qos,
@@ -1296,7 +1296,7 @@ mod tests {
     ) -> Result<Selection, Refusal> {
         let mut index = RouteIndex::default();
         index.rebuild(routes);
-        let mut session_by_id = FlatMap::new();
+        let mut session_by_id = SegmentedMap::default();
         for (position, session) in sessions.iter().enumerate() {
             session_by_id.insert(session.id, position);
         }
@@ -2146,7 +2146,7 @@ mod tests {
             b"A",
         ];
         let mut sessions = Vec::new();
-        let mut session_by_id = FlatMap::new();
+        let mut session_by_id = SegmentedMap::default();
         for id in 1..=20u64 {
             session_by_id.insert(SessionId::new(id), sessions.len());
             sessions.push(session(id));
@@ -2210,7 +2210,7 @@ mod tests {
     fn wide_fanout_1024_targets_selects_in_canonical_order() {
         let count = MAX_TARGETS;
         let mut sessions = Vec::with_capacity(count);
-        let mut session_by_id = FlatMap::new();
+        let mut session_by_id = SegmentedMap::default();
         let mut routes = Vec::with_capacity(count);
         for i in (1..=count as u64).rev() {
             session_by_id.insert(SessionId::new(i), sessions.len());
@@ -2950,7 +2950,7 @@ mod tests {
                 ..RouteIndex::default()
             };
             index.rebuild(&routes);
-            let mut session_by_id = FlatMap::new();
+            let mut session_by_id = SegmentedMap::default();
             for (position, session) in sessions.iter().enumerate() {
                 session_by_id.insert(session.id, position);
             }

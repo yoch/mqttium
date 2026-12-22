@@ -30,7 +30,7 @@ use mqttiumd_contract::command::DeliveryCause;
 use mqttiumd_contract::effects::{
     CloseReason, Effect, EffectSink, FrameProgress, Input, Outbox, SubmitBlock, SubmitResult,
 };
-use mqttiumd_contract::flat_map::{FlatMap, FlatSet, ScopedFlatMap};
+use mqttiumd_contract::flat_map::{ScopedFlatMap, SegmentedMap, SegmentedSet};
 use mqttiumd_contract::ids::{
     AccountId, ConnectionGeneration, ConnectionKey, DeadlineToken, EffectId, LogicalDuration,
     LogicalOwnerId, LogicalTime, OperationId, OutboundPacketId, Revision, SessionId,
@@ -841,12 +841,12 @@ pub(crate) enum ShardPass {
 pub(crate) struct ShardPool {
     shards: Vec<ShardClient>,
     notices: Arc<Notices>,
-    leases: FlatMap<SessionId, SyncArc<InlineClaimLease>>,
-    pending_dirty_barriers: FlatMap<SessionId, u64>,
+    leases: SegmentedMap<SessionId, SyncArc<InlineClaimLease>>,
+    pending_dirty_barriers: SegmentedMap<SessionId, u64>,
     /// Committed inline claims not yet handed to their shard: an inline
     /// admission of their session has an unknown outcome. In the order of
     /// their admissions; at most the lease's room per session.
-    held_claims: FlatMap<SessionId, Vec<HeldClaim>>,
+    held_claims: SegmentedMap<SessionId, Vec<HeldClaim>>,
     last_fatal: Option<Failure>,
     /// `model-trace`: the run of the `inline-lease` family this pool's
     /// threads record for, and the reply of the store the coordinator's
@@ -1115,9 +1115,9 @@ impl ShardPool {
         let pool = Self {
             shards,
             notices,
-            leases: FlatMap::with_limit(crate::writer::SESSIONS),
-            pending_dirty_barriers: FlatMap::with_limit(crate::writer::SESSIONS),
-            held_claims: FlatMap::with_limit(crate::writer::SESSIONS),
+            leases: SegmentedMap::with_limit(crate::writer::SESSIONS),
+            pending_dirty_barriers: SegmentedMap::with_limit(crate::writer::SESSIONS),
+            held_claims: SegmentedMap::with_limit(crate::writer::SESSIONS),
             last_fatal: None,
             #[cfg(feature = "model-trace")]
             lease_trace,
@@ -1968,11 +1968,11 @@ struct DeliveryShardWorker {
     #[cfg(test)]
     wakes_held: bool,
 
-    sessions: FlatMap<SessionId, ShardSession>,
+    sessions: SegmentedMap<SessionId, ShardSession>,
     // The coordinator retains the closing peer until its own receipt is set.
     // This bounds the number of fences by the process connection limit.
     pending_detaches: BTreeMap<ConnectionKey, (u64, Arc<AtomicBool>)>,
-    outgoing_bindings: FlatMap<(ConnectionKey, OutboundPacketId), PubackTarget>,
+    outgoing_bindings: SegmentedMap<(ConnectionKey, OutboundPacketId), PubackTarget>,
     retained_output: crate::retained_output::RetainedOutput,
     frames: ScopedFlatMap<EffectId, ShardPendingFrame>,
     inflight: ScopedFlatMap<EffectId, OperationId>,
@@ -2006,17 +2006,17 @@ struct DeliveryShardWorker {
     /// once, oldest first: offered their work again as credits return
     /// (`DeliveryShardWorker::wake_page_waiters`).
     page_waiters: VecDeque<SessionId>,
-    page_waiting: FlatSet<SessionId>,
+    page_waiting: SegmentedSet<SessionId>,
     ack_inputs: VecDeque<(Input, net::ShardAckCredit)>,
     control_inputs: VecDeque<Input>,
     terminal_inputs: VecDeque<Input>,
     /// O(1) per-connection count of queued terminal inputs so `finish_detaches`
     /// never scans `terminal_inputs` per pending detach (D9).
-    terminal_by_conn: FlatMap<ConnectionKey, usize>,
-    queued_work_sessions: FlatSet<SessionId>,
+    terminal_by_conn: SegmentedMap<ConnectionKey, usize>,
+    queued_work_sessions: SegmentedSet<SessionId>,
     /// Sessions not read from the store while a committed inline claim of
     /// theirs waits in `pending_inline` (`fence_after_message`).
-    inline_fenced: FlatSet<SessionId>,
+    inline_fenced: SegmentedSet<SessionId>,
     pending_inline: VecDeque<PendingInlineItem>,
     pending_qos0: VecDeque<PendingQos0Item>,
     io_scratch: VecDeque<ShardIoEvent>,
@@ -2072,9 +2072,9 @@ impl DeliveryShardWorker {
             started: now,
             progress: 0,
             stopping: false,
-            sessions: FlatMap::with_limit(crate::writer::SESSIONS),
+            sessions: SegmentedMap::with_limit(crate::writer::SESSIONS),
             pending_detaches: BTreeMap::new(),
-            outgoing_bindings: FlatMap::with_limit(crate::runtime::OWNER_DELIVERY_ROWS),
+            outgoing_bindings: SegmentedMap::with_limit(crate::runtime::OWNER_DELIVERY_ROWS),
             retained_output: Default::default(),
             frames: ScopedFlatMap::with_limit(crate::runtime::OWNER_DELIVERY_ROWS),
             inflight: ScopedFlatMap::new(),
@@ -2088,13 +2088,13 @@ impl DeliveryShardWorker {
             pages_held: 0,
             planned_reads: 0,
             page_waiters: VecDeque::new(),
-            page_waiting: FlatSet::with_limit(crate::writer::SESSIONS),
+            page_waiting: SegmentedSet::with_limit(crate::writer::SESSIONS),
             ack_inputs: VecDeque::new(),
             control_inputs: VecDeque::new(),
             terminal_inputs: VecDeque::new(),
-            terminal_by_conn: FlatMap::with_limit(crate::writer::SESSIONS),
-            queued_work_sessions: FlatSet::with_limit(crate::writer::SESSIONS),
-            inline_fenced: FlatSet::with_limit(crate::writer::SESSIONS),
+            terminal_by_conn: SegmentedMap::with_limit(crate::writer::SESSIONS),
+            queued_work_sessions: SegmentedSet::with_limit(crate::writer::SESSIONS),
+            inline_fenced: SegmentedSet::with_limit(crate::writer::SESSIONS),
             pending_inline: VecDeque::new(),
             pending_qos0: VecDeque::new(),
             io_scratch: VecDeque::new(),
@@ -4027,7 +4027,7 @@ fn terminal_conn(input: &Input) -> Option<ConnectionKey> {
 #[inline]
 fn push_terminal_back(
     queue: &mut VecDeque<Input>,
-    by_conn: &mut FlatMap<ConnectionKey, usize>,
+    by_conn: &mut SegmentedMap<ConnectionKey, usize>,
     input: Input,
 ) {
     if let Some(conn) = terminal_conn(&input) {
@@ -4040,7 +4040,7 @@ fn push_terminal_back(
 #[inline]
 fn push_terminal_front(
     queue: &mut VecDeque<Input>,
-    by_conn: &mut FlatMap<ConnectionKey, usize>,
+    by_conn: &mut SegmentedMap<ConnectionKey, usize>,
     input: Input,
 ) {
     if let Some(conn) = terminal_conn(&input) {
@@ -4053,7 +4053,7 @@ fn push_terminal_front(
 #[inline]
 fn pop_terminal_front(
     queue: &mut VecDeque<Input>,
-    by_conn: &mut FlatMap<ConnectionKey, usize>,
+    by_conn: &mut SegmentedMap<ConnectionKey, usize>,
 ) -> Option<Input> {
     let input = queue.pop_front()?;
     if let Some(conn) = terminal_conn(&input)
@@ -4118,8 +4118,8 @@ pub(crate) fn page_bytes(input: &Input) -> u64 {
 
 struct ShardSink<'a> {
     store: &'a mut ShardStoreHandle,
-    sessions: &'a mut FlatMap<SessionId, ShardSession>,
-    outgoing_bindings: &'a mut FlatMap<(ConnectionKey, OutboundPacketId), PubackTarget>,
+    sessions: &'a mut SegmentedMap<SessionId, ShardSession>,
+    outgoing_bindings: &'a mut SegmentedMap<(ConnectionKey, OutboundPacketId), PubackTarget>,
     frames: &'a mut ScopedFlatMap<EffectId, ShardPendingFrame>,
     inflight: &'a mut ScopedFlatMap<EffectId, OperationId>,
     work_reads: &'a mut ScopedFlatMap<EffectId, SessionId>,
@@ -4128,7 +4128,7 @@ struct ShardSink<'a> {
     next_timer_due: &'a mut Option<Instant>,
     inputs: &'a mut VecDeque<Input>,
     terminal_inputs: &'a mut VecDeque<Input>,
-    terminal_by_conn: &'a mut FlatMap<ConnectionKey, usize>,
+    terminal_by_conn: &'a mut SegmentedMap<ConnectionKey, usize>,
     events: &'a Events,
     limits: &'a Limits,
     close_notices: &'a mut Vec<ShardToCoord>,

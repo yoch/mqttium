@@ -35,11 +35,11 @@ pub(super) struct QueueBound {
     /// A delivery shard's owner: completions are reported, not counted.
     reports: bool,
     /// The sessions each unanswered admission or Will reserved for.
-    reserved: FlatMap<OperationId, Box<[SessionId]>>,
+    reserved: SegmentedMap<OperationId, Box<[SessionId]>>,
     /// Receivers skipped since the runtime last took them, per session.
-    dropped: FlatMap<SessionId, u64>,
+    dropped: SegmentedMap<SessionId, u64>,
     /// A shard's completions not yet taken by its runtime, per session.
-    completed: FlatMap<SessionId, u32>,
+    completed: SegmentedMap<SessionId, u32>,
 }
 
 impl QueueBound {
@@ -47,9 +47,9 @@ impl QueueBound {
         Self {
             limit: 0,
             reports: false,
-            reserved: FlatMap::with_limit(max_exchanges),
-            dropped: FlatMap::with_limit(max_sessions),
-            completed: FlatMap::with_limit(max_sessions),
+            reserved: SegmentedMap::with_limit(max_exchanges),
+            dropped: SegmentedMap::with_limit(max_sessions),
+            completed: SegmentedMap::with_limit(max_sessions),
         }
     }
 }

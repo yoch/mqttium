@@ -1,7 +1,7 @@
 //! Online connections receiving outgoing deliveries, indexed by generation,
 //! active work-page read, and sparse pagination watermarks.
 use crate::contract::capacity::{AllocationFailed, BoundedVec};
-use crate::contract::flat_map::{FlatMap, ScopedSeqMap};
+use crate::contract::flat_map::{ScopedSeqMap, SegmentedMap};
 use crate::contract::ids::{ConnectionGeneration, DeliveryId, EffectId, PublicationId, SessionId};
 use crate::contract::pubsub::WorkItem;
 use crate::contract::step::CoreFault;
@@ -116,12 +116,12 @@ pub(super) struct Connection {
 #[derive(Debug)]
 pub(super) struct Connections {
     rows: BoundedVec<Connection>,
-    by_generation: FlatMap<ConnectionGeneration, usize>,
+    by_generation: SegmentedMap<ConnectionGeneration, usize>,
     by_loading_effect: ScopedSeqMap<EffectId, usize>,
-    after_by_gen: FlatMap<ConnectionGeneration, DeliveryId>,
-    known_through_by_gen: FlatMap<ConnectionGeneration, DeliveryId>,
-    loading_by_gen: FlatMap<ConnectionGeneration, Read>,
-    dirty_by_gen: FlatMap<ConnectionGeneration, DirtyDuringLoad>,
+    after_by_gen: SegmentedMap<ConnectionGeneration, DeliveryId>,
+    known_through_by_gen: SegmentedMap<ConnectionGeneration, DeliveryId>,
+    loading_by_gen: SegmentedMap<ConnectionGeneration, Read>,
+    dirty_by_gen: SegmentedMap<ConnectionGeneration, DirtyDuringLoad>,
 }
 
 impl Connections {
@@ -129,12 +129,12 @@ impl Connections {
         let limit = super::entries(bound);
         Ok(Self {
             rows: super::table(bound)?,
-            by_generation: FlatMap::with_limit(limit),
+            by_generation: SegmentedMap::with_limit(limit),
             by_loading_effect: ScopedSeqMap::with_limit(limit),
-            after_by_gen: FlatMap::with_limit(limit),
-            known_through_by_gen: FlatMap::with_limit(limit),
-            loading_by_gen: FlatMap::with_limit(limit),
-            dirty_by_gen: FlatMap::with_limit(limit),
+            after_by_gen: SegmentedMap::with_limit(limit),
+            known_through_by_gen: SegmentedMap::with_limit(limit),
+            loading_by_gen: SegmentedMap::with_limit(limit),
+            dirty_by_gen: SegmentedMap::with_limit(limit),
         })
     }
 

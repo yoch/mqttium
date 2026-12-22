@@ -3019,7 +3019,7 @@ pub(super) fn runtime_on_boot<'a>(
     if delivery_shards > 0 {
         owner.enable_delegated_deliveries();
     }
-    let mut session_revisions = FlatMap::with_limit(crate::writer::SESSIONS);
+    let mut session_revisions = SegmentedMap::with_limit(crate::writer::SESSIONS);
     for s in boot.sessions.values() {
         session_revisions.insert(s.id, s.revision);
     }
@@ -3096,7 +3096,7 @@ pub(super) fn runtime_on_boot<'a>(
         _authority: authority,
         shards: None,
         shard_notices: Vec::new(),
-        pending_suback_notify: FlatSet::with_limit(crate::writer::SESSIONS),
+        pending_suback_notify: SegmentedSet::with_limit(crate::writer::SESSIONS),
         incarnation,
         epoch,
         writer,
@@ -3115,7 +3115,7 @@ pub(super) fn runtime_on_boot<'a>(
         will_connects: BTreeMap::new(),
         will_pending_connects: BTreeSet::new(),
         closing_generations: BTreeMap::new(),
-        incumbents: FlatMap::with_limit(crate::writer::SESSIONS),
+        incumbents: SegmentedMap::with_limit(crate::writer::SESSIONS),
         will_reads: None,
         // No request in flight yet, and no delivery shards before
         // `set_shards`: the pages' share is reserved whole.
@@ -3152,7 +3152,7 @@ pub(super) fn runtime_on_boot<'a>(
         parked_room: (0, 0),
         parked_page_due: super::wait_bound::OwedInstant::NONE,
         owner_message_time: None,
-        deferred_by_conn: FlatMap::with_limit(crate::writer::SESSIONS),
+        deferred_by_conn: SegmentedMap::with_limit(crate::writer::SESSIONS),
         business_reserve: limits.control_reserve(),
         deferred_route_packets: 0,
         effects_awaited: false,
@@ -3226,11 +3226,11 @@ pub(super) fn runtime_on_boot<'a>(
             super::WRITER_INPUTS,
         ),
         page_waiters: VecDeque::new(),
-        page_waiting: FlatSet::with_limit(crate::writer::SESSIONS),
+        page_waiting: SegmentedSet::with_limit(crate::writer::SESSIONS),
         pending_work: VecDeque::new(),
         pending_work_set: BTreeSet::new(),
-        queued_work_sessions: FlatSet::with_limit(crate::writer::SESSIONS),
-        cached_bindings: FlatMap::with_limit(crate::writer::SESSIONS),
+        queued_work_sessions: SegmentedSet::with_limit(crate::writer::SESSIONS),
+        cached_bindings: SegmentedMap::with_limit(crate::writer::SESSIONS),
         bindings_dirty: true,
         stale_frames_dirty: false,
         timers_dirty: false,
@@ -3263,7 +3263,7 @@ pub(super) fn runtime_on_boot<'a>(
             (epoch, LogicalOwnerId::new(0)),
             super::OWNER_DELIVERY_ROWS,
         ),
-        outgoing_bindings: FlatMap::with_limit(super::OWNER_DELIVERY_ROWS),
+        outgoing_bindings: SegmentedMap::with_limit(super::OWNER_DELIVERY_ROWS),
         puback_observation: 0,
         #[cfg(feature = "test-hooks")]
         copied_puback: None,

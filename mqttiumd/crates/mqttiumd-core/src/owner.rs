@@ -38,7 +38,7 @@ use crate::contract::effects::{
     FrameProgress, Input, Outbox, OwnedEffect, OwnerAuthority, RecoveredFact, RecoveryOrder,
     ReplaceRefusal, RetireRefusal,
 };
-use crate::contract::flat_map::{FlatMap, FlatSet, ScopedSeqMap, SeqMap};
+use crate::contract::flat_map::{FlatMap, ScopedSeqMap, SegmentedMap, SegmentedSet, SeqMap};
 use crate::contract::ids::{
     AccountId, ConnectionGeneration, ConnectionKey, ContinuationId, DeadlineToken, DeliveryId,
     EffectId, EffectSeq, ExchangeGeneration, ExchangeId, Exhausted, InboundPacketId,
@@ -1431,15 +1431,15 @@ pub struct Owner {
     /// The place in `routes` of each route, those of a session together.
     route_by_key: BTreeMap<(SessionId, SharedBytes), usize>,
     sessions: BoundedVec<Session>,
-    session_by_id: FlatMap<SessionId, usize>,
+    session_by_id: SegmentedMap<SessionId, usize>,
     session_by_client: BTreeMap<SharedBytes, usize>,
-    session_by_conn: FlatMap<ConnectionGeneration, usize>,
+    session_by_conn: SegmentedMap<ConnectionGeneration, usize>,
     slots: BoundedSlab<Slot>,
-    slot_by_key: FlatMap<(SessionId, InboundPacketId), usize>,
+    slot_by_key: SegmentedMap<(SessionId, InboundPacketId), usize>,
     slot_by_op: ScopedSeqMap<OperationId, usize>,
     slot_by_deadline: SeqMap<DeadlineToken, usize>,
     slot_by_effect: ScopedSeqMap<EffectId, usize>,
-    slots_by_session: FlatMap<SessionId, UnorderedIndexSet>,
+    slots_by_session: SegmentedMap<SessionId, UnorderedIndexSet>,
     /// The exchanges the close of a connection generation ends that its
     /// session's own exchanges do not list: those whose answer is held
     /// after a PUBLISH it received, and those whose PUBACK awaits its write
@@ -1447,7 +1447,7 @@ pub struct Owner {
     /// on the generation bound to its session is kept in that session's
     /// `acks` (`closing_slots`): a healthy QoS 1 exchange enters and
     /// leaves no map here. In slot order, the order a close ends them.
-    slots_by_closing: FlatMap<ConnectionGeneration, SmallIndexSet>,
+    slots_by_closing: SegmentedMap<ConnectionGeneration, SmallIndexSet>,
     /// Told the work of some transitions; nothing reads it back.
     work: alloc::boxed::Box<dyn crate::work::WorkObserver>,
     held_answers: usize,
@@ -1534,15 +1534,15 @@ pub struct Owner {
     inline_claim_enabled: bool,
     delegated_deliveries: bool,
     delegated_inline_by_op: ScopedSeqMap<OperationId, DelegatedInlineBatch>,
-    delegated_inline_by_session: FlatMap<SessionId, usize>,
+    delegated_inline_by_session: SegmentedMap<SessionId, usize>,
     /// The delegated inline admissions whose outcome is unknown: their
     /// claims may still commit, and the committed claims of their targets
     /// wait for them (`Self::delegated_inline_unknown`).
-    delegated_inline_unknown: FlatSet<OperationId>,
+    delegated_inline_unknown: SegmentedSet<OperationId>,
     /// On a delivery shard, the sessions it does not read from the store
     /// now: the coordinator may still owe them a committed inline claim
     /// (`Self::shard_fence_scans`).
-    scan_fences: FlatSet<SessionId>,
+    scan_fences: SegmentedSet<SessionId>,
     last_delegated_committed: Option<DelegatedInlineBatch>,
     last_delegated_rejected: Option<DelegatedInlineBatch>,
     last_delegated_qos0: Option<DelegatedQos0Batch>,
@@ -1723,16 +1723,16 @@ impl Owner {
             route_index: routing::RouteIndex::new(config.filter_key, entries(config.max_routes)),
             route_by_key: BTreeMap::new(),
             sessions,
-            session_by_id: FlatMap::with_limit(max_sessions),
+            session_by_id: SegmentedMap::with_limit(max_sessions),
             session_by_client: BTreeMap::new(),
-            session_by_conn: FlatMap::with_limit(max_sessions),
+            session_by_conn: SegmentedMap::with_limit(max_sessions),
             slots,
-            slot_by_key: FlatMap::with_limit(max_exchanges),
+            slot_by_key: SegmentedMap::with_limit(max_exchanges),
             slot_by_op: ScopedSeqMap::with_scope(operations, max_exchanges),
             slot_by_deadline: SeqMap::with_limit(max_exchanges),
             slot_by_effect: ScopedSeqMap::with_scope((id.epoch(), id.owner()), max_exchanges),
-            slots_by_session: FlatMap::with_limit(max_sessions),
-            slots_by_closing: FlatMap::with_limit(max_exchanges),
+            slots_by_session: SegmentedMap::with_limit(max_sessions),
+            slots_by_closing: SegmentedMap::with_limit(max_exchanges),
             work: alloc::boxed::Box::new(crate::work::Unobserved),
             held_answers: 0,
             unanswered_slots: 0,
@@ -1773,9 +1773,9 @@ impl Owner {
             inline_claim_enabled: false,
             delegated_deliveries: false,
             delegated_inline_by_op: ScopedSeqMap::with_scope(operations, max_exchanges),
-            delegated_inline_by_session: FlatMap::with_limit(max_sessions),
-            delegated_inline_unknown: FlatSet::with_limit(max_exchanges),
-            scan_fences: FlatSet::with_limit(max_sessions),
+            delegated_inline_by_session: SegmentedMap::with_limit(max_sessions),
+            delegated_inline_unknown: SegmentedSet::with_limit(max_exchanges),
+            scan_fences: SegmentedSet::with_limit(max_sessions),
             last_delegated_committed: None,
             last_delegated_rejected: None,
             last_delegated_qos0: None,
