@@ -2316,28 +2316,42 @@ mod tls {
         }
     }
 
-    /// Whether the broker ends a TCP connection without reading from it:
-    /// end of stream or a reset within `limit`.
+    /// A client that sends its ClientHello and nothing more.
+    pub fn stalled(addr: SocketAddr, pki: &Pki) -> TcpStream {
+        let mut tcp = TcpStream::connect(addr).unwrap();
+        let name = ServerName::try_from("127.0.0.1").unwrap();
+        let mut connection = rustls::ClientConnection::new(pki.config.clone(), name).unwrap();
+        while connection.wants_write() {
+            connection.write_tls(&mut tcp).unwrap();
+        }
+        tcp
+    }
+
+    /// Whether the broker ends a TCP connection, what it sent before read
+    /// and left aside: end of stream or a reset within `limit`.
     pub fn ended_within(stream: &mut TcpStream, limit: Duration) -> bool {
         stream.set_read_timeout(Some(limit)).unwrap();
-        let mut byte = [0u8; 1];
-        match stream.read(&mut byte) {
-            Ok(0) => true,
-            Ok(_) => false,
-            Err(e) => !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+        let mut bytes = [0u8; 4096];
+        loop {
+            match stream.read(&mut bytes) {
+                Ok(0) => return true,
+                Ok(_) => {}
+                Err(e) => {
+                    return !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut);
+                }
+            }
         }
     }
 }
 
 /// The TLS handshake limit (64 connections authenticating at once): with
-/// 63 silent TCP connections authenticating, a 64th completes its
-/// handshake and is served; with 64 silent ones, the next connection is
-/// not taken (it waits in the listener's backlog, `admits_handshake`;
-/// nothing is refused) while the established connections are served; when
-/// one silent connection leaves, it is taken and its handshake completes.
-/// The handshake deadline reaps the silent ones (`tls_handshake_deadline`),
-/// and a handshake succeeds again. The frozen reception expected the 65th
-/// refused (`tls_handshake_limit`); the product now holds it back instead.
+/// 63 clients that sent their ClientHello and nothing more, a 64th
+/// completes its handshake and is served; with 64 such clients, the next one
+/// is accepted at once and waits for a place, while the established
+/// connections are served; when one of the 64 leaves, its handshake
+/// completes. The handshake deadline ends the others
+/// (`tls_handshake_deadline`), and a handshake succeeds again. Nothing is
+/// refused.
 #[test]
 fn the_tls_handshake_limit() {
     let dir = std::env::temp_dir().join(format!(
@@ -2364,76 +2378,64 @@ fn the_tls_handshake_limit() {
         while reaped() < n {
             assert!(
                 start.elapsed() < Duration::from_secs(10),
-                "{} of {n} silent handshakes reaped",
+                "{} of {n} stalled handshakes reaped",
                 reaped()
             );
             std::thread::sleep(Duration::from_millis(50));
         }
     };
-    // 63 silent connections authenticate (no byte sent): the 64th
-    // handshake is admitted and served.
-    let silent: Vec<TcpStream> = (0..TLS_HANDSHAKES - 1)
-        .map(|_| TcpStream::connect(addr).unwrap())
+    // 63 handshakes stall: the 64th is admitted and served.
+    let stalled: Vec<TcpStream> = (0..TLS_HANDSHAKES - 1)
+        .map(|_| tls::stalled(addr, &pki))
         .collect();
     let mut last = tls::TlsClient::open(addr, &pki).expect("the 64th handshake");
     assert_eq!(last.connect("t0001"), 0);
     last.ping();
     wait_reaped(TLS_HANDSHAKES - 1);
-    drop(silent);
-    // 64 silent ones: the 65th waits in the listener's backlog, not
-    // taken, while the established connections are served
-    // (`Runtime::admits_handshake`); when a slot frees, it is taken and
-    // its handshake completes.
-    let mark = broker.mark();
-    let mut silent: Vec<TcpStream> = (0..TLS_HANDSHAKES)
-        .map(|_| TcpStream::connect(addr).unwrap())
+    drop(stalled);
+    // 64 stall: the 65th is accepted and waits for a place, while the
+    // established connections are served; when one leaves, its handshake
+    // completes.
+    let (mark, started) = (broker.mark(), Instant::now());
+    let since_mark = |name: &str| {
+        let events = broker.events_after(mark);
+        events.iter().filter(|e| kind(e) == name).count()
+    };
+    let mut stalled: Vec<TcpStream> = (0..TLS_HANDSHAKES)
+        .map(|_| tls::stalled(addr, &pki))
         .collect();
-    let (pki_ref, over_started) = (&pki, Instant::now());
-    let over_done = std::thread::scope(|scope| {
-        let over = scope.spawn(move || {
-            let mut over = tls::TlsClient::open(addr, pki_ref).expect("the 65th handshake");
+    std::thread::scope(|scope| {
+        let over = scope.spawn(|| {
+            let mut over = tls::TlsClient::open(addr, &pki).expect("the 65th handshake");
             assert_eq!(over.connect("t0002"), 0);
             over.ping();
-            over_started.elapsed()
         });
         control.ping();
         last.ping();
+        while since_mark("connection_opened") <= TLS_HANDSHAKES {
+            let waited = started.elapsed();
+            assert!(waited < Duration::from_secs(30), "the 65th is not accepted");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         std::thread::sleep(Duration::from_millis(300));
-        // One silent connection leaves: its slot frees.
-        drop(silent.remove(0));
-        over.join().unwrap()
+        // While none of the 64 has left nor reached its deadline.
+        let authenticated = since_mark("tls_authenticated");
+        assert!(
+            authenticated == 0 || started.elapsed() > Duration::from_secs(2),
+            "a 65th handshake took a place while 64 were in progress"
+        );
+        // One of them leaves: its place frees.
+        drop(stalled.remove(0));
+        over.join().unwrap();
     });
-    eprintln!("the 65th handshake completed {over_done:?} after its connect");
-    let events = broker.events_after(mark);
-    let opened: Vec<u64> = events
-        .iter()
-        .filter(|e| kind(e) == "connection_opened")
-        .map(seq)
-        .collect();
-    let first_close = events
-        .iter()
-        .find(|e| kind(e) == "connection_closed")
-        .map(seq)
-        .expect("a silent connection closed");
-    assert_eq!(opened.len(), TLS_HANDSHAKES + 1, "{opened:?}");
-    assert!(
-        opened[..TLS_HANDSHAKES].iter().all(|&o| o < first_close),
-        "the 64 silent handshakes were not all taken at once"
-    );
-    assert!(
-        opened[TLS_HANDSHAKES] > first_close,
-        "a 65th handshake was taken while 64 were in progress"
-    );
-    assert!(
-        events.iter().all(|e| kind(e) != "connection_refused"),
-        "a connection was refused"
-    );
-    // The deadline reaps the silent ones; a handshake succeeds again.
+    assert_eq!(since_mark("tls_authenticated"), 1);
+    assert_eq!(since_mark("connection_refused"), 0);
+    // The deadline ends the stalled ones; a handshake succeeds again.
     let start = Instant::now();
-    for stream in &mut silent {
+    for stream in &mut stalled {
         assert!(
             tls::ended_within(stream, Duration::from_secs(5)),
-            "a silent handshake outlived its deadline"
+            "a stalled handshake outlived its deadline"
         );
     }
     assert!(start.elapsed() < Duration::from_secs(5));
