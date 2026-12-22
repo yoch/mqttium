@@ -19,9 +19,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use mqttiumd_contract::capacity::{
-    ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
-};
+use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots, References, Resource};
 use mqttiumd_contract::command::{ClaimDelivery, Command as StoreCommand, FrozenRecipe, Recipe};
 use mqttiumd_contract::ids::{DeliveryId, OutboundPacketId, Revision};
 use mqttiumd_contract::outcome::{RejectReason, StoreOutcome, StoreReply};
