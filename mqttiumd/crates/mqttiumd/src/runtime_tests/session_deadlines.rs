@@ -915,10 +915,9 @@ fn the_oracle_rejects_a_zero_wait_with_no_session_due() {
 
 /// A checkpoint the durable store refuses does not end the run: it is
 /// submitted again after its pause, reported late once, and its attempts
-/// leave no record of their own. The store may hold
-/// an anchor the coordinator never read, of a commit whose call failed: it
-/// is the answer to the next submission, taken as such, and the one after
-/// moves the clock on from it.
+/// leave no record of their own. An anchor the store holds and the
+/// coordinator has not read is the answer to the next submission, taken as
+/// such, and the one after moves the clock on from it.
 #[test]
 fn a_checkpoint_the_durable_store_refuses_is_submitted_again() {
     use super::settled_wait::{START as STARTED, with_settling_store_in};
