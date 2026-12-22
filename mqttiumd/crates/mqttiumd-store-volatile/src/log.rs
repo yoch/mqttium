@@ -3406,7 +3406,13 @@ impl DurableStore for LogStore {
             encode_end_deliveries_record(buf, &selection.removed);
         });
         let Ok(prev_len) = self.flush_prepared_frame() else {
-            return Err(ReadError::Io);
+            // Refused at the cap, the frame was not written: the page is
+            // deferred. After any other failure it is not sent again.
+            return Err(if self.cap_refused {
+                ReadError::Unavailable
+            } else {
+                ReadError::Io
+            });
         };
         match self.store.end_unclaimed(&selection.removed) {
             Ok(()) => {

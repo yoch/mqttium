@@ -984,7 +984,9 @@ pub trait DurableStore {
 
     /// One page of the purge of a policy reconcile, after `after` in key
     /// order, at most `limit` (1..=POLICY_PURGE_PAGE_ROWS) deliveries visited.
-    /// Receiptless and idempotent; no time guard.
+    /// Receiptless and idempotent; no time guard. `ReadError::Unavailable`
+    /// says that nothing was written: the same page may be sent again.
+    /// After any other error it is not.
     fn purge_unreadable(
         &mut self,
         policy: &dyn AccessCheck,
