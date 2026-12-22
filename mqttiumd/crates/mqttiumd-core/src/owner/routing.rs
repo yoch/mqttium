@@ -429,67 +429,6 @@ impl RouteIndex {
         clippy::too_many_arguments,
         reason = "shared indexed selector accepts read-only owner tables without cloning"
     )]
-    pub(super) fn select(
-        &self,
-        routes: &[Route],
-        sessions: &[Session],
-        session_by_id: &SegmentedMap<SessionId, usize>,
-        source: SessionId,
-        topic: &[u8],
-        qos: Qos,
-        maximum: u32,
-    ) -> Result<Selection, Refusal> {
-        let mut selected = Selection::empty();
-        self.select_into(
-            routes,
-            sessions,
-            session_by_id,
-            source,
-            topic,
-            qos,
-            maximum,
-            &mut selected,
-        )
-        .map(|()| selected)
-    }
-
-    /// [`Self::select`] into the empty `selected` of the caller, where the
-    /// selection is built: it is not moved out of a return value.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "shared indexed selector accepts read-only owner tables without cloning"
-    )]
-    pub(super) fn select_into(
-        &self,
-        routes: &[Route],
-        sessions: &[Session],
-        session_by_id: &SegmentedMap<SessionId, usize>,
-        source: SessionId,
-        topic: &[u8],
-        qos: Qos,
-        maximum: u32,
-        selected: &mut Selection,
-    ) -> Result<(), Refusal> {
-        let client = session_by_id
-            .get(&source)
-            .and_then(|&idx| sessions.get(idx))
-            .map(|session| session.client_id.as_slice());
-        self.select_client_into(
-            routes,
-            sessions,
-            session_by_id,
-            client,
-            topic,
-            qos,
-            maximum,
-            selected,
-        )
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "shared indexed selector accepts read-only owner tables without cloning"
-    )]
     pub(super) fn select_client(
         &self,
         routes: &[Route],
@@ -514,11 +453,13 @@ impl RouteIndex {
         .map(|()| selected)
     }
 
+    /// [`Self::select_client`] into the empty `selected` of the caller, where
+    /// the selection is built: it is not moved out of a return value.
     #[expect(
         clippy::too_many_arguments,
         reason = "shared indexed selector accepts read-only owner tables without cloning"
     )]
-    fn select_client_into(
+    pub(super) fn select_client_into(
         &self,
         routes: &[Route],
         sessions: &[Session],
@@ -1104,6 +1045,28 @@ mod tests {
             for route in routes {
                 self.push(route);
             }
+        }
+
+        /// [`Self::select_client`] for the session `source`.
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "shared indexed selector accepts read-only owner tables without cloning"
+        )]
+        pub(in crate::owner) fn select(
+            &self,
+            routes: &[Route],
+            sessions: &[Session],
+            session_by_id: &SegmentedMap<SessionId, usize>,
+            source: SessionId,
+            topic: &[u8],
+            qos: Qos,
+            maximum: u32,
+        ) -> Result<Selection, Refusal> {
+            let client = session_by_id
+                .get(&source)
+                .and_then(|&idx| sessions.get(idx))
+                .map(|session| session.client_id.as_slice());
+            self.select_client(routes, sessions, session_by_id, client, topic, qos, maximum)
         }
 
         /// An index of no route under the same access policy.

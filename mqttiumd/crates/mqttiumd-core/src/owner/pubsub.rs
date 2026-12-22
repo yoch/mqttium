@@ -1130,11 +1130,11 @@ impl Owner {
         };
         let limits = self.limits.ok_or(IMPOSSIBLE)?;
         let source = &self.sessions.as_slice()[session];
-        let selected = match self.route_index.select(
+        let selected = match self.route_index.select_client(
             self.routes.as_slice(),
             self.sessions.as_slice(),
             &self.session_by_id,
-            source.id,
+            Some(source.client_id.as_slice()),
             topic.as_slice(),
             Qos::AtMostOnce,
             limits.max_targets,
@@ -1411,19 +1411,20 @@ impl Owner {
                 draft,
             );
         }
+        let source = &self.sessions.as_slice()[session];
         let publication = VolatilePublicationId {
             source: ConnectionKey {
-                session: self.sessions.as_slice()[session].id,
+                session: source.id,
                 generation,
             },
             ingress_order,
         };
         let origin = Qos0Origin::Volatile { publication };
-        let selected = match self.route_index.select(
+        let selected = match self.route_index.select_client(
             self.routes.as_slice(),
             self.sessions.as_slice(),
             &self.session_by_id,
-            publication.source.session,
+            Some(source.client_id.as_slice()),
             topic.as_slice(),
             Qos::AtMostOnce,
             limits.max_targets,

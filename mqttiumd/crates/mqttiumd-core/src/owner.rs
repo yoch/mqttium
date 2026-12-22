@@ -4062,11 +4062,11 @@ impl Owner {
         let length = u64::try_from(payload.len()).unwrap_or(u64::MAX);
         let fits = |len: usize, max: u32| u32::try_from(len).is_ok_and(|len| len <= max);
         let mut selected = routing::Selection::empty();
-        match self.route_index.select_into(
+        match self.route_index.select_client_into(
             self.routes.as_slice(),
             self.sessions.as_slice(),
             &self.session_by_id,
-            source.id,
+            Some(source.client_id.as_slice()),
             topic.as_slice(),
             qos,
             limits.max_targets,

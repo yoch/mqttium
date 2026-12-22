@@ -5303,8 +5303,9 @@ impl Runtime<'_> {
     /// behind one of them.
     fn business_waits(&self, generation: ConnectionGeneration) -> bool {
         self.ordinary_room() < self.business_reserve
-            || self.deferred_by_conn.get(&generation).copied().unwrap_or(0)
-                >= crate::receiving::MAXIMUM
+            || (!self.deferred_by_conn.is_empty()
+                && self.deferred_by_conn.get(&generation).copied().unwrap_or(0)
+                    >= crate::receiving::MAXIMUM)
     }
 
     /// Whether a packet of this connection that its broker answers with a
@@ -8214,7 +8215,9 @@ impl Runtime<'_> {
                         if facts.is_receipt_collected {
                             self.receipt_pressure_blocked = false;
                         }
-                        if let Some(peer) = facts.business.and_then(|key| self.peers.get_mut(&key))
+                        if self.capacity_waiters != 0
+                            && let Some(peer) =
+                                facts.business.and_then(|key| self.peers.get_mut(&key))
                             && let Some(cold) = peer.cold.as_mut()
                             && cold.capacity_wait.take().is_some()
                         {

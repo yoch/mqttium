@@ -627,6 +627,10 @@ impl Deliveries {
     }
 
     pub(super) fn session(&self, session: SessionId) -> Option<&SessionDeliveries> {
+        // Nothing to look for where every delivery is of QoS 0.
+        if self.by_session.is_empty() {
+            return None;
+        }
         self.by_session.get(&session)
     }
 
@@ -643,6 +647,9 @@ impl Deliveries {
     }
 
     pub(super) fn active(&self, generation: ConnectionGeneration) -> usize {
+        if self.by_window.is_empty() {
+            return 0;
+        }
         self.by_window
             .get(&generation)
             .map_or(0, UnorderedIndexSet::len)
