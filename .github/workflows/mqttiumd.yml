@@ -84,12 +84,16 @@ jobs:
       # bench whose store carries kill points through Cargo's feature
       # unification, without the bench's own feature. One build serves both.
       - name: Statement profile and feature unification
-        # Each named test must execute.
+        # Each named test must execute, and a failure of cargo is the step's.
         run: |
+          set -o pipefail
           cargo test -p mqttiumd-store-sqlite -p mqttiumd-lab --locked \
             --features mqttiumd-store-sqlite/stmt-trace,mqttiumd-store-sqlite/kill-points \
-            --test stmt_profile --test bench_inflight -- \
-            profile_ retained_hot_paths_ dependency_feature_unification_ \
+            --test stmt_profile --test bench_inflight -- --exact \
+            profile_qos1_exchange_statements \
+            profile_retained_statements \
+            retained_hot_paths_avoid_full_retained_scans_and_redundant_reads \
+            dependency_feature_unification_cannot_silently_change_the_rebuilt_binary \
             2>&1 | tee "$RUNNER_TEMP/store-features.log"
           grep -q '^test result: ok. 3 passed' "$RUNNER_TEMP/store-features.log"
           grep -q '^test result: ok. 1 passed' "$RUNNER_TEMP/store-features.log"
@@ -418,6 +422,7 @@ jobs:
       # step above does not name them. Each must execute.
       - name: The other tests of the recording build
         run: |
+          set -o pipefail
           cargo test -p mqttiumd --lib --features model-trace,test-hooks --locked -- --exact \
             net::tests::credit_trace::credit_fixture_gives_up_at_its_deadline \
             net::tests::credit_trace::credit_hands_two_runs_of_one_reactor_over_apart \
@@ -446,7 +451,10 @@ jobs:
       # The gate below reuses this build of the library's tests.
       - name: The table of the runtime mutants is well formed
         run: |
-          cargo test -p mqttiumd --lib --features mutants --locked -- mutant::tests:: \
+          set -o pipefail
+          cargo test -p mqttiumd --lib --features mutants --locked -- --exact \
+            mutant::tests::every_mutant_has_a_distinct_name_that_finds_it \
+            mutant::tests::every_property_a_mutant_inserts_is_well_formed \
             2>&1 | tee "$RUNNER_TEMP/mutant-table.log"
           grep -q '^test result: ok. 2 passed' "$RUNNER_TEMP/mutant-table.log"
       - name: The conformance gate certifies every claim
