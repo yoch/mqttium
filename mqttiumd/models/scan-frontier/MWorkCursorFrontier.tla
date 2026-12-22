@@ -116,9 +116,6 @@ vars == <<
 
 PendingLive == (submitted \cap {2, 3}) \ notified
 
-\* Session order_by_rev stays true while a stream is active or any replay copy is unfinished.
-OrderByRev == streamActive \/ (4 \in (committed \ finished))
-
 Init ==
     /\ Mutation \in Mutations
     /\ Page \in {1, 2}
@@ -350,13 +347,14 @@ CompletePage ==
                    ELSE IF pageItems # {} THEN CursorOf(MaxSlotByCursor(pageItems, commitRev, pubId), commitRev, pubId)
                    ELSE NoneCursor
            \* Guard for advance_known_through: no pending lower pub, no pending will,
-           \* order_by_rev is false, and page not frontier-truncated.
+           \* no active stream (no page can still commit a copy at a lower
+           \* order_rev), and page not frontier-truncated.
            canAdvance ==
                IF Mutation = "advance-under-pending"
                THEN ~IsNone(high)
                ELSE /\ ~IsNone(high)
                     /\ ~willPending
-                    /\ ~OrderByRev
+                    /\ ~streamActive
                     /\ pageFrontier = 0
                     /\ \A q \in PendingLive : pubId[q] > high.pub
            itemPubs == {pubId[s] : s \in pageItems}

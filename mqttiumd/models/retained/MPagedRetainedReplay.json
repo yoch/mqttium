@@ -3,7 +3,7 @@
   "status": "specification",
   "acceptance": 2,
   "applies_to": "proposed",
-  "summary": "Paged retained replay (records 0032, 0033, 0048, and 0063): one persistent session, two overlapping filters, retained replace and non-retained live message, pre-subscribe inline claim and fallback, second RH=0 SUBSCRIBE, UNSUBSCRIBE, disconnect with unacknowledged messages before, between, and after work pages, crash and recovery, reboot quarantine, full store with a single-copy emergency page, a limit comparing only what an operation raises (claim, receipt, and fence while over budget), live QoS 0 parking and wake-up after quarantine, reopening fit_check, policy-hidden topic, bounded trie walk, expected_cutoff_rev guard, implementation-independent ghost order, and owner order_by_rev flag.",
+  "summary": "Paged retained replay (records 0032, 0033, 0048, and 0063): one persistent session whose deliveries have one order, (order_rev, publication), two overlapping filters, retained replace and non-retained live message, an inline claim made before the SUBSCRIBE whose answer may be lost and resolved from a receipt after replay copies are loaded, second RH=0 SUBSCRIBE, UNSUBSCRIBE, disconnect with unacknowledged messages before, between, and after work pages, crash and recovery, reboot quarantine, full store with a single-copy emergency page, a limit comparing only what an operation raises (claim, receipt, and fence while over budget), live QoS 0 parking and wake-up after quarantine, reopening fit_check, policy-hidden topic, bounded trie walk, expected_cutoff_rev guard, and implementation-independent ghost order.",
   "issues": [
     648
   ],
@@ -28,6 +28,7 @@
       "invariants": [
         "TypeOK",
         "MonotoneTopicOrder",
+        "LoadedBehindFrontier",
         "GhostMonotoneOrder",
         "NoPageAfterUnsubscribe",
         "NoMissedUnreplaced",
@@ -47,7 +48,9 @@
         "Reconnect": "tested in repaired-inline-disconnect",
         "Crash": "tested in repaired-inline-disconnect",
         "Recover": "tested in repaired-inline-disconnect",
-        "Reboot": "tested in repaired-liveness-quarantine and repaired-full-reboot"
+        "Reboot": "tested in repaired-liveness-quarantine and repaired-full-reboot",
+        "AnswerInline": "tested in repaired-inline-disconnect",
+        "ResolveInline": "tested in repaired-inline-disconnect"
       }
     },
     {
@@ -57,6 +60,7 @@
       "invariants": [
         "TypeOK",
         "MonotoneTopicOrder",
+        "LoadedBehindFrontier",
         "GhostMonotoneOrder",
         "NoPageAfterUnsubscribe",
         "NoMissedUnreplaced",
@@ -76,7 +80,9 @@
         "Reconnect": "tested in repaired-inline-disconnect",
         "Crash": "tested in repaired-inline-disconnect",
         "Recover": "tested in repaired-inline-disconnect",
-        "Reboot": "tested in repaired-liveness-quarantine and repaired-full-reboot"
+        "Reboot": "tested in repaired-liveness-quarantine and repaired-full-reboot",
+        "AnswerInline": "tested in repaired-inline-disconnect",
+        "ResolveInline": "tested in repaired-inline-disconnect"
       }
     },
     {
@@ -86,6 +92,7 @@
       "invariants": [
         "TypeOK",
         "MonotoneTopicOrder",
+        "LoadedBehindFrontier",
         "GhostMonotoneOrder",
         "NoPageAfterUnsubscribe",
         "NoMissedUnreplaced",
@@ -104,12 +111,29 @@
       }
     },
     {
+      "config": "MPagedRetainedReplay-comparison-inline-read-again.cfg",
+      "kind": "comparison",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "MonotoneTopicOrder",
+        "LoadedBehindFrontier",
+        "GhostMonotoneOrder",
+        "NoPageAfterUnsubscribe",
+        "NoMissedUnreplaced",
+        "ExcessBounded",
+        "FitCheckOpens"
+      ],
+      "non_product": "the claim resolved from a receipt read again from the store: it keeps the order, but ../delivery-order shows that it can wait for ever"
+    },
+    {
       "config": "MPagedRetainedReplay-repaired-full-reboot.cfg",
       "kind": "repaired",
       "expect": "pass",
       "invariants": [
         "TypeOK",
         "MonotoneTopicOrder",
+        "LoadedBehindFrontier",
         "GhostMonotoneOrder",
         "NoPageAfterUnsubscribe",
         "NoMissedUnreplaced",
@@ -130,7 +154,9 @@
         "Disconnect": "isolated full-store and reboot configuration",
         "Reconnect": "isolated full-store and reboot configuration",
         "Crash": "isolated full-store and reboot configuration",
-        "Recover": "isolated full-store and reboot configuration"
+        "Recover": "isolated full-store and reboot configuration",
+        "AnswerInline": "tested in repaired-inline-disconnect",
+        "ResolveInline": "tested in repaired-inline-disconnect"
       }
     },
     {
@@ -140,6 +166,7 @@
       "invariants": [
         "TypeOK",
         "MonotoneTopicOrder",
+        "LoadedBehindFrontier",
         "GhostMonotoneOrder",
         "NoPageAfterUnsubscribe",
         "NoMissedUnreplaced",
@@ -161,7 +188,9 @@
         "Reconnect": "isolated over-budget claim, receipt, and fence configuration",
         "Crash": "isolated over-budget claim, receipt, and fence configuration",
         "Recover": "isolated over-budget claim, receipt, and fence configuration",
-        "Reboot": "isolated over-budget claim, receipt, and fence configuration"
+        "Reboot": "isolated over-budget claim, receipt, and fence configuration",
+        "AnswerInline": "tested in repaired-inline-disconnect",
+        "ResolveInline": "tested in repaired-inline-disconnect"
       }
     },
     {
@@ -171,6 +200,7 @@
       "invariants": [
         "TypeOK",
         "MonotoneTopicOrder",
+        "LoadedBehindFrontier",
         "GhostMonotoneOrder",
         "NoPageAfterUnsubscribe",
         "NoMissedUnreplaced",
@@ -191,7 +221,9 @@
         "Disconnect": "isolated live QoS 0 after reboot quarantine configuration",
         "Reconnect": "isolated live QoS 0 after reboot quarantine configuration",
         "Crash": "isolated live QoS 0 after reboot quarantine configuration",
-        "Recover": "isolated live QoS 0 after reboot quarantine configuration"
+        "Recover": "isolated live QoS 0 after reboot quarantine configuration",
+        "AnswerInline": "tested in repaired-inline-disconnect",
+        "ResolveInline": "tested in repaired-inline-disconnect"
       }
     },
     {
@@ -201,6 +233,7 @@
       "invariants": [
         "TypeOK",
         "MonotoneTopicOrder",
+        "LoadedBehindFrontier",
         "GhostMonotoneOrder",
         "NoPageAfterUnsubscribe",
         "NoMissedUnreplaced",
@@ -223,7 +256,9 @@
         "Reconnect": "isolated full-store liveness configuration",
         "Crash": "isolated full-store liveness configuration",
         "Recover": "isolated full-store liveness configuration",
-        "Reboot": "isolated full-store liveness configuration"
+        "Reboot": "isolated full-store liveness configuration",
+        "AnswerInline": "tested in repaired-inline-disconnect",
+        "ResolveInline": "tested in repaired-inline-disconnect"
       }
     },
     {
@@ -233,6 +268,7 @@
       "invariants": [
         "TypeOK",
         "MonotoneTopicOrder",
+        "LoadedBehindFrontier",
         "GhostMonotoneOrder",
         "NoPageAfterUnsubscribe",
         "NoMissedUnreplaced",
@@ -254,7 +290,9 @@
         "Disconnect": "isolated reboot-quarantine liveness configuration",
         "Reconnect": "isolated reboot-quarantine liveness configuration",
         "Crash": "isolated reboot-quarantine liveness configuration",
-        "Recover": "isolated reboot-quarantine liveness configuration"
+        "Recover": "isolated reboot-quarantine liveness configuration",
+        "AnswerInline": "tested in repaired-inline-disconnect",
+        "ResolveInline": "tested in repaired-inline-disconnect"
       }
     },
     {
@@ -264,6 +302,7 @@
       "invariants": [
         "TypeOK",
         "MonotoneTopicOrder",
+        "LoadedBehindFrontier",
         "GhostMonotoneOrder",
         "NoPageAfterUnsubscribe",
         "NoMissedUnreplaced",
@@ -286,7 +325,9 @@
         "Reconnect": "isolated hidden-topic liveness configuration",
         "Crash": "isolated hidden-topic liveness configuration",
         "Recover": "isolated hidden-topic liveness configuration",
-        "Reboot": "isolated hidden-topic liveness configuration"
+        "Reboot": "isolated hidden-topic liveness configuration",
+        "AnswerInline": "tested in repaired-inline-disconnect",
+        "ResolveInline": "tested in repaired-inline-disconnect"
       }
     },
     {
@@ -322,17 +363,7 @@
       }
     },
     {
-      "config": "MPagedRetainedReplay-mut-order-cleared-on-sent.cfg",
-      "kind": "guard",
-      "expect": "violation",
-      "invariant": "GhostMonotoneOrder",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "Paged retained replay not yet built; tests to be written with the paged replay."
-      }
-    },
-    {
-      "config": "MPagedRetainedReplay-mut-provisional-order-kept.cfg",
+      "config": "MPagedRetainedReplay-mut-inline-claim-without-revision.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "GhostMonotoneOrder",
@@ -353,7 +384,7 @@
       }
     },
     {
-      "config": "MPagedRetainedReplay-mut-flag-holds-qos0.cfg",
+      "config": "MPagedRetainedReplay-mut-hold-counts-quarantined.cfg",
       "kind": "guard",
       "expect": "liveness",
       "property": "LiveQos0Delivered",
@@ -392,6 +423,18 @@
       "kind": "reach",
       "expect": "violation",
       "invariant": "NoQos0AfterQuarantineWitness"
+    },
+    {
+      "config": "MPagedRetainedReplay-reach-inline-resent.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoInlineResentWitness"
+    },
+    {
+      "config": "MPagedRetainedReplay-reach-late-receipt.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoLateReceiptWitness"
     }
   ]
 }

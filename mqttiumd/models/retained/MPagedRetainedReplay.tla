@@ -9,13 +9,16 @@
 (*   even on hidden or empty nodes);                                       *)
 (* - expected_cutoff_rev guard against restarted RH=0 SUBSCRIBE and        *)
 (*   UNSUBSCRIBE (MQTT-3.10.4-2);                                          *)
-(* - store ordering (order_rev, pub) and owner flag order_by_rev (set on   *)
-(*   paged SUBSCRIBE or recovery with streams or order-bearing replay      *)
-(*   rows; cleared only once no stream, no in-flight page, and no          *)
-(*   order-bearing unfinished replay remain);                              *)
-(* - pre-subscribe inline claim (ownerOrderRev = 0, known_through not      *)
-(*   advanced, stamped provisionally cutoff_rev - 1 when order_by_rev      *)
-(*   turns on, unconditionally overwritten from WorkPage);                 *)
+(* - one order, (order_rev, pub), for every session: order_rev is the      *)
+(*   revision the operation committed at, the cutoff of the stream for a   *)
+(*   replay copy; a loaded row carries it from its work page;              *)
+(* - an inline claim made before the SUBSCRIBE, in the owner's memory      *)
+(*   before the answer of its commit, whose outcome may stay unknown until *)
+(*   a receipt resolves it; Claims selects how it is ordered: "place"      *)
+(*   gives it, when planned, the greatest order_rev the session holds in   *)
+(*   memory, and keeps it; "read-again" compares it by pub until the       *)
+(*   answer brings its revision, and reads it again from the store when a  *)
+(*   receipt answered, which carries none;                                 *)
 (* - sendable-only replay gate, limit=1 emergency bypass on a full store,  *)
 (*   a limit comparing only what an operation raises, live QoS 0 parking   *)
 (*   independent of quarantined copies, and reopening fit_check;           *)
@@ -28,7 +31,7 @@ CONSTANTS
     AllowF2,            \* BOOLEAN: allow subscribing overlapping filter 2
     AllowUnsub,         \* BOOLEAN: allow UNSUBSCRIBE while stream active
     AllowReplace,       \* BOOLEAN: allow retained replace V1 -> V2 on topic 2
-    AllowInline,        \* BOOLEAN: pre-sub M_old + inline claim (ownerOrderRev=0) + fallback
+    AllowInline,        \* BOOLEAN: pre-sub M_old + inline claim + fallback
     AllowDisconnect,    \* BOOLEAN: allow disconnect/reconnect with unacked msgs
     AllowCrash,         \* BOOLEAN: allow same-boot process crash/recovery
     AllowReboot,        \* BOOLEAN: allow reboot changing clock domain (record 0033)
@@ -38,20 +41,20 @@ CONSTANTS
     AllowExcessOps,     \* BOOLEAN: exercise claim, receipt, and fence while over budget
     AllowLiveQos0,      \* BOOLEAN: exercise live QoS 0 parking and wake-up after quarantine
     NodeBudget,         \* 1 or 2: trie nodes visited per ReplayPage
+    Claims,             \* "place" or "read-again"
     Mutation            \* "none", "refused-page-on-full-store",
                         \* "gate-counts-quarantined", "resend-by-publication",
-                        \* "order-cleared-on-sent", "provisional-order-kept",
-                        \* "compare-uncharged-accounts", "flag-holds-qos0"
+                        \* "inline-claim-without-revision",
+                        \* "compare-uncharged-accounts", "hold-counts-quarantined"
 
 Mutations == {
     "none",
     "refused-page-on-full-store",
     "gate-counts-quarantined",
     "resend-by-publication",
-    "order-cleared-on-sent",
-    "provisional-order-kept",
+    "inline-claim-without-revision",
     "compare-uncharged-accounts",
-    "flag-holds-qos0"
+    "hold-counts-quarantined"
 }
 
 Topics == {1, 2}
@@ -83,7 +86,8 @@ VARIABLES
     streams,            \* [Filters -> [active, cutoff, after, beforeLive]]
     inflightPage,       \* [active, filter, expectedCutoff, limit]
     obs,                \* [Slots -> [state, loaded, topic, ver, cause, storeRev, ownerRev, pub, expiring, domain, beforeLive]]
-    orderByRev,         \* Owner per-session commit-order flag
+                        \* storeRev is the durable order_rev; ownerRev is what the owner orders by, 0 if unknown.
+                        \* "pending": claimed inline, answer not known; "reread": resolved, to be read again.
     pageBudgetRefused,  \* Previous ReplayPage hit store capacity -> retry limit=1
     didF1,
     didF2,
@@ -111,7 +115,7 @@ VARIABLES
 
 vars == <<
     running, connected, bootDomain, rev, nextPub, retained, routes, streams,
-    inflightPage, obs, orderByRev, pageBudgetRefused,
+    inflightPage, obs, pageBudgetRefused,
     didF1, didF2, didSecondSub, didUnsub, didReplace, didLive,
     didPreInline, didPreFallback, didDisconnect, didCrash, didReboot,
     wireLast, ghostConnVers, ackedVers,
@@ -143,7 +147,7 @@ HeadStream(st) ==
 IsQuarantined(o, dom) ==
     o.state \in {"queued", "sent", "quarantined"} /\ o.expiring /\ o.domain # dom
 
-IsUnfinished(o) == o.state \in {"queued", "sent", "quarantined"}
+IsUnfinished(o) == o.state \in {"pending", "reread", "queued", "sent", "quarantined"}
 
 UnfinishedReplaySlots(obMap) ==
     {s \in Slots : IsUnfinished(obMap[s]) /\ obMap[s].cause = 2}
@@ -174,34 +178,34 @@ VisibleInWork(o, st) ==
 StoreOrderEarlier(a, b) ==
     (a.storeRev < b.storeRev) \/ (a.storeRev = b.storeRev /\ a.pub < b.pub)
 
-\* Rows needing a WorkPage visit: unloaded queued rows visible behind the active
-\* frontier, OR already-loaded unfinished rows whose ownerRev differs from the
-\* store's exact storeRev (overwriting both inline 0 and provisional cutoff - 1;
-\* mutant "provisional-order-kept" skips rows stamped cutoff - 1).
+\* Rows a work page brings: those not loaded, up to the active frontier. A
+\* claim whose answer is not known is in memory already.
 NeedsWorkVisit(o, st) ==
     /\ VisibleInWork(o, st)
-    /\ \/ (o.state = "queued" /\ ~o.loaded)
-       \/ (o.loaded /\ IsUnfinished(o)
-           /\ IF Mutation = "provisional-order-kept"
-              THEN o.ownerRev = 0
-              ELSE o.ownerRev # o.storeRev)
+    /\ o.state \in {"queued", "reread"} /\ ~o.loaded
 
 WorkVisitSlots(obMap, st) ==
     {s \in Slots : NeedsWorkVisit(obMap[s], st)}
 
-\* Loaded, sendable, queued obligations visible to owner.
-SendableQueued(obMap, st, dom) ==
+\* Loaded, sendable, queued obligations. The frontier needs no test here:
+\* LoadedBehindFrontier states that a loaded row is never beyond it.
+SendableQueued(obMap, dom) ==
     {s \in Slots :
         /\ obMap[s].state = "queued"
         /\ obMap[s].loaded
-        /\ ~IsQuarantined(obMap[s], dom)
-        /\ VisibleInWork(obMap[s], st)}
+        /\ ~IsQuarantined(obMap[s], dom)}
 
-\* Owner ordering predicate: compares (ownerRev, pub) when orderByRev is set.
-EarlierThan(a, b, useRev) ==
-    IF useRev /\ Mutation # "resend-by-publication"
-    THEN (a.ownerRev < b.ownerRev) \/ (a.ownerRev = b.ownerRev /\ a.pub < b.pub)
-    ELSE a.pub < b.pub
+\* The one order of the owner.
+EarlierThan(a, b) ==
+    IF Mutation = "resend-by-publication"
+    THEN a.pub < b.pub
+    ELSE (a.ownerRev < b.ownerRev) \/ (a.ownerRev = b.ownerRev /\ a.pub < b.pub)
+
+\* An inline claim not sent yet holds the rows after it: by its place, or by
+\* pub alone until its answer; a claim to be read again holds every row.
+ClaimHolds(a, b) ==
+    \/ a.state = "pending" /\ IF Claims = "place" THEN EarlierThan(a, b) ELSE a.pub < b.pub
+    \/ a.state = "reread"
 
 \* Universal capacity rule (record 0048): a limit refuses an operation only if
 \* the operation raises that total (deltaRefs > 0) and the total after it exceeds
@@ -212,24 +216,15 @@ ChargeAllows(ret, obMap, deltaRefs) ==
     THEN TotalRefs(ret, obMap) + deltaRefs <= BudgetCap
     ELSE (deltaRefs = 0) \/ (TotalRefs(ret, obMap) + deltaRefs <= BudgetCap)
 
-\* Condition 1 (order_by_rev): ignores unstarted quarantined replay copies
-\* unless mutated by flag-holds-qos0.
-OrderBearingReplaySlots(obMap, dom) ==
-    IF Mutation = "flag-holds-qos0"
-    THEN UnfinishedReplaySlots(obMap)
-    ELSE {s \in Slots : IsUnfinished(obMap[s]) /\ obMap[s].cause = 2
-                        /\ ~IsQuarantined(obMap[s], dom)}
-
-ShouldKeepOrderByRev(st, pageActive, obMap, dom) ==
-    HasActiveStream(st) \/ pageActive \/ OrderBearingReplaySlots(obMap, dom) # {}
-
-\* Condition 2 (live QoS 0 parking, record 0063): holds live QoS 0 only while
-\* an active stream, an in-flight ReplayPage, or a sendable unsent replay copy
-\* exists; mutated flag-holds-qos0 gates on orderByRev instead.
-Qos0Held(st, pageActive, obMap, dom, flag) ==
-    IF Mutation = "flag-holds-qos0"
-    THEN flag
-    ELSE HasActiveStream(st) \/ pageActive \/ (QueuedReplaySlots(obMap, dom) # {})
+\* Replay hold (record 0063): live QoS 0 is held only while an active stream,
+\* an in-flight ReplayPage, or a sendable unsent replay copy exists. Mutant
+\* "hold-counts-quarantined" counts every unfinished replay copy.
+Qos0Held(st, pageActive, obMap, dom) ==
+    \/ HasActiveStream(st)
+    \/ pageActive
+    \/ IF Mutation = "hold-counts-quarantined"
+       THEN UnfinishedReplaySlots(obMap) # {}
+       ELSE QueuedReplaySlots(obMap, dom) # {}
 
 \* Pure implementation-independent ghost check on topic 2 wire emission (no orderRev!).
 GhostBadSend(o, sentSet) ==
@@ -269,7 +264,6 @@ Init ==
               storeRev |-> 1, ownerRev |-> 1, pub |-> 1,
               expiring |-> FALSE, domain |-> 1, beforeLive |-> FALSE]
         ELSE EmptyOb]
-    /\ orderByRev = FALSE
     /\ pageBudgetRefused = FALSE
     /\ didF1 = FALSE
     /\ didF2 = FALSE
@@ -295,33 +289,69 @@ Init ==
     /\ qos0State = "none"
     /\ qos0Violated = FALSE
 
-\* 0a. Pre-subscribe inline-claimed live message on caught-up session:
-\*     store records storeRev = r; owner holds ownerRev = 0 and sends directly
-\*     without advancing known_through.
+\* 0a. Pre-subscribe inline claim of a live message, on a caught-up session.
+\*     The store committed it at r; its answer has not reached the owner, which
+\*     holds the row, bytes included, and does not know r.
 AdmitPreInline ==
-    /\ AllowInline /\ running /\ connected /\ ~didF1 /\ ~didPreInline /\ ~orderByRev
+    /\ AllowInline /\ running /\ connected /\ ~didF1 /\ ~didPreInline
     /\ nextPub <= MaxSlots
     /\ LET r == rev + 1
            p == nextPub
+           place == IF Claims = "place" /\ Mutation # "inline-claim-without-revision"
+                    THEN obs[1].ownerRev ELSE 0
            ob1 == [obs EXCEPT ![p] = [
-               state |-> "sent", loaded |-> TRUE, topic |-> 2, ver |-> 4, cause |-> 1,
-               storeRev |-> r, ownerRev |-> 0, pub |-> p,
+               state |-> "pending", loaded |-> TRUE, topic |-> 2, ver |-> 4, cause |-> 1,
+               storeRev |-> r, ownerRev |-> place, pub |-> p,
                expiring |-> FALSE, domain |-> bootDomain, beforeLive |-> FALSE
            ]]
        IN /\ rev' = r
           /\ nextPub' = p + 1
           /\ obs' = ob1
           /\ didPreInline' = TRUE
-          /\ wireLast' = [wireLast EXCEPT ![2] = Max(@, r)]
-          /\ ghostConnVers' = [ghostConnVers EXCEPT ![2] = @ \cup {4}]
           /\ UNCHANGED <<running, connected, bootDomain, retained, routes, streams,
-                         inflightPage, orderByRev, pageBudgetRefused,
+                         inflightPage, pageBudgetRefused,
                          didF1, didF2, didSecondSub, didUnsub, didReplace, didLive,
                          didPreFallback, didDisconnect, didCrash, didReboot,
-                         ackedVers, orderViolated, ghostViolated,
+                         wireLast, ghostConnVers, ackedVers, orderViolated, ghostViolated,
                          postUnsubPage, maxExcessSeen,
                          didExcessClaim, didExcessReceipt, didExcessFence,
                          qos0State, qos0Violated>>
+
+\* The answer of the commit reaches the owner, with its revision. At any time:
+\* the SUBSCRIBE and its pages may be known before it.
+AnswerInline ==
+    /\ running
+    /\ \E s \in Slots :
+        /\ obs[s].state = "pending"
+        /\ obs' = [obs EXCEPT ![s].state = "queued",
+                              ![s].ownerRev =
+                                  IF Claims = "place" \/ Mutation = "inline-claim-without-revision"
+                                  THEN @ ELSE obs[s].storeRev]
+    /\ UNCHANGED <<running, connected, bootDomain, rev, nextPub, retained, routes,
+                   streams, inflightPage, pageBudgetRefused,
+                   didF1, didF2, didSecondSub, didUnsub, didReplace, didLive,
+                   didPreInline, didPreFallback, didDisconnect, didCrash, didReboot,
+                   wireLast, ghostConnVers, ackedVers, orderViolated, ghostViolated,
+                   postUnsubPage, maxExcessSeen, didExcessClaim, didExcessReceipt,
+                   didExcessFence, qos0State, qos0Violated>>
+
+\* The answer was lost, and a receipt resolves the outcome: it says that the
+\* claim committed, and not at which revision.
+ResolveInline ==
+    /\ running
+    /\ \E s \in Slots :
+        /\ obs[s].state = "pending"
+        /\ obs' = IF Claims = "place"
+                  THEN [obs EXCEPT ![s].state = "queued"]
+                  ELSE [obs EXCEPT ![s].state = "reread", ![s].loaded = FALSE,
+                                   ![s].ownerRev = 0]
+    /\ UNCHANGED <<running, connected, bootDomain, rev, nextPub, retained, routes,
+                   streams, inflightPage, pageBudgetRefused,
+                   didF1, didF2, didSecondSub, didUnsub, didReplace, didLive,
+                   didPreInline, didPreFallback, didDisconnect, didCrash, didReboot,
+                   wireLast, ghostConnVers, ackedVers, orderViolated, ghostViolated,
+                   postUnsubPage, maxExcessSeen, didExcessClaim, didExcessReceipt,
+                   didExcessFence, qos0State, qos0Violated>>
 
 \* 0b. Pre-subscribe non-inline fallback committed after P_inline (before SUBSCRIBE):
 \*     enters store unloaded (waits for LoadWorkPage).
@@ -340,7 +370,7 @@ AdmitPreFallback ==
           /\ obs' = ob1
           /\ didPreFallback' = TRUE
           /\ UNCHANGED <<running, connected, bootDomain, retained, routes, streams,
-                         inflightPage, orderByRev, pageBudgetRefused,
+                         inflightPage, pageBudgetRefused,
                          didF1, didF2, didSecondSub, didUnsub, didReplace, didLive,
                          didPreInline, didDisconnect, didCrash, didReboot,
                          wireLast, ghostConnVers, ackedVers,
@@ -348,25 +378,19 @@ AdmitPreFallback ==
                          didExcessClaim, didExcessReceipt, didExcessFence,
                          qos0State, qos0Violated>>
 
-\* 1. Initial SUBSCRIBE on filter 1 (paged spill -> durable stream, sets orderByRev,
-\*    stamps any existing ownerRev = 0 inline-claimed row provisionally with cutoff - 1).
+\* 1. Initial SUBSCRIBE on filter 1 (paged spill -> durable stream). The session
+\*    may hold live messages of before it, an inline claim without its answer included.
 SubscribeF1 ==
     /\ running /\ connected /\ ~didF1
     /\ (~AllowInline \/ didPreInline)
     /\ LET r == rev + 1
            st1 == [streams EXCEPT ![1] = [active |-> TRUE, cutoff |-> r, after |-> 0, beforeLive |-> ~didLive]]
-           ob1 == [s \in Slots |->
-               IF obs[s].loaded /\ IsUnfinished(obs[s]) /\ obs[s].ownerRev = 0
-               THEN [obs[s] EXCEPT !.ownerRev = r - 1]
-               ELSE obs[s]]
        IN /\ rev' = r
           /\ routes' = routes \cup {1}
           /\ streams' = st1
-          /\ obs' = ob1
-          /\ orderByRev' = TRUE
           /\ didF1' = TRUE
           /\ UNCHANGED <<running, connected, bootDomain, nextPub, retained,
-                         inflightPage, pageBudgetRefused,
+                         inflightPage, obs, pageBudgetRefused,
                          didF2, didSecondSub, didUnsub, didReplace, didLive,
                          didPreInline, didPreFallback, didDisconnect, didCrash,
                          didReboot, wireLast, ghostConnVers,
@@ -382,7 +406,6 @@ SubscribeF2 ==
        IN /\ rev' = r
           /\ routes' = routes \cup {2}
           /\ streams' = st1
-          /\ orderByRev' = TRUE
           /\ didF2' = TRUE
           /\ UNCHANGED <<running, connected, bootDomain, nextPub, retained,
                          inflightPage, obs, pageBudgetRefused,
@@ -401,7 +424,6 @@ SecondSubscribeF1 ==
            st1 == [streams EXCEPT ![1] = [active |-> TRUE, cutoff |-> r, after |-> 0, beforeLive |-> ~didLive]]
        IN /\ rev' = r
           /\ streams' = st1
-          /\ orderByRev' = TRUE
           /\ didSecondSub' = TRUE
           /\ UNCHANGED <<running, connected, bootDomain, nextPub, retained, routes,
                          inflightPage, obs, pageBudgetRefused,
@@ -420,7 +442,6 @@ UnsubscribeF1 ==
        IN /\ rev' = r
           /\ routes' = routes \ {1}
           /\ streams' = st1
-          /\ orderByRev' = ShouldKeepOrderByRev(st1, inflightPage.active, obs, bootDomain)
           /\ didUnsub' = TRUE
           /\ UNCHANGED <<running, connected, bootDomain, nextPub, retained,
                          inflightPage, obs, pageBudgetRefused,
@@ -457,7 +478,7 @@ ReplaceRetained ==
           /\ didReplace' = TRUE
           /\ maxExcessSeen' = Max(maxExcessSeen, IF refs1 > BudgetCap THEN refs1 - BudgetCap ELSE 0)
           /\ UNCHANGED <<running, connected, bootDomain, routes, streams,
-                         inflightPage, orderByRev, pageBudgetRefused,
+                         inflightPage, pageBudgetRefused,
                          didF1, didF2, didSecondSub, didUnsub, didLive,
                          didPreInline, didPreFallback, didDisconnect, didCrash,
                          didReboot, wireLast, ghostConnVers,
@@ -482,7 +503,7 @@ AdmitLive ==
           /\ nextPub' = p + 1
           /\ didLive' = TRUE
           /\ UNCHANGED <<running, connected, bootDomain, retained, routes, streams,
-                         inflightPage, orderByRev, pageBudgetRefused,
+                         inflightPage, pageBudgetRefused,
                          didF1, didF2, didSecondSub, didUnsub, didReplace,
                          didPreInline, didPreFallback, didDisconnect, didCrash,
                          didReboot, wireLast, ghostConnVers,
@@ -491,19 +512,19 @@ AdmitLive ==
                          didExcessFence, qos0State, qos0Violated>>
 
 \* 7. Owner reads one WorkPage step from store in obligations_by_target_order
-\*    (filtered by frontier <= MinActiveCutoff). Processes the earliest visible
-\*    unloaded or stale-ownerRev row (1-row page split lets Disconnect happen
-\*    before, between, or after pages) and unconditionally sets ownerRev = storeRev
-\*    (unless mutated by "provisional-order-kept", which skips cutoff - 1 rows).
+\*    (filtered by frontier <= MinActiveCutoff). Brings the earliest visible row
+\*    not loaded, with its order_rev (1-row page split lets Disconnect happen
+\*    before, between, or after pages).
 LoadWorkPage ==
     /\ running /\ connected
     /\ LET cands == WorkVisitSlots(obs, streams)
        IN /\ cands # {}
           /\ \E s \in cands :
               /\ \A other \in cands \ {s} : StoreOrderEarlier(obs[s], obs[other])
-              /\ obs' = [obs EXCEPT ![s].loaded = TRUE, ![s].ownerRev = obs[s].storeRev]
+              /\ obs' = [obs EXCEPT ![s].state = "queued", ![s].loaded = TRUE,
+                                    ![s].ownerRev = obs[s].storeRev]
               /\ UNCHANGED <<running, connected, bootDomain, rev, nextPub, retained, routes,
-                             streams, inflightPage, orderByRev, pageBudgetRefused,
+                             streams, inflightPage, pageBudgetRefused,
                              didF1, didF2, didSecondSub, didUnsub, didReplace, didLive,
                              didPreInline, didPreFallback, didDisconnect, didCrash, didReboot,
                              wireLast, ghostConnVers, ackedVers,
@@ -527,7 +548,7 @@ PlanReplayPage ==
                  expectedCutoff |-> streams[f].cutoff, limit |-> lim
              ]
           /\ UNCHANGED <<running, connected, bootDomain, rev, nextPub, retained,
-                         routes, streams, obs, orderByRev, pageBudgetRefused,
+                         routes, streams, obs, pageBudgetRefused,
                          didF1, didF2, didSecondSub, didUnsub, didReplace, didLive,
                          didPreInline, didPreFallback, didDisconnect, didCrash,
                          didReboot, wireLast, ghostConnVers,
@@ -545,7 +566,6 @@ CommitReplayPage ==
        IN IF ~valid
           THEN /\ inflightPage' = EmptyPage
                /\ pageBudgetRefused' = FALSE
-               /\ orderByRev' = ShouldKeepOrderByRev(streams, FALSE, obs, bootDomain)
                /\ UNCHANGED <<running, connected, bootDomain, rev, nextPub,
                               retained, routes, streams, obs,
                               didF1, didF2, didSecondSub, didUnsub, didReplace,
@@ -578,7 +598,7 @@ CommitReplayPage ==
                   THEN /\ inflightPage' = EmptyPage
                        /\ pageBudgetRefused' = TRUE
                        /\ UNCHANGED <<running, connected, bootDomain, rev, nextPub,
-                                      retained, routes, streams, obs, orderByRev,
+                                      retained, routes, streams, obs,
                                       didF1, didF2, didSecondSub, didUnsub,
                                       didReplace, didLive, didPreInline,
                                       didPreFallback, didDisconnect, didCrash,
@@ -623,7 +643,6 @@ CommitReplayPage ==
                              /\ streams' = st1
                              /\ inflightPage' = EmptyPage
                              /\ pageBudgetRefused' = FALSE
-                             /\ orderByRev' = ShouldKeepOrderByRev(st1, FALSE, obB, bootDomain)
                              /\ postUnsubPage' = (postUnsubPage \/ (f \notin routes))
                              /\ maxExcessSeen' = Max(maxExcessSeen, excess)
                              /\ UNCHANGED <<running, connected, bootDomain,
@@ -642,24 +661,20 @@ CommitReplayPage ==
 SendNext ==
     /\ running /\ connected
     /\ ChargeAllows(retained, obs, 0)
-    /\ LET cands == SendableQueued(obs, streams, bootDomain)
+    /\ LET cands == SendableQueued(obs, bootDomain)
        IN /\ cands # {}
           /\ \E s \in cands :
-              /\ \A other \in cands \ {s} : EarlierThan(obs[s], obs[other], orderByRev)
+              /\ \A other \in cands \ {s} : EarlierThan(obs[s], obs[other])
+              /\ \A c \in Slots : ~ClaimHolds(obs[c], obs[s])
               /\ LET o == obs[s]
                      ob1 == [obs EXCEPT ![s].state = "sent"]
                      badRev == o.storeRev < wireLast[o.topic]
                      badGhost == GhostBadSend(o, ghostConnVers[o.topic])
-                     clearEarly == (Mutation = "order-cleared-on-sent")
-                                   /\ ~HasActiveStream(streams)
-                                   /\ ~inflightPage.active
-                                   /\ QueuedReplaySlots(ob1, bootDomain) = {}
                  IN /\ obs' = ob1
                     /\ wireLast' = [wireLast EXCEPT ![o.topic] = Max(@, o.storeRev)]
                     /\ ghostConnVers' = [ghostConnVers EXCEPT ![o.topic] = @ \cup {o.ver}]
                     /\ orderViolated' = (orderViolated \/ badRev)
                     /\ ghostViolated' = (ghostViolated \/ badGhost)
-                    /\ orderByRev' = IF clearEarly THEN FALSE ELSE orderByRev
                     /\ didExcessClaim' = (didExcessClaim \/ (AllowExcessOps /\ TotalRefs(retained, obs) > BudgetCap))
                     /\ UNCHANGED <<running, connected, bootDomain, rev, nextPub,
                                    retained, routes, streams, inflightPage,
@@ -678,7 +693,7 @@ WriteReceiptUnderExcess ==
     /\ ChargeAllows(retained, obs, 0)
     /\ didExcessReceipt' = TRUE
     /\ UNCHANGED <<running, connected, bootDomain, rev, nextPub, retained, routes,
-                   streams, inflightPage, obs, orderByRev, pageBudgetRefused,
+                   streams, inflightPage, obs, pageBudgetRefused,
                    didF1, didF2, didSecondSub, didUnsub, didReplace, didLive,
                    didPreInline, didPreFallback, didDisconnect, didCrash, didReboot,
                    wireLast, ghostConnVers, ackedVers, orderViolated, ghostViolated,
@@ -692,7 +707,7 @@ WriteFenceUnderExcess ==
     /\ ChargeAllows(retained, obs, 0)
     /\ didExcessFence' = TRUE
     /\ UNCHANGED <<running, connected, bootDomain, rev, nextPub, retained, routes,
-                   streams, inflightPage, obs, orderByRev, pageBudgetRefused,
+                   streams, inflightPage, obs, pageBudgetRefused,
                    didF1, didF2, didSecondSub, didUnsub, didReplace, didLive,
                    didPreInline, didPreFallback, didDisconnect, didCrash, didReboot,
                    wireLast, ghostConnVers, ackedVers, orderViolated, ghostViolated,
@@ -705,12 +720,12 @@ AdmitLiveQos0 ==
     /\ AllowLiveQos0 /\ running /\ connected /\ didF1 /\ routes # {}
     /\ (~AllowReboot \/ didReboot)
     /\ qos0State = "none"
-    /\ LET held == Qos0Held(streams, inflightPage.active, obs, bootDomain, orderByRev)
+    /\ LET held == Qos0Held(streams, inflightPage.active, obs, bootDomain)
            bad == ~held /\ (HasActiveStream(streams) \/ QueuedReplaySlots(obs, bootDomain) # {})
        IN /\ qos0State' = IF held THEN "parked" ELSE "delivered"
           /\ qos0Violated' = (qos0Violated \/ bad)
           /\ UNCHANGED <<running, connected, bootDomain, rev, nextPub, retained, routes,
-                         streams, inflightPage, obs, orderByRev, pageBudgetRefused,
+                         streams, inflightPage, obs, pageBudgetRefused,
                          didF1, didF2, didSecondSub, didUnsub, didReplace, didLive,
                          didPreInline, didPreFallback, didDisconnect, didCrash, didReboot,
                          wireLast, ghostConnVers, ackedVers, orderViolated, ghostViolated,
@@ -720,12 +735,12 @@ AdmitLiveQos0 ==
 \* 10e. Outbound lane wake-up drains parked live QoS 0 once Qos0Held becomes FALSE.
 DrainParkedQos0 ==
     /\ AllowLiveQos0 /\ running /\ connected /\ qos0State = "parked"
-    /\ ~Qos0Held(streams, inflightPage.active, obs, bootDomain, orderByRev)
+    /\ ~Qos0Held(streams, inflightPage.active, obs, bootDomain)
     /\ LET bad == HasActiveStream(streams) \/ QueuedReplaySlots(obs, bootDomain) # {}
        IN /\ qos0State' = "delivered"
           /\ qos0Violated' = (qos0Violated \/ bad)
           /\ UNCHANGED <<running, connected, bootDomain, rev, nextPub, retained, routes,
-                         streams, inflightPage, obs, orderByRev, pageBudgetRefused,
+                         streams, inflightPage, obs, pageBudgetRefused,
                          didF1, didF2, didSecondSub, didUnsub, didReplace, didLive,
                          didPreInline, didPreFallback, didDisconnect, didCrash, didReboot,
                          wireLast, ghostConnVers, ackedVers, orderViolated, ghostViolated,
@@ -742,7 +757,6 @@ AckDelivery ==
            IN /\ ChargeAllows(retained, ob1, 0)
               /\ obs' = ob1
               /\ ackedVers' = [ackedVers EXCEPT ![o.topic] = @ \cup {o.ver}]
-              /\ orderByRev' = ShouldKeepOrderByRev(streams, inflightPage.active, ob1, bootDomain)
               /\ UNCHANGED <<running, connected, bootDomain, rev, nextPub,
                              retained, routes, streams, inflightPage,
                              pageBudgetRefused,
@@ -755,7 +769,7 @@ AckDelivery ==
                              qos0State, qos0Violated>>
 
 \* 12. Client disconnects with at least two messages unacknowledged; resets
-\*     sent rows to queued (keeping ownerRev!) and resets per-connection wire ghosts.
+\*     sent rows to queued, each in its place, and per-connection wire ghosts.
 Disconnect ==
     /\ AllowDisconnect /\ running /\ connected /\ ~didDisconnect
     /\ Cardinality({s \in Slots : obs[s].state = "sent"}) >= 2
@@ -766,7 +780,7 @@ Disconnect ==
     /\ obs' = [s \in Slots |->
         IF obs[s].state = "sent" THEN [obs[s] EXCEPT !.state = "queued"] ELSE obs[s]]
     /\ UNCHANGED <<running, bootDomain, rev, nextPub, retained, routes, streams,
-                   inflightPage, orderByRev, pageBudgetRefused,
+                   inflightPage, pageBudgetRefused,
                    didF1, didF2, didSecondSub, didUnsub, didReplace, didLive,
                    didPreInline, didPreFallback, didCrash, didReboot,
                    ackedVers, orderViolated, ghostViolated,
@@ -779,7 +793,7 @@ Reconnect ==
     /\ running /\ ~connected
     /\ connected' = TRUE
     /\ UNCHANGED <<running, bootDomain, rev, nextPub, retained, routes, streams,
-                   inflightPage, obs, orderByRev, pageBudgetRefused,
+                   inflightPage, obs, pageBudgetRefused,
                    didF1, didF2, didSecondSub, didUnsub, didReplace, didLive,
                    didPreInline, didPreFallback, didDisconnect, didCrash, didReboot,
                    wireLast, ghostConnVers, ackedVers,
@@ -793,15 +807,12 @@ Crash ==
     /\ running' = FALSE
     /\ connected' = FALSE
     /\ inflightPage' = EmptyPage
-    /\ orderByRev' = FALSE
     /\ pageBudgetRefused' = FALSE
     /\ wireLast' = [t \in Topics |-> 0]
     /\ ghostConnVers' = [t \in Topics |-> {}]
     /\ obs' = [s \in Slots |->
-        IF obs[s].state = "sent"
+        IF obs[s].state \in {"pending", "reread", "queued", "sent"}
         THEN [obs[s] EXCEPT !.state = "queued", !.loaded = FALSE, !.ownerRev = 0]
-        ELSE IF obs[s].state = "queued"
-        THEN [obs[s] EXCEPT !.loaded = FALSE, !.ownerRev = 0]
         ELSE obs[s]]
     /\ didCrash' = TRUE
     /\ UNCHANGED <<bootDomain, rev, nextPub, retained, routes, streams,
@@ -812,13 +823,11 @@ Crash ==
                    didExcessClaim, didExcessReceipt, didExcessFence,
                    qos0State, qos0Violated>>
 
-\* 15. Same-boot recovery: rebuilds orderByRev from durable streams OR
-\*     order-bearing cause=2 replay obligations; recovery loads durable storeRev.
+\* 15. Same-boot recovery: every row is read again with its durable order_rev.
 Recover ==
     /\ ~running
     /\ running' = TRUE
     /\ connected' = TRUE
-    /\ orderByRev' = ShouldKeepOrderByRev(streams, FALSE, obs, bootDomain)
     /\ UNCHANGED <<bootDomain, rev, nextPub, retained, routes, streams,
                    inflightPage, obs, pageBudgetRefused,
                    didF1, didF2, didSecondSub, didUnsub, didReplace, didLive,
@@ -845,7 +854,6 @@ Reboot ==
           /\ pageBudgetRefused' = FALSE
           /\ wireLast' = [t \in Topics |-> 0]
           /\ ghostConnVers' = [t \in Topics |-> {}]
-          /\ orderByRev' = ShouldKeepOrderByRev(streams, FALSE, ob1, 2)
           /\ didReboot' = TRUE
           /\ UNCHANGED <<running, connected, rev, nextPub, retained, routes,
                          streams, didF1, didF2, didSecondSub, didUnsub,
@@ -861,7 +869,7 @@ Idle ==
     /\ ~HasActiveStream(streams)
     /\ ~inflightPage.active
     /\ WorkVisitSlots(obs, streams) = {}
-    /\ SendableQueued(obs, streams, bootDomain) = {}
+    /\ SendableQueued(obs, bootDomain) = {}
     /\ {s \in Slots : obs[s].state = "sent"} = {}
     /\ (~AllowLiveQos0 \/ qos0State # "parked")
     /\ didF1
@@ -869,6 +877,8 @@ Idle ==
 
 Next ==
     \/ AdmitPreInline
+    \/ AnswerInline
+    \/ ResolveInline
     \/ AdmitPreFallback
     \/ SubscribeF1
     \/ SubscribeF2
@@ -913,7 +923,7 @@ TypeOK ==
     /\ running \in BOOLEAN /\ connected \in BOOLEAN /\ bootDomain \in {1, 2}
     /\ rev \in 1..25 /\ nextPub \in 1..(MaxSlots + 1)
     /\ routes \subseteq Filters
-    /\ orderByRev \in BOOLEAN /\ pageBudgetRefused \in BOOLEAN
+    /\ pageBudgetRefused \in BOOLEAN
     /\ orderViolated \in BOOLEAN /\ ghostViolated \in BOOLEAN
     /\ postUnsubPage \in BOOLEAN
     /\ didExcessClaim \in BOOLEAN /\ didExcessReceipt \in BOOLEAN
@@ -924,6 +934,11 @@ TypeOK ==
 \* Live QoS 0 ordering safety: live QoS 0 never overtakes an active stream
 \* or an unsent sendable replay copy.
 Qos0Order == ~qos0Violated
+
+\* A row in the owner's memory is never beyond the frontier of the active
+\* streams, so sending needs no test of its own.
+LoadedBehindFrontier ==
+    \A s \in Slots : (obs[s].loaded /\ IsUnfinished(obs[s])) => VisibleInWork(obs[s], streams)
 
 \* Implementation-key ordering invariant.
 MonotoneTopicOrder == ~orderViolated
@@ -988,6 +1003,19 @@ NoHiddenWitness ==
 
 NoExcessOpsWitness ==
     ~(didExcessClaim /\ didExcessReceipt /\ didExcessFence)
+
+\* A claim made inline before the SUBSCRIBE is sent again after a disconnect,
+\* and a retained value of the replay follows it. It was sent before the
+\* disconnect, which needs two messages sent: only one is older than the claim.
+NoInlineResentWitness ==
+    ~(\E s \in Slots : obs[s].ver = 4 /\ obs[s].state = "sent" /\ didDisconnect
+                       /\ 1 \in ghostConnVers[2])
+
+\* The receipt that resolves a claim comes after a copy of the replay is
+\* loaded: the copy waits for the claim.
+NoLateReceiptWitness ==
+    ~(\E s, c \in Slots : obs[s].state = "pending" /\ obs[c].cause = 2
+                          /\ obs[c].state = "queued" /\ obs[c].loaded)
 
 NoQos0AfterQuarantineWitness ==
     ~(didReboot /\ qos0State = "delivered"
