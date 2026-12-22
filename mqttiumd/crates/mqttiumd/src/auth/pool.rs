@@ -7,10 +7,11 @@
 //! job that is accepted can be answered in time: a full queue refuses the
 //! job, and its CONNECT waits for a place on the coordinator's side
 //! (`AuthState::submit`). A job whose connection has gone (its cancel flag)
-//! or whose deadline has passed is dropped unhashed, and one whose check
-//! could not end before its deadline is answered without a hash
-//! (`Verdict::accepted`): under more CONNECTs than the workers can check,
-//! they spend their time on checks that end. The verdict names the
+//! or whose deadline has passed is dropped unhashed, and a check that, at the
+//! pace it runs, would end past its deadline is given up early and answered
+//! so (`Verdict::accepted`): under more CONNECTs than the workers can check,
+//! they spend their time on checks that end. Each check is judged on its own
+//! pace alone: no client's check decides for another's. The verdict names the
 //! connection generation and the table generation it was judged under; the
 //! coordinator resubmits once a verdict from a table that a reload has
 //! replaced.
@@ -54,12 +55,13 @@ pub const MAX_DEPTH: usize = 4_096;
 /// What decides a user's password; the tests count calls.
 pub trait Verifier: Send + Sync + 'static {
     /// Whether `password` is `user`'s; an unknown user costs the work of a
-    /// known one. `None` when abandoned because `stop` answered true.
-    fn check(&self, user: &str, password: &[u8], stop: &dyn Fn() -> bool) -> Option<bool>;
+    /// known one. `None` when abandoned because `stop`, asked now and then
+    /// with the work done and the whole work, answered true.
+    fn check(&self, user: &str, password: &[u8], stop: &dyn Fn(u32, u32) -> bool) -> Option<bool>;
 }
 
 impl Verifier for PasswordFile {
-    fn check(&self, user: &str, password: &[u8], stop: &dyn Fn() -> bool) -> Option<bool> {
+    fn check(&self, user: &str, password: &[u8], stop: &dyn Fn(u32, u32) -> bool) -> Option<bool> {
         self.check_unless(user, password, stop)
     }
 }
@@ -74,8 +76,6 @@ pub struct Job<V> {
     pub password: Zeroizing<Vec<u8>>,
     /// The CONNECT deadline: past it the job is dropped unhashed.
     pub deadline: Instant,
-    /// The whole time a CONNECT has, from its take to its deadline.
-    pub budget: Duration,
     /// Set by the coordinator when the connection has gone.
     pub cancel: Arc<AtomicBool>,
 }
@@ -85,8 +85,8 @@ pub struct Job<V> {
 pub struct Verdict {
     pub connection: ConnectionGeneration,
     pub table_generation: u64,
-    /// `None`: not checked, the time left before the deadline being too
-    /// short for a check.
+    /// `None`: the check was given up, the time left before the deadline
+    /// being too short for it.
     pub accepted: Option<bool>,
 }
 
@@ -113,7 +113,8 @@ struct Shared<V> {
     ready: Condvar,
     /// Hashes computed, for the tests and the statistics.
     hashed: AtomicU64,
-    /// Jobs dropped unhashed (connection gone, deadline passed or too near).
+    /// Jobs without a whole hash (connection gone, deadline passed or too
+    /// near).
     dropped: AtomicU64,
     /// Hashes begun, and verdicts on the lane (tests).
     #[cfg(test)]
@@ -259,7 +260,7 @@ impl<V: Verifier> Pool<V> {
         self.shared.hashed.load(Ordering::Relaxed)
     }
 
-    /// Jobs dropped unhashed since the start.
+    /// Jobs dropped without a whole hash since the start.
     #[must_use]
     pub fn dropped(&self) -> u64 {
         self.shared.dropped.load(Ordering::Relaxed)
@@ -294,10 +295,14 @@ impl<V: Verifier> Drop for Pool<V> {
     }
 }
 
+/// Whether a check that did `done` of `all` in `took` ends, at that pace, more
+/// than `left` after it began. A pace is judged from a sixty-fourth of the
+/// work on: that is what a check too late costs.
+fn ends_after(left: Duration, took: Duration, done: u32, all: u32) -> bool {
+    done >= all / 64 && took * all / done.max(1) > left
+}
+
 fn work<V: Verifier>(shared: &Shared<V>, results: &ResultSender) {
-    // How long this worker's last check took, or had run when it was
-    // stopped: what the next one is expected to take.
-    let mut last = Duration::ZERO;
     loop {
         let job = {
             let mut queue = shared.lock();
@@ -328,32 +333,24 @@ fn work<V: Verifier>(shared: &Shared<V>, results: &ResultSender) {
             shared.dropped.fetch_add(1, Ordering::Relaxed);
             continue;
         }
-        // Half as long again as the last check: they vary, and the verdict
-        // is still to be read. Three quarters of the whole budget are always
-        // enough, or a check that slow would never be tried again.
-        let accepted = if left < (last * 3 / 2).min(job.budget * 3 / 4) {
-            shared.dropped.fetch_add(1, Ordering::Relaxed);
-            None
-        } else {
-            // The connection may go while its check runs: the check stops.
-            let cancel = Arc::clone(&job.cancel);
-            let stop = move || cancel.load(Ordering::Acquire);
-            #[cfg(test)]
-            shared.progress.0.fetch_add(1, Ordering::AcqRel);
-            let accepted = job.table.check(&job.user, &job.password, &stop);
-            let took = crate::mono::since(begun);
-            if accepted.is_none() {
-                last = last.max(took);
-                shared.dropped.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            last = took;
-            shared.hashed.fetch_add(1, Ordering::Relaxed);
-            if job.cancel.load(Ordering::Acquire) {
-                continue;
-            }
-            accepted
+        // The connection may go while its check runs, or the check prove too
+        // slow for the time left: it stops.
+        let stop = |done, all| {
+            job.cancel.load(Ordering::Acquire)
+                || ends_after(left, crate::mono::since(begun), done, all)
         };
+        #[cfg(test)]
+        shared.progress.0.fetch_add(1, Ordering::AcqRel);
+        let accepted = job.table.check(&job.user, &job.password, &stop);
+        let ended = if accepted.is_some() {
+            &shared.hashed
+        } else {
+            &shared.dropped
+        };
+        ended.fetch_add(1, Ordering::Relaxed);
+        if job.cancel.load(Ordering::Acquire) {
+            continue;
+        }
         let verdict = Verdict {
             connection: job.connection,
             table_generation: job.table_generation,

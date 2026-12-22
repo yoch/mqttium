@@ -75,14 +75,15 @@ impl StoredHash {
     /// same time wherever the digests differ.
     #[must_use]
     pub fn verify(&self, password: &[u8]) -> bool {
-        self.verify_unless(password, &|| false).unwrap_or(false)
+        self.verify_unless(password, &|_, _| false).unwrap_or(false)
     }
 
     /// `verify`, abandoned (`None`) once `stop` answers true: it is asked
-    /// every `STOP_CHECK` iterations, so a check whose connection has gone
-    /// stops costing.
+    /// every `STOP_CHECK` iterations, with those done and those to do in all,
+    /// so a check whose connection has gone, or that is too slow, stops
+    /// costing.
     #[must_use]
-    pub fn verify_unless(&self, password: &[u8], stop: &dyn Fn() -> bool) -> Option<bool> {
+    pub fn verify_unless(&self, password: &[u8], stop: &dyn Fn(u32, u32) -> bool) -> Option<bool> {
         let (computed, expected) = match self {
             Self::Sha512 { salt, digest } => {
                 let mut hash = Sha512::new();
@@ -279,7 +280,7 @@ impl PasswordFile {
         &self,
         user: &str,
         password: &[u8],
-        stop: &dyn Fn() -> bool,
+        stop: &dyn Fn(u32, u32) -> bool,
     ) -> Option<bool> {
         let mut abandoned = false;
         let verdict = self.check_with(user, password, |hash, password| {
@@ -518,23 +519,24 @@ fn wiped_output(hash: Sha512) -> Zeroizing<[u8; DIGEST_LEN]> {
 }
 
 /// How many iterations run between two questions to a check's `stop`.
-const STOP_CHECK: u32 = 1_024;
+const STOP_CHECK: u32 = 256;
 
 /// PBKDF2-HMAC-SHA512 (RFC 8018), one 64-byte output block, as
 /// `mosquitto_passwd` computes it.
 #[must_use]
 pub fn pbkdf2_sha512(password: &[u8], salt: &[u8], iterations: u32) -> Zeroizing<[u8; DIGEST_LEN]> {
-    pbkdf2_sha512_unless(password, salt, iterations, &|| false)
+    pbkdf2_sha512_unless(password, salt, iterations, &|_, _| false)
         .unwrap_or_else(|| Zeroizing::new([0; DIGEST_LEN]))
 }
 
-/// `pbkdf2_sha512`, abandoned (`None`) once `stop` answers true.
+/// `pbkdf2_sha512`, abandoned (`None`) once `stop`, asked with the iterations
+/// done and `iterations`, answers true.
 #[must_use]
 pub fn pbkdf2_sha512_unless(
     password: &[u8],
     salt: &[u8],
     iterations: u32,
-    stop: &dyn Fn() -> bool,
+    stop: &dyn Fn(u32, u32) -> bool,
 ) -> Option<Zeroizing<[u8; DIGEST_LEN]>> {
     let mut key = Zeroizing::new([0u8; BLOCK_LEN]);
     if password.len() > BLOCK_LEN {
@@ -558,7 +560,7 @@ pub fn pbkdf2_sha512_unless(
     let mut u = hmac_finish(&outer, first);
     let mut t = u.clone();
     for round in 1..iterations {
-        if round % STOP_CHECK == 0 && stop() {
+        if round % STOP_CHECK == 0 && stop(round, iterations) {
             return None;
         }
         let mut next = inner.clone();
