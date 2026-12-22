@@ -228,6 +228,7 @@ impl SessionDeadlines {
             self.heap.pop();
         }
         if self.heap.len() > 2 * timers.len() + 64 {
+            super::note_end_visited(self.heap.len());
             self.heap
                 .retain(|Reverse((due, session))| live(timers, *due, *session));
         }

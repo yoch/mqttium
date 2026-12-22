@@ -415,6 +415,9 @@ thread_local! {
     /// The places the end of this thread's passes walked to find the
     /// connections whose deadlines it arms (`Runtime::settle_peer_deadlines`).
     pub(crate) static SETTLE_WALKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The rows of the coordinator's tables this thread visited for the
+    /// connections and the sessions that end (`note_end_visited`).
+    pub(crate) static END_VISITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Whether the coordinator of this thread skips a message-expiry sweep
     /// its store reports empty, as the product does: set only by the tests
     /// of that decision. Other tests keep every sweep.
@@ -425,6 +428,16 @@ thread_local! {
     /// decision. Other tests flush it at once.
     static THROTTLES_MAINTENANCE_IN_TESTS: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+}
+
+/// `rows` of a table are visited because a connection or a session ends:
+/// tests count them, the product does nothing.
+#[inline(always)]
+fn note_end_visited(rows: usize) {
+    #[cfg(test)]
+    END_VISITED.with(|visited| visited.set(visited.get() + rows as u64));
+    #[cfg(not(test))]
+    let _ = rows;
 }
 
 /// Whether receipt maintenance waits for a tick after the last flush
@@ -5936,6 +5949,7 @@ impl Runtime<'_> {
         // lifecycle queue (one per generation, the one being stepped when
         // `input` is it).
         let lifecycle_close = !matches!(input, Input::ConnectionClosed { .. });
+        note_end_visited(self.closing_inputs.len());
         (!closing.opening
             && !self
                 .closing_inputs
@@ -6999,6 +7013,7 @@ impl Runtime<'_> {
             // ordinary lane, the rest discarded (`seal_inputs`).
             self.seal_inputs(generation, &mut closing);
             self.closing_generations.insert(generation, closing);
+            note_end_visited(self.outgoing_bindings.len());
             self.outgoing_bindings
                 .retain(|(connection, _), _| connection.generation != generation);
             peer.io.close();
@@ -7264,7 +7279,7 @@ impl Runtime<'_> {
             } => {
                 self.bindings_dirty = true;
                 if let Some(old) = retired {
-                    self.retire_session(old)?;
+                    self.retire_session(old, &client_id)?;
                 }
                 if self.sessions.len() >= crate::writer::SESSIONS
                     && !self.sessions.contains_key(client_id.as_slice())
@@ -7373,7 +7388,7 @@ impl Runtime<'_> {
                 .map_err(event_failure)?;
                 self.rearm_ready_work(session, true);
             }
-            SessionChange::Closed { session, .. } => self.retire_session(session)?,
+            SessionChange::Closed { session, .. } => self.retire_session(session, &client_id)?,
             SessionChange::Detached {
                 session,
                 expiry,
@@ -7381,8 +7396,8 @@ impl Runtime<'_> {
             } => {
                 let value = self
                     .sessions
-                    .values_mut()
-                    .find(|s| s.id == session)
+                    .get_mut(client_id.as_slice())
+                    .filter(|s| s.id == session)
                     .ok_or_else(|| Failure::plain("detached_session_missing"))?;
                 value.expiry = expiry;
                 value.detached = Some(Box::new(detached));
@@ -7536,11 +7551,28 @@ impl Runtime<'_> {
         self.lifecycle.cancel_expiries(session);
     }
 
-    fn retire_session(&mut self, retired: SessionId) -> Result<(), Failure> {
+    /// The session `retired` of `client_id` has ended: what the caches and
+    /// the queues hold of it goes, at the cost of what it holds.
+    fn retire_session(
+        &mut self,
+        retired: SessionId,
+        client_id: &SharedBytes,
+    ) -> Result<(), Failure> {
         self.bindings_dirty = true;
         self.forget_expiry(retired);
         self.session_cardinality_dirty = true;
-        self.sessions.retain(|_, cached| cached.id != retired);
+        if self
+            .sessions
+            .get(client_id.as_slice())
+            .is_some_and(|cached| cached.id == retired)
+        {
+            self.sessions.remove(client_id.as_slice());
+        }
+        #[cfg(test)]
+        assert!(
+            self.sessions.values().all(|cached| cached.id != retired),
+            "the session ended is cached under another ClientID than its change's"
+        );
         self.session_ids.remove(&retired);
         self.session_revisions.remove(&retired);
         self.pending_suback_notify.remove(&retired);
@@ -7548,17 +7580,22 @@ impl Runtime<'_> {
             shards.retire_session(retired);
         }
         if self.pending_work_set.remove(&retired) {
+            note_end_visited(self.pending_work.len());
             self.pending_work.retain(|s| *s != retired);
         }
+        note_end_visited(self.outgoing_bindings.len());
         self.outgoing_bindings
             .retain(|(connection, _), _| connection.session != retired);
+        note_end_visited(self.inputs.total());
         self.inputs.retain(
             |input| !matches!(input, Input::WorkAvailable { session } if *session == retired),
         );
         self.queued_work_sessions.remove(&retired);
         if self.page_waiting.remove(&retired) {
+            note_end_visited(self.page_waiters.len());
             self.page_waiters.retain(|s| *s != retired);
         }
+        note_end_visited(self.deferred_inputs.len());
         self.retain_deferred(
             |input| !matches!(input, Input::WorkAvailable { session } if *session == retired),
         );
@@ -9864,6 +9901,7 @@ impl Runtime<'_> {
     }
     fn prune_outgoing_bindings(&mut self) {
         let owner = &self.owner;
+        note_end_visited(self.outgoing_bindings.len());
         self.outgoing_bindings
             .retain(|(connection, packet_id), target| {
                 owner.outgoing_binding_is_live(*connection, *packet_id, *target)
@@ -9922,6 +9960,7 @@ impl Runtime<'_> {
     fn refresh_bindings(&mut self) {
         self.cached_bindings.clear();
         for (session, generation) in self.owner.connections() {
+            note_end_visited(1);
             if self.session_ids.contains(&session) {
                 self.cached_bindings.insert(session, generation);
             }
