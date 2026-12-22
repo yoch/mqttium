@@ -1410,6 +1410,10 @@ impl Sink<'_, '_> {
             {
                 let conflicts_with_route_ops = !self.inflight_route_ops.is_empty()
                     && match command.recipe.get() {
+                        // It goes to the writer by another lane than the
+                        // publications. The owner keeps it behind those
+                        // of its box; this alone keeps it behind those
+                        // submitted and not answered.
                         Recipe::WillPublication(_) => true,
                         Recipe::SessionLifecycle(lifecycle) => match &lifecycle.action {
                             SessionAction::Close { .. }
