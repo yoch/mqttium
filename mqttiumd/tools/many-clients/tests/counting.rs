@@ -67,7 +67,11 @@ impl Broker {
         }
         let topic = &body[2..2 + usize::from(body[1])];
         let packet = [&[first, body.len() as u8], body].concat();
-        for client in self.subscribers.get(topic).cloned().unwrap_or_default() {
+        let subscribers = self.subscribers.get(topic).cloned().unwrap_or_default();
+        if subscribers.is_empty() {
+            return 0x10;
+        }
+        for client in subscribers {
             let times = match fate {
                 Some(Fate::Lost) => 0,
                 Some(Fate::Twice) => 2,
@@ -215,6 +219,23 @@ fn a_drain_counts_against_what_the_fill_was_told() {
     assert_eq!(result["missing"], 2, "{result}");
     assert_eq!(result["sessions_short"], 2, "{result}");
     assert_eq!(result["duplicates"], 2, "{result}");
+}
+
+#[test]
+fn a_fill_whose_sessions_are_not_there_says_so() {
+    let ledger = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("nobody");
+    let ledger = ledger.to_str().unwrap();
+    for (recipients, ok) in [(1, false), (0, true)] {
+        let shape = format!("--clients 20 --recipients {recipients} --topics 20");
+        let (_, result) = play(
+            Broker::start(&[]),
+            &format!("fill {shape} --messages 60 --publishers 2 --size 64 --ledger {ledger}"),
+        );
+        assert_eq!(result["ok"], ok, "{result}");
+        assert_eq!(result["acknowledged"], 60, "{result}");
+        assert_eq!(result["unmatched"], 60, "{result}");
+    }
+    std::fs::remove_file(ledger).unwrap();
 }
 
 #[test]
