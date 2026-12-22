@@ -323,3 +323,30 @@ fn a_page_in_commit_order_with_falling_ids_is_accepted() {
         "the next read begins after the last place"
     );
 }
+
+/// The place of a row never changes while the row is held: a page that
+/// brings back its bytes leaves it. A claim takes its place without the
+/// store's, and its neighbours may still hold their bytes: moved alone, it
+/// would pass them.
+#[test]
+fn a_page_that_brings_bytes_back_keeps_the_key() {
+    let mut owner = world();
+    owner.mark_session_dirty(TARGET, true);
+    let (read, _) = scan(&mut owner);
+    let held = at(5, stored(9));
+    let _ = page(&mut owner, read, &[item(held)], None);
+    let mut owed = Vec::new();
+    let freed = owner
+        .pubsub
+        .deliveries
+        .evict_detached_payloads(1, |_| true, &mut owed);
+    assert_eq!((freed, owed.as_slice()), (1, [TARGET].as_slice()));
+
+    owner.mark_session_dirty(TARGET, true);
+    let (read, after) = scan(&mut owner);
+    assert_eq!(after, None, "the row is read again");
+    let _ = page(&mut owner, read, &[item(at(8, stored(9)))], None);
+    let row = owner.pubsub.deliveries.row(0);
+    assert!(row.payload.is_some(), "the page brought the bytes back");
+    assert_eq!(at(row.order_rev.get(), row.id), held);
+}

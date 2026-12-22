@@ -3937,7 +3937,7 @@ impl Owner {
 
     pub(super) fn add_outbound_fact(
         &mut self,
-        id: DeliveryId,
+        place: WorkCursor,
         target: SessionId,
         revision: Revision,
         kind: (Qos, Option<DeliveryClaim>, Option<MessageExpiry>, bool),
@@ -3955,7 +3955,7 @@ impl Owner {
         if !quarantined && !claim.is_some_and(|claim| claim.await_pubcomp) {
             self.pubsub.discovery_owed.insert(target);
         }
-        let mut delivery = Delivery::metadata(id, target, revision, qos, claim);
+        let mut delivery = Delivery::metadata(place, target, revision, qos, claim);
         delivery.expiry = expiry.map(alloc::boxed::Box::new);
         self.pubsub.deliveries.push(delivery)
     }
@@ -4319,7 +4319,7 @@ impl Owner {
             index: u32::from(plan.target_index),
         };
         let mut d = Delivery::metadata(
-            delivery_id,
+            WorkCursor::unordered(delivery_id),
             plan.target,
             plan.target_revision,
             plan.qos,
@@ -4733,7 +4733,7 @@ impl Owner {
                             }
                         } else if !self.expired_unclaimed_item(&item) {
                             let mut d = Delivery::metadata(
-                                item.delivery,
+                                item.cursor(),
                                 item.target,
                                 item.target_revision,
                                 item.qos,

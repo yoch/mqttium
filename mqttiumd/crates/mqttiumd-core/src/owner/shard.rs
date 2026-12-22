@@ -739,7 +739,7 @@ impl Owner {
             await_pubcomp: false,
         };
         let mut delivery = Delivery::metadata(
-            claim.delivery,
+            WorkCursor::unordered(claim.delivery),
             claim.target,
             claim.target_revision,
             claim.qos,

@@ -21,6 +21,7 @@ use crate::contract::command::StartupNonce;
 use crate::contract::effects::{EffectSink, OwnerAuthority, SubmitResult};
 use crate::contract::ids::LogicalTime;
 use crate::contract::outcome::{EpochOpened, EpochOpening, OpeningOutcome, OpeningReply};
+use crate::contract::pubsub::WorkCursor;
 use crate::contract::receipts::ReceiptCollectionReply;
 use crate::contract::session::SessionExpiry;
 use crate::contract::will::{WillIntent, WillSpec, WillState};
@@ -345,7 +346,7 @@ fn queued(owner: &mut Owner) -> DeliveryId {
         index: 0,
     };
     let mut row = super::super::deliveries::Delivery::metadata(
-        id,
+        WorkCursor::unordered(id),
         TARGET,
         Revision::new(1),
         Qos::AtLeastOnce,

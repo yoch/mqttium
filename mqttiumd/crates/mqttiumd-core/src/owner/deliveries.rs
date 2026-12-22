@@ -3,7 +3,7 @@
 //! [`SessionDeliveries`] index entries.
 use super::*;
 use crate::contract::ids::OutboundPacketId;
-use crate::contract::pubsub::DeliveryClaim;
+use crate::contract::pubsub::{DeliveryClaim, NO_ORDER_REV, WorkCursor};
 use crate::work::{Work, WorkObserver};
 use alloc::collections::{BTreeMap, BTreeSet};
 
@@ -42,6 +42,10 @@ pub(super) enum Phase {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) struct Delivery {
     pub(super) id: DeliveryId,
+    /// With `id`, its place among those of its target. It never
+    /// changes while the row is held: a page that brings back the bytes of
+    /// the row leaves it.
+    pub(super) order_rev: Revision,
     pub(super) target: SessionId,
     pub(super) revision: Revision,
     pub(super) qos: Qos,
@@ -181,15 +185,17 @@ impl Delivery {
         }
     }
 
+    /// The row at `place`, without its bytes.
     pub(super) fn metadata(
-        id: DeliveryId,
+        place: WorkCursor,
         target: SessionId,
         revision: Revision,
         qos: Qos,
         claim: Option<DeliveryClaim>,
     ) -> Self {
         Self {
-            id,
+            id: place.delivery,
+            order_rev: place.order_rev,
             target,
             revision,
             qos,
@@ -222,7 +228,7 @@ impl Delivery {
 /// Per-session delivery index and O(1) counters consolidated into a single
 /// `SegmentedMap` entry and kept warm across 0<->1 steady-state transitions until
 /// session removal.
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub(super) struct SessionDeliveries {
     pub(super) all: UnorderedIndexSet,
     pub(super) inline_pending: UnorderedIndexSet,
@@ -238,6 +244,27 @@ pub(super) struct SessionDeliveries {
     sent_mixed: u16,
     used_pi_mask: [u64; PI_BITMAP_WORDS],
     pi_collisions: u16,
+    /// The greatest `order_rev` of a row held for the session. Never
+    /// lowered: the value a finished row leaves serves as well.
+    max_order_rev: Revision,
+}
+
+impl Default for SessionDeliveries {
+    fn default() -> Self {
+        Self {
+            all: UnorderedIndexSet::default(),
+            inline_pending: UnorderedIndexSet::default(),
+            unsent: UnorderedIndexSet::default(),
+            busy: 0,
+            queued: 0,
+            sent_gen: None,
+            sent_count: 0,
+            sent_mixed: 0,
+            used_pi_mask: [0; PI_BITMAP_WORDS],
+            pi_collisions: 0,
+            max_order_rev: NO_ORDER_REV,
+        }
+    }
 }
 
 impl SessionDeliveries {
@@ -752,6 +779,7 @@ impl Deliveries {
         {
             let sd = self.by_session.get_or_insert_default(d.target);
             sd.all.insert(index);
+            sd.max_order_rev = sd.max_order_rev.max(d.order_rev);
             if let Some(claim) = d.claim {
                 sd.add_pi(claim.packet_id);
             }
@@ -1696,6 +1724,12 @@ mod tests {
             self.by_claim_op.clear();
             self.by_claim_result_op.clear();
             self.by_target_pi.clear();
+            // A row that left may have raised it: kept, not found again.
+            let greatest: alloc::vec::Vec<(SessionId, Revision)> = self
+                .by_session
+                .iter()
+                .map(|(&session, sd)| (session, sd.max_order_rev))
+                .collect();
             self.by_session.clear();
             self.by_window.clear();
             self.control_candidates.clear();
@@ -1707,6 +1741,14 @@ mod tests {
             let live: alloc::vec::Vec<usize> = self.rows.iter().map(|(idx, _)| idx).collect();
             for index in live {
                 self.index(index);
+            }
+            for (session, order_rev) in greatest {
+                let sd = self.by_session.get_or_insert_default(session);
+                assert!(
+                    sd.max_order_rev <= order_rev,
+                    "a row was not counted in the greatest order of {session:?}"
+                );
+                sd.max_order_rev = order_rev;
             }
         }
     }
@@ -1855,6 +1897,7 @@ mod tests {
         );
         Delivery {
             id: DeliveryId { publication, index },
+            order_rev: NO_ORDER_REV,
             target: TARGET,
             revision: Revision::new(1),
             qos: Qos::AtLeastOnce,

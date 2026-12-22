@@ -6264,9 +6264,13 @@ impl Owner {
                 claim,
                 expiry,
                 started,
-                ..
+                cause: _,
+                order_rev,
             } => self.add_outbound_fact(
-                *delivery,
+                crate::contract::pubsub::WorkCursor {
+                    order_rev: *order_rev,
+                    delivery: *delivery,
+                },
                 *target,
                 *target_revision,
                 (*qos, *claim, *expiry, *started),
