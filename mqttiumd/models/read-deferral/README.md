@@ -365,7 +365,7 @@ flag's clear, before `push_incoming_batch`, and the check run then):
 
 ## Left out
 
-Several connections and the order of the index heap
+Several connections and the order of the index
 (`runtime_tests/peer_deadlines.rs`), the memory orderings of `reading`,
 `heard` and the peek (Loom harnesses of the read record), errors of the
 peek other than an interruption (a reset peer), the TLS handshake's own

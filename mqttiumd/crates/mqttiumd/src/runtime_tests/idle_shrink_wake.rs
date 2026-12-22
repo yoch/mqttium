@@ -171,7 +171,7 @@ fn a_connection_that_only_pings_owes_no_idle_shrink() {
             );
             let owed: Vec<_> = runtime
                 .peer_deadlines
-                .entries()
+                .entries(runtime.started)
                 .filter(|(_, g, kind)| *g == generation && *kind == PeerDeadline::IdleShrink)
                 .map(|(at, ..)| at.saturating_duration_since(clock.now()))
                 .collect();

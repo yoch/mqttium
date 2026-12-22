@@ -3,7 +3,6 @@
 //! wake-ups the entries of closed connections cause, and the clock
 //! readings of a pass. Each is counted on the real runtime.
 use super::*;
-use crate::runtime::peer_deadlines::PeerDeadline;
 
 /// An established connection of MQTT 5.0 with this Keep Alive.
 fn established(
@@ -137,10 +136,9 @@ fn the_end_of_a_pass_walks_only_the_connections_left_pending() {
     );
 }
 
-/// Closed connections whose deadlines were staggered, below the
-/// compaction threshold, cause no wake-up of an idle coordinator at
-/// their old instants: after a pass, the earliest connection deadline is
-/// a live one.
+/// Closed connections whose deadlines were staggered leave no entry in
+/// the index and cause no wake-up of an idle coordinator at their old
+/// instants: after a pass, the earliest connection deadline is a live one.
 #[test]
 fn closed_connections_cause_no_wake_up_at_their_old_deadlines() {
     with_runtime(128, |runtime, _| {
@@ -163,13 +161,10 @@ fn closed_connections_cause_no_wake_up_at_their_old_deadlines() {
         runtime.turn_at(clock.now()).unwrap();
         let dead = runtime
             .peer_deadlines
-            .entries()
+            .entries(runtime.started)
             .filter(|(_, g, _)| !runtime.peers.contains_key(g))
             .count();
-        assert!(
-            runtime.peer_deadlines.len() <= PeerDeadline::ALL.len() * runtime.peers.len() + 64,
-            "the closed connections' entries were compacted: no stale entry to observe"
-        );
+        assert_eq!(dead, 0, "entries of closed connections were kept");
         // The earliest deadline a live connection owes.
         let live_due = |runtime: &Runtime<'_>, now: Instant| {
             let mut owed = Vec::new();
@@ -194,7 +189,7 @@ fn closed_connections_cause_no_wake_up_at_their_old_deadlines() {
             }
             let for_closed = runtime
                 .peer_deadlines
-                .entries()
+                .entries(runtime.started)
                 .filter(|(entry, ..)| *entry == at)
                 .all(|(_, generation, _)| !runtime.peers.contains_key(&generation));
             wakes.push((at - start, for_closed));
@@ -207,8 +202,8 @@ fn closed_connections_cause_no_wake_up_at_their_old_deadlines() {
             .map(|(at, _)| *at)
             .collect();
         eprintln!(
-            "{dead} entries of closed connections; wake-ups (since the closes, for closed \
-             connections only): {wakes:?}; live earliest {:?}",
+            "wake-ups (since the closes, for closed connections only): {wakes:?}; \
+             live earliest {:?}",
             expected.map(|at| at - start)
         );
         assert!(
