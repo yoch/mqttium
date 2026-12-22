@@ -825,6 +825,7 @@ fn peer_with_budget(
             deadline_due: false,
             read_deferred: ReadDeferral::NONE,
             active_ns: now_ns,
+            held: [0; PeerDeadline::ALL.len()],
             listener: crate::security::ListenerId(0),
             source: None,
             auth: crate::security::PeerAuth::Anonymous,
@@ -4608,7 +4609,7 @@ fn the_keep_alive_sweep_closes_the_silent_peer_and_keeps_the_heard_one() {
         let keep_alive_entries = |runtime: &Runtime<'_>| {
             runtime
                 .peer_deadlines
-                .entries()
+                .entries(runtime.started)
                 .filter(|(_, _, kind)| *kind == PeerDeadline::KeepAlive)
                 .count()
         };
@@ -4637,7 +4638,7 @@ fn the_keep_alive_sweep_closes_the_silent_peer_and_keeps_the_heard_one() {
         assert!(
             runtime
                 .peer_deadlines
-                .entries()
+                .entries(runtime.started)
                 .any(|(due, g, kind)| g == heard && kind == PeerDeadline::KeepAlive && due > now),
             "the heard peer has no entry with its later deadline"
         );

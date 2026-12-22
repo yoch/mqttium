@@ -1849,10 +1849,17 @@ fn budget_cell(row: Row, takeover: bool, owed: Owed, stored: Stored) {
         // Row 13: a stale CONNECT entry, due at the turn, for a connection
         // whose success is queued.
         if row == Row::SuccessQueued {
+            let peer = runtime.peers.get_mut(&generation).unwrap();
             runtime
                 .peer_deadlines
-                .plant(reached.at, generation, PeerDeadline::Connect);
-            runtime.peers.get_mut(&generation).unwrap().armed |= PeerDeadline::Connect.bit();
+                .forget(generation, peer, runtime.started);
+            runtime.peer_deadlines.push(
+                reached.at,
+                generation,
+                PeerDeadline::Connect,
+                peer,
+                runtime.started,
+            );
         }
         // The store before the turn: what a takeover's incumbent left.
         let client_id = reached.client_id.clone();
@@ -1882,7 +1889,7 @@ fn budget_cell(row: Row, takeover: bool, owed: Owed, stored: Stored) {
             assert!(
                 !runtime
                     .peer_deadlines
-                    .entries()
+                    .entries(runtime.started)
                     .any(|(_, g, kind)| g == generation && kind == PeerDeadline::Connect),
                 "{label}: the stale entry was kept"
             );
@@ -2143,11 +2150,10 @@ fn tls_accepted_peer(
     let shift = u64::try_from(PATIENCE.saturating_sub(CONNECT_DEADLINE).as_nanos()).unwrap();
     let peer = runtime.peers.get_mut(&generation).unwrap();
     peer.created_ns = peer.created_ns.saturating_sub(shift);
-    // Its CONNECT entry, armed at the earlier stamp, is armed again: the
-    // stale one is dropped when it is revalidated.
-    peer.armed &= !PeerDeadline::Connect.bit();
+    // Its CONNECT entry, armed at the earlier stamp, is armed again.
     let (started, now) = (runtime.started, runtime.clock_now());
     let peer = runtime.peers.get_mut(&generation).unwrap();
+    runtime.peer_deadlines.forget(generation, peer, started);
     runtime.peer_deadlines.arm(generation, peer, started, now);
     (generation, client)
 }
@@ -2804,7 +2810,7 @@ fn a_busy_answer_past_its_budget_is_scheduled_with_no_other_event() {
         assert!(
             runtime
                 .peer_deadlines
-                .entries()
+                .entries(runtime.started)
                 .any(|(_, g, kind)| g == held && kind == PeerDeadline::CloseFlush),
             "{label}: its closing flush is not scheduled"
         );
@@ -3447,7 +3453,7 @@ fn a_connect_deadline_extended_by_its_takeover_expires_at_its_extension() {
         assert!(
             runtime
                 .peer_deadlines
-                .entries()
+                .entries(runtime.started)
                 .any(|(at, g, kind)| g == successor
                     && kind == PeerDeadline::Connect
                     && at < extended),
@@ -3468,7 +3474,7 @@ fn a_connect_deadline_extended_by_its_takeover_expires_at_its_extension() {
         assert!(
             runtime
                 .peer_deadlines
-                .entries()
+                .entries(runtime.started)
                 .any(|(at, g, kind)| g == successor
                     && kind == PeerDeadline::Connect
                     && at >= extended - Duration::from_nanos(1)),
@@ -3476,7 +3482,7 @@ fn a_connect_deadline_extended_by_its_takeover_expires_at_its_extension() {
             extended - first,
             runtime
                 .peer_deadlines
-                .entries()
+                .entries(runtime.started)
                 .filter(|(_, g, _)| *g == successor)
                 .map(|(at, _, kind)| (at.saturating_duration_since(first), kind))
                 .collect::<Vec<_>>()

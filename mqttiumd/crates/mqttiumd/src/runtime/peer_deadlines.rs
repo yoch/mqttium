@@ -9,26 +9,30 @@
 //! fields `Runtime::peer_deadline_check` and the visit of
 //! `Runtime::connections_at` decide on.
 //!
-//! One min-heap holds an entry per (connection, kind) armed; a bit of
-//! `Peer::armed` says that the entry exists. An entry is a lower bound of
+//! One ordered set holds an entry per (connection, kind) armed; a bit of
+//! `Peer::armed` says that the entry exists, `Peer::held` at which
+//! instant: a connection that goes takes its own entries with it
+//! (`forget`), whatever the others hold. An entry is a lower bound of
 //! its deadline: the last packet heard or a credit returned only move a
-//! deadline later, and the entry slides when it is popped (no heap
-//! operation per packet). An entry popped at `now` is revalidated
-//! against the connection: dropped when the connection is gone or no
-//! longer owes the kind, pushed back at the instant it has now when that
-//! is later, and otherwise fired: the connection is visited with its
-//! checks (`Peer::deadline_due`). A fired kind is armed again only when
-//! the connection still owes it after the visit (`arm`), which the
-//! one-shot kinds (TLS grace, wire progress) record as fired.
+//! deadline later, and the entry slides when it falls due (no operation
+//! on the set per packet). An entry due at `now` is revalidated
+//! against the connection: dropped when the connection no longer owes
+//! the kind, moved to the instant it has now when that is later, and
+//! otherwise fired: the connection is visited with its checks
+//! (`Peer::deadline_due`). A fired kind is armed again only when the
+//! connection still owes it after the visit (`arm`), which the one-shot
+//! kinds (TLS grace, wire progress) record as fired.
 //!
 //! The strict checks (`now - base > span`) fire at `base + span + 1 ns`
 //! (`fire_instant`): on the nanosecond clock of `Instant` the two are the
 //! same condition, and a wake at exactly `base + span` does not spin.
-use super::{CLOSE_FLUSH_FALLBACK, ConnectionGeneration, Peer, PeerTable, note_end_visited};
+use super::{
+    CLOSE_FLUSH_FALLBACK, ConnectionGeneration, Peer, PeerTable, note_end_visited, ns_since,
+};
 use crate::settings::Bounds;
 use mqttiumd_contract::packet::InboundPacket;
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::BTreeSet;
+use std::ops::Bound;
 use std::time::{Duration, Instant};
 
 /// How long a TLS connection whose input ended waits for the frame facts
@@ -128,6 +132,10 @@ impl PeerDeadline {
         1 << self as u8
     }
 }
+
+/// An entry of the index: an instant, in nanoseconds since the run's
+/// start, a connection and the kind of deadline it owes.
+type Entry = (u64, ConnectionGeneration, PeerDeadline);
 
 /// The instant at which `peer` is due for `kind`, from its own fields, or
 /// `None` when it does not owe it. A retiring connection owes nothing: its
@@ -235,7 +243,7 @@ pub(super) fn wire_progress_overdue(peer: &Peer, now: Instant) -> bool {
 #[derive(Clone, Copy)]
 struct Settled {
     at: Instant,
-    head: (Instant, ConnectionGeneration, PeerDeadline),
+    head: Entry,
     /// The connection's row in `PeerTable`.
     row: u32,
     /// `net::Connection::heard_mark` of its transport, read before the
@@ -247,8 +255,10 @@ struct Settled {
 /// The connections' deadlines, earliest first (module documentation).
 #[derive(Default)]
 pub(super) struct PeerDeadlines {
-    heap: BinaryHeap<Reverse<(Instant, ConnectionGeneration, PeerDeadline)>>,
-    scratch: Vec<(Instant, ConnectionGeneration, PeerDeadline)>,
+    owed: BTreeSet<Entry>,
+    /// The earliest entry of `owed`, with its instant: read at every pass,
+    /// where the set is searched only when an entry moves.
+    first: Option<(Instant, Entry)>,
     /// The last `settle` that settled the earliest entry; forgotten when
     /// the connection of that entry is touched (`touch`). A wait less than
     /// `SETTLE_GRID` after it does not settle again while the same entry
@@ -259,7 +269,7 @@ pub(super) struct PeerDeadlines {
     pub(super) pushes: u64,
     /// The instant of the last revalidation: every entry at or before it
     /// was revalidated then (tests: later ones are lower bounds no pass
-    /// has popped yet).
+    /// has met yet).
     #[cfg(test)]
     pub(super) revalidated: Option<Instant>,
     /// The instant of the last `prune` when no visit, arming or firing
@@ -283,7 +293,7 @@ impl PeerDeadlines {
     /// after `prune`, either later than the pass or due.
     #[inline]
     pub(super) fn earliest(&self) -> Option<Instant> {
-        self.heap.peek().map(|Reverse((at, ..))| *at)
+        self.first.map(|(at, _)| at)
     }
 
     /// The earliest entry and its kind (tests).
@@ -295,40 +305,129 @@ impl PeerDeadlines {
     /// The earliest entry (tests).
     #[cfg(test)]
     pub(super) fn first(&self) -> Option<(Instant, ConnectionGeneration, PeerDeadline)> {
-        self.heap.peek().map(|Reverse(entry)| *entry)
+        self.first
+            .map(|(at, (_, generation, kind))| (at, generation, kind))
     }
 
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        self.heap.len()
+        self.owed.len()
     }
 
-    /// An entry planted as is, stale or not (tests).
+    /// The entries, earliest first (tests).
     #[cfg(test)]
-    pub(super) fn plant(
+    pub(super) fn entries(
+        &self,
+        started: Instant,
+    ) -> impl Iterator<Item = (Instant, ConnectionGeneration, PeerDeadline)> {
+        self.owed
+            .iter()
+            .map(move |&(at, generation, kind)| (instant(started, at), generation, kind))
+    }
+
+    /// The entries held are those the connections have armed (tests).
+    #[cfg(test)]
+    pub(super) fn check_held(&self, peers: &PeerTable) {
+        let held = peers
+            .iter()
+            .flat_map(|(&generation, peer)| {
+                PeerDeadline::ALL
+                    .into_iter()
+                    .filter(|kind| peer.armed & kind.bit() != 0)
+                    .map(move |kind| (peer.held[kind as usize], generation, kind))
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            self.owed, held,
+            "the index holds other deadlines than the connections"
+        );
+        assert_eq!(self.first.map(|(_, first)| first), held.first().copied());
+    }
+
+    /// Holds the entry of `kind` of `peer`, which has none, at `at`.
+    pub(super) fn push(
         &mut self,
         at: Instant,
         generation: ConnectionGeneration,
         kind: PeerDeadline,
+        peer: &mut Peer,
+        started: Instant,
     ) {
-        self.push(at, generation, kind);
-    }
-
-    /// The entries, in no order (tests).
-    #[cfg(test)]
-    pub(super) fn entries(
-        &self,
-    ) -> impl Iterator<Item = (Instant, ConnectionGeneration, PeerDeadline)> {
-        self.heap.iter().map(|Reverse(entry)| *entry)
-    }
-
-    #[inline]
-    fn push(&mut self, at: Instant, generation: ConnectionGeneration, kind: PeerDeadline) {
         #[cfg(test)]
         {
             self.pushes += 1;
         }
-        self.heap.push(Reverse((at, generation, kind)));
+        let entry = (ns_since(started, at), generation, kind);
+        peer.armed |= kind.bit();
+        peer.held[kind as usize] = entry.0;
+        self.owed.insert(entry);
+        if self.first.is_none_or(|(_, first)| entry < first) {
+            self.first = Some((instant(started, entry.0), entry));
+        }
+    }
+
+    /// Removes the entry of `kind` of `peer`, which has one.
+    fn remove(
+        &mut self,
+        generation: ConnectionGeneration,
+        kind: PeerDeadline,
+        peer: &mut Peer,
+        started: Instant,
+    ) {
+        peer.armed &= !kind.bit();
+        self.discard((peer.held[kind as usize], generation, kind), started);
+    }
+
+    fn discard(&mut self, entry: Entry, started: Instant) {
+        self.owed.remove(&entry);
+        if self.first.is_some_and(|(_, first)| first == entry) {
+            self.first = self
+                .owed
+                .first()
+                .map(|&first| (instant(started, first.0), first));
+        }
+    }
+
+    /// Moves the entry of `kind` of `peer` to `at`.
+    fn slide(
+        &mut self,
+        at: Instant,
+        generation: ConnectionGeneration,
+        kind: PeerDeadline,
+        peer: &mut Peer,
+        started: Instant,
+    ) {
+        self.remove(generation, kind, peer, started);
+        self.push(at, generation, kind, peer, started);
+    }
+
+    /// `peer` goes: its entries go with it.
+    pub(super) fn forget(
+        &mut self,
+        generation: ConnectionGeneration,
+        peer: &mut Peer,
+        started: Instant,
+    ) {
+        for kind in PeerDeadline::ALL {
+            if peer.armed & kind.bit() != 0 {
+                note_end_visited(1);
+                self.remove(generation, kind, peer, started);
+            }
+        }
+    }
+
+    /// The entry after `met`, or the earliest, when it is due at `now`.
+    #[inline]
+    fn next_due(&self, met: Option<Entry>, now: u64) -> Option<Entry> {
+        match met {
+            None => self.first.map(|(_, first)| first),
+            Some(met) => self
+                .owed
+                .range((Bound::Excluded(met), Bound::Unbounded))
+                .next()
+                .copied(),
+        }
+        .filter(|(at, ..)| *at <= now)
     }
 
     /// Something that may move a deadline of `generation` later (a packet
@@ -347,7 +446,7 @@ impl PeerDeadlines {
     }
 
     /// Arms every deadline `peer` owes that has no entry yet. Cheap when
-    /// nothing is missing: a few flags, no heap operation.
+    /// nothing is missing: a few flags, no operation on the set.
     #[inline]
     pub(super) fn arm(
         &mut self,
@@ -386,15 +485,14 @@ impl PeerDeadlines {
                 continue;
             }
             if let Some(at) = deadline_of(peer, kind, started, credit_progress, &self.bounds) {
-                peer.armed |= kind.bit();
-                self.push(at, generation, kind);
+                self.push(at, generation, kind, peer, started);
             }
         }
     }
 
     /// Takes the entries due at `now`: each connection due is added to
     /// `keys` and flagged for its checks (`Peer::deadline_due`); an entry
-    /// whose deadline moved later goes back with it, one no longer owed is
+    /// whose deadline moved later moves with it, one no longer owed is
     /// dropped.
     pub(super) fn take_due(
         &mut self,
@@ -408,19 +506,7 @@ impl PeerDeadlines {
         {
             self.settled = None;
         }
-        // Nothing to take while the earliest entry is later than `now`
-        // (a pass then neither walks nor compacts the index), unless
-        // entries of closed connections are to be dropped.
-        if self.earliest().is_some_and(|at| at <= now)
-            || self.heap.len() > PeerDeadline::ALL.len() * peers.len() + 64
-        {
-            self.revalidate(now, peers, started, credit_progress, Some(keys));
-        } else {
-            #[cfg(test)]
-            {
-                self.revalidated = Some(now);
-            }
-        }
+        self.revalidate(now, peers, started, credit_progress, Some(keys));
     }
 
     /// Takes the CONNECT deadlines due at `now` of the CONNECTs the
@@ -428,9 +514,9 @@ impl PeerDeadlines {
     /// such connection goes to `due` once, its CONNECT entry consumed. Every
     /// other entry at or before `now` (another kind, the CONNECT deadline of
     /// a connection whose CONNECT is not taken yet, which the visit judges
-    /// with its read grace) goes back unfired at its instant, still due for
-    /// `take_due`; one that moved later (a takeover's extension) goes back
-    /// at its new instant, one no longer owed is dropped. The index holds
+    /// with its read grace) stays unfired at its instant, still due for
+    /// `take_due`; one that moved later (a takeover's extension) moves to
+    /// its new instant, one no longer owed is dropped. The index holds
     /// every deadline owed at or before its instant (`arm`), so a CONNECT
     /// past its budget has an entry here, behind whatever other kind.
     pub(super) fn take_due_connects(
@@ -448,45 +534,39 @@ impl PeerDeadlines {
         {
             self.settled = None;
         }
-        let mut back = std::mem::take(&mut self.scratch);
-        while let Some(&Reverse((at, generation, kind))) = self.heap.peek() {
-            if at > now {
-                break;
+        let until = ns_since(started, now);
+        let mut met = None;
+        while let Some(entry) = self.next_due(met, until) {
+            met = Some(entry);
+            let (_, generation, kind) = entry;
+            if kind != PeerDeadline::Connect {
+                continue;
             }
-            self.heap.pop();
             let Some(peer) = peers.get_mut(&generation) else {
-                peers.dead_entries = peers.dead_entries.saturating_sub(1);
+                self.discard(entry, started);
                 continue;
             };
-            if kind != PeerDeadline::Connect {
-                back.push((at, generation, kind));
-                continue;
-            }
             match deadline_of(peer, kind, started, credit_progress, &self.bounds) {
                 #[cfg(test)]
-                None if PLANTED.with(std::cell::Cell::get) == Planted::NoRevalidation => {
-                    back.push((at, generation, kind));
+                None if PLANTED.with(std::cell::Cell::get) == Planted::NoRevalidation => {}
+                None => self.remove(generation, kind, peer, started),
+                Some(actual) if actual > now => {
+                    self.slide(actual, generation, kind, peer, started);
                 }
-                None => peer.armed &= !kind.bit(),
-                Some(actual) if actual > now => back.push((actual, generation, kind)),
-                Some(_) if !peer.connect_taken() => back.push((at, generation, kind)),
+                Some(_) if !peer.connect_taken() => {}
                 Some(_) => {
-                    peer.armed &= !kind.bit();
+                    self.remove(generation, kind, peer, started);
                     if !due.contains(&generation) {
                         due.push(generation);
                     }
                 }
             }
         }
-        for (at, generation, kind) in back.drain(..) {
-            self.push(at, generation, kind);
-        }
-        self.scratch = back;
     }
 
     /// Revalidates the entries at or before `now` without firing any: an
     /// entry still due stays, so that the wait after the pass is zero; the
-    /// others go back at their instant or are dropped. Afterwards the
+    /// others move to their instant or are dropped. Afterwards the
     /// earliest entry is due or later than `now`; only a wait needs it
     /// exact (`settle`).
     pub(super) fn prune(
@@ -496,21 +576,14 @@ impl PeerDeadlines {
         started: Instant,
         credit_progress: Instant,
     ) {
-        #[cfg(test)]
-        {
-            self.revalidated = Some(now);
-        }
-        self.discard_closed(peers);
-        if self.earliest().is_some_and(|at| at <= now) {
-            self.revalidate(now, peers, started, credit_progress, None);
-        }
+        self.revalidate(now, peers, started, credit_progress, None);
     }
 
     /// Settles the earliest entry before a wait at `now` takes its
     /// instant (`settle_head`): exact, or a lower bound within its cell of
     /// `SETTLE_GRID`. A pass followed by another at once does not need it:
     /// activity only slides entries later, and a stale entry is moved when
-    /// it is popped. Neither does a wait less than `SETTLE_GRID` after the
+    /// it falls due. Neither does a wait less than `SETTLE_GRID` after the
     /// last settle while the earliest entry is the one it settled, is not
     /// due, its connection was not touched since (`touch`) and, a Keep
     /// Alive, its transport heard nothing since: the earliest is then exact
@@ -518,7 +591,7 @@ impl PeerDeadlines {
     /// instead of at every wait. A packet heard and kept in the transport
     /// (an acknowledgement parked for credit) moves a Keep Alive without a
     /// visit; reading the transport's mark at the row recorded is a load
-    /// and a compare. An entry pushed or popped since that changed the
+    /// and a compare. An entry pushed or removed since that changed the
     /// earliest is settled.
     #[inline]
     pub(super) fn settle(
@@ -528,13 +601,11 @@ impl PeerDeadlines {
         started: Instant,
         credit_progress: Instant,
     ) {
-        self.discard_closed(peers);
         if let Some(settled) = self.last_settle
             && now.saturating_duration_since(settled.at) < SETTLE_GRID
             && self
-                .heap
-                .peek()
-                .is_some_and(|Reverse(head)| *head == settled.head && head.0 > now)
+                .first
+                .is_some_and(|(at, head)| head == settled.head && at > now)
             && (settled.head.2 != PeerDeadline::KeepAlive
                 || peers.heard_at_row(settled.row, settled.head.1) == Some(settled.heard))
         {
@@ -559,7 +630,7 @@ impl PeerDeadlines {
         // The mark read before the head's deadline was computed: one heard
         // since, even before this record, differs from it.
         self.last_settle = heard.and_then(|heard| {
-            let &Reverse(head) = self.heap.peek()?;
+            let (_, head) = self.first?;
             Some(Settled {
                 at: now,
                 head,
@@ -590,13 +661,12 @@ impl PeerDeadlines {
     ) -> Option<u64> {
         #[cfg(test)]
         if PLANTED.with(std::cell::Cell::get) == Planted::NoRevalidation {
-            let &Reverse((_, generation, _)) = self.heap.peek()?;
+            let (_, (_, generation, _)) = self.first?;
             return peers.get(&generation).map(|peer| peer.io.heard_mark());
         }
-        while let Some(&Reverse((at, generation, kind))) = self.heap.peek() {
+        while let Some((at, entry @ (_, generation, kind))) = self.first {
             let Some(peer) = peers.get_mut(&generation) else {
-                self.heap.pop();
-                peers.dead_entries = peers.dead_entries.saturating_sub(1);
+                self.discard(entry, started);
                 continue;
             };
             let heard = peer.io.heard_mark();
@@ -607,39 +677,11 @@ impl PeerDeadlines {
                 // busy connection's deadline at every packet). A wait that
                 // ends at it moves it to its instant (`revalidate`).
                 Some(actual) if same_cell(started, at, actual) => return Some(heard),
-                // Moved in place: one sift down, not a pop and a push.
-                Some(actual) => {
-                    if let Some(mut head) = self.heap.peek_mut() {
-                        head.0 = (actual, generation, kind);
-                    }
-                    #[cfg(test)]
-                    {
-                        self.pushes += 1;
-                    }
-                }
-                None => {
-                    self.heap.pop();
-                    peer.armed &= !kind.bit();
-                }
+                Some(actual) => self.slide(actual, generation, kind, peer, started),
+                None => self.remove(generation, kind, peer, started),
             }
         }
         None
-    }
-
-    /// Drops the entries of removed connections from the head of the
-    /// index, so that the wait after a pass ends at a live entry rather
-    /// than once at each old instant of a closed connection. Nothing to do
-    /// while none is left (`PeerTable::dead_entries`).
-    #[inline]
-    fn discard_closed(&mut self, peers: &mut PeerTable) {
-        while peers.dead_entries != 0
-            && let Some(&Reverse((_, generation, _))) = self.heap.peek()
-            && !peers.contains_key(&generation)
-        {
-            self.heap.pop();
-            note_end_visited(1);
-            peers.dead_entries -= 1;
-        }
     }
 
     fn revalidate(
@@ -654,61 +696,55 @@ impl PeerDeadlines {
         {
             self.revalidated = Some(now);
         }
-        let mut later = std::mem::take(&mut self.scratch);
-        while let Some(&Reverse((at, generation, kind))) = self.heap.peek() {
-            if at > now {
-                break;
-            }
-            self.heap.pop();
+        if self.earliest().is_none_or(|at| at > now) {
+            return;
+        }
+        let until = ns_since(started, now);
+        let mut met = None;
+        while let Some(entry) = self.next_due(met, until) {
+            met = Some(entry);
+            let (_, generation, kind) = entry;
             let Some(peer) = peers.get_mut(&generation) else {
-                note_end_visited(1);
-                peers.dead_entries = peers.dead_entries.saturating_sub(1);
+                self.discard(entry, started);
                 continue;
             };
             match deadline_of(peer, kind, started, credit_progress, &self.bounds) {
                 #[cfg(test)]
-                None if PLANTED.with(std::cell::Cell::get) == Planted::NoRevalidation => {
-                    later.push((at, generation, kind));
+                None if PLANTED.with(std::cell::Cell::get) == Planted::NoRevalidation => {}
+                None => self.remove(generation, kind, peer, started),
+                Some(actual) if actual > now => {
+                    self.slide(actual, generation, kind, peer, started);
                 }
-                None => peer.armed &= !kind.bit(),
-                Some(actual) if actual > now => later.push((actual, generation, kind)),
-                Some(actual) => match fire.as_deref_mut() {
-                    None => later.push((actual, generation, kind)),
-                    Some(keys) => {
-                        peer.armed &= !kind.bit();
-                        peer.deadline_due = true;
-                        keys.push(generation);
-                        if let Some(cold) = peer.cold.as_deref_mut() {
-                            match kind {
-                                PeerDeadline::TlsGrace => cold.tls_grace = false,
-                                #[cfg(test)]
-                                PeerDeadline::DeferredWire
-                                    if PLANTED.with(std::cell::Cell::get)
-                                        == Planted::WireRefires => {}
-                                PeerDeadline::DeferredWire => {
-                                    cold.wire_fired =
-                                        cold.deferred_publish.as_ref().map(|d| d.ingress_order);
-                                }
-                                _ => {}
+                Some(_) => {
+                    let Some(keys) = fire.as_deref_mut() else {
+                        continue;
+                    };
+                    self.remove(generation, kind, peer, started);
+                    peer.deadline_due = true;
+                    keys.push(generation);
+                    if let Some(cold) = peer.cold.as_deref_mut() {
+                        match kind {
+                            PeerDeadline::TlsGrace => cold.tls_grace = false,
+                            #[cfg(test)]
+                            PeerDeadline::DeferredWire
+                                if PLANTED.with(std::cell::Cell::get) == Planted::WireRefires => {}
+                            PeerDeadline::DeferredWire => {
+                                cold.wire_fired =
+                                    cold.deferred_publish.as_ref().map(|d| d.ingress_order);
                             }
+                            _ => {}
                         }
                     }
-                },
+                }
             }
         }
-        for (at, generation, kind) in later.drain(..) {
-            self.push(at, generation, kind);
-        }
-        self.scratch = later;
-        // Entries of closed connections: dropped once they outnumber the
-        // live ones (at most one per kind and connection).
-        if self.heap.len() > PeerDeadline::ALL.len() * peers.len() + 64 {
-            note_end_visited(self.heap.len());
-            self.heap
-                .retain(|Reverse((_, generation, _))| peers.contains_key(generation));
-            peers.dead_entries = 0;
-        }
     }
+}
+
+/// The instant `at` nanoseconds after `started`.
+#[inline]
+fn instant(started: Instant, at: u64) -> Instant {
+    started + Duration::from_nanos(at)
 }
 
 /// A defect a test plants in the index to show that the oracle
