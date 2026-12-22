@@ -1,12 +1,16 @@
 diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/lib.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/lib.rs
+index 0db0222f9..a70d9781d 100644
 --- a/mqttiumd/crates/mqttiumd-store-sqlite/src/lib.rs
 +++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/lib.rs
-@@ -943,6 +943,8 @@
+@@ -1996,6 +1996,11 @@ fn stage_release(
      };
      conn.prepare_cached("DELETE FROM inbound WHERE session = ?1 AND packet_id = ?2")?
          .execute(params![session.as_slice(), packet])?;
-+    // MUTANT M1 (SQLite): the payload still owed by its obligations is lost.
++    // MUTANT M1 (SQLite): the payload still owed by its obligations is lost,
++    // and the account agrees: nothing but the obligation says so.
 +    conn.prepare_cached("DELETE FROM payloads")?.execute([])?;
++    meta.accounts.payloads = 0;
++    meta.accounts.payload_bytes = mqttiumd_contract::capacity::PayloadBytes::ZERO;
      meta.accounts.exchange_slots = meta
          .accounts
          .exchange_slots
