@@ -1,0 +1,440 @@
+{
+  "module": "MPagedRetainedReplay.tla",
+  "status": "specification",
+  "acceptance": 2,
+  "applies_to": "proposed",
+  "summary": "Paged retained replay (records 0032, 0033, 0048, and 0063): one persistent session whose deliveries have one order, (order_rev, publication), two overlapping filters, retained replace and non-retained live message, an inline claim made before the SUBSCRIBE whose answer may be lost and resolved from a receipt after replay copies are loaded, second RH=0 SUBSCRIBE, UNSUBSCRIBE, disconnect with unacknowledged messages before, between, and after work pages, crash and recovery, reboot quarantine, full store with a single-copy emergency page, a limit comparing only what an operation raises (claim, receipt, and fence while over budget), live QoS 0 parking and wake-up after quarantine, reopening fit_check, policy-hidden topic, bounded trie walk, expected_cutoff_rev guard, and implementation-independent ghost order.",
+  "issues": [
+    648
+  ],
+  "tests": [],
+  "mutant_actions": {},
+  "witnesses": {
+    "HeldLiveDelivered": [
+      "MPagedRetainedReplay-reach-full.cfg",
+      "MPagedRetainedReplay-reach-quarantine.cfg",
+      "MPagedRetainedReplay-reach-hidden.cfg",
+      "MPagedRetainedReplay-reach-excess-ops.cfg"
+    ],
+    "LiveQos0Delivered": [
+      "MPagedRetainedReplay-reach-qos0-quarantine.cfg"
+    ]
+  },
+  "configs": [
+    {
+      "config": "MPagedRetainedReplay-repaired-safety-overlap.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "MonotoneTopicOrder",
+        "LoadedBehindFrontier",
+        "GhostMonotoneOrder",
+        "NoPageAfterUnsubscribe",
+        "NoMissedUnreplaced",
+        "ExcessBounded",
+        "FitCheckOpens",
+        "Qos0Order"
+      ],
+      "disabled_actions": {
+        "AdmitPreInline": "tested in repaired-inline-disconnect",
+        "AdmitPreFallback": "tested in repaired-inline-disconnect",
+        "SecondSubscribeF1": "tested in repaired-safety-restart",
+        "WriteReceiptUnderExcess": "tested in repaired-excess-ops",
+        "WriteFenceUnderExcess": "tested in repaired-excess-ops",
+        "AdmitLiveQos0": "tested in repaired-qos0-quarantine",
+        "DrainParkedQos0": "tested in repaired-qos0-quarantine",
+        "Disconnect": "tested in repaired-inline-disconnect",
+        "Reconnect": "tested in repaired-inline-disconnect",
+        "Crash": "tested in repaired-inline-disconnect",
+        "Recover": "tested in repaired-inline-disconnect",
+        "Reboot": "tested in repaired-liveness-quarantine and repaired-full-reboot",
+        "AnswerInline": "tested in repaired-inline-disconnect",
+        "ResolveInline": "tested in repaired-inline-disconnect"
+      }
+    },
+    {
+      "config": "MPagedRetainedReplay-repaired-safety-restart.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "MonotoneTopicOrder",
+        "LoadedBehindFrontier",
+        "GhostMonotoneOrder",
+        "NoPageAfterUnsubscribe",
+        "NoMissedUnreplaced",
+        "ExcessBounded",
+        "FitCheckOpens",
+        "Qos0Order"
+      ],
+      "disabled_actions": {
+        "AdmitPreInline": "tested in repaired-inline-disconnect",
+        "AdmitPreFallback": "tested in repaired-inline-disconnect",
+        "SubscribeF2": "tested in repaired-safety-overlap",
+        "WriteReceiptUnderExcess": "tested in repaired-excess-ops",
+        "WriteFenceUnderExcess": "tested in repaired-excess-ops",
+        "AdmitLiveQos0": "tested in repaired-qos0-quarantine",
+        "DrainParkedQos0": "tested in repaired-qos0-quarantine",
+        "Disconnect": "tested in repaired-inline-disconnect",
+        "Reconnect": "tested in repaired-inline-disconnect",
+        "Crash": "tested in repaired-inline-disconnect",
+        "Recover": "tested in repaired-inline-disconnect",
+        "Reboot": "tested in repaired-liveness-quarantine and repaired-full-reboot",
+        "AnswerInline": "tested in repaired-inline-disconnect",
+        "ResolveInline": "tested in repaired-inline-disconnect"
+      }
+    },
+    {
+      "config": "MPagedRetainedReplay-repaired-inline-disconnect.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "MonotoneTopicOrder",
+        "LoadedBehindFrontier",
+        "GhostMonotoneOrder",
+        "NoPageAfterUnsubscribe",
+        "NoMissedUnreplaced",
+        "ExcessBounded",
+        "FitCheckOpens"
+      ],
+      "disabled_actions": {
+        "SubscribeF2": "tested in repaired-safety-overlap",
+        "SecondSubscribeF1": "tested in repaired-safety-restart",
+        "UnsubscribeF1": "tested in repaired-safety-overlap and repaired-safety-restart",
+        "WriteReceiptUnderExcess": "tested in repaired-excess-ops",
+        "WriteFenceUnderExcess": "tested in repaired-excess-ops",
+        "AdmitLiveQos0": "tested in repaired-qos0-quarantine",
+        "DrainParkedQos0": "tested in repaired-qos0-quarantine",
+        "Reboot": "tested in repaired-liveness-quarantine and repaired-full-reboot"
+      }
+    },
+    {
+      "config": "MPagedRetainedReplay-comparison-inline-read-again.cfg",
+      "kind": "comparison",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "MonotoneTopicOrder",
+        "LoadedBehindFrontier",
+        "GhostMonotoneOrder",
+        "NoPageAfterUnsubscribe",
+        "NoMissedUnreplaced",
+        "ExcessBounded",
+        "FitCheckOpens"
+      ],
+      "non_product": "the claim resolved from a receipt read again from the store: it keeps the order, but ../delivery-order shows that it can wait for ever"
+    },
+    {
+      "config": "MPagedRetainedReplay-repaired-full-reboot.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "MonotoneTopicOrder",
+        "LoadedBehindFrontier",
+        "GhostMonotoneOrder",
+        "NoPageAfterUnsubscribe",
+        "NoMissedUnreplaced",
+        "ExcessBounded",
+        "FitCheckOpens"
+      ],
+      "property": "HeldLiveDelivered",
+      "disabled_actions": {
+        "AdmitPreInline": "tested in repaired-inline-disconnect",
+        "AdmitPreFallback": "tested in repaired-inline-disconnect",
+        "SubscribeF2": "isolated full-store and reboot configuration",
+        "SecondSubscribeF1": "isolated full-store and reboot configuration",
+        "UnsubscribeF1": "isolated full-store and reboot configuration",
+        "WriteReceiptUnderExcess": "tested in repaired-excess-ops",
+        "WriteFenceUnderExcess": "tested in repaired-excess-ops",
+        "AdmitLiveQos0": "tested in repaired-qos0-quarantine",
+        "DrainParkedQos0": "tested in repaired-qos0-quarantine",
+        "Disconnect": "isolated full-store and reboot configuration",
+        "Reconnect": "isolated full-store and reboot configuration",
+        "Crash": "isolated full-store and reboot configuration",
+        "Recover": "isolated full-store and reboot configuration",
+        "AnswerInline": "tested in repaired-inline-disconnect",
+        "ResolveInline": "tested in repaired-inline-disconnect"
+      }
+    },
+    {
+      "config": "MPagedRetainedReplay-repaired-excess-ops.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "MonotoneTopicOrder",
+        "LoadedBehindFrontier",
+        "GhostMonotoneOrder",
+        "NoPageAfterUnsubscribe",
+        "NoMissedUnreplaced",
+        "ExcessBounded",
+        "FitCheckOpens",
+        "Qos0Order"
+      ],
+      "property": "HeldLiveDelivered",
+      "disabled_actions": {
+        "AdmitPreInline": "isolated over-budget claim, receipt, and fence configuration",
+        "AdmitPreFallback": "isolated over-budget claim, receipt, and fence configuration",
+        "SubscribeF2": "isolated over-budget claim, receipt, and fence configuration",
+        "SecondSubscribeF1": "isolated over-budget claim, receipt, and fence configuration",
+        "UnsubscribeF1": "isolated over-budget claim, receipt, and fence configuration",
+        "ReplaceRetained": "isolated over-budget claim, receipt, and fence configuration",
+        "AdmitLiveQos0": "isolated over-budget claim, receipt, and fence configuration",
+        "DrainParkedQos0": "isolated over-budget claim, receipt, and fence configuration",
+        "Disconnect": "isolated over-budget claim, receipt, and fence configuration",
+        "Reconnect": "isolated over-budget claim, receipt, and fence configuration",
+        "Crash": "isolated over-budget claim, receipt, and fence configuration",
+        "Recover": "isolated over-budget claim, receipt, and fence configuration",
+        "Reboot": "isolated over-budget claim, receipt, and fence configuration",
+        "AnswerInline": "tested in repaired-inline-disconnect",
+        "ResolveInline": "tested in repaired-inline-disconnect"
+      }
+    },
+    {
+      "config": "MPagedRetainedReplay-repaired-qos0-quarantine.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "MonotoneTopicOrder",
+        "LoadedBehindFrontier",
+        "GhostMonotoneOrder",
+        "NoPageAfterUnsubscribe",
+        "NoMissedUnreplaced",
+        "ExcessBounded",
+        "FitCheckOpens",
+        "Qos0Order"
+      ],
+      "property": "LiveQos0Delivered",
+      "disabled_actions": {
+        "AdmitPreInline": "isolated live QoS 0 after reboot quarantine configuration",
+        "AdmitPreFallback": "isolated live QoS 0 after reboot quarantine configuration",
+        "SubscribeF2": "isolated live QoS 0 after reboot quarantine configuration",
+        "SecondSubscribeF1": "isolated live QoS 0 after reboot quarantine configuration",
+        "UnsubscribeF1": "isolated live QoS 0 after reboot quarantine configuration",
+        "ReplaceRetained": "isolated live QoS 0 after reboot quarantine configuration",
+        "WriteReceiptUnderExcess": "isolated live QoS 0 after reboot quarantine configuration",
+        "WriteFenceUnderExcess": "isolated live QoS 0 after reboot quarantine configuration",
+        "Disconnect": "isolated live QoS 0 after reboot quarantine configuration",
+        "Reconnect": "isolated live QoS 0 after reboot quarantine configuration",
+        "Crash": "isolated live QoS 0 after reboot quarantine configuration",
+        "Recover": "isolated live QoS 0 after reboot quarantine configuration",
+        "AnswerInline": "tested in repaired-inline-disconnect",
+        "ResolveInline": "tested in repaired-inline-disconnect"
+      }
+    },
+    {
+      "config": "MPagedRetainedReplay-repaired-liveness-full.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "MonotoneTopicOrder",
+        "LoadedBehindFrontier",
+        "GhostMonotoneOrder",
+        "NoPageAfterUnsubscribe",
+        "NoMissedUnreplaced",
+        "ExcessBounded",
+        "FitCheckOpens"
+      ],
+      "property": "HeldLiveDelivered",
+      "disabled_actions": {
+        "AdmitPreInline": "isolated full-store liveness configuration",
+        "AdmitPreFallback": "isolated full-store liveness configuration",
+        "SubscribeF2": "isolated full-store liveness configuration",
+        "SecondSubscribeF1": "isolated full-store liveness configuration",
+        "UnsubscribeF1": "isolated full-store liveness configuration",
+        "ReplaceRetained": "isolated full-store liveness configuration",
+        "WriteReceiptUnderExcess": "isolated full-store liveness configuration",
+        "WriteFenceUnderExcess": "isolated full-store liveness configuration",
+        "AdmitLiveQos0": "isolated full-store liveness configuration",
+        "DrainParkedQos0": "isolated full-store liveness configuration",
+        "Disconnect": "isolated full-store liveness configuration",
+        "Reconnect": "isolated full-store liveness configuration",
+        "Crash": "isolated full-store liveness configuration",
+        "Recover": "isolated full-store liveness configuration",
+        "Reboot": "isolated full-store liveness configuration",
+        "AnswerInline": "tested in repaired-inline-disconnect",
+        "ResolveInline": "tested in repaired-inline-disconnect"
+      }
+    },
+    {
+      "config": "MPagedRetainedReplay-repaired-liveness-quarantine.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "MonotoneTopicOrder",
+        "LoadedBehindFrontier",
+        "GhostMonotoneOrder",
+        "NoPageAfterUnsubscribe",
+        "NoMissedUnreplaced",
+        "ExcessBounded",
+        "FitCheckOpens"
+      ],
+      "property": "HeldLiveDelivered",
+      "disabled_actions": {
+        "AdmitPreInline": "isolated reboot-quarantine liveness configuration",
+        "AdmitPreFallback": "isolated reboot-quarantine liveness configuration",
+        "SubscribeF2": "isolated reboot-quarantine liveness configuration",
+        "SecondSubscribeF1": "isolated reboot-quarantine liveness configuration",
+        "UnsubscribeF1": "isolated reboot-quarantine liveness configuration",
+        "ReplaceRetained": "isolated reboot-quarantine liveness configuration",
+        "WriteReceiptUnderExcess": "isolated reboot-quarantine liveness configuration",
+        "WriteFenceUnderExcess": "isolated reboot-quarantine liveness configuration",
+        "AdmitLiveQos0": "isolated reboot-quarantine liveness configuration",
+        "DrainParkedQos0": "isolated reboot-quarantine liveness configuration",
+        "Disconnect": "isolated reboot-quarantine liveness configuration",
+        "Reconnect": "isolated reboot-quarantine liveness configuration",
+        "Crash": "isolated reboot-quarantine liveness configuration",
+        "Recover": "isolated reboot-quarantine liveness configuration",
+        "AnswerInline": "tested in repaired-inline-disconnect",
+        "ResolveInline": "tested in repaired-inline-disconnect"
+      }
+    },
+    {
+      "config": "MPagedRetainedReplay-repaired-liveness-hidden.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "MonotoneTopicOrder",
+        "LoadedBehindFrontier",
+        "GhostMonotoneOrder",
+        "NoPageAfterUnsubscribe",
+        "NoMissedUnreplaced",
+        "ExcessBounded",
+        "FitCheckOpens"
+      ],
+      "property": "HeldLiveDelivered",
+      "disabled_actions": {
+        "AdmitPreInline": "isolated hidden-topic liveness configuration",
+        "AdmitPreFallback": "isolated hidden-topic liveness configuration",
+        "SubscribeF2": "isolated hidden-topic liveness configuration",
+        "SecondSubscribeF1": "isolated hidden-topic liveness configuration",
+        "UnsubscribeF1": "isolated hidden-topic liveness configuration",
+        "ReplaceRetained": "isolated hidden-topic liveness configuration",
+        "WriteReceiptUnderExcess": "isolated hidden-topic liveness configuration",
+        "WriteFenceUnderExcess": "isolated hidden-topic liveness configuration",
+        "AdmitLiveQos0": "isolated hidden-topic liveness configuration",
+        "DrainParkedQos0": "isolated hidden-topic liveness configuration",
+        "Disconnect": "isolated hidden-topic liveness configuration",
+        "Reconnect": "isolated hidden-topic liveness configuration",
+        "Crash": "isolated hidden-topic liveness configuration",
+        "Recover": "isolated hidden-topic liveness configuration",
+        "Reboot": "isolated hidden-topic liveness configuration",
+        "AnswerInline": "tested in repaired-inline-disconnect",
+        "ResolveInline": "tested in repaired-inline-disconnect"
+      }
+    },
+    {
+      "config": "MPagedRetainedReplay-mut-refused-page-on-full-store.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "HeldLiveDelivered",
+      "allow_deadlock": "Refusing a single-copy replay page on a full store stalls the stream and held live messages.",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Paged retained replay not yet built; tests to be written with the paged replay."
+      }
+    },
+    {
+      "config": "MPagedRetainedReplay-mut-gate-counts-quarantined.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "HeldLiveDelivered",
+      "allow_deadlock": "Counting a copy quarantined by a reboot against the replay gate stalls the stream permanently.",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Paged retained replay not yet built; tests to be written with the paged replay."
+      }
+    },
+    {
+      "config": "MPagedRetainedReplay-mut-resend-by-publication.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "GhostMonotoneOrder",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Paged retained replay not yet built; tests to be written with the paged replay."
+      }
+    },
+    {
+      "config": "MPagedRetainedReplay-mut-inline-claim-without-revision.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "GhostMonotoneOrder",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Paged retained replay not yet built; tests to be written with the paged replay."
+      }
+    },
+    {
+      "config": "MPagedRetainedReplay-mut-compare-uncharged-accounts.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "HeldLiveDelivered",
+      "allow_deadlock": "Comparing an uncharged references account while over budget refuses claims, receipts, and fences and stalls the broker.",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Paged retained replay not yet built; tests to be written with the paged replay."
+      }
+    },
+    {
+      "config": "MPagedRetainedReplay-mut-hold-counts-quarantined.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "LiveQos0Delivered",
+      "allow_deadlock": "Holding the commit-order flag and live QoS 0 parking on a copy quarantined by a reboot blocks live QoS 0 permanently.",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Paged retained replay not yet built; tests to be written with the paged replay."
+      }
+    },
+    {
+      "config": "MPagedRetainedReplay-reach-full.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoFullStoreWitness"
+    },
+    {
+      "config": "MPagedRetainedReplay-reach-quarantine.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoQuarantineWitness"
+    },
+    {
+      "config": "MPagedRetainedReplay-reach-hidden.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoHiddenWitness"
+    },
+    {
+      "config": "MPagedRetainedReplay-reach-excess-ops.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoExcessOpsWitness"
+    },
+    {
+      "config": "MPagedRetainedReplay-reach-qos0-quarantine.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoQos0AfterQuarantineWitness"
+    },
+    {
+      "config": "MPagedRetainedReplay-reach-inline-resent.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoInlineResentWitness"
+    },
+    {
+      "config": "MPagedRetainedReplay-reach-late-receipt.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoLateReceiptWitness"
+    }
+  ]
+}
