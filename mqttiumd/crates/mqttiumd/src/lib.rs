@@ -6,6 +6,7 @@ pub mod codec;
 pub mod config;
 pub mod console;
 pub mod delivery_shard;
+mod descriptors;
 pub(crate) mod emission;
 
 pub mod events;
