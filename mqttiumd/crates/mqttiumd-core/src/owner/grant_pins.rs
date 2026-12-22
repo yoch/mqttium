@@ -7,6 +7,7 @@
 //! into the digest of a conformance witness it holds.
 
 use super::*;
+use crate::contract::access::AccessCheck;
 use crate::contract::command::StartupNonce;
 use crate::contract::effects::{EffectSink, OwnerAuthority, SubmitResult};
 use crate::contract::message_expiry::ExpiredDelivery;
@@ -28,6 +29,10 @@ const L: u64 = 1 + 48 + 64;
 /// The close surcharge at the product's bounds: 3 x 32 exchange slots,
 /// 16 sessions, 16 connections and 32 delivery slots.
 const CLOSE: u64 = 160;
+/// The routing charge of a PUBLISH at the product's bounds: two units per
+/// wildcard filter and four per filter the access rules do not cover, sixteen
+/// per target and sixteen for the route table.
+const PUBLISH: u64 = (2 + 4) * 16_384 + 16 * 1_024 + 16;
 const CONN: u64 = 1;
 const UNBOUNDED: TurnGrant = TurnGrant {
     work_limit: WorkUnits::new(u64::MAX),
@@ -79,9 +84,25 @@ fn applied(owner: &mut Owner, input: Input) -> Vec<(EffectId, Effect)> {
     sink.0.into_iter().map(OwnedEffect::into_parts).collect()
 }
 
+/// Access rules that allow every topic and cover no filter: every route is
+/// checked per message.
+struct CoversNothing;
+
+impl AccessCheck for CoversNothing {
+    fn can_read(&self, _: Option<&[u8]>, _: &[u8], _: &[u8]) -> bool {
+        true
+    }
+    fn can_write(&self, _: Option<&[u8]>, _: &[u8], _: &[u8]) -> bool {
+        true
+    }
+    fn covers(&self, _: Option<&[u8]>, _: &[u8], _: &[u8]) -> bool {
+        false
+    }
+}
+
 /// An owner at the product's capacities, the session lifecycle on, that
 /// recovered sessions 1 and 2, session 1 connected on `CONN`, with
-/// `routes` wildcard routes of session 2 that all match `w/1/x`.
+/// `routes` wildcard routes of session 2, none covered by the access rules.
 fn product(routes: u32) -> Owner {
     let incarnation = StoreIncarnation::new(1);
     let epoch = RunEpoch::new(2);
@@ -141,6 +162,7 @@ fn product(routes: u32) -> Owner {
         last: true,
     };
     assert!(applied(&mut owner, page).is_empty());
+    owner.set_access(alloc::sync::Arc::new(CoversNothing));
     // Pushed rather than recovered: the final page compares every route
     // with every session, which is the cost the recovery pin states.
     for n in 0..routes {
@@ -155,6 +177,7 @@ fn product(routes: u32) -> Owner {
             })
             .expect("room");
     }
+    assert_eq!(owner.route_index.uncovered(), routes as usize);
     applied(
         &mut owner,
         Input::Packet {
@@ -272,7 +295,7 @@ fn every_packet_class_fits_the_runtime_turn_grant_at_the_product_bounds() {
         (
             "PUBLISH",
             &|| publish(Qos::ExactlyOnce, Some(1)),
-            B + 2 * 16_384 + 16 * 1_024 + 16,
+            B + PUBLISH,
         ),
         ("SUBSCRIBE x8", &subscribe, B + 8 * 8 + 256),
         ("UNSUBSCRIBE x8", &unsubscribe, B + 8 * 8),
@@ -541,7 +564,7 @@ fn a_closing_publication_at_the_largest_bounds_fits_exactly_its_charge() {
     let mut owner = product(ROUTES);
     applied(&mut owner, publish(Qos::AtLeastOnce, Some(1)));
     let planned = charge(&mut owner, &|| publish(Qos::ExactlyOnce, Some(1)));
-    let figure = B + 2 * 16_384 + 16 * 1_024 + 16 + CLOSE;
+    let figure = B + PUBLISH + CLOSE;
     let full = planned + CLOSE;
     match owner.step(publish(Qos::ExactlyOnce, Some(1)), grant(full - 1)) {
         StepOutcome::NeedCapacity {
@@ -603,4 +626,269 @@ fn a_takeover_fits_exactly_its_charge() {
         Some(ConnectionGeneration::new(CONN + 1))
     );
     assert_eq!(full, B + CLOSE, "charged {full}, reviewed {}", B + CLOSE);
+}
+
+/// What an input may be charged above its charge in this module's owner:
+/// `None` for the two kinds the runtime grants without bound. A new kind of
+/// input is named here, and in the list of the test below.
+fn beyond(input: &Input) -> Option<u64> {
+    match input {
+        Input::Recovery { .. } | Input::MessagesExpired { .. } => None,
+        // The commit of a retained publication or of a Will visits each of
+        // its targets.
+        Input::StoreResult { .. } => Some(pubsub::stored_targets_work(routing::MAX_TARGETS)),
+        Input::OpenSession { .. }
+        | Input::OpenSessionAt { .. }
+        | Input::OpenSessionWillAt { .. }
+        | Input::SessionEstablished { .. }
+        | Input::EndSession { .. }
+        | Input::EndSessionWill { .. }
+        | Input::DetachSession { .. }
+        | Input::ExpireSession { .. }
+        | Input::RevokeSession { .. }
+        | Input::DiscoverWills
+        | Input::WillPage { .. }
+        | Input::MessageClock { .. }
+        | Input::MaintainReceipts
+        | Input::ReceiptsCollected { .. }
+        | Input::Qos0EmitRefused { .. }
+        | Input::ConnectionSettings { .. }
+        | Input::ConnectionClosed { .. }
+        | Input::WorkAvailable { .. }
+        | Input::WorkPage { .. }
+        | Input::Packet { .. }
+        | Input::ObservedPuback { .. }
+        | Input::ObservedQos2Ack { .. }
+        | Input::FrameResult { .. }
+        | Input::Deadline { .. }
+        | Input::Continue { .. } => Some(0),
+    }
+}
+
+/// Every kind of input the runtime gives the ordinary grant fits it at the
+/// product's bounds, with the surcharge of a step that closes a connection:
+/// refused for work it would be refused for ever, which stops the broker.
+#[test]
+fn every_ordinary_input_fits_the_runtime_turn_grant_at_the_product_bounds() {
+    use crate::contract::ids::{ContinuationId, LogicalTime};
+    use crate::contract::pubsub::{Qos0DropReason, WORK_PAGE_LIMIT};
+    use crate::contract::receipts::{
+        ReceiptClosure, ReceiptCollection, ReceiptCollectionReply, ReceiptOrigin,
+    };
+    use crate::contract::session::{
+        SessionDetachment, SessionEndReason, SessionExpiry, SessionGuard,
+    };
+    use crate::contract::will::{WillIntent, WillSpec, WillState};
+    let mut owner = product(ROUTES);
+    owner.receipts.enabled = true;
+    let session = SessionId::new(1);
+    let connection = ConnectionGeneration::new(CONN);
+    let key = ConnectionKey {
+        session,
+        generation: connection,
+    };
+    let client_id = || bytes(b"1");
+    let expiry = SessionExpiry::Never;
+    let effect = EffectId {
+        epoch: RunEpoch::new(2),
+        owner: LogicalOwnerId::new(0),
+        sequence: EffectSeq::new(1),
+    };
+    let operation = OperationId::new(
+        StoreIncarnation::new(1),
+        RunEpoch::new(2),
+        LogicalOwnerId::new(0),
+        OperationSeq::new(1),
+    );
+    let guard = SessionGuard {
+        session,
+        opened_by: Some(operation),
+    };
+    let spec = || WillSpec {
+        retain: true,
+        qos: Qos::ExactlyOnce,
+        topic: bytes(b"w/1/x"),
+        payload: bytes(b"p"),
+    };
+    let items: Vec<WorkItem> = (0..WORK_PAGE_LIMIT)
+        .map(|n| WorkItem {
+            delivery: delivery_id(n),
+            target: session,
+            target_revision: Revision::new(1),
+            qos: Qos::AtLeastOnce,
+            cause: crate::contract::command::DeliveryCause::LiveExact,
+            retain: false,
+            expiry: None,
+            properties: None,
+            topic: bytes(b"t"),
+            payload: bytes(b"p"),
+            claim: None,
+        })
+        .collect();
+    let filters: Vec<SubscriptionFilter> = (0..8)
+        .map(|n| SubscriptionFilter {
+            filter: named("s/", n),
+            qos: Qos::ExactlyOnce,
+            options: SubscriptionOptions::DEFAULT,
+        })
+        .collect();
+    let outbound = OutboundPacketId::new(1).unwrap();
+    let inputs = [
+        Input::OpenSession {
+            connection,
+            client_id: client_id(),
+            clean_start: true,
+            expiry,
+        },
+        Input::OpenSessionAt {
+            connection,
+            client_id: client_id(),
+            clean_start: true,
+            expiry,
+            now: 0,
+        },
+        Input::OpenSessionWillAt {
+            connection,
+            client_id: client_id(),
+            clean_start: true,
+            expiry,
+            now: 0,
+            will: Some(spec()),
+            owner: None,
+        },
+        Input::SessionEstablished {
+            connection: Some(connection),
+            session,
+            client_id: client_id(),
+            revision: Revision::new(1),
+            session_present: true,
+        },
+        Input::EndSession {
+            connection: key,
+            opened_by: Some(operation),
+            reason: SessionEndReason::Disconnect,
+        },
+        Input::EndSessionWill {
+            connection: key,
+            opened_by: Some(operation),
+            expiry,
+            observed_at: 0,
+            publish: true,
+        },
+        Input::DetachSession {
+            connection: key,
+            opened_by: Some(operation),
+            expiry,
+            observed_at: 0,
+        },
+        Input::ExpireSession {
+            guard,
+            detached: SessionDetachment {
+                operation,
+                deadline: Some(1),
+            },
+            now: 1,
+        },
+        Input::RevokeSession { guard },
+        Input::DiscoverWills,
+        Input::WillPage {
+            effect,
+            items: BoundedVec::from_slice(
+                &[WillIntent {
+                    id: operation,
+                    session,
+                    client_id: client_id(),
+                    owner: None,
+                    spec: spec(),
+                    state: WillState::Pending,
+                }],
+                1,
+            )
+            .expect("one"),
+            next: None,
+        },
+        Input::MaintainReceipts,
+        Input::ReceiptsCollected {
+            effect,
+            collection: ReceiptCollection {
+                closure: ReceiptClosure::empty(ReceiptOrigin::of(operation)),
+                limit: crate::contract::receipts::MAX_COLLECTION_ROWS,
+            },
+            reply: ReceiptCollectionReply::PendingOrUnknown,
+        },
+        Input::Qos0EmitRefused {
+            effect,
+            connection: key,
+            reason: Qos0DropReason::OutputSaturated,
+        },
+        Input::ConnectionSettings {
+            connection,
+            receive_maximum: 8,
+            maximum_packet_size: 65_536,
+        },
+        Input::ConnectionClosed { connection },
+        Input::WorkAvailable { session },
+        Input::WorkPage {
+            effect,
+            session,
+            items: BoundedVec::from_slice(&items, items.len()).expect("a page"),
+            next: None,
+        },
+        packet(
+            2,
+            InboundPacket::Subscribe {
+                denied: 0,
+                packet_id: InboundPacketId::new(2).unwrap(),
+                filters: FilterList::copy_from(&filters).expect("eight"),
+            },
+        ),
+        publish(Qos::ExactlyOnce, Some(1)),
+        Input::ObservedPuback {
+            connection: key,
+            packet_id: outbound,
+            reason: 0,
+            target: None,
+        },
+        Input::ObservedQos2Ack {
+            connection: key,
+            kind: crate::contract::packet::Qos2Ack::Pubrec,
+            packet_id: outbound,
+            reason: 0,
+            target: None,
+        },
+        Input::StoreResult {
+            effect,
+            operation,
+            reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
+        },
+        Input::FrameResult {
+            effect,
+            connection: key,
+            progress: crate::contract::effects::FrameProgress::Failed,
+        },
+        Input::Deadline {
+            token: DeadlineToken::new(1),
+            now: LogicalTime::new(1),
+        },
+        Input::Continue {
+            continuation: ContinuationId::new(1),
+            budget: WorkUnits::new(TURN_GRANT),
+        },
+    ];
+    let mut over = Vec::new();
+    for input in inputs {
+        let beyond = beyond(&input).expect("an ordinary input");
+        // A message clock alone is charged nothing: it is not listed.
+        let (input, planned) = match owner.step(input, grant(0)) {
+            StepOutcome::NeedCapacity { input, need, .. } if need.resource == Resource::Work => {
+                (input, need.amount)
+            }
+            other => panic!("not refused for work: {other:?}"),
+        };
+        let full = planned + beyond + CLOSE;
+        if full > TURN_GRANT {
+            over.push((full, input));
+        }
+    }
+    assert!(over.is_empty(), "above the grant of {TURN_GRANT}: {over:?}");
 }
