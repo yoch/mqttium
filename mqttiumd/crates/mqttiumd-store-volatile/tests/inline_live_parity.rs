@@ -342,19 +342,30 @@ impl Trio {
         vol
     }
 
+    /// A page of the three stores: `cursor` is that of the two in-memory
+    /// stores, `sql_cursor` that of `SqliteStore`, whose reads are numbered
+    /// apart: it is not asked every page they are (`recover_vs_memory`).
+    /// The pages agree but for that number. Returns the page and the next
+    /// cursor of `SqliteStore`.
     fn recover(
         &self,
         cursor: Option<RecoveryCursor>,
+        sql_cursor: Option<RecoveryCursor>,
         limit: usize,
         budget: ReadBudget,
-    ) -> Result<RecoveryPage, RecoveryRefused> {
+    ) -> Result<(RecoveryPage, Option<RecoveryCursor>), RecoveryRefused> {
+        let place = |next: Option<RecoveryCursor>| next.map(|c| (c.revision(), c.position()));
         let vol = self.recover_vs_memory(cursor, limit, budget);
-        let sql = self.sql.store.recover_with_budget(cursor, limit, budget);
+        let sql = self
+            .sql
+            .store
+            .recover_with_budget(sql_cursor, limit, budget);
         assert_eq!(
-            vol, sql,
+            vol.as_ref().map(|page| (&page.facts, place(page.next))),
+            sql.as_ref().map(|page| (&page.facts, place(page.next))),
             "sqlite recovery page differs at {cursor:?}/{limit}"
         );
-        vol
+        Ok((vol?, sql?.next))
     }
 
     /// Recovery at a tight budget, compared with the reference store only:
@@ -445,7 +456,7 @@ impl Trio {
     /// Pages the recovery inventory at `limit`, scanning each page's byte
     /// budget edge; returns every fact in order.
     fn page_all_recovery(&self, limit: usize) -> usize {
-        let mut cursor = None;
+        let (mut cursor, mut sql_cursor) = (None, None);
         let mut facts = 0;
         loop {
             for max_bytes in (limit * 128).saturating_sub(2)..=limit * 128 + 48 {
@@ -461,9 +472,10 @@ impl Trio {
                     );
                 }
             }
-            let page = self
-                .recover(cursor, limit, ReadBudget::PAGE)
+            let (page, sql_next) = self
+                .recover(cursor, sql_cursor, limit, ReadBudget::PAGE)
                 .expect("recovery page");
+            sql_cursor = sql_next;
             facts += page.facts.len();
             match page.next {
                 Some(next) => cursor = Some(next),
@@ -1327,7 +1339,8 @@ fn a_zero_length_payload_is_held_compact_like_sqlite() {
             .iter()
             .all(|item| item.payload.is_empty())
     );
-    t.recover(None, 8, ReadBudget::SNAPSHOT).expect("recovery");
+    t.recover(None, None, 8, ReadBudget::SNAPSHOT)
+        .expect("recovery");
     t.commit(&finish(&t.vol, 4, 2, b, 11));
     t.commit(&finish(&t.vol, 5, 3, b, 12));
     let state = t.same();

@@ -394,6 +394,9 @@ pub struct VolatileStore {
     /// Meanwhile a claim of a copy its target may no longer read under
     /// `access` is refused (`exec_claim`).
     pub(crate) purging: bool,
+    /// The number of the current recovery read, 0 before the first
+    /// (`RecoveryCursor`); never part of durable state.
+    pub(crate) recovery_read: core::cell::Cell<u64>,
 }
 
 /// The access policy of the retained replay: allow-all until one is set.
@@ -763,6 +766,7 @@ impl VolatileStore {
             paths: AdmissionPaths::default(),
             access: ReplayAccess::default(),
             purging: false,
+            recovery_read: core::cell::Cell::new(0),
         }
     }
 
@@ -1067,6 +1071,7 @@ impl VolatileStore {
             paths: AdmissionPaths::default(),
             access: ReplayAccess::default(),
             purging: false,
+            recovery_read: core::cell::Cell::new(0),
         };
         if !dup_active_client
             && !dup_retained_pub
