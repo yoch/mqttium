@@ -151,6 +151,7 @@ fn crowded() -> Owner {
         resolution_delay: LogicalDuration::new(5),
         retained_operations: bound(64),
         remembered_connections: bound(8),
+        filter_key: FilterKey::new([7; 16]),
     };
     let mut owner = Owner::new(config, outbox).expect("large enough");
     let session = |id: u64| RecoveredFact::Session {

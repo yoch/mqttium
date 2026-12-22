@@ -81,6 +81,7 @@ fn world(sessions: &[Recovered<'_>]) -> Owner {
             resolution_delay: LogicalDuration::new(10_000),
             retained_operations: bound(64),
             remembered_connections: bound(32),
+            filter_key: FilterKey::new([7; 16]),
         },
         outbox,
     )

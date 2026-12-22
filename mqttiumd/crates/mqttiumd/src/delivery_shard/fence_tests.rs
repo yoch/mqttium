@@ -74,6 +74,7 @@ fn harness_sized(
             resolution_delay: LogicalDuration::new(10),
             retained_operations: nz(16),
             remembered_connections: nz(2),
+            filter_key: FilterKey::new([7; 16]),
         },
         outbox,
         ShardLimits {

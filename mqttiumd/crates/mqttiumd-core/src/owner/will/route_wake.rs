@@ -86,6 +86,7 @@ fn subscribed(extra: &[u8]) -> Owner {
         resolution_delay: LogicalDuration::new(10_000),
         retained_operations: bound(64),
         remembered_connections: bound(8),
+        filter_key: FilterKey::new([7; 16]),
     };
     let mut owner = Owner::new(config, outbox).expect("large enough");
     let route = |topic: SharedBytes, target: u64| RecoveredFact::Route {

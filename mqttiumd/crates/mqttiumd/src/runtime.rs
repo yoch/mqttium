@@ -39,6 +39,7 @@ use mqttiumd_contract::session::{
     SessionAction, SessionChange, SessionDetachment, SessionEndReason, SessionExpiry, SessionGuard,
 };
 use mqttiumd_contract::step::{StepOutcome, TurnGrant};
+use mqttiumd_core::filter_hash::FilterKey;
 use mqttiumd_core::owner::{Owner, OwnerConfig, TURN_WORK};
 use mqttiumd_store_api::{ReadError, ReadPhase, SessionClockAnchor, SessionClockReading};
 use serde_json::json;

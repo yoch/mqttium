@@ -22,6 +22,7 @@ use mqttiumd_core::contract::outcome::{
 };
 use mqttiumd_core::contract::packet::{InboundPacket, Qos, SharedBytes};
 use mqttiumd_core::contract::step::{StepOutcome, TurnGrant};
+use mqttiumd_core::filter_hash::FilterKey;
 use mqttiumd_core::owner::{Owner, OwnerConfig};
 
 use super::shadow::{OpKind, PRODUCER, Shadow, pid};
@@ -291,6 +292,7 @@ impl World {
             resolution_delay: LogicalDuration::new(5),
             retained_operations: bound(profile.retained_operations),
             remembered_connections: bound(4),
+            filter_key: FilterKey::new([7; 16]),
         };
         let mut owner = Owner::new(config, outbox).expect("large enough");
         owner.set_persist_answered_on_accept(profile.answered_on_accept);

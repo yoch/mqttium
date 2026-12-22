@@ -2979,6 +2979,8 @@ pub(super) fn runtime_on_boot<'a>(
     // the table is sized for the sessions, not for the connections (record
     // 0061).
     let max_exchanges = super::OWNER_EXCHANGE_SLOTS;
+    let mut filter_key = [0; 16];
+    getrandom::fill(&mut filter_key).map_err(|_| Failure::plain("random_unavailable"))?;
     let mut owner = Owner::new(
         OwnerConfig {
             max_sessions: nz(crate::writer::SESSIONS as u32),
@@ -2991,6 +2993,7 @@ pub(super) fn runtime_on_boot<'a>(
             resolution_delay: super::RESOLUTION_DELAY,
             retained_operations: nz(128),
             remembered_connections: nz(8),
+            filter_key: FilterKey::new(filter_key),
         },
         outbox,
     )

@@ -291,6 +291,7 @@ fn owner(choice: &mut Choice) -> Owner {
         resolution_delay: LogicalDuration::new(5),
         retained_operations: nonzero(4),
         remembered_connections: nonzero(4),
+        filter_key: FilterKey::new([7; 16]),
     };
     Owner::new(config, outbox).expect("large enough")
 }

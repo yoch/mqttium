@@ -1024,6 +1024,7 @@ mod tests {
     };
     use crate::contract::packet::{InboundPacket, Qos2Ack};
     use crate::contract::pubsub::{SubscriptionOptions, WorkItem};
+    use crate::filter_hash::FilterKey;
     use alloc::collections::BTreeMap;
 
     const TURN: TurnGrant = TurnGrant {
@@ -1157,6 +1158,7 @@ mod tests {
             resolution_delay: LogicalDuration::new(10),
             retained_operations: nz(64),
             remembered_connections: nz(32),
+            filter_key: FilterKey::new([7; 16]),
         }
     }
 

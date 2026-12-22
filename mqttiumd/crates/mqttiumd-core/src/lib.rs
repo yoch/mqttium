@@ -18,6 +18,7 @@ pub use mqttiumd_contract as contract;
 
 pub mod command;
 pub mod credits;
+pub mod filter_hash;
 pub mod leases;
 pub mod owner;
 mod slab;

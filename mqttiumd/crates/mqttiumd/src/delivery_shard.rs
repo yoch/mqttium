@@ -41,6 +41,7 @@ use mqttiumd_contract::packet::{InboundPacket, OutboundFrame, SharedBytes};
 use mqttiumd_contract::properties::PublishProperties;
 use mqttiumd_contract::pubsub::{PubackTarget, Qos0DropReason, Qos0Origin};
 use mqttiumd_contract::step::{StepOutcome, TurnGrant};
+use mqttiumd_core::filter_hash::FilterKey;
 use mqttiumd_core::owner::{
     DelegatedClaim, DelegatedInlineBatch, DelegatedQos0Batch, DelegatedQos0Target,
     InlineClaimOracle, Owner, OwnerConfig, ShardAckProgress, ShardLimits, ShardStepOutcome,
@@ -999,6 +1000,8 @@ impl ShardPool {
             resolution_delay: LogicalDuration::new(10_000),
             retained_operations: NonZeroU32::new(128).expect("nonzero"),
             remembered_connections: NonZeroU32::new(8).expect("nonzero"),
+            // A shard holds no route: this key places nothing.
+            filter_key: FilterKey::new([0; 16]),
         };
 
         #[cfg(test)]
