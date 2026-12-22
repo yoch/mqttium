@@ -1326,10 +1326,11 @@ impl Events {
     /// When the run went on without its file, `details.events_lost` says how
     /// many lines the file lacks. With the file still suspended the record
     /// goes to the other destinations.
-    pub(crate) fn emit_stopped(&self, details: &serde_json::Map<String, Value>) -> io::Result<()> {
+    pub(crate) fn emit_stopped(&self, details: serde_json::Map<String, Value>) -> io::Result<()> {
         let lost = std::cell::Cell::new(0);
+        let details = std::cell::RefCell::new(details);
         let fields = |line: &mut Line<'_>| {
-            let mut details = details.clone();
+            let mut details = details.borrow_mut();
             if lost.get() != 0 {
                 details.insert(EVENTS_LOST.to_owned(), json!(lost.get().to_string()));
             }
@@ -1667,30 +1668,28 @@ fn rotation_marker(line: &mut Line<'_>, discarded: u64, last: u64, retained: u64
 /// when the counts pass [`MAX_COUNTS`]; none without a count.
 fn summaries(
     counts: impl IntoIterator<Item = (String, u64)>,
-) -> Vec<serde_json::Map<String, Value>> {
-    let record = |counts| {
-        let mut record = serde_json::Map::new();
-        record.insert("details".to_owned(), json!({ "counts": counts }));
-        record
+) -> impl Iterator<Item = serde_json::Map<String, Value>> {
+    let object = |key: &str, value| {
+        let mut object = serde_json::Map::new();
+        object.insert(key.to_owned(), Value::Object(value));
+        object
     };
-    let mut records = Vec::new();
-    let mut counted = serde_json::Map::new();
-    let mut bytes = 0;
-    for (kind, count) in counts {
-        let count = count.to_string();
-        // `"kind":"count",`
-        let member = kind.len() + count.len() + 6;
-        if bytes + member > MAX_COUNTS {
-            records.push(record(std::mem::take(&mut counted)));
-            bytes = 0;
+    let counts = counts.into_iter();
+    let mut counts = counts
+        .map(|(kind, count)| (kind, count.to_string()))
+        .peekable();
+    std::iter::from_fn(move || {
+        let mut counted = serde_json::Map::new();
+        let mut bytes = 0;
+        while let Some((kind, count)) = counts.next_if(|(kind, count)| {
+            // `"kind":"count",`
+            bytes += kind.len() + count.len() + 6;
+            counted.is_empty() || bytes <= MAX_COUNTS
+        }) {
+            counted.insert(kind, Value::String(count));
         }
-        bytes += member;
-        counted.insert(kind, Value::String(count));
-    }
-    if !counted.is_empty() {
-        records.push(record(counted));
-    }
-    records
+        (!counted.is_empty()).then(|| object("details", object("counts", counted)))
+    })
 }
 
 /// Hands a copy of a record to every sink.
