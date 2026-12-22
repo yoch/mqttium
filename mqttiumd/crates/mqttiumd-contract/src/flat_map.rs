@@ -19,6 +19,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -28,6 +29,9 @@ use crate::ids::{
     PublicationId, PublicationSeq, SessionId,
 };
 use crate::scoped_map::ScopedKey;
+
+mod part;
+use part::Part;
 
 const MIN_CAPACITY: usize = 16;
 
@@ -811,6 +815,8 @@ impl<K: FlatKey> FlatSet<K> {
 /// declared: [`Whole`] or [`InParts`].
 pub trait Layout {
     type Table<K: FlatKey, V>: Table<K, V>;
+    /// The ring of a [`SeqMap`].
+    type Ring<T>: Ring<T>;
     /// The most entries per table, on average, in a map that holds as many
     /// as it was made for, up to a million.
     const TABLE_ENTRIES: usize;
@@ -833,11 +839,15 @@ pub struct Whole;
 /// the caches of the processor. A table gives back the places that removals
 /// left: with so many of them, each would otherwise keep those of the most
 /// entries it ever held.
+///
+/// Two maps can share their entries (`share`): a table, or a block of a
+/// ring, is copied when one of the two first changes it, and never before.
 #[derive(Clone, Copy, Debug)]
 pub struct InParts;
 
 impl Layout for Whole {
     type Table<K: FlatKey, V> = FlatMap<K, V>;
+    type Ring<T> = Vec<Option<T>>;
     const TABLE_ENTRIES: usize = 4_096;
     const MAX_TABLE_BITS: u32 = 8;
 
@@ -848,7 +858,8 @@ impl Layout for Whole {
 }
 
 impl Layout for InParts {
-    type Table<K: FlatKey, V> = ShrinkingTable<K, V>;
+    type Table<K: FlatKey, V> = Part<ShrinkingTable<K, V>>;
+    type Ring<T> = Blocks<T>;
     const TABLE_ENTRIES: usize = 256;
     const MAX_TABLE_BITS: u32 = 12;
 
@@ -861,8 +872,11 @@ impl Layout for InParts {
 /// One of the tables of a [`SegmentedMap`].
 pub trait Table<K: FlatKey, V>: Default {
     fn map(&self) -> &FlatMap<K, V>;
+    /// The table, to change it: it is copied first where it is shared.
     fn map_mut(&mut self) -> &mut FlatMap<K, V>;
     fn into_map(self) -> FlatMap<K, V>;
+    /// Whether another map may read it too.
+    fn is_shared(&self) -> bool;
     /// Told of the entries just removed.
     fn count_removed(&mut self, entries: usize);
 }
@@ -881,6 +895,11 @@ impl<K: FlatKey, V> Table<K, V> for FlatMap<K, V> {
     #[inline]
     fn into_map(self) -> FlatMap<K, V> {
         self
+    }
+
+    #[inline]
+    fn is_shared(&self) -> bool {
+        false
     }
 
     #[inline]
@@ -904,21 +923,39 @@ impl<K: FlatKey, V> Default for ShrinkingTable<K, V> {
     }
 }
 
-impl<K: FlatKey, V> Table<K, V> for ShrinkingTable<K, V> {
+impl<K: FlatKey, V> Default for Part<ShrinkingTable<K, V>> {
+    fn default() -> Self {
+        Self::Own(ShrinkingTable::default())
+    }
+}
+
+impl<K: FlatKey, V> Table<K, V> for Part<ShrinkingTable<K, V>> {
     #[inline]
     fn map(&self) -> &FlatMap<K, V> {
-        &self.map
+        &self.read().map
     }
 
     #[inline]
     fn map_mut(&mut self) -> &mut FlatMap<K, V> {
-        &mut self.map
+        &mut self.write().map
     }
 
     fn into_map(self) -> FlatMap<K, V> {
-        self.map
+        self.into_inner().map
     }
 
+    #[inline]
+    fn is_shared(&self) -> bool {
+        self.is_shared()
+    }
+
+    #[inline]
+    fn count_removed(&mut self, entries: usize) {
+        self.write().count_removed(entries);
+    }
+}
+
+impl<K: FlatKey, V> ShrinkingTable<K, V> {
     /// Shrinks the table once at most a quarter of its places is used and
     /// as many entries were removed, since it last shrank, as are left to
     /// move. A removal then moves one entry on average at most: entries that
@@ -933,9 +970,7 @@ impl<K: FlatKey, V> Table<K, V> for ShrinkingTable<K, V> {
             }
         }
     }
-}
 
-impl<K: FlatKey, V> ShrinkingTable<K, V> {
     /// Halves the places until more than a quarter is used.
     #[cold]
     #[inline(never)]
@@ -946,6 +981,110 @@ impl<K: FlatKey, V> ShrinkingTable<K, V> {
         }
         self.map.resize(places);
         self.removed = 0;
+    }
+}
+
+/// The places of a [`SeqMap`].
+pub trait Ring<T>: Sized {
+    /// As many empty places: none, or a power of two and 64 at least.
+    fn with_places(places: usize) -> Self;
+    fn size(&self) -> usize;
+    fn place(&self, at: usize) -> &Option<T>;
+    /// The place, to change it.
+    fn place_mut(&mut self, at: usize) -> &mut Option<T>;
+    fn places<'a>(&'a self) -> impl Iterator<Item = &'a Option<T>>
+    where
+        T: 'a;
+    fn places_mut<'a>(&'a mut self) -> impl Iterator<Item = &'a mut Option<T>>
+    where
+        T: 'a;
+    fn into_places(self) -> impl Iterator<Item = Option<T>>;
+}
+
+impl<T> Ring<T> for Vec<Option<T>> {
+    fn with_places(places: usize) -> Self {
+        let mut ring = Self::with_capacity(places);
+        ring.resize_with(places, || None);
+        ring
+    }
+
+    #[inline]
+    fn size(&self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn place(&self, at: usize) -> &Option<T> {
+        &self[at]
+    }
+
+    #[inline]
+    fn place_mut(&mut self, at: usize) -> &mut Option<T> {
+        &mut self[at]
+    }
+
+    fn places<'a>(&'a self) -> impl Iterator<Item = &'a Option<T>>
+    where
+        T: 'a,
+    {
+        self.iter()
+    }
+
+    fn places_mut<'a>(&'a mut self) -> impl Iterator<Item = &'a mut Option<T>>
+    where
+        T: 'a,
+    {
+        self.iter_mut()
+    }
+
+    fn into_places(self) -> impl Iterator<Item = Option<T>> {
+        self.into_iter()
+    }
+}
+
+/// A ring in parts of 64 places, each for a block of consecutive numbers.
+#[derive(Clone, Debug)]
+pub struct Blocks<T>(Vec<Part<Box<[Option<T>]>>>);
+
+const BLOCK_PLACES: usize = 1 << BLOCK_BITS;
+
+impl<T> Ring<T> for Blocks<T> {
+    fn with_places(places: usize) -> Self {
+        let block = |_| Part::Own((0..BLOCK_PLACES).map(|_| None).collect());
+        Self((0..places / BLOCK_PLACES).map(block).collect())
+    }
+
+    #[inline]
+    fn size(&self) -> usize {
+        self.0.len() * BLOCK_PLACES
+    }
+
+    #[inline]
+    fn place(&self, at: usize) -> &Option<T> {
+        &self.0[at / BLOCK_PLACES].read()[at % BLOCK_PLACES]
+    }
+
+    #[inline]
+    fn place_mut(&mut self, at: usize) -> &mut Option<T> {
+        &mut self.0[at / BLOCK_PLACES].write()[at % BLOCK_PLACES]
+    }
+
+    fn places<'a>(&'a self) -> impl Iterator<Item = &'a Option<T>>
+    where
+        T: 'a,
+    {
+        self.0.iter().flat_map(|block| block.read().iter())
+    }
+
+    fn places_mut<'a>(&'a mut self) -> impl Iterator<Item = &'a mut Option<T>>
+    where
+        T: 'a,
+    {
+        self.0.iter_mut().flat_map(|block| block.write().iter_mut())
+    }
+
+    fn into_places(self) -> impl Iterator<Item = Option<T>> {
+        self.0.into_iter().flat_map(Part::into_inner)
     }
 }
 
@@ -986,6 +1125,23 @@ impl<K: FlatKey, V> SegmentedMap<K, V, InParts> {
     #[must_use]
     pub fn in_parts(limit: usize) -> Self {
         Self::of_limit(limit)
+    }
+
+    /// A second map of the same entries. None is copied: each of the two
+    /// maps copies a table when it first changes it, unless the other is
+    /// gone by then. To read an entry, or to look for one to change or to
+    /// remove that the map does not have, copies nothing; `retain`,
+    /// `iter_mut` and `values_mut` copy every table.
+    #[must_use]
+    pub fn share(&mut self) -> Self
+    where
+        V: Clone,
+    {
+        Self {
+            tables: self.tables.iter_mut().map(Part::share).collect(),
+            len: self.len,
+            bits: self.bits,
+        }
     }
 }
 
@@ -1030,10 +1186,16 @@ impl<K: FlatKey, V, L: Layout> SegmentedMap<K, V, L> {
         self.tables.get(at).map(L::Table::map)
     }
 
+    /// The table of `key`, to change its entry. None where the table is
+    /// shared and has no such entry: it is not copied for that.
     #[inline]
-    fn table_mut(&mut self, key: K) -> Option<&mut L::Table<K, V>> {
+    fn table_with(&mut self, key: K) -> Option<&mut L::Table<K, V>> {
         let at = Self::at(key, self.tables.len());
-        self.tables.get_mut(at)
+        let table = self.tables.get_mut(at)?;
+        if table.is_shared() && !table.map().contains_key(&key) {
+            return None;
+        }
+        Some(table)
     }
 
     fn tables(&self) -> impl Iterator<Item = &FlatMap<K, V>> {
@@ -1049,7 +1211,8 @@ impl<K: FlatKey, V, L: Layout> SegmentedMap<K, V, L> {
                 .map(|_| L::Table::default())
                 .collect();
         }
-        if let Some(table) = self.table_mut(key) {
+        let at = Self::at(key, self.tables.len());
+        if let Some(table) = self.tables.get_mut(at) {
             let table = table.map_mut();
             table.resize(table.slots.len() * 2);
         }
@@ -1073,10 +1236,15 @@ impl<K: FlatKey, V, L: Layout> SegmentedMap<K, V, L> {
         self.tables().map(FlatMap::slots).sum()
     }
 
-    /// Removes every entry. The tables keep their places.
+    /// Removes every entry. The tables keep their places, except those
+    /// that are shared.
     pub fn clear(&mut self) {
         for table in &mut self.tables {
-            table.map_mut().clear();
+            if table.is_shared() {
+                *table = L::Table::default();
+            } else {
+                table.map_mut().clear();
+            }
         }
         self.len = 0;
     }
@@ -1103,7 +1271,7 @@ impl<K: FlatKey, V, L: Layout> SegmentedMap<K, V, L> {
     #[inline]
     #[must_use]
     pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
-        let table = self.table_mut(*key)?.map_mut();
+        let table = self.table_with(*key)?.map_mut();
         table.find_mut(key.flat_hash(), *key)
     }
 
@@ -1147,7 +1315,7 @@ impl<K: FlatKey, V, L: Layout> SegmentedMap<K, V, L> {
 
     #[inline]
     pub fn remove(&mut self, key: &K) -> Option<V> {
-        let table = self.table_mut(*key)?;
+        let table = self.table_with(*key)?;
         let removed = table.map_mut().take(key.flat_hash(), *key)?;
         table.count_removed(1);
         self.len -= 1;
@@ -1538,14 +1706,15 @@ const SEQ_RING_MAX: usize = 16_384;
 /// [`Self::get_or_insert_default`] never does, so keys it inserts beyond
 /// the ring's occupancy live in the overflow map.
 pub struct SeqMap<K: SeqKey, V, L: Layout = Whole> {
-    ring: Vec<Option<(K, V)>>,
+    ring: L::Ring<(K, V)>,
     ring_len: usize,
     overflow: SegmentedMap<K, V, L>,
 }
 
 // Not derived: the derivation asks nothing of the tables of the layout.
-impl<K: SeqKey, V: Clone, L: Layout> Clone for SeqMap<K, V, L>
+impl<K: SeqKey, V, L: Layout> Clone for SeqMap<K, V, L>
 where
+    L::Ring<(K, V)>: Clone,
     SegmentedMap<K, V, L>: Clone,
 {
     fn clone(&self) -> Self {
@@ -1557,8 +1726,9 @@ where
     }
 }
 
-impl<K: SeqKey + fmt::Debug, V: fmt::Debug, L: Layout> fmt::Debug for SeqMap<K, V, L>
+impl<K: SeqKey, V, L: Layout> fmt::Debug for SeqMap<K, V, L>
 where
+    L::Ring<(K, V)>: fmt::Debug,
     SegmentedMap<K, V, L>: fmt::Debug,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1597,13 +1767,27 @@ impl<K: SeqKey, V> SeqMap<K, V, InParts> {
     pub fn in_parts(limit: usize) -> Self {
         Self::over(SegmentedMap::in_parts(limit))
     }
+
+    /// A second map of the same entries (`SegmentedMap::share`), the blocks
+    /// of the ring shared as the tables are.
+    #[must_use]
+    pub fn share(&mut self) -> Self
+    where
+        V: Clone,
+    {
+        Self {
+            ring: Blocks(self.ring.0.iter_mut().map(Part::share).collect()),
+            ring_len: self.ring_len,
+            overflow: self.overflow.share(),
+        }
+    }
 }
 
 impl<K: SeqKey, V, L: Layout> SeqMap<K, V, L> {
     /// An empty map before an empty `overflow`.
     fn over(overflow: SegmentedMap<K, V, L>) -> Self {
         Self {
-            ring: Vec::new(),
+            ring: Ring::with_places(0),
             ring_len: 0,
             overflow,
         }
@@ -1626,7 +1810,7 @@ impl<K: SeqKey, V, L: Layout> SeqMap<K, V, L> {
 
     pub fn clear(&mut self) {
         if self.ring_len != 0 {
-            for slot in &mut self.ring {
+            for slot in self.ring.places_mut() {
                 *slot = None;
             }
             self.ring_len = 0;
@@ -1641,42 +1825,30 @@ impl<K: SeqKey, V, L: Layout> SeqMap<K, V, L> {
             .clamp(SEQ_RING_MIN, SEQ_RING_MAX)
             .next_power_of_two();
         let mask = cap - 1;
-        let mut new_ring: Vec<Option<(K, V)>> = Vec::with_capacity(cap);
-        new_ring.resize_with(cap, || None);
+        let ring = core::mem::replace(&mut self.ring, Ring::with_places(cap));
         let emptied = self.overflow.emptied();
         let overflow = core::mem::replace(&mut self.overflow, emptied);
-        let mut new_ring_len = 0usize;
-        for (k, v) in self.ring.drain(..).flatten() {
-            let idx = (k.seq_u64() as usize) & mask;
-            if new_ring[idx].is_none() {
-                new_ring[idx] = Some((k, v));
-                new_ring_len += 1;
+        self.ring_len = 0;
+        for (k, v) in (ring.into_places().flatten()).chain(overflow.into_entries()) {
+            let place = self.ring.place_mut((k.seq_u64() as usize) & mask);
+            if place.is_none() {
+                *place = Some((k, v));
+                self.ring_len += 1;
             } else {
                 self.overflow.insert(k, v);
             }
         }
-        for (k, v) in overflow.into_entries() {
-            let idx = (k.seq_u64() as usize) & mask;
-            if new_ring[idx].is_none() {
-                new_ring[idx] = Some((k, v));
-                new_ring_len += 1;
-            } else {
-                self.overflow.insert(k, v);
-            }
-        }
-        self.ring = new_ring;
-        self.ring_len = new_ring_len;
     }
 
     #[inline]
     #[must_use]
     pub fn contains_key(&self, key: &K) -> bool {
-        let cap = self.ring.len();
+        let cap = self.ring.size();
         if cap == 0 {
             return false;
         }
         let idx = (key.seq_u64() as usize) & (cap - 1);
-        if let Some((k, _)) = &self.ring[idx]
+        if let Some((k, _)) = self.ring.place(idx)
             && *k == *key
         {
             return true;
@@ -1687,12 +1859,12 @@ impl<K: SeqKey, V, L: Layout> SeqMap<K, V, L> {
     #[inline]
     #[must_use]
     pub fn get(&self, key: &K) -> Option<&V> {
-        let cap = self.ring.len();
+        let cap = self.ring.size();
         if cap == 0 {
             return None;
         }
         let idx = (key.seq_u64() as usize) & (cap - 1);
-        if let Some((k, v)) = &self.ring[idx]
+        if let Some((k, v)) = self.ring.place(idx)
             && *k == *key
         {
             return Some(v);
@@ -1707,13 +1879,13 @@ impl<K: SeqKey, V, L: Layout> SeqMap<K, V, L> {
     #[inline]
     #[must_use]
     pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
-        let cap = self.ring.len();
+        let cap = self.ring.size();
         if cap == 0 {
             return None;
         }
         let idx = (key.seq_u64() as usize) & (cap - 1);
-        if matches!(&self.ring[idx], Some((k, _)) if *k == *key) {
-            return self.ring[idx].as_mut().map(|(_, v)| v);
+        if matches!(self.ring.place(idx), Some((k, _)) if *k == *key) {
+            return self.ring.place_mut(idx).as_mut().map(|(_, v)| v);
         }
         if self.overflow.is_empty() {
             None
@@ -1724,25 +1896,26 @@ impl<K: SeqKey, V, L: Layout> SeqMap<K, V, L> {
 
     #[inline]
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
-        if self.ring.is_empty() {
+        if self.ring.size() == 0 {
             self.grow_ring(SEQ_RING_MIN);
         }
-        let cap = self.ring.len();
+        let cap = self.ring.size();
         let idx = (key.seq_u64() as usize) & (cap - 1);
-        match &mut self.ring[idx] {
-            None => {
-                if !self.overflow.is_empty() {
-                    let prev = self.overflow_remove(&key);
-                    self.ring[idx] = Some((key, value));
-                    self.ring_len += 1;
-                    return prev;
-                }
-                self.ring[idx] = Some((key, value));
+        // Read first: a place that another key holds does not change.
+        if matches!(self.ring.place(idx), Some((k, _)) if *k != key) {
+            return self.insert_collision(key, value);
+        }
+        match self.ring.place_mut(idx) {
+            Some((_, v)) => Some(core::mem::replace(v, value)),
+            place => {
+                *place = Some((key, value));
                 self.ring_len += 1;
-                None
+                if self.overflow.is_empty() {
+                    None
+                } else {
+                    self.overflow_remove(&key)
+                }
             }
-            Some((k, v)) if *k == key => Some(core::mem::replace(v, value)),
-            Some(_) => self.insert_collision(key, value),
         }
     }
 
@@ -1752,7 +1925,7 @@ impl<K: SeqKey, V, L: Layout> SeqMap<K, V, L> {
         if let Some(prev) = self.overflow.insert(key, value) {
             return Some(prev);
         }
-        let cap = self.ring.len();
+        let cap = self.ring.size();
         if cap < SEQ_RING_MAX
             && (self.ring_len + self.overflow.len() >= cap / 2 || self.overflow.len() >= 4)
         {
@@ -1771,21 +1944,21 @@ impl<K: SeqKey, V, L: Layout> SeqMap<K, V, L> {
     where
         V: Default,
     {
-        if self.ring.is_empty() {
+        if self.ring.size() == 0 {
             self.grow_ring(SEQ_RING_MIN);
         }
-        let cap = self.ring.len();
+        let cap = self.ring.size();
         let idx = (key.seq_u64() as usize) & (cap - 1);
-        if matches!(&self.ring[idx], Some((k, _)) if *k == key) {
-            return match &mut self.ring[idx] {
+        if matches!(self.ring.place(idx), Some((k, _)) if *k == key) {
+            return match self.ring.place_mut(idx) {
                 Some((_, v)) => v,
                 None => unreachable_slot(),
             };
         }
-        if self.ring[idx].is_none() && self.overflow.is_empty() {
-            self.ring[idx] = Some((key, V::default()));
+        if self.ring.place(idx).is_none() && self.overflow.is_empty() {
+            *self.ring.place_mut(idx) = Some((key, V::default()));
             self.ring_len += 1;
-            return match &mut self.ring[idx] {
+            return match self.ring.place_mut(idx) {
                 Some((_, v)) => v,
                 None => unreachable_slot(),
             };
@@ -1799,13 +1972,13 @@ impl<K: SeqKey, V, L: Layout> SeqMap<K, V, L> {
     where
         V: Default,
     {
-        let cap = self.ring.len();
+        let cap = self.ring.size();
         let idx = (key.seq_u64() as usize) & (cap - 1);
-        if self.ring[idx].is_none() {
+        if self.ring.place(idx).is_none() {
             let val = self.overflow.remove(&key).unwrap_or_default();
-            self.ring[idx] = Some((key, val));
+            *self.ring.place_mut(idx) = Some((key, val));
             self.ring_len += 1;
-            return match &mut self.ring[idx] {
+            return match self.ring.place_mut(idx) {
                 Some((_, v)) => v,
                 None => unreachable_slot(),
             };
@@ -1815,14 +1988,14 @@ impl<K: SeqKey, V, L: Layout> SeqMap<K, V, L> {
 
     #[inline]
     pub fn remove(&mut self, key: &K) -> Option<V> {
-        let cap = self.ring.len();
+        let cap = self.ring.size();
         if cap == 0 {
             return None;
         }
         let idx = (key.seq_u64() as usize) & (cap - 1);
-        if matches!(&self.ring[idx], Some((k, _)) if *k == *key) {
+        if matches!(self.ring.place(idx), Some((k, _)) if *k == *key) {
             self.ring_len -= 1;
-            return self.ring[idx].take().map(|(_, v)| v);
+            return self.ring.place_mut(idx).take().map(|(_, v)| v);
         }
         if self.overflow.is_empty() {
             None
@@ -1858,7 +2031,7 @@ impl<K: SeqKey, V, L: Layout> SeqMap<K, V, L> {
 
     pub fn retain(&mut self, mut f: impl FnMut(&K, &mut V) -> bool) {
         if self.ring_len != 0 {
-            for slot in &mut self.ring {
+            for slot in self.ring.places_mut() {
                 let drop_slot = match slot {
                     Some((k, v)) => !f(k, v),
                     None => false,
@@ -1876,21 +2049,21 @@ impl<K: SeqKey, V, L: Layout> SeqMap<K, V, L> {
 
     pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> + '_ {
         self.ring
-            .iter()
+            .places()
             .filter_map(|s| s.as_ref().map(|(k, v)| (k, v)))
             .chain(self.overflow.iter())
     }
 
     pub fn values(&self) -> impl Iterator<Item = &V> + '_ {
         self.ring
-            .iter()
+            .places()
             .filter_map(|s| s.as_ref().map(|(_, v)| v))
             .chain(self.overflow.values())
     }
 
     pub fn into_entries(self) -> impl Iterator<Item = (K, V)> {
         self.ring
-            .into_iter()
+            .into_places()
             .flatten()
             .chain(self.overflow.into_entries())
     }
@@ -1988,6 +2161,21 @@ where
     #[must_use]
     pub fn in_parts(limit: usize) -> Self {
         Self::with_hot(SeqMap::in_parts(limit))
+    }
+
+    /// A second map of the same entries (`SeqMap::share`).
+    #[must_use]
+    pub fn share(&mut self) -> Self
+    where
+        V: Clone,
+    {
+        let older = self.older.iter_mut();
+        Self {
+            hot_scope: self.hot_scope,
+            hot: self.hot.share(),
+            older: older.map(|(scope, map)| (*scope, map.share())).collect(),
+            older_len: self.older_len,
+        }
     }
 }
 
@@ -2388,7 +2576,7 @@ mod tests {
     }
 
     /// How many entries the insertion of `key` moves.
-    fn moved_by(map: &mut SegmentedMap<u64, u64>, key: u64) -> usize {
+    fn moved_by<L: Layout>(map: &mut SegmentedMap<u64, u64, L>, key: u64) -> usize {
         let places = map.table(key).map_or(0, FlatMap::slots);
         map.insert(key, key);
         let table = map.table(key).unwrap();
@@ -2399,9 +2587,30 @@ mod tests {
         }
     }
 
+    /// The most entries one insertion moves, and 1,000 successive ones, in a
+    /// map filled to its limit with numbers at a distance.
+    fn moved_to_fill<L: Layout>(
+        mut map: SegmentedMap<u64, u64, L>,
+        limit: usize,
+        distance: u64,
+    ) -> (usize, usize) {
+        let mut last = [0; 1_000];
+        let (mut longest, mut burst, mut longest_burst) = (0, 0, 0);
+        for i in 0..limit {
+            let moved = moved_by(&mut map, i as u64 * distance);
+            burst += moved;
+            burst -= core::mem::replace(&mut last[i % 1_000], moved);
+            longest = longest.max(moved);
+            longest_burst = longest_burst.max(burst);
+        }
+        assert_eq!(map.len(), limit);
+        (longest, longest_burst)
+    }
+
     /// Up to a million entries, no insertion moves more than 19/32 of 4,096
     /// of them, nor any 1,000 successive ones more than 24,576. In a map of
-    /// one table, one insertion moves 17/32 of 8,192.
+    /// one table, one insertion moves 17/32 of 8,192. In small parts, one
+    /// moves 19/32 of 512 at most, and 1,000 successive ones 12,288.
     #[test]
     fn no_insertion_moves_a_large_map() {
         for (limit, distance) in [
@@ -2412,32 +2621,23 @@ mod tests {
             (1_000_000, 1),
             (1_000_000, 256),
         ] {
-            let mut map = SegmentedMap::with_limit(limit);
-            let mut last = [0; 1_000];
-            let (mut longest, mut burst, mut longest_burst) = (0, 0, 0);
-            for i in 0..limit {
-                let moved = moved_by(&mut map, i as u64 * distance);
-                burst += moved;
-                burst -= core::mem::replace(&mut last[i % 1_000], moved);
-                longest = longest.max(moved);
-                longest_burst = longest_burst.max(burst);
-            }
-            assert_eq!(map.len(), limit);
-            let most = if map.tables.len() == 1 {
+            let (longest, burst) = moved_to_fill(SegmentedMap::with_limit(limit), limit, distance);
+            let most = if limit == 8_192 {
                 8_192 * 17 / 32
             } else {
                 4_096 * 19 / 32
             };
             assert!(longest <= most, "{limit}, {distance}: {longest}");
-            assert!(
-                longest_burst <= 24_576,
-                "{limit}, {distance}: {longest_burst}"
-            );
+            assert!(burst <= 24_576, "{limit}, {distance}: {burst}");
+            let (longest, burst) = moved_to_fill(SegmentedMap::in_parts(limit), limit, distance);
+            assert!(longest <= 512 * 19 / 32, "{limit}, {distance}: {longest}");
+            assert!(burst <= 12_288, "{limit}, {distance}: {burst}");
         }
     }
 
     /// A map that holds as many entries as it was made for has the places of
-    /// a single table, whether its keys are a counter's or at a distance.
+    /// a single table, whether its keys are a counter's or at a distance; in
+    /// small parts, at most a third more.
     #[test]
     fn a_map_filled_to_its_limit_has_the_places_of_one_table() {
         for limit in [16_384, 65_536, 100_000, 262_144, 1_000_000] {
@@ -2447,27 +2647,41 @@ mod tests {
             }
             for distance in [1, 368, 11_554] {
                 let mut map = SegmentedMap::with_limit(limit);
+                let mut parts = SegmentedMap::in_parts(limit);
                 for i in 0..limit as u64 {
                     map.insert(i * distance, ());
+                    parts.insert(i * distance, ());
                 }
-                assert_eq!(map.len(), limit);
+                assert_eq!((map.len(), parts.len()), (limit, limit));
                 assert_eq!(map.slots(), one.slots(), "{limit}, {distance}");
+                assert!(
+                    parts.slots() * 3 <= one.slots() * 4,
+                    "{limit}, {distance}: {}",
+                    parts.slots()
+                );
             }
         }
     }
 
     /// Keys at a fixed distance fill the tables evenly: here distances whose
     /// keys the high bits of the hash alone gather in a few tables, up to 14
-    /// times the mean in one.
+    /// times the mean in one. In small parts, no table has more than a whole
+    /// block has.
     #[test]
     fn keys_at_a_distance_fill_the_tables_evenly() {
         for distance in [1, 368, 5_777, 10_959, 11_554] {
             let mut map = SegmentedMap::with_limit(1_000_000);
+            let mut parts = SegmentedMap::in_parts(1_000_000);
             for i in 1..=30_000u64 {
                 map.insert(i * distance, ());
+                parts.insert(i * distance, ());
             }
-            let fullest = map.tables.iter().map(FlatMap::len).max().unwrap();
-            assert!(fullest * 256 < 2 * 30_000, "{distance}: {fullest}");
+            assert!(
+                fullest(&map) * 256 < 2 * 30_000,
+                "{distance}: {}",
+                fullest(&map)
+            );
+            assert!(fullest(&parts) <= 64, "{distance}: {}", fullest(&parts));
         }
     }
 
@@ -2499,8 +2713,8 @@ mod tests {
             evenly(&format!("one in {distance}"), 288, &|n| one(n * distance));
         }
         evenly("64 in 33,344", 576, &|n| one(n / 64 * 33_344 + n % 64));
-        for targets in [2, 5, 50, 200] {
-            evenly(&format!("to {targets}"), 576, &|n| {
+        for targets in [2, 5, 50, 200, 10_000] {
+            evenly(&format!("to {targets}"), 640, &|n| {
                 (PublicationSeq::new(n / targets), (n % targets) as u32)
             });
         }
@@ -2582,6 +2796,161 @@ mod tests {
             }
             assert!(map.is_empty());
         }
+    }
+
+    std::thread_local! {
+        /// The copies this test made of its entries.
+        static COPIES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
+    #[derive(Debug, Default, PartialEq)]
+    struct Counted(u64);
+
+    impl Clone for Counted {
+        fn clone(&self) -> Self {
+            COPIES.set(COPIES.get() + 1);
+            Self(self.0)
+        }
+    }
+
+    /// Two maps that share their entries copy what they change, once, table
+    /// by table: nothing when they are read or do not have the entry, and
+    /// nothing any more once the other is gone.
+    #[test]
+    fn a_share_copies_only_the_parts_that_change() {
+        const ENTRIES: u64 = 200_000;
+        const PASSING: u64 = 6_400;
+        let mut map: ScopedSeqMap<OperationId, Counted, InParts> =
+            ScopedSeqMap::in_parts(1_000_000);
+        for n in 0..ENTRIES {
+            map.insert(operation(1, 0, n), Counted(n));
+        }
+        // At most so many entries for a table or a part of the ring.
+        let part = fullest(&map.hot.overflow).max(64);
+        COPIES.set(0);
+
+        let view = map.share();
+        assert_eq!((view.len(), COPIES.get()), (map.len(), 0));
+        for n in (0..ENTRIES).step_by(7) {
+            assert_eq!(map.get(&operation(1, 0, n)), Some(&Counted(n)));
+        }
+        for absent in [operation(1, 0, ENTRIES), operation(2, 0, 1)] {
+            assert_eq!(map.remove(&absent), None);
+            assert_eq!(map.get_mut(&absent), None);
+        }
+        assert_eq!(map.iter().count(), map.len());
+        assert_eq!(COPIES.get(), 0);
+
+        // The latest numbers share their tables, whether the ring has room
+        // for them or not.
+        for n in ENTRIES..ENTRIES + PASSING {
+            map.insert(operation(1, 0, n), Counted(n));
+            assert_eq!(map.remove(&operation(1, 0, n)), Some(Counted(n)));
+        }
+        let copies = COPIES.replace(0);
+        let blocks = (PASSING / 64 + 1) as usize;
+        assert!(copies <= blocks * 2 * part, "{copies} copies");
+
+        // An old entry changes its own part only, and once.
+        map.get_mut(&operation(1, 0, 77)).unwrap().0 = 1;
+        assert!((1..=part).contains(&COPIES.replace(0)));
+        map.remove(&operation(1, 0, 78));
+        assert_eq!(COPIES.get(), 0);
+        assert_eq!(view.get(&operation(1, 0, 77)), Some(&Counted(77)));
+        assert_eq!(view.get(&operation(1, 0, 78)), Some(&Counted(78)));
+
+        drop(view);
+        for n in 0..ENTRIES {
+            assert_eq!(map.remove(&operation(1, 0, n)).is_some(), n != 78);
+        }
+        assert_eq!((map.len(), COPIES.get()), (0, 0));
+    }
+
+    /// A shared map and each map it shared its entries with hold what an
+    /// ordered one does, the first now, the others when they were shared:
+    /// across runs and owners, in the ring and in the tables, whichever of
+    /// them changes and whichever is dropped first.
+    #[test]
+    fn shared_maps_match_btree_whatever_changes_after() {
+        type Map = ScopedSeqMap<OperationId, u64, InParts>;
+        let equal = |map: &Map, oracle: &BTreeMap<OperationId, u64>| {
+            assert_eq!(map.len(), oracle.len());
+            assert_eq!(map.iter().count(), oracle.len());
+            assert!(
+                map.iter()
+                    .all(|(key, value)| oracle.get(&key) == Some(value))
+            );
+        };
+        let mut map = Map::in_parts(100_000);
+        let mut oracle = BTreeMap::new();
+        let mut views: Vec<(Map, BTreeMap<OperationId, u64>)> = Vec::new();
+        let mut rng: u64 = 0x5a4e_d0b1_7e57_ab1e;
+        let mut next = || {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            rng >> 20
+        };
+        for step in 0..120_000u64 {
+            let epoch = 1 + next() % (1 + step / 40_000);
+            // The latest numbers, and some from anywhere.
+            let sequence = match next() % 4 {
+                0 => next() % 60_000,
+                _ => step.saturating_sub(next() % 3_000),
+            };
+            let key = operation(epoch, next() % 2, sequence);
+            match next() % 8 {
+                0..=2 => assert_eq!(map.insert(key, step), oracle.insert(key, step)),
+                3 => {
+                    *map.get_or_insert_default(key) += step;
+                    *oracle.entry(key).or_default() += step;
+                }
+                4 => {
+                    assert_eq!(map.get_mut(&key), oracle.get_mut(&key));
+                    if let Some(value) = map.get_mut(&key) {
+                        *value += 1;
+                        *oracle.get_mut(&key).unwrap() += 1;
+                    }
+                }
+                5 | 6 => assert_eq!(map.remove(&key), oracle.remove(&key)),
+                _ => assert_eq!(map.get(&key), oracle.get(&key)),
+            }
+            match next() % 4_000 {
+                0..=3 => views.push((map.share(), oracle.clone())),
+                4 | 5 if !views.is_empty() => {
+                    let (view, then) = views.swap_remove(next() as usize % views.len());
+                    equal(&view, &then);
+                }
+                // The other map may change too.
+                6 | 7 if !views.is_empty() => {
+                    let at = next() as usize % views.len();
+                    let (view, then) = &mut views[at];
+                    view.retain(|key, value| (key.sequence().get() + *value) % 3 != 0);
+                    then.retain(|key, value| (key.sequence().get() + *value) % 3 != 0);
+                }
+                8 => {
+                    map.retain(|key, _| key.sequence().get() % 5 != 0);
+                    oracle.retain(|key, _| key.sequence().get() % 5 != 0);
+                }
+                9 if step % 3 == 0 => {
+                    map.clear();
+                    oracle.clear();
+                }
+                _ => {}
+            }
+        }
+        assert!(!views.is_empty());
+        equal(&map, &oracle);
+        for (view, then) in &views {
+            equal(view, then);
+        }
+        let mut entries: Vec<_> = map.share().into_entries().collect();
+        entries.sort_unstable();
+        assert_eq!(
+            entries,
+            oracle.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>()
+        );
+        equal(&map, &oracle);
     }
 
     /// Where the values of `map` are, by key.
