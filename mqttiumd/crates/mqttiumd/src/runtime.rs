@@ -416,8 +416,9 @@ thread_local! {
     /// The places the end of this thread's passes walked to find the
     /// connections whose deadlines it arms (`Runtime::settle_peer_deadlines`).
     pub(crate) static SETTLE_WALKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// The rows of the coordinator's tables this thread visited for the
-    /// connections and the sessions that end (`note_end_visited`).
+    /// The rows of the tables this thread visited for the connections, the
+    /// sessions and the deadlines that end, and for the stop
+    /// (`note_end_visited`).
     pub(crate) static END_VISITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Whether the coordinator of this thread skips a message-expiry sweep
     /// its store reports empty, as the product does: set only by the tests
@@ -431,10 +432,11 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
-/// `rows` of a table are visited because a connection or a session ends:
-/// tests count them, the product does nothing.
+/// `rows` of a table are visited because a connection, a session or a
+/// deadline ends, or because the broker stops: tests count them, the
+/// product does nothing.
 #[inline(always)]
-fn note_end_visited(rows: usize) {
+pub(crate) fn note_end_visited(rows: usize) {
     #[cfg(test)]
     END_VISITED.with(|visited| visited.set(visited.get() + rows as u64));
     #[cfg(not(test))]
@@ -6801,6 +6803,7 @@ impl Runtime<'_> {
     /// published): the close waits for the transport to finish rather than
     /// fail a frame the peer may have received.
     fn frames_of(&self, generation: ConnectionGeneration) -> bool {
+        note_end_visited(self.frames.len());
         self.frames
             .values()
             .any(|frame| frame.connection.generation == generation)
@@ -6969,6 +6972,7 @@ impl Runtime<'_> {
             // Accepted writes may have completed or failed before their local
             // receipt was collected. Closure ends each exact attempt, never
             // granting a volatile retry or abandoning its bounded owner row.
+            note_end_visited(self.frames.len());
             let pending: Vec<_> = self
                 .frames
                 .iter()
@@ -7080,6 +7084,7 @@ impl Runtime<'_> {
             let settled = !status.lifecycle_pending
                 && status.retired_flights == 0
                 && self.sessions.values().all(|session| {
+                    note_end_visited(1);
                     session.expiry == SessionExpiry::Never
                         || (matches!(session.expiry, SessionExpiry::After(_))
                             && session.detached.is_some())
@@ -14251,6 +14256,7 @@ impl Runtime<'_> {
         // Accepted frames whose socket closed still receive terminal failure; commits are separate.
         if self.stale_frames_dirty {
             self.stale_frames_dirty = false;
+            note_end_visited(self.frames.len());
             let stale: Vec<_> = self
                 .frames
                 .iter()

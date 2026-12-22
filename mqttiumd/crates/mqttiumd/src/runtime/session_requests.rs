@@ -112,6 +112,7 @@ impl SessionRequests {
     /// Identifier whose earliest request went and which has others left
     /// finds its next one (contenders only).
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&PendingSession) -> bool) {
+        super::note_end_visited(self.by_sequence.len());
         let mut moved: Vec<SharedBytes> = Vec::new();
         let earliest = &mut self.earliest;
         self.by_sequence.retain(|sequence, request| {

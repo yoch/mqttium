@@ -3132,6 +3132,7 @@ impl DeliveryShardWorker {
                 }
                 // A retired session no longer waits for a read credit.
                 self.page_waiters.remove(&session);
+                crate::runtime::note_end_visited(self.outgoing_bindings.len());
                 self.outgoing_bindings
                     .retain(|(conn, _), _| conn.session != session);
                 self.owner
@@ -3268,6 +3269,7 @@ impl DeliveryShardWorker {
     }
 
     fn cleanup_generation_state(&mut self, generation: ConnectionGeneration) {
+        crate::runtime::note_end_visited(self.outgoing_bindings.len() + self.frames.len());
         self.outgoing_bindings
             .retain(|(conn, _), _| conn.generation != generation);
         let stale: Vec<EffectId> = self
@@ -5277,5 +5279,7 @@ mod fence_tests;
 pub(crate) mod loom_tests;
 #[cfg(test)]
 mod notice_tests;
+#[cfg(test)]
+mod size_tests;
 #[cfg(test)]
 mod stepped_tests;

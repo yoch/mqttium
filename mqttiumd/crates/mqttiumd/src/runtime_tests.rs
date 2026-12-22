@@ -12398,6 +12398,8 @@ mod scalar_waits;
 mod scalar_will_barrier;
 #[path = "runtime_tests/scalar_will_discovery.rs"]
 mod scalar_will_discovery;
+#[path = "runtime_tests/scan_size.rs"]
+mod scan_size;
 #[path = "runtime_tests/session_bounds.rs"]
 mod session_bounds;
 #[path = "runtime_tests/session_deadlines.rs"]

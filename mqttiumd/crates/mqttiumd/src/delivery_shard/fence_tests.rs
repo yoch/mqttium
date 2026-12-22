@@ -13,13 +13,13 @@ use std::time::Instant;
 
 /// A delivery shard worker built by hand, driven by the test: nothing runs
 /// its loop. The ends of its lanes are kept so that none reads as closed.
-struct Harness {
-    incarnation: StoreIncarnation,
-    epoch: RunEpoch,
-    worker: DeliveryShardWorker,
-    commands: Signalled<CoordToShard>,
-    events: std::path::PathBuf,
-    _lanes: (
+pub(super) struct Harness {
+    pub(super) incarnation: StoreIncarnation,
+    pub(super) epoch: RunEpoch,
+    pub(super) worker: DeliveryShardWorker,
+    pub(super) commands: Signalled<CoordToShard>,
+    pub(super) events: std::path::PathBuf,
+    pub(super) _lanes: (
         crate::wake::LaneReceiver<Request>,
         crate::wake::LaneSender<Response>,
         crate::wake::LaneReceiver<ControlRequest>,
@@ -27,7 +27,7 @@ struct Harness {
     ),
 }
 
-fn harness(name: &str) -> Harness {
+pub(super) fn harness(name: &str) -> Harness {
     harness_with(name, PayloadBytes::new(4096))
 }
 

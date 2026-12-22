@@ -35,6 +35,7 @@ impl Timers {
     #[cold]
     #[inline(never)]
     fn rescan(&self) -> Option<Instant> {
+        super::note_end_visited(self.map.len());
         let earliest = self.map.values().min().copied();
         self.earliest.set(Some(earliest));
         earliest
@@ -84,6 +85,7 @@ impl Timers {
     }
 
     pub(crate) fn retain(&mut self, keep: impl FnMut(&DeadlineToken, &mut Instant) -> bool) {
+        super::note_end_visited(self.map.len());
         self.forget();
         self.map.retain(keep);
     }
@@ -180,5 +182,35 @@ mod tests {
             // A second read, from the kept instant.
             check(&timers, step);
         }
+    }
+
+    /// Deadlines armed one after the other, each ended before the next one
+    /// while earlier ones stay: no turn visits those that stay.
+    #[test]
+    fn a_deadline_that_ends_visits_no_other() {
+        const STAYING: u64 = 500;
+        const ENDED: u64 = 1_000;
+        let base = Instant::now();
+        let at = |ms: u64| base + Duration::from_millis(ms);
+        let mut timers = Timers::default();
+        for n in 0..STAYING {
+            timers.insert(DeadlineToken::new(n), at(n));
+        }
+        let visits = || super::super::END_VISITED.with(Cell::get);
+        let before = visits();
+        for n in STAYING..STAYING + ENDED {
+            timers.insert(DeadlineToken::new(n), at(n));
+            // The deadline ended: the turn that ended it drops the timers
+            // nothing waits for, then reads the earliest.
+            timers.retain(|token, _| token.get() < STAYING);
+            assert_eq!(timers.earliest(), Some(at(0)));
+        }
+        let each = (visits() - before) / ENDED;
+        println!("timers visited by one ended deadline among {STAYING}: {each}");
+        assert!(
+            each <= 2,
+            "one ended deadline visited {each} timers among {STAYING} others"
+        );
+        assert_eq!(timers.len(), usize::try_from(STAYING).unwrap());
     }
 }
