@@ -5,13 +5,6 @@ the root covers the Python client and does not apply to this subtree, with
 one exception: maintained content is English. `docs/spec/fr/` is the only
 French content; it is an immutable archive.
 
-**Current work starts at `docs/missions/L12-herdr-handoff.md`** (hand-off
-after Lot 11 and report `0050`, branch `perf/lot11-production-grade-and-cpu`,
-for the three-agent Herdr workflow); see `docs/missions/L11-optimisation.md`
-for the prior Lot 10 baseline and reserve definitions (R1 to R10).
-The missions of lots 13 to 15 and the proposed order of lots 13 to 18
-are indexed at the end of `docs/missions/README.md`.
-
 ## Checks
 
 Run from `mqttiumd/`. All four must pass before a change is proposed.
@@ -107,7 +100,7 @@ names every parameter of the run, its store included, and
 plays with the lab binary of the checkout it is run in and gives a
 provisional result; only a rebuilt run can qualify.
 
-Build directories are per agent: run the suites with `env -u
+Two builds never share a target directory: run the suites with `env -u
 CARGO_TARGET_DIR -u CARGO_ENCODED_RUSTFLAGS` or an explicit
 `--target-dir`, and campaigns in directories of their own. The binary
 check unpacks and builds in a directory of its own; `run --rebuild` uses
@@ -142,8 +135,8 @@ python3 proofs/credits/selftest.py       # the scripts refuse what they claim to
 
 `run.sh` fails when `crates/mqttiumd-core/src/credits.rs`,
 `crates/mqttiumd-contract/src/capacity.rs` or `ids.rs`, or a file of the
-proof, differs from `proofs/credits/BODY.sha256`. After such a change the
-owner of the proof reviews it, runs `run.sh --record` and says so.
+proof, differs from `proofs/credits/BODY.sha256`. After such a change, read
+the proof again, then run `run.sh --record`.
 
 The requirement register and the example corpus are derived files. After
 changing a decision record, a chapter digest, scenario P1-02 or the fixture,
@@ -224,27 +217,13 @@ scenario first. The distributed executable is built with
 `cargo build -p mqttiumd --profile dist --locked`; `[profile.release]` is
 the profile the run manifests record and stays unchanged.
 
-## Roles and file ownership
-
-One lot per branch. A lot touches only its own paths. The lots of the
-first wave, the paths each owns and the way contract changes are
-coordinated are in `docs/missions/README.md`; read your lot's mission
-before you start.
-
-| Role | Owns | May not change alone |
-| - | - | - |
-| Contracts and oracle | `contracts/`, `tests/oracle/`, `tests/scenarios/` | Core behaviour to match an expectation |
-| Core | `crates/mqttiumd-core/` | `contracts/`, `tests/oracle/`, assertions |
-| Store | `crates/mqttiumd-store-api/` (the interface every store realises), `crates/mqttiumd-store-sqlite/`, the deterministic store in `crates/mqttiumd-lab/` | Admission guarantees |
-| Bench and adversarial | `crates/mqttiumd-lab/`, mutations, injectors | An assertion, to turn a run green |
+## Contract changes
 
 A change of public type, durable encoding, injection point or schema is a
 contract change: it needs a decision record in `docs/decisions/` and updated
-examples. It changes the contract digest that `validate` prints; say so in
-the report. Lots that run in parallel start from the same revision, and a
-contract change made by one of them is merged before the others rebase on
-it: two lots never change the same contract file independently. A behaviour change never ships together with the weakening of the
-test that covers it.
+examples. It changes the contract digest that `validate` prints. A
+behaviour change never ships together with the weakening of the test that
+covers it.
 
 ## Evidence
 

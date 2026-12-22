@@ -77,7 +77,6 @@ interleaving: those remain for the reader.
 | `disabled_actions` | `repaired` | `{action: reason}`: actions that never fire in this configuration |
 | `mutant_actions` | sidecar | `{action: reason}`: actions only a mutation enables |
 | `witnesses` | sidecar | `{property: [reach configurations]}` for every property with `~>` that a configuration must satisfy |
-| `lint_exceptions` | sidecar | `[{rule, subject, reason}]`: suppresses exactly one static finding |
 
 `released` and `guard` name `replayed_by` or `verified_by`; a `guard` may
 instead name `neighbour`; a `comparison` names one of them or `non_product`. `REPLAY-TEST-PENDING` in the sidecar or
@@ -105,28 +104,7 @@ operator (a disjunct of `Next` quantified over a variable) is written
 4. **Reach.** Each passing property with `~>` lists in `witnesses` at least
    as many `reach` configurations as its definition has `~>`. The pairing
    of a witness with a clause's antecedent is declared, not derived.
-5. **Static checks** (`tla_lint.py`, text heuristics on the module with
-   comments blanked):
-   - `case-guards`: a CASE of two arms or more must have guards `d =
-     literal` on one discriminant with distinct literals (`OTHER` allowed);
-     otherwise use nested IF. It cannot see that guards of another shape are
-     exclusive, read past a nested CASE, or follow a CASE laid out with its
-     `[]` arms no deeper than its own line.
-   - `mutant-only-state`: a mutant region is the branch of an IF, or the arm
-     of a CASE, whose condition only tests `Mutation`, and the conjunction
-     list holding `/\ Mutation = ...`. A variable whose every primed write,
-     or a string value whose every occurrence in the operators reachable
-     from `Init` and `Next`, lies in a mutant region is refused when an
-     invariant reads it; so is an invariant that reads `Mutation`. Type
-     membership (`v \in ...`, literals listed in a set after `\in`) is not a
-     read. It cannot follow a value built by an operator called from a
-     mutant region, nor a region whose condition mixes `Mutation` with other
-     tests.
-   A false positive is suppressed only by a `lint_exceptions` entry naming
-   the rule, the subject the finding names (the operator, the variable, the
-   quoted value or `Mutation`) and the reason; an entry that matches no
-   finding is refused.
-6. **Deadlock.** No `repaired` configuration sets `CHECK_DEADLOCK FALSE`.
+5. **Deadlock.** No `repaired` configuration sets `CHECK_DEADLOCK FALSE`.
 
 ## Time budgets
 
