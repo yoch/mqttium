@@ -2154,10 +2154,10 @@ struct Runtime<'a> {
     /// The sessions whose read of stored work the core selected while no
     /// page permit was free, each once, oldest first: one is offered its
     /// work again for each permit returned (`Runtime::wake_page_waiters`).
-    page_waiters: VecDeque<SessionId>,
-    page_waiting: FlatSet<SessionId>,
-    pending_work: VecDeque<SessionId>,
-    pending_work_set: BTreeSet<SessionId>,
+    page_waiters: Turns,
+    /// The sessions whose work turn found no place in the ordinary lane,
+    /// oldest first.
+    pending_work: Turns,
     queued_work_sessions: FlatSet<SessionId>,
     cached_bindings: FlatMap<SessionId, ConnectionGeneration>,
     bindings_dirty: bool,
@@ -7594,10 +7594,8 @@ impl Runtime<'_> {
         if let Some(shards) = self.shards.as_mut() {
             shards.retire_session(retired);
         }
-        if self.pending_work_set.remove(&retired) {
-            note_end_visited(self.pending_work.len());
-            self.pending_work.retain(|s| *s != retired);
-        }
+        self.pending_work.remove(&retired);
+        self.page_waiters.remove(&retired);
         #[cfg(test)]
         assert!(
             self.outgoing_bindings
@@ -7610,10 +7608,6 @@ impl Runtime<'_> {
             |input| !matches!(input, Input::WorkAvailable { session } if *session == retired),
         );
         self.queued_work_sessions.remove(&retired);
-        if self.page_waiting.remove(&retired) {
-            note_end_visited(self.page_waiters.len());
-            self.page_waiters.retain(|s| *s != retired);
-        }
         note_end_visited(self.deferred_inputs.len());
         self.retain_deferred(
             |input| !matches!(input, Input::WorkAvailable { session } if *session == retired),
@@ -8090,7 +8084,6 @@ impl Runtime<'_> {
                             inputs: &mut self.inputs,
                             queued_work_sessions: &mut self.queued_work_sessions,
                             pending_work: &mut self.pending_work,
-                            pending_work_set: &mut self.pending_work_set,
                             terminal_inputs: &mut self.terminal_inputs,
                             terminal_effects: &mut self.terminal_effects,
                             ordinary_reserved: self.deferred_inputs.len()
@@ -10181,7 +10174,6 @@ impl Runtime<'_> {
             inputs: &mut self.inputs,
             queued_work_sessions: &mut self.queued_work_sessions,
             pending_work: &mut self.pending_work,
-            pending_work_set: &mut self.pending_work_set,
             terminal_inputs: &mut self.terminal_inputs,
             terminal_effects: &mut self.terminal_effects,
             ordinary_reserved: self.deferred_inputs.len()
@@ -10922,7 +10914,7 @@ impl Runtime<'_> {
             let held_page = false;
             let woken = held_page
                 || self.pending_work.contains(&session)
-                || self.page_waiting.contains(&session)
+                || self.page_waiters.contains(&session)
                 || self.work_reads.values().any(|s| *s == session)
                 || self
                     .parked_pages
@@ -10956,9 +10948,7 @@ impl Runtime<'_> {
             if self.queued_work_sessions.insert(session) {
                 self.inputs.push_front(Input::WorkAvailable { session });
             }
-        } else if self.pending_work.len() < crate::writer::SESSIONS
-            && self.pending_work_set.insert(session)
-        {
+        } else if self.pending_work.len() < crate::writer::SESSIONS {
             self.pending_work.push_back(session);
         }
     }
@@ -10974,9 +10964,7 @@ impl Runtime<'_> {
             if self.queued_work_sessions.insert(session) {
                 self.inputs.push_back(Input::WorkAvailable { session });
             }
-        } else if self.pending_work.len() < crate::writer::SESSIONS
-            && self.pending_work_set.insert(session)
-        {
+        } else if self.pending_work.len() < crate::writer::SESSIONS {
             self.pending_work.push_back(session);
         }
     }
@@ -10998,9 +10986,7 @@ impl Runtime<'_> {
     /// Its other work is not held back: a step that names it offers its
     /// work again, and the core plans what needs no read.
     fn await_page_permit(&mut self, session: SessionId) {
-        if self.page_waiting.insert(session) {
-            self.page_waiters.push_back(session);
-        }
+        self.page_waiters.push_back(session);
     }
 
     /// The page of `effect` is disposed of (applied, discarded as stale or
@@ -11024,7 +11010,6 @@ impl Runtime<'_> {
             let Some(session) = self.page_waiters.pop_front() else {
                 break;
             };
-            self.page_waiting.remove(&session);
             self.queue_work(session);
             room -= 1;
         }
@@ -11042,7 +11027,6 @@ impl Runtime<'_> {
             let Some(session) = self.pending_work.pop_front() else {
                 break;
             };
-            self.pending_work_set.remove(&session);
             if self.queued_work_sessions.insert(session) {
                 self.inputs.push_back(Input::WorkAvailable { session });
             }
@@ -15431,8 +15415,7 @@ struct Sink<'a, 'b> {
     queued_work_sessions: &'a mut FlatSet<SessionId>,
     /// The work notifications that wait for an ordinary place
     /// (`Runtime::queue_work`): a CONNACK's, when the lane has none.
-    pending_work: &'a mut VecDeque<SessionId>,
-    pending_work_set: &'a mut BTreeSet<SessionId>,
+    pending_work: &'a mut Turns,
     terminal_inputs: &'a mut Lane,
     terminal_effects: &'a mut ScopedSeqMap<EffectId, u32>,
     ordinary_reserved: usize,
@@ -15829,6 +15812,7 @@ mod session_requests;
 mod sink;
 mod start;
 mod timers;
+pub(crate) mod turns;
 mod wait_bound;
 use lane::{Lane, Ordered, Park, Releases};
 #[cfg(any(test, feature = "test-hooks"))]
@@ -15839,6 +15823,7 @@ use session_deadlines::{CHECKPOINT_LATE, CHECKPOINT_PERIOD, SessionDeadlines};
 use session_requests::SessionRequests;
 pub use start::run;
 pub(crate) use start::{STARTUP_BOUND, WRITER_STOP_BUDGET_DEFAULT};
+use turns::Turns;
 
 #[cfg(all(test, not(loom)))]
 #[path = "runtime_tests/replay/mod.rs"]

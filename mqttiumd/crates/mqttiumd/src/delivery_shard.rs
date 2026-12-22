@@ -56,6 +56,7 @@ use crate::net::{
     self, OutgoingHandle, ShardInbox, ShardIoEvent, ShardIoRoute, Write, WriteExpiry, WriteReport,
     Written,
 };
+use crate::runtime::turns::Turns;
 use crate::runtime::{FrameKind, Limits};
 use crate::session_time::SessionClock;
 use crate::wake::{Signalled, Wake};
@@ -2002,8 +2003,7 @@ struct DeliveryShardWorker {
     /// The sessions whose read of stored work found no credit free, each
     /// once, oldest first: offered their work again as credits return
     /// (`DeliveryShardWorker::wake_page_waiters`).
-    page_waiters: VecDeque<SessionId>,
-    page_waiting: FlatSet<SessionId>,
+    page_waiters: Turns,
     ack_inputs: VecDeque<(Input, net::ShardAckCredit)>,
     control_inputs: VecDeque<Input>,
     terminal_inputs: VecDeque<Input>,
@@ -2084,8 +2084,7 @@ impl DeliveryShardWorker {
             parked_at: 0,
             pages_held: 0,
             planned_reads: 0,
-            page_waiters: VecDeque::new(),
-            page_waiting: FlatSet::new(),
+            page_waiters: Turns::default(),
             ack_inputs: VecDeque::new(),
             control_inputs: VecDeque::new(),
             terminal_inputs: VecDeque::new(),
@@ -2325,9 +2324,7 @@ impl DeliveryShardWorker {
     /// `session`'s read of stored work found no credit free: it waits for
     /// one, once whatever it asks.
     fn await_page_read(&mut self, session: SessionId) {
-        if self.page_waiting.insert(session) {
-            self.page_waiters.push_back(session);
-        }
+        self.page_waiters.push_back(session);
     }
 
     /// Offers their work again to as many waiting sessions as credits are
@@ -2337,7 +2334,6 @@ impl DeliveryShardWorker {
             let Some(session) = self.page_waiters.pop_front() else {
                 break;
             };
-            self.page_waiting.remove(&session);
             self.queue_work(session);
         }
     }
@@ -2357,7 +2353,7 @@ impl DeliveryShardWorker {
                 continue;
             }
             let woken = self.work_reads.values().any(|s| *s == session)
-                || self.page_waiting.contains(&session)
+                || self.page_waiters.contains(&session)
                 || self
                     .parked_pages
                     .iter()
@@ -3132,9 +3128,7 @@ impl DeliveryShardWorker {
                     self.cleanup_generation_state(sess.generation);
                 }
                 // A retired session no longer waits for a read credit.
-                if self.page_waiting.remove(&session) {
-                    self.page_waiters.retain(|waiting| *waiting != session);
-                }
+                self.page_waiters.remove(&session);
                 self.outgoing_bindings
                     .retain(|(conn, _), _| conn.session != session);
                 self.owner

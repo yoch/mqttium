@@ -932,9 +932,7 @@ impl EffectSink for Sink<'_, '_> {
                                 self.limits.ordinary_inputs,
                             ) == 0
                             {
-                                if self.pending_work.len() < crate::writer::SESSIONS
-                                    && self.pending_work_set.insert(session)
-                                {
+                                if self.pending_work.len() < crate::writer::SESSIONS {
                                     self.pending_work.push_back(session);
                                 }
                             } else if self.queued_work_sessions.insert(session) {
