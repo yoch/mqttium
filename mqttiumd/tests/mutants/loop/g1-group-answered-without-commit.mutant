@@ -1,8 +1,8 @@
 diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/group.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/group.rs
-index 78fa1c53..34e1e5e6 100644
+index 2e4983c30..34e1e5e6d 100644
 --- a/mqttiumd/crates/mqttiumd-store-sqlite/src/group.rs
 +++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/group.rs
-@@ -141,18 +141,12 @@ impl SqliteStore {
+@@ -141,19 +141,12 @@ impl SqliteStore {
              &self.kill_hook,
              crate::kill_points::KillPoint::CommitPrepared,
          );
@@ -11,6 +11,7 @@ index 78fa1c53..34e1e5e6 100644
 -        } else {
 -            let committed = tx.commit().map_err(|_| UnknownCause::Commit);
 -            self.expiry.settle(meta.expiring_staged, committed.is_ok());
+-            caches.settle_counts(meta, committed.is_ok());
 -            committed
 -        };
 -        if let Err(cause) = committed {

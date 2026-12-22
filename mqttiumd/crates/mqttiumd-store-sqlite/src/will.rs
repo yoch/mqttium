@@ -305,6 +305,7 @@ pub(super) fn recover(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
 pub(super) fn open(
     conn: &Connection,
     meta: &mut Meta,
+    stored: &mut counts::Stored,
     command: &SessionLifecycle,
 ) -> Guard<CommitFacts> {
     let SessionAction::OpenWillAt {
@@ -356,7 +357,7 @@ pub(super) fn open(
             now: *now,
         },
     };
-    let facts = sessions::stage_owned(conn, meta, &legacy, owner, Some(current))?;
+    let facts = sessions::stage_owned(conn, meta, stored, &legacy, owner, Some(current))?;
     if let (Some(spec), CommitFacts::SessionLifecycle(SessionChange::Opened { session, .. })) =
         (will, facts)
     {
@@ -381,6 +382,7 @@ pub(super) fn open(
 pub(super) fn end(
     conn: &Connection,
     meta: &mut Meta,
+    stored: &mut counts::Stored,
     command: &SessionLifecycle,
 ) -> Guard<CommitFacts> {
     let SessionAction::EndWill {
@@ -436,7 +438,7 @@ pub(super) fn end(
             observed_at,
         },
     };
-    sessions::stage(conn, meta, &detach)
+    sessions::stage(conn, meta, stored, &detach)
 }
 
 pub(super) fn publish(

@@ -146,6 +146,7 @@ impl SqliteStore {
         } else {
             let committed = tx.commit().map_err(|_| UnknownCause::Commit);
             self.expiry.settle(meta.expiring_staged, committed.is_ok());
+            caches.settle_counts(meta, committed.is_ok());
             committed
         };
         if let Err(cause) = committed {

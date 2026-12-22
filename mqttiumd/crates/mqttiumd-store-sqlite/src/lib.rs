@@ -52,6 +52,7 @@
 mod codec;
 #[cfg(all(test, feature = "kill-points"))]
 mod commit_error_tests;
+mod counts;
 mod group;
 mod message_expiry;
 mod policy_purge;
@@ -151,6 +152,9 @@ pub(crate) struct StoreCaches {
     pub(crate) origin_max_op: BTreeMap<ReceiptOrigin, Option<u64>>,
     pub(crate) active_sessions: BTreeMap<SessionId, ActiveSession>,
     pub(crate) retained: Option<retained::RetainedCache>,
+    /// The stored active sessions and routes, which their limits count.
+    pub(crate) sessions: counts::Stored,
+    pub(crate) routes: counts::Stored,
     /// The access policy the retained replay serves under (`None`: allow
     /// everything), installed by `DurableStore::set_access_policy`. Not a
     /// cache of the file: no invalidation clears it.
@@ -183,6 +187,8 @@ impl StoreCaches {
         self.origin_max_op.clear();
         self.active_sessions.clear();
         self.retained = None;
+        self.sessions = counts::Stored::default();
+        self.routes = counts::Stored::default();
     }
 
     pub(crate) fn clear_receipt_caches(&mut self) {
@@ -190,6 +196,12 @@ impl StoreCaches {
         self.open_receipts = None;
         self.frontiers.clear();
         self.origin_max_op.clear();
+    }
+
+    /// After a `COMMIT` was called on the transaction of `meta`.
+    fn settle_counts(&mut self, meta: &Meta, committed: bool) {
+        self.sessions.settle(meta.sessions_staged, committed);
+        self.routes.settle(meta.routes_staged, committed);
     }
 
     pub(crate) fn clear_after_uncertain_commit(&mut self) {
@@ -691,6 +703,10 @@ struct Meta {
     /// or dropped with the transaction or savepoint that carries this copy,
     /// and applied to `SqliteStore::expiry` once its commit returned.
     expiring_staged: i64,
+    /// Likewise the active sessions and the routes, applied to
+    /// `StoreCaches::sessions` and `StoreCaches::routes`.
+    sessions_staged: i64,
+    routes_staged: i64,
 }
 
 type Guard<T> = Result<T, Abort<RejectReason>>;
@@ -987,6 +1003,8 @@ fn read_meta(conn: &Connection) -> Result<Meta, Fault> {
             receipt_slots: ReceiptSlots::new(blob_u64(b[19])?),
         },
         expiring_staged: 0,
+        sessions_staged: 0,
+        routes_staged: 0,
     })
 }
 
@@ -2132,6 +2150,7 @@ fn stage_admin(
                 .checked_next()
                 .map_err(|_| Abort::Refused(AdminRefused::Exhausted))?;
             let revision = Revision::new(1);
+            meta.sessions_staged += 1;
             conn.prepare_cached(
                 "INSERT INTO sessions (id, revision, state, client_id, expiry, opened_by) \
                  VALUES (?1, ?2, ?3, ?4, 1, NULL)",
@@ -2191,6 +2210,7 @@ fn stage_admin(
                     .ok_or(Abort::Refused(AdminRefused::Exhausted))?,
                 None => 0,
             };
+            meta.routes_staged += 1;
             conn.prepare_cached(
                 "INSERT INTO routes (topic, position, session, qos, options) \
                  VALUES (?1, ?2, ?3, ?4, 0)",
@@ -2600,7 +2620,9 @@ fn stage_command(
         Recipe::ReleaseInbound(release) => {
             stage_release(conn, meta, caches, group_delta, member_delta, release)?
         }
-        Recipe::ChangeSubscriptions(command) => pubsub::subscriptions(conn, meta, command)?,
+        Recipe::ChangeSubscriptions(command) => {
+            pubsub::subscriptions(conn, meta, &mut caches.routes, command)?
+        }
         Recipe::ClaimDelivery(command) => pubsub::claim(conn, meta, caches, group_delta, command)?,
         Recipe::FinishDelivery(command) => {
             pubsub::finish(conn, meta, caches, group_delta, command)?
@@ -2611,9 +2633,11 @@ fn stage_command(
         Recipe::ConsumeDelivery(command) => {
             pubsub::consume(conn, meta, caches, group_delta, command)?
         }
-        Recipe::UpdateSubscriptions(command) => pubsub::updates(conn, meta, command)?,
+        Recipe::UpdateSubscriptions(command) => {
+            pubsub::updates(conn, meta, &mut caches.routes, command)?
+        }
         Recipe::SessionLifecycle(command) => {
-            let facts = sessions::stage(conn, meta, command)?;
+            let facts = sessions::stage(conn, meta, &mut caches.sessions, command)?;
             member_delta.sessions_invalidated = true;
             facts
         }
@@ -3104,15 +3128,7 @@ impl ExpirySummary {
     /// durable, and a change it staged is no longer known.
     fn settle(&mut self, staged: i64, committed: bool) {
         if let Self::Exact(count) = *self {
-            *self = if committed {
-                count
-                    .checked_add_signed(staged)
-                    .map_or(Self::UNKNOWN, Self::Exact)
-            } else if staged != 0 {
-                Self::UNKNOWN
-            } else {
-                Self::Exact(count)
-            };
+            *self = counts::settled(count, staged, committed).map_or(Self::UNKNOWN, Self::Exact);
         }
     }
 
@@ -3277,6 +3293,8 @@ impl SqliteStore {
             next_session: SessionId::new(1),
             route_revision: Revision::new(0),
             expiring_staged: 0,
+            sessions_staged: 0,
+            routes_staged: 0,
         };
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(schema::CREATE)?;
@@ -3729,13 +3747,14 @@ impl SqliteStore {
             if failing {
                 return Err(Halt::Unwritten(UnknownCause::FailingMedium));
             }
-            staged = Some(meta.expiring_staged);
+            staged = Some(meta);
             tx.commit()
                 .map_err(|_| Halt::Unwritten(UnknownCause::Commit))?;
             Ok(Ok(value))
         })();
-        if let Some(staged) = staged {
-            self.expiry.settle(staged, result.is_ok());
+        if let Some(meta) = staged {
+            self.expiry.settle(meta.expiring_staged, result.is_ok());
+            self.caches.get_mut().settle_counts(&meta, result.is_ok());
         }
         match result {
             Ok(Ok(value)) => Txn::Committed(value),
@@ -3786,13 +3805,14 @@ impl SqliteStore {
             if failing {
                 return Err(Halt::Unwritten(UnknownCause::FailingMedium));
             }
-            staged = Some(meta.expiring_staged);
+            staged = Some(meta);
             tx.commit()
                 .map_err(|_| Halt::Unwritten(UnknownCause::Commit))?;
             Ok(Ok(value))
         })();
-        if let Some(staged) = staged {
-            self.expiry.settle(staged, result.is_ok());
+        if let Some(meta) = staged {
+            self.expiry.settle(meta.expiring_staged, result.is_ok());
+            caches.settle_counts(&meta, result.is_ok());
         }
         match result {
             Ok(Ok(value)) => {
@@ -5306,6 +5326,9 @@ mod transaction_read_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod counts_tests;
 
 #[cfg(test)]
 mod retained_cache_tests;
