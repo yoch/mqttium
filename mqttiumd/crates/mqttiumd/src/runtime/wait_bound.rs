@@ -8,8 +8,8 @@
 //! - the instants each kept at its own place, tightened by every write
 //!   that can bring them forward and read as they are: the earliest core
 //!   timer (`Timers::earliest`, tightened by `Timers::insert`), the
-//!   earliest entry of the connection-deadline index (`PeerDeadlines`, a
-//!   heap: every entry goes in through `PeerDeadlines::push`), the
+//!   earliest entry of the connection-deadline index (`PeerDeadlines`:
+//!   every entry goes in through `PeerDeadlines::push`), the
 //!   counters summary (`counters_due`, written only by
 //!   `Runtime::counters_at`), a parked page's row expiry
 //!   (`parked_page_due`, written only by `arm_parked_page_expiry` and

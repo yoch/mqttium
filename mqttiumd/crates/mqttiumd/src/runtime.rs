@@ -864,6 +864,9 @@ struct Peer {
     /// The last visit that found the connection active, in nanoseconds
     /// since `Runtime::started`.
     active_ns: u64,
+    /// The instant of the entry of each kind `armed`, in nanoseconds since
+    /// `Runtime::started`.
+    held: [u64; PeerDeadline::ALL.len()],
     /// The listener that accepted the connection.
     listener: ListenerId,
     /// The address the connection came from (the per-source bound of
@@ -1554,10 +1557,6 @@ struct PeerTable {
     free: Vec<u32>,
     index: FlatMap<ConnectionGeneration, u32>,
     len: usize,
-    /// The entries the connections removed may still have in the deadline
-    /// index (`peer_deadlines::PeerDeadlines`): one per kind each had armed
-    /// when removed, less those dropped since.
-    dead_entries: usize,
 }
 
 impl PeerTable {
@@ -1567,7 +1566,6 @@ impl PeerTable {
             free: Vec::new(),
             index: FlatMap::new(),
             len: 0,
-            dead_entries: 0,
         }
     }
 
@@ -1638,7 +1636,6 @@ impl PeerTable {
         let slot = self.index.remove(key)?;
         let (_, removed) = self.entries[slot as usize].take()?;
         self.len -= 1;
-        self.dead_entries += removed.armed.count_ones() as usize;
         if self.len == 0 {
             self.entries.clear();
             self.free.clear();
@@ -4751,15 +4748,17 @@ impl Runtime<'_> {
     /// an entry of another kind), and an entry at or before `now` that the
     /// pass revalidated only for a deadline of its connection and kind that
     /// is due (a genuinely idle broker does not wait zero; an entry that
-    /// fell due after the pass is a lower bound the next pass pops). The one-shot kinds are observed apart
-    /// from the flags the index keeps: the grace from its entry
-    /// (`PeerCold::grace_entered`), the wire progress from the
-    /// publication's window (past its deadline, a publication the window
-    /// would take waits for room, not for the index).
+    /// fell due after the pass is a lower bound the next pass meets). It
+    /// holds no entry but those the connections have armed. The one-shot
+    /// kinds are observed apart from the flags the index keeps: the grace
+    /// from its entry (`PeerCold::grace_entered`), the wire progress from
+    /// the publication's window (past its deadline, a publication the
+    /// window would take waits for room, not for the index).
     #[cfg(test)]
     pub(super) fn check_peer_deadlines(&self, now: Instant) {
+        self.peer_deadlines.check_held(&self.peers);
         let mut indexed: BTreeMap<(ConnectionGeneration, PeerDeadline), Instant> = BTreeMap::new();
-        for (at, generation, kind) in self.peer_deadlines.entries() {
+        for (at, generation, kind) in self.peer_deadlines.entries(self.started) {
             let earliest = indexed.entry((generation, kind)).or_insert(at);
             *earliest = (*earliest).min(at);
         }
@@ -5157,6 +5156,7 @@ impl Runtime<'_> {
                 deadline_due: false,
                 read_deferred: ReadDeferral::NONE,
                 active_ns: now_ns,
+                held: [0; PeerDeadline::ALL.len()],
                 listener,
                 source,
                 auth: security::PeerAuth::Anonymous,
@@ -6837,6 +6837,7 @@ impl Runtime<'_> {
             });
         }
         if let Some(peer) = self.peers.remove(&generation) {
+            self.peer_deadlines.forget(generation, &peer, self.started);
             self.pending_peers.remove(&generation);
             self.auth.forget(generation);
             let (capacity_wait, close_observed_at, disconnect_expiry, will_disconnect) =
@@ -15784,9 +15785,7 @@ mod timers;
 pub(crate) mod turns;
 mod wait_bound;
 use lane::{Closes, Lane, Ordered, Park, Releases};
-#[cfg(any(test, feature = "test-hooks"))]
-use peer_deadlines::PeerDeadline;
-use peer_deadlines::PeerDeadlines;
+use peer_deadlines::{PeerDeadline, PeerDeadlines};
 use retiring::Retiring;
 use session_deadlines::{CHECKPOINT_LATE, CHECKPOINT_PERIOD, SessionDeadlines};
 use session_requests::SessionRequests;

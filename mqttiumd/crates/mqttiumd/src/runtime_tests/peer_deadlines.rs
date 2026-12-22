@@ -527,7 +527,7 @@ fn entries_of(
 ) -> Vec<(PeerDeadline, Instant)> {
     let mut entries: Vec<_> = runtime
         .peer_deadlines
-        .entries()
+        .entries(runtime.started)
         .filter(|(_, g, _)| *g == generation)
         .map(|(at, _, kind)| (kind, at))
         .collect();
@@ -578,7 +578,7 @@ fn the_index_holds_each_deadline_at_its_instant() {
 }
 
 /// Packets heard move a Keep Alive deadline later without any operation
-/// on the index: the entry slides when it is popped.
+/// on the index: the entry slides when it falls due.
 #[test]
 fn packets_heard_push_nothing_onto_the_index() {
     with_runtime(128, |runtime, _| {

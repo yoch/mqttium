@@ -122,13 +122,15 @@ earlier turn), with its actual CONNECT instant. An owed CONNECT has its
 entry at that instant or earlier (stale, as after a takeover extension),
 or none in one configuration; an answered or closing one may keep its
 armed entry at any earlier instant, or have none. Each peer may have one
-entry of another kind. The pass pops due entries in heap order (ties
-either way) as `take_due_connects` does: another kind put back; a CONNECT
-no longer owed dropped, one moved later put back at its actual instant,
-one not taken put back, a taken one selected. The overdue set is computed
-from the peers, not from the heap. Real heap maintenance (`touch`,
-`prune`, the armed bits, cache invalidation) and dead entries are not
-modelled.
+entry of another kind. The pass takes due entries in the order of their
+instants (ties either way) as `take_due_connects` does: another kind put
+back; a CONNECT no longer owed dropped, one moved later put back at its
+actual instant, one not taken put back, a taken one selected. The code
+leaves an entry it passes over in its place, where the model takes it out
+and puts it back at the end of the pass; the model calls the ordered index
+`heap`. The overdue set is computed from the peers, not from the index.
+Real maintenance of the index (`touch`, `prune`, the armed bits, cache
+invalidation) is not modelled.
 
 ## Properties
 
@@ -188,7 +190,7 @@ the close-flush fallback, not the next stop boundary. Also outside: an
 outbox whose backpressure changes during the turn (it is blocked from the
 start or by a retained CONNACK); several nested drains placed
 independently; a stop request in the middle of a turn; partial drains of
-the writer's results; real heap maintenance; the contents of the close
+the writer's results; real index maintenance; the contents of the close
 intent; plain peers that drain in their close because they hold frames or
 terminal facts (only TLS drains here); the decoded prefix that may decide
 a close (`judge_prefix`, `latch_prefix_decision`; on the shutdown path the

@@ -45,7 +45,7 @@ fn armed(
 ) -> Option<Instant> {
     runtime
         .peer_deadlines
-        .entries()
+        .entries(runtime.started)
         .filter(|&(_, g, k)| g == generation && k == kind)
         .map(|(at, ..)| at)
         .min()
