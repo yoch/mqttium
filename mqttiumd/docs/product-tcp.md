@@ -1067,13 +1067,14 @@ not decode, a page whose commit has an unknown outcome, and in
 `--storage-mode log` a record that could not be cut off again, a promotion
 that failed, a directory sync owed or a stall.
 
-While the purge of a reload waits, the new rules stay in force: a CONNECT
-the reload holds stays held up to its deadline, and
-`policy_reload_deferred` is recorded once per stall, not at each attempt;
-`policy_reload_completed` follows once the purge has ended by itself. A
-clock checkpoint deferred long enough is reported late
-(`session_clock_degraded`), as any late one. A message-expiry page that
-waits leaves no record of its own.
+While the purge of a reload waits, the new rules stay in force. No stored
+message they revoke starts to be sent, whatever its QoS: only those a
+subscriber was already being sent when the reload began finish. A CONNECT
+the reload holds stays held up to its deadline. `policy_reload_deferred` is
+recorded once per stall, not at each attempt, and `policy_reload_completed`
+once the purge has ended by itself. A clock checkpoint deferred long enough
+is reported late (`session_clock_degraded`), as any late one. A
+message-expiry page that waits leaves no record of its own.
 
 A broker restarted while its second segment is at its cap and the image
 still cannot be written (the file system of `<db>.mqttiumd-tmp` full)

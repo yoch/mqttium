@@ -63,8 +63,8 @@ pub struct MemoryStore {
     access: ReplayAccess,
     /// A purge of a policy reconcile is under way: it began
     /// (`begin_policy_purge`) and no page of it answered that none follow.
-    /// Meanwhile a claim of a copy its target may no longer read under
-    /// `access` is refused as fenced (`stage_claim`).
+    /// Meanwhile a claim or a consumption of a copy its target may no longer
+    /// read under `access` is refused as fenced (`unfenced`).
     purging: bool,
 }
 
@@ -728,6 +728,12 @@ fn check_snapshot(state: &DurableState, budget: ReadBudget) -> Result<(), ReadEr
 trait Staging {
     fn established(&self, operation: OperationId) -> Established;
     fn active_session(&self, session: SessionId, revision: Revision) -> Guard<()>;
+    fn unfenced(
+        &self,
+        target: SessionId,
+        delivery: DeliveryId,
+        fence: Option<&dyn mqttiumd_contract::access::AccessCheck>,
+    ) -> Guard<()>;
     fn charge(&mut self, costs: Accounts) -> Guard<()>;
     fn stage_admission(
         &mut self,
@@ -766,7 +772,11 @@ trait Staging {
     fn stage_pubrel(&mut self, command: &FinishDelivery) -> Guard<CommitFacts>;
     fn stage_started(&mut self, command: &MarkDeliveryStarted) -> Guard<CommitFacts>;
     fn stage_expired(&mut self, command: &ExpireDelivery) -> Guard<CommitFacts>;
-    fn stage_consume(&mut self, command: &ConsumeDelivery) -> Guard<CommitFacts>;
+    fn stage_consume(
+        &mut self,
+        command: &ConsumeDelivery,
+        fence: Option<&dyn mqttiumd_contract::access::AccessCheck>,
+    ) -> Guard<CommitFacts>;
     fn discard_completed_publication(&mut self, publication: PublicationId);
     fn end_obligation(&mut self, delivery: DeliveryId) -> Result<(), AdminRefused>;
     fn stage_admin(&mut self, command: AdminCommand) -> Result<AdminDone, AdminRefused>;
@@ -831,6 +841,29 @@ impl Staging for DurableState {
             }
             _ => Err(RejectReason::PreconditionFailed),
         }
+    }
+
+    /// While a policy purge is under way (`fence`), a copy its target may no
+    /// longer read is neither claimed nor consumed: the claimant keeps the
+    /// delivery.
+    fn unfenced(
+        &self,
+        target: SessionId,
+        delivery: DeliveryId,
+        fence: Option<&dyn mqttiumd_contract::access::AccessCheck>,
+    ) -> Guard<()> {
+        if let Some(policy) = fence
+            && let Some(target) = self.sessions.get(&target)
+            && let Some(publication) = self.publications.get(&delivery.publication)
+            && !policy.can_read(
+                target.owner.as_deref(),
+                &target.client_id,
+                &publication.topic,
+            )
+        {
+            return Err(RejectReason::Fenced);
+        }
+        Ok(())
     }
 
     /// Charges one account, or names the resource that is short.
@@ -1246,19 +1279,7 @@ impl Staging for DurableState {
         {
             return Err(failed);
         }
-        // While a policy purge is under way, a copy its target may no
-        // longer read is not claimed: the claimant keeps the delivery.
-        if let Some(policy) = fence
-            && let Some(target) = self.sessions.get(&command.target)
-            && let Some(publication) = self.publications.get(&command.delivery.publication)
-            && !policy.can_read(
-                target.owner.as_deref(),
-                &target.client_id,
-                &publication.topic,
-            )
-        {
-            return Err(RejectReason::Fenced);
-        }
+        self.unfenced(command.target, command.delivery, fence)?;
         self.charge(Accounts {
             exchange_slots: ExchangeSlots::new(1),
             receipt_slots: ReceiptSlots::new(1),
@@ -1393,7 +1414,11 @@ impl Staging for DurableState {
         })
     }
 
-    fn stage_consume(&mut self, command: &ConsumeDelivery) -> Guard<CommitFacts> {
+    fn stage_consume(
+        &mut self,
+        command: &ConsumeDelivery,
+        fence: Option<&dyn mqttiumd_contract::access::AccessCheck>,
+    ) -> Guard<CommitFacts> {
         let failed = RejectReason::PreconditionFailed;
         self.active_session(command.target, command.target_revision)?;
         let record = self.obligations.get(&command.delivery).ok_or(failed)?;
@@ -1404,6 +1429,7 @@ impl Staging for DurableState {
         {
             return Err(failed);
         }
+        self.unfenced(command.target, command.delivery, fence)?;
         self.end_obligation(command.delivery).map_err(|_| failed)?;
         self.charge(Accounts::RECEIPT)?;
         Ok(CommitFacts::DeliveryConsumed {
@@ -2542,6 +2568,12 @@ impl DurableStore for MemoryStore {
 
         // 2 to 5. Guards, capacities and every row, on a staged copy.
         let mut staged = self.committed.clone();
+        let fence = self
+            .access
+            .0
+            .as_deref()
+            .filter(|_| self.purging)
+            .map(|policy| policy as &dyn mqttiumd_contract::access::AccessCheck);
         let facts = match recipe {
             Recipe::AnnotatedPublication(annotated) => {
                 let props = Some(&annotated.properties);
@@ -2658,16 +2690,10 @@ impl DurableStore for MemoryStore {
             Recipe::ExpireDelivery(command) => staged.stage_expired(command),
             Recipe::ReleaseInbound(release) => staged.stage_release(release),
             Recipe::ChangeSubscriptions(command) => staged.stage_subscriptions(command),
-            Recipe::ClaimDelivery(command) => {
-                let fence = self.access.0.as_deref().filter(|_| self.purging);
-                staged.stage_claim(
-                    command,
-                    fence.map(|policy| policy as &dyn mqttiumd_contract::access::AccessCheck),
-                )
-            }
+            Recipe::ClaimDelivery(command) => staged.stage_claim(command, fence),
             Recipe::FinishDelivery(command) => staged.stage_finish(command),
             Recipe::PreparePubrel(command) => staged.stage_pubrel(command),
-            Recipe::ConsumeDelivery(command) => staged.stage_consume(command),
+            Recipe::ConsumeDelivery(command) => staged.stage_consume(command, fence),
             Recipe::UpdateSubscriptions(command) => staged.stage_updates(command),
             Recipe::SessionLifecycle(command) => staged.stage_session(command),
         };

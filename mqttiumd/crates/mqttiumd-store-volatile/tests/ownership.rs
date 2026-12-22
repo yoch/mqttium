@@ -5,9 +5,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mqttiumd_contract::ids::StoreIncarnation;
+use mqttiumd_contract::outcome::RejectReason;
 use mqttiumd_lab::store::conformance::World;
 use mqttiumd_lab::store::ownership_conformance::{self, DenyTopic, limits, purge_all, will_rows};
-use mqttiumd_store_api::{DurableStore, Limits, PurgeScope};
+use mqttiumd_store_api::{Applied, DurableStore, Limits, PurgeScope, UnknownCause};
 use mqttiumd_store_volatile::{LogStore, VolatileHandle, VolatileStore};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -128,6 +129,47 @@ fn the_log_replays_what_the_fence_of_a_purge_refused() {
     assert!(purged.obligations.is_empty());
     drop(store);
     assert_eq!(reopen().snapshot().unwrap(), purged);
+}
+
+/// A command the fence refuses takes a receipt like any other: once none
+/// is left, both stores answer it unknown and keep nothing of it.
+#[test]
+fn a_fenced_consumption_without_receipt_room_is_not_known() {
+    fn answers<S: DurableStore>(world: &mut World<S>) -> Vec<Applied> {
+        let topic = mqttiumd_lab::store::conformance::TOPIC;
+        let copy = ownership_conformance::qos0_copy(world, 1, topic);
+        assert!(world.store.apply(&copy).committed_now());
+        world
+            .store
+            .set_access_policy(std::sync::Arc::new(DenyTopic(topic)));
+        world.store.begin_policy_purge();
+        (2..12)
+            .map(|sequence| {
+                let command = ownership_conformance::consumption(world, sequence, 1);
+                world.store.apply(&command)
+            })
+            .collect()
+    }
+    let directory = Directory::new();
+    let path = directory.database();
+    let mut few = limits();
+    few.receipt_slots = mqttiumd_contract::capacity::ReceiptSlots::new(6);
+    let mut world = World::with_limits(
+        &|incarnation, limits| {
+            LogStore::open_or_create(&path, incarnation, limits, None, false).unwrap()
+        },
+        few,
+    );
+    let logged = answers(&mut world);
+    let expected = answers(&mut World::with_limits(&VolatileStore::create, few));
+    assert_eq!(logged, expected);
+    assert_eq!(logged[0], Applied::rejection_recorded(RejectReason::Fenced));
+    assert_eq!(logged[9], Applied::unknown(UnknownCause::NoReceiptRoom));
+    let before = world.store.snapshot().unwrap();
+    drop(world);
+    let reopened =
+        LogStore::open_or_create(&path, StoreIncarnation::new(999), few, None, true).unwrap();
+    assert_eq!(reopened.snapshot().unwrap(), before);
 }
 
 /// The rows of this schema, and a purge, replayed from the log after a

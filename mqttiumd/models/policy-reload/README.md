@@ -210,7 +210,9 @@ ordinary lane). Between SIGHUP and that instant a claim runs under the old
 policy, as every admission sent before the request does; the design lets
 such a copy finish, as the copies claimed before SIGHUP
 (`reach-claim-in-window` shows the window,
-`reconcile_claimed_finishes_unclaimed_purged` the rule).
+`reconcile_claimed_finishes_unclaimed_purged` the rule). The consumption of
+a stored QoS 0 copy is a claim here: the stores refuse it by the same check
+(`purge_fences_consumptions_until_its_last_page`).
 
 `ReleaseHeldBeforeNext` alone does not break the invariant on this head:
 the CONNECT released under the first file goes to its Will barrier or the

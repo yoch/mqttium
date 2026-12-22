@@ -982,9 +982,10 @@ pub trait DurableStore {
 
     /// A purge under the policy last installed begins, before its first
     /// page runs. From here until a page of `purge_unreadable` answers
-    /// that none follow, a claim of a copy its target may no longer read
-    /// under that policy is refused as fenced: a page the store defers or
-    /// fails leaves the fence up. Required, like the one above.
+    /// that none follow, a claim or a consumption of a copy its target may
+    /// no longer read under that policy is refused as fenced: a page the
+    /// store defers or fails leaves the fence up. Required, like the one
+    /// above.
     fn begin_policy_purge(&mut self);
 
     /// One page of the purge of a policy reconcile, after `after` in key

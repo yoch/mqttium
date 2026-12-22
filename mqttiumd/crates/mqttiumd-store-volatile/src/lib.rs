@@ -391,8 +391,8 @@ pub struct VolatileStore {
     pub(crate) access: ReplayAccess,
     /// A purge of a policy reconcile is under way: it began
     /// (`begin_policy_purge`) and no page of it answered that none follow.
-    /// Meanwhile a claim of a copy its target may no longer read under
-    /// `access` is refused (`exec_claim`).
+    /// Meanwhile a claim or a consumption of a copy its target may no longer
+    /// read under `access` is refused (`unfenced`).
     pub(crate) purging: bool,
 }
 
@@ -1168,6 +1168,17 @@ impl VolatileStore {
                     || check_charge(self.accounts, self.limits, Accounts::RECEIPT).is_err()
                     || self.revision.checked_add(1).is_none()
             }
+        }
+    }
+
+    /// Settles as fenced the operation of a command `fenced_by_purge`
+    /// refuses, with the answer its execution gives: recovery does the same
+    /// from the identity alone.
+    pub(crate) fn apply_fenced(&mut self, operation: OperationId) -> Applied {
+        if self.resolve_and_fence(operation).fenced_now {
+            Applied::rejection_recorded(RejectReason::Fenced)
+        } else {
+            Applied::unknown(UnknownCause::NoReceiptRoom)
         }
     }
 
@@ -2520,10 +2531,46 @@ impl VolatileStore {
         })
     }
 
-    fn exec_claim(&mut self, command: &ClaimDelivery) -> Step<CommitFacts> {
-        let failed = CommitErr::Refused(RejectReason::PreconditionFailed);
-        self.active_session(command.target, command.target_revision)
-            .map_err(CommitErr::Refused)?;
+    /// While a policy purge is under way, a copy its target may no longer
+    /// read is neither claimed nor consumed: only the copies claimed before
+    /// the event finish. The command is refused as fenced, so its claimant
+    /// keeps the delivery and claims it again later, by when the purge has
+    /// ended it.
+    fn unfenced(&self, target: SessionId, delivery: DeliveryId) -> Result<(), RejectReason> {
+        if self.purging
+            && let Some(policy) = self.access.0.as_deref()
+            && let Some(target) = self.sessions.get(&target)
+            && let Some(publication) = self.publications.get(&delivery.publication)
+            && !policy.can_read(
+                target.owner.as_ref().map(SharedBytes::as_slice),
+                target.client_id.as_slice(),
+                publication.topic.as_slice(),
+            )
+        {
+            return Err(RejectReason::Fenced);
+        }
+        Ok(())
+    }
+
+    /// Whether the fence of a purge refuses `recipe`, a command not settled
+    /// yet, and nothing before it does. The log asks before it writes:
+    /// recovery knows neither the purge nor the policy, and would execute
+    /// the command. The inline rows are claimed already, and the tables
+    /// read here know them.
+    pub(crate) fn fenced_by_purge(&self, recipe: &Recipe) -> bool {
+        let checked = match recipe {
+            Recipe::ClaimDelivery(claim) if self.purging => self.check_claim(claim),
+            Recipe::ConsumeDelivery(consume) if self.purging => self.check_consume(consume),
+            _ => return false,
+        };
+        checked == Err(RejectReason::Fenced)
+            && self.ledger.phase_of(recipe.operation().epoch()) == EpochPhase::Open
+    }
+
+    /// What the rows, then the fence of a purge, say of a claim.
+    fn check_claim(&self, command: &ClaimDelivery) -> Result<(), RejectReason> {
+        let failed = RejectReason::PreconditionFailed;
+        self.active_session(command.target, command.target_revision)?;
         let record = self.obligations.get(&command.delivery).ok_or(failed)?;
         if record.target != command.target
             || record.target_revision != command.target_revision
@@ -2536,23 +2583,26 @@ impl VolatileStore {
         {
             return Err(failed);
         }
-        // While a policy purge is under way, a copy its target may no
-        // longer read is not claimed: only the copies claimed before the
-        // event finish. The claim is refused as fenced, so its claimant
-        // keeps the delivery and claims it again later, by when the purge
-        // has ended it.
-        if self.purging
-            && let Some(policy) = self.access.0.as_deref()
-            && let Some(target) = self.sessions.get(&command.target)
-            && let Some(publication) = self.publications.get(&command.delivery.publication)
-            && !policy.can_read(
-                target.owner.as_ref().map(SharedBytes::as_slice),
-                target.client_id.as_slice(),
-                publication.topic.as_slice(),
-            )
+        self.unfenced(command.target, command.delivery)
+    }
+
+    /// The same of a consumption.
+    fn check_consume(&self, command: &ConsumeDelivery) -> Result<(), RejectReason> {
+        let failed = RejectReason::PreconditionFailed;
+        self.active_session(command.target, command.target_revision)?;
+        let record = self.obligations.get(&command.delivery).ok_or(failed)?;
+        if record.target != command.target
+            || record.target_revision != command.target_revision
+            || record.qos != Qos::AtMostOnce
+            || self.outbound.contains_key(&command.delivery)
         {
-            return Err(CommitErr::Refused(RejectReason::Fenced));
+            return Err(failed);
         }
+        self.unfenced(command.target, command.delivery)
+    }
+
+    fn exec_claim(&mut self, command: &ClaimDelivery) -> Step<CommitFacts> {
+        self.check_claim(command).map_err(CommitErr::Refused)?;
         let next_accounts = check_charge(
             self.accounts,
             self.limits,
@@ -2868,16 +2918,7 @@ impl VolatileStore {
 
     fn exec_consume(&mut self, command: &ConsumeDelivery) -> Step<CommitFacts> {
         let failed = CommitErr::Refused(RejectReason::PreconditionFailed);
-        self.active_session(command.target, command.target_revision)
-            .map_err(CommitErr::Refused)?;
-        let record = self.obligations.get(&command.delivery).ok_or(failed)?;
-        if record.target != command.target
-            || record.target_revision != command.target_revision
-            || record.qos != Qos::AtMostOnce
-            || self.outbound.contains_key(&command.delivery)
-        {
-            return Err(failed);
-        }
+        self.check_consume(command).map_err(CommitErr::Refused)?;
         self.preflight_end_obligation(command.delivery)
             .map_err(|_| failed)?;
         let _check_receipt = check_charge(

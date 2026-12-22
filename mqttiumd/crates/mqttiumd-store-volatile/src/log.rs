@@ -3000,8 +3000,10 @@ impl LogStore {
     /// write either commit durably as one atomic frame or leave state untouched
     /// and answer `PendingOrUnknown` for every member.
     ///
-    /// One exception: a group whose frame would exceed `MAX_FRAME_BYTES` is
-    /// committed as two groups, the first half before the second.
+    /// Two exceptions: a group whose frame would exceed `MAX_FRAME_BYTES` is
+    /// committed as two groups, the first half before the second; and while
+    /// a purge is under way, the members of a group with a claim or a
+    /// consumption are committed one by one.
     pub fn apply_group(&mut self, commands: &[&Command]) -> Result<Vec<Applied>, GroupRefused> {
         if commands.len() > LOG_MAX_GROUP {
             return Err(GroupRefused::TooLarge {
@@ -3026,6 +3028,18 @@ impl LogStore {
         if self.durability == Durability::Failing {
             let replies = self.on_failing_medium(commands);
             return Ok(crate::collapse_on_failing_medium(replies));
+        }
+        if self.store.purging
+            && to_log.iter().any(|command| {
+                matches!(
+                    command.recipe.get(),
+                    Recipe::ClaimDelivery(_) | Recipe::ConsumeDelivery(_)
+                )
+            })
+        {
+            // Whether the fence refuses a member, which decides its record,
+            // depends on the state the members before it leave.
+            return Ok(commands.iter().map(|command| self.apply(command)).collect());
         }
         if let Some(at) = first_conflicting_member(commands, &to_log) {
             // Both members are valid against the state before the group,
@@ -3291,8 +3305,14 @@ impl DurableStore for LogStore {
         if self.durability == Durability::Failing {
             return self.on_failing_medium(std::slice::from_ref(&command))[0];
         }
+        let recipe = command.recipe.get();
+        let fenced = self.store.fenced_by_purge(recipe);
         self.prepare_frame(1, |buf| {
-            encode_command_record(buf, command);
+            if fenced {
+                encode_resolve_and_fence_record(buf, recipe.operation());
+            } else {
+                encode_command_record(buf, command);
+            }
         });
         let Ok(prev_len) = self.flush_prepared_frame() else {
             let probe = self.on_failing_medium(std::slice::from_ref(&command))[0];
@@ -3302,7 +3322,11 @@ impl DurableStore for LogStore {
                 probe
             };
         };
-        let res = self.store.apply(command);
+        let res = if fenced {
+            self.store.apply_fenced(recipe.operation())
+        } else {
+            self.store.apply(command)
+        };
         if !res.wrote() {
             self.rollback_wal_to(prev_len);
         } else {

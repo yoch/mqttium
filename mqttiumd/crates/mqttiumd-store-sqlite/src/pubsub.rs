@@ -170,7 +170,7 @@ fn route_updates<'a>(
 
 /// Whether the target of the obligation `(publication, index)` may read
 /// its topic under `policy` (the purge's question, `policy_purge`).
-fn claim_readable(
+fn target_may_read(
     conn: &Connection,
     meta: &Meta,
     publication: &[u8],
@@ -190,6 +190,26 @@ fn claim_readable(
     let client = reader::borrow_blob(row, 1, MAX_CLIENT_ID_BYTES)?;
     let topic = reader::borrow_blob(row, 2, meta.limits.max_topic_bytes)?;
     Ok(policy.can_read(owner.as_deref(), client, topic))
+}
+
+/// While a policy purge is under way, a copy its target may no longer read
+/// is neither claimed nor consumed: only the copies claimed before the event
+/// finish. The command is refused as fenced, so its claimant keeps the
+/// delivery and claims it again later, by when the purge has ended it.
+fn unfenced(
+    conn: &Connection,
+    meta: &Meta,
+    caches: &StoreCaches,
+    publication: &[u8],
+    index: i64,
+) -> Guard<()> {
+    if caches.purging
+        && let Some(policy) = caches.access.as_ref()
+        && !target_may_read(conn, meta, publication, index, &**policy)?
+    {
+        return refused(RejectReason::Fenced);
+    }
+    Ok(())
 }
 
 pub(super) fn claim(
@@ -225,16 +245,7 @@ pub(super) fn claim(
     {
         return refused(failed);
     }
-    // While a policy purge is under way, a copy its target may no longer
-    // read is not claimed: only the copies claimed before the event finish.
-    // The claim is refused as fenced, so its claimant keeps the delivery and
-    // claims it again later, by when the purge has ended it.
-    if caches.purging
-        && let Some(policy) = caches.access.as_ref()
-        && !claim_readable(conn, meta, &publication, index, &**policy)?
-    {
-        return refused(RejectReason::Fenced);
-    }
+    unfenced(conn, meta, caches, &publication, index)?;
     if let Err(capacity_abort) = charge(
         meta,
         Accounts {
@@ -522,6 +533,7 @@ pub(super) fn consume(
     {
         return refused(failed);
     }
+    unfenced(conn, meta, caches, &publication, index)?;
     end_obligation_inner(
         conn,
         meta,
