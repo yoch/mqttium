@@ -282,9 +282,11 @@ fn a_low_hard_limit_bounds_the_connections_and_keeps_the_files_open() {
     );
     let mut broker = Broker::start(&dir, "ulimit -n 48", &body);
     let warning = &broker.wait_for("startup_warning")["details"]["warning"];
-    let ready = &broker.wait_for("ready")["details"]["max_connections"];
-    let room = usize::try_from(ready.as_u64().unwrap()).unwrap();
+    let ready = &broker.wait_for("ready")["details"];
+    let room = usize::try_from(ready["max_connections"].as_u64().unwrap()).unwrap();
     assert!((1..16).contains(&room), "{room}");
+    // The other limits are those of as many connections.
+    assert_eq!(ready["commands_in_flight"], 16, "{ready}");
     let said = warning.as_str().unwrap();
     assert!(
         said.contains("limit of 48 open files")

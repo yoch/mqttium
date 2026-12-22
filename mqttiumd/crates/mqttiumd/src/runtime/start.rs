@@ -685,9 +685,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
         events
             .emit("startup_warning", json!({"details": {"warning": warning}}))
             .map_err(event_failure)?;
-        // The other limits stay those of the configuration: the places
-        // of the connections that are not served stay unused.
-        limits.connections = connections;
+        limits = Limits::new(connections).with_settings(limits.settings);
     }
     events
         .emit(
