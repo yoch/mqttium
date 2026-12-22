@@ -113,6 +113,12 @@ inline claim arrives after its commit, with its exact revision, and
 `../inline-lease` owns that path. Expiry, QoS 2 second halves and the scan
 cursors are outside.
 
+The payload cache of `repaired-evicted` holds every row. With room for two
+rows of three it deadlocks: the first row lost its bytes, a later one kept them
+and waits for it, and the page that carries the first, refused whole with the
+row beside it, never fits. No rule here prevents it; a page of one row always
+fits, and the wait ends.
+
 ## Running
 
 From `mqttiumd/`:
