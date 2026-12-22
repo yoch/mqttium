@@ -2486,12 +2486,13 @@ impl Runtime<'_> {
     /// `stored`, to the next start: a stop commits only what the next start
     /// could not find out by itself.
     ///
-    /// The next start erases every session of zero expiry, as after a crash,
-    /// and keeps every session that never expires; neither end has anything
-    /// to add to that. The others do: a Will is published or cancelled now,
-    /// a finite interval counts from now, and an expiry the DISCONNECT
-    /// changed is known only here. A successor whose CONNECT waits must not
-    /// find the session its predecessor ends, so that end is committed too.
+    /// The next start publishes the Will of every session that still has one,
+    /// then erases every session of zero expiry, as after a crash, and keeps
+    /// every session that never expires (record 0034 for the Will). It
+    /// cannot find the instant a finite interval counts from, an expiry the
+    /// DISCONNECT changed, nor a Will the DISCONNECT cancelled. A successor
+    /// whose CONNECT waits must not find the session its predecessor ends,
+    /// so that end is committed too.
     fn left_to_the_next_start(&self, end: &Input, stored: SessionExpiry) -> bool {
         let (session, expiry) = match end {
             Input::EndSession { connection, .. } => {
@@ -2499,6 +2500,12 @@ impl Runtime<'_> {
             }
             Input::DetachSession {
                 connection, expiry, ..
+            }
+            | Input::EndSessionWill {
+                connection,
+                expiry,
+                publish: true,
+                ..
             } => (connection.session, *expiry),
             _ => return false,
         };
@@ -7098,6 +7105,9 @@ impl Runtime<'_> {
                 .collect(),
         );
         self.leave_waiting_ends();
+        // The next start publishes the Wills, armed and pending: a page
+        // already asked for is the last one read.
+        self.owner.set_will_gated(true);
         let mut generations: Vec<_> = self.peers.keys().copied().collect();
         generations.sort_unstable();
         // Before the first close, which may drain the inputs: every
@@ -7165,8 +7175,12 @@ impl Runtime<'_> {
                 && self.lifecycle_inflight.is_empty()
                 && self.inflight.is_empty()
                 && self.work_reads.is_empty()
+                && self.will_reads.is_none()
                 && self.frames.is_empty()
-                && self.timers.is_empty()
+                && self
+                    .timers
+                    .iter()
+                    .all(|(token, _)| self.owner.will_retry() == Some(token))
                 && self.owner.outbox().is_empty();
             if settled && !self.peers.is_empty() && !peers_reported {
                 peers_reported = true;
@@ -7280,7 +7294,7 @@ impl Runtime<'_> {
     /// What the stop waits for from the clients: the connections still in
     /// the table, then with them everything their closes left to do. One
     /// thing becomes another on its way (a connection an end, an end a
-    /// command, a Will a publication), so only the sum tells what is done.
+    /// command), so only the sum tells what is done.
     fn left_at_stop(&self) -> [usize; 2] {
         let peers = self.peers.len();
         let work = self.sessions.unsettled()
@@ -7293,6 +7307,9 @@ impl Runtime<'_> {
             + self.lifecycle.len()
             + self.lifecycle_inflight.len()
             + self.inflight.len()
+            + self.work_reads.len()
+            + usize::from(self.will_reads.is_some())
+            + usize::from(self.clock_checkpoint.is_some())
             + self.frames.len();
         [peers, peers + work]
     }

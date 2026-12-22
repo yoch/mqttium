@@ -14,7 +14,8 @@
 //! | expiry 0, DISCONNECT 0x00 | the same | no |
 //! | expiry 0, its CONNECT not answered | the same | no |
 //! | expiry 0, another CONNECT of the client waits for its end | the same | yes: it is given to the store as in service |
-//! | expiry 0 and a Will, cut or DISCONNECT 0x04 | erases, publishes the Will | yes: the Will is published by the stop |
+//! | expiry 0 and a Will, cut or DISCONNECT 0x04 | erases, publishes the Will | no |
+//! | never expires, with a Will, cut | keeps, publishes the Will | no |
 //! | expiry 0 and a Will, DISCONNECT 0x00 | would publish the Will | yes: it is cancelled |
 //! | finite expiry, cut | would count it from the start | yes: it is counted from the stop |
 //! | finite expiry, DISCONNECT with expiry 0 | would keep the session | yes: it ends |
@@ -84,6 +85,7 @@ const fn line(
 const GONE: (bool, bool) = (false, false);
 const GONE_WITH_WILL: (bool, bool) = (false, true);
 const KEPT: (bool, bool) = (true, false);
+const KEPT_WITH_WILL: (bool, bool) = (true, true);
 
 const TABLE: &[Line] = &[
     // The next start finds these by itself: a kill leaves the same.
@@ -104,6 +106,13 @@ const TABLE: &[Line] = &[
         GONE_WITH_WILL,
     ),
     line("never-cut", (NEVER, false), Leaves::Cut, KEPT, KEPT),
+    line(
+        "never-will-cut",
+        (NEVER, true),
+        Leaves::Cut,
+        KEPT_WITH_WILL,
+        KEPT_WITH_WILL,
+    ),
     line("finite-cut", (FINITE, false), Leaves::Cut, KEPT, KEPT),
     // It would not find these: the stop commits them.
     line("zero-will-left", (0, true), NORMAL, GONE, GONE_WITH_WILL),

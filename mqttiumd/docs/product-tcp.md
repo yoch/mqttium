@@ -1055,11 +1055,13 @@ SIGINT or SIGTERM is received again, the journal says where the stop is:
 and the time `since_last_step_ms`. A signal received again shortens nothing.
 
 The stop commits only what the next start could not find out by itself. A
-session whose expiry is zero, and which leaves no Will to publish, is left as
-it is: the next start erases it, with its subscriptions and its queue, before
-the broker serves. What is committed is the instant from which a finite
-Session Expiry Interval is counted, the interval a DISCONNECT changed, and
-the end of a Will: published now, or discarded by a normal DISCONNECT.
+session whose expiry is zero is left as it is: the next start erases it, with
+its subscriptions and its queue, before the broker serves. A Will is left too:
+the next start publishes it, as soon as it serves, and the stop publishes
+none. What is committed is the instant from which a finite Session Expiry
+Interval is counted, the interval a DISCONNECT changed, and the Will a normal
+DISCONNECT discarded. So is the end of a session whose client already waits to
+connect again, and that of a session whose interval had passed.
 
 A phase given up is reported by `shutdown_incomplete`, whose `code` names it
 (`pending_or_unknown` for the clients, `socket_deadline`,

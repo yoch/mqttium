@@ -26,6 +26,15 @@ fn open(runtime: &mut Runtime<'_>, client: &str, expiry: SessionExpiry) -> TcpSt
     opened(runtime, connect).1
 }
 
+/// The same with a Will, and the connection's generation.
+fn open_with_will(
+    runtime: &mut Runtime<'_>,
+    client: &str,
+    expiry: SessionExpiry,
+) -> (ConnectionGeneration, TcpStream) {
+    opened(runtime, will_connect(client.as_bytes(), expiry))
+}
+
 /// The code a stop ended with.
 fn code(stopped: Result<(), Failure>) -> Result<(), &'static str> {
     stopped.map_err(|failure| failure.code)
@@ -105,7 +114,8 @@ fn a_store_that_refuses_every_end_holds_the_stop_for_its_bound() {
 
 /// A stop commits only what the next start could not find out by itself:
 /// not the ends of sessions of zero expiry, nor anything of a session that
-/// never expires; the instant a finite expiry counts from, and it alone.
+/// never expires, their Wills included; the instant a finite expiry counts
+/// from, and it alone.
 #[test]
 fn a_stop_commits_no_end_the_next_start_finds_by_itself() {
     with_settling_store_in(
@@ -121,6 +131,9 @@ fn a_stop_commits_no_end_the_next_start_finds_by_itself() {
                 .collect();
             clients.push(open(runtime, "never", SessionExpiry::Never));
             clients.push(open(runtime, "finite", HELD));
+            for expiry in [SessionExpiry::OnDisconnect, SessionExpiry::Never] {
+                clients.push(open_with_will(runtime, &format!("will-{expiry:?}"), expiry).1);
+            }
             let store = || {
                 mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
                     .unwrap()
@@ -134,13 +147,13 @@ fn a_stop_commits_no_end_the_next_start_finds_by_itself() {
                 .values()
                 .filter(|held| held.detached.is_some())
                 .count();
-            assert_eq!((store().sessions.len(), detached), (16, 1));
+            assert_eq!((store().sessions.len(), detached), (18, 1));
             let completed: Vec<_> = journal_rows(directory)
                 .into_iter()
                 .filter(|row| row["kind"] == "session_shutdown_completed")
                 .map(|row| row["details"]["persistent_sessions"].clone())
                 .collect();
-            assert_eq!(completed, [2], "those that outlive the stop");
+            assert_eq!(completed, [3], "those that outlive the stop");
         },
     );
 }
@@ -223,6 +236,75 @@ fn a_stop_leaves_the_next_start_the_ends_that_waited_before_it() {
             "its instant is committed"
         );
     });
+}
+
+/// A stop publishes no Will. Those of the sessions it leaves are armed,
+/// those of clients gone before it are pending; the next start publishes
+/// all of them. Published one by one here, a commit a second, they would
+/// outlast the bound.
+#[test]
+fn a_stop_leaves_the_wills_to_the_next_start() {
+    const BOUND: Duration = Duration::from_millis(2_500);
+    let gate = Arc::new(TurnGate::default());
+    with_runtime_layout(
+        128,
+        TestWriter::DurableGated(Arc::clone(&gate)),
+        Hooks::default(),
+        |runtime, directory| {
+            let clients: Vec<_> = (0..6)
+                .map(|n| open_with_will(runtime, &format!("will-{n}"), SessionExpiry::OnDisconnect))
+                .collect();
+            gate.close();
+            // Their ends are at the writer when the stop begins.
+            for (generation, _) in &clients[..3] {
+                runtime.close(*generation, "test_lost").unwrap();
+            }
+            until(runtime, |r| r.lifecycle.is_empty());
+            let ended = AtomicBool::new(false);
+            let stopped = thread::scope(|scope| {
+                scope.spawn(|| {
+                    while !ended.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_secs(1));
+                        gate.grant();
+                    }
+                });
+                let stopped = runtime.shutdown_within(BOUND);
+                ended.store(true, Ordering::Relaxed);
+                stopped
+            });
+            gate.free();
+            assert_eq!(code(stopped), Ok(()));
+            drop(clients);
+            let store =
+                mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
+                    .unwrap();
+            assert_eq!((store.sessions.len(), store.wills.len()), (3, 6));
+        },
+    );
+}
+
+/// A Will no store took before the stop is tried again ten seconds later:
+/// the stop does not wait for that, since it publishes none.
+#[test]
+fn a_stop_does_not_wait_for_a_will_to_be_tried_again() {
+    use super::will_fanout_reconnect::{LIMIT, deferred_will};
+    ADMISSION_TARGETS.with(|targets| targets.set(Some(LIMIT)));
+    with_runtime(128, |runtime, directory| {
+        let destinations = deferred_will(runtime);
+        assert!(!runtime.timers.is_empty(), "no retry was armed");
+        let started = Instant::now();
+        assert_eq!(code(runtime.shutdown_within(PATIENCE)), Ok(()));
+        let took = started.elapsed();
+        assert!(
+            took < Duration::from_secs(8),
+            "waited for a retry: {took:?}"
+        );
+        drop(destinations);
+        let store =
+            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+        assert_eq!(store.wills.len(), 1);
+    });
+    ADMISSION_TARGETS.with(|targets| targets.set(None));
 }
 
 /// The files of `directory` other than its journal and `store.sqlite`'s own
