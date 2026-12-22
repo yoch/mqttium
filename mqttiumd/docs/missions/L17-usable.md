@@ -72,7 +72,9 @@ does, every refusal one answer (5 / 0x87); a User Name is a claim where no
 listener verifies names and is refused where it cannot be verified once one
 does (`gate::claimed_name_is_principal`). Checks run off the coordinator in
 `auth::pool` (two workers, a queue drained inside the CONNECT deadline, four
-pending checks per source address, busy 3 / 0x89 otherwise). The reload
+pending checks per source address; a further CONNECT waits its turn within
+the CONNECT deadline, busy 3 / 0x89 at the deadline or when as many wait as
+may). The reload
 event (`runtime::reload`) at SIGHUP and its total pass at start-up. Tests:
 `credentials_wire`, `identity_wire`, `reload_wire`, the reconcile schedules
 of `runtime_tests`.
