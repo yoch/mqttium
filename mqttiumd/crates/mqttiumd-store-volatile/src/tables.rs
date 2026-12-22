@@ -13,8 +13,9 @@ use mqttiumd_contract::ids::{
 use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_contract::scoped_map::{ScopedKey, ScopedMap};
 use mqttiumd_contract::session::{SessionDetachment, SessionExpiry};
-use mqttiumd_store_api::{Decision, Limits, ReadError, SessionRecord, SessionState};
+use mqttiumd_store_api::{Decision, Limits, ReadError, RouteTarget, SessionRecord, SessionState};
 
+use crate::note_end_visited;
 use crate::witness::{self, IdentityBounds};
 
 /// Stored receipt recipe: live commits retain the immutable [`FrozenRecipe`]
@@ -301,6 +302,126 @@ impl SessionTable {
         self.entries
             .iter()
             .filter_map(|slot| slot.as_ref().map(|(_, row)| row))
+    }
+}
+
+/// The subscribers of one filter, each session once, in the order they
+/// subscribed, which is the order they are read in. One subscriber is found
+/// or leaves whatever number the others are: a list of at most `FEW` is
+/// searched, a longer one knows the place of each session.
+#[derive(Clone, Debug)]
+pub(crate) enum RouteTargets {
+    Few(Vec<RouteTarget>),
+    Many(Box<PlacedTargets>),
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PlacedTargets {
+    /// The subscribers, by the place each took.
+    order: BTreeMap<u64, RouteTarget>,
+    places: FlatMap<SessionId, u64>,
+    next: u64,
+}
+
+impl PlacedTargets {
+    fn push(&mut self, target: RouteTarget) {
+        self.places.insert(target.session, self.next);
+        self.order.insert(self.next, target);
+        self.next += 1;
+    }
+}
+
+impl Default for RouteTargets {
+    fn default() -> Self {
+        Self::Few(Vec::new())
+    }
+}
+
+impl FromIterator<RouteTarget> for RouteTargets {
+    fn from_iter<T: IntoIterator<Item = RouteTarget>>(targets: T) -> Self {
+        let mut list = Self::default();
+        for target in targets {
+            list.push(target);
+        }
+        list
+    }
+}
+
+impl RouteTargets {
+    pub(crate) const FEW: usize = 32;
+
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Few(list) => list.len(),
+            Self::Many(placed) => placed.order.len(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &RouteTarget> + '_ {
+        let (few, many) = match self {
+            Self::Few(list) => (Some(list.iter()), None),
+            Self::Many(placed) => (None, Some(placed.order.values())),
+        };
+        few.into_iter().flatten().chain(many.into_iter().flatten())
+    }
+
+    pub(crate) fn get(&self, session: SessionId) -> Option<&RouteTarget> {
+        match self {
+            Self::Few(list) => list.iter().find(|target| target.session == session),
+            Self::Many(placed) => placed.order.get(placed.places.get(&session)?),
+        }
+    }
+
+    /// `target`, whose session has no place, takes the last one.
+    pub(crate) fn push(&mut self, target: RouteTarget) {
+        match self {
+            Self::Few(list) if list.len() < Self::FEW => list.push(target),
+            Self::Few(list) => {
+                let mut placed = PlacedTargets::default();
+                for target in list.drain(..).chain([target]) {
+                    placed.push(target);
+                }
+                *self = Self::Many(Box::new(placed));
+            }
+            Self::Many(placed) => placed.push(target),
+        }
+    }
+
+    /// `target` in the place its session has, or in the last one.
+    pub(crate) fn set(&mut self, target: RouteTarget) {
+        let held = match self {
+            Self::Few(list) => list.iter_mut().find(|held| held.session == target.session),
+            Self::Many(placed) => placed
+                .places
+                .get(&target.session)
+                .and_then(|place| placed.order.get_mut(place)),
+        };
+        match held {
+            Some(held) => *held = target,
+            None => self.push(target),
+        }
+    }
+
+    /// `session`, if it has a place, leaves it. Whether it had one.
+    pub(crate) fn remove(&mut self, session: SessionId) -> bool {
+        match self {
+            Self::Few(list) => {
+                note_end_visited(list.len());
+                let place = list.iter().position(|target| target.session == session);
+                place.map(|place| list.remove(place)).is_some()
+            }
+            Self::Many(placed) => {
+                note_end_visited(1);
+                let place = placed.places.remove(&session);
+                place
+                    .and_then(|place| placed.order.remove(&place))
+                    .is_some()
+            }
+        }
     }
 }
 
@@ -818,6 +939,9 @@ pub(crate) fn is_open_will(recipe: &Recipe) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use mqttiumd_contract::packet::Qos;
+    use mqttiumd_contract::pubsub::SubscriptionOptions;
+
     use super::*;
 
     /// What `discard_with` read of the entry it removed.
@@ -834,6 +958,51 @@ mod tests {
             LogicalOwnerId::new(0),
             OperationSeq::new(seq),
         )
+    }
+
+    /// Against a plain list searched from end to end: the same subscribers,
+    /// in the same order, whatever joins, changes, leaves or comes back.
+    #[test]
+    fn the_subscribers_of_a_filter_are_those_of_a_plain_list() {
+        let mut targets = RouteTargets::default();
+        let mut list: Vec<RouteTarget> = Vec::new();
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut longest = 0;
+        for step in 0..40_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let target = RouteTarget {
+                session: SessionId::new(state >> 32 & 63),
+                qos: [Qos::AtMostOnce, Qos::AtLeastOnce][usize::from(state & 1 << 40 != 0)],
+                options: SubscriptionOptions::DEFAULT,
+            };
+            let held = list.iter().position(|t| t.session == target.session);
+            assert_eq!(targets.get(target.session), held.map(|n| &list[n]));
+            if state % 8 < 5 {
+                targets.set(target);
+                match held {
+                    Some(n) => list[n] = target,
+                    None => list.push(target),
+                }
+            } else {
+                assert_eq!(targets.remove(target.session), held.is_some());
+                held.map(|n| list.remove(n));
+            }
+            assert!(targets.iter().eq(&list), "{targets:?} for {list:?}");
+            assert_eq!(
+                (targets.len(), targets.is_empty()),
+                (list.len(), list.is_empty())
+            );
+            longest = longest.max(list.len());
+            if step % 1_000 == 0 {
+                targets = list.iter().copied().collect();
+            }
+            if step % 7_000 == 0 {
+                (targets, list) = Default::default();
+            }
+        }
+        assert!(longest > RouteTargets::FEW);
     }
 
     /// Audit B6: two sequences of one scope 2^32 apart, the first hot, the
