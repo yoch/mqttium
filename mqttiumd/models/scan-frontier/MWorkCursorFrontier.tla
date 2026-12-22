@@ -16,8 +16,11 @@
 (*   advance_known_through guard), verified alongside unconditional        *)
 (*   DirtyDuringLoad::Any / cursor clears on will, replay, and frontier    *)
 (*   changes;                                                              *)
-(* - FinishDelivery invalidation by WorkCursor so a finished delivery      *)
-(*   cannot be resurrected by an in-flight read;                           *)
+(* - FinishDelivery invalidation, so a finished delivery cannot be         *)
+(*   resurrected by an in-flight read: a finish spares the read only when  *)
+(*   WorkCursor and pub both put the row before its cursor;                *)
+(* - inline claims, in the owner's memory before their commit, ordered     *)
+(*   there by (greatest order_rev held or read, pub), below their key;     *)
 (* - connection disconnect and rebind preserving unfinished discovery.     *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets, TLC
@@ -28,9 +31,10 @@ CONSTANTS
     AllowReplay,        \* BOOLEAN: paged SUBSCRIBE stream + ReplayPage at streamCutoff
     AllowDisconnect,    \* BOOLEAN: disconnect/rebind during pagination
     AllowFinish,        \* BOOLEAN: finish loaded delivery during in-flight scan
+    AllowInline,        \* BOOLEAN: live publishes may be claimed inline (a third one is added)
     Mutation            \* "none", "validate-by-delivery-id", "read-ignores-frontier",
                         \* "frontier-clear-no-rescan", "advance-under-pending",
-                        \* "finish-by-delivery-id"
+                        \* "finish-by-delivery-id", "finish-by-key"
 
 Mutations == {
     "none",
@@ -38,7 +42,8 @@ Mutations == {
     "read-ignores-frontier",
     "frontier-clear-no-rescan",
     "advance-under-pending",
-    "finish-by-delivery-id"
+    "finish-by-delivery-id",
+    "finish-by-key"
 }
 
 \* Slots represent distinct obligations:
@@ -46,8 +51,10 @@ Mutations == {
 \*   2 = ordinary live publish A
 \*   3 = ordinary live publish B
 \*   4 = paged retained replay copy (order_rev = streamCutoff)
+\*   5 = ordinary live publish C (with AllowInline only)
 \* Publication ids are allocated monotonically from nextPub at submission time.
-Slots == 1..4
+Slots == 1..5
+LiveSlots == IF AllowInline THEN {2, 3, 5} ELSE {2, 3}
 
 NoneCursor == [rev |-> 0, pub |-> 0]
 IsNone(c) == c.rev = 0 /\ c.pub = 0
@@ -78,15 +85,18 @@ VARIABLES
     rev,                \* Monotonic store commit revision
     nextPub,            \* Monotonic Owner PublicationSeq allocator
     pubId,              \* [Slots -> Nat] allocated PublicationId (0 before allocation)
-    submitted,          \* SUBSET {1, 2, 3} submitted to store
+    submitted,          \* SUBSET {1, 2, 3, 5} submitted to store
     committed,          \* SUBSET Slots committed in store
     commitRev,          \* [Slots -> Nat] durable order_rev assigned in store
-    notified,           \* SUBSET {1, 2, 3} whose store commit reached Owner
+    notified,           \* SUBSET {1, 2, 3, 5} whose store commit reached Owner
     willPending,        \* Control-lane will admission in flight
     streamStarted,      \* Paged SUBSCRIBE committed
     streamActive,       \* Replay stream currently active in store
     streamCutoff,       \* Durable stream cutoff_rev (0 when inactive)
     replayCommitted,    \* ReplayPage committed slot 4
+    claims,             \* SUBSET LiveSlots claimed inline
+    place,              \* [Slots -> order_rev an inline claim takes when planned]
+    newest,             \* Newest order_rev the owner has read (0 without AllowInline)
     loaded,             \* SUBSET Slots loaded into Owner
     finished,           \* SUBSET Slots finished and deleted
     connected,          \* Session connected
@@ -109,12 +119,21 @@ VARIABLES
 vars == <<
     rev, nextPub, pubId, submitted, committed, commitRev, notified, willPending,
     streamStarted, streamActive, streamCutoff, replayCommitted,
+    claims, place, newest,
     loaded, finished, connected, owed, rescanNeeded, after, knownThrough,
     dirtyAny, dirtyPubs, loading, readAfter, readInvalidated,
     pageReady, pageItems, pageNext, pageFrontier, pageFatal, didDisconnect
 >>
 
-PendingLive == (submitted \cap {2, 3}) \ notified
+\* Ordinary publishes whose commit the owner does not know. An inline claim is
+\* not one of them: its row is in memory.
+PendingLive == ((submitted \cap LiveSlots) \ notified) \ claims
+
+\* The key by which the owner orders a row of its memory.
+OwnKey(s) == IF s \in claims THEN [rev |-> place[s], pub |-> pubId[s]]
+             ELSE CursorOf(s, commitRev, pubId)
+
+MaxRev(S) == CHOOSE r \in S : \A x \in S : x <= r
 
 Init ==
     /\ Mutation \in Mutations
@@ -131,6 +150,9 @@ Init ==
     /\ streamActive = FALSE
     /\ streamCutoff = 0
     /\ replayCommitted = FALSE
+    /\ claims = {}
+    /\ place = [s \in Slots |-> 0]
+    /\ newest = 0
     /\ loaded = {}
     /\ finished = {}
     /\ connected = TRUE
@@ -157,35 +179,58 @@ AdmitWill ==
     /\ pubId' = [pubId EXCEPT ![1] = nextPub]
     /\ nextPub' = nextPub + 1
     /\ willPending' = TRUE
-    /\ UNCHANGED <<rev, committed, commitRev, notified,
+    /\ UNCHANGED <<claims, place, newest, rev, committed, commitRev, notified,
                    streamStarted, streamActive, streamCutoff, replayCommitted,
                    loaded, finished, connected, owed, rescanNeeded, after, knownThrough,
                    dirtyAny, dirtyPubs, loading, readAfter, readInvalidated,
                    pageReady, pageItems, pageNext, pageFrontier, pageFatal, didDisconnect>>
 
-\* 2. Admit next ordinary non-inline live publish (slot 2 then slot 3).
+\* 2. Admit next ordinary non-inline live publish (slot 2, 3, then 5).
 AdmitLive ==
-    \E s \in {2, 3} :
-        /\ s \notin submitted
-        /\ (s = 2 \/ 2 \in submitted)
+    \E s \in LiveSlots \ submitted :
+        /\ \A x \in LiveSlots \ submitted : s <= x
         /\ submitted' = submitted \cup {s}
         /\ pubId' = [pubId EXCEPT ![s] = nextPub]
         /\ nextPub' = nextPub + 1
-        /\ UNCHANGED <<rev, committed, commitRev, notified, willPending,
+        /\ UNCHANGED <<claims, place, newest, rev, committed, commitRev, notified, willPending,
                        streamStarted, streamActive, streamCutoff, replayCommitted,
                        loaded, finished, connected, owed, rescanNeeded, after, knownThrough,
                        dirtyAny, dirtyPubs, loading, readAfter, readInvalidated,
                        pageReady, pageItems, pageNext, pageFrontier, pageFatal, didDisconnect>>
 
+\* 2b. A caught-up session claims the next live publish inline: its row is in
+\*     memory at once, at the newest order_rev the owner has read, or at the
+\*     greatest it still holds: both must do. No read is in flight or owed, and
+\*     every ordinary publish before it is answered.
+AdmitInline ==
+    /\ AllowInline /\ connected /\ ~loading /\ ~rescanNeeded /\ IsNone(after)
+    /\ PendingLive = {} /\ ~willPending /\ ~streamActive
+    /\ \E s \in LiveSlots \ submitted :
+        /\ \A x \in LiveSlots \ submitted : s <= x
+        /\ submitted' = submitted \cup {s}
+        /\ pubId' = [pubId EXCEPT ![s] = nextPub]
+        /\ nextPub' = nextPub + 1
+        /\ claims' = claims \cup {s}
+        /\ loaded' = loaded \cup {s}
+        /\ \E r \in {newest, MaxRev({0} \cup {OwnKey(x).rev : x \in loaded})} :
+              place' = [place EXCEPT ![s] = r]
+        /\ UNCHANGED <<rev, committed, commitRev, notified, willPending,
+                       streamStarted, streamActive, streamCutoff, replayCommitted,
+                       newest, finished, connected, owed, rescanNeeded, after, knownThrough,
+                       dirtyAny, dirtyPubs, loading, readAfter, readInvalidated,
+                       pageReady, pageItems, pageNext, pageFrontier, pageFatal, didDisconnect>>
+
 \* 3. Store commits one submitted live or will admission (control-lane will may
 \*    commit after a later-allocated ordinary-lane live publish, inverting pub vs rev).
+\*    Nothing planned after an inline claim commits before it.
 StoreCommit ==
     \E s \in (submitted \ committed) :
+        /\ \A c \in claims \ committed : pubId[s] <= pubId[c]
         /\ LET r == rev + 1
            IN /\ rev' = r
               /\ committed' = committed \cup {s}
               /\ commitRev' = [commitRev EXCEPT ![s] = r]
-              /\ UNCHANGED <<nextPub, pubId, submitted, notified, willPending,
+              /\ UNCHANGED <<claims, place, newest, nextPub, pubId, submitted, notified, willPending,
                              streamStarted, streamActive, streamCutoff, replayCommitted,
                              loaded, finished, connected, owed, rescanNeeded, after, knownThrough,
                              dirtyAny, dirtyPubs, loading, readAfter, readInvalidated,
@@ -193,7 +238,7 @@ StoreCommit ==
 
 \* 4. Owner applies ordinary live commit using mark_dirty_from(pub) (stays by id).
 ApplyLiveCommit ==
-    \E s \in ((submitted \cap {2, 3} \cap committed) \ notified) :
+    \E s \in (((submitted \cap LiveSlots \cap committed) \ notified) \ claims) :
         /\ notified' = notified \cup {s}
         /\ rescanNeeded' = IF connected THEN TRUE ELSE rescanNeeded
         /\ owed' = IF connected THEN owed ELSE TRUE
@@ -202,10 +247,22 @@ ApplyLiveCommit ==
         /\ after' = IF ~IsNone(after) /\ after.pub >= pubId[s] THEN NoneCursor ELSE after
         /\ knownThrough' = IF ~IsNone(knownThrough) /\ knownThrough.pub >= pubId[s]
                            THEN NoneCursor ELSE knownThrough
-        /\ UNCHANGED <<rev, nextPub, pubId, submitted, committed, commitRev, willPending,
+        /\ UNCHANGED <<claims, place, newest, rev, nextPub, pubId, submitted, committed, commitRev, willPending,
                        streamStarted, streamActive, streamCutoff, replayCommitted,
                        loaded, finished, connected, dirtyAny,
                        loading, readAfter, readInvalidated,
+                       pageReady, pageItems, pageNext, pageFrontier, pageFatal, didDisconnect>>
+
+\* 4b. The commit of an inline claim is known, from its answer or from a
+\*     receipt: the row is in memory, nothing is owed.
+AnswerClaim ==
+    \E s \in ((claims \cap committed) \ notified) :
+        /\ notified' = notified \cup {s}
+        /\ UNCHANGED <<rev, nextPub, pubId, submitted, committed, commitRev, willPending,
+                       streamStarted, streamActive, streamCutoff, replayCommitted,
+                       claims, place, newest,
+                       loaded, finished, connected, owed, rescanNeeded, after, knownThrough,
+                       dirtyAny, dirtyPubs, loading, readAfter, readInvalidated,
                        pageReady, pageItems, pageNext, pageFrontier, pageFatal, didDisconnect>>
 
 \* 5. Owner applies control-lane Will commit: unconditional mark_dirty(Any) & cursor clear.
@@ -218,7 +275,7 @@ ApplyWillCommit ==
     /\ dirtyAny' = IF loading THEN TRUE ELSE dirtyAny
     /\ after' = NoneCursor
     /\ knownThrough' = NoneCursor
-    /\ UNCHANGED <<rev, nextPub, pubId, submitted, committed, commitRev,
+    /\ UNCHANGED <<claims, place, newest, rev, nextPub, pubId, submitted, committed, commitRev,
                    streamStarted, streamActive, streamCutoff, replayCommitted,
                    loaded, finished, connected, dirtyPubs,
                    loading, readAfter, readInvalidated,
@@ -227,6 +284,7 @@ ApplyWillCommit ==
 \* 6. Paged SUBSCRIBE commits: sets active stream with cutoff = r and clears cursors.
 SubscribePaged ==
     /\ AllowReplay /\ ~streamStarted
+    /\ claims \subseteq committed    \* first in, first out behind the claims
     /\ LET r == rev + 1
        IN /\ rev' = r
           /\ streamStarted' = TRUE
@@ -237,7 +295,7 @@ SubscribePaged ==
           /\ dirtyAny' = IF loading THEN TRUE ELSE dirtyAny
           /\ after' = NoneCursor
           /\ knownThrough' = NoneCursor
-          /\ UNCHANGED <<nextPub, pubId, submitted, committed, commitRev, notified, willPending,
+          /\ UNCHANGED <<claims, place, newest, nextPub, pubId, submitted, committed, commitRev, notified, willPending,
                          replayCommitted, loaded, finished, connected, dirtyPubs,
                          loading, readAfter, readInvalidated,
                          pageReady, pageItems, pageNext, pageFrontier, pageFatal, didDisconnect>>
@@ -257,7 +315,7 @@ CommitReplayPage ==
           /\ dirtyAny' = IF loading THEN TRUE ELSE dirtyAny
           /\ after' = NoneCursor
           /\ knownThrough' = NoneCursor
-          /\ UNCHANGED <<submitted, notified, willPending,
+          /\ UNCHANGED <<claims, place, newest, submitted, notified, willPending,
                          streamStarted, streamActive, streamCutoff,
                          loaded, finished, connected, dirtyPubs,
                          loading, readAfter, readInvalidated,
@@ -276,7 +334,7 @@ StreamExhaust ==
             /\ dirtyAny' = IF loading THEN TRUE ELSE dirtyAny
             /\ after' = NoneCursor
             /\ knownThrough' = NoneCursor
-    /\ UNCHANGED <<rev, nextPub, pubId, submitted, committed, commitRev, notified, willPending,
+    /\ UNCHANGED <<claims, place, newest, rev, nextPub, pubId, submitted, committed, commitRev, notified, willPending,
                    streamStarted, replayCommitted, loaded, finished, connected, dirtyPubs,
                    loading, readAfter, readInvalidated,
                    pageReady, pageItems, pageNext, pageFrontier, pageFatal, didDisconnect>>
@@ -296,7 +354,7 @@ BeginScan ==
           /\ rescanNeeded' = FALSE
           /\ dirtyAny' = FALSE
           /\ dirtyPubs' = {}
-          /\ UNCHANGED <<rev, nextPub, pubId, submitted, committed, commitRev, notified, willPending,
+          /\ UNCHANGED <<claims, place, newest, rev, nextPub, pubId, submitted, committed, commitRev, notified, willPending,
                          streamStarted, streamActive, streamCutoff, replayCommitted,
                          loaded, finished, connected, owed, after, knownThrough,
                          pageFatal, didDisconnect>>
@@ -319,7 +377,7 @@ StoreSnapshot ==
           /\ pageItems' = items
           /\ pageNext' = nxt
           /\ pageFrontier' = F
-          /\ UNCHANGED <<rev, nextPub, pubId, submitted, committed, commitRev, notified, willPending,
+          /\ UNCHANGED <<claims, place, newest, rev, nextPub, pubId, submitted, committed, commitRev, notified, willPending,
                          streamStarted, streamActive, streamCutoff, replayCommitted,
                          loaded, finished, connected, owed, rescanNeeded, after, knownThrough,
                          dirtyAny, dirtyPubs, loading, readAfter, readInvalidated,
@@ -369,6 +427,8 @@ CompletePage ==
                \/ (~IsNone(high) /\ \E p \in dirtyPubs : p > high.pub)
        IN /\ pageFatal' = (pageFatal \/ badOrder)
           /\ loaded' = loaded \cup added
+          /\ newest' = IF AllowInline
+                       THEN MaxRev({newest} \cup {commitRev[x] : x \in added}) ELSE newest
           /\ loading' = FALSE
           /\ readAfter' = NoneCursor
           /\ readInvalidated' = FALSE
@@ -409,25 +469,30 @@ CompletePage ==
                                        ELSE knownThrough
           /\ UNCHANGED <<rev, nextPub, pubId, submitted, committed, commitRev, notified, willPending,
                          streamStarted, streamActive, streamCutoff, replayCommitted,
-                         finished, connected, owed, didDisconnect>>
+                         claims, place, finished, connected, owed, didDisconnect>>
 
-\* 12. Finish a loaded delivery: invalidates any in-flight scan whose readAfter <= d (WorkCursor).
-\*     Mutant "finish-by-delivery-id" compares pub only instead of WorkCursor.
+\* 12. Finish a loaded delivery: invalidates an in-flight scan unless its key and
+\*     its pub both put it before readAfter. The pub is exact for an inline claim,
+\*     whose key is not known: nothing planned after it commits before it. The key
+\*     is exact for every other row. Mutants "finish-by-delivery-id" and
+\*     "finish-by-key" compare one of the two only.
 FinishDelivery ==
     /\ AllowFinish
     /\ \E s \in loaded :
+        /\ s \in claims => s \in notified
         /\ loaded' = loaded \ {s}
         /\ finished' = finished \cup {s}
         /\ LET mayContain ==
                    IF IsNone(readAfter) THEN TRUE
-                   ELSE IF Mutation = "finish-by-delivery-id"
-                        THEN readAfter.pub <= pubId[s]
-                        ELSE CursorLe(readAfter, CursorOf(s, commitRev, pubId))
+                   ELSE \/ /\ Mutation # "finish-by-key"
+                           /\ readAfter.pub <= pubId[s]
+                        \/ /\ Mutation # "finish-by-delivery-id"
+                           /\ CursorLe(readAfter, OwnKey(s))
            IN IF loading /\ mayContain
               THEN /\ readInvalidated' = TRUE
                    /\ after' = NoneCursor
               ELSE UNCHANGED <<readInvalidated, after>>
-        /\ UNCHANGED <<rev, nextPub, pubId, submitted, committed, commitRev, notified, willPending,
+        /\ UNCHANGED <<claims, place, newest, rev, nextPub, pubId, submitted, committed, commitRev, notified, willPending,
                        streamStarted, streamActive, streamCutoff, replayCommitted,
                        connected, owed, rescanNeeded, knownThrough, dirtyAny, dirtyPubs,
                        loading, readAfter, pageReady, pageItems, pageNext, pageFrontier,
@@ -452,7 +517,7 @@ Disconnect ==
     /\ pageFrontier' = 0
     /\ dirtyAny' = FALSE
     /\ dirtyPubs' = {}
-    /\ UNCHANGED <<rev, nextPub, pubId, submitted, committed, commitRev, notified, willPending,
+    /\ UNCHANGED <<claims, place, newest, rev, nextPub, pubId, submitted, committed, commitRev, notified, willPending,
                    streamStarted, streamActive, streamCutoff, replayCommitted,
                    loaded, finished, pageFatal>>
 
@@ -462,7 +527,7 @@ Rebind ==
     /\ connected' = TRUE
     /\ rescanNeeded' = owed
     /\ owed' = FALSE
-    /\ UNCHANGED <<rev, nextPub, pubId, submitted, committed, commitRev, notified, willPending,
+    /\ UNCHANGED <<claims, place, newest, rev, nextPub, pubId, submitted, committed, commitRev, notified, willPending,
                    streamStarted, streamActive, streamCutoff, replayCommitted,
                    loaded, finished, after, knownThrough, dirtyAny, dirtyPubs,
                    loading, readAfter, readInvalidated, pageReady, pageItems,
@@ -470,7 +535,7 @@ Rebind ==
 
 Terminal ==
     /\ connected
-    /\ 2 \in submitted /\ 3 \in submitted
+    /\ LiveSlots \subseteq submitted
     /\ (~AllowWill \/ 1 \in submitted)
     /\ (submitted \subseteq notified)
     /\ ~willPending
@@ -486,8 +551,10 @@ Done ==
 Next ==
     \/ AdmitWill
     \/ AdmitLive
+    \/ AdmitInline
     \/ StoreCommit
     \/ ApplyLiveCommit
+    \/ AnswerClaim
     \/ ApplyWillCommit
     \/ SubscribePaged
     \/ CommitReplayPage
@@ -510,9 +577,10 @@ TypeOK ==
     /\ rev \in 0..10
     /\ nextPub \in 1..5
     /\ pubId \in [Slots -> 0..4]
-    /\ submitted \subseteq {1, 2, 3}
+    /\ submitted \subseteq {1, 2, 3, 5}
     /\ committed \subseteq Slots
-    /\ notified \subseteq {1, 2, 3}
+    /\ notified \subseteq {1, 2, 3, 5}
+    /\ claims \subseteq LiveSlots
     /\ loaded \subseteq Slots /\ finished \subseteq Slots
     /\ pageFatal \in BOOLEAN
 
@@ -522,6 +590,13 @@ NoFatalPageOrder == ~pageFatal
 \* While a replay stream is active, no post-cutoff live obligation is exposed.
 RespectsFrontier ==
     streamActive => \A s \in loaded : commitRev[s] <= streamCutoff
+
+\* The place of an inline claim gives, against every row the owner read from the
+\* store and holds, the order of the store.
+PlaceStands ==
+    \A c \in claims \cap loaded \cap committed, x \in (loaded \cap committed) \ claims :
+        CursorLt(OwnKey(c), OwnKey(x))
+        <=> CursorLt(CursorOf(c, commitRev, pubId), CursorOf(x, commitRev, pubId))
 
 \* A finished delivery is never resurrected by an in-flight read completion.
 NoResurrectedFinished ==

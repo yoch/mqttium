@@ -38,10 +38,14 @@ it:
 So every row in memory when the claim is planned has a smaller revision, and
 every row loaded later a greater one. `OneOrder` checks it for each pair.
 
-The place can be lower than the key the store reads the row by. An in-flight
-work page must therefore be invalidated by the end of an inline claim whatever
-the cursor of the page. No model covers this comparison with a place: it is an
-obligation of the code, to be tested there.
+The place can be lower than the key the store reads the row by, and a page may
+end on the exact key of another claim. The end of a row therefore spares an
+in-flight work page only when its key and its identity both put it before the
+cursor of the page: the identity is exact for a claim, by 2, and the key for
+every other row, so no row needs a mark. `MWorkCursorFrontier`, in
+[`../scan-frontier`](../scan-frontier/README.md), checks it
+(`repaired-inline-claims`), and fails with either half alone
+(`mut-finish-by-key`, `mut-finish-by-delivery-id`).
 
 ## Why a resolved claim is not read again
 

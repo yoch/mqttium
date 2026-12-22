@@ -3,7 +3,7 @@
   "status": "specification",
   "acceptance": 2,
   "applies_to": "proposed",
-  "summary": "Commit-order work-page pagination using WorkCursor = (order_rev, publication, idx) (records 0032, 0051, and 0079): read_work scanning in commit order with store-computed replay frontier F, plan_work_page strict-order and cursor-progress validation by WorkCursor for every session (covering control-lane will vs ordinary-lane publish inversions and paged replay with higher publication id at lower order_rev), the four publication-id comparisons that stay by id alongside unconditional invalidation on will, replay, and frontier transitions, finish invalidation by WorkCursor, and disconnect/rebind discovery debt.",
+  "summary": "Commit-order work-page pagination using WorkCursor = (order_rev, publication, idx) (records 0032, 0051, and 0079): read_work scanning in commit order with store-computed replay frontier F, plan_work_page strict-order and cursor-progress validation by WorkCursor for every session (covering control-lane will vs ordinary-lane publish inversions and paged replay with higher publication id at lower order_rev), the four publication-id comparisons that stay by id alongside unconditional invalidation on will, replay, and frontier transitions, finish invalidation by WorkCursor and by publication, and disconnect/rebind discovery debt. Inline claims, in the owner's memory before their commit, finish during a read of their rows.",
   "issues": [
     648
   ],
@@ -26,7 +26,9 @@
       "disabled_actions": {
         "SubscribePaged": "tested in repaired-paged-replay and repaired-will-and-replay",
         "CommitReplayPage": "tested in repaired-paged-replay and repaired-will-and-replay",
-        "StreamExhaust": "tested in repaired-paged-replay and repaired-will-and-replay"
+        "StreamExhaust": "tested in repaired-paged-replay and repaired-will-and-replay",
+        "AdmitInline": "tested in repaired-inline-claims",
+        "AnswerClaim": "tested in repaired-inline-claims"
       }
     },
     {
@@ -43,7 +45,9 @@
       ],
       "disabled_actions": {
         "AdmitWill": "tested in repaired-will-and-live and repaired-will-and-replay",
-        "ApplyWillCommit": "tested in repaired-will-and-live and repaired-will-and-replay"
+        "ApplyWillCommit": "tested in repaired-will-and-live and repaired-will-and-replay",
+        "AdmitInline": "tested in repaired-inline-claims",
+        "AnswerClaim": "tested in repaired-inline-claims"
       }
     },
     {
@@ -61,7 +65,30 @@
       "disabled_actions": {
         "FinishDelivery": "tested in repaired-will-and-live and repaired-paged-replay",
         "Disconnect": "tested in repaired-will-and-live and repaired-paged-replay",
-        "Rebind": "tested in repaired-will-and-live and repaired-paged-replay"
+        "Rebind": "tested in repaired-will-and-live and repaired-paged-replay",
+        "AdmitInline": "tested in repaired-inline-claims",
+        "AnswerClaim": "tested in repaired-inline-claims"
+      }
+    },
+    {
+      "config": "MWorkCursorFrontier-repaired-inline-claims.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoFatalPageOrder",
+        "RespectsFrontier",
+        "PlaceStands",
+        "NoResurrectedFinished",
+        "KnownThroughSound",
+        "NoInvisibleObligation"
+      ],
+      "disabled_actions": {
+        "AdmitWill": "tested in repaired-will-and-live and repaired-will-and-replay",
+        "ApplyWillCommit": "tested in repaired-will-and-live and repaired-will-and-replay",
+        "SubscribePaged": "tested in repaired-paged-replay and repaired-will-and-replay",
+        "CommitReplayPage": "tested in repaired-paged-replay and repaired-will-and-replay",
+        "StreamExhaust": "tested in repaired-paged-replay and repaired-will-and-replay"
       }
     },
     {
@@ -86,6 +113,16 @@
     },
     {
       "config": "MWorkCursorFrontier-mut-finish-by-delivery-id.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoResurrectedFinished",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "WorkCursor pagination not yet built; tests to be written with the work-cursor pagination."
+      }
+    },
+    {
+      "config": "MWorkCursorFrontier-mut-finish-by-key.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoResurrectedFinished",

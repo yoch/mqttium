@@ -66,6 +66,8 @@ python ../tools/formal/run_tlc.py --models-dir models/scan-frontier
 | `Done` | quiescent state (no pending work) | `higher_publication_commit_during_terminal_page_still_rescans_above_known_through` |
 | `AdmitWill` | Control-lane will admission placed in flight ahead of or alongside ordinary publications (`MWorkCursorFrontier`). | to be written with the work-cursor pagination |
 | `AdmitLive` | Ordinary-lane non-inline live admission recorded in pending publications (`MWorkCursorFrontier`). | to be written with the work-cursor pagination |
+| `AdmitInline` | A caught-up session claims a publication inline (`Owner::plan_inline_claim_target`, `Owner::apply_inline_claim_insert`): its row is in memory before its commit, at the greatest `order_rev` held or read (`MWorkCursorFrontier`). | to be written with the work-cursor pagination |
+| `AnswerClaim` | The commit of an inline claim is known and nothing is owed; its finish then invalidates an in-flight read unless its key and its identity both put it before the cursor (`MWorkCursorFrontier`). | to be written with the work-cursor pagination |
 | `ApplyLiveCommit` | Live commit applies `mark_dirty_from` by publication id and records `DirtyDuringLoad` publication bounds (`MWorkCursorFrontier`). | to be written with the work-cursor pagination |
 | `ApplyWillCommit` | Will commit applies unconditional dirty invalidation and clears `after` and `known_through` (`MWorkCursorFrontier`). | to be written with the work-cursor pagination |
 | `SubscribePaged` | Paged SUBSCRIBE commits a replay stream frontier and clears scan cursors (`MWorkCursorFrontier`). | to be written with the work-cursor pagination |
