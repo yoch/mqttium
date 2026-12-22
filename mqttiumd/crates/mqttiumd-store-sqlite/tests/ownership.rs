@@ -53,6 +53,21 @@ fn ownership_conformance_on_sqlite() {
     ownership_conformance::all(&sqlite(&directory));
 }
 
+/// A consumption of a QoS 0 copy meets the fence of a purge as a claim
+/// does, in the reference store and in this one.
+#[test]
+fn a_purge_that_waits_fences_consumptions() {
+    let directory = Directory::new();
+    ownership_conformance::purge_fences_consumptions_until_its_last_page(
+        &mut World::with_limits(&MemoryStore::create, limits()),
+        &MemoryStore::set_durability,
+    );
+    ownership_conformance::purge_fences_consumptions_until_its_last_page(
+        &mut World::with_limits(&sqlite(&directory), limits()),
+        &SqliteStore::set_durability,
+    );
+}
+
 fn reopened(path: &Path) -> SqliteStore {
     SqliteStore::open(path).unwrap()
 }

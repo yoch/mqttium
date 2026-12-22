@@ -163,9 +163,9 @@ pub(crate) const READ_DEFER_GRACE: Duration = Duration::from_secs(5);
 /// stalled socket; healthy sockets retire immediately upon that frame's own
 /// `Written::Complete` receipt.
 pub(crate) const CLOSE_FLUSH_FALLBACK: Duration = Duration::from_secs(2);
-/// How long a maintenance request a `log` store deferred (its log at the
-/// cap of its second segment while the checkpoint image is written) waits
-/// before it is sent again.
+/// How long a maintenance request the store deferred (a `log` store at the
+/// cap of its second segment while the checkpoint image is written, or a
+/// medium with no room) waits before it is sent again.
 pub(crate) const MAINTENANCE_DEFERRED: Duration = Duration::from_millis(100);
 /// How long the owner waits for the answer to a session open before its
 /// one prompt resolution (ADR 0071): a third of [`CONNECT_DEADLINE`], so a
@@ -2544,7 +2544,12 @@ impl Runtime<'_> {
                 })).map_err(event_failure)?;
             }
         }
-        let inventory = (self.expiry_timers.len(), self.clock_checkpoint.is_some());
+        // A deferred checkpoint is still asked for: its attempts, as many as
+        // the store refuses, are not recorded one by one.
+        let inventory = (
+            self.expiry_timers.len(),
+            self.clock_checkpoint.is_some() || self.clock_checkpoint_deferred.get().is_some(),
+        );
         if self.last_expiry_inventory != Some(inventory) {
             self.events
                 .emit(
@@ -9489,12 +9494,18 @@ impl Runtime<'_> {
         }
     }
 
-    /// A step that moved the wills on asks for the next page (cold).
+    /// A step that moved the wills on asks for the next page (cold). With
+    /// no room in the control lane the read stays owed, and
+    /// `discover_work_at` asks for it. It is asked for even while the
+    /// owner would not start it (`will_discovery_startable`): the request
+    /// is stepped in the next round, after the page or the answer in hand
+    /// that holds it back.
     #[cold]
     #[inline(never)]
     fn continue_will_discovery(&mut self) -> Result<(), Failure> {
         if !self.owner.will_status().admission_pending
             && self.owner.will_discovery_owed()
+            && self.control_room() != 0
             && !self
                 .control_inputs
                 .iter()
@@ -10313,7 +10324,8 @@ impl Runtime<'_> {
                 {
                     return Err(Failure::plain("clock_checkpoint_correlation"));
                 }
-                // Nothing was written: submitted again after a pause.
+                // Submitted again after a pause: were it written after all, the
+                // answer is the anchor held.
                 self.clock_checkpoint = None;
                 let judged = self.clock_now();
                 self.clock_checkpoint_deferred

@@ -75,7 +75,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::config::DbConfig;
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
 
 use mqttiumd_contract::capacity::{
@@ -595,6 +595,11 @@ impl Fault {
             Self::Read(error) => *error,
         }
     }
+
+    /// Whether a statement found no room (`SQLITE_FULL`).
+    fn no_room(&self) -> bool {
+        matches!(self, Self::Sql(error) if error.sqlite_error_code() == Some(ErrorCode::DiskFull))
+    }
 }
 
 impl From<ReadError> for Fault {
@@ -620,31 +625,31 @@ impl From<Corrupt> for Fault {
 enum Abort<E> {
     Refused(E),
     /// Preserve durable-read causes through controls such as epoch opening.
-    Read(ReadError),
+    Read(Fault),
     Fault,
 }
 
 impl<E> From<rusqlite::Error> for Abort<E> {
     fn from(error: rusqlite::Error) -> Self {
-        Self::Read(reader::sql_error(&error))
+        Self::Read(error.into())
     }
 }
 
 impl<E> From<Corrupt> for Abort<E> {
-    fn from(_: Corrupt) -> Self {
-        Self::Read(ReadError::InvalidData)
+    fn from(corrupt: Corrupt) -> Self {
+        Self::Read(corrupt.into())
     }
 }
 
 impl<E> From<ReadError> for Abort<E> {
     fn from(error: ReadError) -> Self {
-        Self::Read(error)
+        Self::Read(error.into())
     }
 }
 
 impl<E> From<Fault> for Abort<E> {
-    fn from(error: Fault) -> Self {
-        Self::Read(error.read_error())
+    fn from(fault: Fault) -> Self {
+        Self::Read(fault)
     }
 }
 
@@ -683,7 +688,7 @@ impl<T, E> From<Halt> for Txn<T, E> {
 fn halt<E>(abort: Abort<E>) -> Result<E, Halt> {
     match abort {
         Abort::Refused(refusal) => Ok(refusal),
-        Abort::Read(error) => Err(Halt::Read(error)),
+        Abort::Read(fault) => Err(Halt::Read(fault.read_error())),
         Abort::Fault => Err(Halt::Unwritten(UnknownCause::Read(ReadError::InvalidData))),
     }
 }
@@ -3079,6 +3084,14 @@ pub struct SqliteStore {
     recovery_scan: RefCell<Option<RecoveryScan>>,
     settings: Settings,
     durability: Durability,
+    /// Whether the last `transact` stopped on what can pass by itself: a
+    /// file another connection holds when the transaction begins, or no
+    /// room (`SQLITE_FULL`), whether a statement or the `COMMIT` meets it.
+    /// Nothing is durable then, after a `COMMIT` either: the engine reports
+    /// the want of room for a write to the log it could not make, and the
+    /// commit record is the last it makes.
+    /// This rests on the default VFS without `psow=0`.
+    passes: bool,
     /// Whether a message-expiry sweep can find anything, known without a
     /// query: read at opening, then moved only by committed transactions.
     expiry: ExpirySummary,
@@ -3488,6 +3501,7 @@ impl SqliteStore {
             recovery_scan: RefCell::new(None),
             settings,
             durability: Durability::Available,
+            passes: false,
             expiry,
             #[cfg(feature = "kill-points")]
             kill_hook: kill_points::Shared::default(),
@@ -3723,23 +3737,35 @@ impl SqliteStore {
     ) -> Txn<T, E> {
         let failing = self.durability == Durability::Failing;
         let mut staged = None;
+        let mut passes = false;
         let result = (|| {
             let tx: Transaction<'_> = self
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|_| Halt::Unwritten(UnknownCause::Begin))?;
+                .map_err(|error| {
+                    passes = matches!(
+                        error.sqlite_error_code(),
+                        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+                    );
+                    Halt::Unwritten(UnknownCause::Begin)
+                })?;
             let mut meta = read_meta(&tx).map_err(|fault| Halt::Read(fault.read_error()))?;
             let value = match prepare(&tx, &mut meta) {
                 Ok(value) => value,
                 // Dropping the transaction rolls it back.
-                Err(abort) => return halt(abort).map(Err),
+                Err(abort) => {
+                    passes = matches!(&abort, Abort::Read(fault) if fault.no_room());
+                    return halt(abort).map(Err);
+                }
             };
             meta.revision = meta
                 .revision
                 .checked_add(1)
                 .ok_or(Halt::Unwritten(UnknownCause::RevisionExhausted))?;
-            write_meta(&tx, &meta)
-                .map_err(|fault| Halt::Unwritten(UnknownCause::Read(fault.read_error())))?;
+            write_meta(&tx, &meta).map_err(|fault| {
+                passes = fault.no_room();
+                Halt::Unwritten(UnknownCause::Read(fault.read_error()))
+            })?;
             // K1 `store.commit.prepared`: every row written, `COMMIT` not
             // called; the transaction is open.
             #[cfg(feature = "kill-points")]
@@ -3748,10 +3774,13 @@ impl SqliteStore {
                 return Err(Halt::Unwritten(UnknownCause::FailingMedium));
             }
             staged = Some(meta);
-            tx.commit()
-                .map_err(|_| Halt::Unwritten(UnknownCause::Commit))?;
+            tx.commit().map_err(|error| {
+                passes = error.sqlite_error_code() == Some(ErrorCode::DiskFull);
+                Halt::Unwritten(UnknownCause::Commit)
+            })?;
             Ok(Ok(value))
         })();
+        self.passes = passes;
         if let Some(meta) = staged {
             self.expiry.settle(meta.expiring_staged, result.is_ok());
             self.caches.get_mut().settle_counts(&meta, result.is_ok());
@@ -3760,6 +3789,31 @@ impl SqliteStore {
             Ok(Ok(value)) => Txn::Committed(value),
             Ok(Err(refusal)) => Txn::Refused(refusal),
             Err(halt) => halt.into(),
+        }
+    }
+
+    /// The answer to a page of a purge or of an expiry sweep, or to a clock
+    /// checkpoint, that `transact` did not commit, for `cause`. Only
+    /// `Unavailable` has it sent again: nothing was written, for a cause
+    /// that can pass by itself (`passes`, or a medium declared failing).
+    /// Any other error ends the run.
+    fn page_refused(&mut self, cause: UnknownCause) -> ReadError {
+        if self.passes {
+            return ReadError::Unavailable;
+        }
+        match cause {
+            UnknownCause::FailingMedium => ReadError::Unavailable,
+            UnknownCause::Read(error) if error != ReadError::Unavailable => error,
+            // The page may be durable: neither page keeps a receipt to
+            // answer its removals again, and the same page sent again
+            // finds nothing. The next start counts what is queued.
+            UnknownCause::Commit => {
+                self.caches.get_mut().clear_after_uncertain_commit();
+                ReadError::Io
+            }
+            // A read calls unavailable what it cannot class, such as a
+            // statement the engine cannot run: nothing says it will pass.
+            _ => ReadError::Io,
         }
     }
 
@@ -4754,8 +4808,7 @@ impl DurableStore for SqliteStore {
     ) -> Result<MessageExpirySweep, ReadError> {
         let ends_pass = self.expiry.continues(after);
         match self.transact(|conn, meta| {
-            let result = message_expiry::sweep(conn, meta, now, after, limit)
-                .map_err(|fault| Abort::Read(fault.read_error()))?;
+            let result = message_expiry::sweep(conn, meta, now, after, limit)?;
             // The count after this page's own deletions, as it commits.
             let recount = (ends_pass && !result.more)
                 .then(|| {
@@ -4780,12 +4833,8 @@ impl DurableStore for SqliteStore {
                 self.expiry.swept(after, result.next, recount);
                 Ok(result)
             }
-            Txn::ReadFailed(error) => Err(error),
-            Txn::NotWritten(UnknownCause::Commit) => {
-                self.caches.get_mut().clear_after_uncertain_commit();
-                Err(ReadError::Unavailable)
-            }
-            Txn::NotWritten(_) => Err(ReadError::Unavailable),
+            Txn::ReadFailed(error) => Err(self.page_refused(UnknownCause::Read(error))),
+            Txn::NotWritten(cause) => Err(self.page_refused(cause)),
         }
     }
 
@@ -4805,8 +4854,7 @@ impl DurableStore for SqliteStore {
         limit: usize,
     ) -> Result<mqttiumd_store_api::PolicyPurgePage, ReadError> {
         match self.transact(|conn, meta| {
-            let page = policy_purge::purge(conn, meta, policy, scope, after, limit)
-                .map_err(|fault| Abort::Read(fault.read_error()))?;
+            let page = policy_purge::purge(conn, meta, policy, scope, after, limit)?;
             // A page that removes nothing writes nothing.
             if page.removed.is_empty() {
                 Err(Abort::Refused(page))
@@ -4818,16 +4866,8 @@ impl DurableStore for SqliteStore {
                 self.caches.get_mut().purging = page.more;
                 Ok(page)
             }
-            Txn::ReadFailed(error) => Err(error),
-            // The page may be durable: the purge keeps no receipt to
-            // answer its removals again, and the same page sent again
-            // finds nothing. The run stops (the next start counts what is
-            // queued); a deferral is only for a page not written.
-            Txn::NotWritten(UnknownCause::Commit) => {
-                self.caches.get_mut().clear_after_uncertain_commit();
-                Err(ReadError::Io)
-            }
-            Txn::NotWritten(_) => Err(ReadError::Unavailable),
+            Txn::ReadFailed(error) => Err(self.page_refused(UnknownCause::Read(error))),
+            Txn::NotWritten(cause) => Err(self.page_refused(cause)),
         }
     }
 
@@ -4848,12 +4888,10 @@ impl DurableStore for SqliteStore {
         expected: Option<SessionClockAnchor>,
         reading: SessionClockReading,
     ) -> Result<SessionClockAnchor, ReadError> {
-        match self.transact(|conn, _meta| {
+        let cause = match self.transact(|conn, _meta| {
             let current = sessions::clock(conn)?;
             if current != expected {
-                return Err(Abort::Refused(
-                    current.ok_or(Abort::Read(ReadError::InvalidData))?,
-                ));
+                return Err(Abort::Refused(current.ok_or(Corrupt)?));
             }
             let next = SessionClockAnchor::advance(current, reading)?;
             conn.prepare_cached(
@@ -4868,10 +4906,18 @@ impl DurableStore for SqliteStore {
             ])?;
             Ok::<_, Abort<SessionClockAnchor>>(next)
         }) {
-            Txn::Committed(anchor) | Txn::Refused(anchor) => Ok(anchor),
-            Txn::ReadFailed(error) => Err(error),
-            Txn::NotWritten(_) => Err(ReadError::Unavailable),
-        }
+            Txn::Committed(anchor) | Txn::Refused(anchor) => return Ok(anchor),
+            Txn::ReadFailed(error) => UnknownCause::Read(error),
+            Txn::NotWritten(cause) => cause,
+        };
+        let refused = self.page_refused(cause);
+        // Unlike a page, a checkpoint whose commit may be durable is sent
+        // again as well: it is then answered by the anchor held.
+        Err(if cause == UnknownCause::Commit {
+            ReadError::Unavailable
+        } else {
+            refused
+        })
     }
 
     fn collect_receipts(

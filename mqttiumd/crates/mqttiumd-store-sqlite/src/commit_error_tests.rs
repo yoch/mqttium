@@ -42,7 +42,7 @@ use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_store_api::Limits;
 use mqttiumd_store_api::{Applied, DurableState, DurableStore, Resolved, Settled, UnknownCause};
 
-use crate::SqliteStore;
+use crate::{Abort, SqliteStore, Txn};
 
 /// What a store answers when the call of its commit failed.
 const COMMIT_FAILED: Applied = Applied::unknown(UnknownCause::Commit);
@@ -900,4 +900,371 @@ fn a_purge_page_whose_durable_commit_returns_an_error_is_not_a_deferral() {
         "a durable purge answered as something else than a failure"
     );
     let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// A store with one publication queued for two targets, and its state.
+fn queued_for_two(path: &Path) -> (World<SqliteStore>, DurableState) {
+    let mut world = World::with_limits(
+        &|incarnation, limits| SqliteStore::create(path, incarnation, limits).expect("a store"),
+        fixture_limits(),
+    );
+    let admission = world.admission(1, 1, b"payload", &[world.b, world.c]);
+    assert!(world.store.apply(&admission).wrote());
+    let state = world.store.snapshot().expect("healthy snapshot");
+    assert_eq!(state.obligations.len(), 2);
+    (world, state)
+}
+
+/// The page that purges everything, as the broker asks for it; its count
+/// of removals.
+fn purge_all(store: &mut SqliteStore) -> Result<usize, mqttiumd_store_api::ReadError> {
+    let scope = mqttiumd_store_api::PurgeScope::All;
+    store
+        .purge_unreadable(&ReadsNothing, &scope, None, 64)
+        .map(|page| {
+            assert!(!page.more);
+            page.removed.len()
+        })
+}
+
+/// Bounds the pages of the file; the bound in force. Zero only reads it.
+fn page_bound(store: &SqliteStore, pages: i64) -> i64 {
+    store
+        .conn
+        .query_row(&format!("PRAGMA max_page_count = {pages}"), [], |row| {
+            row.get(0)
+        })
+        .expect("the bound")
+}
+
+/// From here `change` (`DELETE ON obligations`) takes pages the file may not
+/// take, until the trigger `grows` is dropped or the bound this returns is
+/// set again.
+fn no_room_for(store: &SqliteStore, change: &str) -> i64 {
+    store
+        .conn
+        .execute_batch(&format!(
+            "CREATE TABLE ballast (bytes BLOB);
+             CREATE TRIGGER grows AFTER {change}
+             BEGIN INSERT INTO ballast VALUES (zeroblob(1000000)); END;"
+        ))
+        .expect("the trigger");
+    let room = page_bound(store, 0);
+    let pages: i64 = store
+        .conn
+        .query_row("PRAGMA page_count", [], |row| row.get(0))
+        .expect("the pages");
+    assert_eq!(page_bound(store, pages), pages);
+    room
+}
+
+/// A page of a policy purge the engine refuses for want of room while it
+/// stages the removals (`SQLITE_FULL`, here from the bound on the pages of
+/// the file) wrote nothing: it is a deferral, and the same page removes
+/// the same copies once there is room, once. A statement or the metadata
+/// row refused as invalid is no deferral.
+#[test]
+fn a_purge_page_refused_for_want_of_room_before_its_commit_is_a_deferral() {
+    use mqttiumd_store_api::ReadError;
+    let directory = fresh_directory("purge-room");
+    let path = directory.join("store.sqlite");
+    let (mut world, queued) = queued_for_two(&path);
+    let store = &mut world.store;
+    let room = no_room_for(store, "DELETE ON obligations");
+    store.begin_policy_purge();
+    for _ in 0..2 {
+        assert_eq!(purge_all(store), Err(ReadError::Unavailable));
+        assert!(store.policy_purging(), "a deferred page keeps the fence");
+        assert_eq!(store.snapshot().expect("healthy snapshot"), queued);
+    }
+    page_bound(store, room);
+    // A refusal that says the rows are wrong ends the run, whether a
+    // removal or the metadata row meets it.
+    for table in ["DELETE ON obligations", "UPDATE ON meta"] {
+        store
+            .conn
+            .execute_batch(&format!(
+                "DROP TRIGGER grows;
+                 CREATE TRIGGER grows BEFORE {table}
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;"
+            ))
+            .expect("the trigger");
+        assert_eq!(purge_all(store), Err(ReadError::InvalidData), "{table}");
+        assert_eq!(store.snapshot().expect("healthy snapshot"), queued);
+    }
+    store
+        .conn
+        .execute_batch("DROP TRIGGER grows; DROP TABLE ballast;")
+        .expect("dropped");
+    assert_eq!(purge_all(store), Ok(2));
+    assert!(!store.policy_purging());
+    assert_eq!(purge_all(store), Ok(0));
+    let purged = store.snapshot().expect("healthy snapshot");
+    assert!(purged.obligations.is_empty() && purged.payloads.is_empty());
+    assert_eq!(accounts_match_what_is_held(&purged), Ok(()));
+    drop(world);
+    let reopened = SqliteStore::open(&path).expect("opened again");
+    assert_eq!(reopened.try_snapshot().expect("decodes"), purged);
+    drop(reopened);
+    std::fs::remove_dir_all(directory).expect("cleanup");
+}
+
+/// The same when it is the `COMMIT` that finds no room, as on a full
+/// medium: the commit record is the last thing the engine writes, so none
+/// is in the log, and the file opened again holds both copies. A clock
+/// checkpoint refused there is submitted again as well. The engine
+/// opens its log through no link, so no file stands for a full medium: run
+/// on demand, `strace` answering `ENOSPC` to every write of that log:
+///
+/// ```text
+/// strace -f -qq -o /dev/null -P "$TMPDIR/mqttiumd-full-log/full.sqlite-wal" \
+///     -e trace=write,pwrite64 -e inject=write,pwrite64:error=ENOSPC \
+///     <the test binary> --ignored --exact \
+///     commit_error_tests::a_purge_page_whose_commit_finds_no_room_is_a_deferral
+/// ```
+#[ignore = "on demand, under strace: every write of the log answers ENOSPC"]
+#[test]
+fn a_purge_page_whose_commit_finds_no_room_is_a_deferral() {
+    let directory = std::env::temp_dir().join("mqttiumd-full-log");
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).expect("a temporary directory");
+    let (roomy, full) = (
+        directory.join("store.sqlite"),
+        directory.join("full.sqlite"),
+    );
+    let (world, queued) = queued_for_two(&roomy);
+    drop(world);
+    std::fs::rename(&roomy, &full).expect("renamed");
+    let mut store = SqliteStore::open(&full).expect("opened on a full log");
+    store.begin_policy_purge();
+    let tx = store.conn.unchecked_transaction().expect("a transaction");
+    tx.execute_batch("CREATE TABLE ballast (bytes BLOB)")
+        .expect("staged");
+    assert_eq!(
+        tx.commit()
+            .expect_err("the log is full")
+            .sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DiskFull),
+        "the engine names the want of room at the commit"
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            purge_all(&mut store),
+            Err(mqttiumd_store_api::ReadError::Unavailable)
+        );
+        assert!(store.policy_purging(), "a deferred page keeps the fence");
+        assert_eq!(
+            store.checkpoint_session_clock(queued.session_clock, clock_reading(1)),
+            Err(mqttiumd_store_api::ReadError::Unavailable)
+        );
+        assert_eq!(store.try_snapshot().expect("decodes"), queued);
+    }
+    drop(store);
+    std::fs::rename(&full, &roomy).expect("renamed");
+    let mut reopened = SqliteStore::open(&roomy).expect("opened with room");
+    assert_eq!(reopened.try_snapshot().expect("decodes"), queued);
+    assert_eq!(purge_all(&mut reopened), Ok(2));
+    let purged = reopened.try_snapshot().expect("decodes");
+    assert!(purged.obligations.is_empty());
+    assert_eq!(accounts_match_what_is_held(&purged), Ok(()));
+    drop(reopened);
+    std::fs::remove_dir_all(directory).expect("cleanup");
+}
+
+/// The same two answers for a page of the message-expiry sweep: refused
+/// for want of room before its commit it wrote nothing, and the same page
+/// is swept once there is room; one whose commit is durable and whose
+/// call returns an error is no deferral.
+#[test]
+fn an_expiry_page_is_deferred_only_when_nothing_was_written() {
+    use mqttiumd_lab::store::retained_conformance::expiry::at;
+    use mqttiumd_store_api::ReadError;
+    let (_path, mut world) = expiring_world("expiry-room");
+    let command = expiring_retained(&world, 1, 1);
+    assert!(world.store.apply(&command).wrote());
+    let store = &mut world.store;
+    let held = store.snapshot().expect("healthy snapshot");
+    let room = no_room_for(store, "DELETE ON retained");
+    for _ in 0..2 {
+        assert_eq!(
+            store.expire_messages(at(1), None, 4),
+            Err(ReadError::Unavailable)
+        );
+        assert_eq!(store.snapshot().expect("healthy snapshot"), held);
+        assert!(store.has_expiring_publications());
+    }
+    page_bound(store, room);
+    store
+        .conn
+        .execute_batch("DROP TRIGGER grows; DROP TABLE ballast;")
+        .expect("dropped");
+    let logged = fail_logged_commits(store);
+    let answer = store.expire_messages(at(1), None, 4);
+    heal(store);
+    assert_eq!(logged.load(Ordering::SeqCst), 1, "the page committed");
+    assert_eq!(answer, Err(ReadError::Io));
+    let swept = store.snapshot().expect("healthy snapshot");
+    assert!(swept.retained.is_empty() && swept.payloads.is_empty());
+}
+
+/// The reading of the session clock `seconds` after its start.
+fn clock_reading(seconds: u64) -> mqttiumd_store_api::SessionClockReading {
+    let now = mqttiumd_lab::store::retained_conformance::expiry::at(seconds);
+    mqttiumd_store_api::SessionClockReading {
+        domain: now.domain,
+        tick: now.tick,
+    }
+}
+
+/// A clock checkpoint names the anchor it expects and is answered by the
+/// anchor held, so the next one settles whatever became of it. Refused for
+/// want of room before its commit, or rolled back by its commit, it left
+/// the clock where it was, and the next one moves it. Durable although its
+/// call returned an error, it is what the next one is answered. Only a
+/// clock that cannot be read is no such refusal.
+#[test]
+fn a_clock_checkpoint_refused_or_undecided_is_settled_by_the_next_one() {
+    use mqttiumd_store_api::{ReadError, SessionClockAnchor};
+    let (_path, mut world) = expiring_world("clock-room");
+    let store = &mut world.store;
+    let anchor = |seconds| {
+        let reading = clock_reading(seconds);
+        SessionClockAnchor {
+            reading,
+            logical: reading.tick,
+        }
+    };
+    let held = |store: &SqliteStore| store.snapshot().expect("healthy snapshot").session_clock;
+    let ask = |store: &mut SqliteStore, expected, seconds| {
+        store.checkpoint_session_clock(Some(anchor(expected)), clock_reading(seconds))
+    };
+    let room = no_room_for(store, "UPDATE ON session_clock");
+    for seconds in 1..3 {
+        assert_eq!(ask(store, 0, seconds), Err(ReadError::Unavailable));
+        assert_eq!(held(store), Some(anchor(0)));
+    }
+    page_bound(store, room);
+    store
+        .conn
+        .execute_batch("DROP TRIGGER grows; DROP TABLE ballast;")
+        .expect("dropped");
+
+    store
+        .conn
+        .commit_hook(Some(|| true))
+        .expect("the callback is installed");
+    assert_eq!(ask(store, 0, 3), Err(ReadError::Unavailable));
+    store
+        .conn
+        .commit_hook(None::<fn() -> bool>)
+        .expect("the callback is removed");
+    assert_eq!(held(store), Some(anchor(0)));
+    assert_eq!(ask(store, 0, 4), Ok(anchor(4)));
+
+    let logged = fail_logged_commits(store);
+    assert_eq!(ask(store, 4, 5), Err(ReadError::Unavailable));
+    heal(store);
+    assert_eq!(logged.load(Ordering::SeqCst), 1, "the anchor is durable");
+    assert_eq!(ask(store, 4, 6), Ok(anchor(5)));
+    assert_eq!(ask(store, 5, 6), Ok(anchor(6)));
+
+    store
+        .conn
+        .execute("DELETE FROM session_clock", [])
+        .expect("deleted");
+    assert_eq!(ask(store, 6, 7), Err(ReadError::InvalidData));
+}
+
+/// Maintenance is sent again only for what can pass by itself: no room, or
+/// a file another connection holds when the transaction begins. A file
+/// that may only be read, a statement the engine cannot run and a page it
+/// cannot read would refuse the same request for ever: the answer is an
+/// error that is no deferral.
+#[test]
+fn maintenance_waits_only_for_what_can_pass_by_itself() {
+    use mqttiumd_lab::store::retained_conformance::expiry::at;
+    use mqttiumd_store_api::ReadError;
+    use rusqlite::ffi;
+    let (path, mut world) = expiring_world("for-good");
+    let queued = world.admission(1, 1, b"queued", &[world.b]);
+    assert!(world.store.apply(&queued).wrote());
+    let value = expiring_retained(&world, 2, 2);
+    assert!(world.store.apply(&value).wrote());
+    let store = &mut world.store;
+    let held = store.snapshot().expect("healthy snapshot");
+    store.begin_policy_purge();
+    let ask = |store: &mut SqliteStore| {
+        [
+            store
+                .checkpoint_session_clock(held.session_clock, clock_reading(1))
+                .err(),
+            store.expire_messages(at(1), None, 4).err(),
+            purge_all(store).err(),
+        ]
+    };
+    let mut answers = Vec::new();
+
+    let holder = rusqlite::Connection::open(&path).expect("a second connection");
+    holder.execute_batch("BEGIN IMMEDIATE").expect("held");
+    answers.push(("held", ask(store)));
+    holder.execute_batch("ROLLBACK").expect("released");
+
+    let query_only = |store: &SqliteStore, on: bool| {
+        store
+            .conn
+            .pragma_update(None, "query_only", on)
+            .expect("the setting");
+    };
+    query_only(store, true);
+    answers.push(("read only", ask(store)));
+    query_only(store, false);
+
+    for (name, change) in [
+        ("clock", "UPDATE ON session_clock"),
+        ("sweep", "DELETE ON retained"),
+        ("purge", "DELETE ON obligations"),
+    ] {
+        store
+            .conn
+            .execute_batch(&format!(
+                "CREATE TRIGGER breaks_{name} BEFORE {change}
+                 BEGIN SELECT no_such_function(); END;"
+            ))
+            .expect("the trigger");
+    }
+    answers.push(("no such function", ask(store)));
+    store
+        .conn
+        .execute_batch(
+            "DROP TRIGGER breaks_clock; DROP TRIGGER breaks_sweep; DROP TRIGGER breaks_purge;",
+        )
+        .expect("dropped");
+
+    for (name, code) in [
+        ("full", ffi::SQLITE_FULL),
+        ("unreadable page", ffi::SQLITE_IOERR_READ),
+    ] {
+        let met = store.transact(|_, _| {
+            Err::<(), Abort<()>>(rusqlite::Error::SqliteFailure(ffi::Error::new(code), None).into())
+        });
+        let Txn::ReadFailed(error) = met else {
+            panic!("the statement failed");
+        };
+        let answer = store.page_refused(UnknownCause::Read(error));
+        answers.push((name, [Some(answer); 3]));
+    }
+
+    assert_eq!(store.snapshot().expect("healthy snapshot"), held);
+    let (waits, ends) = (Some(ReadError::Unavailable), Some(ReadError::Io));
+    assert_eq!(
+        answers,
+        [
+            ("held", [waits; 3]),
+            ("read only", [ends; 3]),
+            ("no such function", [ends; 3]),
+            ("full", [waits; 3]),
+            ("unreadable page", [ends; 3]),
+        ]
+    );
+    assert_eq!(ask(store), [None; 3]);
 }

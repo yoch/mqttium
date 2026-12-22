@@ -243,9 +243,15 @@ fn with_held_control_lane<R>(
 
 /// The `session_clock_degraded` rows of the event file.
 fn degraded_rows(directory: &Path) -> usize {
+    rows(directory, "session_clock_degraded")
+}
+
+/// The records of `kind` in the journal.
+fn rows(directory: &Path, kind: &str) -> usize {
+    let kind = format!("\"{kind}\"");
     super::journal_file_text(directory.join("events.jsonl"))
         .lines()
-        .filter(|line| line.contains("\"session_clock_degraded\""))
+        .filter(|line| line.contains(&kind))
         .count()
 }
 
@@ -905,4 +911,83 @@ fn the_oracle_rejects_a_zero_wait_with_no_session_due() {
         runtime.after_pass(true, true, now);
         assert_eq!(runtime.session_deadlines.earliest(), None);
     });
+}
+
+/// A checkpoint the durable store refuses does not end the run: it is
+/// submitted again after its pause, reported late once, and its attempts
+/// leave no record of their own. The store may hold
+/// an anchor the coordinator never read, of a commit whose call failed: it
+/// is the answer to the next submission, taken as such, and the one after
+/// moves the clock on from it.
+#[test]
+fn a_checkpoint_the_durable_store_refuses_is_submitted_again() {
+    use super::settled_wait::{START as STARTED, with_settling_store_in};
+    with_settling_store_in(
+        Limits::BOUNDED,
+        crate::writer::StorageMode::Durable,
+        128,
+        |runtime, clock, directory| {
+            detached(runtime, b"checkpoint-durable", 3600);
+            let frozen = crate::mono::Frozen::at(Instant::now());
+            let mut now = STARTED;
+            runtime.last_clock_checkpoint = frozen.now();
+            let started = runtime.clock_anchor;
+            // The anchors the coordinator held after `count` passes, each
+            // `every` nanoseconds after the one before.
+            let mut passes = |runtime: &mut Runtime<'_>, count: usize, every: u64| {
+                (0..count)
+                    .map(|_| {
+                        now.tick += every;
+                        clock.set(now);
+                        frozen.advance(Duration::from_nanos(every));
+                        runtime
+                            .turn_at(frozen.now())
+                            .expect("the run goes on after a refused checkpoint");
+                        runtime.clock_anchor
+                    })
+                    .collect::<Vec<_>>()
+            };
+            runtime.writer.direct_mut().refuse_writes(true);
+            let mut refused = passes(runtime, 1, 30 * SECOND);
+            let inventories = rows(directory, "expiry_inventory");
+            refused.extend(passes(runtime, 40, SECOND / 20));
+            assert!(refused.iter().all(|anchor| *anchor == started));
+            assert!(runtime.checkpoint_degraded);
+            assert_eq!(degraded_rows(directory), 1);
+            assert_eq!(rows(directory, "expiry_inventory"), inventories);
+
+            runtime.writer.direct_mut().refuse_writes(false);
+            let unread = SessionClockReading {
+                tick: started.reading.tick + SECOND,
+                ..started.reading
+            };
+            runtime
+                .writer
+                .try_send_control(ControlRequest::ClockCheckpoint {
+                    expected: started,
+                    reading: unread,
+                })
+                .unwrap();
+            let Ok(ControlResponse::ClockCheckpoint {
+                result: Ok(written),
+                ..
+            }) = runtime.writer.try_recv_control()
+            else {
+                panic!("the anchor is written");
+            };
+            assert_eq!(written.reading, unread);
+            let anchors = passes(runtime, 10, SECOND / 20);
+            assert!(
+                anchors.contains(&written),
+                "the anchor held is not taken as the answer"
+            );
+            let last = anchors.last().unwrap();
+            assert!(last.reading.tick > written.reading.tick + 30 * SECOND);
+            assert_eq!(
+                last.logical - started.logical,
+                last.reading.tick - started.reading.tick
+            );
+            assert!(!runtime.checkpoint_degraded);
+        },
+    );
 }

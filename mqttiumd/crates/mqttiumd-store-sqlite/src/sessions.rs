@@ -819,8 +819,8 @@ pub(super) fn expire(conn: &Connection, meta: &mut Meta) -> Result<(), Abort<()>
         erase(conn, meta, session).map_err(|error| match error {
             Abort::Read(error) => Abort::Read(error),
             Abort::Fault => Abort::Fault,
-            Abort::Refused(AdminRefused::WriteFailed) => Abort::Read(ReadError::AllocationFailed),
-            Abort::Refused(_) => Abort::Read(ReadError::InvalidData),
+            Abort::Refused(AdminRefused::WriteFailed) => ReadError::AllocationFailed.into(),
+            Abort::Refused(_) => Corrupt.into(),
         })?;
     }
     Ok(())

@@ -16,11 +16,16 @@
 //!   target read; a claimed copy finishes; a second run changes nothing;
 //! - from the purge's begin until a page answers that none follow, a claim
 //!   of a copy its target may no longer read is refused as fenced, while no
-//!   page has run (a deferred first page) and between two pages.
-use super::conformance::{World, accounts_match_what_is_held, fixture_limits, operation_id};
+//!   page has run (a deferred first page) and between two pages; so is the
+//!   consumption of a QoS 0 copy.
+use super::conformance::{
+    World, accounts_match_what_is_held, altered, fixture_limits, operation_id,
+};
 use super::durable::*;
 use mqttiumd_contract::access::{AccessCheck, AllowAll};
-use mqttiumd_contract::command::{ClaimDelivery, Command, FrozenRecipe, Recipe};
+use mqttiumd_contract::command::{
+    ClaimDelivery, Command, ConsumeDelivery, FrozenRecipe, Recipe, Target, TargetVec,
+};
 use mqttiumd_contract::ids::{
     DeliveryId, OperationId, OutboundPacketId, Revision, RunEpoch, SessionId, StoreIncarnation,
 };
@@ -30,7 +35,7 @@ use mqttiumd_contract::session::{
     SessionAction, SessionChange, SessionEndReason, SessionExpiry, SessionGuard, SessionLifecycle,
 };
 use mqttiumd_contract::will::{WillSpec, WillState};
-use mqttiumd_store_api::{POLICY_PURGE_PAGE_ROWS, PurgeScope};
+use mqttiumd_store_api::{POLICY_PURGE_PAGE_ROWS, PurgeScope, ReadError};
 
 /// The fixture's limits with room for the receipts of these tests.
 #[must_use]
@@ -641,6 +646,125 @@ pub fn purge_fences_claims_until_its_last_page<S: DurableStore>(
         w.store
             .apply(&claim_of(&w, 121, copy(120), w.b, 1))
             .committed_now(),
+        "the fence stayed up after the last page"
+    );
+}
+
+/// The copy the admission `sequence` queued.
+#[must_use]
+pub fn copy_of(w: &World<impl DurableStore>, sequence: u64) -> DeliveryId {
+    DeliveryId {
+        publication: super::conformance::publication_id(w.epoch, sequence),
+        index: 0,
+    }
+}
+
+/// The admission of a QoS 0 copy for `b` on `topic`, as `sequence`.
+#[must_use]
+pub fn qos0_copy(w: &World<impl DurableStore>, sequence: u64, topic: &[u8]) -> Command {
+    altered(
+        &w.admission(sequence, sequence as u16, b"x", &[w.b]),
+        |admit| {
+            let targets = [Target {
+                effective_qos: Qos::AtMostOnce,
+                ..admit.targets.as_slice()[0]
+            }];
+            admit.targets = TargetVec::from_slice(&targets, 1).expect("fits");
+            admit.topic = bytes(topic);
+        },
+    )
+}
+
+/// The consumption by `b` of the copy the admission `of` queued, as
+/// `sequence`.
+#[must_use]
+pub fn consumption(w: &World<impl DurableStore>, sequence: u64, of: u64) -> Command {
+    Command {
+        recipe: FrozenRecipe::freeze(Recipe::ConsumeDelivery(ConsumeDelivery {
+            operation: operation_id(w.epoch, sequence),
+            delivery: copy_of(w, of),
+            target: w.b,
+            target_revision: Revision::new(1),
+        }))
+        .expect("well formed"),
+        payload: None,
+    }
+}
+
+/// The topic `purge_page_refused_with_copies_fenced` leaves readable.
+pub const ALLOWED: &[u8] = b"still/allowed";
+
+/// A purge whose page the store refuses, by `medium`, and what it fences
+/// while it waits: of the QoS 0 copies `b` holds, the consumption of the
+/// one it may no longer read is refused as fenced and leaves the copy, the
+/// one it may still read is consumed; a claim of a QoS 1 copy it may no
+/// longer read is refused as well. The purge is left waiting, for the
+/// policy returned, with the copies 200, 202 and 203 held.
+pub fn purge_page_refused_with_copies_fenced<S: DurableStore>(
+    w: &mut World<S>,
+    medium: &dyn Fn(&mut S, Durability),
+) -> mqttiumd_contract::access::SharedAccess {
+    for (sequence, topic) in [
+        (200, super::conformance::TOPIC),
+        (201, ALLOWED),
+        (202, super::conformance::TOPIC),
+    ] {
+        let copy = qos0_copy(w, sequence, topic);
+        assert!(w.store.apply(&copy).committed_now());
+    }
+    let claimable = w.admission(203, 203, b"x", &[w.b]);
+    assert!(w.store.apply(&claimable).committed_now());
+    let narrowed: mqttiumd_contract::access::SharedAccess =
+        std::sync::Arc::new(DenyTopic(super::conformance::TOPIC));
+    w.store.set_access_policy(narrowed.clone());
+    w.store.begin_policy_purge();
+    medium(&mut w.store, Durability::Failing);
+    assert_eq!(
+        w.store
+            .purge_unreadable(narrowed.as_ref(), &PurgeScope::All, None, 8)
+            .err(),
+        Some(ReadError::Unavailable)
+    );
+    medium(&mut w.store, Durability::Available);
+    let answers = [
+        consumption(w, 210, 200),
+        consumption(w, 211, 201),
+        claim_of(w, 212, copy_of(w, 203), w.b, 1),
+    ]
+    .map(|command| w.store.apply(&command).reply());
+    let fenced = refused(RejectReason::Fenced);
+    let consumed = StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::DeliveryConsumed {
+        delivery: copy_of(w, 201),
+        target: w.b,
+    }));
+    assert_eq!(answers, [fenced, consumed, fenced]);
+    let state = w.store.snapshot().expect("snapshot");
+    let held: Vec<DeliveryId> = state.obligations.keys().copied().collect();
+    assert_eq!(held, [200, 202, 203].map(|sequence| copy_of(w, sequence)));
+    assert!(state.outbound.is_empty());
+    assert_eq!(accounts_match_what_is_held(&state), Ok(()));
+    narrowed
+}
+
+/// The same purge once its page is accepted: it ends the fenced copies,
+/// which are not found any more, and a copy queued afterwards is consumed.
+pub fn purge_fences_consumptions_until_its_last_page<S: DurableStore>(
+    w: &mut World<S>,
+    medium: &dyn Fn(&mut S, Durability),
+) {
+    let narrowed = purge_page_refused_with_copies_fenced(w, medium);
+    let ended = purge_all(&mut w.store, narrowed.as_ref(), &PurgeScope::All, 2);
+    assert_eq!(ended.len(), 3);
+    let gone = consumption(w, 220, 200);
+    assert_eq!(
+        w.store.apply(&gone).reply(),
+        refused(RejectReason::PreconditionFailed)
+    );
+    let late = qos0_copy(w, 221, super::conformance::TOPIC);
+    assert!(w.store.apply(&late).committed_now());
+    let late = consumption(w, 222, 221);
+    assert!(
+        w.store.apply(&late).committed_now(),
         "the fence stayed up after the last page"
     );
 }

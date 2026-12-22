@@ -147,7 +147,7 @@ pub(super) fn purge(
             i64::from(item.delivery.index),
         )
         .map_err(|error| match error {
-            Abort::Read(error) => Fault::Read(error),
+            Abort::Read(fault) => fault,
             Abort::Fault | Abort::Refused(_) => Fault::Corrupt,
         })?;
         removed

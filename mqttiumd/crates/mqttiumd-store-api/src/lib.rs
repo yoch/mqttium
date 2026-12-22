@@ -1070,6 +1070,9 @@ pub trait DurableStore {
     /// Limits are 1..=MESSAGE_EXPIRY_SWEEP_PUBLICATIONS; result identities fit
     /// MESSAGE_EXPIRY_SWEEP_DELIVERIES. The caller advances `after` only after
     /// receiving the absolute result; no historical cursor table is stored.
+    /// `ReadError::Unavailable` says that nothing was written, for a cause that
+    /// can pass by itself: the same page is sent again. After any other error
+    /// it is not.
     fn expire_messages(
         &mut self,
         _now: MessageTime,
@@ -1082,6 +1085,8 @@ pub trait DurableStore {
     /// Compare-and-set the singleton clock anchor without creating a receipt.
     /// A repeated/lost reply is reconciled by its absolute returned anchor.
     /// A stale expectation returns the current anchor and performs no update.
+    /// `ReadError::Unavailable`: it is sent again, for the same causes or after
+    /// a commit whose outcome is not known, which that anchor then settles.
     fn checkpoint_session_clock(
         &mut self,
         _expected: Option<SessionClockAnchor>,
@@ -1206,14 +1211,17 @@ pub trait DurableStore {
 
     /// A purge under the policy last installed begins, before its first
     /// page runs. From here until a page of `purge_unreadable` answers
-    /// that none follow, a claim of a copy its target may no longer read
-    /// under that policy is refused as fenced: a page the store defers or
-    /// fails leaves the fence up. Required, like the one above.
+    /// that none follow, a claim or a consumption of a copy its target may
+    /// no longer read under that policy is refused as fenced: a page the
+    /// store defers or fails leaves the fence up. Required, like the one
+    /// above.
     fn begin_policy_purge(&mut self);
 
     /// One page of the purge of a policy reconcile, after `after` in key
     /// order, at most `limit` (1..=POLICY_PURGE_PAGE_ROWS) deliveries visited.
-    /// Receiptless and idempotent; no time guard.
+    /// Receiptless and idempotent; no time guard. `ReadError::Unavailable`
+    /// says that nothing was written, for a cause that can pass by itself: the
+    /// same page is sent again. After any other error it is not.
     fn purge_unreadable(
         &mut self,
         policy: &dyn AccessCheck,

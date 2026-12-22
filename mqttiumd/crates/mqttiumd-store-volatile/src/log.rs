@@ -2892,10 +2892,17 @@ impl LogStore {
 
     /// Appends the prepared frame to `.mlog` and calls `sync_data()`.
     /// On any I/O failure (or `Durability::Failing`), cuts `.mlog` back to
-    /// `prev_len` and returns `Err(())`. A frame recovery would refuse is
-    /// never written, nothing is written to a log under repair, and no
-    /// frame is acknowledged before every rename it relies on is durable.
-    fn flush_prepared_frame(&mut self) -> Result<u64, ()> {
+    /// `prev_len`. A frame recovery would refuse is never written, nothing is
+    /// written to a log under repair, and no frame is acknowledged before
+    /// every rename it relies on is durable.
+    ///
+    /// The error is the answer to a page of a purge or of an expiry sweep,
+    /// or to a clock checkpoint: `Unavailable`, sent again later, when the
+    /// frame was refused at the cap, or found no room and was cut off the
+    /// log again; `Io` when the cut failed, the frame being then perhaps in
+    /// the file, when the medium failed otherwise, and for a stall, a repair
+    /// or a directory sync owed.
+    fn flush_prepared_frame(&mut self) -> Result<u64, ReadError> {
         self.cap_refused = false;
         if self.durability == Durability::Failing
             || !self.prepared_frame_is_readable()
@@ -2903,7 +2910,7 @@ impl LogStore {
             || (self.repair.is_some() && self.repair_paced().is_err())
             || self.settle_directory().is_err()
         {
-            return Err(());
+            return Err(ReadError::Io);
         }
         let prev_len = self.wal_len;
         let body_len = u32::try_from(self.encode_buf.len() - FRAME_OVERHEAD as usize)
@@ -2933,7 +2940,11 @@ impl LogStore {
                     self.refusal_report_at = None;
                 }
                 self.encode_buf.clear();
-                return Err(());
+                return Err(if self.cap_refused {
+                    ReadError::Unavailable
+                } else {
+                    ReadError::Io
+                });
             }
         }
         #[cfg(feature = "log-write-points")]
@@ -2968,9 +2979,14 @@ impl LogStore {
                 self.wal_len = needed_end;
                 Ok(prev_len)
             }
-            Err(_) => {
+            Err(error) => {
                 self.rollback_wal_to(prev_len);
-                Err(())
+                let no_room = error.kind() == std::io::ErrorKind::StorageFull;
+                Err(if no_room && !self.cut_pending {
+                    ReadError::Unavailable
+                } else {
+                    ReadError::Io
+                })
             }
         }
     }
@@ -3009,8 +3025,10 @@ impl LogStore {
     /// write either commit durably as one atomic frame or leave state untouched
     /// and answer `PendingOrUnknown` for every member.
     ///
-    /// One exception: a group whose frame would exceed `MAX_FRAME_BYTES` is
-    /// committed as two groups, the first half before the second.
+    /// Two exceptions: a group whose frame would exceed `MAX_FRAME_BYTES` is
+    /// committed as two groups, the first half before the second; and while
+    /// a purge is under way, the members of a group with a claim or a
+    /// consumption are committed one by one.
     pub fn apply_group(&mut self, commands: &[&Command]) -> Result<Vec<Applied>, GroupRefused> {
         if commands.len() > LOG_MAX_GROUP {
             return Err(GroupRefused::TooLarge {
@@ -3035,6 +3053,18 @@ impl LogStore {
         if self.durability == Durability::Failing {
             let replies = self.on_failing_medium(commands);
             return Ok(crate::collapse_on_failing_medium(replies));
+        }
+        if self.store.purging
+            && to_log.iter().any(|command| {
+                matches!(
+                    command.recipe.get(),
+                    Recipe::ClaimDelivery(_) | Recipe::ConsumeDelivery(_)
+                )
+            })
+        {
+            // Whether the fence refuses a member, which decides its record,
+            // depends on the state the members before it leave.
+            return Ok(commands.iter().map(|command| self.apply(command)).collect());
         }
         if let Some(at) = first_conflicting_member(commands, &to_log) {
             // Both members are valid against the state before the group,
@@ -3162,9 +3192,7 @@ impl DurableStore for LogStore {
         self.prepare_frame(1, |buf| {
             encode_expire_messages_record(buf, now, after, limit);
         });
-        let Ok(prev_len) = self.flush_prepared_frame() else {
-            return Err(ReadError::Io);
-        };
+        let prev_len = self.flush_prepared_frame()?;
         let rev_before = self.store.revision;
         let res = self.store.expire_messages(now, after, limit);
         if self.store.revision == rev_before {
@@ -3190,9 +3218,7 @@ impl DurableStore for LogStore {
         self.prepare_frame(1, |buf| {
             encode_checkpoint_clock_record(buf, expected, reading);
         });
-        let Ok(prev_len) = self.flush_prepared_frame() else {
-            return Err(ReadError::Io);
-        };
+        let prev_len = self.flush_prepared_frame()?;
         let res = self.store.checkpoint_session_clock(expected, reading);
         if res.is_err() {
             self.rollback_wal_to(prev_len);
@@ -3308,8 +3334,14 @@ impl DurableStore for LogStore {
         if self.durability == Durability::Failing {
             return self.on_failing_medium(std::slice::from_ref(&command))[0];
         }
+        let recipe = command.recipe.get();
+        let fenced = self.store.fenced_by_purge(recipe);
         self.prepare_frame(1, |buf| {
-            encode_command_record(buf, command);
+            if fenced {
+                encode_resolve_and_fence_record(buf, recipe.operation());
+            } else {
+                encode_command_record(buf, command);
+            }
         });
         let Ok(prev_len) = self.flush_prepared_frame() else {
             let probe = self.on_failing_medium(std::slice::from_ref(&command))[0];
@@ -3319,7 +3351,11 @@ impl DurableStore for LogStore {
                 probe
             };
         };
-        let res = self.store.apply(command);
+        let res = if fenced {
+            self.store.apply_fenced(recipe.operation())
+        } else {
+            self.store.apply(command)
+        };
         if !res.wrote() {
             self.rollback_wal_to(prev_len);
         } else {
@@ -3434,9 +3470,7 @@ impl DurableStore for LogStore {
         self.prepare_frame(1, |buf| {
             encode_end_deliveries_record(buf, &selection.removed);
         });
-        let Ok(prev_len) = self.flush_prepared_frame() else {
-            return Err(ReadError::Io);
-        };
+        let prev_len = self.flush_prepared_frame()?;
         match self.store.end_unclaimed(&selection.removed) {
             Ok(()) => {
                 self.maybe_compact();

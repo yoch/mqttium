@@ -124,6 +124,8 @@ fn logical_len(path: &Path) -> u64 {
 struct Script {
     /// Points that fail, each once per entry.
     fail: Vec<StorePoint>,
+    /// Whether they fail for want of room.
+    full: bool,
     /// Points that fail as long as `broken` holds.
     fail_while_broken: Vec<StorePoint>,
     broken: bool,
@@ -234,7 +236,11 @@ fn hook(script: &Arc<Mutex<Script>>) -> StoreHook {
         }
         if let Some(at) = s.fail.iter().position(|p| *p == point) {
             s.fail.remove(at);
-            return Err(std::io::Error::other("injected"));
+            return Err(if s.full {
+                std::io::ErrorKind::StorageFull.into()
+            } else {
+                std::io::Error::other("injected")
+            });
         }
         Ok(())
     })
@@ -3272,6 +3278,170 @@ fn a_failing_promotion_at_the_cap_is_not_a_temporary_refusal() {
         !run.world.store.refused_at_cap(),
         "a failed promotion is reported as a temporary refusal"
     );
+}
+
+/// A policy that lets nobody read anything.
+struct ReadsNothing;
+
+impl mqttiumd_contract::access::AccessCheck for ReadsNothing {
+    fn can_read(&self, _principal: Option<&[u8]>, _client: &[u8], _topic: &[u8]) -> bool {
+        false
+    }
+    fn can_write(&self, _principal: Option<&[u8]>, _client: &[u8], _topic: &[u8]) -> bool {
+        true
+    }
+    fn covers(&self, _principal: Option<&[u8]>, _client: &[u8], _filter: &[u8]) -> bool {
+        false
+    }
+}
+
+/// A page of a policy purge refused at the cap while the image is written
+/// is a deferral: nothing was written, and the same page removes the same
+/// copies, each once, when the image is written. The store opened again
+/// holds none of the copies.
+#[test]
+fn a_policy_purge_page_refused_at_the_cap_is_deferred_then_removes_its_copies_once() {
+    use mqttiumd_store_api::{PurgeScope, ReadError};
+    let script = Arc::new(Mutex::new(Script::default()));
+    let mut run = Run::new("cap-purge", &script);
+    let (gate, open) = closed_gate();
+    run.world.store.set_image_gate(Some(gate));
+    run.step_until(|r| r.next().exists());
+    run.step_to_the_cap();
+    let Run {
+        dir, path, world, ..
+    } = run;
+    let mut store = world.store;
+    let queued = store.snapshot().unwrap();
+    let copies = queued.obligations.len();
+    assert!(copies > 4, "copies for more than one page: {copies}");
+    let page = |store: &mut LogStore, after| {
+        store.purge_unreadable(&ReadsNothing, &PurgeScope::All, after, 4)
+    };
+    store.begin_policy_purge();
+    for _ in 0..3 {
+        assert_eq!(
+            page(&mut store, None).map(|page| page.removed.len()),
+            Err(ReadError::Unavailable),
+            "a page refused at the cap is not deferred"
+        );
+        assert!(store.refused_at_cap());
+        assert_eq!(store.snapshot().unwrap(), queued, "nothing was removed");
+    }
+    open.send(()).unwrap();
+    await_image(&store);
+    let (mut after, mut removed) = (None, 0);
+    loop {
+        match page(&mut store, after) {
+            Ok(page) => {
+                removed += page.removed.len();
+                after = page.next;
+                if !page.more {
+                    break;
+                }
+            }
+            // At the cap again, an image being written.
+            Err(error) => {
+                assert_eq!(error, ReadError::Unavailable);
+                await_image(&store);
+            }
+        }
+    }
+    assert_eq!(removed, copies, "each copy is removed once");
+    let purged = store.snapshot().unwrap();
+    assert!(purged.obligations.is_empty());
+    drop(store);
+    settle();
+    let reopened = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
+        .expect("reopens");
+    assert_eq!(reopened.snapshot().unwrap(), purged, "the state reopened");
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A page of a policy purge or of an expiry sweep, or a clock checkpoint,
+/// whose frame found no room is a deferral when the frame was cut off the
+/// log again: nothing of it is left, and the same request is served once
+/// there is room. When the cut failed too, the frame may still be in the
+/// file, and a medium that fails otherwise may fail for good: neither is a
+/// deferral.
+#[test]
+fn maintenance_whose_frame_found_no_room_is_deferred() {
+    use mqttiumd_lab::store::retained_conformance::expiry::{at, retained_value};
+    use mqttiumd_store_api::{PurgeScope, ReadError, SessionClockReading};
+    let script = Arc::new(Mutex::new(Script::default()));
+    let Run {
+        dir,
+        path,
+        mut world,
+        ..
+    } = Run::new("append-refused", &script);
+    world.store.set_checkpoint_bytes(1 << 20);
+    let checkpoint = |store: &mut LogStore, seconds| {
+        let expected = store.snapshot()?.session_clock;
+        let reading = SessionClockReading {
+            domain: at(seconds).domain,
+            tick: at(seconds).tick,
+        };
+        store.checkpoint_session_clock(expected, reading).map(drop)
+    };
+    checkpoint(&mut world.store, 0).unwrap();
+    let queued = world.admission(1, 1, b"queued", &[world.b]);
+    assert!(world.store.apply(&queued).committed_now());
+    let value = retained_value(&world, 2, b"expires", 1);
+    assert!(world.store.apply(&value).committed_now());
+    let mut store = world.store;
+    store.begin_policy_purge();
+    type Ask<'a> = &'a dyn Fn(&mut LogStore) -> Result<(), ReadError>;
+    let asks: [(&str, Ask<'_>); 3] = [
+        ("the clock", &|store| checkpoint(store, 1)),
+        ("the sweep", &|store| {
+            store.expire_messages(at(1), None, 4).map(drop)
+        }),
+        ("the purge", &|store| {
+            store
+                .purge_unreadable(&ReadsNothing, &PurgeScope::All, None, 8)
+                .map(drop)
+        }),
+    ];
+    let (mut no_room, mut left, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+    for (what, ask) in asks {
+        let before = store.snapshot().unwrap();
+        for (full, cut, answers) in [
+            (true, true, &mut no_room),
+            (true, false, &mut left),
+            (false, true, &mut failed),
+        ] {
+            {
+                let mut script = script.lock().unwrap();
+                script.full = full;
+                script.fail = vec![StorePoint::FrameSynced];
+                if !cut {
+                    script.fail.push(StorePoint::FrameCut);
+                }
+            }
+            answers.push((what, ask(&mut store)));
+            assert!(script.lock().unwrap().fail.is_empty(), "{what}");
+            assert_eq!(store.snapshot().unwrap(), before, "{what}");
+            let length = std::fs::metadata(suffixed(&path, ".mlog")).unwrap().len();
+            assert_eq!(length == store.wal_len(), cut, "{what}");
+        }
+        assert_eq!(ask(&mut store), Ok(()), "{what}");
+        assert_ne!(store.snapshot().unwrap(), before, "{what}");
+    }
+    let all = |error| asks.map(|(what, _)| (what, Err(error)));
+    assert_eq!(left, all(ReadError::Io));
+    assert_eq!(no_room, all(ReadError::Unavailable));
+    assert_eq!(failed, all(ReadError::Io));
+    let served = store.snapshot().unwrap();
+    assert!(served.retained.is_empty() && served.obligations.is_empty());
+    drop(store);
+    settle();
+    let reopened = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
+        .expect("reopens");
+    assert_eq!(reopened.snapshot().unwrap(), served, "the state reopened");
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Every reported run of failures ends with one recovery report, a run
