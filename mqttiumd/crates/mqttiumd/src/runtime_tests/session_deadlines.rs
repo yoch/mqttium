@@ -243,9 +243,15 @@ fn with_held_control_lane<R>(
 
 /// The `session_clock_degraded` rows of the event file.
 fn degraded_rows(directory: &Path) -> usize {
+    rows(directory, "session_clock_degraded")
+}
+
+/// The records of `kind` in the journal.
+fn rows(directory: &Path, kind: &str) -> usize {
+    let kind = format!("\"{kind}\"");
     super::journal_file_text(directory.join("events.jsonl"))
         .lines()
-        .filter(|line| line.contains("\"session_clock_degraded\""))
+        .filter(|line| line.contains(&kind))
         .count()
 }
 
@@ -908,7 +914,8 @@ fn the_oracle_rejects_a_zero_wait_with_no_session_due() {
 }
 
 /// A checkpoint the durable store refuses does not end the run: it is
-/// submitted again after its pause, reported late once. The store may hold
+/// submitted again after its pause, reported late once, and its attempts
+/// leave no record of their own. The store may hold
 /// an anchor the coordinator never read, of a commit whose call failed: it
 /// is the answer to the next submission, taken as such, and the one after
 /// moves the clock on from it.
@@ -942,10 +949,12 @@ fn a_checkpoint_the_durable_store_refuses_is_submitted_again() {
             };
             runtime.writer.direct_mut().refuse_writes(true);
             let mut refused = passes(runtime, 1, 30 * SECOND);
+            let inventories = rows(directory, "expiry_inventory");
             refused.extend(passes(runtime, 40, SECOND / 20));
             assert!(refused.iter().all(|anchor| *anchor == started));
             assert!(runtime.checkpoint_degraded);
             assert_eq!(degraded_rows(directory), 1);
+            assert_eq!(rows(directory, "expiry_inventory"), inventories);
 
             runtime.writer.direct_mut().refuse_writes(false);
             let unread = SessionClockReading {
