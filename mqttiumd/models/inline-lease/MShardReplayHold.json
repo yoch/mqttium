@@ -1,0 +1,158 @@
+{
+  "module": "MShardReplayHold.tla",
+  "status": "specification",
+  "acceptance": 2,
+  "applies_to": "proposed",
+  "summary": "Single-order sharded delivery, shard-side synthetic inline keys, uniform finish read-invalidation, and the replay hold (records 0032, 0063, 0066, and 0079): every delivery on the shard uses (order_rev, pub) with no ordering flag, no per-row mark, and no commit revision carried from the coordinator; inline claims take (max order_rev in memory, pub) on entering shard memory and send from memory even on receipt resolution with Receive Maximum 1; a finish spares an in-flight paginated read only if both its key and its DeliveryId strictly precede the cursor; read_work computes and returns the active replay frontier on WorkPage; coordinator and shard enforce the replay hold for inline claims and live QoS 0.",
+  "issues": [
+    648
+  ],
+  "tests": [],
+  "mutant_actions": {},
+  "witnesses": {},
+  "configs": [
+    {
+      "config": "MShardReplayHold-repaired-basic.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "UniqueIds",
+        "InOrder",
+        "NoDuplicate",
+        "Qos0AfterReplay",
+        "TerminalDelivered",
+        "TerminalEligible"
+      ],
+      "disabled_actions": {
+        "AdmitQos0": "tested in repaired-qos0",
+        "DrainQos0": "tested in repaired-qos0",
+        "ResolvePub": "tested in repaired-unknown",
+        "BeginRead": "tested in repaired-paged-finish",
+        "StoreRead": "tested in repaired-paged-finish",
+        "CompleteRead": "tested in repaired-paged-finish"
+      }
+    },
+    {
+      "config": "MShardReplayHold-repaired-qos0.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "UniqueIds",
+        "InOrder",
+        "NoDuplicate",
+        "Qos0AfterReplay",
+        "TerminalDelivered",
+        "TerminalEligible"
+      ],
+      "disabled_actions": {
+        "ResolvePub": "tested in repaired-unknown",
+        "BeginRead": "tested in repaired-paged-finish",
+        "StoreRead": "tested in repaired-paged-finish",
+        "CompleteRead": "tested in repaired-paged-finish"
+      }
+    },
+    {
+      "config": "MShardReplayHold-repaired-unknown.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "UniqueIds",
+        "InOrder",
+        "NoDuplicate",
+        "Qos0AfterReplay",
+        "TerminalDelivered",
+        "TerminalEligible"
+      ],
+      "disabled_actions": {
+        "SubscribeCommit": "tested in repaired-basic and repaired-qos0",
+        "ReplayCommit": "tested in repaired-basic and repaired-qos0",
+        "CoordApplySub": "tested in repaired-basic and repaired-qos0",
+        "CoordApplyReplay": "tested in repaired-basic and repaired-qos0",
+        "AdmitQos0": "tested in repaired-qos0",
+        "DrainQos0": "tested in repaired-qos0",
+        "BeginRead": "tested in repaired-paged-finish",
+        "StoreRead": "tested in repaired-paged-finish",
+        "CompleteRead": "tested in repaired-paged-finish"
+      }
+    },
+    {
+      "config": "MShardReplayHold-repaired-paged-finish.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "UniqueIds",
+        "InOrder",
+        "NoDuplicate",
+        "Qos0AfterReplay",
+        "TerminalDelivered",
+        "TerminalEligible"
+      ],
+      "disabled_actions": {
+        "SubscribeCommit": "tested in repaired-basic and repaired-qos0",
+        "ReplayCommit": "tested in repaired-basic and repaired-qos0",
+        "CoordApplySub": "tested in repaired-basic and repaired-qos0",
+        "CoordApplyReplay": "tested in repaired-basic and repaired-qos0",
+        "AdmitQos0": "tested in repaired-qos0",
+        "DrainQos0": "tested in repaired-qos0",
+        "ResolvePub": "tested in repaired-unknown",
+        "Scan": "tested in repaired-basic, repaired-qos0, and repaired-unknown"
+      }
+    },
+    {
+      "config": "MShardReplayHold-reach-read-before-hold.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoReadBeforeHoldWitness"
+    },
+    {
+      "config": "MShardReplayHold-reach-pending-inline-across-hold.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoPendingInlineAcrossHoldWitness"
+    },
+    {
+      "config": "MShardReplayHold-mut-read-ignores-store-frontier.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Sharded replay hold not yet built; tests to be written with sharded replay hold."
+      }
+    },
+    {
+      "config": "MShardReplayHold-mut-inline-without-hold.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Sharded replay hold not yet built; tests to be written with sharded replay hold."
+      }
+    },
+    {
+      "config": "MShardReplayHold-mut-qos0-without-hold.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "Qos0AfterReplay",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Sharded replay hold not yet built; tests to be written with sharded replay hold."
+      }
+    },
+    {
+      "config": "MShardReplayHold-mut-finish-by-key.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoDuplicate",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Sharded replay hold not yet built; tests to be written with sharded replay hold."
+      }
+    }
+  ]
+}
