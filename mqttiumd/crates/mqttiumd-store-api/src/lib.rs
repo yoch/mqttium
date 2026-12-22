@@ -1017,7 +1017,7 @@ pub enum Decision {
 /// The receipt of an operation: its exact recipe and what was decided.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct OperationRecord {
-    /// The canonical bytes of the recipe, compared byte for byte when the
+    /// What `FrozenRecipe::receipt` gives, compared byte for byte when the
     /// operation is presented again (DEM-009).
     pub recipe: Vec<u8>,
     pub decision: Decision,

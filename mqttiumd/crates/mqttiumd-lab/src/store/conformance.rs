@@ -88,7 +88,7 @@ pub struct World<S> {
     pub route_revision: Revision,
 }
 
-fn create_session<S: DurableStore>(store: &mut S, client_id: &[u8]) -> SessionId {
+pub(super) fn create_session<S: DurableStore>(store: &mut S, client_id: &[u8]) -> SessionId {
     match store.admin(AdminCommand::CreateSession {
         client_id: client_id.to_vec(),
     }) {
@@ -2435,7 +2435,6 @@ pub fn all<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S) {
     a_rejection_stays_a_rejection_after_quota_is_released(make);
     another_recipe_under_the_same_operation_is_a_violation(make);
     resolve_returns_a_commit_and_fences_an_absence(make);
-    unknown_kinds_leave_no_trace(make, wide);
     a_release_ends_the_inbound_exchange(make);
     a_release_holds_the_slot_of_its_receipt(make);
     a_release_without_a_receipt_slot_changes_nothing(make);
@@ -4756,27 +4755,36 @@ pub fn a_never_started_claim_is_ended_once_by_its_guarded_finish<S: DurableStore
     assert_eq!(other.items.as_slice()[0].payload.as_slice(), b"oversized");
 }
 
-/// Commands of the kinds 26 to 29, alone and in their wrappers, all under the
-/// operation `sequence`.
+/// Commands of the kinds 26 to 28, alone and in their wrappers, all under the
+/// operation `sequence`. The Will published is that of the next one.
 #[must_use]
 pub fn wide<S>(world: &World<S>, sequence: u64) -> Vec<Command> {
+    wide_from(world, sequence, SessionId::new(1))
+}
+
+/// Those of [`wide`], to as many sessions of consecutive numbers from `first`.
+#[must_use]
+pub fn wide_from<S>(world: &World<S>, sequence: u64, first: SessionId) -> Vec<Command> {
     let command = world.admission(sequence, 7, b"wide", &[]);
     let Recipe::AdmitPublication(admit) = command.recipe.get() else {
         unreachable!("an admission")
     };
-    let message = |retained: u64, exchanges: u64| WideMessage {
+    let message = |retain: bool, qos: Qos| WideMessage {
         topic: admit.topic.clone(),
         payload: admit.payload,
         costs: Costs {
-            references: References::new(MIN_WIDE_TARGETS as u64 + retained),
-            exchange_slots: ExchangeSlots::new(exchanges),
+            references: References::new(MIN_WIDE_TARGETS as u64 + u64::from(retain)),
+            exchange_slots: ExchangeSlots::new(u64::from(qos == Qos::ExactlyOnce)),
             ..admit.costs
         },
-        targets: WideTargets::pack((1..=MIN_WIDE_TARGETS as u64).map(|session| WideTarget {
-            session: SessionId::new(session),
-            session_revision: Revision::new(1),
-            effective_qos: Qos::AtMostOnce,
-            retain: false,
+        targets: WideTargets::pack((first.get()..).take(MIN_WIDE_TARGETS).map(|session| {
+            let asked = [Qos::AtMostOnce, Qos::AtLeastOnce, Qos::ExactlyOnce];
+            WideTarget {
+                session: SessionId::new(session),
+                session_revision: Revision::new(1),
+                effective_qos: asked[(session % 3) as usize].min(qos),
+                retain: retain && session % 2 == 0,
+            }
         }))
         .expect("in order"),
     };
@@ -4787,8 +4795,8 @@ pub fn wide<S>(world: &World<S>, sequence: u64) -> Vec<Command> {
         source: admit.source,
         route_revision: admit.route_revision,
         qos: admit.qos,
-        retain: false,
-        message: message(0, 1),
+        retain: true,
+        message: message(true, admit.qos),
     };
     let wide_qos0 = || WideRetainedQos0 {
         operation: admit.operation,
@@ -4799,17 +4807,13 @@ pub fn wide<S>(world: &World<S>, sequence: u64) -> Vec<Command> {
         connection: ConnectionGeneration::new(1),
         ingress_order: 1,
         route_revision: admit.route_revision,
-        message: message(1, 0),
-    };
-    let observed = MessageTime {
-        domain: [1; 32],
-        tick: 1,
+        message: message(true, Qos::AtMostOnce),
     };
     let expiring = |admission| {
         Recipe::ExpiringPublication(ExpiringPublication {
             admission,
             expiry: MessageExpiry {
-                observed,
+                observed: super::retained_conformance::expiry::at(1),
                 interval: 60,
             },
         })
@@ -4829,7 +4833,7 @@ pub fn wide<S>(world: &World<S>, sequence: u64) -> Vec<Command> {
         publication: admit.publication,
         route_revision: admit.route_revision,
         retain: false,
-        message: message(0, 0),
+        message: message(false, Qos::AtLeastOnce),
     });
     [
         Recipe::WideAdmit(wide()),

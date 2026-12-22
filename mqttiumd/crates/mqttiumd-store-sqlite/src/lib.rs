@@ -49,6 +49,7 @@
 
 #![forbid(unsafe_code)]
 
+mod admission;
 mod codec;
 #[cfg(all(test, feature = "kill-points"))]
 mod commit_error_tests;
@@ -78,12 +79,13 @@ use rusqlite::config::DbConfig;
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
+use sha2::{Digest, Sha256};
 
 use mqttiumd_contract::capacity::{
     BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
 };
 use mqttiumd_contract::command::{
-    AdmitPublication, Command, EpochLedger, EpochPhase, InlineClaim, LAST_KIND, LedgerOpening,
+    Command, EpochLedger, EpochPhase, FrozenRecipe, InlineClaim, LAST_KIND, LedgerOpening,
     OpenEpoch, Recipe, RecipeError, ReleaseInbound,
 };
 use mqttiumd_contract::effects::{InboundPhase, RecoveredFact};
@@ -91,9 +93,7 @@ use mqttiumd_contract::ids::{
     DeliveryId, InboundPacketId, OperationId, OperationSeq, OutboundPacketId, PayloadId,
     PublicationId, Revision, RunEpoch, SessionId, StoreIncarnation,
 };
-use mqttiumd_contract::message_expiry::{
-    ExpiringAdmission, ExpiryState, MessageExpiry, MessageTime,
-};
+use mqttiumd_contract::message_expiry::{ExpiryState, MessageExpiry, MessageTime};
 use mqttiumd_contract::outcome::{
     CommitFacts, Knowledge, OpeningOutcome, RejectReason, StoreOutcome, StoreViolation,
 };
@@ -117,6 +117,7 @@ use mqttiumd_contract::receipts::{
     ReceiptCollectionReply, ReceiptOrigin,
 };
 
+use admission::{Admission, Targets};
 use codec::{
     Corrupt, attempt_blob, blob_attempt, blob_exchange, blob_u64, cause_code, code_cause,
     code_inbound_phase, code_obligation_phase, code_qos, code_session_state, codes_reason,
@@ -352,74 +353,6 @@ pub use snapshot::{
     PreparedImage, prepare_state_image, prepare_state_image_in, remove_state_sidecars,
     save_state_atomic, sync_parent_dir,
 };
-
-#[derive(Clone, Copy)]
-struct Admission<'a> {
-    expiry: Option<MessageExpiry>,
-    properties: Option<&'a std::sync::Arc<mqttiumd_contract::properties::PublishProperties>>,
-    operation: OperationId,
-    request: Option<mqttiumd_contract::ids::RequestId>,
-    /// A Will's frozen ClientID and owner; None for a client's PUBLISH.
-    will_source: Option<(&'a [u8], Option<&'a SharedBytes>)>,
-    publication: PublicationId,
-    source_session: SessionId,
-    source_revision: Revision,
-    inbound: Option<(
-        mqttiumd_contract::ids::InboundPacketId,
-        mqttiumd_contract::ids::ExchangeId,
-    )>,
-    route_revision: Revision,
-    qos: Qos,
-    retain: bool,
-    topic: &'a SharedBytes,
-    payload: mqttiumd_contract::command::PayloadRef,
-    costs: mqttiumd_contract::command::Costs,
-    targets: &'a [mqttiumd_contract::command::Target],
-}
-impl<'a> From<&'a AdmitPublication> for Admission<'a> {
-    fn from(a: &'a AdmitPublication) -> Self {
-        Self {
-            expiry: None,
-            properties: None,
-            operation: a.operation,
-            request: Some(a.request),
-            will_source: None,
-            publication: a.publication,
-            source_session: a.source.session,
-            source_revision: a.source.session_revision,
-            inbound: Some((a.source.packet_id, a.source.exchange)),
-            route_revision: a.route_revision,
-            qos: a.qos,
-            retain: a.retain,
-            topic: &a.topic,
-            payload: a.payload,
-            costs: a.costs,
-            targets: a.targets.as_slice(),
-        }
-    }
-}
-impl<'a> From<&'a mqttiumd_contract::retained::RetainedQos0> for Admission<'a> {
-    fn from(a: &'a mqttiumd_contract::retained::RetainedQos0) -> Self {
-        Self {
-            expiry: None,
-            properties: None,
-            operation: a.operation,
-            request: Some(a.request),
-            will_source: None,
-            publication: a.publication,
-            source_session: a.session,
-            source_revision: a.session_revision,
-            inbound: None,
-            route_revision: a.route_revision,
-            qos: Qos::AtMostOnce,
-            retain: true,
-            topic: &a.topic,
-            payload: a.payload,
-            costs: a.costs,
-            targets: a.targets.as_slice(),
-        }
-    }
-}
 
 /// Whether this compiled store carries test-only transaction kill points.
 /// The bench checks this before writing a campaign, including when Cargo
@@ -1649,30 +1582,6 @@ fn discard_completed_publication_cached(
     }
 }
 
-fn stage_admission(
-    conn: &Connection,
-    meta: &mut Meta,
-    caches: &mut StoreCaches,
-    delta: &TxDelta,
-    member_delta: &mut TxDelta,
-    admit: &AdmitPublication,
-    payload: Option<&SharedBytes>,
-) -> Guard<CommitFacts> {
-    stage_publication(
-        conn,
-        meta,
-        caches,
-        delta,
-        member_delta,
-        Admission::from(admit),
-        None,
-        payload,
-    )
-}
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal SQLite staging helper carries transaction context and member delta"
-)]
 fn stage_publication(
     conn: &Connection,
     meta: &mut Meta,
@@ -1680,35 +1589,7 @@ fn stage_publication(
     delta: &TxDelta,
     member_delta: &mut TxDelta,
     admit: Admission<'_>,
-    retained_mask: Option<&mqttiumd_contract::retained::RetainMask>,
     payload: Option<&SharedBytes>,
-) -> Guard<CommitFacts> {
-    stage_publication_with_claim(
-        conn,
-        meta,
-        caches,
-        delta,
-        member_delta,
-        admit,
-        retained_mask,
-        payload,
-        &[],
-    )
-}
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal SQLite staging helper carries transaction context and optional inline claims"
-)]
-fn stage_publication_with_claim(
-    conn: &Connection,
-    meta: &mut Meta,
-    caches: &mut StoreCaches,
-    delta: &TxDelta,
-    member_delta: &mut TxDelta,
-    admit: Admission<'_>,
-    retained_mask: Option<&mqttiumd_contract::retained::RetainMask>,
-    payload: Option<&SharedBytes>,
-    inline_claims: &[InlineClaim],
 ) -> Guard<CommitFacts> {
     let failed = RejectReason::PreconditionFailed;
     let operation = admit.operation;
@@ -1749,7 +1630,7 @@ fn stage_publication_with_claim(
     } else {
         false
     };
-    let targets = admit.targets;
+    let (targets, inline_claims) = (admit.targets, admit.claims);
     if targets.len() > meta.limits.max_targets_per_admission
         || (admit.will_source.is_none() && admit.topic.len() > meta.limits.max_topic_bytes)
         || admit.route_revision != meta.route_revision
@@ -1770,7 +1651,7 @@ fn stage_publication_with_claim(
     // An inbound QoS 2 exchange: a Will at QoS 2 has none.
     let exactly_once = admit.qos == Qos::ExactlyOnce && admit.will_source.is_none();
     let reference_count = u64::try_from(targets.len()).map_err(|_| Abort::Refused(failed))?
-        + u64::from(retained_mask.is_some() && length > 0);
+        + u64::from(admit.retained && length > 0);
     if admit.costs.payload_bytes != admit.payload.length
         || admit.costs.references.get() != reference_count
         || admit.costs.exchange_slots.get() != u64::from(exactly_once)
@@ -1788,13 +1669,13 @@ fn stage_publication_with_claim(
         )?;
     }
 
-    let will_install_retained = retained_mask.is_some() && length > 0 && !expired;
+    let will_install_retained = admit.retained && length > 0 && !expired;
     let reference_count = if expired { 0 } else { reference_count };
     // A publication is kept while an obligation, a retained value or an
     // exchange refers to it: without any there is no row to make.
     let kept = reference_count > 0 || exactly_once;
     let retained_warm = caches.retained.is_some();
-    if retained_mask.is_some()
+    if admit.retained
         && let Some(base) = caches.retained.as_ref()
         && retained::current_entry(base, delta, member_delta, admit.topic.as_slice()).is_some_and(
             |old| old.publication == admit.publication || old.payload == admit.payload.id,
@@ -1802,8 +1683,8 @@ fn stage_publication_with_claim(
     {
         return refused(failed);
     }
-    let check_pub_pk = !kept || (retained_mask.is_some() && !retained_warm);
-    let check_payload_pk = reference_count == 0 || (retained_mask.is_some() && !retained_warm);
+    let check_pub_pk = !kept || (admit.retained && !retained_warm);
+    let check_payload_pk = reference_count == 0 || (admit.retained && !retained_warm);
     if retained::single_identity_was_used(
         conn,
         meta,
@@ -1825,7 +1706,7 @@ fn stage_publication_with_claim(
         admit.topic.as_slice(),
         admit.properties.map(std::sync::Arc::as_ref),
     );
-    if retained_mask.is_some() {
+    if admit.retained {
         retained::prepare_mutation(
             conn,
             meta,
@@ -1890,7 +1771,10 @@ fn stage_publication_with_claim(
     {
         return refused(failed);
     }
-    for (target_index, target) in targets.iter().enumerate() {
+    for index in 0..targets.len() {
+        let (target, retain) = targets
+            .get(admit.publication, index)
+            .ok_or(Abort::Refused(failed))?;
         active_session_cached(conn, caches, delta, target.session, target.session_revision)?;
         if expired {
             continue;
@@ -1914,7 +1798,7 @@ fn stage_publication_with_claim(
                 qos_code(target.effective_qos),
                 cause_code(target.cause),
                 obligation_phase_code(mqttiumd_store_api::ObligationPhase::Pending),
-                i64::from(retained_mask.is_some_and(|mask| mask.is_set(target_index))),
+                i64::from(retain),
                 meta.commit_revision().to_be_bytes().as_slice(),
             ])?
             == 0
@@ -1927,22 +1811,25 @@ fn stage_publication_with_claim(
         if expired {
             return refused(failed);
         }
+        let claimed =
+            |claim: &InlineClaim| targets.get(admit.publication, usize::from(claim.target_index));
+        let session = |claim| claimed(claim).map(|(target, _)| target.session);
         let mut prev_index: Option<u16> = None;
         for (pos, claim) in inline_claims.iter().enumerate() {
             if prev_index.is_some_and(|prev| claim.target_index <= prev) {
                 return refused(failed);
             }
             prev_index = Some(claim.target_index);
-            let Some(target) = targets.get(usize::from(claim.target_index)) else {
+            let Some((target, _)) = claimed(claim) else {
                 return refused(failed);
             };
             if target.effective_qos == Qos::AtMostOnce {
                 return refused(failed);
             }
             if inline_claims.len() <= 16
-                && inline_claims[..pos].iter().any(|earlier| {
-                    targets[usize::from(earlier.target_index)].session == target.session
-                })
+                && inline_claims[..pos]
+                    .iter()
+                    .any(|earlier| session(earlier) == Some(target.session))
             {
                 return refused(failed);
             }
@@ -1973,7 +1860,7 @@ fn stage_publication_with_claim(
         if inline_claims.len() > 16 {
             let mut seen = BTreeSet::new();
             for claim in inline_claims {
-                if !seen.insert(targets[usize::from(claim.target_index)].session) {
+                if !seen.insert(session(claim)) {
                     return refused(failed);
                 }
             }
@@ -2410,11 +2297,22 @@ enum Recognised {
     Absent(EpochPhase),
 }
 
+/// What the store keeps of a command beside its decision.
+fn receipt_of(recipe: &FrozenRecipe) -> Vec<u8> {
+    recipe.receipt(|parts| {
+        let mut digest = Sha256::new();
+        for part in parts {
+            digest.update(part);
+        }
+        digest.finalize().into()
+    })
+}
+
 fn recognise_with_meta(
     conn: &Connection,
     meta: &Meta,
     command: &Command,
-    canonical: &[u8],
+    receipt: &[u8],
     caches: &mut StoreCaches,
     delta: &TxDelta,
 ) -> Recognised {
@@ -2424,7 +2322,7 @@ fn recognise_with_meta(
     let recipe = command.recipe.get();
     let operation = recipe.operation();
 
-    if operation.incarnation() != meta.ledger.incarnation() || recipe.is_wide() {
+    if operation.incarnation() != meta.ledger.incarnation() {
         return settled(Settled::Rejected(RejectReason::PreconditionFailed));
     }
     // Logical retirement wins even while a bounded sweep leaves physical rows.
@@ -2476,7 +2374,7 @@ fn recognise_with_meta(
                 }
                 _ => true,
             };
-            if record.recipe != canonical || !same_payload {
+            if record.recipe != receipt || !same_payload {
                 return Recognised::Settled(Applied::violation(StoreViolation::RecipeMismatch));
             }
             return settled(Settled::from(record.decision));
@@ -2501,7 +2399,7 @@ fn recognise_with_meta(
         Ok(false) => return unknown(UnknownCause::NoReceiptRoom),
         Err(fault) => return unreadable(fault),
     }
-    match will::receipt_capacity_cached(conn, canonical, caches, delta) {
+    match will::receipt_capacity_cached(conn, receipt, caches, delta) {
         Ok(true) => {}
         Ok(false) => return unknown(UnknownCause::NoReceiptRoom),
         Err(fault) => return unreadable(fault),
@@ -2519,171 +2417,47 @@ fn stage_command(
     group_delta: &TxDelta,
     member_delta: &mut TxDelta,
     command: &Command,
-    canonical: &[u8],
+    receipt: &[u8],
 ) -> Guard<CommitFacts> {
     let recipe = command.recipe.get();
     let payload = command.payload.as_ref();
     let facts = match recipe {
-        Recipe::AnnotatedPublication(annotated) => {
-            let props = Some(&annotated.properties);
-            match annotated.inner.as_ref() {
-                Recipe::AdmitPublication(admit) => {
-                    let mut a = Admission::from(admit);
-                    a.properties = props;
-                    stage_publication(
-                        conn,
-                        meta,
-                        caches,
-                        group_delta,
-                        member_delta,
-                        a,
-                        None,
-                        payload,
-                    )?
-                }
-                Recipe::ClaimedPublication(claimed) => {
-                    let mut a = Admission::from(&claimed.admission);
-                    a.properties = props;
-                    stage_publication_with_claim(
-                        conn,
-                        meta,
-                        caches,
-                        group_delta,
-                        member_delta,
-                        a,
-                        None,
-                        payload,
-                        core::slice::from_ref(&claimed.claim),
-                    )?
-                }
-                Recipe::MultiClaimedPublication(claimed) => {
-                    let mut a = Admission::from(&claimed.admission);
-                    a.properties = props;
-                    stage_publication_with_claim(
-                        conn,
-                        meta,
-                        caches,
-                        group_delta,
-                        member_delta,
-                        a,
-                        None,
-                        payload,
-                        claimed.claims.as_slice(),
-                    )?
-                }
-                Recipe::RetainedPublication(value) => {
-                    let mut a = Admission::from(&value.admission);
-                    a.properties = props;
-                    stage_publication(
-                        conn,
-                        meta,
-                        caches,
-                        group_delta,
-                        member_delta,
-                        a,
-                        Some(&value.retain_targets),
-                        payload,
-                    )?
-                }
-                Recipe::RetainedQos0(value) => {
-                    let mut a = Admission::from(value);
-                    a.properties = props;
-                    stage_publication(
-                        conn,
-                        meta,
-                        caches,
-                        group_delta,
-                        member_delta,
-                        a,
-                        Some(&value.retain_targets),
-                        payload,
-                    )?
-                }
-                Recipe::ExpiringPublication(value) => {
-                    let (mut admit, mask) = match &value.admission {
-                        ExpiringAdmission::Qos12(v) => (
-                            Admission::from(&v.admission),
-                            v.admission.retain.then_some(&v.retain_targets),
-                        ),
-                        ExpiringAdmission::Qos0(v) => (Admission::from(v), Some(&v.retain_targets)),
-                        ExpiringAdmission::WideQos12(_) | ExpiringAdmission::WideQos0(_) => {
-                            return refused(RejectReason::PreconditionFailed);
-                        }
-                    };
-                    admit.expiry = Some(value.expiry);
-                    admit.properties = props;
-                    stage_publication(
-                        conn,
-                        meta,
-                        caches,
-                        group_delta,
-                        member_delta,
-                        admit,
-                        mask,
-                        payload,
-                    )?
-                }
-                _ => return refused(RejectReason::PreconditionFailed),
-            }
-        }
+        Recipe::AnnotatedPublication(_)
+        | Recipe::ExpiringPublication(_)
+        | Recipe::AdmitPublication(_)
+        | Recipe::ClaimedPublication(_)
+        | Recipe::MultiClaimedPublication(_)
+        | Recipe::RetainedPublication(_)
+        | Recipe::RetainedQos0(_)
+        | Recipe::WideAdmit(_)
+        | Recipe::WideRetainedQos0(_) => match Admission::of(recipe) {
+            Some(admit) => stage_publication(
+                conn,
+                meta,
+                caches,
+                group_delta,
+                member_delta,
+                admit,
+                payload,
+            )?,
+            None => return refused(RejectReason::PreconditionFailed),
+        },
         Recipe::WillPublication(value) => will::publish(
             conn,
             meta,
             caches,
             group_delta,
             member_delta,
-            value,
+            &value.into(),
             payload,
         )?,
-        Recipe::AdmitPublication(admit) => stage_admission(
+        Recipe::WideWill(value) => will::publish(
             conn,
             meta,
             caches,
             group_delta,
             member_delta,
-            admit,
-            payload,
-        )?,
-        Recipe::ClaimedPublication(claimed) => stage_publication_with_claim(
-            conn,
-            meta,
-            caches,
-            group_delta,
-            member_delta,
-            Admission::from(&claimed.admission),
-            None,
-            payload,
-            core::slice::from_ref(&claimed.claim),
-        )?,
-        Recipe::MultiClaimedPublication(claimed) => stage_publication_with_claim(
-            conn,
-            meta,
-            caches,
-            group_delta,
-            member_delta,
-            Admission::from(&claimed.admission),
-            None,
-            payload,
-            claimed.claims.as_slice(),
-        )?,
-        Recipe::RetainedPublication(value) => stage_publication(
-            conn,
-            meta,
-            caches,
-            group_delta,
-            member_delta,
-            Admission::from(&value.admission),
-            Some(&value.retain_targets),
-            payload,
-        )?,
-        Recipe::RetainedQos0(value) => stage_publication(
-            conn,
-            meta,
-            caches,
-            group_delta,
-            member_delta,
-            Admission::from(value),
-            Some(&value.retain_targets),
+            &value.into(),
             payload,
         )?,
         Recipe::ReplaySubscriptions(value) => {
@@ -2697,29 +2471,6 @@ fn stage_command(
             &value.replay,
             Some(value.observed),
         )?,
-        Recipe::ExpiringPublication(value) => {
-            let (mut admit, mask) = match &value.admission {
-                ExpiringAdmission::Qos12(v) => (
-                    Admission::from(&v.admission),
-                    v.admission.retain.then_some(&v.retain_targets),
-                ),
-                ExpiringAdmission::Qos0(v) => (Admission::from(v), Some(&v.retain_targets)),
-                ExpiringAdmission::WideQos12(_) | ExpiringAdmission::WideQos0(_) => {
-                    return refused(RejectReason::PreconditionFailed);
-                }
-            };
-            admit.expiry = Some(value.expiry);
-            stage_publication(
-                conn,
-                meta,
-                caches,
-                group_delta,
-                member_delta,
-                admit,
-                mask,
-                payload,
-            )?
-        }
         Recipe::MarkDeliveryStarted(command) => {
             pubsub::mark_started(conn, meta, caches, group_delta, command)?
         }
@@ -2750,21 +2501,18 @@ fn stage_command(
             member_delta.sessions_invalidated = true;
             facts
         }
-        Recipe::WideAdmit(_) | Recipe::WideRetainedQos0(_) | Recipe::WideWill(_) => {
-            return refused(RejectReason::PreconditionFailed);
-        }
         Recipe::ReplayPage(command) => replay::page(conn, meta, caches, group_delta, command)?,
     };
     let operation = recipe.operation();
-    insert_operation(conn, operation, canonical, Decision::Committed(facts))?;
+    insert_operation(conn, operation, receipt, Decision::Committed(facts))?;
     member_delta.record_op(ReceiptOrigin::of(operation), operation.sequence().get());
     if let Some(bounds) = retained::bounds(recipe)? {
         member_delta
             .witnesses
             .push((ReceiptOrigin::of(operation), bounds));
     }
-    if will::is_open_will_recipe(canonical) {
-        member_delta.open_receipts = member_delta.open_receipts.and(canonical.len());
+    if will::is_open_will_recipe(receipt) {
+        member_delta.open_receipts = member_delta.open_receipts.and(receipt.len());
     }
     Ok(facts)
 }
@@ -2776,12 +2524,12 @@ fn stage_rejection(
     meta: &mut Meta,
     recipe: &Recipe,
     operation: OperationId,
-    canonical: &[u8],
+    receipt: &[u8],
     reason: RejectReason,
     member_delta: &mut TxDelta,
 ) -> Result<(), Abort<()>> {
     charge(meta, Accounts::RECEIPT).map_err(|_| Abort::Refused(()))?;
-    insert_operation(conn, operation, canonical, Decision::Rejected(reason))?;
+    insert_operation(conn, operation, receipt, Decision::Rejected(reason))?;
     member_delta.record_op(ReceiptOrigin::of(operation), operation.sequence().get());
     if let Some(bounds) = retained::bounds(recipe).ok().flatten()
         && bounds.burned_when_refused()
@@ -2790,8 +2538,8 @@ fn stage_rejection(
             .witnesses
             .push((ReceiptOrigin::of(operation), bounds));
     }
-    if will::is_open_will_recipe(canonical) {
-        member_delta.open_receipts = member_delta.open_receipts.and(canonical.len());
+    if will::is_open_will_recipe(receipt) {
+        member_delta.open_receipts = member_delta.open_receipts.and(receipt.len());
     }
     Ok(())
 }
@@ -4097,11 +3845,11 @@ impl SqliteStore {
         &mut self,
         recipe: &Recipe,
         operation: OperationId,
-        canonical: &[u8],
+        receipt: &[u8],
         reason: RejectReason,
     ) -> Applied {
         let written = self.transact_cached(|conn, meta, _caches, delta| {
-            stage_rejection(conn, meta, recipe, operation, canonical, reason, delta)
+            stage_rejection(conn, meta, recipe, operation, receipt, reason, delta)
         });
         rejection_answer(&written, reason)
     }
@@ -4110,7 +3858,7 @@ impl SqliteStore {
     /// example while another connection holds SQLite's write lock). Returns
     /// `Some(applied)` when the operation is already settled or unreadable, or
     /// `None` when it is genuinely absent and requires a write transaction.
-    fn recognise_read_only(&mut self, command: &Command, canonical: &[u8]) -> Option<Applied> {
+    fn recognise_read_only(&mut self, command: &Command, receipt: &[u8]) -> Option<Applied> {
         let caches = self.caches.get_mut();
         let tx = self
             .conn
@@ -4125,7 +3873,7 @@ impl SqliteStore {
             return Some(unread(&fault));
         }
         let empty_delta = TxDelta::default();
-        match recognise_with_meta(&tx, &meta, command, canonical, caches, &empty_delta) {
+        match recognise_with_meta(&tx, &meta, command, receipt, caches, &empty_delta) {
             Recognised::Settled(applied) => Some(applied),
             Recognised::Absent(_) => None,
         }
@@ -5292,12 +5040,12 @@ impl DurableStore for SqliteStore {
         }
         let recipe = command.recipe.get();
         let operation = recipe.operation();
-        let canonical_buf = command.recipe.to_canonical_bytes();
-        let canonical = canonical_buf.as_slice();
+        let receipt = receipt_of(&command.recipe);
+        let receipt = receipt.as_slice();
         let empty_delta = TxDelta::default();
         let written = self.transact_cached(|conn, meta, caches, delta| {
             let phase =
-                match recognise_with_meta(conn, meta, command, canonical, caches, &empty_delta) {
+                match recognise_with_meta(conn, meta, command, receipt, caches, &empty_delta) {
                     Recognised::Settled(applied) => {
                         return Err(Abort::Refused(ApplyStop::Settled(applied)));
                     }
@@ -5308,7 +5056,7 @@ impl DurableStore for SqliteStore {
                     RejectReason::PreconditionFailed,
                 )));
             }
-            stage_command(conn, meta, caches, &empty_delta, delta, command, canonical).map_err(
+            stage_command(conn, meta, caches, &empty_delta, delta, command, receipt).map_err(
                 |abort| match abort {
                     Abort::Refused(reason) => Abort::Refused(ApplyStop::Refused(reason)),
                     Abort::Read(error) => Abort::Read(error),
@@ -5320,14 +5068,14 @@ impl DurableStore for SqliteStore {
             Txn::Committed(facts) => Applied::committed(facts),
             Txn::Refused(ApplyStop::Settled(applied)) => applied,
             Txn::Refused(ApplyStop::Refused(reason)) => {
-                self.commit_rejection(recipe, operation, canonical, reason)
+                self.commit_rejection(recipe, operation, receipt, reason)
             }
             Txn::ReadFailed(error) => Applied::unknown(UnknownCause::Read(error)),
             Txn::NotWritten(UnknownCause::Begin) => {
                 // WAL permits read-only recognition while another connection
                 // holds the write lock; only genuinely absent operations need
                 // `BEGIN IMMEDIATE`.
-                self.recognise_read_only(command, canonical)
+                self.recognise_read_only(command, receipt)
                     .unwrap_or_else(|| Applied::unknown(UnknownCause::Begin))
             }
             Txn::NotWritten(cause) => Applied::unknown(cause),
@@ -5701,8 +5449,8 @@ mod retained_cache_tests;
 #[cfg(test)]
 mod review_tests {
     use super::*;
-    use mqttiumd_contract::command::FrozenRecipe;
     use mqttiumd_contract::ids::LogicalOwnerId;
+    use mqttiumd_contract::message_expiry::ExpiringAdmission;
     use mqttiumd_contract::outcome::StoreReply;
     use mqttiumd_lab::store::conformance::{
         INCARNATION, World, fixture_limits, operation_id, publication_id,

@@ -3,6 +3,7 @@ use super::*;
 use mqttiumd_contract::ids::PublicationSeq;
 use mqttiumd_contract::retained::MAX_REPLAYS;
 use mqttiumd_contract::retained_trie::RetainedTrie;
+use mqttiumd_contract::wide_receipt::{WideReceipt, WideSource};
 
 #[derive(Clone, Copy)]
 pub(super) struct IdentityBounds {
@@ -190,6 +191,9 @@ pub(super) fn bounds(recipe: &Recipe) -> Result<Option<IdentityBounds>, Fault> {
             payload: Some(payload),
         })
     };
+    if let Some(wide) = recipe.wide() {
+        return Ok(one(wide.publication(), wide.message().payload.id));
+    }
     if let Recipe::WillPublication(a) = recipe {
         return Ok(one(a.publication, a.payload.id));
     }
@@ -235,13 +239,7 @@ pub(super) fn receipt_bounds(
     {
         return Ok(None);
     }
-    let recipe = Recipe::decode_up_to(
-        LAST_KIND,
-        &record.recipe,
-        STORED_TARGETS,
-        STORED_TOPIC_BYTES,
-    )
-    .map_err(|error| {
+    let unread = |error| {
         Fault::Read(match error {
             RecipeError::AllocationFailed => ReadError::AllocationFailed,
             RecipeError::TooManyTargets { .. } | RecipeError::TopicTooLong(_) => {
@@ -249,34 +247,68 @@ pub(super) fn receipt_bounds(
             }
             _ => ReadError::InvalidData,
         })
-    })?;
-    if recipe.operation() != operation || recipe.is_wide() {
-        return Err(Fault::Corrupt);
-    }
-    let Some(bounds) = bounds(&recipe)? else {
-        return Ok(None);
     };
-    let valid = match record.decision {
-        Decision::Rejected(_) => bounds.burned_when_refused(),
-        Decision::Committed(CommitFacts::WillPublished { will, publication }) => {
-            matches!(&recipe,Recipe::WillPublication(a) if a.will==will && a.publication==publication)
+    let (bounds, valid) = if WideReceipt::begins(&record.recipe) {
+        let receipt = WideReceipt::decode(&record.recipe, STORED_TOPIC_BYTES).map_err(unread)?;
+        let bounds = IdentityBounds {
+            first: receipt.publication,
+            last: receipt.publication,
+            payload: Some(receipt.payload),
+        };
+        let (publication, source) = match record.decision {
+            Decision::Committed(CommitFacts::PublicationAdmitted {
+                publication,
+                exchange,
+            }) => (publication, WideSource::Exchange(exchange)),
+            Decision::Committed(CommitFacts::RetainedQos0Stored { publication }) => {
+                (publication, WideSource::RetainedQos0)
+            }
+            Decision::Committed(CommitFacts::WillPublished { will, publication }) => {
+                (publication, WideSource::Will(will))
+            }
+            _ => return Err(Fault::Corrupt),
+        };
+        let valid = (receipt.operation, receipt.publication, receipt.source)
+            == (operation, publication, source);
+        (bounds, valid)
+    } else {
+        let recipe = Recipe::decode_up_to(
+            LAST_KIND,
+            &record.recipe,
+            STORED_TARGETS,
+            STORED_TOPIC_BYTES,
+        )
+        .map_err(unread)?;
+        // The recipe of a wide publication is not kept.
+        if recipe.operation() != operation || recipe.is_wide() {
+            return Err(Fault::Corrupt);
         }
-        Decision::Committed(CommitFacts::PublicationAdmitted {
-            publication,
-            exchange,
-        }) => recipe
-            .admission()
-            .is_some_and(|a| a.publication == publication && a.source.exchange == exchange),
-        Decision::Committed(CommitFacts::RetainedQos0Stored { publication }) => recipe
-            .retained_qos0()
-            .is_some_and(|a| a.publication == publication),
-        Decision::Committed(CommitFacts::SubscriptionsChanged { session, .. }) => recipe
-            .replay_subscriptions()
-            .is_some_and(|a| a.update.session == session),
-        Decision::Committed(CommitFacts::ReplayPageServed { session, .. }) => {
-            matches!(&recipe, Recipe::ReplayPage(a) if a.session == session)
-        }
-        _ => false,
+        let Some(bounds) = bounds(&recipe)? else {
+            return Ok(None);
+        };
+        let valid = match record.decision {
+            Decision::Rejected(_) => bounds.burned_when_refused(),
+            Decision::Committed(CommitFacts::WillPublished { will, publication }) => {
+                matches!(&recipe,Recipe::WillPublication(a) if a.will==will && a.publication==publication)
+            }
+            Decision::Committed(CommitFacts::PublicationAdmitted {
+                publication,
+                exchange,
+            }) => recipe
+                .admission()
+                .is_some_and(|a| a.publication == publication && a.source.exchange == exchange),
+            Decision::Committed(CommitFacts::RetainedQos0Stored { publication }) => recipe
+                .retained_qos0()
+                .is_some_and(|a| a.publication == publication),
+            Decision::Committed(CommitFacts::SubscriptionsChanged { session, .. }) => recipe
+                .replay_subscriptions()
+                .is_some_and(|a| a.update.session == session),
+            Decision::Committed(CommitFacts::ReplayPageServed { session, .. }) => {
+                matches!(&recipe, Recipe::ReplayPage(a) if a.session == session)
+            }
+            _ => false,
+        };
+        (bounds, valid)
     };
     let scope = |p: PublicationId| {
         (p.incarnation(), p.epoch(), p.owner())

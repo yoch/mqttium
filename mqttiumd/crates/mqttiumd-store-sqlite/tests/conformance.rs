@@ -15,7 +15,7 @@ use mqttiumd_contract::outcome::StoreReply;
 use mqttiumd_lab::store::durable::{DurableState, DurableStore, Limits, OverLimit, RunLimits};
 use mqttiumd_lab::store::limits_conformance::{self, every_file};
 use mqttiumd_lab::store::ownership_conformance::open_command;
-use mqttiumd_lab::store::{account_conformance, bounds_conformance, conformance};
+use mqttiumd_lab::store::{account_conformance, bounds_conformance, conformance, wide_conformance};
 use mqttiumd_store_api::progress::Progress;
 use mqttiumd_store_sqlite::{OpenError, SqliteStore, acquire_writer_lock, save_state_atomic};
 
@@ -303,21 +303,25 @@ fn the_opening_of_a_file_counts_its_steps() {
     assert!(SqliteStore::open(&path).is_ok());
 }
 
-#[test]
-fn a_receipt_of_a_wide_kind_is_damage() {
-    let open = |state: &DurableState| {
-        let path = fresh_path();
-        let lease = acquire_writer_lock(&path).expect("the only writer");
-        save_state_atomic(&path, state, None, &lease).expect("the file is written");
-        drop(lease);
-        SqliteStore::open(&path).expect("the file opens")
-    };
-    conformance::a_receipt_of_an_unknown_kind_is_damage(&open, conformance::wide);
+/// A store whose file holds `state`.
+fn holding(state: &DurableState) -> SqliteStore {
+    let path = fresh_path();
+    let lease = acquire_writer_lock(&path).expect("the only writer");
+    save_state_atomic(&path, state, None, &lease).expect("the file is written");
+    drop(lease);
+    SqliteStore::open(&path).expect("the file opens")
 }
 
 #[test]
-fn wide_commands_leave_no_trace() {
-    conformance::unknown_kinds_leave_no_trace(&sqlite, conformance::wide);
+fn a_receipt_with_the_targets_of_a_wide_publication_is_damage() {
+    conformance::a_receipt_of_an_unknown_kind_is_damage(&holding, conformance::wide);
+}
+
+#[test]
+fn wide_publications_are_those_of_the_reference() {
+    wide_conformance::a_wide_publication_goes_to_every_target(&holding);
+    wide_conformance::a_refused_wide_publication_reaches_nobody(&holding);
+    wide_conformance::a_damaged_receipt_of_a_wide_publication_is_seen(&holding);
 }
 
 #[test]

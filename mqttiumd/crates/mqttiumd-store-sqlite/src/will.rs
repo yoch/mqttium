@@ -1,6 +1,8 @@
 //! Bounded durable Will intentions; the installing Open is their causal identity.
 use super::*;
+use mqttiumd_contract::command::{Costs, PayloadRef};
 use mqttiumd_contract::session::{SessionAction, SessionChange, SessionLifecycle};
+use mqttiumd_contract::wide::WideWill;
 use mqttiumd_contract::will::{
     MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillIntent, WillPublication, WillSpec, WillState,
 };
@@ -373,13 +375,58 @@ pub(super) fn end(
     sessions::stage(conn, meta, stored, &detach)
 }
 
+/// The message of a Will, to however many targets.
+pub(super) struct Message<'a> {
+    operation: OperationId,
+    will: OperationId,
+    publication: PublicationId,
+    route_revision: Revision,
+    retain: bool,
+    topic: &'a SharedBytes,
+    payload: PayloadRef,
+    costs: Costs,
+    targets: Targets<'a>,
+}
+
+impl<'a> From<&'a WillPublication> for Message<'a> {
+    fn from(value: &'a WillPublication) -> Self {
+        Self {
+            operation: value.operation,
+            will: value.will,
+            publication: value.publication,
+            route_revision: value.route_revision,
+            retain: value.live_retain.is_some(),
+            topic: &value.topic,
+            payload: value.payload,
+            costs: value.costs,
+            targets: Targets::Listed(value.targets.as_slice(), value.live_retain.as_ref()),
+        }
+    }
+}
+
+impl<'a> From<&'a WideWill> for Message<'a> {
+    fn from(value: &'a WideWill) -> Self {
+        Self {
+            operation: value.operation,
+            will: value.will,
+            publication: value.publication,
+            route_revision: value.route_revision,
+            retain: value.retain,
+            topic: &value.message.topic,
+            payload: value.message.payload,
+            costs: value.message.costs,
+            targets: Targets::Packed(&value.message.targets),
+        }
+    }
+}
+
 pub(super) fn publish(
     conn: &Connection,
     meta: &mut Meta,
     caches: &mut StoreCaches,
     delta: &TxDelta,
     member_delta: &mut TxDelta,
-    value: &WillPublication,
+    value: &Message<'_>,
     payload: Option<&SharedBytes>,
 ) -> Guard<CommitFacts> {
     let mut statement = conn.prepare_cached(select!("WHERE id=?1"))?;
@@ -390,14 +437,12 @@ pub(super) fn publish(
     let intent = build(conn, row, meta, ReadBudget::PAGE)?;
     // A receiver gets the Will at most at the QoS its client asked for.
     if intent.state != WillState::Pending
-        || value
-            .targets
-            .as_slice()
-            .iter()
-            .any(|target| target.effective_qos > intent.spec.qos)
-        || (value.live_retain.is_some() && !intent.spec.retain)
-        || (value.live_retain.is_none() && intent.spec.retain && !value.targets.is_empty())
-        || value.topic != intent.spec.topic
+        || (0..value.targets.len())
+            .filter_map(|index| value.targets.get(value.publication, index))
+            .any(|(target, _)| target.effective_qos > intent.spec.qos)
+        // A refused retained Will goes to nobody, and is not retained.
+        || (value.retain != intent.spec.retain && (value.retain || value.targets.len() > 0))
+        || *value.topic != intent.spec.topic
         || payload != Some(&intent.spec.payload)
         || value.payload.length.get() != intent.spec.payload.len() as u64
     {
@@ -427,31 +472,23 @@ pub(super) fn publish(
         inbound: None,
         route_revision: value.route_revision,
         qos: intent.spec.qos,
-        // A refused retained Will writes no retained value.
-        retain: value.live_retain.is_some(),
-        topic: &value.topic,
+        retain: value.retain,
+        retained: value.retain,
+        topic: value.topic,
         payload: value.payload,
         costs: value.costs,
-        targets: value.targets.as_slice(),
+        targets: value.targets,
+        claims: &[],
     };
-    stage_publication(
-        conn,
-        meta,
-        caches,
-        delta,
-        member_delta,
-        admit,
-        value.live_retain.as_ref(),
-        payload,
-    )?;
+    stage_publication(conn, meta, caches, delta, member_delta, admit, payload)?;
     Ok(CommitFacts::WillPublished {
         will: value.will,
         publication: value.publication,
     })
 }
 
-pub(super) fn is_open_will_recipe(canonical: &[u8]) -> bool {
-    canonical.get(6) == Some(&8) && matches!(canonical.get(39), Some(5 | 7 | 8))
+pub(super) fn is_open_will_recipe(receipt: &[u8]) -> bool {
+    receipt.get(6) == Some(&8) && matches!(receipt.get(39), Some(5 | 7 | 8))
 }
 
 /// The receipts of the openings a file holds, counted no further than one
@@ -476,13 +513,13 @@ pub(super) fn check_open_receipts(conn: &Connection) -> Result<(), Fault> {
     open_receipts(conn).map(drop)
 }
 
-/// Whether there is room for the receipt of `canonical`. The openings are
+/// Whether there is room for `receipt`. The openings are
 /// bounded before a new receipt is created: exhaustion returns unknown,
 /// leaving the small reserved fence path available. The count is guarded by
 /// `StoreCaches` (`PRAGMA data_version` + staged delta).
 pub(super) fn receipt_capacity_cached(
     conn: &Connection,
-    canonical: &[u8],
+    receipt: &[u8],
     caches: &mut StoreCaches,
     delta: &TxDelta,
 ) -> Result<bool, Fault> {
@@ -490,7 +527,7 @@ pub(super) fn receipt_capacity_cached(
         Some(held) => held,
         None => *caches.open_receipts.insert(open_receipts(conn)?),
     };
-    let opening = is_open_will_recipe(canonical).then_some(canonical.len());
+    let opening = is_open_will_recipe(receipt).then_some(receipt.len());
     Ok(held.plus(delta.open_receipts).has_room(opening)?)
 }
 

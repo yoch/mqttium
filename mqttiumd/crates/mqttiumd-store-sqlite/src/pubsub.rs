@@ -118,9 +118,7 @@ fn route_updates<'a>(
                         |row| row.get(0),
                     )?;
                 let count = usize::try_from(count).map_err(|_| Abort::Fault)?;
-                if count >= meta.limits.max_route_targets
-                    || count >= meta.limits.max_targets_per_admission
-                {
+                if count >= meta.limits.max_route_targets {
                     return refused(RejectReason::CapacityExceeded(Resource::References));
                 }
                 let previous: Option<Vec<u8>> = conn

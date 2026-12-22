@@ -2,6 +2,7 @@
 use super::*;
 use mqttiumd_contract::command::LAST_KIND;
 use mqttiumd_contract::retained::MAX_REPLAYS;
+use mqttiumd_contract::wide_receipt::{WideReceipt, WideSource};
 
 #[derive(Clone, Copy)]
 pub(super) struct IdentityBounds {
@@ -17,6 +18,9 @@ pub(super) fn bounds(recipe: &Recipe) -> Result<Option<IdentityBounds>, ReadErro
             payload: Some(payload),
         })
     };
+    if let Some(wide) = recipe.wide() {
+        return Ok(one(wide.publication(), wide.message().payload.id));
+    }
     if let Recipe::WillPublication(a) = recipe {
         return Ok(one(a.publication, a.payload.id));
     }
@@ -58,19 +62,45 @@ pub(super) fn receipt_bounds(
     {
         return Ok(None);
     }
+    let unread = |error| match error {
+        RecipeError::AllocationFailed => ReadError::AllocationFailed,
+        RecipeError::TooManyTargets { .. } | RecipeError::TopicTooLong(_) => {
+            ReadError::LimitExceeded
+        }
+        _ => ReadError::InvalidData,
+    };
+    if WideReceipt::begins(&record.recipe) {
+        let receipt = WideReceipt::decode(&record.recipe, STORED_TOPIC_BYTES).map_err(unread)?;
+        let (publication, source) = match record.decision {
+            Decision::Committed(CommitFacts::PublicationAdmitted {
+                publication,
+                exchange,
+            }) => (publication, WideSource::Exchange(exchange)),
+            Decision::Committed(CommitFacts::RetainedQos0Stored { publication }) => {
+                (publication, WideSource::RetainedQos0)
+            }
+            Decision::Committed(CommitFacts::WillPublished { will, publication }) => {
+                (publication, WideSource::Will(will))
+            }
+            _ => return Err(ReadError::InvalidData),
+        };
+        let bounds = IdentityBounds {
+            first: receipt.publication,
+            last: receipt.publication,
+            payload: Some(receipt.payload),
+        };
+        let valid = (receipt.operation, receipt.publication, receipt.source)
+            == (operation, publication, source);
+        return in_the_scope_of(operation, bounds, valid);
+    }
     let recipe = Recipe::decode_up_to(
         LAST_KIND,
         &record.recipe,
         STORED_TARGETS,
         STORED_TOPIC_BYTES,
     )
-    .map_err(|error| match error {
-        RecipeError::AllocationFailed => ReadError::AllocationFailed,
-        RecipeError::TooManyTargets { .. } | RecipeError::TopicTooLong(_) => {
-            ReadError::LimitExceeded
-        }
-        _ => ReadError::InvalidData,
-    })?;
+    .map_err(unread)?;
+    // The recipe of a wide publication is not kept.
     if recipe.operation() != operation || recipe.is_wide() {
         return Err(ReadError::InvalidData);
     }
@@ -99,6 +129,15 @@ pub(super) fn receipt_bounds(
         }
         _ => false,
     };
+    in_the_scope_of(operation, bounds, valid)
+}
+
+/// The identities a receipt speaks of belong to the origin of its operation.
+fn in_the_scope_of(
+    operation: OperationId,
+    bounds: IdentityBounds,
+    valid: bool,
+) -> Result<Option<IdentityBounds>, ReadError> {
     let scope = |p: PublicationId| {
         (p.incarnation(), p.epoch(), p.owner())
             == (

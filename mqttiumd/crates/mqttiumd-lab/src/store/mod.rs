@@ -26,3 +26,4 @@ pub mod limits_conformance;
 pub mod ownership_conformance;
 pub mod replay_conformance;
 pub mod retained_conformance;
+pub mod wide_conformance;
