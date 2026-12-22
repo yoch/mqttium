@@ -3982,7 +3982,7 @@ impl Runtime<'_> {
         };
         let stamp = self
             .session_requests
-            .sequence_of(client_id.as_slice(), connection)
+            .sequence_of(connection)
             .unwrap_or_else(|| {
                 self.next_session_request = self.next_session_request.saturating_add(1);
                 self.next_session_request
@@ -5043,17 +5043,16 @@ impl Runtime<'_> {
                 .and_then(|required| required.checked_add(queued))
                 .is_none_or(|required| required > self.limits.closing_inputs)
         };
-        // Every pending request counted as departed bounds the departed
-        // ones: the scan runs only when that bound is short.
-        if !short(self.session_requests.len()) {
-            return false;
-        }
-        let departed = self
-            .session_requests
-            .values()
-            .filter(|pending| !self.peers.contains_key(&pending.connection))
-            .count();
-        short(departed)
+        #[cfg(test)]
+        assert_eq!(
+            self.session_requests.departed(),
+            self.session_requests
+                .values()
+                .filter(|pending| !self.peers.contains_key(&pending.connection))
+                .count(),
+            "the requests kept as departed are those whose connection left"
+        );
+        short(self.session_requests.departed())
     }
 
     fn accept(
@@ -5960,30 +5959,19 @@ impl Runtime<'_> {
         }
     }
 
-    /// A sealed generation whose open was outstanding and is now resolved
-    /// with no commit, its closing facts all applied, retires (cold).
+    /// The request of `generation` left with the result of its open: if it
+    /// is sealed and its open was outstanding, the open is resolved with
+    /// no commit, and it retires once its closing facts are all applied
+    /// (cold).
     #[cold]
     #[inline(never)]
-    fn resolve_sealed_opens(&mut self) {
-        let resolved: Vec<_> = self
-            .closing_generations
-            .iter()
-            .filter(|(generation, closing)| {
-                closing.opening
-                    && !self
-                        .session_requests
-                        .values()
-                        .any(|request| request.connection == **generation)
-            })
-            .map(|(generation, _)| *generation)
-            .collect();
-        for generation in resolved {
-            if let Some(closing) = self.closing_generations.get_mut(&generation) {
-                closing.opening = false;
-            }
-            if !self.closing_inputs.holds(generation) && !self.lifecycle.has_close_of(generation) {
-                self.retire_closing(generation);
-            }
+    fn resolve_sealed_open(&mut self, generation: ConnectionGeneration) {
+        if let Some(closing) = self.closing_generations.get_mut(&generation)
+            && std::mem::take(&mut closing.opening)
+            && !self.closing_inputs.holds(generation)
+            && !self.lifecycle.has_close_of(generation)
+        {
+            self.retire_closing(generation);
         }
     }
 
@@ -6612,11 +6600,7 @@ impl Runtime<'_> {
             "client_disconnect",
             Some((expiry, Some(publish_will), observed_at)),
         )?;
-        if let Some(pending) = self
-            .session_requests
-            .values_mut()
-            .find(|pending| pending.connection == generation)
-        {
+        if let Some(pending) = self.session_requests.of_mut(generation) {
             pending.close_intent = Some(CloseIntent {
                 expiry: expiry.unwrap_or(connect_expiry),
                 observed_at,
@@ -6937,16 +6921,10 @@ impl Runtime<'_> {
                 })),
             };
             let mut opening = None;
-            for pending in self
-                .session_requests
-                .values_mut()
-                .filter(|p| p.connection == generation)
-            {
-                if pending.close_intent.is_none() {
-                    pending.close_intent = Some(intent);
-                }
+            if let Some(pending) = self.session_requests.of_mut(generation) {
+                let kept = *pending.close_intent.get_or_insert(intent);
                 if pending.operation.is_some() {
-                    opening = pending.close_intent;
+                    opening = Some(kept);
                 }
             }
             // The seal: the generation's identity is fixed here, its
@@ -6967,8 +6945,8 @@ impl Runtime<'_> {
                 closing.intent_queued = Self::intent_gates_successor(&input, peer.connect_expiry);
                 self.queue(input)?;
             }
-            self.session_requests
-                .retain(|pending| pending.connection != generation || pending.operation.is_some());
+            self.session_requests.remove_unsubmitted_of(generation);
+            self.session_requests.connection_left(generation);
             // Accepted writes may have completed or failed before their local
             // receipt was collected. Closure ends each exact attempt, never
             // granting a volatile retry or abandoning its bounded owner row.
@@ -7312,12 +7290,10 @@ impl Runtime<'_> {
                         });
                     let close_intent = sealed.flatten().or_else(|| {
                         self.session_requests
-                            .values()
-                            .find(|pending| pending.connection == generation)
+                            .of(generation)
                             .and_then(|pending| pending.close_intent)
                     });
-                    self.session_requests
-                        .retain(|pending| pending.connection != generation);
+                    self.session_requests.remove_of(generation);
                     if let Some(peer) = self.peers.get_mut(&generation) {
                         if peer.session.is_some_and(|original| original != session)
                             || peer
@@ -8795,9 +8771,7 @@ impl Runtime<'_> {
             Input::OpenSession { connection, .. } => {
                 if self.connect_ended(*connection) {
                     let conn = *connection;
-                    self.session_requests.retain(|pending| {
-                        pending.connection != conn || pending.operation.is_some()
-                    });
+                    self.session_requests.remove_unsubmitted_of(conn);
                     self.closes_may_settle();
                     return Ok(false);
                 }
@@ -8814,9 +8788,7 @@ impl Runtime<'_> {
             } => {
                 if self.connect_ended(*connection) {
                     let conn = *connection;
-                    self.session_requests.retain(|pending| {
-                        pending.connection != conn || pending.operation.is_some()
-                    });
+                    self.session_requests.remove_unsubmitted_of(conn);
                     self.closes_may_settle();
                     return Ok(false);
                 }
@@ -9549,12 +9521,8 @@ impl Runtime<'_> {
     ) {
         if let Some(operation) = self.owner.lifecycle_op_for_connection(connection)
             && previous_lifecycle != Some(operation)
-            && let Some(pending) = self
-                .session_requests
-                .values_mut()
-                .find(|pending| pending.connection == connection)
         {
-            pending.operation = Some(operation);
+            self.session_requests.submitted(connection, operation);
         }
     }
 
@@ -9565,10 +9533,18 @@ impl Runtime<'_> {
     #[inline(never)]
     fn lifecycle_result_applied(&mut self, operation: OperationId, settled: bool) {
         if settled {
-            self.session_requests
-                .retain(|pending| pending.operation != Some(operation));
-            if !self.closing_generations.is_empty() {
-                self.resolve_sealed_opens();
+            if let Some(generation) = self.session_requests.remove_submitted(operation) {
+                self.resolve_sealed_open(generation);
+            }
+            #[cfg(test)]
+            {
+                self.session_requests.check_consistent();
+                for (generation, closing) in &self.closing_generations {
+                    assert!(
+                        !closing.opening || self.session_requests.of(*generation).is_some(),
+                        "the sealed {generation:?} waits for an open already resolved"
+                    );
+                }
             }
         }
     }
@@ -11909,10 +11885,7 @@ impl Runtime<'_> {
         if self.lifecycle.forget_open_of(generation) {
             self.lifecycle.clear_latch();
         }
-        let before = self.session_requests.len();
-        self.session_requests
-            .retain(|pending| pending.connection != generation || pending.operation.is_some());
-        if self.session_requests.len() != before {
+        if self.session_requests.remove_unsubmitted_of(generation) {
             self.closes_may_settle();
         }
     }
@@ -11931,10 +11904,10 @@ impl Runtime<'_> {
                     && !self.will_connects.contains_key(&generation)
                     && !self.will_pending_connects.contains(&generation)
                     && !self.reload_holds(generation)
-                    && !self
+                    && self
                         .session_requests
-                        .values()
-                        .any(|p| p.connection == generation && p.operation.is_none())
+                        .of(generation)
+                        .is_none_or(|request| request.operation.is_some())
                     && !self
                         .lifecycle
                         .all()
@@ -12224,16 +12197,10 @@ impl Runtime<'_> {
         {
             return false;
         }
-        let unsubmitted = {
-            let mut requests = self
-                .session_requests
-                .values()
-                .filter(|request| request.connection == generation);
-            requests
-                .next()
-                .is_some_and(|request| request.operation.is_none())
-                && requests.next().is_none()
-        };
+        let unsubmitted = self
+            .session_requests
+            .of(generation)
+            .is_some_and(|request| request.operation.is_none());
         unsubmitted && self.owner.lifecycle_op_for_connection(generation).is_none()
     }
 
@@ -12242,8 +12209,7 @@ impl Runtime<'_> {
         // Its session request goes with it, before its refusal is queued:
         // a later CONNECT of its Client Identifier, and the choice of an
         // assigned one, no longer wait for this connection's retirement.
-        self.session_requests
-            .retain(|pending| pending.connection != generation);
+        self.session_requests.remove_of(generation);
         if let Some(peer) = self.peers.get_mut(&generation) {
             peer.pending = false;
         }

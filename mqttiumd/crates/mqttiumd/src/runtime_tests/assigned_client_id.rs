@@ -68,9 +68,7 @@ fn an_assigned_client_id_never_takes_a_held_or_pending_identifier() {
         draw(&[0, 1, 2]);
         let (newcomer, mut client) = peer(runtime);
         runtime.connect(newcomer, empty_connect()).unwrap();
-        runtime
-            .session_requests
-            .retain(|request| request.connection != pending);
+        runtime.session_requests.remove_of(pending);
         let (kind, body) = served_frame(runtime, &mut client);
         assert_eq!((kind, body[1]), (0x20, 0), "{body:02x?}");
         assert_eq!(assigned_of(&body), Some(assigned(2)));
