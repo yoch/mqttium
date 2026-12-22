@@ -519,10 +519,10 @@ second: the next clients wait in its TCP backlog and are served once a
 descriptor is returned. The journal says so when it begins, then every 30
 seconds while it lasts: `accept_stalled`, with the `listener`, the `cause`
 (`EMFILE`, `ENFILE`, `ENOBUFS` or `ENOMEM`), the `failures` since the
-previous record and `recovery: automatic`. A network error or a firewall's
-refusal of one connection is passed over: the listener takes the next one at
-once. An error of the listening socket itself ends the run
-(`accept_failed`).
+previous record and `recovery: automatic`. The same happens while a rule of
+the system forbids the accept (`EPERM`). A network error of one connection
+is passed over: the listener takes the next one at once. An error of the
+listening socket itself ends the run (`accept_failed`).
 `crates/mqttiumd/tests/descriptor_limit_wire.rs` drives these cases.
 
 Timers, ordinary inputs and the effect box are multiplied for every further

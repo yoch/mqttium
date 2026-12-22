@@ -1040,9 +1040,8 @@ impl AcceptStall {
 }
 
 /// The error of the connection an `accept` took, not of the listening
-/// socket: the network errors accept(2) says to try again after, a
-/// firewall's refusal, a reset or a time-out. The next one is not
-/// concerned.
+/// socket: the network errors accept(2) says to try again after, a reset or
+/// a time-out. The next one is not concerned.
 fn error_of_one_connection(error: &std::io::Error) -> bool {
     use nix::errno::Errno;
     error.raw_os_error().map(Errno::from_raw).is_some_and(|e| {
@@ -1056,7 +1055,6 @@ fn error_of_one_connection(error: &std::io::Error) -> bool {
                 | Errno::EHOSTUNREACH
                 | Errno::EOPNOTSUPP
                 | Errno::ENETUNREACH
-                | Errno::EPERM
                 | Errno::ECONNRESET
                 | Errno::ETIMEDOUT
         )
@@ -1064,13 +1062,14 @@ fn error_of_one_connection(error: &std::io::Error) -> bool {
 }
 
 /// The error of an `accept` that fails for now, not for good: the process
-/// or the system is out of descriptors or memory, until some are returned.
+/// or the system is out of descriptors or memory, until some are returned,
+/// or a rule of the system forbids it, which may be so for every one.
 fn passing_accept_error(error: &std::io::Error) -> Option<nix::errno::Errno> {
     use nix::errno::Errno;
     let errno = Errno::from_raw(error.raw_os_error()?);
     matches!(
         errno,
-        Errno::EMFILE | Errno::ENFILE | Errno::ENOBUFS | Errno::ENOMEM
+        Errno::EMFILE | Errno::ENFILE | Errno::ENOBUFS | Errno::ENOMEM | Errno::EPERM
     )
     .then_some(errno)
 }
@@ -3268,13 +3267,19 @@ mod accept_stall_tests {
         );
     }
 
-    /// Out of descriptors or memory, the accept is tried again after a
-    /// pause; after the error of one connection, at once. An error of the
-    /// listening socket ends the acceptor.
+    /// Out of descriptors or memory, or forbidden, the accept is tried again
+    /// after a pause; after the error of one connection, at once. An error of
+    /// the listening socket ends the acceptor.
     #[test]
     fn an_accept_error_passes_or_ends_the_acceptor() {
         let passes = |errno: Errno| passing_accept_error(&errno.into()) == Some(errno);
-        for errno in [Errno::EMFILE, Errno::ENFILE, Errno::ENOBUFS, Errno::ENOMEM] {
+        for errno in [
+            Errno::EMFILE,
+            Errno::ENFILE,
+            Errno::ENOBUFS,
+            Errno::ENOMEM,
+            Errno::EPERM,
+        ] {
             assert!(passes(errno), "{errno}");
             assert!(!error_of_one_connection(&errno.into()), "{errno}");
         }
@@ -3287,7 +3292,6 @@ mod accept_stall_tests {
             Errno::EHOSTUNREACH,
             Errno::EOPNOTSUPP,
             Errno::ENETUNREACH,
-            Errno::EPERM,
             Errno::ECONNRESET,
             Errno::ETIMEDOUT,
         ] {
