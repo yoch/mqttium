@@ -6,14 +6,16 @@ use super::*;
 use crate::writer::ControlResponse;
 use mqttiumd_contract::ids::{LogicalOwnerId, OperationSeq, RunEpoch};
 use mqttiumd_contract::receipts::{
-    ClosedReceiptCollection, ClosedReceiptReply, ReceiptClosure, ReceiptCollection,
-    ReceiptCollectionReply, ReceiptOrigin,
+    ClosedReceiptCollection, ClosedReceiptReply, MAX_COLLECTION_ROWS, ReceiptClosure,
+    ReceiptCollection, ReceiptCollectionReply, ReceiptOrigin,
 };
 use mqttiumd_store_api::DurableStore;
 use mqttiumd_store_volatile::VolatileHandle;
 
 const BOUND: Duration = Duration::from_secs(10);
 const RECEIPTS: u64 = 128 * 128;
+/// The passes that collect them, then the one that takes the origin.
+const PASSES: usize = 16_384 / MAX_COLLECTION_ROWS as usize + 1;
 
 fn journal() -> (Directory, Events) {
     let directory = Directory::new();
@@ -113,11 +115,11 @@ fn every_receipt_of_earlier_runs_is_collected_from_both_stores() {
     let directory = Directory::new();
     let path = directory.0.join("store.sqlite");
     let (mut volatile, epoch) = filled(&path);
-    assert_eq!(collect(&mut *volatile, epoch), 129);
+    assert_eq!(collect(&mut *volatile, epoch), PASSES);
     assert_eq!(volatile.snapshot().unwrap().accounts.receipt_slots.get(), 0);
     drop(volatile);
     let mut durable = mqttiumd_store_sqlite::SqliteStore::open(&path).unwrap();
-    assert_eq!(collect(&mut durable, epoch), 129);
+    assert_eq!(collect(&mut durable, epoch), PASSES);
     assert_eq!(durable.snapshot().unwrap().accounts.receipt_slots.get(), 0);
 }
 

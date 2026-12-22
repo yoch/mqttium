@@ -84,8 +84,7 @@ const PAST_THE_EXCHANGE_SLOTS: Shape = Shape {
     logged: 64,
     payload_bytes: 8,
 };
-/// A start collects the receipts of the runs before it 128 rows at a time,
-/// the origins included: these take 129 passes.
+/// More receipts and origins than a start once collected before it gave up.
 const MANY_RECEIPTS: Shape = Shape {
     receipts: 128 * 128,
     queued: 1,

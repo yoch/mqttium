@@ -1398,7 +1398,7 @@ impl ClosedCollector {
                         .checked_sub(1)
                         .ok_or_else(|| Failure::plain("epoch_underflow"))?,
                 ),
-                limit: 128,
+                limit: mqttiumd_contract::receipts::MAX_COLLECTION_ROWS,
             },
             bound,
             deadline: now + bound,
