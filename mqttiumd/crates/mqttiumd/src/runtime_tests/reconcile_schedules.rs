@@ -1852,64 +1852,97 @@ fn reconcile_flushes_drafted_persist_behind_refused_frame() {
     });
 }
 
-/// Publishers the event does not affect keep writing retained
-/// publications (each a store command of the ordinary lane) on their
-/// sockets, faster than a writer limited to one command in flight commits
-/// them, when the event begins: no business packet is read until the
-/// swap, so the drafted admissions drain and the event completes while
-/// the stream goes on; the stream is read again after it.
+/// Two publishers the event does not affect keep writing retained
+/// publications, to a writer limited to one command in flight; when the
+/// event begins, the admissions of a third wait for the writer, drafted. At
+/// every turn each of the two has publications to read, and none is read
+/// until the swap: the admissions of those already read drain, the event
+/// completes while the stream goes on, and the stream is read again. The
+/// writer commits only when the test lets it: the event is given a number
+/// of commits, never a time.
 #[test]
 fn reconcile_swaps_under_steady_publish_stream() {
-    with_runtime(4096, |runtime, directory| {
-        let (_, mut first) = connected(runtime, b"stream-a");
-        let (_, mut second) = connected(runtime, b"stream-b");
+    /// The publications of each publisher left to read before every turn.
+    const UNREAD: u64 = 4;
+    let gate = Arc::new(TurnGate::default());
+    let writer = TestWriter::DurableGated(Arc::clone(&gate));
+    with_runtime_layout(4096, writer, Hooks::default(), |runtime, directory| {
+        let (a, mut first) = connected(runtime, b"stream-a");
+        let (b, mut second) = connected(runtime, b"stream-b");
+        let (c, mut third) = connected(runtime, b"window");
         runtime.set_in_flight_limit(1);
-        let mut serial = 0u16;
-        let mut stream = |runtime: &mut Runtime<'_>| {
-            for client in [&mut first, &mut second] {
-                for _ in 0..4 {
-                    serial = serial.wrapping_add(1);
-                    let [high, low] = serial.to_be_bytes();
+        let read = |r: &Runtime<'_>| [a, b, c].map(|publisher| r.peers[&publisher].ingress);
+        let start = read(runtime);
+        let mut written = start;
+        // One turn, each stream with publications to read before it.
+        let mut turn = |runtime: &mut Runtime<'_>| {
+            let read = read(runtime);
+            for (n, client) in [&mut first, &mut second].into_iter().enumerate() {
+                while written[n] < read[n] + UNREAD {
+                    written[n] += 1;
+                    let [high, low] = (written[n] as u16).to_be_bytes();
                     client
                         .write_all(&[0x31, 6, 0, 1, b'p', 0, high, low])
                         .unwrap();
                 }
             }
+            let deadline = Instant::now() + PATIENCE;
+            while ![a, b]
+                .iter()
+                .all(|publisher| runtime.peers[publisher].io.has_pending_incoming())
+            {
+                assert!(Instant::now() < deadline, "the stream does not arrive");
+                thread::sleep(Duration::from_millis(1));
+            }
             runtime.turn_at(Instant::now()).unwrap();
-            thread::sleep(Duration::from_millis(1));
         };
-        for _ in 0..20 {
-            stream(runtime);
+        gate.close();
+        for id in 1..=crate::receiving::MAXIMUM as u8 {
+            third
+                .write_all(&[0x33, 7, 0, 1, b'p', 0, id, 0, id])
+                .unwrap();
         }
+        until(runtime, |r| r.owner.outbox().business_persists() != 0);
+        while read(runtime)[0] == start[0] || read(runtime)[1] == start[1] {
+            turn(runtime);
+        }
+        assert_ne!(
+            runtime.owner.outbox().business_persists(),
+            0,
+            "no drafted admission waits for the writer"
+        );
         runtime.reload_begin_rules(rules(
             b"topic write t\ntopic write p\ntopic read nothing/#\n",
         ));
-        let began = Instant::now();
-        while runtime.reload.event.is_some() {
+        turn(runtime);
+        let taken = read(runtime);
+        // At most one commit for each publication read before the swap, and
+        // one for the page of the purge.
+        let most = taken.iter().sum::<u64>() - start.iter().sum::<u64>() + 1;
+        let mut commits = 0;
+        while let Some((swapped, ..)) = runtime.reload_reached() {
+            if !swapped {
+                assert_eq!(read(runtime), taken, "read before the swap");
+            }
             assert!(
-                began.elapsed() < Duration::from_secs(10),
-                "the event did not end under a steady stream ({} drafted admissions in the outbox)",
+                commits < most,
+                "the event did not end in {commits} commits under a steady stream \
+                 ({} drafted admissions in the outbox)",
                 runtime.owner.outbox().business_persists()
             );
-            stream(runtime);
+            gate.grant();
+            commits += 1;
+            turn(runtime);
         }
         assert_eq!(records(directory, "policy_reload_completed").len(), 1);
-        for _ in 0..20 {
-            stream(runtime);
-        }
-        // The stream is read again: a QoS 1 publication is answered.
+        gate.free();
+        // The stream is read again: a QoS 1 publication behind it is
+        // answered.
         first
             .write_all(&[0x32, 7, 0, 1, b't', 0, 1, 0, b'v'])
             .unwrap();
-        let deadline = Instant::now() + PATIENCE;
-        loop {
-            let (kind, body) = served_frame(runtime, &mut first);
-            if kind == 0x40 {
-                assert_eq!(&body[..2], &[0, 1]);
-                break;
-            }
-            assert!(Instant::now() < deadline, "no PUBACK");
-        }
+        let (kind, body) = served_frame(runtime, &mut first);
+        assert_eq!((kind, &body[..2]), (0x40, &[0, 1][..]), "PUBACK");
     });
 }
 
