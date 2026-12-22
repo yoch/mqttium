@@ -1703,6 +1703,29 @@ mod tests {
         assert_eq!(record["details"], json!({"path": "p".repeat(1_000)}));
     }
 
+    /// A text cut before its record is formatted stays named, however few
+    /// bytes the record is over its budget: 256 characters of a longer
+    /// topic, 250 of them six bytes each, beside 0 to 500 other bytes.
+    #[test]
+    fn a_text_cut_before_its_record_stays_named() {
+        let topic = format!("{}abcdefg", "\u{1}".repeat(250));
+        let mut marks = std::collections::BTreeSet::new();
+        for other in 0..=500_usize {
+            let first = other.min(250);
+            let mut details = json!({"a": "p".repeat(first), "b": "p".repeat(other - first)});
+            insert_text(&mut details, "topic", &topic);
+            let line = line_of(&json!({"details": details}));
+            assert!(line.len() <= MAX_RECORD, "{} bytes", line.len());
+            let record: Value = serde_json::from_slice(&line).unwrap();
+            let mark = record["details"]["shortened"].as_str().unwrap();
+            if mark == "topic" {
+                assert_eq!(record["details"]["topic"], topic[..256]);
+            }
+            marks.insert(mark.to_owned());
+        }
+        assert!(marks.iter().eq(["*", "topic"]), "{marks:?}");
+    }
+
     /// A record longer than its budget is written, in sequence, to the file
     /// and to a journal without one: no record is lost, and the next one is
     /// written whole.

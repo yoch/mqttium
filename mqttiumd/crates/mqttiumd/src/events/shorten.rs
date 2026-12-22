@@ -34,6 +34,8 @@ pub(super) fn shortened(line: &[u8], budget: usize) -> Option<Vec<u8>> {
     let details = record.entry("details").or_insert_with(|| json!({}));
     let details = details.as_object_mut()?;
     names.append(&mut cut(details));
+    // A text already cut (`insert_text`) stays named.
+    names.extend(details.get(MARK).and_then(Value::as_str).map(str::to_owned));
     details.insert(MARK.to_owned(), json!(names.join(",")));
     let mut line = Value::Object(record).to_string().into_bytes();
     line.push(b'\n');
