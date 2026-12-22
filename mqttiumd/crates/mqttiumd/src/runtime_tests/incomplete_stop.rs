@@ -165,13 +165,16 @@ fn an_incomplete_clean_stop_leaves_the_ends_it_did_not_submit_to_the_next_start(
                 .iter()
                 .filter(|e| e["kind"] == "shutdown_incomplete")
                 .collect();
-            // Given up: the waiting fillers, the four cases and the close of
-            // the subscriber; in flight: the window and the acknowledgement.
+            // Given up: the waiting fillers, three of the four cases and the
+            // close of the subscriber. The end of the zero-expiry session is
+            // not one of them: a stop does not ask for it, since the next
+            // start erases that session by itself. In flight: the window and
+            // the acknowledgement.
             let waiting = fillers.len() - in_flight;
             assert_eq!(incomplete.len(), 1, "{incomplete:?}");
             let details = &incomplete[0]["details"];
             assert_eq!(details["code"], "pending_or_unknown");
-            assert_eq!(details["closing_inputs"], waiting + 5, "{details}");
+            assert_eq!(details["closing_inputs"], waiting + 4, "{details}");
             assert_eq!(details["in_flight"], in_flight + 1, "{details}");
             cases = Some(Cases {
                 queued,

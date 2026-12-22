@@ -16,7 +16,7 @@
 //! receipt registration (`Input::MaintainReceipts`, then
 //! `registration_pass` until the owner's collection is ready, a pause of
 //! 1 ms between passes), then the shards and their readiness, taken in
-//! shard order, each with its own deadline, then `announce_clocks`, then
+//! shard order, with one deadline, then `announce_clocks`, then
 //! the check of the cancel flag that precedes the listener's binding. Only
 //! then does the run listen: a client can connect, and the acceptor
 //! publishes at most four accepted transports, as the product's lane
@@ -122,15 +122,6 @@ const VERSION: &str = "mqttiumd-replay/v1";
 
 /// The bound of a passive wait for a transport fact, and of a replay.
 const PATIENCE: Duration = Duration::from_secs(30);
-
-/// The product's bounds on the coordinator's start-up waits, read on the
-/// virtual clock: the writer's boot and each recovery page, the collection
-/// of closed receipts, the coordinator's receipt registration and each
-/// shard's readiness.
-const BOOT_WAIT: Duration = Duration::from_secs(10);
-const COLLECTION_WAIT: Duration = Duration::from_secs(10);
-const REGISTRATION_WAIT: Duration = Duration::from_secs(30);
-const SHARD_READY_WAIT: Duration = Duration::from_secs(30);
 
 /// The longest a start-up wait for the writer's answer (`startup_reply`)
 /// blocks before it checks the cancel flag again.
@@ -562,7 +553,7 @@ pub(super) fn world_on(dir: &Path, schedule: &str, limits: Limits) -> Shared {
     let writer: &'static mut Writer = Box::leak(Box::new(writer));
     let writer_exit_cell = writer.stepped_exit_cell();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let boot_deadline = crate::mono::now() + BOOT_WAIT;
+    let boot_deadline = crate::mono::now() + limits.settings.bounds.startup;
     Rc::new(RefCell::new(World {
         header,
         store_path: dir.join("store.sqlite"),
@@ -1352,7 +1343,7 @@ impl World {
         self.coord_phase = CoordPhase::Recovered;
         let now = crate::mono::now();
         self.coord_state = State::Receiving {
-            deadline: now + BOOT_WAIT,
+            deadline: now + self.limits.settings.bounds.startup,
             polls: Some(now),
         };
         Ok("recovery asked".into())
@@ -1402,7 +1393,7 @@ impl World {
         if self.collect_closed {
             let collector = super::start::ClosedCollector::new(
                 runtime.epoch,
-                COLLECTION_WAIT,
+                self.limits.settings.bounds.startup,
                 crate::mono::now(),
             );
             match collector {
@@ -1486,7 +1477,7 @@ impl World {
                 if let Err(failure) = queued {
                     return self.coord_fails(failure);
                 }
-                let deadline = crate::mono::now() + REGISTRATION_WAIT;
+                let deadline = crate::mono::now() + self.limits.settings.bounds.startup;
                 self.registration_deadline = Some(deadline);
                 outcome.push_str("registration asked; ");
                 deadline
@@ -1561,6 +1552,8 @@ impl World {
                 .map(|handle| handle.control_sender.clone())
                 .collect();
         }
+        // One deadline for all of them, as in `ShardPool::spawn`.
+        let deadline = crate::mono::now() + self.limits.settings.bounds.startup;
         let built = crate::delivery_shard::ShardPool::stepped(
             outboxes,
             handles,
@@ -1585,7 +1578,7 @@ impl World {
         self.coord_phase = CoordPhase::ShardsReady;
         self.next_ready = 0;
         self.coord_state = State::Receiving {
-            deadline: crate::mono::now() + SHARD_READY_WAIT,
+            deadline,
             polls: None,
         };
         Ok(format!("{} shards built", self.k))
@@ -1597,12 +1590,12 @@ impl World {
         self.shards = shards;
     }
 
-    /// The readiness of the shards, in shard order, each awaited until its
-    /// own deadline as `ShardPool::spawn` awaits it: every readiness sent
+    /// The readiness of the shards, in shard order, awaited until their
+    /// common deadline as `ShardPool::spawn` awaits it: every readiness sent
     /// in order is taken; the first failure, a lost sender or a passed
     /// deadline ends the coordinator. Once all are taken, the run listens.
     fn coord_shards_ready(&mut self) -> ActionResult {
-        let State::Receiving { mut deadline, .. } = self.coord_state else {
+        let State::Receiving { deadline, .. } = self.coord_state else {
             return Err("the coordinator awaits no readiness".into());
         };
         let mut taken = Vec::new();
@@ -1612,7 +1605,6 @@ impl World {
                 Ok(Ok(())) => {
                     taken.push(index.to_string());
                     self.next_ready += 1;
-                    deadline = crate::mono::now() + SHARD_READY_WAIT;
                 }
                 Ok(Err(failure)) => return self.coord_fails(failure),
                 Err(mpsc::TryRecvError::Disconnected) => {

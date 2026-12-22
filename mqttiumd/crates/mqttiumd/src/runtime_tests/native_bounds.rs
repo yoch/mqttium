@@ -415,10 +415,10 @@ fn silent_handshake(runtime: &Runtime<'_>, security: &Security) -> (net::Connect
 }
 
 /// `mqttiumd_tls_max_handshakes`: a retiring transport still in its
-/// handshake counts against its own listener only. With the budget minus
-/// one handshakes in progress on one listener and a retired handshake of
-/// another, the first still admits one, and the retired one still counts
-/// against its listener.
+/// handshake counts against its own listener only, until its task ends. With
+/// the budget minus one handshakes in progress on one listener and a retired
+/// handshake of another, the first still admits one, and the retired one
+/// still counts against its listener.
 #[test]
 fn a_retiring_handshake_counts_against_its_own_listener_only() {
     with_runtime(128, |runtime, directory| {
@@ -466,6 +466,7 @@ fn a_retiring_handshake_counts_against_its_own_listener_only() {
         // A handshake of the first listener, retired while in progress.
         let (io, client) = silent_handshake(runtime, &security);
         clients.push(client);
+        let (ended, end) = io.wire_pause().hold_finish();
         io.close();
         assert!(io.is_authenticating());
         runtime.accepted.watch(first, &io);
@@ -480,5 +481,12 @@ fn a_retiring_handshake_counts_against_its_own_listener_only() {
             "the retiring handshake no longer counts against its listener"
         );
         assert_eq!(runtime.handshakes(other), 7);
+        ended.recv_timeout(PATIENCE).unwrap();
+        drop(end);
+        let until = Instant::now() + PATIENCE;
+        while runtime.handshakes(first) != 0 {
+            assert!(Instant::now() < until, "an ended handshake still counts");
+            thread::sleep(Duration::from_millis(1));
+        }
     });
 }
