@@ -62,7 +62,7 @@ fn a_volatile_store_recovers_what_it_admitted() {
             VolatileHandle::open_or_create(&path.borrow(), incarnation, limits, None, false)
                 .expect("a new store")
         },
-        &|mut store| {
+        &|store| {
             store.save_snapshot().expect("the image is saved");
             let limits = store.limits().expect("limits");
             drop(store);
@@ -78,6 +78,14 @@ fn a_volatile_store_recovers_what_it_admitted() {
         400,
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_last_opening_receipt_is_read_back() {
+    bounds_conformance::the_last_opening_receipt_is_read_back(
+        &|state| VolatileStore::reopen(state.clone()),
+        &|store| VolatileStore::reopen(store.snapshot().expect("the state is read")),
+    );
 }
 
 #[test]

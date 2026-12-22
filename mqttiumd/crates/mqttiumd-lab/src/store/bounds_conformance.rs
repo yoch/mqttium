@@ -8,7 +8,7 @@ use super::conformance::{
     INCARNATION, World, accounts_match_what_is_held, operation_id, publication_id,
 };
 use super::durable::*;
-use super::ownership_conformance::{open_as, will};
+use super::ownership_conformance::{open_as, open_command, will};
 use super::retained_conformance::admitted as retained_admission;
 use mqttiumd_contract::capacity::{
     ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
@@ -438,4 +438,51 @@ pub fn states_past_a_bound() -> Vec<(&'static str, DurableState)> {
     });
     assert_eq!(full.ledger.incarnation(), INCARNATION);
     past
+}
+
+/// A store that holds the receipts of all the openings but one it has room
+/// for takes that one, refuses the next without a trace, and reads back what
+/// it holds. `from` makes a store of a state, `reopen` closes one and opens
+/// it again.
+pub fn the_last_opening_receipt_is_read_back<S: DurableStore>(
+    from: &dyn Fn(&DurableState) -> S,
+    reopen: &dyn Fn(S) -> S,
+) {
+    let mut limits = limits(Saturated::Sessions, 8);
+    limits.receipt_slots = ReceiptSlots::new(1 << 14);
+    let world = World::with_limits(&MemoryStore::create, limits);
+    let epoch = world.epoch;
+    let mut state = world.store.snapshot().expect("a new store");
+    let most = OpenReceipts::MAX_ROWS as u64;
+    // Refusals hold the receipt of their command as a commit does.
+    for sequence in 1..most {
+        let open = open_command(epoch, sequence, b"client", None, None, true, None);
+        state.operations.insert(
+            operation_id(epoch, sequence),
+            OperationRecord {
+                recipe: open.recipe.to_canonical_bytes(),
+                decision: Decision::Rejected(RejectReason::PreconditionFailed),
+            },
+        );
+    }
+    state.accounts.receipt_slots = ReceiptSlots::new(most - 1);
+    let mut reference = MemoryStore::reopen(state.clone());
+    let mut store = from(&state);
+    let last = open_command(epoch, most, b"client", None, None, true, None);
+    assert!(store.apply(&last).committed_now(), "the last one has room");
+    assert!(reference.apply(&last).committed_now());
+    let one_more = open_command(epoch, most + 1, b"other", None, None, true, None);
+    for _ in 0..2 {
+        let full = Applied::unknown(UnknownCause::NoReceiptRoom);
+        assert_eq!(store.apply(&one_more), full);
+        assert_eq!(reference.apply(&one_more), full);
+        let held = reference.snapshot().expect("the reference");
+        assert!(store.snapshot().expect("the state is read") == held);
+        assert_eq!(
+            recovered(&store, 4_096),
+            recovered(&reference, 4_096),
+            "the pages of the recovery"
+        );
+        store = reopen(store);
+    }
 }

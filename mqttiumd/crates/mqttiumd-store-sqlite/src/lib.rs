@@ -99,10 +99,10 @@ use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_store_api::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, Durability, DurableState,
     DurableStore, InboundRecord, InventoryRows, Limits, MAX_CLIENT_ID_BYTES, MessageExpirySweep,
-    ObligationPhase, ObligationRecord, OperationRecord, OutboundRecord, PayloadRecord,
-    PublicationRecord, ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused,
-    Resolved, RetainedRecord, RouteTarget, SessionClockAnchor, SessionClockReading, SessionRecord,
-    SessionState, Settled, UnknownCause, WorkPage,
+    ObligationPhase, ObligationRecord, OpenReceipts, OperationRecord, OutboundRecord,
+    PayloadRecord, PublicationRecord, ReadBudget, ReadError, RecoveryCursor, RecoveryPage,
+    RecoveryRefused, Resolved, RetainedRecord, RouteTarget, SessionClockAnchor,
+    SessionClockReading, SessionRecord, SessionState, Settled, UnknownCause, WorkPage,
 };
 
 use mqttiumd_contract::receipts::{
@@ -146,7 +146,7 @@ pub(crate) struct StoreCaches {
     data_version: Option<i64>,
     pub(crate) work_verified: BTreeSet<SessionId>,
     pub(crate) witnesses: BTreeMap<ReceiptOrigin, retained::OriginWitness>,
-    pub(crate) open_receipts: Option<(usize, u64)>,
+    pub(crate) open_receipts: Option<OpenReceipts>,
     pub(crate) frontiers: BTreeMap<ReceiptOrigin, Option<ReceiptClosure>>,
     pub(crate) origin_max_op: BTreeMap<ReceiptOrigin, Option<u64>>,
     pub(crate) active_sessions: BTreeMap<SessionId, ActiveSession>,
@@ -257,8 +257,7 @@ impl StoreCaches {
 #[derive(Default)]
 pub(crate) struct TxDelta {
     pub(crate) witnesses: Vec<(ReceiptOrigin, retained::IdentityBounds)>,
-    pub(crate) open_rows: usize,
-    pub(crate) open_bytes: u64,
+    pub(crate) open_receipts: OpenReceipts,
     pub(crate) max_op: Vec<(ReceiptOrigin, u64)>,
     pub(crate) sessions_invalidated: bool,
     pub(crate) retained_changes: BTreeMap<Vec<u8>, retained::RetainedDelta>,
@@ -282,8 +281,7 @@ impl TxDelta {
 
     pub(crate) fn extend_from(&mut self, other: Self) {
         self.witnesses.extend(other.witnesses);
-        self.open_rows = self.open_rows.saturating_add(other.open_rows);
-        self.open_bytes = self.open_bytes.saturating_add(other.open_bytes);
+        self.open_receipts = self.open_receipts.plus(other.open_receipts);
         for (origin, seq) in other.max_op {
             self.record_op(origin, seq);
         }
@@ -299,9 +297,8 @@ impl TxDelta {
                 witness.record(bounds);
             }
         }
-        if let Some((rows, bytes)) = &mut caches.open_receipts {
-            *rows = rows.saturating_add(self.open_rows);
-            *bytes = bytes.saturating_add(self.open_bytes);
+        if let Some(held) = &mut caches.open_receipts {
+            *held = held.plus(self.open_receipts);
         }
         for (origin, seq) in self.max_op {
             if let Some(entry) = caches.origin_max_op.get_mut(&origin) {
@@ -2630,10 +2627,7 @@ fn stage_command(
             .push((ReceiptOrigin::of(operation), bounds));
     }
     if will::is_open_will_recipe(canonical) {
-        member_delta.open_rows = member_delta.open_rows.saturating_add(1);
-        member_delta.open_bytes = member_delta
-            .open_bytes
-            .saturating_add(canonical.len() as u64);
+        member_delta.open_receipts = member_delta.open_receipts.and(canonical.len());
     }
     Ok(facts)
 }
@@ -2660,10 +2654,7 @@ fn stage_rejection(
             .push((ReceiptOrigin::of(operation), bounds));
     }
     if will::is_open_will_recipe(canonical) {
-        member_delta.open_rows = member_delta.open_rows.saturating_add(1);
-        member_delta.open_bytes = member_delta
-            .open_bytes
-            .saturating_add(canonical.len() as u64);
+        member_delta.open_receipts = member_delta.open_receipts.and(canonical.len());
     }
     Ok(())
 }

@@ -123,10 +123,7 @@ pub(crate) fn check_delivery_metadata(
 }
 
 pub(crate) fn validate_wills(store: &VolatileStore) -> Result<(), ReadError> {
-    const MAX_WILL_RECEIPT_BYTES: usize = 8 * 1024 * 1024;
-    if store.open_will_receipt_bytes > MAX_WILL_RECEIPT_BYTES {
-        return Err(ReadError::LimitExceeded);
-    }
+    store.open_receipts.within()?;
     if store.wills.len() > MAX_WILL_INTENTS {
         return Err(ReadError::LimitExceeded);
     }

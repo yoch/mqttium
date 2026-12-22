@@ -415,6 +415,62 @@ pub struct Limits {
     pub max_route_targets: usize,
 }
 
+/// The receipts of the openings that may install a Will. Each holds the Will
+/// it installed, so they are bounded apart from the other receipts, by number
+/// and by the bytes of their recipes. Every store admits one with
+/// [`has_room`](Self::has_room) and reads its own back with
+/// [`within`](Self::within): what one admits, none refuses to read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct OpenReceipts {
+    pub rows: usize,
+    pub bytes: u64,
+}
+
+impl OpenReceipts {
+    pub const MAX_ROWS: usize = 8_192;
+    pub const MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+    /// With one more receipt, whose recipe takes `bytes`.
+    #[must_use]
+    pub const fn and(self, bytes: usize) -> Self {
+        self.plus(Self {
+            rows: 1,
+            bytes: bytes as u64,
+        })
+    }
+
+    #[must_use]
+    pub const fn plus(self, more: Self) -> Self {
+        Self {
+            rows: self.rows.saturating_add(more.rows),
+            bytes: self.bytes.saturating_add(more.bytes),
+        }
+    }
+
+    /// Without one, whose recipe took `bytes`.
+    #[must_use]
+    pub const fn without(self, bytes: usize) -> Self {
+        Self {
+            rows: self.rows.saturating_sub(1),
+            bytes: self.bytes.saturating_sub(bytes as u64),
+        }
+    }
+
+    pub const fn within(self) -> Result<(), ReadError> {
+        if self.rows > Self::MAX_ROWS || self.bytes > Self::MAX_BYTES {
+            return Err(ReadError::LimitExceeded);
+        }
+        Ok(())
+    }
+
+    /// Whether a store that holds these has room for the receipt of a new
+    /// command: `opening` is the length of its recipe when it is one of them.
+    pub fn has_room(self, opening: Option<usize>) -> Result<bool, ReadError> {
+        self.within()?;
+        Ok(opening.is_none_or(|bytes| self.and(bytes).within().is_ok()))
+    }
+}
+
 /// What the accounts currently charge. Never above the limits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Accounts {

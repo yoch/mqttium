@@ -18,7 +18,9 @@ use mqttiumd_lab::store::bounds_conformance;
 use mqttiumd_lab::store::conformance::{self, World, fixture_limits, operation_id, publication_id};
 use mqttiumd_lab::store::retained_conformance;
 use mqttiumd_store_api::{AdminCommand, AdminDone, Durability, DurableStore, Limits};
-use mqttiumd_store_sqlite::{OpenError, SqliteStore, StoragePolicy};
+use mqttiumd_store_sqlite::{
+    OpenError, SqliteStore, StoragePolicy, acquire_writer_lock, save_state_atomic,
+};
 use mqttiumd_store_volatile::{GroupRefused, LOG_MAX_GROUP, LogStore};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -2719,6 +2721,30 @@ fn a_log_store_recovers_what_it_admitted() {
             .expect("the log opens")
         },
         120,
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_last_opening_receipt_is_read_back() {
+    let dir = temp_dir("openings");
+    let path = dir.join("store.sqlite");
+    let open = |limits| {
+        LogStore::open_or_create(&path, StoreIncarnation::new(999), limits, None, true)
+            .expect("the log opens")
+    };
+    bounds_conformance::the_last_opening_receipt_is_read_back(
+        &|state| {
+            let lease = acquire_writer_lock(&path).expect("the lock");
+            save_state_atomic(&path, state, None, &lease).expect("the image is written");
+            drop(lease);
+            open(state.limits)
+        },
+        &|store| {
+            let limits = store.limits().expect("limits");
+            drop(store);
+            open(limits)
+        },
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

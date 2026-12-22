@@ -11,7 +11,7 @@ use mqttiumd_contract::ids::StoreIncarnation;
 use mqttiumd_contract::opening::OpeningOutcome;
 use mqttiumd_lab::store::durable::{DurableStore, Limits, ReadError, RecoveryRefused};
 use mqttiumd_lab::store::{bounds_conformance, conformance};
-use mqttiumd_store_sqlite::SqliteStore;
+use mqttiumd_store_sqlite::{SqliteStore, acquire_writer_lock, save_state_atomic};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -130,6 +130,23 @@ fn an_epoch_opens_whatever_number_of_sessions_a_file_allows() {
         store.open_epoch(&opening),
         Ok(OpeningOutcome::Committed(_))
     ));
+}
+
+#[test]
+fn the_last_opening_receipt_is_read_back() {
+    let path = fresh_path();
+    bounds_conformance::the_last_opening_receipt_is_read_back(
+        &|state| {
+            let lease = acquire_writer_lock(&path).expect("the lock");
+            save_state_atomic(&path, state, None, &lease).expect("the image is written");
+            drop(lease);
+            SqliteStore::open(&path).expect("the file opens")
+        },
+        &|store| {
+            drop(store);
+            SqliteStore::open(&path).expect("the file opens")
+        },
+    );
 }
 
 #[test]

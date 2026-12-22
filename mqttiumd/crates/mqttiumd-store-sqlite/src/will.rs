@@ -519,68 +519,42 @@ pub(super) fn is_open_will_recipe(canonical: &[u8]) -> bool {
     canonical.get(6) == Some(&8) && matches!(canonical.get(39), Some(5 | 7 | 8))
 }
 
-const MAX_OPEN_RECEIPT_BYTES: u64 = 8 * 1024 * 1024;
-
-fn receipt_capacity_scan(conn: &Connection) -> Result<(usize, u64), Fault> {
-    let mut bytes = 0u64;
-    let mut rows_count = 0usize;
+/// The receipts of the openings a file holds, counted no further than one
+/// past what a store admits.
+fn open_receipts(conn: &Connection) -> Result<OpenReceipts, Fault> {
+    let mut held = OpenReceipts::default();
     let mut statement = conn.prepare_cached(
         "SELECT length(recipe) FROM operations \
-         WHERE substr(recipe,7,1)=x'08' AND substr(recipe,40,1) IN (x'05',x'07',x'08') \
-         LIMIT 65537",
+         WHERE substr(recipe,7,1)=x'08' AND substr(recipe,40,1) IN (x'05',x'07',x'08')",
     )?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
-        rows_count = rows_count.checked_add(1).ok_or(ReadError::LimitExceeded)?;
-        if rows_count > 8192 {
-            return Err(ReadError::LimitExceeded.into());
-        }
         let length: i64 = row.get(0)?;
-        let length = u64::try_from(length).map_err(|_| Corrupt)?;
-        bytes = bytes.checked_add(length).ok_or(ReadError::LimitExceeded)?;
-        if bytes > MAX_OPEN_RECEIPT_BYTES {
-            return Err(ReadError::LimitExceeded.into());
-        }
+        held = held.and(usize::try_from(length).map_err(|_| Corrupt)?);
+        held.within()?;
     }
-    Ok((rows_count, bytes))
+    Ok(held)
 }
 
-/// Large Open receipts are separately bounded before a new receipt is created.
-/// Exhaustion returns unknown, leaving the small reserved fence path available.
-pub(super) fn receipt_capacity(conn: &Connection, canonical: &[u8]) -> Result<bool, Fault> {
-    let (_, bytes) = receipt_capacity_scan(conn)?;
-    Ok(!is_open_will_recipe(canonical)
-        || bytes
-            .checked_add(canonical.len() as u64)
-            .is_some_and(|n| n <= MAX_OPEN_RECEIPT_BYTES))
+/// Refuses a file that holds more of them than a store admits.
+pub(super) fn check_open_receipts(conn: &Connection) -> Result<(), Fault> {
+    open_receipts(conn).map(drop)
 }
 
-/// Cached variant guarded by `StoreCaches` (`PRAGMA data_version` + staged delta).
+/// Whether there is room for the receipt of `canonical`. The openings are
+/// bounded before a new receipt is created: exhaustion returns unknown,
+/// leaving the small reserved fence path available. The count is guarded by
+/// `StoreCaches` (`PRAGMA data_version` + staged delta).
 pub(super) fn receipt_capacity_cached(
     conn: &Connection,
     canonical: &[u8],
     caches: &mut StoreCaches,
     delta: &TxDelta,
 ) -> Result<bool, Fault> {
-    let (base_rows, base_bytes) = match caches.open_receipts {
-        Some(pair) => pair,
-        None => {
-            let pair = receipt_capacity_scan(conn)?;
-            caches.open_receipts = Some(pair);
-            pair
-        }
+    let held = match caches.open_receipts {
+        Some(held) => held,
+        None => *caches.open_receipts.insert(open_receipts(conn)?),
     };
-    let rows = base_rows
-        .checked_add(delta.open_rows)
-        .ok_or(ReadError::LimitExceeded)?;
-    let bytes = base_bytes
-        .checked_add(delta.open_bytes)
-        .ok_or(ReadError::LimitExceeded)?;
-    if rows > 8192 || bytes > MAX_OPEN_RECEIPT_BYTES {
-        return Err(ReadError::LimitExceeded.into());
-    }
-    Ok(!is_open_will_recipe(canonical)
-        || bytes
-            .checked_add(canonical.len() as u64)
-            .is_some_and(|n| n <= MAX_OPEN_RECEIPT_BYTES))
+    let opening = is_open_will_recipe(canonical).then_some(canonical.len());
+    Ok(held.plus(delta.open_receipts).has_room(opening)?)
 }

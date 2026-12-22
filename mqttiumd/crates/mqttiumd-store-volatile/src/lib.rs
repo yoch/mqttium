@@ -61,9 +61,10 @@ use mqttiumd_store_api::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, Durability, DurableState,
     DurableStore, ExpiredDelivery, InboundRecord, InventoryRows, Limits, MAX_CLIENT_ID_BYTES,
     MESSAGE_EXPIRY_SWEEP_DELIVERIES, MESSAGE_EXPIRY_SWEEP_PUBLICATIONS, MessageExpirySweep,
-    ObligationPhase, ObligationRecord, OutboundRecord, ReadBudget, ReadError, RecoveryCursor,
-    RecoveryPage, RecoveryRefused, Resolved, RetainedRecord, RouteTarget, SessionClockAnchor,
-    SessionClockReading, SessionState, Settled, UnknownCause, WillPage, WorkPage,
+    ObligationPhase, ObligationRecord, OpenReceipts, OutboundRecord, ReadBudget, ReadError,
+    RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved, RetainedRecord, RouteTarget,
+    SessionClockAnchor, SessionClockReading, SessionState, Settled, UnknownCause, WillPage,
+    WorkPage,
 };
 
 pub use log::{LOG_MAX_GROUP, LogStore};
@@ -371,7 +372,7 @@ pub struct VolatileStore {
     pub(crate) wills_by_client: BTreeMap<Vec<u8>, usize>,
     pub(crate) hot_witness: Option<(ReceiptOrigin, OriginWitness)>,
     pub(crate) witnesses: BTreeMap<ReceiptOrigin, OriginWitness>,
-    pub(crate) open_will_receipt_bytes: usize,
+    pub(crate) open_receipts: OpenReceipts,
     pub(crate) expiring_publications: usize,
     /// Monotonic identity high-water mark for the single active scope when
     /// created cleanly; any strictly larger `(pub_seq, payload_seq)` in this
@@ -756,7 +757,7 @@ impl VolatileStore {
             wills_by_client: BTreeMap::new(),
             hot_witness: None,
             witnesses: BTreeMap::new(),
-            open_will_receipt_bytes: 0,
+            open_receipts: OpenReceipts::default(),
             expiring_publications: 0,
             hot_scope_clean: true,
             hot_scope: None,
@@ -984,13 +985,12 @@ impl VolatileStore {
                 .or_insert(0) += 1;
         }
         let mut witnesses: BTreeMap<ReceiptOrigin, OriginWitness> = BTreeMap::new();
-        let mut open_will_receipt_bytes = 0usize;
+        let mut open_receipts = OpenReceipts::default();
         let mut all_receipts_valid = true;
         let mut operations = OriginOpTable::new();
         for (op, record) in state.operations {
             if witness::is_open_will_recipe(&record.recipe) {
-                open_will_receipt_bytes =
-                    open_will_receipt_bytes.saturating_add(record.recipe.len());
+                open_receipts = open_receipts.and(record.recipe.len());
             }
             let cached_bounds =
                 match witness::receipt_bounds(&state.limits, op, &record.recipe, record.decision) {
@@ -1062,7 +1062,7 @@ impl VolatileStore {
             wills_by_client,
             hot_witness: None,
             witnesses,
-            open_will_receipt_bytes,
+            open_receipts,
             expiring_publications,
             hot_scope_clean: false,
             hot_scope: None,
@@ -1227,16 +1227,8 @@ impl VolatileStore {
         &self,
         frozen: &mqttiumd_contract::command::FrozenRecipe,
     ) -> Result<bool, ReadError> {
-        const MAX_BYTES: usize = 8 * 1024 * 1024;
-        if self.open_will_receipt_bytes > MAX_BYTES {
-            return Err(ReadError::LimitExceeded);
-        }
-        let is_open = tables::is_open_will(frozen.get());
-        Ok(!is_open
-            || self
-                .open_will_receipt_bytes
-                .checked_add(frozen.canonical_len())
-                .is_some_and(|n| n <= MAX_BYTES))
+        let opening = tables::is_open_will(frozen.get()).then(|| frozen.canonical_len());
+        self.open_receipts.has_room(opening)
     }
 
     fn identity_was_used(&mut self, recipe: &Recipe) -> Result<bool, ReadError> {
@@ -1344,8 +1336,7 @@ impl VolatileStore {
     ) {
         let canonical_len = recipe.canonical_len();
         if recipe.is_open_will() {
-            self.open_will_receipt_bytes =
-                self.open_will_receipt_bytes.saturating_add(canonical_len);
+            self.open_receipts = self.open_receipts.and(canonical_len);
         }
         if let Some(bounds) = witness_bounds {
             self.record_witness(ReceiptOrigin::of(operation), bounds);
@@ -1364,15 +1355,14 @@ impl VolatileStore {
     fn remove_operation(&mut self, operation: &OperationId) {
         // Read in place: a VOperation (160 bytes) is not moved out to be
         // dropped.
-        let mut open_will_bytes = 0usize;
+        let mut opening = None;
         self.operations.discard_with(operation, |record| {
             if record.recipe.is_open_will() {
-                open_will_bytes = record.canonical_len as usize;
+                opening = Some(record.canonical_len as usize);
             }
         });
-        if open_will_bytes != 0 {
-            self.open_will_receipt_bytes =
-                self.open_will_receipt_bytes.saturating_sub(open_will_bytes);
+        if let Some(bytes) = opening {
+            self.open_receipts = self.open_receipts.without(bytes);
         }
     }
 
