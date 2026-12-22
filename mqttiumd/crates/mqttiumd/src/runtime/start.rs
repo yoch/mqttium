@@ -3232,7 +3232,6 @@ pub(super) fn runtime_on_boot<'a>(
         bindings_dirty: true,
         rebound: Vec::new(),
         scratch_rebound: Vec::new(),
-        stale_frames_dirty: false,
         timers_dirty: false,
         receipt_pressure_blocked: false,
         last_work_scan: crate::mono::now(),

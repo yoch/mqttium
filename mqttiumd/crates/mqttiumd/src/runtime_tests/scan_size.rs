@@ -57,6 +57,7 @@ fn hold_frames(runtime: &mut Runtime<'_>, connection: ConnectionKey, count: u64)
                 terminal: None,
                 wire_released: false,
                 was_retained: false,
+                before: FrameLink::NONE,
             },
         );
     }

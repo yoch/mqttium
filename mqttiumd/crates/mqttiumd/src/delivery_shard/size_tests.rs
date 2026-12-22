@@ -60,6 +60,7 @@ fn rows_visited(others: u64) -> [u64; 2] {
                 packet_kind: "PUBLISH",
                 packet_id: 1,
                 was_retained: false,
+                before: FrameLink::NONE,
             },
         );
         worker.outgoing_bindings.insert(
@@ -84,7 +85,8 @@ fn rows_visited(others: u64) -> [u64; 2] {
     }
     let visits = || END_VISITED.with(std::cell::Cell::get);
     let before = visits();
-    worker.cleanup_generation_state(closing.generation);
+    let last = worker.sessions[&closing.session].last_frame;
+    worker.cleanup_generation_state(closing, last);
     let detached = visits();
     commands
         .send(CoordToShard::Retire {

@@ -201,6 +201,8 @@ fn submitted_ack_precedes_detach_even_when_the_writer_withholds_credit() {
         ),
         StepOutcome::Applied { .. }
     ));
+    // The worker forgets the binding with the acknowledgement it steps.
+    worker.outgoing_bindings.remove(&(key, pi));
     let is_finish = |effect: &OwnedEffect| matches!(effect.effect(), Effect::Persist {command} if matches!(command.recipe.get(), Recipe::FinishDelivery(f) if f.delivery == claim.delivery));
     assert!(worker.owner.outbox().pending().any(is_finish));
 
@@ -1640,6 +1642,7 @@ fn shard_write_report_for_another_connection_is_frame_connection_mismatch() {
                 packet_kind: "PUBREL",
                 packet_id: 3,
                 was_retained: false,
+                before: FrameLink::NONE,
             },
         );
         let written = if complete {
@@ -1765,6 +1768,7 @@ fn shard_write_report_is_checked_before_it_changes_anything() {
                 packet_kind: "PUBREL",
                 packet_id: 3,
                 was_retained: true,
+                before: FrameLink::NONE,
             },
         );
         let before = std::fs::read_to_string(&events).unwrap();

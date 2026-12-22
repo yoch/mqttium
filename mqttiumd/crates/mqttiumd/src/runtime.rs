@@ -327,8 +327,6 @@ pub(crate) enum Blocked {
     Peers,
     /// CONNECTs waiting for their Will barrier.
     WillBarrier,
-    /// Frames of closed connections to fail.
-    StaleFrames,
     /// A message-expiry sweep the writer's control lane refused.
     WriterControlLane,
 }
@@ -879,6 +877,8 @@ struct Peer {
     /// The instant of the entry of each kind `armed`, in nanoseconds since
     /// `Runtime::started`.
     held: [u64; PeerDeadline::ALL.len()],
+    /// The last frame recorded for the connection in `Runtime::frames`.
+    last_frame: FrameLink,
     /// The listener that accepted the connection.
     listener: ListenerId,
     /// The address the connection came from (the per-source bound of
@@ -1439,6 +1439,8 @@ struct PendingFrame {
     terminal: Option<Terminal>,
     wire_released: bool,
     was_retained: bool,
+    /// The frame recorded before it on its connection (`Peer::last_frame`).
+    before: FrameLink,
 }
 struct PendingWillConnect {
     connect: codec::Connect,
@@ -2176,7 +2178,6 @@ struct Runtime<'a> {
     rebound: Vec<SessionId>,
     /// The buffer of `learn_rebound`, empty between two calls.
     scratch_rebound: Vec<ConnectionKey>,
-    stale_frames_dirty: bool,
     timers_dirty: bool,
     receipt_pressure_blocked: bool,
     last_work_scan: Instant,
@@ -2965,7 +2966,6 @@ impl Runtime<'_> {
             && self.deferred_inputs.is_empty()
             && self.pending_work.is_empty()
             && self.will_connects.is_empty()
-            && !self.stale_frames_dirty
             && self.owner.outbox_is_empty()
             && self.retained_output.is_empty()
     }
@@ -4461,9 +4461,6 @@ impl Runtime<'_> {
         if !self.will_connects.is_empty() {
             return Some(Blocked::WillBarrier);
         }
-        if self.stale_frames_dirty {
-            return Some(Blocked::StaleFrames);
-        }
         if self.message_expiry_blocked {
             return Some(Blocked::WriterControlLane);
         }
@@ -5169,6 +5166,7 @@ impl Runtime<'_> {
                 read_deferred: ReadDeferral::NONE,
                 active_ns: now_ns,
                 held: [0; PeerDeadline::ALL.len()],
+                last_frame: FrameLink::NONE,
                 listener,
                 source,
                 auth: security::PeerAuth::Anonymous,
@@ -6786,10 +6784,43 @@ impl Runtime<'_> {
     /// published): the close waits for the transport to finish rather than
     /// fail a frame the peer may have received.
     fn frames_of(&self, generation: ConnectionGeneration) -> bool {
-        note_end_visited(self.frames.len());
-        self.frames
-            .values()
-            .any(|frame| frame.connection.generation == generation)
+        self.peers
+            .get(&generation)
+            .is_some_and(|peer| !self.waiting_frames(generation, peer.last_frame).is_empty())
+    }
+
+    /// The frames of `generation`, whose last recorded is `last`, that wait
+    /// for the report of their write, the first recorded first.
+    #[cfg_attr(not(any(test, feature = "test-hooks")), allow(unused_variables))]
+    #[cfg_attr(not(feature = "test-hooks"), allow(unused_mut))]
+    fn waiting_frames(&self, generation: ConnectionGeneration, last: FrameLink) -> Vec<EffectId> {
+        let mut waiting = waiting_frames(last, self.owner.outbox().id().into(), |id| {
+            self.frames.get(id).map(|frame| frame.before)
+        });
+        // A report a hook holds back leaves its frame waiting behind those
+        // reported since.
+        #[cfg(feature = "test-hooks")]
+        for (id, connection, ..) in [self.deferred_outgoing_written, self.deferred_ack]
+            .into_iter()
+            .flatten()
+        {
+            if connection.generation == generation
+                && self.frames.contains_key(&id)
+                && !waiting.contains(&id)
+            {
+                waiting.insert(0, id);
+            }
+        }
+        #[cfg(test)]
+        assert_eq!(
+            waiting.len(),
+            self.frames
+                .values()
+                .filter(|frame| frame.connection.generation == generation)
+                .count(),
+            "the frames of {generation:?} that wait are the last recorded"
+        );
+        waiting
     }
 
     /// Whether a frame result of `generation` waits in the terminal lane.
@@ -6854,7 +6885,6 @@ impl Runtime<'_> {
                 self.capacity_waiters = self.capacity_waiters.saturating_sub(1);
             }
             self.bindings_dirty = true;
-            self.stale_frames_dirty = true;
             let observed_monotonic_ns = peer
                 .io
                 .terminal_observed_ns()
@@ -6949,14 +6979,7 @@ impl Runtime<'_> {
             // Accepted writes may have completed or failed before their local
             // receipt was collected. Closure ends each exact attempt, never
             // granting a volatile retry or abandoning its bounded owner row.
-            note_end_visited(self.frames.len());
-            let pending: Vec<_> = self
-                .frames
-                .iter()
-                .filter(|(_, frame)| frame.connection.generation == generation)
-                .map(|(id, _)| id)
-                .collect();
-            for id in pending {
+            for id in self.waiting_frames(generation, peer.last_frame) {
                 let frame = self
                     .frames
                     .remove(&id)
@@ -14210,25 +14233,6 @@ impl Runtime<'_> {
         }
         self.peer_keys = keys;
         result?;
-        // Accepted frames whose socket closed still receive terminal failure; commits are separate.
-        if self.stale_frames_dirty {
-            self.stale_frames_dirty = false;
-            note_end_visited(self.frames.len());
-            let stale: Vec<_> = self
-                .frames
-                .iter()
-                .filter(|(_, v)| !self.peers.contains_key(&v.connection.generation))
-                .map(|(id, v)| (id, v.connection))
-                .collect();
-            for (effect, connection) in stale {
-                self.frames.remove(&effect);
-                self.queue(Input::FrameResult {
-                    effect,
-                    connection,
-                    progress: FrameProgress::Failed,
-                })?;
-            }
-        }
         if !self.retiring.reap() {
             return Err(Failure::plain("socket_thread_panicked"));
         }
@@ -15764,6 +15768,7 @@ mod start;
 pub(crate) mod timers;
 pub(crate) mod turns;
 mod wait_bound;
+pub(crate) mod waiting_frames;
 use lane::{Closes, Lane, Ordered, Park, Releases};
 use peer_deadlines::{PeerDeadline, PeerDeadlines};
 use retiring::Retiring;
@@ -15773,6 +15778,7 @@ use sessions::Sessions;
 pub use start::run;
 pub(crate) use start::{STARTUP_BOUND, WRITER_STOP_BUDGET_DEFAULT};
 use turns::Turns;
+use waiting_frames::{FrameLink, waiting_frames};
 
 #[cfg(all(test, not(loom)))]
 #[path = "runtime_tests/replay/mod.rs"]

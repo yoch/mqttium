@@ -330,6 +330,7 @@ impl EffectSink for Sink<'_, '_> {
                     return accepted.into();
                 }
                 let generation = connection.generation;
+                let mut before = FrameLink::NONE;
                 let (result, decision) = if let Some(peer) =
                     self.peers.get_mut(&generation).filter(|p| {
                         p.closing().is_none()
@@ -392,7 +393,7 @@ impl EffectSink for Sink<'_, '_> {
                                     });
                                 }
                                 match sent {
-                                    Ok(()) => {}
+                                    Ok(()) => before = peer.last_frame.follow(id),
                                     Err(TrySendError::Full(frame)) if replay => {
                                         return SubmitResult::NotSubmitted {
                                             effect: lent.restore(frame.payload),
@@ -439,6 +440,7 @@ impl EffectSink for Sink<'_, '_> {
                                 terminal: None,
                                 wire_released: false,
                                 was_retained: false,
+                                before,
                             },
                         );
                         if self
@@ -951,6 +953,7 @@ impl EffectSink for Sink<'_, '_> {
                                 terminal,
                                 wire_released: false,
                                 was_retained: peer.submitted_output(id),
+                                before: peer.last_frame.follow(id),
                             },
                         );
                         if kind != FrameKind::Pingresp
@@ -1192,6 +1195,7 @@ impl EffectSink for Sink<'_, '_> {
                                     terminal: None,
                                     wire_released: false,
                                     was_retained,
+                                    before: peer.last_frame.follow(id),
                                 },
                             );
                         }
