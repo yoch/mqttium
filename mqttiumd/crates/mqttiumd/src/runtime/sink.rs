@@ -1607,7 +1607,7 @@ impl Sink<'_, '_> {
             Effect::Continue { continuation } => {
                 self.inputs.push_front(Input::Continue {
                     continuation: *continuation,
-                    budget: WorkUnits::new(65536),
+                    budget: TURN_WORK,
                 });
                 let _ = effect.into_parts();
                 SubmitResult::Accepted

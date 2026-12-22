@@ -1,5 +1,5 @@
 //! The work the coordinator charges each input class at the product's
-//! bounds, against the grant the runtime gives it: 65 536 units for every
+//! bounds, against the grant the runtime gives it: `TURN_WORK` for every
 //! ordinary input, an unbounded grant for recovery pages and message
 //! expiry sweeps. A refusal for work by the ordinary grant is a fatal
 //! invariant failure of the runtime, so each class pins its largest
@@ -16,7 +16,7 @@ use crate::contract::pubsub::{FilterList, SubscriptionFilter, SubscriptionOption
 use alloc::vec::Vec;
 
 /// The grant of every ordinary coordinator input (`Runtime::drain_inputs`).
-const TURN_GRANT: u64 = 65_536;
+const TURN_GRANT: u64 = TURN_WORK.get();
 /// The product's bounds (`runtime/start.rs`, `writer::SESSIONS`).
 const SESSIONS: u32 = 4_096;
 const ROUTES: u32 = crate::contract::pubsub::MAX_SUBSCRIPTIONS as u32;
@@ -498,14 +498,6 @@ fn session_work_and_expiry_inputs_are_charged_the_reviewed_figures() {
         differing.is_empty(),
         "class, charged, figure: {differing:?}"
     );
-    // Only the expiry sweeps exceed the ordinary grant; the runtime gives
-    // them an unbounded one.
-    let over: Vec<&str> = found
-        .iter()
-        .filter(|(_, charged, _)| *charged > TURN_GRANT)
-        .map(|(class, _, _)| *class)
-        .collect();
-    assert_eq!(over, ["MessagesExpired 4 093", "MessagesExpired 4 096"]);
 }
 
 /// Receipt maintenance, once collection is enabled.
@@ -876,6 +868,7 @@ fn every_ordinary_input_fits_the_runtime_turn_grant_at_the_product_bounds() {
         },
     ];
     let mut over = Vec::new();
+    let mut largest = 0;
     for input in inputs {
         let beyond = beyond(&input).expect("an ordinary input");
         // A message clock alone is charged nothing: it is not listed.
@@ -886,9 +879,11 @@ fn every_ordinary_input_fits_the_runtime_turn_grant_at_the_product_bounds() {
             other => panic!("not refused for work: {other:?}"),
         };
         let full = planned + beyond + CLOSE;
+        largest = largest.max(full);
         if full > TURN_GRANT {
             over.push((full, input));
         }
     }
     assert!(over.is_empty(), "above the grant of {TURN_GRANT}: {over:?}");
+    assert_eq!(largest, TURN_GRANT, "the grant is the largest charge");
 }

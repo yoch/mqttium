@@ -39,7 +39,7 @@ use mqttiumd_contract::session::{
     SessionAction, SessionChange, SessionDetachment, SessionEndReason, SessionExpiry, SessionGuard,
 };
 use mqttiumd_contract::step::{StepOutcome, TurnGrant};
-use mqttiumd_core::owner::{Owner, OwnerConfig};
+use mqttiumd_core::owner::{Owner, OwnerConfig, TURN_WORK};
 use mqttiumd_store_api::{ReadError, ReadPhase, SessionClockAnchor, SessionClockReading};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -7569,7 +7569,7 @@ impl Runtime<'_> {
                 self.owner.step(
                     Input::MessageClock { now },
                     TurnGrant {
-                        work_limit: WorkUnits::new(65536)
+                        work_limit: TURN_WORK,
                     }
                 ),
                 StepOutcome::Applied { .. }
@@ -7854,7 +7854,7 @@ impl Runtime<'_> {
                 let work_limit = if facts.unbounded_work {
                     WorkUnits::new(u64::MAX)
                 } else {
-                    WorkUnits::new(65536)
+                    TURN_WORK
                 };
                 let inputs_before_dispatch = self.inputs.len();
                 let mut dispatched_inline = false;

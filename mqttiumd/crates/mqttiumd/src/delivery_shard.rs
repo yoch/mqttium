@@ -44,6 +44,7 @@ use mqttiumd_contract::step::{StepOutcome, TurnGrant};
 use mqttiumd_core::owner::{
     DelegatedClaim, DelegatedInlineBatch, DelegatedQos0Batch, DelegatedQos0Target,
     InlineClaimOracle, Owner, OwnerConfig, ShardAckProgress, ShardLimits, ShardStepOutcome,
+    TURN_WORK,
 };
 use mqttiumd_store_api::ReadPhase;
 use serde_json::json;
@@ -3556,7 +3557,7 @@ impl DeliveryShardWorker {
                     self.owner.step(
                         Input::MessageClock { now },
                         TurnGrant {
-                            work_limit: WorkUnits::new(65_536)
+                            work_limit: TURN_WORK,
                         }
                     ),
                     StepOutcome::Applied { .. }
@@ -3745,7 +3746,7 @@ impl DeliveryShardWorker {
             let work_limit = if matches!(input, Input::MessagesExpired { .. }) {
                 WorkUnits::new(u64::MAX)
             } else {
-                WorkUnits::new(65_536)
+                TURN_WORK
             };
             let (outcome, _accepted) = self.owner.step_and_dispatch(
                 input,
@@ -4316,7 +4317,7 @@ impl EffectSink for ShardSink<'_> {
             Effect::Continue { continuation } => {
                 self.inputs.push_front(Input::Continue {
                     continuation: *continuation,
-                    budget: WorkUnits::new(65_536),
+                    budget: TURN_WORK,
                 });
                 let _ = effect.into_parts();
                 SubmitResult::Accepted
