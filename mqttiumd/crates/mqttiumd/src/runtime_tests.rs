@@ -30,6 +30,9 @@ thread_local! {
     /// The destinations of one admission the owners this thread builds
     /// recover, when a test sets fewer than the store's.
     static ADMISSION_TARGETS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// The sessions a direct runtime this thread builds may hold, when a
+    /// test sets more than 128.
+    static DIRECT_SESSIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(128) };
 }
 
 struct Directory(PathBuf);
@@ -11694,7 +11697,7 @@ fn direct_runtime<'a>(
         .unwrap();
     let mut owner = Owner::new(
         OwnerConfig {
-            max_sessions: nz(128),
+            max_sessions: nz(DIRECT_SESSIONS.with(std::cell::Cell::get)),
             max_routes: nz(128),
             max_exchanges: nz(max_exchanges),
             max_deliveries: nz(max_exchanges),

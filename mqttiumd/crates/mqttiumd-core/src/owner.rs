@@ -363,6 +363,23 @@ impl Session {
     fn detached(&self) -> Option<crate::contract::session::SessionDetachment> {
         self.detached.as_deref().copied()
     }
+    /// The guard, the owner, and whether a connection is bound.
+    fn ownership(
+        &self,
+    ) -> (
+        crate::contract::session::SessionGuard,
+        Option<&SharedBytes>,
+        bool,
+    ) {
+        (
+            crate::contract::session::SessionGuard {
+                session: self.id,
+                opened_by: self.opened_by,
+            },
+            self.owner.as_ref(),
+            self.connection.is_some(),
+        )
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

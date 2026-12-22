@@ -36,8 +36,9 @@ use std::time::{Duration, Instant};
 use mqttiumd_contract::access::SharedAccess;
 use mqttiumd_contract::capacity::BoundedVec;
 use mqttiumd_contract::effects::Input;
-use mqttiumd_contract::ids::{ConnectionGeneration, DeliveryId};
+use mqttiumd_contract::ids::{ConnectionGeneration, DeliveryId, SessionId};
 use mqttiumd_contract::message_expiry::ExpiredDelivery;
+use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_contract::session::SessionGuard;
 use mqttiumd_store_api::{PolicyPurgePage, PurgeScope, ReadError, ReadPhase};
 use serde_json::json;
@@ -108,7 +109,11 @@ pub(super) struct Event {
     /// The access rules change: every queued delivery is judged under the
     /// new ones (`PurgeScope::All`). Otherwise the request reads no row.
     purge: bool,
-    removed: BTreeSet<Principal>,
+    removed: Removed,
+    /// The sessions of `removed`, which the event ends, the first `REVOKING`
+    /// at a time: those a walk of the held ones found when it began, and
+    /// those opened since, less those seen gone.
+    revoking: BTreeSet<SessionId>,
     /// The reconcile request has been sent and the policy swapped.
     swapped: bool,
     /// A page of the request waits for its answer.
@@ -150,8 +155,8 @@ impl Event {
         startup: bool,
         (policy, store_policy): (SharedAccess, SharedAccess),
         (rules, old_rules): (Option<Arc<AclPolicy>>, Option<Arc<AclPolicy>>),
-        removed: BTreeSet<Principal>,
-        revoking_at_start: usize,
+        removed: Removed,
+        sessions: BTreeSet<SessionId>,
         closed_connections: usize,
     ) -> Self {
         let purge = startup
@@ -166,6 +171,8 @@ impl Event {
             old_rules,
             purge,
             removed,
+            revoking_at_start: sessions.len(),
+            revoking: sessions,
             swapped: false,
             page_out: false,
             cursor: None,
@@ -176,7 +183,6 @@ impl Event {
             expired: VecDeque::new(),
             expired_refused: false,
             held: Vec::new(),
-            revoking_at_start,
             closed_connections,
             purged_obligations: 0,
             pages: 0,
@@ -194,16 +200,50 @@ impl Event {
     /// every right may read whatever was queued for it.
     fn touches(&self, principal: Option<&[u8]>) -> bool {
         !self.policy.admits(principal)
-            || self
-                .removed
-                .iter()
-                .any(|removed| removed.as_deref() == principal)
+            || self.removed.holds(principal)
             || crate::auth::acl::narrowed(
                 self.old_rules.as_deref().map(AclPolicy::rules),
                 self.rules.as_deref().map(AclPolicy::rules),
                 principal,
             )
     }
+}
+
+/// The principals a reload removed, looked up by a borrowed name.
+#[derive(Default)]
+struct Removed {
+    anonymous: bool,
+    names: BTreeSet<Box<[u8]>>,
+}
+
+impl Removed {
+    fn holds(&self, principal: Option<&[u8]>) -> bool {
+        principal.map_or(self.anonymous, |name| self.names.contains(name))
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.anonymous && self.names.is_empty()
+    }
+}
+
+impl From<BTreeSet<Principal>> for Removed {
+    fn from(principals: BTreeSet<Principal>) -> Self {
+        Self {
+            anonymous: principals.contains(&None),
+            names: principals.into_iter().flatten().collect(),
+        }
+    }
+}
+
+/// The sessions to end that a step of an event looks at: those whose end is
+/// under way, as many again behind them, and room for a few whose connection
+/// is slow to close.
+pub(super) const REVOKING: usize = 4 * super::SESSION_EXPIRY_PER_TURN;
+
+#[cfg(test)]
+thread_local! {
+    /// The sessions the events of this thread looked at.
+    pub(super) static SESSIONS_LOOKED_AT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// A CONNECT an event holds, with its connection.
@@ -331,11 +371,6 @@ impl Runtime<'_> {
                 )
             })
             .collect();
-        let owners: Vec<Option<Box<[u8]>>> = self
-            .owner
-            .session_owners()
-            .map(|(_, owner, _)| owner.map(|o| Box::from(o.as_slice())))
-            .collect();
         let affected = affected(
             (
                 &source.loaded.auth,
@@ -343,23 +378,27 @@ impl Runtime<'_> {
             ),
             (&parsed.auth, rules.as_deref().map(AclPolicy::rules)),
             live.iter().map(|(g, l, p)| (*g, *l, p.as_deref())),
-            owners.iter().map(Option::as_deref),
+            self.owner
+                .session_owners()
+                .map(|(_, owner, _)| owner.map(SharedBytes::as_slice)),
         );
         let (policy, store_policy) = snapshots(
             shared(rules.as_ref()),
             parsed.auth.clone(),
             !self.reload.retain_source_ignored,
         );
-        let revoking_at_start = self.revoked_sessions(&affected.removed).len();
+        let removed_principals = affected.removed.len();
+        let removed = Removed::from(affected.removed);
+        let sessions = self.revoked_sessions(&removed);
         self.events
             .emit(
                 "policy_reload_started",
                 json!({"details": {
                     "generation": generation,
-                    "removed": affected.removed.len(),
+                    "removed": removed_principals,
                     "narrowed": affected.narrowed.len(),
                     "closed_connections": affected.closed.len(),
-                    "revoked_sessions": revoking_at_start,
+                    "revoked_sessions": sessions.len(),
                 }}),
             )
             .map_err(event_failure)?;
@@ -415,8 +454,8 @@ impl Runtime<'_> {
             false,
             (policy, store_policy),
             (rules, self.reload.rules.clone()),
-            affected.removed,
-            revoking_at_start,
+            removed,
+            sessions,
             affected.closed.len(),
         );
         // A carried CONNECT whose connection a close of this pass ended
@@ -456,10 +495,12 @@ impl Runtime<'_> {
         let removed: BTreeSet<Principal> = self
             .owner
             .session_owners()
-            .map(|(_, owner, _)| owner.map(|o| Box::<[u8]>::from(o.as_slice())))
-            .filter(|owner| !policy.admits(owner.as_deref()))
+            .map(|(_, owner, _)| owner.map(SharedBytes::as_slice))
+            .filter(|owner| !policy.admits(*owner))
+            .map(|owner| owner.map(Box::from))
             .collect();
-        let revoking_at_start = self.revoked_sessions(&removed).len();
+        let removed = Removed::from(removed);
+        let sessions = self.revoked_sessions(&removed);
         self.owner.set_will_gated(true);
         let old_rules = rules.clone();
         self.reload.event = Some(Box::new(Event::new(
@@ -469,7 +510,7 @@ impl Runtime<'_> {
             (policy, store_policy),
             (rules, old_rules),
             removed,
-            revoking_at_start,
+            sessions,
             0,
         )));
         Ok(())
@@ -487,25 +528,50 @@ impl Runtime<'_> {
             false,
             snapshots,
             (Some(rules), self.reload.rules.clone()),
+            Removed::default(),
             BTreeSet::new(),
-            0,
             0,
         )));
     }
 
-    /// The sessions held now whose owner is among `removed`, with the
-    /// guard of their incarnation and whether a connection is bound.
-    fn revoked_sessions(&self, removed: &BTreeSet<Principal>) -> Vec<(SessionGuard, bool)> {
+    /// The sessions held now whose owner is among `removed`: a walk of the
+    /// held sessions, unless nobody was removed.
+    fn revoked_sessions(&self, removed: &Removed) -> BTreeSet<SessionId> {
         if removed.is_empty() {
-            return Vec::new();
+            return BTreeSet::new();
         }
-        self.owner
-            .session_owners()
-            .filter(|(_, owner, _)| {
-                removed.contains(&owner.map(|o| Box::<[u8]>::from(o.as_slice())))
-            })
-            .map(|(guard, _, bound)| (guard, bound))
+        let held = self.owner.session_owners();
+        #[cfg(test)]
+        SESSIONS_LOOKED_AT.with(|looked| looked.set(looked.get() + held.len() as u64));
+        held.filter(|(_, owner, _)| removed.holds(owner.map(SharedBytes::as_slice)))
+            .map(|(guard, _, _)| guard.session)
             .collect()
+    }
+
+    /// The guard of `session` and whether a connection is bound to it,
+    /// while it is held and its owner is among `removed`.
+    fn revoked_session(
+        &self,
+        removed: &Removed,
+        session: SessionId,
+    ) -> Option<(SessionGuard, bool)> {
+        #[cfg(test)]
+        SESSIONS_LOOKED_AT.with(|looked| looked.set(looked.get() + 1));
+        let (guard, owner, bound) = self.owner.held_session(session)?;
+        removed
+            .holds(owner.map(SharedBytes::as_slice))
+            .then_some((guard, bound))
+    }
+
+    /// The core opened `session`: the event under way ends it if its owner
+    /// was removed.
+    pub(super) fn reload_session_opened(&mut self, session: SessionId) {
+        if let Some(event) = self.reload.event.as_deref()
+            && self.revoked_session(&event.removed, session).is_some()
+        {
+            let event = self.reload.event.as_deref_mut().expect("an event");
+            event.revoking.insert(session);
+        }
     }
 
     /// How far the event has come: whether its policy is in force, the last
@@ -513,7 +579,7 @@ impl Runtime<'_> {
     /// Any step of the start-up pass changes it.
     pub(super) fn reload_reached(&self) -> Option<(bool, Option<DeliveryId>, bool, usize)> {
         let event = self.reload.event.as_deref()?;
-        let sessions = self.owner.session_owners().count();
+        let sessions = self.owner.session_owners().len();
         Some((event.swapped, event.cursor, event.purge_done, sessions))
     }
 
@@ -553,39 +619,73 @@ impl Runtime<'_> {
         } else if !page_out && !purge_done && retry_at.is_none_or(|at| now >= at) {
             self.reload_send_page(cursor)?;
         }
-        let (revoking, opening) =
-            self.reload_revocations(self.reload.event.as_deref().expect("an event"));
+        self.reload_revoke()?;
+        let event = self.reload.event.as_deref().expect("an event");
+        if !self.reload_done(event) {
+            return Ok(());
+        }
+        // The core may hold a session whose opening was not reported yet:
+        // the event ends once a walk finds none.
+        let sessions = self.revoked_sessions(&event.removed);
+        if sessions.is_empty() {
+            return self.reload_complete();
+        }
+        self.reload.event.as_deref_mut().expect("an event").revoking = sessions;
+        self.reload_revoke()
+    }
+
+    /// Queues the revocations that may be queued now, at most
+    /// `SESSION_EXPIRY_PER_TURN`, in the order of the sessions' identities,
+    /// and forgets the sessions that are gone.
+    fn reload_revoke(&mut self) -> Result<(), Failure> {
+        let event = self.reload.event.as_deref().expect("an event");
+        let (mut revoking, mut gone) = (Vec::new(), Vec::new());
+        for &session in &event.revoking {
+            match self.revoked_session(&event.removed, session) {
+                Some(held) => revoking.push(held),
+                None => gone.push(session),
+            }
+            if revoking.len() == REVOKING {
+                break;
+            }
+        }
+        let event = self.reload.event.as_deref_mut().expect("an event");
+        for session in gone {
+            event.revoking.remove(&session);
+        }
         let mut budget = super::SESSION_EXPIRY_PER_TURN;
-        for (guard, bound) in &revoking {
-            if *bound || budget == 0 || !self.revocation_queueable(*guard) {
+        for (guard, bound) in revoking {
+            if bound || budget == 0 || !self.revocation_queueable(guard) {
                 continue;
             }
-            self.queue(Input::RevokeSession { guard: *guard })?;
+            self.queue(Input::RevokeSession { guard })?;
             budget -= 1;
-        }
-        if Self::reload_done(
-            self.reload.event.as_deref().expect("an event"),
-            &revoking,
-            opening,
-        ) {
-            self.reload_complete()?;
         }
         Ok(())
     }
 
-    /// The sessions of the event's removed principals held now, with the
-    /// guard of their incarnation and whether a connection is bound; and
-    /// whether an open of one of them is in flight: it commits a session
-    /// the core does not hold yet, which the event waits for, then
+    /// The first `REVOKING` sessions the event has still to end, with the
+    /// guard of their incarnation and whether a connection is bound.
+    fn reload_revocations<'a>(
+        &'a self,
+        event: &'a Event,
+    ) -> impl Iterator<Item = (SessionGuard, bool)> + 'a {
+        event
+            .revoking
+            .iter()
+            .filter_map(|session| self.revoked_session(&event.removed, *session))
+            .take(REVOKING)
+    }
+
+    /// Whether an open of a removed principal is in flight: it commits a
+    /// session the core does not hold yet, which the event waits for, then
     /// revokes.
-    fn reload_revocations(&self, event: &Event) -> (Vec<(SessionGuard, bool)>, bool) {
-        let removed = &event.removed;
-        let opening = !removed.is_empty()
+    fn reload_opening(&self, event: &Event) -> bool {
+        !event.removed.is_empty()
             && self
                 .owner
                 .opening_owners()
-                .any(|owner| removed.contains(&owner.map(|o| Box::<[u8]>::from(o.as_slice()))));
-        (self.revoked_sessions(removed), opening)
+                .any(|owner| event.removed.holds(owner.map(SharedBytes::as_slice)))
     }
 
     /// Whether the revocation of the session `guard` may be queued now:
@@ -599,16 +699,17 @@ impl Runtime<'_> {
             && self.lifecycle.expiries_waiting() < crate::writer::SESSIONS
     }
 
-    /// Whether `event` is done: its request answered to its last page,
-    /// its purged deliveries with the core, no session of a removed
-    /// principal left (`revoking`) and none being opened.
-    fn reload_done(event: &Event, revoking: &[(SessionGuard, bool)], opening: bool) -> bool {
+    /// Whether `event` is done, but for a session its last walk may still
+    /// find (`reload_progress`): its request answered to its last page, its
+    /// purged deliveries with the core, no session of a removed principal
+    /// left and none being opened.
+    fn reload_done(&self, event: &Event) -> bool {
         event.swapped
             && event.purge_done
             && !event.page_out
             && event.expired.is_empty()
-            && revoking.is_empty()
-            && !opening
+            && self.reload_revocations(event).next().is_none()
+            && !self.reload_opening(event)
     }
 
     /// Whether the event's step (`reload_progress`) can act at once, which
@@ -636,11 +737,9 @@ impl Runtime<'_> {
         {
             return true;
         }
-        let (revoking, opening) = self.reload_revocations(event);
-        revoking
-            .iter()
-            .any(|(guard, bound)| !bound && self.revocation_queueable(*guard))
-            || Self::reload_done(event, &revoking, opening)
+        self.reload_revocations(event)
+            .any(|(guard, bound)| !bound && self.revocation_queueable(guard))
+            || self.reload_done(event)
     }
 
     /// The instant a page the store deferred is sent again (`None` while
@@ -805,7 +904,6 @@ impl Runtime<'_> {
     /// meanwhile is read.
     fn reload_complete(&mut self) -> Result<(), Failure> {
         let event = *self.reload.event.take().expect("an event");
-        let still = self.revoked_sessions(&event.removed).len();
         let kind = if event.startup {
             "policy_startup_pass"
         } else {
@@ -817,7 +915,7 @@ impl Runtime<'_> {
                 json!({"details": {
                     "generation": event.generation,
                     "closed_connections": event.closed_connections,
-                    "closed_sessions": event.revoking_at_start.saturating_sub(still),
+                    "closed_sessions": event.revoking_at_start,
                     "purged_obligations": event.purged_obligations,
                     "pages": event.pages,
                 }}),
@@ -1103,18 +1201,17 @@ pub(crate) fn affected<'a, K: Copy>(
         closed: Vec::new(),
         narrowed: BTreeSet::new(),
     };
-    let principals: BTreeSet<Principal> = live
+    let principals: BTreeSet<Option<&[u8]>> = live
         .clone()
         .into_iter()
         .map(|(_, _, p)| p)
         .chain(owners)
-        .map(|p| p.map(Box::from))
         .collect();
     for principal in principals {
-        if !admitted_anywhere(principal.as_deref()) || (claims_end && principal.is_some()) {
-            out.removed.insert(principal);
-        } else if crate::auth::acl::narrowed(old.1, new.1, principal.as_deref()) {
-            out.narrowed.insert(principal);
+        if !admitted_anywhere(principal) || (claims_end && principal.is_some()) {
+            out.removed.insert(principal.map(Box::from));
+        } else if crate::auth::acl::narrowed(old.1, new.1, principal) {
+            out.narrowed.insert(principal.map(Box::from));
         }
     }
     for (key, listener, principal) in live {

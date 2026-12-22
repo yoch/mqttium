@@ -801,17 +801,19 @@ impl Owner {
     /// bound to it. Read by a policy reload to find whose sessions it ends.
     pub fn session_owners(
         &self,
-    ) -> impl Iterator<Item = (SessionGuard, Option<&SharedBytes>, bool)> + '_ {
-        self.sessions.as_slice().iter().map(|s| {
-            (
-                SessionGuard {
-                    session: s.id,
-                    opened_by: s.opened_by,
-                },
-                s.owner.as_ref(),
-                s.connection.is_some(),
-            )
-        })
+    ) -> impl ExactSizeIterator<Item = (SessionGuard, Option<&SharedBytes>, bool)> + '_ {
+        self.sessions.as_slice().iter().map(Session::ownership)
+    }
+    /// What `session_owners` says of `session`; `None` when it is not held.
+    #[must_use]
+    pub fn held_session(
+        &self,
+        session: SessionId,
+    ) -> Option<(SessionGuard, Option<&SharedBytes>, bool)> {
+        self.session_by_id
+            .get(&session)
+            .and_then(|&idx| self.sessions.as_slice().get(idx))
+            .map(Session::ownership)
     }
     /// The held session `guard` names, in the incarnation it names.
     fn guarded(&self, guard: &SessionGuard) -> Option<&Session> {
