@@ -2435,7 +2435,7 @@ pub fn all<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S) {
     a_rejection_stays_a_rejection_after_quota_is_released(make);
     another_recipe_under_the_same_operation_is_a_violation(make);
     resolve_returns_a_commit_and_fences_an_absence(make);
-    wide_and_paged_commands_leave_no_trace(make);
+    unknown_kinds_leave_no_trace(make, wide);
     a_release_ends_the_inbound_exchange(make);
     a_release_holds_the_slot_of_its_receipt(make);
     a_release_without_a_receipt_slot_changes_nothing(make);
@@ -4759,7 +4759,7 @@ pub fn a_never_started_claim_is_ended_once_by_its_guarded_finish<S: DurableStore
 /// Commands of the kinds 26 to 29, alone and in their wrappers, all under the
 /// operation `sequence`.
 #[must_use]
-pub fn wide_and_paged<S>(world: &World<S>, sequence: u64) -> Vec<Command> {
+pub fn wide<S>(world: &World<S>, sequence: u64) -> Vec<Command> {
     let command = world.admission(sequence, 7, b"wide", &[]);
     let Recipe::AdmitPublication(admit) = command.recipe.get() else {
         unreachable!("an admission")
@@ -4823,16 +4823,6 @@ pub fn wide_and_paged<S>(world: &World<S>, sequence: u64) -> Vec<Command> {
             }),
         })
     };
-    let page = Recipe::ReplayPage(ReplayPage {
-        operation: admit.operation,
-        session: world.b,
-        session_revision: Revision::new(1),
-        filter: admit.topic.clone(),
-        expected_cutoff_rev: Revision::new(1),
-        first_publication: admit.publication,
-        limit: 1,
-        observed,
-    });
     let will = Recipe::WideWill(WideWill {
         operation: admit.operation,
         will: operation_id(world.epoch, sequence + 1),
@@ -4841,37 +4831,55 @@ pub fn wide_and_paged<S>(world: &World<S>, sequence: u64) -> Vec<Command> {
         retain: false,
         message: message(0, 0),
     });
-    let mut commands = vec![Command {
+    [
+        Recipe::WideAdmit(wide()),
+        Recipe::WideRetainedQos0(wide_qos0()),
+        will,
+        expiring(ExpiringAdmission::WideQos12(wide())),
+        expiring(ExpiringAdmission::WideQos0(wide_qos0())),
+        annotated(Recipe::WideAdmit(wide())),
+        annotated(Recipe::WideRetainedQos0(wide_qos0())),
+        annotated(expiring(ExpiringAdmission::WideQos12(wide()))),
+    ]
+    .map(|recipe| Command {
+        recipe: FrozenRecipe::freeze(recipe).expect("well formed"),
+        payload: command.payload.clone(),
+    })
+    .into()
+}
+
+/// Those of [`wide`], and a page of a retained replay.
+pub fn wide_and_paged<S>(world: &World<S>, sequence: u64) -> Vec<Command> {
+    let page = Recipe::ReplayPage(ReplayPage {
+        operation: operation_id(world.epoch, sequence),
+        session: world.b,
+        session_revision: Revision::new(1),
+        filter: SharedBytes::copy_from(b"atelier/7", 9).expect("fits"),
+        expected_cutoff_rev: Revision::new(1),
+        first_publication: publication_id(world.epoch, sequence),
+        limit: 1,
+        observed: MessageTime {
+            domain: [1; 32],
+            tick: 1,
+        },
+    });
+    let mut commands = wide(world, sequence);
+    commands.push(Command {
         recipe: FrozenRecipe::freeze(page).expect("well formed"),
         payload: None,
-    }];
-    commands.extend(
-        [
-            Recipe::WideAdmit(wide()),
-            Recipe::WideRetainedQos0(wide_qos0()),
-            will,
-            expiring(ExpiringAdmission::WideQos12(wide())),
-            expiring(ExpiringAdmission::WideQos0(wide_qos0())),
-            annotated(Recipe::WideAdmit(wide())),
-            annotated(Recipe::WideRetainedQos0(wide_qos0())),
-            annotated(expiring(ExpiringAdmission::WideQos12(wide()))),
-        ]
-        .map(|recipe| Command {
-            recipe: FrozenRecipe::freeze(recipe).expect("well formed"),
-            payload: command.payload.clone(),
-        }),
-    );
+    });
     commands
 }
 
 /// A store whose format does not have a kind writes nothing of a command of
 /// that kind, no receipt either: it could not read the recipe back.
-pub fn wide_and_paged_commands_leave_no_trace<S: DurableStore>(
+pub fn unknown_kinds_leave_no_trace<S: DurableStore>(
     make: &dyn Fn(StoreIncarnation, Limits) -> S,
+    unknown: fn(&World<S>, u64) -> Vec<Command>,
 ) {
     let mut world = World::new(make);
     let before = world.store.snapshot().expect("healthy durable snapshot");
-    for command in wide_and_paged(&world, 1) {
+    for command in unknown(&world, 1) {
         let applied = world.store.apply(&command);
         assert_eq!(
             outcome(applied.reply()),
@@ -4887,8 +4895,9 @@ pub fn wide_and_paged_commands_leave_no_trace<S: DurableStore>(
 
 /// A receipt whose recipe is of a kind the format of the store does not have
 /// is damage. `open` opens a data set that holds the given state.
-pub fn a_receipt_of_a_wide_or_paged_kind_is_damage<S: DurableStore>(
+pub fn a_receipt_of_an_unknown_kind_is_damage<S: DurableStore>(
     open: &dyn Fn(&DurableState) -> S,
+    unknown: fn(&World<super::durable::MemoryStore>, u64) -> Vec<Command>,
 ) {
     // The limits have room for the bytes of the wide kinds.
     let limits = Limits {
@@ -4903,12 +4912,12 @@ pub fn a_receipt_of_a_wide_or_paged_kind_is_damage<S: DurableStore>(
     assert!(open(&state).apply(&next).committed_now());
 
     let operation = command.recipe.operation();
-    let mut unknown = command.recipe.to_canonical_bytes();
-    unknown[6] = 255;
-    let recipes = wide_and_paged(&world, 1)
+    let mut of_no_kind = command.recipe.to_canonical_bytes();
+    of_no_kind[6] = 255;
+    let recipes = unknown(&world, 1)
         .into_iter()
         .map(|command| command.recipe.to_canonical_bytes());
-    for recipe in std::iter::once(unknown).chain(recipes) {
+    for recipe in std::iter::once(of_no_kind).chain(recipes) {
         let mut damaged = state.clone();
         let record = damaged.operations.get_mut(&operation).expect("a receipt");
         record.recipe = recipe;

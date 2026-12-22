@@ -24,5 +24,5 @@ pub mod evidence;
 pub mod fixture;
 pub mod limits_conformance;
 pub mod ownership_conformance;
-
+pub mod replay_conformance;
 pub mod retained_conformance;

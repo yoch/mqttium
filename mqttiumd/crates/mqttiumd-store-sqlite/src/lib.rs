@@ -60,6 +60,7 @@ mod policy_transition;
 mod pubsub;
 mod reader;
 mod receipts;
+mod replay;
 mod retained;
 mod schema;
 mod security;
@@ -82,8 +83,8 @@ use mqttiumd_contract::capacity::{
     BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
 };
 use mqttiumd_contract::command::{
-    AdmitPublication, Command, EpochLedger, EpochPhase, InlineClaim, LedgerOpening, OpenEpoch,
-    Recipe, RecipeError, ReleaseInbound,
+    AdmitPublication, Command, EpochLedger, EpochPhase, InlineClaim, LAST_KIND, LedgerOpening,
+    OpenEpoch, Recipe, RecipeError, ReleaseInbound,
 };
 use mqttiumd_contract::effects::{InboundPhase, RecoveredFact};
 use mqttiumd_contract::ids::{
@@ -98,6 +99,7 @@ use mqttiumd_contract::outcome::{
 };
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::pubsub::WorkCursor;
+use mqttiumd_contract::replay_page::InlineBounds;
 use mqttiumd_contract::will::WillIntent;
 use mqttiumd_store_api::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, Durability, DurableState,
@@ -169,6 +171,9 @@ pub(crate) struct StoreCaches {
     /// `access` is refused (`pubsub::claim`).
     /// Not a cache: no invalidation clears it.
     pub(crate) purging: bool,
+    /// What a SUBSCRIBE serves itself of its retained replay. Not a cache: no
+    /// invalidation clears it.
+    pub(crate) inline_replays: InlineBounds,
 }
 
 impl StoreCaches {
@@ -738,7 +743,7 @@ type Guard<T> = Result<T, Abort<RejectReason>>;
 /// Builds one recovered fact from a row; an inner error is a fact that
 /// cannot be built within its budget, in its place.
 /// The sections of a recovery inventory after its three headers, in order.
-const SECTIONS: usize = 7;
+const SECTIONS: usize = 8;
 
 /// One section of the inventory: what it selects, from where, and the key
 /// that orders it, unique in its rows. `?1` is the code of an active
@@ -796,9 +801,10 @@ const fn section_bound(bounds: InventoryRows, index: usize) -> usize {
     match index {
         0 => bounds.routes,
         1 => bounds.sessions,
-        2 => bounds.inbound,
-        3 => bounds.obligations,
-        4 => bounds.receipt_origins,
+        2 => bounds.replay_streams,
+        3 => bounds.inbound,
+        4 => bounds.obligations,
+        5 => bounds.receipt_origins,
         _ => bounds.receipts,
     }
 }
@@ -836,6 +842,12 @@ const INVENTORY: [Section; SECTIONS] = [
         from: "sessions WHERE (state = ?1 OR state NOT IN (1, 2)) AND ?2 = ?2",
         keys: "id",
         key_count: 1,
+    },
+    Section {
+        columns: "EXISTS(SELECT 1 FROM routes r WHERE r.session=x.session AND r.topic=x.filter)",
+        from: "replay_streams x WHERE ?1=?1 AND ?2=?2",
+        keys: "x.session, x.cutoff_rev, x.filter",
+        key_count: 3,
     },
     Section {
         columns: "packet_id, exchange, publication, phase",
@@ -1242,7 +1254,7 @@ impl DecisionColumns {
                 self.reason.ok_or(Corrupt)?,
                 self.resource,
             )?)),
-            4..=13 => Ok(Decision::Committed(pubsub::decode_facts(
+            4..=14 => Ok(Decision::Committed(pubsub::decode_facts(
                 self.decision,
                 self.facts.as_deref().ok_or(Corrupt)?,
             )?)),
@@ -2412,7 +2424,7 @@ fn recognise_with_meta(
     let recipe = command.recipe.get();
     let operation = recipe.operation();
 
-    if operation.incarnation() != meta.ledger.incarnation() || recipe.is_wide_or_paged() {
+    if operation.incarnation() != meta.ledger.incarnation() || recipe.is_wide() {
         return settled(Settled::Rejected(RejectReason::PreconditionFailed));
     }
     // Logical retirement wins even while a bounded sweep leaves physical rows.
@@ -2675,9 +2687,9 @@ fn stage_command(
             payload,
         )?,
         Recipe::ReplaySubscriptions(value) => {
-            retained::subscribe(conn, meta, caches, group_delta, value, None)?
+            replay::subscribe(conn, meta, caches, group_delta, value, None)?
         }
-        Recipe::TimedReplaySubscriptions(value) => retained::subscribe(
+        Recipe::TimedReplaySubscriptions(value) => replay::subscribe(
             conn,
             meta,
             caches,
@@ -2738,10 +2750,10 @@ fn stage_command(
             member_delta.sessions_invalidated = true;
             facts
         }
-        Recipe::WideAdmit(_)
-        | Recipe::WideRetainedQos0(_)
-        | Recipe::WideWill(_)
-        | Recipe::ReplayPage(_) => return refused(RejectReason::PreconditionFailed),
+        Recipe::WideAdmit(_) | Recipe::WideRetainedQos0(_) | Recipe::WideWill(_) => {
+            return refused(RejectReason::PreconditionFailed);
+        }
+        Recipe::ReplayPage(command) => replay::page(conn, meta, caches, group_delta, command)?,
     };
     let operation = recipe.operation();
     insert_operation(conn, operation, canonical, Decision::Committed(facts))?;
@@ -2771,8 +2783,8 @@ fn stage_rejection(
     charge(meta, Accounts::RECEIPT).map_err(|_| Abort::Refused(()))?;
     insert_operation(conn, operation, canonical, Decision::Rejected(reason))?;
     member_delta.record_op(ReceiptOrigin::of(operation), operation.sequence().get());
-    if recipe.replay_subscriptions().is_some()
-        && let Some(bounds) = retained::bounds(recipe).ok().flatten()
+    if let Some(bounds) = retained::bounds(recipe).ok().flatten()
+        && bounds.burned_when_refused()
     {
         member_delta
             .witnesses
@@ -4344,6 +4356,31 @@ impl SqliteStore {
             }))
         })?;
         section(2, scan, &mut out, &mut position, &mut |row| {
+            let filter =
+                reader::borrow_blob(row, 3, STORED_TOPIC_BYTES.min(budget.max_field_bytes))?;
+            budget.check_field(filter.len())?;
+            meter.charge(
+                128usize
+                    .checked_add(filter.len())
+                    .ok_or(ReadError::LimitExceeded)?,
+            )?;
+            let session = SessionId::from_be_slice(reader::borrow_blob(row, 1, 8)?)
+                .map_err(|_| Fault::Corrupt)?;
+            let cutoff_rev = Revision::new(blob_u64(reader::borrow_blob(row, 2, 8)?)?);
+            // It ends with its subscription, and started with a commit.
+            if !row.get::<_, bool>(0)? || cutoff_rev.get() > meta.revision {
+                return Ok(Err(RecoveryRefused::Read(ReadError::InvalidData)));
+            }
+            let Ok(filter) = SharedBytes::copy_from(filter, STORED_TOPIC_BYTES) else {
+                return Ok(Err(RecoveryRefused::Read(ReadError::LimitExceeded)));
+            };
+            Ok(Ok(RecoveredFact::ReplayStream {
+                session,
+                filter,
+                cutoff_rev,
+            }))
+        })?;
+        section(3, scan, &mut out, &mut position, &mut |row| {
             budget.check_field(32)?;
             meter.charge(128)?;
             let packet: i64 = row.get(0)?;
@@ -4359,7 +4396,7 @@ impl SqliteStore {
                 phase: code_inbound_phase(row.get(3)?)?,
             }))
         })?;
-        section(3, scan, &mut out, &mut position, &mut |row| {
+        section(4, scan, &mut out, &mut position, &mut |row| {
             budget.check_field(32)?;
             meter.charge(160)?;
             let delivery = DeliveryId {
@@ -4417,14 +4454,14 @@ impl SqliteStore {
                 order_rev: Revision::new(blob_u64(reader::borrow_blob(row, 17, 8)?)?),
             }))
         })?;
-        section(4, scan, &mut out, &mut position, &mut |row| {
+        section(5, scan, &mut out, &mut position, &mut |row| {
             budget.check_field(8)?;
             meter.charge(128)?;
             Ok(Ok(RecoveredFact::ReceiptFrontier(
                 receipts::decode_frontier(row, meta)?,
             )))
         })?;
-        section(5, scan, &mut out, &mut position, &mut |row| {
+        section(6, scan, &mut out, &mut position, &mut |row| {
             budget.check_field(32)?;
             meter.charge(128)?;
             let operation = OperationId::from_be_slice(reader::borrow_blob(row, 0, 32)?)
@@ -4438,7 +4475,7 @@ impl SqliteStore {
                 knowledge,
             }))
         })?;
-        section(6, scan, &mut out, &mut position, &mut |row| {
+        section(7, scan, &mut out, &mut position, &mut |row| {
             budget.check_field(32)?;
             meter.charge(128)?;
             let operation = OperationId::from_be_slice(reader::borrow_blob(row, 0, 32)?)
@@ -5013,6 +5050,12 @@ impl SqliteStore {
     #[must_use]
     pub fn policy_purging(&self) -> bool {
         self.caches.borrow().purging
+    }
+
+    /// What a SUBSCRIBE serves itself of its retained replay, from now on, in
+    /// place of [`InlineBounds::default`].
+    pub fn set_inline_replays(&mut self, bounds: InlineBounds) {
+        self.caches.get_mut().inline_replays = bounds;
     }
 
     /// Whether a message-expiry sweep can find anything: a stored
@@ -6562,6 +6605,33 @@ mod recovery_scan_tests {
         assert_eq!(last, Err(RecoveryRefused::Read(ReadError::InvalidData)));
     }
 
+    /// A replay belongs to a subscription and starts with a commit: one of no
+    /// subscription, or of a commit to come, is damage.
+    #[test]
+    fn a_replay_without_its_subscription_or_its_commit_is_damage() {
+        for (filter, cutoff, sound) in [
+            ("topic", "(SELECT revision FROM meta)", true),
+            ("x'ff'", "(SELECT revision FROM meta)", false),
+            ("topic", "x'ffffffffffffffff'", false),
+        ] {
+            let (_scratch, path) = fixture("replay-damage");
+            change(
+                &path,
+                &format!(
+                    "INSERT INTO replay_streams(session,filter,cutoff_rev) \
+                     SELECT session, {filter}, {cutoff} FROM routes LIMIT 1"
+                ),
+            );
+            let store = SqliteStore::open(&path).expect("store");
+            let page = store.recover(None, 997);
+            if sound {
+                assert!(page.is_ok(), "{page:?}");
+            } else {
+                assert_eq!(page, Err(RecoveryRefused::Read(ReadError::InvalidData)));
+            }
+        }
+    }
+
     /// A commit after the read of a page fixed its snapshot is not that
     /// page's: the next page sees a moved state and checks it again.
     #[test]
@@ -7068,6 +7138,9 @@ mod recovery_scan_tests {
         INSERT INTO routes(topic,position,session,qos,options)
           SELECT CAST('bulk/' || (i % 50) AS BLOB), unhex(printf('%016x', 100000 + i)),
                  unhex(printf('%016x', 1000 + i)), 1, 0 FROM n;
+        INSERT INTO replay_streams(session,filter,cutoff_rev)
+          SELECT unhex(printf('%016x', 1000 + i)), CAST('bulk/' || (i % 50) AS BLOB),
+                 (SELECT revision FROM meta) FROM n;
         INSERT INTO publications(id,operation,source,qos,retain,payload,topic)
           SELECT CAST((SELECT incarnation FROM meta) || (SELECT last_opened FROM meta)
                  || unhex('0000000000000004') || unhex(printf('%016x', i)) AS BLOB),

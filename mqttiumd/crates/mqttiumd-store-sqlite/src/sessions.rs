@@ -383,6 +383,7 @@ pub(super) fn erase(
     for (publication, index) in ended {
         end_obligation(conn, meta, &publication.to_be_bytes(), i64::from(index))?;
     }
+    replay::stop_all(conn, session)?;
     let removed = conn
         .prepare_cached("DELETE FROM routes WHERE session=?1")?
         .execute([key.as_slice()])?;

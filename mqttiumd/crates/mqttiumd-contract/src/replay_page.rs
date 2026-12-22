@@ -21,6 +21,8 @@ use crate::command::{Reader, RecipeError};
 use crate::ids::{OperationId, PublicationId, Revision, SessionId};
 use crate::message_expiry::MessageTime;
 use crate::packet::SharedBytes;
+use crate::retained::MAX_REPLAYS;
+use crate::retained_trie::Node;
 
 /// The most messages of one page.
 pub const PAGE_SIZE: u16 = 64;
@@ -39,6 +41,125 @@ pub const PAGE_NODE_BUDGET: u32 = 256;
 pub const EMPTY_PAGE_NODE_BUDGET: u32 = 4_096;
 
 pub(crate) const KIND_REPLAY_PAGE: u8 = 29;
+
+/// What a SUBSCRIBE serves itself of the retained messages its filters match:
+/// all of them within these bounds, else none ([`inline`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct InlineBounds {
+    nodes: u32,
+    messages: usize,
+}
+
+impl InlineBounds {
+    pub const FORMAT: Self = Self {
+        nodes: INLINE_NODE_BUDGET,
+        messages: PAGE_SIZE as usize,
+    };
+
+    /// Every message, however many: the core does not ask for pages yet, and
+    /// refuses the answer that promises them.
+    pub const UNTIL_THE_CORE_ASKS_FOR_PAGES: Self = Self {
+        nodes: u32::MAX,
+        messages: MAX_REPLAYS,
+    };
+}
+
+/// The bounds of a store that is told of no others.
+impl Default for InlineBounds {
+    fn default() -> Self {
+        Self::UNTIL_THE_CORE_ASKS_FOR_PAGES
+    }
+}
+
+/// A retained message that the walk `walk` of a SUBSCRIBE has come to.
+#[derive(Debug)]
+pub struct Match<'a, V> {
+    pub walk: usize,
+    pub topic: &'a [u8],
+    pub value: &'a V,
+}
+
+/// The messages that `walks` come to, one walk for each filter to replay, or
+/// None if they are to come in pages: they are more than `bounds` allow, or
+/// the session has a replay under way (`replaying`), whose end they would wait
+/// for in the store.
+///
+/// The answer does not depend on who may read a message nor on whether it has
+/// expired: a store that replays its commands without a policy comes to the
+/// same one.
+pub fn inline<'a, V, W: Iterator<Item = Node<'a, V>>>(
+    walks: impl IntoIterator<Item = W>,
+    bounds: InlineBounds,
+    replaying: bool,
+) -> Option<Vec<Match<'a, V>>> {
+    let mut found = Vec::new();
+    let mut nodes = 0;
+    for (walk, reached) in walks.into_iter().enumerate() {
+        for node in reached {
+            if nodes == bounds.nodes {
+                return None;
+            }
+            nodes += 1;
+            if let Some(value) = node.value {
+                if replaying || found.len() == bounds.messages {
+                    return None;
+                }
+                found.push(Match {
+                    walk,
+                    topic: node.path,
+                    value,
+                });
+            }
+        }
+    }
+    Some(found)
+}
+
+/// The messages of a page and the place it ends at.
+#[derive(Debug)]
+pub struct Page<'a, V> {
+    pub served: Vec<(&'a [u8], &'a V)>,
+    /// The last node visited, after which the next page goes on; None when no
+    /// node is left.
+    pub after: Option<&'a [u8]>,
+}
+
+/// The next page of a replay: at most `limit` of the messages that `walk` comes
+/// to and `serves` accepts. It visits [`PAGE_NODE_BUDGET`] nodes at most, or
+/// [`EMPTY_PAGE_NODE_BUDGET`] as long as it has no message.
+pub fn page<'a, V, E>(
+    walk: impl Iterator<Item = Node<'a, V>>,
+    limit: u16,
+    mut serves: impl FnMut(&'a [u8], &'a V) -> Result<bool, E>,
+) -> Result<Page<'a, V>, E> {
+    let mut served = Vec::new();
+    let mut last = None;
+    let mut nodes = 0;
+    for node in walk {
+        let most = if served.is_empty() {
+            EMPTY_PAGE_NODE_BUDGET
+        } else {
+            PAGE_NODE_BUDGET
+        };
+        if nodes >= most || served.len() == usize::from(limit) {
+            return Ok(Page {
+                served,
+                after: last,
+            });
+        }
+        nodes += 1;
+        last = Some(node.path);
+        if let Some(value) = node.value
+            && serves(node.path, value)?
+        {
+            served.push((node.path, value));
+        }
+    }
+    Ok(Page {
+        served,
+        after: None,
+    })
+}
 
 /// Serves the next messages of the replay of `filter` to `session`.
 #[derive(PartialEq, Eq, Debug)]

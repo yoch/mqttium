@@ -33,10 +33,10 @@ pub fn limits() -> Limits {
     l.max_sessions = 128;
     l
 }
-fn bytes(value: &[u8]) -> SharedBytes {
+pub(super) fn bytes(value: &[u8]) -> SharedBytes {
     SharedBytes::copy_from(value, 65535).unwrap()
 }
-fn frozen(recipe: Recipe, payload: Option<&[u8]>) -> Command {
+pub(super) fn frozen(recipe: Recipe, payload: Option<&[u8]>) -> Command {
     Command {
         recipe: FrozenRecipe::freeze(recipe).unwrap(),
         payload: payload.map(bytes),
@@ -167,7 +167,7 @@ pub(super) fn subscribe<S: DurableStore>(
         None,
     )
 }
-fn commit<S: DurableStore>(store: &mut S, command: &Command) -> CommitFacts {
+pub(super) fn commit<S: DurableStore>(store: &mut S, command: &Command) -> CommitFacts {
     let reply = store.apply(command);
     assert!(
         reply.committed_now(),
@@ -179,7 +179,7 @@ fn commit<S: DurableStore>(store: &mut S, command: &Command) -> CommitFacts {
         other => panic!("not committed: {other:?}"),
     }
 }
-fn consume<S: DurableStore>(
+pub(super) fn consume<S: DurableStore>(
     world: &mut World<S>,
     seq: u64,
     delivery: DeliveryId,
@@ -1152,7 +1152,7 @@ pub mod expiry {
             tick: seconds * NANOS_PER_SECOND,
         }
     }
-    fn clock<S: DurableStore>(store: &mut S, observed: MessageTime) {
+    pub(crate) fn clock<S: DurableStore>(store: &mut S, observed: MessageTime) {
         let expected = store.snapshot().unwrap().session_clock;
         store
             .checkpoint_session_clock(

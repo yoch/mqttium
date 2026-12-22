@@ -152,6 +152,7 @@ fn route_updates<'a>(
                 .prepare_cached("DELETE FROM routes WHERE topic=?1 AND session=?2")?
                 .execute(params![topic, target.as_slice()])?;
             meta.routes_staged -= i64::try_from(removed).map_err(|_| Abort::Fault)?;
+            replay::stop(conn, session, topic)?;
         }
     }
     if meta.routes_staged > staged {
@@ -555,9 +556,11 @@ pub(super) fn consume(
     })
 }
 
-/// None for facts the schema has no code for: a replay in pages.
-/// Decision4: session8 + routeRevision8 + replayed4. Decisions5/6: publication32 +
-/// index4 + target8 + packet2 + claim32. Every integer is big-endian.
+/// None for facts that have columns of their own.
+/// Decision4: session8 + routeRevision8 + replayed4 + paged1 + cutoff8, the
+/// last two 0 without pages. Decisions5/6: publication32 + index4 + target8 +
+/// packet2 + claim32. Decision14: session8 + served4 + replayed4 + exhausted1.
+/// Every integer is big-endian.
 pub(super) fn facts_blob(facts: CommitFacts) -> Option<(i64, Vec<u8>)> {
     let mut bytes = Vec::new();
     let code = match facts {
@@ -581,12 +584,27 @@ pub(super) fn facts_blob(facts: CommitFacts) -> Option<(i64, Vec<u8>)> {
             session,
             route_revision,
             replayed,
-            cutoff_rev: None,
+            cutoff_rev,
         } => {
             bytes.extend_from_slice(&session.to_be_bytes());
             bytes.extend_from_slice(&route_revision.to_be_bytes());
             bytes.extend_from_slice(&replayed.to_be_bytes());
+            bytes.push(cutoff_rev.is_some().into());
+            let cutoff = cutoff_rev.unwrap_or(Revision::new(0));
+            bytes.extend_from_slice(&cutoff.to_be_bytes());
             4
+        }
+        CommitFacts::ReplayPageServed {
+            session,
+            served,
+            replayed,
+            exhausted,
+        } => {
+            bytes.extend_from_slice(&session.to_be_bytes());
+            bytes.extend_from_slice(&served.to_be_bytes());
+            bytes.extend_from_slice(&replayed.to_be_bytes());
+            bytes.push(exhausted.into());
+            14
         }
         CommitFacts::DeliveryClaimed {
             delivery,
@@ -661,12 +679,28 @@ pub(super) fn decode_facts(code: i64, bytes: &[u8]) -> Result<CommitFacts, Corru
             target: SessionId::from_be_slice(&bytes[36..44]).map_err(|_| Corrupt)?,
         });
     }
-    if code == 4 && bytes.len() == 20 {
+    if code == 4 && bytes.len() == 29 {
         return Ok(CommitFacts::SubscriptionsChanged {
             session: SessionId::from_be_slice(&bytes[..8]).map_err(|_| Corrupt)?,
             route_revision: Revision::new(blob_u64(&bytes[8..16])?),
             replayed: u32::from_be_bytes(bytes[16..20].try_into().map_err(|_| Corrupt)?),
-            cutoff_rev: None,
+            cutoff_rev: match (bytes[20], blob_u64(&bytes[21..])?) {
+                (0, 0) => None,
+                (1, cutoff) if cutoff > 0 => Some(Revision::new(cutoff)),
+                _ => return Err(Corrupt),
+            },
+        });
+    }
+    if code == 14 && bytes.len() == 17 {
+        return Ok(CommitFacts::ReplayPageServed {
+            session: SessionId::from_be_slice(&bytes[..8]).map_err(|_| Corrupt)?,
+            served: u32::from_be_bytes(bytes[8..12].try_into().map_err(|_| Corrupt)?),
+            replayed: u32::from_be_bytes(bytes[12..16].try_into().map_err(|_| Corrupt)?),
+            exhausted: match bytes[16] {
+                0 => false,
+                1 => true,
+                _ => return Err(Corrupt),
+            },
         });
     }
     if !matches!(code, 5 | 6 | 10 | 11 | 13) || bytes.len() != 78 {
@@ -821,8 +855,14 @@ pub(super) fn work(
     let mut items = BoundedVec::with_capacity(limit).map_err(|_| ReadError::AllocationFailed)?;
     let mut meter = reader::Meter::new(budget);
     let mut more = false;
+    let frontier = replay::frontier(&read, session)?;
     let mut decode_rows = |mut rows: rusqlite::Rows<'_>| -> Result<(), Fault> {
         while let Some(row) = rows.next()? {
+            let order_rev = Revision::new(blob_u64(reader::borrow_blob(row, 20, 8)?)?);
+            // The rows come in this order: none after it is within the frontier.
+            if frontier.is_some_and(|frontier| order_rev > frontier) {
+                break;
+            }
             if items.len() == limit {
                 more = true;
                 break;
@@ -914,7 +954,7 @@ pub(super) fn work(
             }
             items
                 .try_push(WorkItem {
-                    order_rev: Revision::new(blob_u64(reader::borrow_blob(row, 20, 8)?)?),
+                    order_rev,
                     delivery,
                     target: session,
                     target_revision: revision,
@@ -962,7 +1002,7 @@ pub(super) fn work(
     Ok(WorkPage {
         items,
         next,
-        frontier: None,
+        frontier,
     })
 }
 
@@ -972,24 +1012,56 @@ mod facts_codec_tests {
 
     /// The facts of a subscription change keep the number of QoS 1/2 copies
     /// its retained replay queued (the per-session queue bound settles its
-    /// reservation from it) through the stored receipt; the shorter form
-    /// without it is refused. The bytes are those of every receipt already
-    /// stored, whose replay was in its commit.
+    /// reservation from it) through the stored receipt, and whether the rest
+    /// comes in pages. Anything else than these bytes is refused.
     #[test]
     fn subscription_facts_round_trip_with_the_replayed_count() {
-        for replayed in [0, 1, u32::MAX] {
+        for (replayed, cutoff_rev) in [
+            (0, None),
+            (u32::MAX, None),
+            (0, Some(1)),
+            (0, Some(u64::MAX)),
+        ] {
             let facts = CommitFacts::SubscriptionsChanged {
                 session: SessionId::new(7),
                 route_revision: Revision::new(9),
                 replayed,
-                cutoff_rev: None,
+                cutoff_rev: cutoff_rev.map(Revision::new),
             };
             let (code, bytes) = facts_blob(facts).expect("stored");
             let mut stored = vec![0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 9];
             stored.extend_from_slice(&replayed.to_be_bytes());
+            stored.push(u8::from(cutoff_rev.is_some()));
+            stored.extend_from_slice(&cutoff_rev.unwrap_or(0).to_be_bytes());
             assert_eq!((code, &bytes), (4, &stored));
             assert_eq!(decode_facts(code, &bytes), Ok(facts));
+            for short in 0..bytes.len() {
+                assert!(decode_facts(code, &bytes[..short]).is_err());
+            }
+            for paged in [stored[20] ^ 1, 2] {
+                stored[20] = paged;
+                assert!(decode_facts(code, &stored).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn page_facts_round_trip() {
+        for exhausted in [false, true] {
+            let facts = CommitFacts::ReplayPageServed {
+                session: SessionId::new(7),
+                served: 3,
+                replayed: 2,
+                exhausted,
+            };
+            let (code, mut bytes) = facts_blob(facts).expect("stored");
+            let mut stored = vec![0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 3, 0, 0, 0, 2];
+            stored.push(u8::from(exhausted));
+            assert_eq!((code, &bytes), (14, &stored));
+            assert_eq!(decode_facts(code, &bytes), Ok(facts));
             assert!(decode_facts(code, &bytes[..16]).is_err());
+            bytes[16] = 2;
+            assert!(decode_facts(code, &bytes).is_err());
         }
     }
 }

@@ -1,6 +1,7 @@
 //! Retained operations use exactly the deterministic writer's contract tests.
 use mqttiumd_contract::ids::StoreIncarnation;
-use mqttiumd_lab::store::retained_conformance;
+use mqttiumd_contract::replay_page::InlineBounds;
+use mqttiumd_lab::store::{replay_conformance, retained_conformance};
 use mqttiumd_store_api::Limits;
 use mqttiumd_store_sqlite::SqliteStore;
 use std::path::PathBuf;
@@ -33,6 +34,55 @@ fn thirty_two_topics_and_ordered_options() {
 #[test]
 fn quota_full_replacement_and_no_local_client_identity() {
     retained_conformance::quota_full_replacement_and_no_local_client_identity(&sqlite);
+}
+
+/// A store that serves large replays in pages.
+fn paged(i: StoreIncarnation, l: Limits) -> SqliteStore {
+    let mut store = sqlite(i, l);
+    store.set_inline_replays(InlineBounds::FORMAT);
+    store
+}
+#[test]
+fn a_large_replay_comes_in_pages() {
+    let file = std::cell::RefCell::new(PathBuf::new());
+    let make = |i, l| {
+        *file.borrow_mut() = path();
+        let mut store = SqliteStore::create(&file.borrow(), i, l).unwrap();
+        store.set_inline_replays(InlineBounds::FORMAT);
+        store
+    };
+    replay_conformance::a_large_replay_comes_in_pages(&make, &|store| {
+        drop(store);
+        SqliteStore::open(&file.borrow()).unwrap()
+    });
+}
+#[test]
+fn a_page_serves_the_replay_it_was_asked_for() {
+    replay_conformance::a_page_serves_the_replay_it_was_asked_for(&paged);
+}
+#[test]
+fn a_small_subscription_during_a_replay_comes_after_it() {
+    replay_conformance::a_small_subscription_during_a_replay_comes_after_it(&paged);
+}
+#[test]
+fn a_replay_asked_for_again_without_a_topic_ends() {
+    replay_conformance::a_replay_asked_for_again_without_a_topic_ends(&paged);
+}
+#[test]
+fn a_full_store_serves_one_message_at_a_time() {
+    replay_conformance::a_full_store_serves_one_message_at_a_time(&paged);
+}
+#[test]
+fn a_page_follows_what_holds_when_it_is_served() {
+    replay_conformance::a_page_follows_what_holds_when_it_is_served(&paged);
+}
+#[test]
+fn the_end_of_a_session_ends_its_replays() {
+    replay_conformance::the_end_of_a_session_ends_its_replays(&paged);
+}
+#[test]
+fn a_recovery_lists_the_replays_under_way() {
+    replay_conformance::a_recovery_lists_the_replays_under_way(&paged);
 }
 
 fn prepared_file() -> (PathBuf, SqliteStore, mqttiumd_contract::ids::SessionId) {

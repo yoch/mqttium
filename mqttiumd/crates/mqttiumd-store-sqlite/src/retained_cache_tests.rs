@@ -295,7 +295,7 @@ fn a_replay_visits_the_levels_its_filter_accepts() {
         let value = retained(ids, rev, 1 + k, &topic, b"v");
         assert!(store.apply(&value).committed_now());
     }
-    let _ = retained::take_nodes_visited();
+    let _ = replay::take_nodes_visited();
     let cases: [(&[u8], usize, usize); 5] = [
         (b"site/7/state", 3, 1),
         (b"site/7/#", 3, 1),
@@ -308,7 +308,7 @@ fn a_replay_visits_the_levels_its_filter_accepts() {
         let replay = subscribe(ids, route(&store), 1_000 + k, first, ids.c, &[filter]);
         let before = store.snapshot().expect("snapshot").obligations.len();
         assert!(store.apply(&replay).committed_now());
-        assert_eq!(retained::take_nodes_visited(), nodes);
+        assert_eq!(replay::take_nodes_visited(), nodes);
         let after = store.snapshot().expect("snapshot").obligations.len();
         assert_eq!(after - before, copies);
     }

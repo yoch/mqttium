@@ -740,11 +740,13 @@ impl Recipe {
     /// which [`Recipe::decode_canonical`] does not read back.
     #[must_use]
     pub fn is_wide_or_paged(&self) -> bool {
+        self.is_wide() || matches!(self, Self::ReplayPage(_))
+    }
+    /// Whether this is a recipe of the kinds 26 to 28, or a wrapper of one.
+    #[must_use]
+    pub fn is_wide(&self) -> bool {
         match self.inner_publication() {
-            Self::WideAdmit(_)
-            | Self::WideRetainedQos0(_)
-            | Self::WideWill(_)
-            | Self::ReplayPage(_) => true,
+            Self::WideAdmit(_) | Self::WideRetainedQos0(_) | Self::WideWill(_) => true,
             Self::ExpiringPublication(value) => matches!(
                 value.admission,
                 ExpiringAdmission::WideQos12(_) | ExpiringAdmission::WideQos0(_)

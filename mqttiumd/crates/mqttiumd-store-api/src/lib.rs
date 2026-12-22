@@ -884,16 +884,13 @@ impl Accounts {
         message_bytes(self.retained, self.retained_bytes)
     }
 
-    /// These accounts with `more`, or the first resource without room for it
-    /// under `limits` (`exceeds`). They are what the operation that charges
-    /// left of `before`. Every store charges with this. The number of the
-    /// Wills is short as their memory is, and that of the retained messages as
-    /// the references are.
+    /// These accounts with `more`, whatever the limits, or the first resource
+    /// whose count has no room for it.
     #[inline]
-    pub fn charged(self, more: Self, before: &Self, limits: &Limits) -> Result<Self, Resource> {
+    pub fn with(self, more: Self) -> Result<Self, Resource> {
         let sum = |held: u64, more: u64, short| held.checked_add(more).ok_or(short);
         let bytes = Resource::PayloadBytes;
-        let charged = Self {
+        Ok(Self {
             payloads: sum(self.payloads, more.payloads, bytes)?,
             payload_bytes: self
                 .payload_bytes
@@ -916,7 +913,17 @@ impl Accounts {
                 .receipt_slots
                 .checked_add(more.receipt_slots)
                 .ok_or(Resource::ReceiptSlots)?,
-        };
+        })
+    }
+
+    /// These accounts with `more`, or the first resource without room for it
+    /// under `limits` (`exceeds`). They are what the operation that charges
+    /// left of `before`. Every store charges with this. The number of the
+    /// Wills is short as their memory is, and that of the retained messages as
+    /// the references are.
+    #[inline]
+    pub fn charged(self, more: Self, before: &Self, limits: &Limits) -> Result<Self, Resource> {
+        let charged = self.with(more)?;
         if charged.bytes().over(limits.stored_bytes, before.bytes())
             || exceeds(
                 limits.retained_bytes(),
@@ -925,7 +932,7 @@ impl Accounts {
             )
             || exceeds(limits.max_wills as u64, before.wills, charged.wills)
         {
-            Err(bytes)
+            Err(Resource::PayloadBytes)
         } else if charged
             .recipients()
             .over(limits.references.get(), before.recipients())

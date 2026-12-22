@@ -58,7 +58,7 @@ fn volatile_passes_full_message_expiry_conformance_suite() {
 #[test]
 fn an_image_with_a_wide_or_paged_receipt_is_damaged() {
     let dir = temp_dir("kinds");
-    conformance::a_receipt_of_a_wide_or_paged_kind_is_damage(&|state| {
+    let open = |state: &DurableState| {
         let next = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!("{next}.sqlite"));
         let lease = acquire_writer_lock(&path).expect("the only writer");
@@ -67,8 +67,14 @@ fn an_image_with_a_wide_or_paged_receipt_is_damaged() {
         let (incarnation, limits) = (state.ledger.incarnation(), state.limits);
         VolatileHandle::open_or_create(&path, incarnation, limits, None, true)
             .expect("the image opens")
-    });
+    };
+    conformance::a_receipt_of_an_unknown_kind_is_damage(&open, conformance::wide_and_paged);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wide_and_paged_commands_leave_no_trace() {
+    conformance::unknown_kinds_leave_no_trace(&VolatileStore::create, conformance::wide_and_paged);
 }
 
 /// A file with a retained replay under way is refused as such, and left as it

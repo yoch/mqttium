@@ -7,7 +7,8 @@ use mqttiumd_contract::ids::{
 use mqttiumd_contract::message_expiry::MessageTime;
 use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_contract::receipts::ReceiptClass;
-use mqttiumd_contract::replay_page::ReplayPage;
+use mqttiumd_contract::replay_page::{self, InlineBounds, ReplayPage};
+use mqttiumd_contract::retained_trie::RetainedTrie;
 
 fn page() -> ReplayPage {
     let (incarnation, epoch, owner) = (
@@ -179,4 +180,131 @@ fn the_last_identities_can_be_reserved() {
             .check()
             .is_err()
     );
+}
+
+fn topics(names: impl IntoIterator<Item = String>) -> RetainedTrie<()> {
+    let mut topics = RetainedTrie::default();
+    for name in names {
+        topics.insert(name.as_bytes(), ());
+    }
+    topics
+}
+
+/// How many messages a SUBSCRIBE of `filters` serves itself.
+fn served_inline(
+    topics: &RetainedTrie<()>,
+    filters: &[&[u8]],
+    bounds: InlineBounds,
+) -> Option<usize> {
+    let walks = filters.iter().map(|filter| topics.walk(filter, None));
+    replay_page::inline(walks, bounds, false).map(|found| found.len())
+}
+
+/// The messages of a SUBSCRIBE come with it up to 64, and up to 64 levels
+/// visited, all its filters together; one more, and they all come in pages.
+#[test]
+fn a_subscribe_serves_every_message_or_none() {
+    let format = InlineBounds::FORMAT;
+    // `a` and one level for each message: 63 of them make 64 nodes.
+    let most = topics((0..63).map(|k| format!("a/{k:02}")));
+    assert_eq!(served_inline(&most, &[b"a/#"], format), Some(63));
+    assert_eq!(served_inline(&most, &[b"a/#", b"a/00"], format), None);
+    let over = topics((0..64).map(|k| format!("a/{k:02}")));
+    assert_eq!(served_inline(&over, &[b"a/#"], format), None);
+    // Without a level above them, 64 messages.
+    let flat = topics((0..64).map(|k| format!("{k:02}")));
+    assert_eq!(served_inline(&flat, &[b"#"], format), Some(64));
+    assert_eq!(served_inline(&flat, &[b"+", b"00"], format), None);
+    // Levels alone count too, although nothing is served.
+    let empty = topics((0..65).map(|k| format!("{k:02}/x")));
+    assert_eq!(served_inline(&empty, &[b"+"], format), None);
+    let whole = InlineBounds::UNTIL_THE_CORE_ASKS_FOR_PAGES;
+    assert_eq!(
+        served_inline(&over, &[b"a/#".as_slice(); 8], whole),
+        Some(8 * 64)
+    );
+}
+
+/// A session with a replay under way is served nothing beside it.
+#[test]
+fn a_subscribe_during_a_replay_leaves_its_messages_to_pages() {
+    let topics = topics(["a/b".to_owned()]);
+    for (filter, found) in [(b"a/#".as_slice(), None), (b"a", Some(0)), (b"b", Some(0))] {
+        let walks = [topics.walk(filter, None)];
+        let served = replay_page::inline(walks, InlineBounds::FORMAT, true);
+        assert_eq!(served.map(|found| found.len()), found);
+    }
+}
+
+/// The messages of each page of the replay of `filter`, of `limit` at most.
+fn pages(topics: &RetainedTrie<()>, filter: &[u8], limit: u16) -> Vec<Vec<Vec<u8>>> {
+    let mut pages = Vec::new();
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        let walk = topics.walk(filter, after.as_deref());
+        let page = replay_page::page(walk, limit, |_, ()| Ok::<_, ()>(true)).expect("a page");
+        pages.push(
+            page.served
+                .iter()
+                .map(|(topic, ())| topic.to_vec())
+                .collect(),
+        );
+        let Some(last) = page.after else { return pages };
+        after = Some(last.to_vec());
+    }
+}
+
+/// Pages follow each other without a gap nor a message twice, and the last one
+/// knows that it is.
+#[test]
+fn pages_serve_each_message_once() {
+    let topics = topics((0..200).map(|k| format!("a/{k:03}")));
+    let whole: Vec<Vec<u8>> = topics.iter().map(|(topic, ())| topic.to_vec()).collect();
+    for limit in [1, 7, 64] {
+        let pages = pages(&topics, b"a/#", limit);
+        assert_eq!(pages.len(), 200usize.div_ceil(usize::from(limit)));
+        assert_eq!(pages.concat(), whole);
+    }
+    assert_eq!(pages(&topics, b"a/100", 1), [[b"a/100".to_vec()]]);
+    assert_eq!(pages(&topics, b"b/#", 64), [Vec::<Vec<u8>>::new()]);
+}
+
+/// A page ends at 256 nodes once it has a message, and at 4,096 before that.
+#[test]
+fn a_page_visits_no_more_than_its_budget() {
+    // `a/+` visits `a` and the 9,999 levels below it; two of them hold a value.
+    let mut topics = topics((0..9_999).map(|k| format!("a/{k:04}/x")));
+    topics.insert(b"a/4100", ());
+    topics.insert(b"a/4500", ());
+    let visited = core::cell::Cell::new(0);
+    let mut after: Option<Vec<u8>> = None;
+    let mut pages = Vec::new();
+    loop {
+        visited.set(0);
+        let walk = topics.walk(b"a/+", after.as_deref());
+        let walk = walk.inspect(|_| visited.set(visited.get() + 1));
+        let page = replay_page::page(walk, 64, |_, ()| Ok::<_, ()>(true)).expect("a page");
+        // The node that a full page leaves to the next one has been looked at.
+        let left = usize::from(page.after.is_some());
+        pages.push((visited.get() - left, page.served.len()));
+        let Some(last) = page.after else { break };
+        after = Some(last.to_vec());
+    }
+    assert_eq!(
+        pages,
+        [(4_096, 0), (256, 1), (256, 1), (4_096, 0), (1_296, 0)]
+    );
+}
+
+/// A message its reader may not have is passed over, and not asked for again.
+#[test]
+fn a_page_passes_over_what_it_does_not_serve() {
+    let topics = topics((0..10).map(|k| k.to_string()));
+    let page = replay_page::page(topics.walk(b"+", None), 2, |topic, ()| {
+        Ok::<_, ()>(topic >= b"5".as_slice())
+    })
+    .expect("a page");
+    let served: Vec<&[u8]> = page.served.iter().map(|(topic, ())| *topic).collect();
+    assert_eq!(served, [b"5", b"6"]);
+    assert_eq!(page.after, Some(b"6".as_slice()));
 }

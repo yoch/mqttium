@@ -304,19 +304,20 @@ fn the_opening_of_a_file_counts_its_steps() {
 }
 
 #[test]
-fn a_receipt_of_a_wide_or_paged_kind_is_damage() {
-    conformance::a_receipt_of_a_wide_or_paged_kind_is_damage(&|state| {
+fn a_receipt_of_a_wide_kind_is_damage() {
+    let open = |state: &DurableState| {
         let path = fresh_path();
         let lease = acquire_writer_lock(&path).expect("the only writer");
         save_state_atomic(&path, state, None, &lease).expect("the file is written");
         drop(lease);
         SqliteStore::open(&path).expect("the file opens")
-    });
+    };
+    conformance::a_receipt_of_an_unknown_kind_is_damage(&open, conformance::wide);
 }
 
 #[test]
-fn wide_and_paged_commands_leave_no_trace() {
-    conformance::wide_and_paged_commands_leave_no_trace(&sqlite);
+fn wide_commands_leave_no_trace() {
+    conformance::unknown_kinds_leave_no_trace(&sqlite, conformance::wide);
 }
 
 #[test]
