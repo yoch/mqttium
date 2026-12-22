@@ -1040,6 +1040,30 @@ impl AcceptStall {
     }
 }
 
+/// The error of the connection an `accept` took, not of the listening
+/// socket: the network errors accept(2) says to try again after, a
+/// firewall's refusal, a reset or a time-out. The next one is not
+/// concerned.
+fn error_of_one_connection(error: &std::io::Error) -> bool {
+    use nix::errno::Errno;
+    error.raw_os_error().map(Errno::from_raw).is_some_and(|e| {
+        matches!(
+            e,
+            Errno::ENETDOWN
+                | Errno::EPROTO
+                | Errno::ENOPROTOOPT
+                | Errno::EHOSTDOWN
+                | Errno::ENONET
+                | Errno::EHOSTUNREACH
+                | Errno::EOPNOTSUPP
+                | Errno::ENETUNREACH
+                | Errno::EPERM
+                | Errno::ECONNRESET
+                | Errno::ETIMEDOUT
+        )
+    })
+}
+
 /// The error of an `accept` that fails for now, not for good: the process
 /// or the system is out of descriptors or memory, until some are returned.
 fn passing_accept_error(error: &std::io::Error) -> Option<nix::errno::Errno> {
@@ -1136,7 +1160,7 @@ impl Acceptor {
                                 std::io::ErrorKind::Interrupted
                                     | std::io::ErrorKind::ConnectionAborted
                                     | std::io::ErrorKind::WouldBlock
-                            ) =>
+                            ) || error_of_one_connection(&error) =>
                         {
                             continue;
                         }
@@ -3214,7 +3238,9 @@ pub(super) const DEFERRED_WAIT_FOR_TEST: Duration = DEFERRED_WAIT;
 
 #[cfg(test)]
 mod accept_stall_tests {
-    use super::{ACCEPT_STALLED_INTERVAL, AcceptStalls, passing_accept_error};
+    use super::{
+        ACCEPT_STALLED_INTERVAL, AcceptStalls, error_of_one_connection, passing_accept_error,
+    };
     use nix::errno::Errno;
     use std::time::{Duration, Instant};
 
@@ -3238,22 +3264,35 @@ mod accept_stall_tests {
         );
     }
 
-    /// Out of descriptors or memory, the accept is tried again; any other
-    /// error ends the acceptor.
+    /// Out of descriptors or memory, the accept is tried again after a
+    /// pause; after the error of one connection, at once. An error of the
+    /// listening socket ends the acceptor.
     #[test]
     fn an_accept_error_passes_or_ends_the_acceptor() {
         let passes = |errno: Errno| passing_accept_error(&errno.into()) == Some(errno);
         for errno in [Errno::EMFILE, Errno::ENFILE, Errno::ENOBUFS, Errno::ENOMEM] {
             assert!(passes(errno), "{errno}");
+            assert!(!error_of_one_connection(&errno.into()), "{errno}");
         }
         for errno in [
-            Errno::EBADF,
-            Errno::EFAULT,
-            Errno::EINVAL,
-            Errno::ENOTSOCK,
+            Errno::ENETDOWN,
+            Errno::EPROTO,
+            Errno::ENOPROTOOPT,
+            Errno::EHOSTDOWN,
+            Errno::ENONET,
+            Errno::EHOSTUNREACH,
+            Errno::EOPNOTSUPP,
+            Errno::ENETUNREACH,
             Errno::EPERM,
+            Errno::ECONNRESET,
+            Errno::ETIMEDOUT,
         ] {
             assert!(!passes(errno), "{errno}");
+            assert!(error_of_one_connection(&errno.into()), "{errno}");
+        }
+        for errno in [Errno::EBADF, Errno::EFAULT, Errno::EINVAL, Errno::ENOTSOCK] {
+            assert!(!passes(errno), "{errno}");
+            assert!(!error_of_one_connection(&errno.into()), "{errno}");
         }
         assert!(passing_accept_error(&std::io::Error::other("not the system's")).is_none());
     }
