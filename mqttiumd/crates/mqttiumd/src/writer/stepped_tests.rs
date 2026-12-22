@@ -1528,3 +1528,28 @@ fn a_writer_told_to_stop_starts_no_periodic_image() {
     drop(writer_loop);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// From the stop on, an answer of the store is a step of it, a refusal as
+/// well: a store that refuses everything is not a stuck one.
+#[test]
+fn a_refusal_of_the_store_is_a_step_of_a_stop() {
+    let dir = directory("refusal");
+    let (writer, mut writer_loop, boot) = booted(&dir, 0);
+    writer_loop.refuse_writes(true);
+    let cancel = Arc::clone(&writer_loop.cancel);
+    let mut steps_of_an_open = |sequence| {
+        let before = writer.ending.steps();
+        let open = lifecycle_open(&boot, sequence, b"refused");
+        assert!(writer.control_sender.try_send(open).is_ok());
+        let _ = until_wait(&mut writer_loop);
+        assert!(writer.control_receiver.try_recv().is_ok(), "no answer");
+        writer.ending.steps() - before
+    };
+    assert_eq!(steps_of_an_open(1), 0, "nobody waits for the store yet");
+    cancel.store(true, Ordering::Relaxed);
+    assert_eq!([2, 3].map(&mut steps_of_an_open), [1, 1]);
+    let store = mqttiumd_store_sqlite::SqliteStore::inspect(&dir.join("store.sqlite")).unwrap();
+    assert!(store.sessions.is_empty(), "nothing was refused");
+    drop(writer_loop);
+    let _ = std::fs::remove_dir_all(&dir);
+}

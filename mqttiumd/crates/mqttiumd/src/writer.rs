@@ -107,6 +107,19 @@ enum StoreBackend {
 }
 
 impl StoreBackend {
+    /// Whether the medium of the durable store takes no write.
+    #[cfg(test)]
+    fn refuse_writes(&mut self, refused: bool) {
+        let Self::Durable(store) = self else {
+            panic!("the durable store");
+        };
+        store.set_durability(if refused {
+            mqttiumd_store_api::Durability::Failing
+        } else {
+            mqttiumd_store_api::Durability::Available
+        });
+    }
+
     #[inline]
     fn has_expiring_publications(&self) -> bool {
         match self {
@@ -2053,8 +2066,7 @@ pub(crate) struct WriterLoop {
     deferred_reads: Vec<(usize, EffectId, Effect)>,
     rx_buf: VecDeque<Request>,
     shard_rr: usize,
-    /// The coordinator was signalled for the cancel flag (`announce_cancel`):
-    /// from here on, the turns that serve something are counted.
+    /// The coordinator was signalled for the cancel flag (`announce_cancel`).
     cancel_announced: bool,
     /// What the stop completed (`Writer::ending`).
     ending: Progress,
@@ -2101,6 +2113,12 @@ impl WriterLoop {
         }
     }
 
+    /// Whether the medium of the durable store takes no write.
+    #[cfg(test)]
+    pub(crate) fn refuse_writes(&mut self, refused: bool) {
+        self.store.refuse_writes(refused);
+    }
+
     /// An administrative command applied to the writer's store between two
     /// passes, as a test prepares a store's state.
     #[cfg(test)]
@@ -2142,7 +2160,6 @@ impl WriterLoop {
             deferred_reads,
             rx_buf,
             shard_rr,
-            cancel_announced,
             ending,
             #[cfg(feature = "test-hooks")]
             duplicate_control,
@@ -2170,6 +2187,9 @@ impl WriterLoop {
         // its signal may be spent, so another pass follows, never a wait.
         let mut more = false;
         let mut idle_turn = true;
+        // An answer left: from the stop on, a step of the store, whether it
+        // is a commit or a refusal (`Writer::ending`).
+        let mut answered = false;
         for (idx, lane) in lanes.iter_mut().enumerate() {
             let mut woke = false;
             // Tests: the effects whose answers this flush transferred.
@@ -2242,17 +2262,18 @@ impl WriterLoop {
                     }
                 }
             }
+            answered |= woke;
             if woke {
                 #[cfg(test)]
                 crate::wake::announce_answers_for_test(answers);
                 lane.wake.wake();
-                if *cancel_announced {
-                    ending.completed();
-                }
             }
             if !lane.pending_control.is_empty() {
                 any_control_pending = true;
             }
+        }
+        if std::mem::take(&mut answered) && cancel.load(Ordering::Relaxed) {
+            ending.completed();
         }
         if *stopping && lanes[0].pending.is_empty() {
             return WriterTurn::Exit(std::mem::replace(stop_result, Ok(())));
@@ -2394,6 +2415,7 @@ impl WriterLoop {
                                 }
                             }
                         }
+                        answered |= woke;
                         if woke {
                             lane.wake.wake();
                         }
@@ -2462,6 +2484,7 @@ impl WriterLoop {
                                 #[cfg(feature = "model-trace")]
                                 crate::model_trace::emit(|| traced);
                                 lane.wake.wake();
+                                answered = true;
                                 control_answered();
                             }
                             Err(TrySendError::Full(reply)) => {
@@ -2496,6 +2519,9 @@ impl WriterLoop {
             if lane.staged_control.is_some() {
                 any_control_pending = true;
             }
+        }
+        if answered && cancel.load(Ordering::Relaxed) {
+            ending.completed();
         }
         let mut waits = false;
         if !*stopping && (lanes.len() > 1 || lanes[0].pending.is_empty()) {
@@ -3052,14 +3078,7 @@ impl DirectWriter {
     /// Whether the medium of the durable store takes no write (tests).
     #[cfg(test)]
     pub(crate) fn refuse_writes(&mut self, refused: bool) {
-        let StoreBackend::Durable(store) = &mut self.store else {
-            panic!("the durable store");
-        };
-        store.set_durability(if refused {
-            mqttiumd_store_api::Durability::Failing
-        } else {
-            mqttiumd_store_api::Durability::Available
-        });
+        self.store.refuse_writes(refused);
     }
 
     /// The whole in-memory store, for differential runtime tests.

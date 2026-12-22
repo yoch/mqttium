@@ -1920,9 +1920,9 @@ struct Runtime<'a> {
     retiring: Retiring,
     /// What each listener holds of the transports it accepted.
     accepted: ListenerLoad,
-    /// Once the run stops, the sessions a waiting CONNECT names: the end of
-    /// any other may be left to the next start (`left_to_the_next_start`).
-    stopping: Option<BTreeSet<SessionId>>,
+    /// The clients' phase of the stop has begun: an end may be left to the
+    /// next start (`left_to_the_next_start`).
+    stopping: bool,
     sessions: Sessions,
     session_ids: BTreeSet<SessionId>,
     session_revisions: SegmentedMap<SessionId, Revision>,
@@ -2490,28 +2490,20 @@ impl Runtime<'_> {
     /// then erases every session of zero expiry, as after a crash, and keeps
     /// every session that never expires (record 0034 for the Will). It
     /// cannot find the instant a finite interval counts from, an expiry the
-    /// DISCONNECT changed, nor a Will the DISCONNECT cancelled. A successor
-    /// whose CONNECT waits must not find the session its predecessor ends,
-    /// so that end is committed too.
+    /// DISCONNECT changed, nor a Will the DISCONNECT cancelled. No successor
+    /// can meet the session meanwhile: a stop opens none (`close_sessions`).
     fn left_to_the_next_start(&self, end: &Input, stored: SessionExpiry) -> bool {
-        let (session, expiry) = match end {
-            Input::EndSession { connection, .. } => {
-                (connection.session, SessionExpiry::OnDisconnect)
-            }
-            Input::DetachSession {
-                connection, expiry, ..
-            }
+        let expiry = match end {
+            Input::EndSession { .. } => SessionExpiry::OnDisconnect,
+            Input::DetachSession { expiry, .. }
             | Input::EndSessionWill {
-                connection,
                 expiry,
                 publish: true,
                 ..
-            } => (connection.session, *expiry),
+            } => *expiry,
             _ => return false,
         };
         self.stopping
-            .as_ref()
-            .is_some_and(|contended| !contended.contains(&session))
             && expiry == stored
             && matches!(stored, SessionExpiry::OnDisconnect | SessionExpiry::Never)
     }
@@ -7106,13 +7098,7 @@ impl Runtime<'_> {
         }
         wait.enter(StopPhase::Clients);
         let mut fewest = Fewest::new();
-        self.stopping = Some(
-            self.session_requests
-                .values()
-                .filter_map(|request| self.sessions.get(request.client_id.as_slice()))
-                .map(|held| held.id)
-                .collect(),
-        );
+        self.stopping = true;
         self.leave_waiting_ends();
         // The next start publishes the Wills, armed and pending: a page
         // already asked for is the last one read.
@@ -7260,12 +7246,14 @@ impl Runtime<'_> {
             }
             let left = self.left_at_stop();
             if !wait.goes_on(fewest.steps(left), left[1]) {
-                if barrier.is_some()
-                    || !self.inflight.is_empty()
-                    || !self.lifecycle_inflight.is_empty()
-                    || !self.work_reads.is_empty()
-                    || self.will_reads.is_some()
-                    || self.clock_checkpoint.is_some()
+                // The store of this thread answers when it is asked.
+                if !self.writer.is_direct()
+                    && (barrier.is_some()
+                        || !self.inflight.is_empty()
+                        || !self.lifecycle_inflight.is_empty()
+                        || !self.work_reads.is_empty()
+                        || self.will_reads.is_some()
+                        || self.clock_checkpoint.is_some())
                 {
                     wait.store_is_silent();
                 }
@@ -7298,8 +7286,15 @@ impl Runtime<'_> {
     /// The clients' phase of a stop that waits `bound` for a step.
     #[cfg(test)]
     pub(crate) fn shutdown_within(&mut self, bound: Duration) -> Result<(), Failure> {
+        self.shutdown_sessions(&mut self.stop_wait(bound))
+    }
+
+    /// A stop that waits `bound` for a step, those of the writer included.
+    #[cfg(test)]
+    pub(crate) fn stop_wait(&self, bound: Duration) -> StopWait {
         let mut stop = StopWait::for_test(&self.events, bound);
-        self.shutdown_sessions(&mut stop)
+        stop.follow(&self.writer);
+        stop
     }
 
     /// What the stop waits for from the clients: the connections still in

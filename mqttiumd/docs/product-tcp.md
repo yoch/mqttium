@@ -1061,13 +1061,14 @@ its subscriptions and its queue, before the broker serves. A Will is left too:
 the next start publishes it, as soon as it serves, and the stop publishes
 none. What is committed is the instant from which a finite Session Expiry
 Interval is counted, the interval a DISCONNECT changed, and the Will a normal
-DISCONNECT discarded. So is the end of a session whose client already waits to
-connect again, and that of a session whose interval had passed.
+DISCONNECT discarded. So is the end of a session whose interval had passed.
 
 A phase given up is reported by `shutdown_incomplete`, whose `code` names it
 (`pending_or_unknown` for the clients, `socket_deadline`,
 `boot_timer_deadline`, `shard_deadline`, `writer_deadline`); the next ones
 follow all the same, no `stopped` record is written and the exit status is 2.
+Nor is one written when the broker stops because it failed while it served: it
+then commits no end at all.
 Accepted commands are not called certainly rejected: their outcome is unknown.
 The next start finds the store as after a loss of the process: it erases the
 sessions of zero expiry, counts a finite interval from that start, and
@@ -1091,8 +1092,10 @@ Keep both above `mqttiumd_startup_timeout` and `mqttiumd_stop_timeout`. A
 container runtime hears nothing of this and kills the broker a fixed time
 after its signal, 10 s for Docker and 30 s for Kubernetes: raise it
 (`--stop-timeout`, `terminationGracePeriodSeconds`) above the time a stop
-takes with your clients and your store. In `log` and `volatile` modes that
-time must cover one whole image of the store. The journal of a stop shows how
+takes with your clients and your store. In `volatile` mode that time must
+cover one whole image of the store, and in `log` mode two: the one under way
+at the signal is finished, and another follows if anything was committed
+since. The journal of a stop shows how
 long it took: from the `shutdown_step` before the image's record
 (`log_checkpoint_saved` or `volatile_snapshot_saved`, with `forced` true) to
 that record. A broker killed before its end is found in `durable` and `log`

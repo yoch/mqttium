@@ -47,7 +47,7 @@ impl Drop for Plant {
 
 /// The failure code of the stop's release of transports and timer.
 fn stop_code(runtime: &mut Runtime<'_>, bound: Duration) -> Result<(), &'static str> {
-    let mut stop = StopWait::for_test(&runtime.events, bound);
+    let mut stop = runtime.stop_wait(bound);
     crate::runtime::start::release_at_stop(runtime, &mut stop).map_err(|failure| failure.code)
 }
 

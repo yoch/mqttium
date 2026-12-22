@@ -819,7 +819,6 @@ pub fn run(config: Config) -> Result<(), Failure> {
         store_limits,
     )
     .map_err(|failure| refused(&events, failure))?;
-    stop.follow(&writer.ending);
     let result = run_inner_with(
         endpoints,
         config.hooks,
@@ -937,6 +936,7 @@ pub(super) fn finish_threaded(
     result: Result<(), Failure>,
 ) -> Result<(), Failure> {
     let mut stop = StopWait::for_test(events, stop_bound_for_test());
+    stop.follow(&StoreHandle::Threaded(writer));
     if matches!(&result, Err(failure) if failure.code == SHARD_DEADLINE) {
         stop.given_up();
     }
@@ -2512,6 +2512,7 @@ pub(super) fn run_inner_with(
     pid_file: Option<&mut crate::privileges::PidFile>,
 ) -> Result<(), Failure> {
     let _ = &hooks;
+    stop.follow(&writer);
     // The single-owner prototype serves plain TCP without delivery shards
     // (the command line refuses the rest; a library caller is refused here).
     if crate::net::single_owner()
@@ -2582,6 +2583,8 @@ pub(super) fn run_inner_with(
     // Each answer of the start is a step the service manager is told.
     let manager = stop.manager().clone();
     let advanced = || manager.extend(limits.settings.bounds.startup);
+    // Whether clients could be served (`StopWait::given_up`).
+    let mut serving = false;
     let result = (|| {
         let mut recovery = Recovery::default();
         loop {
@@ -3002,6 +3005,7 @@ pub(super) fn run_inner_with(
             }
             let _ = out.flush();
         }
+        serving = true;
         let served = (|| {
             if inline {
                 return serve_single_owner(&mut runtime, &acceptors, &cancel);
@@ -3067,7 +3071,8 @@ pub(super) fn run_inner_with(
     })();
     cancel.store(true, Ordering::Relaxed);
     // A typed startup/read failure remains authoritative and performs no
-    // further durable writes. A normal stop finishes safe zero-expiry ends.
+    // further durable writes. A normal stop commits the ends the next start
+    // could not find.
     let session_result = if result.is_ok() {
         let sessions = runtime.shutdown_sessions(stop);
         if sessions.is_ok() {
@@ -3077,6 +3082,10 @@ pub(super) fn run_inner_with(
         // its interval included, are written before the stop.
         sessions.and(runtime.flush_queue_dropped())
     } else {
+        // A run that served leaves its clients' ends uncommitted.
+        if serving {
+            stop.given_up();
+        }
         Ok(())
     };
     for (_, p) in std::mem::take(&mut runtime.peers) {
@@ -3277,7 +3286,7 @@ pub(super) fn runtime_on_boot<'a>(
         capacity_waiters: 0,
         retiring: Retiring::default(),
         accepted: ListenerLoad::default(),
-        stopping: None,
+        stopping: false,
         session_ids: boot.sessions.values().map(|s| s.id).collect(),
         session_revisions,
         sessions: boot.sessions.into(),

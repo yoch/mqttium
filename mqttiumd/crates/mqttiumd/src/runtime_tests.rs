@@ -106,6 +106,9 @@ struct TurnGate {
     parks: AtomicU64,
     /// The size of each group the writer committed with a consume.
     consume_groups: std::sync::Mutex<Vec<usize>>,
+    /// The medium takes no write (a durable store), once the run was told
+    /// to stop.
+    refuses: AtomicBool,
 }
 
 impl TurnGate {
@@ -188,6 +191,7 @@ fn writer_gated(
     gate: Arc<TurnGate>,
     mode: crate::writer::StorageMode,
 ) -> Result<Writer, Failure> {
+    let told_to_stop = Arc::clone(&cancel);
     let (writer, start) = Writer::stepped(
         path,
         events,
@@ -211,10 +215,16 @@ fn writer_gated(
                     seam.before_commit(members);
                 }));
             });
+            let mut refused = false;
             let result = match start.boot() {
                 None => Ok(()),
                 Some(mut writer_loop) => loop {
                     gate.before_turn();
+                    let refuses = gate.refuses.load(Ordering::Acquire);
+                    if std::mem::replace(&mut refused, refuses) != refuses {
+                        told_to_stop.store(true, Ordering::Relaxed);
+                        writer_loop.refuse_writes(refuses);
+                    }
                     let turn = writer_loop.turn();
                     writer_loop.announce_cancel();
                     match turn {
@@ -453,7 +463,7 @@ fn with_runtime_at(
         capacity_waiters: 0,
         retiring: Retiring::default(),
         accepted: ListenerLoad::default(),
-        stopping: None,
+        stopping: false,
         session_ids: boot.sessions.values().map(|s| s.id).collect(),
         session_revisions: SegmentedMap::default(),
         sessions: boot.sessions.into(),
@@ -6477,6 +6487,68 @@ fn two_shard_stop(hold: bool, panic_first: bool) -> (Result<(), Failure>, Vec<se
     (run, journal)
 }
 
+/// A run that fails while it serves has no clients' phase, and leaves their
+/// ends uncommitted: the stop is not a clean one, although the writer does
+/// all it was given. One that never served leaves nothing of the kind.
+#[test]
+fn a_run_that_fails_while_serving_leaves_no_stopped() {
+    for serves in [true, false] {
+        let directory = Directory::new();
+        let event_path = directory.0.join("events.jsonl");
+        let events = Events::open_at(&event_path, crate::events::Level::Audit).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut writer = Writer::spawn(
+            directory.0.join("store.sqlite"),
+            events.clone(),
+            Hooks::default(),
+            cancel.clone(),
+        )
+        .unwrap();
+        let mut stop = StopWait::for_test(&events, PATIENCE);
+        super::start::ACCEPTORS_LEFT.with(|left| left.set(usize::from(serves)));
+        let result = thread::scope(|scope| {
+            if serves {
+                scope.spawn(|| {
+                    let address = ready_address(&event_path);
+                    super::start::ACCEPTOR_UNWINDS.lock().unwrap().push(address);
+                    drop(TcpStream::connect(address));
+                });
+            }
+            super::start::run_inner_with(
+                super::start::Endpoint::single("127.0.0.1:0".parse().unwrap(), None),
+                Hooks::default(),
+                &events,
+                cancel.clone(),
+                StoreHandle::Threaded(&mut writer),
+                None,
+                None,
+                Limits::BOUNDED,
+                0,
+                &mut stop,
+                Vec::new(),
+                None,
+                super::reload::Reload::default(),
+                None,
+            )
+        });
+        super::start::ACCEPTORS_LEFT.with(|left| left.set(usize::MAX));
+        let run =
+            super::start::finish_threaded_within(&mut writer, &events, &cancel, result, &mut stop);
+        let failed = if serves {
+            "accept_failed"
+        } else {
+            "acceptor_spawn"
+        };
+        assert_eq!(run.map_err(|failure| failure.code), Err(failed));
+        assert!(stop.store_steps() > 0, "the stop does not see the writer");
+        let journal = journal_records(&directory.0);
+        let steps = shutdown_steps(&journal);
+        assert_eq!(steps.last().map(String::as_str), Some("writer_joined"));
+        let stopped = journal.iter().any(|row| row["kind"] == "stopped");
+        assert_eq!(stopped, !serves, "{failed}");
+    }
+}
+
 /// The clients' phase given up, then both shards joined and the writer
 /// through its four steps: the stop stays incomplete, with the code of the
 /// phase, and no `stopped` is journalled.
@@ -6769,7 +6841,13 @@ fn shutdown_steps(journal: &[serde_json::Value]) -> Vec<String> {
 #[test]
 fn a_stop_journals_each_of_its_steps_and_never_a_held_shard_as_joined() {
     let (run, journal) = two_shard_stop(false, false);
-    assert!(run.is_ok(), "both shards joined: {:?}", run.err());
+    // `writer_stop_consumed` without `writer_joined`: the store was closing.
+    assert!(
+        run.is_ok(),
+        "both shards joined: {:?} after {:?}",
+        run.err(),
+        shutdown_steps(&journal)
+    );
     assert_eq!(
         shutdown_steps(&journal),
         [
@@ -11943,7 +12021,7 @@ fn direct_runtime<'a>(
         capacity_waiters: 0,
         retiring: Retiring::default(),
         accepted: ListenerLoad::default(),
-        stopping: None,
+        stopping: false,
         session_ids: boot.sessions.values().map(|s| s.id).collect(),
         session_revisions: SegmentedMap::default(),
         sessions: boot.sessions.into(),

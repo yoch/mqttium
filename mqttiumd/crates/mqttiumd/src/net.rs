@@ -3782,8 +3782,6 @@ struct Terminal {
     observed_ns: Option<u64>,
 }
 
-/// The owner's handle on a connection's bounded lanes and transport lifecycle.
-/// In release builds this is a single 8-byte `Arc<ConnCore>`.
 /// Whether a transport is still in its TLS handshake, whoever holds the
 /// transport and after it is gone.
 pub(crate) struct HandshakeWatch(Weak<ConnCore>);
@@ -3798,6 +3796,8 @@ impl HandshakeWatch {
     }
 }
 
+/// The owner's handle on a connection's bounded lanes and transport lifecycle.
+/// In release builds this is a single 8-byte `Arc<ConnCore>`.
 pub struct Connection {
     core: Arc<ConnCore>,
     #[cfg(test)]

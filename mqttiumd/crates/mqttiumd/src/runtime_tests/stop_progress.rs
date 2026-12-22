@@ -160,13 +160,13 @@ fn a_stop_commits_no_end_the_next_start_finds_by_itself() {
 
 /// The same of the ends that wait when the stop begins, of clients gone
 /// before it: what is committed is the instant a finite expiry counts from,
-/// and the end of a finite expiry its client lowered to zero, which the
-/// store does not know of (here `lowered`).
+/// the end of a finite expiry its client lowered to zero, and the Will its
+/// client discarded, none of which the store knows of (here `lowered` and
+/// `discarded-`).
 ///
 /// What may wait for an end, and what becomes of it when the end goes:
-/// - a CONNECT of the same client, a take-over included: its session is
-///   among those a stop leaves nothing of, so the end stays and is
-///   committed (here `awaited`);
+/// - a CONNECT of the same client, a take-over included: the stop closes
+///   that one too before it can open anything (here `zero-awaited`);
 /// - an open or an expiry of the same session, parked behind the end in the
 ///   queue: only that CONNECT's, or one of a session with no end waiting;
 /// - the queue's counts and the bound on closes, and the stop's own count of
@@ -182,6 +182,9 @@ fn a_stop_leaves_the_next_start_the_ends_that_waited_before_it() {
     const DUE: usize = 20;
     let clock = Arc::new(FakeClock::new(sample(0)));
     with_runtime_clock(128, clock.clone(), |runtime, directory| {
+        // The ends that wait here are more than the close credit of a
+        // broker of sixteen connections.
+        runtime.limits.closing_inputs *= 4;
         detach_expiring_sessions(runtime, DUE);
         let mut clients: Vec<_> = (0..ENDED)
             .map(|n| {
@@ -189,15 +192,24 @@ fn a_stop_leaves_the_next_start_the_ends_that_waited_before_it() {
                 open(runtime, &client, SessionExpiry::OnDisconnect)
             })
             .collect();
-        clients.push(open(runtime, "awaited", SessionExpiry::OnDisconnect));
+        clients.push(open(runtime, "zero-awaited", SessionExpiry::OnDisconnect));
         clients.push(open(runtime, "finite", HELD));
         clients.push(open(runtime, "lowered", HELD));
         let lowered = *runtime.peers.keys().max().unwrap();
         let now = runtime.session_now().unwrap();
-        let disconnect = (Some(SessionExpiry::OnDisconnect), None, now);
-        runtime
-            .latch_close_facts(lowered, "client_disconnect", Some(disconnect))
-            .unwrap();
+        let disconnect = |runtime: &mut Runtime<'_>, generation, expiry, will| {
+            let facts = Some((expiry, will, now));
+            runtime
+                .latch_close_facts(generation, "client_disconnect", facts)
+                .unwrap();
+        };
+        disconnect(runtime, lowered, Some(SessionExpiry::OnDisconnect), None);
+        for expiry in [SessionExpiry::OnDisconnect, SessionExpiry::Never] {
+            let client = format!("discarded-{expiry:?}");
+            let (generation, stream) = open_with_will(runtime, &client, expiry);
+            disconnect(runtime, generation, None, Some(false));
+            clients.push(stream);
+        }
         let connected: Vec<_> = runtime.peers.keys().copied().collect();
         let (successor, stream) = peer(runtime);
         clients.push(stream);
@@ -205,13 +217,13 @@ fn a_stop_leaves_the_next_start_the_ends_that_waited_before_it() {
             runtime.close(generation, "test_lost").unwrap();
         }
         runtime
-            .connect(successor, connect_packet(b"awaited"))
+            .connect(successor, connect_packet(b"zero-awaited"))
             .unwrap();
         make_due(runtime, &clock, DUE);
         assert!(!runtime.session_requests.is_empty(), "a CONNECT waits");
         // The first ends are with the writer already: they stay committed.
         let waiting = runtime.lifecycle.closes_waiting();
-        assert!((4..=ENDED + 3).contains(&waiting), "{waiting} ends wait");
+        assert!((6..=ENDED + 5).contains(&waiting), "{waiting} ends wait");
         runtime.shutdown_within(PATIENCE).unwrap();
         assert!(runtime.lifecycle.is_empty());
         assert_eq!(runtime.lifecycle.closes_waiting(), 0);
@@ -224,9 +236,12 @@ fn a_stop_leaves_the_next_start_the_ends_that_waited_before_it() {
                 .filter(|held| held.client_id.starts_with(prefix))
                 .count()
         };
-        assert_eq!(held(b"zero-"), waiting - 3, "left to the next start");
-        let committed = [b"awaited".as_slice(), b"due-", b"lowered"].map(held);
-        assert_eq!(committed, [0, 0, 0], "ended by the stop");
+        // All but `finite`, `lowered` and the two of `discarded-`.
+        assert_eq!(held(b"zero-"), waiting - 4, "left to the next start");
+        let ended = [b"due-".as_slice(), b"lowered", b"discarded-OnDisconnect"];
+        assert_eq!(ended.map(held), [0, 0, 0], "ended by the stop");
+        assert_eq!(held(b"discarded-Never"), 1);
+        assert_eq!(store.wills.len(), 0, "a discarded Will is left");
         let finite = store
             .sessions
             .values()
@@ -333,6 +348,46 @@ fn two_stuck_shards_cost_one_bound() {
     );
 }
 
+/// How long the writer's phase waits for a writer that completes nothing.
+fn allowed_to_the_writer(stop: &mut StopWait) -> Duration {
+    stop.enter(StopPhase::Writer);
+    let started = Instant::now();
+    while stop.goes_on(0, 1) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    started.elapsed()
+}
+
+/// The answer of a store that refuses an end is an answer: the phase is given
+/// up, since nothing of it is done, but the store is not a stuck one, and the
+/// writer's phase has its whole bound.
+#[test]
+fn a_store_that_refuses_every_end_is_not_a_stuck_one() {
+    const BOUND: Duration = Duration::from_millis(2_500);
+    let gate = Arc::new(TurnGate::default());
+    with_runtime_layout(
+        128,
+        TestWriter::DurableGated(Arc::clone(&gate)),
+        Hooks::default(),
+        |runtime, _| {
+            let _clients = [0, 1].map(|n| open(runtime, &format!("refused-{n}"), HELD));
+            gate.refuses.store(true, Ordering::Release);
+            let mut stop = runtime.stop_wait(BOUND);
+            let stopped = runtime.shutdown_sessions(&mut stop);
+            assert_eq!(code(stopped), Err("shutdown_incomplete"));
+            let answers = stop.store_steps();
+            gate.close();
+            let took = allowed_to_the_writer(&mut stop);
+            gate.refuses.store(false, Ordering::Release);
+            gate.free();
+            assert!(
+                took >= BOUND,
+                "taken for a stuck one after {answers} answers: {took:?}"
+            );
+        },
+    );
+}
+
 /// A clients' phase given up while it waits for the store, even for the
 /// one answer that is no command of a client: the store is stuck, and the
 /// next phases do not wait another bound for it.
@@ -347,15 +402,10 @@ fn a_store_that_does_not_answer_a_clock_checkpoint_costs_one_bound() {
         |runtime, _| {
             gate.close();
             runtime.clock_checkpoint = Some((sample(0), Instant::now()));
-            let mut stop = StopWait::for_test(&runtime.events, BOUND);
+            let mut stop = runtime.stop_wait(BOUND);
             let stopped = runtime.shutdown_sessions(&mut stop);
             assert_eq!(code(stopped), Err("shutdown_incomplete"));
-            stop.enter(StopPhase::Writer);
-            let started = Instant::now();
-            while stop.goes_on(0, 1) {
-                thread::sleep(Duration::from_millis(5));
-            }
-            let took = started.elapsed();
+            let took = allowed_to_the_writer(&mut stop);
             runtime.clock_checkpoint = None;
             gate.free();
             assert!(took < BOUND, "another bound: {took:?}");
@@ -375,7 +425,7 @@ fn a_clients_phase_that_fails_leaves_no_clean_stop() {
             let _client = open(runtime, "held", HELD);
             let shards = runtime.shards.as_mut().unwrap();
             shards.send_for_test(0, ShardTest::Panic);
-            let mut stop = StopWait::for_test(&runtime.events, PATIENCE);
+            let mut stop = runtime.stop_wait(PATIENCE);
             let stopped = runtime.shutdown_sessions(&mut stop);
             assert_eq!(code(stopped), Err("delivery_shard_panicked"));
             assert!(!stop.is_clean());
@@ -561,7 +611,7 @@ fn a_stop_waits_for_transports_that_end_one_by_one() {
                 transport.close();
             }
         });
-        let mut stop = StopWait::for_test(&runtime.events, BOUND);
+        let mut stop = runtime.stop_wait(BOUND);
         let started = Instant::now();
         let released = crate::runtime::start::release_at_stop(runtime, &mut stop);
         let took = started.elapsed();

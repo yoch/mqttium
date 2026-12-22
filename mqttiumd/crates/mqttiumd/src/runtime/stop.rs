@@ -17,6 +17,7 @@
 use crate::events::Events;
 use crate::service_manager::ServiceManager;
 use crate::wake::StopWaiter;
+use crate::writer::StoreHandle;
 use mqttiumd_store_api::progress::Progress;
 use serde_json::json;
 use std::time::{Duration, Instant};
@@ -128,9 +129,18 @@ impl StopWait {
         self.asked.install(wake);
     }
 
-    /// The steps of the run's writer are `store`'s.
-    pub(super) fn follow(&mut self, store: &Progress) {
-        self.store = store.clone();
+    /// The steps of the run's store are those of `writer`. The store of the
+    /// coordinator's own thread has none: it cannot be silent.
+    pub(super) fn follow(&mut self, writer: &StoreHandle<'_>) {
+        if let StoreHandle::Threaded(writer) = writer {
+            self.store = writer.ending.clone();
+        }
+    }
+
+    /// The steps of the store counted so far.
+    #[cfg(test)]
+    pub(crate) fn store_steps(&self) -> u64 {
+        self.store.steps()
     }
 
     pub(super) fn manager(&self) -> &ServiceManager {
@@ -356,7 +366,7 @@ mod tests {
     fn a_stuck_store_costs_one_bound() {
         let mut stop = stopping("stuck");
         let store = Progress::default();
-        stop.wait.follow(&store);
+        stop.wait.store = store.clone();
         store.completed();
         stop.enter(StopPhase::Clients);
         assert!(!stop.goes_on_after(BOUND, 0));
@@ -383,7 +393,7 @@ mod tests {
     fn a_store_that_answers_is_not_stuck() {
         let mut stop = stopping("answers");
         let store = Progress::default();
-        stop.wait.follow(&store);
+        stop.wait.store = store.clone();
         stop.enter(StopPhase::Clients);
         assert!(stop.goes_on_after(BOUND - INSTANT, 0));
         store.completed();
