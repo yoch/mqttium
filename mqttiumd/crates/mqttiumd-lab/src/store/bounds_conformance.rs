@@ -150,7 +150,9 @@ impl<S: DurableStore> Pair<S> {
         let sequence = self.next();
         let packet = u16::try_from(sequence).expect("a short history");
         let epoch = self.tested.epoch;
-        match rng.below(100) {
+        // Sessions are created more often when they are what is to run out.
+        let creates = saturated == Saturated::Sessions && rng.below(3) == 0;
+        match if creates { 0 } else { rng.below(100) } {
             // A session nobody attached, routed or not.
             0..12 => {
                 let client_id = format!("client-{sequence}").into_bytes();
