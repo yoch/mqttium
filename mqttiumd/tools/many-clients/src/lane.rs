@@ -490,24 +490,29 @@ impl Lane {
                 }
                 self.events.push(Event::Message { client, stamp, at });
             }
-            Packet::Answer { first, pid, code } => match first & 0xf0 {
-                mqtt::PUBREC if code < 0x80 => mqtt::answer(out, mqtt::PUBREL, pid),
-                0x60 => mqtt::answer(out, mqtt::PUBCOMP, pid),
-                _ => {
-                    let kind = match first {
-                        mqtt::PUBACK => "puback",
-                        mqtt::PUBREC => "pubrec",
-                        _ => "pubcomp",
-                    };
-                    self.reason(kind, code.into());
-                    self.events.push(Event::Answer {
-                        client,
-                        pid,
-                        code,
-                        at,
-                    });
+            Packet::Answer { first, pid, code } => {
+                if code == mqtt::NO_SUBSCRIBERS {
+                    self.count(Count::Unmatched);
                 }
-            },
+                match first & 0xf0 {
+                    mqtt::PUBREC if code < 0x80 => mqtt::answer(out, mqtt::PUBREL, pid),
+                    0x60 => mqtt::answer(out, mqtt::PUBCOMP, pid),
+                    _ => {
+                        let kind = match first {
+                            mqtt::PUBACK => "puback",
+                            mqtt::PUBREC => "pubrec",
+                            _ => "pubcomp",
+                        };
+                        self.reason(kind, code.into());
+                        self.events.push(Event::Answer {
+                            client,
+                            pid,
+                            code,
+                            at,
+                        });
+                    }
+                }
+            }
             Packet::Pingresp => {
                 let sent = std::mem::take(&mut self.clients[client as usize].pinged);
                 if sent > 0 {

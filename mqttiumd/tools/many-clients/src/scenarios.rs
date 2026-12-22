@@ -355,6 +355,10 @@ pub fn fill(mut stage: Stage, mut args: Args) -> Played {
         outcome.fault(refused, "messages refused");
         outcome.fault(messages - sent, "messages not sent");
     }
+    if layout.recipients > 0 {
+        let unmatched = sum(&outcome.lanes, Count::Unmatched);
+        outcome.fault(unmatched, "messages nobody subscribes to");
+    }
     let unanswered = sent - acknowledged - refused;
     outcome.fault(unanswered, "messages without an answer");
     let fields = &mut outcome.fields;

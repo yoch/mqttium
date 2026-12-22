@@ -40,6 +40,7 @@ counts! {
     PingsUnanswered "pings_unanswered" "PINGREQ without an answer when the next was due.",
     Sent "sent" "Messages sent.",
     Acknowledged "acknowledged" "Messages whose PUBACK or PUBCOMP says success.",
+    Unmatched "unmatched" "Messages the broker says nobody subscribes to.",
     RefusedMessages "refused_messages" "Messages whose PUBACK or PUBREC says failure.",
     Received "received" "PUBLISH received, whatever they carry.",
     Delivered "delivered" "Messages of the run received for the first time.",

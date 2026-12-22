@@ -127,6 +127,8 @@ pub const PUBREL: u8 = 0x62;
 pub const PUBCOMP: u8 = 0x70;
 pub const PINGREQ: [u8; 2] = [0xc0, 0];
 pub const DISCONNECT: [u8; 2] = [0xe0, 0];
+/// The reason of a PUBACK or a PUBREC: no matching subscribers.
+pub const NO_SUBSCRIBERS: u8 = 0x10;
 
 pub fn answer(out: &mut Vec<u8>, first: u8, pid: u16) {
     out.extend_from_slice(&[first, 2]);
