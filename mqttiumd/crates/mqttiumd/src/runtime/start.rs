@@ -1316,29 +1316,82 @@ impl Recovery {
     }
 }
 
-/// The collection of the receipts of every epoch before the run's.
-pub(super) fn closed_collection(
-    epoch: mqttiumd_contract::ids::RunEpoch,
-) -> Result<ClosedReceiptCollection, Failure> {
-    Ok(ClosedReceiptCollection {
-        through: mqttiumd_contract::ids::RunEpoch::new(
-            epoch
-                .get()
-                .checked_sub(1)
-                .ok_or_else(|| Failure::plain("epoch_underflow"))?,
-        ),
-        limit: 128,
-    })
+/// The start-up collection of the receipts of every epoch before the run's,
+/// asked again as long as the store holds more. Its number of passes is not
+/// bounded here: each removes some of the receipts and origins the store
+/// holds, or is the last one. One whose outcome is unknown removed nothing
+/// that is known, and does not move the deadline.
+pub(super) struct ClosedCollector {
+    collection: ClosedReceiptCollection,
+    bound: Duration,
+    deadline: Instant,
+}
+
+/// What an answer to the start-up collection leaves to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CollectionStep {
+    Complete,
+    /// Ask again: some were removed, more are left.
+    More,
+    /// Ask again after a pause: the outcome is unknown.
+    Undecided,
+}
+
+impl ClosedCollector {
+    /// The pause before a pass whose outcome is unknown is asked again.
+    pub(super) const PAUSE: Duration = Duration::from_millis(2);
+
+    pub(super) fn new(
+        epoch: mqttiumd_contract::ids::RunEpoch,
+        bound: Duration,
+        now: Instant,
+    ) -> Result<Self, Failure> {
+        Ok(Self {
+            collection: ClosedReceiptCollection {
+                through: mqttiumd_contract::ids::RunEpoch::new(
+                    epoch
+                        .get()
+                        .checked_sub(1)
+                        .ok_or_else(|| Failure::plain("epoch_underflow"))?,
+                ),
+                limit: 128,
+            },
+            bound,
+            deadline: now + bound,
+        })
+    }
+
+    /// The next pass to ask for, and when its answer is given up.
+    pub(super) fn ask(&self, now: Instant) -> Result<(ClosedReceiptCollection, Instant), Failure> {
+        if now >= self.deadline {
+            return Err(Failure::plain("startup_collection_deadline"));
+        }
+        Ok((self.collection, self.deadline))
+    }
+
+    /// The writer's answer to the pass asked for, journalled.
+    pub(super) fn answered(
+        &mut self,
+        events: &Events,
+        reply: ControlResponse,
+        now: Instant,
+    ) -> Result<CollectionStep, Failure> {
+        let step = closed_collection_reply(events, self.collection, reply)?;
+        if step == CollectionStep::More {
+            self.deadline = now + self.bound;
+        }
+        Ok(step)
+    }
 }
 
 /// The writer's answer to one step of the start-up collection of closed
-/// receipts, journalled: `Some(true)` when it is complete, `Some(false)`
-/// when more is left, `None` when undecided (asked again after a pause).
-pub(super) fn closed_collection_reply(
+/// receipts, journalled. One that removed nothing and leaves more would be
+/// asked again for ever: it is refused.
+fn closed_collection_reply(
     events: &Events,
     collection: ClosedReceiptCollection,
     reply: ControlResponse,
-) -> Result<Option<bool>, Failure> {
+) -> Result<CollectionStep, Failure> {
     let ControlResponse::Closed {
         collection: found,
         result,
@@ -1371,9 +1424,15 @@ pub(super) fn closed_collection_reply(
                     }),
                 )
                 .map_err(event_failure)?;
-            Ok(Some(!more))
+            if !more {
+                Ok(CollectionStep::Complete)
+            } else if removed > 0 || removed_origins > 0 {
+                Ok(CollectionStep::More)
+            } else {
+                Err(Failure::plain("startup_collection_stalled"))
+            }
         }
-        ClosedReceiptReply::PendingOrUnknown => Ok(None),
+        ClosedReceiptReply::PendingOrUnknown => Ok(CollectionStep::Undecided),
         ClosedReceiptReply::Refused(_) => Err(Failure::plain("startup_collection_refused")),
     }
 }
@@ -2234,14 +2293,14 @@ pub(super) fn run_inner_with(
                 .map_err(|_| Failure::plain("queued_counts_unknown_session"))?;
         }
         if collect_closed {
-            let collection = closed_collection(epoch)?;
-            let deadline = Instant::now() + runtime.limits.settings.bounds.startup;
-            let mut completed = false;
-            for _ in 0..128 {
+            let mut collector = ClosedCollector::new(
+                epoch,
+                runtime.limits.settings.bounds.startup,
+                Instant::now(),
+            )?;
+            loop {
                 check_startup_cancel(&cancel)?;
-                if Instant::now() >= deadline {
-                    return Err(Failure::plain("startup_collection_deadline"));
-                }
+                let (collection, deadline) = collector.ask(Instant::now())?;
                 let reply = match runtime.writer.exec_closed_collection(collection)? {
                     Some(reply) => reply,
                     None => {
@@ -2256,17 +2315,11 @@ pub(super) fn run_inner_with(
                         )?
                     }
                 };
-                match closed_collection_reply(events, collection, reply)? {
-                    Some(true) => {
-                        completed = true;
-                        break;
-                    }
-                    Some(false) => {}
-                    None => thread::sleep(Duration::from_millis(2)),
+                match collector.answered(events, reply, Instant::now())? {
+                    CollectionStep::Complete => break,
+                    CollectionStep::More => {}
+                    CollectionStep::Undecided => thread::sleep(ClosedCollector::PAUSE),
                 }
-            }
-            if !completed {
-                return Err(Failure::plain("startup_collection_budget"));
             }
         }
         // Empty-prefix registration is itself an exact owner transition. No
