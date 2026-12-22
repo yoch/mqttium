@@ -271,7 +271,7 @@ python ../tools/formal/run_tlc.py --models-dir models/lifecycle-batch
 | `SubscribeEnd` | its route change committed | see the sidecar's `replays` |
 | `Done` | quiescence | see the sidecar's `replays` |
 | `Pass` | none since the lifecycle choice (see "What the model covers since the lifecycle choice"); the runtime's selection is `Runtime::lifecycle_plan` over `LifecycleQueue::decide`, its set taken first by `Runtime::pop_selected_input` | see the sidecar's `replays` |
-| `PublicationArrives` | a PUBLISH tried with the lifecycle live: held, deferred (`Runtime::retain_deferred`) | see the sidecar's `replays` |
+| `PublicationArrives` | a PUBLISH tried with the lifecycle live: held, deferred (`Runtime::defer`) | see the sidecar's `replays` |
 | `WillOwed` | an end stores a pending Will: `Owner::will_discovery_owed` | see the sidecar's `replays` |
 | `ReconnectArrives` | a CONNECT whose Will check answers pending waits in the runtime's `will_connects` (`Runtime::will_connect_waits`) | see the sidecar's `replays` |
 | `WillPoll` | `Runtime::discover_work_at` queues the read when `Owner::will_discovery_startable` | see the sidecar's `replays` |

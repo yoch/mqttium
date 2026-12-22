@@ -616,7 +616,7 @@ Pass ==
 
 \* The held PUBLISH is tried when it arrives and again after each store
 \* answer the owner applies (the deferred packets are retried first after a
-\* result, Runtime::retain_deferred): it is admitted only with no lifecycle
+\* result, Runtime::retry_deferred): it is admitted only with no lifecycle
 \* flight live and no subscription change pending.
 TryPublication(fl) ==
     pub_state' = IF fl = {} /\ ~sub_pending THEN "served" ELSE "waiting"
