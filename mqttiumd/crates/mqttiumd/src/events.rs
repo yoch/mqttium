@@ -1515,8 +1515,8 @@ fn event_bytes(
     }
 }
 
-/// Brings a record formatted over its budget within it. One over it
-/// without any text keeps its own members alone.
+/// Brings a record formatted over its budget within it. One still over it
+/// once its texts are cut keeps its own members alone.
 #[cold]
 fn fit(bytes: &mut Vec<u8>, seq: u64, time: Option<u64>, kind: &str, pid: u32, budget: usize) {
     if let Some(line) = shorten::shortened(bytes, budget) {
@@ -1655,71 +1655,50 @@ mod tests {
         bytes
     }
 
-    /// Texts that do not fit are cut and named, whatever they hold and
-    /// wherever they are: the line stays within its budget and loses no
-    /// more than it must, a character is kept whole or not at all, and the
-    /// texts that fit keep every byte.
+    /// In a record over its budget each text is cut to its first 256
+    /// characters and named, whatever it holds and however long it was; the
+    /// other members, and the texts within that length, keep every byte.
     #[test]
     fn a_text_that_does_not_fit_is_cut_and_the_record_names_it() {
-        let shortened = |fields: &Value| -> (Value, usize) {
+        let shortened = |fields: &Value| -> Value {
             let line = line_of(fields);
             assert!(line.len() <= MAX_RECORD, "{} bytes", line.len());
             assert_eq!(line.last(), Some(&b'\n'));
-            (serde_json::from_slice(&line).unwrap(), line.len())
+            serde_json::from_slice(&line).unwrap()
         };
-        for (text, character, width) in [
-            ("x", 'x', 1),
-            ("\"", '"', 2),
-            ("\u{1}", '\u{1}', 6),
-            ("\u{1D11E}", '\u{1D11E}', 4),
-        ] {
-            for length in [2_100, 65_535, 300_000] {
-                let whole = text.repeat(length);
-                let (record, bytes) = shortened(&json!({
-                    "client_id": whole, "details": {"dropped": 3}, "session": "12",
+        for text in ["x", "\"", "\u{1}", "\u{1D11E}"] {
+            for length in [2_100, 65_535] {
+                let record = shortened(&json!({
+                    "client_id": text.repeat(length), "details": {"dropped": 3}, "session": "12",
                 }));
-                assert!(bytes + width > MAX_RECORD, "{bytes} bytes of {text:?}");
                 assert_eq!(record["seq"], "7");
                 assert_eq!(record["session"], "12");
+                assert_eq!(record["client_id"], text.repeat(256));
                 assert_eq!(
                     record["details"],
                     json!({"dropped": 3, "shortened": "client_id"})
                 );
-                let kept = record["client_id"].as_str().unwrap();
-                assert!(!kept.is_empty() && kept.chars().all(|c| c == character));
             }
         }
-        // Several texts share the room; one that fits its share is whole.
-        let (record, _) = shortened(&json!({"details": {
-            "errors": 2, "first": "\u{1}".repeat(900), "path": "p".repeat(2_000), "short": "whole",
+        let record = shortened(&json!({"details": {
+            "errors": 2, "first": "\"".repeat(900), "path": "p".repeat(2_000), "short": "whole",
         }}));
-        let details = &record["details"];
-        assert_eq!(details["shortened"], "first,path");
-        assert_eq!(details["short"], "whole");
-        assert!(details["first"].as_str().unwrap().len() > 100);
-        assert!(details["path"].as_str().unwrap().len() > 600);
-        // Texts of a list; a record without `details`; a text its own bound
-        // cut before.
-        let list: Vec<String> = (0..40).map(|n| format!("{n}{}", "y".repeat(100))).collect();
-        let (record, _) = shortened(&json!({"details": {"directives": list}}));
-        assert_eq!(record["details"]["shortened"], "directives");
         assert_eq!(
-            record["details"]["directives"].as_array().unwrap().len(),
-            40
+            record["details"],
+            json!({
+                "errors": 2, "first": "\"".repeat(256), "path": "p".repeat(256), "short": "whole",
+                "shortened": "first,path",
+            })
         );
-        let (record, _) = shortened(&json!({"client_id": "z".repeat(3_000)}));
+        let record = shortened(&json!({"client_id": "z".repeat(3_000)}));
         assert_eq!(record["details"], json!({"shortened": "client_id"}));
-        let mut details = json!({"path": "p".repeat(3_000)});
-        insert_text(&mut details, "topic", "abc", 2);
-        let (record, _) = shortened(&json!({"details": details}));
-        assert_eq!(record["details"]["shortened"], "path,topic");
-        // Nothing to cut: the record's own members alone.
-        let numbers: Vec<u64> = (0..2_000).collect();
-        let (record, _) = shortened(&json!({"details": {"numbers": numbers}}));
+        // Still over its budget: the record's own members alone.
+        let texts = "\u{1}".repeat(1_000);
+        let record = shortened(&json!({"details": {"first": texts, "path": texts}}));
         assert_eq!(record["details"], json!({"shortened": "*"}));
         assert_eq!(record["kind"], "starting");
-        // A record that fits says nothing.
-        let (record, _) = shortened(&json!({"details": {"path": "p".repeat(1_000)}}));
+        // A record that fits says nothing and keeps a longer text.
+        let record = shortened(&json!({"details": {"path": "p".repeat(1_000)}}));
         assert_eq!(record["details"], json!({"path": "p".repeat(1_000)}));
     }
 
@@ -2432,8 +2411,8 @@ mod tests {
         let exact = MAX_RECORD - untimed;
         assert_eq!(line(exact, None), (true, MAX_RECORD));
         assert_eq!(line(exact, Some(KNOWN)), (true, MAX_TIMED_RECORD));
-        assert_eq!(line(exact + 1, None), (false, MAX_RECORD));
-        assert_eq!(line(exact + 1, Some(KNOWN)), (false, MAX_TIMED_RECORD));
+        assert!(!line(exact + 1, None).0);
+        assert!(!line(exact + 1, Some(KNOWN)).0);
     }
 
     /// At the stop, every drop not announced is announced, even within

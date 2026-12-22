@@ -472,47 +472,50 @@ fn read(path: &Path) -> Vec<u8> {
 }
 
 /// Every migrated record, through the line writer and through the former
-/// `Value` construction, is the former bytes; a record over the budget is
-/// refused both ways and takes no sequence number.
+/// `Value` construction, is the former bytes; a record over the budget,
+/// which the former formatting refused, is written the same both ways,
+/// within the budget, its code cut and named.
 #[test]
 fn lifecycle_records_are_the_bytes_of_their_former_construction() {
     let directory = Directory::new();
     let (lines, lines_path) = directory.journal("lines.jsonl", Level::Audit);
     let (values, values_path) = directory.journal("values.jsonl", Level::Audit);
     let mut expected = Vec::new();
-    let mut seq = 0;
     let mut kinds = std::collections::BTreeSet::new();
-    let mut refused = 0;
-    for record in records() {
+    for (seq, record) in (1..).zip(records()) {
         let old = record.old();
-        let reference = reference_line(seq + 1, record.kind(), &old);
-        let by_line = record.write(&lines);
-        let by_value = values.emit(record.kind(), old);
-        assert_eq!(by_line.is_ok(), reference.is_some(), "{}", record.kind());
-        assert_eq!(by_value.is_ok(), reference.is_some(), "{}", record.kind());
-        match reference {
-            Some(bytes) => {
-                expected.extend_from_slice(&bytes);
-                seq += 1;
-                kinds.insert(record.kind());
-            }
-            None => refused += 1,
+        let reference = reference_line(seq, record.kind(), &old);
+        if reference.is_some() {
+            kinds.insert(record.kind());
         }
+        record.write(&lines).unwrap();
+        values.emit(record.kind(), old.clone()).unwrap();
+        expected.push((seq, old, reference));
     }
     assert_eq!(kinds.len(), 7, "every migrated kind written");
-    assert!(refused > 0, "the budget was crossed");
     let lines_bytes = read(&lines_path);
-    assert_eq!(
-        lines_bytes.len(),
-        expected.len(),
-        "the lines differ in length"
-    );
-    let first_difference = lines_bytes.iter().zip(&expected).position(|(a, b)| a != b);
-    assert_eq!(first_difference, None, "the line writer's bytes differ");
     assert!(
-        read(&values_path) == expected,
+        read(&values_path) == lines_bytes,
         "the Value path's bytes differ"
     );
+    let written: Vec<&[u8]> = lines_bytes.split_inclusive(|byte| *byte == b'\n').collect();
+    assert_eq!(written.len(), expected.len(), "a record is missing");
+    let mut shortened = 0;
+    for (line, (seq, old, reference)) in written.into_iter().zip(expected) {
+        if let Some(bytes) = reference {
+            assert!(line == bytes, "record {seq} differs from its former bytes");
+            continue;
+        }
+        shortened += 1;
+        assert!(line.len() <= MAX_RECORD, "record {seq}: {}", line.len());
+        let record: Value = serde_json::from_slice(line).unwrap();
+        assert_eq!(record["seq"], seq.to_string());
+        assert_eq!(record["details"]["shortened"], "code");
+        let code = old["details"]["code"].as_str().unwrap();
+        let start: String = code.chars().take(256).collect();
+        assert_eq!(record["details"]["code"], start);
+    }
+    assert!(shortened > 0, "the budget was crossed");
 }
 
 /// Free-form records keep the former bytes: the record's own members are

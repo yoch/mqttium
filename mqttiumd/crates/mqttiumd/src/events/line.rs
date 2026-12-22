@@ -15,7 +15,7 @@ const FORMAT: &str = "mqttiumd.product-event";
 const SCHEMA_VERSION: u32 = 1;
 /// The record's own members, sorted; `time`, the last, only in a record
 /// that carries the wall clock.
-pub(super) const HEADER: [&str; 6] = ["format", "kind", "pid", "schema_version", "seq", "time"];
+const HEADER: [&str; 6] = ["format", "kind", "pid", "schema_version", "seq", "time"];
 /// Nesting checked for key order; deeper objects are not checked.
 #[cfg(debug_assertions)]
 const CHECKED_DEPTH: usize = 8;
@@ -253,15 +253,6 @@ pub(crate) fn escape(out: &mut Vec<u8>, value: &str) {
     }
     out.extend_from_slice(&bytes[start..]);
     out.push(b'"');
-}
-
-/// The bytes [`escape`] writes for `character`.
-pub(super) const fn escaped_width(character: char) -> usize {
-    match character {
-        '"' | '\\' | '\u{8}' | '\u{c}' | '\n' | '\r' | '\t' => 2,
-        '\0'..='\u{1f}' => 6,
-        _ => character.len_utf8(),
-    }
 }
 
 #[cfg(test)]

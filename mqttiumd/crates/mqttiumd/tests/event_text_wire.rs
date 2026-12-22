@@ -3,7 +3,7 @@
 //! written shortened and says so (`details.shortened`), and the run goes
 //! on.
 //!
-//! - a ClientID of quotes, each two bytes in a record;
+//! - the longest ClientID, of quotes, each two bytes in a record;
 //! - at start-up, a warning, a Mosquitto database and a store file under a
 //!   path of control characters, each six bytes in a record;
 //! - at a reload, a password file that does not exist under a long name,
@@ -173,7 +173,7 @@ fn connect(addr: SocketAddr, id: &[u8], clean: bool) -> TcpStream {
 fn a_long_client_id_in_a_queue_record_does_not_end_the_run() {
     let dir = temp_dir("client");
     let mut broker = Broker::start(&dir, "persistence false\nmax_queued_messages 1\n");
-    let id = "\"".repeat(950);
+    let id = "\"".repeat(1_024);
     let mut subscriber = connect(broker.addr, id.as_bytes(), false);
     let mut body = vec![0, 1];
     field(b"t", &mut body);
@@ -196,8 +196,7 @@ fn a_long_client_id_in_a_queue_record_does_not_end_the_run() {
     }
     let record = broker.record("session_queue_dropped", 1);
     assert_eq!(record["details"]["shortened"], "client_id", "{record}");
-    let kept = record["client_id"].as_str().unwrap();
-    assert!(id.starts_with(kept) && kept.len() > 900, "{record}");
+    assert_eq!(record["client_id"], id[..256], "{record}");
     assert!(record["session"].as_str().unwrap().parse::<u64>().is_ok());
     assert_eq!(publish(4), (0x40, vec![0, 4]), "still serving");
     broker.stop();
@@ -223,7 +222,8 @@ fn long_paths_in_the_startup_records_do_not_refuse_the_start() {
         let record = broker.record(kind, 1);
         assert_eq!(record["details"]["shortened"], member, "{record}");
         let kept = record["details"][member].as_str().unwrap();
-        assert!(whole.contains(kept) && kept.len() > 200, "{record}");
+        assert!(whole.starts_with(kept), "{record}");
+        assert_eq!(kept.chars().count(), 256, "{record}");
     };
     let long = long.display().to_string();
     let mut broker = Broker::start(&dir, &body);

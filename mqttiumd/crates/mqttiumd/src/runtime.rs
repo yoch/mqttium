@@ -12903,7 +12903,7 @@ impl Runtime<'_> {
                             "domain": hex_domain(observed.domain),
                             "tick": observed.tick.to_string(),
                         });
-                        crate::events::insert_text(&mut details, "topic", topic, TOPIC_CHARACTERS);
+                        crate::events::insert_text(&mut details, "topic", topic);
                         json!({
                             "connection": generation.get().to_string(),
                             "details": details,
@@ -15399,9 +15399,6 @@ fn expiry_json(expiry: SessionExpiry) -> serde_json::Value {
         SessionExpiry::After(seconds) => json!({"After":seconds}),
     }
 }
-/// The characters of a topic a record carries: the length the event schema
-/// gives a text of `details`.
-const TOPIC_CHARACTERS: usize = 256;
 fn recipe_details(recipe: &Recipe) -> serde_json::Value {
     let recipe = recipe.inner_publication();
     if let Recipe::ExpiringPublication(value) = recipe {
@@ -15420,7 +15417,7 @@ fn recipe_details(recipe: &Recipe) -> serde_json::Value {
             "message_expiry_interval": value.expiry.interval,
         });
         let topic = String::from_utf8_lossy(topic.as_slice());
-        crate::events::insert_text(&mut details, "topic", &topic, TOPIC_CHARACTERS);
+        crate::events::insert_text(&mut details, "topic", &topic);
         return details;
     }
     match recipe {
