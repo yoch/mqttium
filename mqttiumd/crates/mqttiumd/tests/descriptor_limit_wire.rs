@@ -110,16 +110,15 @@ impl Broker {
         PathBuf::from(format!("/proc/{}/{name}", self.child.id()))
     }
 
-    /// The highest descriptor number open in the process.
-    fn highest_descriptor(&self) -> u64 {
-        std::fs::read_dir(self.proc("fd"))
+    /// The lowest number no open descriptor has. Higher ones may be open:
+    /// a process may inherit any number.
+    fn lowest_free_descriptor(&self) -> u64 {
+        let open: Vec<u64> = std::fs::read_dir(self.proc("fd"))
             .unwrap()
-            .map(|entry| {
-                let name = entry.unwrap().file_name();
-                name.to_str().unwrap().parse().unwrap()
-            })
-            .max()
-            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .map(|number| number.parse().unwrap())
+            .collect();
+        (0..).find(|number| !open.contains(number)).unwrap()
     }
 
     /// The soft limit of open files in force on the process.
@@ -323,24 +322,24 @@ fn a_low_hard_limit_bounds_the_connections_and_keeps_the_files_open() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// The limit lowered on the running process to the descriptors in use, the
-/// one its acceptor holds for the next connection included.
+/// The limit lowered on the running process to the number its acceptor holds
+/// for the next connection: no lower one is free.
 #[test]
 fn an_accept_without_a_descriptor_waits_for_one() {
     let dir = temp_dir("accept");
     let broker = Broker::start(&dir, ":", "persistence false\n");
-    let leaving = connect(broker.addr, "leaving");
+    let _first = connect(broker.addr, "first");
     // The acceptor waits with the lowest number free reserved.
     std::thread::sleep(Duration::from_millis(100));
-    let limit = broker.highest_descriptor() + 2;
+    let limit = broker.lowest_free_descriptor() + 1;
     let pid = broker.child.id().to_string();
     let set = Command::new("prlimit")
         .args(["--pid", &pid, &format!("--nofile={limit}:")])
         .status()
         .expect("prlimit (util-linux)");
     assert!(set.success());
-    // One client takes the last number; a number left free below it takes
-    // another client each.
+    // One client takes the last number; one the broker closed meanwhile
+    // takes another client.
     let mut served = Vec::new();
     let stalled = loop {
         assert!(served.len() < 8, "no accept_stalled at the limit {limit}");
@@ -362,7 +361,7 @@ fn an_accept_without_a_descriptor_waits_for_one() {
     assert!(used < 75, "{used} ticks of 150 while nothing happened");
     served.iter_mut().for_each(ping);
     assert_eq!(broker.records("accept_stalled").len(), 1);
-    drop(leaving);
+    drop(served.pop());
     assert_eq!(accepted(&mut waiting, PATIENCE), Some(true));
     ping(&mut waiting);
     broker.stop();
