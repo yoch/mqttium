@@ -1474,3 +1474,57 @@ fn a_parked_ordinary_answer_does_not_postpone_a_dirty_snapshot() {
     drop(writer_loop);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Once the run is told to stop, the writer starts no periodic image and
+/// waits for none, however late one is: the last one, at its end, holds
+/// everything.
+#[test]
+fn a_writer_told_to_stop_starts_no_periodic_image() {
+    let dir = directory("no-image");
+    let path = dir.join("store.sqlite");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let interval = Duration::from_millis(1);
+    let (writer, start) = Writer::stepped(
+        path.clone(),
+        Events::open(&dir.join("events.jsonl")).unwrap(),
+        Hooks::default(),
+        Arc::clone(&cancel),
+        Arc::new(SystemClock::new().unwrap()),
+        None,
+        false,
+        StorageMode::Volatile {
+            snapshot_interval: Some(interval),
+        },
+        0,
+    )
+    .unwrap();
+    let mut writer_loop = start.boot().expect("the store opens");
+    writer.boot.try_recv().unwrap().unwrap();
+    let mut create = |client: &[u8]| {
+        writer_loop
+            .admin_for_test(AdminCommand::CreateSession {
+                client_id: client.to_vec(),
+            })
+            .unwrap();
+        std::thread::sleep(2 * interval);
+        writer_loop.turn()
+    };
+    create(b"served");
+    let sessions = || {
+        let state = mqttiumd_store_sqlite::SqliteStore::inspect(&path).unwrap();
+        state.sessions.len()
+    };
+    assert_eq!(sessions(), 1, "an image is owed at each interval");
+    cancel.store(true, Ordering::Relaxed);
+    let turn = create(b"stopping");
+    assert_eq!(sessions(), 1);
+    assert!(
+        matches!(turn, WriterTurn::Wait { timeout: None, .. }),
+        "the writer wakes for an image it does not write"
+    );
+    drop(writer);
+    assert!(matches!(writer_loop.turn(), WriterTurn::Exit(Ok(()))));
+    assert_eq!(sessions(), 2);
+    drop(writer_loop);
+    let _ = std::fs::remove_dir_all(&dir);
+}

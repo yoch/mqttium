@@ -76,6 +76,13 @@ impl Progress {
     }
 }
 
+/// Whether the work of this thread was told not to go on: the error it ends
+/// with then says nothing of the store.
+#[must_use]
+pub fn given_up() -> bool {
+    WATCHED.with_borrow(|watched| watched.as_ref().is_some_and(Progress::gave_up))
+}
+
 /// Whether the work of this thread is watched.
 #[must_use]
 pub fn watched() -> bool {

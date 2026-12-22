@@ -1088,9 +1088,15 @@ Keep both above `mqttiumd_startup_timeout` and `mqttiumd_stop_timeout`. A
 container runtime hears nothing of this and kills the broker a fixed time
 after its signal, 10 s for Docker and 30 s for Kubernetes: raise it
 (`--stop-timeout`, `terminationGracePeriodSeconds`) above the time a stop
-takes with your clients and your store. A broker killed before its end is
-found in `durable` and `log` modes as after any loss of the process; in
-`volatile` mode everything since the last snapshot is lost.
+takes with your clients and your store. In `log` and `volatile` modes that
+time must cover one whole image of the store. The journal of a stop shows how
+long it took: from the `shutdown_step` before the image's record
+(`log_checkpoint_saved` or `volatile_snapshot_saved`, with `forced` true) to
+that record. A broker killed before its end is found in `durable` and `log`
+modes as after any loss of the process; in `volatile` mode everything since
+the last whole snapshot is lost. A periodic snapshot under way at the signal
+is given up and none starts after it, since the last one holds all of it: a
+broker killed during the last one goes back to the snapshot before both.
 
 ## Live receipt retirement
 

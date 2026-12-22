@@ -225,6 +225,121 @@ fn a_stop_leaves_the_next_start_the_ends_that_waited_before_it() {
     });
 }
 
+/// The files of `directory` other than its journal and `store.sqlite`'s own
+/// sidecars: an image under way, or what one given up left.
+fn images_under_way(directory: &Path) -> usize {
+    std::fs::read_dir(directory)
+        .unwrap()
+        .filter(|entry| {
+            let name = entry.as_ref().unwrap().file_name();
+            name.to_string_lossy().ends_with(".tmp")
+        })
+        .count()
+}
+
+/// The periodic image under way when the run is told to stop is given up at
+/// its next step: the last image holds all it would, and more. The whole one
+/// before it is untouched, so that a kill before the last image ends goes
+/// back to it.
+#[test]
+fn a_stop_gives_up_the_periodic_image_under_way() {
+    const SESSIONS: usize = 3_000;
+    let directory = Directory::new();
+    let path = directory.0.join("store.sqlite");
+    let events = Events::open(&directory.0.join("events.jsonl")).unwrap();
+    let interval = Duration::from_secs(1);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let open = |path: &Path, cancel: &Arc<AtomicBool>| {
+        DirectWriter::open(
+            &mqttiumd_store_api::progress::Progress::default(),
+            path.to_owned(),
+            events.clone(),
+            Hooks::default(),
+            Arc::clone(cancel),
+            None,
+            false,
+            crate::writer::StorageMode::Volatile {
+                snapshot_interval: Some(interval),
+            },
+            crate::writer::limits(crate::writer::STORED_BYTES).into(),
+        )
+        .unwrap()
+        .0
+    };
+    let saved = || {
+        let rows = journal_rows(&directory.0);
+        let kind = |kind: &str| rows.iter().filter(|row| row["kind"] == kind).count();
+        (
+            kind("volatile_snapshot_saved"),
+            kind("volatile_snapshot_failed"),
+        )
+    };
+    let sessions = || {
+        let state = mqttiumd_store_sqlite::SqliteStore::inspect(&path).unwrap();
+        state.sessions.len()
+    };
+    let create = |direct: &mut DirectWriter, range: std::ops::Range<usize>| {
+        for n in range {
+            direct
+                .admin_for_test(mqttiumd_store_api::AdminCommand::CreateSession {
+                    client_id: format!("session-{n:05}").into_bytes(),
+                })
+                .unwrap();
+        }
+    };
+    let mut direct = open(&path, &cancel);
+    create(&mut direct, 0..SESSIONS);
+    direct.maybe_periodic_snapshot(Instant::now() + 2 * interval);
+    assert_eq!((sessions(), saved()), (SESSIONS, (1, 0)));
+
+    // The signal comes once the image has begun. One that ended before this
+    // thread saw it is one more whole image: another is begun then.
+    let (mut images, mut created) = (1, SESSIONS);
+    let whole = loop {
+        create(&mut direct, created..created + 1);
+        created += 1;
+        let whole = std::fs::read(&path).unwrap();
+        cancel.store(false, Ordering::Relaxed);
+        let watching = {
+            let (directory, cancel) = (directory.0.clone(), Arc::clone(&cancel));
+            thread::spawn(move || {
+                let deadline = Instant::now() + PATIENCE;
+                while images_under_way(&directory) == 0 && Instant::now() < deadline {
+                    thread::yield_now();
+                }
+                cancel.store(true, Ordering::Relaxed);
+            })
+        };
+        direct.maybe_periodic_snapshot(Instant::now() + 2 * interval);
+        watching.join().unwrap();
+        if saved() == (images, 0) {
+            break whole;
+        }
+        images += 1;
+        assert!(images < 8, "no image was given up: {:?}", saved());
+    };
+    assert_eq!(images_under_way(&directory.0), 0);
+    assert_eq!(std::fs::read(&path).unwrap(), whole, "the last whole one");
+    assert_eq!(sessions(), created - 1);
+
+    // None starts from then on, however late it is.
+    for late in 1..=3 {
+        direct.maybe_periodic_snapshot(Instant::now() + 100 * late * interval);
+    }
+    assert_eq!((sessions(), saved()), (created - 1, (images, 0)));
+
+    // A kill here leaves what the disk holds: the broker starts from it.
+    let killed = directory.0.join("killed.sqlite");
+    std::fs::copy(&path, &killed).unwrap();
+    drop(open(&killed, &Arc::new(AtomicBool::new(false))));
+
+    // Not killed, the stop ends with an image of everything.
+    direct
+        .finish(&mqttiumd_store_api::progress::Progress::default())
+        .unwrap();
+    assert_eq!((sessions(), saved()), (created, (images + 1, 0)));
+}
+
 fn journal_rows(directory: &Path) -> Vec<serde_json::Value> {
     journal_file_text(directory.join("events.jsonl"))
         .lines()

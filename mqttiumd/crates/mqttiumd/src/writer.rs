@@ -218,6 +218,24 @@ impl StoreBackend {
         ending.watch(|| self.maybe_snapshot(events, true, crate::mono::now()))
     }
 
+    /// The periodic image, if one is owed at `now`, and when the next is.
+    /// None once the run is told to `stop`, and the one under way is given
+    /// up at its next step then: the last image holds all it would.
+    fn periodic_image(
+        &mut self,
+        events: &Events,
+        stop: &Arc<AtomicBool>,
+        now: Instant,
+    ) -> Option<Instant> {
+        let over = matches!(self, Self::Volatile { .. }) && stop.load(Ordering::Relaxed);
+        if !over && self.snapshot_due().is_some_and(|due| due <= now) {
+            let _ =
+                Progress::until(Arc::clone(stop)).watch(|| self.maybe_snapshot(events, false, now));
+        }
+        self.report_stall(events, now);
+        self.snapshot_due().filter(|_| !over)
+    }
+
     fn maybe_snapshot(
         &mut self,
         events: &Events,
@@ -273,6 +291,8 @@ impl StoreBackend {
                         );
                         Ok(())
                     }
+                    // The store stays dirty: the last image takes it all.
+                    Err(_) if mqttiumd_store_api::progress::given_up() => Ok(()),
                     Err(error) => {
                         let read_err = error.read_error();
                         let _ = events.emit(
@@ -2717,10 +2737,9 @@ impl WriterLoop {
         // The snapshot is scheduled whether or not the ordinary lanes
         // were served: a parked answer does not postpone it.
         if !*stopping {
-            let _ = store.maybe_snapshot(events, false, crate::mono::now());
             // Owed later, if at all: this pass took what was due.
             let owed = store
-                .snapshot_due()
+                .periodic_image(events, cancel, crate::mono::now())
                 .map(|due| due.saturating_duration_since(crate::mono::now()));
             bound = match (bound, owed) {
                 (Some(bound), Some(owed)) => Some(bound.min(owed)),
@@ -3011,10 +3030,16 @@ impl DirectWriter {
     /// coordinator's pass: the instant `StoreBackend::snapshot_due` names,
     /// for which the coordinator's wait ends.
     pub(crate) fn maybe_periodic_snapshot(&mut self, now: Instant) {
-        self.store.report_stall(&self.events, now);
-        if self.store.snapshot_due().is_some_and(|due| due <= now) {
-            let _ = self.store.maybe_snapshot(&self.events, false, now);
-        }
+        self.store.periodic_image(&self.events, &self.cancel, now);
+    }
+
+    /// An administration command given to the store outside of the runtime.
+    #[cfg(test)]
+    pub(crate) fn admin_for_test(
+        &mut self,
+        command: AdminCommand,
+    ) -> Result<AdminDone, mqttiumd_store_api::AdminRefused> {
+        self.store.admin(command)
     }
 
     /// The end of the store, its last image counted in `ending`.
