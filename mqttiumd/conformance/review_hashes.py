@@ -2136,6 +2136,7 @@ def _canonical_tokens(tokens: list, intervals: "_Intervals | None", omit: "_Inte
     return out
 
 
+_NATIVE_V5_CACHE: dict[tuple, str] = {}
 _RUST_TOKENS_CACHE: dict[tuple[str, str], list] = {}
 
 
@@ -2208,6 +2209,7 @@ class DigestIndex:
             tuple[
                 str,
                 str,
+                str,
                 list[tuple[str, int, int, list[tuple[int, int, str]]]],
                 list[tuple[str, str, int, int]],
                 list[tuple[str, str, str, str, int, int]],
@@ -2227,6 +2229,9 @@ class DigestIndex:
                 list[tuple[int, int]],
                 list[tuple[str, bytes, bool, str]],
                 str,
+                str,
+                list[list[tuple[int, int]]],
+                set[tuple[str, str]],
             ]
             | None,
         ] = {}
@@ -2345,6 +2350,9 @@ class DigestIndex:
         list[tuple[int, int]],
         list[tuple[str, bytes, bool, str]],
         str,
+        str,
+        list[list[tuple[int, int]]],
+        set[tuple[str, str]],
     ] | None:
         """Return bound native witness components or `None` (fail closed)."""
         witness = claim.get("witness")
@@ -2384,6 +2392,9 @@ class DigestIndex:
         list[tuple[int, int]],
         list[tuple[str, bytes, bool, str]],
         str,
+        str,
+        list[list[tuple[int, int]]],
+        set[tuple[str, str]],
     ] | None:
         # Reject non-Rust native witnesses (fail closed).
         if not rel.endswith(".rs"):
@@ -2706,9 +2717,19 @@ class DigestIndex:
         if isinstance(binding, dict) and isinstance(binding.get("chain"), list):
             for link in binding["chain"]:
                 link["attrs"] = [rust_tokens(attr, "tokens") for attr in link["attrs"]]
+        contents = {path: raw for path, raw, _, _ in external}
+        # The digest is a function of these inputs: one that another revision
+        # already gave is not computed again.
+        inputs = (
+            json.dumps([selector, binding, slices], sort_keys=True),
+            sha256_bytes(text.encode("utf-8")),
+            tuple((path, role, sha256_bytes(contents.get(path, b""))) for path, role in sorted(roles)),
+        )
+        known = _NATIVE_V5_CACHE.get(inputs)
+        if known is not None:
+            return known
         lexed = _TOKENISER.tokens(text, "file")
         body = [_canonical_tokens(lexed["tokens"], _Intervals(intervals), lexed["omit"]) for intervals in slices]
-        contents = {path: raw for path, raw, _, _ in external}
         dependencies = []
         for path in sorted({path for path, _ in roles}):
             raw = contents.get(path)
@@ -2724,7 +2745,9 @@ class DigestIndex:
                     raise _Unresolved(f"{path} is not UTF-8") from error
                 mode = "file" if "mod" in path_roles else "include"
                 dependencies.append({"path": path, "role": "rust", "content": rust_tokens(dep_text, mode)})
-        return canonical_digest("native-witness-v5", selector, binding, body, dependencies)
+        digest = canonical_digest("native-witness-v5", selector, binding, body, dependencies)
+        _NATIVE_V5_CACHE[inputs] = digest
+        return digest
 
     def _witness_digest_v4(self, claim: dict) -> str | None:
         witness = claim.get("witness")

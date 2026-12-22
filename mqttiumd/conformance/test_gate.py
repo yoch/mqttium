@@ -677,8 +677,8 @@ class Checker(unittest.TestCase):
         # A comment is not part of what was reviewed.
         wire_path.write_text(saved_wire + "\n# edited\n", encoding="utf-8")
         self.assertEqual(self.errors(), [])
-        self.assertIn('\ndoc = "', saved_wire)
-        edited_wire = saved_wire.replace('\ndoc = "', '\ndoc = "Edited. ', 1)
+        edited_wire = re.sub(r'(?m)^(doc = "+)', r"\1Edited. ", saved_wire, count=1)
+        self.assertNotEqual(edited_wire, saved_wire)
         wire_path.write_text(edited_wire, encoding="utf-8")
         errors = self.errors()
         self.assertTrue(any("reviewed is stale (witness changed" in e for e in errors), errors)
