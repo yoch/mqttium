@@ -359,13 +359,11 @@ pub(super) fn finish(
         }
         return refused(failed);
     }
-    end_obligation_inner(conn, meta, &publication, index, true, Some((caches, delta))).map_err(
-        |error| match error {
-            Abort::Read(error) => Abort::Read(error),
-            Abort::Fault => Abort::Fault,
-            Abort::Refused(_) => Abort::Refused(failed),
-        },
-    )?;
+    end_obligation_inner(conn, meta, &publication, index, true).map_err(|error| match error {
+        Abort::Read(error) => Abort::Read(error),
+        Abort::Fault => Abort::Fault,
+        Abort::Refused(_) => Abort::Refused(failed),
+    })?;
     charge(meta, Accounts::RECEIPT)?;
     Ok(CommitFacts::DeliveryFinished {
         delivery: command.delivery,
@@ -534,15 +532,7 @@ pub(super) fn consume(
         return refused(failed);
     }
     unfenced(conn, caches, &publication, index)?;
-    end_obligation_inner(
-        conn,
-        meta,
-        &publication,
-        index,
-        false,
-        Some((caches, delta)),
-    )
-    .map_err(|error| match error {
+    end_obligation_inner(conn, meta, &publication, index, false).map_err(|error| match error {
         Abort::Read(error) => Abort::Read(error),
         Abort::Fault => Abort::Fault,
         Abort::Refused(_) => Abort::Refused(failed),

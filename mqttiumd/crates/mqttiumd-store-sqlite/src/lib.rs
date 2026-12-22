@@ -333,8 +333,12 @@ impl TxDelta {
         if let Some(retained) = &mut caches.retained {
             for (topic, change) in self.retained_changes {
                 match change {
-                    retained::RetainedDelta::Set(entry) => retained.apply_set(&topic, entry),
-                    retained::RetainedDelta::Remove => retained.apply_remove(&topic),
+                    retained::RetainedDelta::Set(entry) => {
+                        retained.topics.insert(&topic, entry);
+                    }
+                    retained::RetainedDelta::Remove => {
+                        retained.topics.remove(&topic);
+                    }
                 }
             }
         }
@@ -1511,8 +1515,9 @@ fn exists(conn: &Connection, sql: &str, key: &[u8]) -> Result<bool, Fault> {
 /// A completed publication can lose its metadata while its admission receipt
 /// remains an exact identity witness. Only this operation's scope can contain
 /// either incoming identity; collected scopes can never execute again.
-/// Metadata is live while either the inbound exchange or an obligation needs
-/// it. Payload bytes are released separately with their final obligation.
+/// Metadata is live while the inbound exchange, an obligation or the retained
+/// message of its topic needs it: each is found by its key. Payload bytes are
+/// released separately with their final obligation.
 fn discard_completed_publication(
     conn: &Connection,
     meta: &mut Meta,
@@ -1520,9 +1525,11 @@ fn discard_completed_publication(
 ) -> Result<(), Fault> {
     let mut statement = conn.prepare_cached(
         "DELETE FROM publications WHERE id = ?1
-           AND NOT EXISTS (SELECT 1 FROM inbound WHERE publication = ?1)
            AND NOT EXISTS (SELECT 1 FROM obligations WHERE publication = ?1)
-           AND NOT EXISTS (SELECT 1 FROM retained WHERE publication = ?1)
+           AND NOT EXISTS (SELECT 1 FROM inbound
+                           WHERE session = publications.source AND publication = ?1)
+           AND NOT EXISTS (SELECT 1 FROM retained
+                           WHERE topic = publications.topic AND publication = ?1)
          RETURNING expiry_interval IS NOT NULL, length(topic)+coalesce(length(properties),0)",
     )?;
     publications_left(meta, statement.query([publication])?)
@@ -1553,33 +1560,6 @@ fn publication_left(meta: &mut Meta, expiring: bool, own_bytes: i64) -> Result<(
         })
         .ok_or(Fault::Corrupt)?;
     Ok(())
-}
-
-/// Cached variant of `discard_completed_publication`: when the retained cache
-/// is loaded, avoids scanning the unindexed `retained.publication` column and
-/// skips the `DELETE` altogether while a retained row still holds `publication`.
-fn discard_completed_publication_cached(
-    conn: &Connection,
-    meta: &mut Meta,
-    caches: &StoreCaches,
-    group_delta: &TxDelta,
-    member_delta: &TxDelta,
-    publication: PublicationId,
-) -> Result<(), Fault> {
-    match retained::holds_publication(caches, group_delta, member_delta, publication) {
-        Some(true) => Ok(()),
-        Some(false) => {
-            let bytes = publication.to_be_bytes();
-            let mut statement = conn.prepare_cached(
-                "DELETE FROM publications WHERE id = ?1
-                   AND NOT EXISTS (SELECT 1 FROM inbound WHERE publication = ?1)
-                   AND NOT EXISTS (SELECT 1 FROM obligations WHERE publication = ?1)
-                 RETURNING expiry_interval IS NOT NULL, length(topic)+coalesce(length(properties),0)",
-            )?;
-            publications_left(meta, statement.query([bytes.as_slice()])?)
-        }
-        None => discard_completed_publication(conn, meta, &publication.to_be_bytes()),
-    }
 }
 
 fn stage_publication(
@@ -1946,9 +1926,6 @@ fn stage_publication(
 fn stage_release(
     conn: &Connection,
     meta: &mut Meta,
-    caches: &StoreCaches,
-    group_delta: &TxDelta,
-    member_delta: &TxDelta,
     release: &ReleaseInbound,
 ) -> Guard<CommitFacts> {
     let failed = RejectReason::PreconditionFailed;
@@ -1985,18 +1962,7 @@ fn stage_release(
         .ok_or(Abort::Refused(failed))?;
     // The receipt of the release holds a slot like every receipt.
     charge(meta, Accounts::RECEIPT)?;
-    if let Ok(pub_id) = PublicationId::from_be_slice(&publication) {
-        discard_completed_publication_cached(
-            conn,
-            meta,
-            caches,
-            group_delta,
-            member_delta,
-            pub_id,
-        )?;
-    } else {
-        discard_completed_publication(conn, meta, &publication)?;
-    }
+    discard_completed_publication(conn, meta, &publication)?;
     Ok(CommitFacts::InboundReleased {
         exchange: release.exchange,
     })
@@ -2009,7 +1975,7 @@ fn end_obligation(
     publication: &[u8],
     index: i64,
 ) -> Result<(), Abort<AdminRefused>> {
-    end_obligation_inner(conn, meta, publication, index, false, None)
+    end_obligation_inner(conn, meta, publication, index, false)
 }
 
 fn end_obligation_inner(
@@ -2018,7 +1984,6 @@ fn end_obligation_inner(
     publication: &[u8],
     index: i64,
     outbound_removed: bool,
-    retained_ctx: Option<(&StoreCaches, &TxDelta)>,
 ) -> Result<(), Abort<AdminRefused>> {
     let broken = Abort::Refused(AdminRefused::Inconsistent);
     let removed = if outbound_removed {
@@ -2092,14 +2057,7 @@ fn end_obligation_inner(
             return Ok(());
         }
     }
-    if let Some((caches, group_delta)) = retained_ctx
-        && let Ok(pub_id) = PublicationId::from_be_slice(publication)
-    {
-        let empty = TxDelta::default();
-        discard_completed_publication_cached(conn, meta, caches, group_delta, &empty, pub_id)?;
-    } else {
-        discard_completed_publication(conn, meta, publication)?;
-    }
+    discard_completed_publication(conn, meta, publication)?;
     Ok(())
 }
 
@@ -2477,9 +2435,7 @@ fn stage_command(
         Recipe::ExpireDelivery(command) => {
             pubsub::expire(conn, meta, caches, group_delta, command)?
         }
-        Recipe::ReleaseInbound(release) => {
-            stage_release(conn, meta, caches, group_delta, member_delta, release)?
-        }
+        Recipe::ReleaseInbound(release) => stage_release(conn, meta, release)?,
         Recipe::ChangeSubscriptions(command) => {
             pubsub::subscriptions(conn, meta, &mut caches.routes, command)?
         }

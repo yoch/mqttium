@@ -516,7 +516,6 @@ pub(crate) enum RetainedDelta {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RetainedCache {
     pub(crate) topics: RetainedTrie<RetainedEntry>,
-    pub(crate) by_pub: BTreeMap<PublicationId, usize>,
 }
 
 /// Whether the cold inventory reader accepts a row's topic and producer.
@@ -530,19 +529,6 @@ fn readable(topic: &[u8], client: &[u8]) -> bool {
 }
 
 impl RetainedCache {
-    pub(crate) fn apply_set(&mut self, topic: &[u8], entry: RetainedEntry) {
-        *self.by_pub.entry(entry.publication).or_insert(0) += 1;
-        if let Some(old) = self.topics.insert(topic, entry) {
-            self.dec_pub(old.publication);
-        }
-    }
-
-    pub(crate) fn apply_remove(&mut self, topic: &[u8]) {
-        if let Some(old) = self.topics.remove(topic) {
-            self.dec_pub(old.publication);
-        }
-    }
-
     /// What `read` finds in the topics as an open group has left them, which
     /// holds `changes` until it is committed.
     pub(super) fn with_changes<T>(
@@ -565,19 +551,6 @@ impl RetainedCache {
             };
         }
         found
-    }
-
-    fn dec_pub(&mut self, publication: PublicationId) {
-        if let std::collections::btree_map::Entry::Occupied(mut slot) =
-            self.by_pub.entry(publication)
-        {
-            let next = slot.get().saturating_sub(1);
-            if next == 0 {
-                slot.remove();
-            } else {
-                *slot.get_mut() = next;
-            }
-        }
     }
 
     /// Load and validate the whole `retained` inventory, whose rows the opening
@@ -625,7 +598,7 @@ impl RetainedCache {
                 .map_err(|_| Fault::Corrupt)?;
             let stored_rev = Revision::new(blob_u64(reader::borrow_blob(row, 17, 8)?)?);
             let producer_client_id: std::sync::Arc<[u8]> = std::sync::Arc::from(client);
-            cache.apply_set(
+            cache.topics.insert(
                 topic,
                 RetainedEntry {
                     publication,
@@ -674,47 +647,6 @@ pub(super) fn current_entry<'a>(
         };
     }
     base.topics.get(topic)
-}
-
-/// Returns `Some(true)` if `publication` is currently referenced by any live
-/// retained topic, `Some(false)` if proven unreferenced, or `None` when the
-/// retained cache has not been loaded yet.
-pub(super) fn holds_publication(
-    caches: &StoreCaches,
-    group_delta: &TxDelta,
-    member_delta: &TxDelta,
-    publication: PublicationId,
-) -> Option<bool> {
-    let base = caches.retained.as_ref()?;
-    let mut count = base.by_pub.get(&publication).copied().unwrap_or(0) as isize;
-    for (topic, change) in &group_delta.retained_changes {
-        if member_delta.retained_changes.contains_key(topic) {
-            continue;
-        }
-        if base
-            .topics
-            .get(topic)
-            .is_some_and(|e| e.publication == publication)
-        {
-            count -= 1;
-        }
-        if matches!(change, RetainedDelta::Set(e) if e.publication == publication) {
-            count += 1;
-        }
-    }
-    for (topic, change) in &member_delta.retained_changes {
-        if base
-            .topics
-            .get(topic)
-            .is_some_and(|e| e.publication == publication)
-        {
-            count -= 1;
-        }
-        if matches!(change, RetainedDelta::Set(e) if e.publication == publication) {
-            count += 1;
-        }
-    }
-    Some(count > 0)
 }
 
 /// The retained messages of a snapshot, whose rows were read within its budget
@@ -782,13 +714,9 @@ pub(super) fn release(conn: &Connection, meta: &mut Meta, publication: Publicati
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn release_cached(
     conn: &Connection,
     meta: &mut Meta,
-    caches: &StoreCaches,
-    group_delta: &TxDelta,
-    member_delta: &TxDelta,
     publication: PublicationId,
     payload: PayloadId,
     length: u64,
@@ -811,14 +739,7 @@ fn release_cached(
         conn.prepare_cached("UPDATE payloads SET refs=?2 WHERE id=?1")?
             .execute(params![payload_bytes.as_slice(), u64_blob(refs).as_slice()])?;
     }
-    discard_completed_publication_cached(
-        conn,
-        meta,
-        caches,
-        group_delta,
-        member_delta,
-        publication,
-    )?;
+    discard_completed_publication(conn, meta, &publication.to_be_bytes())?;
     Ok(())
 }
 
@@ -854,16 +775,7 @@ pub(super) fn prepare_mutation(
         member_delta
             .retained_changes
             .insert(topic.to_vec(), RetainedDelta::Remove);
-        release_cached(
-            conn,
-            meta,
-            caches,
-            group_delta,
-            member_delta,
-            old.publication,
-            old.payload,
-            old.length,
-        )?;
+        release_cached(conn, meta, old.publication, old.payload, old.length)?;
     }
     Ok(())
 }

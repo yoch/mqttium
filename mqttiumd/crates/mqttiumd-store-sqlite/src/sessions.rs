@@ -363,8 +363,7 @@ pub(super) fn erase(
             "DELETE FROM publications WHERE id IN (SELECT publication \
              FROM inbound WHERE session=?1) AND NOT EXISTS (SELECT 1 \
              FROM obligations WHERE publication=publications.id) AND NOT EXISTS (SELECT 1 \
-             FROM retained WHERE publication=publications.id) AND NOT EXISTS (SELECT 1 \
-             FROM inbound WHERE publication=publications.id AND session!=?1) \
+             FROM retained WHERE topic=publications.topic AND publication=publications.id) \
              RETURNING expiry_interval IS NOT NULL,length(topic)+coalesce(length(properties),0)",
         )?;
         publications_left(meta, statement.query([key.as_slice()])?)?;

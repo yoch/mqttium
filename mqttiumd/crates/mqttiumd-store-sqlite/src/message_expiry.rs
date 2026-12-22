@@ -239,14 +239,12 @@ fn candidate(
     let expiry = decode(row, 5)?;
     let mut retained_topic = None;
     let mut retained = conn.prepare_cached(
-        "SELECT topic,producer_client_id FROM retained WHERE publication=?1 LIMIT 2",
+        "SELECT producer_client_id FROM retained WHERE topic=?1 AND publication=?2",
     )?;
-    let mut entries = retained.query([id.to_be_bytes().as_slice()])?;
+    let mut entries = retained.query(params![topic, id.to_be_bytes().as_slice()])?;
     if let Some(row) = entries.next()? {
-        let name = reader::borrow_blob(row, 0, STORED_TOPIC_BYTES)?;
-        let client = reader::borrow_blob(row, 1, MAX_CLIENT_ID_BYTES)?;
-        if name != topic
-            || !retain
+        let client = reader::borrow_blob(row, 0, MAX_CLIENT_ID_BYTES)?;
+        if !retain
             || version.is_some()
             || client.is_empty()
             || client.contains(&0)
@@ -254,10 +252,7 @@ fn candidate(
         {
             return Err(Fault::Corrupt);
         }
-        retained_topic = Some(reader::copy_blob(row, 0, STORED_TOPIC_BYTES)?);
-        if entries.next()?.is_some() {
-            return Err(Fault::Corrupt);
-        }
+        retained_topic = Some(topic.to_vec());
     }
     let orphan: bool = conn
         .prepare_cached(
