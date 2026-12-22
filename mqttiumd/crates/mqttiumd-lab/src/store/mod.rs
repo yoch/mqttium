@@ -11,9 +11,12 @@
 //!   in the formats of lot L3.
 //! - `conformance`: the contract tests, written against `DurableStore`
 //!   so that the SQLite store of lot L7 passes them unchanged.
+//! - `child_spawns`: what the tests that spawn a child beside a test
+//!   reopening a store take, on either side.
 
 pub mod adapter;
 pub mod bounds_conformance;
+pub mod child_spawns;
 pub mod conformance;
 pub mod durable;
 pub mod evidence;

@@ -1366,6 +1366,10 @@ pub struct LogStore {
     retry_after: Option<Instant>,
     stats: CheckpointStats,
     #[cfg(feature = "log-write-points")]
+    retry_pause: Option<Duration>,
+    #[cfg(feature = "log-write-points")]
+    cap_wait_asked: Option<Duration>,
+    #[cfg(feature = "log-write-points")]
     image_gate: Option<ImageGate>,
     #[cfg(feature = "log-write-points")]
     teardown_gate: Option<ImageGate>,
@@ -1531,6 +1535,10 @@ impl LogStore {
                     points,
                     retry_after: None,
                     stats: CheckpointStats::default(),
+                    #[cfg(feature = "log-write-points")]
+                    retry_pause: None,
+                    #[cfg(feature = "log-write-points")]
+                    cap_wait_asked: None,
                     #[cfg(feature = "log-write-points")]
                     image_gate: None,
                     #[cfg(feature = "log-write-points")]
@@ -1747,6 +1755,10 @@ impl LogStore {
             retry_after: None,
             stats: CheckpointStats::default(),
             #[cfg(feature = "log-write-points")]
+            retry_pause: None,
+            #[cfg(feature = "log-write-points")]
+            cap_wait_asked: None,
+            #[cfg(feature = "log-write-points")]
             image_gate: None,
             #[cfg(feature = "log-write-points")]
             teardown_gate: None,
@@ -1915,6 +1927,31 @@ impl LogStore {
         } else {
             UnknownCause::Commit
         }
+    }
+
+    /// How long a failed checkpoint waits before its next attempt.
+    fn retry_pause(&self) -> Duration {
+        #[cfg(feature = "log-write-points")]
+        if let Some(pause) = self.retry_pause {
+            return pause;
+        }
+        CHECKPOINT_RETRY_AFTER
+    }
+
+    /// Replaces `CHECKPOINT_RETRY_AFTER` for the checkpoints that fail from
+    /// now on, in instrumented builds: under a long pause only the growth
+    /// of the log starts the next attempt, whatever the speed of the medium.
+    #[cfg(feature = "log-write-points")]
+    pub fn set_retry_pause(&mut self, pause: Duration) {
+        self.retry_pause = Some(pause);
+    }
+
+    /// How long the last frame at the cap asked to wait for the worker of
+    /// the image, in instrumented builds; taken, so that a second call says
+    /// whether another frame asked since.
+    #[cfg(feature = "log-write-points")]
+    pub fn take_cap_wait_asked(&mut self) -> Option<Duration> {
+        self.cap_wait_asked.take()
     }
 
     /// Installs the gate the checkpoint worker passes before writing.
@@ -2422,11 +2459,18 @@ impl LogStore {
                             Err(TryRecvError::Empty) => None,
                             Err(TryRecvError::Disconnected) => Some(Err(())),
                         },
-                        Advance::AtCap => match done.recv_timeout(CAP_WORKER_WAIT) {
-                            Ok(result) => Some(Ok(result)),
-                            Err(RecvTimeoutError::Timeout) => None,
-                            Err(RecvTimeoutError::Disconnected) => Some(Err(())),
-                        },
+                        Advance::AtCap => {
+                            let wait = CAP_WORKER_WAIT;
+                            #[cfg(feature = "log-write-points")]
+                            {
+                                self.cap_wait_asked = Some(wait);
+                            }
+                            match done.recv_timeout(wait) {
+                                Ok(result) => Some(Ok(result)),
+                                Err(RecvTimeoutError::Timeout) => None,
+                                Err(RecvTimeoutError::Disconnected) => Some(Err(())),
+                            }
+                        }
                         Advance::Join => Some(done.recv().map_err(|_| ())),
                     };
                     let Some(published) = published else {
@@ -2497,7 +2541,7 @@ impl LogStore {
 
     fn checkpoint_failed(&mut self, error: &OpenError) {
         self.stats.failures += 1;
-        self.retry_after = Some(Instant::now() + CHECKPOINT_RETRY_AFTER);
+        self.retry_after = Some(Instant::now() + self.retry_pause());
         self.note_failure_run(error);
     }
 

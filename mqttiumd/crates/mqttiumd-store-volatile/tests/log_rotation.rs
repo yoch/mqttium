@@ -20,9 +20,10 @@ use std::sync::{Arc, Mutex};
 
 use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
 use mqttiumd_contract::ids::StoreIncarnation;
+use mqttiumd_lab::store::child_spawns::{settle, spawning};
 use mqttiumd_lab::store::conformance::{World, fixture_limits};
 use mqttiumd_store_api::{AdminCommand, DurableState, DurableStore, Limits};
-use mqttiumd_store_sqlite::OpenError;
+use mqttiumd_store_sqlite::{OpenError, StoragePolicy};
 use mqttiumd_store_volatile::LogStore;
 use mqttiumd_store_volatile::log::{CAP_WORKER_WAIT, ImageGate, StoreHook, StorePoint};
 
@@ -34,14 +35,71 @@ const FLAGS_SEALED: u16 = 0x0007;
 /// The log grows by this much before a rotation and between attempts.
 const THRESHOLD: u64 = 2048;
 
-fn temp_dir(name: &str) -> PathBuf {
+/// A pause no run reaches: a failed checkpoint is then attempted again for
+/// the growth of the log only (`LogStore::set_retry_pause`).
+const NO_RETRY_IN_TIME: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// A directory of a scenario, removed with it; kept when the scenario
+/// fails, for its files.
+struct TempDir(PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+fn temp_dir(name: &str) -> TempDir {
     let dir = std::env::temp_dir().join(format!(
         "mqttiumd-rotation-{name}-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).expect("isolated directory");
-    dir
+    TempDir(dir)
+}
+
+/// Every open of this file: one that follows the close of the same store
+/// must not find it held by a child of a test beside it (`child_spawns`).
+fn open_log(
+    path: &Path,
+    incarnation: StoreIncarnation,
+    limits: Limits,
+    policy: Option<StoragePolicy>,
+    require_existing: bool,
+) -> Result<LogStore, OpenError> {
+    settle();
+    LogStore::open_or_create(path, incarnation, limits, policy, require_existing)
+}
+
+/// `open_log`, with a hook at the store points.
+fn open_log_hooked(
+    path: &Path,
+    incarnation: StoreIncarnation,
+    limits: Limits,
+    policy: Option<StoragePolicy>,
+    require_existing: bool,
+    hook: StoreHook,
+) -> Result<LogStore, OpenError> {
+    settle();
+    LogStore::open_or_create_with_store_hook(
+        path,
+        incarnation,
+        limits,
+        policy,
+        require_existing,
+        hook,
+    )
 }
 
 fn limits() -> Limits {
@@ -259,7 +317,6 @@ fn is_crash(payload: &(dyn std::any::Any + Send)) -> bool {
 
 /// A store under a hook, and the sequence of its operations.
 struct Run {
-    dir: PathBuf,
     path: PathBuf,
     world: World<LogStore>,
     sequence: u64,
@@ -274,6 +331,8 @@ struct Run {
     /// the cap; off (the default) the log may outrun the worker, as on a
     /// medium whose syncs cost nothing.
     worker_first: bool,
+    /// Last: removed once the store is dropped.
+    dir: TempDir,
 }
 
 impl Run {
@@ -281,9 +340,7 @@ impl Run {
         let dir = temp_dir(name);
         let path = dir.join("store.sqlite");
         let mut world = World::with_limits(
-            &|incarnation, lim| {
-                LogStore::open_or_create(&path, incarnation, lim, None, false).expect("log")
-            },
+            &|incarnation, lim| open_log(&path, incarnation, lim, None, false).expect("log"),
             limits(),
         );
         let start = world.store.wal_len();
@@ -437,14 +494,6 @@ impl Run {
     /// reaches the cap of `.mlog.next`, before its frame, and a failure
     /// there refuses that frame. A step refused for any other reason fails.
     fn step_until_reached(&mut self, until: impl Fn(&Self) -> bool) {
-        let _ = self.step_until_reached_answered(until);
-    }
-
-    /// `step_until_reached`, returning what the last step was answered: a
-    /// scenario whose refusal has a cause of its own to show checks that
-    /// cause, since a wait counted at the cap is no proof that the frame
-    /// was refused for it.
-    fn step_until_reached_answered(&mut self, until: impl Fn(&Self) -> bool) -> Result<bool, ()> {
         for _ in 0..64 {
             let before = self.world.store.checkpoint_stats();
             let committed = self.step();
@@ -458,7 +507,7 @@ impl Run {
                     "step {}: refused below the cap {after:?}",
                     self.sequence
                 );
-                return committed;
+                return;
             }
             assert_eq!(
                 committed,
@@ -521,7 +570,7 @@ const RECOVERY: [StorePoint; 6] = [
 /// `Err(None)`.
 fn open_scripted(path: &Path, script: &Arc<Mutex<Script>>) -> Result<LogStore, Option<OpenError>> {
     let opened = catch_unwind(AssertUnwindSafe(|| {
-        LogStore::open_or_create_with_store_hook(
+        open_log_hooked(
             path,
             StoreIncarnation::new(9),
             limits(),
@@ -539,7 +588,7 @@ fn open_scripted(path: &Path, script: &Arc<Mutex<Script>>) -> Result<LogStore, O
 
 /// A directory a crash left, and the state it must recover.
 struct Crashed {
-    dir: PathBuf,
+    dir: TempDir,
     path: PathBuf,
     expected: DurableState,
 }
@@ -556,7 +605,7 @@ impl Crashed {
     /// A copy of the directory, to recover in more than one way.
     fn copy(&self, name: &str) -> Self {
         let dir = temp_dir(name);
-        for entry in std::fs::read_dir(&self.dir).unwrap() {
+        for entry in std::fs::read_dir(&*self.dir).unwrap() {
             let entry = entry.unwrap();
             if entry.file_type().unwrap().is_file() {
                 std::fs::copy(entry.path(), dir.join(entry.file_name())).unwrap();
@@ -570,8 +619,7 @@ impl Crashed {
     }
 
     fn open(&self) -> Result<LogStore, OpenError> {
-        settle();
-        LogStore::open_or_create(&self.path, StoreIncarnation::new(9), limits(), None, true)
+        open_log(&self.path, StoreIncarnation::new(9), limits(), None, true)
     }
 
     /// Opens, checks the state, writes once more and checks the reopen.
@@ -612,12 +660,6 @@ impl Crashed {
     }
 }
 
-impl Drop for Crashed {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
 /// Runs to a crash at `point`. An early point crashes in the first
 /// rotation, with frames in `.mlog` only. A late one crashes in the second
 /// attempt of a checkpoint whose first attempt failed, so that frames,
@@ -632,6 +674,9 @@ fn crash_at(
     script.lock().unwrap().copy_at = copies(&run.path);
     let late = LATE.contains(&point);
     if late {
+        // The second attempt starts for the bytes in `.mlog.next`, after the
+        // steps below, however long they take.
+        run.world.store.set_retry_pause(NO_RETRY_IN_TIME);
         let mut s = script.lock().unwrap();
         s.fail.push(StorePoint::ImageWritten);
         // The failed attempt passes `ImageWritten` once.
@@ -700,7 +745,7 @@ fn a_crash_at_every_rotation_boundary_and_again_during_recovery_recovers_the_ack
                     ..Script::default()
                 }));
                 let opened = catch_unwind(AssertUnwindSafe(|| {
-                    LogStore::open_or_create_with_store_hook(
+                    open_log_hooked(
                         &copy.path,
                         StoreIncarnation::new(9),
                         limits(),
@@ -1032,14 +1077,12 @@ fn a_temporary_directory_the_store_does_not_own_is_refused_and_kept() {
             inside
         };
         let error =
-            LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
-                .expect_err(case);
+            open_log(&path, StoreIncarnation::new(9), limits(), None, false).expect_err(case);
         assert!(
             matches!(error, OpenError::WriterLock(_)),
             "{case}: {error:?}"
         );
         assert_eq!(std::fs::read(&kept).unwrap(), b"someone else's", "{case}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1074,8 +1117,7 @@ fn a_temporary_directory_others_may_write_to_is_refused_and_kept() {
         std::fs::set_permissions(&temps, std::fs::Permissions::from_mode(mode)).unwrap();
         let before = names_with(&temps, "");
         let error =
-            LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
-                .expect_err(&case);
+            open_log(&path, StoreIncarnation::new(9), limits(), None, false).expect_err(&case);
         assert!(
             matches!(&error, OpenError::WriterLock(e) if e.to_string() == "log_temporary_directory_not_owned"),
             "{case}: {error:?}"
@@ -1083,15 +1125,13 @@ fn a_temporary_directory_others_may_write_to_is_refused_and_kept() {
         let meta = std::fs::symlink_metadata(&temps).unwrap();
         assert_eq!(meta.permissions().mode() & 0o7777, mode, "{case}");
         assert_eq!(names_with(&temps, ""), before, "{case}: nothing touched");
-        let _ = std::fs::remove_dir_all(&dir);
     }
     let dir = temp_dir("temp-private");
     let path = dir.join("store.sqlite");
-    drop(LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false).unwrap());
+    drop(open_log(&path, StoreIncarnation::new(9), limits(), None, false).unwrap());
     let meta = std::fs::symlink_metadata(suffixed(&path, ".mqttiumd-tmp")).unwrap();
     assert_eq!(meta.permissions().mode() & 0o7777, 0o700);
-    drop(LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true).unwrap());
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(open_log(&path, StoreIncarnation::new(9), limits(), None, true).unwrap());
 }
 
 /// The image of a checkpoint is installed through the identity of the
@@ -1174,35 +1214,49 @@ fn a_new_segment_replaced_after_its_rename_takes_no_frame() {
 /// later one, must not go to a file no name leads to. The store
 /// checkpoints its whole state and roots a fresh log there; a reopen
 /// gives back every acknowledged write.
+///
+/// The promotion is made by the write that reaches the cap of `.mlog.next`,
+/// which refuses that frame: the repair it leaves due comes before any
+/// frame. Or it is made after a committed write, and repaired by that
+/// write. Both are played, each forced whatever the speed of the medium.
 #[test]
 fn a_promotion_reported_done_is_verified_by_the_identity_of_the_file() {
+    for at_the_cap in [true, false] {
+        promotion_whose_name_is_replaced(at_the_cap);
+    }
+}
+
+fn promotion_whose_name_is_replaced(at_the_cap: bool) {
     let script = Arc::new(Mutex::new(Script::default()));
     let mut run = Run::new("promoted-elsewhere", &script);
     script.lock().unwrap().replace_at = vec![(StorePoint::PromotedRenamed, run.wal())];
-    // A promotion made at the cap refuses the frame that reached it: the
-    // repair it leaves due comes before any frame. A promotion made after
-    // a committed write is repaired by that write.
-    let reached = run.step_until_reached_answered(|_| {
-        script
-            .lock()
-            .unwrap()
-            .seen
-            .contains(&StorePoint::PromotedRenamed)
-    });
-    let repaired_since = |script: &Arc<Mutex<Script>>, from: usize| {
-        script.lock().unwrap().seen[from..].contains(&StorePoint::FreshLogRenamed)
+    let position = |script: &Arc<Mutex<Script>>, from: usize, point: StorePoint| {
+        script.lock().unwrap().seen[from..]
+            .iter()
+            .position(|p| *p == point)
+            .map(|at| from + at)
     };
-    let promoted = script
-        .lock()
-        .unwrap()
-        .seen
-        .iter()
-        .rposition(|p| *p == StorePoint::PromotedRenamed)
-        .expect("promoted");
+    if at_the_cap {
+        // The image is held until the log is at the cap, and written before
+        // the frame that finds it there.
+        let (gate, open) = closed_gate();
+        run.world.store.set_image_gate(Some(gate));
+        run.step_until(|r| r.next().exists());
+        run.step_to_the_cap();
+        assert_eq!(position(&script, 0, StorePoint::PromotedRenamed), None);
+        open.send(()).unwrap();
+        await_image(&run.world.store);
+        assert_eq!(run.step_once(), Ok(false), "refused by its own promotion");
+    } else {
+        run.worker_first = true;
+        run.step_until(|_| position(&script, 0, StorePoint::PromotedRenamed).is_some());
+    }
     script.lock().unwrap().replace_at.clear();
-    if reached == Ok(false) {
-        assert!(
-            !repaired_since(&script, promoted),
+    let promoted = position(&script, 0, StorePoint::PromotedRenamed).expect("promoted");
+    let repaired = position(&script, promoted, StorePoint::FreshLogRenamed);
+    if at_the_cap {
+        assert_eq!(
+            repaired, None,
             "a frame refused at the promotion is refused for the repair still due"
         );
         assert!(
@@ -1210,10 +1264,7 @@ fn a_promotion_reported_done_is_verified_by_the_identity_of_the_file() {
             "a repair due is neither a temporary refusal nor a stall"
         );
     } else {
-        assert!(
-            repaired_since(&script, promoted),
-            "the write that promoted repairs"
-        );
+        assert!(repaired.is_some(), "the write that promoted repairs");
     }
     // One write, before any later rotation would check the name again:
     // the repair still due, if any, is made first, then its frame.
@@ -1221,13 +1272,13 @@ fn a_promotion_reported_done_is_verified_by_the_identity_of_the_file() {
     let from = script.lock().unwrap().seen.len();
     assert_eq!(run.step(), Ok(true));
     assert_eq!(run.world.store.checkpoint_stats().rotations, rotations);
-    if reached == Ok(false) {
-        let seen = script.lock().unwrap().seen[from..].to_vec();
-        let repair = seen.iter().position(|p| *p == StorePoint::FreshLogRenamed);
-        let frame = seen.iter().position(|p| *p == StorePoint::FrameSynced);
+    if at_the_cap {
+        let repair = position(&script, from, StorePoint::FreshLogRenamed);
+        let frame = position(&script, from, StorePoint::FrameSynced);
         assert!(
             matches!((repair, frame), (Some(r), Some(f)) if r < f),
-            "the repair before the frame: {seen:?}"
+            "the repair before the frame: {:?}",
+            &script.lock().unwrap().seen[from..]
         );
     }
     let expected = run.world.store.snapshot().unwrap();
@@ -1308,7 +1359,7 @@ fn a_fresh_log_replaced_after_its_rename_takes_no_frame() {
         ..Script::default()
     }));
     let opened = catch_unwind(AssertUnwindSafe(|| {
-        LogStore::open_or_create_with_store_hook(
+        open_log_hooked(
             &path,
             StoreIncarnation::new(9),
             limits(),
@@ -1341,7 +1392,7 @@ fn a_fresh_log_replaced_after_its_rename_takes_no_frame() {
             .expect("acknowledged");
         let after = store.snapshot().unwrap();
         drop(store);
-        let again = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
+        let again = open_log(&path, StoreIncarnation::new(9), limits(), None, true)
             .unwrap_or_else(|e| panic!("the reopen: {e:?}"));
         assert_eq!(
             again.snapshot().unwrap(),
@@ -1349,7 +1400,6 @@ fn a_fresh_log_replaced_after_its_rename_takes_no_frame() {
             "an acknowledged write is lost"
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The identity of a synced image is what the checks around its rename
@@ -1678,9 +1728,8 @@ fn a_delayed_creator_opens_the_store_created_meanwhile() {
     let other = path.clone();
     let hook: StoreHook = Box::new(move |point| {
         if point == StorePoint::Creating && first.lock().unwrap().is_none() {
-            let mut store =
-                LogStore::open_or_create(&other, StoreIncarnation::new(9), limits(), None, false)
-                    .expect("the other process creates the store");
+            let mut store = open_log(&other, StoreIncarnation::new(9), limits(), None, false)
+                .expect("the other process creates the store");
             for n in 0..3 {
                 store
                     .admin(AdminCommand::CreateSession {
@@ -1692,7 +1741,7 @@ fn a_delayed_creator_opens_the_store_created_meanwhile() {
         }
         Ok(())
     });
-    let store = LogStore::open_or_create_with_store_hook(
+    let store = open_log_hooked(
         &path,
         StoreIncarnation::new(10),
         limits(),
@@ -1704,11 +1753,9 @@ fn a_delayed_creator_opens_the_store_created_meanwhile() {
     let acknowledged = created.lock().unwrap().clone().expect("created meanwhile");
     assert_eq!(store.snapshot().unwrap(), acknowledged);
     drop(store);
-    let again = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
-        .expect("reopen");
+    let again = open_log(&path, StoreIncarnation::new(9), limits(), None, true).expect("reopen");
     assert_eq!(again.snapshot().unwrap(), acknowledged);
     drop(again);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A directory sync after the promotion that keeps failing: the explicit
@@ -1835,7 +1882,7 @@ fn an_unexplained_file_set_is_refused_and_kept() {
 
     let no_checkpoint = at_r0.copy("no-checkpoint");
     std::fs::remove_file(&no_checkpoint.path).unwrap();
-    let error = LogStore::open_or_create(
+    let error = open_log(
         &no_checkpoint.path,
         StoreIncarnation::new(9),
         limits(),
@@ -1980,7 +2027,7 @@ fn second_process_opener() {
     let Ok(path) = std::env::var(OPENER) else {
         return;
     };
-    let opened = LogStore::open_or_create(
+    let opened = open_log(
         Path::new(&path),
         StoreIncarnation::new(9),
         limits(),
@@ -1993,25 +2040,9 @@ fn second_process_opener() {
     }
 }
 
-// A child holds a copy of every descriptor of this process from its fork
-// until its `exec` closes them, and with it the lease of a store open at the
-// fork. A spawn holds `SPAWNS` shared until its child has ended; a reopen
-// of a store this process closed first takes it exclusively (`settle`).
-static SPAWNS: std::sync::RwLock<()> = std::sync::RwLock::new(());
-
-fn settle() {
-    drop(
-        SPAWNS
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    );
-}
-
 /// What a second process gets when it opens the store at `path` now.
 fn second_process_opens(path: &Path) -> String {
-    let spawning = SPAWNS
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let spawning = spawning();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -2041,7 +2072,8 @@ const GATE_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
 /// starts another rotation at once. Dropping the sender opens it as well,
 /// and so does `GATE_BOUND`.
 fn closed_gate() -> (ImageGate, std::sync::mpsc::Sender<()>) {
-    closed_gate_within(GATE_BOUND)
+    let (gate, open, _) = watched_gate();
+    (gate, open)
 }
 
 /// Waits, at most `GATE_BOUND`, until the worker of the image is not
@@ -2054,20 +2086,27 @@ fn await_image(store: &LogStore) {
     }
 }
 
-/// `closed_gate`, opened by itself after `bound` at the latest.
-fn closed_gate_within(bound: std::time::Duration) -> (ImageGate, std::sync::mpsc::Sender<()>) {
+/// `closed_gate`, and whether `GATE_BOUND` opened it: a scenario about what
+/// the writer does while the worker is held checks that it still was.
+fn watched_gate() -> (ImageGate, std::sync::mpsc::Sender<()>, Arc<AtomicBool>) {
     let (open, wait) = std::sync::mpsc::channel::<()>();
     let wait = Mutex::new(wait);
     let opened = AtomicBool::new(false);
+    let expired = Arc::new(AtomicBool::new(false));
+    let watchdog = Arc::clone(&expired);
     (
         Arc::new(move || {
             let wait = wait.lock().unwrap();
             if !opened.load(Ordering::Acquire) {
-                let _ = wait.recv_timeout(bound);
+                if wait.recv_timeout(GATE_BOUND) == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                {
+                    watchdog.store(true, Ordering::Release);
+                }
                 opened.store(true, Ordering::Release);
             }
         }),
         open,
+        expired,
     )
 }
 
@@ -2136,6 +2175,9 @@ fn a_panicking_worker_is_a_failed_attempt_and_the_next_one_completes() {
     // The worker has ended, its panic with it, before each write: the
     // writes below harvest the failed attempt.
     run.worker_first = true;
+    // Those writes stay below the threshold of the next attempt, and no
+    // time passed between them starts it.
+    run.world.store.set_retry_pause(NO_RETRY_IN_TIME);
     let panics = Arc::new(AtomicU64::new(1));
     let left = Arc::clone(&panics);
     run.world.store.set_image_gate(Some(Arc::new(move || {
@@ -2263,8 +2305,7 @@ fn a_writer_panic_with_a_worker_running_still_joins_it() {
 fn a_frame_at_the_cap_is_refused_at_once_while_the_image_is_written() {
     let script = Arc::new(Mutex::new(Script::default()));
     let mut run = Run::new("cap-stall", &script);
-    // Opened by the test below; by itself only long after any bound here.
-    let (gate, open) = closed_gate_within(CAP_WORKER_WAIT * 4 + std::time::Duration::from_secs(10));
+    let (gate, open, expired) = watched_gate();
     run.world.store.set_image_gate(Some(gate));
     run.step_until(|r| r.next().exists());
     run.step_to_the_cap();
@@ -2274,14 +2315,20 @@ fn a_frame_at_the_cap_is_refused_at_once_while_the_image_is_written() {
         std::fs::read(run.next()).unwrap(),
     );
     for attempt in 0..3 {
-        let started = std::time::Instant::now();
+        let _ = run.world.store.take_cap_wait_asked();
         let answer = run.step_once();
         assert!(
-            started.elapsed() < CAP_WORKER_WAIT + std::time::Duration::from_secs(1),
-            "attempt {attempt}: the frame at the cap waited {:?} for the worker",
-            started.elapsed()
+            !expired.load(Ordering::Acquire),
+            "attempt {attempt}: the watchdog released the worker after {GATE_BOUND:?}"
         );
         assert_eq!(answer, Ok(false), "attempt {attempt}: refused");
+        // What the store asked for, not the time it took: a slow machine
+        // answers late without having waited for the worker.
+        assert_eq!(
+            run.world.store.take_cap_wait_asked(),
+            Some(std::time::Duration::ZERO),
+            "attempt {attempt}: the frame at the cap waits for the worker"
+        );
     }
     assert_eq!(run.world.store.snapshot().unwrap(), held, "nothing applied");
     assert_eq!(
@@ -2307,6 +2354,10 @@ fn a_frame_at_the_cap_is_refused_at_once_while_the_image_is_written() {
         "once per episode"
     );
     assert_eq!(second_process_opens(&run.path), "WriterAlive");
+    assert!(
+        !expired.load(Ordering::Acquire),
+        "the watchdog released the worker after {GATE_BOUND:?}"
+    );
     open.send(()).unwrap();
     await_image(&run.world.store);
     assert_eq!(
@@ -2497,12 +2548,13 @@ fn a_failed_checkpoint_is_retried_after_a_time_without_the_log_growing() {
     run.step_until_reached(|_| script.lock().unwrap().fail.is_empty());
     assert!(run.next().exists());
     std::thread::sleep(std::time::Duration::from_millis(1100));
+    // Each write after the image is written, however long that takes.
+    run.worker_first = true;
     for _ in 0..4 {
         assert_eq!(run.step(), Ok(true));
         if !run.next().exists() {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
     }
     assert!(
         !run.next().exists(),
@@ -2523,9 +2575,8 @@ fn files_named_like_temporaries_of_the_store_are_not_removed() {
     let segment_like = suffixed(&path, ".mlog.rotate.7.8.tmp");
     std::fs::write(&segment_like, b"someone else's").unwrap();
     let other_path = suffixed(&path, ".snapshot.3.4.tmp");
-    let mut other =
-        LogStore::open_or_create(&other_path, StoreIncarnation::new(5), limits(), None, false)
-            .expect("another store at that name");
+    let mut other = open_log(&other_path, StoreIncarnation::new(5), limits(), None, false)
+        .expect("another store at that name");
     other
         .admin(AdminCommand::CreateSession {
             client_id: b"other".to_vec(),
@@ -2533,7 +2584,7 @@ fn files_named_like_temporaries_of_the_store_are_not_removed() {
         .expect("acknowledged by the other store");
     let other_state = other.snapshot().unwrap();
     for require_existing in [false, true] {
-        let store = LogStore::open_or_create(
+        let store = open_log(
             &path,
             StoreIncarnation::new(9),
             limits(),
@@ -2553,12 +2604,10 @@ fn files_named_like_temporaries_of_the_store_are_not_removed() {
         assert!(other_path.exists(), "the checkpoint of the other store");
     }
     drop(other);
-    let reopened =
-        LogStore::open_or_create(&other_path, StoreIncarnation::new(5), limits(), None, true)
-            .expect("the other store reopens");
+    let reopened = open_log(&other_path, StoreIncarnation::new(5), limits(), None, true)
+        .expect("the other store reopens");
     assert_eq!(reopened.snapshot().unwrap(), other_state);
     drop(reopened);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The binaries before the temporary directory wrote a checkpoint image
@@ -2573,8 +2622,7 @@ fn files_named_like_temporaries_of_the_store_are_not_removed() {
 fn images_the_previous_binary_left_beside_the_database_are_kept_and_counted() {
     let dir = temp_dir("old-images");
     let path = dir.join("store.sqlite");
-    let mut store =
-        LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false).unwrap();
+    let mut store = open_log(&path, StoreIncarnation::new(9), limits(), None, false).unwrap();
     store
         .admin(AdminCommand::CreateSession {
             client_id: b"before".to_vec(),
@@ -2619,8 +2667,7 @@ fn images_the_previous_binary_left_beside_the_database_are_kept_and_counted() {
     std::fs::write(&target, &image).unwrap();
     std::os::unix::fs::symlink(&target, &linked).unwrap();
 
-    let mut store =
-        LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true).unwrap();
+    let mut store = open_log(&path, StoreIncarnation::new(9), limits(), None, true).unwrap();
     assert_eq!(store.snapshot().unwrap(), expected);
     assert_eq!(
         store.images_left_beside(),
@@ -2647,7 +2694,6 @@ fn images_the_previous_binary_left_beside_the_database_are_kept_and_counted() {
             .is_symlink()
     );
     assert_eq!(std::fs::read(&target).unwrap(), image);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// An operator's standalone SQLite backup may be named exactly as an image
@@ -2659,8 +2705,7 @@ fn images_the_previous_binary_left_beside_the_database_are_kept_and_counted() {
 fn a_standalone_backup_named_like_an_earlier_image_and_its_journal_survive_an_open() {
     let dir = temp_dir("backup");
     let path = dir.join("store.sqlite");
-    let mut store =
-        LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false).unwrap();
+    let mut store = open_log(&path, StoreIncarnation::new(9), limits(), None, false).unwrap();
     store
         .admin(AdminCommand::CreateSession {
             client_id: b"backed-up".to_vec(),
@@ -2675,7 +2720,7 @@ fn a_standalone_backup_named_like_an_earlier_image_and_its_journal_survive_an_op
     std::fs::write(&named, &backup).unwrap();
     std::fs::write(&journal, b"the operator's own bytes").unwrap();
     for require_existing in [true, false] {
-        let store = LogStore::open_or_create(
+        let store = open_log(
             &path,
             StoreIncarnation::new(9),
             limits(),
@@ -2695,7 +2740,6 @@ fn a_standalone_backup_named_like_an_earlier_image_and_its_journal_survive_an_op
             "the journal beside it is kept"
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The names in `dir`, sorted.
@@ -2732,8 +2776,7 @@ fn a_second_open_after_an_interrupted_ownership_record_recovers() {
         let temps = suffixed(&path, ".mqttiumd-tmp");
         let expected = existing.then(|| {
             let mut store =
-                LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
-                    .unwrap();
+                open_log(&path, StoreIncarnation::new(9), limits(), None, false).unwrap();
             store
                 .admin(AdminCommand::CreateSession {
                     client_id: b"before".to_vec(),
@@ -2749,7 +2792,7 @@ fn a_second_open_after_an_interrupted_ownership_record_recovers() {
             ..Script::default()
         }));
         let crashed = catch_unwind(AssertUnwindSafe(|| {
-            LogStore::open_or_create_with_store_hook(
+            open_log_hooked(
                 &path,
                 StoreIncarnation::new(9),
                 limits(),
@@ -2774,9 +2817,8 @@ fn a_second_open_after_an_interrupted_ownership_record_recovers() {
             let len = entry.metadata().unwrap().len();
             std::fs::write(entry.path(), vec![0u8; usize::try_from(len).unwrap()]).unwrap();
         }
-        let mut store =
-            LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
-                .unwrap_or_else(|e| panic!("existing {existing}: the second open: {e:?}"));
+        let mut store = open_log(&path, StoreIncarnation::new(9), limits(), None, false)
+            .unwrap_or_else(|e| panic!("existing {existing}: the second open: {e:?}"));
         if let Some(expected) = expected {
             assert_eq!(store.snapshot().unwrap(), expected);
         }
@@ -2795,7 +2837,6 @@ fn a_second_open_after_an_interrupted_ownership_record_recovers() {
             left,
             "the interrupted build is left as it is"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -2814,7 +2855,7 @@ fn the_temporary_directory_is_published_whole_and_an_unmarked_one_is_refused() {
         ..Script::default()
     }));
     let crashed = catch_unwind(AssertUnwindSafe(|| {
-        LogStore::open_or_create_with_store_hook(
+        open_log_hooked(
             &path,
             StoreIncarnation::new(9),
             limits(),
@@ -2828,8 +2869,8 @@ fn the_temporary_directory_is_published_whole_and_an_unmarked_one_is_refused() {
     assert_eq!(listing(&temps), ["owner"], "published whole");
     // The rename's directory entry is lost with the power.
     std::fs::rename(&temps, dir.join("store.sqlite.mqttiumd-tmp.1.1.new")).unwrap();
-    let store = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
-        .expect("published again");
+    let store =
+        open_log(&path, StoreIncarnation::new(9), limits(), None, false).expect("published again");
     drop(store);
     assert_eq!(listing(&temps), ["owner"]);
 
@@ -2851,8 +2892,8 @@ fn the_temporary_directory_is_published_whole_and_an_unmarked_one_is_refused() {
         }
         std::fs::write(temps.join("snapshot.1.2.tmp"), b"kept").unwrap();
         let before = listing(&temps);
-        let error = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
-            .expect_err(case);
+        let error =
+            open_log(&path, StoreIncarnation::new(9), limits(), None, true).expect_err(case);
         assert!(
             matches!(&error, OpenError::WriterLock(e) if e.to_string() == "log_temporary_directory_unmarked"),
             "{case}: {error:?}"
@@ -2864,7 +2905,6 @@ fn the_temporary_directory_is_published_whole_and_an_unmarked_one_is_refused() {
             "{case}: the record is not written"
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A directory at the store's temporary name, private to the user but
@@ -2882,7 +2922,7 @@ fn an_unmarked_temporary_directory_is_refused_and_no_linked_file_is_written() {
     let operators = dir.join("operators-file");
     std::fs::write(&operators, b"").unwrap();
     std::fs::hard_link(&operators, temps.join("owner.staging")).unwrap();
-    let opened = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false);
+    let opened = open_log(&path, StoreIncarnation::new(9), limits(), None, false);
     assert_eq!(
         std::fs::read(&operators).unwrap(),
         b"",
@@ -2896,7 +2936,6 @@ fn an_unmarked_temporary_directory_is_refused_and_no_linked_file_is_written() {
         "{opened:?}"
     );
     drop(opened);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// An open that finds the temporary directory makes it, and its record,
@@ -2908,8 +2947,7 @@ fn an_open_syncs_the_temporary_directory_before_it_trusts_its_record() {
     let dir = temp_dir("temp-dir-sync");
     let path = dir.join("store.sqlite");
     let temps = suffixed(&path, ".mqttiumd-tmp");
-    let store =
-        LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false).unwrap();
+    let store = open_log(&path, StoreIncarnation::new(9), limits(), None, false).unwrap();
     drop(store);
     std::fs::remove_file(suffixed(&path, ".mlog")).unwrap();
     let listing = |dir: &Path| {
@@ -2941,7 +2979,6 @@ fn an_open_syncs_the_temporary_directory_before_it_trusts_its_record() {
     drop(opened);
     assert_eq!(listing(&temps), before, "a temporary file is created");
     assert!(!suffixed(&path, ".mlog").exists(), "a fresh log is created");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A store is created only where none of its names exists: a `.mlog`
@@ -2953,14 +2990,13 @@ fn a_new_store_is_not_created_over_an_existing_log() {
     let dir = temp_dir("create-over-log");
     let path = dir.join("store.sqlite");
     std::fs::write(suffixed(&path, ".mlog"), FOREIGN).unwrap();
-    let opened = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false);
+    let opened = open_log(&path, StoreIncarnation::new(9), limits(), None, false);
     assert_eq!(
         std::fs::read(suffixed(&path, ".mlog")).unwrap(),
         FOREIGN,
         "the existing log is overwritten"
     );
     assert!(matches!(opened, Err(OpenError::Corrupt)), "{opened:?}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Attempts that fail at the cap, one a second, do not accumulate the
@@ -3040,18 +3076,19 @@ fn a_promotion_that_leaves_a_file_at_the_new_segment_name_stops_the_store() {
     if committed {
         let expected = run.world.store.snapshot().unwrap();
         let Run {
-            dir, path, world, ..
+            dir: _dir,
+            path,
+            world,
+            ..
         } = run;
         drop(world);
-        let reopened =
-            LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true);
+        let reopened = open_log(&path, StoreIncarnation::new(9), limits(), None, true);
         assert!(
             matches!(&reopened, Ok(store) if store.snapshot().unwrap() == expected),
             "a write acknowledged after the promotion and a reopen that refuses: {:?}",
             reopened.as_ref().map(|_| ())
         );
         drop(reopened);
-        let _ = std::fs::remove_dir_all(&dir);
     } else {
         assert!(run.world.store.is_stalled(), "refused, and not stalled");
     }
@@ -3104,7 +3141,7 @@ fn a_built_directory_left_under_the_next_name_does_not_stop_the_open() {
         std::fs::write(name.join("owner"), b"left by an interrupted open").unwrap();
         left.push(name);
     }
-    let opened = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false);
+    let opened = open_log(&path, StoreIncarnation::new(9), limits(), None, false);
     assert!(
         opened.is_ok(),
         "the open stops on a leftover's name: {opened:?}"
@@ -3118,7 +3155,6 @@ fn a_built_directory_left_under_the_next_name_does_not_stop_the_open() {
             name.display()
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A run of failures ends with the rotation that ends it, whichever way it
@@ -3546,25 +3582,20 @@ fn a_flipped_bit_of_the_flags_is_damage_and_unknown_flags_are_a_format() {
         "unknown flags",
         "a flipped bit beside .mlog.next",
     ] {
-        let dir;
+        let _dir;
         let path;
         let wal;
-        let crashed;
         if case.ends_with(".mlog.next") {
             let rotation = crash_at(StorePoint::Promoting, |_| Vec::new());
-            dir = rotation.dir.clone();
             path = rotation.path.clone();
             wal = rotation.wal();
-            crashed = Some(rotation);
+            _dir = rotation.dir;
         } else {
-            dir = temp_dir("flags");
+            let dir = temp_dir("flags");
             path = dir.join("store.sqlite");
             wal = suffixed(&path, ".mlog");
-            drop(
-                LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
-                    .unwrap(),
-            );
-            crashed = None;
+            drop(open_log(&path, StoreIncarnation::new(9), limits(), None, false).unwrap());
+            _dir = dir;
         }
         if case == "unknown flags" {
             rewrite_header(&wal, |h| h[6..8].copy_from_slice(&0x0009u16.to_be_bytes()));
@@ -3572,8 +3603,8 @@ fn a_flipped_bit_of_the_flags_is_damage_and_unknown_flags_are_a_format() {
             flip_bit(&wal, 7, 1);
         }
         let before = std::fs::read(&wal).unwrap();
-        let error = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
-            .expect_err(case);
+        let error =
+            open_log(&path, StoreIncarnation::new(9), limits(), None, true).expect_err(case);
         if case == "unknown flags" {
             assert!(
                 matches!(error, OpenError::UnsupportedLogFormat),
@@ -3583,9 +3614,6 @@ fn a_flipped_bit_of_the_flags_is_damage_and_unknown_flags_are_a_format() {
             assert!(matches!(error, OpenError::Corrupt), "{case}: {error:?}");
         }
         assert_eq!(std::fs::read(&wal).unwrap(), before, "{case}");
-        if crashed.is_none() {
-            let _ = std::fs::remove_dir_all(&dir);
-        }
     }
 }
 
@@ -3604,7 +3632,10 @@ fn a_reopened_log_takes_no_frame_before_its_directory_is_synced() {
     }
     let held = run.world.store.snapshot().unwrap();
     let Run {
-        dir, path, world, ..
+        dir: _dir,
+        path,
+        world,
+        ..
     } = run;
     drop(world);
     let broken = Arc::new(Mutex::new(Script {
@@ -3632,7 +3663,6 @@ fn a_reopened_log_takes_no_frame_before_its_directory_is_synced() {
         .admin(more)
         .expect("written once the directory is synced");
     drop(store);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Right after a checkpoint, a frame whose sync and cut both fail leaves
@@ -3656,21 +3686,23 @@ fn a_clean_checkpoint_leaves_no_uncommitted_frame_after_a_failed_cut() {
     let reported = run.world.store.compact();
     let expected = run.world.store.snapshot().unwrap();
     let Run {
-        dir, path, world, ..
+        dir: _dir,
+        path,
+        world,
+        ..
     } = run;
     drop(world);
     assert!(reported.is_ok(), "the cut can be made now: {reported:?}");
-    let log = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
-        .expect("log reopen");
+    let log = open_log(&path, StoreIncarnation::new(9), limits(), None, true).expect("log reopen");
     let by_log = log.snapshot().unwrap();
     drop(log);
+    settle();
     let by_checkpoint = mqttiumd_store_sqlite::SqliteStore::open(&path)
         .expect("checkpoint alone")
         .try_snapshot()
         .unwrap();
     assert_eq!(by_log, expected, "the log adds nothing to the checkpoint");
     assert_eq!(by_checkpoint, expected, "the checkpoint holds the state");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The last promotion of an explicit checkpoint, verified: `.mlog`
@@ -3776,9 +3808,8 @@ fn a_delayed_creator_recovers_a_rotation_left_meanwhile() {
     let next = suffixed(&path, ".mlog.next");
     let hook: StoreHook = Box::new(move |point| {
         if point == StorePoint::Creating && first.lock().unwrap().is_none() {
-            let mut store =
-                LogStore::open_or_create(&other, StoreIncarnation::new(9), limits(), None, false)
-                    .expect("the other process creates the store");
+            let mut store = open_log(&other, StoreIncarnation::new(9), limits(), None, false)
+                .expect("the other process creates the store");
             store.set_checkpoint_bytes(store.wal_len() + THRESHOLD);
             for n in 0..512 {
                 store
@@ -3796,7 +3827,7 @@ fn a_delayed_creator_recovers_a_rotation_left_meanwhile() {
         }
         Ok(())
     });
-    let store = LogStore::open_or_create_with_store_hook(
+    let store = open_log_hooked(
         &path,
         StoreIncarnation::new(10),
         limits(),
@@ -3808,5 +3839,4 @@ fn a_delayed_creator_recovers_a_rotation_left_meanwhile() {
     let acknowledged = created.lock().unwrap().clone().expect("created meanwhile");
     assert_eq!(store.snapshot().unwrap(), acknowledged);
     drop(store);
-    let _ = std::fs::remove_dir_all(&dir);
 }

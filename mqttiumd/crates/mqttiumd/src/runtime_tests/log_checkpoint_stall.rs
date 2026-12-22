@@ -3,6 +3,8 @@
 //! writer's budget and reports it incomplete, the worker still holding the
 //! store's lease.
 use super::*;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 /// With a write already refused at the cap, the writer's Stop runs the
 /// explicit checkpoint, which joins the worker of the image: held at a
@@ -33,10 +35,13 @@ fn a_stop_with_the_image_held_returns_within_the_writer_budget_incomplete() {
     // Bounded, so that no run can hang on it: far past the budget.
     let (open, gate) = std::sync::mpsc::channel::<()>();
     let gate = std::sync::Mutex::new(gate);
+    let released = Arc::new(AtomicBool::new(false));
     {
         let log = writer_loop.log_store_for_test().expect("a log store");
+        let released = released.clone();
         log.set_image_gate(Some(Arc::new(move || {
             let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(60));
+            released.store(true, Ordering::SeqCst);
         })));
         log.set_checkpoint_bytes(0);
     }
@@ -88,17 +93,40 @@ fn a_stop_with_the_image_held_returns_within_the_writer_budget_incomplete() {
             }
         }
     });
+    // The instants at which the stop's wait begins one of its pauses.
+    let pauses = Rc::new(RefCell::new(Vec::new()));
+    let seen = pauses.clone();
+    crate::delivery_shard::STOP_WAIT.with(|seam| {
+        *seam.borrow_mut() = Some(Box::new(move || {
+            seen.borrow_mut().push(Instant::now());
+            std::thread::sleep(Duration::from_millis(2));
+        }));
+    });
     let started = Instant::now();
     let run = super::super::start::finish_threaded(&mut writer, &events, &cancel, Ok(()));
     let took = started.elapsed();
+    crate::delivery_shard::STOP_WAIT.with(|seam| seam.borrow_mut().take());
+    assert!(
+        !released.load(Ordering::SeqCst),
+        "the image was held until the stop returned"
+    );
     assert!(
         matches!(&run, Err(failure) if failure.code == "writer_shutdown_deadline"),
         "{run:?}"
     );
-    assert!(
-        took < Duration::from_secs(7),
-        "the stop took {took:?} with a budget of five seconds"
-    );
+    // One deadline, five seconds after the wait began. It was set before the
+    // first pause, so a pause that begins later than five seconds after the
+    // first is the one whose check came just before the deadline: at most
+    // one, however slow the machine. A longer budget or a second wait makes
+    // hundreds.
+    let budget = Duration::from_secs(5);
+    let pauses = pauses.borrow();
+    let first = *pauses.first().expect("the stop waits for the writer");
+    let late = pauses.iter().filter(|at| **at > first + budget).count();
+    assert!(late <= 1, "{late} pauses past the deadline of the stop");
+    assert!(took >= budget, "the stop gave up after {took:?}");
+    // A watchdog, not the budget.
+    assert!(took < Duration::from_secs(30), "the stop took {took:?}");
     let journal: Vec<serde_json::Value> = std::fs::read_to_string(&event_path)
         .unwrap()
         .lines()
