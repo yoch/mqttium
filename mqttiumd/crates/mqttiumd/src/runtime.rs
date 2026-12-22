@@ -644,7 +644,6 @@ pub struct Config {
 pub(crate) const QUEUE_DROPPED_INTERVAL: Duration = Duration::from_secs(10);
 
 /// See `Runtime::journal_queue_dropped`.
-#[derive(Default)]
 pub(crate) struct QueueDroppedJournal {
     taken: Vec<(SessionId, u64)>,
     /// Per session: when its last record was written, and the skips since.
@@ -652,6 +651,16 @@ pub(crate) struct QueueDroppedJournal {
     /// When the earliest pending count is due (`Self::due_recomputed`),
     /// written with `pending`: a bound of the coordinator's wait.
     due: wait_bound::OwedInstant<{ wait_bound::DeadlineSource::QueueDropped as u8 }>,
+}
+
+impl Default for QueueDroppedJournal {
+    fn default() -> Self {
+        Self {
+            taken: Vec::new(),
+            pending: FlatMap::with_limit(crate::writer::SESSIONS),
+            due: wait_bound::OwedInstant::NONE,
+        }
+    }
 }
 
 impl QueueDroppedJournal {
@@ -1553,7 +1562,7 @@ impl PeerTable {
         Self {
             entries: Vec::new(),
             free: Vec::new(),
-            index: FlatMap::new(),
+            index: FlatMap::with_limit(crate::writer::SESSIONS),
             len: 0,
             dead_entries: 0,
         }
@@ -1694,10 +1703,10 @@ struct PendingPeers {
 }
 
 impl PendingPeers {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             listed: Vec::new(),
-            places: FlatMap::new(),
+            places: FlatMap::with_limit(crate::writer::SESSIONS),
         }
     }
 
@@ -3852,6 +3861,8 @@ impl Runtime<'_> {
             *count > 0 || last.is_some_and(|at| now.duration_since(at) < QUEUE_DROPPED_INTERVAL)
         });
         journal.due.set(journal.due_recomputed());
+        // In the order of the sessions, whatever that of the table.
+        due.sort_unstable();
         for (session, count) in due {
             let client = self.client_of_session(session);
             self.events
