@@ -363,10 +363,11 @@ pub struct Limits {
     /// The memory of the stored messages, content and what surrounds it:
     /// `Accounts::stored_bytes` never goes above it. The messages may take
     /// seven eighths of it (`message_bytes`), the retained ones a half
-    /// (`retained_bytes`), and the Wills have the last eighth
-    /// (`will_bytes`): messages that fill their share keep no client with a
-    /// Will from connecting.
+    /// (`retained_bytes`), and the last eighth is for the Wills
+    /// (`will_bytes`) and the messages they become.
     pub stored_bytes: u64,
+    /// The recipients of the stored messages, a retained value counting for
+    /// one, and a Will too. Shared as the memory is.
     pub references: References,
     pub exchange_slots: ExchangeSlots,
     pub receipt_slots: ReceiptSlots,
@@ -399,7 +400,42 @@ impl Limits {
     #[inline]
     #[must_use]
     pub const fn will_bytes(&self) -> u64 {
-        self.stored_bytes / 8
+        of_wills(self.stored_bytes)
+    }
+}
+
+/// The part of a limit of the stored messages that is for the Wills.
+const fn of_wills(limit: u64) -> u64 {
+    limit / 8
+}
+
+/// What the messages and the Wills take of a limit they share.
+#[derive(Clone, Copy)]
+struct Shared {
+    messages: u64,
+    wills: u64,
+}
+
+impl Shared {
+    const fn whole(self) -> u64 {
+        self.messages.saturating_add(self.wills)
+    }
+
+    /// Whether `limit` refuses an operation that leaves this of what was held
+    /// `before` (`exceeds`). The messages stay out of the part of the Wills,
+    /// and these within it. The message a Will becomes goes with its Will to
+    /// where that one had its place, and is compared with the whole alone:
+    /// it never waits for the room that only its own client can make. No
+    /// operation that raises the whole leaves it above the limit.
+    #[inline]
+    const fn over(self, limit: u64, before: Self) -> bool {
+        let of_wills = of_wills(limit);
+        // No other message comes with the end of a Will: a command publishes
+        // it, and adds that message alone, or drops it, and adds none.
+        let ends_a_will = self.wills < before.wills;
+        exceeds(limit, before.whole(), self.whole())
+            || exceeds(of_wills, before.wills, self.wills)
+            || (!ends_a_will && exceeds(limit - of_wills, before.messages, self.messages))
     }
 }
 
@@ -449,7 +485,7 @@ impl RunLimits {
             ),
             (
                 "references",
-                accounts.references.get(),
+                accounts.recipients().whole(),
                 limits.references.get(),
                 last.references.get(),
             ),
@@ -523,13 +559,14 @@ impl Held {
         }
     }
 
-    /// The shares of the budget of `limits` that this is over.
+    /// What this is over of the budget of `limits` and its shares. The share
+    /// of the messages is not compared: those of Wills may stand above it.
     pub fn over_budget(&self, limits: &Limits) -> impl Iterator<Item = OverLimit> {
         [
             (
-                "message_bytes",
-                self.accounts.message_share(),
-                limits.message_bytes(),
+                "stored_bytes",
+                self.accounts.stored_bytes(),
+                limits.stored_bytes,
             ),
             (
                 "retained_bytes",
@@ -716,7 +753,23 @@ impl Accounts {
     #[inline]
     #[must_use]
     pub const fn stored_bytes(&self) -> u64 {
-        self.message_share().saturating_add(self.will_share())
+        self.bytes().whole()
+    }
+
+    #[inline]
+    const fn bytes(&self) -> Shared {
+        Shared {
+            messages: self.message_share(),
+            wills: self.will_share(),
+        }
+    }
+
+    #[inline]
+    const fn recipients(&self) -> Shared {
+        Shared {
+            messages: self.references.get(),
+            wills: self.wills,
+        }
     }
 
     /// What the messages take of it: for each one its payload, its topic and
@@ -738,8 +791,6 @@ impl Accounts {
     }
 
     /// What the Wills take of it: each what a message for one recipient does.
-    /// The message it becomes leaves this share for the other, and waits
-    /// while that one is full.
     #[inline]
     #[must_use]
     pub const fn will_share(&self) -> u64 {
@@ -775,21 +826,12 @@ impl Accounts {
                 .checked_add(more.receipt_slots)
                 .ok_or(Resource::ReceiptSlots)?,
         };
-        if exceeds(
-            limits.message_bytes(),
-            before.message_share(),
-            charged.message_share(),
-        ) || exceeds(
-            limits.will_bytes(),
-            before.will_share(),
-            charged.will_share(),
-        ) {
+        if charged.bytes().over(limits.stored_bytes, before.bytes()) {
             Err(bytes)
-        } else if exceeds(
-            limits.references.get(),
-            before.references.get(),
-            charged.references.get(),
-        ) {
+        } else if charged
+            .recipients()
+            .over(limits.references.get(), before.recipients())
+        {
             Err(Resource::References)
         } else if exceeds(
             limits.exchange_slots.get(),
@@ -1742,40 +1784,64 @@ mod tests {
         assert_eq!(over.stored_bytes(), u64::MAX);
     }
 
-    /// The Wills and the messages each have their share, and neither takes
-    /// from the other. A Will leaves its own when it becomes a message, which
-    /// waits for room as any other.
+    /// The memory and the recipients are shared alike: seven eighths for the
+    /// messages, the last one for the Wills, in whatever order they come. The
+    /// message a Will becomes takes the place of that Will, and the whole is
+    /// never passed.
     #[test]
-    fn a_full_share_leaves_the_other_alone() {
-        let mut limits = limits();
-        limits.stored_bytes = 16_384;
-        assert_eq!(
-            (limits.message_bytes(), limits.will_bytes()),
-            (14_336, 2_048)
-        );
-        let one = Accounts::message(PayloadBytes::new(1_024), References::new(1));
-        let will = Accounts::will(0);
-        let fill = |mut held: Accounts, more: Accounts| {
-            let mut times = 0;
-            while let Ok(charged) = held.charged(more, &held, &limits) {
-                (held, times) = (charged, times + 1);
-            }
-            (held, times)
+    fn a_will_keeps_its_place_when_it_becomes_a_message() {
+        let by_bytes = Limits {
+            stored_bytes: 16 * MESSAGE_BYTES,
+            ..limits()
         };
-        for (first, second, expected) in [(one, will, (7, 2)), (will, one, (2, 7))] {
-            let (held, before) = fill(Accounts::NONE, first);
-            let (held, after) = fill(held, second);
-            assert_eq!((before, after), expected);
-            assert_eq!(held.stored_bytes(), limits.stored_bytes);
-            let message = Accounts::message(PayloadBytes::ZERO, References::new(1));
-            let left = held.released(will).unwrap();
-            assert_eq!(
-                left.charged(message, &held, &limits),
-                Err(Resource::PayloadBytes)
-            );
-            let room = held.released(one).unwrap();
-            let left = room.released(will).unwrap();
-            assert!(left.charged(message, &room, &limits).is_ok());
+        let by_recipients = Limits {
+            references: References::new(16),
+            ..limits()
+        };
+        let to = |recipients| Accounts::message(PayloadBytes::ZERO, References::new(recipients));
+        let (one, will) = (to(1), Accounts::will(0));
+        for (limits, short) in [
+            (by_bytes, Resource::PayloadBytes),
+            (by_recipients, Resource::References),
+        ] {
+            let fill = |mut held: Accounts, more: Accounts| {
+                let mut times = 0;
+                loop {
+                    match held.charged(more, &held, &limits) {
+                        Ok(charged) => (held, times) = (charged, times + 1),
+                        Err(refused) => {
+                            assert_eq!(refused, short);
+                            return (held, times);
+                        }
+                    }
+                }
+            };
+            let mut full = Accounts::NONE;
+            for (first, second, expected) in [(one, will, (14, 2)), (will, one, (2, 14))] {
+                let (held, before) = fill(Accounts::NONE, first);
+                let (held, after) = fill(held, second);
+                assert_eq!((before, after), expected);
+                full = held;
+            }
+            // Both Wills are published: one recipient each, there is no room
+            // for another one.
+            for _ in 0..2 {
+                let left = full.released(will).unwrap();
+                assert_eq!(left.charged(to(2), &full, &limits), Err(short));
+                full = left.charged(one, &full, &limits).expect("its own place");
+                assert_eq!(full.charged(one, &full, &limits), Err(short));
+                assert_eq!(full.charged(will, &full, &limits), Err(short));
+            }
+            assert_eq!((full.payloads, full.wills), (16, 0));
+            // A message ends: a client connects again with a Will. A new
+            // message waits until those of the Wills have left as many places.
+            full = full.released(one).unwrap();
+            assert!(full.charged(will, &full, &limits).is_ok());
+            assert_eq!(fill(full, one).1, 0);
+            full = full.released(one).unwrap();
+            assert_eq!(fill(full, one).1, 0);
+            full = full.released(one).unwrap();
+            assert_eq!(fill(full, one).1, 1);
         }
     }
 
@@ -1853,8 +1919,8 @@ mod tests {
         for (stored_bytes, over) in [
             (4_047, vec![("retained_bytes", 2_023)]),
             (
-                2_312,
-                vec![("message_bytes", 2_023), ("retained_bytes", 1_156)],
+                2_023,
+                vec![("stored_bytes", 2_023), ("retained_bytes", 1_011)],
             ),
         ] {
             let limits = budget(stored_bytes);

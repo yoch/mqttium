@@ -6512,16 +6512,16 @@ mod tests {
             }
             drop(store);
 
-            let refused = open(1_000, false).err().expect("it holds more");
+            let refused = open(2_000, false).err().expect("it holds more");
             assert_eq!(refused.code, "store_over_limit", "{mode}");
             let expected = [OverLimit {
                 limit: "will_bytes",
                 held: 1_034,
-                allowed: 125,
+                allowed: 250,
             }];
             // The second start finds the limits of the first in the store.
             for _ in 0..2 {
-                let (mut store, boot) = open(1_000, true).unwrap();
+                let (mut store, boot) = open(2_000, true).unwrap();
                 assert_eq!(boot.over_budget, expected, "{mode}");
                 if let StoreBackend::Volatile { handle, .. } = &mut store {
                     handle.save_snapshot().unwrap();
