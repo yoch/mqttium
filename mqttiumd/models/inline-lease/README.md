@@ -177,7 +177,7 @@ and `Owner::shard_fence_scans` with
 | `Ack` | the shard's finish of a delivery, `InlineClaimLease::release_pi` | `a_read_of_the_store_does_not_deliver_a_claim_the_coordinator_still_owes` |
 | `TryPublish` | `DeliveryShardWorker::try_publish_lease`, `InlineClaimLease::publish_eligible` | `a_published_lease_keeps_the_identifier_of_a_waiting_committed_claim` |
 | `Done` | none: the run is over | none |
-| `Subscribe` | A SUBSCRIBE commits and opens a replay stream; the hold leaves in the same step (`CoordToShard::NotifyDirty` follows the SUBACK) (`MReplayRoom`). | `live_qos0_waits_for_the_copies`, to be written with sharded replay hold |
+| `Subscribe` | A SUBSCRIBE commits: it opens a replay stream, or commits its copies itself if its session has no stream open; the hold leaves in the same step (`CoordToShard::NotifyDirty` follows the SUBACK) (`MReplayRoom`). | `live_qos0_waits_for_the_copies`, to be written with sharded replay hold |
 | `AskPage` | The coordinator holds the room and asks the store for one page, of one copy after a refusal (`MReplayRoom`). | `a_refused_page_is_asked_again_with_one_copy`, to be written with sharded replay hold |
 | `TakePlace` | Others hold the last place that a page takes on the coordinator: the business receipts of its window (`Resource::ReceiptSlots`) (`MReplayRoom`). | to be written with sharded replay hold |
 | `ReleasePlace` | A confirmed collection returns receipts (`Owner::apply_receipts`): the sessions with a page to ask are planned again, as a Will that waits is today (`MReplayRoom`). | to be written with sharded replay hold |
@@ -240,6 +240,18 @@ one only (`OneRoom`), so no page is asked twice for it and none is forgotten.
   (`NoPageForgotten`, `mut-*-plans-nothing`).
 - **A page finds its stream gone.** The room stays with the coordinator, and if
   no stream is left the shard must still be told that the replay is over.
+- **A SUBSCRIBE matches few retained messages.** It may commit their copies
+  itself, but only if its session has no stream open; else it opens one, however
+  few they are. The store answers no read beyond the frontier, so copies
+  committed beyond it wait for the end of the stream, and the stream waits for
+  them (`NothingBeyondTheFrontier`): a full store refuses even the page of one
+  copy, again and again (`mut-inline-under-a-stream`), and an owner whose count
+  moves at each commit never asks for the next page
+  (`mut-inline-under-a-stream-counted`). An owner that counts its memory does
+  not see them, and meets only the first. Copies committed inline before a
+  stream opens are sent first and do no harm; the coordinator may ask for the
+  first page while they wait (`reach-page-beside-inline-copies`), so the bound
+  on the copies that wait is of those of the pages.
 - **The connection ends.** The shard keeps the rows, the hold and the room it
   owes. A notice may be on its way when the next connection opens, so `Attach`
   asks for no other (`mut-attach-asks-again`). It says what waited for the
@@ -258,13 +270,15 @@ an event of another kind, which may never come.
 | Configuration | Workload | Expected |
 | - | - | - |
 | `repaired-removals` | Up to three copies, a store that may refuse, copies removed or quarantined at any time, one live QoS 0 message | every invariant and no deadlock |
-| `repaired-two-streams` | Two streams of up to two copies, a store that may refuse, one UNSUBSCRIBE, one live QoS 0 message | the same |
+| `repaired-two-streams` | Two SUBSCRIBEs of up to two copies, each in a stream or, with none open, inline, a store that may refuse, one UNSUBSCRIBE, one live QoS 0 message | the same |
 | `repaired-cut` | Up to three copies, a store that may refuse, no place for a page during a time, one connection lost at any time, one live QoS 0 message | the same |
-| `repaired-cut-two-streams` | Two streams, one UNSUBSCRIBE, one connection lost | the same |
+| `repaired-cut-two-streams` | The same two SUBSCRIBEs, one UNSUBSCRIBE, one connection lost | the same |
 | `repaired-restart` | Up to three copies, a store that may refuse, copies removed or quarantined, one restart at any time | the same |
 | `mut-refused-asks-nobody` | A refused page tells the shard nothing | deadlock |
 | `mut-refused-asks-at-once` | A refused page is asked again at once, for one copy | `NoPageInVain` violated |
 | `mut-full-refuses-one-copy` | A store filled by others refuses the page of one copy too | `NoPageInVain` violated |
+| `mut-inline-under-a-stream` | A SUBSCRIBE commits its copies itself while a stream is open, the store being full | `NoPageInVain` violated |
+| `mut-inline-under-a-stream-counted` | The same, and the count of the copies that wait moves at each commit | deadlock |
 | `mut-released-plans-nothing` | The release of a place wakes nobody | deadlock |
 | `mut-subscribe-plans-nothing`, `mut-room-plans-nothing`, `mut-fenced-plans-nothing`, `mut-attach-plans-nothing` | Another event that lets the coordinator ask for a page does not make it plan | `NoPageForgotten` violated |
 | `mut-room-before-the-scan` | The shard gives the room back before the copies of the page are in memory | `PageAskedWithRoom` violated |
@@ -278,6 +292,7 @@ an event of another kind, which may never come.
 | `mut-sent-asks-no-turn`, `mut-acknowledged-asks-no-turn`, `mut-expired-asks-no-turn`, `mut-quarantined-asks-no-turn`, `mut-refused-claim-asks-no-turn`, `mut-scan-asks-no-turn` | One event asks for no work turn | `NothingStranded` violated |
 | `reach-room-after-removal`, `reach-refused-page-waits`, `reach-fenced-page` | The room comes back though no copy was sent; a refused page waits for the last copy; a page finds its stream gone | reached |
 | `reach-one-copy`, `reach-page-waits-for-others` | A page of one copy is asked at no copy; a page waits for a place while nothing of its session is left to end | reached |
+| `reach-subscribe-under-a-stream`, `reach-page-beside-inline-copies` | A SUBSCRIBE of one copy opens a stream while the first one is being replayed; a page is asked while copies committed before its stream wait | reached |
 | `reach-notice-across-attach`, `reach-news-in-attach`, `reach-hold-across-attach` | A notice on its way when the next connection opens; the attachment tells of a page; the shard comes back before the scan that ends the hold | reached |
 
 The scan is one read: its pages, the claims and the order of the deliveries are
