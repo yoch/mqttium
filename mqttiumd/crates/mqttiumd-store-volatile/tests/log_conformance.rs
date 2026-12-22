@@ -2,19 +2,22 @@
 //! handling, fail-closed corruption detection, and checkpoint compaction tests
 //! for `LogStore`.
 
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
 use mqttiumd_contract::command::{ClaimDelivery, Command, FinishDelivery, FrozenRecipe, Recipe};
 use mqttiumd_contract::ids::{DeliveryId, OutboundPacketId, Revision, StoreIncarnation};
 use mqttiumd_contract::outcome::{StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::Qos;
+use mqttiumd_lab::store::bounds_conformance;
 use mqttiumd_lab::store::conformance::{self, World, fixture_limits, operation_id, publication_id};
 use mqttiumd_lab::store::retained_conformance;
-use mqttiumd_store_api::{AdminCommand, Durability, DurableStore, Limits};
+use mqttiumd_store_api::{AdminCommand, AdminDone, Durability, DurableStore, Limits};
 use mqttiumd_store_sqlite::{OpenError, SqliteStore, StoragePolicy};
 use mqttiumd_store_volatile::{GroupRefused, LOG_MAX_GROUP, LogStore};
 
@@ -2608,5 +2611,109 @@ fn log_reopens_after_a_group_whose_members_share_a_fresh_operation_with_differen
         "the first receipt is intact"
     );
     drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The log rotates and is checkpointed whatever the store holds within its
+/// limits: here every reference is taken, and the rows of all the tables
+/// together are more than one of them admits. The checkpoint holds that
+/// state, and the store opens on it.
+#[test]
+fn a_log_holding_every_reference_is_rotated_while_it_serves() {
+    const SESSIONS: usize = 64;
+    let limits = Limits {
+        payload_bytes: PayloadBytes::new(256 * 1024 * 1024),
+        references: References::new(65_536),
+        exchange_slots: ExchangeSlots::new(32_768),
+        receipt_slots: ReceiptSlots::new(65_536),
+        max_targets_per_admission: 1_024,
+        max_topic_bytes: 1_024,
+        max_payload_bytes: 1_048_576,
+        max_sessions: 4_096,
+        max_route_targets: 1_024,
+    };
+    let dir = temp_dir("full");
+    let path = dir.join("store.sqlite");
+    let mut world = World::with_limits(
+        &|incarnation, limits| {
+            LogStore::open_or_create(&path, incarnation, limits, None, false).expect("log")
+        },
+        limits,
+    );
+    let mut targets = vec![world.b, world.c];
+    while targets.len() < SESSIONS {
+        let client_id = format!("absent-{}", targets.len()).into_bytes();
+        match world.store.admin(AdminCommand::CreateSession { client_id }) {
+            Ok(AdminDone::SessionCreated { session, .. }) => targets.push(session),
+            other => panic!("the session was not created: {other:?}"),
+        }
+        match world.store.admin(AdminCommand::AddRoute {
+            topic: conformance::TOPIC.to_vec(),
+            session: *targets.last().unwrap(),
+            qos: Qos::AtLeastOnce,
+        }) {
+            Ok(AdminDone::RouteAdded { route_revision }) => world.route_revision = route_revision,
+            other => panic!("the route was not added: {other:?}"),
+        }
+    }
+    let publications = limits.references.get() / SESSIONS as u64;
+    for sequence in 1..publications {
+        let packet = u16::try_from(sequence).unwrap();
+        let command = world.admission(sequence, packet, b"queued", &targets);
+        assert!(world.store.apply(&command).committed_now(), "{sequence}");
+    }
+    // The last admission brings the log to its threshold.
+    world.store.set_checkpoint_bytes(world.store.wal_len());
+    let packet = u16::try_from(publications).unwrap();
+    let command = world.admission(publications, packet, b"queued", &targets);
+    assert!(world.store.apply(&command).committed_now());
+    let stats = world.store.checkpoint_stats();
+    assert_eq!((stats.rotations, stats.failures), (1, 0), "{stats:?}");
+    assert_eq!(world.store.take_checkpoint_failure_notice(), None);
+
+    world.store.compact().expect("the checkpoint is made");
+    let expected = world.store.snapshot().expect("state");
+    assert_eq!(expected.accounts.references, limits.references);
+    assert_eq!(expected.obligations.len(), 65_536);
+    drop(world);
+    let reopened = LogStore::open_or_create(&path, StoreIncarnation::new(999), limits, None, true)
+        .expect("the store opens again");
+    assert!(reopened.snapshot().expect("state") == expected);
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The log alone, and the checkpoint with the log after it, are what a
+/// store opens on.
+#[test]
+fn a_log_store_recovers_what_it_admitted() {
+    let dir = temp_dir("bounds");
+    let path = RefCell::new(PathBuf::new());
+    let opened = Cell::new(0_u32);
+    bounds_conformance::what_is_admitted_is_recovered(
+        &|incarnation, limits| {
+            let next = NEXT.fetch_add(1, Ordering::Relaxed);
+            *path.borrow_mut() = dir.join(format!("{next}.sqlite"));
+            LogStore::open_or_create(&path.borrow(), incarnation, limits, None, false)
+                .expect("a new store")
+        },
+        &|mut store| {
+            opened.set(opened.get() + 1);
+            if opened.get() % 2 == 0 {
+                store.compact().expect("the checkpoint is made");
+            }
+            let limits = store.limits().expect("limits");
+            drop(store);
+            LogStore::open_or_create(
+                &path.borrow(),
+                StoreIncarnation::new(999),
+                limits,
+                None,
+                true,
+            )
+            .expect("the log opens")
+        },
+        120,
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

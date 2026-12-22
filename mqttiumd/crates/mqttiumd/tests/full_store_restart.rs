@@ -4,14 +4,19 @@
 //! comes back is sent its queue.
 //!
 //! The store is filled through its own interface, with the limits of the
-//! broker, then opened by the real executable.
+//! broker, then opened by the real executable. The stores that fill an
+//! account of the limits to its end take minutes, most of them to write:
+//!
+//! ```text
+//! cargo test --release -p mqttiumd --test full_store_restart -- --ignored
+//! ```
 #![cfg(target_os = "linux")]
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
 use mqttiumd_contract::command::{
@@ -25,8 +30,12 @@ use mqttiumd_contract::ids::{
 };
 use mqttiumd_contract::outcome::{EpochOpened, OpeningOutcome, StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::{Qos, SharedBytes};
+use mqttiumd_contract::receipts::{
+    RECEIPT_CONTROL_RESERVE, ReceiptClosure, ReceiptCollection, ReceiptCollectionReply,
+    ReceiptOrigin,
+};
 use mqttiumd_store_api::{AdminCommand, AdminDone, DurableStore, Limits};
-use mqttiumd_store_sqlite::SqliteStore;
+use mqttiumd_store_volatile::{LogStore, VolatileHandle};
 
 /// The limits every store of this broker holds, written out: they are part
 /// of the store and compared when it is opened, so a build that changed one
@@ -46,11 +55,67 @@ const STORED: Limits = Limits {
 const INCARNATION: StoreIncarnation = StoreIncarnation::new(7);
 const OWNER: LogicalOwnerId = LogicalOwnerId::new(0);
 const TOPIC: &[u8] = b"queue";
-/// 33 absent sessions hold 993 publications each: 32,769 deliveries, one
-/// more than there are exchange slots, and each queue under the default
-/// `max_queued_messages`.
-const SESSIONS: usize = 33;
-const PUBLICATIONS: u64 = 993;
+
+/// What a store is filled with.
+struct Shape {
+    /// Receipts of an earlier run, with the origin that run registered.
+    receipts: u64,
+    /// The absent sessions that each publication is queued for.
+    queued: usize,
+    /// Sessions with no queue.
+    idle: usize,
+    /// Filters of each session, the topic of the publications included.
+    filters: usize,
+    publications: u64,
+    payload_bytes: usize,
+}
+
+/// 32,769 deliveries, one more than there are exchange slots; each queue is
+/// under the default `max_queued_messages`.
+const PAST_THE_EXCHANGE_SLOTS: Shape = Shape {
+    receipts: 0,
+    queued: 33,
+    idle: 0,
+    filters: 1,
+    publications: 993,
+    payload_bytes: 8,
+};
+/// A start collects the receipts of the runs before it 128 rows at a time,
+/// the origins included: these take 129 passes.
+const MANY_RECEIPTS: Shape = Shape {
+    receipts: 128 * 128,
+    queued: 1,
+    idle: 0,
+    filters: 1,
+    publications: 8,
+    payload_bytes: 8,
+};
+/// Every reference, every session (the producer is one), every subscription
+/// but for four, and every receipt but for those a run keeps for itself.
+const EVERY_ROW: Shape = Shape {
+    receipts: 65_536 - 1_024 - RECEIPT_CONTROL_RESERVE,
+    queued: 64,
+    idle: 4_095 - 64,
+    filters: 4,
+    publications: 1_024,
+    payload_bytes: 8,
+};
+/// The whole payload account, for one absent session.
+const EVERY_PAYLOAD_BYTE: Shape = Shape {
+    receipts: 0,
+    queued: 1,
+    idle: 0,
+    filters: 1,
+    publications: 256,
+    payload_bytes: 1_048_576,
+};
+
+impl Shape {
+    /// The payload of the publication `sequence`: its number, padded.
+    fn payload(&self, sequence: u64) -> Vec<u8> {
+        format!("{sequence:0>width$}", width = self.payload_bytes).into_bytes()
+    }
+}
 
 struct Directory(PathBuf);
 
@@ -81,15 +146,60 @@ fn create_session(store: &mut impl DurableStore, client_id: Vec<u8>) -> SessionI
     }
 }
 
-/// Queues `PUBLICATIONS` messages for each of `SESSIONS` absent sessions.
-fn fill(store: &mut impl DurableStore) {
+/// Opens the epoch of a run.
+fn open_epoch(store: &mut impl DurableStore, run: u8) -> RunEpoch {
+    let ledger = store.ledger().unwrap();
+    let command = OpenEpoch {
+        attempt: OpeningAttempt {
+            startup: StartupNonce::new([run; 16]),
+            ticket: OpeningTicket::new(1),
+        },
+        incarnation: ledger.incarnation(),
+        after: ledger.last_opened(),
+    };
+    match store.open_epoch(&command).unwrap() {
+        OpeningOutcome::Committed(EpochOpened { epoch, .. }) => epoch,
+        other => panic!("the epoch was not opened: {other:?}"),
+    }
+}
+
+/// A run that registered one origin and left `count` receipts.
+fn leave_receipts(store: &mut impl DurableStore, count: u64) {
+    let epoch = open_epoch(store, 1);
+    let operation =
+        |owner, sequence| OperationId::new(INCARNATION, epoch, owner, OperationSeq::new(sequence));
+    let registered = store.collect_receipts(ReceiptCollection {
+        closure: ReceiptClosure::empty(ReceiptOrigin::of(operation(LogicalOwnerId::new(1), 1))),
+        limit: 1,
+    });
+    assert!(
+        matches!(registered, Ok(ReceiptCollectionReply::Applied { .. })),
+        "{registered:?}"
+    );
+    for sequence in 1..=count {
+        let resolved = store.resolve_and_fence(operation(OWNER, sequence));
+        assert!(resolved.fenced_now, "receipt {sequence}");
+    }
+}
+
+fn fill(store: &mut impl DurableStore, shape: &Shape) {
     let producer = create_session(store, b"producer".to_vec());
     let mut route_revision = Revision::new(0);
-    let targets: Vec<SessionId> = (0..SESSIONS)
-        .map(|index| {
-            let session = create_session(store, client(index));
+    let mut targets = Vec::new();
+    for index in 0..shape.queued + shape.idle {
+        let session = create_session(store, client(index));
+        let queued = index < shape.queued;
+        if queued {
+            targets.push(session);
+        }
+        for filter in 0..shape.filters {
+            let topic = if queued && filter == 0 {
+                TOPIC.to_vec()
+            } else {
+                format!("other/{index}/{filter}").into_bytes()
+            };
             match store.admin(AdminCommand::AddRoute {
-                topic: TOPIC.to_vec(),
+                topic,
                 session,
                 qos: Qos::AtLeastOnce,
             }) {
@@ -98,24 +208,19 @@ fn fill(store: &mut impl DurableStore) {
                 }) => route_revision = now,
                 other => panic!("the route was not added: {other:?}"),
             }
-            session
-        })
-        .collect();
-    let ledger = store.ledger().unwrap();
-    let command = OpenEpoch {
-        attempt: OpeningAttempt {
-            startup: StartupNonce::new([1; 16]),
-            ticket: OpeningTicket::new(1),
-        },
-        incarnation: ledger.incarnation(),
-        after: ledger.last_opened(),
-    };
-    let epoch = match store.open_epoch(&command).unwrap() {
-        OpeningOutcome::Committed(EpochOpened { epoch, .. }) => epoch,
-        other => panic!("the epoch was not opened: {other:?}"),
-    };
-    for sequence in 1..=PUBLICATIONS {
-        let command = admission(epoch, route_revision, producer, sequence, &targets);
+        }
+    }
+    let epoch = open_epoch(store, 2);
+    for sequence in 1..=shape.publications {
+        let payload = shape.payload(sequence);
+        let command = admission(
+            epoch,
+            route_revision,
+            producer,
+            sequence,
+            &payload,
+            &targets,
+        );
         match store.apply(&command).reply() {
             StoreReply::Outcome(StoreOutcome::Committed(_)) => {}
             other => panic!("publication {sequence} was not admitted: {other:?}"),
@@ -124,7 +229,7 @@ fn fill(store: &mut impl DurableStore) {
     let accounts = store.snapshot().unwrap().accounts;
     assert_eq!(
         accounts.references.get(),
-        SESSIONS as u64 * PUBLICATIONS,
+        shape.queued as u64 * shape.publications,
         "every delivery is queued"
     );
 }
@@ -134,9 +239,9 @@ fn admission(
     route_revision: Revision,
     producer: SessionId,
     sequence: u64,
+    payload: &[u8],
     targets: &[SessionId],
 ) -> StoreCommand {
-    let payload = format!("{sequence}").into_bytes();
     let length = PayloadBytes::new(payload.len() as u64);
     let publication = PublicationId::new(INCARNATION, epoch, OWNER, PublicationSeq::new(sequence));
     let targets: Vec<Target> = targets
@@ -181,7 +286,7 @@ fn admission(
     });
     StoreCommand {
         recipe: FrozenRecipe::freeze(recipe).unwrap(),
-        payload: Some(SharedBytes::copy_from(&payload, 1024).unwrap()),
+        payload: Some(SharedBytes::copy_from(payload, STORED.max_payload_bytes).unwrap()),
     }
 }
 
@@ -238,7 +343,7 @@ impl Drop for Broker {
 
 /// The session `name` comes back and is sent its queue in order; it
 /// acknowledges nothing, so the store keeps everything.
-fn is_sent_its_queue(addr: SocketAddr, name: &[u8]) {
+fn is_sent_its_queue(addr: SocketAddr, name: &[u8], shape: &Shape) {
     let mut stream = TcpStream::connect(addr).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -252,35 +357,101 @@ fn is_sent_its_queue(addr: SocketAddr, name: &[u8]) {
     stream.read_exact(&mut connack).unwrap();
     assert_eq!(connack, [0x20, 2, 1, 0], "the session is present");
     for sequence in 1..=8 {
-        let mut head = [0; 2];
-        stream.read_exact(&mut head).unwrap();
-        assert_eq!(head[0] & 0xf6, 0x32, "a QoS 1 PUBLISH");
-        let mut body = vec![0; usize::from(head[1])];
+        let mut byte = [0; 1];
+        stream.read_exact(&mut byte).unwrap();
+        assert_eq!(byte[0] & 0xf6, 0x32, "a QoS 1 PUBLISH");
+        let mut length = 0;
+        for shift in [0, 7, 14, 21] {
+            stream.read_exact(&mut byte).unwrap();
+            length |= usize::from(byte[0] & 0x7f) << shift;
+            if byte[0] < 0x80 {
+                break;
+            }
+        }
+        let mut body = vec![0; length];
         stream.read_exact(&mut body).unwrap();
         assert_eq!(&body[2..2 + TOPIC.len()], TOPIC);
         let payload = &body[4 + TOPIC.len()..];
-        assert_eq!(payload, format!("{sequence}").as_bytes());
+        assert!(payload == shape.payload(sequence), "message {sequence}");
     }
 }
 
-/// Starts the broker twice on the store at `db`, stopped in between.
-fn starts_twice(db: &Path, mode: &str) {
+/// Fills a store of the storage mode `mode`, then starts the broker twice
+/// on it, stopped in between. What the log holds is replayed by the first
+/// start; the rest is written as one image.
+fn starts_again(mode: &str, name: &str, shape: &Shape) {
+    let directory = Directory::new(&format!("{mode}-{name}"));
+    let db = directory.0.join("store.sqlite");
+    let started = Instant::now();
+    let mut image = VolatileHandle::open_or_create(&db, INCARNATION, STORED, None, false).unwrap();
+    leave_receipts(&mut *image, shape.receipts);
+    if mode == "log" {
+        image.save_snapshot().unwrap();
+        drop(image);
+        fill(
+            &mut LogStore::open_or_create(&db, INCARNATION, STORED, None, true).unwrap(),
+            shape,
+        );
+    } else {
+        fill(&mut *image, shape);
+        image.save_snapshot().unwrap();
+        drop(image);
+    }
+    eprintln!("{mode} {name}: filled in {:?}", started.elapsed());
     for start in 0..2 {
-        let broker = Broker::start(db, mode);
-        is_sent_its_queue(broker.addr, &client(start));
+        let started = Instant::now();
+        let broker = Broker::start(&db, mode);
+        eprintln!("{mode} {name}: ready in {:?}", started.elapsed());
+        is_sent_its_queue(broker.addr, &client(start % shape.queued), shape);
+        let stopped = Instant::now();
         broker.stop();
+        eprintln!("{mode} {name}: stopped in {:?}", stopped.elapsed());
     }
 }
 
 #[test]
 fn a_durable_store_with_more_deliveries_than_exchange_slots_starts_again() {
-    let directory = Directory::new("durable");
-    let db = directory.0.join("store.sqlite");
-    assert!(SESSIONS as u64 * PUBLICATIONS > STORED.exchange_slots.get());
-    let mut store = SqliteStore::create(&db, INCARNATION, STORED).unwrap();
-    fill(&mut store);
-    drop(store);
-    starts_twice(&db, "durable");
+    assert!(33 * 993 > STORED.exchange_slots.get());
+    starts_again("durable", "slots", &PAST_THE_EXCHANGE_SLOTS);
+}
+
+#[test]
+fn a_log_with_more_deliveries_than_exchange_slots_starts_again() {
+    starts_again("log", "slots", &PAST_THE_EXCHANGE_SLOTS);
+}
+
+#[test]
+fn a_durable_store_with_many_closed_receipts_starts_again() {
+    starts_again("durable", "receipts", &MANY_RECEIPTS);
+}
+
+#[test]
+fn a_log_with_many_closed_receipts_starts_again() {
+    starts_again("log", "receipts", &MANY_RECEIPTS);
+}
+
+#[test]
+#[ignore = "takes minutes: see the head of the file"]
+fn a_durable_store_with_every_row_starts_again() {
+    starts_again("durable", "rows", &EVERY_ROW);
+}
+
+#[test]
+#[ignore = "takes minutes: see the head of the file"]
+fn a_log_with_every_row_starts_again() {
+    starts_again("log", "rows", &EVERY_ROW);
+}
+
+#[test]
+#[ignore = "takes minutes: see the head of the file"]
+fn a_durable_store_with_every_payload_byte_starts_again() {
+    starts_again("durable", "payload", &EVERY_PAYLOAD_BYTE);
+}
+
+#[test]
+#[ignore = "takes minutes: see the head of the file"]
+fn a_log_with_every_payload_byte_starts_again() {
+    starts_again("log", "payload", &EVERY_PAYLOAD_BYTE);
 }
 
 #[test]

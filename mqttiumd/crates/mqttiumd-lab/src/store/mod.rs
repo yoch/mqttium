@@ -13,6 +13,7 @@
 //!   so that the SQLite store of lot L7 passes them unchanged.
 
 pub mod adapter;
+pub mod bounds_conformance;
 pub mod conformance;
 pub mod durable;
 pub mod evidence;

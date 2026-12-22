@@ -3,12 +3,13 @@
 //! case is a test of its own, on a file of its own. A case that fails is
 //! a finding about this store, never a case to remove.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mqttiumd_contract::ids::StoreIncarnation;
-use mqttiumd_lab::store::conformance;
 use mqttiumd_lab::store::durable::Limits;
+use mqttiumd_lab::store::{bounds_conformance, conformance};
 use mqttiumd_store_sqlite::SqliteStore;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -33,6 +34,23 @@ fn fresh_path() -> PathBuf {
 
 fn sqlite(incarnation: StoreIncarnation, limits: Limits) -> SqliteStore {
     SqliteStore::create(&fresh_path(), incarnation, limits).expect("a new store")
+}
+
+/// A file closed and opened again gives back every state its limits admit.
+#[test]
+fn a_file_recovers_what_it_admitted() {
+    let path = RefCell::new(PathBuf::new());
+    bounds_conformance::what_is_admitted_is_recovered(
+        &|incarnation, limits| {
+            *path.borrow_mut() = fresh_path();
+            SqliteStore::create(&path.borrow(), incarnation, limits).expect("a new store")
+        },
+        &|store| {
+            drop(store);
+            SqliteStore::open(&path.borrow()).expect("the file opens")
+        },
+        120,
+    );
 }
 
 #[test]

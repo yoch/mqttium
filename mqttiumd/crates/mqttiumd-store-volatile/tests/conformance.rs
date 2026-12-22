@@ -1,6 +1,7 @@
 //! Full contract conformance, differential parity, and atomic SQLite snapshot
 //! verification for `VolatileStore` (ADR 0052).
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,10 +10,11 @@ use mqttiumd_contract::command::{ClaimDelivery, Command, FinishDelivery, FrozenR
 use mqttiumd_contract::ids::{DeliveryId, OutboundPacketId, Revision, StoreIncarnation};
 use mqttiumd_contract::outcome::{StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::Qos;
+use mqttiumd_lab::store::bounds_conformance;
 use mqttiumd_lab::store::conformance::{self, World, fixture_limits, operation_id, publication_id};
 use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_lab::store::retained_conformance;
-use mqttiumd_store_api::{AdminCommand, Durability, DurableStore};
+use mqttiumd_store_api::{AdminCommand, Durability, DurableStore, ReadError, RecoveryRefused};
 use mqttiumd_store_sqlite::{OpenError, SqliteStore, StoragePolicy};
 use mqttiumd_store_volatile::{GroupRefused, MAX_GROUP, VolatileHandle, VolatileStore};
 
@@ -41,6 +43,60 @@ fn volatile_passes_full_retained_conformance_suite() {
 #[test]
 fn volatile_passes_full_message_expiry_conformance_suite() {
     retained_conformance::expiry::all(&VolatileStore::create);
+}
+
+/// The image a volatile store saves is what it opens on.
+#[test]
+fn a_volatile_store_recovers_what_it_admitted() {
+    let dir = temp_dir("bounds");
+    let path = RefCell::new(PathBuf::new());
+    bounds_conformance::what_is_admitted_is_recovered(
+        &|incarnation, limits| {
+            let next = NEXT.fetch_add(1, Ordering::Relaxed);
+            *path.borrow_mut() = dir.join(format!("{next}.sqlite"));
+            VolatileHandle::open_or_create(&path.borrow(), incarnation, limits, None, false)
+                .expect("a new store")
+        },
+        &|mut store| {
+            store.save_snapshot().expect("the image is saved");
+            let limits = store.limits().expect("limits");
+            drop(store);
+            VolatileHandle::open_or_create(
+                &path.borrow(),
+                StoreIncarnation::new(999),
+                limits,
+                None,
+                true,
+            )
+            .expect("the image opens")
+        },
+        400,
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_state_past_a_bound_is_not_read() {
+    for (case, state) in bounds_conformance::states_past_a_bound() {
+        let limit = ReadError::LimitExceeded;
+        for (name, snapshot, page) in [
+            {
+                let store = MemoryStore::reopen(state.clone());
+                ("reference", store.snapshot(), store.recover(None, 64))
+            },
+            {
+                let store = VolatileStore::reopen(state.clone());
+                ("volatile", store.snapshot(), store.recover(None, 64))
+            },
+        ] {
+            assert_eq!(snapshot.err(), Some(limit), "{name}: {case}");
+            assert_eq!(
+                page.err(),
+                Some(RecoveryRefused::Read(limit)),
+                "{name}: {case}"
+            );
+        }
+    }
 }
 
 #[test]
