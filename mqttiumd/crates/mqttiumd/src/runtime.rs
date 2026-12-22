@@ -2540,7 +2540,12 @@ impl Runtime<'_> {
                 })).map_err(event_failure)?;
             }
         }
-        let inventory = (self.expiry_timers.len(), self.clock_checkpoint.is_some());
+        // A deferred checkpoint is still asked for: its attempts, as many as
+        // the store refuses, are not recorded one by one.
+        let inventory = (
+            self.expiry_timers.len(),
+            self.clock_checkpoint.is_some() || self.clock_checkpoint_deferred.get().is_some(),
+        );
         if self.last_expiry_inventory != Some(inventory) {
             self.events
                 .emit(
