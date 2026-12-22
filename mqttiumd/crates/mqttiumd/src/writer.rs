@@ -687,6 +687,10 @@ pub const SESSIONS: usize = mqttiumd_core::owner::MAX_SESSIONS;
 pub const MAX_CLIENT: usize = 1024;
 pub const MAX_TOPIC: usize = 1024;
 pub const MAX_PAYLOAD: usize = 1_048_576;
+const _: () = assert!(
+    MAX_PAYLOAD <= mqttiumd_store_api::STORED_PAYLOAD_BYTES,
+    "a store reads back every message it admits"
+);
 /// The memory of the stored messages of a writer nobody sized: one of a test
 /// or of a tool. A run sizes its own (`stored_memory`).
 pub const STORED_BYTES: u64 = 256 * 1024 * 1024;

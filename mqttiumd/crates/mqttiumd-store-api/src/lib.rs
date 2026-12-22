@@ -78,16 +78,16 @@ impl InventoryRows {
     /// The most rows of each kind in the format of a store. A file with more
     /// is refused before they are read into memory.
     pub const FORMAT: Self = Self {
-        routes: mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS,
+        routes: 10_000_000,
         sessions: 1_000_000,
         // Each belongs to a subscription.
-        replay_streams: mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS,
+        replay_streams: 10_000_000,
         inbound: STORED_ROWS,
         obligations: STORED_ROWS,
         receipts: STORED_ROWS,
         receipt_origins: mqttiumd_contract::receipts::MAX_RECEIPT_ORIGINS,
         claims: STORED_ROWS,
-        retained: mqttiumd_contract::retained::MAX_RETAINED_TOPICS,
+        retained: STORED_ROWS,
         // A client has one at most.
         wills: 1_000_000,
     };
@@ -582,14 +582,15 @@ impl RunLimits {
     }
 }
 
-/// The most deliveries, exchanges or receipts in the format of a store.
-const STORED_ROWS: usize = u32::MAX as usize;
+/// The most deliveries, exchanges, receipts or retained values in the format
+/// of a store.
+const STORED_ROWS: usize = 100_000_000;
 /// What one stored message may have in the format of a store: the receivers
 /// of its admission, its topic, its content. What is stored is read within
 /// these, whatever the bounds of the run, which are those of the next messages.
-pub const STORED_TARGETS: usize = u16::MAX as usize;
+pub const STORED_TARGETS: usize = 1_000_000;
 pub const STORED_TOPIC_BYTES: usize = u16::MAX as usize;
-pub const STORED_PAYLOAD_BYTES: usize = 268_435_455;
+pub const STORED_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
 
 /// What a store holds of everything a limit bounds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

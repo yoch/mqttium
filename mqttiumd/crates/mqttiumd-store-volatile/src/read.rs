@@ -15,7 +15,6 @@ use mqttiumd_contract::pubsub::{
     DeliveryClaim, SubscriptionOptions, WORK_PAGE_LIMIT, WorkCursor, WorkItem,
 };
 use mqttiumd_contract::receipts::{MAX_RECEIPT_ORIGINS, ReceiptClosure, ReceiptOrigin};
-use mqttiumd_contract::retained::MAX_RETAINED_TOPICS;
 use mqttiumd_contract::session::SessionExpiry;
 use mqttiumd_contract::will::{
     MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillIntent, WillState,
@@ -174,9 +173,6 @@ pub(crate) fn validate_retained(
     store: &VolatileStore,
     budget: ReadBudget,
 ) -> Result<(), ReadError> {
-    if store.retained.len() > MAX_RETAINED_TOPICS {
-        return Err(ReadError::LimitExceeded);
-    }
     let mut meter = ReadMeter::new(budget);
     for (topic, record) in &store.retained {
         meter.field(topic.len(), STORED_TOPIC_BYTES)?;
@@ -374,9 +370,6 @@ pub(crate) fn check_message_candidate(
                 return Err(ReadError::InvalidData);
             }
         }
-    }
-    if store.retained.len() > MAX_RETAINED_TOPICS {
-        return Err(ReadError::LimitExceeded);
     }
     let mut retained = false;
     if store.validated {

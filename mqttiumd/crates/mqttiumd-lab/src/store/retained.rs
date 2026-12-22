@@ -1,7 +1,7 @@
 //! Bounded retained ownership and transactional replay for the deterministic store.
 use super::*;
 use mqttiumd_contract::command::DeliveryCause;
-use mqttiumd_contract::retained::{MAX_REPLAYS, MAX_RETAINED_TOPICS, ReplaySubscriptions};
+use mqttiumd_contract::retained::{MAX_REPLAYS, ReplaySubscriptions};
 
 #[derive(Clone, Copy)]
 pub(super) struct IdentityBounds {
@@ -172,9 +172,6 @@ pub(super) fn identity_was_used(state: &DurableState, recipe: &Recipe) -> Result
 }
 
 pub(super) fn validate(state: &DurableState, budget: ReadBudget) -> Result<(), ReadError> {
-    if state.retained.len() > MAX_RETAINED_TOPICS {
-        return Err(ReadError::LimitExceeded);
-    }
     let mut meter = ReadMeter::new(budget);
     for (topic, record) in &state.retained {
         meter.field(topic.len(), STORED_TOPIC_BYTES)?;

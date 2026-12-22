@@ -1,7 +1,7 @@
-//! Schema8 retained ownership and bounded transactional replay.
+//! Retained ownership and bounded transactional replay.
 use super::*;
 use mqttiumd_contract::ids::PublicationSeq;
-use mqttiumd_contract::retained::{MAX_REPLAYS, MAX_RETAINED_TOPICS, ReplaySubscriptions};
+use mqttiumd_contract::retained::{MAX_REPLAYS, ReplaySubscriptions};
 
 #[derive(Clone, Copy)]
 pub(super) struct IdentityBounds {
@@ -519,8 +519,8 @@ impl RetainedCache {
         }
     }
 
-    /// Load and validate the full bounded `retained` inventory without copying
-    /// payload bytes.
+    /// Load and validate the whole `retained` inventory, whose rows the opening
+    /// counted (`check_row_counts`), without copying payload bytes.
     fn load(conn: &Connection) -> Result<Self, Fault> {
         let mut cache = Self::default();
         let mut stmt = conn.prepare_cached(
@@ -531,14 +531,10 @@ impl RetainedCache {
              FROM retained r LEFT JOIN publications p \
              ON p.id=r.publication \
              LEFT JOIN payloads y ON y.id=p.payload \
-             ORDER BY r.topic LIMIT ?1",
+             ORDER BY r.topic",
         )?;
-        let mut rows =
-            stmt.query([i64::try_from(MAX_RETAINED_TOPICS + 1).map_err(|_| Fault::Corrupt)?])?;
+        let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
-            if cache.topics.len() >= MAX_RETAINED_TOPICS {
-                return Err(ReadError::LimitExceeded.into());
-            }
             let topic = reader::borrow_blob(row, 0, STORED_TOPIC_BYTES)?;
             let client = reader::borrow_blob(row, 2, MAX_CLIENT_ID_BYTES)?;
             let producer_owner = sessions::owner(row, 15)?;

@@ -49,7 +49,7 @@ use mqttiumd_contract::receipts::{
     RECEIPT_CONTROL_RESERVE, RECEIPT_DATA_WINDOW, RECEIPT_WINDOW, ReceiptClass, ReceiptClosure,
     ReceiptCollection, ReceiptCollectionRefusal, ReceiptCollectionReply, ReceiptOrigin,
 };
-use mqttiumd_contract::retained::{MAX_RETAINED_TOPICS, RetainMask};
+use mqttiumd_contract::retained::RetainMask;
 use mqttiumd_contract::scoped_map::ScopedKey;
 use mqttiumd_contract::session::{
     SessionAction, SessionCancellations, SessionChange, SessionDetachment, SessionEndReason,
@@ -832,7 +832,7 @@ impl VolatileStore {
             inbound_by_pub: ScopedSeqMap::with_limit(rows),
             outbound_by_target_pi: SegmentedSet::with_limit(rows),
             publications_by_payload: ScopedSeqMap::with_limit(rows),
-            retained_by_pub: ScopedSeqMap::with_limit(MAX_RETAINED_TOPICS),
+            retained_by_pub: ScopedSeqMap::with_limit(limits.max_retained_topics),
             wills_by_client: BTreeMap::new(),
             hot_witness: None,
             witnesses: BTreeMap::new(),
@@ -1059,7 +1059,7 @@ impl VolatileStore {
             outbound_by_target_pi.insert((row.target, row.packet_id));
             outbound.insert(delivery, row);
         }
-        let mut retained_by_pub = ScopedSeqMap::with_limit(MAX_RETAINED_TOPICS);
+        let mut retained_by_pub = ScopedSeqMap::with_limit(state.limits.max_retained_topics);
         let mut dup_retained_pub = false;
         for (topic, row) in &state.retained {
             if retained_by_pub

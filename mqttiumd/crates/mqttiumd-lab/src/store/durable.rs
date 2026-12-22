@@ -2083,9 +2083,6 @@ fn check_message_candidate(state: &DurableState, id: PublicationId) -> Result<()
             return Err(ReadError::InvalidData);
         }
     }
-    if state.retained.len() > mqttiumd_contract::retained::MAX_RETAINED_TOPICS {
-        return Err(ReadError::LimitExceeded);
-    }
     let mut retained = false;
     for (topic, value) in &state.retained {
         if value.publication != id {
