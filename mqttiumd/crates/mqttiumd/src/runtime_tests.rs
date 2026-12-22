@@ -1811,7 +1811,7 @@ fn at_capacity_fresh_open_and_detached_resume_share_one_log_group() {
             let store = mqttiumd_store_volatile::LogStore::open_or_create(
                 &reopen.join("store.sqlite"),
                 mqttiumd_contract::ids::StoreIncarnation::new(1),
-                crate::writer::limits(),
+                crate::writer::limits(crate::writer::STORED_BYTES),
                 None,
                 true,
             )
@@ -5309,7 +5309,8 @@ fn cancelled_startup_never_announces_ready_and_opens_no_epoch() {
             result,
             Err(Failure {
                 code: "startup_cancelled",
-                read: None
+                read: None,
+                ..
             })
         ),
         "an already cancelled startup must terminate as cancelled before declaring readiness"
@@ -5675,7 +5676,8 @@ fn established_typed_startup_failure_takes_precedence_over_cancellation() {
             result,
             Err(Failure {
                 code: "durable_read",
-                read: Some((ReadError::InvalidData, ReadPhase::Open))
+                read: Some((ReadError::InvalidData, ReadPhase::Open)),
+                ..
             })
         ),
         "a typed failure already established by bootstrap must not be flattened into startup cancellation"
@@ -5751,7 +5753,8 @@ fn cancellation_during_unacknowledged_registration_never_announces_ready() {
         result,
         Err(Failure {
             code: "startup_cancelled",
-            read: None
+            read: None,
+            ..
         })
     ));
     let text = std::fs::read_to_string(event_path).unwrap();
@@ -6177,6 +6180,7 @@ fn the_first_refusal_stays_the_result_of_a_direct_run() {
             crate::writer::StorageMode::Volatile {
                 snapshot_interval: None,
             },
+            crate::writer::limits(crate::writer::STORED_BYTES),
         )
         .unwrap();
         if failing == "events_dropped" {
@@ -11974,6 +11978,7 @@ fn direct_volatile_store_commits_inline_and_saves_snapshot() {
         crate::writer::StorageMode::Volatile {
             snapshot_interval: Some(Duration::from_secs(60)),
         },
+        crate::writer::limits(crate::writer::STORED_BYTES),
     )
     .unwrap();
     let mut runtime = direct_runtime(&mut direct, boot, events, 128, 128, Limits::BOUNDED);

@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
+use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots, References};
 use mqttiumd_contract::ids::StoreIncarnation;
 use mqttiumd_lab::store::child_spawns::{settle, spawning};
 use mqttiumd_lab::store::conformance::{World, fixture_limits};
@@ -104,7 +104,7 @@ fn open_log_hooked(
 
 fn limits() -> Limits {
     Limits {
-        payload_bytes: PayloadBytes::new(1024 * 1024),
+        stored_bytes: 1024 * 1024,
         references: References::new(256),
         exchange_slots: ExchangeSlots::new(128),
         receipt_slots: ReceiptSlots::new(256),

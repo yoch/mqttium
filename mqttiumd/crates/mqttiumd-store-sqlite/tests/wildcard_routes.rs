@@ -1,8 +1,6 @@
 //! Durable wildcard subscription options. These are implementation checks,
 //! independent of the network/system reception and its public clients.
-use mqttiumd_contract::capacity::{
-    BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References,
-};
+use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots, ReceiptSlots, References};
 use mqttiumd_contract::command::{
     Command, FrozenRecipe, OpenEpoch, OpeningAttempt, OpeningTicket, Recipe, StartupNonce,
     UpdateSubscriptions,
@@ -40,7 +38,7 @@ impl Drop for Directory {
 }
 fn limits() -> Limits {
     Limits {
-        payload_bytes: PayloadBytes::new(4096),
+        stored_bytes: 64 * 1024,
         references: References::new(16),
         exchange_slots: ExchangeSlots::new(4),
         receipt_slots: ReceiptSlots::new(8192),

@@ -14,9 +14,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
+use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots, References};
 use mqttiumd_contract::ids::StoreIncarnation;
-use mqttiumd_lab::store::conformance::{World, fixture_limits};
+use mqttiumd_lab::store::conformance::{TOPIC, World, fixture_limits};
 use mqttiumd_store_api::{AdminCommand, Applied, DurableState, DurableStore, Limits, UnknownCause};
 use mqttiumd_store_volatile::LogStore;
 use mqttiumd_store_volatile::log::{LogWritePoint, StoreHook, StorePoint};
@@ -38,7 +38,7 @@ fn temp_dir(name: &str) -> PathBuf {
 
 fn limits() -> Limits {
     Limits {
-        payload_bytes: PayloadBytes::new(1024 * 1024),
+        stored_bytes: 1024 * 1024,
         references: References::new(256),
         exchange_slots: ExchangeSlots::new(128),
         receipt_slots: ReceiptSlots::new(256),
@@ -685,4 +685,73 @@ fn a_stall_in_a_threshold_checkpoint_is_reported_once_and_named_by_later_writes(
     assert!(!world.store.take_stall_notice(), "still reported once");
     drop(world);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An opening under another budget writes a checkpoint of its own, then a log
+/// that starts there. Stopped at any of its steps, it leaves a store that
+/// opens under either budget with the same messages and the same answers: a
+/// command refused for want of room is not admitted by its replay.
+#[test]
+fn a_change_of_budget_stopped_at_any_step_replays_the_same_answers() {
+    use mqttiumd_store_api::message_bytes;
+    const PAYLOAD: [u8; 70] = [7; 70];
+    let budget = |messages: u64| Limits {
+        stored_bytes: messages * message_bytes(1, (PAYLOAD.len() + TOPIC.len()) as u64),
+        ..limits()
+    };
+    for stop in 0u64.. {
+        let dir = temp_dir("budget-stopped");
+        let path = dir.join("store.sqlite");
+        let open = |limits| {
+            LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
+                .expect("the store opens")
+        };
+        let mut world = World::with_limits(
+            &|incarnation, limits| {
+                LogStore::open_or_create(&path, incarnation, limits, None, false).expect("log")
+            },
+            budget(2),
+        );
+        let commands = [1u16, 2, 3].map(|n| world.admission(n.into(), n, &PAYLOAD, &[world.b]));
+        let replies = commands
+            .each_ref()
+            .map(|command| world.store.apply(command).committed_now());
+        assert_eq!(replies, [true, true, false]);
+        let refused = world.store.apply(&commands[2]).reply();
+        let before = world.store.snapshot().unwrap();
+        drop(world);
+
+        let steps = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&steps);
+        let hook: StoreHook = Box::new(move |_| {
+            if counted.fetch_add(1, Ordering::Relaxed) == stop {
+                return Err(std::io::Error::other("injected"));
+            }
+            Ok(())
+        });
+        drop(LogStore::open_or_create_with_store_hook(
+            &path,
+            StoreIncarnation::new(9),
+            budget(4),
+            None,
+            true,
+            hook,
+        ));
+        let limits = budget(if stop % 2 == 0 { 4 } else { 2 });
+        let mut store = open(limits);
+        let after = store.snapshot().unwrap();
+        assert_eq!(after.limits, limits, "stopped at {stop}");
+        assert_eq!(after.accounts, before.accounts, "stopped at {stop}");
+        assert_eq!(after.payloads, before.payloads, "stopped at {stop}");
+        assert_eq!(after.operations, before.operations, "stopped at {stop}");
+        assert_eq!(store.apply(&commands[2]).reply(), refused);
+        let state = store.snapshot().unwrap();
+        drop(store);
+        assert_eq!(open(limits).snapshot().unwrap(), state, "stopped at {stop}");
+        let _ = std::fs::remove_dir_all(&dir);
+        if steps.load(Ordering::Relaxed) <= stop {
+            assert!(stop > 3, "the opening has steps to stop at: {stop}");
+            break;
+        }
+    }
 }

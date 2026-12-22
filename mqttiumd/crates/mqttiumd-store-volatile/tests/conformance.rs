@@ -10,10 +10,10 @@ use mqttiumd_contract::command::{ClaimDelivery, Command, FinishDelivery, FrozenR
 use mqttiumd_contract::ids::{DeliveryId, OutboundPacketId, Revision, StoreIncarnation};
 use mqttiumd_contract::outcome::{StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::Qos;
-use mqttiumd_lab::store::bounds_conformance;
 use mqttiumd_lab::store::conformance::{self, World, fixture_limits, operation_id, publication_id};
 use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_lab::store::retained_conformance;
+use mqttiumd_lab::store::{account_conformance, bounds_conformance};
 use mqttiumd_store_api::{AdminCommand, Durability, DurableStore, ReadError, RecoveryRefused};
 use mqttiumd_store_sqlite::{OpenError, SqliteStore, StoragePolicy};
 use mqttiumd_store_volatile::{GroupRefused, MAX_GROUP, VolatileHandle, VolatileStore};
@@ -48,6 +48,37 @@ fn volatile_passes_full_retained_conformance_suite() {
 #[test]
 fn volatile_passes_full_message_expiry_conformance_suite() {
     retained_conformance::expiry::all(&VolatileStore::create);
+}
+
+#[test]
+fn the_account_is_the_sum_of_the_messages() {
+    account_conformance::all(
+        &VolatileStore::create,
+        &|store| VolatileStore::reopen(store.snapshot().expect("the state is read")),
+        1_500,
+    );
+}
+
+#[test]
+fn an_image_opens_under_another_budget_that_holds_it() {
+    let dir = temp_dir("budget");
+    let path = dir.join("store.sqlite");
+    let open = |incarnation, limits, existing| {
+        VolatileHandle::open_or_create(&path, incarnation, limits, None, existing)
+    };
+    account_conformance::another_budget(
+        &|incarnation, limits| open(incarnation, limits, false).expect("a new store"),
+        &|store, limits| {
+            if let Some(store) = store {
+                store.save_snapshot().expect("the image is saved");
+            }
+            match open(StoreIncarnation::new(999), limits, true) {
+                Err(OpenError::OverLimit(over)) => Err(over),
+                opened => Ok(opened.expect("the image opens")),
+            }
+        },
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The image a volatile store saves is what it opens on.

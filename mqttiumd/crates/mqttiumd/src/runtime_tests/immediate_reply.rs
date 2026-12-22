@@ -617,6 +617,7 @@ fn with_twins(config: TwinConfig, test: impl FnOnce(&mut Pair<'_>)) {
             crate::writer::StorageMode::Volatile {
                 snapshot_interval: None,
             },
+            crate::writer::limits(crate::writer::STORED_BYTES),
         )
         .unwrap();
         TEST_INCARNATION.with(|c| c.set(None));

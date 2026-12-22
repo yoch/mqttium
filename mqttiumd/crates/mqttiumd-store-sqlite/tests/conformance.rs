@@ -14,9 +14,9 @@ use mqttiumd_contract::opening::OpeningOutcome;
 use mqttiumd_contract::outcome::StoreReply;
 use mqttiumd_lab::store::durable::{DurableStore, Limits, ReadError, RecoveryRefused};
 use mqttiumd_lab::store::ownership_conformance::open_command;
-use mqttiumd_lab::store::{bounds_conformance, conformance};
+use mqttiumd_lab::store::{account_conformance, bounds_conformance, conformance};
 use mqttiumd_store_api::progress::Progress;
-use mqttiumd_store_sqlite::{SqliteStore, acquire_writer_lock, save_state_atomic};
+use mqttiumd_store_sqlite::{OpenError, SqliteStore, acquire_writer_lock, save_state_atomic};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -43,6 +43,43 @@ fn sqlite(incarnation: StoreIncarnation, limits: Limits) -> SqliteStore {
 }
 
 /// A file closed and opened again gives back every state its limits admit.
+#[test]
+fn the_account_is_the_sum_of_the_messages() {
+    let path = RefCell::new(PathBuf::new());
+    account_conformance::all(
+        &|incarnation, limits| {
+            *path.borrow_mut() = fresh_path();
+            SqliteStore::create(&path.borrow(), incarnation, limits).expect("a new store")
+        },
+        &|store| {
+            drop(store);
+            SqliteStore::open(&path.borrow()).expect("the file opens")
+        },
+        400,
+    );
+}
+
+#[test]
+fn a_file_opens_under_another_budget_that_holds_it() {
+    let path = fresh_path();
+    account_conformance::another_budget(
+        &|incarnation, limits| {
+            SqliteStore::create(&path, incarnation, limits).expect("a new store")
+        },
+        &|store, limits| {
+            drop(store);
+            match SqliteStore::open_under(&path, limits, None) {
+                Ok((store, state)) => {
+                    assert_eq!(store.snapshot().expect("the state"), state);
+                    Ok(store)
+                }
+                Err(OpenError::OverLimit(over)) => Err(over),
+                Err(error) => panic!("the file does not open: {error:?}"),
+            }
+        },
+    );
+}
+
 #[test]
 fn a_file_recovers_what_it_admitted() {
     let path = RefCell::new(PathBuf::new());
@@ -72,7 +109,7 @@ fn a_file_past_a_limit_is_not_read() {
     let held = state.accounts;
     drop(world);
     for (column, held) in [
-        ("limit_payload_bytes", held.payload_bytes.get()),
+        ("limit_payload_bytes", held.stored_bytes()),
         ("limit_references", held.references.get()),
         ("limit_exchange_slots", held.exchange_slots.get()),
         ("limit_receipt_slots", held.receipt_slots.get()),

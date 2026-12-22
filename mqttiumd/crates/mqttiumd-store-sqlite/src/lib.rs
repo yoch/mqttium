@@ -99,11 +99,12 @@ use mqttiumd_contract::outcome::{
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_store_api::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, Durability, DurableState,
-    DurableStore, InboundRecord, InventoryRows, Limits, MAX_CLIENT_ID_BYTES, MessageExpirySweep,
-    ObligationPhase, ObligationRecord, OpenReceipts, OperationRecord, OutboundRecord,
-    PayloadRecord, PublicationRecord, ReadBudget, ReadError, RecoveryCursor, RecoveryPage,
-    RecoveryRefused, Resolved, RetainedRecord, RouteTarget, SessionClockAnchor,
-    SessionClockReading, SessionRecord, SessionState, Settled, UnknownCause, WorkPage,
+    DurableStore, Held, InboundRecord, InventoryRows, Limits, MAX_CLIENT_ID_BYTES,
+    MessageExpirySweep, ObligationPhase, ObligationRecord, OpenReceipts, OperationRecord,
+    OutboundRecord, OverLimit, PayloadRecord, PublicationRecord, ReadBudget, ReadError,
+    RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved, RetainedRecord, RouteTarget,
+    SessionClockAnchor, SessionClockReading, SessionRecord, SessionState, Settled, UnknownCause,
+    WorkPage, message_bytes, publication_bytes, will_content,
 };
 
 use mqttiumd_contract::receipts::{
@@ -155,6 +156,8 @@ pub(crate) struct StoreCaches {
     /// The stored active sessions and routes, which their limits count.
     pub(crate) sessions: counts::Stored,
     pub(crate) routes: counts::Stored,
+    /// The counts of the accounts the file does not hold, when known.
+    messages: Option<counts::Messages>,
     /// The access policy the retained replay serves under (`None`: allow
     /// everything), installed by `DurableStore::set_access_policy`. Not a
     /// cache of the file: no invalidation clears it.
@@ -189,6 +192,7 @@ impl StoreCaches {
         self.retained = None;
         self.sessions = counts::Stored::default();
         self.routes = counts::Stored::default();
+        self.messages = None;
     }
 
     pub(crate) fn clear_receipt_caches(&mut self) {
@@ -202,6 +206,21 @@ impl StoreCaches {
     fn settle_counts(&mut self, meta: &Meta, committed: bool) {
         self.sessions.settle(meta.sessions_staged, committed);
         self.routes.settle(meta.routes_staged, committed);
+        let left = counts::Messages::of(&meta.accounts);
+        self.messages = (committed || self.messages == Some(left)).then_some(left);
+    }
+
+    /// The metadata a write transaction starts from, its accounts complete:
+    /// the counts the file does not hold are those this connection knows, or
+    /// are counted once more.
+    fn writable_meta(&mut self, conn: &Connection) -> Result<Meta, Fault> {
+        let mut meta = read_meta(conn)?;
+        let messages = match self.messages {
+            Some(messages) => messages,
+            None => *self.messages.insert(counts::Messages::count(conn)?),
+        };
+        messages.complete(&mut meta.accounts);
+        Ok(meta)
     }
 
     pub(crate) fn clear_after_uncertain_commit(&mut self) {
@@ -528,6 +547,8 @@ pub enum OpenError {
     /// The data set was created with other limits than those asked for. The
     /// limits bound what is read of it: found before any of it is.
     LimitsMismatch,
+    /// The data set holds more than a limit asked for allows.
+    OverLimit(OverLimit),
     /// The file names another format, or a durable value does not decode.
     Corrupt,
     /// The `.mlog` journal of a log store has a layout this build does not
@@ -564,6 +585,20 @@ impl OpenError {
             _ => ReadError::InvalidData,
         }
     }
+}
+
+/// Whether a data set made under the limits `stored`, which holds `held`,
+/// opens under `limits`. Only the memory of the stored messages, which
+/// follows the machine, may differ.
+pub fn check_limits(stored: &Limits, limits: &Limits, held: &Held) -> Result<(), OpenError> {
+    let other = Limits {
+        stored_bytes: limits.stored_bytes,
+        ..*stored
+    };
+    if other != *limits {
+        return Err(OpenError::LimitsMismatch);
+    }
+    limits.fit(held).map_err(OpenError::OverLimit)
 }
 
 impl From<rusqlite::Error> for OpenError {
@@ -943,6 +978,9 @@ fn blob(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Vec<u8>> {
     reader::copy_blob(row, index, ReadBudget::SNAPSHOT.max_field_bytes)
 }
 
+/// The row of the metadata. The file does not hold the counts of the messages
+/// and of the Wills (`counts::Messages`): they are 0 in the accounts read
+/// here, and `StoreCaches::writable_meta` gives them to what charges.
 fn read_meta(conn: &Connection) -> Result<Meta, Fault> {
     #[cfg(test)]
     if let Some(error) = transaction_read_tests::take_if_transaction(conn) {
@@ -991,7 +1029,7 @@ fn read_meta(conn: &Connection) -> Result<Meta, Fault> {
         next_session: SessionId::new(blob_u64(b[5])?),
         route_revision: Revision::new(blob_u64(b[6])?),
         limits: Limits {
-            payload_bytes: PayloadBytes::new(blob_u64(b[7])?),
+            stored_bytes: blob_u64(b[7])?,
             references: References::new(blob_u64(b[8])?),
             exchange_slots: ExchangeSlots::new(blob_u64(b[9])?),
             receipt_slots: ReceiptSlots::new(blob_u64(b[10])?),
@@ -1006,6 +1044,7 @@ fn read_meta(conn: &Connection) -> Result<Meta, Fault> {
             references: References::new(blob_u64(b[17])?),
             exchange_slots: ExchangeSlots::new(blob_u64(b[18])?),
             receipt_slots: ReceiptSlots::new(blob_u64(b[19])?),
+            ..Accounts::NONE
         },
         expiring_staged: 0,
         sessions_staged: 0,
@@ -1036,7 +1075,7 @@ fn write_meta(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
             u64_blob(meta.revision),
             u64_blob(meta.next_session.get()),
             u64_blob(meta.route_revision.get()),
-            u64_blob(limits.payload_bytes.get()),
+            u64_blob(limits.stored_bytes),
             u64_blob(limits.references.get()),
             u64_blob(limits.exchange_slots.get()),
             u64_blob(limits.receipt_slots.get()),
@@ -1058,38 +1097,29 @@ fn write_meta(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
 }
 
 /// Charges one account against its limit, or names the resource that is
-/// short. The same order as the deterministic store.
+/// short.
 fn charge(meta: &mut Meta, costs: Accounts) -> Guard<()> {
-    let limits = meta.limits;
-    let used = meta.accounts;
-    let short = |resource| Abort::Refused(RejectReason::CapacityExceeded(resource));
-    let payload_bytes = used
-        .payload_bytes
-        .checked_add(costs.payload_bytes)
-        .filter(|total| *total <= limits.payload_bytes)
-        .ok_or_else(|| short(Resource::PayloadBytes))?;
-    let references = used
-        .references
-        .checked_add(costs.references)
-        .filter(|total| *total <= limits.references)
-        .ok_or_else(|| short(Resource::References))?;
-    let exchange_slots = used
-        .exchange_slots
-        .checked_add(costs.exchange_slots)
-        .filter(|total| *total <= limits.exchange_slots)
-        .ok_or_else(|| short(Resource::ExchangeSlots))?;
-    let receipt_slots = used
-        .receipt_slots
-        .checked_add(costs.receipt_slots)
-        .filter(|total| *total <= limits.receipt_slots)
-        .ok_or_else(|| short(Resource::ReceiptSlots))?;
-    meta.accounts = Accounts {
-        payload_bytes,
-        references,
-        exchange_slots,
-        receipt_slots,
-    };
+    meta.accounts = meta
+        .accounts
+        .charged(costs, &meta.limits)
+        .map_err(|short| Abort::Refused(RejectReason::CapacityExceeded(short)))?;
     Ok(())
+}
+
+/// One of those who hold a payload of `length` bytes left it; the `last` one
+/// took the payload with it. `None` when the account did not hold that much.
+fn release_reference(meta: &mut Meta, length: u64, last: bool) -> Option<()> {
+    let one = References::new(1);
+    let left = if last {
+        Accounts::message(PayloadBytes::new(length), one)
+    } else {
+        Accounts {
+            references: one,
+            ..Accounts::NONE
+        }
+    };
+    meta.accounts = meta.accounts.released(left)?;
+    Some(())
 }
 
 /// What is already established about an operation, before any guard.
@@ -1476,14 +1506,35 @@ fn discard_completed_publication(
            AND NOT EXISTS (SELECT 1 FROM inbound WHERE publication = ?1)
            AND NOT EXISTS (SELECT 1 FROM obligations WHERE publication = ?1)
            AND NOT EXISTS (SELECT 1 FROM retained WHERE publication = ?1)
-         RETURNING expiry_interval IS NOT NULL",
+         RETURNING expiry_interval IS NOT NULL, length(topic)+coalesce(length(properties),0)",
     )?;
-    let mut deleted = statement.query([publication])?;
+    publications_left(meta, statement.query([publication])?)
+}
+
+/// The publications a `DELETE` returned leave the account: of each one,
+/// whether it had a Message Expiry Interval, and the bytes of its topic and
+/// properties.
+fn publications_left(meta: &mut Meta, mut deleted: rusqlite::Rows<'_>) -> Result<(), Fault> {
     while let Some(row) = deleted.next()? {
-        if row.get::<_, bool>(0)? {
-            meta.expiring_staged -= 1;
-        }
+        publication_left(meta, row.get(0)?, row.get(1)?)?;
     }
+    Ok(())
+}
+
+/// One of them.
+fn publication_left(meta: &mut Meta, expiring: bool, own_bytes: i64) -> Result<(), Fault> {
+    if expiring {
+        meta.expiring_staged -= 1;
+    }
+    meta.accounts = u64::try_from(own_bytes)
+        .ok()
+        .and_then(|publication_bytes| {
+            meta.accounts.released(Accounts {
+                publication_bytes,
+                ..Accounts::NONE
+            })
+        })
+        .ok_or(Fault::Corrupt)?;
     Ok(())
 }
 
@@ -1506,15 +1557,9 @@ fn discard_completed_publication_cached(
                 "DELETE FROM publications WHERE id = ?1
                    AND NOT EXISTS (SELECT 1 FROM inbound WHERE publication = ?1)
                    AND NOT EXISTS (SELECT 1 FROM obligations WHERE publication = ?1)
-                 RETURNING expiry_interval IS NOT NULL",
+                 RETURNING expiry_interval IS NOT NULL, length(topic)+coalesce(length(properties),0)",
             )?;
-            let mut deleted = statement.query([bytes.as_slice()])?;
-            while let Some(row) = deleted.next()? {
-                if row.get::<_, bool>(0)? {
-                    meta.expiring_staged -= 1;
-                }
-            }
-            Ok(())
+            publications_left(meta, statement.query([bytes.as_slice()])?)
         }
         None => discard_completed_publication(conn, meta, &publication.to_be_bytes()),
     }
@@ -1658,13 +1703,10 @@ fn stage_publication_with_claim(
     }
 
     let will_install_retained = retained_mask.is_some() && length > 0 && !expired;
-    // A retained clear without targets stages no publication row: it would
-    // be deleted again in this transaction. Any other admission stages it.
-    let skip_transient_pub = retained_mask.is_some()
-        && length == 0
-        && !exactly_once
-        && targets.is_empty()
-        && inline_claims.is_empty();
+    let reference_count = if expired { 0 } else { reference_count };
+    // A publication is kept while an obligation, a retained value or an
+    // exchange refers to it: without any there is no row to make.
+    let kept = reference_count > 0 || exactly_once;
     let retained_warm = caches.retained.is_some();
     if retained_mask.is_some()
         && let Some(base) = caches.retained.as_ref()
@@ -1674,9 +1716,8 @@ fn stage_publication_with_claim(
     {
         return refused(failed);
     }
-    let check_pub_pk = skip_transient_pub || (retained_mask.is_some() && !retained_warm);
-    let check_payload_pk =
-        expired || reference_count == 0 || (retained_mask.is_some() && !retained_warm);
+    let check_pub_pk = !kept || (retained_mask.is_some() && !retained_warm);
+    let check_payload_pk = reference_count == 0 || (retained_mask.is_some() && !retained_warm);
     if retained::single_identity_was_used(
         conn,
         meta,
@@ -1694,6 +1735,10 @@ fn stage_publication_with_claim(
     // A payload identity names one payload, kept or not.
     let publication = admit.publication.to_be_bytes();
     let payload_id = admit.payload.id.to_be_bytes();
+    let own_bytes = publication_bytes(
+        admit.topic.as_slice(),
+        admit.properties.map(std::sync::Arc::as_ref),
+    );
     if retained_mask.is_some() {
         retained::prepare_mutation(
             conn,
@@ -1702,7 +1747,7 @@ fn stage_publication_with_claim(
             delta,
             member_delta,
             admit.topic.as_slice(),
-            if expired { 0 } else { length },
+            will_install_retained.then_some(length + own_bytes),
         )?;
     }
     let props_blob = if let Some(props) = admit.properties {
@@ -1713,15 +1758,11 @@ fn stage_publication_with_claim(
         props
             .encode_canonical(&mut encoded)
             .map_err(|_| Abort::Refused(failed))?;
-        if skip_transient_pub && encoded.is_empty() {
-            return Err(Abort::Fault);
-        }
         Some(encoded)
     } else {
         None
     };
-    let reference_count = if expired { 0 } else { reference_count };
-    if !skip_transient_pub {
+    if kept {
         conn.prepare_cached(
             "INSERT INTO publications (id, operation, source, qos, retain, payload, topic, expiry_domain, expiry_tick, expiry_interval, properties)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
@@ -1745,9 +1786,8 @@ fn stage_publication_with_claim(
             meta.expiring_staged += 1;
         }
     }
-    // Its bytes are kept while an obligation refers to them, and only then
-    // charged. Without a target they are charged and released in this same
-    // transaction.
+    // Its bytes are kept, and charged, while an obligation or a retained
+    // value refers to them.
     if reference_count > 0
         && conn
             .prepare_cached(
@@ -1764,16 +1804,12 @@ fn stage_publication_with_claim(
     {
         return refused(failed);
     }
-    let mut has_own_obligation = false;
     for (target_index, target) in targets.iter().enumerate() {
         active_session_cached(conn, caches, delta, target.session, target.session_revision)?;
         if expired {
             continue;
         }
         let delivery = target.delivery;
-        if delivery.publication == admit.publication {
-            has_own_obligation = true;
-        }
         let key = (
             delivery.publication.to_be_bytes(),
             i64::from(delivery.index),
@@ -1891,23 +1927,12 @@ fn stage_publication_with_claim(
     charge(
         meta,
         Accounts {
-            payload_bytes: if expired {
-                PayloadBytes::new(0)
-            } else {
-                admit.costs.payload_bytes
-            },
-            references: References::new(reference_count),
             exchange_slots,
             receipt_slots: admit.costs.receipt_slots,
+            publication_bytes: if kept { own_bytes } else { 0 },
+            ..Accounts::message(admit.costs.payload_bytes, References::new(reference_count))
         },
     )?;
-    if reference_count == 0 && !expired {
-        meta.accounts.payload_bytes = meta
-            .accounts
-            .payload_bytes
-            .checked_sub(admit.costs.payload_bytes)
-            .ok_or(Abort::Refused(failed))?;
-    }
     if will_install_retained {
         // The producer's owner is copied here, at the retained write only.
         let producer = if let Some((client, owner)) = admit.will_source {
@@ -1928,18 +1953,9 @@ fn stage_publication_with_claim(
             admit.qos,
             admit.payload.id,
             length,
+            own_bytes,
             admit.expiry,
             producer,
-        )?;
-    }
-    if !skip_transient_pub && !exactly_once && !has_own_obligation && !will_install_retained {
-        discard_completed_publication_cached(
-            conn,
-            meta,
-            caches,
-            delta,
-            member_delta,
-            admit.publication,
         )?;
     }
     Ok(match admit.inbound {
@@ -2046,14 +2062,10 @@ fn end_obligation_inner(
     }
     conn.prepare_cached("DELETE FROM obligations WHERE publication = ?1 AND idx = ?2")?
         .execute(params![publication, index])?;
-    meta.accounts.references = meta
-        .accounts
-        .references
-        .checked_sub(References::new(1))
-        .ok_or(Abort::Refused(AdminRefused::Inconsistent))?;
-    let (payload, qos, retain, has_expiry) = {
+    let (payload, qos, retain, has_expiry, own_bytes) = {
         let mut statement = conn.prepare_cached(
-            "SELECT payload, qos, retain, expiry_interval IS NOT NULL \
+            "SELECT payload, qos, retain, expiry_interval IS NOT NULL, \
+             length(topic)+coalesce(length(properties),0) \
              FROM publications WHERE id = ?1",
         )?;
         let mut rows = statement.query([publication])?;
@@ -2066,7 +2078,8 @@ fn end_obligation_inner(
         let qos: i64 = row.get(1)?;
         let retain: i64 = row.get(2)?;
         let has_expiry: bool = row.get(3)?;
-        (payload, qos, retain, has_expiry)
+        let own_bytes: i64 = row.get(4)?;
+        (payload, qos, retain, has_expiry, own_bytes)
     };
     let (refs, length) = {
         let mut statement =
@@ -2082,14 +2095,10 @@ fn end_obligation_inner(
     let refs = refs
         .checked_sub(1)
         .ok_or(Abort::Refused(AdminRefused::Inconsistent))?;
+    release_reference(meta, length, refs == 0).ok_or(Abort::Refused(AdminRefused::Inconsistent))?;
     if refs == 0 {
         conn.prepare_cached("DELETE FROM payloads WHERE id = ?1")?
             .execute([payload.as_slice()])?;
-        meta.accounts.payload_bytes = meta
-            .accounts
-            .payload_bytes
-            .checked_sub(PayloadBytes::new(length))
-            .ok_or(Abort::Refused(AdminRefused::Inconsistent))?;
         if qos != qos_code(Qos::ExactlyOnce) && retain == 0 {
             let deleted = conn
                 .prepare_cached(
@@ -2097,8 +2106,8 @@ fn end_obligation_inner(
                      AND NOT EXISTS (SELECT 1 FROM obligations WHERE publication = ?1)",
                 )?
                 .execute([publication])?;
-            if has_expiry && deleted == 1 {
-                meta.expiring_staged -= 1;
+            if deleted == 1 {
+                publication_left(meta, has_expiry, own_bytes)?;
             }
             return Ok(());
         }
@@ -3341,6 +3350,38 @@ impl SqliteStore {
         Self::open_with_policy(path, Some(policy))
     }
 
+    /// Opens an existing data set under `limits`, those of this run, which
+    /// become its own when what it holds fits them. Its whole state is read
+    /// for that before anything of it is written, and returned.
+    pub fn open_under(
+        path: &Path,
+        limits: Limits,
+        policy: Option<&StoragePolicy>,
+    ) -> Result<(Self, DurableState), OpenError> {
+        let mut store = Self::open_with_policy(path, policy)?;
+        let mut state = store.snapshot().map_err(OpenError::Read)?;
+        check_limits(&state.limits, &limits, &Held::of(&state))?;
+        if state.limits != limits {
+            store
+                .set_limits(limits)
+                .map_err(|fault| OpenError::Read(fault.read_error()))?;
+            state.limits = limits;
+        }
+        Ok((store, state))
+    }
+
+    fn set_limits(&mut self, limits: Limits) -> Result<(), Fault> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut meta = read_meta(&tx)?;
+        meta.limits = limits;
+        write_meta(&tx, &meta)?;
+        tx.commit()?;
+        self.caches.get_mut().clear();
+        Ok(())
+    }
+
     /// Installs a `sqlite3_trace_v2(SQLITE_TRACE_PROFILE)` collector for
     /// statement-level profiling in test/bench builds (`stmt-trace` feature).
     #[cfg(feature = "stmt-trace")]
@@ -3736,6 +3777,7 @@ impl SqliteStore {
         prepare: impl FnOnce(&Connection, &mut Meta) -> Result<T, Abort<E>>,
     ) -> Txn<T, E> {
         let failing = self.durability == Durability::Failing;
+        let caches = self.caches.get_mut();
         let mut staged = None;
         let mut passes = false;
         let result = (|| {
@@ -3749,7 +3791,10 @@ impl SqliteStore {
                     );
                     Halt::Unwritten(UnknownCause::Begin)
                 })?;
-            let mut meta = read_meta(&tx).map_err(|fault| Halt::Read(fault.read_error()))?;
+            let mut meta = caches
+                .sync(&tx)
+                .and_then(|()| caches.writable_meta(&tx))
+                .map_err(|fault| Halt::Read(fault.read_error()))?;
             let value = match prepare(&tx, &mut meta) {
                 Ok(value) => value,
                 // Dropping the transaction rolls it back.
@@ -3838,10 +3883,10 @@ impl SqliteStore {
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|_| Halt::Unwritten(UnknownCause::Begin))?;
-            caches
+            let mut meta = caches
                 .sync(&tx)
+                .and_then(|()| caches.writable_meta(&tx))
                 .map_err(|fault| Halt::Read(fault.read_error()))?;
-            let mut meta = read_meta(&tx).map_err(|fault| Halt::Read(fault.read_error()))?;
             let value = match prepare(&tx, &mut meta, caches, &mut delta) {
                 Ok(value) => value,
                 // Dropping the transaction rolls it back.
@@ -4262,8 +4307,8 @@ impl SqliteStore {
 
     /// The bounds of an inventory, and the soundness of the claims and of
     /// the expiries of the stored state: checked before any of its pages.
-    fn check_inventory_bounds(conn: &Connection, limits: Limits) -> Result<(), Fault> {
-        check_row_counts(conn, limits)?;
+    fn check_inventory_bounds(&self, conn: &Connection, meta: &Meta) -> Result<(), Fault> {
+        self.learn_messages(conn, check_row_counts(conn, meta)?)?;
         let orphan: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM outbound c \
              LEFT JOIN obligations o ON o.publication=c.publication AND o.idx=c.idx \
@@ -4274,8 +4319,17 @@ impl SqliteStore {
         if orphan {
             return Err(Fault::Corrupt);
         }
-        let publications = InventoryRows::admitted_by(limits).publications();
+        let publications = InventoryRows::admitted_by(meta.limits).publications();
         message_expiry::validate(conn, publications, None)?;
+        Ok(())
+    }
+
+    /// The counts of the state `conn` reads, for the first transaction that
+    /// charges: the opening of a store counts them once, with its rows.
+    fn learn_messages(&self, conn: &Connection, messages: counts::Messages) -> Result<(), Fault> {
+        let mut caches = self.caches.borrow_mut();
+        caches.sync(conn)?;
+        caches.messages = Some(messages);
         Ok(())
     }
 
@@ -4335,7 +4389,7 @@ impl SqliteStore {
                 issued: scan.issued,
                 ..RecoveryScan::default()
             };
-            Self::check_inventory_bounds(&read, meta.limits)
+            self.check_inventory_bounds(&read, &meta)
                 .map_err(|fault| refused(fault.read_error()))?;
             scan.validated = Some(token);
         }
@@ -4368,6 +4422,7 @@ impl SqliteStore {
         // own connection: a state read in several snapshots is a trap.
         let read = self.conn.unchecked_transaction()?;
         let state = read_snapshot(&read, budget)?;
+        self.learn_messages(&read, counts::Messages::of(&state.accounts))?;
         read.commit()?;
         Ok(state)
     }
@@ -4375,9 +4430,10 @@ impl SqliteStore {
 
 /// Counts every table the limits bound before any row of it is read into
 /// memory: one that holds more rows than the limits admit is refused, two
-/// that share a limit are counted against it together, and the payloads are
-/// weighed too, by the lengths their rows give.
-fn check_row_counts(conn: &Connection, limits: Limits) -> Result<(), Fault> {
+/// that share a limit are counted against it together, and the messages and
+/// the Wills are weighed too, by the lengths their rows give.
+fn check_row_counts(conn: &Connection, meta: &Meta) -> Result<counts::Messages, Fault> {
+    let limits = meta.limits;
     let bounds = InventoryRows::admitted_by(limits);
     count_within(conn, "routes", bounds.routes)?;
     count_within(conn, "sessions", bounds.sessions)?;
@@ -4392,7 +4448,10 @@ fn check_row_counts(conn: &Connection, limits: Limits) -> Result<(), Fault> {
     let receipts = count_within(conn, "operations", bounds.receipts)?;
     count_within(conn, "fences", bounds.receipts - receipts)?;
     count_within(conn, "receipt_origins", bounds.receipt_origins)?;
-    count_within(conn, "publications", bounds.publications())?;
+    let (publications, publication_bytes) = counts::publications(conn, bounds.publications())?;
+    if publications > bounds.publications() {
+        return Err(Fault::Read(ReadError::LimitExceeded));
+    }
     let (payloads, bytes): (i64, i64) = conn
         .prepare_cached(
             "SELECT count(*), coalesce(sum(held), 0) \
@@ -4401,20 +4460,27 @@ fn check_row_counts(conn: &Connection, limits: Limits) -> Result<(), Fault> {
         .query_row([past(bounds.obligations)], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })?;
-    if usize::try_from(payloads).map_err(|_| Fault::Corrupt)? > bounds.obligations
-        || u64::try_from(bytes).map_err(|_| Fault::Corrupt)? > limits.payload_bytes.get()
-    {
+    let (wills, will_bytes) = counts::wills(conn)?;
+    let held = Accounts {
+        payloads: u64::try_from(payloads).map_err(|_| Fault::Corrupt)?,
+        payload_bytes: PayloadBytes::new(u64::try_from(bytes).map_err(|_| Fault::Corrupt)?),
+        publication_bytes,
+        wills,
+        will_bytes,
+        ..meta.accounts
+    };
+    if held.payloads > bounds.obligations as u64 || held.stored_bytes() > limits.stored_bytes {
         return Err(Fault::Read(ReadError::LimitExceeded));
     }
-    Ok(())
+    Ok(counts::Messages::of(&held))
 }
 
 /// Every table of the file, decoded, as one `DurableState`. The caller
 /// holds the read transaction.
 fn read_snapshot(conn: &Connection, budget: ReadBudget) -> Result<DurableState, Fault> {
     {
-        let meta = read_meta(conn)?;
-        check_row_counts(conn, meta.limits)?;
+        let mut meta = read_meta(conn)?;
+        check_row_counts(conn, &meta)?.complete(&mut meta.accounts);
         reader::snapshot(conn, &meta, budget)?;
         let publications = InventoryRows::admitted_by(meta.limits).publications();
         message_expiry::validate(conn, publications, None)?;
@@ -5143,7 +5209,7 @@ mod writer_lease_tests {
             &path,
             StoreIncarnation::new(1),
             Limits {
-                payload_bytes: PayloadBytes::new(4096),
+                stored_bytes: 4096,
                 references: References::new(16),
                 exchange_slots: ExchangeSlots::new(4),
                 receipt_slots: ReceiptSlots::new(8),
@@ -5261,7 +5327,7 @@ mod transaction_read_tests {
             &path,
             StoreIncarnation::new(1),
             Limits {
-                payload_bytes: PayloadBytes::new(4096),
+                stored_bytes: 4096,
                 references: References::new(16),
                 exchange_slots: ExchangeSlots::new(4),
                 receipt_slots: ReceiptSlots::new(8),
@@ -5391,7 +5457,7 @@ mod review_tests {
 
     fn roomy() -> Limits {
         Limits {
-            payload_bytes: PayloadBytes::new(1 << 20),
+            stored_bytes: 1 << 20,
             references: References::new(1024),
             exchange_slots: ExchangeSlots::new(256),
             receipt_slots: ReceiptSlots::new(1024),

@@ -13,17 +13,16 @@ use mqttiumd_contract::outcome::{CommitFacts, Knowledge, RejectReason};
 use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_contract::pubsub::{DeliveryClaim, SubscriptionOptions, WORK_PAGE_LIMIT, WorkItem};
 use mqttiumd_contract::receipts::{MAX_RECEIPT_ORIGINS, ReceiptClosure, ReceiptOrigin};
-use mqttiumd_contract::retained::MAX_RETAINED_BYTES;
 use mqttiumd_contract::retained::MAX_RETAINED_TOPICS;
 use mqttiumd_contract::session::SessionExpiry;
 use mqttiumd_contract::will::{
-    MAX_WILL_BYTES, MAX_WILL_INTENTS, MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillState,
+    MAX_WILL_INTENTS, MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillState,
 };
 use mqttiumd_store_api::{
     Decision, DurableState, InboundRecord, InventoryRows, MAX_CLIENT_ID_BYTES,
     MESSAGE_EXPIRY_SWEEP_DELIVERIES, ObligationPhase, ObligationRecord, OperationRecord,
     PayloadRecord, PublicationRecord, ReadBudget, ReadError, RecoveryCursor, RecoveryPage,
-    RecoveryRefused, RouteTarget, SessionState, WillPage, WorkPage,
+    RecoveryRefused, RouteTarget, SessionState, WillPage, WorkPage, message_bytes, will_content,
 };
 
 use crate::VolatileStore;
@@ -159,11 +158,8 @@ pub(crate) fn validate_wills(store: &VolatileStore) -> Result<(), ReadError> {
             return Err(ReadError::InvalidData);
         }
         bytes = bytes
-            .checked_add(intent.spec.payload.len() as u64)
+            .checked_add(will_content(&intent.spec))
             .ok_or(ReadError::LimitExceeded)?;
-        if bytes > MAX_WILL_BYTES {
-            return Err(ReadError::LimitExceeded);
-        }
         if intent.state == WillState::Armed
             && !store.sessions.get(&intent.session).is_some_and(|s| {
                 s.state == SessionState::Active
@@ -174,6 +170,9 @@ pub(crate) fn validate_wills(store: &VolatileStore) -> Result<(), ReadError> {
         {
             return Err(ReadError::InvalidData);
         }
+    }
+    if message_bytes(store.wills.len() as u64, bytes) > store.limits.will_bytes() {
+        return Err(ReadError::LimitExceeded);
     }
     Ok(())
 }
@@ -233,11 +232,11 @@ pub(crate) fn validate_retained(
             return Err(ReadError::LimitExceeded);
         }
         total = total
-            .checked_add(payload.bytes.len() as u64)
+            .checked_add(payload.bytes.len() as u64 + publication.own_bytes())
             .ok_or(ReadError::LimitExceeded)?;
-        if total > MAX_RETAINED_BYTES {
-            return Err(ReadError::LimitExceeded);
-        }
+    }
+    if message_bytes(store.retained.len() as u64, total) > store.limits.retained_bytes() {
+        return Err(ReadError::LimitExceeded);
     }
     Ok(())
 }

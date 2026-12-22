@@ -710,6 +710,25 @@ pub fn run(config: Config) -> Result<(), Failure> {
     let policy = security
         .as_ref()
         .map(|security| security.policy.storage().clone());
+    let stored = crate::stored_memory::Sizing::at_start(
+        config.settings.stored_messages_limit,
+        config.storage_mode,
+        &config.db,
+    )
+    .map_err(|failure| refused(&events, failure))?;
+    events
+        .emit(
+            "stored_messages_limit",
+            json!({"details": stored.details()}),
+        )
+        .map_err(event_failure)?;
+    if let Some(warning) = stored.warning() {
+        crate::console::err(format_args!("mqttiumd: warning: {warning}"));
+        events
+            .emit("startup_warning", json!({"details": {"warning": warning}}))
+            .map_err(event_failure)?;
+    }
+    let store_limits = crate::writer::limits(stored.bytes);
     let delivery_shards = config
         .delivery_shards
         .min(crate::delivery_shard::MAX_DELIVERY_SHARDS);
@@ -732,6 +751,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
             policy,
             config.require_existing_db,
             config.storage_mode,
+            store_limits,
         )
         .map_err(|failure| refused(&events, failure))?;
         if let Some(access) = store_access {
@@ -766,6 +786,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
         delivery_shards,
         store_access,
         config.settings.log_checkpoint_bytes,
+        store_limits,
     )
     .map_err(|failure| refused(&events, failure))?;
     let result = run_inner_with(
@@ -1459,7 +1480,7 @@ impl Recovery {
             .checked_add(page.facts.as_slice().len())
             .filter(|rows| {
                 *rows
-                    <= mqttiumd_store_api::InventoryRows::admitted_by(crate::writer::limits())
+                    <= mqttiumd_store_api::InventoryRows::admitted_by(crate::writer::limits(0))
                         .facts()
             })
             .ok_or_else(|| Failure::read(ReadError::LimitExceeded, ReadPhase::Recovery))?;
@@ -2649,7 +2670,7 @@ pub(super) fn run_inner_with(
                 "writer_slots": crate::writer::QUEUE,
                 "commands_in_flight": limits.in_flight,
                 "max_timers": limits.timers,
-                "receipt_slots": crate::writer::limits().receipt_slots.get(),
+                "receipt_slots": crate::writer::limits(0).receipt_slots.get(),
                 "partial_packet_ms": limits.settings.bounds.partial_packet.as_millis() as u64,
                 "connect_ms": limits.settings.bounds.connect.as_millis() as u64,
                 "write_ms": 250,
@@ -2670,7 +2691,6 @@ pub(super) fn run_inner_with(
                 "sqlite_schema": sqlite_schema,
                 "retained_available": true,
                 "retained_topics": mqttiumd_contract::retained::MAX_RETAINED_TOPICS,
-                "retained_bytes": mqttiumd_contract::retained::MAX_RETAINED_BYTES,
                 "max_replay_candidates": mqttiumd_contract::retained::MAX_REPLAYS,
                 "profile": profile,
             },
@@ -2763,7 +2783,6 @@ pub(super) fn run_inner_with(
                         "will_delay_interval": 0,
                         "will_message_expiry": false,
                         "max_will_intents": mqttiumd_contract::will::MAX_WILL_INTENTS,
-                        "max_will_bytes": mqttiumd_contract::will::MAX_WILL_BYTES,
                         "max_will_receipt_bytes": 8388608,
                     },
                 }),

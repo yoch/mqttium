@@ -173,6 +173,7 @@ const OPS_KINDS: &[&str] = &[
     "stopped",
     "store_file_mode_tightened",
     "store_result_undecided",
+    "stored_messages_limit",
     "tls_authenticated",
     "tls_profile",
     "volatile_snapshot_failed",

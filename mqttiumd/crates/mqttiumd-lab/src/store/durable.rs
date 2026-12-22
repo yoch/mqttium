@@ -49,6 +49,7 @@ use mqttiumd_contract::session::{
     SessionAction, SessionCancellations, SessionChange, SessionDetachment, SessionEndReason,
     SessionExpiry, SessionGuard, SessionLifecycle,
 };
+use mqttiumd_contract::will::WillState;
 
 pub use mqttiumd_store_api::*;
 
@@ -741,6 +742,7 @@ trait Staging {
         inline_claims: &[InlineClaim],
     ) -> Guard<CommitFacts>;
     fn stage_release(&mut self, release: &ReleaseInbound) -> Guard<CommitFacts>;
+    fn release_reference(&mut self, publication: PublicationId) -> Option<()>;
     fn stage_subscriptions(&mut self, command: &ChangeSubscriptions) -> Guard<CommitFacts>;
     fn stage_updates(&mut self, command: &UpdateSubscriptions) -> Guard<CommitFacts>;
     fn stage_route_updates<'a>(
@@ -855,36 +857,10 @@ impl Staging for DurableState {
 
     /// Charges one account, or names the resource that is short.
     fn charge(&mut self, costs: Accounts) -> Guard<()> {
-        let payload_bytes = self
+        self.accounts = self
             .accounts
-            .payload_bytes
-            .checked_add(costs.payload_bytes)
-            .filter(|total| *total <= self.limits.payload_bytes)
-            .ok_or(RejectReason::CapacityExceeded(Resource::PayloadBytes))?;
-        let references = self
-            .accounts
-            .references
-            .checked_add(costs.references)
-            .filter(|total| *total <= self.limits.references)
-            .ok_or(RejectReason::CapacityExceeded(Resource::References))?;
-        let exchange_slots = self
-            .accounts
-            .exchange_slots
-            .checked_add(costs.exchange_slots)
-            .filter(|total| *total <= self.limits.exchange_slots)
-            .ok_or(RejectReason::CapacityExceeded(Resource::ExchangeSlots))?;
-        let receipt_slots = self
-            .accounts
-            .receipt_slots
-            .checked_add(costs.receipt_slots)
-            .filter(|total| *total <= self.limits.receipt_slots)
-            .ok_or(RejectReason::CapacityExceeded(Resource::ReceiptSlots))?;
-        self.accounts = Accounts {
-            payload_bytes,
-            references,
-            exchange_slots,
-            receipt_slots,
-        };
+            .charged(costs, &self.limits)
+            .map_err(RejectReason::CapacityExceeded)?;
         Ok(())
     }
 
@@ -995,32 +971,40 @@ impl Staging for DurableState {
         {
             return Err(failed);
         }
+        let own_bytes = publication_bytes(
+            admit.topic.as_slice(),
+            admit.properties.map(std::sync::Arc::as_ref),
+        );
         if retained_mask.is_some() {
             retained_memory::prepare_mutation(
                 self,
                 admit.topic.as_slice(),
-                if expired { 0 } else { length },
+                (length > 0 && !expired).then_some(length + own_bytes),
             )?;
         }
         let reference_count = if expired { 0 } else { reference_count };
-        self.publications.insert(
-            admit.publication,
-            PublicationRecord {
-                expiry: admit.expiry,
-                properties: admit.properties.cloned(),
-                retained_version: None,
-                operation,
-                source: admit.source_session,
-                topic: admit.topic.as_slice().to_vec(),
-                qos: admit.qos,
-                retain: admit.retain,
-                payload: admit.payload.id,
-            },
-        );
-        // Its bytes are kept while an obligation refers to them, and only
-        // then charged. Without a target nothing refers to them: they are
-        // charged and released in this same transaction, so nothing is
-        // left that no obligation would ever release.
+        // A publication is kept while an obligation, a retained value or an
+        // exchange refers to it: without any there is no row to make.
+        let kept = reference_count > 0 || exactly_once;
+        if kept {
+            self.publications.insert(
+                admit.publication,
+                PublicationRecord {
+                    expiry: admit.expiry,
+                    properties: admit.properties.cloned(),
+                    retained_version: None,
+                    operation,
+                    source: admit.source_session,
+                    topic: admit.topic.as_slice().to_vec(),
+                    qos: admit.qos,
+                    retain: admit.retain,
+                    payload: admit.payload.id,
+                },
+            );
+        }
+        // Its bytes are kept, and charged, while an obligation or a retained
+        // value refers to them. Without either nothing would ever release
+        // them.
         if reference_count > 0 {
             self.payloads.insert(
                 admit.payload.id,
@@ -1122,22 +1106,11 @@ impl Staging for DurableState {
                 .ok_or(failed)?,
         );
         self.charge(Accounts {
-            payload_bytes: if expired {
-                PayloadBytes::new(0)
-            } else {
-                admit.costs.payload_bytes
-            },
-            references: References::new(reference_count),
             exchange_slots,
             receipt_slots: admit.costs.receipt_slots,
+            publication_bytes: if kept { own_bytes } else { 0 },
+            ..Accounts::message(admit.costs.payload_bytes, References::new(reference_count))
         })?;
-        if reference_count == 0 && !expired {
-            self.accounts.payload_bytes = self
-                .accounts
-                .payload_bytes
-                .checked_sub(admit.costs.payload_bytes)
-                .ok_or(failed)?;
-        }
         if retained_mask.is_some() && length > 0 && !expired {
             retained_memory::install(
                 self,
@@ -1147,7 +1120,6 @@ impl Staging for DurableState {
                 admit.will_source,
             )?;
         }
-        self.discard_completed_publication(admit.publication);
         Ok(match admit.inbound {
             Some((_, exchange)) => CommitFacts::PublicationAdmitted {
                 publication: admit.publication,
@@ -1466,8 +1438,9 @@ impl Staging for DurableState {
                 .retained
                 .values()
                 .any(|entry| entry.publication == publication)
+            && let Some(removed) = self.publications.remove(&publication)
         {
-            self.publications.remove(&publication);
+            self.accounts.publication_bytes -= removed.own_bytes();
         }
     }
 
@@ -1482,29 +1455,28 @@ impl Staging for DurableState {
                 .checked_sub(ExchangeSlots::new(1))
                 .ok_or(broken)?;
         }
-        self.accounts.references = self
-            .accounts
-            .references
-            .checked_sub(References::new(1))
-            .ok_or(broken)?;
-        let payload_id = self
-            .publications
-            .get(&delivery.publication)
-            .ok_or(broken)?
-            .payload;
-        let payload = self.payloads.get_mut(&payload_id).ok_or(broken)?;
-        payload.references = payload.references.checked_sub(1).ok_or(broken)?;
-        if payload.references == 0 {
-            let length = u64::try_from(payload.bytes.len()).map_err(|_| broken)?;
-            self.payloads.remove(&payload_id);
-            self.accounts.payload_bytes = self
-                .accounts
-                .payload_bytes
-                .checked_sub(PayloadBytes::new(length))
-                .ok_or(broken)?;
-        }
+        self.release_reference(delivery.publication).ok_or(broken)?;
         self.discard_completed_publication(delivery.publication);
         Ok(())
+    }
+
+    /// One of those who hold the payload of `publication` leaves it; the
+    /// last one takes the payload with it.
+    fn release_reference(&mut self, publication: PublicationId) -> Option<()> {
+        let id = self.publications.get(&publication)?.payload;
+        let payload = self.payloads.get_mut(&id)?;
+        payload.references = payload.references.checked_sub(1)?;
+        let mut left = Accounts {
+            references: References::new(1),
+            ..Accounts::NONE
+        };
+        if payload.references == 0 {
+            left.payloads = 1;
+            left.payload_bytes = PayloadBytes::new(u64::try_from(payload.bytes.len()).ok()?);
+            self.payloads.remove(&id);
+        }
+        self.accounts = self.accounts.released(left)?;
+        Some(())
     }
 
     fn stage_admin(&mut self, command: AdminCommand) -> Result<AdminDone, AdminRefused> {
@@ -1831,13 +1803,20 @@ impl Staging for DurableState {
                 if *reason == SessionEndReason::PolicyRevoked {
                     let owner = row.owner.clone();
                     let session = guard.session;
-                    self.wills.retain(|_, intent| {
-                        !((intent.session == session
-                            && intent.state == mqttiumd_contract::will::WillState::Armed)
-                            || (intent.state == mqttiumd_contract::will::WillState::Pending
-                                && intent.owner.as_ref().map(SharedBytes::as_slice)
-                                    == owner.as_deref()))
-                    });
+                    let revoked: Vec<OperationId> = self
+                        .wills
+                        .iter()
+                        .filter(|(_, intent)| match intent.state {
+                            WillState::Armed => intent.session == session,
+                            WillState::Pending => {
+                                intent.owner.as_ref().map(SharedBytes::as_slice) == owner.as_deref()
+                            }
+                        })
+                        .map(|(id, _)| *id)
+                        .collect();
+                    for id in revoked {
+                        will_memory::remove(self, id).ok_or(failed)?;
+                    }
                 }
                 let cancelled = cancel_session(self, guard.session).map_err(|_| failed)?;
                 SessionChange::Closed {
@@ -1936,7 +1915,7 @@ fn cancel_session(
 ) -> Result<SessionCancellations, AdminRefused> {
     let broken = AdminRefused::Inconsistent;
     for intent in state.wills.values_mut().filter(|i| i.session == session) {
-        intent.state = mqttiumd_contract::will::WillState::Pending;
+        intent.state = WillState::Pending;
     }
     let row = state
         .sessions
@@ -2432,7 +2411,7 @@ impl DurableStore for MemoryStore {
             let mut staged = self.committed.clone();
             staged.ledger = ledger;
             for intent in staged.wills.values_mut() {
-                intent.state = mqttiumd_contract::will::WillState::Pending;
+                intent.state = WillState::Pending;
             }
             // Previous transports are gone. Already-detached deadlines never
             // restart; attached finite sessions get the first reliable startup

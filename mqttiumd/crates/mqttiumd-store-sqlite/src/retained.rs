@@ -1,9 +1,7 @@
 //! Schema8 retained ownership and bounded transactional replay.
 use super::*;
 use mqttiumd_contract::ids::PublicationSeq;
-use mqttiumd_contract::retained::{
-    MAX_REPLAYS, MAX_RETAINED_BYTES, MAX_RETAINED_TOPICS, ReplaySubscriptions,
-};
+use mqttiumd_contract::retained::{MAX_REPLAYS, MAX_RETAINED_TOPICS, ReplaySubscriptions};
 
 #[derive(Clone, Copy)]
 pub(super) struct IdentityBounds {
@@ -477,7 +475,16 @@ pub(crate) struct RetainedEntry {
     pub(crate) qos: Qos,
     pub(crate) payload: PayloadId,
     pub(crate) length: u64,
+    /// What the publication holds beside its payload (`publication_bytes`).
+    pub(crate) own_bytes: u64,
     pub(crate) expiry: Option<MessageExpiry>,
+}
+
+impl RetainedEntry {
+    /// Its payload, its topic and its properties.
+    const fn content(&self) -> u64 {
+        self.length + self.own_bytes
+    }
 }
 
 /// Staged uncommitted mutation to one retained topic inside an open write
@@ -528,14 +535,14 @@ impl RetainedCache {
     pub(crate) fn apply_set(&mut self, topic: Vec<u8>, entry: RetainedEntry) {
         let charge = read_charge(&topic, &entry);
         if let Some(old) = self.topics.get(&topic) {
-            let (old_publication, old_length) = (old.publication, old.length);
+            let (old_publication, old_length) = (old.publication, old.content());
             let old_charge = read_charge(&topic, old);
             self.dec_pub(old_publication);
             self.total_bytes = self.total_bytes.saturating_sub(old_length);
             self.read_charge = self.read_charge.saturating_sub(old_charge);
         }
         *self.by_pub.entry(entry.publication).or_insert(0) += 1;
-        self.total_bytes = self.total_bytes.saturating_add(entry.length);
+        self.total_bytes = self.total_bytes.saturating_add(entry.content());
         self.read_charge = self.read_charge.saturating_add(charge);
         self.topics.insert(topic, entry);
     }
@@ -543,7 +550,7 @@ impl RetainedCache {
     pub(crate) fn apply_remove(&mut self, topic: &[u8]) {
         if let Some(old) = self.topics.remove(topic) {
             self.dec_pub(old.publication);
-            self.total_bytes = self.total_bytes.saturating_sub(old.length);
+            self.total_bytes = self.total_bytes.saturating_sub(old.content());
             self.read_charge = self.read_charge.saturating_sub(read_charge(topic, &old));
         }
     }
@@ -570,7 +577,7 @@ impl RetainedCache {
             "SELECT \
              r.topic,r.publication,r.producer_client_id,p.topic,p.qos,p.retain,p.retained_version,\
              y.length,y.refs,length(y.bytes),p.expiry_domain,p.expiry_tick,p.expiry_interval,\
-             p.source,p.payload,r.producer_owner \
+             p.source,p.payload,r.producer_owner,coalesce(length(p.properties),0) \
              FROM retained r LEFT JOIN publications p \
              ON p.id=r.publication \
              LEFT JOIN payloads y ON y.id=p.payload \
@@ -617,11 +624,13 @@ impl RetainedCache {
             {
                 return Err(Fault::Corrupt);
             }
+            let properties = u64::try_from(row.get::<_, i64>(16)?).map_err(|_| Fault::Corrupt)?;
+            let own_bytes = topic.len() as u64 + properties;
             let total = cache
                 .total_bytes
-                .checked_add(length)
+                .checked_add(length + own_bytes)
                 .ok_or(ReadError::LimitExceeded)?;
-            if total > MAX_RETAINED_BYTES {
+            if message_bytes(cache.topics.len() as u64 + 1, total) > meta.limits.retained_bytes() {
                 return Err(ReadError::LimitExceeded.into());
             }
             let publication = PublicationId::from_be_slice(reader::borrow_blob(row, 1, 32)?)
@@ -642,6 +651,7 @@ impl RetainedCache {
                     qos,
                     payload,
                     length,
+                    own_bytes,
                     expiry,
                 },
             );
@@ -704,7 +714,10 @@ fn effective_totals(
     for (topic, change) in group.chain(&member_delta.retained_changes) {
         if let Some(old) = base.topics.get(topic) {
             totals.count = totals.count.checked_sub(1).ok_or(Fault::Corrupt)?;
-            totals.bytes = totals.bytes.checked_sub(old.length).ok_or(Fault::Corrupt)?;
+            totals.bytes = totals
+                .bytes
+                .checked_sub(old.content())
+                .ok_or(Fault::Corrupt)?;
             totals.read_charge = totals
                 .read_charge
                 .checked_sub(read_charge(topic, old))
@@ -712,7 +725,10 @@ fn effective_totals(
         }
         if let RetainedDelta::Set(new) = change {
             totals.count = totals.count.checked_add(1).ok_or(Fault::Corrupt)?;
-            totals.bytes = totals.bytes.checked_add(new.length).ok_or(Fault::Corrupt)?;
+            totals.bytes = totals
+                .bytes
+                .checked_add(new.content())
+                .ok_or(Fault::Corrupt)?;
             totals.read_charge = totals
                 .read_charge
                 .checked_add(read_charge(topic, new))
@@ -857,19 +873,10 @@ pub(super) fn release(conn: &Connection, meta: &mut Meta, publication: Publicati
             ))
         })?;
     let refs = blob_u64(&row.1)?.checked_sub(1).ok_or(Abort::Fault)?;
-    meta.accounts.references = meta
-        .accounts
-        .references
-        .checked_sub(References::new(1))
-        .ok_or(Abort::Fault)?;
+    release_reference(meta, blob_u64(&row.2)?, refs == 0).ok_or(Abort::Fault)?;
     if refs == 0 {
         conn.prepare_cached("DELETE FROM payloads WHERE id=?1")?
             .execute([row.0.as_slice()])?;
-        meta.accounts.payload_bytes = meta
-            .accounts
-            .payload_bytes
-            .checked_sub(PayloadBytes::new(blob_u64(&row.2)?))
-            .ok_or(Abort::Fault)?;
     } else {
         conn.prepare_cached("UPDATE payloads SET refs=?2 WHERE id=?1")?
             .execute(params![row.0, u64_blob(refs).as_slice()])?;
@@ -893,18 +900,8 @@ fn release_cached(
     let deleted = conn
         .prepare_cached("DELETE FROM payloads WHERE id=?1 AND refs=?2")?
         .execute(params![payload_bytes.as_slice(), u64_blob(1).as_slice()])?;
-    if deleted == 1 {
-        meta.accounts.references = meta
-            .accounts
-            .references
-            .checked_sub(References::new(1))
-            .ok_or(Abort::Fault)?;
-        meta.accounts.payload_bytes = meta
-            .accounts
-            .payload_bytes
-            .checked_sub(PayloadBytes::new(length))
-            .ok_or(Abort::Fault)?;
-    } else {
+    release_reference(meta, length, deleted == 1).ok_or(Abort::Fault)?;
+    if deleted != 1 {
         let (refs_blob, len_blob) = conn
             .prepare_cached("SELECT refs, length FROM payloads WHERE id=?1")?
             .query_row([payload_bytes.as_slice()], |row| {
@@ -914,11 +911,6 @@ fn release_cached(
         if blob_u64(&len_blob)? != length || refs == 0 {
             return Err(Abort::Fault);
         }
-        meta.accounts.references = meta
-            .accounts
-            .references
-            .checked_sub(References::new(1))
-            .ok_or(Abort::Fault)?;
         conn.prepare_cached("UPDATE payloads SET refs=?2 WHERE id=?1")?
             .execute(params![payload_bytes.as_slice(), u64_blob(refs).as_slice()])?;
     }
@@ -933,6 +925,8 @@ fn release_cached(
     Ok(())
 }
 
+/// The retained value of `topic` leaves for one whose content takes `new`
+/// bytes, or for none.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_mutation(
     conn: &Connection,
@@ -941,19 +935,21 @@ pub(super) fn prepare_mutation(
     group_delta: &TxDelta,
     member_delta: &mut TxDelta,
     topic: &[u8],
-    new_length: u64,
+    new: Option<u64>,
 ) -> Guard<()> {
     let base = ensure_loaded(conn, meta, caches)?;
     let totals = effective_totals(meta, base, group_delta, member_delta)?;
     let old = current_entry(base, group_delta, member_delta, topic).cloned();
-    if new_length > 0 && old.is_none() && totals.count >= MAX_RETAINED_TOPICS {
+    if new.is_some() && old.is_none() && totals.count >= MAX_RETAINED_TOPICS {
         return refused(RejectReason::CapacityExceeded(Resource::References));
     }
-    let existing = old.as_ref().map_or(0, |e| e.length);
+    let existing = old.as_ref().map_or(0, RetainedEntry::content);
     let bytes = totals.bytes.checked_sub(existing).ok_or(Abort::Fault)?;
-    if bytes
-        .checked_add(new_length)
-        .is_none_or(|n| n > MAX_RETAINED_BYTES)
+    let others = totals.count as u64 - u64::from(old.is_some());
+    if message_bytes(
+        others + u64::from(new.is_some()),
+        bytes.saturating_add(new.unwrap_or(0)),
+    ) > meta.limits.retained_bytes()
     {
         return refused(RejectReason::CapacityExceeded(Resource::PayloadBytes));
     }
@@ -994,6 +990,7 @@ pub(super) fn install(
     qos: Qos,
     payload: PayloadId,
     length: u64,
+    own_bytes: u64,
     expiry: Option<MessageExpiry>,
     producer: SessionIdentity,
 ) -> Guard<()> {
@@ -1036,6 +1033,7 @@ pub(super) fn install(
             qos,
             payload,
             length,
+            own_bytes,
             expiry,
         }),
     );
@@ -1118,6 +1116,8 @@ pub(super) fn subscribe(
         granted: Qos,
     }
     let mut plans = Vec::new();
+    // Each replay has a publication of its own, on the payload it shares.
+    let mut copied = 0u64;
     let reserve = retained_count
         .saturating_mul(update.changes.len())
         .min(MAX_REPLAYS);
@@ -1170,6 +1170,7 @@ pub(super) fn subscribe(
                             has_expiry: entry.expiry.is_some(),
                             granted,
                         });
+                        copied += entry.own_bytes;
                     }
                 }
                 Ok(())
@@ -1186,8 +1187,9 @@ pub(super) fn subscribe(
     charge(
         meta,
         Accounts {
+            publication_bytes: copied,
             references: References::new(plans.len() as u64),
-            ..Accounts::default()
+            ..Accounts::NONE
         },
     )?;
     let queued = plans

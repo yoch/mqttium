@@ -57,7 +57,7 @@ impl Target {
 
 fn limits() -> Limits {
     Limits {
-        payload_bytes: PayloadBytes::new(1 << 20),
+        stored_bytes: 1 << 20,
         references: References::new(100),
         receipt_slots: ReceiptSlots::new(100),
         max_payload_bytes: PAYLOAD,

@@ -71,7 +71,7 @@ fn fresh_path() -> PathBuf {
 
 fn roomy() -> Limits {
     Limits {
-        payload_bytes: PayloadBytes::new(1 << 20),
+        stored_bytes: 1 << 20,
         references: References::new(100_000),
         exchange_slots: ExchangeSlots::new(4),
         receipt_slots: ReceiptSlots::new(100_000),

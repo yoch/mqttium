@@ -1,7 +1,7 @@
 #!/bin/sh
 # Preserve the same database between starts; create a new log directory each time.
 # The quotas are printed from what the broker itself announces once ready (its
-# will_capabilities and ready events), never from a copy kept in this script.
+# stored_messages_limit, will_capabilities and ready events), never from a copy kept in this script.
 set -eu
 preview_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 preview_data=${1:-"$PWD/mqttiumd-data"}
@@ -25,16 +25,21 @@ preview_broker=$$
             for preview_pair in sessions:max_sessions connections:max_connections \
                 subscriptions:max_subscriptions destinations/publication:max_targets \
                 receipts:receipt_slots payload_bytes:max_payload_bytes \
-                retained_topics:retained_topics retained_bytes:retained_bytes; do
+                retained_topics:retained_topics; do
                 preview_value=$(preview_field "$preview_ready" "${preview_pair#*:}")
                 if [ -n "$preview_value" ]; then
                     preview_quotas="$preview_quotas ${preview_pair%%:*}=$preview_value"
                 fi
             done
-            for preview_pair in will_intents:max_will_intents will_payload_bytes:max_will_bytes; do
-                preview_value=$(preview_field "$preview_will" "${preview_pair#*:}")
+            preview_value=$(preview_field "$preview_will" max_will_intents)
+            if [ -n "$preview_value" ]; then
+                preview_quotas="$preview_quotas will_intents=$preview_value"
+            fi
+            preview_stored=$(grep -m 1 '"kind":"stored_messages_limit"' "$preview_events" 2>/dev/null || true)
+            for preview_name in stored_bytes retained_bytes will_bytes; do
+                preview_value=$(preview_field "$preview_stored" "$preview_name")
                 if [ -n "$preview_value" ]; then
-                    preview_quotas="$preview_quotas ${preview_pair%%:*}=$preview_value"
+                    preview_quotas="$preview_quotas $preview_name=$preview_value"
                 fi
             done
             printf '%s\n' "ready address=$(preview_field "$preview_ready" address)" \

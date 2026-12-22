@@ -288,6 +288,10 @@ fn check_references(conn: &Connection, state: &DurableState) -> Result<(), Polic
         .values()
         .map(|row| row.bytes.len() as u64)
         .sum();
+    // The counts of the messages and of the Wills come with the state.
+    if state.accounts.stored_bytes() > state.limits.stored_bytes {
+        return Err(invalid);
+    }
     let references: u64 = refs.values().sum();
     let exchanges = (state.inbound.len() + state.outbound.len()) as u64;
     let receipts = (state.operations.len() + state.fences.len()) as u64;
@@ -295,7 +299,7 @@ fn check_references(conn: &Connection, state: &DurableState) -> Result<(), Polic
         (
             payload_bytes,
             state.accounts.payload_bytes.get(),
-            state.limits.payload_bytes.get(),
+            state.limits.stored_bytes,
         ),
         (
             references,

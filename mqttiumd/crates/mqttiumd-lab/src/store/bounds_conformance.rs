@@ -10,9 +10,7 @@ use super::conformance::{
 use super::durable::*;
 use super::ownership_conformance::{open_as, open_command, will};
 use super::retained_conformance::admitted as retained_admission;
-use mqttiumd_contract::capacity::{
-    ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
-};
+use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots, References, Resource};
 use mqttiumd_contract::command::{ClaimDelivery, Command, FinishDelivery, FrozenRecipe, Recipe};
 use mqttiumd_contract::effects::RecoveredFact;
 use mqttiumd_contract::ids::{DeliveryId, OutboundPacketId, Revision, SessionId, StoreIncarnation};
@@ -41,7 +39,7 @@ const SATURATED: [Saturated; 5] = [
 /// `bound`.
 fn limits(saturated: Saturated, bound: u64) -> Limits {
     let mut limits = Limits {
-        payload_bytes: PayloadBytes::new(1 << 20),
+        stored_bytes: 1 << 22,
         references: References::new(1 << 12),
         exchange_slots: ExchangeSlots::new(1 << 12),
         receipt_slots: ReceiptSlots::new(1 << 12),
@@ -52,7 +50,7 @@ fn limits(saturated: Saturated, bound: u64) -> Limits {
         max_route_targets: 256,
     };
     match saturated {
-        Saturated::PayloadBytes => limits.payload_bytes = PayloadBytes::new(bound * 64),
+        Saturated::PayloadBytes => limits.stored_bytes = bound * (64 + MESSAGE_BYTES),
         Saturated::References => limits.references = References::new(bound),
         Saturated::ExchangeSlots => limits.exchange_slots = ExchangeSlots::new(bound),
         Saturated::ReceiptSlots => limits.receipt_slots = ReceiptSlots::new(bound),

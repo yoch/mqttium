@@ -1363,6 +1363,10 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
     );
     named |= check(s.max_keepalive != t.max_keepalive, "max_keepalive");
     named |= check(s.log_timestamp != t.log_timestamp, "log_timestamp");
+    named |= check(
+        s.stored_messages_limit != t.stored_messages_limit,
+        "mqttiumd_stored_messages_limit",
+    );
     for native in crate::settings::NATIVE {
         named |= check((native.get)(s) != (native.get)(t), native.directive);
     }

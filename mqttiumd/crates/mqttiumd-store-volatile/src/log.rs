@@ -1554,9 +1554,6 @@ impl LogStore {
             Some(p) => SqliteStore::open_secured(path, p)?,
             None => SqliteStore::open(path)?,
         };
-        if sqlite.limits().map_err(OpenError::Read)? != limits {
-            return Err(OpenError::LimitsMismatch);
-        }
         let (state, settings, lease) = sqlite.into_state_and_lease()?;
         let checkpoint_rev = state.revision;
         let checkpoint_incarnation = state.ledger.incarnation();
@@ -1712,7 +1709,7 @@ impl LogStore {
             }
         };
 
-        Ok(Self {
+        let mut opened = Self {
             store,
             path: path.to_path_buf(),
             temp_dir,
@@ -1765,7 +1762,39 @@ impl LogStore {
             #[cfg(feature = "log-write-points")]
             write_hook: None,
             encode_buf: Vec::new(),
-        })
+        };
+        opened.adopt(limits)?;
+        Ok(opened)
+    }
+
+    /// Puts the store under `limits`, those of this run. A replay decides the
+    /// commands of a log again, under the limits of the checkpoint the log
+    /// follows: other limits start from a checkpoint of their own, at the next
+    /// revision, which makes the log before it a stale one.
+    fn adopt(&mut self, limits: Limits) -> Result<(), OpenError> {
+        if !self.store.adopt(limits)? {
+            return Ok(());
+        }
+        let state = self.store.snapshot().map_err(OpenError::Read)?;
+        save_state_in(
+            &mut self.points,
+            &self.temp_dir,
+            &self.path,
+            &state,
+            self.policy.as_ref(),
+            &self.lease,
+        )?;
+        (self.wal, self.footer_key) = write_fresh_wal_atomic(
+            &mut self.points,
+            &self.temp_dir,
+            &self.wal_path,
+            state.ledger.incarnation(),
+            state.revision,
+        )?;
+        self.wal_len = WAL_HEADER_LEN;
+        self.wal_alloc_len = WAL_HEADER_LEN;
+        self.wal_base_rev = state.revision;
+        Ok(())
     }
 
     /// Observes the write stages of frames appended while the hook is installed.

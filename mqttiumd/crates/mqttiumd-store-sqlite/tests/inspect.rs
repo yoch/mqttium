@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
+use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots, References};
 use mqttiumd_lab::store::conformance::{World, accounts_match_what_is_held, fixture_limits};
 use mqttiumd_lab::store::durable::{DurableStore, Limits};
 use mqttiumd_store_sqlite::{OpenError, SqliteStore};
@@ -36,7 +36,7 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 fn roomy() -> Limits {
     Limits {
-        payload_bytes: PayloadBytes::new(1 << 20),
+        stored_bytes: 1 << 20,
         references: References::new(10_000),
         exchange_slots: ExchangeSlots::new(4),
         receipt_slots: ReceiptSlots::new(10_000),

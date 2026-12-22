@@ -243,7 +243,7 @@ fn a_fresh_open_at_capacity_and_a_detached_resume_are_one_log_group_of_two_recor
     let store = mqttiumd_store_volatile::LogStore::open_or_create(
         &reopen.join("store.sqlite"),
         mqttiumd_contract::ids::StoreIncarnation::new(1),
-        crate::writer::limits(),
+        crate::writer::limits(crate::writer::STORED_BYTES),
         None,
         true,
     )

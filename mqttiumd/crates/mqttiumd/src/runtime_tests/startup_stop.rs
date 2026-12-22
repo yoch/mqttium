@@ -54,6 +54,7 @@ fn a_writer_that_refused_its_store_at_start_up_ends_the_journal_with_stopped() {
             Err(Failure {
                 code: "durable_read",
                 read: Some((ReadError::InvalidData, ReadPhase::Open)),
+                ..
             })
         ),
         "the refusal is the run's outcome: {run:?}"

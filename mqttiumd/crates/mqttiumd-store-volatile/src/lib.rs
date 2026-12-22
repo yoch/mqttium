@@ -47,28 +47,28 @@ use mqttiumd_contract::receipts::{
     RECEIPT_CONTROL_RESERVE, RECEIPT_DATA_WINDOW, RECEIPT_WINDOW, ReceiptClass, ReceiptClosure,
     ReceiptCollection, ReceiptCollectionRefusal, ReceiptCollectionReply, ReceiptOrigin,
 };
-use mqttiumd_contract::retained::{MAX_RETAINED_BYTES, MAX_RETAINED_TOPICS, RetainMask};
+use mqttiumd_contract::retained::{MAX_RETAINED_TOPICS, RetainMask};
 use mqttiumd_contract::scoped_map::ScopedKey;
 use mqttiumd_contract::session::{
     SessionAction, SessionCancellations, SessionChange, SessionDetachment, SessionEndReason,
     SessionExpiry, SessionGuard, SessionLifecycle,
 };
-use mqttiumd_contract::will::{
-    MAX_WILL_BYTES, MAX_WILL_INTENTS, WillIntent, WillPublication, WillState,
-};
+use mqttiumd_contract::will::{MAX_WILL_INTENTS, WillIntent, WillPublication, WillState};
 use mqttiumd_store_api::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, Durability, DurableState,
-    DurableStore, ExpiredDelivery, InboundRecord, InventoryRows, Limits, MAX_CLIENT_ID_BYTES,
+    DurableStore, ExpiredDelivery, Held, InboundRecord, InventoryRows, Limits, MAX_CLIENT_ID_BYTES,
     MESSAGE_EXPIRY_SWEEP_DELIVERIES, MESSAGE_EXPIRY_SWEEP_PUBLICATIONS, MessageExpirySweep,
     ObligationPhase, ObligationRecord, OpenReceipts, OutboundRecord, ReadBudget, ReadError,
     RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved, RetainedRecord, RouteTarget,
     SessionClockAnchor, SessionClockReading, SessionState, Settled, UnknownCause, WillPage,
-    WorkPage,
+    WorkPage, message_bytes, publication_bytes, will_content,
 };
 
 pub use log::{LOG_MAX_GROUP, LogStore};
 pub use mqttiumd_store_sqlite::{GroupRefused, MAX_GROUP, OpenError, Settings, StoragePolicy};
 pub use snapshot::VolatileHandle;
+
+use mqttiumd_store_sqlite::check_limits;
 
 use order::{NumberSet, PublicationOrder};
 use tables::{OriginOpTable, SessionObligations, SessionTable, VRecipe, VSession};
@@ -91,6 +91,12 @@ impl VPublication {
     #[inline]
     pub(crate) fn expiry(&self) -> Option<MessageExpiry> {
         self.expiry.as_deref().copied()
+    }
+
+    /// What it holds beside its payload (`publication_bytes`).
+    #[inline]
+    pub(crate) fn own_bytes(&self) -> u64 {
+        publication_bytes(self.topic.as_slice(), self.properties.as_deref())
     }
 }
 
@@ -301,33 +307,39 @@ pub(crate) fn collapse_on_failing_medium(replies: Vec<Applied>) -> Vec<Applied> 
     }
 }
 
-fn check_charge(used: Accounts, limits: Limits, costs: Accounts) -> Result<Accounts, RejectReason> {
-    let payload_bytes = used
-        .payload_bytes
-        .checked_add(costs.payload_bytes)
-        .filter(|total| *total <= limits.payload_bytes)
-        .ok_or(RejectReason::CapacityExceeded(Resource::PayloadBytes))?;
-    let references = used
-        .references
-        .checked_add(costs.references)
-        .filter(|total| *total <= limits.references)
-        .ok_or(RejectReason::CapacityExceeded(Resource::References))?;
-    let exchange_slots = used
-        .exchange_slots
-        .checked_add(costs.exchange_slots)
-        .filter(|total| *total <= limits.exchange_slots)
-        .ok_or(RejectReason::CapacityExceeded(Resource::ExchangeSlots))?;
-    let receipt_slots = used
-        .receipt_slots
-        .checked_add(costs.receipt_slots)
-        .filter(|total| *total <= limits.receipt_slots)
-        .ok_or(RejectReason::CapacityExceeded(Resource::ReceiptSlots))?;
-    Ok(Accounts {
-        payload_bytes,
-        references,
-        exchange_slots,
-        receipt_slots,
-    })
+/// `used` with `costs`, or the refusal that names the resource that is short.
+#[inline]
+fn check_charge(
+    used: Accounts,
+    limits: &Limits,
+    costs: Accounts,
+) -> Result<Accounts, RejectReason> {
+    used.charged(costs, limits)
+        .map_err(RejectReason::CapacityExceeded)
+}
+
+/// What one of those who hold a payload of `length` bytes holds; the `last`
+/// one holds the payload too.
+#[inline]
+const fn delivery_holds(length: u64, last: bool) -> Accounts {
+    let one = References::new(1);
+    if last {
+        Accounts::message(PayloadBytes::new(length), one)
+    } else {
+        Accounts {
+            references: one,
+            ..Accounts::NONE
+        }
+    }
+}
+
+/// What ending a session removes, found before anything is changed.
+struct Cancellation {
+    markers: Vec<(SessionId, InboundPacketId)>,
+    deliveries: Vec<DeliveryId>,
+    routes: usize,
+    /// What these rows hold.
+    holds: Accounts,
 }
 
 /// Indexed, zero-clone in-memory realisation of `DurableStore`.
@@ -371,7 +383,6 @@ pub struct VolatileStore {
     pub(crate) publications_by_payload: ScopedSeqMap<PayloadId, u32>,
     pub(crate) retained_bytes: u64,
     pub(crate) retained_by_pub: ScopedSeqMap<PublicationId, Vec<u8>>,
-    pub(crate) wills_bytes: u64,
     pub(crate) wills_by_client: BTreeMap<Vec<u8>, usize>,
     pub(crate) hot_witness: Option<(ReceiptOrigin, OriginWitness)>,
     pub(crate) witnesses: BTreeMap<ReceiptOrigin, OriginWitness>,
@@ -520,6 +531,18 @@ impl VolatileStore {
         }
     }
 
+    /// Notes the identities of a publication and of its payload as used.
+    #[inline]
+    fn note_identities(&mut self, id: PublicationId, payload: PayloadId) {
+        let scope = (id.incarnation(), id.epoch(), id.owner());
+        let payload_seq = if (payload.incarnation(), payload.epoch(), payload.owner()) == scope {
+            payload.sequence().get()
+        } else {
+            0
+        };
+        self.note_scope_seqs(scope, id.sequence().get(), payload_seq);
+    }
+
     /// Whether any publication in memory carries a message expiry interval or
     /// the store still requires full validation scans.
     #[inline]
@@ -530,18 +553,7 @@ impl VolatileStore {
 
     #[inline]
     fn insert_publication(&mut self, id: PublicationId, publication: VPublication) {
-        let scope = (id.incarnation(), id.epoch(), id.owner());
-        let payload_seq = if (
-            publication.payload.incarnation(),
-            publication.payload.epoch(),
-            publication.payload.owner(),
-        ) == scope
-        {
-            publication.payload.sequence().get()
-        } else {
-            0
-        };
-        self.note_scope_seqs(scope, id.sequence().get(), payload_seq);
+        self.note_identities(id, publication.payload);
         if publication.expiry.is_some() {
             self.expiring_publications += 1;
         }
@@ -553,9 +565,11 @@ impl VolatileStore {
         }
     }
 
+    /// The publication leaves, and the account with it.
     #[inline]
     fn remove_publication(&mut self, id: &PublicationId) -> Option<VPublication> {
         let removed = self.publications.remove(id)?;
+        self.accounts.publication_bytes -= removed.own_bytes();
         self.publication_order.remove(*id);
         if removed.expiry.is_some() {
             self.expiring_publications = self.expiring_publications.saturating_sub(1);
@@ -770,7 +784,7 @@ impl VolatileStore {
             collected_through: RunEpoch::new(0),
             revision: 0,
             limits,
-            accounts: Accounts::default(),
+            accounts: Accounts::NONE,
             next_session: SessionId::new(1),
             session_clock: None,
             route_revision: Revision::new(0),
@@ -800,7 +814,6 @@ impl VolatileStore {
             publications_by_payload: ScopedSeqMap::new(),
             retained_bytes: 0,
             retained_by_pub: ScopedSeqMap::new(),
-            wills_bytes: 0,
             wills_by_client: BTreeMap::new(),
             hot_witness: None,
             witnesses: BTreeMap::new(),
@@ -1023,13 +1036,12 @@ impl VolatileStore {
             if let Some(p) = publications.get(&row.publication)
                 && let Some(payload) = payloads.get(&p.payload)
             {
-                retained_bytes = retained_bytes.saturating_add(payload.bytes.len() as u64);
+                retained_bytes =
+                    retained_bytes.saturating_add(payload.bytes.len() as u64 + p.own_bytes());
             }
         }
-        let mut wills_bytes = 0u64;
         let mut wills_by_client: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
         for intent in state.wills.values() {
-            wills_bytes = wills_bytes.saturating_add(intent.spec.payload.len() as u64);
             *wills_by_client
                 .entry(intent.client_id.as_slice().to_vec())
                 .or_insert(0) += 1;
@@ -1111,7 +1123,6 @@ impl VolatileStore {
             publications_by_payload,
             retained_bytes,
             retained_by_pub,
-            wills_bytes,
             wills_by_client,
             hot_witness: None,
             witnesses,
@@ -1143,6 +1154,31 @@ impl VolatileStore {
     /// Sets whether the medium accepts writes.
     pub fn set_durability(&mut self, durability: Durability) {
         self.durability = durability;
+    }
+
+    /// What the store holds of everything a limit bounds.
+    pub(crate) fn held(&self) -> Held {
+        Held {
+            accounts: self.accounts,
+            retained: self.retained.len() as u64,
+            retained_bytes: self.retained_bytes,
+        }
+    }
+
+    /// Puts the store under `limits`, those of this run, when what it holds
+    /// fits them: a change of the state like any other, of the next revision.
+    /// Says whether they differ from its own.
+    pub(crate) fn adopt(&mut self, limits: Limits) -> Result<bool, OpenError> {
+        check_limits(&self.limits, &limits, &self.held())?;
+        if self.limits == limits {
+            return Ok(false);
+        }
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .ok_or(OpenError::Read(ReadError::LimitExceeded))?;
+        self.limits = limits;
+        Ok(true)
     }
 
     /// Bounded attachment barrier, O(log N) via `wills_by_client`.
@@ -1226,7 +1262,7 @@ impl VolatileStore {
             Established::Absent => {
                 !self.receipt_capacity(operation, Some(ReceiptClass::of(recipe)))
                     || !matches!(self.will_receipt_capacity(&command.recipe), Ok(true))
-                    || check_charge(self.accounts, self.limits, Accounts::RECEIPT).is_err()
+                    || check_charge(self.accounts, &self.limits, Accounts::RECEIPT).is_err()
                     || self.revision.checked_add(1).is_none()
             }
         }
@@ -1246,7 +1282,7 @@ impl VolatileStore {
     pub(crate) fn can_fence(&self, operation: OperationId) -> bool {
         matches!(self.established_inner(operation), Established::Absent)
             && self.receipt_capacity(operation, None)
-            && check_charge(self.accounts, self.limits, Accounts::RECEIPT).is_ok()
+            && check_charge(self.accounts, &self.limits, Accounts::RECEIPT).is_ok()
             && self.revision.checked_add(1).is_some()
     }
 
@@ -1439,7 +1475,7 @@ impl VolatileStore {
     ) -> Applied {
         // Without a receipt slot nothing certain is said, whatever the
         // medium, as the other stores answer.
-        let Ok(next_accounts) = check_charge(self.accounts, self.limits, Accounts::RECEIPT) else {
+        let Ok(next_accounts) = check_charge(self.accounts, &self.limits, Accounts::RECEIPT) else {
             return Applied::unknown(UnknownCause::NoReceiptRoom);
         };
         let next_rev = match self.next_revision() {
@@ -1519,11 +1555,11 @@ impl VolatileStore {
     fn release_retained_in_place(&mut self, topic: &[u8]) {
         if let Some(old) = self.retained.remove(topic) {
             self.retained_by_pub.remove(&old.publication);
-            let payload_id = self
+            let publication = self
                 .publications
                 .get(&old.publication)
-                .expect("validated retained publication")
-                .payload;
+                .expect("validated retained publication");
+            let (payload_id, own_bytes) = (publication.payload, publication.own_bytes());
             let (payload_len, free_payload) = {
                 let payload = self
                     .payloads
@@ -1532,14 +1568,24 @@ impl VolatileStore {
                 payload.references -= 1;
                 (payload.bytes.len() as u64, payload.references == 0)
             };
-            self.retained_bytes -= payload_len;
-            self.accounts.references = References::new(self.accounts.references.get() - 1);
+            self.retained_bytes -= payload_len + own_bytes;
+            self.release_reference(payload_len, free_payload);
             if free_payload {
                 self.payloads.remove(&payload_id);
-                self.accounts.payload_bytes =
-                    PayloadBytes::new(self.accounts.payload_bytes.get() - payload_len);
             }
             self.discard_completed_publication(old.publication);
+        }
+    }
+
+    /// One of those who hold a payload of `length` bytes leaves it; the
+    /// `last` one takes it from the account too.
+    #[inline]
+    fn release_reference(&mut self, length: u64, last: bool) {
+        self.accounts.references = References::new(self.accounts.references.get() - 1);
+        if last {
+            self.accounts.payloads -= 1;
+            self.accounts.payload_bytes =
+                PayloadBytes::new(self.accounts.payload_bytes.get() - length);
         }
     }
 
@@ -1558,7 +1604,6 @@ impl VolatileStore {
             self.accounts.exchange_slots =
                 ExchangeSlots::new(self.accounts.exchange_slots.get() - 1);
         }
-        self.accounts.references = References::new(self.accounts.references.get() - 1);
         let payload_id = self
             .publications
             .get(&delivery.publication)
@@ -1572,10 +1617,9 @@ impl VolatileStore {
             payload.references -= 1;
             (payload.bytes.len() as u64, payload.references == 0)
         };
+        self.release_reference(length, free_payload);
         if free_payload {
             self.payloads.remove(&payload_id);
-            self.accounts.payload_bytes =
-                PayloadBytes::new(self.accounts.payload_bytes.get() - length);
         }
         if no_more_obligations {
             self.discard_completed_publication_known(delivery.publication, true);
@@ -1587,23 +1631,6 @@ impl VolatileStore {
         if !self.obligations.contains_key(&delivery) {
             return Err(broken);
         }
-        if self.outbound.contains_key(&delivery)
-            && self
-                .accounts
-                .exchange_slots
-                .checked_sub(ExchangeSlots::new(1))
-                .is_none()
-        {
-            return Err(broken);
-        }
-        if self
-            .accounts
-            .references
-            .checked_sub(References::new(1))
-            .is_none()
-        {
-            return Err(broken);
-        }
         let payload_id = self
             .publications
             .get(&delivery.publication)
@@ -1611,21 +1638,15 @@ impl VolatileStore {
             .payload;
         let payload = self.payloads.get(&payload_id).ok_or(broken)?;
         let next_refs = payload.references.checked_sub(1).ok_or(broken)?;
-        if next_refs == 0 {
-            let length = u64::try_from(payload.bytes.len()).map_err(|_| broken)?;
-            self.accounts
-                .payload_bytes
-                .checked_sub(PayloadBytes::new(length))
-                .ok_or(broken)?;
-        }
-        Ok(())
+        let length = u64::try_from(payload.bytes.len()).map_err(|_| broken)?;
+        let holds = Accounts {
+            exchange_slots: ExchangeSlots::new(u64::from(self.outbound.contains_key(&delivery))),
+            ..delivery_holds(length, next_refs == 0)
+        };
+        self.accounts.released(holds).map(drop).ok_or(broken)
     }
 
-    #[allow(clippy::type_complexity)]
-    fn preflight_cancel_session(
-        &self,
-        session: SessionId,
-    ) -> Result<(Vec<(SessionId, InboundPacketId)>, Vec<DeliveryId>, usize), AdminRefused> {
+    fn preflight_cancel_session(&self, session: SessionId) -> Result<Cancellation, AdminRefused> {
         let broken = AdminRefused::Inconsistent;
         let row = self
             .sessions
@@ -1672,6 +1693,11 @@ impl VolatileStore {
         let mut ex_sub = markers as u64;
         let mut ref_sub = 0u64;
         let mut payload_drops: BTreeMap<PayloadId, u64> = BTreeMap::new();
+        // The holders each publication loses: exchanges and deliveries.
+        let mut left: BTreeMap<PublicationId, (u32, usize)> = BTreeMap::new();
+        for key in &marker_keys {
+            left.entry(self.inbound[key].publication).or_default().0 += 1;
+        }
         for &delivery in &delivery_keys {
             if !self.obligations.contains_key(&delivery) {
                 return Err(broken);
@@ -1680,6 +1706,7 @@ impl VolatileStore {
                 ex_sub = ex_sub.checked_add(1).ok_or(broken)?;
             }
             ref_sub = ref_sub.checked_add(1).ok_or(broken)?;
+            left.entry(delivery.publication).or_default().1 += 1;
             let pid = self
                 .publications
                 .get(&delivery.publication)
@@ -1687,34 +1714,59 @@ impl VolatileStore {
                 .payload;
             *payload_drops.entry(pid).or_insert(0) += 1;
         }
-        if self.accounts.exchange_slots.get() < ex_sub || self.accounts.references.get() < ref_sub {
-            return Err(broken);
-        }
-        let mut bytes_sub = 0u64;
+        let (mut payloads_sub, mut bytes_sub) = (0u64, 0u64);
         for (pid, drops) in payload_drops {
             let payload = self.payloads.get(&pid).ok_or(broken)?;
             if payload.references < drops {
                 return Err(broken);
             }
             if payload.references == drops {
+                payloads_sub += 1;
                 bytes_sub = bytes_sub
                     .checked_add(payload.bytes.len() as u64)
                     .ok_or(broken)?;
             }
         }
-        if self.accounts.payload_bytes.get() < bytes_sub {
-            return Err(broken);
+        // Those that lose their last one leave with it.
+        let mut own_sub = 0u64;
+        for (id, (markers, deliveries)) in left {
+            let exchanges = self.inbound_by_pub.get(&id).copied().unwrap_or(0);
+            let obligations = self.obligations_by_pub.get(&id).map_or(0, NumberSet::len);
+            if markers == exchanges
+                && deliveries == obligations
+                && !self.retained_by_pub.contains_key(&id)
+            {
+                own_sub += self.publications.get(&id).ok_or(broken)?.own_bytes();
+            }
         }
-        Ok((marker_keys, delivery_keys, routes_count))
+        let holds = Accounts {
+            payloads: payloads_sub,
+            payload_bytes: PayloadBytes::new(bytes_sub),
+            publication_bytes: own_sub,
+            references: References::new(ref_sub),
+            exchange_slots: ExchangeSlots::new(ex_sub),
+            ..Accounts::NONE
+        };
+        self.accounts.released(holds).ok_or(broken)?;
+        Ok(Cancellation {
+            markers: marker_keys,
+            deliveries: delivery_keys,
+            routes: routes_count,
+            holds,
+        })
     }
 
     fn cancel_session_in_place(
         &mut self,
         session: SessionId,
-        marker_keys: Vec<(SessionId, InboundPacketId)>,
-        delivery_keys: Vec<DeliveryId>,
-        routes_count: usize,
+        cancellation: Cancellation,
     ) -> SessionCancellations {
+        let Cancellation {
+            markers: marker_keys,
+            deliveries: delivery_keys,
+            routes: routes_count,
+            holds: _,
+        } = cancellation;
         for intent in self.wills.values_mut().filter(|i| i.session == session) {
             intent.state = WillState::Pending;
         }
@@ -1883,54 +1935,63 @@ impl VolatileStore {
         {
             return Err(failed);
         }
-        // Retained preflight & release simulation.
+        // What the admission replaces leaves first: the Will it publishes,
+        // whose place the message takes, and the retained value of its topic.
         let mut accounts_after_release = self.accounts;
+        if let Some(will) = remove_will {
+            let will = self.wills.get(&will).ok_or(failed)?;
+            accounts_after_release = accounts_after_release
+                .released(Accounts::will(will_content(&will.spec)))
+                .ok_or(failed)?;
+        }
         let mut release_old_retained = false;
+        let own_bytes = publication_bytes(
+            admit.topic.as_slice(),
+            admit.properties.map(std::sync::Arc::as_ref),
+        );
         if retained_mask.is_some() {
             if !self.validated {
                 read::validate_retained(self, ReadBudget::complete(self.limits))
                     .map_err(|_| failed)?;
             }
-            let new_len = if expired { 0 } else { length };
+            let new = (length > 0 && !expired).then_some(length + own_bytes);
             let existing = self.retained.get(admit.topic.as_slice());
-            if new_len > 0 && existing.is_none() && self.retained.len() >= MAX_RETAINED_TOPICS {
+            if new.is_some() && existing.is_none() && self.retained.len() >= MAX_RETAINED_TOPICS {
                 return Err(CommitErr::Refused(RejectReason::CapacityExceeded(
                     Resource::References,
                 )));
             }
-            let mut old_len = 0u64;
-            let mut old_free_payload = false;
+            let mut old_content = 0u64;
+            let mut old_holds = Accounts::NONE;
             if let Some(old) = existing {
                 let old_pub = self.publications.get(&old.publication).ok_or(failed)?;
                 let old_payload = self.payloads.get(&old_pub.payload).ok_or(failed)?;
-                old_len = old_payload.bytes.len() as u64;
-                old_free_payload = old_payload.references == 1;
                 if old_payload.references == 0 {
                     return Err(failed);
                 }
+                let (length, own_bytes) = (old_payload.bytes.len() as u64, old_pub.own_bytes());
+                old_content = length + own_bytes;
+                old_holds = delivery_holds(length, old_payload.references == 1);
+                // Its deliveries, or its exchange, may keep the publication.
+                if !self.obligations_by_pub.contains_key(&old.publication)
+                    && !self.inbound_by_pub.contains_key(&old.publication)
+                {
+                    old_holds.publication_bytes = own_bytes;
+                }
                 release_old_retained = true;
             }
-            let base_retained_bytes = self.retained_bytes.checked_sub(old_len).ok_or(failed)?;
-            if base_retained_bytes
-                .checked_add(new_len)
-                .is_none_or(|n| n > MAX_RETAINED_BYTES)
+            let base_retained_bytes = self.retained_bytes.checked_sub(old_content).ok_or(failed)?;
+            let others = self.retained.len() as u64 - u64::from(release_old_retained);
+            if message_bytes(
+                others + u64::from(new.is_some()),
+                base_retained_bytes.saturating_add(new.unwrap_or(0)),
+            ) > self.limits.retained_bytes()
             {
                 return Err(CommitErr::Refused(RejectReason::CapacityExceeded(
                     Resource::PayloadBytes,
                 )));
             }
-            if release_old_retained {
-                accounts_after_release.references = accounts_after_release
-                    .references
-                    .checked_sub(References::new(1))
-                    .ok_or(failed)?;
-                if old_free_payload {
-                    accounts_after_release.payload_bytes = accounts_after_release
-                        .payload_bytes
-                        .checked_sub(PayloadBytes::new(old_len))
-                        .ok_or(failed)?;
-                }
-            }
+            accounts_after_release = accounts_after_release.released(old_holds).ok_or(failed)?;
         }
         // Target preflight.
         for target in targets {
@@ -2010,6 +2071,9 @@ impl VolatileStore {
             None
         };
         let reference_count = if expired { 0 } else { raw_ref_count };
+        // A publication is kept while an obligation, a retained value or an
+        // exchange refers to it: without any there is no row to make.
+        let kept = reference_count > 0 || exactly_once;
         let exchange_slots = ExchangeSlots::new(
             admit
                 .costs
@@ -2018,32 +2082,17 @@ impl VolatileStore {
                 .checked_add(claimed_count)
                 .ok_or(failed)?,
         );
-        let charged = check_charge(
+        let final_accounts = check_charge(
             accounts_after_release,
-            self.limits,
+            &self.limits,
             Accounts {
-                payload_bytes: if expired {
-                    PayloadBytes::new(0)
-                } else {
-                    admit.costs.payload_bytes
-                },
-                references: References::new(reference_count),
                 exchange_slots,
                 receipt_slots: admit.costs.receipt_slots,
+                publication_bytes: if kept { own_bytes } else { 0 },
+                ..Accounts::message(admit.costs.payload_bytes, References::new(reference_count))
             },
         )
         .map_err(CommitErr::Refused)?;
-        let final_accounts = if reference_count == 0 && !expired {
-            Accounts {
-                payload_bytes: charged
-                    .payload_bytes
-                    .checked_sub(admit.costs.payload_bytes)
-                    .ok_or(failed)?,
-                ..charged
-            }
-        } else {
-            charged
-        };
         // The producer's owner is copied here, at the retained write only.
         let retained_producer: Option<(Vec<u8>, Option<Vec<u8>>)> =
             if retained_mask.is_some() && length > 0 && !expired {
@@ -2064,11 +2113,6 @@ impl VolatileStore {
             } else {
                 None
             };
-        if let Some(will_id) = remove_will
-            && !self.wills.contains_key(&will_id)
-        {
-            return Err(failed);
-        }
         let _next_rev = self.next_revision()?;
 
         // The one-to-one QoS 1 inline claim is held as one row.
@@ -2098,15 +2142,7 @@ impl VolatileStore {
             // --- Infallible mutation phase (inline row) ---
             let target = &targets[0];
             let packet_id = inline_claims[0].packet_id;
-            self.note_scope_seqs(
-                (
-                    admit.publication.incarnation(),
-                    admit.publication.epoch(),
-                    admit.publication.owner(),
-                ),
-                admit.publication.sequence().get(),
-                admit.payload.id.sequence().get(),
-            );
+            self.note_identities(admit.publication, admit.payload.id);
             self.paths.compact += 1;
             self.inline_live.insert(
                 admit.publication,
@@ -2142,23 +2178,27 @@ impl VolatileStore {
         if release_old_retained {
             self.release_retained_in_place(admit.topic.as_slice());
         }
-        self.insert_publication(
-            admit.publication,
-            VPublication {
-                expiry: admit.expiry.map(Box::new),
-                properties: admit.properties.cloned(),
-                retained_version: None,
-                operation,
-                source: admit.source_session,
-                topic: admit.topic.clone(),
-                qos: admit.qos,
-                retain: admit.retain,
-                payload: admit.payload.id,
-            },
-        );
-        *self
-            .publications_by_payload
-            .get_or_insert_default(admit.payload.id) += 1;
+        if kept {
+            self.insert_publication(
+                admit.publication,
+                VPublication {
+                    expiry: admit.expiry.map(Box::new),
+                    properties: admit.properties.cloned(),
+                    retained_version: None,
+                    operation,
+                    source: admit.source_session,
+                    topic: admit.topic.clone(),
+                    qos: admit.qos,
+                    retain: admit.retain,
+                    payload: admit.payload.id,
+                },
+            );
+            *self
+                .publications_by_payload
+                .get_or_insert_default(admit.payload.id) += 1;
+        } else {
+            self.note_identities(admit.publication, admit.payload.id);
+        }
         if reference_count > 0 {
             let owned_bytes = payload.take().expect("preflighted payload");
             self.payloads.insert(
@@ -2217,6 +2257,9 @@ impl VolatileStore {
             );
             *self.inbound_by_pub.get_or_insert_default(admit.publication) += 1;
         }
+        if let Some(will) = remove_will {
+            self.remove_will(will);
+        }
         self.accounts = final_accounts;
         if let Some((producer_client_id, producer_owner)) = retained_producer {
             let topic_vec = admit.topic.as_slice().to_vec();
@@ -2229,19 +2272,7 @@ impl VolatileStore {
                 },
             );
             self.retained_by_pub.insert(admit.publication, topic_vec);
-            self.retained_bytes += length;
-        }
-        self.discard_completed_publication(admit.publication);
-        if let Some(will_id) = remove_will
-            && let Some(removed) = self.wills.remove(&will_id)
-        {
-            self.wills_bytes -= removed.spec.payload.len() as u64;
-            if let Some(count) = self.wills_by_client.get_mut(removed.client_id.as_slice()) {
-                *count -= 1;
-                if *count == 0 {
-                    self.wills_by_client.remove(removed.client_id.as_slice());
-                }
-            }
+            self.retained_bytes += length + own_bytes;
         }
         Ok(match (remove_will, admit.inbound) {
             (Some(will), _) => CommitFacts::WillPublished {
@@ -2575,22 +2606,19 @@ impl VolatileStore {
             )));
         }
         let next_route_rev = self.route_revision.checked_next().map_err(|_| failed)?;
-        // First charge RECEIPT (stage_updates), then charge replay references!
-        let accounts_after_receipt = check_charge(self.accounts, self.limits, Accounts::RECEIPT)
+        // First charge RECEIPT (stage_updates), then what the replays hold!
+        let accounts_after_receipt = check_charge(self.accounts, &self.limits, Accounts::RECEIPT)
             .map_err(CommitErr::Refused)?;
-        let final_accounts = if !plans.is_empty() {
-            check_charge(
-                accounts_after_receipt,
-                self.limits,
-                Accounts {
-                    references: References::new(plans.len() as u64),
-                    ..Accounts::default()
-                },
-            )
-            .map_err(CommitErr::Refused)?
-        } else {
-            accounts_after_receipt
+        // Each replay has a publication of its own, on the payload it shares.
+        let mut replays = Accounts {
+            references: References::new(plans.len() as u64),
+            ..Accounts::NONE
         };
+        for (version, _) in &plans {
+            replays.publication_bytes += self.publications.get(version).ok_or(failed)?.own_bytes();
+        }
+        let final_accounts = check_charge(accounts_after_receipt, &self.limits, replays)
+            .map_err(CommitErr::Refused)?;
         // Preflight replay IDs and payload refcount increments.
         let mut replay_ids: Vec<(PublicationId, PublicationId, Qos)> = Vec::new();
         if let Some((_, first, _)) = replay {
@@ -2797,11 +2825,11 @@ impl VolatileStore {
         self.check_claim(command).map_err(CommitErr::Refused)?;
         let next_accounts = check_charge(
             self.accounts,
-            self.limits,
+            &self.limits,
             Accounts {
                 exchange_slots: ExchangeSlots::new(1),
                 receipt_slots: ReceiptSlots::new(1),
-                ..Accounts::default()
+                ..Accounts::NONE
             },
         )
         .map_err(CommitErr::Refused)?;
@@ -2840,44 +2868,13 @@ impl VolatileStore {
             && row.operation == command.claim
             && self.next_revision().is_ok()
         {
-            let length = u64::try_from(row.payload.len()).ok();
-            let receipt_slots = check_charge(
-                Accounts {
-                    payload_bytes: PayloadBytes::new(0),
-                    references: References::new(0),
-                    exchange_slots: ExchangeSlots::new(0),
-                    receipt_slots: self.accounts.receipt_slots,
-                },
-                self.limits,
-                Accounts::RECEIPT,
-            )
-            .ok()
-            .map(|charged| charged.receipt_slots);
-            match (
-                self.accounts
-                    .exchange_slots
-                    .checked_sub(ExchangeSlots::new(1)),
-                self.accounts.references.checked_sub(References::new(1)),
-                length.and_then(|length| {
-                    self.accounts
-                        .payload_bytes
-                        .checked_sub(PayloadBytes::new(length))
-                }),
-                receipt_slots,
-            ) {
-                (
-                    Some(exchange_slots),
-                    Some(references),
-                    Some(payload_bytes),
-                    Some(receipt_slots),
-                ) => Some(Accounts {
-                    payload_bytes,
-                    references,
-                    exchange_slots,
-                    receipt_slots,
-                }),
-                _ => None,
-            }
+            self.accounts
+                .released(Accounts {
+                    exchange_slots: ExchangeSlots::new(1),
+                    publication_bytes: publication_bytes(row.topic.as_slice(), None),
+                    ..delivery_holds(row.payload.len() as u64, true)
+                })
+                .and_then(|left| left.charged(Accounts::RECEIPT, &self.limits).ok())
         } else {
             None
         };
@@ -2927,16 +2924,6 @@ impl VolatileStore {
             .get(&command.delivery)
             .ok_or(failed)?
             .target;
-        let next_ex = self
-            .accounts
-            .exchange_slots
-            .checked_sub(ExchangeSlots::new(1))
-            .ok_or(failed)?;
-        let next_refs = self
-            .accounts
-            .references
-            .checked_sub(References::new(1))
-            .ok_or(failed)?;
         let payload_id = self
             .publications
             .get(&command.delivery.publication)
@@ -2945,29 +2932,16 @@ impl VolatileStore {
         let payload = self.payloads.get(&payload_id).ok_or(failed)?;
         let next_payload_refs = payload.references.checked_sub(1).ok_or(failed)?;
         let free_payload = next_payload_refs == 0;
-        let next_payload_bytes = if free_payload {
-            let length = u64::try_from(payload.bytes.len()).map_err(|_| failed)?;
-            self.accounts
-                .payload_bytes
-                .checked_sub(PayloadBytes::new(length))
-                .ok_or(failed)?
-        } else {
-            self.accounts.payload_bytes
-        };
-        // Note: end_obligation frees exchange_slot + reference (+ payload bytes),
-        // THEN charges RECEIPT! So receipt_slots check is on current receipt_slots.
-        let next_receipts = check_charge(
-            Accounts {
-                payload_bytes: PayloadBytes::new(0),
-                references: References::new(0),
-                exchange_slots: ExchangeSlots::new(0),
-                receipt_slots: self.accounts.receipt_slots,
-            },
-            self.limits,
-            Accounts::RECEIPT,
-        )
-        .map_err(CommitErr::Refused)?
-        .receipt_slots;
+        // The delivery leaves the account, then its receipt is charged.
+        let left = self
+            .accounts
+            .released(Accounts {
+                exchange_slots: ExchangeSlots::new(1),
+                ..delivery_holds(payload.bytes.len() as u64, free_payload)
+            })
+            .ok_or(failed)?;
+        let next_accounts =
+            check_charge(left, &self.limits, Accounts::RECEIPT).map_err(CommitErr::Refused)?;
         let _next_rev = self.next_revision()?;
 
         // --- Infallible single-pass mutation ---
@@ -2987,12 +2961,7 @@ impl VolatileStore {
                 .expect("preflighted payload")
                 .references = next_payload_refs;
         }
-        self.accounts = Accounts {
-            payload_bytes: next_payload_bytes,
-            references: next_refs,
-            exchange_slots: next_ex,
-            receipt_slots: next_receipts,
-        };
+        self.accounts = next_accounts;
         if no_more_obligations {
             self.discard_completed_publication_known(command.delivery.publication, true);
         }
@@ -3031,7 +3000,7 @@ impl VolatileStore {
         {
             return Err(failed);
         }
-        let next_accounts = check_charge(self.accounts, self.limits, Accounts::RECEIPT)
+        let next_accounts = check_charge(self.accounts, &self.limits, Accounts::RECEIPT)
             .map_err(CommitErr::Refused)?;
         let _next_rev = self.next_revision()?;
 
@@ -3064,7 +3033,7 @@ impl VolatileStore {
         if record.qos != Qos::ExactlyOnce || record.phase != ObligationPhase::Pending {
             return Err(failed);
         }
-        let next_accounts = check_charge(self.accounts, self.limits, Accounts::RECEIPT)
+        let next_accounts = check_charge(self.accounts, &self.limits, Accounts::RECEIPT)
             .map_err(CommitErr::Refused)?;
         let _next_rev = self.next_revision()?;
 
@@ -3113,17 +3082,8 @@ impl VolatileStore {
         self.check_consume(command).map_err(CommitErr::Refused)?;
         self.preflight_end_obligation(command.delivery)
             .map_err(|_| failed)?;
-        let _check_receipt = check_charge(
-            Accounts {
-                payload_bytes: PayloadBytes::new(0),
-                references: References::new(0),
-                exchange_slots: ExchangeSlots::new(0),
-                receipt_slots: self.accounts.receipt_slots,
-            },
-            self.limits,
-            Accounts::RECEIPT,
-        )
-        .map_err(CommitErr::Refused)?;
+        let _check_receipt = check_charge(self.accounts, &self.limits, Accounts::RECEIPT)
+            .map_err(CommitErr::Refused)?;
         let _next_rev = self.next_revision()?;
 
         self.end_obligation_in_place(command.delivery);
@@ -3156,7 +3116,7 @@ impl VolatileStore {
                 exchange_slots: next_ex,
                 ..self.accounts
             },
-            self.limits,
+            &self.limits,
             Accounts::RECEIPT,
         )
         .map_err(CommitErr::Refused)?;
@@ -3193,17 +3153,8 @@ impl VolatileStore {
         };
         // Check receipt slot before mutations. Note: cancel_session only frees
         // exchange_slots/references/payload_bytes, NEVER receipt_slots.
-        let _check_receipt = check_charge(
-            Accounts {
-                payload_bytes: PayloadBytes::new(0),
-                references: References::new(0),
-                exchange_slots: ExchangeSlots::new(0),
-                receipt_slots: self.accounts.receipt_slots,
-            },
-            self.limits,
-            Accounts::RECEIPT,
-        )
-        .map_err(CommitErr::Refused)?;
+        let _check_receipt = check_charge(self.accounts, &self.limits, Accounts::RECEIPT)
+            .map_err(CommitErr::Refused)?;
 
         match &command.action {
             SessionAction::Open {
@@ -3262,22 +3213,11 @@ impl VolatileStore {
                 {
                     return Err(failed);
                 }
-                if let Some(spec) = will {
-                    if spec.topic.len() > self.limits.max_topic_bytes
-                        || spec.payload.len() > self.limits.max_payload_bytes
-                    {
-                        return Err(failed);
-                    }
-                    if self.wills.len() >= MAX_WILL_INTENTS
-                        || self
-                            .wills_bytes
-                            .checked_add(spec.payload.len() as u64)
-                            .is_none_or(|n| n > MAX_WILL_BYTES)
-                    {
-                        return Err(CommitErr::Refused(RejectReason::CapacityExceeded(
-                            Resource::PayloadBytes,
-                        )));
-                    }
+                if let Some(spec) = will
+                    && (spec.topic.len() > self.limits.max_topic_bytes
+                        || spec.payload.len() > self.limits.max_payload_bytes)
+                {
+                    return Err(failed);
                 }
                 if matches!(expiry, SessionExpiry::After(_)) && self.session_clock.is_none() {
                     return Err(failed);
@@ -3339,12 +3279,35 @@ impl VolatileStore {
                     }
                     self.next_session.checked_next().map_err(|_| failed)?;
                 }
+                if let Some(spec) = will {
+                    // The deliveries of the session this one replaces have
+                    // left.
+                    let left = cancel_plan
+                        .as_ref()
+                        .map_or(Some(self.accounts), |(_, plan)| {
+                            self.accounts.released(plan.holds)
+                        });
+                    let charged = check_charge(
+                        left.ok_or(failed)?,
+                        &self.limits,
+                        Accounts::will(will_content(spec)),
+                    )
+                    .map_err(CommitErr::Refused)?;
+                    if charged.wills > MAX_WILL_INTENTS as u64
+                        || message_bytes(charged.wills, charged.will_bytes)
+                            > self.limits.will_bytes()
+                    {
+                        return Err(CommitErr::Refused(RejectReason::CapacityExceeded(
+                            Resource::PayloadBytes,
+                        )));
+                    }
+                }
                 let _next_rev = self.next_revision()?;
 
                 // --- Infallible mutation phase ---
                 let mut cancelled = SessionCancellations::default();
-                let retired = if let Some((id, (markers, deliveries, routes_count))) = cancel_plan {
-                    cancelled = self.cancel_session_in_place(id, markers, deliveries, routes_count);
+                let retired = if let Some((id, plan)) = cancel_plan {
+                    cancelled = self.cancel_session_in_place(id, plan);
                     Some(id)
                 } else {
                     None
@@ -3380,7 +3343,8 @@ impl VolatileStore {
                     (session, revision, false)
                 };
                 if let Some(spec) = will {
-                    self.wills_bytes += spec.payload.len() as u64;
+                    self.accounts.wills += 1;
+                    self.accounts.will_bytes += will_content(spec);
                     *self
                         .wills_by_client
                         .entry(client_id.as_slice().to_vec())
@@ -3459,30 +3423,14 @@ impl VolatileStore {
                 // --- Infallible mutation phase ---
                 if let Some(publish) = will_publish {
                     let will_id = guard.opened_by.expect("checked");
-                    if self.wills.contains_key(&will_id) {
-                        if publish {
-                            self.wills.get_mut(&will_id).expect("present").state =
-                                WillState::Pending;
-                        } else if let Some(removed) = self.wills.remove(&will_id) {
-                            self.wills_bytes -= removed.spec.payload.len() as u64;
-                            if let Some(c) =
-                                self.wills_by_client.get_mut(removed.client_id.as_slice())
-                            {
-                                *c -= 1;
-                                if *c == 0 {
-                                    self.wills_by_client.remove(removed.client_id.as_slice());
-                                }
-                            }
-                        }
+                    if !publish {
+                        self.remove_will(will_id);
+                    } else if let Some(will) = self.wills.get_mut(&will_id) {
+                        will.state = WillState::Pending;
                     }
                 }
-                let change = if let Some((markers, deliveries, routes_count)) = cancel_plan {
-                    let cancelled = self.cancel_session_in_place(
-                        guard.session,
-                        markers,
-                        deliveries,
-                        routes_count,
-                    );
+                let change = if let Some(plan) = cancel_plan {
+                    let cancelled = self.cancel_session_in_place(guard.session, plan);
                     SessionChange::Closed {
                         session: guard.session,
                         route_revision: self.route_revision,
@@ -3524,13 +3472,12 @@ impl VolatileStore {
                 {
                     return Err(failed);
                 }
-                let (markers, deliveries, routes_count) = self
+                let plan = self
                     .preflight_cancel_session(guard.session)
                     .map_err(|_| failed)?;
                 let _next_rev = self.next_revision()?;
 
-                let cancelled =
-                    self.cancel_session_in_place(guard.session, markers, deliveries, routes_count);
+                let cancelled = self.cancel_session_in_place(guard.session, plan);
                 self.session_clock = next_clock;
                 self.accounts.receipt_slots =
                     ReceiptSlots::new(self.accounts.receipt_slots.get() + 1);
@@ -3556,7 +3503,7 @@ impl VolatileStore {
                 }
                 let revoked_owner =
                     (*reason == SessionEndReason::PolicyRevoked).then(|| row.owner.clone());
-                let (markers, deliveries, routes_count) = self
+                let plan = self
                     .preflight_cancel_session(guard.session)
                     .map_err(|_| failed)?;
                 let _next_rev = self.next_revision()?;
@@ -3573,8 +3520,7 @@ impl VolatileStore {
                     });
                 }
 
-                let cancelled =
-                    self.cancel_session_in_place(guard.session, markers, deliveries, routes_count);
+                let cancelled = self.cancel_session_in_place(guard.session, plan);
                 self.session_clock = next_clock;
                 self.accounts.receipt_slots =
                     ReceiptSlots::new(self.accounts.receipt_slots.get() + 1);
@@ -3596,13 +3542,19 @@ impl VolatileStore {
             .map(|(id, _)| *id)
             .collect();
         for id in doomed {
-            if let Some(removed) = self.wills.remove(&id) {
-                self.wills_bytes -= removed.spec.payload.len() as u64;
-                if let Some(c) = self.wills_by_client.get_mut(removed.client_id.as_slice()) {
-                    *c -= 1;
-                    if *c == 0 {
-                        self.wills_by_client.remove(removed.client_id.as_slice());
-                    }
+            self.remove_will(id);
+        }
+    }
+
+    /// Removes the Will `id`, if there is one, with its accounting.
+    fn remove_will(&mut self, id: OperationId) {
+        if let Some(removed) = self.wills.remove(&id) {
+            self.accounts.wills -= 1;
+            self.accounts.will_bytes -= will_content(&removed.spec);
+            if let Some(count) = self.wills_by_client.get_mut(removed.client_id.as_slice()) {
+                *count -= 1;
+                if *count == 0 {
+                    self.wills_by_client.remove(removed.client_id.as_slice());
                 }
             }
         }
@@ -4515,8 +4467,8 @@ impl DurableStore for VolatileStore {
                         row.detached = Some(Box::new(detach));
                     }
                 }
-                for (session, (markers, deliveries, routes_count)) in cancel_plans {
-                    self.cancel_session_in_place(session, markers, deliveries, routes_count);
+                for (session, plan) in cancel_plans {
+                    self.cancel_session_in_place(session, plan);
                 }
                 self.revision = next_rev;
             }
@@ -4546,7 +4498,8 @@ impl DurableStore for VolatileStore {
                 if !self.receipt_capacity(operation, None) {
                     return settled(StoreOutcome::PendingOrUnknown);
                 }
-                let Ok(next_accounts) = check_charge(self.accounts, self.limits, Accounts::RECEIPT)
+                let Ok(next_accounts) =
+                    check_charge(self.accounts, &self.limits, Accounts::RECEIPT)
                 else {
                     return settled(StoreOutcome::PendingOrUnknown);
                 };
@@ -4658,11 +4611,11 @@ impl DurableStore for VolatileStore {
                 })
             }
             AdminCommand::DeleteSession { session } => {
-                let (markers, deliveries, routes_count) = self.preflight_cancel_session(session)?;
+                let plan = self.preflight_cancel_session(session)?;
                 let next_rev = self
                     .next_revision()
                     .map_err(|_| AdminRefused::WriteFailed)?;
-                self.cancel_session_in_place(session, markers, deliveries, routes_count);
+                self.cancel_session_in_place(session, plan);
                 self.revision = next_rev;
                 Ok(AdminDone::SessionDeleted)
             }

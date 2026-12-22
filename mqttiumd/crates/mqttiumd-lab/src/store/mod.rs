@@ -14,6 +14,7 @@
 //! - `child_spawns`: what the tests that spawn a child beside a test
 //!   reopening a store take, on either side.
 
+pub mod account_conformance;
 pub mod adapter;
 pub mod bounds_conformance;
 pub mod child_spawns;

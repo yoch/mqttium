@@ -197,7 +197,7 @@ fn count(conn: &Connection, sql: &str, key: &[u8], bound: usize) -> Result<usize
 }
 
 /// Deletes the armed Will of `session` and every Pending Will of its owner.
-fn revoke_wills(conn: &Connection, session: SessionId) -> Guard<()> {
+fn revoke_wills(conn: &Connection, meta: &mut Meta, session: SessionId) -> Guard<()> {
     let key = session.to_be_bytes();
     let owner = {
         let mut statement = conn.prepare_cached("SELECT owner FROM sessions WHERE id=?1")?;
@@ -207,10 +207,18 @@ fn revoke_wills(conn: &Connection, session: SessionId) -> Guard<()> {
             .ok_or(Abort::Refused(RejectReason::PreconditionFailed))?;
         owner(row, 0)?
     };
-    conn.prepare_cached("DELETE FROM wills WHERE session=?1 AND state=1")?
-        .execute([key.as_slice()])?;
-    conn.prepare_cached("DELETE FROM wills WHERE state=2 AND owner IS ?1")?
-        .execute([owner.as_deref()])?;
+    will::remove(
+        conn,
+        meta,
+        "DELETE FROM wills WHERE session=?1 AND state=1 RETURNING length(payload)+length(topic)",
+        [key.as_slice()],
+    )?;
+    will::remove(
+        conn,
+        meta,
+        "DELETE FROM wills WHERE state=2 AND owner IS ?1 RETURNING length(payload)+length(topic)",
+        [owner.as_deref()],
+    )?;
     Ok(())
 }
 
@@ -361,14 +369,9 @@ pub(super) fn erase(
              FROM obligations WHERE publication=publications.id) AND NOT EXISTS (SELECT 1 \
              FROM retained WHERE publication=publications.id) AND NOT EXISTS (SELECT 1 \
              FROM inbound WHERE publication=publications.id AND session!=?1) \
-             RETURNING expiry_interval IS NOT NULL",
+             RETURNING expiry_interval IS NOT NULL,length(topic)+coalesce(length(properties),0)",
         )?;
-        let mut deleted = statement.query([key.as_slice()])?;
-        while let Some(row) = deleted.next()? {
-            if row.get::<_, bool>(0)? {
-                meta.expiring_staged -= 1;
-            }
-        }
+        publications_left(meta, statement.query([key.as_slice()])?)?;
     }
     let removed = conn
         .prepare_cached("DELETE FROM inbound WHERE session=?1")?
@@ -614,7 +617,7 @@ pub(super) fn stage_owned(
             // one is deleted before the erase would make it Pending, and
             // the user's Pending ones go with it.
             if *reason == SessionEndReason::PolicyRevoked {
-                revoke_wills(conn, guard.session)?;
+                revoke_wills(conn, meta, guard.session)?;
             }
             let cancelled = lifecycle_erase(conn, meta, guard.session)?;
             SessionChange::Closed {

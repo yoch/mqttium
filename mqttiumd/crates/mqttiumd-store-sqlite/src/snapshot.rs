@@ -570,7 +570,7 @@ mod tests {
         name.push(suffix);
         PathBuf::from(name)
     }
-    use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
+    use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots, References};
     use mqttiumd_contract::ids::{
         LogicalOwnerId, OperationId, OperationSeq, PayloadId, PayloadSeq, RunEpoch, SessionId,
         StoreIncarnation,
@@ -667,7 +667,7 @@ mod tests {
 
     fn test_limits() -> Limits {
         Limits {
-            payload_bytes: PayloadBytes::new(1024 * 1024),
+            stored_bytes: 1024 * 1024,
             references: References::new(256),
             exchange_slots: ExchangeSlots::new(64),
             receipt_slots: ReceiptSlots::new(256),

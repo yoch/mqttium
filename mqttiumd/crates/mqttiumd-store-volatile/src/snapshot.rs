@@ -85,11 +85,9 @@ impl VolatileHandle {
                 Some(p) => SqliteStore::open_secured(path, p)?,
                 None => SqliteStore::open(path)?,
             };
-            if sqlite.limits().map_err(OpenError::Read)? != limits {
-                return Err(OpenError::LimitsMismatch);
-            }
             let (state, settings, lease) = sqlite.into_state_and_lease()?;
-            let store = VolatileStore::reopen(state);
+            let mut store = VolatileStore::reopen(state);
+            store.adopt(limits)?;
             Ok(Self {
                 store,
                 path: Some(path.to_path_buf()),

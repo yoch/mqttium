@@ -1,8 +1,6 @@
 //! Same bounded intent authority as SQLite; no source-session lifetime dependency.
 use super::*;
-use mqttiumd_contract::will::{
-    MAX_WILL_BYTES, MAX_WILL_INTENTS, WillIntent, WillPublication, WillState,
-};
+use mqttiumd_contract::will::{MAX_WILL_INTENTS, WillIntent, WillPublication, WillState};
 
 pub(super) fn validate(state: &DurableState) -> Result<(), ReadError> {
     receipt_capacity(state, &[])?;
@@ -33,11 +31,8 @@ pub(super) fn validate(state: &DurableState) -> Result<(), ReadError> {
             return Err(ReadError::InvalidData);
         }
         bytes = bytes
-            .checked_add(intent.spec.payload.len() as u64)
+            .checked_add(will_content(&intent.spec))
             .ok_or(ReadError::LimitExceeded)?;
-        if bytes > MAX_WILL_BYTES {
-            return Err(ReadError::LimitExceeded);
-        }
         if intent.state == WillState::Armed
             && !state.sessions.get(&intent.session).is_some_and(|s| {
                 s.state == SessionState::Active
@@ -48,6 +43,9 @@ pub(super) fn validate(state: &DurableState) -> Result<(), ReadError> {
         {
             return Err(ReadError::InvalidData);
         }
+    }
+    if message_bytes(state.wills.len() as u64, bytes) > state.limits.will_bytes() {
+        return Err(ReadError::LimitExceeded);
     }
     Ok(())
 }
@@ -111,24 +109,11 @@ pub(super) fn open(state: &mut DurableState, command: &SessionLifecycle) -> Guar
     if state.wills.values().any(|i| i.client_id == *client_id) {
         return Err(failed);
     }
-    if let Some(spec) = will {
-        if spec.topic.len() > state.limits.max_topic_bytes
-            || spec.payload.len() > state.limits.max_payload_bytes
-        {
-            return Err(failed);
-        }
-        let total = state
-            .wills
-            .values()
-            .try_fold(0u64, |n, i| n.checked_add(i.spec.payload.len() as u64))
-            .ok_or(failed)?;
-        if state.wills.len() >= MAX_WILL_INTENTS
-            || total
-                .checked_add(spec.payload.len() as u64)
-                .is_none_or(|n| n > MAX_WILL_BYTES)
-        {
-            return Err(RejectReason::CapacityExceeded(Resource::PayloadBytes));
-        }
+    if let Some(spec) = will
+        && (spec.topic.len() > state.limits.max_topic_bytes
+            || spec.payload.len() > state.limits.max_payload_bytes)
+    {
+        return Err(failed);
     }
     let legacy = SessionLifecycle {
         operation: command.operation,
@@ -144,6 +129,14 @@ pub(super) fn open(state: &mut DurableState, command: &SessionLifecycle) -> Guar
     if let (Some(spec), CommitFacts::SessionLifecycle(SessionChange::Opened { session, .. })) =
         (will, facts)
     {
+        // The deliveries of the session this one replaces have left.
+        state.charge(Accounts::will(will_content(spec)))?;
+        if state.accounts.wills > MAX_WILL_INTENTS as u64
+            || message_bytes(state.accounts.wills, state.accounts.will_bytes)
+                > state.limits.will_bytes()
+        {
+            return Err(RejectReason::CapacityExceeded(Resource::PayloadBytes));
+        }
         state.wills.insert(
             command.operation,
             WillIntent {
@@ -184,7 +177,7 @@ pub(super) fn end(state: &mut DurableState, command: &SessionLifecycle) -> Guard
         if publish {
             intent.state = WillState::Pending;
         } else {
-            state.wills.remove(&guard.opened_by.ok_or(failed)?);
+            remove(state, guard.opened_by.ok_or(failed)?).ok_or(failed)?;
         }
     }
     state.stage_session(&SessionLifecycle {
@@ -196,6 +189,16 @@ pub(super) fn end(state: &mut DurableState, command: &SessionLifecycle) -> Guard
         },
     })
 }
+
+/// The Will `id` leaves the state, and the account with it.
+pub(super) fn remove(state: &mut DurableState, id: OperationId) -> Option<()> {
+    let intent = state.wills.remove(&id)?;
+    state.accounts = state
+        .accounts
+        .released(Accounts::will(will_content(&intent.spec)))?;
+    Some(())
+}
+
 pub(super) fn publish(
     state: &mut DurableState,
     value: &WillPublication,
@@ -222,6 +225,8 @@ pub(super) fn publish(
     let source_client = intent.client_id.clone();
     let source_owner = intent.owner.clone();
     let qos = intent.spec.qos;
+    // The message takes the place its Will held.
+    remove(state, value.will).ok_or(failed)?;
     // A refused retained Will writes no retained value.
     let retain = value.live_retain.is_some();
     state.stage_publication(
@@ -246,7 +251,6 @@ pub(super) fn publish(
         value.live_retain.as_ref(),
         payload,
     )?;
-    state.wills.remove(&value.will).ok_or(failed)?;
     Ok(CommitFacts::WillPublished {
         will: value.will,
         publication: value.publication,

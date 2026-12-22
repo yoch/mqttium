@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mqttiumd_contract::access::{AccessCheck, SharedAccess};
 use mqttiumd_contract::capacity::{
-    BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References,
+    BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
 };
 use mqttiumd_contract::command::{Command, DeliveryCause, EpochLedger, OpenEpoch};
 use mqttiumd_contract::effects::{InboundPhase, RecoveredFact};
@@ -31,11 +31,13 @@ use mqttiumd_contract::outcome::{
 };
 use mqttiumd_contract::packet::Qos;
 use mqttiumd_contract::packet::SharedBytes;
+use mqttiumd_contract::properties::PublishProperties;
 use mqttiumd_contract::pubsub::WorkItem;
 use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, ReceiptClosure, ReceiptCollection,
     ReceiptCollectionReply, ReceiptOrigin,
 };
+use mqttiumd_contract::will::WillSpec;
 
 /// The longest ClientID MQTT can carry: a UTF-8 string with a two-byte
 /// length. A session never holds a longer one, and a recovered session
@@ -281,14 +283,15 @@ impl ReadBudget {
     /// The budget of a read of the whole state of a data set with these
     /// limits: every state its admissions can build fits in it. The rows are
     /// those of `InventoryRows` and what they keep; the bytes are the widest
-    /// row of each kind, the payload and Will accounts apart. It is a
-    /// ceiling, not a size to reserve.
+    /// row of each kind, the contents of the messages and of the Wills apart,
+    /// which `stored_bytes` bounds together. It is a ceiling, not a size to
+    /// reserve.
     #[must_use]
     pub fn complete(limits: Limits) -> Self {
         use mqttiumd_contract::command::Recipe;
         use mqttiumd_contract::properties::MAX_CANONICAL_PROPERTY_BYTES;
         use mqttiumd_contract::session::MAX_SESSION_OWNER_BYTES;
-        use mqttiumd_contract::will::{MAX_WILL_BYTES, MAX_WILL_INTENTS, MAX_WILL_TOPIC_BYTES};
+        use mqttiumd_contract::will::{MAX_WILL_INTENTS, MAX_WILL_TOPIC_BYTES};
         // The fixed columns of a row and what a reader charges for it.
         const ROW: usize = 512;
         let held = InventoryRows::admitted_by(limits);
@@ -332,9 +335,7 @@ impl ReadBudget {
         });
         Self {
             max_rows: rows,
-            max_bytes: bytes
-                .saturating_add(account(limits.payload_bytes.get()))
-                .saturating_add(account(MAX_WILL_BYTES)),
+            max_bytes: bytes.saturating_add(account(limits.stored_bytes)),
             max_field_bytes: field,
         }
     }
@@ -399,10 +400,20 @@ impl SessionClockAnchor {
     }
 }
 
-/// The durable limits of a data set, fixed when it is created.
+/// What a stored message takes beside its content, its first recipient
+/// included.
+pub const MESSAGE_BYTES: u64 = 1_024;
+/// What each recipient of a message after the first takes.
+pub const RECIPIENT_BYTES: u64 = 256;
+
+/// The limits of a data set.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Limits {
-    pub payload_bytes: PayloadBytes,
+    /// The memory of the stored messages, content and what surrounds it:
+    /// `Accounts::stored_bytes` never goes above it. The retained messages
+    /// may take half of it (`retained_bytes`), the Wills an eighth
+    /// (`will_bytes`).
+    pub stored_bytes: u64,
     pub references: References,
     pub exchange_slots: ExchangeSlots,
     pub receipt_slots: ReceiptSlots,
@@ -413,6 +424,106 @@ pub struct Limits {
     /// identity is never used again, and they hold nothing.
     pub max_sessions: usize,
     pub max_route_targets: usize,
+}
+
+impl Limits {
+    /// The most the retained messages may take, each its content and
+    /// `MESSAGE_BYTES`.
+    #[must_use]
+    pub const fn retained_bytes(&self) -> u64 {
+        self.stored_bytes / 2
+    }
+
+    /// The most the Wills may take, each its content and `MESSAGE_BYTES`.
+    #[must_use]
+    pub const fn will_bytes(&self) -> u64 {
+        self.stored_bytes / 8
+    }
+
+    /// Whether a store that holds `held` opens under these limits; if not,
+    /// the first one it is over.
+    pub fn fit(&self, held: &Held) -> Result<(), OverLimit> {
+        let accounts = held.accounts;
+        for (limit, held, allowed) in [
+            ("stored_bytes", accounts.stored_bytes(), self.stored_bytes),
+            (
+                "retained_bytes",
+                message_bytes(held.retained, held.retained_bytes),
+                self.retained_bytes(),
+            ),
+            (
+                "will_bytes",
+                message_bytes(accounts.wills, accounts.will_bytes),
+                self.will_bytes(),
+            ),
+        ] {
+            if held > allowed {
+                return Err(OverLimit {
+                    limit,
+                    held,
+                    allowed,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What a store holds of everything a limit bounds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Held {
+    pub accounts: Accounts,
+    /// The retained messages, and their contents: payload, topic and
+    /// properties.
+    pub retained: u64,
+    pub retained_bytes: u64,
+}
+
+impl Held {
+    /// What `state` holds.
+    #[must_use]
+    pub fn of(state: &DurableState) -> Self {
+        let content = |record: &RetainedRecord| {
+            let Some(publication) = state.publications.get(&record.publication) else {
+                return 0;
+            };
+            let payload = state.payloads.get(&publication.payload);
+            publication.own_bytes() + payload.map_or(0, |payload| payload.bytes.len() as u64)
+        };
+        Self {
+            accounts: state.accounts,
+            retained: state.retained.len() as u64,
+            retained_bytes: state.retained.values().map(content).sum(),
+        }
+    }
+}
+
+/// A limit that is lower than what a store holds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct OverLimit {
+    pub limit: &'static str,
+    pub held: u64,
+    pub allowed: u64,
+}
+
+/// What a publication holds beside its payload: its topic and its encoded
+/// properties.
+#[inline]
+#[must_use]
+pub fn publication_bytes(topic: &[u8], properties: Option<&PublishProperties>) -> u64 {
+    (topic.len() + properties.map_or(0, PublishProperties::canonical_len)) as u64
+}
+
+/// The content of a Will: what its message will hold of payload and topic.
+#[must_use]
+pub fn will_content(spec: &WillSpec) -> u64 {
+    (spec.payload.len() + spec.topic.len()) as u64
+}
+
+/// What `messages` of `content` bytes in all take, each for one recipient.
+#[must_use]
+pub const fn message_bytes(messages: u64, content: u64) -> u64 {
+    content.saturating_add(messages.saturating_mul(MESSAGE_BYTES))
 }
 
 /// The receipts of the openings that may install a Will. Each holds the Will
@@ -474,23 +585,144 @@ impl OpenReceipts {
 /// What the accounts currently charge. Never above the limits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Accounts {
+    /// The stored messages, and the bytes of their payloads. A message is
+    /// stored once, however many recipients it has, while one of them or
+    /// the retained value of its topic holds it.
+    pub payloads: u64,
     pub payload_bytes: PayloadBytes,
+    /// The topics and the encoded properties of the publications kept
+    /// (`publication_bytes`). A retained message sent again to a new
+    /// subscriber has a publication of its own, on the payload it shares.
+    pub publication_bytes: u64,
+    /// Those who hold them: one for each recipient and for a retained value.
     pub references: References,
+    /// The Wills, armed or waiting to be published, and the bytes of their
+    /// contents (`will_content`).
+    pub wills: u64,
+    pub will_bytes: u64,
     pub exchange_slots: ExchangeSlots,
     pub receipt_slots: ReceiptSlots,
 }
 
 impl Accounts {
-    /// What one receipt or one fence holds.
-    pub const RECEIPT: Self = Self::receipt();
+    pub const NONE: Self = Self {
+        payloads: 0,
+        payload_bytes: PayloadBytes::ZERO,
+        publication_bytes: 0,
+        references: References::ZERO,
+        wills: 0,
+        will_bytes: 0,
+        exchange_slots: ExchangeSlots::ZERO,
+        receipt_slots: ReceiptSlots::ZERO,
+    };
 
-    const fn receipt() -> Self {
-        Self {
-            payload_bytes: PayloadBytes::ZERO,
-            references: References::ZERO,
-            exchange_slots: ExchangeSlots::ZERO,
-            receipt_slots: ReceiptSlots::new(1),
+    /// What one receipt or one fence holds.
+    pub const RECEIPT: Self = Self {
+        receipt_slots: ReceiptSlots::new(1),
+        ..Self::NONE
+    };
+
+    /// The payload of `length` bytes of one message that `references` hold.
+    /// One that nobody holds is not stored, and takes nothing.
+    #[inline]
+    #[must_use]
+    pub const fn message(length: PayloadBytes, references: References) -> Self {
+        if references.get() == 0 {
+            return Self::NONE;
         }
+        Self {
+            payloads: 1,
+            payload_bytes: length,
+            references,
+            ..Self::NONE
+        }
+    }
+
+    /// The Will of a session, whose content takes `content` bytes.
+    #[must_use]
+    pub const fn will(content: u64) -> Self {
+        Self {
+            wills: 1,
+            will_bytes: content,
+            ..Self::NONE
+        }
+    }
+
+    /// The memory the stored messages take: for each one its payload, its
+    /// topic and its properties, `MESSAGE_BYTES`, and `RECIPIENT_BYTES` for
+    /// each one that holds it after the first. A Will takes what a message
+    /// for one recipient does, so that it can always become one.
+    #[inline]
+    #[must_use]
+    pub const fn stored_bytes(&self) -> u64 {
+        let held = self
+            .references
+            .get()
+            .saturating_mul(RECIPIENT_BYTES)
+            .saturating_add(
+                self.payloads
+                    .saturating_mul(MESSAGE_BYTES - RECIPIENT_BYTES),
+            );
+        held.saturating_add(self.payload_bytes.get())
+            .saturating_add(self.publication_bytes)
+            .saturating_add(message_bytes(self.wills, self.will_bytes))
+    }
+
+    /// These accounts with `more`, or the first resource without room for
+    /// it under `limits`. Every store charges with this.
+    #[inline]
+    pub fn charged(self, more: Self, limits: &Limits) -> Result<Self, Resource> {
+        let sum = |held: u64, more: u64, short| held.checked_add(more).ok_or(short);
+        let bytes = Resource::PayloadBytes;
+        let charged = Self {
+            payloads: sum(self.payloads, more.payloads, bytes)?,
+            payload_bytes: self
+                .payload_bytes
+                .checked_add(more.payload_bytes)
+                .ok_or(bytes)?,
+            publication_bytes: sum(self.publication_bytes, more.publication_bytes, bytes)?,
+            references: self
+                .references
+                .checked_add(more.references)
+                .ok_or(Resource::References)?,
+            wills: sum(self.wills, more.wills, bytes)?,
+            will_bytes: sum(self.will_bytes, more.will_bytes, bytes)?,
+            exchange_slots: self
+                .exchange_slots
+                .checked_add(more.exchange_slots)
+                .ok_or(Resource::ExchangeSlots)?,
+            receipt_slots: self
+                .receipt_slots
+                .checked_add(more.receipt_slots)
+                .ok_or(Resource::ReceiptSlots)?,
+        };
+        if charged.stored_bytes() > limits.stored_bytes {
+            Err(bytes)
+        } else if charged.references > limits.references {
+            Err(Resource::References)
+        } else if charged.exchange_slots > limits.exchange_slots {
+            Err(Resource::ExchangeSlots)
+        } else if charged.receipt_slots > limits.receipt_slots {
+            Err(Resource::ReceiptSlots)
+        } else {
+            Ok(charged)
+        }
+    }
+
+    /// These accounts without `less`; `None` when they do not hold it.
+    #[inline]
+    #[must_use]
+    pub fn released(self, less: Self) -> Option<Self> {
+        Some(Self {
+            payloads: self.payloads.checked_sub(less.payloads)?,
+            payload_bytes: self.payload_bytes.checked_sub(less.payload_bytes)?,
+            publication_bytes: self.publication_bytes.checked_sub(less.publication_bytes)?,
+            references: self.references.checked_sub(less.references)?,
+            wills: self.wills.checked_sub(less.wills)?,
+            will_bytes: self.will_bytes.checked_sub(less.will_bytes)?,
+            exchange_slots: self.exchange_slots.checked_sub(less.exchange_slots)?,
+            receipt_slots: self.receipt_slots.checked_sub(less.receipt_slots)?,
+        })
     }
 }
 
@@ -548,8 +780,16 @@ pub struct PublicationRecord {
     pub qos: Qos,
     pub retain: bool,
     pub expiry: Option<MessageExpiry>,
-    pub properties: Option<std::sync::Arc<mqttiumd_contract::properties::PublishProperties>>,
+    pub properties: Option<std::sync::Arc<PublishProperties>>,
     pub payload: PayloadId,
+}
+
+impl PublicationRecord {
+    /// What it holds beside its payload (`publication_bytes`).
+    #[must_use]
+    pub fn own_bytes(&self) -> u64 {
+        publication_bytes(&self.topic, self.properties.as_deref())
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -1259,7 +1499,7 @@ mod tests {
 
     fn limits() -> Limits {
         Limits {
-            payload_bytes: PayloadBytes::new(256 * 1024 * 1024),
+            stored_bytes: 256 * 1024 * 1024,
             references: References::new(65_536),
             exchange_slots: ExchangeSlots::new(32_768),
             receipt_slots: ReceiptSlots::new(65_536),
@@ -1345,9 +1585,8 @@ mod tests {
         }
     }
 
-    /// A read of the whole state has room for the payload account, and for
-    /// the Wills, which are not charged to it, beside every row; and for the
-    /// longest value of a row.
+    /// A read of the whole state has room for the contents of the messages
+    /// and of the Wills beside every row; and for the longest value of a row.
     #[test]
     fn a_complete_read_has_room_for_every_admitted_state() {
         let limits = limits();
@@ -1362,17 +1601,16 @@ mod tests {
             + bound.claims
             + bound.inbound;
         assert!(budget.max_rows > rows);
-        let payloads = usize::try_from(limits.payload_bytes.get()).unwrap();
-        let wills = usize::try_from(mqttiumd_contract::will::MAX_WILL_BYTES).unwrap();
-        assert!(budget.max_bytes > payloads + wills + rows * 512);
+        let contents = usize::try_from(limits.stored_bytes).unwrap();
+        assert!(budget.max_bytes > contents + rows * 512);
         assert!(budget.max_field_bytes >= limits.max_payload_bytes);
         // The receipts count for the recipes these limits admit: gigabytes
         // at most, not a payload each.
         let recipe = mqttiumd_contract::command::Recipe::max_canonical_len(1024, 1024);
         assert!(recipe < 64 * 1024, "{recipe}");
-        assert!(budget.max_bytes < payloads + wills + bound.receipts * 2 * recipe);
+        assert!(budget.max_bytes < contents + bound.receipts * 2 * recipe);
         let unbounded = Limits {
-            payload_bytes: PayloadBytes::new(u64::MAX),
+            stored_bytes: u64::MAX,
             references: References::new(u64::MAX),
             exchange_slots: ExchangeSlots::new(u64::MAX),
             receipt_slots: ReceiptSlots::new(u64::MAX),
@@ -1383,6 +1621,79 @@ mod tests {
         };
         assert_eq!(InventoryRows::admitted_by(unbounded).facts(), usize::MAX);
         assert_eq!(ReadBudget::complete(unbounded).max_bytes, usize::MAX);
+    }
+
+    /// A message takes its content and 1 KiB with its first recipient, and
+    /// 256 bytes for each other one; a Will what a message for one does.
+    #[test]
+    fn a_stored_message_takes_its_content_and_what_surrounds_it() {
+        let message = |length, references| {
+            Accounts::message(PayloadBytes::new(length), References::new(references)).stored_bytes()
+        };
+        assert_eq!(message(0, 0), 0);
+        assert_eq!(message(1_000, 0), 0, "nobody holds it: it is not stored");
+        assert_eq!(message(0, 1), 1_024);
+        assert_eq!(message(1_000, 1), 2_024);
+        assert_eq!(message(1_000, 4), 2_024 + 3 * 256);
+        assert_eq!(Accounts::will(1_000).stored_bytes(), message(1_000, 1));
+        assert_eq!(Accounts::RECEIPT.stored_bytes(), 0);
+        // A topic and properties count in full, with a payload or without.
+        let mut described = Accounts::message(PayloadBytes::new(1), References::new(1));
+        described.publication_bytes = 16_384;
+        assert_eq!(described.stored_bytes(), 16_384 + 1_025);
+        // The recipients of a message end one by one: the last one returns
+        // what the first one took.
+        let mut held = Accounts::message(PayloadBytes::new(1_000), References::new(3));
+        for left in [2_280, 2_024, 0] {
+            let last = held.references == References::new(1);
+            held = held
+                .released(if last {
+                    Accounts::message(PayloadBytes::new(1_000), References::new(1))
+                } else {
+                    Accounts {
+                        references: References::new(1),
+                        ..Accounts::NONE
+                    }
+                })
+                .unwrap();
+            assert_eq!(held.stored_bytes(), left);
+        }
+        assert_eq!(held, Accounts::NONE);
+        assert_eq!(held.released(Accounts::RECEIPT), None);
+    }
+
+    #[test]
+    fn a_charge_names_the_first_resource_without_room() {
+        let mut limits = limits();
+        limits.stored_bytes = 4_096;
+        limits.references = References::new(3);
+        limits.receipt_slots = ReceiptSlots::new(1);
+        let one = Accounts::message(PayloadBytes::new(1_024), References::new(1));
+        let two = one.charged(one, &limits).expect("4096 bytes are its room");
+        assert_eq!(two.stored_bytes(), 4_096);
+        assert_eq!(two.payloads, 2);
+        assert_eq!(two.charged(one, &limits), Err(Resource::PayloadBytes));
+        assert_eq!(
+            two.charged(Accounts::will(0), &limits),
+            Err(Resource::PayloadBytes)
+        );
+        let small = Accounts::message(PayloadBytes::ZERO, References::new(4));
+        assert_eq!(
+            Accounts::NONE.charged(small, &limits),
+            Err(Resource::References)
+        );
+        let receipt = two.charged(Accounts::RECEIPT, &limits).expect("one slot");
+        assert_eq!(
+            receipt.charged(Accounts::RECEIPT, &limits),
+            Err(Resource::ReceiptSlots)
+        );
+        assert_eq!((limits.retained_bytes(), limits.will_bytes()), (2_048, 512));
+        let over = Accounts {
+            payload_bytes: PayloadBytes::new(u64::MAX),
+            ..Accounts::NONE
+        };
+        assert_eq!(over.charged(one, &limits), Err(Resource::PayloadBytes));
+        assert_eq!(over.stored_bytes(), u64::MAX);
     }
 
     #[test]

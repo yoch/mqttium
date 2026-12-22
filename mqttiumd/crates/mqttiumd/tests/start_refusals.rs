@@ -3,8 +3,11 @@
 //! from the configuration file, the store or a start-up check. Every one
 //! exits with status 2.
 
-use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::Duration;
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -93,4 +96,193 @@ fn a_command_line_error_prints_the_usage() {
     assert_eq!(code, 2, "{stderr}");
     assert!(stderr.contains("unknown or unavailable option"), "{stderr}");
     assert!(stderr.contains("usage: mqttiumd"), "{stderr}");
+}
+
+/// The options of a broker on the store at `db`, whose stored messages may
+/// take `limit`.
+fn limited(db: &Path, mode: &str, limit: &str) -> Vec<String> {
+    let events = db.with_extension("jsonl");
+    let _ = std::fs::remove_file(&events);
+    let mut args = vec![
+        ("--db", db.to_str().unwrap()),
+        ("--listen", "127.0.0.1:0"),
+        ("--events", events.to_str().unwrap()),
+        ("--storage-mode", mode),
+        ("--stored-messages-limit", limit),
+    ];
+    if mode == "volatile" {
+        // Its image is what a later run opens.
+        args.push(("--snapshot-interval", "3600"));
+    }
+    args.iter()
+        .flat_map(|(name, value)| [(*name).to_owned(), (*value).to_owned()])
+        .collect()
+}
+
+/// The details of the journal's first record of `kind`.
+fn details(db: &Path, kind: &str) -> serde_json::Value {
+    let text = std::fs::read_to_string(db.with_extension("jsonl")).unwrap();
+    text.lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|record| record["kind"] == kind)
+        .unwrap_or_else(|| panic!("no {kind} in {text}"))["details"]
+        .clone()
+}
+
+struct Broker {
+    child: Child,
+    client: TcpStream,
+}
+
+impl Broker {
+    /// A broker that serves a store, and a client connected to it.
+    fn start(args: &[String]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+            .args(args)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let address = line
+            .strip_prefix("mqttiumd ready ")
+            .and_then(|rest| rest.split_whitespace().next());
+        let Some(address) = address else {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the broker does not serve: {line:?}");
+        };
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        client
+            .write_all(b"\x10\x0d\0\x04MQTT\x04\x02\0\0\0\x01c")
+            .unwrap();
+        let mut connack = [0; 4];
+        client.read_exact(&mut connack).unwrap();
+        assert_eq!(connack, [0x20, 2, 0, 0]);
+        Self { child, client }
+    }
+
+    /// Has the broker store a retained message of `length` bytes on `topic`.
+    fn retain(&mut self, topic: u8, length: usize) {
+        let mut packet = vec![0x33];
+        let mut rest = 5 + length;
+        while rest >= 128 {
+            packet.push(rest as u8 | 0x80);
+            rest >>= 7;
+        }
+        packet.push(rest as u8);
+        packet.extend([0, 1, topic, 0, topic]);
+        packet.resize(packet.len() + length, b'r');
+        self.client.write_all(&packet).unwrap();
+        let mut puback = [0; 4];
+        self.client.read_exact(&mut puback).unwrap();
+        assert_eq!(puback, [0x40, 2, 0, topic]);
+    }
+
+    /// The retained messages a new subscription is sent, by their size.
+    fn retained(&mut self, count: usize) -> Vec<usize> {
+        self.client
+            .write_all(&[0x82, 6, 0, 9, 0, 1, b'#', 0])
+            .unwrap();
+        let mut suback = [0; 5];
+        self.client.read_exact(&mut suback).unwrap();
+        assert_eq!(suback, [0x90, 3, 0, 9, 0]);
+        let mut sizes = Vec::new();
+        for _ in 0..count {
+            let mut byte = [0; 1];
+            self.client.read_exact(&mut byte).unwrap();
+            assert_eq!(byte[0], 0x31, "a retained PUBLISH");
+            let (mut length, mut shift) = (0, 0);
+            loop {
+                self.client.read_exact(&mut byte).unwrap();
+                length |= usize::from(byte[0] & 0x7f) << shift;
+                shift += 7;
+                if byte[0] < 0x80 {
+                    break;
+                }
+            }
+            self.client.read_exact(&mut vec![0; length]).unwrap();
+            sizes.push(length - 3);
+        }
+        sizes
+    }
+
+    /// Stops the broker as a service manager does.
+    fn stop(mut self) {
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(self.child.id()).unwrap());
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+        assert!(self.child.wait().unwrap().success());
+    }
+}
+
+impl Drop for Broker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A store holds more than the limit of a later run: that start is refused,
+/// names the limit and what is held, and the store serves again under a
+/// limit that has room for it.
+#[test]
+fn a_store_over_the_limit_of_the_run_is_refused_and_opens_again() {
+    const HELD: usize = 2 * (900_000 + 1_024);
+    for mode in ["durable", "log", "volatile"] {
+        let dir = temp_dir(&format!("limit-{mode}"));
+        let db = dir.join("store.sqlite");
+        let mut broker = Broker::start(&limited(&db, mode, "4M"));
+        broker.retain(b'a', 900_000);
+        broker.retain(b'b', 900_000);
+        broker.stop();
+        assert_eq!(
+            details(&db, "stored_messages_limit")["stored_bytes"],
+            "4194304"
+        );
+
+        let args = limited(&db, mode, "1M");
+        let (code, stderr) = start(&args.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(code, 2, "{mode}: {stderr}");
+        assert!(stderr.contains("store_over_limit"), "{mode}: {stderr}");
+        assert!(!stderr.contains("usage:"), "{mode}: {stderr}");
+        assert_eq!(
+            details(&db, "startup_or_runtime_refused"),
+            serde_json::json!({
+                "code": "store_over_limit",
+                "limit": "stored_bytes",
+                "held": HELD.to_string(),
+                "allowed": "1048576",
+            }),
+            "{mode}"
+        );
+
+        // Another limit, that has room for it.
+        let mut broker = Broker::start(&limited(&db, mode, "3700K"));
+        assert_eq!(broker.retained(2), [900_000, 900_000], "{mode}");
+        broker.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The share a percentage gives is written in the journal at each start.
+#[test]
+fn a_start_records_what_the_stored_messages_may_take() {
+    for (mode, of) in [("durable", "file system"), ("log", "memory of the ")] {
+        let dir = temp_dir(&format!("share-{mode}"));
+        let db = dir.join("store.sqlite");
+        Broker::start(&limited(&db, mode, "10%")).stop();
+        let share = details(&db, "stored_messages_limit");
+        assert_eq!(share["setting"], "10%", "{share}");
+        assert!(share["of"].as_str().unwrap().starts_with(of), "{share}");
+        let bytes = |name: &str| share[name].as_str().unwrap().parse::<u64>().unwrap();
+        assert_eq!(bytes("stored_bytes"), bytes("total_bytes") / 10, "{share}");
+        assert_eq!(bytes("retained_bytes"), bytes("stored_bytes") / 2);
+        assert_eq!(bytes("will_bytes"), bytes("stored_bytes") / 8);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
