@@ -1186,6 +1186,54 @@ mod tests {
         assert!(entry.prune());
     }
 
+    /// The FNV-1a hash of `bytes`, which anyone can compute.
+    fn public_hash(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+    }
+
+    fn numbered(prefix: &str, n: u32) -> SharedBytes {
+        use core::fmt::Write;
+        let mut name = alloc::string::String::new();
+        write!(name, "{prefix}{n}").expect("written");
+        bytes(name.as_bytes())
+    }
+
+    /// A client that knows a hash picks filters it sends to one place of
+    /// the table. The topics of the others then cost no more than among as
+    /// many ordinary filters, however many it subscribes.
+    #[test]
+    fn a_lookup_visits_no_more_places_for_the_filters_a_client_picks() {
+        use crate::contract::flat_map::FlatKey;
+        // The first place of a table of 1,024 is that of a smaller one too.
+        let picked: Vec<Route> = (0..)
+            .map(|n| numbered("p/", n))
+            .filter(|filter| {
+                public_hash(filter.as_slice())
+                    .flat_hash()
+                    .is_multiple_of(1_024)
+            })
+            .take(512)
+            .map(|filter| route(filter.as_slice(), 1, Qos::AtMostOnce, false))
+            .collect();
+        let topics: Vec<SharedBytes> = (0..1_000).map(|n| numbered("sensor/", n)).collect();
+        // The mean of the places visited for a topic without a route.
+        let visited = [32, 128, 512].map(|filters| {
+            let mut index = RouteIndex::default();
+            index.rebuild(&picked[..filters]);
+            let all: usize = topics
+                .iter()
+                .map(|topic| index.exact.visited(&topic_hash64(topic.as_slice())))
+                .sum();
+            (filters, all / topics.len())
+        });
+        assert!(
+            visited.iter().all(|&(_, mean)| mean < 4),
+            "(filters, places visited): {visited:?}"
+        );
+    }
+
     /// The routes a filter had take no room once they are gone.
     #[test]
     fn a_filter_gives_back_the_room_of_the_routes_it_lost() {
