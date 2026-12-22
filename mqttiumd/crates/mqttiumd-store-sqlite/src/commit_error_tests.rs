@@ -1065,3 +1065,39 @@ fn a_purge_page_whose_commit_finds_no_room_is_a_deferral() {
     drop(reopened);
     std::fs::remove_dir_all(directory).expect("cleanup");
 }
+
+/// The same two answers for a page of the message-expiry sweep: refused
+/// for want of room before its commit it wrote nothing, and the same page
+/// is swept once there is room; one whose commit is durable and whose
+/// call returns an error is no deferral.
+#[test]
+fn an_expiry_page_is_deferred_only_when_nothing_was_written() {
+    use mqttiumd_lab::store::retained_conformance::expiry::at;
+    use mqttiumd_store_api::ReadError;
+    let (_path, mut world) = expiring_world("expiry-room");
+    let command = expiring_retained(&world, 1, 1);
+    assert!(world.store.apply(&command).wrote());
+    let store = &mut world.store;
+    let held = store.snapshot().expect("healthy snapshot");
+    let room = no_room_for(store, "retained");
+    for _ in 0..2 {
+        assert_eq!(
+            store.expire_messages(at(1), None, 4),
+            Err(ReadError::Unavailable)
+        );
+        assert_eq!(store.snapshot().expect("healthy snapshot"), held);
+        assert!(store.has_expiring_publications());
+    }
+    page_bound(store, room);
+    store
+        .conn
+        .execute_batch("DROP TRIGGER grows; DROP TABLE ballast;")
+        .expect("dropped");
+    let logged = fail_logged_commits(store);
+    let answer = store.expire_messages(at(1), None, 4);
+    heal(store);
+    assert_eq!(logged.load(Ordering::SeqCst), 1, "the page committed");
+    assert_eq!(answer, Err(ReadError::Io));
+    let swept = store.snapshot().expect("healthy snapshot");
+    assert!(swept.retained.is_empty() && swept.payloads.is_empty());
+}

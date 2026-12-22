@@ -2928,6 +2928,19 @@ impl DirectWriter {
             .maybe_snapshot(&self.events, true, crate::mono::now())
     }
 
+    /// Whether the medium of the durable store takes no write (tests).
+    #[cfg(test)]
+    pub(crate) fn refuse_writes(&mut self, refused: bool) {
+        let StoreBackend::Durable(store) = &mut self.store else {
+            panic!("the durable store");
+        };
+        store.set_durability(if refused {
+            mqttiumd_store_api::Durability::Failing
+        } else {
+            mqttiumd_store_api::Durability::Available
+        });
+    }
+
     /// The whole in-memory store, for differential runtime tests.
     #[cfg(test)]
     pub(crate) fn store_debug(&self) -> String {

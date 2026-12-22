@@ -1,8 +1,10 @@
 //! The coordinator's message-expiry sweep is waited for at its instant
 //! while something can expire, not at all while nothing can, and a sweep
 //! refused by a full writer lane waits for a place, not for an instant
-//! already past.
+//! already past. A page the store refuses with nothing written waits for
+//! its pause.
 use super::scalar_waits::*;
+use super::settled_wait::{START, with_settling_store_in};
 use super::*;
 use crate::session_time::testing::FakeClock;
 
@@ -186,4 +188,58 @@ fn a_refused_continuation_or_retry_waits_for_one_place_of_the_lane() {
             runtime.message_expiry_retry_attempts = 0;
         }
     });
+}
+
+/// A sweep the durable store refuses with nothing written: the run goes
+/// on and sends the same page again after its pause, as often as it is
+/// refused, beyond the retries of a lost answer; once the store writes
+/// again the expired value is removed.
+#[test]
+fn a_sweep_the_durable_store_refuses_unwritten_is_sent_again_until_it_writes() {
+    with_settling_store_in(
+        Limits::BOUNDED,
+        crate::writer::StorageMode::Durable,
+        128,
+        |runtime, session_clock, directory| {
+            let clock = crate::mono::Frozen::at(Instant::now());
+            let (generation, _socket) = publisher(runtime, b"expiry-refused");
+            runtime
+                .packet(generation, 0x31, EXPIRING_RETAINED.to_vec())
+                .unwrap();
+            until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
+            let retained = || {
+                mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
+                    .unwrap()
+                    .retained
+                    .len()
+            };
+            assert_eq!(retained(), 1);
+            session_clock.set(SessionClockReading {
+                tick: START.tick + 2_000_000_000,
+                ..START
+            });
+            let turns = |runtime: &mut Runtime<'_>, count: usize| {
+                let mut pauses = std::collections::BTreeSet::new();
+                for _ in 0..count {
+                    clock.advance(Duration::from_millis(10));
+                    runtime
+                        .turn_at(clock.now())
+                        .expect("the run goes on after a sweep refused unwritten");
+                    pauses.extend(runtime.message_expiry_deferred.get());
+                }
+                pauses.len()
+            };
+            runtime.writer.direct_mut().refuse_writes(true);
+            let pauses = turns(runtime, 100);
+            assert!(
+                (usize::from(MESSAGE_EXPIRY_RETRIES) + 1..=10).contains(&pauses),
+                "one second holds {pauses} pauses"
+            );
+            assert_eq!(retained(), 1);
+            runtime.writer.direct_mut().refuse_writes(false);
+            turns(runtime, 20);
+            assert_eq!(retained(), 0);
+            assert!(runtime.message_expiry_request.is_none());
+        },
+    );
 }
