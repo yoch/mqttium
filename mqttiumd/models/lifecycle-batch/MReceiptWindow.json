@@ -1,0 +1,117 @@
+{
+  "module": "MReceiptWindow.tla",
+  "status": "refinement",
+  "acceptance": 2,
+  "applies_to": "head",
+  "summary": "Owner receipt window and per-kind open reserve (records 0027 and 0069): reserving 64 of the 3,584 data-window receipts by kind for session opens only while collection continues whenever consumed receipts remain ensures every waiting open passes under unstoppable delivery continuations, no continuation ever lacks a receipt from its 512 reserve, and the 4,096 window is never passed.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-core/src/owner/receipts.rs",
+    "mqttiumd/crates/mqttiumd-contract/src/receipts.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/lifecycle_plan.rs"
+  ],
+  "replays": [
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/receipts.rs",
+      "test": "a_session_open_finds_its_part_whatever_the_rest_takes"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/receipts.rs",
+      "test": "business_cannot_spend_the_continuation_window"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/receipts.rs",
+      "test": "pressure_can_close_a_short_known_prefix_without_crossing_its_next_hole"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-contract/src/receipts.rs",
+      "test": "the_window_is_shared_so_that_opens_and_continuations_keep_their_parts"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/lifecycle_plan.rs",
+      "test": "a_client_connects_while_the_deliveries_hold_every_receipt"
+    }
+  ],
+  "mutant_actions": {},
+  "witnesses": {
+    "EveryOpenPasses": [
+      "MReceiptWindow-reach-full-open-wait.cfg"
+    ]
+  },
+  "configs": [
+    {
+      "config": "MReceiptWindow-repaired.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "WindowNotPassed",
+        "ContinuationHasReceipt",
+        "OpenReserveHeld"
+      ],
+      "property": "EveryOpenPasses"
+    },
+    {
+      "config": "MReceiptWindow-reach-full-open-wait.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoFullOpenWaitWitness"
+    },
+    {
+      "config": "MReceiptWindow-mut-no-open-reserve.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryOpenPasses",
+      "allow_deadlock": "Temporal violation check; the runner requires CHECK_DEADLOCK FALSE on liveness counterexamples.",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/receipts.rs",
+          "test": "a_session_open_finds_its_part_whatever_the_rest_takes"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/lifecycle_plan.rs",
+          "test": "a_client_connects_while_the_deliveries_hold_every_receipt"
+        }
+      ]
+    },
+    {
+      "config": "MReceiptWindow-mut-reserve-on-total.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryOpenPasses",
+      "allow_deadlock": "Temporal violation check; the runner requires CHECK_DEADLOCK FALSE on liveness counterexamples.",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/receipts.rs",
+          "test": "a_session_open_finds_its_part_whatever_the_rest_takes"
+        }
+      ]
+    },
+    {
+      "config": "MReceiptWindow-mut-reserve-from-continuations.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ContinuationHasReceipt",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/receipts.rs",
+          "test": "a_session_open_finds_its_part_whatever_the_rest_takes"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/receipts.rs",
+          "test": "business_cannot_spend_the_continuation_window"
+        }
+      ]
+    },
+    {
+      "config": "MReceiptWindow-comp-faster-collection-no-reserve.cfg",
+      "kind": "comparison",
+      "expect": "liveness",
+      "property": "EveryOpenPasses",
+      "allow_deadlock": "Temporal violation check; the runner requires CHECK_DEADLOCK FALSE on liveness counterexamples.",
+      "non_product": "Explores collecting the entire receipt window in a single pass without an open reserve; shows faster or wider collection alone cannot prevent open starvation under unstoppable deliveries."
+    }
+  ]
+}
