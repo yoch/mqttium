@@ -350,7 +350,7 @@ pub fn what_is_admitted_is_recovered<S: DurableStore>(
                 if reopened {
                     pair.tested = pair.tested.wrap(reopen);
                 }
-                if reopened || step % 16 == 0 {
+                if reopened || step.is_multiple_of(16) {
                     pair.check(&mut rng);
                 }
             }

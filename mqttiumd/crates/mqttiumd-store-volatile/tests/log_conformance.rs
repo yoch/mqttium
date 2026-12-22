@@ -2704,7 +2704,7 @@ fn a_log_store_recovers_what_it_admitted() {
         },
         &|mut store| {
             opened.set(opened.get() + 1);
-            if opened.get() % 2 == 0 {
+            if opened.get().is_multiple_of(2) {
                 store.compact().expect("the checkpoint is made");
             }
             let limits = store.limits().expect("limits");

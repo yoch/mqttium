@@ -113,7 +113,9 @@ const EVERY_PAYLOAD_BYTE: Shape = Shape {
 impl Shape {
     /// The payload of the publication `sequence`: its number, padded.
     fn payload(&self, sequence: u64) -> Vec<u8> {
-        format!("{sequence:0>width$}", width = self.payload_bytes).into_bytes()
+        let mut payload = sequence.to_be_bytes().to_vec();
+        payload.resize(self.payload_bytes, b'x');
+        payload
     }
 }
 
@@ -182,7 +184,14 @@ fn leave_receipts(store: &mut impl DurableStore, count: u64) {
     }
 }
 
-fn fill(store: &mut impl DurableStore, shape: &Shape) {
+/// The sessions a store holds, and what an admission names of them.
+struct Subscribed {
+    producer: SessionId,
+    targets: Vec<SessionId>,
+    route_revision: Revision,
+}
+
+fn subscribe(store: &mut impl DurableStore, shape: &Shape) -> Subscribed {
     let producer = create_session(store, b"producer".to_vec());
     let mut route_revision = Revision::new(0);
     let mut targets = Vec::new();
@@ -210,17 +219,19 @@ fn fill(store: &mut impl DurableStore, shape: &Shape) {
             }
         }
     }
+    Subscribed {
+        producer,
+        targets,
+        route_revision,
+    }
+}
+
+/// Queues the publications of `shape` for the sessions it names.
+fn publish(store: &mut impl DurableStore, shape: &Shape, subscribed: &Subscribed) {
     let epoch = open_epoch(store, 2);
     for sequence in 1..=shape.publications {
         let payload = shape.payload(sequence);
-        let command = admission(
-            epoch,
-            route_revision,
-            producer,
-            sequence,
-            &payload,
-            &targets,
-        );
+        let command = admission(epoch, subscribed, sequence, &payload);
         match store.apply(&command).reply() {
             StoreReply::Outcome(StoreOutcome::Committed(_)) => {}
             other => panic!("publication {sequence} was not admitted: {other:?}"),
@@ -236,15 +247,15 @@ fn fill(store: &mut impl DurableStore, shape: &Shape) {
 
 fn admission(
     epoch: RunEpoch,
-    route_revision: Revision,
-    producer: SessionId,
+    subscribed: &Subscribed,
     sequence: u64,
     payload: &[u8],
-    targets: &[SessionId],
 ) -> StoreCommand {
+    let producer = subscribed.producer;
     let length = PayloadBytes::new(payload.len() as u64);
     let publication = PublicationId::new(INCARNATION, epoch, OWNER, PublicationSeq::new(sequence));
-    let targets: Vec<Target> = targets
+    let targets: Vec<Target> = subscribed
+        .targets
         .iter()
         .zip(0u32..)
         .map(|(&session, index)| Target {
@@ -268,7 +279,7 @@ fn admission(
                 generation: ExchangeGeneration::new(sequence),
             },
         },
-        route_revision,
+        route_revision: subscribed.route_revision,
         qos: Qos::AtLeastOnce,
         retain: false,
         topic: SharedBytes::copy_from(TOPIC, 256).unwrap(),
@@ -298,8 +309,8 @@ struct Broker {
 impl Broker {
     fn start(db: &Path, mode: &str) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
-            .args(["--db", db.to_str().unwrap(), "--listen", "127.0.0.1:0"])
-            .args(["--storage-mode", mode, "--existing-db"])
+            .args(["--existing-db", db.to_str().unwrap()])
+            .args(["--listen", "127.0.0.1:0", "--storage-mode", mode])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -385,15 +396,14 @@ fn starts_again(mode: &str, name: &str, shape: &Shape) {
     let started = Instant::now();
     let mut image = VolatileHandle::open_or_create(&db, INCARNATION, STORED, None, false).unwrap();
     leave_receipts(&mut *image, shape.receipts);
+    let subscribed = subscribe(&mut *image, shape);
     if mode == "log" {
         image.save_snapshot().unwrap();
         drop(image);
-        fill(
-            &mut LogStore::open_or_create(&db, INCARNATION, STORED, None, true).unwrap(),
-            shape,
-        );
+        let mut log = LogStore::open_or_create(&db, INCARNATION, STORED, None, true).unwrap();
+        publish(&mut log, shape, &subscribed);
     } else {
-        fill(&mut *image, shape);
+        publish(&mut *image, shape, &subscribed);
         image.save_snapshot().unwrap();
         drop(image);
     }
