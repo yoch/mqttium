@@ -140,11 +140,11 @@ pub(crate) struct SessionTable {
 }
 
 impl SessionTable {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(max_sessions: usize) -> Self {
         Self {
             entries: Vec::new(),
             free: Vec::new(),
-            index: FlatMap::new(),
+            index: FlatMap::with_limit(max_sessions),
             len: 0,
             hot_scope: None,
             foreign_opened_by: BTreeMap::new(),
