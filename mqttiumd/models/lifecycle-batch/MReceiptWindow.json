@@ -1,0 +1,77 @@
+{
+  "module": "MReceiptWindow.tla",
+  "status": "specification",
+  "acceptance": 2,
+  "applies_to": "proposed",
+  "summary": "Owner receipt window and per-kind open reserve (records 0027 and 0069): reserving 64 of the 3,584 data-window receipts by kind for session opens only while collection continues whenever consumed receipts remain ensures every waiting open passes under unstoppable delivery continuations, no continuation ever lacks a receipt from its 512 reserve, and the 4,096 window is never passed.",
+  "issues": [
+    648
+  ],
+  "tests": [],
+  "mutant_actions": {},
+  "witnesses": {
+    "EveryOpenPasses": [
+      "MReceiptWindow-reach-full-open-wait.cfg"
+    ]
+  },
+  "configs": [
+    {
+      "config": "MReceiptWindow-repaired.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "WindowNotPassed",
+        "ContinuationHasReceipt",
+        "OpenReserveHeld"
+      ],
+      "property": "EveryOpenPasses"
+    },
+    {
+      "config": "MReceiptWindow-reach-full-open-wait.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoFullOpenWaitWitness"
+    },
+    {
+      "config": "MReceiptWindow-mut-no-open-reserve.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryOpenPasses",
+      "allow_deadlock": "Temporal violation check; the runner requires CHECK_DEADLOCK FALSE on liveness counterexamples.",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Receipt-window open reserve is being built on branch many-clients-findings; replay tests will land with it."
+      }
+    },
+    {
+      "config": "MReceiptWindow-mut-reserve-on-total.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryOpenPasses",
+      "allow_deadlock": "Temporal violation check; the runner requires CHECK_DEADLOCK FALSE on liveness counterexamples.",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Receipt-window open reserve is being built on branch many-clients-findings; replay tests will land with it."
+      }
+    },
+    {
+      "config": "MReceiptWindow-mut-reserve-from-continuations.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ContinuationHasReceipt",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Receipt-window open reserve is being built on branch many-clients-findings; replay tests will land with it."
+      }
+    },
+    {
+      "config": "MReceiptWindow-comp-faster-collection-no-reserve.cfg",
+      "kind": "comparison",
+      "expect": "liveness",
+      "property": "EveryOpenPasses",
+      "allow_deadlock": "Temporal violation check; the runner requires CHECK_DEADLOCK FALSE on liveness counterexamples.",
+      "non_product": "Explores collecting the entire receipt window in a single pass without an open reserve; shows faster or wider collection alone cannot prevent open starvation under unstoppable deliveries."
+    }
+  ]
+}

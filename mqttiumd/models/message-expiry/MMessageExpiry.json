@@ -1,14 +1,19 @@
 {
   "module": "MMessageExpiry.tla",
   "status": "specification",
-  "summary": "Finite original-publication Message Expiry: immutable domain/tick/interval, guarded first send, started QoS1 ownership through durable Finish, ambiguous-claim recovery and unknown-continuity quarantine.",
+  "acceptance": 2,
+  "applies_to": "proposed",
+  "summary": "Finite original-publication Message Expiry and multi-slice ExpiryCursor::WithinPublication wide sweeps: immutable domain/tick/interval, guarded first send, started QoS1 ownership through durable Finish, ambiguous-claim recovery, unknown-continuity quarantine, and multi-slice wide expiry that preserves claimed obligations and releases retained at most once on the final slice.",
   "issues": [
     648
   ],
   "tests": [],
+  "mutant_actions": {},
+  "witnesses": {},
   "configs": [
     {
       "config": "MMessageExpiry-safety.cfg",
+      "kind": "repaired",
       "expect": "pass",
       "invariants": [
         "TypeOK",
@@ -19,11 +24,19 @@
         "NoStaleFirstSend",
         "StartedReferenceHeld",
         "NoAssumedContinuity",
-        "NoLostObligations"
-      ]
+        "NoLostObligations",
+        "WideRetainedSingleAndFinal"
+      ],
+      "disabled_actions": {
+        "SweepExpirySlice": "tested in repaired-wide-sweep",
+        "Crash": "tested in recovery, domain-change, and repaired-wide-sweep",
+        "LoseContinuity": "tested in domain-change and repaired-wide-sweep",
+        "Recover": "tested in recovery, domain-change, and repaired-wide-sweep"
+      }
     },
     {
       "config": "MMessageExpiry-recovery.cfg",
+      "kind": "repaired",
       "expect": "pass",
       "invariants": [
         "TypeOK",
@@ -34,11 +47,17 @@
         "NoStaleFirstSend",
         "StartedReferenceHeld",
         "NoAssumedContinuity",
-        "NoLostObligations"
-      ]
+        "NoLostObligations",
+        "WideRetainedSingleAndFinal"
+      ],
+      "disabled_actions": {
+        "SweepExpirySlice": "tested in repaired-wide-sweep",
+        "LoseContinuity": "tested in domain-change and repaired-wide-sweep"
+      }
     },
     {
       "config": "MMessageExpiry-domain-change.cfg",
+      "kind": "repaired",
       "expect": "pass",
       "invariants": [
         "TypeOK",
@@ -49,11 +68,16 @@
         "NoStaleFirstSend",
         "StartedReferenceHeld",
         "NoAssumedContinuity",
-        "NoLostObligations"
-      ]
+        "NoLostObligations",
+        "WideRetainedSingleAndFinal"
+      ],
+      "disabled_actions": {
+        "SweepExpirySlice": "tested in repaired-wide-sweep"
+      }
     },
     {
       "config": "MMessageExpiry-zero.cfg",
+      "kind": "repaired",
       "expect": "pass",
       "invariants": [
         "TypeOK",
@@ -64,11 +88,24 @@
         "NoStaleFirstSend",
         "StartedReferenceHeld",
         "NoAssumedContinuity",
-        "NoLostObligations"
-      ]
+        "NoLostObligations",
+        "WideRetainedSingleAndFinal"
+      ],
+      "disabled_actions": {
+        "SelectReplay": "zero-interval publication is immediately due and never fresh",
+        "Claim": "zero-interval publication is immediately due and never fresh",
+        "SocketStart": "zero-interval publication is immediately due and never fresh",
+        "PositiveSend": "zero-interval publication is immediately due and never fresh",
+        "DurableStarted": "zero-interval publication is immediately due and never fresh",
+        "Retry": "zero-interval publication is immediately due and never fresh",
+        "Ack": "zero-interval publication is immediately due and never fresh",
+        "DurableFinish": "zero-interval publication is immediately due and never fresh",
+        "SweepExpirySlice": "tested in repaired-wide-sweep"
+      }
     },
     {
       "config": "MMessageExpiry-maximum.cfg",
+      "kind": "repaired",
       "expect": "pass",
       "invariants": [
         "TypeOK",
@@ -79,58 +116,132 @@
         "NoStaleFirstSend",
         "StartedReferenceHeld",
         "NoAssumedContinuity",
-        "NoLostObligations"
-      ]
+        "NoLostObligations",
+        "WideRetainedSingleAndFinal"
+      ],
+      "disabled_actions": {
+        "SweepExpirySlice": "tested in repaired-wide-sweep"
+      }
+    },
+    {
+      "config": "MMessageExpiry-repaired-wide-sweep.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "PublicationExpiryFixed",
+        "ReferencesExact",
+        "PayloadLifetimeExact",
+        "ClaimOwnershipExact",
+        "NoStaleFirstSend",
+        "StartedReferenceHeld",
+        "NoAssumedContinuity",
+        "NoLostObligations",
+        "WideRetainedSingleAndFinal"
+      ],
+      "disabled_actions": {
+        "SelectReplay": "isolated multi-slice wide expiry configuration",
+        "Retry": "isolated multi-slice wide expiry configuration",
+        "ExpireDelivery": "isolated multi-slice wide expiry configuration",
+        "ExpireRetained": "isolated multi-slice wide expiry configuration",
+        "SourceDeath": "isolated multi-slice wide expiry configuration"
+      }
     },
     {
       "config": "MMessageExpiry-mut-ttl-reset.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "PublicationExpiryFixed"
+      "invariant": "PublicationExpiryFixed",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Specification model; multi-slice wide expiry tests to be written with wide expiry."
+      }
     },
     {
       "config": "MMessageExpiry-mut-retry-ttl-reset.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "PublicationExpiryFixed"
+      "invariant": "PublicationExpiryFixed",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Specification model; multi-slice wide expiry tests to be written with wide expiry."
+      }
     },
     {
       "config": "MMessageExpiry-mut-stale-send.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "NoStaleFirstSend"
+      "invariant": "NoStaleFirstSend",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Specification model; multi-slice wide expiry tests to be written with wide expiry."
+      }
     },
     {
       "config": "MMessageExpiry-mut-free-started-ref.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "StartedReferenceHeld"
+      "invariant": "StartedReferenceHeld",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Specification model; multi-slice wide expiry tests to be written with wide expiry."
+      }
     },
     {
       "config": "MMessageExpiry-mut-domain-assumption.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "NoAssumedContinuity"
+      "invariant": "NoAssumedContinuity",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Specification model; multi-slice wide expiry tests to be written with wide expiry."
+      }
+    },
+    {
+      "config": "MMessageExpiry-mut-release-retained-on-first-slice.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "WideRetainedSingleAndFinal",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Multi-slice ExpiryCursor::WithinPublication not yet built; tests to be written with wide expiry."
+      }
     },
     {
       "config": "MMessageExpiry-reach-past-ttl-finish.cfg",
+      "kind": "reach",
       "expect": "violation",
       "invariant": "NoPastTTLFinishWitness"
     },
     {
       "config": "MMessageExpiry-reach-ambiguous-expiry.cfg",
+      "kind": "reach",
       "expect": "violation",
       "invariant": "NoAmbiguousExpiryWitness"
     },
     {
       "config": "MMessageExpiry-reach-domain-quarantine.cfg",
+      "kind": "reach",
       "expect": "violation",
       "invariant": "NoDomainQuarantineWitness"
     },
     {
       "config": "MMessageExpiry-reach-zero.cfg",
+      "kind": "reach",
       "expect": "violation",
       "invariant": "NoFiniteBoundaryWitness"
     },
     {
       "config": "MMessageExpiry-reach-maximum.cfg",
+      "kind": "reach",
       "expect": "violation",
       "invariant": "NoFiniteBoundaryWitness"
+    },
+    {
+      "config": "MMessageExpiry-reach-wide-multi-slice.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoWideMultiSliceWitness"
     }
   ]
 }

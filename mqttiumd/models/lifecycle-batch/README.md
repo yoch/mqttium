@@ -277,3 +277,12 @@ python ../tools/formal/run_tlc.py --models-dir models/lifecycle-batch
 | `WillPoll` | `Runtime::discover_work_at` queues the read when `Owner::will_discovery_startable` | see the sidecar's `replays` |
 | `ProgressApply` | `Owner::apply_session`, then the deferred packets retried first, and, when a CONNECT waits for its Will, the read started before any operation joins the emptied lifecycle (`Owner::set_will_read_first`, `Runtime::ask_will_read_for_connect`) | see the sidecar's `replays` |
 | `ProgressDone` | quiescence | see the sidecar's `replays` |
+| `AdmitDelivery` | Delivery continuation (`ClaimDelivery`, `FinishDelivery`, or session end) taking a `ReceiptClass::Control` receipt (`MReceiptWindow`). | to be written with the receipt-window open reserve |
+| `AdmitBusiness` | Non-open business command taking a business receipt leaving both continuation and open reserves untouched (`MReceiptWindow`). | to be written with the receipt-window open reserve |
+| `AdmitBackgroundOpen` | Earlier session open taking an open receipt before a tracked waiting open arrives (`MReceiptWindow`). | to be written with the receipt-window open reserve |
+| `OpenArrives` | Session open arriving at the head of the lifecycle queue (`MReceiptWindow`). | to be written with the receipt-window open reserve |
+| `AdmitOpen` | Owner admitting the waiting open once an open receipt is free (`MReceiptWindow`). | to be written with the receipt-window open reserve |
+| `WriterConsumeFront` | Store writer answering and consuming the oldest unconsumed receipt in the window (`MReceiptWindow`). | to be written with the receipt-window open reserve |
+| `WriterConsumeLater` | Store writer answering a later receipt out of order, creating a hole behind an unconsumed front (`MReceiptWindow`). | to be written with the receipt-window open reserve |
+| `StartCollect` | Owner starting a bounded `CollectReceipts` pass whenever consumed receipts remain at the front (`MReceiptWindow`). | to be written with the receipt-window open reserve |
+| `FinishCollect` | Store writer completing the in-flight `CollectReceipts` pass and popping its confirmed prefix (`MReceiptWindow`). | to be written with the receipt-window open reserve |

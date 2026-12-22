@@ -1,60 +1,125 @@
 {
   "module": "MRetainedOwnership.tla",
   "status": "specification",
-  "summary": "Finite durable retained ownership: independent retained/delivery references, immutable replay versions, replacement/clear, producer disappearance and same-operation resolution/retirement.",
+  "acceptance": 2,
+  "applies_to": "proposed",
+  "summary": "Finite durable retained ownership: independent retained/delivery references, exact used_retained / used_retained_bytes / used_publication_bytes counters, immutable replay versions across the reserved inline range, inline restart clearing stale replay_streams rows, replacement/clear, producer disappearance, and same-operation resolution/retirement.",
   "issues": [
     648
   ],
   "tests": [],
+  "mutant_actions": {},
+  "witnesses": {},
   "configs": [
     {
       "config": "MRetainedOwnership-safety.cfg",
+      "kind": "repaired",
       "expect": "pass",
       "invariants": [
         "TypeOK",
         "ReferencesExact",
         "PayloadLifetimeExact",
+        "CountersMatchTables",
         "FrozenReplay",
         "RetainedIndependentOfProducer",
         "NoReexecution",
-        "RetirementRequiresConsumption"
-      ]
+        "RetirementRequiresConsumption",
+        "NoStaleStreamDuplicate"
+      ],
+      "disabled_actions": {
+        "ServeStaleStreamPage": "tested in repaired-inline-clears-stream",
+        "Crash": "tested in recovery and repaired-inline-clears-stream",
+        "Recover": "tested in recovery and repaired-inline-clears-stream"
+      }
     },
     {
       "config": "MRetainedOwnership-recovery.cfg",
+      "kind": "repaired",
       "expect": "pass",
       "invariants": [
         "TypeOK",
         "ReferencesExact",
         "PayloadLifetimeExact",
+        "CountersMatchTables",
         "FrozenReplay",
         "RetainedIndependentOfProducer",
         "NoReexecution",
-        "RetirementRequiresConsumption"
+        "RetirementRequiresConsumption",
+        "NoStaleStreamDuplicate"
+      ],
+      "disabled_actions": {
+        "ServeStaleStreamPage": "tested in repaired-inline-clears-stream"
+      }
+    },
+    {
+      "config": "MRetainedOwnership-repaired-inline-clears-stream.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "ReferencesExact",
+        "PayloadLifetimeExact",
+        "CountersMatchTables",
+        "FrozenReplay",
+        "RetainedIndependentOfProducer",
+        "NoReexecution",
+        "RetirementRequiresConsumption",
+        "NoStaleStreamDuplicate"
       ]
     },
     {
       "config": "MRetainedOwnership-mut-free-old-payload.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "ReferencesExact"
+      "invariant": "ReferencesExact",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Specification model; inline stream-clear and retained counter tests to be written with paged retained replay."
+      }
     },
     {
       "config": "MRetainedOwnership-mut-retarget-replay.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "FrozenReplay"
+      "invariant": "FrozenReplay",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Specification model; inline stream-clear and retained counter tests to be written with paged retained replay."
+      }
     },
     {
       "config": "MRetainedOwnership-mut-reexecute-retired.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "NoReexecution"
+      "invariant": "NoReexecution",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Specification model; inline stream-clear and retained counter tests to be written with paged retained replay."
+      }
     },
     {
       "config": "MRetainedOwnership-mut-producer-ownership.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "RetainedIndependentOfProducer"
+      "invariant": "RetainedIndependentOfProducer",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Specification model; inline stream-clear and retained counter tests to be written with paged retained replay."
+      }
+    },
+    {
+      "config": "MRetainedOwnership-mut-stale-paged-on-inline-restart.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoStaleStreamDuplicate",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Inline restart clearing stale replay_streams not yet built; tests to be written with paged retained replay."
+      }
     },
     {
       "config": "MRetainedOwnership-reach-ownership.cfg",
+      "kind": "reach",
       "expect": "violation",
       "invariant": "NoOwnershipWitness"
     }

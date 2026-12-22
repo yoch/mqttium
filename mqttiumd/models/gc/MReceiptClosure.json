@@ -1,14 +1,19 @@
 {
   "module": "MReceiptClosure.tla",
   "status": "specification",
-  "summary": "Bounded confirmed per-origin closure, separate publication/payload guards and exact receipt collection credits under lost and reordered maintenance answers.",
+  "acceptance": 2,
+  "applies_to": "proposed",
+  "summary": "Bounded confirmed per-origin closure, separate publication/payload guards, compact wide digest receipts (MQDD), ReplayPage reserved publication-identity range closure, and exact receipt collection credits under lost and reordered maintenance answers.",
   "issues": [
     648
   ],
   "tests": [],
+  "mutant_actions": {},
+  "witnesses": {},
   "configs": [
     {
       "config": "MReceiptClosure-safety.cfg",
+      "kind": "repaired",
       "expect": "pass",
       "invariants": [
         "TypeOK",
@@ -25,6 +30,24 @@
     },
     {
       "config": "MReceiptClosure-two-origins.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "ClosedResultsConsumed",
+        "DeletedOnlyAfterClosure",
+        "CreditsExact",
+        "WithinWindow",
+        "OriginMetadataBounded",
+        "ClosureKnowledgeSound",
+        "AdmissionIdentityUnique",
+        "PublicationIdentityUnique",
+        "PayloadIdentityUnique"
+      ]
+    },
+    {
+      "config": "MReceiptClosure-repaired-wide-replay.cfg",
+      "kind": "repaired",
       "expect": "pass",
       "invariants": [
         "TypeOK",
@@ -41,43 +64,81 @@
     },
     {
       "config": "MReceiptClosure-reach-gap.cfg",
+      "kind": "reach",
       "expect": "violation",
-      "invariant": "NoUnknownGap"
+      "invariant": "NoUnknownGapWitness"
     },
     {
       "config": "MReceiptClosure-reach-window-reuse.cfg",
+      "kind": "reach",
       "expect": "violation",
-      "invariant": "NoWindowReuse"
+      "invariant": "NoWindowReuseWitness"
     },
     {
       "config": "MReceiptClosure-reach-live-after-close.cfg",
+      "kind": "reach",
       "expect": "violation",
-      "invariant": "NoClosedLiveObject"
+      "invariant": "NoClosedLiveObjectWitness"
     },
     {
       "config": "MReceiptClosure-mut-cross-hole.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "ClosedResultsConsumed"
+      "invariant": "ClosedResultsConsumed",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Specification model; wide digest and ReplayPage range closure tests to be written with kinds 26-29."
+      }
     },
     {
       "config": "MReceiptClosure-mut-delete-unclosed.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "DeletedOnlyAfterClosure"
+      "invariant": "DeletedOnlyAfterClosure",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Specification model; wide digest and ReplayPage range closure tests to be written with kinds 26-29."
+      }
     },
     {
       "config": "MReceiptClosure-mut-old-publication.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "PublicationIdentityUnique"
+      "invariant": "PublicationIdentityUnique",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Specification model; wide digest and ReplayPage range closure tests to be written with kinds 26-29."
+      }
     },
     {
       "config": "MReceiptClosure-mut-old-payload.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "PayloadIdentityUnique"
+      "invariant": "PayloadIdentityUnique",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Specification model; wide digest and ReplayPage range closure tests to be written with kinds 26-29."
+      }
     },
     {
       "config": "MReceiptClosure-mut-double-credit.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "CreditsExact"
+      "invariant": "CreditsExact",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "Specification model; wide digest and ReplayPage range closure tests to be written with kinds 26-29."
+      }
+    },
+    {
+      "config": "MReceiptClosure-mut-drop-replay-page-range.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "PublicationIdentityUnique",
+      "pending": {
+        "date": "2026-12-22",
+        "reason": "ReplayPage 64-ID range closure not yet built; tests to be written with kind 29."
+      }
     }
   ]
 }
