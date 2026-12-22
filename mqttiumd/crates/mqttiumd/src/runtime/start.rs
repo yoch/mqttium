@@ -1254,23 +1254,36 @@ fn startup_reply<T>(
     }
 }
 /// Waits for the writer to open its store, however long that takes while it
-/// advances: refused with `startup_deadline` when it completed no step for
-/// `bound`, or when the run is asked to stop meanwhile.
+/// advances: refused with `startup_deadline` once it completed no step for
+/// `bound`. A stop asked for meanwhile does not hide what the opening finds:
+/// its answer is still awaited, but its steps no longer extend the wait.
 pub(super) fn opened_store<T>(
     receiver: &std::sync::mpsc::Receiver<T>,
     opening: &mqttiumd_store_api::progress::Progress,
     cancel: &AtomicBool,
     bound: Duration,
 ) -> Result<T, Failure> {
+    const LOOK: Duration = Duration::from_millis(100);
     let mut steps = opening.steps();
     let mut deadline = Instant::now() + bound;
     loop {
-        match startup_reply(receiver, cancel, deadline, "startup_deadline") {
-            Err(failure) if failure.code == "startup_deadline" && opening.steps() != steps => {
-                steps = opening.steps();
-                deadline = Instant::now() + bound;
+        let left = deadline.saturating_duration_since(Instant::now());
+        match receiver.recv_timeout(left.min(LOOK)) {
+            Ok(opened) => return Ok(opened),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(Failure::plain("startup_deadline"));
             }
-            settled => return settled,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        let now = Instant::now();
+        let reached = opening.steps();
+        if reached != steps && !cancel.load(Ordering::Relaxed) {
+            steps = reached;
+            deadline = now + bound;
+        }
+        if now >= deadline {
+            check_startup_cancel(cancel)?;
+            return Err(Failure::plain("startup_deadline"));
         }
     }
 }

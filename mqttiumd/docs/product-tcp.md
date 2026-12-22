@@ -144,8 +144,8 @@ The coordinator waits for the writer's start-up (the store opened and the
 broker epoch written) as long as it advances: once it has completed no step
 for 10 seconds, neither a row read nor a record of the log replayed, the
 start is refused with `startup_deadline`. The time a store takes to open
-grows with what it holds, up to its limits, and is not bounded. A stop asked
-for meanwhile ends the wait. Each later step of the start-up that waits
+grows with what it holds, up to its limits, and is not bounded. After a stop
+is asked for, progress no longer extends the wait. Each later step of the start-up that waits
 for the store (a recovery page, the queued counts, the collection of closed
 receipts, the registration of the run's receipts, the access policy's
 reconciliation, and with delivery shards the registration of every

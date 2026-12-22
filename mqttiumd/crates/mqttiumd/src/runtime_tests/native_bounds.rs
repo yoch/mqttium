@@ -81,7 +81,7 @@ fn the_startup_timeout_bounds_the_wait_for_the_writer() {
 
 /// The bound of the start-up is on the store's progress: one that goes on
 /// completing steps is waited for past it, and one that completes none is
-/// refused at it. A stop asked for meanwhile ends the wait.
+/// refused at it. After a stop is asked for, its steps extend nothing.
 #[test]
 fn a_store_that_advances_is_waited_for_past_the_start_up_bound() {
     use super::super::start::opened_store;
@@ -110,7 +110,20 @@ fn a_store_that_advances_is_waited_for_past_the_start_up_bound() {
     assert_eq!(refused.unwrap_err().code, "startup_deadline");
     assert!(started.elapsed() >= Duration::from_millis(50));
     cancel.store(true, Ordering::Relaxed);
-    let stopped = opened_store(&waited, &opening, &cancel, bound);
+    let ended = AtomicBool::new(false);
+    let stopped = thread::scope(|scope| {
+        scope.spawn(|| {
+            opening.watch(|| {
+                while !ended.load(Ordering::Relaxed) {
+                    advance();
+                    thread::sleep(Duration::from_millis(1));
+                }
+            });
+        });
+        let stopped = opened_store(&waited, &opening, &cancel, Duration::from_millis(300));
+        ended.store(true, Ordering::Relaxed);
+        stopped
+    });
     assert_eq!(stopped.unwrap_err().code, "startup_cancelled");
 }
 
