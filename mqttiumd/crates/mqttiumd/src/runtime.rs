@@ -1966,7 +1966,7 @@ struct Runtime<'a> {
     /// The closes of transports that need no store work
     /// (`Input::ConnectionClosed`), first in first out: the lifecycle
     /// closes wait in `lifecycle`. Both take places of the closing bound.
-    closing_inputs: Lane,
+    closing_inputs: Closes,
     terminal_inputs: Lane,
     terminal_effects: ScopedSeqMap<EffectId, u32>,
     deferred_inputs: VecDeque<Input>,
@@ -5243,7 +5243,8 @@ impl Runtime<'_> {
             // lifecycle queue, under one bound.
             let lifecycle = !matches!(input, Input::ConnectionClosed { .. });
             if (lifecycle && self.lifecycle.holds(&input))
-                || (!lifecycle && self.closing_inputs.iter().any(|queued| queued == &input))
+                || (!lifecycle
+                    && closing_generation(&input).is_some_and(|g| self.closing_inputs.holds(g)))
             {
                 return Ok(());
             }
@@ -5924,12 +5925,8 @@ impl Runtime<'_> {
         // lifecycle queue (one per generation, the one being stepped when
         // `input` is it).
         let lifecycle_close = !matches!(input, Input::ConnectionClosed { .. });
-        note_end_visited(self.closing_inputs.len());
         (!closing.opening
-            && !self
-                .closing_inputs
-                .iter()
-                .any(|queued| closing_generation(queued) == Some(generation))
+            && !self.closing_inputs.holds(generation)
             && (lifecycle_close || !self.lifecycle.has_close_of(generation)))
         .then_some(generation)
     }
@@ -5969,12 +5966,7 @@ impl Runtime<'_> {
             if let Some(closing) = self.closing_generations.get_mut(&generation) {
                 closing.opening = false;
             }
-            if !self
-                .closing_inputs
-                .iter()
-                .any(|queued| closing_generation(queued) == Some(generation))
-                && !self.lifecycle.has_close_of(generation)
-            {
+            if !self.closing_inputs.holds(generation) && !self.lifecycle.has_close_of(generation) {
                 self.retire_closing(generation);
             }
         }
@@ -15786,7 +15778,7 @@ mod start;
 mod timers;
 pub(crate) mod turns;
 mod wait_bound;
-use lane::{Lane, Ordered, Park, Releases};
+use lane::{Closes, Lane, Ordered, Park, Releases};
 #[cfg(any(test, feature = "test-hooks"))]
 use peer_deadlines::PeerDeadline;
 use peer_deadlines::PeerDeadlines;

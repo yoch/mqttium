@@ -3139,7 +3139,7 @@ pub(super) fn runtime_on_boot<'a>(
         ack_streak: 0,
         releases: Releases::default(),
         control_inputs: Lane::default(),
-        closing_inputs: Lane::default(),
+        closing_inputs: Closes::default(),
         terminal_inputs: Lane::default(),
         terminal_effects: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
         deferred_inputs: VecDeque::new(),
