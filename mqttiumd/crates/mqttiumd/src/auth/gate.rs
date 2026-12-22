@@ -297,7 +297,7 @@ pub enum Settled {
     /// The verdict came from a table a reload replaced: the check runs
     /// again under the current one, or the CONNECT is answered busy.
     Retry(ConnectionGeneration),
-    /// Not checked, the time left being too short: answered busy.
+    /// Its check was given up, the time left being too short: answered busy.
     Busy(ConnectionGeneration, Busy),
 }
 
@@ -577,7 +577,6 @@ impl AuthState {
             user,
             password,
             deadline: waiting.deadline,
-            budget: self.deadline,
             cancel: crate::sync::Arc::clone(cancel),
         })
         .map_err(|(refused, _)| refused)?;

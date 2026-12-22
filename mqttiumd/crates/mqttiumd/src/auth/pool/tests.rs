@@ -29,7 +29,7 @@ impl Counting {
 }
 
 impl Verifier for Counting {
-    fn check(&self, user: &str, password: &[u8], _stop: &dyn Fn() -> bool) -> Option<bool> {
+    fn check(&self, user: &str, password: &[u8], _stop: &dyn Fn(u32, u32) -> bool) -> Option<bool> {
         self.checks.fetch_add(1, Ordering::SeqCst);
         self.running.fetch_add(1, Ordering::SeqCst);
         let mut open = self.gate.lock().unwrap();
@@ -54,7 +54,6 @@ fn job(table: &Arc<Counting>, n: u64, user: &str, deadline: Instant) -> Job<Coun
         user: user.into(),
         password: Zeroizing::new(b"pw".to_vec()),
         deadline,
-        budget: Duration::from_secs(60),
         cancel: Arc::new(AtomicBool::new(false)),
     }
 }
@@ -232,13 +231,16 @@ fn a_cancelled_check_stops_while_running() {
     let started = std::sync::Arc::new(AtomicBool::new(false));
     let stop_after = {
         let started = std::sync::Arc::clone(&started);
-        move || {
-            started.store(true, Ordering::SeqCst);
+        move |done, all| {
+            started.store(done < all, Ordering::SeqCst);
             true
         }
     };
     let table = crate::auth::passwd::PasswordFile::parse(b"", 200_000).unwrap();
-    assert_eq!(Verifier::check(&table, "x", b"y", &|| false), Some(false));
+    assert_eq!(
+        Verifier::check(&table, "x", b"y", &|_, _| false),
+        Some(false)
+    );
     assert_eq!(
         crate::auth::passwd::pbkdf2_sha512_unless(b"pw", &[0; 12], 200_000, &stop_after),
         None
@@ -255,10 +257,9 @@ struct Timed {
 }
 
 /// Its checks take no real time: job `n` moves the frozen clock of the
-/// worker's thread by what it costs, or to its deadline, where the
-/// coordinator stops a check. The worker ends with the last job.
+/// worker's thread by what it costs, in 64 equal steps between which it may
+/// be stopped. The worker ends with the last job.
 struct Virtual {
-    start: Instant,
     jobs: Vec<Timed>,
     /// The jobs whose check began, and whether it ended.
     checks: Mutex<Vec<(usize, bool)>>,
@@ -266,23 +267,25 @@ struct Virtual {
 }
 
 impl Verifier for Virtual {
-    fn check(&self, user: &str, _password: &[u8], _stop: &dyn Fn() -> bool) -> Option<bool> {
+    fn check(&self, user: &str, _password: &[u8], stop: &dyn Fn(u32, u32) -> bool) -> Option<bool> {
         let n: usize = user.parse().unwrap();
-        let job = self.jobs[n];
-        let end = crate::mono::now() + Duration::from_millis(job.cost);
-        let due = self.start + Duration::from_millis(job.due);
-        crate::mono::set_frozen(end.min(due));
-        self.checks.lock().unwrap().push((n, end < due));
+        let begun = crate::mono::now();
+        let cost = Duration::from_millis(self.jobs[n].cost);
         if n + 1 == self.jobs.len() {
             self.pool.upgrade().unwrap().lock().stopped = true;
         }
-        (end < due).then_some(true)
+        let ended = (1..=64).all(|step| {
+            crate::mono::set_frozen(begun + cost * step / 64);
+            step == 64 || !stop(step, 64)
+        });
+        self.checks.lock().unwrap().push((n, ended));
+        ended.then_some(true)
     }
 }
 
 /// Has one worker serve `jobs`, all queued, on a frozen clock: the checks
-/// begun, each with whether it ended, and the jobs answered without one. The
-/// last job must be checked. Every CONNECT had three seconds.
+/// begun, each with whether it ended, and the jobs answered without a
+/// verdict. The last job must be begun.
 fn served(jobs: Vec<Timed>) -> (Vec<(usize, bool)>, Vec<usize>) {
     let start = Instant::now();
     let _clock = crate::mono::Frozen::at(start);
@@ -292,7 +295,6 @@ fn served(jobs: Vec<Timed>) -> (Vec<(usize, bool)>, Vec<usize>) {
     pool.stop();
     pool.shared.lock().stopped = false;
     let table = Arc::new(Virtual {
-        start,
         jobs,
         checks: Mutex::new(Vec::new()),
         pool: Arc::downgrade(&pool.shared),
@@ -305,7 +307,6 @@ fn served(jobs: Vec<Timed>) -> (Vec<(usize, bool)>, Vec<usize>) {
             user: n.to_string().into(),
             password: Zeroizing::new(b"pw".to_vec()),
             deadline: start + Duration::from_millis(one.due),
-            budget: Duration::from_secs(3),
             cancel: Arc::new(AtomicBool::new(false)),
         });
         assert!(queued.is_ok(), "job {n} refused");
@@ -322,8 +323,9 @@ fn served(jobs: Vec<Timed>) -> (Vec<(usize, bool)>, Vec<usize>) {
 }
 
 /// CONNECTs due every 50 ms, each check taking 90 ms: the worker cannot
-/// serve them all, and the oldest always has the least time left. It checks
-/// as many as it has time for, and the others are answered without a check.
+/// serve them all, and the oldest always has the least time left. It gives
+/// up at once the checks that would end too late, and answers their
+/// CONNECTs.
 #[test]
 fn a_worker_behind_spends_its_time_on_checks_that_end() {
     let jobs: Vec<Timed> = (1..=60)
@@ -334,19 +336,15 @@ fn a_worker_behind_spends_its_time_on_checks_that_end() {
         .collect();
     let (checks, unchecked) = served(jobs);
     let ended = checks.iter().filter(|(_, ended)| *ended).count();
-    // The first one, begun before any duration was known, was stopped.
-    assert_eq!(checks.len() - ended, 1, "{checks:?}");
     assert!(
         ended >= 30,
         "{ended} checks of 90 ms ended in 3 s: {checks:?}"
     );
-    assert_eq!(checks.len() + unchecked.len(), 60, "{unchecked:?}");
+    assert_eq!(ended + unchecked.len(), 60, "{unchecked:?}");
 }
 
-/// A check stopped at its deadline says that they take longer, up to the
-/// whole budget: a CONNECT with two seconds left is then not checked, and
-/// one that has nearly all its budget always is, so the worker learns when
-/// the checks are fast again.
+/// A check too slow for the time it has is given up after a sixty-fourth of
+/// it, and says nothing of the next ones.
 #[test]
 fn a_check_that_was_too_slow_does_not_stop_the_next_ones() {
     let slow = Timed {
@@ -354,11 +352,9 @@ fn a_check_that_was_too_slow_does_not_stop_the_next_ones() {
         due: 3_000,
     };
     let quick = |due| Timed { cost: 20, due };
-    // The slow one is stopped at 3,000, when the next has 2,000 left.
-    let jobs = vec![slow, quick(5_000), quick(5_900), quick(5_020), quick(3_100)];
-    let (checks, unchecked) = served(jobs);
-    assert_eq!(checks, [(0, false), (2, true), (3, true), (4, true)]);
-    assert_eq!(unchecked, [1]);
+    let (checks, unchecked) = served(vec![slow, quick(100), quick(120), quick(5_000)]);
+    assert_eq!(checks, [(0, false), (1, true), (2, true), (3, true)]);
+    assert_eq!(unchecked, [0]);
 }
 
 /// Another client's check, of a line that costs fifteen times more, ends

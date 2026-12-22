@@ -307,7 +307,12 @@ fn loom_auth_has_waiting_gate_stop_at_gone_mutant_fails() {
 struct AtOnce;
 
 impl Verifier for AtOnce {
-    fn check(&self, _user: &str, _password: &[u8], _stop: &dyn Fn() -> bool) -> Option<bool> {
+    fn check(
+        &self,
+        _user: &str,
+        _password: &[u8],
+        _stop: &dyn Fn(u32, u32) -> bool,
+    ) -> Option<bool> {
         Some(true)
     }
 }
@@ -338,7 +343,6 @@ fn pool_stop(stop: Stop, job: bool) {
                     user: "alice".into(),
                     password: Zeroizing::new(b"alice-pw".to_vec()),
                     deadline: crate::mono::now() + Duration::from_secs(60),
-                    budget: Duration::from_secs(60),
                     cancel: Arc::new(AtomicBool::new(false)),
                 })
                 .is_ok()
@@ -395,7 +399,6 @@ fn job(n: u64, cancel: &Arc<AtomicBool>) -> Job<AtOnce> {
         user: "alice".into(),
         password: Zeroizing::new(b"alice-pw".to_vec()),
         deadline: crate::mono::now() + Duration::from_secs(60),
-        budget: Duration::from_secs(60),
         cancel: Arc::clone(cancel),
     }
 }

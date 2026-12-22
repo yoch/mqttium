@@ -77,9 +77,9 @@ A worker (`auth::pool::work`) dequeues a job under the pool's lock
 (`WorkerPop`), then, as a step of its own, reads the job's cancel flag and the
 clock (`WorkerCheck`): a job whose connection has gone or whose deadline has
 passed is dropped unhashed, and NOTHING is sent. Otherwise it hashes
-(`WorkerHash`). In the code a job whose check could not end in the time left
-is not hashed either, but it is answered: the same message, with no verdict in
-it (`Verdict::accepted`), takes the same way, and its CONNECT is answered busy
+(`WorkerHash`). In the code a check that could not end in the time left is
+given up, and its job is answered: the same message, with no verdict in it
+(`Verdict::accepted`), takes the same way, and its CONNECT is answered busy
 when it is read. The model has neither the content of a verdict nor the
 duration of a check, so that job is one it sees hashed. A cancel seen by the
 check's `stop` or by the load after it drops the verdict. `ResultSender::send`
