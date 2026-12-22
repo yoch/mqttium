@@ -544,7 +544,7 @@ with it, at sixteen connections.
 | Writer queue | 32 | 1,024 |
 | Commands in flight | 16 | 16 per sixteen connections, at most 512 |
 | Timers | 512 | 512 per sixteen connections |
-| Stored messages, one for each receiver (`references`) | - | 65,536: seven eighths, 57,344, for the messages, and the whole for those the Wills become. An eighth of the number also bounds the clients that may have a Will: 8,192, 125 if the number were 1,000 |
+| Stored messages, one for each receiver (`references`) | - | 65,536: seven eighths, 57,344, for the messages, and the whole for those the Wills become. The Wills, armed or waiting to be published, may take an eighth of the number, 8,192: more than the 1,024 a store keeps |
 | Physical receipts | 8,192 | 65,536 |
 | Closed generations remembered | 8 | 8 |
 | TLS handshakes in progress at once | 8 | 64 per TLS listener (`mqttiumd_tls_max_handshakes`) |
