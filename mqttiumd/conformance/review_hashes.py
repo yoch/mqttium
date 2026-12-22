@@ -49,6 +49,7 @@ import re
 import subprocess
 import tomllib
 from pathlib import Path
+from typing import NamedTuple
 
 MUTANT_SOURCE = "mqttiumd/crates/mqttiumd/src/mutant.rs"
 RUNTIME_SRC = "mqttiumd/crates/mqttiumd/src"
@@ -1858,6 +1859,7 @@ def _extract_reachable_text(
 
 SCHEMES = ("v4", "v5")
 TOKENS_SOURCE = "mqttiumd/crates/mqttiumd-lab/examples/review_tokens.rs"
+TOKENS_LOCK = "mqttiumd/Cargo.lock"
 TOKENS_BUILD = "cargo build --locked -p mqttiumd-lab --example review_tokens"
 _STRING_LITERAL_PREFIXES = ('"', "'", 'b"', "b'", 'r"', "r#", 'br"', "br#", 'c"', 'cr"', "cr#")
 
@@ -1905,14 +1907,20 @@ class _Tokeniser:
             encoding="utf-8",
         )
         self._process = process
-        source = Path(__file__).resolve().parents[2] / TOKENS_SOURCE
-        expected = sha256_bytes(source.read_bytes()) if source.is_file() else None
+        root = Path(__file__).resolve().parents[2]
+        try:
+            expected = {
+                "source": sha256_bytes((root / TOKENS_SOURCE).read_bytes()),
+                "lock": sha256_bytes((root / TOKENS_LOCK).read_bytes()),
+            }
+        except OSError:
+            expected = None
         answer = self._ask({"mode": "identity"})
-        if expected is None or answer.get("source") != expected:
+        if expected is None or {name: answer.get(name) for name in expected} != expected:
             self.close()
             raise ReviewTokensUnavailable(
-                f"the review tokeniser {binary} was not built from {TOKENS_SOURCE} of this checkout; "
-                f"run `{TOKENS_BUILD}` in mqttiumd/"
+                f"the review tokeniser {binary} was not built from {TOKENS_SOURCE} and {TOKENS_LOCK} "
+                f"of this checkout; run `{TOKENS_BUILD}` in mqttiumd/"
             )
         return process
 
@@ -1946,15 +1954,10 @@ class _Tokeniser:
             self._process = None
 
     def tokens(self, text: str, mode: str) -> dict:
-        """`{"tokens", "omit"}` in character offsets of `text`; `_Unresolved` on any error."""
+        """`{"parsed", "tokens", "omit"}` in character offsets of `text`; `_Unresolved` on any error."""
         blob = sha256_bytes(text.encode("utf-8"))
         key = (blob, mode)
         cached = self._cache.get(key)
-        if cached is None and mode == "file":
-            # An `include` answer parsed as a file is the `file` answer.
-            other = self._cache.get((blob, "include"))
-            if other is not None and other.get("parsed") == "file":
-                cached = other
         if cached is None:
             self._start()
             answer = self._ask({"mode": mode, "text": text})
@@ -2021,12 +2024,14 @@ _VIEW_CACHE: dict[str, tuple[str, str]] = {}
 def token_view(text: str) -> tuple[str, str]:
     """`text` with everything but its tokens blanked, and the same with its
     string and character literals blanked too; offsets and newlines are kept.
-    A doc comment is blanked like any comment."""
+    Documentation that does not count is blanked, however it is written, and
+    so is every doc comment."""
     blob = sha256_bytes(text.encode("utf-8"))
     cached = _VIEW_CACHE.get(blob)
     if cached is not None:
         return cached
-    lexed = _TOKENISER.tokens(text, "include")
+    lexed = _TOKENISER.tokens(text, "source")
+    omitted = lexed["omit"].contains
     code = ["\n" if char == "\n" else " " for char in text]
     masked = list(code)
 
@@ -2034,6 +2039,8 @@ def token_view(text: str) -> tuple[str, str]:
         for token in tokens:
             if token[0] == "g":
                 delimiter, o_s, o_e, c_s, c_e, children = token[1:]
+                if omitted(o_s, c_e):
+                    continue
                 if delimiter and text[o_s:o_e] == delimiter and text[c_s:c_e] == _DELIM_CLOSE[delimiter]:
                     code[o_s] = masked[o_s] = delimiter
                     code[c_s] = masked[c_s] = _DELIM_CLOSE[delimiter]
@@ -2042,6 +2049,8 @@ def token_view(text: str) -> tuple[str, str]:
                 walk(children)
                 continue
             lexeme, start, end = token[1], token[-2], token[-1]
+            if omitted(start, end):
+                continue
             source = text[start:end]
             if source == lexeme:
                 code[start:end] = source
@@ -2141,7 +2150,7 @@ _RUST_TOKENS_CACHE: dict[tuple[str, str], list] = {}
 
 
 def rust_tokens(text: str, mode: str) -> list:
-    """The canonical tokens of a whole Rust source (`file`, `include` or `tokens`)."""
+    """The canonical tokens of a whole Rust source (`source` or `tokens`)."""
     key = (sha256_bytes(text.encode("utf-8")), mode)
     cached = _RUST_TOKENS_CACHE.get(key)
     if cached is None:
@@ -2149,6 +2158,14 @@ def rust_tokens(text: str, mode: str) -> list:
         cached = _canonical_tokens(lexed["tokens"], None, lexed["omit"])
         _RUST_TOKENS_CACHE[key] = cached
     return cached
+
+
+def _require_file(text: str) -> dict:
+    """The answer for a text that must be a file of items, not one expression."""
+    lexed = _TOKENISER.tokens(text, "source")
+    if lexed["parsed"] != "file":
+        raise _Unresolved("not a file of Rust items")
+    return lexed
 
 
 def _check_no_floats(value) -> None:
@@ -2187,6 +2204,27 @@ def typed_toml(value):
     if isinstance(value, str):
         return ["str", value]
     raise _Unresolved(f"a TOML value of type {type(value).__name__}")
+
+
+class BoundNative(NamedTuple):
+    """What a native witness binds, and what the search for its assertion reads."""
+
+    target_text: str
+    target_masked: str
+    target_ns: str
+    file_items: list[tuple[str, str, str, str, int, int]]
+    masked: str
+    mods: list[tuple[str, int, int, list[tuple[int, int, str]]]]
+    included_ranges: list[tuple[int, int]]
+    external: list[tuple[str, bytes, bool, str]]
+    cargo_binding: str
+    bound_text: str
+    """The selection as text, what v4 digests."""
+    raw_text: str
+    """The whole witness file, which `slices` index: one list per included range."""
+    slices: list[list[tuple[int, int]]]
+    roles: set[tuple[str, str]]
+    """Each other file read, with how: `mod`, `include` or `data`."""
 
 
 class DigestIndex:
@@ -2339,21 +2377,7 @@ class DigestIndex:
 
     def _bound_native_parts(
         self, claim: dict
-    ) -> tuple[
-        str,
-        str,
-        str,
-        str,
-        list[tuple[str, str, str, str, int, int]],
-        str,
-        list[tuple[str, int, int, list[tuple[int, int, str]]]],
-        list[tuple[int, int]],
-        list[tuple[str, bytes, bool, str]],
-        str,
-        str,
-        list[list[tuple[int, int]]],
-        set[tuple[str, str]],
-    ] | None:
+    ) -> BoundNative | None:
         """Return bound native witness components or `None` (fail closed)."""
         witness = claim.get("witness")
         if not isinstance(witness, dict) or not isinstance(witness.get("file"), str):
@@ -2381,21 +2405,7 @@ class DigestIndex:
 
     def _compute_bound_native_parts(
         self, witness: dict, rel: str, test: str
-    ) -> tuple[
-        str,
-        str,
-        str,
-        str,
-        list[tuple[str, str, str, str, int, int]],
-        str,
-        list[tuple[str, int, int, list[tuple[int, int, str]]]],
-        list[tuple[int, int]],
-        list[tuple[str, bytes, bool, str]],
-        str,
-        str,
-        list[list[tuple[int, int]]],
-        set[tuple[str, str]],
-    ] | None:
+    ) -> BoundNative | None:
         # Reject non-Rust native witnesses (fail closed).
         if not rel.endswith(".rs"):
             return None
@@ -2617,20 +2627,20 @@ class DigestIndex:
             if not added_sibling:
                 break
         external.sort(key=lambda item: (item[0], item[3]))
-        return (
-            bound_text,
-            text[target_start:target_end],
-            masked[target_start:target_end],
-            target_ns,
-            file_items,
-            masked,
-            mods,
-            included_ranges,
-            external,
-            cargo_binding,
-            raw_text,
-            slices,
-            roles,
+        return BoundNative(
+            target_text=text[target_start:target_end],
+            target_masked=masked[target_start:target_end],
+            target_ns=target_ns,
+            file_items=file_items,
+            masked=masked,
+            mods=mods,
+            included_ranges=included_ranges,
+            external=external,
+            cargo_binding=cargo_binding,
+            bound_text=bound_text,
+            raw_text=raw_text,
+            slices=slices,
+            roles=roles,
         )
 
     def witness_reachable_text(self, claim: dict) -> str | None:
@@ -2641,31 +2651,16 @@ class DigestIndex:
         bound = self._bound_native_parts(claim)
         if bound is None:
             return None
-        (
-            _,
-            target_text,
-            target_masked,
-            target_ns,
-            file_items,
-            main_masked,
-            main_mods,
-            included_ranges,
-            external,
-            _,
-            _,
-            _,
-            _,
-        ) = bound
         try:
             return _extract_reachable_text(
-                target_text,
-                target_masked,
-                target_ns,
-                file_items,
-                main_masked,
-                main_mods,
-                included_ranges,
-                external,
+                bound.target_text,
+                bound.target_masked,
+                bound.target_ns,
+                bound.file_items,
+                bound.masked,
+                bound.mods,
+                bound.included_ranges,
+                bound.external,
                 view=self._view,
             )
         except _Unresolved:
@@ -2712,30 +2707,30 @@ class DigestIndex:
         bound = self._bound_native_parts(claim)
         if bound is None:
             return None
-        _, _, _, _, _, _, _, _, external, cargo_binding, text, slices, roles = bound
-        binding = json.loads(cargo_binding) if cargo_binding else None
+        text, slices = bound.raw_text, bound.slices
+        binding = json.loads(bound.cargo_binding) if bound.cargo_binding else None
         if isinstance(binding, dict) and isinstance(binding.get("chain"), list):
             for link in binding["chain"]:
                 link["attrs"] = [rust_tokens(attr, "tokens") for attr in link["attrs"]]
-        contents = {path: raw for path, raw, _, _ in external}
+        contents = {path: raw for path, raw, _, _ in bound.external}
         # The digest is a function of these inputs: one that another revision
         # already gave is not computed again.
         inputs = (
             json.dumps([selector, binding, slices], sort_keys=True),
             sha256_bytes(text.encode("utf-8")),
-            tuple((path, role, sha256_bytes(contents.get(path, b""))) for path, role in sorted(roles)),
+            tuple((path, role, sha256_bytes(contents.get(path, b""))) for path, role in sorted(bound.roles)),
         )
         known = _NATIVE_V5_CACHE.get(inputs)
         if known is not None:
             return known
-        lexed = _TOKENISER.tokens(text, "file")
+        lexed = _require_file(text)
         body = [_canonical_tokens(lexed["tokens"], _Intervals(intervals), lexed["omit"]) for intervals in slices]
         dependencies = []
-        for path in sorted({path for path, _ in roles}):
+        for path in sorted({path for path, _ in bound.roles}):
             raw = contents.get(path)
             if raw is None:
                 raise _Unresolved(f"dependency {path} was not read")
-            path_roles = {role for p, role in roles if p == path}
+            path_roles = {role for p, role in bound.roles if p == path}
             if "data" in path_roles:
                 dependencies.append({"path": path, "role": "data", "content": sha256_bytes(raw)})
             if path_roles & {"mod", "include"}:
@@ -2743,8 +2738,9 @@ class DigestIndex:
                     dep_text = raw.decode("utf-8")
                 except UnicodeDecodeError as error:
                     raise _Unresolved(f"{path} is not UTF-8") from error
-                mode = "file" if "mod" in path_roles else "include"
-                dependencies.append({"path": path, "role": "rust", "content": rust_tokens(dep_text, mode)})
+                if "mod" in path_roles:
+                    _require_file(dep_text)
+                dependencies.append({"path": path, "role": "rust", "content": rust_tokens(dep_text, "source")})
         digest = canonical_digest("native-witness-v5", selector, binding, body, dependencies)
         _NATIVE_V5_CACHE[inputs] = digest
         return digest
@@ -2787,7 +2783,7 @@ class DigestIndex:
         bound = self._bound_native_parts(claim)
         if bound is None:
             return None
-        bound_text, _, _, _, _, _, _, _, external, cargo_binding, _, _, _ = bound
+        bound_text, external, cargo_binding = bound.bound_text, bound.external, bound.cargo_binding
         hasher = hashlib.sha256()
         hasher.update(b"native-witness-v4\0")
         hasher.update(selector.encode("utf-8"))

@@ -389,16 +389,6 @@ def claim_witness(claim: dict) -> str:
     return f"{witness.get('file')}::{witness.get('test')}"
 
 
-def _git_commit_exists(root: Path, revision: str) -> bool:
-    proc = subprocess.run(
-        ["git", "cat-file", "-e", f"{revision}^{{commit}}"],
-        cwd=root,
-        capture_output=True,
-        check=False,
-    )
-    return proc.returncode == 0
-
-
 def _load_claim_list_at(root: Path, revision: str) -> list[dict] | None:
     """The claims of `CLAIMS` at git commit `revision`, in their order."""
     proc = subprocess.run(
@@ -578,8 +568,7 @@ def check_migration(history: History, errors: list[str]) -> dict | None:
     not in this clone's history (then no review can be carried)."""
     path = history.root / MIGRATION
     if history.full(MIGRATION_BASE) is None:
-        if path.is_file():
-            errors.append(f"migration: the base {MIGRATION_BASE} is not in git history; fetch full history")
+        errors.append(f"migration: the base {MIGRATION_BASE} is not in git history; fetch full history")
         return None
     regenerated: list[str] = []
     rows = migration_rows(history, regenerated)
@@ -614,8 +603,6 @@ def check_claims(
     history = History(root, review_hashes)
     digest_index = history.index(None)
     ledger = check_migration(history, errors)
-    git_claims: dict[str, dict | None] = {}
-    commit_present: dict[str, bool] = {}
     for index, claim in enumerate(claims):
         where = f"claim {index + 1}"
         try:
@@ -633,9 +620,7 @@ def check_claims(
         reviewed = claim.get("reviewed")
         if _reviewed_well_formed(reviewed):
             rev_at = reviewed["at"]
-            if rev_at not in commit_present:
-                commit_present[rev_at] = _git_commit_exists(root, rev_at)
-            if not commit_present[rev_at]:
+            if history.full(rev_at) is None:
                 history_ok = False
                 if history_bad_out is not None:
                     history_bad_out.add(key)
@@ -643,17 +628,9 @@ def check_claims(
                     f"{where}: reviewed commit {rev_at} is not in git history; fetch full history"
                 )
             else:
-                if rev_at not in git_claims:
-                    git_claims[rev_at] = history.claims(rev_at)
-                old_by_key = git_claims[rev_at]
+                old_by_key = history.claims(rev_at)
                 old_claim = old_by_key.get(key) if old_by_key is not None else None
-                if (
-                    old_claim is None
-                    or review_hashes._canonical_witness_selector(old_claim)
-                    != review_hashes._canonical_witness_selector(claim)
-                    or review_hashes._canonical_mutant_selector(old_claim)
-                    != review_hashes._canonical_mutant_selector(claim)
-                ):
+                if old_claim is None or _selectors(review_hashes, old_claim) != _selectors(review_hashes, claim):
                     history_ok = False
                     if history_bad_out is not None:
                         history_bad_out.add(key)

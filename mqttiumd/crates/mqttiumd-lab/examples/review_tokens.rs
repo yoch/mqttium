@@ -4,19 +4,19 @@
 //! Reads one JSON request per line on standard input and writes one JSON
 //! answer per line on standard output, in order:
 //!
-//! - `{"mode": "identity"}` answers `{"ok": true, "source": "<sha256>"}`, the
-//!   digest of this file as it was compiled, so that the caller refuses a
-//!   binary built from another revision of it;
-//! - `{"mode": "file" | "include" | "tokens", "text": "..."}` answers
+//! - `{"mode": "identity"}` answers `{"ok": true, "source": "<sha256>",
+//!   "lock": "<sha256>"}`, the digests of this file and of the `Cargo.lock`
+//!   that fixes its lexer and parser, as they were compiled, so that the
+//!   caller refuses a binary built from another revision of either;
+//! - `{"mode": "source" | "tokens", "text": "..."}` answers
 //!   `{"ok": true, "parsed": "file" | "expression" | "tokens", "tokens": [...],
 //!   "omit": [[start, end], ...]}` or
 //!   `{"ok": false, "error": "..."}`.
 //!
-//! `file` parses a complete source file as `syn::parse_file` does: a byte
+//! `source` parses a complete source file as `syn::parse_file` does: a byte
 //! order mark and an initial shebang line are not tokens, inner attributes
-//! are. `include` does the same and, when the text is not a file, parses it
-//! as one expression, the other form `include!` accepts. `tokens` lexes
-//! only.
+//! are. A text that is not a file is parsed as one expression, the other
+//! form `include!` accepts. `tokens` lexes only.
 //!
 //! A token is `["i", ident, start, end]`, `["l", literal, start, end]`,
 //! `["p", char, "J" | "A", start, end]` (joint or alone) or
@@ -35,7 +35,10 @@
 //! input, under an attribute macro or a derive, `doc(hidden)`, a computed
 //! `doc = ...` and anything under `cfg_attr`. An attribute that may be a
 //! macro on a statement or an expression outside such a scope is refused:
-//! its reach is not followed.
+//! its reach is not followed. So are a `mod name;` and an `include!` under an
+//! item attribute that may be a macro, which could read the file they name,
+//! and a text that uses one of the inert attributes below and binds its name
+//! to something else (an import, a module, a crate or a `macro_rules!`).
 //!
 //! Any lexer or parser error is an error answer, never a partial result.
 
@@ -45,10 +48,12 @@ use std::io::{self, BufRead, Write};
 use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use syn::ext::IdentExt;
 use syn::visit::{self, Visit};
 use syn::{Attribute, Expr, Lit, Meta};
 
 const SOURCE: &[u8] = include_bytes!("review_tokens.rs");
+const LOCK: &[u8] = include_bytes!("../../../Cargo.lock");
 
 /// Attributes the compiler interprets itself and that hand no item to a
 /// macro. A two-segment path is inert under the tool namespaces only.
@@ -126,6 +131,12 @@ fn attr_range(attr: &Attribute) -> (usize, usize) {
 struct Docs {
     omit: Vec<(usize, usize)>,
     exposed: usize,
+    /// `exposed` at the items of the file. An inner attribute of a file is no
+    /// macro on the stable toolchain: it keeps the file's documentation and
+    /// refuses nothing.
+    exposed_file: usize,
+    bound: HashSet<String>,
+    used: HashSet<String>,
     handled: HashSet<*const Attribute>,
     error: Option<String>,
 }
@@ -148,6 +159,12 @@ impl Docs {
         }
     }
 
+    fn named_file(&mut self) {
+        if self.exposed > self.exposed_file {
+            self.unsupported("a file named under an attribute that may be a macro");
+        }
+    }
+
     fn unsupported(&mut self, what: &str) {
         if self.error.is_none() {
             self.error = Some(format!("unsupported syntax: {what}"));
@@ -161,11 +178,55 @@ impl<'ast> Visit<'ast> for Docs {
         {
             self.unsupported("an attribute that may be a macro on a statement or an expression");
         }
+        if let (true, Some(first)) = (inert(attr), attr.path().segments.first()) {
+            self.used.insert(first.ident.to_string());
+        }
         visit::visit_attribute(self, attr);
     }
 
     fn visit_file(&mut self, file: &'ast syn::File) {
-        self.owner(&file.attrs, false, |v| visit::visit_file(v, file));
+        self.owner(&file.attrs, false, |v| {
+            v.exposed_file = v.exposed;
+            visit::visit_file(v, file);
+        });
+        if !self.bound.is_disjoint(&self.used) {
+            self.unsupported("the name of a built-in attribute bound to something else");
+        }
+    }
+
+    fn visit_use_name(&mut self, name: &'ast syn::UseName) {
+        self.bound.insert(name.ident.unraw().to_string());
+    }
+
+    fn visit_use_rename(&mut self, rename: &'ast syn::UseRename) {
+        self.bound.insert(rename.rename.unraw().to_string());
+    }
+
+    fn visit_item_extern_crate(&mut self, item: &'ast syn::ItemExternCrate) {
+        let name = item.rename.as_ref().map_or(&item.ident, |(_, name)| name);
+        self.bound.insert(name.unraw().to_string());
+        visit::visit_item_extern_crate(self, item);
+    }
+
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        self.bound.insert(item.ident.unraw().to_string());
+        if item.content.is_none() {
+            self.named_file();
+        }
+        visit::visit_item_mod(self, item);
+    }
+
+    fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
+        self.bound
+            .extend(item.ident.iter().map(|name| name.unraw().to_string()));
+        visit::visit_item_macro(self, item);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        if mac.path.is_ident("include") {
+            self.named_file();
+        }
+        visit::visit_macro(self, mac);
     }
 
     fn visit_item(&mut self, item: &'ast syn::Item) {
@@ -178,7 +239,11 @@ impl<'ast> Visit<'ast> for Docs {
             I::ForeignMod(i) => (&i.attrs, false),
             I::Impl(i) => (&i.attrs, false),
             // `macro_rules!` names what it defines; an invocation has no name.
-            I::Macro(i) => (&i.attrs, i.ident.is_none()),
+            // `include!` reads the file it names, not what is around it.
+            I::Macro(i) => (
+                &i.attrs,
+                i.ident.is_none() && !i.mac.path.is_ident("include"),
+            ),
             I::Mod(i) => (&i.attrs, false),
             I::Static(i) => (&i.attrs, false),
             I::Struct(i) => (&i.attrs, false),
@@ -352,8 +417,8 @@ fn lex(text: &str) -> Result<TokenStream, String> {
 fn answer(mode: &str, text: &str) -> Result<String, String> {
     let offset = match mode {
         "tokens" => return Ok(reply("tokens", lex(text)?, 0, &[])),
-        "file" => file_offset(text)?,
-        "include" => file_offset(text).unwrap_or(0),
+        // A text that opens with `#!` and is not a file may be an expression.
+        "source" => file_offset(text).unwrap_or(0),
         other => return Err(format!("unknown mode {other:?}")),
     };
     let stream = lex(&text[offset..])?;
@@ -363,7 +428,6 @@ fn answer(mode: &str, text: &str) -> Result<String, String> {
             docs.visit_file(&file);
             "file"
         }
-        Err(error) if mode == "file" => return Err(format!("not a Rust file: {error}")),
         // `include!` in expression position: the text is one expression.
         Err(_) => {
             let expr: Expr = syn::parse2(stream.clone())
@@ -414,8 +478,9 @@ fn main() -> io::Result<()> {
             Err(e) => error(&format!("bad request: {e}")),
             Ok(request) => match request.get("mode").and_then(Value::as_str) {
                 Some("identity") => format!(
-                    "{{\"ok\":true,\"source\":\"{}\"}}",
-                    hex(&Sha256::digest(SOURCE))
+                    "{{\"ok\":true,\"source\":\"{}\",\"lock\":\"{}\"}}",
+                    hex(&Sha256::digest(SOURCE)),
+                    hex(&Sha256::digest(LOCK))
                 ),
                 Some(mode) => match request.get("text").and_then(Value::as_str) {
                     None => error("a request carries its text"),

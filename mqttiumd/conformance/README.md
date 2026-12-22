@@ -231,8 +231,32 @@ The witness digest follows the code of the witness, not its comments:
 - a wire file is bound by its values in their order, and the evaluator of its
   assertion as it is written, comments included.
 
+The digest binds the selected test, the `#[cfg(test)]` module that holds it (the
+whole file when there is none) without the other tests it does not refer to,
+the `#[cfg(test)]` modules of the same file it names, the files these declare or
+include, and the `mod` declarations and manifest entry that lead to the file. It
+does not bind, and an edit there leaves the review standing:
+
+- the rest of the file: a helper reached through `use super::*`, an import, a
+  `macro_rules!` that takes the name of a standard one, an inner attribute such
+  as `#![cfg(...)]`;
+- the items of another module (`crate::...`) or of another crate;
+- a built-in attribute replaced through a glob import, a macro or another file;
+- a file named by a `mod` inside a `macro_rules!`, or read while the test runs;
+- for a wire witness, the loader of scenarios (`load`, `reason` and `Assertion`
+  in `wire_witness.py`) and the player in `tests/compat/`.
+
+The execution receipts cover part of that: they are made again on every change,
+from the whole tree, and a claim keeps its grade only if its witness fails at its
+own assertion under its mutant. An edit outside the selection that disarms the
+assertion leaves the mutant alive, and the gate refuses the claim. One that
+narrows what the witness checks and still kills that mutant passes both; only
+the review of the change can see it.
+
 Anything that cannot be read, resolved or parsed has no digest, and the claim
-is stale. The mutant digest and the execution receipts are exact: an edited
+is stale. That includes a `mod` or an `include!` under an attribute that may be
+a macro, and a built-in attribute whose name the same file binds to something
+else. The mutant digest and the execution receipts are exact: an edited
 comment needs another run of the gate, not another review.
 
 The register therefore does not vouch for comments. An author keeps them, and
@@ -243,7 +267,8 @@ cannot detect that.
 
 Reviews recorded at or before `2e1d25de1` were bound to the text of the
 witness, comments included. `review-migration.json` maps each one to its present digest.
-The checker regenerates it from history: the former digests must hold at that
+The checker regenerates it from history, and refuses a clone that does not hold
+that revision: the former digests must hold at that
 revision and at the reviewed one, and the present digest must be the same at
 both. The reader and the revision stay those of the original review. A review
 at or before that revision which the ledger does not carry is refused; a later
@@ -284,7 +309,7 @@ a row.
 The checker and its selftests need the tokeniser of the review digests, built
 once with `cargo build --locked -p mqttiumd-lab --example review_tokens` from
 `mqttiumd/`. They look for it under `CARGO_TARGET_DIR`, else `mqttiumd/target`,
-or where `MQTTIUMD_REVIEW_TOKENS` says, and refuse one built from another source.
+or where `MQTTIUMD_REVIEW_TOKENS` says, and refuse one built from another source or another `Cargo.lock`.
 They also need the full git history.
 
 ```bash

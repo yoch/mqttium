@@ -417,12 +417,21 @@ class Checker(unittest.TestCase):
         cls.base = Path(tempfile.mkdtemp()) / "repo"
         cls.base.mkdir()
         real = HERE.parents[1]
+        commit = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm"]
+        (cls.base / check.CLAIMS).parent.mkdir(parents=True)
+        (cls.base / check.CLAIMS).write_text(json.dumps({"schema": check.CLAIMS_SCHEMA, "claims": []}),
+                                             encoding="utf-8")
+        for args in (["init", "-q"], ["add", "-A"], [*commit, "an empty register"]):
+            subprocess.run(["git", *args], cwd=cls.base, check=True, capture_output=True)
+        saved_base = check.MIGRATION_BASE
+        cls.addClassCleanup(setattr, check, "MIGRATION_BASE", saved_base)
+        check.MIGRATION_BASE = subprocess.run(["git", "rev-parse", "HEAD"], cwd=cls.base, check=True,
+                                              capture_output=True, text=True).stdout.strip()
         files = subprocess.run(["git", "ls-files", "-z", "-co", "--exclude-standard", "mqttiumd", "docs/spec"],
                                cwd=real, check=True, capture_output=True).stdout
         subprocess.run(f"tar cf - --null -T - | tar xf - -C {cls.base}", shell=True, cwd=real, input=files,
                        check=True)
-        for args in (["init", "-q"], ["add", "-A"],
-                     ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "fixture"]):
+        for args in (["add", "-A"], [*commit, "fixture"]):
             subprocess.run(["git", *args], cwd=cls.base, check=True, capture_output=True)
         # Re-anchor reviewed.at to this scratch commit so every Checker test runs
         # with real historical reviewed.at verification enabled (no bypass).
@@ -439,9 +448,10 @@ class Checker(unittest.TestCase):
             if "reviewed" in c:
                 c["reviewed"]["at"] = cls.base_commit
         claims_file.write_text(json.dumps(claims_data, indent=2) + "\n", encoding="utf-8")
-        # The scratch history does not hold the ledger's base; ReviewMigration
-        # tests the ledger on a history of its own.
-        (cls.base / check.MIGRATION).unlink()
+        # The scratch history does not hold the ledger's base: it starts at a base
+        # of its own, whose empty register gives an empty ledger, and its reviews
+        # all come after. ReviewMigration tests a ledger that carries reviews.
+        (cls.base / check.MIGRATION).write_text(json.dumps(check.migration_document([])), encoding="utf-8")
         subprocess.run(
             ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "anchor reviewed.at"],
             cwd=cls.base,
@@ -2009,6 +2019,35 @@ class ReviewDigestV5(unittest.TestCase):
             with self.subTest(extra=extra):
                 self.assert_differs(base, (word, replacement))
 
+    def test_a_file_named_under_an_attribute_that_may_be_a_macro_is_refused(self):
+        test = "#[test]\nfn target_test() { assert!(true, \"conformance-assert: ok\"); }\n"
+        files = {"helper.rs": "/// Prose.\npub fn h() {}\n"}
+        named, included = "#[path = \"helper.rs\"]\nmod helper;\n", "include!(\"helper.rs\");\n"
+        for extra in (named, included, "#![cfg_attr(test, allow(dead_code))]\n" + named):
+            self.assertIsNotNone(self.digest(extra + test, files=files), extra)
+        for extra in ("#[some::attribute]\n" + named, "#[some::attribute]\n" + included,
+                      "#[some::attribute]\nmod m {\n    " + included + "}\n"):
+            self.assertIsNone(self.digest(extra + test, files=files), extra)
+
+    def test_a_built_in_attribute_whose_name_is_bound_to_something_else_is_refused(self):
+        test = "#[test]\nfn target_test() { assert!(true, \"conformance-assert: ok\"); }\n"
+        for binding, attribute in (("use some::reader as inline;", "inline"), ("use some::{a, cold};", "cold"),
+                                   ("mod clippy { pub use some::reader as all; }", "clippy::all"),
+                                   ("macro_rules! cold { () => {}; }", "cold"),
+                                   ("extern crate reader as rustfmt;", "rustfmt::skip")):
+            documented = f"#[{attribute}]\n/// Prose.\nfn documented() {{}}\n" + test
+            self.assertIsNotNone(self.digest(documented), attribute)
+            self.assertIsNotNone(self.digest(binding + "\n" + test), binding)
+            self.assertIsNone(self.digest(binding + "\n" + documented), binding)
+
+    def test_an_assertion_marker_in_documentation_that_does_not_count_is_not_an_assertion(self):
+        for prose in ("#[doc = \"conformance-assert: ok\"]", "#[doc = r#\"conformance-assert: ok\"#]"):
+            text = V5_BASE.replace(', "conformance-assert: ok"', "").replace("/// The claimed test.", prose)
+            self.assertIn(prose, text)
+            self.assertIsNotNone(self.digest(text))
+            self.assertNotIn("conformance-assert",
+                             self.rh.DigestIndex(self.scratch).witness_reachable_text(_native_claim()))
+
     def test_malformed_input_fails_closed(self):
         for bad in (
             V5_BASE.replace("let c = 'q';", "let c = 'q;"),  # a lexer error
@@ -2075,13 +2114,20 @@ class ReviewDigestV5(unittest.TestCase):
         os.environ["MQTTIUMD_REVIEW_TOKENS"] = str(self.scratch / "no-such-binary")
         try:
             with self.assertRaises(self.rh.ReviewTokensUnavailable):
-                tokeniser.tokens("fn f() {}", "file")
+                tokeniser.tokens("fn f() {}", "source")
             fake = self.scratch / "fake-tokeniser"
             fake.write_text("#!/bin/sh\nwhile read line; do echo '{\"ok\": true, \"source\": \"0\"}'; done\n")
             fake.chmod(0o755)
             os.environ["MQTTIUMD_REVIEW_TOKENS"] = str(fake)
             with self.assertRaises(self.rh.ReviewTokensUnavailable):
-                tokeniser.tokens("fn f() {}", "file")
+                tokeniser.tokens("fn f() {}", "source")
+            # The right source, built with another lock file.
+            tokeniser.close()
+            source = self.rh.sha256_bytes((HERE.parents[1] / self.rh.TOKENS_SOURCE).read_bytes())
+            fake.write_text("#!/bin/sh\nwhile read line; do "
+                            f"echo '{{\"ok\": true, \"source\": \"{source}\", \"lock\": \"0\"}}'; done\n")
+            with self.assertRaises(self.rh.ReviewTokensUnavailable):
+                tokeniser.tokens("fn f() {}", "source")
         finally:
             tokeniser.close()
             if saved is None:
@@ -2292,7 +2338,9 @@ class ReviewMigration(unittest.TestCase):
         self.assertIsNone(ledger)
         self.assertTrue(any("not in git history" in e for e in errors))
         (self.root / check.MIGRATION).unlink()
-        self.assertEqual(self.errors(), ([], None))
+        errors, ledger = self.errors()
+        self.assertIsNone(ledger)
+        self.assertTrue(any("not in git history" in e for e in errors))
 
 
 if __name__ == "__main__":
