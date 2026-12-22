@@ -21,7 +21,6 @@ reactor-wake/MReactorWake
 reactor-wake/MWake
 reactor-wake/MWakeHold
 ready-deadline/MReadyWork
-retained/MRetainedOwnership
 scan-frontier/MScanFrontier
 session-expiry/MSessionExpiry
 session-lifecycle/MSessionLifecycle
