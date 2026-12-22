@@ -159,6 +159,14 @@ class TlsSettingRangeTests(unittest.TestCase):
             with self.subTest(change=change, expected=expected):
                 self.assertEqual(self.status("ready", {**ready, **change}), expected)
 
+    def test_ready_admits_the_checks_of_one_address_in_their_range(self):
+        ready = json.loads((ROOT / "contracts/examples/v1/valid/product-ready-limits.json")
+                           .read_text())["details"]
+        self.assertEqual(native_setting("mqttiumd_auth_per_source"), (1, 64))
+        for checks, expected in ((1, "PASS"), (64, "PASS"), (0, "FAIL"), (65, "FAIL")):
+            with self.subTest(checks=checks, expected=expected):
+                self.assertEqual(self.status("ready", {**ready, "auth_per_source": checks}), expected)
+
     def test_the_schema_ranges_are_the_ranges_of_the_settings(self):
         tls = branch_details("tls_profile")["properties"]
         ready = schema()["$defs"]["ready_details"]["properties"]

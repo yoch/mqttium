@@ -27,7 +27,7 @@ fn checked_from_source(
 /// the password file: its verdict, of the replaced table, is checked
 /// again and decided without a hash. The source's slot is given back
 /// then: once a password file is in force again, the source has its
-/// `PER_SOURCE` checks, none answered busy.
+/// `PER_SOURCE` checks in the pool, none waiting for a place.
 #[test]
 fn a_retry_decided_without_a_hash_gives_back_its_sources_slot() {
     with_runtime(128, |runtime, directory| {
@@ -57,8 +57,8 @@ fn a_retry_decided_without_a_hash_gives_back_its_sources_slot() {
             .collect();
         for (n, (generation, _)) in checks.iter().enumerate() {
             assert!(
-                runtime.auth.is_waiting(*generation),
-                "check {n} of {} from the source was answered busy: the retry kept a slot",
+                runtime.auth.in_pool(*generation),
+                "check {n} of {} from the source waits for a slot: the retry kept one",
                 crate::auth::pool::PER_SOURCE
             );
         }
@@ -223,12 +223,12 @@ fn a_retry_takes_the_place_of_a_closed_connects_requeued_job() {
 
 /// The per-source bound, observed where admission and release happen: four
 /// checks of `SOURCE` pending (their verdicts not read, so their slots
-/// held), the fifth CONNECT of the address is answered busy at once while
-/// the global queue has room, and a CONNECT of another address is queued.
-/// Once one verdict of the address is read its slot is given back, and the
-/// address's next CONNECT is queued again.
+/// held), the fifth CONNECT of the address waits for a slot, holding none
+/// and answered nothing, while the queue has room, and a CONNECT of another
+/// address is queued. Once one verdict of the address is read its slot is
+/// given back, and the turn that reads it queues the fifth's check.
 #[test]
-fn the_per_source_bound_refuses_the_fifth_check_of_an_address() {
+fn the_fifth_connect_of_an_address_waits_for_a_slot_of_its_address() {
     use super::reconcile_schedules::journal_of;
     with_runtime(128, |runtime, directory| {
         configure(runtime, &write_config_of(directory, &[ALICE], None));
@@ -238,28 +238,22 @@ fn the_per_source_bound_refuses_the_fifth_check_of_an_address() {
             .collect();
         for (n, (generation, _)) in checks.iter().enumerate() {
             assert!(
-                runtime.auth.is_waiting(*generation),
-                "check {n} of {bound} from the address was refused"
+                runtime.auth.in_pool(*generation),
+                "check {n} of {bound} from the address was not queued"
             );
         }
         assert_eq!(runtime.auth.source_held(SOURCE), bound);
         assert!(
             runtime.auth.queued_checks() < runtime.auth.depth(),
-            "the global queue has no room: a refusal would not be the bound's"
+            "the queue has no room: the wait would not be the bound's"
         );
-        let (fifth, _fifth_client) = checked_from_source(runtime, b"bound-fifth");
+        let (fifth, mut fifth_client) = checked_from_source(runtime, b"bound-fifth");
         assert!(
-            !runtime.auth.is_waiting(fifth),
-            "the fifth check of the address was queued"
+            runtime.auth.is_waiting(fifth) && !runtime.auth.in_pool(fifth),
+            "the fifth CONNECT of the address does not wait for a slot"
         );
-        let key = fifth.get().to_string();
-        let busy: Vec<_> = journal_of(directory, "connect_busy")
-            .into_iter()
-            .filter(|r| r["connection"].as_str() == Some(key.as_str()))
-            .collect();
-        assert_eq!(busy.len(), 1, "{busy:?}");
-        assert_eq!(busy[0]["details"]["stage"], "busy");
         assert_eq!(runtime.auth.source_held(SOURCE), bound);
+        assert_eq!(runtime.auth.deferred_of(SOURCE), 1);
         // Another address is not affected.
         let (other, _other_client) = peer(runtime);
         runtime.peers.get_mut(&other).unwrap().source =
@@ -267,18 +261,18 @@ fn the_per_source_bound_refuses_the_fifth_check_of_an_address() {
         runtime
             .wait_for_credentials(other, alice(b"bound-other", codec::Version::V5))
             .unwrap();
-        assert!(
-            runtime.auth.is_waiting(other),
-            "another address was refused"
-        );
-        // One verdict of the address read: its slot is given back.
-        let first = checks[0].0;
-        turns_until(runtime, Instant::now, |r| !r.auth.is_waiting(first));
-        assert!(runtime.auth.source_held(SOURCE) < bound);
-        let (again, _again_client) = checked_from_source(runtime, b"bound-again");
-        assert!(
-            runtime.auth.is_waiting(again),
-            "the address's CONNECT after a released slot was refused"
-        );
+        assert!(runtime.auth.in_pool(other), "another address waits");
+        // One verdict of the address read: its slot goes to the fifth.
+        turns_until(runtime, Instant::now, |r| {
+            checks.iter().any(|(check, _)| !r.auth.is_waiting(*check))
+        });
+        assert_eq!(runtime.auth.deferred_of(SOURCE), 0);
+        turns_until(runtime, Instant::now, |r| {
+            !r.auth.has_waiting() && r.session_requests.is_empty()
+        });
+        let (first, body) = read_frame(&mut fifth_client);
+        assert_eq!((first, body.get(1)), (0x20, Some(&0)));
+        assert_eq!(runtime.auth.source_held(SOURCE), 0);
+        assert!(journal_of(directory, "connect_busy").is_empty());
     });
 }

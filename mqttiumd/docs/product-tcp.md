@@ -111,6 +111,7 @@ in its `restart_required` record.
 | `mqttiumd_tls_max_handshakes` | TLS handshakes in progress at once on each TLS listener, counted apart so that one listener's stalled handshakes never hold another; the next connections of that listener wait in its backlog | 64 | 8 to 1,024 | Raising accepts a reconnection storm faster, at the cost of the CPU and memory of more concurrent unauthenticated handshakes; lowering bounds them more tightly and lengthens the wait in the backlog. A TLS listener's `max_connections` bounds its handshakes too: a value written above it draws a start-up warning, the smaller bound holding |
 | `mqttiumd_tls_chain_certificates` | Certificates of a client's chain, its leaf included, on a listener that requires client certificates; the chain stays within 32,768 bytes in all | 4 | 4 to 10 | Raising admits deeper client PKIs (more intermediates), at the cost of more signature checks per handshake |
 | `mqttiumd_tls_certificate_bytes` | Size of each certificate of a client's chain, on a listener that requires client certificates; the chain stays within 32,768 bytes in all | 8,192 bytes | 8,192 to 16,384 bytes | Raising admits certificates with large extensions, at the cost of more bytes parsed per unauthenticated handshake |
+| `mqttiumd_auth_per_source` | Password checks of one source address queued or running at once; its next CONNECTs wait their turn within the CONNECT timeout, at most four times this many (at least 64) | 4 | 1 to 64 | Raising serves many clients behind one address (a gateway, a NAT) sooner while other addresses also connect, at the cost of a larger share of the checks one address can take from the others; lowering bounds that share more tightly |
 
 **Serving modes.** When neither the command line nor the configuration
 file sets the I/O threads, a plain TCP listener without delivery shards is
@@ -477,6 +478,9 @@ with it, at sixteen connections.
 | Physical receipts | 8,192 | 65,536 |
 | Closed generations remembered | 8 | 8 |
 | TLS handshakes in progress at once | 8 | 64 per TLS listener (`mqttiumd_tls_max_handshakes`) |
+| Password checks of one source address, queued or running | - | 4 (`mqttiumd_auth_per_source`) |
+| CONNECTs waiting their turn for a password check, in all | - | 128 to 4,096 |
+| The same, of one source address | - | 64, or four times `mqttiumd_auth_per_source` when that is more |
 
 On each TLS listener, a connection is authenticating from its accept until
 its handshake completes, and at most 64 are at once by default. While that
@@ -655,10 +659,25 @@ expiry alone never cancels a CONNACK queued before it ends (its writing stays
 subject to the write deadline, the close-flush fallback and the transport),
 and an answer still inside the broker when it ends is never sent. The broker judges it on the clock of one
 turn: at the start of the first turn past the deadline, every CONNECT past it
-is decided before anything that turn reads is applied. At most 4 password checks of one source address wait or run at once, and the
-queue of checks is bounded: a CONNECT that cannot be queued is answered Server
-busy at once, without waiting for the deadline, and a retry is served when a
-place frees. The budget is a cutoff: a CONNECT past it is
+is decided before anything that turn reads is applied.
+
+At most `mqttiumd_auth_per_source` password checks of one source address (4 by
+default) are queued or run at once, and the queue of checks is bounded. A
+CONNECT past either bound waits its turn for a check: in the order the broker
+takes them within one address, the addresses one after the other, and a new
+CONNECT never before those that wait. What may wait is bounded too: in all, twice the length
+of the queue of checks, at least 128 and at most 4,096 CONNECTs; of one
+address, four times `mqttiumd_auth_per_source`, at least 64 and at most half of
+that total. A CONNECT past one of these two bounds is answered Server busy at
+once, without waiting for the deadline; one that waits is checked in its turn,
+or answered Server busy at the end of its budget. The new CONNECTs of one
+address therefore never take more than half of what may wait, and those of
+another address still wait and get their turn. Several addresses together can
+fill it: the excess is then answered Server busy until a place frees. A CONNECT
+whose check a reload makes run again, and that finds the queue full, waits
+again whatever these bounds, before those of its address taken after it.
+
+The budget is a cutoff: a CONNECT past it is
 never advanced, even when what would advance it (its check's verdict or a
 check again under a reloaded table, the end of the reload that held it or the
 start of the next one, its Will lookup's answer, the step of its planned open,
@@ -693,9 +712,12 @@ DISCONNECT the transport decoded before the deadline keeps its own facts (its
 Session Expiry Interval, its Will decision, its close code); an attempt
 answered busy is answered before any such packet is read. Every busy answer is
 journalled `connect_busy` at the default event level, its `stage` naming what
-the CONNECT waited for (`check_deadline` for a password check, `reload_hold`
-for a reload hold, `will_lookup` or `open_queued` for an attempt withdrawn,
-`busy` for a check queue that had no place), then its close, `connection_closed`
+the CONNECT waited for (`check_deadline` for a password check, running, queued
+or waiting its turn, `reload_hold`
+for a reload hold, `will_lookup` or `open_queued` for an attempt withdrawn) or
+why it could not wait for a password check (`auth_source_wait_full` or
+`auth_queue_wait_full` when as many CONNECTs waited as may, of its address or in
+all, `auth_pool_unavailable` when no check can be made), then its close, `connection_closed`
 with code `server_busy` (with `connection_messages false` that close is counted,
 not written, while `connect_busy` is still recorded). The busy answer is a
 decision, journalled before its CONNACK is queued: when that CONNACK exceeds an

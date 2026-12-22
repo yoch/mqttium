@@ -35,8 +35,9 @@ tests are in `crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs`.
 - **Initial stages** (`Stages`, the rows of the design's table, plus
   `result_fresh`: a certain rejection in `control_inputs` for a CONNECT not
   yet due, a reload victim): the
-  password check queued, running, its verdict unread, a stale Retry
-  unread; held by a reload; waiting for the Will barrier; the open
+  CONNECT waiting for a place in the password check pool, its check
+  queued, running, its verdict unread, a stale Retry unread; held by a
+  reload; waiting for the Will barrier; the open
   unplanned or parked in the lifecycle queue; the open with the owner or
   the writer, with no store answer in the turn (Persist unsent, reply
   unread or undecided) or with its answer coming (commit, certain

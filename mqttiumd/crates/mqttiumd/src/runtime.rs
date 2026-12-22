@@ -2638,6 +2638,9 @@ impl Runtime<'_> {
         let any_due = self.peer_deadlines.earliest().is_some_and(|at| at <= now);
         if any_due {
             self.expire_overdue_connects(now)?;
+            // Once every CONNECT past its budget is decided: none of them
+            // takes the place another gave back.
+            self.promote_checks_owed()?;
         } else {
             #[cfg(test)]
             self.assert_no_connect_overdue(now);
@@ -2646,11 +2649,13 @@ impl Runtime<'_> {
         if self.shards.is_some() {
             self.drain_shard_notices()?;
         }
-        // Without a password check waiting, no verdict can serve a CONNECT.
-        if self.auth.has_waiting() {
+        // No password check queued since the lane was last read: nothing is
+        // on it that would serve a CONNECT, or fill it.
+        if self.auth.lane_due() {
             self.drain_auth_results()?;
         }
         self.reload_if_asked()?;
+        self.promote_checks_owed()?;
         if !self.owner.outbox_is_empty() {
             self.dispatch()?;
         }
@@ -2676,6 +2681,15 @@ impl Runtime<'_> {
         self.drain_inputs()?;
         self.drain_pending_work();
         self.dispatch()?;
+        // The pass closed a connection whose check had a place in the pool:
+        // nothing else would tell the coordinator, once it sleeps, that the
+        // place is free.
+        while self.auth.promote_needed() {
+            self.promote_checks()?;
+            self.drain_inputs()?;
+            self.drain_pending_work();
+            self.dispatch()?;
+        }
         self.writer.maybe_periodic_snapshot(now);
         self.settle_peer_deadlines(now);
         #[cfg(test)]
@@ -11022,15 +11036,21 @@ impl Runtime<'_> {
         })
     }
 
-    /// Queues the password check of `connect`, holding the packets behind
-    /// it; a CONNECT that cannot be queued (its address at the bound of
-    /// pending checks, or the queue full) is answered busy at once.
+    /// Queues the password check of `connect`, or has it wait for a place in
+    /// the pool behind those that wait already, holding the packets behind
+    /// it; it is answered busy at once when as many wait as may.
     fn wait_for_credentials(
         &mut self,
         generation: ConnectionGeneration,
         connect: codec::Connect,
     ) -> Result<(), Failure> {
         self.take_connect(generation);
+        if self.auth.promote_first() {
+            self.promote_checks()?;
+            if self.peer_terminal(generation) {
+                return Ok(());
+            }
+        }
         let Some(peer) = self.peers.get(&generation) else {
             return Ok(());
         };
@@ -11046,8 +11066,40 @@ impl Runtime<'_> {
                 }
                 Ok(())
             }
-            Err(crate::auth::gate::Busy(connect)) => self.connect_busy(generation, &connect),
+            Err(busy) => self.connect_busy(generation, &busy),
         }
+    }
+
+    /// `promote_checks` when it is owed: a place in the pool was given back,
+    /// or the listeners' settings changed, while CONNECTs wait for one.
+    #[inline]
+    fn promote_checks_owed(&mut self) -> Result<(), Failure> {
+        if self.auth.promote_needed() {
+            self.promote_checks()?;
+        }
+        Ok(())
+    }
+
+    /// Gives the free places of the pool to the CONNECTs that wait for one
+    /// (`AuthState::promote`), and answers those whose turn came and that
+    /// need no check any more, or can have none. A stop never comes here:
+    /// it answers nothing.
+    #[cold]
+    fn promote_checks(&mut self) -> Result<(), Failure> {
+        while let Some(promoted) = self.auth.promote(&self.wake) {
+            self.progress = self.progress.wrapping_add(1);
+            match promoted {
+                crate::auth::gate::Promoted::Decided(generation, connect, decision) => {
+                    self.connect_decided(generation, *connect, decision)?;
+                }
+                crate::auth::gate::Promoted::Busy(generation, busy) => {
+                    if self.end_authenticating(generation) {
+                        self.connect_busy(generation, &busy)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Answers a CONNECT whose password check cannot start in time: MQTT 5
@@ -11055,23 +11107,40 @@ impl Runtime<'_> {
     fn connect_busy(
         &mut self,
         generation: ConnectionGeneration,
-        connect: &codec::Connect,
+        busy: &crate::auth::gate::Busy,
     ) -> Result<(), Failure> {
         if let Some(peer) = self.peers.get_mut(&generation) {
-            peer.version = Some(connect.version);
+            peer.version = Some(busy.connect.version);
         }
         self.connect_refusal(
             generation,
-            "busy",
+            busy.stage,
             crate::auth::gate::BUSY,
-            connect.max_packet_size as usize,
+            busy.connect.max_packet_size as usize,
         )
+    }
+
+    /// Serves a CONNECT that waited for its password check under the
+    /// `decision` that ended the wait.
+    fn connect_decided(
+        &mut self,
+        generation: ConnectionGeneration,
+        connect: codec::Connect,
+        decision: crate::auth::gate::Decision,
+    ) -> Result<(), Failure> {
+        if self.end_authenticating(generation) {
+            self.auth.decided(generation, decision);
+            self.connect(generation, connect)?;
+            self.auth.take_decided(generation);
+        }
+        Ok(())
     }
 
     /// Reads the verdicts of the credential workers; every turn
     /// (`turn_from`) drains it. A verdict serves its CONNECT under the
     /// decision it gives; one judged under a table a reload has replaced is
-    /// checked once more.
+    /// checked once more. The places they leave in the pool go to the
+    /// CONNECTs that wait for one.
     fn drain_auth_results(&mut self) -> Result<(), Failure> {
         let settled = self
             .auth
@@ -11083,35 +11152,24 @@ impl Runtime<'_> {
                 crate::auth::gate::Settled::Retry(generation) => {
                     match self.auth.retry(generation, &self.wake) {
                         crate::auth::gate::Retried::Queued => {}
-                        crate::auth::gate::Retried::Busy(connect) => {
-                            if !self.end_authenticating(generation) {
-                                continue;
+                        crate::auth::gate::Retried::Busy(busy) => {
+                            if self.end_authenticating(generation) {
+                                self.connect_busy(generation, &busy)?;
                             }
-                            self.connect_busy(generation, &connect)?;
                         }
                         // The reload removed the listener's file: decided
                         // as any CONNECT under the new settings.
                         crate::auth::gate::Retried::Decided(connect, decision) => {
-                            if !self.end_authenticating(generation) {
-                                continue;
-                            }
-                            self.auth.decided(generation, decision);
-                            self.connect(generation, *connect)?;
-                            self.auth.take_decided(generation);
+                            self.connect_decided(generation, *connect, decision)?;
                         }
                     }
                 }
                 crate::auth::gate::Settled::Decided(generation, connect, decision) => {
-                    if !self.end_authenticating(generation) {
-                        continue;
-                    }
-                    self.auth.decided(generation, decision);
-                    self.connect(generation, *connect)?;
-                    self.auth.take_decided(generation);
+                    self.connect_decided(generation, *connect, decision)?;
                 }
             }
         }
-        Ok(())
+        self.promote_checks_owed()
     }
 
     /// Whether the listener of `generation` offers credentials

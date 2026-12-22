@@ -11,7 +11,7 @@ use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mqttiumd::auth::passwd::pbkdf2_sha512;
 
@@ -239,10 +239,11 @@ const USERS: &[(&str, &str, u32)] = &[("slow", "slow-pw", 300_000), ("alice", "a
 /// Keeps the password checks of `source` from being queued: twelve
 /// CONNECTs of the costly user from three other addresses (taken from
 /// `127.1.<last octet of source>.0/24`) occupy the two hashing workers for
-/// several checks' time, then four from `source` put it at its bound of
-/// pending checks, which their checks, queued behind the others, keep
-/// (a wrong password each; the connections stay open). Returns the
-/// connections, once the broker has had time to read them.
+/// several checks' time, then those from `source` put it at its bound of
+/// pending checks, which their checks, queued behind the others, keep, and
+/// of CONNECTs that wait for one (4 and 64; a wrong password each; the
+/// connections stay open). Returns the connections, once one past both
+/// bounds has its answer, busy.
 fn saturate(source: Ipv4Addr, addr: SocketAddr) -> Vec<TcpStream> {
     let costly = |from_address: Ipv4Addr, n: u8| {
         let mut stream = from(from_address, addr);
@@ -261,8 +262,16 @@ fn saturate(source: Ipv4Addr, addr: SocketAddr) -> Vec<TcpStream> {
         .map(|n| costly(Ipv4Addr::new(127, 1, source.octets()[3], 1 + n / 4), n))
         .collect();
     std::thread::sleep(Duration::from_millis(50));
-    pending.extend((12..16).map(|n| costly(source, n)));
-    std::thread::sleep(Duration::from_millis(100));
+    pending.extend((12..92).map(|n| costly(source, n)));
+    let until = Instant::now() + Duration::from_secs(5);
+    let answered = |stream: &TcpStream| {
+        stream.set_nonblocking(true).unwrap();
+        stream.peek(&mut [0]).is_ok_and(|read| read == 1)
+    };
+    while !pending[12..].iter().any(answered) {
+        assert!(Instant::now() < until, "no CONNECT was answered busy");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     pending
 }
 
@@ -294,7 +303,10 @@ fn busy(source: Ipv4Addr, addr: SocketAddr, version: u8) -> bool {
 /// passively.
 #[test]
 fn a_legacy_empty_client_id_with_clean_session_0_is_identifier_rejected_while_checks_are_busy() {
-    let broker = start("password_file @PASSWD@\nallow_anonymous false\n", USERS);
+    let broker = start(
+        "max_connections 256\npassword_file @PASSWD@\nallow_anonymous false\n",
+        USERS,
+    );
     let source = Ipv4Addr::new(127, 0, 0, 11);
     let pending = saturate(source, broker.addr);
     let before = busy(source, broker.addr, V311);
@@ -324,7 +336,7 @@ fn a_legacy_empty_client_id_with_clean_session_0_is_identifier_rejected_while_ch
 #[test]
 fn an_empty_client_id_its_rules_refuse_is_never_answered_busy() {
     let broker = start(
-        "password_file @PASSWD@\nallow_anonymous false\nallow_zero_length_clientid false\n",
+        "max_connections 256\npassword_file @PASSWD@\nallow_anonymous false\nallow_zero_length_clientid false\n",
         USERS,
     );
     for (version, source) in [(V5, 12), (V311, 13)] {

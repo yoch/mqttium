@@ -1,13 +1,12 @@
 //! The verdict lane of the password check pool when it is full. The
-//! coordinator reads the lane only while a CONNECT waits for a check
-//! (`AuthState::has_waiting`), at the start of a pass, and a pass that takes
-//! CONNECTs queues their checks while the workers hash. Two product paths
-//! therefore put more verdicts on the lane than it holds before a read:
-//! verdicts left when their connections went (nothing waits, so the next
-//! pass does not read them), then a wave of checks queued in one pass. A
-//! worker then waits in `ResultSender::send`. Each case runs the
-//! coordinator's side (`AuthState`) as a pass does, without a read between
-//! the submissions.
+//! coordinator reads the lane once at the start of a pass, and only when a
+//! check was queued since the last read or was pending at it
+//! (`AuthState::lane_due`); a pass that takes CONNECTs queues their checks
+//! while the workers hash. One long pass can therefore put more verdicts on
+//! the lane than it holds before the next read, those of connections that
+//! went since included. A worker then waits in `ResultSender::send`. Each
+//! case runs the coordinator's side (`AuthState`) as a pass does, without a
+//! read between the submissions.
 use super::reconcile_schedules::{alice, configure, write_config_of};
 use super::*;
 use crate::auth::gate::{AuthState, Decision, Settled};
@@ -52,8 +51,9 @@ fn cheap_auth(runtime: &mut Runtime<'_>, directory: &Path) -> AuthState {
 }
 
 /// Queues alice's checks, as the takes of one pass do, until `until`
-/// holds; a full queue is retried after the workers took a job. Returns
-/// the connections queued.
+/// holds; past a full queue, where a CONNECT would wait for the next read,
+/// the next one comes after the workers took a job. Returns the connections
+/// queued.
 fn queue_checks(
     auth: &mut AuthState,
     runtime: &Runtime<'_>,
@@ -71,9 +71,10 @@ fn queue_checks(
         );
         *next = next.checked_next().unwrap();
         let connect = alice(format!("c{}", next.get()).as_bytes(), codec::Version::V5);
-        if auth
-            .submit(*next, 0, connect, None, deadline, &runtime.wake)
-            .is_ok()
+        if auth.queued_checks() < auth.depth()
+            && auth
+                .submit(*next, 0, connect, None, deadline, &runtime.wake)
+                .is_ok()
         {
             queued.push(*next);
         } else {
@@ -96,12 +97,12 @@ fn hashed_settled(auth: &AuthState) -> u64 {
     }
 }
 
-/// Verdicts left on the lane by connections that went, while nothing
-/// waits, then a wave of checks queued in one pass: the lane fills and
-/// the workers wait with checks still queued. The next pass, which reads
-/// the lane because the wave waits, frees them, and every CONNECT of the
-/// wave is decided on its own verdict: the wait delays the wave by at most
-/// the passes that read it, and decides nothing wrongly.
+/// Verdicts left on the lane by connections that went, then a wave of
+/// checks queued before the lane is read: the lane fills and the workers
+/// wait with checks still queued. The next pass, which reads the lane,
+/// frees them, and every CONNECT of the wave is decided on its own verdict:
+/// the wait delays the wave by at most the passes that read it, and decides
+/// nothing wrongly.
 #[test]
 fn orphaned_verdicts_and_a_wave_fill_the_lane_until_the_next_read() {
     with_runtime(128, |runtime, directory| {
@@ -118,12 +119,12 @@ fn orphaned_verdicts_and_a_wave_fill_the_lane_until_the_next_read() {
             thread::sleep(Duration::from_millis(1));
         }
         thread::sleep(Duration::from_millis(50));
-        // Their connections go: the verdicts stay on the lane, and with
-        // nothing waiting a pass does not read it.
+        // Their connections go: the verdicts stay on the lane until the
+        // next pass.
         for generation in &gone {
             auth.forget(*generation);
         }
-        assert!(!auth.has_waiting(), "a pass would read the lane");
+        assert!(!auth.has_waiting());
         // A wave, queued without a read, until more verdicts were hashed
         // than the lane holds.
         let wave = queue_checks(&mut auth, runtime, &mut next, |auth, _| {
@@ -164,6 +165,68 @@ fn orphaned_verdicts_and_a_wave_fill_the_lane_until_the_next_read() {
             thread::sleep(Duration::from_millis(1));
         }
         assert!(!auth.has_waiting());
+    });
+}
+
+/// More checks than the lane holds are answered before a pass reads it, and
+/// every one of their connections goes: the lane is full of verdicts that
+/// decide nothing, and the workers wait on it. The next pass reads the lane
+/// although no CONNECT waits, so that the CONNECT it takes is checked, and
+/// its verdict signals the coordinator: no other event, and no deadline, is
+/// needed.
+#[test]
+fn a_lane_full_of_verdicts_of_gone_connections_does_not_hold_the_next_check() {
+    with_runtime(128, |runtime, directory| {
+        let mut auth = cheap_auth(runtime, directory);
+        let mut next = runtime.generation;
+        let gone = queue_checks(&mut auth, runtime, &mut next, |auth, _| {
+            auth.pool_counts().0 > CAPACITY
+        });
+        hashed_settled(&auth);
+        for generation in &gone {
+            auth.forget(*generation);
+        }
+        runtime.auth = auth;
+        // The pass their signals began; it consumed the signals.
+        runtime.wake.take_pending();
+        runtime.turn_at(Instant::now()).unwrap();
+        assert!(!runtime.auth.has_waiting());
+        // The workers, let go, end the checks of the gone connections.
+        let settled = hashed_settled(&runtime.auth);
+        runtime.wake.take_pending();
+        next = next.checked_next().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3600);
+        assert!(
+            runtime
+                .auth
+                .submit(
+                    next,
+                    0,
+                    alice(b"after-the-gone", codec::Version::V5),
+                    None,
+                    deadline,
+                    &runtime.wake
+                )
+                .is_ok()
+        );
+        let patience = Instant::now() + PATIENCE;
+        while !runtime.wake.is_pending() {
+            assert!(
+                Instant::now() < patience,
+                "no verdict came: the workers wait on a lane nothing reads \
+                 ({settled} checks hashed before, {} now)",
+                runtime.auth.pool_counts().0
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        let decided = runtime.auth.settle().unwrap();
+        assert!(
+            decided
+                .iter()
+                .any(|one| matches!(one, Settled::Decided(generation, ..) if *generation == next)),
+            "the signal was not the live check's"
+        );
+        assert!(!runtime.auth.has_waiting());
     });
 }
 

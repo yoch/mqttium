@@ -2411,7 +2411,8 @@ pub(super) fn run_inner_with(
         delivery_shards,
     )?;
     if !auth.is_empty() {
-        runtime.auth = crate::auth::gate::AuthState::new(auth, limits.settings.bounds.connect);
+        runtime.auth = crate::auth::gate::AuthState::new(auth, limits.settings.bounds.connect)
+            .with_per_source(limits.settings.auth_per_source);
     }
     // The policy is in force before recovery: the end of recovery computes
     // every route's coverage under it, and no selection precedes it.
@@ -2697,6 +2698,10 @@ pub(super) fn run_inner_with(
                     json!(limits.settings.bounds.tls_handshake.as_millis() as u64),
                 );
             }
+            details.insert(
+                "auth_per_source".into(),
+                json!(limits.settings.auth_per_source),
+            );
             details.insert("single_owner".into(), json!(crate::net::single_owner()));
             details.insert(
                 "outgoing_packet_identifier_bitmap_bits".into(),

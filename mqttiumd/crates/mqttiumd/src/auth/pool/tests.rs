@@ -190,7 +190,7 @@ fn stopped_pool_refuses_and_drops_queue() {
 
 #[test]
 fn per_source_cap() {
-    let mut counts = SourceCounts::default();
+    let mut counts = SourceCounts::new(PER_SOURCE);
     let a = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
     let b = IpAddr::V6(Ipv6Addr::LOCALHOST);
     for _ in 0..PER_SOURCE {

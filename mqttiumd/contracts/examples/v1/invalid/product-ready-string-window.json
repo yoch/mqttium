@@ -6,6 +6,7 @@
   "kind": "ready",
   "details": {
     "address": "127.0.0.1:1883",
+    "auth_per_source": 4,
     "commands_in_flight": 512,
     "connect_ms": 3000,
     "delivery_shards": 0,
