@@ -120,6 +120,7 @@ impl std::str::FromStr for Level {
 
 /// The kinds written at [`Level::Ops`], sorted. Any other kind is counted.
 const OPS_KINDS: &[&str] = &[
+    "accept_stalled",
     "authorization_refused",
     "barrier_hit",
     "barrier_released",

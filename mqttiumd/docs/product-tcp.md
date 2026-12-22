@@ -493,6 +493,36 @@ without a byte (`connection_refused` with `connection_limit`); when one
 ends, a new one is served. `crates/mqttiumd/tests/limits_wire.rs` drives
 both limits.
 
+Each connection takes a file descriptor, and the broker keeps some for
+itself, so that the store, the journal, a reload and the stop still open
+their files with every connection taken: 32, 2 for each I/O thread (2 in all
+in the single-owner mode), and 7 for each listening socket (a listener
+without an address has two, IPv4 and IPv6). The default `max_connections` on
+one address needs 4,096 + 32 + 2 + 7 = 4,137 descriptors. A service commonly
+starts with a soft limit of 1,024 and a hard limit of 524,288: the start
+raises the soft limit to what the run needs, and nothing has to be set. A
+hard limit below it does not refuse the start: the broker serves the
+connections there is room for, refuses the next ones as above, and says so
+on standard error and in the journal (`startup_warning`, with both numbers;
+`max_connections` of the `ready` event is the number served). Raise the hard
+limit of the service then, for example with systemd:
+
+```ini
+[Service]
+LimitNOFILE=8192
+```
+
+If descriptors or memory run out all the same (another program took the
+system's, or the limit was lowered while the broker runs), the connections
+open are served, and a listener that cannot accept tries again ten times a
+second: the next clients wait in its TCP backlog and are served once a
+descriptor is returned. The journal says so when it begins, then every 30
+seconds while it lasts: `accept_stalled`, with the `listener`, the `cause`
+(`EMFILE`, `ENFILE`, `ENOBUFS` or `ENOMEM`), the `failures` since the
+previous record and `recovery: automatic`. Any other failure of a listener
+still ends the run (`accept_failed`).
+`crates/mqttiumd/tests/descriptor_limit_wire.rs` drives these cases.
+
 Timers, ordinary inputs and the effect box are multiplied for every further
 sixteen connections of the limit; the effect box stops at 4,096 and the commands in flight at 512. A full input queue slows its peer through
 TCP and closes nothing; the store worker commits the commands waiting in

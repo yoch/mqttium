@@ -8549,7 +8549,7 @@ fn real_accept_reserves_both_future_close_facts_behind_a_held_lifecycle() {
 
 /// A transport the listener accepted, waiting in the acceptor's lane; the
 /// client end is returned.
-fn laned(lane: &std::sync::mpsc::SyncSender<Result<TcpStream, ()>>) -> TcpStream {
+fn laned(lane: &std::sync::mpsc::SyncSender<start::Accepted>) -> TcpStream {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     client.set_read_timeout(Some(PATIENCE)).unwrap();

@@ -3879,6 +3879,16 @@ pub fn single_owner() -> bool {
     reactor::inline_configured()
 }
 
+/// The polls of the serving mode chosen: one of the single owner, or one
+/// for each reactor thread.
+pub(crate) fn polls() -> usize {
+    if reactor::inline_configured() {
+        1
+    } else {
+        reactor::threads()
+    }
+}
+
 pub(crate) use reactor::{
     inline_drive, inline_has_work, inline_pass_start, inline_poll_now, inline_wait, install_inline,
     pause, read_bytes,
