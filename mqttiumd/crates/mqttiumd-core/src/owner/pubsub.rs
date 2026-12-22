@@ -3071,12 +3071,14 @@ impl Owner {
         if sent + busy + inline_len == sd.all.len() {
             sd.inline_pending.iter().any(|idx| {
                 let earlier = self.pubsub.deliveries.row(idx);
-                earlier.id < delivery.id && earlier.waiting_to_send(generation, self.message_now)
+                earlier.cursor() < delivery.cursor()
+                    && earlier.waiting_to_send(generation, self.message_now)
             })
         } else {
             sd.waiting_candidates(generation).iter().any(|idx| {
                 let earlier = self.pubsub.deliveries.row(idx);
-                earlier.id < delivery.id && earlier.waiting_to_send(generation, self.message_now)
+                earlier.cursor() < delivery.cursor()
+                    && earlier.waiting_to_send(generation, self.message_now)
             })
         }
     }
@@ -3206,14 +3208,14 @@ impl Owner {
                 if sent + busy + inline_len == sd.all.len() {
                     if sd.inline_pending.iter().any(|idx| {
                         let earlier = self.pubsub.deliveries.row(idx);
-                        earlier.id < delivery.id
+                        earlier.cursor() < delivery.cursor()
                             && earlier.waiting_to_send(generation, self.message_now)
                     }) {
                         return Ok(Emission::Held);
                     }
                 } else if sd.waiting_candidates(generation).iter().any(|idx| {
                     let earlier = self.pubsub.deliveries.row(idx);
-                    earlier.id < delivery.id
+                    earlier.cursor() < delivery.cursor()
                         && earlier.waiting_to_send(generation, self.message_now)
                 }) {
                     // This also protects a claim result delivered after takeover:

@@ -350,3 +350,105 @@ fn a_page_that_brings_bytes_back_keeps_the_key() {
     assert!(row.payload.is_some(), "the page brought the bytes back");
     assert_eq!(at(row.order_rev.get(), row.id), held);
 }
+
+/// The deliveries sent among `effects`, in order.
+fn sent(effects: &[(EffectId, Effect)]) -> Vec<DeliveryId> {
+    effects
+        .iter()
+        .filter_map(|(_, effect)| match effect {
+            Effect::EmitPublish { delivery, .. } => Some(*delivery),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Offers the target its work until it has none, each command of it
+/// committed at once and each read finding nothing: the deliveries sent, in
+/// order.
+fn sent_of_all_work(owner: &mut Owner) -> Vec<DeliveryId> {
+    let mut all = Vec::new();
+    for _ in 0..8 {
+        let effects = apply(owner, Input::WorkAvailable { session: TARGET });
+        all.extend(sent(&effects));
+        for (effect, value) in effects {
+            match value {
+                Effect::Persist { command } => {
+                    all.extend(sent(&known(owner, effect, &command)));
+                }
+                Effect::LoadWork { .. } => all.extend(sent(&page(owner, effect, &[], None))),
+                _ => {}
+            }
+        }
+    }
+    all
+}
+
+/// The first sendings follow the commits, whatever the identities, and so
+/// do the sendings again after a restart (MQTT-4.6.0-1).
+#[test]
+fn rows_are_resent_in_commit_order() {
+    let places = [at(5, stored(9)), at(6, stored(3)), at(7, stored(4))];
+    let order = places.map(|place| place.delivery);
+
+    let mut owner = world();
+    owner.mark_session_dirty(TARGET, true);
+    let (read, _) = scan(&mut owner);
+    let _ = page(&mut owner, read, &places.map(item), None);
+    assert_eq!(sent_of_all_work(&mut owner), order, "sent first");
+
+    let claimed: Vec<WorkItem> = (1u16..)
+        .zip(places)
+        .map(|(number, place)| WorkItem {
+            claim: Some(DeliveryClaim {
+                operation: OperationId::new(
+                    StoreIncarnation::new(1),
+                    RunEpoch::new(1),
+                    LogicalOwnerId::new(4),
+                    OperationSeq::new(u64::from(number)),
+                ),
+                packet_id: OutboundPacketId::new(number).unwrap(),
+                started: false,
+                await_pubcomp: false,
+            }),
+            ..item(place)
+        })
+        .collect();
+    let facts: Vec<RecoveredFact> = claimed
+        .iter()
+        .map(|item| RecoveredFact::OutboundDelivery {
+            delivery: item.delivery,
+            target: item.target,
+            target_revision: item.target_revision,
+            qos: item.qos,
+            claim: item.claim,
+            expiry: None,
+            started: false,
+            cause: item.cause,
+            order_rev: item.order_rev,
+        })
+        .collect();
+    let mut owner = world_recovered(8, &facts);
+    let (read, _) = scan(&mut owner);
+    let _ = page(&mut owner, read, &claimed, None);
+    assert_eq!(sent_of_all_work(&mut owner), order, "sent again");
+}
+
+/// A claim made with its admission holds its place from the moment it is
+/// planned: nothing is read until the store has answered, so a row committed
+/// after it goes after it, even one whose identity is lower.
+#[test]
+fn a_claim_without_answer_holds_the_rows_after_it() {
+    let mut owner = claimable(world());
+    let (effect, claim) = publish(&mut owner, 1);
+    assert!(is_claimed(&claim));
+    owner.mark_session_dirty(TARGET, true);
+    let waiting = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+    assert!(waiting.is_empty(), "the claim has no answer: {waiting:?}");
+    let answered = admitted(&mut owner, effect, &claim);
+    let mut order = sent(&answered);
+    let (read, _) = scan(&mut owner);
+    let later = at(7, stored(3));
+    let _ = page(&mut owner, read, &[item(later)], None);
+    order.extend(sent_of_all_work(&mut owner));
+    assert_eq!(order, [delivery_of(&claim), later.delivery]);
+}
