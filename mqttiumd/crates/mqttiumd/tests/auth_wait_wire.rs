@@ -138,25 +138,30 @@ impl Broker {
         nix::sys::signal::kill(pid, signal).unwrap();
     }
 
-    /// The records of `kinds`, in order.
-    fn records(&self, kinds: &[&str]) -> Vec<serde_json::Value> {
+    /// The journal's records, in order.
+    fn journal(&self) -> Vec<serde_json::Value> {
         journal::journal_file_text(self.dir.join("events.jsonl"))
             .lines()
-            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-            .filter(|record| kinds.contains(&record["kind"].as_str().unwrap()))
+            .map(|line| serde_json::from_str(line).unwrap())
             .collect()
     }
 
-    /// The connections opened since the start, in order, once they are
-    /// `count`.
-    fn opened(&self, count: usize) -> Vec<serde_json::Value> {
+    /// The records of `kind`, in order.
+    fn records(&self, kind: &str) -> Vec<serde_json::Value> {
+        let mut records = self.journal();
+        records.retain(|record| record["kind"] == kind);
+        records
+    }
+
+    /// The records of `kind`, in order, once they are `count`.
+    fn all(&self, kind: &str, count: usize) -> Vec<serde_json::Value> {
         let patience = Instant::now() + PATIENCE;
         loop {
-            let opened = self.records(&["connection_opened"]);
-            if opened.len() == count {
-                return opened.iter().map(|r| r["connection"].clone()).collect();
+            let records = self.records(kind);
+            if records.len() == count {
+                return records;
             }
-            assert!(Instant::now() < patience, "{} opened", opened.len());
+            assert!(Instant::now() < patience, "{} {kind}", records.len());
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -165,7 +170,7 @@ impl Broker {
     fn recorded(&self, kind: &str) -> serde_json::Value {
         let patience = Instant::now() + PATIENCE;
         loop {
-            if let Some(record) = self.records(&[kind]).into_iter().next() {
+            if let Some(record) = self.records(kind).into_iter().next() {
                 return record;
             }
             assert!(Instant::now() < patience, "no {kind} record");
@@ -173,28 +178,10 @@ impl Broker {
         }
     }
 
-    /// The rank of each of `connections` among the decided password checks,
-    /// once they all are.
-    fn decided(&self, connections: &[serde_json::Value]) -> Vec<usize> {
-        let patience = Instant::now() + PATIENCE;
-        loop {
-            let decided = self.records(&["credentials_refused", "connect_validated"]);
-            let ranks: Option<Vec<_>> = connections
-                .iter()
-                .map(|connection| decided.iter().position(|r| r["connection"] == *connection))
-                .collect();
-            if let Some(ranks) = ranks {
-                return ranks;
-            }
-            assert!(Instant::now() < patience, "a check has no decision");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
     /// How many CONNECTs were answered busy, by the reason.
     fn busy(&self) -> HashMap<String, usize> {
         let mut stages = HashMap::new();
-        for record in self.records(&["connect_busy"]) {
+        for record in self.records("connect_busy") {
             let stage = record["details"]["stage"].as_str().unwrap().to_owned();
             *stages.entry(stage).or_default() += 1;
         }
@@ -260,7 +247,6 @@ const V5: u8 = 5;
 const V311: u8 = 4;
 const ACCEPTED: Option<u8> = Some(0);
 const BUSY: Option<u8> = Some(0x89);
-const REFUSED: Option<u8> = Some(0x87);
 
 /// The return code of the CONNACK, `None` for a close without one.
 fn code(stream: &mut TcpStream) -> Option<u8> {
@@ -332,8 +318,8 @@ fn a_burst_of_many_addresses_past_the_queue_is_accepted() {
 
 /// One address floods the broker: its CONNECTs past what may wait are
 /// answered busy at once, for that reason, and those that wait are served
-/// once its checks end. A client of another address meanwhile is not
-/// refused, and is served before them.
+/// in their turn. A client of another address meanwhile is not refused, and
+/// is served before them.
 #[test]
 fn a_flood_of_one_address_does_not_hold_another_back() {
     let broker = Broker::start(CONF, &[alice_line(1_000), costly_line()]);
@@ -345,9 +331,12 @@ fn a_flood_of_one_address_does_not_hold_another_back() {
         "{busy:?}"
     );
     let mut honest = broker.connect(V5, address(1), "honest", "alice");
-    let honest_id = broker.opened(held.len() + flood.len() + 1).pop().unwrap();
-    drop(held);
+    let honest_opened = broker
+        .all("connection_opened", held.len() + flood.len() + 1)
+        .pop()
+        .unwrap();
     assert_eq!(code(&mut honest), ACCEPTED);
+    drop(held);
     let codes: Vec<_> = flood.iter_mut().map(code).collect();
     let refused = codes.iter().filter(|code| **code == BUSY).count();
     let served = codes.iter().filter(|code| **code == ACCEPTED).count();
@@ -357,10 +346,10 @@ fn a_flood_of_one_address_does_not_hold_another_back() {
         broker.busy(),
         HashMap::from([("auth_source_wait_full".to_owned(), refused)])
     );
-    let order = broker.records(&["connect_validated"]);
+    let order = broker.records("connect_validated");
     let before = order
         .iter()
-        .position(|record| record["connection"] == honest_id)
+        .position(|record| record["connection"] == honest_opened["connection"])
         .expect("the honest client was served");
     assert!(
         before < served / 2,
@@ -392,10 +381,11 @@ fn a_flood_of_many_addresses_is_bounded() {
     );
 }
 
-/// `mqttiumd_auth_per_source`: with one check an address, the second
-/// CONNECT of an address is checked only once the first is decided, while
-/// another address is served. The `ready` record tells the value; a reload
-/// that changes it names it and leaves it as it was.
+/// `mqttiumd_auth_per_source`: with one check an address, 66 CONNECTs of an
+/// address are one checked, 64 that wait and one answered busy; with more
+/// checks, none would be. Another address is served meanwhile. The `ready`
+/// record tells the value; a reload that changes it names it and leaves it
+/// as it was.
 #[test]
 fn the_checks_of_an_address_are_as_many_as_the_setting_says() {
     let conf = format!("{CONF}mqttiumd_auth_per_source 1\n");
@@ -410,30 +400,33 @@ fn the_checks_of_an_address_are_as_many_as_the_setting_says() {
                 broker.recorded("restart_required")["details"]["directives"],
                 serde_json::json!(["mqttiumd_auth_per_source"])
             );
+            broker.recorded("policy_reload_completed");
         }
-        // A try tells the two apart when the other address was served
-        // while the first check ran: a second check allowed beside it, and
-        // asked for before, would then have been made too.
+        let checked = || broker.records("credentials_refused").len();
+        let busy = || broker.records("connect_busy").len();
+        let (checked_before, busy_before) = (checked(), busy());
+        let mut clients = Vec::new();
         let patience = Instant::now() + PATIENCE;
-        loop {
-            assert!(Instant::now() < patience, "never served beside a check");
-            let mut held = broker.hold(|_| address(0), 1);
-            let mut second = broker.connect(V5, address(0), "second", "alice");
-            let mut other = broker.connect(V5, address(1), "other", "alice");
-            assert_eq!(code(&mut held[0]), REFUSED);
-            assert_eq!([code(&mut second), code(&mut other)], [ACCEPTED; 2]);
-            opened += 3;
-            let [held, second, other] = broker.decided(&broker.opened(opened)[opened - 3..])[..]
-            else {
-                unreachable!("three connections")
-            };
-            assert!(held < second, "reloaded: {reloaded}");
-            if other < held {
-                break;
+        while busy() == busy_before {
+            assert!(Instant::now() < patience, "more than one check at once");
+            // A check that ended made place for one more CONNECT.
+            while clients.len() < 66 + checked() - checked_before {
+                let client = format!("held-{}", clients.len());
+                clients.push(broker.connect(V5, address(0), &client, "costly"));
             }
+            std::thread::sleep(Duration::from_millis(5));
         }
+        let mut other = broker.connect(V5, address(1), "other", "alice");
+        assert_eq!(code(&mut other), ACCEPTED);
+        opened += clients.len() + 1;
+        drop((clients, other));
+        // What they held is given back before the next ones come.
+        broker.all("connection_closed", opened);
     }
-    assert_eq!(broker.busy(), HashMap::new());
+    assert_eq!(
+        broker.busy().keys().collect::<Vec<_>>(),
+        ["auth_source_wait_full"]
+    );
 }
 
 /// A stop while CONNECTs wait is clean, and offers them nothing: they read

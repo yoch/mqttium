@@ -624,9 +624,9 @@ is decided before anything that turn reads is applied.
 
 At most `mqttiumd_auth_per_source` password checks of one source address (4 by
 default) are queued or run at once, and the queue of checks is bounded. A
-CONNECT past either bound waits its turn for a check: first come, first served
-within one address, the addresses one after the other, and a new CONNECT never
-before those that wait. What may wait is bounded too: in all, twice the length
+CONNECT past either bound waits its turn for a check: in the order the broker
+takes them within one address, the addresses one after the other, and a new
+CONNECT never before those that wait. What may wait is bounded too: in all, twice the length
 of the queue of checks, at least 128 and at most 4,096 CONNECTs; of one
 address, four times `mqttiumd_auth_per_source`, at least 64 and at most half of
 that total. A CONNECT past one of these two bounds is answered Server busy at
