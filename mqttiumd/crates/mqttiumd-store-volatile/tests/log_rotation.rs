@@ -124,6 +124,8 @@ fn logical_len(path: &Path) -> u64 {
 struct Script {
     /// Points that fail, each once per entry.
     fail: Vec<StorePoint>,
+    /// Whether they fail for want of room.
+    full: bool,
     /// Points that fail as long as `broken` holds.
     fail_while_broken: Vec<StorePoint>,
     broken: bool,
@@ -234,7 +236,11 @@ fn hook(script: &Arc<Mutex<Script>>) -> StoreHook {
         }
         if let Some(at) = s.fail.iter().position(|p| *p == point) {
             s.fail.remove(at);
-            return Err(std::io::Error::other("injected"));
+            return Err(if s.full {
+                std::io::ErrorKind::StorageFull.into()
+            } else {
+                std::io::Error::other("injected")
+            });
         }
         Ok(())
     })
@@ -3309,12 +3315,13 @@ fn a_policy_purge_page_refused_at_the_cap_is_deferred_then_removes_its_copies_on
 }
 
 /// A page of a policy purge or of an expiry sweep, or a clock checkpoint,
-/// whose frame could not be appended is a deferral when the frame was cut
-/// off the log again: nothing of it is left, and the same request is served
-/// later. When the cut failed too, the frame may still be in the file: that
-/// is no deferral.
+/// whose frame found no room is a deferral when the frame was cut off the
+/// log again: nothing of it is left, and the same request is served once
+/// there is room. When the cut failed too, the frame may still be in the
+/// file, and a medium that fails otherwise may fail for good: neither is a
+/// deferral.
 #[test]
-fn maintenance_whose_frame_was_cut_off_again_is_deferred() {
+fn maintenance_whose_frame_found_no_room_is_deferred() {
     use mqttiumd_lab::store::retained_conformance::expiry::{at, retained_value};
     use mqttiumd_store_api::{PurgeScope, ReadError, SessionClockReading};
     let script = Arc::new(Mutex::new(Script::default()));
@@ -3352,18 +3359,22 @@ fn maintenance_whose_frame_was_cut_off_again_is_deferred() {
                 .map(drop)
         }),
     ];
-    let (mut cut_off, mut left) = (Vec::new(), Vec::new());
+    let (mut no_room, mut left, mut failed) = (Vec::new(), Vec::new(), Vec::new());
     for (what, ask) in asks {
         let before = store.snapshot().unwrap();
-        for (fail, answers) in [
-            (vec![StorePoint::FrameSynced], &mut cut_off),
-            (
-                vec![StorePoint::FrameSynced, StorePoint::FrameCut],
-                &mut left,
-            ),
+        for (full, cut, answers) in [
+            (true, true, &mut no_room),
+            (true, false, &mut left),
+            (false, true, &mut failed),
         ] {
-            let cut = fail.len() == 1;
-            script.lock().unwrap().fail = fail;
+            {
+                let mut script = script.lock().unwrap();
+                script.full = full;
+                script.fail = vec![StorePoint::FrameSynced];
+                if !cut {
+                    script.fail.push(StorePoint::FrameCut);
+                }
+            }
             answers.push((what, ask(&mut store)));
             assert!(script.lock().unwrap().fail.is_empty(), "{what}");
             assert_eq!(store.snapshot().unwrap(), before, "{what}");
@@ -3375,7 +3386,8 @@ fn maintenance_whose_frame_was_cut_off_again_is_deferred() {
     }
     let all = |error| asks.map(|(what, _)| (what, Err(error)));
     assert_eq!(left, all(ReadError::Io));
-    assert_eq!(cut_off, all(ReadError::Unavailable));
+    assert_eq!(no_room, all(ReadError::Unavailable));
+    assert_eq!(failed, all(ReadError::Io));
     let served = store.snapshot().unwrap();
     assert!(served.retained.is_empty() && served.obligations.is_empty());
     drop(store);

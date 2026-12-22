@@ -42,7 +42,7 @@ use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_store_api::Limits;
 use mqttiumd_store_api::{Applied, DurableState, DurableStore, Resolved, Settled, UnknownCause};
 
-use crate::SqliteStore;
+use crate::{Abort, SqliteStore, Txn};
 
 /// What a store answers when the call of its commit failed.
 const COMMIT_FAILED: Applied = Applied::unknown(UnknownCause::Commit);
@@ -1173,4 +1173,98 @@ fn a_clock_checkpoint_refused_or_undecided_is_settled_by_the_next_one() {
         .execute("DELETE FROM session_clock", [])
         .expect("deleted");
     assert_eq!(ask(store, 6, 7), Err(ReadError::InvalidData));
+}
+
+/// Maintenance is sent again only for what can pass by itself: no room, or
+/// a file another connection holds when the transaction begins. A file
+/// that may only be read, a statement the engine cannot run and a page it
+/// cannot read would refuse the same request for ever: the answer is an
+/// error that is no deferral.
+#[test]
+fn maintenance_waits_only_for_what_can_pass_by_itself() {
+    use mqttiumd_lab::store::retained_conformance::expiry::at;
+    use mqttiumd_store_api::ReadError;
+    use rusqlite::ffi;
+    let (path, mut world) = expiring_world("for-good");
+    let queued = world.admission(1, 1, b"queued", &[world.b]);
+    assert!(world.store.apply(&queued).wrote());
+    let value = expiring_retained(&world, 2, 2);
+    assert!(world.store.apply(&value).wrote());
+    let store = &mut world.store;
+    let held = store.snapshot().expect("healthy snapshot");
+    store.begin_policy_purge();
+    let ask = |store: &mut SqliteStore| {
+        [
+            store
+                .checkpoint_session_clock(held.session_clock, clock_reading(1))
+                .err(),
+            store.expire_messages(at(1), None, 4).err(),
+            purge_all(store).err(),
+        ]
+    };
+    let mut answers = Vec::new();
+
+    let holder = rusqlite::Connection::open(&path).expect("a second connection");
+    holder.execute_batch("BEGIN IMMEDIATE").expect("held");
+    answers.push(("held", ask(store)));
+    holder.execute_batch("ROLLBACK").expect("released");
+
+    let query_only = |store: &SqliteStore, on: bool| {
+        store
+            .conn
+            .pragma_update(None, "query_only", on)
+            .expect("the setting");
+    };
+    query_only(store, true);
+    answers.push(("read only", ask(store)));
+    query_only(store, false);
+
+    for (name, change) in [
+        ("clock", "UPDATE ON session_clock"),
+        ("sweep", "DELETE ON retained"),
+        ("purge", "DELETE ON obligations"),
+    ] {
+        store
+            .conn
+            .execute_batch(&format!(
+                "CREATE TRIGGER breaks_{name} BEFORE {change}
+                 BEGIN SELECT no_such_function(); END;"
+            ))
+            .expect("the trigger");
+    }
+    answers.push(("no such function", ask(store)));
+    store
+        .conn
+        .execute_batch(
+            "DROP TRIGGER breaks_clock; DROP TRIGGER breaks_sweep; DROP TRIGGER breaks_purge;",
+        )
+        .expect("dropped");
+
+    for (name, code) in [
+        ("full", ffi::SQLITE_FULL),
+        ("unreadable page", ffi::SQLITE_IOERR_READ),
+    ] {
+        let met = store.transact(|_, _| {
+            Err::<(), Abort<()>>(rusqlite::Error::SqliteFailure(ffi::Error::new(code), None).into())
+        });
+        let Txn::ReadFailed(error) = met else {
+            panic!("the statement failed");
+        };
+        let answer = store.page_refused(UnknownCause::Read(error));
+        answers.push((name, [Some(answer); 3]));
+    }
+
+    assert_eq!(store.snapshot().expect("healthy snapshot"), held);
+    let (waits, ends) = (Some(ReadError::Unavailable), Some(ReadError::Io));
+    assert_eq!(
+        answers,
+        [
+            ("held", [waits; 3]),
+            ("read only", [ends; 3]),
+            ("no such function", [ends; 3]),
+            ("full", [waits; 3]),
+            ("unreadable page", [ends; 3]),
+        ]
+    );
+    assert_eq!(ask(store), [None; 3]);
 }
