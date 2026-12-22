@@ -34,6 +34,11 @@ fn volatile_passes_full_store_conformance_suite() {
 }
 
 #[test]
+fn a_new_first_page_ends_the_read_before_it() {
+    conformance::a_new_first_page_ends_the_read_before_it(&VolatileStore::create);
+}
+
+#[test]
 fn volatile_passes_full_retained_conformance_suite() {
     retained_conformance::all(&VolatileStore::create);
 }

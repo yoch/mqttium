@@ -66,6 +66,9 @@ pub struct MemoryStore {
     /// Meanwhile a claim of a copy its target may no longer read under
     /// `access` is refused as fenced (`stage_claim`).
     purging: bool,
+    /// The number of the current recovery read, 0 before the first
+    /// (`RecoveryCursor`); never part of durable state.
+    recovery_read: core::cell::Cell<u64>,
 }
 
 /// The access policy of the retained replay: allow-all until one is set.
@@ -183,6 +186,7 @@ impl MemoryStore {
             durability: Durability::Available,
             access: ReplayAccess::default(),
             purging: false,
+            recovery_read: core::cell::Cell::new(0),
         }
     }
 
@@ -195,6 +199,7 @@ impl MemoryStore {
             durability: Durability::Available,
             access: ReplayAccess::default(),
             purging: false,
+            recovery_read: core::cell::Cell::new(0),
         }
     }
 
@@ -2759,12 +2764,18 @@ impl DurableStore for MemoryStore {
             .map_err(refused)?;
         check_inventory_bound(&self.committed).map_err(refused)?;
         let revision = self.committed.revision;
-        let start = match cursor {
-            Some(cursor) if cursor.revision() != revision => {
+        let current = self.recovery_read.get();
+        let (read, start) = match cursor {
+            Some(cursor) if cursor.revision() != revision || cursor.read() != current => {
                 return Err(RecoveryRefused::FrontierMoved);
             }
-            Some(cursor) => cursor.position(),
-            None => 0,
+            Some(cursor) => (current, cursor.position()),
+            None => (
+                current
+                    .checked_add(1)
+                    .ok_or_else(|| refused(ReadError::LimitExceeded))?,
+                0,
+            ),
         };
         if start > MAX_RECOVERY_INVENTORY_ROWS {
             return Err(refused(ReadError::LimitExceeded));
@@ -2781,6 +2792,7 @@ impl DurableStore for MemoryStore {
         let mut position = start;
         while !facts.is_full() {
             let Some(raw) = inventory.next() else {
+                self.recovery_read.set(read);
                 return Ok(RecoveryPage { facts, next: None });
             };
             let fact = raw.build(&self.committed, &mut meter).map_err(refused)?;
@@ -2794,7 +2806,8 @@ impl DurableStore for MemoryStore {
         let next = inventory
             .next()
             .is_some()
-            .then_some(RecoveryCursor::new(revision, position));
+            .then_some(RecoveryCursor::new(read, revision, position));
+        self.recovery_read.set(read);
         Ok(RecoveryPage { facts, next })
     }
 
@@ -3249,5 +3262,28 @@ impl MemoryStore {
             retained,
             more,
         })
+    }
+}
+
+#[cfg(test)]
+mod recovery_read_tests {
+    use super::*;
+
+    /// The last read number is used, and none after it: a first page is
+    /// then refused, and the current read goes on.
+    #[test]
+    fn an_exhausted_read_number_refuses_a_new_read() {
+        let store = MemoryStore::create(
+            StoreIncarnation::new(7),
+            crate::store::conformance::fixture_limits(),
+        );
+        store.recovery_read.set(u64::MAX - 1);
+        let last = store.recover(None, 1).expect("the last read");
+        assert_eq!(last.next.map(RecoveryCursor::read), Some(u64::MAX));
+        assert_eq!(
+            store.recover(None, 1),
+            Err(RecoveryRefused::Read(ReadError::LimitExceeded))
+        );
+        store.recover(last.next, 1).expect("the read goes on");
     }
 }

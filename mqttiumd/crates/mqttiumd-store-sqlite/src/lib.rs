@@ -847,12 +847,13 @@ impl ScanToken {
 /// from that key; a page from any other place counts its rows from the
 /// start of the section.
 ///
-/// `issued` is the state the last page was read in, the one its cursor
-/// counts positions of: a page from a cursor is read only in that state,
-/// and a page from a cursor with no scan to tell it is refused.
+/// `issued` is the number of the current read and the state its last page
+/// was read in, the one its cursor counts positions of: a page from a cursor
+/// is read only for that read and in that state (`RecoveryCursor`), and a
+/// page from a cursor with no scan to tell them is refused.
 #[derive(Debug, Default)]
 struct RecoveryScan {
-    issued: Option<ScanToken>,
+    issued: Option<(u64, ScanToken)>,
     validated: Option<ScanToken>,
     totals: [Option<usize>; SECTIONS],
     resume: [Option<(usize, Vec<rusqlite::types::Value>)>; SECTIONS],
@@ -4210,12 +4211,18 @@ impl SqliteStore {
         recovery_scan_tests::seam("pinned");
         let token = ScanToken::read(&read).map_err(|fault| refused(fault.read_error()))?;
         let revision = meta.revision;
-        let start = match cursor {
+        let (number, start) = match cursor {
             Some(cursor) if cursor.revision() != revision => {
                 return Err(RecoveryRefused::FrontierMoved);
             }
-            Some(cursor) => cursor.position(),
-            None => 0,
+            Some(cursor) => (cursor.read(), cursor.position()),
+            None => (
+                scan.issued
+                    .map_or(0, |(number, _)| number)
+                    .checked_add(1)
+                    .ok_or_else(|| refused(ReadError::LimitExceeded))?,
+                0,
+            ),
         };
         if start > MAX_RECOVERY_INVENTORY_ROWS {
             return Err(refused(ReadError::LimitExceeded));
@@ -4234,8 +4241,9 @@ impl SqliteStore {
             scan.validated = Some(token);
         }
         // Positions of another state, even with the revision unchanged
-        // (another connection's commit), would skip or repeat facts.
-        if cursor.is_some() && scan.issued != Some(token) {
+        // (another connection's commit), would skip or repeat facts; so
+        // would those of a read another one has replaced since.
+        if cursor.is_some() && scan.issued != Some((number, token)) {
             return Err(RecoveryRefused::FrontierMoved);
         }
         let (inventory, more) = Self::inventory(&read, &meta, start, limit, budget, scan)
@@ -4249,10 +4257,10 @@ impl SqliteStore {
         let position = start
             .checked_add(count)
             .ok_or_else(|| refused(ReadError::LimitExceeded))?;
-        let next = more.then(|| RecoveryCursor::new(revision, position));
+        let next = more.then(|| RecoveryCursor::new(number, revision, position));
         read.commit()
             .map_err(|error| refused(reader::sql_error(&error)))?;
-        scan.issued = Some(token);
+        scan.issued = Some((number, token));
         Ok(RecoveryPage { facts, next })
     }
 
@@ -6503,9 +6511,8 @@ mod recovery_scan_tests {
     /// another connection's commit and a first page of a new traversal: it
     /// counts positions in the state before the commit, and is refused.
     /// With the new traversal's first page of another length, or of the
-    /// same, whose cursor is then equal to the old one.
+    /// same, whose cursor then differs from the old one by its read only.
     #[test]
-    #[ignore = "a cursor names a revision and a position only: an equal cursor of another traversal cannot be told from it"]
     fn an_old_cursor_after_a_new_first_page_is_refused() {
         for same_length in [false, true] {
             let (_scratch, path) = fixture("old-cursor");
@@ -6525,7 +6532,10 @@ mod recovery_scan_tests {
             );
             let length = if same_length { a + 2 } else { 1 };
             let again = store.recover(None, length).expect("a new first page");
-            assert_eq!(again.next == first.next, same_length);
+            let (old, new) = (first.next.expect("a cursor"), again.next.expect("a cursor"));
+            assert_eq!(old.revision(), new.revision());
+            assert_eq!(old.position() == new.position(), same_length);
+            assert_ne!(old, new);
             let old = store.recover(first.next, 997);
             assert_eq!(
                 old.as_ref().map(|page| route_topics(page.facts.as_slice())),
@@ -6533,6 +6543,31 @@ mod recovery_scan_tests {
                 "same length: {same_length}"
             );
         }
+    }
+
+    /// The last read number is used, and none after it: a first page is
+    /// then refused, and the current read goes on.
+    #[test]
+    fn an_exhausted_read_number_refuses_a_new_read() {
+        let (_scratch, path) = fixture("read-number");
+        let store = SqliteStore::open(&path).expect("store");
+        store.recover(None, 1).expect("a page");
+        if let Some((number, _)) = &mut store
+            .recovery_scan
+            .borrow_mut()
+            .as_mut()
+            .expect("kept")
+            .issued
+        {
+            *number = u64::MAX - 1;
+        }
+        let last = store.recover(None, 1).expect("the last read");
+        assert_eq!(last.next.map(RecoveryCursor::read), Some(u64::MAX));
+        assert_eq!(
+            store.recover(None, 1),
+            Err(RecoveryRefused::Read(ReadError::LimitExceeded))
+        );
+        store.recover(last.next, 1).expect("the read goes on");
     }
 
     /// Four routes A, B, C, D of one session, after the fixture's.
@@ -6676,8 +6711,8 @@ mod recovery_scan_tests {
 
     type Paged = (Vec<RecoveredFact>, Vec<Option<RecoveryCursor>>);
 
-    /// A scan that knows nothing of the state but the one the store's last
-    /// page was read in: its pages check it again, count its sections
+    /// A scan that knows nothing but the store's current read and the state
+    /// its last page was read in: its pages check it again, count its sections
     /// again and find their rows by offset.
     fn bound(store: &SqliteStore) -> RecoveryScan {
         RecoveryScan {
@@ -6756,17 +6791,20 @@ mod recovery_scan_tests {
             0,
             3003,
         ] {
-            let cursor = (position > 0).then(|| RecoveryCursor::new(revision, position));
+            let mut known = bound(&store);
+            let (read, _) = known.issued.expect("a page was read");
+            let cursor = (position > 0).then(|| RecoveryCursor::new(read, revision, position));
             let page = store.recover(cursor, 64).expect("a page");
             let fresh = store
-                .recover_with_scan(cursor, 64, ReadBudget::PAGE, &mut bound(&store))
+                .recover_with_scan(cursor, 64, ReadBudget::PAGE, &mut known)
                 .expect("a page");
             assert_eq!(page, fresh, "at {position}");
             let end = (position + 64).min(reference.len());
             assert_eq!(page.facts.as_slice(), &reference[position..end]);
         }
         // Past the end, as before; refused again from the same cursor.
-        let past = Some(RecoveryCursor::new(revision, reference.len() + 1));
+        let (read, _) = bound(&store).issued.expect("a page was read");
+        let past = Some(RecoveryCursor::new(read, revision, reference.len() + 1));
         let refused = store.recover(past, 64);
         assert!(refused.is_err());
         assert_eq!(
