@@ -56,7 +56,7 @@ fn a_verdict_signalled_in_the_pass_that_queued_it_is_read_by_the_next_pass() {
 
 /// A password-file line for `user` at `iterations`, with a digest no
 /// password matches: a check of it costs `iterations` and refuses.
-fn costly_line(user: &str, iterations: u32) -> String {
+pub(super) fn costly_line(user: &str, iterations: u32) -> String {
     format!(
         "{user}:$7${iterations}$AAAAAAAAAAAAAAAA${}AA==",
         "A".repeat(84)

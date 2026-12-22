@@ -2,7 +2,7 @@
 //! it is, what ends the wait, and what a CONNECT that waits holds. The
 //! workers take checks only when a case lets them (a test hook), so every
 //! step is the case's own.
-use super::check_pool_schedules::{dave_costing, reinstall};
+use super::check_pool_schedules::{costly_line, dave_costing, reinstall};
 use super::check_pool_shutdown::cheap_line;
 use super::reconcile_schedules::{alice, configure, journal_of, turns_until, write_config_of};
 use super::*;
@@ -373,28 +373,35 @@ fn a_connect_without_the_time_for_its_check_is_answered_busy_before_its_deadline
     with_runtime(128, |runtime, directory| {
         held(runtime, directory);
         per_source(runtime, 1);
-        let costly = dave_costing(runtime, Duration::from_secs(60));
-        let lines = [&cheap_line("alice", "alice-pw"), &costly];
-        reinstall(runtime, directory, &lines.map(String::as_str));
-        runtime.auth.allow_checks(None);
-        // By the clock of the workers it has a quarter of the time its check
-        // takes on this machine.
-        let sixtieth = (0..5)
+        // dave's check takes about a second on this machine, or as long as the
+        // file may ask for; its CONNECT has a quarter of that.
+        const SAMPLE: u32 = 2_000;
+        let sample = (0..5)
             .map(|_| {
                 let begun = Instant::now();
-                std::hint::black_box(pbkdf2_sha512(b"pw", b"salt", MAX_ITERATIONS / 60));
+                std::hint::black_box(pbkdf2_sha512(b"pw", b"salt", SAMPLE));
                 begun.elapsed()
             })
             .min()
             .unwrap();
-        let spent = CONNECT_DEADLINE.saturating_sub(sixtieth * 15);
-        let clock = crate::mono::Frozen::at(Instant::now() - spent);
+        let samples = u32::try_from(Duration::from_secs(1).as_nanos() / sample.as_nanos())
+            .unwrap()
+            .min(MAX_ITERATIONS / SAMPLE);
+        let costly = costly_line("dave", samples * SAMPLE);
+        let lines = [&cheap_line("alice", "alice-pw"), &costly];
+        reinstall(runtime, directory, &lines.map(String::as_str));
+        runtime.auth.allow_checks(None);
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let budget = std::mem::replace(
+            &mut runtime.limits.settings.bounds.connect,
+            sample * samples / 4,
+        );
         let (late, mut late_client) = accepted_peer(runtime);
         runtime.peers.get_mut(&late).unwrap().source = Some(A);
         let mut connect = alice(b"late", codec::Version::V5);
         connect.credentials.user_name = Some("dave".into());
         runtime.wait_for_credentials(late, connect).unwrap();
-        clock.advance(spent);
+        runtime.limits.settings.bounds.connect = budget;
         let (next, mut next_client) = taken_on_budget(runtime, A, "next", codec::Version::V5);
         assert!(!runtime.auth.in_pool(next));
         turns_until(
