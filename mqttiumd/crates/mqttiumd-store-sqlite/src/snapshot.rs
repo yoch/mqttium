@@ -334,6 +334,8 @@ fn write_snapshot_file(
                 row.client_id.as_slice(),
                 row.owner.as_deref(),
             ])?;
+            let owner = row.owner.as_ref().map_or(0, |name| name.len());
+            parts.written(&tx, row.client_id.len() + owner)?;
         }
     }
 
@@ -361,6 +363,9 @@ fn write_snapshot_file(
                     .as_ref()
                     .map(mqttiumd_contract::packet::SharedBytes::as_slice),
             ])?;
+            let owner = intent.owner.as_ref().map_or(0, |name| name.len());
+            let will = intent.spec.topic.len() + intent.spec.payload.len();
+            parts.written(&tx, intent.client_id.len() + owner + will)?;
         }
     }
 
@@ -378,6 +383,7 @@ fn write_snapshot_file(
                     qos_code(target.qos),
                     i64::from(target.options.bits()),
                 ])?;
+                parts.written(&tx, topic.len())?;
             }
         }
     }
@@ -564,8 +570,11 @@ mod tests {
     }
     use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
     use mqttiumd_contract::ids::{
-        LogicalOwnerId, PayloadId, PayloadSeq, RunEpoch, StoreIncarnation,
+        LogicalOwnerId, OperationId, OperationSeq, PayloadId, PayloadSeq, RunEpoch, SessionId,
+        StoreIncarnation,
     };
+    use mqttiumd_contract::packet::{Qos, SharedBytes};
+    use mqttiumd_contract::will::{MAX_WILL_PAYLOAD_BYTES, WillIntent, WillSpec};
     use mqttiumd_store_api::progress::Progress;
     use mqttiumd_store_api::{Limits, PayloadRecord};
     use std::cell::RefCell;
@@ -601,8 +610,9 @@ mod tests {
         let incarnation = StoreIncarnation::new(3);
         let store = SqliteStore::create(&db, incarnation, test_limits()).unwrap();
         let (mut state, _settings, lease) = store.into_state_and_lease().unwrap();
+        let owner = LogicalOwnerId::new(0);
+        let mut wills = state.clone();
         for sequence in 1..=40 {
-            let owner = LogicalOwnerId::new(0);
             let sequence = PayloadSeq::new(sequence);
             let row = PayloadRecord {
                 bytes: vec![FILL; PAYLOAD],
@@ -622,6 +632,31 @@ mod tests {
             assert!(*held >= part * 16 * PAYLOAD, "part {part}: {held} bytes");
         }
         assert!(opening.steps() >= 2);
+
+        // The Wills count as the payloads do: 520 of them, 16.25 MiB.
+        let bytes = |bytes: &[u8]| SharedBytes::copy_from(bytes, bytes.len()).unwrap();
+        for sequence in 1..=520 {
+            let sequence = OperationSeq::new(sequence);
+            let id = OperationId::new(incarnation, RunEpoch::new(1), owner, sequence);
+            let intent = WillIntent {
+                id,
+                session: SessionId::new(1),
+                client_id: bytes(b"client"),
+                owner: None,
+                spec: WillSpec {
+                    retain: false,
+                    qos: Qos::AtLeastOnce,
+                    topic: bytes(b"will"),
+                    payload: bytes(&[FILL; MAX_WILL_PAYLOAD_BYTES]),
+                },
+                state: WillState::Armed,
+            };
+            wills.wills.insert(id, intent);
+        }
+        opening.watch(|| drop(prepare_state_image(&db, &wills, None, &lease).unwrap()));
+        let parts = PARTS.take();
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0] >= 16 * PAYLOAD, "the Wills: {} bytes", parts[0]);
         drop(lease);
         let _ = std::fs::remove_dir_all(&dir);
     }
