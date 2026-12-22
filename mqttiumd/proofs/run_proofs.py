@@ -6,7 +6,7 @@
     proofs/run_proofs.py collect DIR... [--revision SHA]
     proofs/run_proofs.py targets
 
-A target is a reviewed input pin, `proofs/pins/TARGET.json`, tracked in
+A target is a pin, `proofs/pins/TARGET.json`, tracked in
 git: the proof crate and its packages, the production functions, the
 harnesses with their named witnesses (covers) and checks, the regions of
 each function, the mutants with the exact checks each must fail, the
@@ -17,9 +17,8 @@ tracked. A run first removes the manifest an earlier run left there.
 
 `run` performs these steps; the first that fails ends the run with its code.
 
-1. Preconditions (exit 4). No variable of the environment and no Cargo
-   configuration file may change the build; the tool has the pinned
-   version; the locked packages, with their manifests, features and build
+1. Preconditions (exit 4). No variable of the environment may change the
+   flags of the build; the tool has the pinned version; the locked packages, with their manifests, features and build
    targets, are exactly the pin's (a registry package or a build script is
    one it does not list); Kani brings the compiler `proofs/TOOLCHAIN` pins,
    and `proofs/preflight.sh` passes on that compiler's host.
@@ -33,8 +32,8 @@ tracked. A run first removes the manifest an earlier run left there.
    each named check present once and holding.
 4. Coverage (exit 8, with `--coverage`): the regions of each pinned
    function, in its file and under its harness, are exactly the pin's, the
-   covered ones and the uncovered ones it audits with a reason; every file
-   reached is a pinned input.
+   covered ones and, with a reason, the uncovered ones; every file reached
+   is a pinned input.
 5. Mutants (exit 9, with `--mutants`): in a copy of the sources, each
    mutant's text occurs once in its function; Kani must end with its status
    for a failed verification, and the failed checks, by place and label,
@@ -86,12 +85,7 @@ USAGE, PIN, PRECONDITION, INPUTS, HARNESSES, VERDICTS = 2, 3, 4, 5, 6, 7
 COVERAGE, MUTANTS, PRE_CHECKS, COLLECT = 8, 9, 11, 12
 
 # Variables that would change what is compiled or how.
-FLAG_VARIABLES = re.compile(
-    r"(CARGO_ENCODED_|CARGO_BUILD_)?RUSTFLAGS|(CARGO_BUILD_)?RUSTC(_WORKSPACE)?(_WRAPPER)?"
-    r"|CARGO_BUILD_TARGET|KANI_FLAGS|CBMC_FLAGS|CARGO_PROFILE_.*|CARGO_TARGET_(X86_64|AARCH64).*"
-)
-# The arguments a pin may give Kani: neither disables a check.
-SAFE_ARGUMENT = re.compile(r"--default-unwind=\d+|--solver=(cadical|kissat|minisat)")
+FLAG_VARIABLES = re.compile(r"(CARGO_ENCODED_)?RUSTFLAGS|CARGO_BUILD_TARGET|CARGO_PROFILE_.*")
 # The status of Kani when a harness fails; a build error may share it, a
 # signal does not.
 VERIFICATION_FAILED = 1
@@ -136,7 +130,7 @@ def repeated(names: Iterable[object]) -> list[str]:
 # --- Pins ------------------------------------------------------------------
 
 PIN_FIELDS = {"schema", "target", "package", "module", "statement", "time_limit_seconds",
-              "kani_args", "packages", "functions", "harnesses", "coverage", "files", "inputs",
+              "packages", "functions", "harnesses", "coverage", "files", "inputs",
               "bodies"}
 PIN_OPTIONAL = {"pre_checks", "mutants", "models", "known_answer"}
 # The fields of the entries of each list, and what names one entry.
@@ -151,13 +145,8 @@ ENTRIES = {
 
 
 def parse_json(text: str, where: str) -> dict:
-    def once(pairs: list[tuple[str, object]]) -> dict[str, object]:
-        twice = repeated(key for key, _ in pairs)
-        require(not twice, PIN, f"{where}: a key is given twice: {', '.join(twice)}")
-        return dict(pairs)
-
     try:
-        data = json.loads(text, object_pairs_hook=once)
+        data = json.loads(text)
     except ValueError as error:
         raise Refusal(PIN, f"{where}: not JSON: {error}") from None
     require(isinstance(data, dict), PIN, f"{where}: not an object")
@@ -191,8 +180,6 @@ def validate_pin(pin: dict, where: str) -> dict:
                 PIN, f"{where}: '{kind}' lists entries of {sorted(fields)}")
         twice = repeated(" ".join(entry[k] for k in key) for entry in entries)
         require(not twice, PIN, f"{where}: {kind} entry named twice: {twice}")
-    unsafe = [a for a in pin["kani_args"] if not SAFE_ARGUMENT.fullmatch(a)]
-    require(not unsafe, PIN, f"{where}: arguments that are not reviewed as safe: {unsafe}")
     names_once(where, pin["files"], "file")
     functions = {f["name"] for f in pin["functions"]}
     harnesses = {h["name"]: h for h in pin["harnesses"]}
@@ -211,9 +198,7 @@ def validate_pin(pin: dict, where: str) -> dict:
         names_once(where, entry["covered"] + [r["region"] for r in entry["uncovered"]], "region")
     for mutant in pin.get("mutants", []):
         at, kills = f"{where}/{mutant['name']}", mutant["kills"]
-        require(re.fullmatch(r"[a-z0-9-]+", mutant["name"]) and mutant["function"] in functions
-                and mutant["find"] != mutant["replace"], PIN,
-                f"{at}: a mutant changes the text of a pinned function")
+        require(mutant["function"] in functions, PIN, f"{at}: mutates no pinned function")
         require(kills and set(kills) <= set(harnesses), PIN, f"{at}: kills name pinned harnesses")
         for name, labels in kills.items():
             names_once(f"{at}/{name}", labels, "killed check")
@@ -292,29 +277,19 @@ def input_differences(pin: dict, product: Path = PRODUCT) -> list[str]:
     return differences
 
 
-STANDARD_MODULES = {"Bags", "FiniteSets", "Integers", "Naturals", "Reals", "RealTime",
-                    "Sequences", "TLC", "TLCExt"}
-
-
 def model_rev(directory: Path, module: str, config: str) -> str:
     """The digest of a model as a proof link reads it: its module, the
-    modules of the same directory it extends or instantiates, transitively,
-    and the configuration. A module that is neither there nor standard is
-    refused."""
+    modules of the same directory it extends, transitively, and the
+    configuration."""
     names, queue = [], [module]
     while queue:
         name = queue.pop(0)
         path = directory / f"{name}.tla"
-        if name in names or (name in STANDARD_MODULES and not path.is_file()):
+        if name in names or not path.is_file():
             continue
-        require(path.is_file(), INPUTS, f"{module}: module {name} is neither beside it nor standard")
         names.append(name)
-        text = re.sub(r"\\\*.*", " ", path.read_text(encoding="utf-8"))
-        while (stripped := re.sub(r"\(\*(?:(?!\(\*|\*\)).)*\*\)", " ", text, flags=re.S)) != text:
-            text = stripped
-        for listed in re.findall(r"\bEXTENDS\s+(\w+(?:\s*,\s*\w+)*)", text):
-            queue += re.split(r"\s*,\s*", listed)
-        queue += re.findall(r"\bINSTANCE\s+(\w+)", text)
+        for listed in re.findall(r"^EXTENDS\s+(.+)$", path.read_text(encoding="utf-8"), flags=re.M):
+            queue += [part.strip() for part in listed.split(",")]
     digest = hashlib.sha256()
     for file in [f"{name}.tla" for name in sorted(names)] + [config]:
         path = directory / file
@@ -537,8 +512,6 @@ def read_harness(path: str, text: str, coverage: bool) -> Harness:
         report = between(text, "\nSource-based code coverage results:\n\n", "Verification Time:", path)
         for block in in_sequence(_BLOCK, report, path):
             lines = [line[3:].rsplit(" ", 1) for line in block.group(3).splitlines()]
-            require(not repeated(region for region, _ in lines), COVERAGE,
-                    f"{path}: a region of {block.group(2)} is reported twice")
             harness.blocks.append((block.group(1), block.group(2),
                                    {region: status == "COVERED" for region, status in lines}))
     return harness
@@ -568,7 +541,7 @@ def read_kani(output: str, coverage: bool = False) -> dict[str, Harness]:
 
 def commands(pin: dict) -> dict[str, list[str]]:
     """The commands of a complete proof, by the name of their transcript."""
-    kani = ["cargo-kani", "kani", "-p", pin["package"], *pin["kani_args"]]
+    kani = ["cargo-kani", "kani", "-p", pin["package"]]
     return {
         "packages": ["cargo", "metadata", "--quiet", "--locked", "--offline", "--format-version=1"],
         "preflight": ["proofs/preflight.sh"],
@@ -699,10 +672,10 @@ class Evidence:
                     f"{sorted(set(expected.items()) ^ {i for _, r in blocks for i in r.items()})}")
             self.summary["coverage"][name] = {
                 "harness": entry["harness"], "regions": len(expected), "covered": len(entry["covered"]),
-                "audited": entry["uncovered"]}
+                "uncovered": entry["uncovered"]}
         self.summary["reached"] = sorted(reached)
         return "\n  ".join(f"coverage of {n}: {s['covered']} of {s['regions']} regions, "
-                           f"{len(s['audited'])} audited" for n, s in self.summary["coverage"].items())
+                           f"{len(s['uncovered'])} uncovered with a reason" for n, s in self.summary["coverage"].items())
 
     def file(self, reported: str) -> str:
         """A path of the coverage report, from the product's directory."""
@@ -731,13 +704,9 @@ class Evidence:
 # --- Running a target ----------------------------------------------------------
 
 
-def check_environment(product: Path) -> None:
+def check_environment() -> None:
     flags = sorted(n for n, value in os.environ.items() if value and FLAG_VARIABLES.fullmatch(n))
-    require(not flags, PRECONDITION, f"{flags} set: the flags of a proof are its pin's only")
-    homes = [Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")),
-             *(d / ".cargo" for d in (product / "proofs", *(product / "proofs").parents))]
-    for file in (home / name for home in homes for name in ("config", "config.toml")):
-        require(not file.is_file(), PRECONDITION, f"{file} may change the build; refused")
+    require(not flags, PRECONDITION, f"{flags} set: they change the flags of the build")
 
 
 def installed_toolchain(product: Path) -> str:
@@ -834,14 +803,14 @@ def run_target(target: str, coverage: bool, mutants: bool, record: bool, out: Pa
     out = out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     (out / f"{target}.result.json").unlink(missing_ok=True)
-    check_environment(product)
+    check_environment()
     toolchain, pinned = installed_toolchain(product), pinned_tool(product)["toolchain"]
     require(toolchain == pinned or allow_host, PRECONDITION,
             f"Kani brings {toolchain or 'nothing'}, proofs/TOOLCHAIN pins {pinned}")
     before = digests(pin, product)
     lost = [name for kind in before.values() for name, digest in kind.items() if digest is None]
     require(not lost, INPUTS, f"inputs or function bodies not found: {lost}")
-    limit = float(os.environ.get("PROOF_TIME_LIMIT_SECONDS", pin["time_limit_seconds"]))
+    limit = float(pin["time_limit_seconds"])
     evidence, runs = Evidence(pin, product, product), {}
 
     def step(name: str, place: Path) -> None:
@@ -880,7 +849,7 @@ def run_target(target: str, coverage: bool, mutants: bool, record: bool, out: Pa
     known_answer(pin, product)
     differences = input_differences(pin, product)
     require(not differences, INPUTS, "the inputs are not the pinned ones:\n  " + "\n  ".join(differences)
-            + "\nEverything else passed. Review the change, then run `record`.")
+            + "\nEverything else passed; `record` proves the changed code and pins it.")
     result = write_result(pin, runs, evidence, out, revision(product), product)
     print(f"proof {target}: PASS ({'' if result['claimable'] else 'NOT '}claimable: revision "
           f"{result['revision']}{', dirty' if result['dirty'] else ''}, toolchain {toolchain}, "

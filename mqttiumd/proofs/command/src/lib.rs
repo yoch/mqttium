@@ -35,7 +35,7 @@
 //! observed only as the verdict `Fault`. The transcription of the actions
 //! into Rust is written by hand and is not itself proved.
 //!
-//! Each assertion and cover carries a name that the reviewed pin of the
+//! Each assertion and cover carries a name that the pin of the
 //! target (`proofs/pins/command.json`) lists; the shared runner
 //! (`proofs/run_proofs.py`) requires exactly those names.
 

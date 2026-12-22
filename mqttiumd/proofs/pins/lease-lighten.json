@@ -35,7 +35,6 @@
   },
   "statement": "Bounded model checking (Kani, CBMC) of mqttiumd_core::leases::LeaseTable::lighten on a two-entry table built through the public API, one restored lease and one other held lease, costs over both u64 dimensions, a symbolic generation and four presented keys, unwinding bound 2: the exact total charge, the other lease's identity, the new generation and the refusals. No stub. It establishes nothing about a table of arbitrary size or about asynchronous recovery.",
   "time_limit_seconds": 900,
-  "kani_args": [],
   "functions": [
     {
       "name": "mqttiumd_core::leases::LeaseTable::lighten",
@@ -122,7 +121,7 @@
     }
   ],
   "inputs": {
-    "proofs/run_proofs.py": "8fd2dd933e659142dc896c0385835f276884348a7a366cfc0987f194780bdd29",
+    "proofs/run_proofs.py": "2931d66484002e9cc90c1cd06c6e57e6ab45f51fa7fcf62c8d060b8270107c08",
     "proofs/Cargo.toml": "460c83d59be523447d9d9e77af67ac884ca489422c128f72b8e72db3ea179a8a",
     "proofs/Cargo.lock": "3efe835248978e8407e0c9d1619015d1c22582815418b5fcd5fc3feca029cb0c",
     "proofs/TOOLCHAIN": "62bdf65f5a68eb8afc606509fca6e1f926bec8dc9e265a3881adcffba1734453",
@@ -139,7 +138,7 @@
     "crates/mqttiumd-core/src/lib.rs": "513028b3c34ccf265dd81f2ed552c4a8aa484ad21cd0798d8f97aa0c2589a968",
     "crates/mqttiumd-contract/Cargo.toml": "cb58895c9656d838ab476435953570c083bda7e80864e6e8f624691248ea3f91",
     "crates/mqttiumd-contract/src/lib.rs": "4220e331923b2797c12bdd29b06a372048ffb23f3817b388a8960acb6db7b431",
-    "proofs/lease-lighten/run.py": "a64272bd2226ffdf2aacf430cfd2b97f43e32d065a0f7c2b5c3e4ba759beb594",
+    "proofs/lease-lighten/run.py": "d892c492da2df9b972ddd732f1c1acbd3b41f81137e421d1201ed5263d89bef9",
     "crates/mqttiumd-core/src/credits.rs": "51d60af62dbb7e9f197008e0f86449a81b78ec204f2e92f7487fddadee5e1c40",
     "crates/mqttiumd-contract/src/capacity.rs": "7137872566aeb6892d00a8134b1ba1908c16c89dd75cf1c2790fa4ec2f9e235b",
     "crates/mqttiumd-contract/src/ids.rs": "c7ab95d573bee210f8f2668c4f13770e68ed93a95e9c704b33e63838a317679e",

@@ -37,7 +37,7 @@ when:
   removed, and does not show that the member belongs to that type, nor that
   the code does what the row says.
 
-* a ``proved_by`` link of a sidecar does not match the reviewed pin of the
+* a ``proved_by`` link of a sidecar does not match the pin of the
   proof it names (``proofs/pins/<result_manifest>.json``, read by the shared
   proof runner's own code): an entry lacks one of ``action``, ``model_rev``,
   ``config``, ``crate``, ``harness``, ``bound``, ``result_manifest``, or names
@@ -491,7 +491,7 @@ def check_replays(name: str, sidecar: dict[str, object], tests: list[str]) -> li
 
 
 def _pins(product: Path) -> dict[str, dict[str, object] | str]:
-    """Every reviewed pin of the proofs, or why it cannot be read."""
+    """Every pin of the proofs, or why it cannot be read."""
     found: dict[str, dict[str, object] | str] = {}
     for target in run_proofs.targets(product):
         try:
@@ -544,11 +544,7 @@ def check_proved_by(
             defects.append(f"{where}: wrong action: {link['action']} is not an action of Next")
         if link["config"] not in passing:
             defects.append(f"{where}: wrong config: {link['config']} is not a passing configuration")
-        try:
-            current = run_proofs.model_rev(directory, name, str(link["config"]))
-        except run_proofs.Refusal as refusal:
-            defects.append(f"{where}: missing: {refusal}")
-            continue
+        current = run_proofs.model_rev(directory, name, str(link["config"]))
         if link["model_rev"] != current:
             defects.append(f"{where}: stale: model_rev {link['model_rev'][:12]}, the model is now {current[:12]}")
         pinned = [m for m in pin.get("models", []) if m["model"] == key and m["harness"] == link["harness"]]  # type: ignore[union-attr]

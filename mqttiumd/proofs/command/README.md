@@ -42,7 +42,7 @@ the queue and that a deadline is armed are the owner's part and are
 assumed. A result for a `Prepared` command, for which the function answers
 `Unreachable`, is accepted as a step that changes nothing, and `vFault` is
 observed only as the verdict `Fault`. The transcription of the actions into
-Rust is written by hand and reviewed, not proved. The model's deadlines,
+Rust is written by hand, not proved. The model's deadlines,
 history and transport are not proved here; neither is the owner that calls
 the function, nor any property of a sequence of steps.
 

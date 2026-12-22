@@ -3,10 +3,9 @@
 
     python3 proofs/lease-lighten/run.py [--allow-host]
 
-The proof runs under the shared runner, `proofs/run_proofs.py`, against its
-reviewed pin `proofs/pins/lease-lighten.json`: the harness verified with its
+The proof runs under the shared runner, `proofs/run_proofs.py`, against its pin `proofs/pins/lease-lighten.json`: the harness verified with its
 eight named witnesses and its named checks, the coverage of `lighten` (every
-region covered but the three defensive ones the pin audits), every product
+region covered but the three defensive ones the pin names), every product
 file the proof reaches pinned, the accounting mutant failing exactly the
 total-credit check, and the digests of every input. Logs and the result
 manifest are written to `proofs/target/proof-lease-lighten` or the directory

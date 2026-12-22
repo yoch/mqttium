@@ -510,7 +510,7 @@ of the actions into Rust. `Mismatch` results are in no harness, and a
 result for a `Prepared` command is accepted as a step that changes nothing.
 The deadlines, the history and the transport of the model are not proved
 there; `models/check_models.py` refuses a link that no longer matches the
-reviewed pin `proofs/pins/command.json`.
+pin `proofs/pins/command.json`.
 
 | Model action | Registry rule | Scenario step | Replay |
 | - | - | - | - |

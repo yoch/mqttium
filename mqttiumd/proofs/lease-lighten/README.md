@@ -33,10 +33,10 @@ python3 proofs/lease-lighten/run.py
 ~~~
 
 The second command runs the shared runner (`proofs/run_proofs.py`) against
-the reviewed pin `proofs/pins/lease-lighten.json`. It requires the harness
+the pin `proofs/pins/lease-lighten.json`. It requires the harness
 verified with its eight named witnesses and its named checks; the coverage
 of `lighten`, where every region is covered except the three defensive ones
-the pin audits by name with their reason; every file with a region in the
+the pin names with their reason; every file with a region in the
 coverage report to be a pinned input; and the digests of every input. That
 report names the files in which a region ran, not every file the crates
 depend on: a change to another module of theirs is not refused. It then

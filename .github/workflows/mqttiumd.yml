@@ -340,7 +340,7 @@ jobs:
           cargo fmt --all --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
 
-  # The shared proof runner, one job per reviewed pin of proofs/pins/: the
+  # The shared proof runner, one job per pin of proofs/pins/: the
   # harnesses with their named witnesses and checks, the coverage of each
   # pinned function, the mutants with their exact kills and the digests of
   # every input. Each job keeps its generated result manifest as an

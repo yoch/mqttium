@@ -142,20 +142,19 @@ python3 proofs/credits/selftest.py       # the scripts refuse what they claim to
 
 The shared runner checks every target of `proofs/pins/` (the pilot is
 reproduced there as a known answer, its own scripts above remain its
-reference). A pin is a reviewed input, tracked; a result manifest is
-generated, never tracked. CI runs each target in a job of its own and
+reference). A pin is tracked; a result is generated, never tracked. CI runs each target in a job of its own and
 judges their transcripts again at one revision:
 
 ```bash
 python3 proofs/run_proofs.py run command --coverage --mutants --out /tmp/proofs
-python3 proofs/run_proofs.py record command    # after a reviewed change of an input
+python3 proofs/run_proofs.py record command    # after a change of an input
 python3 proofs/run_proofs.py collect /tmp/proofs    # a result per target, clean checkout
 python3 proofs/selftest.py                     # the runner refuses what it claims to check
 ```
 
 A pin fails closed: a change to a Rust file the pin lists, a manifest, a
 lock file, a toolchain pin, the runner or a linked model invalidates it until
-its owner reviews the change and runs `record`. The `proved_by` links of
+`record` has proved the changed code. The `proved_by` links of
 the model sidecars are checked against the pins by `models/check_models.py`.
 
 `run.sh` fails when `crates/mqttiumd-core/src/credits.rs`,

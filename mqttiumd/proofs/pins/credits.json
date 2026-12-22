@@ -35,7 +35,6 @@
   },
   "statement": "Bounded model checking (Kani, CBMC) of mqttiumd_core::credits::release_if_current, every field symbolic over its whole type, one step, no loop, no stub, no contract: the harnesses of the pilot proof, reproduced by the shared runner as a known answer. The pilot's own scripts (proofs/credits) remain its reference; its mutants, its allocation test and its unsafe check run there.",
   "time_limit_seconds": 900,
-  "kani_args": [],
   "functions": [
     {
       "name": "mqttiumd_core::credits::release_if_current",
@@ -255,7 +254,7 @@
     ]
   },
   "inputs": {
-    "proofs/run_proofs.py": "8fd2dd933e659142dc896c0385835f276884348a7a366cfc0987f194780bdd29",
+    "proofs/run_proofs.py": "2931d66484002e9cc90c1cd06c6e57e6ab45f51fa7fcf62c8d060b8270107c08",
     "proofs/Cargo.toml": "460c83d59be523447d9d9e77af67ac884ca489422c128f72b8e72db3ea179a8a",
     "proofs/Cargo.lock": "3efe835248978e8407e0c9d1619015d1c22582815418b5fcd5fc3feca029cb0c",
     "proofs/TOOLCHAIN": "62bdf65f5a68eb8afc606509fca6e1f926bec8dc9e265a3881adcffba1734453",

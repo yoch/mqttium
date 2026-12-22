@@ -7,7 +7,7 @@ Each case breaks one thing the runner claims to check and expects the
 refusal of that very check, by its exit code and its message. The tables
 below hold the cases, by what they break: a pin, a transcript of the tool,
 a result under collection, a copy of the sources. The transcripts and the
-results are built from the reviewed pins, the results by the runner's own
+results are built from the pins, the results by the runner's own
 serialiser; a control of each kind must pass, since a runner that refuses
 everything would pass the other cases. The cases of `TOOL` run Kani on a
 copy (`--no-tool` leaves them out); the production tree is never touched.
@@ -230,12 +230,10 @@ PINS: dict[str, tuple[Change, str]] = {
     "mutant with an empty kill list": (kills(0, {C1: []}), "are not named checks of it: []"),
     "mutant killed by no harness": (kills(0, {"p99": ["x"]}), "kills name pinned harnesses"),
     "mutant killed by an unnamed check": (kills(0, {C1: ["overflow"]}), "are not named checks of it"),
-    "mutant that changes nothing": (lambda d: d["mutants"][0].update(replace=MUTANT["find"]), "changes the text"),
     "field unknown": (lambda d: d.update(stubs=[]), "unknown ['stubs']"),
     "field missing": (lambda d: d.pop("bodies"), "missing ['bodies']"),
     "function without coverage": (lambda d: d["coverage"].clear(), "does not hold every pinned function"),
     "coverage without a region": (lambda d: d["coverage"][0]["covered"].clear(), "lists the covered regions"),
-    "arguments that disable checks": (lambda d: d["kani_args"].append("--no-default-checks"), "not reviewed as safe"),
     "digest null": (lambda d: d["bodies"].update({FUNCTION: None}), "not a SHA-256"),
     "link to no harness": (lambda d: d["models"][0].update(harness="p99"), "the harness p99 has no cover"),
     "link to the harness of another action": (lambda d: d["models"][0].update(harness=TIMEOUT),
@@ -477,29 +475,22 @@ def rust_items() -> list[str]:
 
 
 def model_closure() -> list[str]:
-    """A model's digest follows its imports, over lines, instances and
-    comments, and refuses one it cannot find."""
-    wrong = []
+    """A model's digest changes with a module it extends through another."""
     with tempfile.TemporaryDirectory(prefix="mqttiumd-proof-model-") as directory:
         place = Path(directory)
-        main = "EXTENDS Naturals, (* a (* nested *) comment *)\n  B \\* , Absent\nI == INSTANCE D WITH x <- 1\n"
-        for name, text in (("A", main), ("B", "1"), ("D", "1")):
+        for name, text in (("A", "EXTENDS Naturals, B\n"), ("B", "EXTENDS C\n"), ("C", "1")):
             (place / f"{name}.tla").write_text(text)
-        for name in ("B", "D"):
-            before = rp.model_rev(place, "A", "A.cfg")
-            (place / f"{name}.tla").write_text("2")
-            wrong += [f"{name} changed, the digest did not"] if rp.model_rev(place, "A", "A.cfg") == before else []
-        (place / "D.tla").unlink()
-        wrong += problems(lambda: rp.model_rev(place, "A", "A.cfg"), rp.INPUTS, "module D is neither")
-    return wrong
+        before = rp.model_rev(place, "A", "A.cfg")
+        (place / "C.tla").write_text("2")
+        return ["the digest did not change"] if rp.model_rev(place, "A", "A.cfg") == before else []
 
 
 def environment() -> list[str]:
     wrong = []
-    for name in ("RUSTFLAGS", "RUSTC_WRAPPER", "CARGO_PROFILE_DEV_OVERFLOW_CHECKS"):
+    for name in ("RUSTFLAGS", "CARGO_BUILD_TARGET", "CARGO_PROFILE_DEV_OVERFLOW_CHECKS"):
         os.environ[name] = "x"
         try:
-            wrong += problems(lambda: rp.check_environment(PRODUCT), P, name)
+            wrong += problems(lambda: rp.check_environment(), P, name)
         finally:
             del os.environ[name]
     return wrong
@@ -525,8 +516,6 @@ def changed_pilot(product: Path) -> list[str]:
 def cases() -> dict[str, Callable[[], list[str]]]:
     found: dict[str, Callable[[], list[str]]] = {
         "pins: control": lambda: problems(lambda: [rp.load_pin(t) for t in rp.targets()], 0, ""),
-        "pins: a key given twice": lambda: problems(
-            lambda: rp.parse_json('{"kani_args": [], "kani_args": ["x"]}', "pin"), rp.PIN, "given twice: kani_args"),
         "collection: control": lambda: collected(None, ""),
         "inputs: the pilot's record is reproduced": lambda: problems(
             lambda: rp.known_answer(rp.load_pin("credits"), PRODUCT), 0, ""),

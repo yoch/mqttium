@@ -18,15 +18,16 @@ target, `x86_64-unknown-linux-gnu`.
 
 ## The shared runner
 
-`run_proofs.py` runs a target against its reviewed pin, keeps the
+`run_proofs.py` runs a target against its pin, keeps the
 transcript of each command and writes a result manifest; `collect` judges
 the transcripts of every target again, at one revision; `selftest.py`
 breaks each claim once and expects its refusal. The steps, the exit codes
-and what each refuses are in the docstrings of the two scripts. A pin is
-reviewed input: its packages, harnesses, named witnesses and checks, the
-regions of each function, covered or audited, mutants and model links are
-written by hand; `record` rewrites its digests only, after the harnesses
-and the coverage passed. A result is never tracked.
+and what each refuses are in the docstrings of the two scripts. A pin
+binds a proof to the code it read: its packages, harnesses, named witnesses
+and checks, the regions of each function, the mutants with the checks each
+must fail, the model links and the digest of every input. After a change of
+one of them, `record` runs the harnesses and the coverage again and, when
+they pass, rewrites the digests. A result is never tracked.
 
 The inputs of a pin are the files in which the proof reached a region, the
 manifests, the crates' roots and the tools, not every module of the crates

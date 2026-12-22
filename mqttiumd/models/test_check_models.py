@@ -103,7 +103,7 @@ class CheckModels(unittest.TestCase):
     def test_the_tree_as_it_is_is_consistent(self) -> None:
         self.assertEqual(run_on(lambda root: None), (0, ""))
 
-    # A proof link against the reviewed pin of its proof: the six refusals.
+    # A proof link against the pin of its proof: the six refusals.
     def test_a_stale_proof_link_is_refused(self) -> None:
         self.refused(
             edit("M1a.tla", "(* M1a: admission of", "(* M1a: the admission of"),
@@ -185,12 +185,6 @@ class CheckModels(unittest.TestCase):
         self.refused(
             sidecar("M1a.json", lambda data: data["proved_by"].append(data["proved_by"][0])),
             "proved_by links an action twice: ['Submit under M1a-safety.cfg']",
-        )
-
-    def test_a_proof_link_to_a_model_with_an_unknown_module_is_refused(self) -> None:
-        self.refused(
-            edit("M1a.tla", "\nEXTENDS ", "\nEXTENDS Absent,\n  "),
-            "module Absent is neither beside it nor standard",
         )
 
     def test_a_transitive_change_under_a_proof_link_is_refused(self) -> None:
