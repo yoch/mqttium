@@ -3964,7 +3964,9 @@ fn replay_wal(
     let mut pos = WAL_HEADER_LEN;
     let mut frame_buf = Vec::new();
     while pos < file_len {
-        mqttiumd_store_api::progress::advance();
+        if !mqttiumd_store_api::progress::advance() {
+            return Err(OpenError::Read(ReadError::Unavailable));
+        }
         let remaining = file_len - pos;
         if remaining < FRAME_HEADER_LEN {
             let clean = remaining_is_all_zero(file, pos, file_len)?;

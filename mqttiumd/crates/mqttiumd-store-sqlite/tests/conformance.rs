@@ -5,12 +5,14 @@
 
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use mqttiumd_contract::ids::StoreIncarnation;
 use mqttiumd_contract::opening::OpeningOutcome;
 use mqttiumd_lab::store::durable::{DurableStore, Limits, ReadError, RecoveryRefused};
 use mqttiumd_lab::store::{bounds_conformance, conformance};
+use mqttiumd_store_api::progress::Progress;
 use mqttiumd_store_sqlite::{SqliteStore, acquire_writer_lock, save_state_atomic};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -147,6 +149,36 @@ fn the_last_opening_receipt_is_read_back() {
             SqliteStore::open(&path).expect("the file opens")
         },
     );
+}
+
+/// The opening of a file is counted from its first statement, the check of
+/// its pages included, and the statements that follow it are not. A stop
+/// ends it at the first step.
+#[test]
+fn the_opening_of_a_file_counts_its_steps() {
+    let path = fresh_path();
+    drop(bounds_conformance::a_store_of_every_account(
+        &|incarnation, limits| {
+            SqliteStore::create(&path, incarnation, limits).expect("a new store")
+        },
+    ));
+    let opening = Progress::default();
+    opening.watch(|| {
+        let mut store = SqliteStore::open(&path).expect("the file opens");
+        let opened = opening.steps();
+        assert!(opened > 0);
+        store.snapshot().expect("the state is read");
+        let read = opening.steps();
+        assert!(read > opened);
+        store.end_opening().expect("no more steps");
+        store.snapshot().expect("the state is read");
+        assert_eq!(opening.steps(), read);
+    });
+    let stopped = Progress::until(Arc::new(AtomicBool::new(true)));
+    assert!(stopped.watch(|| SqliteStore::open(&path)).is_err());
+    assert!(stopped.gave_up());
+    assert_eq!(stopped.steps(), 1);
+    assert!(SqliteStore::open(&path).is_ok());
 }
 
 #[test]

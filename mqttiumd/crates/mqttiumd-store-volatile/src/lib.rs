@@ -989,6 +989,8 @@ impl VolatileStore {
         let mut all_receipts_valid = true;
         let mut operations = OriginOpTable::new();
         for (op, record) in state.operations {
+            // Counted only: a stop is heard at the step that follows.
+            let _ = mqttiumd_store_api::progress::advance();
             if witness::is_open_will_recipe(&record.recipe) {
                 open_receipts = open_receipts.and(record.recipe.len());
             }

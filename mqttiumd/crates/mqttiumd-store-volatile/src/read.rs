@@ -53,6 +53,15 @@ impl ReadMeter {
         self.budget.check_totals(self.rows, self.bytes)
     }
 
+    /// Charges a row of a read of the whole state: a step of the opening that
+    /// reads it.
+    fn step(&mut self, bytes: usize) -> Result<(), ReadError> {
+        if !mqttiumd_store_api::progress::advance() {
+            return Err(ReadError::Unavailable);
+        }
+        self.charge(bytes)
+    }
+
     pub(crate) fn field(&self, bytes: usize, maximum: usize) -> Result<(), ReadError> {
         if bytes > maximum {
             return Err(ReadError::LimitExceeded);
@@ -954,16 +963,16 @@ pub(crate) fn build_snapshot(
     if store.ledger.opened_by().is_some() {
         budget.check_field(24)?;
     }
-    meter.charge(256)?;
+    meter.step(256)?;
     if store.session_clock.is_some() {
         budget.check_field(32)?;
-        meter.charge(176)?;
+        meter.step(176)?;
     }
     for intent in store.wills.values() {
         for field in [&intent.client_id, &intent.spec.topic, &intent.spec.payload] {
             budget.check_field(field.len())?;
         }
-        meter.charge(
+        meter.step(
             128usize
                 .checked_add(intent.client_id.len())
                 .and_then(|n| n.checked_add(intent.spec.topic.len()))
@@ -974,7 +983,7 @@ pub(crate) fn build_snapshot(
     }
     for record in store.sessions.values() {
         meter.field(record.client_id.len(), MAX_CLIENT_ID_BYTES)?;
-        meter.charge(
+        meter.step(
             160usize
                 .checked_add(if record.detached.is_some() { 40 } else { 0 })
                 .and_then(|n| n.checked_add(if record.has_opened_by() { 32 } else { 0 }))
@@ -986,7 +995,7 @@ pub(crate) fn build_snapshot(
     for (topic, targets) in &store.routes {
         meter.field(topic.len(), store.limits.max_topic_bytes)?;
         for _ in targets {
-            meter.charge(
+            meter.step(
                 152usize
                     .checked_add(topic.len())
                     .ok_or(ReadError::LimitExceeded)?,
@@ -1004,7 +1013,7 @@ pub(crate) fn build_snapshot(
             Decision::Rejected(RejectReason::CapacityExceeded(_)) => 24,
             Decision::Rejected(_) => 16,
         };
-        meter.charge(
+        meter.step(
             160usize
                 .checked_add(decision_bytes)
                 .and_then(|n| n.checked_add(rlen))
@@ -1013,14 +1022,14 @@ pub(crate) fn build_snapshot(
     }
     for _ in &store.fences {
         meter.field(32, 32)?;
-        meter.charge(160)?;
+        meter.step(160)?;
     }
     if store.receipt_frontiers.len() > MAX_RECEIPT_ORIGINS {
         return Err(ReadError::LimitExceeded);
     }
     for (origin, closure) in &store.receipt_frontiers {
         meter.field(8, 8)?;
-        meter.charge(168)?;
+        meter.step(168)?;
         if *origin != closure.origin
             || origin.incarnation != store.ledger.incarnation()
             || origin.epoch.get() == 0
@@ -1032,7 +1041,7 @@ pub(crate) fn build_snapshot(
     for (topic, record) in &store.retained {
         meter.field(topic.len(), store.limits.max_topic_bytes)?;
         meter.field(record.producer_client_id.len(), MAX_CLIENT_ID_BYTES)?;
-        meter.charge(
+        meter.step(
             256usize
                 .checked_add(topic.len())
                 .and_then(|n| n.checked_add(record.producer_client_id.len()))
@@ -1055,7 +1064,7 @@ pub(crate) fn build_snapshot(
                 mqttiumd_contract::properties::MAX_CANONICAL_PROPERTY_BYTES,
             )?;
         }
-        meter.charge(
+        meter.step(
             248usize
                 .checked_add(if expiry.is_some() { 44 } else { 0 })
                 .and_then(|n| n.checked_add(record.topic.len()))
@@ -1080,7 +1089,7 @@ pub(crate) fn build_snapshot(
     for (id, row) in store.inline_live.iter() {
         meter.field(32, 32)?;
         meter.field(row.topic.len(), store.limits.max_topic_bytes)?;
-        meter.charge(
+        meter.step(
             248usize
                 .checked_add(row.topic.len())
                 .ok_or(ReadError::LimitExceeded)?,
@@ -1105,7 +1114,7 @@ pub(crate) fn build_snapshot(
     for (id, record) in store.payloads.iter() {
         meter.field(32, 32)?;
         meter.field(record.bytes.len(), store.limits.max_payload_bytes)?;
-        meter.charge(
+        meter.step(
             168usize
                 .checked_add(record.bytes.len())
                 .ok_or(ReadError::LimitExceeded)?,
@@ -1121,7 +1130,7 @@ pub(crate) fn build_snapshot(
     for (_, row) in store.inline_live.iter() {
         meter.field(32, 32)?;
         meter.field(row.payload.len(), store.limits.max_payload_bytes)?;
-        meter.charge(
+        meter.step(
             168usize
                 .checked_add(row.payload.len())
                 .ok_or(ReadError::LimitExceeded)?,
@@ -1138,7 +1147,7 @@ pub(crate) fn build_snapshot(
     for (delivery, record) in store.obligations.iter() {
         check_delivery_metadata(store, delivery, record)?;
         meter.field(32, 32)?;
-        meter.charge(208)?;
+        meter.step(208)?;
         obligations.insert(delivery, *record);
     }
     for (publication, row) in store.inline_live.iter() {
@@ -1149,13 +1158,13 @@ pub(crate) fn build_snapshot(
         let record = row.obligation();
         check_delivery_metadata(store, delivery, &record)?;
         meter.field(32, 32)?;
-        meter.charge(208)?;
+        meter.step(208)?;
         obligations.insert(delivery, record);
     }
     let mut outbound = BTreeMap::new();
     for (delivery, out) in store.outbound.iter() {
         meter.field(32, 32)?;
-        meter.charge(232)?;
+        meter.step(232)?;
         let record = store
             .obligations
             .get(&delivery)
@@ -1169,13 +1178,13 @@ pub(crate) fn build_snapshot(
             index: 0,
         };
         meter.field(32, 32)?;
-        meter.charge(232)?;
+        meter.step(232)?;
         delivery_claim(store, delivery, &row.obligation())?;
         outbound.insert(delivery, row.outbound());
     }
     for _ in store.inbound.values() {
         meter.field(32, 32)?;
-        meter.charge(200)?;
+        meter.step(200)?;
     }
     let mut operations = BTreeMap::new();
     for (op, record) in store.operations.iter_ordered() {

@@ -96,7 +96,7 @@ fn a_store_that_advances_is_waited_for_past_the_start_up_bound() {
             opening.watch(|| {
                 for _ in 0..30 {
                     thread::sleep(Duration::from_millis(100));
-                    advance();
+                    assert!(advance());
                 }
             });
             boot.send(()).unwrap();
@@ -115,7 +115,7 @@ fn a_store_that_advances_is_waited_for_past_the_start_up_bound() {
         scope.spawn(|| {
             opening.watch(|| {
                 while !ended.load(Ordering::Relaxed) {
-                    advance();
+                    assert!(advance());
                     thread::sleep(Duration::from_millis(1));
                 }
             });

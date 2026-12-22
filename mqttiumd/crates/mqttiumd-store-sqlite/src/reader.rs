@@ -170,7 +170,6 @@ impl Meter {
     }
 
     pub(crate) fn charge(&mut self, bytes: usize) -> Result<(), ReadError> {
-        mqttiumd_store_api::progress::advance();
         self.rows = self.rows.checked_add(1).ok_or(ReadError::LimitExceeded)?;
         self.bytes = self
             .bytes

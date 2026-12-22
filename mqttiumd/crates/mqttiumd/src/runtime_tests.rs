@@ -5265,7 +5265,7 @@ fn finish_startup_writer(writer: &mut Writer) {
 }
 
 #[test]
-fn cancelled_startup_never_announces_ready_and_releases_its_opened_epoch() {
+fn cancelled_startup_never_announces_ready_and_opens_no_epoch() {
     let directory = Directory::new();
     let path = directory.0.join("store.sqlite");
     let event_path = directory.0.join("events.jsonl");
@@ -5295,8 +5295,8 @@ fn cancelled_startup_never_announces_ready_and_releases_its_opened_epoch() {
     let state = mqttiumd_store_api::DurableStore::snapshot(&store).unwrap();
     assert_eq!(
         state.ledger.last_opened().get(),
-        1,
-        "opening an epoch was already accepted and is not called rejected by cancellation"
+        0,
+        "a stop asked for before the epoch is opened leaves it unopened"
     );
     assert!(state.sessions.is_empty() && state.operations.is_empty() && state.inbound.is_empty());
     assert!(

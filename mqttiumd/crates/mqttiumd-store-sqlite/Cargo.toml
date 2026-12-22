@@ -14,7 +14,7 @@ mqttiumd-store-api = { path = "../mqttiumd-store-api" }
 # `bundled` compiles the SQLite amalgamation pinned by libsqlite3-sys: the
 # same engine on every machine and in CI, whatever the system provides
 # (DEM-011). The binding holds the `unsafe`; this crate forbids it.
-rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "cache", "backup"] }
+rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "cache", "backup", "hooks"] }
 sha2 = "=0.11.1"
 
 [lints]
@@ -33,7 +33,7 @@ serde_json = "1"
 [features]
 # The kill points of the bench (plan L7-kill-inside-a-transaction). Off by
 # default; a build of the product never enables it.
-kill-points = ["rusqlite/hooks"]
+kill-points = []
 # Statement-level SQLite profile trace for tests/benchmarks only. Off by
 # default; never enabled in distribution builds.
 stmt-trace = ["rusqlite/trace"]

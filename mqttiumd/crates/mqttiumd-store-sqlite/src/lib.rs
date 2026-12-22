@@ -2909,6 +2909,24 @@ fn connect(path: &Path) -> Result<Connection, OpenError> {
     Ok(conn)
 }
 
+/// SQLite counts a step each time it ran this many of its own, or that
+/// `quick_check` read as many pages of a tree. A page of `payloads` leads to
+/// some six payloads read whole: the longest read between two steps is 24 MiB.
+const STATEMENT_STEPS: std::ffi::c_int = 4;
+
+/// While the work of this thread is watched, every statement of `conn` counts
+/// in it, and the one under way ends when the work must stop
+/// (`mqttiumd_store_api::progress`).
+fn count_steps(conn: &mut Connection) -> rusqlite::Result<()> {
+    if mqttiumd_store_api::progress::watched() {
+        conn.progress_handler(
+            STATEMENT_STEPS,
+            Some(|| !mqttiumd_store_api::progress::advance()),
+        )?;
+    }
+    Ok(())
+}
+
 /// Sets WAL and `synchronous=FULL`, then reads back what is in force, the
 /// engine version and its compile options.
 fn settle(conn: &Connection) -> Result<Settings, OpenError> {
@@ -3428,7 +3446,8 @@ impl SqliteStore {
 
     // Parameters drop in reverse order on an early error: close/checkpoint
     // SQLite before releasing the lease, as the fields of a live store do.
-    fn verified(lock: WriterLease, conn: Connection, expected: i64) -> Result<Self, OpenError> {
+    fn verified(lock: WriterLease, mut conn: Connection, expected: i64) -> Result<Self, OpenError> {
+        count_steps(&mut conn)?;
         // Every statement of the store stays compiled: the default cache
         // of the binding is smaller than the set a single command uses.
         conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
@@ -3459,6 +3478,13 @@ impl SqliteStore {
             autocheckpoint_before_hook: None,
             _writer_lock: lock,
         })
+    }
+
+    /// The start-up is over: the statements that follow are not counted.
+    pub fn end_opening(&mut self) -> Result<(), ReadError> {
+        self.conn
+            .progress_handler(0, None::<fn() -> bool>)
+            .map_err(|error| reader::sql_error(&error))
     }
 
     /// The durable state, with a stable read cause rather than a panic.
