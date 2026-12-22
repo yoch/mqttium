@@ -3784,6 +3784,20 @@ struct Terminal {
 
 /// The owner's handle on a connection's bounded lanes and transport lifecycle.
 /// In release builds this is a single 8-byte `Arc<ConnCore>`.
+/// Whether a transport is still in its TLS handshake, whoever holds the
+/// transport and after it is gone.
+pub(crate) struct HandshakeWatch(Weak<ConnCore>);
+
+impl HandshakeWatch {
+    /// The handshake has neither succeeded nor ended with its transport's
+    /// task.
+    pub(crate) fn is_pending(&self) -> bool {
+        self.0.upgrade().is_some_and(|core| {
+            core.handshaking.load(Ordering::Acquire) && !core.link.is_finished()
+        })
+    }
+}
+
 pub struct Connection {
     core: Arc<ConnCore>,
     #[cfg(test)]
@@ -4371,6 +4385,11 @@ impl Connection {
     #[inline]
     pub fn is_authenticating(&self) -> bool {
         self.core.handshaking.load(Ordering::Acquire)
+    }
+
+    /// Its handshake, to be looked at without the connection.
+    pub(crate) fn handshake_watch(&self) -> HandshakeWatch {
+        HandshakeWatch(Arc::downgrade(&self.core))
     }
 
     #[inline]

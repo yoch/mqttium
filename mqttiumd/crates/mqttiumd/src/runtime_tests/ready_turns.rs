@@ -42,6 +42,14 @@ fn delivered(runtime: &mut Runtime<'_>, client: &mut TcpStream) -> (u8, [u8; 2])
     (*body.last().unwrap(), [body[at], body[at + 1]])
 }
 
+/// What the adapter does of the bindings the owner's steps ended.
+fn drop_ended_bindings(runtime: &mut Runtime<'_>) {
+    let keys: Vec<_> = runtime.outgoing_bindings.keys().copied().collect();
+    for key in keys {
+        runtime.prune_outgoing_binding_key(key);
+    }
+}
+
 #[test]
 fn one_returned_slot_serves_two_sessions_one_report_made_ready() {
     with_runtime(128, |runtime, _| {
@@ -86,7 +94,7 @@ fn one_returned_slot_serves_two_sessions_one_report_made_ready() {
                 "{outcome:?}"
             );
         }
-        runtime.prune_outgoing_bindings();
+        drop_ended_bindings(runtime);
         runtime.dispatch().unwrap();
         // The store's two finishes, stepped by the owner alone too: each
         // frees its window when it is applied.
@@ -122,7 +130,7 @@ fn one_returned_slot_serves_two_sessions_one_report_made_ready() {
                 }
             }
             runtime.inputs = kept.into();
-            runtime.prune_outgoing_bindings();
+            drop_ended_bindings(runtime);
             runtime.dispatch().unwrap();
             thread::sleep(Duration::from_millis(1));
         }

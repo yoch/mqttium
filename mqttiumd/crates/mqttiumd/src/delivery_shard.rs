@@ -1912,6 +1912,17 @@ impl InlineClaimOracle for ShardPool {
     }
 }
 
+/// The pending detaches the next look concerns (`finish_detaches`): those of
+/// the sessions something happened to since the last one.
+#[derive(Default)]
+struct DetachLooks {
+    /// With repetitions: one for each thing that happened.
+    sessions: Vec<SessionId>,
+    /// All of them: something happened that names no session, or one of
+    /// them waits for a place all the sessions share.
+    every: bool,
+}
+
 struct ShardSession {
     generation: ConnectionGeneration,
     version: Version,
@@ -1981,6 +1992,8 @@ struct DeliveryShardWorker {
     // The coordinator retains the closing peer until its own receipt is set.
     // This bounds the number of fences by the process connection limit.
     pending_detaches: BTreeMap<ConnectionKey, (u64, Arc<AtomicBool>)>,
+    /// Which of them the next look concerns.
+    detach_looks: DetachLooks,
     outgoing_bindings: SegmentedMap<(ConnectionKey, OutboundPacketId), PubackTarget>,
     retained_output: crate::retained_output::RetainedOutput,
     frames: ScopedFlatMap<EffectId, ShardPendingFrame>,
@@ -2081,6 +2094,7 @@ impl DeliveryShardWorker {
             stopping: false,
             sessions: SegmentedMap::with_limit(crate::writer::SESSIONS),
             pending_detaches: BTreeMap::new(),
+            detach_looks: DetachLooks::default(),
             outgoing_bindings: SegmentedMap::with_limit(crate::runtime::OWNER_DELIVERY_ROWS),
             retained_output: Default::default(),
             frames: ScopedFlatMap::with_limit(crate::runtime::OWNER_DELIVERY_ROWS),
@@ -2634,6 +2648,7 @@ impl DeliveryShardWorker {
                     first,
                     body,
                 } => {
+                    self.note_detach_of(Some(connection.session));
                     let Some(sess) = self.sessions.get(&connection.session) else {
                         continue;
                     };
@@ -2719,6 +2734,13 @@ impl DeliveryShardWorker {
                         | Written::Complete { correlation, .. }
                         | Written::Failed { correlation, .. } => *correlation,
                     };
+                    let reported = match &written {
+                        Written::Started { correlation }
+                        | Written::NotStarted { correlation, .. }
+                        | Written::Complete { correlation, .. }
+                        | Written::Failed { correlation, .. } => *correlation,
+                    };
+                    self.note_detach_of(reported.map(|(_, key)| key.session));
                     self.handle_written(generation, written)?;
                     #[cfg(feature = "model-trace")]
                     if let Some((effect, key)) = traced {
@@ -2729,6 +2751,19 @@ impl DeliveryShardWorker {
         }
         self.io_scratch = scratch;
         Ok(())
+    }
+
+    /// Something happened that a pending detach may have waited for: to
+    /// `session`, or to a session it does not name.
+    #[inline]
+    fn note_detach_of(&mut self, session: Option<SessionId>) {
+        if self.pending_detaches.is_empty() {
+            return;
+        }
+        match session {
+            Some(session) => self.detach_looks.sessions.push(session),
+            None => self.detach_looks.every = true,
+        }
     }
 
     fn push_terminal_back(&mut self, input: Input) {
@@ -2892,6 +2927,25 @@ impl DeliveryShardWorker {
         Ok(())
     }
 
+    /// What the detach of `key` waits for: the last reports of its
+    /// transport, a result queued here, then what the owner says.
+    fn detach_progress(&self, key: ConnectionKey) -> ShardAckProgress {
+        let io_pending = self.sessions.get(&key.session).is_some_and(|session| {
+            session.generation == key.generation
+                && (session.outgoing.pending_shard_acks() != 0
+                    || session.outgoing.pending_shard_written() != 0)
+        });
+        if io_pending || self.terminal_by_conn.contains_key(&key) {
+            return ShardAckProgress::Waiting;
+        }
+        let progress = self.owner.shard_ack_progress(key);
+        #[cfg(test)]
+        let progress = self.planted_progress(progress);
+        progress
+    }
+
+    /// Finishes the detaches nothing holds any more, among those of the
+    /// sessions something happened to since the last look.
     fn finish_detaches(&mut self) -> Result<(), Failure> {
         if self.pending_detaches.is_empty() {
             return Ok(());
@@ -2899,22 +2953,47 @@ impl DeliveryShardWorker {
         // The reactor task has already finished. No later packet or write
         // report can enter behind this generation's final observation.
         let mut actionable = Vec::new();
-        for &key in self.pending_detaches.keys() {
-            let io_pending = self.sessions.get(&key.session).is_some_and(|session| {
-                session.generation == key.generation
-                    && (session.outgoing.pending_shard_acks() != 0
-                        || session.outgoing.pending_shard_written() != 0)
-            });
-            let terminal_pending = self.terminal_by_conn.contains_key(&key);
-            if !io_pending && !terminal_pending {
-                let progress = self.owner.shard_ack_progress(key);
-                #[cfg(test)]
-                let progress = self.planted_progress(progress);
-                if progress != ShardAckProgress::Waiting {
-                    actionable.push((key, progress));
-                }
+        let mut looks = std::mem::take(&mut self.detach_looks);
+        let mut awaits_room = false;
+        let mut look = |key: ConnectionKey| {
+            crate::runtime::note_end_visited(1);
+            match self.detach_progress(key) {
+                ShardAckProgress::Waiting => {}
+                ShardAckProgress::WaitingForRoom => awaits_room = true,
+                progress => actionable.push((key, progress)),
+            }
+        };
+        if looks.every {
+            self.pending_detaches.keys().copied().for_each(&mut look);
+        } else {
+            looks.sessions.sort_unstable();
+            looks.sessions.dedup();
+            for &session in &looks.sessions {
+                let of_session = |generation| ConnectionKey {
+                    session,
+                    generation,
+                };
+                self.pending_detaches
+                    .range(
+                        of_session(ConnectionGeneration::new(0))
+                            ..=of_session(ConnectionGeneration::new(u64::MAX)),
+                    )
+                    .for_each(|(&key, _)| look(key));
+            }
+            #[cfg(test)]
+            for &key in self.pending_detaches.keys() {
+                assert!(
+                    looks.sessions.binary_search(&key.session).is_ok()
+                        || self.detach_progress(key).is_waiting(),
+                    "the detach of {key:?} can finish and nothing looks at it"
+                );
             }
         }
+        // The places all the sessions share come back with no name: a
+        // detach that waits for one has them all looked at.
+        looks.sessions.clear();
+        looks.every = awaits_room;
+        self.detach_looks = looks;
         for (key, progress) in actionable {
             if progress == ShardAckProgress::WorkReady {
                 self.queue_work(key.session);
@@ -2923,10 +3002,9 @@ impl DeliveryShardWorker {
             // An earlier detach of this pass may have taken the places the
             // drops of this generation's held QoS 0 deliveries need: the
             // fence is read again against the box as it is now.
-            let again = self.owner.shard_ack_progress(key);
-            #[cfg(test)]
-            let again = self.planted_progress(again);
-            if again == ShardAckProgress::Waiting {
+            let again = self.detach_progress(key);
+            if again.is_waiting() {
+                self.detach_looks.every |= again == ShardAckProgress::WaitingForRoom;
                 continue;
             }
             #[cfg(feature = "model-trace")]
@@ -3125,6 +3203,7 @@ impl DeliveryShardWorker {
                 );
                 self.fence_after_message(session, dirty_seq);
                 self.queue_work(session);
+                self.note_detach_of(Some(session));
                 #[cfg(feature = "model-trace")]
                 self.trace_attached(session, generation);
             }
@@ -3135,6 +3214,7 @@ impl DeliveryShardWorker {
             } => {
                 self.pending_detaches
                     .insert(connection, (dirty_seq, completed));
+                self.note_detach_of(Some(connection.session));
                 #[cfg(feature = "model-trace")]
                 self.trace_shard(connection.session, || {
                     let (queued, indexed) = self.terminals(connection);
@@ -3156,6 +3236,7 @@ impl DeliveryShardWorker {
                 });
             }
             CoordToShard::Retire { session } => {
+                self.note_detach_of(Some(session));
                 // It leaves with its bindings and its frames: no other
                 // connection of it holds any.
                 if let Some(held) = self.sessions.remove(&session) {
@@ -3290,6 +3371,7 @@ impl DeliveryShardWorker {
                 }
                 ShardTest::IgnoreFinishInFlight => {
                     self.planted_ignore_finish = true;
+                    self.note_detach_of(None);
                 }
                 ShardTest::PendingInline(reply) => {
                     let _ = reply.send(
@@ -3735,6 +3817,13 @@ impl DeliveryShardWorker {
                 }
                 _ => None,
             };
+            // The maintenance of the receipts gives back room at most.
+            if !matches!(
+                input,
+                Input::MaintainReceipts | Input::ReceiptsCollected { .. }
+            ) {
+                self.note_detach_of(ready_hint);
+            }
             let prune_key = match &input {
                 Input::ObservedPuback {
                     connection,
@@ -5124,7 +5213,7 @@ impl DeliveryShardWorker {
     /// Whether the fence of `key` waits for a delivery's finish or release
     /// (`Owner::shard_ack_progress`).
     fn finishing(&self, key: ConnectionKey) -> bool {
-        self.owner.shard_ack_progress(key) == ShardAckProgress::Waiting
+        self.owner.shard_ack_progress(key).is_waiting()
     }
 
     fn record(action: &'static str, obs: serde_json::Value) -> crate::model_trace::Record {
@@ -5266,7 +5355,7 @@ impl DeliveryShardWorker {
     /// The planted defect of `shard-detach`: a finish in flight read as
     /// settled.
     fn planted_progress(&self, progress: ShardAckProgress) -> ShardAckProgress {
-        if self.planted_ignore_finish && progress == ShardAckProgress::Waiting {
+        if self.planted_ignore_finish && progress.is_waiting() {
             ShardAckProgress::Settled
         } else {
             progress

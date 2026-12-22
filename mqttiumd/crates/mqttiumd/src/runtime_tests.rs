@@ -452,6 +452,7 @@ fn with_runtime_at(
         pending_peers: PendingPeers::new(),
         capacity_waiters: 0,
         retiring: Retiring::default(),
+        accepted: ListenerLoad::default(),
         session_ids: boot.sessions.values().map(|s| s.id).collect(),
         session_revisions: SegmentedMap::default(),
         sessions: boot.sessions.into(),
@@ -484,7 +485,7 @@ fn with_runtime_at(
         releases: Releases::default(),
         control_inputs: Lane::default(),
         closing_inputs: Closes::default(),
-        terminal_inputs: Lane::default(),
+        terminal_inputs: Results::default(),
         terminal_effects: ScopedSeqMap::new(),
         deferred_inputs: VecDeque::new(),
         parked_pages: Vec::new(),
@@ -836,6 +837,7 @@ fn peer_with_budget(
         },
     );
     if let Some(peer) = runtime.peers.get_mut(&generation) {
+        runtime.accepted.opened(peer.listener, &peer.io);
         runtime
             .peer_deadlines
             .arm(generation, peer, runtime.started, runtime.credit_progress);
@@ -11782,6 +11784,7 @@ fn direct_runtime<'a>(
         pending_peers: PendingPeers::new(),
         capacity_waiters: 0,
         retiring: Retiring::default(),
+        accepted: ListenerLoad::default(),
         session_ids: boot.sessions.values().map(|s| s.id).collect(),
         session_revisions: SegmentedMap::default(),
         sessions: boot.sessions.into(),
@@ -11814,7 +11817,7 @@ fn direct_runtime<'a>(
         releases: Releases::default(),
         control_inputs: Lane::default(),
         closing_inputs: Closes::default(),
-        terminal_inputs: Lane::default(),
+        terminal_inputs: Results::default(),
         terminal_effects: ScopedSeqMap::new(),
         deferred_inputs: VecDeque::new(),
         parked_pages: Vec::new(),

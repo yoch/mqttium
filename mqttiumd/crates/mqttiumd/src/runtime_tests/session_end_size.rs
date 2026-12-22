@@ -87,6 +87,27 @@ fn settled(r: &Runtime<'_>) -> bool {
         && r.frames.is_empty()
 }
 
+/// `UNACKED` deliveries of QoS 1 one client has not acknowledged: its
+/// socket and its publisher's.
+pub(super) fn hold_unacknowledged(runtime: &mut Runtime<'_>) -> [TcpStream; 2] {
+    let (subscriber, mut subscribing) = opened(runtime, "subscriber", SessionExpiry::Never);
+    runtime
+        .packet(subscriber, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
+        .unwrap();
+    assert_eq!(served_frame(runtime, &mut subscribing).0, 0x90, "SUBACK");
+    let (publisher, mut publishing) = opened(runtime, "publisher", SessionExpiry::Never);
+    for packet_id in 1..=UNACKED {
+        runtime
+            .packet(publisher, 0x32, publish_body(packet_id))
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut publishing).0, 0x40, "PUBACK");
+    }
+    until(runtime, |r| {
+        r.outgoing_bindings.len() == usize::from(UNACKED) && settled(r)
+    });
+    [subscribing, publishing]
+}
+
 /// The rows visited while `end` ends one session and until nothing of it
 /// is left, among `others` detached sessions, `CONNECTED` idle connected
 /// ones and `UNACKED` deliveries of QoS 1 another client has not
@@ -102,21 +123,7 @@ fn rows_visited(
         let _idle: Vec<_> = (0..CONNECTED)
             .map(|n| opened(runtime, &format!("idle-{n}"), SessionExpiry::Never))
             .collect();
-        let (subscriber, mut subscribing) = opened(runtime, "subscriber", SessionExpiry::Never);
-        runtime
-            .packet(subscriber, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
-            .unwrap();
-        assert_eq!(served_frame(runtime, &mut subscribing).0, 0x90, "SUBACK");
-        let (publisher, mut publishing) = opened(runtime, "publisher", SessionExpiry::Never);
-        for packet_id in 1..=UNACKED {
-            runtime
-                .packet(publisher, 0x32, publish_body(packet_id))
-                .unwrap();
-            assert_eq!(served_frame(runtime, &mut publishing).0, 0x40, "PUBACK");
-        }
-        until(runtime, |r| {
-            r.outgoing_bindings.len() == usize::from(UNACKED) && settled(r)
-        });
+        let _unacknowledged = hold_unacknowledged(runtime);
         let (ending, _socket) = opened(runtime, "ending", expiry);
         until(runtime, settled);
         hold_others(runtime, others);

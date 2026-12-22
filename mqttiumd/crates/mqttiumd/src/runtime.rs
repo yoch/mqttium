@@ -1915,6 +1915,8 @@ struct Runtime<'a> {
     pending_peers: PendingPeers,
     capacity_waiters: usize,
     retiring: Retiring,
+    /// What each listener holds of the transports it accepted.
+    accepted: ListenerLoad,
     sessions: Sessions,
     session_ids: BTreeSet<SessionId>,
     session_revisions: SegmentedMap<SessionId, Revision>,
@@ -1978,7 +1980,7 @@ struct Runtime<'a> {
     /// (`Input::ConnectionClosed`), first in first out: the lifecycle
     /// closes wait in `lifecycle`. Both take places of the closing bound.
     closing_inputs: Closes,
-    terminal_inputs: Lane,
+    terminal_inputs: Results,
     terminal_effects: ScopedSeqMap<EffectId, u32>,
     deferred_inputs: VecDeque<Input>,
     deferred_by_conn: SegmentedMap<ConnectionGeneration, usize>,
@@ -4999,21 +5001,34 @@ impl Runtime<'_> {
     /// listener has none. A retiring transport still in its handshake
     /// counts against its own listener until its thread ends. While the budget is spent, pending transports
     /// wait in the listener's backlog instead of being closed.
-    fn admits_handshake(&self, listener: ListenerId) -> bool {
+    fn admits_handshake(&mut self, listener: ListenerId) -> bool {
+        let bound = self.limits.settings.tls_max_handshakes;
         self.listeners
             .get(listener.index())
             .is_none_or(|on| on.tls.is_none())
-            || self.handshakes(listener) < self.limits.settings.tls_max_handshakes
+            || self.accepted.watched(listener) < bound
+            || self.handshakes(listener) < bound
+    }
+
+    /// The open connections `listener` accepted.
+    fn connections_of(&self, listener: ListenerId) -> usize {
+        let open = self.accepted.open(listener);
+        #[cfg(test)]
+        assert_eq!(
+            open,
+            self.peers
+                .values()
+                .filter(|peer| peer.listener == listener)
+                .count(),
+            "the connections kept as open on a listener are those it accepted"
+        );
+        open
     }
 
     /// The transports of `listener` in their TLS handshake, the retiring
     /// ones in theirs included.
-    fn handshakes(&self, listener: ListenerId) -> usize {
-        self.peers
-            .values()
-            .filter(|peer| peer.listener == listener && peer.io.is_authenticating())
-            .count()
-            + self.retiring.handshakes(listener)
+    fn handshakes(&mut self, listener: ListenerId) -> usize {
+        self.accepted.handshakes(listener)
     }
 
     /// Whether the next accepted transport waits in the acceptor's lane
@@ -5075,12 +5090,7 @@ impl Runtime<'_> {
             .listeners
             .get(listener.index())
             .and_then(|held| held.max_connections)
-            && self
-                .peers
-                .values()
-                .filter(|peer| peer.listener == listener)
-                .count()
-                >= max
+            && self.connections_of(listener) >= max
         {
             Some("listener_connection_limit")
         } else if self
@@ -5138,6 +5148,7 @@ impl Runtime<'_> {
         .map_err(|_| Failure::plain("socket_spawn"))?;
         let sendbuf = io.send_buffer_bytes();
         let now_ns = self.elapsed_ns(crate::mono::now());
+        self.accepted.opened(listener, &io);
         self.pending_peers.insert(self.generation);
         self.peers.insert(
             self.generation,
@@ -6824,12 +6835,8 @@ impl Runtime<'_> {
     }
 
     /// Whether a frame result of `generation` waits in the terminal lane.
-    fn terminal_inputs_of(&self, generation: ConnectionGeneration) -> bool {
-        self.terminal_inputs.iter().any(|input| {
-            matches!(input,
-            Input::FrameResult {connection,..} | Input::Qos0EmitRefused {connection,..}
-                if connection.generation == generation)
-        })
+    fn terminal_inputs_of(&mut self, generation: ConnectionGeneration) -> bool {
+        self.terminal_inputs.holds(generation)
     }
 
     fn finish_close(
@@ -6867,6 +6874,7 @@ impl Runtime<'_> {
             });
         }
         if let Some(peer) = self.peers.remove(&generation) {
+            self.accepted.left(peer.listener);
             self.peer_deadlines.forget(generation, &peer, self.started);
             self.pending_peers.remove(&generation);
             self.auth.forget(generation);
@@ -7005,7 +7013,7 @@ impl Runtime<'_> {
             self.seal_inputs(generation, &mut closing);
             self.closing_generations.insert(generation, closing);
             peer.io.close();
-            self.retiring.retire(peer.listener, peer.io);
+            self.retiring.push(peer.io);
             crate::events::lifecycle::connection_closed(
                 &self.events,
                 generation,
@@ -8325,7 +8333,6 @@ impl Runtime<'_> {
                             #[cfg(test)]
                             self.check_outgoing_bindings();
                         }
-                        OutgoingPrune::Full => self.prune_outgoing_bindings(),
                     }
                     // A terminal result is consumed only after the exact input was
                     // applied. The timers whose deadline ended are dropped at the
@@ -9015,7 +9022,7 @@ impl Runtime<'_> {
                     StoreReply::Outcome(StoreOutcome::RejectedCertain(reason)) => {
                         facts.was_rejected_certain = true;
                         if has_outgoing_bindings {
-                            facts.outgoing_binding_prune = OutgoingPrune::Full;
+                            facts.outgoing_binding_prune = OutgoingPrune::Unbound;
                         }
                         if self.owner.lifecycle_operation_is_live(*operation) {
                             self.lifecycle_answered_since_scan = true;
@@ -9030,7 +9037,7 @@ impl Runtime<'_> {
                     }
                     _ => {
                         if has_outgoing_bindings {
-                            facts.outgoing_binding_prune = OutgoingPrune::Full;
+                            facts.outgoing_binding_prune = OutgoingPrune::Unbound;
                         }
                     }
                 }
@@ -9119,7 +9126,7 @@ impl Runtime<'_> {
                 facts.may_change_bindings = true;
                 facts.may_change_timers = has_timers;
                 if has_outgoing_bindings {
-                    facts.outgoing_binding_prune = OutgoingPrune::Full;
+                    facts.outgoing_binding_prune = OutgoingPrune::Unbound;
                 }
             }
             Input::MessagesExpired { .. } => {
@@ -9129,7 +9136,7 @@ impl Runtime<'_> {
                 facts.unbounded_work = true;
                 facts.may_change_timers = has_timers;
                 if has_outgoing_bindings {
-                    facts.outgoing_binding_prune = OutgoingPrune::Full;
+                    facts.outgoing_binding_prune = OutgoingPrune::Unbound;
                 }
             }
             Input::ConnectionSettings { .. } => {
@@ -9142,7 +9149,7 @@ impl Runtime<'_> {
                 facts.may_raise_lifecycle = true;
                 facts.may_change_timers = has_timers;
                 if has_outgoing_bindings {
-                    facts.outgoing_binding_prune = OutgoingPrune::Full;
+                    facts.outgoing_binding_prune = OutgoingPrune::Unbound;
                 }
             }
             // Classified on the data plane (`classify_input`): never
@@ -9914,14 +9921,6 @@ impl Runtime<'_> {
             self.outgoing_bindings.remove(&key);
         }
     }
-    fn prune_outgoing_bindings(&mut self) {
-        let owner = &self.owner;
-        note_end_visited(self.outgoing_bindings.len());
-        self.outgoing_bindings
-            .retain(|(connection, packet_id), target| {
-                owner.outgoing_binding_is_live(*connection, *packet_id, *target)
-            });
-    }
     /// Queues the receipt maintenance owed once it is due
     /// (`maintenance_due`): under high-throughput traffic, receipts
     /// accumulate up to one full `MAX_COLLECTION_ROWS` sweep or one tick
@@ -10030,6 +10029,28 @@ impl Runtime<'_> {
             }
         }
         self.scratch_rebound = learned;
+    }
+
+    /// The binding of `frame`, sent as `effect` and of which no byte left,
+    /// goes.
+    fn unbind_unsent(&mut self, effect: EffectId, frame: &PendingFrame) {
+        if let Some(packet_id) = frame.packet_id.and_then(OutboundPacketId::new) {
+            let key = (frame.connection, packet_id);
+            if self
+                .outgoing_bindings
+                .get(&key)
+                .is_some_and(|bound| bound.frame == effect)
+            {
+                self.outgoing_bindings.remove(&key);
+            }
+        }
+        #[cfg(test)]
+        assert!(
+            self.outgoing_bindings
+                .values()
+                .all(|bound| bound.frame != effect),
+            "the binding of a frame is under its connection and identifier"
+        );
     }
 
     /// The outgoing bindings of `connection` go: those of the deliveries
@@ -14589,8 +14610,7 @@ impl Runtime<'_> {
                             if pending.connection != connection {
                                 return Err(Failure::plain("frame_connection_mismatch"));
                             }
-                            self.outgoing_bindings
-                                .retain(|_, value| value.frame != effect);
+                            self.unbind_unsent(effect, &pending);
                             self.events
                                 .emit(
                                     "message_transmission_not_started",
@@ -15285,9 +15305,11 @@ enum OutgoingPrune {
     #[default]
     None,
     Key((ConnectionKey, OutboundPacketId)),
-    /// Those of the connections the step unbound.
+    /// Those of the connections the step unbound. No other binding ends
+    /// with a step that names no packet identifier: a claim whose frame
+    /// left the writer ends with its acknowledgement, its frame's result
+    /// or its connection only.
     Unbound,
-    Full,
 }
 /// What the step loop reads of the input it steps, classified once before
 /// the step: by `Runtime::classify_input` on the data plane (a packet, a
@@ -15369,7 +15391,7 @@ struct Sink<'a, 'b> {
     /// The work notifications that wait for an ordinary place
     /// (`Runtime::queue_work`): a CONNACK's, when the lane has none.
     pending_work: &'a mut Turns,
-    terminal_inputs: &'a mut Lane,
+    terminal_inputs: &'a mut Results,
     terminal_effects: &'a mut ScopedSeqMap<EffectId, u32>,
     ordinary_reserved: usize,
     frames: &'a mut ScopedSeqMap<EffectId, PendingFrame>,
@@ -15756,6 +15778,7 @@ mod lane;
 // queue, the kept bits and the conditions only.
 #[allow(dead_code)]
 mod lifecycle_queue;
+mod listener_load;
 mod peer_deadlines;
 pub mod reload;
 mod retiring;
@@ -15769,7 +15792,8 @@ pub(crate) mod timers;
 pub(crate) mod turns;
 mod wait_bound;
 pub(crate) mod waiting_frames;
-use lane::{Closes, Lane, Ordered, Park, Releases};
+use lane::{Closes, Lane, Ordered, Park, Releases, Results};
+use listener_load::ListenerLoad;
 use peer_deadlines::{PeerDeadline, PeerDeadlines};
 use retiring::Retiring;
 use session_deadlines::{CHECKPOINT_LATE, CHECKPOINT_PERIOD, SessionDeadlines};

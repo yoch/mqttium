@@ -2916,7 +2916,7 @@ pub(super) fn run_inner_with(
     };
     for (_, p) in std::mem::take(&mut runtime.peers) {
         p.io.close();
-        runtime.retiring.retire(p.listener, p.io);
+        runtime.retiring.push(p.io);
     }
     let socket_result = release_at_stop(&mut runtime, Duration::from_secs(2));
     let (shard_result, masked_shard_fault) = if let Some(pool) = runtime.take_shards() {
@@ -3108,6 +3108,7 @@ pub(super) fn runtime_on_boot<'a>(
         pending_peers: PendingPeers::new(),
         capacity_waiters: 0,
         retiring: Retiring::default(),
+        accepted: ListenerLoad::default(),
         session_ids: boot.sessions.values().map(|s| s.id).collect(),
         session_revisions,
         sessions: boot.sessions.into(),
@@ -3142,7 +3143,7 @@ pub(super) fn runtime_on_boot<'a>(
         releases: Releases::default(),
         control_inputs: Lane::default(),
         closing_inputs: Closes::default(),
-        terminal_inputs: Lane::default(),
+        terminal_inputs: Results::default(),
         terminal_effects: ScopedSeqMap::with_scope(
             (epoch, LogicalOwnerId::new(0)),
             super::OWNER_DELIVERY_ROWS,

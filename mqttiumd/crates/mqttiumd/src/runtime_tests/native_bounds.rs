@@ -354,6 +354,7 @@ fn the_tls_max_handshakes_holds_back_the_next_handshake() {
                 (runtime.hooks.clone(), runtime.events.clone()),
             )
             .unwrap();
+            runtime.accepted.watch(first, &io);
             let previous =
                 std::mem::replace(&mut runtime.peers.get_mut(&generation).unwrap().io, io);
             previous.close();
@@ -435,6 +436,8 @@ fn a_retiring_handshake_counts_against_its_own_listener_only() {
             drop(previous_client);
             let (io, client) = silent_handshake(runtime, &security);
             let peer = runtime.peers.get_mut(&generation).unwrap();
+            runtime.accepted.left(peer.listener);
+            runtime.accepted.opened(other, &io);
             peer.listener = other;
             let previous = std::mem::replace(&mut peer.io, io);
             previous.close();
@@ -446,7 +449,8 @@ fn a_retiring_handshake_counts_against_its_own_listener_only() {
         clients.push(client);
         io.close();
         assert!(io.is_authenticating());
-        runtime.retiring.retire(first, io);
+        runtime.accepted.watch(first, &io);
+        runtime.retiring.push(io);
         assert!(
             runtime.admits_handshake(other),
             "a retiring handshake of one listener held another"
