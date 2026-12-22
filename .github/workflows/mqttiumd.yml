@@ -326,8 +326,6 @@ jobs:
       # with their witnesses, the coverage and the recorded digests.
       - name: Pilot proof of release_if_current
         run: proofs/credits/run.sh
-      - name: The lease table preserves accounting when a live exchange is lightened
-        run: python3 proofs/lease-lighten/run.py
       - name: Mutants, each caught as aimed
         run: python3 proofs/credits/mutants.py
       # Breaks one thing per case in a copy and expects the scripts above
@@ -339,6 +337,29 @@ jobs:
         run: |
           cargo fmt --all --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  # The proofs of CommandPhase::on and LeaseTable::lighten, each with its
+  # mutants.
+  proofs:
+    name: proofs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal
+          rustc --version --verbose
+      - name: Install the pinned Kani
+        run: tools/install-tools.sh kani
+      - name: The runner refuses a proof or a mutant that shows nothing
+        run: python3 proofs/selftest.py
+      - run: python3 proofs/prove.py command
+      - run: python3 proofs/prove.py lease-lighten
 
   # The product executable: its unit and white-box runtime tests in the
   # normal and the instrumented (`test-hooks`) configurations. The system

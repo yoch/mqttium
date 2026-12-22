@@ -564,6 +564,20 @@ not an edit on either side (DEM-025). One is open:
   for the owner of the repository to decide. Neither this lot nor the
   core changes anything until then; the model keeps its predicate.
 
+## Actions proved on the production function
+
+Bounded model checking (Kani, `../../proofs/command`) shows that
+`CommandPhase::on` refines three actions under `M1a-safety.cfg`, in one
+step, on the knowledge of one identity (`vKnow`). It covers every phase but
+`ReceiptClosed`, which the model does not have. The Rust transcription of
+the actions is written by hand, not proved.
+
+| Model action | Harness | Assumed, not proved |
+| - | - | - |
+| `Submit` | `m1a_submit_refines` | The process runs |
+| `DeliverResult` | `m1a_deliver_result_refines` | The process runs and the result is in the queue; `Mismatch` is not covered; a result for a `Prepared` command changes nothing; `vFault` is the verdict `Fault` |
+| `Timeout` | `m1a_timeout_refines` | The process runs and a deadline is armed |
+
 ## Witnesses and scenarios
 
 The scenarios expected to replay each witness, once L4 runs them:

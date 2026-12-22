@@ -1,0 +1,13 @@
+[package]
+name = "mqttiumd-proof-command"
+description = "Bounded Kani proof of CommandPhase::on against the transition registry, on the production body of mqttiumd-core."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mqttiumd-core.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,190 @@
+# The harnesses that must be verified and the mutants that must be killed
+# (proofs/prove.py).
+source = "crates/mqttiumd-core/src/command.rs"
+harnesses = [
+    "c1_on_equals_the_registry_table",
+    "m1a_deliver_result_refines",
+    "m1a_submit_refines",
+    "m1a_timeout_refines",
+]
+
+# A first submission lands in the wrong phase.
+[[mutants]]
+name = "prepared-submit-lands-indeterminate"
+find = "(Self::Prepared, Submit) => Transition(Self::Submitted),"
+replace = "(Self::Prepared, Submit) => Transition(Self::Indeterminate),"
+fails = [
+    "C1-B01: a prepared command is submitted",
+    "R3: the successor is the model's",
+]
+
+# An event no adapter can produce before submission is ignored, not flagged.
+[[mutants]]
+name = "prepared-input-ignored"
+find = "ResultTimeout | Replay { .. }) => Unreachable,"
+replace = "ResultTimeout | Replay { .. }) => IgnoreStale,"
+fails = ["C1-B02: nothing but a submission reaches a prepared command"]
+
+# A second submission is accepted: the recipe is not frozen once.
+[[mutants]]
+name = "resubmission-accepted"
+find = "(_, Submit) => Reject,"
+replace = "(_, Submit) => Transition(Self::Submitted),"
+fails = [
+    "C1-B03: a second submission is refused",
+    "R2: where the model changes nothing the abstract state stays",
+]
+
+# A late result on a closed receipt stops the owner.
+[[mutants]]
+name = "closed-result-faults"
+find = "(Self::ReceiptClosed, StoreResult(_) | ResultTimeout) => IgnoreStale,"
+replace = "(Self::ReceiptClosed, StoreResult(_) | ResultTimeout) => Fault,"
+fails = ["C1-B04: a closed receipt ignores results and deadlines"]
+
+# A replay on a closed receipt is ignored instead of refused.
+[[mutants]]
+name = "closed-replay-ignored"
+find = "(Self::ReceiptClosed, Replay { .. }) => Reject,"
+replace = "(Self::ReceiptClosed, Replay { .. }) => IgnoreStale,"
+fails = ["C1-B05: a closed receipt refuses a replay"]
+
+# Another recipe for the same identity is ignored: two recipes per identity.
+[[mutants]]
+name = "recipe-mismatch-ignored"
+find = "(_, Replay { same_recipe: false }) => Fault,"
+replace = "(_, Replay { same_recipe: false }) => IgnoreStale,"
+fails = ["C1-B06: another recipe for the identity is a fault"]
+
+# A rejected command presented again is ignored instead of refused.
+[[mutants]]
+name = "rejected-replay-ignored"
+find = "(Self::RejectedCertain, Replay { same_recipe: true }) => Reject,"
+replace = "(Self::RejectedCertain, Replay { same_recipe: true }) => IgnoreStale,"
+fails = ["C1-B07: a rejected command is not presented again"]
+
+# The same recipe presented again while open is refused.
+[[mutants]]
+name = "same-replay-refused"
+find = "(_, Replay { same_recipe: true }) => IgnoreStale,"
+replace = "(_, Replay { same_recipe: true }) => Reject,"
+fails = ["C1-B08: the same recipe again is ignored"]
+
+# A commit skips the publication of its dependent effects.
+[[mutants]]
+name = "commit-lands-consumed"
+find = "Class::Committed => Transition(Self::Committed),"
+replace = "Class::Committed => Transition(Self::Consumed),"
+fails = ["C1-B09a: an open command commits"]
+
+# A certain rejection leaves the outcome open.
+[[mutants]]
+name = "rejection-read-as-unknown"
+find = "Class::RejectedCertain => Transition(Self::RejectedCertain),"
+replace = "Class::RejectedCertain => Transition(Self::Indeterminate),"
+fails = [
+    "C1-B09b: an open command is rejected",
+    "R3: the successor is the model's",
+]
+
+# An unknown outcome is taken for a rejection.
+[[mutants]]
+name = "unknown-read-as-rejection"
+find = "Class::Unknown => Transition(Self::Indeterminate),"
+replace = "Class::Unknown => Transition(Self::RejectedCertain),"
+fails = [
+    "C1-B09c: an unknown result leaves the command indeterminate",
+    "R3: the successor is the model's",
+]
+
+# An outcome no longer available is taken for a rejection: absence read as rejection.
+[[mutants]]
+name = "retired-read-as-rejection"
+find = "Class::Retired => Transition(Self::ReceiptClosed),"
+replace = "Class::Retired => Transition(Self::RejectedCertain),"
+fails = ["C1-B09d: a retired outcome closes the receipt"]
+
+# A passed deadline is taken for a rejection.
+[[mutants]]
+name = "deadline-read-as-rejection"
+find = '''
+ResultTimeout) => {
+                Transition(Self::Indeterminate)'''
+replace = '''
+ResultTimeout) => {
+                Transition(Self::RejectedCertain)'''
+fails = [
+    "C1-B10: a deadline makes an open command indeterminate",
+    "R3: the successor is the model's",
+]
+
+# A rejection reported after a commit is ignored.
+[[mutants]]
+name = "contradiction-after-commit-ignored"
+find = "Class::RejectedCertain => Fault,"
+replace = "Class::RejectedCertain => IgnoreStale,"
+fails = [
+    "C1-B11a: a rejection after a commit is a fault",
+    "R3: a contradiction of the model is a fault of the function",
+]
+
+# A late unknown result reopens a committed command.
+[[mutants]]
+name = "late-unknown-regresses"
+find = "Class::Committed | Class::Unknown | Class::Retired => IgnoreStale,"
+replace = '''
+Class::Committed | Class::Retired => IgnoreStale,
+                Class::Unknown => Transition(Self::Indeterminate),'''
+fails = [
+    "C1-B11b: a late result after a commit is ignored",
+    "R2: where the model changes nothing the abstract state stays",
+]
+
+# A commit reported after a rejection is ignored.
+[[mutants]]
+name = "contradiction-after-rejection-ignored"
+find = "Class::Committed => Fault,"
+replace = "Class::Committed => IgnoreStale,"
+fails = [
+    "C1-B12a: a commit after a rejection is a fault",
+    "R3: a contradiction of the model is a fault of the function",
+]
+
+# A repeated or late result after a rejection stops the owner.
+[[mutants]]
+name = "repeated-rejection-faults"
+find = "Class::RejectedCertain | Class::Unknown | Class::Retired => IgnoreStale,"
+replace = "Class::RejectedCertain | Class::Unknown | Class::Retired => Fault,"
+fails = [
+    "C1-B12b: a late result after a rejection is ignored",
+    "R2: where the model changes nothing the function does not stop",
+]
+
+# A deadline after a terminal result reopens the command.
+[[mutants]]
+name = "terminal-deadline-reopens"
+find = '''
+ResultTimeout) => {
+                IgnoreStale'''
+replace = '''
+ResultTimeout) => {
+                Transition(Self::Indeterminate)'''
+fails = [
+    "C1-B13: a deadline after a terminal result is ignored",
+    "R2: where the model changes nothing the abstract state stays",
+]
+
+# The order of two arms is swapped: another recipe on a closed receipt becomes a fault.
+[[mutants]]
+name = "closed-check-after-mismatch"
+find = '''
+(Self::ReceiptClosed, Replay { .. }) => Reject,
+
+            // One identity, one recipe.
+            (_, Replay { same_recipe: false }) => Fault,
+'''
+replace = '''
+(_, Replay { same_recipe: false }) => Fault,
+            (Self::ReceiptClosed, Replay { .. }) => Reject,
+'''
+fails = ["C1-B05: a closed receipt refuses a replay"]
