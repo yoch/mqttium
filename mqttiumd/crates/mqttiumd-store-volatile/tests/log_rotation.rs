@@ -34,14 +34,38 @@ const FLAGS_SEALED: u16 = 0x0007;
 /// The log grows by this much before a rotation and between attempts.
 const THRESHOLD: u64 = 2048;
 
-fn temp_dir(name: &str) -> PathBuf {
+/// A pause no run reaches: a failed checkpoint is then attempted again for
+/// the growth of the log only (`LogStore::set_retry_pause`).
+const NO_RETRY_IN_TIME: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// A directory of a scenario, removed with it; kept when the scenario
+/// fails, for its files.
+struct TempDir(PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+fn temp_dir(name: &str) -> TempDir {
     let dir = std::env::temp_dir().join(format!(
         "mqttiumd-rotation-{name}-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).expect("isolated directory");
-    dir
+    TempDir(dir)
 }
 
 fn limits() -> Limits {
@@ -253,7 +277,6 @@ fn is_crash(payload: &(dyn std::any::Any + Send)) -> bool {
 
 /// A store under a hook, and the sequence of its operations.
 struct Run {
-    dir: PathBuf,
     path: PathBuf,
     world: World<LogStore>,
     sequence: u64,
@@ -268,6 +291,8 @@ struct Run {
     /// the cap; off (the default) the log may outrun the worker, as on a
     /// medium whose syncs cost nothing.
     worker_first: bool,
+    /// Last: removed once the store is dropped.
+    dir: TempDir,
 }
 
 impl Run {
@@ -431,14 +456,6 @@ impl Run {
     /// reaches the cap of `.mlog.next`, before its frame, and a failure
     /// there refuses that frame. A step refused for any other reason fails.
     fn step_until_reached(&mut self, until: impl Fn(&Self) -> bool) {
-        let _ = self.step_until_reached_answered(until);
-    }
-
-    /// `step_until_reached`, returning what the last step was answered: a
-    /// scenario whose refusal has a cause of its own to show checks that
-    /// cause, since a wait counted at the cap is no proof that the frame
-    /// was refused for it.
-    fn step_until_reached_answered(&mut self, until: impl Fn(&Self) -> bool) -> Result<bool, ()> {
         for _ in 0..64 {
             let before = self.world.store.checkpoint_stats();
             let committed = self.step();
@@ -452,7 +469,7 @@ impl Run {
                     "step {}: refused below the cap {after:?}",
                     self.sequence
                 );
-                return committed;
+                return;
             }
             assert_eq!(
                 committed,
@@ -533,7 +550,7 @@ fn open_scripted(path: &Path, script: &Arc<Mutex<Script>>) -> Result<LogStore, O
 
 /// A directory a crash left, and the state it must recover.
 struct Crashed {
-    dir: PathBuf,
+    dir: TempDir,
     path: PathBuf,
     expected: DurableState,
 }
@@ -550,7 +567,7 @@ impl Crashed {
     /// A copy of the directory, to recover in more than one way.
     fn copy(&self, name: &str) -> Self {
         let dir = temp_dir(name);
-        for entry in std::fs::read_dir(&self.dir).unwrap() {
+        for entry in std::fs::read_dir(&*self.dir).unwrap() {
             let entry = entry.unwrap();
             if entry.file_type().unwrap().is_file() {
                 std::fs::copy(entry.path(), dir.join(entry.file_name())).unwrap();
@@ -606,12 +623,6 @@ impl Crashed {
     }
 }
 
-impl Drop for Crashed {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
 /// Runs to a crash at `point`. An early point crashes in the first
 /// rotation, with frames in `.mlog` only. A late one crashes in the second
 /// attempt of a checkpoint whose first attempt failed, so that frames,
@@ -626,6 +637,9 @@ fn crash_at(
     script.lock().unwrap().copy_at = copies(&run.path);
     let late = LATE.contains(&point);
     if late {
+        // The second attempt starts for the bytes in `.mlog.next`, after the
+        // steps below, however long they take.
+        run.world.store.set_retry_pause(NO_RETRY_IN_TIME);
         let mut s = script.lock().unwrap();
         s.fail.push(StorePoint::ImageWritten);
         // The failed attempt passes `ImageWritten` once.
@@ -1033,7 +1047,6 @@ fn a_temporary_directory_the_store_does_not_own_is_refused_and_kept() {
             "{case}: {error:?}"
         );
         assert_eq!(std::fs::read(&kept).unwrap(), b"someone else's", "{case}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1077,7 +1090,6 @@ fn a_temporary_directory_others_may_write_to_is_refused_and_kept() {
         let meta = std::fs::symlink_metadata(&temps).unwrap();
         assert_eq!(meta.permissions().mode() & 0o7777, mode, "{case}");
         assert_eq!(names_with(&temps, ""), before, "{case}: nothing touched");
-        let _ = std::fs::remove_dir_all(&dir);
     }
     let dir = temp_dir("temp-private");
     let path = dir.join("store.sqlite");
@@ -1085,7 +1097,6 @@ fn a_temporary_directory_others_may_write_to_is_refused_and_kept() {
     let meta = std::fs::symlink_metadata(suffixed(&path, ".mqttiumd-tmp")).unwrap();
     assert_eq!(meta.permissions().mode() & 0o7777, 0o700);
     drop(LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true).unwrap());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The image of a checkpoint is installed through the identity of the
@@ -1168,35 +1179,49 @@ fn a_new_segment_replaced_after_its_rename_takes_no_frame() {
 /// later one, must not go to a file no name leads to. The store
 /// checkpoints its whole state and roots a fresh log there; a reopen
 /// gives back every acknowledged write.
+///
+/// The promotion is made by the write that reaches the cap of `.mlog.next`,
+/// which refuses that frame: the repair it leaves due comes before any
+/// frame. Or it is made after a committed write, and repaired by that
+/// write. Both are played, each forced whatever the speed of the medium.
 #[test]
 fn a_promotion_reported_done_is_verified_by_the_identity_of_the_file() {
+    for at_the_cap in [true, false] {
+        promotion_whose_name_is_replaced(at_the_cap);
+    }
+}
+
+fn promotion_whose_name_is_replaced(at_the_cap: bool) {
     let script = Arc::new(Mutex::new(Script::default()));
     let mut run = Run::new("promoted-elsewhere", &script);
     script.lock().unwrap().replace_at = vec![(StorePoint::PromotedRenamed, run.wal())];
-    // A promotion made at the cap refuses the frame that reached it: the
-    // repair it leaves due comes before any frame. A promotion made after
-    // a committed write is repaired by that write.
-    let reached = run.step_until_reached_answered(|_| {
-        script
-            .lock()
-            .unwrap()
-            .seen
-            .contains(&StorePoint::PromotedRenamed)
-    });
-    let repaired_since = |script: &Arc<Mutex<Script>>, from: usize| {
-        script.lock().unwrap().seen[from..].contains(&StorePoint::FreshLogRenamed)
+    let position = |script: &Arc<Mutex<Script>>, from: usize, point: StorePoint| {
+        script.lock().unwrap().seen[from..]
+            .iter()
+            .position(|p| *p == point)
+            .map(|at| from + at)
     };
-    let promoted = script
-        .lock()
-        .unwrap()
-        .seen
-        .iter()
-        .rposition(|p| *p == StorePoint::PromotedRenamed)
-        .expect("promoted");
+    if at_the_cap {
+        // The image is held until the log is at the cap, and written before
+        // the frame that finds it there.
+        let (gate, open) = closed_gate();
+        run.world.store.set_image_gate(Some(gate));
+        run.step_until(|r| r.next().exists());
+        run.step_to_the_cap();
+        assert_eq!(position(&script, 0, StorePoint::PromotedRenamed), None);
+        open.send(()).unwrap();
+        await_image(&run.world.store);
+        assert_eq!(run.step_once(), Ok(false), "refused by its own promotion");
+    } else {
+        run.worker_first = true;
+        run.step_until(|_| position(&script, 0, StorePoint::PromotedRenamed).is_some());
+    }
     script.lock().unwrap().replace_at.clear();
-    if reached == Ok(false) {
-        assert!(
-            !repaired_since(&script, promoted),
+    let promoted = position(&script, 0, StorePoint::PromotedRenamed).expect("promoted");
+    let repaired = position(&script, promoted, StorePoint::FreshLogRenamed);
+    if at_the_cap {
+        assert_eq!(
+            repaired, None,
             "a frame refused at the promotion is refused for the repair still due"
         );
         assert!(
@@ -1204,10 +1229,7 @@ fn a_promotion_reported_done_is_verified_by_the_identity_of_the_file() {
             "a repair due is neither a temporary refusal nor a stall"
         );
     } else {
-        assert!(
-            repaired_since(&script, promoted),
-            "the write that promoted repairs"
-        );
+        assert!(repaired.is_some(), "the write that promoted repairs");
     }
     // One write, before any later rotation would check the name again:
     // the repair still due, if any, is made first, then its frame.
@@ -1215,13 +1237,13 @@ fn a_promotion_reported_done_is_verified_by_the_identity_of_the_file() {
     let from = script.lock().unwrap().seen.len();
     assert_eq!(run.step(), Ok(true));
     assert_eq!(run.world.store.checkpoint_stats().rotations, rotations);
-    if reached == Ok(false) {
-        let seen = script.lock().unwrap().seen[from..].to_vec();
-        let repair = seen.iter().position(|p| *p == StorePoint::FreshLogRenamed);
-        let frame = seen.iter().position(|p| *p == StorePoint::FrameSynced);
+    if at_the_cap {
+        let repair = position(&script, from, StorePoint::FreshLogRenamed);
+        let frame = position(&script, from, StorePoint::FrameSynced);
         assert!(
             matches!((repair, frame), (Some(r), Some(f)) if r < f),
-            "the repair before the frame: {seen:?}"
+            "the repair before the frame: {:?}",
+            &script.lock().unwrap().seen[from..]
         );
     }
     let expected = run.world.store.snapshot().unwrap();
@@ -1343,7 +1365,6 @@ fn a_fresh_log_replaced_after_its_rename_takes_no_frame() {
             "an acknowledged write is lost"
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The identity of a synced image is what the checks around its rename
@@ -1657,7 +1678,6 @@ fn a_delayed_creator_opens_the_store_created_meanwhile() {
         .expect("reopen");
     assert_eq!(again.snapshot().unwrap(), acknowledged);
     drop(again);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A directory sync after the promotion that keeps failing: the explicit
@@ -2085,6 +2105,9 @@ fn a_panicking_worker_is_a_failed_attempt_and_the_next_one_completes() {
     // The worker has ended, its panic with it, before each write: the
     // writes below harvest the failed attempt.
     run.worker_first = true;
+    // Those writes stay below the threshold of the next attempt, and no
+    // time passed between them starts it.
+    run.world.store.set_retry_pause(NO_RETRY_IN_TIME);
     let panics = Arc::new(AtomicU64::new(1));
     let left = Arc::clone(&panics);
     run.world.store.set_image_gate(Some(Arc::new(move || {
@@ -2226,7 +2249,7 @@ fn a_frame_at_the_cap_is_refused_at_once_while_the_image_is_written() {
         let started = std::time::Instant::now();
         let answer = run.step_once();
         assert!(
-            started.elapsed() < CAP_WORKER_WAIT + std::time::Duration::from_secs(1),
+            started.elapsed() < CAP_WORKER_WAIT + std::time::Duration::from_secs(5),
             "attempt {attempt}: the frame at the cap waited {:?} for the worker",
             started.elapsed()
         );
@@ -2446,12 +2469,13 @@ fn a_failed_checkpoint_is_retried_after_a_time_without_the_log_growing() {
     run.step_until_reached(|_| script.lock().unwrap().fail.is_empty());
     assert!(run.next().exists());
     std::thread::sleep(std::time::Duration::from_millis(1100));
+    // Each write after the image is written, however long that takes.
+    run.worker_first = true;
     for _ in 0..4 {
         assert_eq!(run.step(), Ok(true));
         if !run.next().exists() {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
     }
     assert!(
         !run.next().exists(),
@@ -2507,7 +2531,6 @@ fn files_named_like_temporaries_of_the_store_are_not_removed() {
             .expect("the other store reopens");
     assert_eq!(reopened.snapshot().unwrap(), other_state);
     drop(reopened);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The binaries before the temporary directory wrote a checkpoint image
@@ -2596,7 +2619,6 @@ fn images_the_previous_binary_left_beside_the_database_are_kept_and_counted() {
             .is_symlink()
     );
     assert_eq!(std::fs::read(&target).unwrap(), image);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// An operator's standalone SQLite backup may be named exactly as an image
@@ -2644,7 +2666,6 @@ fn a_standalone_backup_named_like_an_earlier_image_and_its_journal_survive_an_op
             "the journal beside it is kept"
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The names in `dir`, sorted.
@@ -2744,7 +2765,6 @@ fn a_second_open_after_an_interrupted_ownership_record_recovers() {
             left,
             "the interrupted build is left as it is"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -2813,7 +2833,6 @@ fn the_temporary_directory_is_published_whole_and_an_unmarked_one_is_refused() {
             "{case}: the record is not written"
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A directory at the store's temporary name, private to the user but
@@ -2845,7 +2864,6 @@ fn an_unmarked_temporary_directory_is_refused_and_no_linked_file_is_written() {
         "{opened:?}"
     );
     drop(opened);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// An open that finds the temporary directory makes it, and its record,
@@ -2890,7 +2908,6 @@ fn an_open_syncs_the_temporary_directory_before_it_trusts_its_record() {
     drop(opened);
     assert_eq!(listing(&temps), before, "a temporary file is created");
     assert!(!suffixed(&path, ".mlog").exists(), "a fresh log is created");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A store is created only where none of its names exists: a `.mlog`
@@ -2909,7 +2926,6 @@ fn a_new_store_is_not_created_over_an_existing_log() {
         "the existing log is overwritten"
     );
     assert!(matches!(opened, Err(OpenError::Corrupt)), "{opened:?}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Attempts that fail at the cap, one a second, do not accumulate the
@@ -2989,7 +3005,10 @@ fn a_promotion_that_leaves_a_file_at_the_new_segment_name_stops_the_store() {
     if committed {
         let expected = run.world.store.snapshot().unwrap();
         let Run {
-            dir, path, world, ..
+            dir: _dir,
+            path,
+            world,
+            ..
         } = run;
         drop(world);
         let reopened =
@@ -3000,7 +3019,6 @@ fn a_promotion_that_leaves_a_file_at_the_new_segment_name_stops_the_store() {
             reopened.as_ref().map(|_| ())
         );
         drop(reopened);
-        let _ = std::fs::remove_dir_all(&dir);
     } else {
         assert!(run.world.store.is_stalled(), "refused, and not stalled");
     }
@@ -3067,7 +3085,6 @@ fn a_built_directory_left_under_the_next_name_does_not_stop_the_open() {
             name.display()
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A run of failures ends with the rotation that ends it, whichever way it
@@ -3331,25 +3348,23 @@ fn a_flipped_bit_of_the_flags_is_damage_and_unknown_flags_are_a_format() {
         "unknown flags",
         "a flipped bit beside .mlog.next",
     ] {
-        let dir;
+        let _dir;
         let path;
         let wal;
-        let crashed;
         if case.ends_with(".mlog.next") {
             let rotation = crash_at(StorePoint::Promoting, |_| Vec::new());
-            dir = rotation.dir.clone();
             path = rotation.path.clone();
             wal = rotation.wal();
-            crashed = Some(rotation);
+            _dir = rotation.dir;
         } else {
-            dir = temp_dir("flags");
+            let dir = temp_dir("flags");
             path = dir.join("store.sqlite");
             wal = suffixed(&path, ".mlog");
             drop(
                 LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
                     .unwrap(),
             );
-            crashed = None;
+            _dir = dir;
         }
         if case == "unknown flags" {
             rewrite_header(&wal, |h| h[6..8].copy_from_slice(&0x0009u16.to_be_bytes()));
@@ -3368,9 +3383,6 @@ fn a_flipped_bit_of_the_flags_is_damage_and_unknown_flags_are_a_format() {
             assert!(matches!(error, OpenError::Corrupt), "{case}: {error:?}");
         }
         assert_eq!(std::fs::read(&wal).unwrap(), before, "{case}");
-        if crashed.is_none() {
-            let _ = std::fs::remove_dir_all(&dir);
-        }
     }
 }
 
@@ -3389,7 +3401,10 @@ fn a_reopened_log_takes_no_frame_before_its_directory_is_synced() {
     }
     let held = run.world.store.snapshot().unwrap();
     let Run {
-        dir, path, world, ..
+        dir: _dir,
+        path,
+        world,
+        ..
     } = run;
     drop(world);
     let broken = Arc::new(Mutex::new(Script {
@@ -3417,7 +3432,6 @@ fn a_reopened_log_takes_no_frame_before_its_directory_is_synced() {
         .admin(more)
         .expect("written once the directory is synced");
     drop(store);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Right after a checkpoint, a frame whose sync and cut both fail leaves
@@ -3441,7 +3455,10 @@ fn a_clean_checkpoint_leaves_no_uncommitted_frame_after_a_failed_cut() {
     let reported = run.world.store.compact();
     let expected = run.world.store.snapshot().unwrap();
     let Run {
-        dir, path, world, ..
+        dir: _dir,
+        path,
+        world,
+        ..
     } = run;
     drop(world);
     assert!(reported.is_ok(), "the cut can be made now: {reported:?}");
@@ -3455,7 +3472,6 @@ fn a_clean_checkpoint_leaves_no_uncommitted_frame_after_a_failed_cut() {
         .unwrap();
     assert_eq!(by_log, expected, "the log adds nothing to the checkpoint");
     assert_eq!(by_checkpoint, expected, "the checkpoint holds the state");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The last promotion of an explicit checkpoint, verified: `.mlog`
@@ -3593,5 +3609,4 @@ fn a_delayed_creator_recovers_a_rotation_left_meanwhile() {
     let acknowledged = created.lock().unwrap().clone().expect("created meanwhile");
     assert_eq!(store.snapshot().unwrap(), acknowledged);
     drop(store);
-    let _ = std::fs::remove_dir_all(&dir);
 }

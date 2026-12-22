@@ -1362,6 +1362,8 @@ pub struct LogStore {
     retry_after: Option<Instant>,
     stats: CheckpointStats,
     #[cfg(feature = "log-write-points")]
+    retry_pause: Option<Duration>,
+    #[cfg(feature = "log-write-points")]
     image_gate: Option<ImageGate>,
     #[cfg(feature = "log-write-points")]
     teardown_gate: Option<ImageGate>,
@@ -1527,6 +1529,8 @@ impl LogStore {
                     points,
                     retry_after: None,
                     stats: CheckpointStats::default(),
+                    #[cfg(feature = "log-write-points")]
+                    retry_pause: None,
                     #[cfg(feature = "log-write-points")]
                     image_gate: None,
                     #[cfg(feature = "log-write-points")]
@@ -1740,6 +1744,8 @@ impl LogStore {
             retry_after: None,
             stats: CheckpointStats::default(),
             #[cfg(feature = "log-write-points")]
+            retry_pause: None,
+            #[cfg(feature = "log-write-points")]
             image_gate: None,
             #[cfg(feature = "log-write-points")]
             teardown_gate: None,
@@ -1908,6 +1914,23 @@ impl LogStore {
         } else {
             UnknownCause::Commit
         }
+    }
+
+    /// How long a failed checkpoint waits before its next attempt.
+    fn retry_pause(&self) -> Duration {
+        #[cfg(feature = "log-write-points")]
+        if let Some(pause) = self.retry_pause {
+            return pause;
+        }
+        CHECKPOINT_RETRY_AFTER
+    }
+
+    /// Replaces `CHECKPOINT_RETRY_AFTER` for the checkpoints that fail from
+    /// now on, in instrumented builds: under a long pause only the growth
+    /// of the log starts the next attempt, whatever the speed of the medium.
+    #[cfg(feature = "log-write-points")]
+    pub fn set_retry_pause(&mut self, pause: Duration) {
+        self.retry_pause = Some(pause);
     }
 
     /// Installs the gate the checkpoint worker passes before writing.
@@ -2490,7 +2513,7 @@ impl LogStore {
 
     fn checkpoint_failed(&mut self, error: &OpenError) {
         self.stats.failures += 1;
-        self.retry_after = Some(Instant::now() + CHECKPOINT_RETRY_AFTER);
+        self.retry_after = Some(Instant::now() + self.retry_pause());
         // Reported once per run of failures, with the cause of its first.
         if !self.image_failed {
             self.image_failed = true;
