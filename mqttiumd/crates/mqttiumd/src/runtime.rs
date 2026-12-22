@@ -2482,8 +2482,9 @@ impl Runtime<'_> {
         }
     }
 
-    /// Whether a stop leaves this end to the next start: a stop commits only
-    /// what the next start could not find out by itself.
+    /// Whether a stop leaves `end`, of a session whose expiry in the store is
+    /// `stored`, to the next start: a stop commits only what the next start
+    /// could not find out by itself.
     ///
     /// The next start erases every session of zero expiry, as after a crash,
     /// and keeps every session that never expires; neither end has anything
@@ -2491,18 +2492,39 @@ impl Runtime<'_> {
     /// a finite interval counts from now, and an expiry the DISCONNECT
     /// changed is known only here. A successor whose CONNECT waits must not
     /// find the session its predecessor ends, so that end is committed too.
-    fn left_to_the_next_start(
-        &self,
-        session: SessionId,
-        intent: CloseIntent,
-        stored: SessionExpiry,
-    ) -> bool {
+    fn left_to_the_next_start(&self, end: &Input, stored: SessionExpiry) -> bool {
+        let (session, expiry) = match end {
+            Input::EndSession { connection, .. } => {
+                (connection.session, SessionExpiry::OnDisconnect)
+            }
+            Input::DetachSession {
+                connection, expiry, ..
+            } => (connection.session, *expiry),
+            _ => return false,
+        };
         self.stopping
             .as_ref()
             .is_some_and(|contended| !contended.contains(&session))
-            && intent.will.is_none()
-            && intent.expiry == stored
+            && expiry == stored
             && matches!(stored, SessionExpiry::OnDisconnect | SessionExpiry::Never)
+    }
+
+    /// The stop begins: of the ends that wait in the lifecycle queue, those
+    /// `left_to_the_next_start` go. One already handed to the owner is
+    /// committed. An expiry already due is too: where the next start does
+    /// not recognise the clock, it goes on from the last instant committed,
+    /// and the session would live again until its deadline comes once more.
+    fn leave_waiting_ends(&mut self) {
+        let mut lifecycle = std::mem::take(&mut self.lifecycle);
+        lifecycle.withdraw_closes(|waiting| {
+            waiting
+                .client
+                .as_ref()
+                .and_then(|client| self.sessions.get(client.as_slice()))
+                .filter(|held| Some(held.id) == waiting.session)
+                .is_some_and(|held| self.left_to_the_next_start(&waiting.input, held.expiry))
+        });
+        self.lifecycle = lifecycle;
     }
 
     /// Whether a successor of the closing generation's Client Identifier
@@ -7006,8 +7028,8 @@ impl Runtime<'_> {
                 settled: std::cell::Cell::new(false),
             };
             if let Some(session) = peer.session
-                && !self.left_to_the_next_start(session, intent, peer.connect_expiry)
                 && let Some(input) = Self::closure_input(session, generation, opened_by, intent)
+                && !self.left_to_the_next_start(&input, peer.connect_expiry)
             {
                 closing.intent_queued = Self::intent_gates_successor(&input, peer.connect_expiry);
                 self.queue(input)?;
@@ -7075,6 +7097,7 @@ impl Runtime<'_> {
                 .map(|held| held.id)
                 .collect(),
         );
+        self.leave_waiting_ends();
         let mut generations: Vec<_> = self.peers.keys().copied().collect();
         generations.sort_unstable();
         // Before the first close, which may drain the inputs: every
@@ -7430,9 +7453,9 @@ impl Runtime<'_> {
                                 explicit: false,
                                 will: None,
                             })
-                        }) && !self.left_to_the_next_start(session, intent, expiry)
-                            && let Some(input) =
-                                Self::closure_input(session, generation, Some(changed_by), intent)
+                        }) && let Some(input) =
+                            Self::closure_input(session, generation, Some(changed_by), intent)
+                            && !self.left_to_the_next_start(&input, expiry)
                         {
                             if let Some(closing) = self.closing_generations.get_mut(&generation) {
                                 closing.intent_queued =

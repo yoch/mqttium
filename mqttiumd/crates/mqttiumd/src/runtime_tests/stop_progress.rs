@@ -1,20 +1,29 @@
 //! The stop goes on as long as it advances, phase by phase, and gives up a
 //! phase that no longer does (`runtime::stop`).
+use super::lifecycle_batch::{detach_expiring_sessions, make_due, sample};
 use super::settled_wait::with_settling_store_in;
 use super::*;
 use crate::delivery_shard::ShardTest;
+use crate::session_time::testing::FakeClock;
 
 const HELD: SessionExpiry = SessionExpiry::After(600);
 
-/// Opens a session of `expiry` for `client` and returns its connection.
-fn open(runtime: &mut Runtime<'_>, client: &str, expiry: SessionExpiry) -> TcpStream {
+/// Opens the session `connect` asks for and returns its connection.
+fn opened(runtime: &mut Runtime<'_>, connect: codec::Connect) -> (ConnectionGeneration, TcpStream) {
     let (generation, mut stream) = peer(runtime);
-    let mut connect = connect_packet(client.as_bytes());
-    connect.expiry = expiry;
     runtime.connect(generation, connect).unwrap();
     until(runtime, |r| r.session_requests.is_empty());
     assert_eq!(served_frame(runtime, &mut stream).0, 0x20);
-    stream
+    (generation, stream)
+}
+
+/// A session of `expiry` for `client`, without a Will.
+fn open(runtime: &mut Runtime<'_>, client: &str, expiry: SessionExpiry) -> TcpStream {
+    let connect = codec::Connect {
+        expiry,
+        ..connect_packet(client.as_bytes())
+    };
+    opened(runtime, connect).1
 }
 
 /// The code a stop ended with.
@@ -134,6 +143,86 @@ fn a_stop_commits_no_end_the_next_start_finds_by_itself() {
             assert_eq!(completed, [2], "those that outlive the stop");
         },
     );
+}
+
+/// The same of the ends that wait when the stop begins, of clients gone
+/// before it: what is committed is the instant a finite expiry counts from,
+/// and the end of a finite expiry its client lowered to zero, which the
+/// store does not know of (here `lowered`).
+///
+/// What may wait for an end, and what becomes of it when the end goes:
+/// - a CONNECT of the same client, a take-over included: its session is
+///   among those a stop leaves nothing of, so the end stays and is
+///   committed (here `awaited`);
+/// - an open or an expiry of the same session, parked behind the end in the
+///   queue: only that CONNECT's, or one of a session with no end waiting;
+/// - the queue's counts and the bound on closes, and the stop's own count of
+///   what is left: here, by a stop that ends, each count checked at each
+///   turn against what it counts.
+///
+/// The expiries already due are committed (here `due-`). The next start
+/// would find them only where it recognises the clock: elsewhere it goes on
+/// from the last instant committed, and they would live again meanwhile.
+#[test]
+fn a_stop_leaves_the_next_start_the_ends_that_waited_before_it() {
+    const ENDED: usize = 24;
+    const DUE: usize = 20;
+    let clock = Arc::new(FakeClock::new(sample(0)));
+    with_runtime_clock(128, clock.clone(), |runtime, directory| {
+        detach_expiring_sessions(runtime, DUE);
+        let mut clients: Vec<_> = (0..ENDED)
+            .map(|n| {
+                let client = format!("zero-{n:02}");
+                open(runtime, &client, SessionExpiry::OnDisconnect)
+            })
+            .collect();
+        clients.push(open(runtime, "awaited", SessionExpiry::OnDisconnect));
+        clients.push(open(runtime, "finite", HELD));
+        clients.push(open(runtime, "lowered", HELD));
+        let lowered = *runtime.peers.keys().max().unwrap();
+        let now = runtime.session_now().unwrap();
+        let disconnect = (Some(SessionExpiry::OnDisconnect), None, now);
+        runtime
+            .latch_close_facts(lowered, "client_disconnect", Some(disconnect))
+            .unwrap();
+        let connected: Vec<_> = runtime.peers.keys().copied().collect();
+        let (successor, stream) = peer(runtime);
+        clients.push(stream);
+        for generation in connected {
+            runtime.close(generation, "test_lost").unwrap();
+        }
+        runtime
+            .connect(successor, connect_packet(b"awaited"))
+            .unwrap();
+        make_due(runtime, &clock, DUE);
+        assert!(!runtime.session_requests.is_empty(), "a CONNECT waits");
+        // The first ends are with the writer already: they stay committed.
+        let waiting = runtime.lifecycle.closes_waiting();
+        assert!((4..=ENDED + 3).contains(&waiting), "{waiting} ends wait");
+        runtime.shutdown_within(PATIENCE).unwrap();
+        assert!(runtime.lifecycle.is_empty());
+        assert_eq!(runtime.lifecycle.closes_waiting(), 0);
+        drop(clients);
+        let store =
+            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+        let held = |prefix: &[u8]| {
+            let named = store.sessions.values();
+            named
+                .filter(|held| held.client_id.starts_with(prefix))
+                .count()
+        };
+        assert_eq!(held(b"zero-"), waiting - 3, "left to the next start");
+        let committed = [b"awaited".as_slice(), b"due-", b"lowered"].map(held);
+        assert_eq!(committed, [0, 0, 0], "ended by the stop");
+        let finite = store
+            .sessions
+            .values()
+            .find(|held| held.client_id == b"finite");
+        assert!(
+            finite.unwrap().detached.is_some(),
+            "its instant is committed"
+        );
+    });
 }
 
 fn journal_rows(directory: &Path) -> Vec<serde_json::Value> {
