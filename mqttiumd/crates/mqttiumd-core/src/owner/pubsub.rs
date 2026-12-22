@@ -2548,10 +2548,9 @@ impl Owner {
             return Err(IMPOSSIBLE);
         }
         if let Some(limits) = self.limits
-            && changes
-                .as_slice()
-                .iter()
-                .any(|c| c.topic.len() as u64 > u64::from(limits.max_topic_bytes))
+            && changes.as_slice().iter().any(|c| {
+                c.granted.is_some() && c.topic.len() as u64 > u64::from(limits.max_topic_bytes)
+            })
         {
             return Err(IMPOSSIBLE);
         }
@@ -2933,12 +2932,9 @@ impl Owner {
             .ok_or(IMPOSSIBLE)?;
         let mut total = self.pubsub.loaded_bytes();
         let mut added = 0usize;
-        let limits = self.limits.ok_or(IMPOSSIBLE)?;
         for (position, item) in items.iter().enumerate() {
             if item.target != session
                 || item.target_revision != target.revision
-                || item.topic.len() as u64 > u64::from(limits.max_topic_bytes)
-                || item.payload.len() as u64 > limits.max_payload_bytes.get()
                 || (item.cause == DeliveryCause::RetainedReplay && !item.retain)
                 || self.check_message_expiry(item.expiry).is_err()
                 || item

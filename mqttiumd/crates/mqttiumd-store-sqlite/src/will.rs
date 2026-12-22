@@ -2,8 +2,8 @@
 use super::*;
 use mqttiumd_contract::session::{SessionAction, SessionChange, SessionLifecycle};
 use mqttiumd_contract::will::{
-    MAX_WILL_BYTES, MAX_WILL_INTENTS, MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillIntent,
-    WillPublication, WillSpec, WillState,
+    MAX_WILL_INTENTS, MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillIntent, WillPublication,
+    WillSpec, WillState,
 };
 use mqttiumd_store_api::WillPage;
 
@@ -138,19 +138,12 @@ pub(super) fn snapshot(
     let mut rows = statement.query([])?;
     let mut out = BTreeMap::new();
     let mut meter = reader::Meter::new(budget);
-    let mut payload_bytes = 0u64;
     while let Some(row) = rows.next()? {
         if out.len() >= MAX_WILL_INTENTS {
             return Err(ReadError::LimitExceeded.into());
         }
         let (id, _, _, _, bytes) = metadata(conn, row, meta)?;
         meter.charge(bytes)?;
-        payload_bytes = payload_bytes
-            .checked_add(reader::borrow_blob(row, 5, MAX_WILL_PAYLOAD_BYTES)?.len() as u64)
-            .ok_or(ReadError::LimitExceeded)?;
-        if payload_bytes > MAX_WILL_BYTES {
-            return Err(ReadError::LimitExceeded.into());
-        }
         let intent = build(conn, row, meta, budget)?;
         out.insert(id, intent);
     }
@@ -172,7 +165,6 @@ pub(super) fn page(
     let mut rows = statement.query([])?;
     let mut meter = reader::Meter::new(budget);
     let mut count = 0usize;
-    let mut payload_bytes = 0u64;
     let mut more = false;
     while let Some(row) = rows.next()? {
         count += 1;
@@ -181,12 +173,6 @@ pub(super) fn page(
         }
         // Validate before filtering: corrupt state is never interpreted as no work.
         let (id, _, state, _, bytes) = metadata(conn, row, meta)?;
-        payload_bytes = payload_bytes
-            .checked_add(reader::borrow_blob(row, 5, MAX_WILL_PAYLOAD_BYTES)?.len() as u64)
-            .ok_or(ReadError::LimitExceeded)?;
-        if payload_bytes > MAX_WILL_BYTES {
-            return Err(ReadError::LimitExceeded.into());
-        }
         if state != WillState::Pending || after.is_some_and(|a| id <= a) {
             continue;
         }
@@ -220,7 +206,6 @@ pub(super) fn has_client(conn: &Connection, meta: &Meta, client: &[u8]) -> Resul
     let mut rows = statement.query([])?;
     let mut count = 0usize;
     let mut found = false;
-    let mut payload_bytes = 0u64;
     while let Some(row) = rows.next()? {
         count += 1;
         if count > MAX_WILL_INTENTS {
@@ -266,12 +251,6 @@ pub(super) fn has_client(conn: &Connection, meta: &Meta, client: &[u8]) -> Resul
         {
             return Err(ReadError::LimitExceeded.into());
         }
-        payload_bytes = payload_bytes
-            .checked_add(payload as u64)
-            .ok_or(ReadError::LimitExceeded)?;
-        if payload_bytes > MAX_WILL_BYTES {
-            return Err(ReadError::LimitExceeded.into());
-        }
         found |= stored == client;
     }
     Ok(found)
@@ -281,19 +260,12 @@ pub(super) fn recover(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
     let mut statement = conn.prepare_cached(SELECT)?;
     let mut rows = statement.query([])?;
     let mut count = 0usize;
-    let mut bytes = 0u64;
     while let Some(row) = rows.next()? {
         count = count.checked_add(1).ok_or(ReadError::LimitExceeded)?;
         if count > MAX_WILL_INTENTS {
             return Err(ReadError::LimitExceeded.into());
         }
         metadata(conn, row, meta)?;
-        bytes = bytes
-            .checked_add(reader::borrow_blob(row, 5, MAX_WILL_PAYLOAD_BYTES)?.len() as u64)
-            .ok_or(ReadError::LimitExceeded)?;
-        if bytes > MAX_WILL_BYTES {
-            return Err(ReadError::LimitExceeded.into());
-        }
     }
     drop(rows);
     drop(statement);
@@ -326,26 +298,11 @@ pub(super) fn open(
     if has_client(conn, meta, client_id.as_slice())? {
         return refused(RejectReason::PreconditionFailed);
     }
-    if let Some(spec) = will {
-        if spec.topic.len() > meta.limits.max_topic_bytes
-            || spec.payload.len() > meta.limits.max_payload_bytes
-        {
-            return refused(RejectReason::PreconditionFailed);
-        }
-        let (count, bytes): (i64, i64) = conn.query_row(
-            "SELECT count(*),coalesce(sum(length(payload)),0) FROM wills",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        if count < 0
-            || count as usize >= MAX_WILL_INTENTS
-            || bytes < 0
-            || (bytes as u64)
-                .checked_add(spec.payload.len() as u64)
-                .is_none_or(|n| n > MAX_WILL_BYTES)
-        {
-            return refused(RejectReason::CapacityExceeded(Resource::PayloadBytes));
-        }
+    if let Some(spec) = will
+        && (spec.topic.len() > meta.limits.max_topic_bytes
+            || spec.payload.len() > meta.limits.max_payload_bytes)
+    {
+        return refused(RejectReason::PreconditionFailed);
     }
     let legacy = SessionLifecycle {
         operation: command.operation,
@@ -361,6 +318,11 @@ pub(super) fn open(
     if let (Some(spec), CommitFacts::SessionLifecycle(SessionChange::Opened { session, .. })) =
         (will, facts)
     {
+        // The deliveries of the session this one replaces have left.
+        charge(meta, Accounts::will(will_content(spec)))?;
+        if meta.accounts.wills > MAX_WILL_INTENTS as u64 {
+            return refused(RejectReason::CapacityExceeded(Resource::PayloadBytes));
+        }
         conn.prepare_cached(
             "INSERT INTO wills(id,session,state,retain,qos,owner,client_id,topic,payload) \
              VALUES(?1,?2,1,?3,?4,?5,?6,?7,?8)",
@@ -377,6 +339,28 @@ pub(super) fn open(
         ])?;
     }
     Ok(facts)
+}
+
+/// Removes the Wills a `DELETE … RETURNING length(payload)+length(topic)`
+/// names, and what they take from the account; how many there were.
+pub(super) fn remove(
+    conn: &Connection,
+    meta: &mut Meta,
+    delete: &str,
+    key: impl rusqlite::Params,
+) -> Result<u64, Fault> {
+    let mut statement = conn.prepare_cached(delete)?;
+    let mut rows = statement.query(key)?;
+    let mut removed = 0;
+    while let Some(row) = rows.next()? {
+        let content = u64::try_from(row.get::<_, i64>(0)?).map_err(|_| Corrupt)?;
+        meta.accounts = meta
+            .accounts
+            .released(Accounts::will(content))
+            .ok_or(Fault::Corrupt)?;
+        removed += 1;
+    }
+    Ok(removed)
 }
 
 pub(super) fn end(
@@ -424,11 +408,12 @@ pub(super) fn end(
                 guard.session.to_be_bytes().as_slice()
             ])?;
     } else {
-        conn.prepare_cached("DELETE FROM wills WHERE id=?1 AND session=?2 AND state=1")?
-            .execute(params![
-                key.as_slice(),
-                guard.session.to_be_bytes().as_slice()
-            ])?;
+        remove(
+            conn,
+            meta,
+            "DELETE FROM wills WHERE id=?1 AND session=?2 AND state=1 RETURNING length(payload)+length(topic)",
+            params![key.as_slice(), guard.session.to_be_bytes().as_slice()],
+        )?;
     }
     let detach = SessionLifecycle {
         operation: command.operation,
@@ -475,6 +460,16 @@ pub(super) fn publish(
     }
     drop(rows);
     drop(statement);
+    // The message takes the place its Will held.
+    if remove(
+        conn,
+        meta,
+        "DELETE FROM wills WHERE id=?1 AND state=2 RETURNING length(payload)+length(topic)",
+        [value.will.to_be_bytes().as_slice()],
+    )? != 1
+    {
+        return refused(RejectReason::PreconditionFailed);
+    }
     let admit = Admission {
         expiry: None,
         properties: None,
@@ -504,13 +499,6 @@ pub(super) fn publish(
         value.live_retain.as_ref(),
         payload,
     )?;
-    if conn
-        .prepare_cached("DELETE FROM wills WHERE id=?1 AND state=2")?
-        .execute([value.will.to_be_bytes().as_slice()])?
-        != 1
-    {
-        return refused(RejectReason::PreconditionFailed);
-    }
     Ok(CommitFacts::WillPublished {
         will: value.will,
         publication: value.publication,

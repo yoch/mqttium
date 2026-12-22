@@ -29,7 +29,7 @@ use mqttiumd_contract::outcome::RejectReason;
 use mqttiumd_store_api::{Applied, Durability, DurableStore, UnknownCause};
 
 use crate::{
-    Abort, Halt, Meta, Recognised, SqliteStore, StoreCaches, TxDelta, Txn, halt, read_meta,
+    Abort, Halt, Meta, Recognised, SqliteStore, StoreCaches, TxDelta, Txn, halt,
     recognise_with_meta, rejection_answer, stage_command, stage_rejection, unread, write_meta,
 };
 
@@ -175,7 +175,7 @@ fn member(
             }
             meta
         }
-        None => match read_meta(conn) {
+        None => match caches.writable_meta(conn) {
             Ok(loaded) => cached_meta.insert(loaded),
             Err(fault) => return Ok(unread(&fault)),
         },
@@ -254,7 +254,10 @@ fn savepoint<T, E>(
             .map_err(|_| Lost)
     };
     run("SAVEPOINT member")?;
-    let mut member_meta = *meta;
+    let mut member_meta = Meta {
+        before: meta.accounts,
+        ..*meta
+    };
     let staged = (|| {
         #[cfg(test)]
         if let Some(error) = crate::transaction_read_tests::take_if_transaction(conn) {

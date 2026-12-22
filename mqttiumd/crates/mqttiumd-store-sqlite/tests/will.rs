@@ -691,6 +691,7 @@ fn canonical_pressure(mut store: impl DurableStore) {
 #[test]
 fn both_stores_reserve_small_fence_progress_when_large_open_receipts_are_full() {
     let mut limits = fixture_limits();
+    limits.stored_bytes = 64 << 20;
     limits.max_payload_bytes = 32768;
     limits.receipt_slots = ReceiptSlots::new(8192);
     limits.max_sessions = 128;

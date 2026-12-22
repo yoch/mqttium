@@ -81,7 +81,7 @@ cargo build --locked -p mqttiumd
 python -m pip install -r tests/system/requirements.txt
 ```
 
-Four options size and observe the executable (records 0044, 0046, 0051
+Five options size and observe the executable (records 0044, 0046, 0051
 and 0066):
 
 | Option | Values | Default |
@@ -89,6 +89,7 @@ and 0066):
 | `--io-threads N` | 0 to 32. `0` is the single-owner mode: the coordinator thread also does the network I/O, with no reactor thread; it serves plain TCP with `--delivery-shards 0` only, and is refused at start-up with TLS or delivery shards. `N >= 1` runs `N` reactor threads beside the coordinator (the threaded mode). The configuration file sets the same with `mqttiumd_io_threads N`; the command line wins | Single-owner for a plain TCP listener without delivery shards; otherwise the threaded mode, with as many reactor threads as the CPUs available, within 2 to 4 |
 | `--delivery-shards K` | 0 to 16. With `K >= 1`, deliveries to subscribers are served by `K` more threads, each the owner of the sessions it is given. **Experimental**: the readiness line says so; of the protocol between the threads only the inline-claim lease has a model (`models/inline-lease`), and the open conditions are listed in `docs/reception/open-conditions.md` | 0: one owner, the runtime of record 0044 |
 | `--max-connections N` | 1 to 4,096, the number of durable sessions; another value is refused | 4,096; 16 in a build with `test-hooks`, the profile of the earlier receptions |
+| `--stored-messages-limit LIMIT` | What the stored messages may take, a percentage or a size: `mqttiumd_stored_messages_limit` below | 25% |
 | `--event-level LEVEL` | `ops` writes lifecycle, refusal and fault records and counts every per-message observation in one `counters` record per second; `audit` writes every record. A journal file that refuses its lines ends the run at `audit`, not at `ops` | `ops`; `audit` in a build with `test-hooks` |
 
 Native settings with explicit bounds open values this version fixed
@@ -112,6 +113,69 @@ in its `restart_required` record.
 | `mqttiumd_tls_chain_certificates` | Certificates of a client's chain, its leaf included, on a listener that requires client certificates; the chain stays within 32,768 bytes in all | 4 | 4 to 10 | Raising admits deeper client PKIs (more intermediates), at the cost of more signature checks per handshake |
 | `mqttiumd_tls_certificate_bytes` | Size of each certificate of a client's chain, on a listener that requires client certificates; the chain stays within 32,768 bytes in all | 8,192 bytes | 8,192 to 16,384 bytes | Raising admits certificates with large extensions, at the cost of more bytes parsed per unauthenticated handshake |
 | `mqttiumd_auth_per_source` | Password checks of one source address queued or running at once; its next CONNECTs wait their turn within the CONNECT timeout, at most four times this many (at least 64) | 4 | 1 to 64 | Raising serves many clients behind one address (a gateway, a NAT) sooner while other addresses also connect, at the cost of a larger share of the checks one address can take from the others; lowering bounds that share more tightly |
+
+`mqttiumd_stored_messages_limit` (`--stored-messages-limit` on the command
+line, which wins) bounds what the stored messages may take, retained messages
+and Wills included. It is a percentage, from `1%` to `100%`, or a size of at
+least `1M` (`K`, `M`, `G` and `T` are powers of 1,024), and `25%` by default.
+A percentage is that of the memory of the machine, or of the limit of its
+container (control groups, version 2 or 1) when that is lower, in the `log`
+and `volatile` modes; in the `durable` mode it is that of the file system that
+holds the store. It is read once, at the start. Where the system does not tell
+that size (the memory, on macOS; a file system that reports none), the stored
+messages may take 256 MiB if nothing is written, and a percentage that is
+written refuses the start (`stored_messages_limit_unmeasured`): a size must be
+given. A message counts its content (its payload, its topic and its
+properties) and 1,024 bytes, and 256 bytes for each receiver after the first.
+A retained message sent to a new subscriber counts 256 bytes, its topic and
+its properties again, not its payload; a QoS 2 message that waits for its
+PUBREL once every receiver has it, its topic and its properties; a Will, its
+payload, its topic and 1,024 bytes.
+
+The limit has two shares. Seven eighths are for the messages, the retained
+ones included, which may take half of the limit; a new message past its share
+is refused, those accepted are kept. The last eighth is for the Wills of the
+clients that are connected or left without a DISCONNECT, and for nothing else:
+a CONNECT with a Will is refused only when that share is full, never because
+messages fill theirs: the client whose queue fills the store comes back and
+empties it, unless the Will of its last connection still waits for room, since
+a CONNECT waits for the last Will of its client. The message a Will becomes
+counts with the messages: it waits when their share is full. The journal's
+`stored_messages_limit` record gives what the run obtained: `setting`, `of`
+(what it is a part of), `total_bytes`, `available_bytes` (`durable` only: what
+is free, or taken by the store already), `stored_bytes`, the whole, and its
+shares `message_bytes`, `retained_bytes` and `will_bytes`. A limit above
+`available_bytes` draws a start-up warning.
+
+**A store under other limits.** The limits belong to the run, not to the store.
+Higher ones never refuse a start. An amount the store holds more of does,
+`mqttiumd_stored_messages_limit` written as a size among them: the start is
+refused with `store_over_limit`, whose record names the `limit`
+(`max_sessions`, `max_route_targets`, `references`, `exchange_slots`,
+`receipt_slots`, `message_bytes`, `retained_bytes` or `will_bytes`), what the
+store holds (`held`) and what is `allowed`. That is decided before the run
+writes anything: a refused start changes nothing of what the store holds, a log
+whose end is torn or a checkpoint in progress included, and it opens again
+under limits that have room. Only a change of the file that a power cut
+stopped halfway is undone first, which gives back its last committed content.
+
+A percentage never refuses a start: the machine may be smaller than at the last
+one, or measure its memory otherwise, with nothing changed in the
+configuration. A store that holds more than it now gives opens, with a start-up
+warning for each share it is over (`limit`, `held`, `allowed`). It delivers,
+acknowledges and removes what it holds, and takes a message that replaces a
+larger retained one; it refuses what adds to that share until enough is
+released. A retained message sent to a new subscriber adds to it: a SUBSCRIBE
+with a filter that matches one is refused whole (0x97 for each filter, 0x80 in
+MQTT 3.1.1). Retained messages do not leave by themselves: where they fill the
+share, clients have to clear some of them, or the limit has to be raised.
+
+The bounds of one message (its content, its topic, its receivers) are not
+compared: they apply to the next messages, and what is stored is delivered
+whatever they are. A store of another format is refused as well, unchanged,
+with `store_format_unsupported` and its `format`; one made with pinned client
+certificates and started without them, or the reverse, with
+`security_policy_mismatch`.
 
 **Serving modes.** When neither the command line nor the configuration
 file sets the I/O threads, a plain TCP listener without delivery shards is
@@ -592,8 +656,8 @@ a volatile queue of 32,768 entries whose payload is charged per recipient
 reference, although immutable payload bytes are shared, against a limit of
 64 MiB. A new fanout that does not fit is dropped as a batch with
 `capacity_exceeded`. The frozen profile had 128 entries and 4 MiB for each. The durable
-account has 256 MiB payload, 65,536 references and 32,768 exchange slots shared by
-incoming QoS 2 and claimed outgoing QoS 1 and 2. For outgoing QoS 1 and 2 the broker caps the active PUBLISH window at
+account has 65,536 references and 32,768 exchange slots, and the memory
+`mqttiumd_stored_messages_limit` gives the stored messages, shared by incoming QoS 2 and claimed outgoing QoS 1 and 2. For outgoing QoS 1 and 2 the broker caps the active PUBLISH window at
 256 per connection and honors a smaller Receive Maximum from the peer. The
 eight announced by the broker is the incoming limit. QoS 0 uses no such slot.
 
@@ -1414,8 +1478,9 @@ Will variants outside the received profile and general migration remain separate
 
 ## Durable retained values (record 0032)
 
-The normal preview stores up to 4,096 exact retained topics and 64 MiB of
-current retained payload (32 topics and 1 MiB in the frozen profile). Each topic owns one reference independently of subscribers
+The normal preview stores up to 4,096 exact retained topics, which may take
+half of `mqttiumd_stored_messages_limit` (32 topics and 1 MiB in the frozen
+profile). Each topic owns one reference independently of subscribers
 and producer session lifetime. It records the original producer ClientID for
 No Local. The durable payload and reference quotas also apply; old
 versions still owed to recipients remain charged. Replacing or clearing a value
@@ -1546,8 +1611,9 @@ the saved producer ClientID; normal output QoS0/1 and durable Finish apply to it
 targets. Offline recipients remain responsible references after source expiry.
 Existing receipt retirement protects kind17 publication/payload identities.
 
-There are at most 1,024 intentions and 32 MiB of Will payload, 32,768 payload
-bytes and 1,024 topic bytes each. Large canonical Open receipts have a separate 8 MiB ceiling;
+There are at most 1,024 intentions, which have an eighth of
+`mqttiumd_stored_messages_limit` to themselves, 32,768 payload bytes and 1,024
+topic bytes each. Large canonical Open receipts have a separate 8 MiB ceiling;
 pressure returns Unknown without writes, so reserved Resolve/fence capacity can
 establish nonexecution. The session, message reference and receipt limits
 remain unchanged. Full intention storage refuses a new Will CONNECT.
@@ -1558,7 +1624,8 @@ resolution delay later (record 0071), or as soon as the core observes the capaci
 it waits for released, whichever comes first: a Will deferred for its fan-out when
 an UNSUBSCRIBE or a subscription replacement removes or replaces a route; one
 refused for message references or payload bytes, of the accounts or of the retained
-inventory, when a stored delivery ends or a retained value is cleared or replaced;
+inventory, when a stored delivery ends, a retained value is cleared or replaced, or
+a QoS 2 exchange is released;
 one refused for the receipt window when receipts are collected. A reconnect of its
 ClientID waiting behind it is then answered within the CONNECT deadline. A fenced
 Will keeps the delay. A retained value removed by message expiry, and a delivery

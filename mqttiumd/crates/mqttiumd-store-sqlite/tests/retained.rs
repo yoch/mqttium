@@ -36,7 +36,7 @@ fn quota_full_replacement_and_no_local_client_identity() {
 }
 
 fn prepared_file() -> (PathBuf, SqliteStore, mqttiumd_contract::ids::SessionId) {
-    use mqttiumd_contract::capacity::{BoundedVec, PayloadBytes, ReceiptSlots, References};
+    use mqttiumd_contract::capacity::{BoundedVec, ReceiptSlots, References};
     use mqttiumd_contract::command::{Command, FrozenRecipe, Recipe, UpdateSubscriptions};
     use mqttiumd_contract::packet::Qos;
     use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions};
@@ -47,7 +47,7 @@ fn prepared_file() -> (PathBuf, SqliteStore, mqttiumd_contract::ids::SessionId) 
     let mut limits = fixture_limits();
     limits.references = References::new(128);
     limits.receipt_slots = ReceiptSlots::new(8192);
-    limits.payload_bytes = PayloadBytes::new(4 * 1024 * 1024);
+    limits.stored_bytes = 4 * 1024 * 1024;
     let mut w = World::with_limits(&|i, l| SqliteStore::create(&path, i, l).unwrap(), limits);
     let old = w.admission(1, 1, b"frozen", &[]);
     let mut canonical = Vec::new();

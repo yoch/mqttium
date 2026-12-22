@@ -147,6 +147,24 @@ impl PublishProperties {
         total
     }
 
+    /// The length of what [`encode_canonical`](Self::encode_canonical) writes.
+    #[must_use]
+    pub fn canonical_len(&self) -> usize {
+        let text = |value: &Option<SharedBytes>| value.as_ref().map_or(0, |v| 2 + v.len());
+        let mut total = 1
+            + usize::from(self.payload_format_indicator.is_some())
+            + text(&self.content_type)
+            + text(&self.response_topic)
+            + text(&self.correlation_data);
+        if !self.user_properties.is_empty() {
+            total += 2;
+            for (name, value) in self.user_properties.iter() {
+                total += 2 + name.len() + 2 + value.len();
+            }
+        }
+        total
+    }
+
     /// Validates all field domains and profile bounds.
     pub fn check(&self) -> Result<(), RecipeError> {
         if self.payload_format_indicator.is_some_and(|v| v > 1) {
@@ -362,6 +380,8 @@ mod tests {
         props.encode_canonical(&mut encoded).unwrap();
         let decoded = PublishProperties::decode_canonical(&encoded).unwrap();
         assert_eq!(decoded, props);
+        assert_eq!(props.canonical_len(), encoded.len());
+        assert_eq!(PublishProperties::default().canonical_len(), 1);
         assert_eq!(
             props.wire_len(),
             2 + (3 + 16) + (3 + 16) + (3 + 4) + (5 + 5 + 5) + (5 + 5 + 6) + (5 + 3 + 5)

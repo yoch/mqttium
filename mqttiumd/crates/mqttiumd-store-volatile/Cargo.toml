@@ -27,6 +27,8 @@ log-write-points = []
 
 [dev-dependencies]
 mqttiumd-lab = { path = "../mqttiumd-lab" }
+# Leaves a file as SQLite does when a run stops in the middle of a change.
+rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "cache"] }
 
 [lints]
 workspace = true
