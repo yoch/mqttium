@@ -417,47 +417,13 @@ class Checker(unittest.TestCase):
         cls.base = Path(tempfile.mkdtemp()) / "repo"
         cls.base.mkdir()
         real = HERE.parents[1]
-        commit = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm"]
-        (cls.base / check.CLAIMS).parent.mkdir(parents=True)
-        (cls.base / check.CLAIMS).write_text(json.dumps({"schema": check.CLAIMS_SCHEMA, "claims": []}),
-                                             encoding="utf-8")
-        for args in (["init", "-q"], ["add", "-A"], [*commit, "an empty register"]):
-            subprocess.run(["git", *args], cwd=cls.base, check=True, capture_output=True)
-        saved_base = check.MIGRATION_BASE
-        cls.addClassCleanup(setattr, check, "MIGRATION_BASE", saved_base)
-        check.MIGRATION_BASE = subprocess.run(["git", "rev-parse", "HEAD"], cwd=cls.base, check=True,
-                                              capture_output=True, text=True).stdout.strip()
         files = subprocess.run(["git", "ls-files", "-z", "-co", "--exclude-standard", "mqttiumd", "docs/spec"],
                                cwd=real, check=True, capture_output=True).stdout
         subprocess.run(f"tar cf - --null -T - | tar xf - -C {cls.base}", shell=True, cwd=real, input=files,
                        check=True)
-        for args in (["add", "-A"], [*commit, "fixture"]):
+        for args in (["init", "-q"], ["add", "-A"],
+                     ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "fixture"]):
             subprocess.run(["git", *args], cwd=cls.base, check=True, capture_output=True)
-        # Re-anchor reviewed.at to this scratch commit so every Checker test runs
-        # with real historical reviewed.at verification enabled (no bypass).
-        cls.base_commit = subprocess.run(
-            ["git", "rev-parse", "--short=8", "HEAD"],
-            cwd=cls.base,
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
-        claims_file = cls.base / check.CLAIMS
-        claims_data = json.loads(claims_file.read_text(encoding="utf-8"))
-        for c in claims_data["claims"]:
-            if "reviewed" in c:
-                c["reviewed"]["at"] = cls.base_commit
-        claims_file.write_text(json.dumps(claims_data, indent=2) + "\n", encoding="utf-8")
-        # The scratch history does not hold the ledger's base: it starts at a base
-        # of its own, whose empty register gives an empty ledger, and its reviews
-        # all come after. ReviewMigration tests a ledger that carries reviews.
-        (cls.base / check.MIGRATION).write_text(json.dumps(check.migration_document([])), encoding="utf-8")
-        subprocess.run(
-            ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "anchor reviewed.at"],
-            cwd=cls.base,
-            check=True,
-            capture_output=True,
-        )
 
     @classmethod
     def tearDownClass(cls):
@@ -565,7 +531,11 @@ class Checker(unittest.TestCase):
         data = json.loads(claims_path.read_text())
         claim = next(c for c in data["claims"]
                      if c["version"] == "5.0" and c["statement"] == row["id"] and c["assertion"] in cited)
-        claim["review"] = {"verdict": "weaker", "source": "audit:test", "note": "a weaker requirement"}
+        claim["review"] = {"verdict": "weaker", "source": "audit:test"}
+        claims_path.write_text(json.dumps(data))
+        self.assertTrue(any('the verdict of a review is "sound"' in e for e in self.errors()))
+        for key in ("review", "reviewed"):
+            del claim[key]
         claims_path.write_text(json.dumps(data))
         self.assertTrue(any("a certified row has only claims a review found sound" in e for e in self.errors()))
         row["certification"] = "killed-unreviewed"
@@ -580,7 +550,7 @@ class Checker(unittest.TestCase):
         w_sha, m_sha = check.review_digests(self.root, claim)
         claim["reviewed"] = {
             "by": "an independent reader",
-            "at": self.base_commit,
+            "at": "a8eafed7",
             "witness": w_sha,
             "mutant": m_sha,
         }
@@ -836,30 +806,6 @@ class Checker(unittest.TestCase):
         claims_path.write_text(saved_claims_txt, encoding="utf-8")
         self.assertEqual(self.errors(), [])
 
-        # 11. Backfilling current hashes under an older reviewed.at commit is refused when commit exists in git.
-        head_before = subprocess.run(
-            ["git", "rev-parse", "--short=8", "HEAD"],
-            cwd=self.root,
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
-        wire_path.write_text(edited_wire, encoding="utf-8")
-        self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "edit wire witness")
-        new_w, new_m = check.review_digests(self.root, wire_claim)
-        data = json.loads(claims_path.read_text(encoding="utf-8"))
-        for c in data["claims"]:
-            if c["witness"].get("file") == wire_claim["witness"]["file"] and "reviewed" in c:
-                cw, cm = check.review_digests(self.root, c)
-                c["reviewed"]["at"] = head_before
-                c["reviewed"]["witness"] = cw
-                c["reviewed"]["mutant"] = cm
-        claims_path.write_text(json.dumps(data), encoding="utf-8")
-        errors = self.errors()
-        self.assertTrue(
-            any("do not backfill hashes under an older commit" in e for e in errors),
-            errors,
-        )
 
     def test_review_hashes_raw_string_and_external_mod_and_called_test(self):
         """Raw strings cannot forge #[test]; external `mod` files and called
@@ -915,7 +861,7 @@ class Checker(unittest.TestCase):
         """Regression tests for AUDIT-C3-R2: VARIABLE after backslash-newline,
         no-space cfg, mutant helper attrs, local helper caller edges, crate-root
         mod resolution, brace include_str!, outermost cfg(test), exact path,
-        missing reviewed.at commit, and 5-line comment gap before #[test]."""
+        and 5-line comment gap before #[test]."""
         import review_hashes  # noqa: PLC0415
 
         # 1. Changing VARIABLE (after backslash-newline at mutant.rs:21) or adding an
@@ -934,17 +880,6 @@ class Checker(unittest.TestCase):
         )
         self.assertNotEqual(review_hashes.DigestIndex(self.root).mutant_digest(alias_c), orig_m)
         mut_path.write_text(saved_mut, encoding="utf-8")
-
-        # 2. Nonexistent reviewed.at commit fails closed.
-        claims_path = self.root / check.CLAIMS
-        saved_claims = claims_path.read_text(encoding="utf-8")
-        data = json.loads(saved_claims)
-        first_rev = next(c for c in data["claims"] if "reviewed" in c)
-        first_rev["reviewed"]["at"] = "deadbeef"
-        claims_path.write_text(json.dumps(data), encoding="utf-8")
-        errors = self.errors()
-        self.assertTrue(any("not in git history" in e for e in errors), errors)
-        claims_path.write_text(saved_claims, encoding="utf-8")
 
         # 3. Synthetic Rust checks: crate-root mod resolution, include_str!{}, outermost
         #    cfg(test), exact path mismatch, no-space cfg, local helper caller edge, 5 comments.
@@ -2145,171 +2080,6 @@ class ReviewDigestV5(unittest.TestCase):
         after = digests(saved.replace(signature, signature + " let _ = 0;", 1))
         changed = [c["witness"]["test"] for c, a, b in zip(claims, before, after) if a != b]
         self.assertEqual(changed, [c["witness"]["test"] for c in claims if c["witness"]["test"] == bound])
-
-
-class ReviewMigration(unittest.TestCase):
-    """The ledger that carries reviews from v4 to v5: regenerated from the
-    base and history, it refuses forged old digests, a changed selector, a
-    missing or repeated row and a purported review at or before the base
-    that it does not carry."""
-
-    def setUp(self):
-        import review_hashes  # noqa: PLC0415
-
-        self.rh = review_hashes
-        self.root = Path(tempfile.mkdtemp()) / "repo"
-        self.addCleanup(shutil.rmtree, self.root.parent, ignore_errors=True)
-        (self.root / DEMO_TESTS).mkdir(parents=True)
-        (self.root / "mqttiumd/conformance/mutants").mkdir(parents=True)
-        (self.root / DEMO_TESTS / "w.rs").write_text(V5_BASE, encoding="utf-8")
-        (self.root / DEMO_TESTS / "x.rs").write_text(V5_BASE.replace("target_test", "other_test"),
-                                                     encoding="utf-8")
-        (self.root / "mqttiumd/conformance/mutants/m.mutant").write_text("diff\n", encoding="utf-8")
-        self.claims = [_native_claim(), _native_claim("other_test", f"{DEMO_TESTS}/x.rs")]
-        self.claims[1]["mutant"] = {"diff": "mqttiumd/conformance/mutants/m.mutant"}
-        self.claims[1]["statement"] = "MQTT-1.0.0-2"
-        self.git("init", "-q")
-        self.write_claims("mqttiumd-conformance-claims/2")
-        self.reviewed_at = self.commit("witnesses")
-        # The base: the first claim reviewed under v4 at the commit above.
-        v4 = self.rh.DigestIndex(self.root, scheme="v4")
-        w, m = v4.for_claim(self.claims[0])
-        self.claims[0]["reviewed"] = {"by": "a reader", "at": self.reviewed_at, "witness": w, "mutant": m}
-        self.write_claims("mqttiumd-conformance-claims/2")
-        self.base = self.commit("base")
-        self.saved_base = check.MIGRATION_BASE
-        check.MIGRATION_BASE = self.base
-        self.addCleanup(setattr, check, "MIGRATION_BASE", self.saved_base)
-
-    def git(self, *args) -> str:
-        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=self.root,
-                              check=True, capture_output=True, text=True).stdout.strip()
-
-    def commit(self, message: str) -> str:
-        self.git("add", "-A")
-        self.git("commit", "-qm", message)
-        return self.git("rev-parse", "HEAD")
-
-    def write_claims(self, schema: str) -> None:
-        (self.root / check.CLAIMS).write_text(json.dumps({"schema": schema, "claims": self.claims}, indent=2) + "\n",
-                                              encoding="utf-8")
-
-    def history(self):
-        return check.History(self.root, self.rh)
-
-    def errors(self) -> tuple[list[str], dict | None]:
-        errors: list[str] = []
-        ledger = check.check_migration(self.history(), errors)
-        return errors, ledger
-
-    def migrate(self) -> None:
-        with open(self.root / "out.txt", "w", encoding="utf-8") as quiet:
-            self.assertEqual(check.write_migration(self.root, out=quiet), 0)
-        (self.root / "out.txt").unlink()
-
-    def test_the_migration_carries_a_review_and_regenerates(self):
-        self.migrate()
-        data = json.loads((self.root / check.CLAIMS).read_text(encoding="utf-8"))
-        self.assertEqual(data["schema"], check.CLAIMS_SCHEMA)
-        ledger = json.loads((self.root / check.MIGRATION).read_text(encoding="utf-8"))
-        self.assertEqual(len(ledger["rows"]), 1)
-        row = ledger["rows"][0]
-        reviewed = data["claims"][0]["reviewed"]
-        self.assertEqual((reviewed["by"], reviewed["at"]), ("a reader", self.reviewed_at))
-        self.assertEqual((reviewed["witness"], reviewed["mutant"]), (row["new"]["witness"], row["new"]["mutant"]))
-        self.assertEqual(row["old"]["witness"], self.claims[0]["reviewed"]["witness"])
-        self.assertNotEqual(row["old"]["witness"], row["new"]["witness"])
-        errors, carried = self.errors()
-        self.assertEqual(errors, [])
-        history = self.history()
-        key = tuple(row["claim"])
-        self.assertEqual(check._carried_review_errors(history, carried, key, data["claims"][0], reviewed), [])
-        # Running it again changes nothing.
-        before = (self.root / check.CLAIMS).read_text(encoding="utf-8")
-        self.migrate()
-        self.assertEqual((self.root / check.CLAIMS).read_text(encoding="utf-8"), before)
-
-    def test_a_forged_missing_or_repeated_row_is_refused(self):
-        self.migrate()
-        path = self.root / check.MIGRATION
-        saved = path.read_text(encoding="utf-8")
-        ledger = json.loads(saved)
-        ledger["rows"][0]["old"]["witness"] = "0" * 64
-        path.write_text(json.dumps(ledger), encoding="utf-8")
-        self.assertTrue(any("is not the ledger" in e for e in self.errors()[0]))
-        ledger = json.loads(saved)
-        ledger["rows"].append(ledger["rows"][0])
-        path.write_text(json.dumps(ledger), encoding="utf-8")
-        self.assertTrue(any("is not the ledger" in e for e in self.errors()[0]))
-        ledger["rows"] = []
-        path.write_text(json.dumps(ledger), encoding="utf-8")
-        self.assertTrue(any("is not the ledger" in e for e in self.errors()[0]))
-        path.unlink()
-        self.assertTrue(any("is missing" in e for e in self.errors()[0]))
-
-    def test_forged_stored_digests_at_the_base_abort_the_migration(self):
-        self.claims[0]["reviewed"]["witness"] = "0" * 64
-        self.write_claims("mqttiumd-conformance-claims/2")
-        check.MIGRATION_BASE = self.commit("a forged base")
-        with self.assertRaises(check.Refused) as refused:
-            self.migrate()
-        self.assertTrue(any("are not what v4 computes" in e for e in refused.exception.errors))
-        self.assertFalse((self.root / check.MIGRATION).exists())
-
-    def test_a_witness_edited_between_review_and_base_aborts_the_migration(self):
-        # The stored pair no longer holds at the base: the review was stale there.
-        (self.root / DEMO_TESTS / "w.rs").write_text(V5_BASE.replace("    7\n", "    8\n"), encoding="utf-8")
-        check.MIGRATION_BASE = self.commit("an edit after the review")
-        with self.assertRaises(check.Refused) as refused:
-            self.migrate()
-        self.assertTrue(any("not what v4 computes at " + check.MIGRATION_BASE in e
-                            for e in refused.exception.errors))
-
-    def test_carried_reviews_hold_the_mapped_pair_and_their_selector(self):
-        self.migrate()
-        errors, ledger = self.errors()
-        self.assertEqual(errors, [])
-        history = self.history()
-        data = json.loads((self.root / check.CLAIMS).read_text(encoding="utf-8"))
-        claim = data["claims"][0]
-        key = (claim["version"], claim["statement"], check.claim_witness(claim), claim["assertion"])
-        reviewed = dict(claim["reviewed"])
-        # The old v4 pair, kept under a carried review: refused.
-        old = ledger[key]["old"]
-        forged = {**reviewed, "witness": old["witness"]}
-        self.assertTrue(any("maps it to" in p for p in check._carried_review_errors(history, ledger, key, claim, forged)))
-        # Another reader or another revision: not the carried review.
-        for other in ({**reviewed, "by": "someone else"}, {**reviewed, "at": self.base}):
-            self.assertTrue(any("has no entry" in p for p in check._carried_review_errors(history, ledger, key, claim,
-                                                                                          other)))
-        # A changed selector.
-        changed = copy.deepcopy(claim)
-        changed["witness"]["path"] = "target_test"
-        self.assertTrue(any("selector" in p for p in check._carried_review_errors(history, ledger, key, changed,
-                                                                                  reviewed)))
-        # A purported new review, recorded at or before the base, of a claim the ledger does not carry.
-        second = data["claims"][1]
-        second_key = (second["version"], second["statement"], check.claim_witness(second), second["assertion"])
-        w, m = self.rh.DigestIndex(self.root).for_claim(second)
-        purported = {"by": "a reader", "at": self.reviewed_at, "witness": w, "mutant": m}
-        self.assertTrue(any("has no entry" in p for p in check._carried_review_errors(history, ledger, second_key,
-                                                                                      second, purported)))
-        # A review after the base is a new review: v5 directly, no ledger entry.
-        (self.root / "later.txt").write_text("later\n", encoding="utf-8")
-        later = self.commit("later")
-        self.assertEqual(check._carried_review_errors(self.history(), ledger, second_key, second,
-                                                      {**purported, "at": later}), [])
-
-    def test_a_base_outside_history_carries_nothing(self):
-        self.migrate()
-        check.MIGRATION_BASE = "f" * 40
-        errors, ledger = self.errors()
-        self.assertIsNone(ledger)
-        self.assertTrue(any("not in git history" in e for e in errors))
-        (self.root / check.MIGRATION).unlink()
-        errors, ledger = self.errors()
-        self.assertIsNone(ledger)
-        self.assertTrue(any("not in git history" in e for e in errors))
 
 
 if __name__ == "__main__":

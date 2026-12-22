@@ -357,7 +357,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 0
           persist-credentials: false
       - name: Install the pinned toolchain
         run: |
@@ -410,7 +409,6 @@ jobs:
       # SUMMARY.md is up to date. The reviews are bound to the tokens of
       # their witnesses, which one example of the lab crate reads: it is
       # built first, and the checker refuses one built from other source.
-      # The review ledger is regenerated from history (fetch-depth: 0).
       - name: Build the tokeniser of the review digests
         run: cargo build --locked -p mqttiumd-lab --example review_tokens
       - name: The conformance register and its citations are consistent

@@ -21,7 +21,6 @@ there by its `id`.
 | `mutants/*.mutant` | Product-only patches, for claims whose decision point is in a pure crate, which admits no feature. The runtime crate's mutants are named deviations of its test-only feature `mutants` (`crates/mqttiumd/src/mutant.rs`) |
 | `run.py` | Plays a claim's witness on the product, on the mutants build with no mutant selected and under its mutant, and writes a receipt |
 | `review_hashes.py` | The digests that bind an independent review to its witness and mutant |
-| `review-migration.json` | Generated: the reviews carried from the former witness digest to the present one. Regenerated and compared by every check |
 | `test_gate.py` | Selftests of the loader, the checks, the runner's verdicts and the checker's certification rules |
 
 ## What it is not
@@ -180,12 +179,12 @@ A killed mutant shows that the witness fails without one behaviour; it does
 not show that the witness tests what the statement requires. Review is
 therefore a condition of the grade. A claim may carry:
 
-- `review`: the reader's `verdict` (`sound`, `weaker`, `different` or
-  `off-target`), its `source` (an audit, `audit:<name>`, or the change that
+- `review`: the reader's `verdict`, always `sound` (a claim found otherwise
+  carries no review), its `source` (an audit, `audit:<name>`, or the change that
   fixed the claim) and an optional `note`;
 - `excludes`: one sentence naming the violating behaviour the witness rules
   out, in the reviews' form ("a broker that ... would fail this"); required
-  with a sound verdict; the witness's author may write it;
+  with a review; the witness's author may write it;
 - `reviewed`: `{"by": ..., "at": "<commit>", "witness": "<sha256>", "mutant": "<sha256>"}`,
   who compared the witness and mutant with the clause text, at which revision,
   and the content digests of that witness and mutant. The witness digest covers
@@ -250,15 +249,6 @@ read like any other. The verdict of a witness must not depend on the position
 of its source (`line!()`) or on the wording of its documentation; the digest
 cannot detect that.
 
-Reviews recorded at or before `2e1d25de1` were bound to the text of the
-witness, comments included. `review-migration.json` maps each one to its present digest.
-The checker regenerates it from history, and refuses a clone that does not hold
-that revision: the former digests must hold at that
-revision and at the reviewed one, and the present digest must be the same at
-both. The reader and the revision stay those of the original review. A review
-at or before that revision which the ledger does not carry is refused; a later
-one records the present digest directly.
-
 A row is `certified` only when every claim it cites has a sound verdict,
 `excludes` and `reviewed`; a row whose claims are all killed but one of them
 lacks any of these is `killed-unreviewed`, and `check.py` refuses either
@@ -295,7 +285,6 @@ The checker and its selftests need the tokeniser of the review digests, built
 once with `cargo build --locked -p mqttiumd-lab --example review_tokens` from
 `mqttiumd/`. They look for it under `CARGO_TARGET_DIR`, else `mqttiumd/target`,
 or where `MQTTIUMD_REVIEW_TOKENS` says, and refuse one built from another source or another `Cargo.lock`.
-They also need the full git history.
 
 ```bash
 python3 mqttiumd/conformance/run.py --only 5.0:MQTT-3.1.2-28 --verify-mutants --out /tmp/certify
@@ -371,8 +360,9 @@ the summary counts the covered rows by kind.
 - every `implemented-untested` and `profile-refused` entry cites code, and
   every cited file exists and contains the cited symbol;
 - `SUMMARY.md` is what the register generates;
-- every `reviewed` record holds the digests of the witness and mutant both now
-  and at the reviewed commit, and `review-migration.json` is what history gives;
+- every `reviewed` record holds the digests of the witness and mutant of this
+  tree; `by` and `at` are what the reader declared, and `git blame` says when the
+  record changed;
 - a `certification` sits on a `covered` `direct` row that cites at least one
   claim, every citation with an assertion matches a claim of `claims.json`,
   each claim's witness defines that assertion for its statement and protocol
