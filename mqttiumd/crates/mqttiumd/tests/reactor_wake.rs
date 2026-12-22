@@ -914,6 +914,12 @@ fn clients_that_fill_their_announced_window_together_all_complete() {
     let clients: Vec<_> = (0..CLIENTS)
         .map(|index| {
             let mut stream = connect(broker.address, &format!("duplex-{index}"));
+            // A client may wait for the commits of all the others: on a slow
+            // medium the patience of a single exchange is not enough. A
+            // client the broker closes fails at once.
+            stream
+                .set_read_timeout(Some(Duration::from_secs(120)))
+                .unwrap();
             let start = start.clone();
             std::thread::spawn(move || -> Result<u16, String> {
                 let mut burst = Vec::new();

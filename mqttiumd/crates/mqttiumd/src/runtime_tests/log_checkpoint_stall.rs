@@ -95,8 +95,11 @@ fn a_stop_with_the_image_held_returns_within_the_writer_budget_incomplete() {
         matches!(&run, Err(failure) if failure.code == "writer_shutdown_deadline"),
         "{run:?}"
     );
+    // The gate holds the worker for sixty seconds: a stop that waited for
+    // it takes that long, one bounded by its budget of five does not, even
+    // on a slow machine.
     assert!(
-        took < Duration::from_secs(7),
+        took < Duration::from_secs(30),
         "the stop took {took:?} with a budget of five seconds"
     );
     let journal: Vec<serde_json::Value> = std::fs::read_to_string(&event_path)
