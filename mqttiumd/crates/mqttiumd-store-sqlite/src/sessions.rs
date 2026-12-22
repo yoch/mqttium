@@ -767,18 +767,17 @@ pub(super) fn expire(conn: &Connection, meta: &mut Meta) -> Result<(), Abort<()>
     let mut expired = Vec::new();
     let mut detach = Vec::new();
     let bound = meta.limits.max_sessions;
-    expired
-        .try_reserve_exact(bound)
-        .map_err(|_| ReadError::AllocationFailed)?;
-    detach
-        .try_reserve_exact(bound)
-        .map_err(|_| ReadError::AllocationFailed)?;
     let mut count = 0usize;
     while let Some(row) = rows.next()? {
         count = count.checked_add(1).ok_or(Corrupt)?;
         if count > bound {
             return Err(ReadError::LimitExceeded.into());
         }
+        // Room for the rows read, not for a number the file gives.
+        expired
+            .try_reserve(1)
+            .and_then(|()| detach.try_reserve(1))
+            .map_err(|_| ReadError::AllocationFailed)?;
         let id = SessionId::from_be_slice(reader::borrow_blob(row, 0, 8)?).map_err(|_| Corrupt)?;
         code_session_state(row.get(1)?)?;
         let expiry = decode_expiry(row.get(2)?)?;

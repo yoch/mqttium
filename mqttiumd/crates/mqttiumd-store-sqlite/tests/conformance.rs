@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mqttiumd_contract::ids::StoreIncarnation;
+use mqttiumd_contract::opening::OpeningOutcome;
 use mqttiumd_lab::store::durable::{DurableStore, Limits, ReadError, RecoveryRefused};
 use mqttiumd_lab::store::{bounds_conformance, conformance};
 use mqttiumd_store_sqlite::SqliteStore;
@@ -104,6 +105,31 @@ fn a_file_past_a_limit_is_not_read() {
         drop(store);
         set(u64::from_be_bytes(before.try_into().expect("eight bytes")));
     }
+}
+
+/// Opening an epoch takes memory for the sessions a file holds, not for the
+/// number it says it may hold.
+#[test]
+fn an_epoch_opens_whatever_number_of_sessions_a_file_allows() {
+    let path = fresh_path();
+    let world = bounds_conformance::a_store_of_every_account(&|incarnation, limits| {
+        SqliteStore::create(&path, incarnation, limits).expect("a new store")
+    });
+    drop(world);
+    rusqlite::Connection::open(&path)
+        .and_then(|raw| {
+            raw.execute(
+                "UPDATE meta SET max_sessions=?1",
+                [(1u64 << 60).to_be_bytes().as_slice()],
+            )
+        })
+        .expect("the limit is written");
+    let mut store = SqliteStore::open(&path).expect("the file opens");
+    let opening = conformance::opening_command(&store);
+    assert!(matches!(
+        store.open_epoch(&opening),
+        Ok(OpeningOutcome::Committed(_))
+    ));
 }
 
 #[test]
