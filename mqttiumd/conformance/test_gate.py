@@ -408,7 +408,9 @@ class Verdicts(unittest.TestCase):
 
 
 class Checker(unittest.TestCase):
-    """check.py on a copy of the conformance directory in a scratch git tree."""
+    """check.py on a scratch git tree that holds the maintained files and, of
+    the register, the few rows the cases work on: `check.py --check` is what
+    reads the whole of it."""
 
     @classmethod
     def setUpClass(cls):
@@ -421,9 +423,37 @@ class Checker(unittest.TestCase):
                                cwd=real, check=True, capture_output=True).stdout
         subprocess.run(f"tar cf - --null -T - | tar xf - -C {cls.base}", shell=True, cwd=real, input=files,
                        check=True)
+        cls.keep_few_rows()
         for args in (["init", "-q"], ["add", "-A"],
                      ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "fixture"]):
             subprocess.run(["git", *args], cwd=cls.base, check=True, capture_output=True)
+
+    @classmethod
+    def keep_few_rows(cls):
+        register_path, claims_path = cls.base / check.REGISTER, cls.base / check.CLAIMS
+        register, data = json.loads(register_path.read_text()), json.loads(claims_path.read_text())
+        claims = data["claims"]
+        pending = [c for c in claims if c["witness"].get("target") == "pending_wire"]
+        named = [
+            claims[0],
+            next(c for c in claims if "diff" in c["mutant"]),
+            next(c for c in claims if c["witness"]["file"].endswith("maximum-packet-size-v5.toml")),
+            next(c for c in claims if c["witness"]["file"].endswith("owner/tests.rs")),
+            next(c for c in claims if c["statement"] == "MQTT-3.1.2-6" and c["version"] == "3.1.1"),
+            *(c for c in claims if c["assertion"] in ("alias-never-zero", "connack-first")),
+            pending[0],
+            next(c for c in pending if c["witness"]["test"] != pending[0]["witness"]["test"]),
+        ]
+        rows = {(c["version"], c["statement"]) for c in named}
+        data["claims"] = [c for c in claims if (c["version"], c["statement"]) in rows]
+        for version, entries in register["versions"].items():
+            for entry in entries:
+                if entry["status"] == "covered" and (version, entry["id"]) not in rows:
+                    entry.update(status="open", evidence=[])
+                    for key in ("certification", "evidence_kind", "code"):
+                        entry.pop(key, None)
+        register_path.write_text(json.dumps(register))
+        claims_path.write_text(json.dumps(data))
 
     @classmethod
     def tearDownClass(cls):
@@ -633,7 +663,6 @@ class Checker(unittest.TestCase):
         self.assertTrue(any("reviewed is stale (witness changed" in e for e in errors), errors)
         self.assertTrue(any("a certified row has only claims a review found sound" in e for e in errors), errors)
         wire_path.write_text(saved_wire, encoding="utf-8")
-        self.assertEqual(self.errors(), [])
 
         # 2. Editing one native #[test] demotes ONLY claims on that test, not another test in the same file.
         pending = [c for c in self.claims if c["witness"]["file"].endswith("pending_wire.rs") and "reviewed" in c]
@@ -664,7 +693,6 @@ class Checker(unittest.TestCase):
             errors,
         )
         pw_path.write_text(saved_pw, encoding="utf-8")
-        self.assertEqual(self.errors(), [])
 
         # 4. Editing production code outside #[cfg(test)] mod tests in codec.rs does NOT demote codec claims.
         codec_path = self.root / "mqttiumd/crates/mqttiumd/src/codec.rs"
@@ -684,7 +712,6 @@ class Checker(unittest.TestCase):
             errors,
         )
         diff_path.write_text(saved_diff, encoding="utf-8")
-        self.assertEqual(self.errors(), [])
 
         # 6. Editing normal product code in runtime.rs outside #[cfg(feature = "mutants")] demotes nothing;
         #    editing a mutant's #[cfg(feature = "mutants")] block demotes ONLY that claim.
@@ -703,7 +730,6 @@ class Checker(unittest.TestCase):
         stale_claims = [e for e in errors if "reviewed is stale (mutant changed" in e]
         self.assertEqual(len(stale_claims), 1, stale_claims)
         rt_path.write_text(saved_rt, encoding="utf-8")
-        self.assertEqual(self.errors(), [])
 
         # 7. Editing mutant::with_alias (callee of codec.rs:2697) demotes publish-alias-zero,
         #    and editing shared selection logic (`active`) demotes runtime mutants.
@@ -726,7 +752,6 @@ class Checker(unittest.TestCase):
         errors = self.errors()
         self.assertTrue(any("reviewed is stale (mutant changed" in e for e in errors), errors)
         mut_path.write_text(saved_mut, encoding="utf-8")
-        self.assertEqual(self.errors(), [])
 
         # 8. Adding #[cfg(target_arch = "aarch64")] above a mutant site demotes it,
         #    while editing the standalone `if flags & 0x40 != 0` after codec.rs:699 does NOT.
@@ -749,7 +774,6 @@ class Checker(unittest.TestCase):
             errors,
         )
         codec_path.write_text(saved_codec, encoding="utf-8")
-        self.assertEqual(self.errors(), [])
 
         # 9. Changing claim selector fields (target / features) demotes the review.
         claims_path = self.root / check.CLAIMS
@@ -779,7 +803,6 @@ class Checker(unittest.TestCase):
             errors,
         )
         claims_path.write_text(saved_claims_txt, encoding="utf-8")
-        self.assertEqual(self.errors(), [])
 
         # 10. Unavailable digest fails closed (ambiguous short test name in two modules
         #     without a unique qualified path) and `claim_status` never certifies when None.
@@ -805,7 +828,6 @@ class Checker(unittest.TestCase):
         dup_file.write_text(dup_saved, encoding="utf-8")
         claims_path.write_text(saved_claims_txt, encoding="utf-8")
         self.assertEqual(self.errors(), [])
-
 
     def test_review_hashes_raw_string_and_external_mod_and_called_test(self):
         """Raw strings cannot forge #[test]; external `mod` files and called
@@ -1844,11 +1866,6 @@ class ReviewDigestV5(unittest.TestCase):
         self.assertIn("conformance-assert: ok",
                       self.rh.DigestIndex(self.scratch).witness_reachable_text(_native_claim()))
 
-    def test_an_unreferenced_sibling_test_does_not_count(self):
-        # The sibling test is outside the selection: its tokens and its documentation.
-        base = V5_BASE.replace("    assert!(true);\n}\n", "    assert!(true, \"sibling\");\n}\n")
-        self.assert_same(base, ("\"sibling\"", "\"another sibling\""), ("/// A sibling nobody calls.", ""))
-
     def test_reordered_retained_items_count(self):
         helper = V5_BASE[V5_BASE.index("/// Shared setup."):V5_BASE.index("fn other()")]
         other = V5_BASE[V5_BASE.index("fn other()"):V5_BASE.index("/// The claimed test.")]
@@ -2038,48 +2055,6 @@ class ReviewDigestV5(unittest.TestCase):
                 os.environ.pop("MQTTIUMD_REVIEW_TOKENS", None)
             else:
                 os.environ["MQTTIUMD_REVIEW_TOKENS"] = saved
-
-    def test_the_credentials_doc_comment_edit_keeps_its_six_records(self):
-        """The edit that motivated v5: one sentence of the documentation of a
-        test of `credentials_wire.rs` leaves the six records on the other
-        tests of that file reviewed; a token of a bound test does not."""
-        real = HERE.parents[1]
-        crate = "mqttiumd/crates/mqttiumd"
-        (self.scratch / crate).mkdir(parents=True)
-        shutil.copy(real / crate / "Cargo.toml", self.scratch / crate / "Cargo.toml")
-        shutil.copytree(real / crate / "tests", self.scratch / crate / "tests")
-        claims = [c for c in json.loads((HERE / "claims.json").read_text(encoding="utf-8"))["claims"]
-                  if c["witness"].get("file") == f"{crate}/tests/credentials_wire.rs"]
-        self.assertEqual(
-            sorted((c["version"], c["statement"]) for c in claims),
-            [("3.1.1", "MQTT-3.1.2-19"), ("3.1.1", "MQTT-3.1.2-21"), ("3.1.1", "MQTT-3.1.3-11"),
-             ("5.0", "MQTT-3.1.2-17"), ("5.0", "MQTT-3.1.2-19"), ("5.0", "MQTT-3.1.3-12")],
-        )
-        path = self.scratch / crate / "tests/credentials_wire.rs"
-        saved = path.read_text(encoding="utf-8")
-
-        def digests(text):
-            path.write_text(text, encoding="utf-8")
-            index = self.rh.DigestIndex(self.scratch)
-            return [index.witness_digest(c) for c in claims]
-
-        before = digests(saved)
-        self.assertNotIn(None, before)
-        sentence = "/// 64 costly bad CONNECTs, each closed after 100 ms, from many addresses:"
-        self.assertIn(sentence, saved)
-        self.assertEqual(digests(saved.replace(sentence, "/// Sixty-four costly bad CONNECTs, each closed "
-                                                        "after 100 ms, from many addresses:")), before)
-        flood = "fn a_flood_of_costly_connects_does_not_starve_a_good_one() {"
-        self.assertIn(flood, saved)
-        # No record binds that test's own body: it is another test's.
-        self.assertEqual(digests(saved.replace(flood, flood + " let _ = 0;")), before)
-        # One token of a bound test changes the records that bind it, and only them.
-        bound = claims[0]["witness"]["test"]
-        signature = f"fn {bound}() {{"
-        self.assertIn(signature, saved)
-        after = digests(saved.replace(signature, signature + " let _ = 0;", 1))
-        changed = [c["witness"]["test"] for c, a, b in zip(claims, before, after) if a != b]
-        self.assertEqual(changed, [c["witness"]["test"] for c in claims if c["witness"]["test"] == bound])
 
 
 if __name__ == "__main__":

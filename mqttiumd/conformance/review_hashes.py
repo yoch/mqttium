@@ -39,6 +39,7 @@ from __future__ import annotations
 import ast
 import atexit
 import bisect
+import functools
 import hashlib
 import json
 import os
@@ -110,6 +111,7 @@ def _blank_preserving_newlines(segment: str) -> str:
     return "\n".join(" " * len(line) for line in segment.split("\n"))
 
 
+@functools.lru_cache(maxsize=None)
 def mask_rust(text: str) -> str:
     """Replace comments and string/char literal interiors with spaces,
     preserving exact length and newline offsets."""
@@ -197,34 +199,22 @@ def _strip_rust_comments(text: str) -> str:
     return "".join(out)
 
 
-_RUNTIME_MUTANT_NAMES_CACHE: dict[str, frozenset[str]] = {}
-
-
-def runtime_mutant_names(root: Path) -> set[str]:
-    """All runtime mutant names declared in `MUTANT_SOURCE` (shared with run.py)."""
-    path = root / MUTANT_SOURCE
-    try:
-        raw = path.read_bytes()
-    except OSError:
-        return set()
-    cache_key = sha256_bytes(raw)
-    cached = _RUNTIME_MUTANT_NAMES_CACHE.get(cache_key)
-    if cached is not None:
-        return set(cached)
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return set()
+@functools.lru_cache(maxsize=None)
+def _variant_names(text: str) -> frozenset[str]:
     masked = mask_rust(text)
-    names: set[str] = set()
-    for match in _VARIANT_DEF.finditer(text):
-        if masked[match.start() : match.start() + len(match.group(1))].strip() == "":
-            continue
-        names.add(match.group(2))
-    if len(_RUNTIME_MUTANT_NAMES_CACHE) > 64:
-        _RUNTIME_MUTANT_NAMES_CACHE.clear()
-    _RUNTIME_MUTANT_NAMES_CACHE[cache_key] = frozenset(names)
-    return names
+    return frozenset(
+        match.group(2)
+        for match in _VARIANT_DEF.finditer(text)
+        if masked[match.start() : match.start() + len(match.group(1))].strip()
+    )
+
+
+def runtime_mutant_names(root: Path) -> frozenset[str]:
+    """All runtime mutant names declared in `MUTANT_SOURCE` (shared with run.py)."""
+    try:
+        return _variant_names((root / MUTANT_SOURCE).read_bytes().decode("utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return frozenset()
 
 
 def _scan_punct(masked: str, start: int = 0):
@@ -502,6 +492,7 @@ def _item_start_with_qualifiers(masked: str, kw_pos: int, allow_fn_quals: bool =
     return pos
 
 
+@functools.lru_cache(maxsize=None)
 def _all_delim_spans(masked: str) -> list[tuple[int, int, str]]:
     """Every balanced `{...}`, `(...)`, `[...]` span as `(open_pos, close_end, open_ch)`."""
     spans: list[tuple[int, int, str]] = []
@@ -619,32 +610,21 @@ def _extract_test_spans(
     return spans
 
 
-_RUST_TEST_CACHE: dict[str, frozenset[str]] = {}
+@functools.lru_cache(maxsize=None)
+def _test_names(text: str) -> frozenset[str]:
+    masked = mask_rust(text)
+    attrs = _extract_attributes(text, masked)
+    mods = _extract_mod_blocks(text, masked, attrs)
+    return frozenset(span[0] for span in _extract_test_spans(text, masked, attrs, mods))
 
 
 def has_rust_test(path: Path, name: str) -> bool:
     """Whether Rust file `path` defines a `#[test]` function named `name`
     (parsed with comment/literal masking, with no fixed attribute-window limit)."""
     try:
-        raw = path.read_bytes()
-    except OSError:
+        return name in _test_names(path.read_bytes().decode("utf-8"))
+    except (OSError, UnicodeDecodeError):
         return False
-    cache_key = sha256_bytes(raw)
-    names = _RUST_TEST_CACHE.get(cache_key)
-    if names is None:
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            return False
-        masked = mask_rust(text)
-        attrs = _extract_attributes(text, masked)
-        mods = _extract_mod_blocks(text, masked, attrs)
-        spans = _extract_test_spans(text, masked, attrs, mods)
-        names = frozenset(span[0] for span in spans)
-        if len(_RUST_TEST_CACHE) > 256:
-            _RUST_TEST_CACHE.clear()
-        _RUST_TEST_CACHE[cache_key] = names
-    return name in names
 
 
 def _extract_items_with_attrs(
@@ -768,6 +748,7 @@ def _statement_end_after_attrs(masked: str, item_start: int) -> int:
     return len(masked)
 
 
+@functools.lru_cache(maxsize=None)
 def _extract_cfg_mutants_sites(
     text: str,
     masked: str,
@@ -826,14 +807,17 @@ def _extract_cfg_mutants_sites(
 
 
 class FileSource:
-    """The files of one checkout."""
+    """The files of one checkout, each read once."""
 
     def __init__(self, root: Path):
         self.root = root
+        self._read: dict[str, bytes | None] = {}
 
     def read_bytes(self, relative: str) -> bytes | None:
-        path = self.root / relative
-        return path.read_bytes() if path.is_file() else None
+        if relative not in self._read:
+            path = self.root / relative
+            self._read[relative] = path.read_bytes() if path.is_file() else None
+        return self._read[relative]
 
     def read_text(self, relative: str) -> str | None:
         data = self.read_bytes(relative)
@@ -871,6 +855,7 @@ def _canonical_mutant_selector(claim: dict) -> str:
     return json.dumps(selector, sort_keys=True, separators=(",", ":"))
 
 
+@functools.lru_cache(maxsize=None)
 def _extract_wire_evaluator_slices(wire_py_text: str) -> dict[str, str]:
     """Parse `wire_witness.py` via stdlib `ast` and map each assertion `check`
     name to its evaluator branch plus transitively called helpers in `wire_witness.py`."""
@@ -992,11 +977,7 @@ def _scan_mod_structure(
     if text is None:
         scan_cache[rel] = None
         return None
-    text, masked = token_view(text)
-    attrs = _extract_attributes(text, masked)
-    raw_mods = _extract_mod_blocks(text, masked, attrs)
-    delim_spans = _all_delim_spans(masked)
-    active_mods, active_bodies = _active_mod_body_spans(masked, raw_mods, delim_spans)
+    _, masked, attrs, delim_spans, active_mods, active_bodies, _, _ = _rust_file(text)
 
     def _is_active_item(pos: int) -> bool:
         return all((d_o, d_e) in active_bodies for d_o, d_e, _ in delim_spans if d_o < pos < d_e)
@@ -1806,11 +1787,8 @@ def _extract_reachable_text(
 
 
 # -- The witness digest: the review follows the tokens of the witness code -----
-#
-# Comments, prose documentation and spacing that leaves the tokens unchanged do
-# not count. The tokens come from one tool, `review_tokens` (an example of the
-# lab crate, built with `cargo build --locked -p mqttiumd-lab --example
-# review_tokens`); no other lexer is used and nothing falls back to bytes.
+# Every token comes from `review_tokens`: no other lexer is used and nothing
+# falls back to bytes.
 
 TOKENS_SOURCE = "mqttiumd/crates/mqttiumd-lab/examples/review_tokens.rs"
 TOKENS_LOCK = "mqttiumd/Cargo.lock"
@@ -1839,7 +1817,7 @@ def review_tokens_binary() -> Path:
 
 
 class _Tokeniser:
-    """One `review_tokens` process for the whole run, answers cached by blob and mode."""
+    """One `review_tokens` process for the whole run, answers cached by text and mode."""
 
     def __init__(self):
         self._process: subprocess.Popen | None = None
@@ -1862,15 +1840,12 @@ class _Tokeniser:
         )
         self._process = process
         root = Path(__file__).resolve().parents[2]
-        try:
-            expected = {
-                "source": sha256_bytes((root / TOKENS_SOURCE).read_bytes()),
-                "lock": sha256_bytes((root / TOKENS_LOCK).read_bytes()),
-            }
-        except OSError:
-            expected = None
+        expected = {
+            "source": sha256_bytes((root / TOKENS_SOURCE).read_bytes()),
+            "lock": sha256_bytes((root / TOKENS_LOCK).read_bytes()),
+        }
         answer = self._ask({"mode": "identity"})
-        if expected is None or {name: answer.get(name) for name in expected} != expected:
+        if {name: answer.get(name) for name in expected} != expected:
             self.close()
             raise ReviewTokensUnavailable(
                 f"the review tokeniser {binary} was not built from {TOKENS_SOURCE} and {TOKENS_LOCK} "
@@ -1884,50 +1859,31 @@ class _Tokeniser:
         try:
             process.stdin.write(json.dumps(request) + "\n")
             process.stdin.flush()
-            line = process.stdout.readline()
+            return json.loads(process.stdout.readline())
         except (OSError, ValueError) as error:
             raise ReviewTokensUnavailable(f"the review tokeniser stopped: {error}") from error
-        if not line:
-            raise ReviewTokensUnavailable("the review tokeniser stopped without an answer")
-        answer = json.loads(line)
-        if not isinstance(answer, dict) or not isinstance(answer.get("ok"), bool):
-            raise ReviewTokensUnavailable("the review tokeniser gave a malformed answer")
-        return answer
 
     def close(self) -> None:
         if self._process is not None:
-            try:
-                if self._process.stdin is not None:
-                    self._process.stdin.close()
-                self._process.wait(timeout=10)
-            except (OSError, subprocess.TimeoutExpired):
-                self._process.kill()
-                self._process.wait()
-            if self._process.stdout is not None:
-                self._process.stdout.close()
+            self._process.communicate()
             self._process = None
 
     def tokens(self, text: str, mode: str) -> dict:
-        """`{"parsed", "tokens", "omit"}` in character offsets of `text`; `_Unresolved` on any error."""
-        blob = sha256_bytes(text.encode("utf-8"))
-        key = (blob, mode)
-        cached = self._cache.get(key)
-        if cached is None:
+        """`{"parsed", "tokens", "omit", "whole"}` in character offsets of `text`; `_Unresolved` on any error."""
+        key = (text, mode)
+        if key not in self._cache:
             self._start()
             answer = self._ask({"mode": mode, "text": text})
             if not answer["ok"]:
-                cached = {"error": str(answer.get("error"))}
-            else:
-                to_char = _byte_to_char(text)
-                cached = {
-                    "parsed": answer.get("parsed"),
-                    "tokens": _tree_to_chars(answer["tokens"], to_char),
-                    "omit": _Intervals((to_char(s), to_char(e)) for s, e in answer["omit"]),
-                }
-            self._cache[key] = cached
-        if "error" in cached:
-            raise _Unresolved(cached["error"])
-        return cached
+                raise _Unresolved(answer.get("error"))
+            to_char = _byte_to_char(text)
+            self._cache[key] = {
+                "parsed": answer.get("parsed"),
+                "tokens": _tree_to_chars(answer["tokens"], to_char),
+                "omit": _Intervals((to_char(s), to_char(e)) for s, e in answer["omit"]),
+                "whole": {},
+            }
+        return self._cache[key]
 
 
 _TOKENISER = _Tokeniser()
@@ -1972,18 +1928,12 @@ def _is_doc_text(source: str) -> bool:
     return source.startswith(("//", "/*"))
 
 
-_VIEW_CACHE: dict[str, tuple[str, str]] = {}
-
-
+@functools.lru_cache(maxsize=None)
 def token_view(text: str) -> tuple[str, str]:
     """`text` with everything but its tokens blanked, and the same with its
     string and character literals blanked too; offsets and newlines are kept.
     Documentation that does not count is blanked, however it is written, and
     so is every doc comment."""
-    blob = sha256_bytes(text.encode("utf-8"))
-    cached = _VIEW_CACHE.get(blob)
-    if cached is not None:
-        return cached
     lexed = _TOKENISER.tokens(text, "source")
     omitted = lexed["omit"].contains
     code = ["\n" if char == "\n" else " " for char in text]
@@ -2016,7 +1966,6 @@ def token_view(text: str) -> tuple[str, str]:
     walk(lexed["tokens"])
     views = ("".join(code), "".join(masked))
     assert len(views[0]) == len(views[1]) == len(text)
-    _VIEW_CACHE[blob] = views
     return views
 
 
@@ -2055,10 +2004,11 @@ class _Intervals:
         return following < len(self.items) and self.items[following][0] < end
 
 
-def _canonical_tokens(tokens: list, intervals: "_Intervals | None", omit: "_Intervals") -> list:
+def _canonical_tokens(tokens: list, intervals: "_Intervals | None", omit: "_Intervals", whole: dict) -> list:
     """Positions and trivia dropped; omitted documentation removed; when
     `intervals` is given, only the tokens inside them. A punctuation stays
-    joint only when the token it was joined to is kept beside it."""
+    joint only when the token it was joined to is kept beside it. `whole`
+    keeps, for one source, the groups no interval cuts, by their offset."""
     kept: list[tuple[int | None, list]] = []
     omitted = omit.contains
     for index, token in enumerate(tokens):
@@ -2069,14 +2019,16 @@ def _canonical_tokens(tokens: list, intervals: "_Intervals | None", omit: "_Inte
                 continue
             if intervals is not None and not intervals.meets(o_s, c_e):
                 continue
-            if intervals is None:
-                kept.append((index, ["g", delimiter, _canonical_tokens(children, None, omit)]))
+            if intervals is None or intervals.contains(o_s, c_e):
+                if o_s not in whole:
+                    whole[o_s] = ["g", delimiter, _canonical_tokens(children, None, omit, whole)]
+                kept.append((index, whole[o_s]))
                 continue
             opened, closed = intervals.covers(o_s, o_e), intervals.covers(c_s, c_e)
             if opened and closed:
-                kept.append((index, ["g", delimiter, _canonical_tokens(children, intervals, omit)]))
+                kept.append((index, ["g", delimiter, _canonical_tokens(children, intervals, omit, whole)]))
             elif not opened and not closed:
-                kept.extend((None, inner) for inner in _canonical_tokens(children, intervals, omit))
+                kept.extend((None, inner) for inner in _canonical_tokens(children, intervals, omit, whole))
             else:
                 raise _Unresolved(f"the selection keeps one delimiter of the group at {o_s}")
             continue
@@ -2099,18 +2051,11 @@ def _canonical_tokens(tokens: list, intervals: "_Intervals | None", omit: "_Inte
     return out
 
 
-_RUST_TOKENS_CACHE: dict[tuple[str, str], list] = {}
-
-
+@functools.lru_cache(maxsize=None)
 def rust_tokens(text: str, mode: str) -> list:
     """The canonical tokens of a whole Rust source (`source` or `tokens`)."""
-    key = (sha256_bytes(text.encode("utf-8")), mode)
-    cached = _RUST_TOKENS_CACHE.get(key)
-    if cached is None:
-        lexed = _TOKENISER.tokens(text, mode)
-        cached = _canonical_tokens(lexed["tokens"], None, lexed["omit"])
-        _RUST_TOKENS_CACHE[key] = cached
-    return cached
+    lexed = _TOKENISER.tokens(text, mode)
+    return _canonical_tokens(lexed["tokens"], None, lexed["omit"], lexed["whole"])
 
 
 def _require_file(text: str) -> dict:
@@ -2121,23 +2066,9 @@ def _require_file(text: str) -> dict:
     return lexed
 
 
-def _check_no_floats(value) -> None:
-    if isinstance(value, float):
-        raise _Unresolved("a float in canonical input")
-    if isinstance(value, dict):
-        for item in value.values():
-            _check_no_floats(item)
-    elif isinstance(value, list):
-        for item in value:
-            _check_no_floats(item)
-
-
 def canonical_digest(domain: str, selector, binding, body, dependencies) -> str:
     """SHA-256 of the compact sorted-key UTF-8 JSON of `[domain, selector,
-    binding, body, dependencies]`; arrays keep their order. Tokens and typed
-    TOML hold no float by construction; the selector and binding are checked."""
-    _check_no_floats(selector)
-    _check_no_floats(binding)
+    binding, body, dependencies]`; arrays keep their order."""
     payload = [domain, selector, binding, body, dependencies]
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     return sha256_bytes(encoded.encode("utf-8"))
@@ -2178,43 +2109,32 @@ class BoundNative(NamedTuple):
     """Each other file read, with how: `mod`, `include` or `data`."""
 
 
+@functools.lru_cache(maxsize=None)
+def _rust_file(raw_text: str) -> tuple:
+    """The views of a Rust file with its attributes, delimiters, active
+    modules, tests and items."""
+    text, masked = token_view(raw_text)
+    attrs = _extract_attributes(text, masked)
+    delim_spans = _all_delim_spans(masked)
+    # Only active module-level `mod` blocks and `#[test]` functions (never inside `macro_rules!`, `fn`, etc.).
+    mods, active_bodies = _active_mod_body_spans(masked, _extract_mod_blocks(text, masked, attrs), delim_spans)
+    spans = [
+        sp
+        for sp in _extract_test_spans(text, masked, attrs, mods)
+        if all((d_o, d_e) in active_bodies for d_o, d_e, _ in delim_spans if d_o < sp[2] < d_e)
+    ]
+    file_items = _extract_file_items_indexed(text, masked, attrs, mods)
+    return text, masked, attrs, delim_spans, mods, active_bodies, spans, file_items
+
+
 class DigestIndex:
     """Cached witness and mutant content digests for one checkout."""
 
     def __init__(self, root: Path):
         self.root = root
         self.source = FileSource(root)
-        self._native_cache: dict[
-            str,
-            tuple[
-                str,
-                str,
-                str,
-                list[tuple[str, int, int, list[tuple[int, int, str]]]],
-                list[tuple[str, str, int, int]],
-                list[tuple[str, str, str, str, int, int]],
-            ],
-        ] = {}
         self._mod_scan_cache: dict = {}
-        self._bound_cache: dict[
-            tuple[str, str, str | None, str | None, str | None],
-            tuple[
-                str,
-                str,
-                str,
-                str,
-                list[tuple[str, str, str, str, int, int]],
-                str,
-                list[tuple[str, int, int, list[tuple[int, int, str]]]],
-                list[tuple[int, int]],
-                list[tuple[str, bytes, bool, str]],
-                str,
-                str,
-                list[list[tuple[int, int]]],
-                set[tuple[str, str]],
-            ]
-            | None,
-        ] = {}
+        self._bound_cache: dict[tuple, BoundNative | None] = {}
         self._wire_eval_slices: dict[str, str] | None = None
         self._runtime_loaded = False
         self._core_valid = False
@@ -2363,28 +2283,10 @@ class DigestIndex:
         if file_prefix is None or cargo_binding is None:
             return None
 
-        cached = self._native_cache.get(rel)
-        if cached is None:
-            text = self.source.read_text(rel)
-            if text is None:
-                return None
-            raw_text = text
-            text, masked = token_view(text)
-            attrs = _extract_attributes(text, masked)
-            raw_mods = _extract_mod_blocks(text, masked, attrs)
-            delim_spans = _all_delim_spans(masked)
-            # Only active module-level `mod` blocks and `#[test]` functions (never inside `macro_rules!`, `fn`, etc.).
-            mods, active_bodies = _active_mod_body_spans(masked, raw_mods, delim_spans)
-            raw_spans = _extract_test_spans(text, masked, attrs, mods)
-            spans = [
-                sp
-                for sp in raw_spans
-                if all((d_o, d_e) in active_bodies for d_o, d_e, _ in delim_spans if d_o < sp[2] < d_e)
-            ]
-            file_items = _extract_file_items_indexed(text, masked, attrs, mods)
-            cached = (raw_text, text, masked, mods, spans, file_items)
-            self._native_cache[rel] = cached
-        raw_text, text, masked, mods, spans, file_items = cached
+        raw_text = self.source.read_text(rel)
+        if raw_text is None:
+            return None
+        text, masked, attrs, delim_spans, mods, active_bodies, spans, file_items = _rust_file(raw_text)
 
         matching = [span for span in spans if span[0] == test]
         if qualified_hint is not None:
@@ -2419,22 +2321,16 @@ class DigestIndex:
             # Also track sibling out-of-line `#[cfg(test)] mod <name>;` declarations
             # at module scope so `super::fixtures::valid()` binds external test helpers too.
             cfg_test_decls: list[tuple[str, int, int]] = []
-            delim_local: list[tuple[int, int, str]] | None = None
-            active_local: set[tuple[int, int]] | None = None
-            if "mod" in masked or "include" in masked:
-                delim_local = _all_delim_spans(masked)
-                _, active_local = _active_mod_body_spans(masked, mods, delim_local)
-            if "mod" in masked and delim_local is not None and active_local is not None:
-                attrs_local = _extract_attributes(text, masked)
+            if "mod" in masked:
                 for m_decl in _MOD_DECL.finditer(masked):
                     decl_pos = _item_start_with_qualifiers(masked, m_decl.start())
                     if not all(
-                        (d_o, d_e) in active_local
-                        for d_o, d_e, _ in delim_local
+                        (d_o, d_e) in active_bodies
+                        for d_o, d_e, _ in delim_spans
                         if d_o < decl_pos < d_e
                     ):
                         continue
-                    d_stack = _attr_stack_before(attrs_local, decl_pos, masked)
+                    d_stack = _attr_stack_before(attrs, decl_pos, masked)
                     if any(_is_cfg_test_attr(a[2]) for a in d_stack):
                         d_start = d_stack[0][0] if d_stack else decl_pos
                         cfg_test_decls.append((m_decl.group(1), d_start, m_decl.end()))
@@ -2455,7 +2351,7 @@ class DigestIndex:
             included_ranges.sort()
             # Fail closed if an active top-level `include!` sits outside the
             # `#[cfg(test)]` scope and could shadow or supply `target_ns`.
-            if "include" in masked and delim_local is not None and active_local is not None:
+            if "include" in masked:
                 for inc_m in _INCLUDE_MACRO.finditer(masked):
                     if inc_m.group(1) != "include":
                         continue
@@ -2463,8 +2359,8 @@ class DigestIndex:
                     if any(r_s <= pos < r_e for r_s, r_e in included_ranges):
                         continue
                     if all(
-                        (d_o, d_e) in active_local
-                        for d_o, d_e, _ in delim_local
+                        (d_o, d_e) in active_bodies
+                        for d_o, d_e, _ in delim_spans
                         if d_o < pos < d_e
                     ):
                         return None
@@ -2649,7 +2545,8 @@ class DigestIndex:
                 link["attrs"] = [rust_tokens(attr, "tokens") for attr in link["attrs"]]
         contents = {path: raw for path, raw, _, _ in bound.external}
         lexed = _require_file(text)
-        body = [_canonical_tokens(lexed["tokens"], _Intervals(intervals), lexed["omit"]) for intervals in slices]
+        body = [_canonical_tokens(lexed["tokens"], _Intervals(intervals), lexed["omit"], lexed["whole"])
+                for intervals in slices]
         dependencies = []
         for path in sorted({path for path, _ in bound.roles}):
             raw = contents.get(path)
