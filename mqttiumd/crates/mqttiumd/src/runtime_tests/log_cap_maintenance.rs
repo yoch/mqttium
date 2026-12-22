@@ -1,8 +1,10 @@
 //! Maintenance requests (the session-clock checkpoint, the message-expiry
-//! sweep) that a `log` store refuses at the cap of its second segment
+//! sweep, the purge of a policy reload) that a `log` store refuses at the
+//! cap of its second segment
 //! while the checkpoint image is written: a temporary refusal, never a
 //! failure that ends the coordinator; the same broker completes the work
 //! once the image is written.
+use super::reconcile_schedules::{narrowing_rules, records, turns_until};
 use super::*;
 
 /// A retained publication on `t` that expires one second after it is
@@ -35,6 +37,16 @@ fn clock_checkpoint(runtime: &mut Runtime<'_>) -> bool {
         .apply_control_response(reply)
         .expect("the coordinator goes on after a clock checkpoint at the cap");
     done
+}
+
+/// Clock checkpoints until one is refused at the cap.
+fn reach_the_cap(runtime: &mut Runtime<'_>) {
+    for _ in 0..400 {
+        if !clock_checkpoint(runtime) {
+            return;
+        }
+    }
+    panic!("a clock checkpoint reaches the cap");
 }
 
 /// The coordinator's own message-expiry step, and the answer to the
@@ -179,14 +191,6 @@ fn maintenance_refused_at_the_log_cap_is_completed_by_the_same_broker() {
             // not held): after a pause that ends it and lets the retained
             // value expire, the cap is reached again, with a held worker.
             std::fs::write(&hold, b"").unwrap();
-            let reach_the_cap = |runtime: &mut Runtime<'_>| {
-                for _ in 0..400 {
-                    if !clock_checkpoint(runtime) {
-                        return;
-                    }
-                }
-                panic!("a clock checkpoint reaches the cap");
-            };
             reach_the_cap(runtime);
             std::thread::sleep(Duration::from_millis(1200));
             reach_the_cap(runtime);
@@ -215,6 +219,112 @@ fn maintenance_refused_at_the_log_cap_is_completed_by_the_same_broker() {
             let deadline = Instant::now() + RELEASED;
             until_done(runtime, own_clock_checkpoint, deadline);
             until_done(runtime, own_sweep, deadline);
+        },
+    );
+}
+
+/// A policy purge that meets the cap: the page is sent again after its
+/// pause for as long as the store refuses it, the stall journalled once,
+/// and the new rules stay in force. The subscriber they narrow
+/// acknowledges the copy it was sent meanwhile: none of the three behind
+/// it is sent, and the purge, once the image is written, ends each once.
+#[test]
+fn a_policy_purge_refused_at_the_log_cap_is_completed_by_the_same_broker() {
+    let controls = Directory::new();
+    std::fs::write(controls.0.join("log-checkpoint-bytes"), b"4096").unwrap();
+    let hold = controls.0.join("hold-log-image");
+    with_runtime_layout(
+        128,
+        TestWriter::Log,
+        Hooks {
+            directory: Some(controls.0.clone()),
+            pause: vec!["log.will.end.before_append".to_owned()],
+        },
+        |runtime, directory| {
+            // The per-session count is kept only under a bound.
+            runtime.owner.set_queue_limit(1000);
+            let connected = |runtime: &mut Runtime<'_>, client: &[u8]| {
+                let (generation, mut socket) = peer(runtime);
+                let connect = codec::Connect {
+                    keep_alive: 0,
+                    receive_maximum: 1,
+                    ..connect_packet(client)
+                };
+                runtime.connect(generation, connect).unwrap();
+                until(runtime, |r| r.session_requests.is_empty());
+                assert_eq!(served_frame(runtime, &mut socket).0, 0x20);
+                (generation, socket)
+            };
+            let (subscriber, mut sub) = connected(runtime, b"cap-narrowed");
+            runtime
+                .packet(subscriber, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
+                .unwrap();
+            assert_eq!(served_frame(runtime, &mut sub).0, 0x90);
+            let session = runtime.sessions[b"cap-narrowed".as_slice()].id;
+            let (source, mut publisher) = connected(runtime, b"cap-publisher");
+            for id in 1..=4 {
+                runtime.packet(source, 0x32, publish_body(id)).unwrap();
+                assert_eq!(served_frame(runtime, &mut publisher).0, 0x40);
+            }
+            // The window of one: one copy sent, three queued behind it.
+            let (first, body) = served_frame(runtime, &mut sub);
+            assert_eq!(first, 0x32);
+            until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
+            std::fs::write(&hold, b"").unwrap();
+            // Twice, with a pause: the first refusal may be for a worker
+            // started before the hold.
+            reach_the_cap(runtime);
+            std::thread::sleep(Duration::from_millis(500));
+            reach_the_cap(runtime);
+            runtime.reload_begin_rules(narrowing_rules());
+            let mut retries = std::collections::BTreeSet::new();
+            let mut serve = |runtime: &mut Runtime<'_>, time: Duration| {
+                let end = Instant::now() + time;
+                while Instant::now() < end {
+                    runtime
+                        .turn_at(Instant::now())
+                        .expect("the coordinator goes on after a purge page at the cap");
+                    let event = runtime.reload.event.as_deref();
+                    retries.extend(event.expect("the purge waits").retry_at.get());
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+            serve(runtime, Duration::from_millis(400));
+            sub.write_all(&[0x40, 2, body[3], body[4]]).unwrap();
+            serve(runtime, Duration::from_millis(400));
+            let retries: Vec<Instant> = retries.into_iter().collect();
+            assert!(retries.len() >= 3, "sent again: {}", retries.len());
+            assert!(
+                retries
+                    .windows(2)
+                    .all(|pair| pair[1] - pair[0] >= Duration::from_millis(50)),
+                "a deferred page was sent again before its pause"
+            );
+            assert_eq!(
+                records(directory, "policy_reload_deferred").len(),
+                1,
+                "the stall is journalled once"
+            );
+            std::fs::remove_file(&hold).unwrap();
+            turns_until(runtime, Instant::now, |r| r.reload.event.is_none());
+            let completed = records(directory, "policy_reload_completed");
+            assert!(
+                completed[0].contains("\"purged_obligations\":3"),
+                "{completed:?}"
+            );
+            turns_until(runtime, Instant::now, |r| {
+                r.owner.queued_count(session).unwrap_or(0) == 0
+            });
+            let silent = Instant::now() + Duration::from_millis(300);
+            sub.set_nonblocking(true).unwrap();
+            while Instant::now() < silent {
+                runtime.turn_at(Instant::now()).unwrap();
+                assert!(
+                    !matches!(sub.peek(&mut [0u8; 1]), Ok(1..)),
+                    "a revoked copy was sent"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
         },
     );
 }

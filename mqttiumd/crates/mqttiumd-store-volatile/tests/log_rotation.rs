@@ -3229,6 +3229,95 @@ fn a_failing_promotion_at_the_cap_is_not_a_temporary_refusal() {
     );
 }
 
+/// A policy that lets nobody read anything.
+struct ReadsNothing;
+
+impl mqttiumd_contract::access::AccessCheck for ReadsNothing {
+    fn can_read(&self, _principal: Option<&[u8]>, _client: &[u8], _topic: &[u8]) -> bool {
+        false
+    }
+    fn can_write(&self, _principal: Option<&[u8]>, _client: &[u8], _topic: &[u8]) -> bool {
+        true
+    }
+    fn covers(&self, _principal: Option<&[u8]>, _client: &[u8], _filter: &[u8]) -> bool {
+        false
+    }
+}
+
+/// A page of a policy purge refused at the cap while the image is written
+/// is a deferral: nothing was written, and the same page removes the same
+/// copies, each once, when the image is written. A page whose frame was
+/// written and reported failed is no deferral. The store opened again
+/// holds none of the copies.
+#[test]
+fn a_policy_purge_page_refused_at_the_cap_is_deferred_then_removes_its_copies_once() {
+    use mqttiumd_store_api::{PurgeScope, ReadError};
+    let script = Arc::new(Mutex::new(Script::default()));
+    let mut run = Run::new("cap-purge", &script);
+    let (gate, open) = closed_gate();
+    run.world.store.set_image_gate(Some(gate));
+    run.step_until(|r| r.next().exists());
+    run.step_to_the_cap();
+    let Run {
+        dir, path, world, ..
+    } = run;
+    let mut store = world.store;
+    let queued = store.snapshot().unwrap();
+    let copies = queued.obligations.len();
+    assert!(copies > 4, "copies for more than one page: {copies}");
+    let page = |store: &mut LogStore, after| {
+        store.purge_unreadable(&ReadsNothing, &PurgeScope::All, after, 4)
+    };
+    store.begin_policy_purge();
+    for _ in 0..3 {
+        assert_eq!(
+            page(&mut store, None).map(|page| page.removed.len()),
+            Err(ReadError::Unavailable),
+            "a page refused at the cap is not deferred"
+        );
+        assert!(store.refused_at_cap());
+        assert_eq!(store.snapshot().unwrap(), queued, "nothing was removed");
+    }
+    open.send(()).unwrap();
+    await_image(&store);
+    // The next frame is written, and its sync reported failed.
+    script.lock().unwrap().fail = vec![StorePoint::FrameSynced];
+    assert_eq!(
+        page(&mut store, None).map(|page| page.removed.len()),
+        Err(ReadError::Io),
+        "a write whose outcome is not known is taken for a deferral"
+    );
+    assert!(script.lock().unwrap().fail.is_empty(), "the frame was met");
+    assert_eq!(store.snapshot().unwrap(), queued);
+    let (mut after, mut removed) = (None, 0);
+    loop {
+        match page(&mut store, after) {
+            Ok(page) => {
+                removed += page.removed.len();
+                after = page.next;
+                if !page.more {
+                    break;
+                }
+            }
+            // At the cap again, an image being written.
+            Err(error) => {
+                assert_eq!(error, ReadError::Unavailable);
+                await_image(&store);
+            }
+        }
+    }
+    assert_eq!(removed, copies, "each copy is removed once");
+    let purged = store.snapshot().unwrap();
+    assert!(purged.obligations.is_empty());
+    drop(store);
+    settle();
+    let reopened = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
+        .expect("reopens");
+    assert_eq!(reopened.snapshot().unwrap(), purged, "the state reopened");
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Every reported run of failures ends with one recovery report, a run
 /// started by a promotion whose directory sync failed included: once the
 /// sync succeeds, the end is reported once.

@@ -901,3 +901,167 @@ fn a_purge_page_whose_durable_commit_returns_an_error_is_not_a_deferral() {
     );
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+/// A store with one publication queued for two targets, and its state.
+fn queued_for_two(path: &Path) -> (World<SqliteStore>, DurableState) {
+    let mut world = World::with_limits(
+        &|incarnation, limits| SqliteStore::create(path, incarnation, limits).expect("a store"),
+        fixture_limits(),
+    );
+    let admission = world.admission(1, 1, b"payload", &[world.b, world.c]);
+    assert!(world.store.apply(&admission).wrote());
+    let state = world.store.snapshot().expect("healthy snapshot");
+    assert_eq!(state.obligations.len(), 2);
+    (world, state)
+}
+
+/// The page that purges everything, as the broker asks for it; its count
+/// of removals.
+fn purge_all(store: &mut SqliteStore) -> Result<usize, mqttiumd_store_api::ReadError> {
+    let scope = mqttiumd_store_api::PurgeScope::All;
+    store
+        .purge_unreadable(&ReadsNothing, &scope, None, 64)
+        .map(|page| {
+            assert!(!page.more);
+            page.removed.len()
+        })
+}
+
+/// Bounds the pages of the file; the bound in force. Zero only reads it.
+fn page_bound(store: &SqliteStore, pages: i64) -> i64 {
+    store
+        .conn
+        .query_row(&format!("PRAGMA max_page_count = {pages}"), [], |row| {
+            row.get(0)
+        })
+        .expect("the bound")
+}
+
+/// From here a row of `table` is removed only with pages the file may not
+/// take, until the trigger `grows` is dropped or the bound this returns is
+/// set again.
+fn no_room_for(store: &SqliteStore, table: &str) -> i64 {
+    store
+        .conn
+        .execute_batch(&format!(
+            "CREATE TABLE ballast (bytes BLOB);
+             CREATE TRIGGER grows AFTER DELETE ON {table}
+             BEGIN INSERT INTO ballast VALUES (zeroblob(1000000)); END;"
+        ))
+        .expect("the trigger");
+    let room = page_bound(store, 0);
+    let pages: i64 = store
+        .conn
+        .query_row("PRAGMA page_count", [], |row| row.get(0))
+        .expect("the pages");
+    assert_eq!(page_bound(store, pages), pages);
+    room
+}
+
+/// A page of a policy purge the engine refuses for want of room while it
+/// stages the removals (`SQLITE_FULL`, here from the bound on the pages of
+/// the file) wrote nothing: it is a deferral, and the same page removes
+/// the same copies once there is room, once. A statement or the metadata
+/// row refused as invalid is no deferral.
+#[test]
+fn a_purge_page_refused_for_want_of_room_before_its_commit_is_a_deferral() {
+    use mqttiumd_store_api::ReadError;
+    let directory = fresh_directory("purge-room");
+    let path = directory.join("store.sqlite");
+    let (mut world, queued) = queued_for_two(&path);
+    let store = &mut world.store;
+    let room = no_room_for(store, "obligations");
+    store.begin_policy_purge();
+    for _ in 0..2 {
+        assert_eq!(purge_all(store), Err(ReadError::Unavailable));
+        assert!(store.policy_purging(), "a deferred page keeps the fence");
+        assert_eq!(store.snapshot().expect("healthy snapshot"), queued);
+    }
+    page_bound(store, room);
+    // A refusal that says the rows are wrong ends the run, whether a
+    // removal or the metadata row meets it.
+    for table in ["DELETE ON obligations", "UPDATE ON meta"] {
+        store
+            .conn
+            .execute_batch(&format!(
+                "DROP TRIGGER grows;
+                 CREATE TRIGGER grows BEFORE {table}
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;"
+            ))
+            .expect("the trigger");
+        assert_eq!(purge_all(store), Err(ReadError::InvalidData), "{table}");
+        assert_eq!(store.snapshot().expect("healthy snapshot"), queued);
+    }
+    store
+        .conn
+        .execute_batch("DROP TRIGGER grows; DROP TABLE ballast;")
+        .expect("dropped");
+    assert_eq!(purge_all(store), Ok(2));
+    assert!(!store.policy_purging());
+    assert_eq!(purge_all(store), Ok(0));
+    let purged = store.snapshot().expect("healthy snapshot");
+    assert!(purged.obligations.is_empty() && purged.payloads.is_empty());
+    assert_eq!(accounts_match_what_is_held(&purged), Ok(()));
+    drop(world);
+    let reopened = SqliteStore::open(&path).expect("opened again");
+    assert_eq!(reopened.try_snapshot().expect("decodes"), purged);
+    drop(reopened);
+    std::fs::remove_dir_all(directory).expect("cleanup");
+}
+
+/// The same when it is the `COMMIT` that finds no room, as on a full
+/// medium: the commit record is the last thing the engine writes, so none
+/// is in the log, and the file opened again holds both copies. The engine
+/// opens its log through no link, so no file stands for a full medium: run
+/// on demand, `strace` answering `ENOSPC` to every write of that log:
+///
+/// ```text
+/// strace -f -qq -o /dev/null -P "$TMPDIR/mqttiumd-full-log/full.sqlite-wal" \
+///     -e trace=write,pwrite64 -e inject=write,pwrite64:error=ENOSPC \
+///     <the test binary> --ignored --exact \
+///     commit_error_tests::a_purge_page_whose_commit_finds_no_room_is_a_deferral
+/// ```
+#[ignore = "on demand, under strace: every write of the log answers ENOSPC"]
+#[test]
+fn a_purge_page_whose_commit_finds_no_room_is_a_deferral() {
+    let directory = std::env::temp_dir().join("mqttiumd-full-log");
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).expect("a temporary directory");
+    let (roomy, full) = (
+        directory.join("store.sqlite"),
+        directory.join("full.sqlite"),
+    );
+    let (world, queued) = queued_for_two(&roomy);
+    drop(world);
+    std::fs::rename(&roomy, &full).expect("renamed");
+    let mut store = SqliteStore::open(&full).expect("opened on a full log");
+    store.begin_policy_purge();
+    let tx = store.conn.unchecked_transaction().expect("a transaction");
+    tx.execute_batch("CREATE TABLE ballast (bytes BLOB)")
+        .expect("staged");
+    assert_eq!(
+        tx.commit()
+            .expect_err("the log is full")
+            .sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DiskFull),
+        "the engine names the want of room at the commit"
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            purge_all(&mut store),
+            Err(mqttiumd_store_api::ReadError::Unavailable)
+        );
+        assert!(store.policy_purging(), "a deferred page keeps the fence");
+        assert_eq!(store.try_snapshot().expect("decodes"), queued);
+    }
+    drop(store);
+    std::fs::rename(&full, &roomy).expect("renamed");
+    let mut reopened = SqliteStore::open(&roomy).expect("opened with room");
+    assert_eq!(reopened.try_snapshot().expect("decodes"), queued);
+    assert_eq!(purge_all(&mut reopened), Ok(2));
+    let purged = reopened.try_snapshot().expect("decodes");
+    assert!(purged.obligations.is_empty());
+    assert_eq!(accounts_match_what_is_held(&purged), Ok(()));
+    drop(reopened);
+    std::fs::remove_dir_all(directory).expect("cleanup");
+}
