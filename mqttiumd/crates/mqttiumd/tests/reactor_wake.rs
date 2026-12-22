@@ -155,16 +155,20 @@ fn connect(address: SocketAddr, client_id: &str) -> TcpStream {
 
 /// A connected client and the body of the CONNACK it received.
 fn open(address: SocketAddr, client_id: &str) -> (TcpStream, Vec<u8>) {
-    open_with(address, client_id, 60)
+    open_with(address, client_id, 60, Duration::from_secs(10))
 }
 
-/// `open`, with a Keep Alive of `keep_alive` seconds (0: none).
-fn open_with(address: SocketAddr, client_id: &str, keep_alive: u8) -> (TcpStream, Vec<u8>) {
+/// `open`, with a Keep Alive of `keep_alive` seconds (0: none) and reads
+/// that wait for `patience` at most.
+fn open_with(
+    address: SocketAddr,
+    client_id: &str,
+    keep_alive: u8,
+    patience: Duration,
+) -> (TcpStream, Vec<u8>) {
     let mut stream = TcpStream::connect(address).unwrap();
     stream.set_nodelay(true).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    stream.set_read_timeout(Some(patience)).unwrap();
     let mut body = Vec::new();
     text("MQTT", &mut body);
     // Level 5, Clean Start, the Keep Alive, no properties.
@@ -936,13 +940,27 @@ fn clients_that_fill_their_announced_window_together_all_complete() {
     const WINDOW: u16 = 8;
     // The instrumented build defaults to the sixteen connections of the
     // bounded profile.
-    let broker = Broker::start_with("duplex-window", &["--max-connections", "128"]);
+    // A CONNECT is answered once its session is committed: on a slow medium
+    // that commit can outlast the three seconds the broker allows by default.
+    let budget = std::env::temp_dir().join(format!("mqttiumd-duplex-{}.conf", std::process::id()));
+    std::fs::write(&budget, "mqttiumd_connect_timeout 60\n").unwrap();
+    let broker = Broker::start_with(
+        "duplex-window",
+        &["--max-connections", "128", "-c", budget.to_str().unwrap()],
+    );
+    let _ = std::fs::remove_file(&budget);
+    // One deadline for the whole workload: a client may wait for the commits
+    // of all the others, on a slow medium longer than for an exchange of its
+    // own. One the broker closes fails at once.
+    let deadline = Instant::now() + Duration::from_secs(300);
     let start = std::sync::Arc::new(std::sync::Barrier::new(CLIENTS));
     let clients: Vec<_> = (0..CLIENTS)
         .map(|index| {
             // No Keep Alive: a client that waits for the others sends nothing
             // meanwhile, and is not to be closed for it.
-            let mut stream = open_with(broker.address, &format!("duplex-{index}"), 0).0;
+            let patience = deadline.saturating_duration_since(Instant::now());
+            assert!(!patience.is_zero(), "{index} clients connected in time");
+            let mut stream = open_with(broker.address, &format!("duplex-{index}"), 0, patience).0;
             let start = start.clone();
             std::thread::spawn(move || -> Result<u16, String> {
                 let mut burst = Vec::new();
@@ -955,11 +973,6 @@ fn clients_that_fill_their_announced_window_together_all_complete() {
                     burst.extend_from_slice(&packet(0x34, &body));
                 }
                 start.wait();
-                // One deadline for the whole workload: a client may wait for
-                // the commits of all the others, on a slow medium longer than
-                // for an exchange of its own. One the broker closes fails at
-                // once.
-                let deadline = Instant::now() + Duration::from_secs(120);
                 stream
                     .write_all(&burst)
                     .map_err(|error| error.to_string())?;
