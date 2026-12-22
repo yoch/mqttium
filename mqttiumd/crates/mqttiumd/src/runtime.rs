@@ -6869,6 +6869,12 @@ impl Runtime<'_> {
             }
         }
         let origin = self.origin();
+        if let Some(session) = self.peers.get(&generation).and_then(|peer| peer.session) {
+            self.drop_outgoing_bindings(ConnectionKey {
+                session,
+                generation,
+            });
+        }
         if let Some(peer) = self.peers.remove(&generation) {
             self.pending_peers.remove(&generation);
             self.auth.forget(generation);
@@ -7019,9 +7025,6 @@ impl Runtime<'_> {
             // ordinary lane, the rest discarded (`seal_inputs`).
             self.seal_inputs(generation, &mut closing);
             self.closing_generations.insert(generation, closing);
-            note_end_visited(self.outgoing_bindings.len());
-            self.outgoing_bindings
-                .retain(|(connection, _), _| connection.generation != generation);
             peer.io.close();
             self.retiring.retire(peer.listener, peer.io);
             crate::events::lifecycle::connection_closed(
@@ -7592,9 +7595,13 @@ impl Runtime<'_> {
             note_end_visited(self.pending_work.len());
             self.pending_work.retain(|s| *s != retired);
         }
-        note_end_visited(self.outgoing_bindings.len());
-        self.outgoing_bindings
-            .retain(|(connection, _), _| connection.session != retired);
+        #[cfg(test)]
+        assert!(
+            self.outgoing_bindings
+                .iter()
+                .all(|((connection, _), _)| connection.session != retired),
+            "an outgoing binding outlived its session"
+        );
         note_end_visited(self.inputs.total());
         self.inputs.retain(
             |input| !matches!(input, Input::WorkAvailable { session } if *session == retired),
@@ -8336,6 +8343,11 @@ impl Runtime<'_> {
                     match facts.outgoing_binding_prune {
                         OutgoingPrune::None => {}
                         OutgoingPrune::Key(key) => self.prune_outgoing_binding_key(key),
+                        OutgoingPrune::Unbound => {
+                            self.learn_rebound();
+                            #[cfg(test)]
+                            self.check_outgoing_bindings();
+                        }
                         OutgoingPrune::Full => self.prune_outgoing_bindings(),
                     }
                     // A terminal result is consumed only after the exact input was
@@ -8735,7 +8747,7 @@ impl Runtime<'_> {
                         facts.may_change_bindings = true;
                         facts.may_change_timers = !self.timers.is_empty();
                         if !self.outgoing_bindings.is_empty() {
-                            facts.outgoing_binding_prune = OutgoingPrune::Full;
+                            facts.outgoing_binding_prune = OutgoingPrune::Unbound;
                         }
                         facts.ready_work = self
                             .sessions
@@ -8748,9 +8760,9 @@ impl Runtime<'_> {
                 }
             }
             Input::FrameResult {
+                effect,
                 connection,
                 progress,
-                ..
             } => {
                 facts.ready_work = Some((connection.session, false));
                 facts.returns_credit = !matches!(progress, FrameProgress::Started);
@@ -8760,8 +8772,10 @@ impl Runtime<'_> {
                 ) {
                     facts.fast_batch_step = true;
                     facts.zero_effect_step = !self.owner.has_held_answers();
-                } else if !self.outgoing_bindings.is_empty() {
-                    facts.outgoing_binding_prune = OutgoingPrune::Full;
+                } else if !self.outgoing_bindings.is_empty()
+                    && let Some(packet_id) = self.owner.outgoing_packet_id_of(*effect)
+                {
+                    facts.outgoing_binding_prune = OutgoingPrune::Key((*connection, packet_id));
                 }
             }
             _ => return self.classify_other_input(slot, facts),
@@ -8941,7 +8955,13 @@ impl Runtime<'_> {
                                             },
                                             *packet_id,
                                         )),
-                                        None => OutgoingPrune::Full,
+                                        None => {
+                                            // Its bindings go with the
+                                            // connection it had, while the
+                                            // owner still holds the row.
+                                            self.learn_rebound();
+                                            OutgoingPrune::None
+                                        }
                                     };
                             }
                         }
@@ -8976,7 +8996,13 @@ impl Runtime<'_> {
                                             },
                                             *packet_id,
                                         )),
-                                        None => OutgoingPrune::Full,
+                                        None => {
+                                            // Its bindings go with the
+                                            // connection it had, while the
+                                            // owner still holds the row.
+                                            self.learn_rebound();
+                                            OutgoingPrune::None
+                                        }
                                     };
                             }
                         }
@@ -9007,7 +9033,7 @@ impl Runtime<'_> {
                             facts.lifecycle_answered = true;
                             facts.may_change_bindings = true;
                             if has_outgoing_bindings {
-                                facts.outgoing_binding_prune = OutgoingPrune::Full;
+                                facts.outgoing_binding_prune = OutgoingPrune::Unbound;
                             }
                             facts.will_progress = matches!(
                                 self.owner.lifecycle_action_of(*operation),
@@ -9079,7 +9105,7 @@ impl Runtime<'_> {
                 facts.may_change_bindings = true;
                 facts.may_change_timers = has_timers;
                 if has_outgoing_bindings {
-                    facts.outgoing_binding_prune = OutgoingPrune::Full;
+                    facts.outgoing_binding_prune = OutgoingPrune::Unbound;
                 }
             }
             Input::OpenSessionWillAt { connection, .. }
@@ -9090,7 +9116,7 @@ impl Runtime<'_> {
                 facts.may_change_bindings = true;
                 facts.may_change_timers = has_timers;
                 if has_outgoing_bindings {
-                    facts.outgoing_binding_prune = OutgoingPrune::Full;
+                    facts.outgoing_binding_prune = OutgoingPrune::Unbound;
                 }
                 facts.previous_lifecycle = self.owner.lifecycle_op_for_connection(*connection);
             }
@@ -9102,7 +9128,7 @@ impl Runtime<'_> {
                 facts.may_change_bindings = true;
                 facts.may_change_timers = has_timers;
                 if has_outgoing_bindings {
-                    facts.outgoing_binding_prune = OutgoingPrune::Full;
+                    facts.outgoing_binding_prune = OutgoingPrune::Unbound;
                 }
                 if connection.is_some() {
                     facts.ready_work = Some((*session, true));
@@ -9112,7 +9138,7 @@ impl Runtime<'_> {
                 facts.may_change_bindings = true;
                 facts.may_change_timers = has_timers;
                 if has_outgoing_bindings {
-                    facts.outgoing_binding_prune = OutgoingPrune::Full;
+                    facts.outgoing_binding_prune = OutgoingPrune::Unbound;
                 }
             }
             Input::Recovery { .. } => {
@@ -9135,8 +9161,14 @@ impl Runtime<'_> {
                     facts.outgoing_binding_prune = OutgoingPrune::Full;
                 }
             }
-            Input::ConnectionSettings { .. } | Input::Deadline { .. } => {
-                facts.may_raise_lifecycle = matches!(&*input, Input::Deadline { .. });
+            Input::ConnectionSettings { .. } => {
+                facts.may_change_timers = has_timers;
+                if has_outgoing_bindings {
+                    facts.outgoing_binding_prune = OutgoingPrune::Unbound;
+                }
+            }
+            Input::Deadline { .. } => {
+                facts.may_raise_lifecycle = true;
                 facts.may_change_timers = has_timers;
                 if has_outgoing_bindings {
                     facts.outgoing_binding_prune = OutgoingPrune::Full;
@@ -10007,14 +10039,54 @@ impl Runtime<'_> {
     }
 
     /// Reads which connections the owner bound or unbound since the last
-    /// call.
+    /// call; the outgoing bindings of those it unbound go.
     fn learn_rebound(&mut self) {
         let mut learned = std::mem::take(&mut self.scratch_rebound);
         self.owner.take_rebound(&mut learned);
         for connection in learned.drain(..) {
             self.rebound.push(connection.session);
+            if self.owner.connection_of(connection.session) != Some(connection.generation) {
+                self.drop_outgoing_bindings(connection);
+            }
         }
         self.scratch_rebound = learned;
+    }
+
+    /// The outgoing bindings of `connection` go: those of the deliveries
+    /// its session holds.
+    fn drop_outgoing_bindings(&mut self, connection: ConnectionKey) {
+        if self.outgoing_bindings.is_empty() || !self.peers.contains_key(&connection.generation) {
+            // Those of a transport gone went with it (`finish_close`).
+            return;
+        }
+        if self.owner.session_client(connection.session).is_some() {
+            for packet_id in self.owner.outgoing_packet_ids(connection.session) {
+                note_end_visited(1);
+                self.outgoing_bindings.remove(&(connection, packet_id));
+            }
+        } else {
+            // Its session ended under an open transport, and its deliveries
+            // with it.
+            note_end_visited(self.outgoing_bindings.len());
+            self.outgoing_bindings
+                .retain(|(bound, _), _| *bound != connection);
+        }
+    }
+
+    /// Every outgoing binding stands for a delivery its connection still
+    /// waits for (tests, after each step that may unbind a connection).
+    #[cfg(test)]
+    fn check_outgoing_bindings(&self) {
+        for ((connection, packet_id), target) in self.outgoing_bindings.iter() {
+            assert!(
+                self.owner
+                    .outgoing_binding_is_live(*connection, *packet_id, *target),
+                "the binding of packet {} of session {} on connection {} outlived it",
+                packet_id.get(),
+                connection.session.get(),
+                connection.generation.get()
+            );
+        }
     }
 
     fn dispatch(&mut self) -> Result<(), Failure> {
@@ -15273,6 +15345,8 @@ enum OutgoingPrune {
     #[default]
     None,
     Key((ConnectionKey, OutboundPacketId)),
+    /// Those of the connections the step unbound.
+    Unbound,
     Full,
 }
 /// What the step loop reads of the input it steps, classified once before

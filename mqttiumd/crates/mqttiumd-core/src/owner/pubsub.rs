@@ -2031,6 +2031,31 @@ impl Owner {
         self.pubsub.deliveries.slot_of(delivery)
     }
 
+    /// The packet identifiers of the outgoing deliveries `session` holds:
+    /// those a binding of one of its connections can name.
+    pub fn outgoing_packet_ids(
+        &self,
+        session: SessionId,
+    ) -> impl Iterator<Item = OutboundPacketId> + '_ {
+        let deliveries = &self.pubsub.deliveries;
+        deliveries
+            .session(session)
+            .into_iter()
+            .flat_map(|held| held.all.iter())
+            .filter_map(|index| deliveries.row(index).claim.map(|claim| claim.packet_id))
+    }
+
+    /// The packet identifier of the outgoing delivery whose frame is
+    /// `frame`, if it is one's.
+    #[must_use]
+    pub fn outgoing_packet_id_of(&self, frame: EffectId) -> Option<OutboundPacketId> {
+        let deliveries = &self.pubsub.deliveries;
+        deliveries
+            .slot_by_frame(frame)
+            .and_then(|index| deliveries.row(index).claim)
+            .map(|claim| claim.packet_id)
+    }
+
     /// Fused check used by runtime outgoing-binding pruning: verifies in a
     /// single lookup whether `(connection, packet_id)` still resolves to
     /// `target` for either QoS 1 PUBACK or QoS 2 PUBREC.
