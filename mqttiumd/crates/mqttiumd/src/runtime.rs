@@ -8982,7 +8982,8 @@ impl Runtime<'_> {
                         CommitFacts::InboundReleased { .. } => {
                             facts.fast_batch_step = true;
                         }
-                        CommitFacts::RetainedQos0Stored { .. } => {}
+                        CommitFacts::RetainedQos0Stored { .. }
+                        | CommitFacts::ReplayPageServed { .. } => {}
                         CommitFacts::SubscriptionsChanged { session, .. } => {
                             facts.ready_work = Some((*session, false));
                             if self.shards.is_some()

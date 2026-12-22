@@ -95,6 +95,15 @@ pub enum RecoveredFact {
         /// principal.
         owner: Option<SharedBytes>,
     },
+    /// The retained replay of one filter of a session, with pages left to
+    /// serve. Those of a session follow each other in the order they are
+    /// served: by cut-off, then by the bytes of the filter.
+    ReplayStream {
+        session: SessionId,
+        filter: SharedBytes,
+        /// The revision of the SUBSCRIBE that started it.
+        cutoff_rev: Revision,
+    },
     /// An inbound QoS 2 slot linking a client replay to its publication.
     InboundExchange {
         exchange: ExchangeId,
@@ -118,6 +127,7 @@ pub enum FactRank {
     RouteTable,
     Route,
     Session,
+    ReplayStream,
     InboundExchange,
     OutboundDelivery,
     ReceiptFrontier,
@@ -142,6 +152,7 @@ impl RecoveredFact {
             Self::RouteTable { .. } => FactRank::RouteTable,
             Self::Route { .. } => FactRank::Route,
             Self::Session { .. } => FactRank::Session,
+            Self::ReplayStream { .. } => FactRank::ReplayStream,
             Self::InboundExchange { .. } => FactRank::InboundExchange,
             Self::OutboundDelivery { .. } => FactRank::OutboundDelivery,
             Self::ReceiptFrontier(_) => FactRank::ReceiptFrontier,
@@ -3587,7 +3598,7 @@ mod recovery_order_tests {
     }
 
     /// One fact of each rank, first to last.
-    fn one_of_each() -> [RecoveredFact; 7] {
+    fn one_of_each() -> [RecoveredFact; 8] {
         [
             RecoveredFact::Epoch {
                 incarnation: StoreIncarnation::new(1),
@@ -3610,6 +3621,11 @@ mod recovery_order_tests {
                 opened_by: None,
                 detached: None,
                 owner: None,
+            },
+            RecoveredFact::ReplayStream {
+                session: SessionId::new(7),
+                filter: SharedBytes::copy_from(b"a/#", 16).expect("short filter"),
+                cutoff_rev: Revision::new(2),
             },
             RecoveredFact::InboundExchange {
                 exchange: ExchangeId {
@@ -3648,6 +3664,7 @@ mod recovery_order_tests {
                 FactRank::RouteTable,
                 FactRank::Route,
                 FactRank::Session,
+                FactRank::ReplayStream,
                 FactRank::InboundExchange,
                 FactRank::Operation,
             ]
@@ -3704,8 +3721,8 @@ mod recovery_order_tests {
                 assert_eq!(again, Ok(()), "{:?} may repeat", fact.rank());
             }
         }
-        let once: [bool; 7] = one_of_each().map(|fact| fact.rank().at_most_once());
-        assert_eq!(once, [true, true, true, false, false, false, false]);
+        let once: [bool; 8] = one_of_each().map(|fact| fact.rank().at_most_once());
+        assert_eq!(once, [true, true, true, false, false, false, false, false]);
     }
 
     #[test]

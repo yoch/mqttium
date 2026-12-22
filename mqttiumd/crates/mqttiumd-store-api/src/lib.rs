@@ -54,6 +54,8 @@ pub struct InventoryRows {
     /// Route memberships: a filter counts once per target.
     pub routes: usize,
     pub sessions: usize,
+    /// Retained replays with pages left to serve, one per session and filter.
+    pub replay_streams: usize,
     pub inbound: usize,
     pub obligations: usize,
     /// Receipts and fences together: each holds one receipt slot.
@@ -76,6 +78,8 @@ impl InventoryRows {
     pub const FORMAT: Self = Self {
         routes: mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS,
         sessions: 1_000_000,
+        // Each belongs to a subscription.
+        replay_streams: mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS,
         inbound: STORED_ROWS,
         obligations: STORED_ROWS,
         receipts: STORED_ROWS,
@@ -90,6 +94,7 @@ impl InventoryRows {
         let most = Self::FORMAT;
         self.routes <= most.routes
             && self.sessions <= most.sessions
+            && self.replay_streams <= most.replay_streams
             && self.inbound <= most.inbound
             && self.obligations <= most.obligations
             && self.receipts <= most.receipts
@@ -104,6 +109,7 @@ impl InventoryRows {
         Self::FIXED_FACTS
             .saturating_add(self.routes)
             .saturating_add(self.sessions)
+            .saturating_add(self.replay_streams)
             .saturating_add(self.inbound)
             .saturating_add(self.obligations)
             .saturating_add(self.receipts)
@@ -1022,6 +1028,17 @@ pub struct RetainedRecord {
     pub producer_owner: Option<Vec<u8>>,
 }
 
+/// How far the retained replay of one filter of a session has come.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ReplayStreamRecord {
+    /// The revision of the SUBSCRIBE that started it. What was retained later
+    /// went to the session as any message does.
+    pub cutoff_rev: Revision,
+    /// The last place of the topic tree a page has visited; None before the
+    /// first page.
+    pub after_topic: Option<Vec<u8>>,
+}
+
 /// The durable QoS 1/2 obligations towards one session, read at recovery
 /// for the per-session queue bound: how many, and their payload bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1052,6 +1069,8 @@ pub struct DurableState<P = PayloadRecord> {
     pub route_revision: Revision,
     pub sessions: BTreeMap<SessionId, SessionRecord>,
     pub routes: BTreeMap<Vec<u8>, Vec<RouteTarget>>,
+    /// The retained replays with pages left to serve, by session and filter.
+    pub replay_streams: BTreeMap<(SessionId, Vec<u8>), ReplayStreamRecord>,
     /// Every receipt, admitted or rejected, holds one receipt slot.
     pub operations: BTreeMap<OperationId, OperationRecord>,
     /// Identities closed by `ResolveAndFence` before any command arrived.
@@ -1678,9 +1697,18 @@ mod tests {
         let most = InventoryRows::FORMAT;
         assert!(most.within_format());
         assert!(most.facts() > most.obligations);
+        let one = InventoryRows {
+            replay_streams: 1,
+            ..InventoryRows::default()
+        };
+        assert_eq!(one.facts(), InventoryRows::FIXED_FACTS + 1);
         for over in [
             InventoryRows {
                 sessions: most.sessions + 1,
+                ..most
+            },
+            InventoryRows {
+                replay_streams: most.replay_streams + 1,
                 ..most
             },
             InventoryRows {

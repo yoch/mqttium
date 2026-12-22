@@ -34,6 +34,20 @@ pub enum CommitFacts {
         /// `session` (the per-session queue bound counts them); 0 without
         /// a replay.
         replayed: u32,
+        /// The revision of this commit when its retained messages come in
+        /// pages (`ReplayPage`): the cut-off of the replay of each filter it
+        /// replays. None when they are all in this commit.
+        cutoff_rev: Option<Revision>,
+    },
+    /// A page of the retained replay of one filter.
+    ReplayPageServed {
+        session: SessionId,
+        /// The messages of the page, of any QoS.
+        served: u32,
+        /// Those of QoS 1 and 2, which the per-session queue bound counts.
+        replayed: u32,
+        /// Nothing is left of this replay.
+        exhausted: bool,
     },
     DeliveryClaimed {
         delivery: DeliveryId,

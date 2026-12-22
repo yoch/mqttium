@@ -655,6 +655,7 @@ impl World {
             CommitFacts::WillPublished { .. }
             | CommitFacts::DeliveryConsumed { .. }
             | CommitFacts::SubscriptionsChanged { .. }
+            | CommitFacts::ReplayPageServed { .. }
             | CommitFacts::DeliveryStarted { .. }
             | CommitFacts::DeliveryPubrelReady { .. }
             | CommitFacts::DeliveryExpired { .. }
@@ -4433,7 +4434,7 @@ fn a_route_read_twice_across_pages_is_a_fault() {
 fn the_facts_of_one_kind_are_the_run_they_form_on_a_page() {
     let mut facts = fixture(EPOCH);
     facts.push(exchange_fact(1, 7, 1));
-    let mut starts = [None; 9];
+    let mut starts = [None; 10];
     for (position, fact) in facts.iter().enumerate() {
         let start = &mut starts[fact.rank() as usize];
         if start.is_none() {
@@ -5112,6 +5113,7 @@ fn pubsub_flight(world: &mut World, input: Input) -> Flight {
             session: c.update.session,
             route_revision: c.update.route_revision.checked_next().unwrap(),
             replayed: 0,
+            cutoff_rev: None,
         },
         Recipe::RetainedQos0(c) => CommitFacts::RetainedQos0Stored {
             publication: c.publication,
@@ -5124,6 +5126,7 @@ fn pubsub_flight(world: &mut World, input: Input) -> Flight {
             session: c.session,
             route_revision: c.route_revision.checked_next().unwrap(),
             replayed: 0,
+            cutoff_rev: None,
         },
         Recipe::ClaimDelivery(c) => CommitFacts::DeliveryClaimed {
             delivery: c.delivery,
@@ -5141,6 +5144,7 @@ fn pubsub_flight(world: &mut World, input: Input) -> Flight {
             session: c.session,
             route_revision: c.route_revision.checked_next().unwrap(),
             replayed: 0,
+            cutoff_rev: None,
         },
         _ => panic!("pubsub command"),
     };
@@ -6964,6 +6968,7 @@ fn product_pubsub_suback_requires_commit_then_routing_projection() {
             session: SessionId::new(PRODUCER),
             route_revision: Revision::new(4),
             replayed: 0,
+            cutoff_rev: None,
         })),
     });
     assert!(world.owner.routes.as_slice().iter().any(

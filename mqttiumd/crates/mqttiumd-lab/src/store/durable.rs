@@ -178,6 +178,7 @@ impl MemoryStore {
                 route_revision: Revision::new(0),
                 sessions: BTreeMap::new(),
                 routes: BTreeMap::new(),
+                replay_streams: BTreeMap::new(),
                 operations: BTreeMap::new(),
                 fences: BTreeSet::new(),
                 receipt_frontiers: BTreeMap::new(),
@@ -528,6 +529,7 @@ fn check_inventory_bound(state: &DurableState) -> Result<(), ReadError> {
             .values()
             .fold(0usize, |rows, targets| rows.saturating_add(targets.len())),
         sessions: state.sessions.len(),
+        replay_streams: state.replay_streams.len(),
         inbound: state.inbound.len(),
         obligations: state.obligations.len(),
         receipts: state.operations.len().saturating_add(state.fences.len()),
@@ -1235,6 +1237,7 @@ impl Staging for DurableState {
             session,
             route_revision: self.route_revision,
             replayed: 0,
+            cutoff_rev: None,
         })
     }
 

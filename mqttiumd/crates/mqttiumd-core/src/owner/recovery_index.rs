@@ -146,6 +146,7 @@ impl<'a> PageIndex<'a> {
             RecoveredFact::Epoch { .. }
             | RecoveredFact::Limits { .. }
             | RecoveredFact::RouteTable { .. }
+            | RecoveredFact::ReplayStream { .. }
             | RecoveredFact::ReceiptFrontier(_)
             | RecoveredFact::Operation { .. } => {}
         }

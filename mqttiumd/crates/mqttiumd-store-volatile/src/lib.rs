@@ -2804,6 +2804,7 @@ impl VolatileStore {
             session,
             route_revision: self.route_revision,
             replayed,
+            cutoff_rev: None,
         })
     }
 

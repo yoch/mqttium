@@ -64,6 +64,7 @@ fn subscribed(qos: Qos) -> Owner {
                     session: TARGET,
                     route_revision: Revision::new(1),
                     replayed: 0,
+                    cutoff_rev: None,
                 },
             )),
         },

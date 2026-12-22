@@ -3316,6 +3316,7 @@ impl Owner {
                         CommitFacts::SubscriptionsChanged {
                             session,
                             route_revision,
+                            cutoff_rev: None,
                             ..
                         } if session == c.session && route_revision == revision
                     ) {

@@ -168,6 +168,7 @@ fn route_updates<'a>(
         session,
         route_revision: meta.route_revision,
         replayed: 0,
+        cutoff_rev: None,
     })
 }
 
@@ -550,7 +551,8 @@ pub(super) fn consume(
     })
 }
 
-/// Decision4: session8 + routeRevision8. Decisions5/6: publication32 +
+/// None for facts the schema has no code for: a replay in pages.
+/// Decision4: session8 + routeRevision8 + replayed4. Decisions5/6: publication32 +
 /// index4 + target8 + packet2 + claim32. Every integer is big-endian.
 pub(super) fn facts_blob(facts: CommitFacts) -> Option<(i64, Vec<u8>)> {
     let mut bytes = Vec::new();
@@ -575,6 +577,7 @@ pub(super) fn facts_blob(facts: CommitFacts) -> Option<(i64, Vec<u8>)> {
             session,
             route_revision,
             replayed,
+            cutoff_rev: None,
         } => {
             bytes.extend_from_slice(&session.to_be_bytes());
             bytes.extend_from_slice(&route_revision.to_be_bytes());
@@ -659,6 +662,7 @@ pub(super) fn decode_facts(code: i64, bytes: &[u8]) -> Result<CommitFacts, Corru
             session: SessionId::from_be_slice(&bytes[..8]).map_err(|_| Corrupt)?,
             route_revision: Revision::new(blob_u64(&bytes[8..16])?),
             replayed: u32::from_be_bytes(bytes[16..20].try_into().map_err(|_| Corrupt)?),
+            cutoff_rev: None,
         });
     }
     if !matches!(code, 5 | 6 | 10 | 11 | 13) || bytes.len() != 78 {
@@ -967,7 +971,8 @@ mod facts_codec_tests {
     /// The facts of a subscription change keep the number of QoS 1/2 copies
     /// its retained replay queued (the per-session queue bound settles its
     /// reservation from it) through the stored receipt; the shorter form
-    /// without it is refused.
+    /// without it is refused. The bytes are those of every receipt already
+    /// stored, whose replay was in its commit.
     #[test]
     fn subscription_facts_round_trip_with_the_replayed_count() {
         for replayed in [0, 1, u32::MAX] {
@@ -975,9 +980,12 @@ mod facts_codec_tests {
                 session: SessionId::new(7),
                 route_revision: Revision::new(9),
                 replayed,
+                cutoff_rev: None,
             };
             let (code, bytes) = facts_blob(facts).expect("stored");
-            assert_eq!((code, bytes.len()), (4, 20));
+            let mut stored = vec![0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 9];
+            stored.extend_from_slice(&replayed.to_be_bytes());
+            assert_eq!((code, &bytes), (4, &stored));
             assert_eq!(decode_facts(code, &bytes), Ok(facts));
             assert!(decode_facts(code, &bytes[..16]).is_err());
         }

@@ -3357,6 +3357,7 @@ impl Owner {
                 FactRank::Epoch
                 | FactRank::Limits
                 | FactRank::RouteTable
+                | FactRank::ReplayStream
                 | FactRank::ReceiptFrontier
                 | FactRank::Operation => 0,
             };
@@ -5437,6 +5438,8 @@ impl Owner {
                         && !page.session_ids.contains(session)
                         && !page.client_ids.contains(client_id.as_slice())
                 }
+                // The owner asks for no page yet: it would never end this one.
+                RecoveredFact::ReplayStream { .. } => false,
                 RecoveredFact::InboundExchange {
                     exchange,
                     packet_id,
@@ -6323,6 +6326,7 @@ impl Owner {
                 };
                 self.push_session(session)?;
             }
+            RecoveredFact::ReplayStream { .. } => return Err(STALE),
             RecoveredFact::InboundExchange {
                 exchange,
                 packet_id,

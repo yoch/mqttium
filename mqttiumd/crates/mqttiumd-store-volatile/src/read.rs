@@ -283,6 +283,7 @@ pub(crate) fn check_inventory_bound(store: &VolatileStore) -> Result<(), ReadErr
             .values()
             .fold(0usize, |rows, targets| rows.saturating_add(targets.len())),
         sessions: store.sessions.len(),
+        replay_streams: 0,
         inbound: store.inbound.len(),
         obligations: store.obligations.len().saturating_add(inline),
         receipts: store.operations.len().saturating_add(store.fences.len()),
@@ -1204,6 +1205,7 @@ pub(crate) fn build_snapshot(
             .iter()
             .map(|(topic, targets)| (topic.clone(), targets.iter().copied().collect()))
             .collect(),
+        replay_streams: BTreeMap::new(),
         operations,
         fences: store.fences.clone(),
         receipt_frontiers: store.receipt_frontiers.clone(),

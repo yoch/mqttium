@@ -4899,6 +4899,7 @@ fn read_snapshot<P: ReadPayload>(
             route_revision: meta.route_revision,
             sessions,
             routes,
+            replay_streams: BTreeMap::new(),
             operations,
             fences,
             receipt_frontiers: receipts::all_frontiers(conn, &meta, budget)?,

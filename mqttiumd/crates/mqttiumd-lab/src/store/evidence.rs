@@ -217,11 +217,30 @@ fn facts(facts: CommitFacts) -> Value {
             session: id,
             route_revision,
             replayed,
+            cutoff_rev,
+        } => {
+            let mut row = json!({
+                "kind": "SubscriptionsChanged",
+                "session": session(id),
+                "route_revision": decimal(route_revision.get()),
+                "replayed": decimal(u64::from(replayed)),
+            });
+            if let Some(revision) = cutoff_rev {
+                row["cutoff_rev"] = json!(decimal(revision.get()));
+            }
+            row
+        }
+        CommitFacts::ReplayPageServed {
+            session: id,
+            served,
+            replayed,
+            exhausted,
         } => json!({
-            "kind": "SubscriptionsChanged",
+            "kind": "ReplayPageServed",
             "session": session(id),
-            "route_revision": decimal(route_revision.get()),
+            "served": decimal(u64::from(served)),
             "replayed": decimal(u64::from(replayed)),
+            "exhausted": exhausted,
         }),
         CommitFacts::DeliveryClaimed {
             delivery,
@@ -606,6 +625,16 @@ pub fn recovered_fact(fact: &RecoveredFact) -> Value {
             }
             row
         }
+        RecoveredFact::ReplayStream {
+            session: id,
+            filter,
+            cutoff_rev,
+        } => json!({
+            "kind": "ReplayStream",
+            "session": session(*id),
+            "filter_hex": hex(filter.as_slice()),
+            "cutoff_rev": decimal(cutoff_rev.get()),
+        }),
         RecoveredFact::InboundExchange {
             exchange,
             packet_id,

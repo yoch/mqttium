@@ -181,6 +181,7 @@ fn commit(owner: &mut Owner, revision: u64) -> Vec<(EffectId, Effect)> {
                     session,
                     route_revision: Revision::new(revision),
                     replayed: 0,
+                    cutoff_rev: None,
                 },
             )),
         },

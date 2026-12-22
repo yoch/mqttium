@@ -25,6 +25,19 @@ use crate::packet::SharedBytes;
 /// The most messages of one page.
 pub const PAGE_SIZE: u16 = 64;
 
+/// The most nodes of the topic tree a SUBSCRIBE visits for its retained
+/// messages. If its filters need more, or match more than
+/// [`MAX_REPLAYS`](crate::retained::MAX_REPLAYS) messages, all of them come in
+/// pages.
+pub const INLINE_NODE_BUDGET: u32 = 64;
+
+/// The most nodes a page visits once it has a message.
+pub const PAGE_NODE_BUDGET: u32 = 256;
+
+/// The most nodes a page visits before its first message. It ends there with
+/// nothing, and the next one goes on after it.
+pub const EMPTY_PAGE_NODE_BUDGET: u32 = 4_096;
+
 pub(crate) const KIND_REPLAY_PAGE: u8 = 29;
 
 /// Serves the next messages of the replay of `filter` to `session`.

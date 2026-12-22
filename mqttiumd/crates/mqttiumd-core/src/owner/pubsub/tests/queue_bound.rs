@@ -73,6 +73,7 @@ fn subscribe(owner: &mut Owner, replayed: u32) {
                     session: TARGET,
                     route_revision: revision,
                     replayed,
+                    cutoff_rev: None,
                 },
             )),
         },
