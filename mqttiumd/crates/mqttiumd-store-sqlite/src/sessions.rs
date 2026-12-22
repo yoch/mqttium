@@ -445,10 +445,10 @@ pub(super) fn owned_session(
 pub(super) fn stage(
     conn: &Connection,
     meta: &mut Meta,
-    caches: &mut StoreCaches,
+    sessions: &mut counts::Stored,
     command: &SessionLifecycle,
 ) -> Guard<CommitFacts> {
-    stage_owned(conn, meta, caches, command, None, None)
+    stage_owned(conn, meta, sessions, command, None, None)
 }
 
 /// `owner` is that of the Will-aware Open this legacy form stands for; the
@@ -458,17 +458,17 @@ pub(super) fn stage(
 pub(super) fn stage_owned(
     conn: &Connection,
     meta: &mut Meta,
-    caches: &mut StoreCaches,
+    sessions: &mut counts::Stored,
     command: &SessionLifecycle,
     owner: Option<&[u8]>,
     known: Option<Option<CurrentSession>>,
 ) -> Guard<CommitFacts> {
     let failed = RejectReason::PreconditionFailed;
     if matches!(command.action, SessionAction::OpenWillAt { .. }) {
-        return will::open(conn, meta, caches, command);
+        return will::open(conn, meta, sessions, command);
     }
     if matches!(command.action, SessionAction::EndWill { .. }) {
-        return will::end(conn, meta, command);
+        return will::end(conn, meta, sessions, command);
     }
     let change = match &command.action {
         SessionAction::OpenWillAt { .. } | SessionAction::EndWill { .. } => return refused(failed),
@@ -545,7 +545,7 @@ pub(super) fn stage_owned(
                 ])?;
                 (session, revision, true)
             } else {
-                let active = caches.sessions.rows(
+                let active = sessions.rows(
                     conn,
                     counts::SESSIONS,
                     meta.limits.max_sessions,

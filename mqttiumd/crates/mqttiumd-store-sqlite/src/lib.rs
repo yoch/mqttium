@@ -2585,7 +2585,9 @@ fn stage_command(
         Recipe::ReleaseInbound(release) => {
             stage_release(conn, meta, caches, group_delta, member_delta, release)?
         }
-        Recipe::ChangeSubscriptions(command) => pubsub::subscriptions(conn, meta, caches, command)?,
+        Recipe::ChangeSubscriptions(command) => {
+            pubsub::subscriptions(conn, meta, &mut caches.routes, command)?
+        }
         Recipe::ClaimDelivery(command) => pubsub::claim(conn, meta, caches, group_delta, command)?,
         Recipe::FinishDelivery(command) => {
             pubsub::finish(conn, meta, caches, group_delta, command)?
@@ -2596,9 +2598,11 @@ fn stage_command(
         Recipe::ConsumeDelivery(command) => {
             pubsub::consume(conn, meta, caches, group_delta, command)?
         }
-        Recipe::UpdateSubscriptions(command) => pubsub::updates(conn, meta, caches, command)?,
+        Recipe::UpdateSubscriptions(command) => {
+            pubsub::updates(conn, meta, &mut caches.routes, command)?
+        }
         Recipe::SessionLifecycle(command) => {
-            let facts = sessions::stage(conn, meta, caches, command)?;
+            let facts = sessions::stage(conn, meta, &mut caches.sessions, command)?;
             member_delta.sessions_invalidated = true;
             facts
         }

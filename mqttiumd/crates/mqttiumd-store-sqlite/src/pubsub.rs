@@ -26,13 +26,13 @@ pub(super) fn route_filter(bytes: &[u8]) -> Result<(), Fault> {
 pub(super) fn subscriptions(
     conn: &Connection,
     meta: &mut Meta,
-    caches: &mut StoreCaches,
+    routes: &mut counts::Stored,
     command: &ChangeSubscriptions,
 ) -> Guard<CommitFacts> {
     route_updates(
         conn,
         meta,
-        caches,
+        routes,
         command.session,
         command.session_revision,
         command.route_revision,
@@ -48,13 +48,13 @@ pub(super) fn subscriptions(
 pub(super) fn updates(
     conn: &Connection,
     meta: &mut Meta,
-    caches: &mut StoreCaches,
+    routes: &mut counts::Stored,
     command: &UpdateSubscriptions,
 ) -> Guard<CommitFacts> {
     route_updates(
         conn,
         meta,
-        caches,
+        routes,
         command.session,
         command.session_revision,
         command.route_revision,
@@ -68,7 +68,7 @@ pub(super) fn updates(
 fn route_updates<'a>(
     conn: &Connection,
     meta: &mut Meta,
-    caches: &mut StoreCaches,
+    routes: &mut counts::Stored,
     session: SessionId,
     session_revision: Revision,
     route_revision: Revision,
@@ -155,9 +155,7 @@ fn route_updates<'a>(
             meta.routes_staged -= i64::try_from(removed).map_err(|_| Abort::Fault)?;
         }
     }
-    let total = caches
-        .routes
-        .rows(conn, counts::ROUTES, MAX_SUBSCRIPTIONS, meta.routes_staged)?;
+    let total = routes.rows(conn, counts::ROUTES, MAX_SUBSCRIPTIONS, meta.routes_staged)?;
     if total > MAX_SUBSCRIPTIONS {
         return refused(RejectReason::CapacityExceeded(Resource::References));
     }
