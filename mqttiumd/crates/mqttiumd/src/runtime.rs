@@ -5564,39 +5564,6 @@ impl Runtime<'_> {
         Ok(self.pop_ordinary_input())
     }
 
-    /// Removes the deferred packets `keep` refuses. A removal of the head
-    /// exposes the packets behind it, which may have waited only for their
-    /// turn: a retry they were granted stopped at the head. They are tried
-    /// again from the oldest, as after any release, whatever the head
-    /// waited for. Each is tried once; the first still refused keeps its
-    /// place, stops the retries and waits for its own release.
-    fn retain_deferred(&mut self, mut keep: impl FnMut(&Input) -> bool) {
-        let counts = &mut self.deferred_by_conn;
-        let routes = &mut self.deferred_route_packets;
-        let mut head = true;
-        let mut head_removed = false;
-        self.deferred_inputs.retain(|input| {
-            let kept = keep(input);
-            head_removed |= head && !kept;
-            head = false;
-            if !kept && Self::is_route_packet(input) {
-                *routes -= 1;
-            }
-            if !kept
-                && let Some(conn) = deferral_connection(input)
-                && let Some(count) = counts.get_mut(&conn)
-            {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    counts.remove(&conn);
-                }
-            }
-            kept
-        });
-        if head_removed {
-            self.deferred_retries = self.deferred_inputs.len();
-        }
-    }
     /// Advances a SUBSCRIBE or UNSUBSCRIBE served as several requests of
     /// the core: gives the core the next unit request once the previous one
     /// is answered, then sends the one acknowledgement of the whole. What
@@ -7603,14 +7570,19 @@ impl Runtime<'_> {
                 .all(|((connection, _), _)| connection.session != retired),
             "an outgoing binding outlived its session"
         );
-        note_end_visited(self.inputs.total());
-        self.inputs.retain(
-            |input| !matches!(input, Input::WorkAvailable { session } if *session == retired),
-        );
-        self.queued_work_sessions.remove(&retired);
-        note_end_visited(self.deferred_inputs.len());
-        self.retain_deferred(
-            |input| !matches!(input, Input::WorkAvailable { session } if *session == retired),
+        // A turn waits in the lane only while its flag is set.
+        if self.queued_work_sessions.remove(&retired) {
+            note_end_visited(self.inputs.total());
+            self.inputs.retain(
+                |input| !matches!(input, Input::WorkAvailable { session } if *session == retired),
+            );
+        }
+        #[cfg(test)]
+        assert!(
+            !self.inputs.all().chain(self.deferred_inputs.iter()).any(
+                |input| matches!(input, Input::WorkAvailable { session } if *session == retired)
+            ),
+            "a work turn outlived its session"
         );
         #[cfg(feature = "test-hooks")]
         self.work_cache.retain(|_, item| item.target != retired);
