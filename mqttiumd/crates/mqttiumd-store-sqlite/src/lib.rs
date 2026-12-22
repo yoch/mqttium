@@ -3079,6 +3079,13 @@ pub struct SqliteStore {
     recovery_scan: RefCell<Option<RecoveryScan>>,
     settings: Settings,
     durability: Durability,
+    /// Whether the last `COMMIT` of `transact` failed for want of room
+    /// (`SQLITE_FULL`). Such a transaction is certainly not durable: the
+    /// engine reports it for a write to the log it could not make, and the
+    /// commit record is the last it makes. Read after a commit answered as
+    /// failed.
+    /// This rests on the default VFS without `psow=0`.
+    commit_full: bool,
     /// Whether a message-expiry sweep can find anything, known without a
     /// query: read at opening, then moved only by committed transactions.
     expiry: ExpirySummary,
@@ -3488,6 +3495,7 @@ impl SqliteStore {
             recovery_scan: RefCell::new(None),
             settings,
             durability: Durability::Available,
+            commit_full: false,
             expiry,
             #[cfg(feature = "kill-points")]
             kill_hook: kill_points::Shared::default(),
@@ -3723,6 +3731,7 @@ impl SqliteStore {
     ) -> Txn<T, E> {
         let failing = self.durability == Durability::Failing;
         let mut staged = None;
+        let mut full = false;
         let result = (|| {
             let tx: Transaction<'_> = self
                 .conn
@@ -3748,10 +3757,13 @@ impl SqliteStore {
                 return Err(Halt::Unwritten(UnknownCause::FailingMedium));
             }
             staged = Some(meta);
-            tx.commit()
-                .map_err(|_| Halt::Unwritten(UnknownCause::Commit))?;
+            tx.commit().map_err(|error| {
+                full = error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull);
+                Halt::Unwritten(UnknownCause::Commit)
+            })?;
             Ok(Ok(value))
         })();
+        self.commit_full = full;
         if let Some(meta) = staged {
             self.expiry.settle(meta.expiring_staged, result.is_ok());
             self.caches.get_mut().settle_counts(&meta, result.is_ok());
@@ -3760,6 +3772,28 @@ impl SqliteStore {
             Ok(Ok(value)) => Txn::Committed(value),
             Ok(Err(refusal)) => Txn::Refused(refusal),
             Err(halt) => halt.into(),
+        }
+    }
+
+    /// The answer to a page of a purge or of an expiry sweep `transact`
+    /// did not commit, for `cause`: `Unavailable` when nothing was written
+    /// and the same page may be sent again.
+    fn page_refused(&mut self, cause: UnknownCause) -> ReadError {
+        match cause {
+            // Stopped before its commit: nothing was written. What the
+            // medium refused (a full one included) is deferred; rows that
+            // do not decode, or a limit, are no refusal of the medium.
+            UnknownCause::Read(ReadError::Io) => ReadError::Unavailable,
+            UnknownCause::Read(error) => error,
+            // The page may be durable: neither page keeps a receipt to
+            // answer its removals again, and the same page sent again
+            // finds nothing. The run stops (the next start counts what is
+            // queued); a deferral is only for a page not written.
+            UnknownCause::Commit if !self.commit_full => {
+                self.caches.get_mut().clear_after_uncertain_commit();
+                ReadError::Io
+            }
+            _ => ReadError::Unavailable,
         }
     }
 
@@ -4778,12 +4812,8 @@ impl DurableStore for SqliteStore {
                 self.expiry.swept(after, result.next, recount);
                 Ok(result)
             }
-            Txn::ReadFailed(error) => Err(error),
-            Txn::NotWritten(UnknownCause::Commit) => {
-                self.caches.get_mut().clear_after_uncertain_commit();
-                Err(ReadError::Unavailable)
-            }
-            Txn::NotWritten(_) => Err(ReadError::Unavailable),
+            Txn::ReadFailed(error) => Err(self.page_refused(UnknownCause::Read(error))),
+            Txn::NotWritten(cause) => Err(self.page_refused(cause)),
         }
     }
 
@@ -4816,16 +4846,8 @@ impl DurableStore for SqliteStore {
                 self.caches.get_mut().purging = page.more;
                 Ok(page)
             }
-            Txn::ReadFailed(error) => Err(error),
-            // The page may be durable: the purge keeps no receipt to
-            // answer its removals again, and the same page sent again
-            // finds nothing. The run stops (the next start counts what is
-            // queued); a deferral is only for a page not written.
-            Txn::NotWritten(UnknownCause::Commit) => {
-                self.caches.get_mut().clear_after_uncertain_commit();
-                Err(ReadError::Io)
-            }
-            Txn::NotWritten(_) => Err(ReadError::Unavailable),
+            Txn::ReadFailed(error) => Err(self.page_refused(UnknownCause::Read(error))),
+            Txn::NotWritten(cause) => Err(self.page_refused(cause)),
         }
     }
 

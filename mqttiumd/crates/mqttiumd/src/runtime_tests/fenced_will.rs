@@ -30,7 +30,7 @@ fn pending_will(runtime: &Runtime<'_>) -> Option<(EffectId, OperationId)> {
 }
 
 /// The Will publications of `will` the store committed.
-fn published(directory: &Path, will: OperationId) -> usize {
+pub(super) fn published(directory: &Path, will: OperationId) -> usize {
     let state =
         mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
     state

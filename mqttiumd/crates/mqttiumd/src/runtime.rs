@@ -9489,12 +9489,18 @@ impl Runtime<'_> {
         }
     }
 
-    /// A step that moved the wills on asks for the next page (cold).
+    /// A step that moved the wills on asks for the next page (cold). With
+    /// no room in the control lane the read stays owed, and
+    /// `discover_work_at` asks for it. It is asked for even while the
+    /// owner would not start it (`will_discovery_startable`): the request
+    /// is stepped in the next round, after the page or the answer in hand
+    /// that holds it back.
     #[cold]
     #[inline(never)]
     fn continue_will_discovery(&mut self) -> Result<(), Failure> {
         if !self.owner.will_status().admission_pending
             && self.owner.will_discovery_owed()
+            && self.control_room() != 0
             && !self
                 .control_inputs
                 .iter()

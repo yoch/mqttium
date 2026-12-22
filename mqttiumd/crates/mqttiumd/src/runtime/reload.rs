@@ -118,6 +118,9 @@ pub(super) struct Event {
     /// A page deferred by the store is sent again from here.
     pub(super) retry_at:
         super::wait_bound::OwedInstant<{ super::wait_bound::DeadlineSource::PolicyReload as u8 }>,
+    /// The store deferred the page the event waits for, at least once: the
+    /// stall is journalled at the first deferral only.
+    stalled: bool,
     /// The writer's lane refused the last page offered: it is offered
     /// again once the writer answers something, which wakes the
     /// coordinator.
@@ -168,6 +171,7 @@ impl Event {
             cursor: None,
             purge_done: false,
             retry_at: super::wait_bound::OwedInstant::NONE,
+            stalled: false,
             page_blocked: false,
             expired: VecDeque::new(),
             expired_refused: false,
@@ -764,6 +768,7 @@ impl Runtime<'_> {
                 event.pages += u64::from(event.purge);
                 event.cursor = page.next;
                 event.purge_done = !page.more;
+                event.stalled = false;
                 if !page.removed.is_empty() {
                     event.purged_obligations += page.removed.len() as u64;
                     if let Some(shards) = self.shards.as_mut() {
@@ -773,10 +778,13 @@ impl Runtime<'_> {
                 }
                 Ok(())
             }
-            // An undecided write: the same page is sent again; the new
-            // policy stays in force.
+            // Nothing was written: the same page is sent again, as often
+            // as the store defers it; the new policy stays in force.
             Err(ReadError::Unavailable) => {
                 event.retry_at.defer(judged, retry_at);
+                if std::mem::replace(&mut event.stalled, true) {
+                    return Ok(());
+                }
                 let cursor = event.cursor;
                 self.events
                     .emit(

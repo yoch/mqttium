@@ -12,7 +12,7 @@ const TURN: TurnGrant = TurnGrant {
     work_limit: WorkUnits::new(65536),
 };
 
-fn step(runtime: &mut Runtime<'_>, input: Input) {
+pub(super) fn step(runtime: &mut Runtime<'_>, input: Input) {
     let outcome = runtime.owner.step(input, TURN);
     assert!(
         matches!(outcome, StepOutcome::Applied { .. }),
@@ -40,7 +40,7 @@ fn pending_end(runtime: &Runtime<'_>) -> (EffectId, OperationId) {
 /// A real resolution reaches the writer before the end's `Persist`: its
 /// durable fence proves that the end never executed. Its answer is applied,
 /// and nothing stops.
-fn fence_pending_end(runtime: &mut Runtime<'_>) -> OperationId {
+pub(super) fn fence_pending_end(runtime: &mut Runtime<'_>) -> OperationId {
     let (effect, operation) = pending_end(runtime);
     runtime
         .writer

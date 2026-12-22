@@ -376,10 +376,11 @@ pub(super) fn queued_for_offline(
 
 /// Schedule 5: pages of the purge the store defers. The new policy stays
 /// in force during the stall (a publication does not select the narrowed
-/// reader), each deferral is journalled and the same page is sent again
-/// after its pause, a CONNECT of the narrowed principal held meanwhile is
-/// answered busy at its deadline; the event ends with exactly the queued
-/// copies purged, each once, and the session's queue count released.
+/// reader), the same page is sent again after its pause as often as it is
+/// deferred and the stall is journalled once, a CONNECT of the narrowed
+/// principal held meanwhile is answered busy at its deadline; the event
+/// ends with exactly the queued copies purged, each once, and the
+/// session's queue count released.
 #[test]
 fn reconcile_stalled_retry_idempotent() {
     with_runtime(128, |runtime, directory| {
@@ -437,8 +438,9 @@ fn reconcile_stalled_retry_idempotent() {
             thread::sleep(Duration::from_millis(1));
         }
         assert!(published);
+        assert_eq!(runtime.reload.test_deferrals, 0, "both were deferred");
         let deferred = records(directory, "policy_reload_deferred");
-        assert_eq!(deferred.len(), 2, "{deferred:?}");
+        assert_eq!(deferred.len(), 1, "one record per stall: {deferred:?}");
         assert!(
             deferred.iter().all(|r| r.contains("\"resumed\":true")),
             "a deferred page was not resumed from its cursor: {deferred:?}"
@@ -479,6 +481,11 @@ fn reconcile_stalled_retry_idempotent() {
             thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(obligations(directory), 0);
+        assert_eq!(
+            records(directory, "policy_reload_deferred").len(),
+            2,
+            "a page answered ends a stall: the next one is journalled"
+        );
         let completed = records(directory, "policy_reload_completed");
         assert!(
             completed[0].contains("\"purged_obligations\":5"),

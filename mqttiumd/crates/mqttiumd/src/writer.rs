@@ -923,15 +923,17 @@ pub enum ControlResponse {
         now: MessageTime,
         after: Option<mqttiumd_contract::ids::PublicationId>,
     },
-    /// The store refused the page for now: a `log` store at the cap of its
-    /// second segment while its checkpoint image is written. Nothing was
-    /// written; the same page is sent again later.
+    /// The store refused the page for now (`ReadError::Unavailable`): a
+    /// `log` store at the cap of its second segment while its checkpoint
+    /// image is written, or a durable store whose medium refused the page
+    /// before its commit. Nothing was written; the same page is sent again
+    /// later.
     MessageExpiryDeferred {
         now: MessageTime,
         after: Option<mqttiumd_contract::ids::PublicationId>,
     },
-    /// The same for a clock checkpoint: nothing was written, it is
-    /// submitted again later.
+    /// The same for a clock checkpoint a `log` store refused at its cap:
+    /// nothing was written, it is submitted again later.
     ClockCheckpointDeferred {
         expected: SessionClockAnchor,
         reading: SessionClockReading,
@@ -2945,6 +2947,19 @@ impl DirectWriter {
     pub(crate) fn finish(mut self) -> Result<(), Failure> {
         self.store
             .maybe_snapshot(&self.events, true, crate::mono::now())
+    }
+
+    /// Whether the medium of the durable store takes no write (tests).
+    #[cfg(test)]
+    pub(crate) fn refuse_writes(&mut self, refused: bool) {
+        let StoreBackend::Durable(store) = &mut self.store else {
+            panic!("the durable store");
+        };
+        store.set_durability(if refused {
+            mqttiumd_store_api::Durability::Failing
+        } else {
+            mqttiumd_store_api::Durability::Available
+        });
     }
 
     /// The whole in-memory store, for differential runtime tests.
@@ -5507,7 +5522,7 @@ fn control_response(
             {
                 let _ = store.set_kill_hook(None);
             }
-            if matches!(result, Err(ReadError::Io)) && store.refused_at_cap() {
+            if matches!(result, Err(ReadError::Unavailable)) {
                 return ControlResponse::MessageExpiryDeferred { now, after };
             }
             let result = result
