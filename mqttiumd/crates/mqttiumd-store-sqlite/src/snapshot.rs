@@ -15,7 +15,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 
 use mqttiumd_contract::will::WillState;
-use mqttiumd_store_api::DurableState;
+use mqttiumd_store_api::progress::{advance, watched};
+use mqttiumd_store_api::{DurableState, ReadError};
 
 use crate::{
     FORMAT, Fault, Meta, OpenError, STATEMENT_STEPS, StoragePolicy, WriterLease, cause_code,
@@ -205,12 +206,62 @@ pub fn remove_state_sidecars(path: &Path, lease: &WriterLease) -> Result<(), Ope
     remove_if_exists(&lease.entry("-wal")?).and_then(|()| remove_if_exists(&lease.entry("-shm")?))
 }
 
+/// What an image written by an opening hands to the medium at once.
+const IMAGE_PART: usize = 16 * 1024 * 1024;
+
+/// The parts of an image: the opening that writes one syncs it each time the
+/// rows brought this much of the clients' bytes, and each part is a step. The
+/// sync of a whole image can last longer than a start waits without a step.
+/// It still ends the image (`prepare_image_at`), with less left to write.
+struct ImageParts {
+    /// The image, when the work of this thread is watched.
+    image: Option<File>,
+    unsynced: usize,
+}
+
+impl ImageParts {
+    fn of(tmp: &Path) -> Result<Self, OpenError> {
+        let image = watched().then(|| File::open(tmp)).transpose();
+        Ok(Self {
+            image: image.map_err(OpenError::WriterLock)?,
+            unsynced: 0,
+        })
+    }
+
+    /// A row that carries `bytes` was written in the transaction of `conn`.
+    fn written(&mut self, conn: &Connection, bytes: usize) -> Result<(), OpenError> {
+        let Some(image) = &self.image else {
+            return Ok(());
+        };
+        self.unsynced += bytes;
+        if self.unsynced < IMAGE_PART {
+            return Ok(());
+        }
+        self.unsynced = 0;
+        // The pages SQLite still keeps in its cache go to the file first.
+        conn.cache_flush()?;
+        // A failure is the image's: the sync that ends it may not report it
+        // again.
+        image.sync_data().map_err(OpenError::WriterLock)?;
+        #[cfg(test)]
+        tests::part_synced(image);
+        if advance() {
+            Ok(())
+        } else {
+            Err(OpenError::Read(ReadError::Unavailable))
+        }
+    }
+}
+
 fn write_snapshot_file(
     tmp: &Path,
     state: &DurableState,
     policy: Option<&StoragePolicy>,
     expected_version: i64,
 ) -> Result<(), OpenError> {
+    // Closed after the connection: closing any descriptor of a file drops the
+    // locks SQLite holds on it.
+    let mut parts = ImageParts::of(tmp)?;
     let mut conn = Connection::open_with_flags(
         tmp,
         OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -334,6 +385,7 @@ fn write_snapshot_file(
     for (operation, record) in &state.operations {
         insert_operation(&tx, *operation, &record.recipe, record.decision)
             .map_err(fault_to_open)?;
+        parts.written(&tx, record.recipe.len())?;
     }
 
     {
@@ -397,6 +449,8 @@ fn write_snapshot_file(
                 pub_row.topic.as_slice(),
                 props_blob.as_deref(),
             ])?;
+            let properties = props_blob.as_ref().map_or(0, Vec::len);
+            parts.written(&tx, pub_row.topic.len() + properties)?;
         }
     }
 
@@ -427,6 +481,7 @@ fn write_snapshot_file(
                 u64_blob(payload.bytes.len() as u64).as_slice(),
                 payload.bytes.as_slice(),
             ])?;
+            parts.written(&tx, payload.bytes.len())?;
         }
     }
 
@@ -508,9 +563,68 @@ mod tests {
         PathBuf::from(name)
     }
     use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
-    use mqttiumd_contract::ids::StoreIncarnation;
-    use mqttiumd_store_api::Limits;
+    use mqttiumd_contract::ids::{
+        LogicalOwnerId, PayloadId, PayloadSeq, RunEpoch, StoreIncarnation,
+    };
+    use mqttiumd_store_api::progress::Progress;
+    use mqttiumd_store_api::{Limits, PayloadRecord};
+    use std::cell::RefCell;
+    use std::io::{Read, Seek};
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// The byte the payloads of an image synced in parts are made of.
+    const FILL: u8 = 0xa5;
+
+    thread_local! {
+        /// How many times the file held [`FILL`] at each part synced.
+        static PARTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn part_synced(image: &File) {
+        let mut image = image;
+        let mut held = Vec::new();
+        image.rewind().expect("the image is read from its start");
+        image.read_to_end(&mut held).expect("the image is read");
+        let filled = held.iter().filter(|byte| **byte == FILL).count();
+        PARTS.with_borrow_mut(|parts| parts.push(filled));
+    }
+
+    /// An image written by an opening is synced each time it holds sixteen
+    /// more mebibytes, with nothing of them left in the cache of SQLite, and
+    /// each time counts a step. One written while the store serves is synced
+    /// at its end only.
+    #[test]
+    fn an_opening_syncs_its_image_in_parts() {
+        const PAYLOAD: usize = 1024 * 1024;
+        let dir = temp_dir("parts");
+        let db = dir.join("state.sqlite");
+        let incarnation = StoreIncarnation::new(3);
+        let store = SqliteStore::create(&db, incarnation, test_limits()).unwrap();
+        let (mut state, _settings, lease) = store.into_state_and_lease().unwrap();
+        for sequence in 1..=40 {
+            let owner = LogicalOwnerId::new(0);
+            let sequence = PayloadSeq::new(sequence);
+            let row = PayloadRecord {
+                bytes: vec![FILL; PAYLOAD],
+                references: 1,
+            };
+            let id = PayloadId::new(incarnation, RunEpoch::new(1), owner, sequence);
+            state.payloads.insert(id, row);
+        }
+        let write = || drop(prepare_state_image(&db, &state, None, &lease).unwrap());
+        write();
+        assert!(PARTS.take().is_empty(), "no opening, one sync");
+        let opening = Progress::default();
+        opening.watch(write);
+        let parts = PARTS.take();
+        assert_eq!(parts.len(), 2);
+        for (part, held) in (1..).zip(&parts) {
+            assert!(*held >= part * 16 * PAYLOAD, "part {part}: {held} bytes");
+        }
+        assert!(opening.steps() >= 2);
+        drop(lease);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
