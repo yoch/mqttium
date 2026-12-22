@@ -728,7 +728,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
             .emit("startup_warning", json!({"details": {"warning": warning}}))
             .map_err(event_failure)?;
     }
-    let store_limits = crate::writer::limits(stored.bytes);
+    let store_limits = stored.limits();
     let delivery_shards = config
         .delivery_shards
         .min(crate::delivery_shard::MAX_DELIVERY_SHARDS);
@@ -1477,11 +1477,7 @@ impl Recovery {
         self.rows = self
             .rows
             .checked_add(page.facts.as_slice().len())
-            .filter(|rows| {
-                *rows
-                    <= mqttiumd_store_api::InventoryRows::admitted_by(crate::writer::limits(0))
-                        .facts()
-            })
+            .filter(|rows| *rows <= mqttiumd_store_api::InventoryRows::FORMAT.facts())
             .ok_or_else(|| Failure::read(ReadError::LimitExceeded, ReadPhase::Recovery))?;
         for fact in page.facts.as_slice() {
             if let RecoveredFact::Epoch {
@@ -2413,6 +2409,15 @@ pub(super) fn run_inner_with(
     };
     stop.install(&wake);
     reload.request.install(&wake);
+    for over in &boot.over_budget {
+        let details = crate::stored_memory::over_budget(over);
+        if let Some(warning) = details["warning"].as_str() {
+            crate::console::err(format_args!("mqttiumd: warning: {warning}"));
+        }
+        events
+            .emit("startup_warning", json!({"details": details}))
+            .map_err(event_failure)?;
+    }
     let collect_closed = boot.collect_closed;
     let sqlite = boot.sqlite.clone();
     let storage_mode = boot.storage_mode;

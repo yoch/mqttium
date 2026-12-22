@@ -52,8 +52,9 @@ pub struct Settings {
     /// before a checkpoint compacts it.
     pub log_checkpoint_bytes: u64,
     /// `mqttiumd_stored_messages_limit`: what the stored messages may take
-    /// of the memory, or of the file system of a `durable` store.
-    pub stored_messages_limit: StoredMessagesLimit,
+    /// of the memory, or of the file system of a `durable` store; `None`:
+    /// 25% of it, or 256 MiB where the system does not tell it.
+    pub stored_messages_limit: Option<StoredMessagesLimit>,
     /// The time bounds of the run (`mqttiumd_*_timeout`).
     pub bounds: Bounds,
     /// `mqttiumd_tls_max_handshakes`: TLS handshakes in progress at once;
@@ -107,7 +108,7 @@ impl Default for Settings {
             check_retain_source: true,
             events_max_bytes: crate::events::MAX_LOG as u64,
             log_checkpoint_bytes: mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
-            stored_messages_limit: StoredMessagesLimit::DEFAULT,
+            stored_messages_limit: None,
             bounds: Bounds::DEFAULT,
             tls_max_handshakes: crate::security::MAX_UNAUTHENTICATED,
             client_chain: crate::security::ClientChain::DEFAULT,
@@ -632,9 +633,9 @@ mod tests {
         let dir = directory("stored-messages-limit");
         let line = |value: &str| format!("mqttiumd_stored_messages_limit {value}\n");
         for (lines, limit) in [
-            (String::new(), StoredMessagesLimit::Percent(25)),
-            (line("10%"), StoredMessagesLimit::Percent(10)),
-            (line("2G"), StoredMessagesLimit::Bytes(2 << 30)),
+            (String::new(), None),
+            (line("10%"), Some(StoredMessagesLimit::Percent(10))),
+            (line("2G"), Some(StoredMessagesLimit::Bytes(2 << 30))),
         ] {
             let (report, settings) = configured(&dir, &lines);
             assert!(report.ok, "{lines}: {:?}", report.errors);

@@ -9447,7 +9447,6 @@ impl Runtime<'_> {
             let code = match reason {
                 mqttiumd_core::owner::WillDeferredReason::Fanout => "fanout_capacity",
                 mqttiumd_core::owner::WillDeferredReason::ReceiptCapacity => "receipt_capacity",
-                mqttiumd_core::owner::WillDeferredReason::PayloadLimit => "payload_limit",
                 mqttiumd_core::owner::WillDeferredReason::StoreRefusal => "store_refusal",
             };
             self.events

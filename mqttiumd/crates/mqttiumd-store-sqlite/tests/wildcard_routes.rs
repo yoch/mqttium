@@ -373,8 +373,8 @@ fn schema_six_is_refused_before_any_existing_content_is_modified() {
 fn oversized_durable_filter_preserves_the_limit_diagnostic_in_both_stores() {
     use mqttiumd_lab::store::conformance::World;
     use mqttiumd_lab::store::durable::MemoryStore;
-    use mqttiumd_store_api::{ReadError, RecoveryRefused};
-    let oversized = vec![b'a'; limits().max_topic_bytes + 1];
+    use mqttiumd_store_api::{ReadError, RecoveryRefused, STORED_TOPIC_BYTES};
+    let oversized = vec![b'a'; STORED_TOPIC_BYTES + 1];
     let directory = Directory::new();
     let (mut store, session) = setup(&directory.db());
     assert!(

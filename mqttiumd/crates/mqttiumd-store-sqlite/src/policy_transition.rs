@@ -2,8 +2,8 @@
 
 use super::{
     Connection, OpenError, OpenFlags, ReadBudget, ReadError, SECURE_SCHEMA_VERSION, SqliteStore,
-    StoragePolicy, TransactionBehavior, params, quick_check, read_meta, read_snapshot, reader,
-    writer_lock, writer_lock_path,
+    StoragePolicy, TransactionBehavior, params, quick_check, read_snapshot, reader, writer_lock,
+    writer_lock_path,
 };
 use mqttiumd_store_api::{DurableState, SessionState};
 use rusqlite::backup::{Backup, StepResult};
@@ -186,14 +186,8 @@ const BUSINESS_ROWS: [(&str, &str); 16] = [
     ),
 ];
 
-fn complete_budget(conn: &Connection) -> Result<ReadBudget, PolicyMaintenanceError> {
-    read_meta(conn)
-        .map(|meta| ReadBudget::complete(meta.limits))
-        .map_err(|fault| PolicyMaintenanceError::Read(fault.read_error()))
-}
-
 fn business_sha256(conn: &Connection) -> Result<[u8; 32], PolicyMaintenanceError> {
-    let mut meter = reader::Meter::new(complete_budget(conn)?);
+    let mut meter = reader::Meter::new(ReadBudget::complete());
     let mut hash = Sha256::new();
     hash.update(b"mqttiumd/policy-business-state/schema15/v1\0");
     for (name, sql) in BUSINESS_ROWS {
@@ -237,11 +231,10 @@ fn business_sha256(conn: &Connection) -> Result<[u8; 32], PolicyMaintenanceError
 fn check_references(conn: &Connection, state: &DurableState) -> Result<(), PolicyMaintenanceError> {
     let invalid = PolicyMaintenanceError::Read(ReadError::InvalidData);
     let mut clients = std::collections::BTreeSet::new();
-    if state.sessions.len() > state.limits.max_sessions
-        || state
-            .sessions
-            .iter()
-            .any(|(id, session)| *id >= state.next_session || !clients.insert(&session.client_id))
+    if state
+        .sessions
+        .iter()
+        .any(|(id, session)| *id >= state.next_session || !clients.insert(&session.client_id))
         || state.routes.values().flatten().any(|target| {
             !state
                 .sessions
@@ -288,36 +281,16 @@ fn check_references(conn: &Connection, state: &DurableState) -> Result<(), Polic
         .values()
         .map(|row| row.bytes.len() as u64)
         .sum();
-    // The counts of the messages and of the Wills come with the state.
-    if state.accounts.stored_bytes() > state.limits.stored_bytes {
-        return Err(invalid);
-    }
     let references: u64 = refs.values().sum();
     let exchanges = (state.inbound.len() + state.outbound.len()) as u64;
     let receipts = (state.operations.len() + state.fences.len()) as u64;
-    for (observed, accounted, limit) in [
-        (
-            payload_bytes,
-            state.accounts.payload_bytes.get(),
-            state.limits.stored_bytes,
-        ),
-        (
-            references,
-            state.accounts.references.get(),
-            state.limits.references.get(),
-        ),
-        (
-            exchanges,
-            state.accounts.exchange_slots.get(),
-            state.limits.exchange_slots.get(),
-        ),
-        (
-            receipts,
-            state.accounts.receipt_slots.get(),
-            state.limits.receipt_slots.get(),
-        ),
+    for (observed, accounted) in [
+        (payload_bytes, state.accounts.payload_bytes.get()),
+        (references, state.accounts.references.get()),
+        (exchanges, state.accounts.exchange_slots.get()),
+        (receipts, state.accounts.receipt_slots.get()),
     ] {
-        if observed != accounted || accounted > limit {
+        if observed != accounted {
             return Err(invalid);
         }
     }
@@ -337,7 +310,7 @@ fn inventory(conn: &Connection) -> Result<PolicyInventory, PolicyMaintenanceErro
     if quick_check(conn)? != ["ok"] {
         return Err(PolicyMaintenanceError::Read(ReadError::InvalidData));
     }
-    let state = read_snapshot(conn, complete_budget(conn)?)
+    let state = read_snapshot(conn, ReadBudget::complete())
         .map_err(|fault| PolicyMaintenanceError::Read(fault.read_error()))?;
     check_references(conn, &state)?;
     let (exact, wildcard) =

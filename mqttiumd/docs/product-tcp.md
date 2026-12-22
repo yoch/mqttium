@@ -121,23 +121,45 @@ least `1M` (`K`, `M`, `G` and `T` are powers of 1,024), and `25%` by default.
 A percentage is that of the memory of the machine, or of the limit of its
 container (control groups, version 2 or 1) when that is lower, in the `log`
 and `volatile` modes; in the `durable` mode it is that of the file system that
-holds the store. It is read once, at the start; where the system does not tell
-its memory, the start is refused (`stored_messages_limit_unmeasured`) and a
-size must be given. A message counts its content (its payload, its topic and
-its properties) and 1,024 bytes, and 256 bytes for each receiver after the
-first. A retained message sent to a new subscriber counts 256 bytes, its topic
-and its properties again, not its payload; a QoS 2 message that waits for its
-PUBREL once every receiver has it, its topic and its properties; a Will, its
-payload, its topic and 1,024 bytes. The retained messages may take half of the
-limit, the Wills an eighth.
+holds the store. It is read once, at the start. Where the system does not tell
+that size (the memory, on macOS), the stored messages may take 256 MiB if
+nothing is written, and a percentage that is written refuses the start
+(`stored_messages_limit_unmeasured`): a size must be given. A message counts
+its content (its payload, its topic and its properties) and 1,024 bytes, and
+256 bytes for each receiver after the first. A retained message sent to a new
+subscriber counts 256 bytes, its topic and its properties again, not its
+payload; a QoS 2 message that waits for its PUBREL once every receiver has it,
+its topic and its properties; a Will, its payload, its topic and 1,024 bytes.
+The retained messages may take half of the limit, the Wills an eighth.
 A new message past it is refused, those accepted are kept. The journal's
 `stored_messages_limit` record gives what the run obtained: `setting`, `of`
 (what it is a part of), `total_bytes`, `available_bytes` (`durable` only),
 `stored_bytes`, `retained_bytes` and `will_bytes`. A limit above what is free
-draws a start-up warning. A store opens under another limit than that of its
-last run when what it holds fits it; otherwise the start is refused with
-`store_over_limit`, which names the `limit`, what the store holds (`held`) and
-what is `allowed`.
+draws a start-up warning.
+
+**A store under other limits.** The limits belong to the run, not to the store.
+Higher ones never refuse a start. An amount the store holds more of does,
+`mqttiumd_stored_messages_limit` written as a size among them: the start is
+refused with `store_over_limit`, whose record names the `limit`
+(`max_sessions`, `max_route_targets`, `references`, `exchange_slots`,
+`receipt_slots`, `stored_bytes`, `retained_bytes` or `will_bytes`), what the
+store holds (`held`) and what is `allowed`. That is decided before the store is
+opened for writing: a refused start changes nothing of what it holds, a log
+whose end is torn or a checkpoint in progress included, and it opens again
+under limits that have room.
+
+A percentage never refuses a start: the machine may be smaller than at the last
+one, or measure its memory otherwise, with nothing changed in the
+configuration. A store that holds more than it now gives opens, with a start-up
+warning for each share it is over (`limit`, `held`, `allowed`). It delivers,
+acknowledges and removes what it holds, and takes a message that replaces a
+larger retained one; it refuses what adds to that share until enough is
+released.
+
+The bounds of one message (its content, its topic, its receivers) are not
+compared: they apply to the next messages, and what is stored is delivered
+whatever they are. A store of another format is refused as well, unchanged,
+with `store_format_unsupported` and its `format`.
 
 **Serving modes.** When neither the command line nor the configuration
 file sets the I/O threads, a plain TCP listener without delivery shards is

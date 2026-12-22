@@ -94,6 +94,8 @@ struct Admission<'a> {
     request: Option<mqttiumd_contract::ids::RequestId>,
     /// A Will's frozen ClientID and owner; None for a client's PUBLISH.
     will_source: Option<(&'a [u8], Option<&'a SharedBytes>)>,
+    /// What was held before the Will it was left the account.
+    before: Option<Accounts>,
     publication: PublicationId,
     source_session: SessionId,
     source_revision: Revision,
@@ -117,6 +119,7 @@ impl<'a> From<&'a AdmitPublication> for Admission<'a> {
             operation: a.operation,
             request: Some(a.request),
             will_source: None,
+            before: None,
             publication: a.publication,
             source_session: a.source.session,
             source_revision: a.source.session_revision,
@@ -139,6 +142,7 @@ impl<'a> From<&'a mqttiumd_contract::retained::RetainedQos0> for Admission<'a> {
             operation: a.operation,
             request: Some(a.request),
             will_source: None,
+            before: None,
             publication: a.publication,
             source_session: a.session,
             source_revision: a.session_revision,
@@ -341,14 +345,14 @@ impl FactRef<'_> {
                 revision: state.route_revision,
             },
             Self::Route(topic, target) => {
-                meter.field(topic.len(), state.limits.max_topic_bytes)?;
+                meter.field(topic.len(), STORED_TOPIC_BYTES)?;
                 let session = state
                     .sessions
                     .get(&target.session)
                     .filter(|record| record.state == SessionState::Active)
                     .ok_or(ReadError::InvalidData)?;
                 RecoveredFact::Route {
-                    topic: SharedBytes::copy_from(topic, state.limits.max_topic_bytes)
+                    topic: SharedBytes::copy_from(topic, STORED_TOPIC_BYTES)
                         .map_err(|_| ReadError::LimitExceeded)?,
                     target: target.session,
                     target_revision: session.revision,
@@ -528,11 +532,11 @@ fn check_inventory_bound(state: &DurableState) -> Result<(), ReadError> {
         claims: state.outbound.len(),
         retained: state.retained.len(),
     };
-    if !held.within(state.limits) {
+    if !held.within_format() {
         return Err(ReadError::LimitExceeded);
     }
     for (filter, targets) in &state.routes {
-        if filter.len() > state.limits.max_topic_bytes {
+        if filter.len() > STORED_TOPIC_BYTES {
             return Err(ReadError::LimitExceeded);
         }
         if !mqttiumd_contract::topic::valid_filter(filter)
@@ -614,7 +618,7 @@ fn check_snapshot(state: &DurableState, budget: ReadBudget) -> Result<(), ReadEr
         )?;
     }
     for (topic, targets) in &state.routes {
-        meter.field(topic.len(), state.limits.max_topic_bytes)?;
+        meter.field(topic.len(), STORED_TOPIC_BYTES)?;
         for _ in targets {
             meter.charge(
                 152usize
@@ -659,7 +663,7 @@ fn check_snapshot(state: &DurableState, budget: ReadBudget) -> Result<(), ReadEr
         }
     }
     for (topic, record) in &state.retained {
-        meter.field(topic.len(), state.limits.max_topic_bytes)?;
+        meter.field(topic.len(), STORED_TOPIC_BYTES)?;
         meter.field(record.producer_client_id.len(), MAX_CLIENT_ID_BYTES)?;
         meter.charge(
             256usize
@@ -673,7 +677,7 @@ fn check_snapshot(state: &DurableState, budget: ReadBudget) -> Result<(), ReadEr
             expiry.deadline().map_err(|_| ReadError::InvalidData)?;
         }
         meter.field(32, 32)?;
-        meter.field(record.topic.len(), state.limits.max_topic_bytes)?;
+        meter.field(record.topic.len(), STORED_TOPIC_BYTES)?;
         meter.charge(
             248usize
                 .checked_add(if record.expiry.is_some() { 44 } else { 0 })
@@ -683,7 +687,7 @@ fn check_snapshot(state: &DurableState, budget: ReadBudget) -> Result<(), ReadEr
     }
     for record in state.payloads.values() {
         meter.field(32, 32)?;
-        meter.field(record.bytes.len(), state.limits.max_payload_bytes)?;
+        meter.field(record.bytes.len(), STORED_PAYLOAD_BYTES)?;
         meter.charge(
             168usize
                 .checked_add(record.bytes.len())
@@ -723,6 +727,7 @@ trait Staging {
         fence: Option<&dyn mqttiumd_contract::access::AccessCheck>,
     ) -> Guard<()>;
     fn charge(&mut self, costs: Accounts) -> Guard<()>;
+    fn charge_after(&mut self, before: &Accounts, costs: Accounts) -> Guard<()>;
     fn stage_admission(
         &mut self,
         admit: &AdmitPublication,
@@ -857,9 +862,16 @@ impl Staging for DurableState {
 
     /// Charges one account, or names the resource that is short.
     fn charge(&mut self, costs: Accounts) -> Guard<()> {
+        let before = self.accounts;
+        self.charge_after(&before, costs)
+    }
+
+    /// The same for an operation that has already released something of what
+    /// was held `before`.
+    fn charge_after(&mut self, before: &Accounts, costs: Accounts) -> Guard<()> {
         self.accounts = self
             .accounts
-            .charged(costs, &self.limits)
+            .charged(costs, before, &self.limits)
             .map_err(RejectReason::CapacityExceeded)?;
         Ok(())
     }
@@ -889,6 +901,7 @@ impl Staging for DurableState {
         inline_claims: &[InlineClaim],
     ) -> Guard<CommitFacts> {
         let failed = RejectReason::PreconditionFailed;
+        let before = admit.before.unwrap_or(self.accounts);
         let operation = admit.operation;
         let same_scope = |incarnation, epoch, owner| {
             incarnation == operation.incarnation()
@@ -926,14 +939,16 @@ impl Staging for DurableState {
         };
         let targets = admit.targets;
         if targets.len() > self.limits.max_targets_per_admission
-            || admit.topic.len() > self.limits.max_topic_bytes
+            || (admit.will_source.is_none() && admit.topic.len() > self.limits.max_topic_bytes)
             || admit.route_revision != self.route_revision
         {
             return Err(failed);
         }
         let bytes = payload.ok_or(failed)?;
         let length = u64::try_from(bytes.len()).map_err(|_| failed)?;
-        if length != admit.payload.length.get() || bytes.len() > self.limits.max_payload_bytes {
+        if length != admit.payload.length.get()
+            || (admit.will_source.is_none() && bytes.len() > self.limits.max_payload_bytes)
+        {
             return Err(failed);
         }
         if let Some(props) = admit.properties
@@ -1105,12 +1120,13 @@ impl Staging for DurableState {
                 .checked_add(claimed_count)
                 .ok_or(failed)?,
         );
-        self.charge(Accounts {
+        let costs = Accounts {
             exchange_slots,
             receipt_slots: admit.costs.receipt_slots,
             publication_bytes: if kept { own_bytes } else { 0 },
             ..Accounts::message(admit.costs.payload_bytes, References::new(reference_count))
-        })?;
+        };
+        self.charge_after(&before, costs)?;
         if retained_mask.is_some() && length > 0 && !expired {
             retained_memory::install(
                 self,
@@ -1170,7 +1186,7 @@ impl Staging for DurableState {
             return Err(failed);
         }
         for (topic, granted, options) in changes {
-            if topic.len() > self.limits.max_topic_bytes
+            if (granted.is_some() && topic.len() > self.limits.max_topic_bytes)
                 || !mqttiumd_contract::topic::valid_filter(topic.as_slice())
                 || SubscriptionOptions::from_bits(options.bits()) != Some(options)
                 || (granted.is_none() && options != SubscriptionOptions::DEFAULT)
@@ -1676,13 +1692,17 @@ impl Staging for DurableState {
                         row.detached = None;
                         (id, record.revision, true)
                     } else {
-                        if self
+                        let active = self
                             .sessions
                             .values()
                             .filter(|r| r.state == SessionState::Active)
-                            .count()
-                            >= self.limits.max_sessions
-                        {
+                            .count() as u64;
+                        // The session it replaces has left.
+                        if exceeds(
+                            self.limits.max_sessions as u64,
+                            active + u64::from(replace),
+                            active + 1,
+                        ) {
                             return Err(RejectReason::SessionCapacityExceeded);
                         }
                         let session = self.next_session;
@@ -1947,7 +1967,7 @@ fn cancel_session(
         obligations: deliveries,
         ..InventoryRows::default()
     };
-    if !held.within(state.limits) {
+    if !held.within_format() {
         return Err(broken);
     }
     let mut marker_keys = Vec::new();
@@ -2011,7 +2031,7 @@ fn check_message_candidate(state: &DurableState, id: PublicationId) -> Result<()
         expiry.deadline().map_err(|_| ReadError::InvalidData)?;
     }
     if publication.topic.is_empty()
-        || publication.topic.len() > state.limits.max_topic_bytes
+        || publication.topic.len() > STORED_TOPIC_BYTES
         || publication.topic.contains(&0)
         || publication.topic.iter().any(|b| matches!(b, b'+' | b'#'))
         || std::str::from_utf8(&publication.topic).is_err()
@@ -2067,8 +2087,7 @@ fn check_message_candidate(state: &DurableState, id: PublicationId) -> Result<()
             .get(&publication.payload)
             .ok_or(ReadError::InvalidData)?;
         if payload.references < references
-            || payload.references > state.limits.references.get()
-            || payload.bytes.len() > state.limits.max_payload_bytes
+            || payload.bytes.len() > STORED_PAYLOAD_BYTES
             || retained && payload.bytes.is_empty()
         {
             return Err(ReadError::InvalidData);
@@ -2416,9 +2435,6 @@ impl DurableStore for MemoryStore {
             // Previous transports are gone. Already-detached deadlines never
             // restart; attached finite sessions get the first reliable startup
             // observation exactly once in this new-epoch transaction.
-            if staged.sessions.len() > staged.limits.max_sessions {
-                return Err(ReadError::LimitExceeded);
-            }
             let now = staged.session_clock.map(|anchor| anchor.logical);
             let mut expired = Vec::new();
             expired
@@ -2766,7 +2782,7 @@ impl DurableStore for MemoryStore {
                 0,
             ),
         };
-        if start > InventoryRows::admitted_by(self.committed.limits).facts() {
+        if start > InventoryRows::FORMAT.facts() {
             return Err(refused(ReadError::LimitExceeded));
         }
         let total = self.committed.inventory().count();
@@ -2837,8 +2853,8 @@ impl DurableStore for MemoryStore {
                 .payloads
                 .get(&publication.payload)
                 .ok_or(ReadError::InvalidData)?;
-            meter.field(publication.topic.len(), state.limits.max_topic_bytes)?;
-            meter.field(payload.bytes.len(), state.limits.max_payload_bytes)?;
+            meter.field(publication.topic.len(), STORED_TOPIC_BYTES)?;
+            meter.field(payload.bytes.len(), STORED_PAYLOAD_BYTES)?;
             let props_bytes = publication.properties.as_ref().map_or(0, |p| p.wire_len());
             if props_bytes > 0 {
                 meter.field(
@@ -2865,7 +2881,7 @@ impl DurableStore for MemoryStore {
                     retain: record.retain,
                     expiry: publication.expiry,
                     properties: publication.properties.clone(),
-                    topic: SharedBytes::copy_from(&publication.topic, state.limits.max_topic_bytes)
+                    topic: SharedBytes::copy_from(&publication.topic, STORED_TOPIC_BYTES)
                         .map_err(|_| ReadError::LimitExceeded)?,
                     payload: payload.bytes.clone(),
                     claim,
@@ -2944,7 +2960,7 @@ impl MemoryStore {
         {
             return Ok(false);
         }
-        let budget = ReadBudget::complete(self.committed.limits);
+        let budget = ReadBudget::complete();
         let mut meter = ReadMeter::new(budget);
         for (operation, record) in self.committed.operations.range(id(0)..=id(u64::MAX)) {
             meter.field(record.recipe.len(), budget.max_field_bytes)?;
@@ -2953,8 +2969,7 @@ impl MemoryStore {
                     .checked_add(record.recipe.len())
                     .ok_or(ReadError::LimitExceeded)?,
             )?;
-            if let Some(admit) =
-                retained_memory::receipt_bounds(&self.committed, *operation, record)?
+            if let Some(admit) = retained_memory::receipt_bounds(*operation, record)?
                 && (admit.first.sequence().get() == 0
                     || admit.payload.is_some_and(|p| p.sequence().get() == 0))
             {
@@ -3040,8 +3055,7 @@ impl MemoryStore {
                         .checked_add(record.recipe.len())
                         .ok_or(ReadError::LimitExceeded)?,
                 )?;
-                if let Some(admit) =
-                    retained_memory::receipt_bounds(&self.committed, operation, record)?
+                if let Some(admit) = retained_memory::receipt_bounds(operation, record)?
                     && (admit.last.sequence() > request.publication_through
                         || admit
                             .payload

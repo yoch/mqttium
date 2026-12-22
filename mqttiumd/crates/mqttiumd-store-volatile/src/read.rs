@@ -22,7 +22,8 @@ use mqttiumd_store_api::{
     Decision, DurableState, InboundRecord, InventoryRows, MAX_CLIENT_ID_BYTES,
     MESSAGE_EXPIRY_SWEEP_DELIVERIES, ObligationPhase, ObligationRecord, OperationRecord,
     PayloadRecord, PublicationRecord, ReadBudget, ReadError, RecoveryCursor, RecoveryPage,
-    RecoveryRefused, RouteTarget, SessionState, WillPage, WorkPage, message_bytes, will_content,
+    RecoveryRefused, RouteTarget, STORED_PAYLOAD_BYTES, STORED_TOPIC_BYTES, SessionState, WillPage,
+    WorkPage,
 };
 
 use crate::VolatileStore;
@@ -135,7 +136,6 @@ pub(crate) fn validate_wills(store: &VolatileStore) -> Result<(), ReadError> {
     if store.wills.len() > MAX_WILL_INTENTS {
         return Err(ReadError::LimitExceeded);
     }
-    let mut bytes = 0u64;
     for (id, intent) in &store.wills {
         if intent.client_id.len() > mqttiumd_contract::session::MAX_SESSION_CLIENT_BYTES
             || intent.spec.topic.len() > MAX_WILL_TOPIC_BYTES
@@ -157,9 +157,6 @@ pub(crate) fn validate_wills(store: &VolatileStore) -> Result<(), ReadError> {
         {
             return Err(ReadError::InvalidData);
         }
-        bytes = bytes
-            .checked_add(will_content(&intent.spec))
-            .ok_or(ReadError::LimitExceeded)?;
         if intent.state == WillState::Armed
             && !store.sessions.get(&intent.session).is_some_and(|s| {
                 s.state == SessionState::Active
@@ -170,9 +167,6 @@ pub(crate) fn validate_wills(store: &VolatileStore) -> Result<(), ReadError> {
         {
             return Err(ReadError::InvalidData);
         }
-    }
-    if message_bytes(store.wills.len() as u64, bytes) > store.limits.will_bytes() {
-        return Err(ReadError::LimitExceeded);
     }
     Ok(())
 }
@@ -187,10 +181,7 @@ pub(crate) fn validate_retained(
     let mut total = 0u64;
     let mut meter = ReadMeter::new(budget);
     for (topic, record) in &store.retained {
-        meter.field(
-            topic.len(),
-            store.limits.max_topic_bytes.min(usize::from(u16::MAX)),
-        )?;
+        meter.field(topic.len(), STORED_TOPIC_BYTES)?;
         meter.field(record.producer_client_id.len(), MAX_CLIENT_ID_BYTES)?;
         meter.charge(
             256usize
@@ -228,15 +219,12 @@ pub(crate) fn validate_retained(
         {
             return Err(ReadError::InvalidData);
         }
-        if payload.bytes.len() > store.limits.max_payload_bytes {
+        if payload.bytes.len() > STORED_PAYLOAD_BYTES {
             return Err(ReadError::LimitExceeded);
         }
         total = total
             .checked_add(payload.bytes.len() as u64 + publication.own_bytes())
             .ok_or(ReadError::LimitExceeded)?;
-    }
-    if message_bytes(store.retained.len() as u64, total) > store.limits.retained_bytes() {
-        return Err(ReadError::LimitExceeded);
     }
     Ok(())
 }
@@ -304,11 +292,11 @@ pub(crate) fn check_inventory_bound(store: &VolatileStore) -> Result<(), ReadErr
         claims: store.outbound.len().saturating_add(inline),
         retained: store.retained.len(),
     };
-    if !held.within(store.limits) {
+    if !held.within_format() {
         return Err(ReadError::LimitExceeded);
     }
     for (filter, targets) in &store.routes {
-        if filter.len() > store.limits.max_topic_bytes {
+        if filter.len() > STORED_TOPIC_BYTES {
             return Err(ReadError::LimitExceeded);
         }
         if !mqttiumd_contract::topic::valid_filter(filter)
@@ -363,7 +351,7 @@ pub(crate) fn check_message_candidate(
     }
     let topic = publication.topic.as_slice();
     if topic.is_empty()
-        || topic.len() > store.limits.max_topic_bytes
+        || topic.len() > STORED_TOPIC_BYTES
         || topic.contains(&0)
         || topic.iter().any(|b| matches!(b, b'+' | b'#'))
         || std::str::from_utf8(topic).is_err()
@@ -437,8 +425,7 @@ pub(crate) fn check_message_candidate(
             .get(&publication.payload)
             .ok_or(ReadError::InvalidData)?;
         if payload.references < references
-            || payload.references > store.limits.references.get()
-            || payload.bytes.len() > store.limits.max_payload_bytes
+            || payload.bytes.len() > STORED_PAYLOAD_BYTES
             || retained && payload.bytes.is_empty()
         {
             return Err(ReadError::InvalidData);
@@ -532,8 +519,8 @@ pub(crate) fn work_page(
             let payload = store
                 .payload_view(&delivery.publication, &publication.payload)
                 .ok_or(ReadError::InvalidData)?;
-            meter.field(publication.topic.len(), store.limits.max_topic_bytes)?;
-            meter.field(payload.bytes.len(), store.limits.max_payload_bytes)?;
+            meter.field(publication.topic.len(), STORED_TOPIC_BYTES)?;
+            meter.field(payload.bytes.len(), STORED_PAYLOAD_BYTES)?;
             let props_bytes = publication.properties.as_ref().map_or(0, |p| p.wire_len());
             if props_bytes > 0 {
                 meter.field(
@@ -627,14 +614,14 @@ impl FactRef<'_> {
                 revision: store.route_revision,
             },
             Self::Route(topic, target) => {
-                meter.field(topic.len(), store.limits.max_topic_bytes)?;
+                meter.field(topic.len(), STORED_TOPIC_BYTES)?;
                 let session = store
                     .sessions
                     .get(&target.session)
                     .filter(|record| record.state == SessionState::Active)
                     .ok_or(ReadError::InvalidData)?;
                 RecoveredFact::Route {
-                    topic: SharedBytes::copy_from(topic, store.limits.max_topic_bytes)
+                    topic: SharedBytes::copy_from(topic, STORED_TOPIC_BYTES)
                         .map_err(|_| ReadError::LimitExceeded)?,
                     target: target.session,
                     target_revision: session.revision,
@@ -928,7 +915,7 @@ pub(crate) fn recover_page(
         Some(rows) => rows,
         None => RecoveryRows::of(store).map_err(refused)?,
     };
-    if start > InventoryRows::admitted_by(store.limits).facts() {
+    if start > InventoryRows::FORMAT.facts() {
         return Err(refused(ReadError::LimitExceeded));
     }
     let total = rows.total();
@@ -990,7 +977,7 @@ pub(crate) fn build_snapshot(
         )?;
     }
     for (topic, targets) in &store.routes {
-        meter.field(topic.len(), store.limits.max_topic_bytes)?;
+        meter.field(topic.len(), STORED_TOPIC_BYTES)?;
         for _ in targets.iter() {
             meter.step(
                 152usize
@@ -1036,7 +1023,7 @@ pub(crate) fn build_snapshot(
         }
     }
     for (topic, record) in &store.retained {
-        meter.field(topic.len(), store.limits.max_topic_bytes)?;
+        meter.field(topic.len(), STORED_TOPIC_BYTES)?;
         meter.field(record.producer_client_id.len(), MAX_CLIENT_ID_BYTES)?;
         meter.step(
             256usize
@@ -1053,7 +1040,7 @@ pub(crate) fn build_snapshot(
             expiry.deadline().map_err(|_| ReadError::InvalidData)?;
         }
         meter.field(32, 32)?;
-        meter.field(record.topic.len(), store.limits.max_topic_bytes)?;
+        meter.field(record.topic.len(), STORED_TOPIC_BYTES)?;
         let props_bytes = record.properties.as_ref().map_or(0, |p| p.wire_len());
         if props_bytes > 0 {
             meter.field(
@@ -1085,7 +1072,7 @@ pub(crate) fn build_snapshot(
     }
     for (id, row) in store.inline_live.iter() {
         meter.field(32, 32)?;
-        meter.field(row.topic.len(), store.limits.max_topic_bytes)?;
+        meter.field(row.topic.len(), STORED_TOPIC_BYTES)?;
         meter.step(
             248usize
                 .checked_add(row.topic.len())
@@ -1110,7 +1097,7 @@ pub(crate) fn build_snapshot(
     let mut payloads = BTreeMap::new();
     for (id, record) in store.payloads.iter() {
         meter.field(32, 32)?;
-        meter.field(record.bytes.len(), store.limits.max_payload_bytes)?;
+        meter.field(record.bytes.len(), STORED_PAYLOAD_BYTES)?;
         meter.step(
             168usize
                 .checked_add(record.bytes.len())
@@ -1126,7 +1113,7 @@ pub(crate) fn build_snapshot(
     }
     for (_, row) in store.inline_live.iter() {
         meter.field(32, 32)?;
-        meter.field(row.payload.len(), store.limits.max_payload_bytes)?;
+        meter.field(row.payload.len(), STORED_PAYLOAD_BYTES)?;
         meter.step(
             168usize
                 .checked_add(row.payload.len())

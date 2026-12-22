@@ -15,10 +15,10 @@ use mqttiumd_contract::receipts::{
 use mqttiumd_store_api::{
     AdminCommand, AdminDone, AdminRefused, Applied, DurableState, DurableStore, Limits,
     MessageExpirySweep, ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused,
-    Resolved, SessionClockAnchor, SessionClockReading, WillPage, WorkPage,
+    Resolved, RunLimits, SessionClockAnchor, SessionClockReading, WillPage, WorkPage,
 };
 use mqttiumd_store_sqlite::{
-    OpenError, Settings, SqliteStore, StoragePolicy, WriterLease, acquire_writer_lock,
+    OpenError, Settings, StoragePolicy, StoredState, WriterLease, acquire_writer_lock,
     save_state_atomic,
 };
 
@@ -75,19 +75,17 @@ impl VolatileHandle {
     pub fn open_or_create(
         path: &Path,
         incarnation: StoreIncarnation,
-        limits: Limits,
+        run: impl Into<RunLimits>,
         policy: Option<StoragePolicy>,
         require_existing: bool,
     ) -> Result<Self, OpenError> {
+        let run = run.into();
         let exists = path.try_exists().map_err(OpenError::WriterLock)?;
         if exists {
-            let sqlite = match policy.as_ref() {
-                Some(p) => SqliteStore::open_secured(path, p)?,
-                None => SqliteStore::open(path)?,
-            };
-            let (state, settings, lease) = sqlite.into_state_and_lease()?;
+            let (state, stored) = StoredState::read(path, policy.as_ref())?;
             let mut store = VolatileStore::reopen(state);
-            store.adopt(limits)?;
+            store.adopt(&run)?;
+            let (settings, lease) = stored.into_lease()?;
             Ok(Self {
                 store,
                 path: Some(path.to_path_buf()),
@@ -104,7 +102,7 @@ impl VolatileHandle {
                 return Err(OpenError::SecurityPolicyMismatch);
             }
             let lease = acquire_writer_lock(path)?;
-            let store = VolatileStore::create(incarnation, limits);
+            let store = VolatileStore::create(incarnation, run.limits);
             Ok(Self {
                 store,
                 path: Some(path.to_path_buf()),

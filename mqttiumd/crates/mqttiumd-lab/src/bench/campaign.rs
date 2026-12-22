@@ -890,11 +890,7 @@ fn execute_with<B: Backend>(request: &Request, mut backend: B) -> Result<Report,
             "largest_group": outcome.groups.largest.to_string(),
         }) } else { Value::Null },
         "recovery_page": RECOVERY_PAGE_FACTS.to_string(),
-        "durable_read_budgets": super::failure::read_budgets(
-            fixture::plan(&fixture_document)
-                .map_err(|error| format!("{error:?}"))?
-                .limits,
-        ),
+        "durable_read_budgets": super::failure::read_budgets(),
         "build_features": super::rebuild::BUILD_FEATURES,
         "process_protocol": if in_child { json!({
             "max_frame_bytes": super::protocol::MAX_FRAME,

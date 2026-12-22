@@ -159,11 +159,7 @@ pub(crate) fn capacity_with_frontier(
     Ok(true)
 }
 
-fn initial_compatible(
-    conn: &Connection,
-    meta: &Meta,
-    origin: ReceiptOrigin,
-) -> Result<bool, Fault> {
+fn initial_compatible(conn: &Connection, origin: ReceiptOrigin) -> Result<bool, Fault> {
     let (first, last) = origin_bounds(origin, OperationSeq::new(u64::MAX));
     let zero = OperationId::new(
         origin.incarnation,
@@ -181,7 +177,7 @@ fn initial_compatible(
     {
         return Ok(false);
     }
-    let budget = ReadBudget::complete(meta.limits);
+    let budget = ReadBudget::complete();
     let mut meter = reader::Meter::new(budget);
     let mut statement = conn.prepare_cached("SELECT \
                                              id,recipe,decision,publication,exchange,reason,resource,facts \
@@ -201,7 +197,7 @@ fn initial_compatible(
             recipe: reader::copy_blob(row, 1, budget.max_field_bytes)?,
             decision: decision_of(row, 2)?.decode()?,
         };
-        if let Some(admit) = retained::receipt_bounds(meta, operation, &record)?
+        if let Some(admit) = retained::receipt_bounds(operation, &record)?
             && (admit.first.sequence().get() == 0
                 || admit.payload.is_some_and(|p| p.sequence().get() == 0))
         {
@@ -304,7 +300,7 @@ pub(crate) fn prepare(
         if count >= MAX_RECEIPT_ORIGINS as i64 {
             return refused(ReceiptCollectionRefusal::OriginCapacity);
         }
-        if !initial_compatible(conn, meta, origin)? {
+        if !initial_compatible(conn, origin)? {
             return refused(ReceiptCollectionRefusal::InvalidFrontier);
         }
     }
@@ -350,7 +346,7 @@ pub(crate) fn prepare(
                 meter.charge(32)?;
                 continue;
             };
-            if let Some(admit) = retained::receipt_bounds(meta, operation, &record)?
+            if let Some(admit) = retained::receipt_bounds(operation, &record)?
                 && (admit.last.sequence() > request.publication_through
                     || admit
                         .payload

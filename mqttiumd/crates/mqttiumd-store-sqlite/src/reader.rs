@@ -2,7 +2,7 @@
 use rusqlite::types::{Type, ValueRef};
 use rusqlite::{Connection, Row};
 
-use mqttiumd_store_api::{ReadBudget, ReadError};
+use mqttiumd_store_api::{ReadBudget, ReadError, STORED_PAYLOAD_BYTES, STORED_TOPIC_BYTES};
 
 use super::{Fault, MAX_CLIENT_ID_BYTES, Meta};
 
@@ -247,7 +247,7 @@ pub(crate) fn snapshot(conn: &Connection, meta: &Meta, budget: ReadBudget) -> Re
         ),
         (
             "SELECT topic, session, qos, options FROM routes",
-            &[(0, meta.limits.max_topic_bytes), (1, 8)],
+            &[(0, STORED_TOPIC_BYTES), (1, 8)],
         ),
         (
             "SELECT id, recipe, decision, publication, exchange, reason, resource, facts \
@@ -274,7 +274,7 @@ pub(crate) fn snapshot(conn: &Connection, meta: &Meta, budget: ReadBudget) -> Re
                 (0, 32),
                 (1, 32),
                 (2, 8),
-                (3, meta.limits.max_topic_bytes),
+                (3, STORED_TOPIC_BYTES),
                 (6, 32),
                 (7, 32),
                 (8, 32),
@@ -288,7 +288,7 @@ pub(crate) fn snapshot(conn: &Connection, meta: &Meta, budget: ReadBudget) -> Re
         (
             "SELECT topic,publication,producer_client_id,producer_owner FROM retained",
             &[
-                (0, meta.limits.max_topic_bytes),
+                (0, STORED_TOPIC_BYTES),
                 (1, 32),
                 (2, MAX_CLIENT_ID_BYTES),
                 (3, mqttiumd_contract::session::MAX_SESSION_OWNER_BYTES),
@@ -296,7 +296,7 @@ pub(crate) fn snapshot(conn: &Connection, meta: &Meta, budget: ReadBudget) -> Re
         ),
         (
             "SELECT id, bytes, refs FROM payloads",
-            &[(0, 32), (1, meta.limits.max_payload_bytes), (2, 8)],
+            &[(0, 32), (1, STORED_PAYLOAD_BYTES), (2, 8)],
         ),
         (
             "SELECT publication, idx, target, target_revision, qos, cause, phase, retain \

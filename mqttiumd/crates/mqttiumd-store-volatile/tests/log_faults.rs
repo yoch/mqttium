@@ -10,14 +10,23 @@
 
 #![cfg(feature = "log-write-points")]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots, References};
+use mqttiumd_contract::command::Command;
 use mqttiumd_contract::ids::StoreIncarnation;
-use mqttiumd_lab::store::conformance::{TOPIC, World, fixture_limits};
-use mqttiumd_store_api::{AdminCommand, Applied, DurableState, DurableStore, Limits, UnknownCause};
+use mqttiumd_contract::outcome::{StoreOutcome, StoreReply};
+use mqttiumd_lab::store::conformance::{World, fixture_limits};
+use mqttiumd_lab::store::limits_conformance::{
+    a_refused_message, a_refused_session, a_refused_subscription,
+};
+use mqttiumd_store_api::{
+    AdminCommand, AdminDone, Applied, Decision, DurableState, DurableStore, Limits, RunLimits,
+    UnknownCause,
+};
+use mqttiumd_store_sqlite::{SqliteStore, acquire_writer_lock, save_state_atomic};
 use mqttiumd_store_volatile::LogStore;
 use mqttiumd_store_volatile::log::{LogWritePoint, StoreHook, StorePoint};
 
@@ -34,6 +43,12 @@ fn temp_dir(name: &str) -> PathBuf {
     ));
     std::fs::create_dir_all(&dir).expect("isolated directory");
     dir
+}
+
+fn suffixed(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
 }
 
 fn limits() -> Limits {
@@ -687,71 +702,195 @@ fn a_stall_in_a_threshold_checkpoint_is_reported_once_and_named_by_later_writes(
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// An opening under another budget writes a checkpoint of its own, then a log
+/// An opening under other limits writes a checkpoint of its own, then a log
 /// that starts there. Stopped at any of its steps, it leaves a store that
-/// opens under either budget with the same messages and the same answers: a
-/// command refused for want of room is not admitted by its replay.
+/// opens under either limits with all it acknowledged and what it refused: no
+/// replay decides a command again under limits that are not its own.
 #[test]
-fn a_change_of_budget_stopped_at_any_step_replays_the_same_answers() {
-    use mqttiumd_store_api::message_bytes;
-    const PAYLOAD: [u8; 70] = [7; 70];
-    let budget = |messages: u64| Limits {
-        stored_bytes: messages * message_bytes(1, (PAYLOAD.len() + TOPIC.len()) as u64),
-        ..limits()
-    };
-    for stop in 0u64.. {
-        let dir = temp_dir("budget-stopped");
-        let path = dir.join("store.sqlite");
-        let open = |limits| {
-            LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
-                .expect("the store opens")
-        };
-        let mut world = World::with_limits(
-            &|incarnation, limits| {
-                LogStore::open_or_create(&path, incarnation, limits, None, false).expect("log")
-            },
-            budget(2),
-        );
-        let commands = [1u16, 2, 3].map(|n| world.admission(n.into(), n, &PAYLOAD, &[world.b]));
-        let replies = commands
-            .each_ref()
-            .map(|command| world.store.apply(command).committed_now());
-        assert_eq!(replies, [true, true, false]);
-        let refused = world.store.apply(&commands[2]).reply();
-        let before = world.store.snapshot().unwrap();
-        drop(world);
-
-        let steps = Arc::new(AtomicU64::new(0));
-        let counted = Arc::clone(&steps);
-        let hook: StoreHook = Box::new(move |_| {
-            if counted.fetch_add(1, Ordering::Relaxed) == stop {
-                return Err(std::io::Error::other("injected"));
-            }
-            Ok(())
+fn a_change_of_limits_stopped_at_any_step_replays_the_same_answers() {
+    for history in [a_refused_subscription, a_refused_message, a_refused_session] {
+        stopped_at_each_step(&|path| {
+            history(&|incarnation, limits| {
+                LogStore::open_or_create(path, incarnation, limits, None, false).expect("log")
+            })
+            .left()
         });
-        drop(LogStore::open_or_create_with_store_hook(
-            &path,
-            StoreIncarnation::new(9),
-            budget(4),
-            None,
-            true,
-            hook,
-        ));
-        let limits = budget(if stop % 2 == 0 { 4 } else { 2 });
-        let mut store = open(limits);
+    }
+}
+
+/// The last commits of a killed `durable` run are in the write-ahead log of
+/// its file, whose name goes when a checkpoint takes the place of the file.
+/// Opened in the log mode, it loses none of them, wherever the opening stops.
+#[test]
+fn a_killed_file_opened_as_a_log_keeps_its_last_commits() {
+    for history in [a_refused_subscription, a_refused_message, a_refused_session] {
+        stopped_at_each_step(&|path| {
+            let live = suffixed(path, ".live");
+            let refusal = history(&|incarnation, limits| {
+                SqliteStore::create(&live, incarnation, limits).expect("a file")
+            });
+            // As a kill leaves them: nothing closed the file.
+            for name in ["", "-wal"] {
+                std::fs::copy(suffixed(&live, name), suffixed(path, name)).unwrap();
+            }
+            assert_ne!(std::fs::metadata(suffixed(path, "-wal")).unwrap().len(), 0);
+            refusal.left()
+        });
+    }
+}
+
+/// A rotation a run left half done, with the refusal in the log it sealed or
+/// in the one after it: both are replayed, and the rotation completed, under
+/// the limits they were written under before any others take their place.
+#[test]
+fn a_rotation_left_half_done_is_completed_before_a_change_of_limits() {
+    for sealed in [true, false] {
+        stopped_at_each_step(&|path| {
+            let mut refusal = a_refused_message(&|incarnation, limits| {
+                // No image is installed.
+                let hook: StoreHook = Box::new(|point| match point {
+                    StorePoint::ImageWritten => Err(std::io::Error::other("injected")),
+                    _ => Ok(()),
+                });
+                let mut log = LogStore::open_or_create_with_store_hook(
+                    path,
+                    incarnation,
+                    limits,
+                    None,
+                    false,
+                    hook,
+                )
+                .expect("log");
+                log.set_retry_pause(std::time::Duration::from_secs(3_600));
+                if !sealed {
+                    // What follows is in the second log.
+                    let created = log.admin(session("before")).unwrap();
+                    let AdminDone::SessionCreated { session, .. } = created else {
+                        unreachable!("{created:?}");
+                    };
+                    log.admin(AdminCommand::DeleteSession { session }).unwrap();
+                    log.compact().expect_err("no image");
+                }
+                log
+            });
+            if sealed {
+                refusal.world.store.compact().expect_err("no image");
+            }
+            let left = refusal.left();
+            let next = std::fs::metadata(suffixed(path, ".mlog.next")).expect("half done");
+            assert_eq!(next.len() == WAL_HEADER_LEN as u64, sealed);
+            left
+        });
+    }
+}
+
+/// A command that left nothing, not even a receipt, and whose frame is at the
+/// end of the log: under other limits it would be accepted, and the
+/// checkpoint they are written in is never the base of that log. The store
+/// decides before it writes and leaves no such frame by itself; a crash or
+/// another tool may.
+#[test]
+fn a_frame_that_left_nothing_is_not_replayed_under_other_limits() {
+    stopped_at_each_step(&|path| {
+        let live = suffixed(path, ".live");
+        let mut world = World::new(&|incarnation, limits| {
+            LogStore::open_or_create(&live, incarnation, limits, None, false).expect("log")
+        });
+        let kept = world.admission(1, 1, b"kept", &[world.b]);
+        assert!(world.store.apply(&kept).committed_now());
+        world.store.compact().expect("a checkpoint");
+        let mut before = world.store.snapshot().unwrap();
+        let roomier = before.limits;
+        let last = world.admission(2, 2, b"last", &[world.b]);
+        assert!(world.store.apply(&last).committed_now());
+        // The run had no receipt left for it.
+        before.limits.receipt_slots = before.accounts.receipt_slots;
+        std::fs::copy(suffixed(&live, ".mlog"), suffixed(path, ".mlog")).unwrap();
+        let lease = acquire_writer_lock(path).expect("the lock");
+        save_state_atomic(path, &before, None, &lease).expect("the image is written");
+        (before, last, roomier)
+    });
+}
+
+/// Stops the opening of the store `prepare` leaves at each of its steps, one
+/// after the other, under the limits of that store, under higher ones and
+/// under a calculated budget it is over.
+fn stopped_at_each_step(prepare: &dyn Fn(&Path) -> (DurableState, Command, Limits)) {
+    for other in 0..3 {
+        // The opening has steps to stop at.
+        assert!(
+            (0..)
+                .take_while(|stop| stopped_at(prepare, other, *stop))
+                .count()
+                > if other == 0 { 1 } else { 3 }
+        );
+    }
+}
+
+/// An opening stopped at its step `stop`, then others. Whether the first had
+/// that step.
+fn stopped_at(
+    prepare: &dyn Fn(&Path) -> (DurableState, Command, Limits),
+    other: usize,
+    stop: u64,
+) -> bool {
+    let dir = temp_dir("limits-stopped");
+    let path = dir.join("store.sqlite");
+    let (before, refused, roomier) = prepare(&path);
+    let answer = before
+        .operations
+        .get(&refused.recipe.operation())
+        .map(|receipt| receipt.decision);
+    let lower = RunLimits {
+        limits: Limits {
+            stored_bytes: 1,
+            ..before.limits
+        },
+        calculated: true,
+    };
+    let next = [before.limits.into(), roomier.into(), lower][other];
+
+    let steps = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&steps);
+    let hook: StoreHook = Box::new(move |_| {
+        if counted.fetch_add(1, Ordering::Relaxed) == stop {
+            return Err(std::io::Error::other("injected"));
+        }
+        Ok(())
+    });
+    let incarnation = StoreIncarnation::new(9);
+    drop(LogStore::open_or_create_with_store_hook(
+        &path,
+        incarnation,
+        next,
+        None,
+        true,
+        hook,
+    ));
+    // The next runs have the same limits, or those before.
+    let next = [next, before.limits.into()][(stop % 2) as usize];
+    let limits = next.limits;
+    for run in 0..2 {
+        let mut store =
+            LogStore::open_or_create(&path, incarnation, next, None, true).expect("it opens");
         let after = store.snapshot().unwrap();
-        assert_eq!(after.limits, limits, "stopped at {stop}");
-        assert_eq!(after.accounts, before.accounts, "stopped at {stop}");
-        assert_eq!(after.payloads, before.payloads, "stopped at {stop}");
-        assert_eq!(after.operations, before.operations, "stopped at {stop}");
-        assert_eq!(store.apply(&commands[2]).reply(), refused);
-        let state = store.snapshot().unwrap();
-        drop(store);
-        assert_eq!(open(limits).snapshot().unwrap(), state, "stopped at {stop}");
-        let _ = std::fs::remove_dir_all(&dir);
-        if steps.load(Ordering::Relaxed) <= stop {
-            assert!(stop > 3, "the opening has steps to stop at: {stop}");
-            break;
+        assert_eq!(after.limits, limits, "stopped at {stop}, run {run}");
+        let content = DurableState {
+            limits: before.limits,
+            revision: before.revision,
+            ..after
+        };
+        assert_eq!(content, before, "stopped at {stop}, run {run}");
+        if let Some(Decision::Rejected(reason)) = answer {
+            let again = store.apply(&refused);
+            assert!(!again.committed_now());
+            assert_eq!(
+                again.reply(),
+                StoreReply::Outcome(StoreOutcome::RejectedCertain(reason)),
+                "stopped at {stop}, run {run}"
+            );
         }
     }
+    let _ = std::fs::remove_dir_all(&dir);
+    steps.load(Ordering::Relaxed) > stop
 }

@@ -107,20 +107,20 @@ pub(crate) fn take_replay_plan_topic_bytes_for_test() -> Option<usize> {
 }
 
 /// The budget of the retained inventory read, cold or warm.
-fn inventory_budget(meta: &Meta) -> ReadBudget {
+fn inventory_budget() -> ReadBudget {
     #[cfg(test)]
     if let Some(budget) = INVENTORY_BUDGET_OVERRIDE.with(std::cell::Cell::get) {
         return budget;
     }
-    ReadBudget::complete(meta.limits)
+    ReadBudget::complete()
 }
 
-fn witness_budget(meta: &Meta) -> ReadBudget {
+fn witness_budget() -> ReadBudget {
     #[cfg(test)]
     if let Some(budget) = WITNESS_BUDGET_OVERRIDE.with(std::cell::Cell::get) {
         return budget;
     }
-    ReadBudget::complete(meta.limits)
+    ReadBudget::complete()
 }
 
 impl OriginWitness {
@@ -163,7 +163,7 @@ impl OriginWitness {
         false
     }
 
-    fn load(conn: &Connection, meta: &Meta, origin: ReceiptOrigin) -> Result<Self, Fault> {
+    fn load(conn: &Connection, origin: ReceiptOrigin) -> Result<Self, Fault> {
         let op = |seq| {
             OperationId::new(
                 origin.incarnation,
@@ -179,7 +179,7 @@ impl OriginWitness {
              ORDER BY id",
         )?;
         let mut rows = statement.query(params![op(0).as_slice(), op(u64::MAX).as_slice()])?;
-        let budget = witness_budget(meta);
+        let budget = witness_budget();
         let mut meter = reader::Meter::new(budget);
         let mut witness = Self::default();
         while let Some(row) = rows.next()? {
@@ -195,7 +195,7 @@ impl OriginWitness {
                 recipe: reader::copy_blob(row, 1, budget.max_field_bytes)?,
                 decision: decision_of(row, 2)?.decode()?,
             };
-            if let Some(stored) = receipt_bounds(meta, id, &record)? {
+            if let Some(stored) = receipt_bounds(id, &record)? {
                 witness.record(stored);
             }
         }
@@ -244,7 +244,6 @@ pub(super) fn bounds(recipe: &Recipe) -> Result<Option<IdentityBounds>, Fault> {
 }
 
 pub(super) fn receipt_bounds(
-    meta: &Meta,
     operation: OperationId,
     record: &OperationRecord,
 ) -> Result<Option<IdentityBounds>, Fault> {
@@ -256,20 +255,16 @@ pub(super) fn receipt_bounds(
     {
         return Ok(None);
     }
-    let recipe = Recipe::decode_canonical(
-        &record.recipe,
-        meta.limits.max_targets_per_admission,
-        meta.limits.max_topic_bytes,
-    )
-    .map_err(|error| {
-        Fault::Read(match error {
-            RecipeError::AllocationFailed => ReadError::AllocationFailed,
-            RecipeError::TooManyTargets { .. } | RecipeError::TopicTooLong(_) => {
-                ReadError::LimitExceeded
-            }
-            _ => ReadError::InvalidData,
-        })
-    })?;
+    let recipe = Recipe::decode_canonical(&record.recipe, STORED_TARGETS, STORED_TOPIC_BYTES)
+        .map_err(|error| {
+            Fault::Read(match error {
+                RecipeError::AllocationFailed => ReadError::AllocationFailed,
+                RecipeError::TooManyTargets { .. } | RecipeError::TopicTooLong(_) => {
+                    ReadError::LimitExceeded
+                }
+                _ => ReadError::InvalidData,
+            })
+        })?;
     if recipe.operation() != operation {
         return Err(Fault::Corrupt);
     }
@@ -370,7 +365,7 @@ pub(super) fn identity_was_used(
     let witness_hit = if let Some(existing) = caches.witnesses.get(&origin) {
         existing.matches(origin, first, last, payload)
     } else {
-        let loaded = OriginWitness::load(conn, meta, origin)?;
+        let loaded = OriginWitness::load(conn, origin)?;
         caches
             .insert_witness(origin, loaded)
             .matches(origin, first, last, payload)
@@ -441,7 +436,7 @@ pub(super) fn single_identity_was_used(
     let witness_hit = if let Some(existing) = caches.witnesses.get(&origin) {
         existing.matches(origin, publication, publication, Some(payload))
     } else {
-        let loaded = OriginWitness::load(conn, meta, origin)?;
+        let loaded = OriginWitness::load(conn, origin)?;
         caches.insert_witness(origin, loaded).matches(
             origin,
             publication,
@@ -570,7 +565,7 @@ impl RetainedCache {
 
     /// Load and validate the full bounded `retained` inventory without copying
     /// payload bytes.
-    fn load(conn: &Connection, meta: &Meta, budget: ReadBudget) -> Result<Self, Fault> {
+    fn load(conn: &Connection, budget: ReadBudget) -> Result<Self, Fault> {
         let mut cache = Self::default();
         let mut meter = reader::Meter::new(budget);
         let mut stmt = conn.prepare_cached(
@@ -589,14 +584,8 @@ impl RetainedCache {
             if cache.topics.len() >= MAX_RETAINED_TOPICS {
                 return Err(ReadError::LimitExceeded.into());
             }
-            let topic = reader::borrow_blob(
-                row,
-                0,
-                meta.limits
-                    .max_topic_bytes
-                    .min(budget.max_field_bytes)
-                    .min(usize::from(u16::MAX)),
-            )?;
+            let topic =
+                reader::borrow_blob(row, 0, STORED_TOPIC_BYTES.min(budget.max_field_bytes))?;
             let client =
                 reader::borrow_blob(row, 2, MAX_CLIENT_ID_BYTES.min(budget.max_field_bytes))?;
             let producer_owner = sessions::owner(row, 15)?;
@@ -608,7 +597,7 @@ impl RetainedCache {
                     .ok_or(ReadError::LimitExceeded)?,
             )?;
             if !readable(topic, client)
-                || reader::borrow_blob(row, 3, meta.limits.max_topic_bytes)? != topic
+                || reader::borrow_blob(row, 3, STORED_TOPIC_BYTES)? != topic
                 || row.get::<_, i64>(5)? != 1
                 || !matches!(row.get_ref(6)?, rusqlite::types::ValueRef::Null)
             {
@@ -618,7 +607,7 @@ impl RetainedCache {
             let expiry = message_expiry::decode(row, 10)?;
             let length = blob_u64(reader::borrow_blob(row, 7, 8)?)?;
             if length == 0
-                || length > meta.limits.max_payload_bytes as u64
+                || length > STORED_PAYLOAD_BYTES as u64
                 || blob_u64(reader::borrow_blob(row, 8, 8)?)? == 0
                 || u64::try_from(row.get::<_, i64>(9)?).map_err(|_| Fault::Corrupt)? != length
             {
@@ -626,20 +615,13 @@ impl RetainedCache {
             }
             let properties = u64::try_from(row.get::<_, i64>(16)?).map_err(|_| Fault::Corrupt)?;
             let own_bytes = topic.len() as u64 + properties;
-            let total = cache
-                .total_bytes
-                .checked_add(length + own_bytes)
-                .ok_or(ReadError::LimitExceeded)?;
-            if message_bytes(cache.topics.len() as u64 + 1, total) > meta.limits.retained_bytes() {
-                return Err(ReadError::LimitExceeded.into());
-            }
             let publication = PublicationId::from_be_slice(reader::borrow_blob(row, 1, 32)?)
                 .map_err(|_| Fault::Corrupt)?;
             let source = SessionId::from_be_slice(reader::borrow_blob(row, 13, 8)?)
                 .map_err(|_| Fault::Corrupt)?;
             let payload = PayloadId::from_be_slice(reader::borrow_blob(row, 14, 32)?)
                 .map_err(|_| Fault::Corrupt)?;
-            let topic_owned = reader::copy_blob(row, 0, meta.limits.max_topic_bytes)?;
+            let topic_owned = reader::copy_blob(row, 0, STORED_TOPIC_BYTES)?;
             let producer_client_id: std::sync::Arc<[u8]> = std::sync::Arc::from(client);
             cache.apply_set(
                 topic_owned,
@@ -662,11 +644,10 @@ impl RetainedCache {
 
 pub(super) fn ensure_loaded<'a>(
     conn: &Connection,
-    meta: &Meta,
     caches: &'a mut StoreCaches,
 ) -> Result<&'a RetainedCache, Fault> {
     if caches.retained.is_none() {
-        caches.retained = Some(RetainedCache::load(conn, meta, inventory_budget(meta))?);
+        caches.retained = Some(RetainedCache::load(conn, inventory_budget())?);
     }
     Ok(caches.retained.as_ref().expect("retained cache loaded"))
 }
@@ -697,7 +678,6 @@ pub(super) fn current_entry<'a>(
 /// logical read charge are checked against the read budget exactly where
 /// the cold reader read the inventory, before the operation changes it.
 fn effective_totals(
-    meta: &Meta,
     base: &RetainedCache,
     group_delta: &TxDelta,
     member_delta: &TxDelta,
@@ -735,7 +715,7 @@ fn effective_totals(
                 .ok_or(Fault::Corrupt)?;
         }
     }
-    inventory_budget(meta).check_totals(totals.count, totals.read_charge)?;
+    inventory_budget().check_totals(totals.count, totals.read_charge)?;
     Ok(totals)
 }
 
@@ -837,10 +817,9 @@ where
 /// validated without copying payload bytes, and producer fields are checked first.
 pub(super) fn snapshot(
     conn: &Connection,
-    meta: &Meta,
     budget: ReadBudget,
 ) -> Result<BTreeMap<Vec<u8>, RetainedRecord>, Fault> {
-    let cache = RetainedCache::load(conn, meta, budget)?;
+    let cache = RetainedCache::load(conn, budget)?;
     Ok(cache
         .topics
         .into_iter()
@@ -937,8 +916,8 @@ pub(super) fn prepare_mutation(
     topic: &[u8],
     new: Option<u64>,
 ) -> Guard<()> {
-    let base = ensure_loaded(conn, meta, caches)?;
-    let totals = effective_totals(meta, base, group_delta, member_delta)?;
+    let base = ensure_loaded(conn, caches)?;
+    let totals = effective_totals(base, group_delta, member_delta)?;
     let old = current_entry(base, group_delta, member_delta, topic).cloned();
     if new.is_some() && old.is_none() && totals.count >= MAX_RETAINED_TOPICS {
         return refused(RejectReason::CapacityExceeded(Resource::References));
@@ -946,10 +925,12 @@ pub(super) fn prepare_mutation(
     let existing = old.as_ref().map_or(0, RetainedEntry::content);
     let bytes = totals.bytes.checked_sub(existing).ok_or(Abort::Fault)?;
     let others = totals.count as u64 - u64::from(old.is_some());
-    if message_bytes(
-        others + u64::from(new.is_some()),
-        bytes.saturating_add(new.unwrap_or(0)),
-    ) > meta.limits.retained_bytes()
+    if let Some(new) = new
+        && exceeds(
+            meta.limits.retained_bytes(),
+            message_bytes(totals.count as u64, totals.bytes),
+            message_bytes(others + 1, bytes.saturating_add(new)),
+        )
     {
         return refused(RejectReason::CapacityExceeded(Resource::PayloadBytes));
     }
@@ -982,7 +963,6 @@ pub(super) fn prepare_mutation(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn install(
     conn: &Connection,
-    meta: &Meta,
     member_delta: &mut TxDelta,
     topic: &[u8],
     publication: PublicationId,
@@ -1000,7 +980,7 @@ pub(super) fn install(
     } = producer;
     let client = producer_client_id.as_ref();
     // The cold inventory reader's predicate, and its field limits.
-    let budget = inventory_budget(meta);
+    let budget = inventory_budget();
     if !readable(topic, client)
         || topic.len() > budget.max_field_bytes.min(usize::from(u16::MAX))
         || client.len() > MAX_CLIENT_ID_BYTES.min(budget.max_field_bytes)
@@ -1078,13 +1058,8 @@ pub(super) fn subscribe(
     )? {
         return refused(RejectReason::PreconditionFailed);
     }
-    let retained_count = effective_totals(
-        meta,
-        ensure_loaded(conn, meta, caches)?,
-        delta,
-        &TxDelta::default(),
-    )?
-    .count;
+    let retained_count =
+        effective_totals(ensure_loaded(conn, caches)?, delta, &TxDelta::default())?.count;
     // The producer filter of No Local reads the subscriber's client
     // identifier after the inventory, as the cold path did.
     let client = session_client_cached(conn, caches, delta, update.session)?;

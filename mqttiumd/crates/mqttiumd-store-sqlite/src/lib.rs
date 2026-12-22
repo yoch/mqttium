@@ -103,8 +103,9 @@ use mqttiumd_store_api::{
     MessageExpirySweep, ObligationPhase, ObligationRecord, OpenReceipts, OperationRecord,
     OutboundRecord, OverLimit, PayloadRecord, PublicationRecord, ReadBudget, ReadError,
     RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved, RetainedRecord, RouteTarget,
-    SessionClockAnchor, SessionClockReading, SessionRecord, SessionState, Settled, UnknownCause,
-    WorkPage, message_bytes, publication_bytes, will_content,
+    RunLimits, STORED_PAYLOAD_BYTES, STORED_TARGETS, STORED_TOPIC_BYTES, SessionClockAnchor,
+    SessionClockReading, SessionRecord, SessionState, Settled, UnknownCause, WorkPage, exceeds,
+    message_bytes, publication_bytes, will_content,
 };
 
 use mqttiumd_contract::receipts::{
@@ -220,6 +221,7 @@ impl StoreCaches {
             None => *self.messages.insert(counts::Messages::count(conn)?),
         };
         messages.complete(&mut meta.accounts);
+        meta.before = meta.accounts;
         Ok(meta)
     }
 
@@ -544,9 +546,6 @@ pub enum OpenError {
     SchemaVersion(i64),
     /// The configured owner registry or authorization rules differ from disk.
     SecurityPolicyMismatch,
-    /// The data set was created with other limits than those asked for. The
-    /// limits bound what is read of it: found before any of it is.
-    LimitsMismatch,
     /// The data set holds more than a limit asked for allows.
     OverLimit(OverLimit),
     /// The file names another format, or a durable value does not decode.
@@ -585,20 +584,6 @@ impl OpenError {
             _ => ReadError::InvalidData,
         }
     }
-}
-
-/// Whether a data set made under the limits `stored`, which holds `held`,
-/// opens under `limits`. Only the memory of the stored messages, which
-/// follows the machine, may differ.
-pub fn check_limits(stored: &Limits, limits: &Limits, held: &Held) -> Result<(), OpenError> {
-    let other = Limits {
-        stored_bytes: limits.stored_bytes,
-        ..*stored
-    };
-    if other != *limits {
-        return Err(OpenError::LimitsMismatch);
-    }
-    limits.fit(held).map_err(OpenError::OverLimit)
 }
 
 impl From<rusqlite::Error> for OpenError {
@@ -734,8 +719,12 @@ struct Meta {
     ledger: EpochLedger,
     collected_through: RunEpoch,
     revision: u64,
+    /// Those under which everything after this row was, and is, decided: a
+    /// run that has others writes them with its epoch, before any command.
     limits: Limits,
     accounts: Accounts,
+    /// The accounts when the command under way began. Not a column.
+    before: Accounts,
     next_session: SessionId,
     route_revision: Revision,
     /// The publications with a Message Expiry Interval this transaction
@@ -1022,6 +1011,13 @@ fn read_meta(conn: &Connection) -> Result<Meta, Fault> {
         opened_by,
     )
     .map_err(|_| Fault::Corrupt)?;
+    let accounts = Accounts {
+        payload_bytes: PayloadBytes::new(blob_u64(b[16])?),
+        references: References::new(blob_u64(b[17])?),
+        exchange_slots: ExchangeSlots::new(blob_u64(b[18])?),
+        receipt_slots: ReceiptSlots::new(blob_u64(b[19])?),
+        ..Accounts::NONE
+    };
     Ok(Meta {
         ledger,
         collected_through: RunEpoch::new(blob_u64(b[3])?),
@@ -1039,13 +1035,8 @@ fn read_meta(conn: &Connection) -> Result<Meta, Fault> {
             max_sessions: blob_usize(b[14])?,
             max_route_targets: blob_usize(b[15])?,
         },
-        accounts: Accounts {
-            payload_bytes: PayloadBytes::new(blob_u64(b[16])?),
-            references: References::new(blob_u64(b[17])?),
-            exchange_slots: ExchangeSlots::new(blob_u64(b[18])?),
-            receipt_slots: ReceiptSlots::new(blob_u64(b[19])?),
-            ..Accounts::NONE
-        },
+        accounts,
+        before: accounts,
         expiring_staged: 0,
         sessions_staged: 0,
         routes_staged: 0,
@@ -1101,7 +1092,7 @@ fn write_meta(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
 fn charge(meta: &mut Meta, costs: Accounts) -> Guard<()> {
     meta.accounts = meta
         .accounts
-        .charged(costs, &meta.limits)
+        .charged(costs, &meta.before, &meta.limits)
         .map_err(|short| Abort::Refused(RejectReason::CapacityExceeded(short)))?;
     Ok(())
 }
@@ -1667,7 +1658,7 @@ fn stage_publication_with_claim(
     };
     let targets = admit.targets;
     if targets.len() > meta.limits.max_targets_per_admission
-        || admit.topic.len() > meta.limits.max_topic_bytes
+        || (admit.will_source.is_none() && admit.topic.len() > meta.limits.max_topic_bytes)
         || admit.route_revision != meta.route_revision
     {
         return refused(failed);
@@ -1676,7 +1667,9 @@ fn stage_publication_with_claim(
         return refused(failed);
     };
     let length = u64::try_from(bytes.len()).map_err(|_| Abort::Refused(failed))?;
-    if length != admit.payload.length.get() || bytes.len() > meta.limits.max_payload_bytes {
+    if length != admit.payload.length.get()
+        || (admit.will_source.is_none() && bytes.len() > meta.limits.max_payload_bytes)
+    {
         return refused(failed);
     }
     // The costs are part of the frozen recipe and must be the costs of
@@ -1945,7 +1938,6 @@ fn stage_publication_with_claim(
         };
         retained::install(
             conn,
-            meta,
             member_delta,
             admit.topic.as_slice(),
             admit.publication,
@@ -2200,7 +2192,7 @@ fn stage_admin(
                 let mut rows = statement.query([topic.as_slice()])?;
                 while let Some(row) = rows.next()? {
                     if targets.len() > meta.limits.max_route_targets {
-                        return Err(Abort::Fault);
+                        return admin_refused(AdminRefused::TableFull);
                     }
                     targets.push((blob(row, 0)?, blob_u64(reader::borrow_blob(row, 1, 8)?)?));
                 }
@@ -3104,6 +3096,9 @@ pub struct SqliteStore {
     /// Whether a message-expiry sweep can find anything, known without a
     /// query: read at opening, then moved only by committed transactions.
     expiry: ExpirySummary,
+    /// The limits of this run, when they are not those the file holds: the
+    /// opening of its epoch writes them.
+    next_limits: Option<Limits>,
     /// The writer's lock, held while the store lives. Declared last: the
     /// fields drop in order, so the connection is closed, and its last
     /// checkpoint done, before another writer can take the lock.
@@ -3114,6 +3109,84 @@ pub struct SqliteStore {
     #[cfg(feature = "kill-points")]
     autocheckpoint_before_hook: Option<i64>,
     _writer_lock: WriterLease,
+}
+
+/// An existing data set, checked and read under the writer's lease by a
+/// connection that cannot write: a start that refuses it leaves it as it was.
+#[derive(Debug)]
+pub struct StoredState {
+    path: PathBuf,
+    expected: i64,
+    lock: WriterLease,
+}
+
+impl StoredState {
+    /// Checks the data set at `path` and reads its whole state.
+    pub fn read(
+        path: &Path,
+        policy: Option<&StoragePolicy>,
+    ) -> Result<(DurableState, Self), OpenError> {
+        let (stored, mut conn) = Self::checked(path, policy)?;
+        count_steps(&mut conn, STATEMENT_STEPS)?;
+        let read = conn.unchecked_transaction()?;
+        let state = read_snapshot(&read, ReadBudget::complete())
+            .map_err(|fault| OpenError::Read(fault.read_error()))?;
+        drop(read);
+        Ok((state, stored))
+    }
+
+    /// Checks the data set at `path`, whose state is not needed.
+    fn check(path: &Path, policy: Option<&StoragePolicy>) -> Result<Self, OpenError> {
+        Self::checked(path, policy).map(|(stored, _)| stored)
+    }
+
+    /// The version of the data set, its policy, and every page of the file,
+    /// not only those opening reads.
+    fn checked(
+        path: &Path,
+        policy: Option<&StoragePolicy>,
+    ) -> Result<(Self, Connection), OpenError> {
+        let expected = security::version(policy);
+        let lock = writer_lock(path)?;
+        let mut conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(std::time::Duration::ZERO)?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version != expected {
+            return Err(OpenError::SchemaVersion(version));
+        }
+        if let Some(policy) = policy {
+            policy.verify(&conn)?;
+        }
+        count_steps(&mut conn, CHECKED_PAGES)?;
+        let report = quick_check(&conn)?;
+        if report != ["ok"] {
+            return Err(OpenError::Integrity(report.join("\n")));
+        }
+        let stored = Self {
+            path: path.to_path_buf(),
+            expected,
+            lock,
+        };
+        Ok((stored, conn))
+    }
+
+    /// Opens the data set for writing.
+    pub fn open(self) -> Result<SqliteStore, OpenError> {
+        let conn = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(std::time::Duration::ZERO)?;
+        SqliteStore::verified(self.lock, conn, self.expected)
+    }
+
+    /// Hands the file over to another engine, under the same lease.
+    pub fn into_lease(self) -> Result<(Settings, WriterLease), OpenError> {
+        self.open()?.into_lease()
+    }
 }
 
 /// Whether a message-expiry sweep can find anything, without a query. The
@@ -3312,6 +3385,7 @@ impl SqliteStore {
             revision: 0,
             limits,
             accounts: Accounts::default(),
+            before: Accounts::default(),
             next_session: SessionId::new(1),
             route_revision: Revision::new(0),
             expiring_staged: 0,
@@ -3342,44 +3416,30 @@ impl SqliteStore {
     /// anything is written, then the settings are set and read back, and
     /// its durable values are decoded.
     pub fn open(path: &Path) -> Result<Self, OpenError> {
-        Self::open_with_policy(path, None)
+        StoredState::check(path, None)?.open()
     }
 
     /// Opens a secured file only when the complete authorization policy matches.
     pub fn open_secured(path: &Path, policy: &StoragePolicy) -> Result<Self, OpenError> {
-        Self::open_with_policy(path, Some(policy))
+        StoredState::check(path, Some(policy))?.open()
     }
 
-    /// Opens an existing data set under `limits`, those of this run, which
-    /// become its own when what it holds fits them. Its whole state is read
-    /// for that before anything of it is written, and returned.
+    /// Opens an existing data set under the limits of this run, which become
+    /// its own if they admit what it holds, in the transaction that opens the
+    /// epoch of the run. Its whole state is read for that before
+    /// the file is opened for writing, and returned.
     pub fn open_under(
         path: &Path,
-        limits: Limits,
+        run: impl Into<RunLimits>,
         policy: Option<&StoragePolicy>,
     ) -> Result<(Self, DurableState), OpenError> {
-        let mut store = Self::open_with_policy(path, policy)?;
-        let mut state = store.snapshot().map_err(OpenError::Read)?;
-        check_limits(&state.limits, &limits, &Held::of(&state))?;
-        if state.limits != limits {
-            store
-                .set_limits(limits)
-                .map_err(|fault| OpenError::Read(fault.read_error()))?;
-            state.limits = limits;
-        }
+        let run = run.into();
+        let (state, stored) = StoredState::read(path, policy)?;
+        run.admit(&state.limits, &Held::of(&state))
+            .map_err(OpenError::OverLimit)?;
+        let mut store = stored.open()?;
+        store.next_limits = (state.limits != run.limits).then_some(run.limits);
         Ok((store, state))
-    }
-
-    fn set_limits(&mut self, limits: Limits) -> Result<(), Fault> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut meta = read_meta(&tx)?;
-        meta.limits = limits;
-        write_meta(&tx, &meta)?;
-        tx.commit()?;
-        self.caches.get_mut().clear();
-        Ok(())
     }
 
     /// Installs a `sqlite3_trace_v2(SQLITE_TRACE_PROFILE)` collector for
@@ -3451,34 +3511,6 @@ impl SqliteStore {
         )
     }
 
-    fn open_with_policy(path: &Path, policy: Option<&StoragePolicy>) -> Result<Self, OpenError> {
-        let expected = security::version(policy);
-        let lock = writer_lock(path)?;
-        {
-            let probe = Connection::open_with_flags(
-                path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )?;
-            let version: i64 = probe.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-            if version != expected {
-                return Err(OpenError::SchemaVersion(version));
-            }
-            if let Some(policy) = policy {
-                policy.verify(&probe)?;
-            }
-        }
-        let conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        conn.busy_timeout(std::time::Duration::ZERO)?;
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version != expected {
-            return Err(OpenError::SchemaVersion(version));
-        }
-        Self::verified(lock, conn, expected)
-    }
-
     /// Reads the durable state of the file at `path` without the writer,
     /// for an inspector outside the process that writes it.
     ///
@@ -3519,18 +3551,11 @@ impl SqliteStore {
     // Parameters drop in reverse order on an early error: close/checkpoint
     // SQLite before releasing the lease, as the fields of a live store do.
     fn verified(lock: WriterLease, mut conn: Connection, expected: i64) -> Result<Self, OpenError> {
-        count_steps(&mut conn, CHECKED_PAGES)?;
+        count_steps(&mut conn, STATEMENT_STEPS)?;
         // Every statement of the store stays compiled: the default cache
         // of the binding is smaller than the set a single command uses.
         conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
         let settings = settle(&conn)?;
-        // Before an epoch is opened: every page of the file is checked,
-        // not only those opening reads.
-        let report = quick_check(&conn)?;
-        count_steps(&mut conn, STATEMENT_STEPS)?;
-        if report != ["ok"] {
-            return Err(OpenError::Integrity(report.join("\n")));
-        }
         if settings.user_version != expected {
             return Err(OpenError::SchemaVersion(settings.user_version));
         }
@@ -3544,6 +3569,7 @@ impl SqliteStore {
             durability: Durability::Available,
             passes: false,
             expiry,
+            next_limits: None,
             #[cfg(feature = "kill-points")]
             kill_hook: kill_points::Shared::default(),
             #[cfg(feature = "kill-points")]
@@ -3566,16 +3592,15 @@ impl SqliteStore {
         self.snapshot()
     }
 
-    /// Snapshots the entire state and closes SQLite while retaining the
-    /// exclusive writer lease, allowing another engine (such as the volatile
-    /// store) to assume ownership of `path` with no lock gap.
+    /// Closes SQLite while retaining the exclusive writer lease, allowing
+    /// another engine (such as the volatile store) to assume ownership of
+    /// the file with no lock gap.
     ///
     /// That engine replaces the database file and deletes its write-ahead
     /// log. The log is therefore emptied into the file first: the close
     /// does it only when no other connection, a reader, is open. A reader
     /// that holds the log back makes the hand-over fail as unavailable.
-    pub fn into_state_and_lease(self) -> Result<(DurableState, Settings, WriterLease), OpenError> {
-        let state = self.snapshot().map_err(OpenError::Read)?;
+    fn into_lease(self) -> Result<(Settings, WriterLease), OpenError> {
         let Self {
             conn,
             settings,
@@ -3588,7 +3613,7 @@ impl SqliteStore {
             return Err(OpenError::Read(ReadError::Unavailable));
         }
         conn.close().map_err(|(_, error)| OpenError::Sql(error))?;
-        Ok((state, settings, _writer_lock))
+        Ok((settings, _writer_lock))
     }
 
     /// Sets the function the store calls at each kill point, or removes it.
@@ -4027,8 +4052,7 @@ impl SqliteStore {
                 revision: meta.route_revision,
             }));
         }
-        let max_topic_bytes = meta.limits.max_topic_bytes;
-        let bounds = InventoryRows::admitted_by(meta.limits);
+        let bounds = InventoryRows::FORMAT;
         let active = session_state_code(SessionState::Active);
         let epoch_bytes = open
             .map(|epoch| epoch.to_be_bytes().to_vec())
@@ -4115,7 +4139,8 @@ impl SqliteStore {
             Ok(())
         };
         section(0, scan, &mut out, &mut position, &mut |row| {
-            let topic = reader::borrow_blob(row, 0, max_topic_bytes.min(budget.max_field_bytes))?;
+            let topic =
+                reader::borrow_blob(row, 0, STORED_TOPIC_BYTES.min(budget.max_field_bytes))?;
             budget.check_field(topic.len())?;
             meter.charge(
                 128usize
@@ -4132,7 +4157,7 @@ impl SqliteStore {
             let Some(revision) = revision.filter(|_| state == Some(active)) else {
                 return Ok(Err(RecoveryRefused::Read(ReadError::InvalidData)));
             };
-            let Ok(topic) = SharedBytes::copy_from(topic, max_topic_bytes) else {
+            let Ok(topic) = SharedBytes::copy_from(topic, STORED_TOPIC_BYTES) else {
                 return Ok(Err(RecoveryRefused::Read(ReadError::LimitExceeded)));
             };
             Ok(Ok(RecoveredFact::Route {
@@ -4319,7 +4344,7 @@ impl SqliteStore {
         if orphan {
             return Err(Fault::Corrupt);
         }
-        let publications = InventoryRows::admitted_by(meta.limits).publications();
+        let publications = InventoryRows::FORMAT.publications();
         message_expiry::validate(conn, publications, None)?;
         Ok(())
     }
@@ -4376,7 +4401,7 @@ impl SqliteStore {
                 0,
             ),
         };
-        if start > InventoryRows::admitted_by(meta.limits).facts() {
+        if start > InventoryRows::FORMAT.facts() {
             return Err(refused(ReadError::LimitExceeded));
         }
         let mut facts =
@@ -4428,23 +4453,17 @@ impl SqliteStore {
     }
 }
 
-/// Counts every table the limits bound before any row of it is read into
-/// memory: one that holds more rows than the limits admit is refused, two
-/// that share a limit are counted against it together, and the messages and
-/// the Wills are weighed too, by the lengths their rows give.
+/// Counts every table before any row of it is read into memory: one that
+/// holds more rows than the format allows is refused. The messages and the
+/// Wills are weighed too, by the lengths their rows give.
 fn check_row_counts(conn: &Connection, meta: &Meta) -> Result<counts::Messages, Fault> {
-    let limits = meta.limits;
-    let bounds = InventoryRows::admitted_by(limits);
+    let bounds = InventoryRows::FORMAT;
     count_within(conn, "routes", bounds.routes)?;
     count_within(conn, "sessions", bounds.sessions)?;
-    let inbound = count_within(conn, "inbound", bounds.inbound)?;
-    count_within(conn, "outbound", bounds.claims - inbound)?;
-    let obligations = count_within(conn, "obligations", bounds.obligations)?;
-    count_within(
-        conn,
-        "retained",
-        bounds.retained.min(bounds.obligations - obligations),
-    )?;
+    count_within(conn, "inbound", bounds.inbound)?;
+    count_within(conn, "outbound", bounds.claims)?;
+    count_within(conn, "obligations", bounds.obligations)?;
+    count_within(conn, "retained", bounds.retained)?;
     let receipts = count_within(conn, "operations", bounds.receipts)?;
     count_within(conn, "fences", bounds.receipts - receipts)?;
     count_within(conn, "receipt_origins", bounds.receipt_origins)?;
@@ -4469,7 +4488,7 @@ fn check_row_counts(conn: &Connection, meta: &Meta) -> Result<counts::Messages, 
         will_bytes,
         ..meta.accounts
     };
-    if held.payloads > bounds.obligations as u64 || held.stored_bytes() > limits.stored_bytes {
+    if held.payloads > bounds.obligations as u64 {
         return Err(Fault::Read(ReadError::LimitExceeded));
     }
     Ok(counts::Messages::of(&held))
@@ -4482,7 +4501,7 @@ fn read_snapshot(conn: &Connection, budget: ReadBudget) -> Result<DurableState, 
         let mut meta = read_meta(conn)?;
         check_row_counts(conn, &meta)?.complete(&mut meta.accounts);
         reader::snapshot(conn, &meta, budget)?;
-        let publications = InventoryRows::admitted_by(meta.limits).publications();
+        let publications = InventoryRows::FORMAT.publications();
         message_expiry::validate(conn, publications, None)?;
         let mut sessions = BTreeMap::new();
         {
@@ -4527,11 +4546,8 @@ fn read_snapshot(conn: &Connection, budget: ReadBudget) -> Result<DurableState, 
             )?;
             let mut rows = statement.query([])?;
             while let Some(row) = rows.next()? {
-                let filter = reader::borrow_blob(
-                    row,
-                    0,
-                    meta.limits.max_topic_bytes.min(budget.max_field_bytes),
-                )?;
+                let filter =
+                    reader::borrow_blob(row, 0, STORED_TOPIC_BYTES.min(budget.max_field_bytes))?;
                 pubsub::route_filter(filter)?;
                 let options = pubsub::route_options(row.get(3)?)?;
                 routes
@@ -4795,7 +4811,7 @@ fn read_snapshot(conn: &Connection, budget: ReadBudget) -> Result<DurableState, 
             operations,
             fences,
             receipt_frontiers: receipts::all_frontiers(conn, &meta, budget)?,
-            retained: retained::snapshot(conn, &meta, budget)?,
+            retained: retained::snapshot(conn, budget)?,
             wills: will::snapshot(conn, &meta, budget)?,
             publications,
             payloads,
@@ -4879,7 +4895,7 @@ impl DurableStore for SqliteStore {
             // The count after this page's own deletions, as it commits.
             let recount = (ends_pass && !result.more)
                 .then(|| {
-                    let held = InventoryRows::admitted_by(meta.limits).publications();
+                    let held = InventoryRows::FORMAT.publications();
                     recount_expiring(conn, held)
                 })
                 .flatten();
@@ -4943,9 +4959,7 @@ impl DurableStore for SqliteStore {
             .conn
             .unchecked_transaction()
             .map_err(|error| reader::sql_error(&error))?;
-        let meta = read_meta(&read).map_err(|fault| fault.read_error())?;
-        let counts =
-            policy_purge::queued_counts(&read, &meta).map_err(|fault| fault.read_error())?;
+        let counts = policy_purge::queued_counts(&read).map_err(|fault| fault.read_error())?;
         read.commit().map_err(|error| reader::sql_error(&error))?;
         Ok(counts)
     }
@@ -5002,7 +5016,11 @@ impl DurableStore for SqliteStore {
         self.read_ledger()
     }
 
+    /// Those of this run, which the file holds once its epoch is open.
     fn limits(&self) -> Result<Limits, ReadError> {
+        if let Some(limits) = self.next_limits {
+            return Ok(limits);
+        }
         Ok(read_meta(&self.conn)
             .map_err(|fault| fault.read_error())?
             .limits)
@@ -5011,14 +5029,18 @@ impl DurableStore for SqliteStore {
     fn open_epoch(&mut self, command: &OpenEpoch) -> Result<OpeningOutcome, ReadError> {
         // The decision is the contract's; only an opening writes.
         if let LedgerOpening::Opens { ledger } = self.read_ledger()?.open(command) {
+            let next_limits = self.next_limits;
             match self.transact(|conn, meta| {
                 meta.ledger = ledger;
+                // They admit what the file holds (`open_under`).
+                meta.limits = next_limits.unwrap_or(meta.limits);
                 will::recover(conn, meta)?;
                 sessions::expire(conn, meta)?;
                 Ok::<(), Abort<()>>(())
             }) {
                 Txn::ReadFailed(error) => return Err(error),
                 Txn::Committed(()) => {
+                    self.next_limits = None;
                     let caches = self.caches.get_mut();
                     caches.work_verified.clear();
                     caches.active_sessions.clear();
@@ -6487,56 +6509,6 @@ mod recovery_scan_tests {
         }
         eprintln!("{found:#?}");
         assert!(over.is_empty(), "{over:?}");
-    }
-
-    /// A target that reaches more publications than an inventory holds is
-    /// refused before the check of its publications reads one: their list
-    /// is not built.
-    #[test]
-    fn a_target_over_the_ceiling_is_refused_before_its_publications_are_listed() {
-        use rusqlite::StatementStatus;
-        let (_scratch, path) = fixture("target-ceiling");
-        change(
-            &path,
-            &format!(
-                "CREATE TEMP TABLE n(i INTEGER PRIMARY KEY);
-                 WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < {})
-                 INSERT INTO n SELECT i FROM c;
-                 INSERT INTO publications(id,operation,source,qos,retain,payload,topic)
-                   SELECT CAST(zeroblob(16) || unhex(printf('%016x', 1 << 40)) || unhex(printf('%016x', i)) AS BLOB),
-                          CAST(zeroblob(16) || unhex(printf('%016x', 1 << 40)) || unhex(printf('%016x', i)) AS BLOB),
-                          zeroblob(8), 1, 0, zeroblob(32), x'61' FROM n;
-                 INSERT INTO obligations(publication,idx,target,target_revision,qos,cause,phase)
-                   SELECT CAST(zeroblob(16) || unhex(printf('%016x', 1 << 40)) || unhex(printf('%016x', i)) AS BLOB),
-                          0, s.id, s.revision, 1, 1, 1
-                     FROM n, sessions s WHERE s.client_id = CAST('p1-b' AS BLOB);",
-                2 * 65_536
-            ),
-        );
-        let store = SqliteStore::open(&path).expect("store");
-        let session: Vec<u8> = store
-            .conn
-            .query_row(
-                "SELECT id FROM sessions WHERE client_id = CAST('p1-b' AS BLOB)",
-                [],
-                |row| row.get(0),
-            )
-            .expect("session");
-        let session = SessionId::from_be_slice(&session).expect("id");
-        assert_eq!(
-            store.read_work(session, None, 1).map(|_| ()),
-            Err(ReadError::LimitExceeded)
-        );
-        let listed = store
-            .conn
-            .prepare_cached(
-                "SELECT p.expiry_domain,p.expiry_tick,p.expiry_interval \
-                 FROM publications p WHERE p.id IN (SELECT o.publication \
-                 FROM obligations o WHERE o.target=?1) ORDER BY p.id LIMIT ?2",
-            )
-            .expect("cached")
-            .get_status(StatementStatus::VmStep);
-        assert_eq!(listed, 0, "steps of the list of its publications");
     }
 
     /// Receipt origins, operations and fences, the sections after the

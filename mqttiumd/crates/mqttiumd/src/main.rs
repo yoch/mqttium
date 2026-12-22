@@ -320,13 +320,13 @@ fn from_arguments(
                     .map_err(|_| "invalid queued message limit".to_owned())?;
             }
             "--stored-messages-limit" => {
-                settings.stored_messages_limit =
-                    StoredMessagesLimit::parse(&value).ok_or_else(|| {
-                        format!(
-                            "--stored-messages-limit expects {}",
-                            StoredMessagesLimit::EXPECTED
-                        )
-                    })?;
+                let limit = StoredMessagesLimit::parse(&value).ok_or_else(|| {
+                    format!(
+                        "--stored-messages-limit expects {}",
+                        StoredMessagesLimit::EXPECTED
+                    )
+                })?;
+                settings.stored_messages_limit = Some(limit);
             }
             "--max-connections" => {
                 limits = value

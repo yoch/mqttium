@@ -18,9 +18,10 @@ use mqttiumd_contract::receipts::{
 use mqttiumd_contract::session::{SessionAction, SessionDetachment, SessionExpiry};
 use mqttiumd_store_api::progress::Progress;
 use mqttiumd_store_api::{
-    AdminCommand, AdminDone, DurableStore, Limits, OverLimit, POLICY_PURGE_PAGE_ROWS,
+    AdminCommand, AdminDone, DurableStore, Held, Limits, OverLimit, POLICY_PURGE_PAGE_ROWS,
     PolicyPurgePage, PurgeScope, ReadBudget, ReadError, ReadPhase, RecoveryCursor, RecoveryPage,
-    RecoveryRefused, SessionClockAnchor, SessionClockReading, SessionState, WillPage, WorkPage,
+    RecoveryRefused, RunLimits, SessionClockAnchor, SessionClockReading, SessionState, WillPage,
+    WorkPage,
 };
 use mqttiumd_store_sqlite::SqliteStore;
 use serde_json::json;
@@ -811,6 +812,14 @@ impl Failure {
             names: Vec::new(),
         }
     }
+    /// The store was made by another version, in the format named.
+    fn other_format(format: String) -> Self {
+        Self {
+            names: vec![("format", format)],
+            ..Self::plain("store_format_unsupported")
+        }
+    }
+
     /// A store that holds more than a limit of this run: it is left as it
     /// was, and opens again once the limit is high enough.
     fn over_limit(over: &OverLimit) -> Self {
@@ -861,6 +870,9 @@ pub struct Boot {
     pub clock: Arc<dyn SessionClock>,
     pub(crate) system_clock: bool,
     pub clock_anchor: SessionClockAnchor,
+    /// The shares of its budget the store is over: the budget of this run is
+    /// calculated from the machine, and lower than before.
+    pub over_budget: Vec<OverLimit>,
 }
 pub enum Request {
     Recovery(Option<RecoveryCursor>),
@@ -1328,7 +1340,7 @@ impl Writer {
             extra_owners,
             None,
             mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
-            limits(STORED_BYTES),
+            limits(STORED_BYTES).into(),
         )
     }
 
@@ -1347,7 +1359,7 @@ impl Writer {
         extra_owners: usize,
         access: Option<mqttiumd_contract::access::SharedAccess>,
         log_checkpoint_bytes: u64,
-        limits: Limits,
+        limits: RunLimits,
     ) -> Result<Self, Failure> {
         let clock = Arc::new(SystemClock::new().map_err(|error| Failure::plain(error.code()))?);
         Self::spawn_bound_with(
@@ -1446,7 +1458,7 @@ impl Writer {
             extra_owners,
             None,
             mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
-            limits(STORED_BYTES),
+            limits(STORED_BYTES).into(),
         )
     }
 
@@ -1464,7 +1476,7 @@ impl Writer {
         extra_owners: usize,
         access: Option<mqttiumd_contract::access::SharedAccess>,
         log_checkpoint_bytes: u64,
-        limits: Limits,
+        limits: RunLimits,
     ) -> Result<Self, Failure> {
         let (mut writer, mut start) = Self::unspawned(
             path,
@@ -1657,7 +1669,7 @@ impl Writer {
                 idle,
                 access: None,
                 log_checkpoint_bytes: mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
-                limits: limits(STORED_BYTES),
+                limits: limits(STORED_BYTES).into(),
             },
         ))
     }
@@ -1721,7 +1733,7 @@ pub(crate) struct WriterStart {
     /// A `log` store's checkpoint threshold (`mqttiumd_log_checkpoint_bytes`).
     log_checkpoint_bytes: u64,
     /// The limits the store opens under.
-    limits: Limits,
+    limits: RunLimits,
 }
 
 impl WriterStart {
@@ -2773,7 +2785,7 @@ impl DirectWriter {
         policy: Option<mqttiumd_store_sqlite::StoragePolicy>,
         require_existing: bool,
         storage_mode: StorageMode,
-        limits: Limits,
+        limits: RunLimits,
     ) -> Result<(Self, Boot), Failure> {
         if !hooks.supports_store(storage_mode) {
             return Err(Failure::plain("volatile_test_hooks_unsupported"));
@@ -5959,7 +5971,7 @@ fn bootstrap_with_clock(
         None,
         false,
         StorageMode::Durable,
-        limits(STORED_BYTES),
+        limits(STORED_BYTES).into(),
     )
 }
 
@@ -5982,8 +5994,9 @@ fn database_open_error(error: mqttiumd_store_sqlite::OpenError) -> Failure {
     use mqttiumd_store_sqlite::OpenError;
     match error {
         OpenError::SecurityPolicyMismatch => Failure::plain("security_policy_mismatch"),
-        OpenError::LimitsMismatch => Failure::plain("durable_profile_mismatch"),
         OpenError::OverLimit(over) => Failure::over_limit(&over),
+        OpenError::SchemaVersion(version) => Failure::other_format(format!("schema {version}")),
+        OpenError::UnsupportedLogFormat => Failure::other_format("log".to_owned()),
         error => Failure::read(error.read_error(), ReadPhase::Open),
     }
 }
@@ -6015,7 +6028,7 @@ fn bootstrap_bound(
     policy: Option<mqttiumd_store_sqlite::StoragePolicy>,
     require_existing: bool,
     storage_mode: StorageMode,
-    limits: Limits,
+    limits: RunLimits,
 ) -> Result<(StoreBackend, Boot), Failure> {
     opening
         .watch(|| {
@@ -6054,7 +6067,7 @@ fn open_store_and_epoch(
     policy: Option<mqttiumd_store_sqlite::StoragePolicy>,
     require_existing: bool,
     storage_mode: StorageMode,
-    limits: Limits,
+    limits: RunLimits,
 ) -> Result<(StoreBackend, Boot), Failure> {
     // The state of an existing store is read whole before anything is written:
     // an opened one read it already to compare it with the limits.
@@ -6074,7 +6087,7 @@ fn open_store_and_epoch(
                 held = Some(state);
                 sqlite
             } else {
-                create_store(path, limits, policy.as_ref())?
+                create_store(path, limits.limits, policy.as_ref())?
             };
             StoreBackend::Durable(sqlite)
         }
@@ -6118,9 +6131,12 @@ fn open_store_and_epoch(
                 random = pinned.to_be_bytes();
             }
             let incarnation = StoreIncarnation::new(u64::from_be_bytes(random).max(1));
-            let handle =
-                mqttiumd_store_volatile::VolatileHandle::in_memory(incarnation, limits, policy)
-                    .map_err(database_open_error)?;
+            let handle = mqttiumd_store_volatile::VolatileHandle::in_memory(
+                incarnation,
+                limits.limits,
+                policy,
+            )
+            .map_err(database_open_error)?;
             StoreBackend::Volatile {
                 handle,
                 snapshot_interval: None,
@@ -6246,6 +6262,7 @@ fn open_store_and_epoch(
             clock,
             system_clock,
             clock_anchor,
+            over_budget: Held::of(&state).over_budget(&limits.limits).collect(),
         },
     ))
 }
@@ -6355,7 +6372,7 @@ mod tests {
                     None,
                     false,
                     storage_mode,
-                    limits(STORED_BYTES),
+                    limits(STORED_BYTES).into(),
                 )
             };
             let last_opened = |store: &StoreBackend| store.ledger().unwrap().last_opened();
@@ -6388,6 +6405,99 @@ mod tests {
                 "{mode}: the two runs told to stop opened no epoch"
             );
             drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A store that holds more than the budget calculated for this run starts,
+    /// and its boot names each share it is over; the same budget written as an
+    /// amount refuses it.
+    #[test]
+    fn a_store_over_a_calculated_budget_starts_and_says_so() {
+        use mqttiumd_contract::command::{Command, FrozenRecipe};
+        use mqttiumd_contract::ids::OperationSeq;
+        use mqttiumd_contract::session::SessionLifecycle;
+        use mqttiumd_contract::will::WillSpec;
+        let snapshot_interval = Some(Duration::from_secs(3600));
+        for (mode, storage_mode) in [
+            ("durable", StorageMode::Durable),
+            ("log", StorageMode::Log),
+            ("volatile", StorageMode::Volatile { snapshot_interval }),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "mqttiumd-over-budget-{mode}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            let path = dir.join("store.sqlite");
+            let open = |stored_bytes, calculated| {
+                crate::child_spawns::settle();
+                bootstrap_bound(
+                    &Progress::default(),
+                    &path,
+                    Arc::new(SystemClock::new().unwrap()),
+                    false,
+                    None,
+                    false,
+                    storage_mode,
+                    RunLimits {
+                        limits: limits(stored_bytes),
+                        calculated,
+                    },
+                )
+            };
+            let (mut store, boot) = open(STORED_BYTES, true).unwrap();
+            assert_eq!(boot.over_budget, [], "{mode}");
+            let will = WillSpec {
+                retain: false,
+                qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
+                topic: SharedBytes::copy_from(b"status", MAX_TOPIC).unwrap(),
+                payload: SharedBytes::copy_from(b"last", MAX_PAYLOAD).unwrap(),
+            };
+            let opened = store.apply(&Command {
+                recipe: FrozenRecipe::freeze(Recipe::SessionLifecycle(SessionLifecycle {
+                    operation: OperationId::new(
+                        boot.grant.incarnation(),
+                        boot.grant.epoch(),
+                        LogicalOwnerId::new(0),
+                        OperationSeq::new(1),
+                    ),
+                    action: SessionAction::OpenWillAt {
+                        owner: None,
+                        client_id: SharedBytes::copy_from(b"sensor", MAX_CLIENT).unwrap(),
+                        expected: None,
+                        clean_start: false,
+                        expiry: SessionExpiry::Never,
+                        now: 0,
+                        will: Some(will),
+                    },
+                }))
+                .unwrap(),
+                payload: None,
+            });
+            assert!(opened.committed_now(), "{mode}");
+            if let StoreBackend::Volatile { handle, .. } = &mut store {
+                handle.save_snapshot().unwrap();
+            }
+            drop(store);
+
+            let refused = open(1_000, false).err().expect("it holds more");
+            assert_eq!(refused.code, "store_over_limit", "{mode}");
+            let over = |limit, allowed| OverLimit {
+                limit,
+                held: 1_034,
+                allowed,
+            };
+            let expected = [over("stored_bytes", 1_000), over("will_bytes", 125)];
+            // The second start finds the limits of the first in the store.
+            for _ in 0..2 {
+                let (mut store, boot) = open(1_000, true).unwrap();
+                assert_eq!(boot.over_budget, expected, "{mode}");
+                if let StoreBackend::Volatile { handle, .. } = &mut store {
+                    handle.save_snapshot().unwrap();
+                }
+            }
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
@@ -8993,7 +9103,7 @@ mod tests {
             None,
             false,
             StorageMode::Durable,
-            limits(STORED_BYTES),
+            limits(STORED_BYTES).into(),
         )
         .unwrap();
         assert!(

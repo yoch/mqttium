@@ -16,8 +16,10 @@ use mqttiumd_contract::outcome::{StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::Qos;
 use mqttiumd_lab::store::child_spawns::{settle, spawning};
 use mqttiumd_lab::store::conformance::{self, World, fixture_limits, operation_id, publication_id};
-use mqttiumd_lab::store::{account_conformance, bounds_conformance, retained_conformance};
-use mqttiumd_store_api::{AdminCommand, AdminDone, Durability, DurableStore, Limits};
+use mqttiumd_lab::store::{
+    account_conformance, bounds_conformance, limits_conformance, retained_conformance,
+};
+use mqttiumd_store_api::{AdminCommand, AdminDone, Durability, DurableStore, Limits, RunLimits};
 use mqttiumd_store_sqlite::{
     OpenError, SqliteStore, StoragePolicy, acquire_writer_lock, save_state_atomic,
 };
@@ -40,12 +42,12 @@ fn temp_dir(name: &str) -> PathBuf {
 fn open_log(
     path: &Path,
     incarnation: StoreIncarnation,
-    limits: Limits,
+    run: impl Into<RunLimits>,
     policy: Option<StoragePolicy>,
     require_existing: bool,
 ) -> Result<LogStore, OpenError> {
     settle();
-    LogStore::open_or_create(path, incarnation, limits, policy, require_existing)
+    LogStore::open_or_create(path, incarnation, run, policy, require_existing)
 }
 
 /// Wrapper that cleans up its temporary directory when dropped during the
@@ -2669,24 +2671,70 @@ fn the_account_is_the_sum_of_the_messages() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The commands a log holds were decided under the budget of their run: a
-/// later run replays those decisions, not its own.
-#[test]
-fn a_log_opens_under_another_budget_that_holds_it() {
-    let dir = temp_dir("budget");
+/// Runs a case of a store opened under other limits on a log.
+fn under_other_limits(
+    case: fn(
+        &dyn Fn(StoreIncarnation, Limits) -> LogStore,
+        account_conformance::Reopen<'_, LogStore>,
+    ),
+) {
+    let dir = temp_dir("limits");
     let path = dir.join("store.sqlite");
-    let open = |incarnation, limits, existing| open_log(&path, incarnation, limits, None, existing);
-    account_conformance::another_budget(
-        &|incarnation, limits| open(incarnation, limits, false).expect("a new store"),
+    let open = |incarnation, limits: RunLimits, existing| {
+        open_log(&path, incarnation, limits, None, existing)
+    };
+    case(
+        &|incarnation, limits| open(incarnation, limits.into(), false).expect("a new store"),
         &|store, limits| {
             drop(store);
+            let before = limits_conformance::every_file(&dir);
             match open(StoreIncarnation::new(999), limits, true) {
-                Err(OpenError::OverLimit(over)) => Err(over),
+                Err(OpenError::OverLimit(over)) => {
+                    assert_eq!(limits_conformance::every_file(&dir), before, "{over:?}");
+                    Err(over)
+                }
                 opened => Ok(opened.expect("the log opens")),
             }
         },
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The commands a log holds were decided under the budget of their run: a
+/// later run replays those decisions, not its own.
+#[test]
+fn a_log_opens_under_another_budget_that_holds_it() {
+    under_other_limits(account_conformance::another_budget);
+}
+
+#[test]
+fn a_log_over_a_limit_is_refused_by_its_name() {
+    under_other_limits(limits_conformance::a_limit_below_what_is_held_is_refused_by_name);
+}
+
+#[test]
+fn a_log_over_a_calculated_budget_opens() {
+    under_other_limits(limits_conformance::a_calculated_budget_refuses_no_start);
+}
+
+#[test]
+fn a_bound_of_one_message_applies_to_the_next_ones() {
+    under_other_limits(limits_conformance::a_bound_of_one_message_applies_to_the_next_ones);
+}
+
+#[test]
+fn a_refused_subscription_stays_refused_in_the_next_run() {
+    under_other_limits(limits_conformance::a_refused_subscription_stays_refused);
+}
+
+#[test]
+fn a_refused_message_stays_refused_in_the_next_run() {
+    under_other_limits(limits_conformance::a_refused_message_stays_refused);
+}
+
+#[test]
+fn a_refused_session_stays_refused_in_the_next_run() {
+    under_other_limits(limits_conformance::a_refused_session_stays_refused);
 }
 
 /// The log alone, and the checkpoint with the log after it, are what a
@@ -2721,6 +2769,24 @@ fn a_log_store_recovers_what_it_admitted() {
         },
         120,
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_log_over_a_limit_only_goes_down() {
+    let dir = temp_dir("over");
+    bounds_conformance::a_store_over_a_limit_only_goes_down(&|state| {
+        let path = dir.join(format!("{}.sqlite", NEXT.fetch_add(1, Ordering::Relaxed)));
+        let lease = acquire_writer_lock(&path).expect("the lock");
+        save_state_atomic(&path, state, None, &lease).expect("the image is written");
+        drop(lease);
+        let run = RunLimits {
+            limits: state.limits,
+            calculated: true,
+        };
+        LogStore::open_or_create(&path, StoreIncarnation::new(999), run, None, true)
+            .expect("the log opens")
+    });
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -293,6 +293,7 @@ fn write_snapshot_file(
         revision: state.revision,
         limits: state.limits,
         accounts: state.accounts,
+        before: state.accounts,
         next_session: state.next_session,
         route_revision: state.route_revision,
         expiring_staged: 0,
@@ -578,7 +579,7 @@ mod tests {
     use mqttiumd_contract::packet::{Qos, SharedBytes};
     use mqttiumd_contract::will::{MAX_WILL_PAYLOAD_BYTES, WillIntent, WillSpec};
     use mqttiumd_store_api::progress::Progress;
-    use mqttiumd_store_api::{Limits, PayloadRecord};
+    use mqttiumd_store_api::{DurableStore, Limits, PayloadRecord};
     use std::cell::RefCell;
     use std::io::{Read, Seek};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -611,7 +612,8 @@ mod tests {
         let db = dir.join("state.sqlite");
         let incarnation = StoreIncarnation::new(3);
         let store = SqliteStore::create(&db, incarnation, test_limits()).unwrap();
-        let (mut state, _settings, lease) = store.into_state_and_lease().unwrap();
+        let mut state = store.snapshot().unwrap();
+        let (_settings, lease) = store.into_lease().unwrap();
         let owner = LogicalOwnerId::new(0);
         let mut wills = state.clone();
         for sequence in 1..=40 {
@@ -695,7 +697,8 @@ mod tests {
         let dir = temp_dir("perms");
         let db = dir.join("state.sqlite");
         let store = SqliteStore::create(&db, StoreIncarnation::new(1), test_limits()).unwrap();
-        let (state, _settings, lease) = store.into_state_and_lease().unwrap();
+        let state = store.snapshot().unwrap();
+        let (_settings, lease) = store.into_lease().unwrap();
 
         for mode in [0o600u32, 0o640u32] {
             std::fs::set_permissions(&db, Permissions::from_mode(mode)).unwrap();
@@ -746,7 +749,8 @@ mod tests {
         let dir = temp_dir("fsync");
         let db = dir.join("state.sqlite");
         let store = SqliteStore::create(&db, StoreIncarnation::new(2), test_limits()).unwrap();
-        let (state, _settings, lease) = store.into_state_and_lease().unwrap();
+        let state = store.snapshot().unwrap();
+        let (_settings, lease) = store.into_lease().unwrap();
         save_state_atomic(&db, &state, None, &lease).unwrap();
         let before = std::fs::read(&db).unwrap();
 
@@ -793,7 +797,8 @@ mod tests {
             .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
             .unwrap();
 
-        let (state, _settings, lease) = store.into_state_and_lease().unwrap();
+        let state = store.snapshot().unwrap();
+        let (_settings, lease) = store.into_lease().unwrap();
         let log = sidecar_path(&db, "-wal");
         let left = std::fs::metadata(&log).map_or(0, |meta| meta.len());
         assert_eq!(left, 0, "bytes left in the write-ahead log");

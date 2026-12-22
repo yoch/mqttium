@@ -5676,8 +5676,7 @@ fn established_typed_startup_failure_takes_precedence_over_cancellation() {
         matches!(
             result,
             Err(Failure {
-                code: "durable_read",
-                read: Some((ReadError::InvalidData, ReadPhase::Open)),
+                code: "store_format_unsupported",
                 ..
             })
         ),
@@ -6181,7 +6180,7 @@ fn the_first_refusal_stays_the_result_of_a_direct_run() {
             crate::writer::StorageMode::Volatile {
                 snapshot_interval: None,
             },
-            crate::writer::limits(crate::writer::STORED_BYTES),
+            crate::writer::limits(crate::writer::STORED_BYTES).into(),
         )
         .unwrap();
         if failing == "events_dropped" {
@@ -11979,7 +11978,7 @@ fn direct_volatile_store_commits_inline_and_saves_snapshot() {
         crate::writer::StorageMode::Volatile {
             snapshot_interval: Some(Duration::from_secs(60)),
         },
-        crate::writer::limits(crate::writer::STORED_BYTES),
+        crate::writer::limits(crate::writer::STORED_BYTES).into(),
     )
     .unwrap();
     let mut runtime = direct_runtime(&mut direct, boot, events, 128, 128, Limits::BOUNDED);

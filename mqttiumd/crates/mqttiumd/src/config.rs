@@ -1238,7 +1238,7 @@ fn directive_limits(acc: &mut Accumulator, line: &Line<'_>) -> bool {
             use crate::stored_memory::StoredMessagesLimit;
             match StoredMessagesLimit::parse(rest) {
                 Some(limit) => {
-                    acc.settings.stored_messages_limit = limit;
+                    acc.settings.stored_messages_limit = Some(limit);
                     acc.record(
                         path,
                         line_no,

@@ -23,7 +23,7 @@ use mqttiumd_contract::command::{
 };
 use mqttiumd_contract::ids::{
     DeliveryId, LogicalOwnerId, OperationId, OutboundPacketId, PayloadId, PayloadSeq,
-    PublicationId, SessionId, StoreIncarnation,
+    PublicationId, RunEpoch, SessionId, StoreIncarnation,
 };
 use mqttiumd_contract::message_expiry::MessageExpiry;
 use mqttiumd_contract::outcome::{RejectReason, StoreOutcome, StoreReply};
@@ -796,7 +796,7 @@ pub fn all<S: DurableStore>(
 
 /// Opens again a store that was closed, given if it is still open, under the
 /// limits of another run.
-pub type Reopen<'a, S> = &'a dyn Fn(Option<S>, Limits) -> Result<S, OverLimit>;
+pub type Reopen<'a, S> = &'a dyn Fn(Option<S>, RunLimits) -> Result<S, OverLimit>;
 
 /// A store made under one budget opens under another when what it holds fits
 /// it, and keeps what it answered; otherwise it does not open, the refusal
@@ -815,28 +815,37 @@ pub fn another_budget<S: DurableStore>(
         RejectReason::CapacityExceeded(Resource::PayloadBytes),
     ));
     let mut w = World::with_limits(make, budget(3));
-    let (epoch, producer, b, c) = (w.epoch, w.producer, w.b, w.c);
-    let commands: Vec<Command> = (1..=6u16)
-        .map(|n| w.admission(n.into(), n, &PAYLOAD, &[b]))
-        .collect();
-    let admit = |store: &mut S, n: usize| store.apply(&commands[n - 1]);
+    let (first, producer, b, c) = (w.epoch, w.producer, w.b, w.c);
+    let admit = |store: &mut S, epoch: RunEpoch, n: u16, to: SessionId| {
+        let routes = store.snapshot().unwrap().route_revision;
+        store.apply(&admission_in(
+            epoch,
+            routes,
+            producer,
+            n.into(),
+            n,
+            &PAYLOAD,
+            &[to],
+        ))
+    };
     for n in 1..=3 {
-        assert!(admit(&mut w.store, n).committed_now(), "{n}");
+        assert!(admit(&mut w.store, first, n, b).committed_now(), "{n}");
     }
-    assert_eq!(admit(&mut w.store, 4).reply(), full);
+    assert_eq!(admit(&mut w.store, first, 4, b).reply(), full);
     let before = w.store.snapshot().unwrap();
 
     // More room: what was refused stays so, what is new is admitted.
-    let mut store = reopen(Some(w.store), budget(4)).expect("it holds less");
+    let mut store = reopen(Some(w.store), budget(4).into()).expect("it holds less");
+    let second = open(&mut store);
     let state = store.snapshot().unwrap();
     assert_eq!(state.limits, budget(4));
     assert_eq!(state.accounts, before.accounts);
     assert_eq!(state.payloads, before.payloads);
     assert_eq!(state.obligations, before.obligations);
     assert_eq!(state.operations, before.operations);
-    assert_eq!(admit(&mut store, 4).reply(), full);
-    assert!(admit(&mut store, 5).committed_now());
-    assert_eq!(admit(&mut store, 6).reply(), full);
+    assert_eq!(admit(&mut store, first, 4, b).reply(), full);
+    assert!(admit(&mut store, second, 5, b).committed_now());
+    assert_eq!(admit(&mut store, second, 6, b).reply(), full);
     let before = store.snapshot().unwrap();
 
     // One byte less than what it holds.
@@ -844,7 +853,7 @@ pub fn another_budget<S: DurableStore>(
         stored_bytes: 4 * each - 1,
         ..limits()
     };
-    let refused = reopen(Some(store), less).err();
+    let refused = reopen(Some(store), less.into()).err();
     assert_eq!(
         refused,
         Some(OverLimit {
@@ -853,7 +862,7 @@ pub fn another_budget<S: DurableStore>(
             allowed: 4 * each - 1,
         })
     );
-    let mut store = reopen(None, budget(4)).expect("under the limits it had");
+    let mut store = reopen(None, budget(4).into()).expect("under the limits it had");
     assert_eq!(store.snapshot().unwrap(), before);
 
     // Under the least that leaves room for one, once those left with the
@@ -865,15 +874,11 @@ pub fn another_budget<S: DurableStore>(
         stored_bytes: each + 4 * TOPIC.len() as u64,
         ..limits()
     };
-    let mut store = reopen(Some(store), least).expect("it holds no message");
-    let routes = store.snapshot().unwrap().route_revision;
-    let mut admit = |n: u16| {
-        let command = admission_in(epoch, routes, producer, n.into(), n, &PAYLOAD, &[c]);
-        store.apply(&command).reply()
-    };
-    assert_ne!(admit(7), full);
-    assert_eq!(admit(8), full);
-    let store = reopen(Some(store), least).expect("it holds one message");
+    let mut store = reopen(Some(store), least.into()).expect("it holds no message");
+    let third = open(&mut store);
+    assert!(admit(&mut store, third, 7, c).committed_now());
+    assert_eq!(admit(&mut store, third, 8, c).reply(), full);
+    let store = reopen(Some(store), least.into()).expect("it holds one message");
     let state = store.snapshot().unwrap();
     assert_eq!(state.accounts.stored_bytes(), least.stored_bytes);
     assert_eq!(accounts_match_what_is_held(&state), Ok(()));

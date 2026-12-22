@@ -101,7 +101,7 @@ pub(super) fn validate_metadata(
     only: Option<SessionId>,
 ) -> Result<(), Fault> {
     // One session is read through its key, every session by a scan.
-    let bound = meta.limits.max_sessions;
+    let bound = InventoryRows::FORMAT.sessions;
     let ceiling = past(bound);
     let mut statement;
     let mut rows = match only {
@@ -242,7 +242,7 @@ pub(super) fn erase(
     let key = session.to_be_bytes();
     // Each kind of row has its own bound: a session may hold every
     // reference of the store and its routes besides.
-    let bounds = InventoryRows::admitted_by(meta.limits);
+    let bounds = InventoryRows::FORMAT;
     let markers = count(
         conn,
         "SELECT count(*) FROM (SELECT 1 FROM inbound WHERE session=?1 LIMIT ?2)",
@@ -265,7 +265,7 @@ pub(super) fn erase(
         .checked_add(deliveries)
         .and_then(|n| n.checked_add(routes))
         .ok_or(Fault::Read(ReadError::LimitExceeded))?;
-    let budget = ReadBudget::complete(meta.limits);
+    let budget = ReadBudget::complete();
     budget
         .check_totals(
             total,
@@ -349,11 +349,8 @@ pub(super) fn erase(
         let mut stmt = conn.prepare_cached("SELECT topic,qos FROM routes WHERE session=?1")?;
         let mut rows = stmt.query([key.as_slice()])?;
         while let Some(row) = rows.next()? {
-            let topic = reader::borrow_blob(
-                row,
-                0,
-                meta.limits.max_topic_bytes.min(budget.max_field_bytes),
-            )?;
+            let topic =
+                reader::borrow_blob(row, 0, STORED_TOPIC_BYTES.min(budget.max_field_bytes))?;
             meter.charge(
                 128usize
                     .checked_add(topic.len())
@@ -555,7 +552,12 @@ pub(super) fn stage_owned(
                     meta.limits.max_sessions,
                     meta.sessions_staged,
                 )?;
-                if active >= meta.limits.max_sessions {
+                // The session it replaces has left.
+                if exceeds(
+                    meta.limits.max_sessions as u64,
+                    active as u64 + u64::from(replace),
+                    active as u64 + 1,
+                ) {
                     return refused(RejectReason::SessionCapacityExceeded);
                 }
                 let session = meta.next_session;
@@ -764,14 +766,10 @@ pub(super) fn expire(conn: &Connection, meta: &mut Meta) -> Result<(), Abort<()>
     let mut stmt = conn.prepare_cached(
         "SELECT id,state,expiry,opened_by,detached_by,deadline FROM sessions ORDER BY id LIMIT ?1",
     )?;
-    let mut rows =
-        stmt.query([
-            i64::try_from(meta.limits.max_sessions.checked_add(1).ok_or(Corrupt)?)
-                .map_err(|_| Corrupt)?,
-        ])?;
+    let bound = InventoryRows::FORMAT.sessions;
+    let mut rows = stmt.query([past(bound)])?;
     let mut expired = Vec::new();
     let mut detach = Vec::new();
-    let bound = meta.limits.max_sessions;
     let mut count = 0usize;
     while let Some(row) = rows.next()? {
         count = count.checked_add(1).ok_or(Corrupt)?;

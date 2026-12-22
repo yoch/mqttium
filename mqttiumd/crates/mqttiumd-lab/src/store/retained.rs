@@ -49,7 +49,6 @@ pub(super) fn bounds(recipe: &Recipe) -> Result<Option<IdentityBounds>, ReadErro
     })
 }
 pub(super) fn receipt_bounds(
-    state: &DurableState,
     operation: OperationId,
     record: &OperationRecord,
 ) -> Result<Option<IdentityBounds>, ReadError> {
@@ -61,18 +60,14 @@ pub(super) fn receipt_bounds(
     {
         return Ok(None);
     }
-    let recipe = Recipe::decode_canonical(
-        &record.recipe,
-        state.limits.max_targets_per_admission,
-        state.limits.max_topic_bytes,
-    )
-    .map_err(|error| match error {
-        RecipeError::AllocationFailed => ReadError::AllocationFailed,
-        RecipeError::TooManyTargets { .. } | RecipeError::TopicTooLong(_) => {
-            ReadError::LimitExceeded
-        }
-        _ => ReadError::InvalidData,
-    })?;
+    let recipe = Recipe::decode_canonical(&record.recipe, STORED_TARGETS, STORED_TOPIC_BYTES)
+        .map_err(|error| match error {
+            RecipeError::AllocationFailed => ReadError::AllocationFailed,
+            RecipeError::TooManyTargets { .. } | RecipeError::TopicTooLong(_) => {
+                ReadError::LimitExceeded
+            }
+            _ => ReadError::InvalidData,
+        })?;
     if recipe.operation() != operation {
         return Err(ReadError::InvalidData);
     }
@@ -158,18 +153,15 @@ pub(super) fn identity_was_used(state: &DurableState, recipe: &Recipe) -> Result
             OperationSeq::new(seq),
         )
     };
-    let mut meter = ReadMeter::new(ReadBudget::complete(state.limits));
+    let mut meter = ReadMeter::new(ReadBudget::complete());
     for (op, record) in state.operations.range(id(0)..=id(u64::MAX)) {
-        meter.field(
-            record.recipe.len(),
-            ReadBudget::complete(state.limits).max_field_bytes,
-        )?;
+        meter.field(record.recipe.len(), ReadBudget::complete().max_field_bytes)?;
         meter.charge(
             256usize
                 .checked_add(record.recipe.len())
                 .ok_or(ReadError::LimitExceeded)?,
         )?;
-        if let Some(old) = receipt_bounds(state, *op, record)?
+        if let Some(old) = receipt_bounds(*op, record)?
             && (incoming.first <= old.last && old.first <= incoming.last
                 || incoming.payload.is_some() && incoming.payload == old.payload)
         {
@@ -183,13 +175,9 @@ pub(super) fn validate(state: &DurableState, budget: ReadBudget) -> Result<(), R
     if state.retained.len() > MAX_RETAINED_TOPICS {
         return Err(ReadError::LimitExceeded);
     }
-    let mut total = 0u64;
     let mut meter = ReadMeter::new(budget);
     for (topic, record) in &state.retained {
-        meter.field(
-            topic.len(),
-            state.limits.max_topic_bytes.min(usize::from(u16::MAX)),
-        )?;
+        meter.field(topic.len(), STORED_TOPIC_BYTES)?;
         meter.field(record.producer_client_id.len(), MAX_CLIENT_ID_BYTES)?;
         meter.charge(
             256usize
@@ -227,15 +215,9 @@ pub(super) fn validate(state: &DurableState, budget: ReadBudget) -> Result<(), R
         {
             return Err(ReadError::InvalidData);
         }
-        if payload.bytes.len() > state.limits.max_payload_bytes {
+        if payload.bytes.len() > STORED_PAYLOAD_BYTES {
             return Err(ReadError::LimitExceeded);
         }
-        total = total
-            .checked_add(payload.bytes.len() as u64 + publication.own_bytes())
-            .ok_or(ReadError::LimitExceeded)?;
-    }
-    if message_bytes(state.retained.len() as u64, total) > state.limits.retained_bytes() {
-        return Err(ReadError::LimitExceeded);
     }
     Ok(())
 }
@@ -247,36 +229,37 @@ pub(super) fn prepare_mutation(
     topic: &[u8],
     new: Option<u64>,
 ) -> Guard<()> {
-    validate(state, ReadBudget::complete(state.limits))
-        .map_err(|_| RejectReason::PreconditionFailed)?;
+    validate(state, ReadBudget::complete()).map_err(|_| RejectReason::PreconditionFailed)?;
     if new.is_some()
         && !state.retained.contains_key(topic)
         && state.retained.len() >= MAX_RETAINED_TOPICS
     {
         return Err(RejectReason::CapacityExceeded(Resource::References));
     }
-    let (mut messages, mut total) = (u64::from(new.is_some()), new.unwrap_or(0));
+    let (mut others, mut old) = (0, 0);
     for (name, record) in &state.retained {
-        if name.as_slice() != topic {
-            messages += 1;
-            let publication = state
-                .publications
-                .get(&record.publication)
-                .ok_or(RejectReason::PreconditionFailed)?;
-            total = total
-                .checked_add(
-                    state
-                        .payloads
-                        .get(&publication.payload)
-                        .ok_or(RejectReason::PreconditionFailed)?
-                        .bytes
-                        .len() as u64
-                        + publication.own_bytes(),
-                )
-                .ok_or(RejectReason::PreconditionFailed)?;
+        let publication = state
+            .publications
+            .get(&record.publication)
+            .ok_or(RejectReason::PreconditionFailed)?;
+        let payload = state
+            .payloads
+            .get(&publication.payload)
+            .ok_or(RejectReason::PreconditionFailed)?;
+        let held = message_bytes(1, payload.bytes.len() as u64 + publication.own_bytes());
+        if name.as_slice() == topic {
+            old = held;
+        } else {
+            others += held;
         }
     }
-    if message_bytes(messages, total) > state.limits.retained_bytes() {
+    if let Some(new) = new
+        && exceeds(
+            state.limits.retained_bytes(),
+            others + old,
+            others + message_bytes(1, new),
+        )
+    {
         return Err(RejectReason::CapacityExceeded(Resource::PayloadBytes));
     }
     if let Some(old) = state.retained.get(topic) {
@@ -330,8 +313,7 @@ pub(super) fn subscribe(
         check_message_observation(state, now).map_err(|_| RejectReason::PreconditionFailed)?;
     }
     state.active_session(update.session, update.session_revision)?;
-    validate(state, ReadBudget::complete(state.limits))
-        .map_err(|_| RejectReason::PreconditionFailed)?;
+    validate(state, ReadBudget::complete()).map_err(|_| RejectReason::PreconditionFailed)?;
     let subscriber = state
         .sessions
         .get(&update.session)

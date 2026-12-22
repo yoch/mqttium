@@ -232,7 +232,7 @@ impl Drop for Broker {
 /// limit that has room for it.
 #[test]
 fn a_store_over_the_limit_of_the_run_is_refused_and_opens_again() {
-    const HELD: usize = 2 * (900_000 + 1_024);
+    const HELD: usize = 2 * (900_000 + 1 + 1_024);
     for mode in ["durable", "log", "volatile"] {
         let dir = temp_dir(&format!("limit-{mode}"));
         let db = dir.join("store.sqlite");
@@ -269,13 +269,49 @@ fn a_store_over_the_limit_of_the_run_is_refused_and_opens_again() {
     }
 }
 
-/// The share a percentage gives is written in the journal at each start.
+/// A store of another format is refused by the name of its format, in every
+/// mode, and left as it was.
+#[test]
+fn a_store_of_another_format_is_refused_by_its_name() {
+    let dir = temp_dir("format");
+    let db = dir.join("store.sqlite");
+    Broker::start(&limited(&db, "durable", "4M")).stop();
+    // `PRAGMA user_version`: four bytes at 60 in the header of the file.
+    let mut file = std::fs::read(&db).unwrap();
+    file[60..64].copy_from_slice(&14_u32.to_be_bytes());
+    std::fs::write(&db, &file).unwrap();
+    for mode in ["durable", "log", "volatile"] {
+        let args = limited(&db, mode, "4M");
+        let (code, stderr) = start(&args.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(code, 2, "{mode}: {stderr}");
+        assert_eq!(
+            details(&db, "startup_or_runtime_refused"),
+            serde_json::json!({ "code": "store_format_unsupported", "format": "schema 14" }),
+            "{mode}"
+        );
+        assert_eq!(std::fs::read(&db).unwrap(), file, "{mode}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The share a percentage gives is written in the journal at each start; it
+/// refuses the start where the system does not tell its memory.
 #[test]
 fn a_start_records_what_the_stored_messages_may_take() {
     for (mode, of) in [("durable", "file system"), ("log", "memory of the ")] {
         let dir = temp_dir(&format!("share-{mode}"));
         let db = dir.join("store.sqlite");
-        Broker::start(&limited(&db, mode, "10%")).stop();
+        let args = limited(&db, mode, "10%");
+        if mode == "log" && !cfg!(target_os = "linux") {
+            let (code, stderr) = start(&args.iter().map(String::as_str).collect::<Vec<_>>());
+            assert_eq!(code, 2, "{stderr}");
+            assert!(
+                stderr.contains("stored_messages_limit_unmeasured"),
+                "{stderr}"
+            );
+            continue;
+        }
+        Broker::start(&args).stop();
         let share = details(&db, "stored_messages_limit");
         assert_eq!(share["setting"], "10%", "{share}");
         assert!(share["of"].as_str().unwrap().starts_with(of), "{share}");

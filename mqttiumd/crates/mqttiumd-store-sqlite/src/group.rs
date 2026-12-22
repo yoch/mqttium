@@ -254,7 +254,10 @@ fn savepoint<T, E>(
             .map_err(|_| Lost)
     };
     run("SAVEPOINT member")?;
-    let mut member_meta = *meta;
+    let mut member_meta = Meta {
+        before: meta.accounts,
+        ..*meta
+    };
     let staged = (|| {
         #[cfg(test)]
         if let Some(error) = crate::transaction_read_tests::take_if_transaction(conn) {

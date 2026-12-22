@@ -129,13 +129,6 @@ fn build(
 const SELECT: &str = "SELECT id,session,state,client_id,topic,payload,retain,qos,owner \
                       FROM wills ORDER BY id LIMIT 1025";
 
-/// What the Will of a row of `SELECT` holds (`will_content`).
-fn content_of(row: &rusqlite::Row<'_>) -> Result<u64, Fault> {
-    let topic = reader::borrow_blob(row, 4, MAX_WILL_TOPIC_BYTES)?;
-    let payload = reader::borrow_blob(row, 5, MAX_WILL_PAYLOAD_BYTES)?;
-    Ok((topic.len() + payload.len()) as u64)
-}
-
 pub(super) fn snapshot(
     conn: &Connection,
     meta: &Meta,
@@ -145,19 +138,12 @@ pub(super) fn snapshot(
     let mut rows = statement.query([])?;
     let mut out = BTreeMap::new();
     let mut meter = reader::Meter::new(budget);
-    let mut content = 0u64;
     while let Some(row) = rows.next()? {
         if out.len() >= MAX_WILL_INTENTS {
             return Err(ReadError::LimitExceeded.into());
         }
         let (id, _, _, _, bytes) = metadata(conn, row, meta)?;
         meter.charge(bytes)?;
-        content = content
-            .checked_add(content_of(row)?)
-            .ok_or(ReadError::LimitExceeded)?;
-        if message_bytes(out.len() as u64 + 1, content) > meta.limits.will_bytes() {
-            return Err(ReadError::LimitExceeded.into());
-        }
         let intent = build(conn, row, meta, budget)?;
         out.insert(id, intent);
     }
@@ -179,7 +165,6 @@ pub(super) fn page(
     let mut rows = statement.query([])?;
     let mut meter = reader::Meter::new(budget);
     let mut count = 0usize;
-    let mut content = 0u64;
     let mut more = false;
     while let Some(row) = rows.next()? {
         count += 1;
@@ -188,12 +173,6 @@ pub(super) fn page(
         }
         // Validate before filtering: corrupt state is never interpreted as no work.
         let (id, _, state, _, bytes) = metadata(conn, row, meta)?;
-        content = content
-            .checked_add(content_of(row)?)
-            .ok_or(ReadError::LimitExceeded)?;
-        if message_bytes(count as u64, content) > meta.limits.will_bytes() {
-            return Err(ReadError::LimitExceeded.into());
-        }
         if state != WillState::Pending || after.is_some_and(|a| id <= a) {
             continue;
         }
@@ -227,7 +206,6 @@ pub(super) fn has_client(conn: &Connection, meta: &Meta, client: &[u8]) -> Resul
     let mut rows = statement.query([])?;
     let mut count = 0usize;
     let mut found = false;
-    let mut content = 0u64;
     while let Some(row) = rows.next()? {
         count += 1;
         if count > MAX_WILL_INTENTS {
@@ -273,12 +251,6 @@ pub(super) fn has_client(conn: &Connection, meta: &Meta, client: &[u8]) -> Resul
         {
             return Err(ReadError::LimitExceeded.into());
         }
-        content = content
-            .checked_add((payload + topic) as u64)
-            .ok_or(ReadError::LimitExceeded)?;
-        if message_bytes(count as u64, content) > meta.limits.will_bytes() {
-            return Err(ReadError::LimitExceeded.into());
-        }
         found |= stored == client;
     }
     Ok(found)
@@ -288,19 +260,12 @@ pub(super) fn recover(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
     let mut statement = conn.prepare_cached(SELECT)?;
     let mut rows = statement.query([])?;
     let mut count = 0usize;
-    let mut content = 0u64;
     while let Some(row) = rows.next()? {
         count = count.checked_add(1).ok_or(ReadError::LimitExceeded)?;
         if count > MAX_WILL_INTENTS {
             return Err(ReadError::LimitExceeded.into());
         }
         metadata(conn, row, meta)?;
-        content = content
-            .checked_add(content_of(row)?)
-            .ok_or(ReadError::LimitExceeded)?;
-        if message_bytes(count as u64, content) > meta.limits.will_bytes() {
-            return Err(ReadError::LimitExceeded.into());
-        }
     }
     drop(rows);
     drop(statement);
@@ -356,8 +321,11 @@ pub(super) fn open(
         // The deliveries of the session this one replaces have left.
         charge(meta, Accounts::will(will_content(spec)))?;
         if meta.accounts.wills > MAX_WILL_INTENTS as u64
-            || message_bytes(meta.accounts.wills, meta.accounts.will_bytes)
-                > meta.limits.will_bytes()
+            || exceeds(
+                meta.limits.will_bytes(),
+                meta.before.will_share(),
+                meta.accounts.will_share(),
+            )
         {
             return refused(RejectReason::CapacityExceeded(Resource::PayloadBytes));
         }

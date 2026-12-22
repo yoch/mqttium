@@ -5,7 +5,7 @@
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
-use mqttiumd_store_api::ReadPhase;
+use mqttiumd_store_api::{OverLimit, ReadError, ReadPhase, RunLimits};
 use serde_json::json;
 
 use crate::writer::{Failure, StorageMode, io_cause};
@@ -21,8 +21,12 @@ pub enum StoredMessagesLimit {
 /// The least size the setting accepts.
 const LEAST: u64 = 1 << 20;
 
+/// What the stored messages may take without the setting, where the system
+/// does not tell the size it is a part of.
+const UNMEASURED: StoredMessagesLimit = StoredMessagesLimit::Bytes(256 << 20);
+
 impl StoredMessagesLimit {
-    pub const DEFAULT: Self = Self::Percent(25);
+    const DEFAULT: Self = Self::Percent(25);
     /// What the setting accepts, for a refusal.
     pub const EXPECTED: &str =
         "a percentage from 1% to 100%, or a size of at least 1M, such as 25% or 2G";
@@ -81,45 +85,66 @@ pub struct Sizing {
     limit: StoredMessagesLimit,
     medium: Option<Medium>,
     pub bytes: u64,
+    /// Whether the configuration does not give the bytes themselves.
+    calculated: bool,
 }
 
 impl Sizing {
-    /// Sizes `limit` for a store at `db` of `mode`.
+    /// Sizes `setting`, if there is one, for a store at `db` of `mode`.
     pub fn at_start(
-        limit: StoredMessagesLimit,
+        setting: Option<StoredMessagesLimit>,
         mode: StorageMode,
         db: &Path,
     ) -> Result<Self, Failure> {
         let medium = match mode {
-            StorageMode::Durable => Some(
-                file_system(db)
-                    .map_err(|error| Failure::read(io_cause(error.kind()), ReadPhase::Open))?,
-            ),
-            StorageMode::Log | StorageMode::Volatile { .. } => memory(Path::new("/")),
+            StorageMode::Durable => file_system(db).map_err(|error| io_cause(error.kind())),
+            StorageMode::Log | StorageMode::Volatile { .. } => {
+                memory(Path::new("/")).ok_or(ReadError::Unavailable)
+            }
         };
-        Self::of(limit, medium).ok_or_else(|| Failure::plain("stored_messages_limit_unmeasured"))
+        Self::of(setting, medium).map_err(|cause| Failure {
+            read: Some((cause, ReadPhase::Open)),
+            ..Failure::plain("stored_messages_limit_unmeasured")
+        })
     }
 
-    /// `None`: a percentage of a size this machine does not tell.
-    fn of(limit: StoredMessagesLimit, medium: Option<Medium>) -> Option<Self> {
+    /// An error: a percentage was asked of a size the system does not tell.
+    fn of(
+        setting: Option<StoredMessagesLimit>,
+        medium: Result<Medium, ReadError>,
+    ) -> Result<Self, ReadError> {
+        let limit = setting.unwrap_or(match medium {
+            Ok(_) => StoredMessagesLimit::DEFAULT,
+            Err(_) => UNMEASURED,
+        });
         let bytes = match limit {
             StoredMessagesLimit::Bytes(bytes) => bytes,
             StoredMessagesLimit::Percent(percent) => {
-                let total = u128::from(medium?.total);
-                u64::try_from(total * u128::from(percent) / 100).ok()?
+                let part = u128::from(medium?.total) * u128::from(percent) / 100;
+                u64::try_from(part).map_err(|_| ReadError::LimitExceeded)?
             }
         };
-        Some(Self {
+        Ok(Self {
             limit,
-            medium,
+            medium: medium.ok(),
             bytes,
+            calculated: !matches!(setting, Some(StoredMessagesLimit::Bytes(_))),
         })
+    }
+
+    /// The limits of the run.
+    #[must_use]
+    pub const fn limits(&self) -> RunLimits {
+        RunLimits {
+            limits: crate::writer::limits(self.bytes),
+            calculated: self.calculated,
+        }
     }
 
     /// The journal's record of the size. The bytes are texts: they pass the
     /// 32-bit integers of the journal.
     pub fn details(&self) -> serde_json::Value {
-        let limits = crate::writer::limits(self.bytes);
+        let limits = self.limits().limits;
         let mut details = json!({
             "setting": self.limit.to_string(),
             "stored_bytes": limits.stored_bytes.to_string(),
@@ -132,6 +157,8 @@ impl Sizing {
             if let Some(available) = medium.available {
                 details["available_bytes"] = available.to_string().into();
             }
+        } else if self.calculated {
+            details["of"] = "a size the system does not tell".into();
         }
         details
     }
@@ -151,6 +178,25 @@ impl Sizing {
             )
         })
     }
+}
+
+/// The warning of a store that opened `over` a share of its budget.
+#[must_use]
+pub fn over_budget(over: &OverLimit) -> serde_json::Value {
+    let what = match over.limit {
+        "retained_bytes" => "retained messages",
+        "will_bytes" => "Wills",
+        _ => "stored messages",
+    };
+    json!({
+        "warning": format!(
+            "the {what} take {} bytes, and this run allows {} (mqttiumd_stored_messages_limit): what adds to them is refused until enough is released",
+            over.held, over.allowed
+        ),
+        "limit": over.limit,
+        "held": over.held.to_string(),
+        "allowed": over.allowed.to_string(),
+    })
 }
 
 /// The file system of the store at `db`.
@@ -272,6 +318,39 @@ mod tests {
         ] {
             assert_eq!(StoredMessagesLimit::parse(text), value, "{text:?}");
         }
+    }
+
+    /// A percentage is calculated at each start, a size is not; the journal
+    /// says by how much a store is over the first.
+    #[test]
+    fn a_percentage_is_calculated_and_a_size_is_not() {
+        use StoredMessagesLimit::{Bytes, Percent};
+        let told = machine("calculated", Some(4_000), &[]).ok_or(ReadError::Unavailable);
+        let not_told = Err(ReadError::Unavailable);
+        for (setting, medium, bytes, calculated) in [
+            (Some(Percent(50)), told, 2_048_000, true),
+            (Some(Bytes(1 << 20)), told, 1 << 20, false),
+            (Some(Bytes(1 << 20)), not_told, 1 << 20, false),
+            (None, told, 1_024_000, true),
+            (None, not_told, 256 << 20, true),
+        ] {
+            let run = Sizing::of(setting, medium).unwrap().limits();
+            assert_eq!(run.limits.stored_bytes, bytes, "{setting:?}");
+            assert_eq!(run.calculated, calculated, "{setting:?}");
+        }
+        let over = OverLimit {
+            limit: "retained_bytes",
+            held: 2_000_000,
+            allowed: 1_024_000,
+        };
+        let details = over_budget(&over);
+        assert_eq!(
+            details["warning"],
+            "the retained messages take 2000000 bytes, and this run allows 1024000 (mqttiumd_stored_messages_limit): what adds to them is refused until enough is released"
+        );
+        assert_eq!(details["limit"], "retained_bytes");
+        assert_eq!(details["held"], "2000000");
+        assert_eq!(details["allowed"], "1024000");
     }
 
     /// A machine of `meminfo` KiB, whose files are `files`.
@@ -407,7 +486,8 @@ mod tests {
             total: 1_000,
             available: Some(100),
         };
-        let quarter = Sizing::of(StoredMessagesLimit::DEFAULT, Some(medium)).unwrap();
+        let not_told = Err(ReadError::Unavailable);
+        let quarter = Sizing::of(None, Ok(medium)).unwrap();
         assert_eq!(quarter.bytes, 250);
         assert!(quarter.warning().unwrap().contains("100 bytes free"));
         assert_eq!(
@@ -418,17 +498,32 @@ mod tests {
                 "retained_bytes": "125", "will_bytes": "31",
             })
         );
-        let tenth = Sizing::of(StoredMessagesLimit::Percent(10), Some(medium)).unwrap();
+        let tenth = Sizing::of(Some(StoredMessagesLimit::Percent(10)), Ok(medium)).unwrap();
         assert_eq!((tenth.bytes, tenth.warning()), (100, None));
-        let given = Sizing::of(StoredMessagesLimit::Bytes(LEAST), None).unwrap();
+        let given = Sizing::of(Some(StoredMessagesLimit::Bytes(LEAST)), not_told).unwrap();
         assert_eq!((given.bytes, given.warning()), (LEAST, None));
-        assert_eq!(Sizing::of(StoredMessagesLimit::DEFAULT, None), None);
+        // Asked for, it cannot be computed; without a setting, the start
+        // has a size all the same, and says so.
+        assert_eq!(
+            Sizing::of(Some(StoredMessagesLimit::Percent(25)), not_told),
+            Err(ReadError::Unavailable)
+        );
+        let fixed = Sizing::of(None, not_told).unwrap();
+        assert_eq!(fixed.warning(), None);
+        assert_eq!(
+            fixed.details(),
+            json!({
+                "setting": "268435456", "of": "a size the system does not tell",
+                "stored_bytes": "268435456", "retained_bytes": "134217728",
+                "will_bytes": "33554432",
+            })
+        );
         let whole = Medium {
             total: u64::MAX,
             available: None,
             ..medium
         };
-        let all = Sizing::of(StoredMessagesLimit::Percent(100), Some(whole)).unwrap();
+        let all = Sizing::of(Some(StoredMessagesLimit::Percent(100)), Ok(whole)).unwrap();
         assert_eq!((all.bytes, all.warning()), (u64::MAX, None));
     }
 

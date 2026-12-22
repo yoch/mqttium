@@ -16,21 +16,25 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
+use mqttiumd_contract::capacity::{
+    ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
+};
 use mqttiumd_contract::command::{ClaimDelivery, Command as StoreCommand, FrozenRecipe, Recipe};
 use mqttiumd_contract::ids::{DeliveryId, OutboundPacketId, Revision};
+use mqttiumd_contract::outcome::{RejectReason, StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_contract::session::{
     SessionAction, SessionEndReason, SessionExpiry, SessionGuard, SessionLifecycle,
 };
 use mqttiumd_lab::store::child_spawns::{settle, spawning};
 use mqttiumd_lab::store::conformance::{
-    World, accounts_match_what_is_held, altered, fixture_limits, operation_id, publication_id,
+    World, accounts_match_what_is_held, altered, fixture_limits, open, operation_id, publication_id,
 };
 use mqttiumd_lab::store::durable::{DurableStore, Limits, MemoryStore};
+use mqttiumd_lab::store::limits_conformance::{Refusal, a_refused_subscription};
 use mqttiumd_store_sqlite::SqliteStore;
 use mqttiumd_store_sqlite::kill_points::KillPoint;
 
@@ -596,4 +600,75 @@ fn session_replace_logged_commit_has_one_fresh_incarnation() {
 #[test]
 fn session_replace_applied_commit_cannot_repeat_the_replacement() {
     killed_lifecycle_at("replace", "store.commit.applied", true);
+}
+
+/// Other limits come with the epoch of their run, in one transaction: killed
+/// at any step of the opening, the file has both or neither, and what the
+/// limits before refused is refused.
+#[test]
+fn a_file_changes_its_limits_with_its_epoch() {
+    let copy = |from: &Path, to: &Path| {
+        for suffix in ["", "-wal"] {
+            let named = |path: &Path| {
+                let mut file = path.as_os_str().to_owned();
+                file.push(suffix);
+                PathBuf::from(file)
+            };
+            if named(from).exists() {
+                std::fs::copy(named(from), named(to)).expect("a copy");
+            }
+        }
+    };
+    let path = fresh_path();
+    let Refusal {
+        world,
+        refused,
+        roomier,
+    } = a_refused_subscription(&|incarnation, limits| {
+        SqliteStore::create(&path, incarnation, limits).expect("created")
+    });
+    let before = world.store.snapshot().expect("the state");
+    let answer = StoreReply::Outcome(StoreOutcome::RejectedCertain(
+        RejectReason::CapacityExceeded(Resource::References),
+    ));
+    drop(world);
+    let (mut store, _) = SqliteStore::open_under(&path, roomier, None).expect("it holds less");
+    let mut killed = vec![(fresh_path(), false)];
+    copy(&path, &killed[0].0);
+    let (from, left) = (path.clone(), Arc::new(Mutex::new(Vec::new())));
+    let copied = Arc::clone(&left);
+    store
+        .set_kill_hook(Some(Box::new(move |point| {
+            let to = fresh_path();
+            copy(&from, &to);
+            copied
+                .lock()
+                .expect("not poisoned")
+                .push((to, point == KillPoint::CommitLogged));
+        })))
+        .expect("armed");
+    open(&mut store);
+    drop(store);
+    killed.append(&mut left.lock().expect("not poisoned"));
+    killed.push((path, true));
+    assert_eq!(killed.len(), 4, "both points were passed, once");
+    for (path, changed) in killed {
+        // Opened as the file has it, without the limits of a run.
+        let store = SqliteStore::open(&path).expect("the file opens");
+        let after = store.snapshot().expect("the state");
+        drop(store);
+        assert_eq!(after.limits, if changed { roomier } else { before.limits });
+        assert_eq!(after.ledger != before.ledger, changed);
+        assert_eq!(after.operations, before.operations);
+        assert_eq!(after.routes, before.routes);
+        assert_eq!(after.publications, before.publications);
+        // The next run ends what the kill left.
+        let (mut store, _) = SqliteStore::open_under(&path, roomier, None).expect("it opens");
+        open(&mut store);
+        assert_eq!(store.limits(), Ok(roomier));
+        assert_eq!(store.apply(&refused).reply(), answer);
+        let state = store.snapshot().expect("the state");
+        assert_eq!(state.limits, roomier);
+        assert_eq!(state.obligations, before.obligations);
+    }
 }

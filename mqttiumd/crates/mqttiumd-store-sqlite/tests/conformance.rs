@@ -4,7 +4,7 @@
 //! a finding about this store, never a case to remove.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -12,7 +12,8 @@ use mqttiumd_contract::capacity::ReceiptSlots;
 use mqttiumd_contract::ids::StoreIncarnation;
 use mqttiumd_contract::opening::OpeningOutcome;
 use mqttiumd_contract::outcome::StoreReply;
-use mqttiumd_lab::store::durable::{DurableStore, Limits, ReadError, RecoveryRefused};
+use mqttiumd_lab::store::durable::{DurableState, DurableStore, Limits, OverLimit, RunLimits};
+use mqttiumd_lab::store::limits_conformance::{self, every_file};
 use mqttiumd_lab::store::ownership_conformance::open_command;
 use mqttiumd_lab::store::{account_conformance, bounds_conformance, conformance};
 use mqttiumd_store_api::progress::Progress;
@@ -59,25 +60,115 @@ fn the_account_is_the_sum_of_the_messages() {
     );
 }
 
-#[test]
-fn a_file_opens_under_another_budget_that_holds_it() {
-    let path = fresh_path();
-    account_conformance::another_budget(
+/// Opens the file at `path` under other limits; a refusal leaves it, and its
+/// write-ahead log, as they were.
+fn open_under(path: &Path, run: impl Into<RunLimits>) -> Result<SqliteStore, OverLimit> {
+    let dir = path.parent().expect("a directory");
+    let before = every_file(dir);
+    match SqliteStore::open_under(path, run, None) {
+        Ok((store, state)) => {
+            assert_eq!(store.snapshot().expect("the state"), state);
+            Ok(store)
+        }
+        Err(OpenError::OverLimit(over)) => {
+            assert_eq!(every_file(dir), before, "{over:?}");
+            Err(over)
+        }
+        Err(error) => panic!("the file does not open: {error:?}"),
+    }
+}
+
+/// Runs a case of [`limits_conformance`] or its like on a file alone in its
+/// directory.
+fn under_other_limits(
+    case: fn(
+        &dyn Fn(StoreIncarnation, Limits) -> SqliteStore,
+        account_conformance::Reopen<'_, SqliteStore>,
+    ),
+) {
+    let dir = fresh_path().with_extension("limits");
+    std::fs::create_dir_all(&dir).expect("a directory");
+    let path = dir.join("store.db");
+    case(
         &|incarnation, limits| {
             SqliteStore::create(&path, incarnation, limits).expect("a new store")
         },
         &|store, limits| {
             drop(store);
-            match SqliteStore::open_under(&path, limits, None) {
-                Ok((store, state)) => {
-                    assert_eq!(store.snapshot().expect("the state"), state);
-                    Ok(store)
-                }
-                Err(OpenError::OverLimit(over)) => Err(over),
-                Err(error) => panic!("the file does not open: {error:?}"),
-            }
+            open_under(&path, limits)
         },
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_file_opens_under_another_budget_that_holds_it() {
+    under_other_limits(account_conformance::another_budget);
+}
+
+#[test]
+fn a_file_over_a_limit_is_refused_by_its_name() {
+    under_other_limits(limits_conformance::a_limit_below_what_is_held_is_refused_by_name);
+}
+
+#[test]
+fn a_file_over_a_calculated_budget_opens() {
+    under_other_limits(limits_conformance::a_calculated_budget_refuses_no_start);
+}
+
+#[test]
+fn a_bound_of_one_message_applies_to_the_next_ones() {
+    under_other_limits(limits_conformance::a_bound_of_one_message_applies_to_the_next_ones);
+}
+
+#[test]
+fn a_refused_subscription_stays_refused_in_the_next_run() {
+    under_other_limits(limits_conformance::a_refused_subscription_stays_refused);
+}
+
+#[test]
+fn a_refused_message_stays_refused_in_the_next_run() {
+    under_other_limits(limits_conformance::a_refused_message_stays_refused);
+}
+
+#[test]
+fn a_refused_session_stays_refused_in_the_next_run() {
+    under_other_limits(limits_conformance::a_refused_session_stays_refused);
+}
+
+/// What a crash leaves: commits in the write-ahead log that the file does
+/// not have. A refused start reads them and leaves both as they were.
+#[test]
+fn a_file_refused_with_its_write_ahead_log_keeps_it() {
+    let dir = fresh_path().with_extension("wal");
+    let (live, left) = (dir.join("live"), dir.join("left"));
+    for dir in [&live, &left] {
+        std::fs::create_dir_all(dir).expect("a directory");
+    }
+    let world = bounds_conformance::a_store_of_every_account(&|incarnation, limits| {
+        SqliteStore::create(&live.join("store.db"), incarnation, limits).expect("a new store")
+    });
+    for file in ["store.db", "store.db-wal"] {
+        std::fs::copy(live.join(file), left.join(file)).expect("a copy");
+    }
+    let expected = world.store.snapshot().expect("the state");
+    let path = left.join("store.db");
+    let log = std::fs::metadata(left.join("store.db-wal")).expect("the log");
+    assert!(log.len() > 0);
+    let sessions = expected.sessions.len();
+    let low = Limits {
+        max_sessions: sessions - 1,
+        ..expected.limits
+    };
+    let refused = open_under(&path, low).expect_err("it holds more");
+    assert_eq!(
+        (refused.limit, refused.held),
+        ("max_sessions", sessions as u64)
+    );
+    let store = open_under(&path, expected.limits).expect("under the limits it had");
+    assert_eq!(store.snapshot(), Ok(expected));
+    drop((store, world));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -96,57 +187,18 @@ fn a_file_recovers_what_it_admitted() {
     );
 }
 
-/// A file that holds more than one of its limits is refused, whole or by
-/// pages; at the limit it is read. The rows two kinds share a limit by and
-/// the bytes of the payloads count as they were charged.
-#[test]
-fn a_file_past_a_limit_is_not_read() {
+/// A file with this state.
+fn file_of(state: &DurableState) -> SqliteStore {
     let path = fresh_path();
-    let world = bounds_conformance::a_store_of_every_account(&|incarnation, limits| {
-        SqliteStore::create(&path, incarnation, limits).expect("a new store")
-    });
-    let state = world.store.snapshot().expect("within its limits");
-    let held = state.accounts;
-    drop(world);
-    for (column, held) in [
-        ("limit_payload_bytes", held.stored_bytes()),
-        ("limit_references", held.references.get()),
-        ("limit_exchange_slots", held.exchange_slots.get()),
-        ("limit_receipt_slots", held.receipt_slots.get()),
-        ("max_sessions", state.sessions.len() as u64),
-    ] {
-        let set = |limit: u64| {
-            rusqlite::Connection::open(&path)
-                .and_then(|raw| {
-                    raw.execute(
-                        &format!("UPDATE meta SET {column}=?1"),
-                        [limit.to_be_bytes().as_slice()],
-                    )
-                })
-                .expect("the limit is written");
-        };
-        let raw = rusqlite::Connection::open(&path).expect("the file");
-        let before: Vec<u8> = raw
-            .query_row(&format!("SELECT {column} FROM meta"), [], |row| row.get(0))
-            .expect("the limit");
-        drop(raw);
-        set(held);
-        let store = SqliteStore::open(&path).expect("the file opens");
-        assert!(store.snapshot().is_ok(), "{column}");
-        assert!(store.recover(None, 64).is_ok(), "{column}");
-        drop(store);
-        set(held - 1);
-        let store = SqliteStore::open(&path).expect("the file opens");
-        let past = ReadError::LimitExceeded;
-        assert_eq!(store.snapshot(), Err(past), "{column}");
-        assert_eq!(
-            store.recover(None, 64),
-            Err(RecoveryRefused::Read(past)),
-            "{column}"
-        );
-        drop(store);
-        set(u64::from_be_bytes(before.try_into().expect("eight bytes")));
-    }
+    let lease = acquire_writer_lock(&path).expect("the lock");
+    save_state_atomic(&path, state, None, &lease).expect("the image is written");
+    drop(lease);
+    SqliteStore::open(&path).expect("the file opens")
+}
+
+#[test]
+fn a_file_over_a_limit_only_goes_down() {
+    bounds_conformance::a_store_over_a_limit_only_goes_down(&file_of);
 }
 
 /// Opening an epoch takes memory for the sessions a file holds, not for the

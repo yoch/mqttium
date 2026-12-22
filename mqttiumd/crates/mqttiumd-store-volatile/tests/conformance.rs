@@ -13,8 +13,8 @@ use mqttiumd_contract::packet::Qos;
 use mqttiumd_lab::store::conformance::{self, World, fixture_limits, operation_id, publication_id};
 use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_lab::store::retained_conformance;
-use mqttiumd_lab::store::{account_conformance, bounds_conformance};
-use mqttiumd_store_api::{AdminCommand, Durability, DurableStore, ReadError, RecoveryRefused};
+use mqttiumd_lab::store::{account_conformance, bounds_conformance, limits_conformance};
+use mqttiumd_store_api::{AdminCommand, Durability, DurableStore, Limits, RunLimits};
 use mqttiumd_store_sqlite::{OpenError, SqliteStore, StoragePolicy};
 use mqttiumd_store_volatile::{GroupRefused, MAX_GROUP, VolatileHandle, VolatileStore};
 
@@ -59,26 +59,70 @@ fn the_account_is_the_sum_of_the_messages() {
     );
 }
 
-#[test]
-fn an_image_opens_under_another_budget_that_holds_it() {
-    let dir = temp_dir("budget");
+/// Runs a case of a store opened under other limits on an image.
+fn under_other_limits(
+    case: fn(
+        &dyn Fn(StoreIncarnation, Limits) -> VolatileHandle,
+        account_conformance::Reopen<'_, VolatileHandle>,
+    ),
+) {
+    let dir = temp_dir("limits");
     let path = dir.join("store.sqlite");
-    let open = |incarnation, limits, existing| {
+    let open = |incarnation, limits: RunLimits, existing| {
         VolatileHandle::open_or_create(&path, incarnation, limits, None, existing)
     };
-    account_conformance::another_budget(
-        &|incarnation, limits| open(incarnation, limits, false).expect("a new store"),
+    case(
+        &|incarnation, limits| open(incarnation, limits.into(), false).expect("a new store"),
         &|store, limits| {
             if let Some(store) = store {
                 store.save_snapshot().expect("the image is saved");
             }
+            let before = limits_conformance::every_file(&dir);
             match open(StoreIncarnation::new(999), limits, true) {
-                Err(OpenError::OverLimit(over)) => Err(over),
+                Err(OpenError::OverLimit(over)) => {
+                    assert_eq!(limits_conformance::every_file(&dir), before, "{over:?}");
+                    Err(over)
+                }
                 opened => Ok(opened.expect("the image opens")),
             }
         },
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_image_opens_under_another_budget_that_holds_it() {
+    under_other_limits(account_conformance::another_budget);
+}
+
+#[test]
+fn an_image_over_a_limit_is_refused_by_its_name() {
+    under_other_limits(limits_conformance::a_limit_below_what_is_held_is_refused_by_name);
+}
+
+#[test]
+fn an_image_over_a_calculated_budget_opens() {
+    under_other_limits(limits_conformance::a_calculated_budget_refuses_no_start);
+}
+
+#[test]
+fn a_bound_of_one_message_applies_to_the_next_ones() {
+    under_other_limits(limits_conformance::a_bound_of_one_message_applies_to_the_next_ones);
+}
+
+#[test]
+fn a_refused_subscription_stays_refused_in_the_next_run() {
+    under_other_limits(limits_conformance::a_refused_subscription_stays_refused);
+}
+
+#[test]
+fn a_refused_message_stays_refused_in_the_next_run() {
+    under_other_limits(limits_conformance::a_refused_message_stays_refused);
+}
+
+#[test]
+fn a_refused_session_stays_refused_in_the_next_run() {
+    under_other_limits(limits_conformance::a_refused_session_stays_refused);
 }
 
 /// The image a volatile store saves is what it opens on.
@@ -120,27 +164,10 @@ fn the_last_opening_receipt_is_read_back() {
 }
 
 #[test]
-fn a_state_past_a_bound_is_not_read() {
-    for (case, state) in bounds_conformance::states_past_a_bound() {
-        let limit = ReadError::LimitExceeded;
-        for (name, snapshot, page) in [
-            {
-                let store = MemoryStore::reopen(state.clone());
-                ("reference", store.snapshot(), store.recover(None, 64))
-            },
-            {
-                let store = VolatileStore::reopen(state.clone());
-                ("volatile", store.snapshot(), store.recover(None, 64))
-            },
-        ] {
-            assert_eq!(snapshot.err(), Some(limit), "{name}: {case}");
-            assert_eq!(
-                page.err(),
-                Some(RecoveryRefused::Read(limit)),
-                "{name}: {case}"
-            );
-        }
-    }
+fn a_store_over_a_limit_only_goes_down() {
+    bounds_conformance::a_store_over_a_limit_only_goes_down(&|state| {
+        VolatileStore::reopen(state.clone())
+    });
 }
 
 #[test]

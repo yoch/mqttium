@@ -22,6 +22,7 @@ use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots, References};
 use mqttiumd_contract::ids::StoreIncarnation;
 use mqttiumd_lab::store::child_spawns::{settle, spawning};
 use mqttiumd_lab::store::conformance::{World, fixture_limits};
+use mqttiumd_lab::store::limits_conformance::every_file;
 use mqttiumd_store_api::{AdminCommand, DurableState, DurableStore, Limits};
 use mqttiumd_store_sqlite::{OpenError, StoragePolicy};
 use mqttiumd_store_volatile::LogStore;
@@ -3837,4 +3838,29 @@ fn a_delayed_creator_recovers_a_rotation_left_meanwhile() {
     let acknowledged = created.lock().unwrap().clone().expect("created meanwhile");
     assert_eq!(store.snapshot().unwrap(), acknowledged);
     drop(store);
+}
+
+/// A run whose limits do not hold what a crash left is refused before
+/// anything is cut, completed or removed: every file stays as it was, and
+/// the store opens under the limits it had.
+#[test]
+fn a_store_over_the_limits_of_the_run_is_refused_and_untouched() {
+    for point in EARLY.into_iter().chain(LATE) {
+        let crashed = crash_at(point, |_| Vec::new());
+        let sessions = crashed.expected.sessions.len();
+        let low = Limits {
+            max_sessions: sessions - 1,
+            ..limits()
+        };
+        let before = every_file(&crashed.dir);
+        let error = open_log(&crashed.path, StoreIncarnation::new(9), low, None, true)
+            .expect_err("the store holds more");
+        assert!(
+            matches!(error, OpenError::OverLimit(over)
+                if over.limit == "max_sessions" && over.held == sessions as u64),
+            "{point:?}: {error:?}"
+        );
+        assert_eq!(every_file(&crashed.dir), before, "{point:?}");
+        crashed.recovers(&format!("{point:?}"));
+    }
 }
