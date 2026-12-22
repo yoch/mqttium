@@ -155,6 +155,11 @@ fn connect(address: SocketAddr, client_id: &str) -> TcpStream {
 
 /// A connected client and the body of the CONNACK it received.
 fn open(address: SocketAddr, client_id: &str) -> (TcpStream, Vec<u8>) {
+    open_with(address, client_id, 60)
+}
+
+/// `open`, with a Keep Alive of `keep_alive` seconds (0: none).
+fn open_with(address: SocketAddr, client_id: &str, keep_alive: u8) -> (TcpStream, Vec<u8>) {
     let mut stream = TcpStream::connect(address).unwrap();
     stream.set_nodelay(true).unwrap();
     stream
@@ -162,14 +167,36 @@ fn open(address: SocketAddr, client_id: &str) -> (TcpStream, Vec<u8>) {
         .unwrap();
     let mut body = Vec::new();
     text("MQTT", &mut body);
-    // Level 5, Clean Start, Keep Alive 60 s, no properties.
-    body.extend_from_slice(&[5, 0x02, 0, 60, 0]);
+    // Level 5, Clean Start, the Keep Alive, no properties.
+    body.extend_from_slice(&[5, 0x02, 0, keep_alive, 0]);
     text(client_id, &mut body);
     stream.write_all(&packet(0x10, &body)).unwrap();
     let (first, body) = read_packet(&mut stream);
     assert_eq!(first, 0x20, "CONNACK expected");
     assert_eq!(body[1], 0, "CONNACK reason");
     (stream, body)
+}
+
+/// `read_exact`, ended by `deadline` whatever arrives before it.
+fn read_exact_by(
+    stream: &mut TcpStream,
+    mut buffer: &mut [u8],
+    deadline: Instant,
+) -> std::io::Result<()> {
+    while !buffer.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        stream.set_read_timeout(Some(left))?;
+        match stream.read(buffer) {
+            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(count) => buffer = &mut buffer[count..],
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 /// Everything the broker sends until it ends the stream.
@@ -913,13 +940,9 @@ fn clients_that_fill_their_announced_window_together_all_complete() {
     let start = std::sync::Arc::new(std::sync::Barrier::new(CLIENTS));
     let clients: Vec<_> = (0..CLIENTS)
         .map(|index| {
-            let mut stream = connect(broker.address, &format!("duplex-{index}"));
-            // A client may wait for the commits of all the others: on a slow
-            // medium the patience of a single exchange is not enough. A
-            // client the broker closes fails at once.
-            stream
-                .set_read_timeout(Some(Duration::from_secs(120)))
-                .unwrap();
+            // No Keep Alive: a client that waits for the others sends nothing
+            // meanwhile, and is not to be closed for it.
+            let mut stream = open_with(broker.address, &format!("duplex-{index}"), 0).0;
             let start = start.clone();
             std::thread::spawn(move || -> Result<u16, String> {
                 let mut burst = Vec::new();
@@ -932,18 +955,21 @@ fn clients_that_fill_their_announced_window_together_all_complete() {
                     burst.extend_from_slice(&packet(0x34, &body));
                 }
                 start.wait();
+                // One deadline for the whole workload: a client may wait for
+                // the commits of all the others, on a slow medium longer than
+                // for an exchange of its own. One the broker closes fails at
+                // once.
+                let deadline = Instant::now() + Duration::from_secs(120);
                 stream
                     .write_all(&burst)
                     .map_err(|error| error.to_string())?;
                 let mut completed = 0;
                 while completed < WINDOW {
                     let mut first = [0u8; 2];
-                    stream
-                        .read_exact(&mut first)
+                    read_exact_by(&mut stream, &mut first, deadline)
                         .map_err(|error| format!("after {completed} PUBCOMP: {error}"))?;
                     let mut body = vec![0; usize::from(first[1])];
-                    stream
-                        .read_exact(&mut body)
+                    read_exact_by(&mut stream, &mut body, deadline)
                         .map_err(|error| error.to_string())?;
                     match first[0] {
                         // PUBREC: a failure Reason Code would be a refusal.
