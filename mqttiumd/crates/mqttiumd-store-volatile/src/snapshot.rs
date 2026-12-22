@@ -5,7 +5,7 @@ use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 
 use mqttiumd_contract::command::{Command, EpochLedger, OpenEpoch};
-use mqttiumd_contract::ids::{OperationId, PublicationId, SessionId, StoreIncarnation};
+use mqttiumd_contract::ids::{OperationId, SessionId, StoreIncarnation};
 use mqttiumd_contract::message_expiry::MessageTime;
 use mqttiumd_contract::outcome::{OpeningOutcome, StoreOutcome};
 use mqttiumd_contract::pubsub::WorkCursor;
@@ -14,9 +14,10 @@ use mqttiumd_contract::receipts::{
     ReceiptCollectionReply, ReceiptOrigin,
 };
 use mqttiumd_store_api::{
-    AdminCommand, AdminDone, AdminRefused, Applied, DurableState, DurableStore, Limits,
-    MessageExpirySweep, ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused,
-    Resolved, RunLimits, SessionClockAnchor, SessionClockReading, WillPage, WorkPage,
+    AdminCommand, AdminDone, AdminRefused, Applied, DurableState, DurableStore, ExpiryCursor,
+    Limits, MessageExpirySweep, ReadBudget, ReadError, RecoveryCursor, RecoveryPage,
+    RecoveryRefused, Resolved, RunLimits, SessionClockAnchor, SessionClockReading, WillPage,
+    WorkPage,
 };
 use mqttiumd_store_sqlite::{
     OpenError, StoragePolicy, StoredState, WriterLease, acquire_writer_lock, save_state_atomic,
@@ -165,7 +166,7 @@ impl DurableStore for VolatileHandle {
     fn expire_messages(
         &mut self,
         now: MessageTime,
-        after: Option<PublicationId>,
+        after: Option<ExpiryCursor>,
         limit: u32,
     ) -> Result<MessageExpirySweep, ReadError> {
         self.store.expire_messages(now, after, limit)

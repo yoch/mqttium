@@ -58,12 +58,12 @@ use mqttiumd_contract::session::{
 use mqttiumd_contract::will::{MAX_WILL_INTENTS, WillIntent, WillPublication, WillState};
 use mqttiumd_store_api::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, Durability, DurableState,
-    DurableStore, ExpiredDelivery, Held, InboundRecord, InventoryRows, Limits, MAX_CLIENT_ID_BYTES,
-    MESSAGE_EXPIRY_SWEEP_DELIVERIES, MESSAGE_EXPIRY_SWEEP_PUBLICATIONS, MessageExpirySweep,
-    ObligationPhase, ObligationRecord, OpenReceipts, OutboundRecord, ReadBudget, ReadError,
-    RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved, RetainedRecord, RouteTarget,
-    RunLimits, SessionClockAnchor, SessionClockReading, SessionState, Settled, UnknownCause,
-    WillPage, WorkPage, exceeds, message_bytes, publication_bytes, will_content,
+    DurableStore, ExpiredDelivery, ExpiryCursor, Held, InboundRecord, InventoryRows, Limits,
+    MAX_CLIENT_ID_BYTES, MESSAGE_EXPIRY_SWEEP_DELIVERIES, MESSAGE_EXPIRY_SWEEP_PUBLICATIONS,
+    MessageExpirySweep, ObligationPhase, ObligationRecord, OpenReceipts, OutboundRecord,
+    ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved, RetainedRecord,
+    RouteTarget, RunLimits, SessionClockAnchor, SessionClockReading, SessionState, Settled,
+    UnknownCause, WillPage, WorkPage, exceeds, message_bytes, publication_bytes, will_content,
 };
 
 pub use log::{LOG_MAX_GROUP, LogStore};
@@ -4036,12 +4036,13 @@ impl DurableStore for VolatileStore {
     fn expire_messages(
         &mut self,
         now: MessageTime,
-        after: Option<PublicationId>,
+        after: Option<ExpiryCursor>,
         limit: u32,
     ) -> Result<MessageExpirySweep, ReadError> {
         if limit == 0 || limit > MESSAGE_EXPIRY_SWEEP_PUBLICATIONS {
             return Err(ReadError::LimitExceeded);
         }
+        let after = after.map(ExpiryCursor::publication).transpose()?;
         // The sweep reads and ends general rows; inline rows (never expiring)
         // keep their sweep positions there.
         self.spill_inline_live();
@@ -4067,10 +4068,10 @@ impl DurableStore for VolatileStore {
         for (id, _) in &candidates {
             read::check_message_candidate(self, *id)?;
         }
-        result.next = result
-            .more
-            .then(|| candidates.last().map(|(id, _)| *id))
-            .flatten();
+        result.next = candidates
+            .last()
+            .filter(|_| result.more)
+            .map(|(id, _)| ExpiryCursor::AfterPublication(*id));
 
         // Preflight all mutations before touching `self`.
         let mut retained_topics_to_release: Vec<Vec<u8>> = Vec::new();

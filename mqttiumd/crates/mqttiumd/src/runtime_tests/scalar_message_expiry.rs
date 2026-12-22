@@ -134,12 +134,12 @@ fn a_refused_continuation_or_retry_waits_for_one_place_of_the_lane() {
         let observed = runtime
             .message_expiry_observation
             .expect("a sweep was decided");
-        let after = PublicationId::new(
+        let after = ExpiryCursor::AfterPublication(mqttiumd_contract::ids::PublicationId::new(
             runtime.incarnation,
             runtime.epoch,
             LogicalOwnerId::new(0),
             mqttiumd_contract::ids::PublicationSeq::new(1),
-        );
+        ));
         for retry in [false, true] {
             let lane = HeldControlLane::full(runtime);
             if retry {

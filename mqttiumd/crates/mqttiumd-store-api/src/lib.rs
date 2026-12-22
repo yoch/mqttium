@@ -157,6 +157,30 @@ impl Default for PolicyPurgePage {
     }
 }
 
+/// How far a sweep of the expired messages has come. It visits the
+/// publications in the order of their identity, and the deliveries of each in
+/// the order of their index.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExpiryCursor {
+    /// After this publication and all its deliveries.
+    AfterPublication(PublicationId),
+    /// After this delivery of a publication that has more of them than the
+    /// page could remove. Its retained value goes with its last delivery.
+    WithinPublication(DeliveryId),
+}
+
+impl ExpiryCursor {
+    /// The publication this is after, for a store that ends within one page
+    /// each publication it visits. A cursor within a publication is not one of
+    /// its own.
+    pub const fn publication(self) -> Result<PublicationId, ReadError> {
+        match self {
+            Self::AfterPublication(publication) => Ok(publication),
+            Self::WithinPublication(_) => Err(ReadError::InvalidData),
+        }
+    }
+}
+
 /// Absolute receiptless maintenance knowledge. A lost response can be retried
 /// with the same observation and key cursor without granting credits twice.
 #[derive(PartialEq, Eq, Debug)]
@@ -165,7 +189,7 @@ pub struct MessageExpirySweep {
     pub retained_removed: u32,
     pub quarantined: u32,
     pub more: bool,
-    pub next: Option<PublicationId>,
+    pub next: Option<ExpiryCursor>,
 }
 
 impl Default for MessageExpirySweep {
@@ -1452,7 +1476,7 @@ pub trait DurableStore {
     fn expire_messages(
         &mut self,
         _now: MessageTime,
-        _after: Option<PublicationId>,
+        _after: Option<ExpiryCursor>,
         _limit: u32,
     ) -> Result<MessageExpirySweep, ReadError> {
         Err(ReadError::Unavailable)

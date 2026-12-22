@@ -100,7 +100,7 @@ use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::pubsub::{NO_ORDER_REV, WorkCursor};
 use mqttiumd_store_api::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, Durability, DurableState,
-    DurableStore, Held, InboundRecord, InventoryRows, Limits, MAX_CLIENT_ID_BYTES,
+    DurableStore, ExpiryCursor, Held, InboundRecord, InventoryRows, Limits, MAX_CLIENT_ID_BYTES,
     MessageExpirySweep, ObligationPhase, ObligationRecord, OpenReceipts, OperationRecord,
     OutboundRecord, OverLimit, PayloadRecord, PayloadSize, PublicationRecord, ReadBudget,
     ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved, RetainedRecord,
@@ -3249,7 +3249,7 @@ enum ExpirySummary {
     Exact(u64),
     /// Not known. `through` is the last publication visited by a pass that
     /// started from the first one, page after page; `None` before it.
-    Owed { through: Option<PublicationId> },
+    Owed { through: Option<ExpiryCursor> },
 }
 
 impl ExpirySummary {
@@ -3274,7 +3274,7 @@ impl ExpirySummary {
     }
 
     /// Whether a page that starts `after` continues the owed pass.
-    fn continues(self, after: Option<PublicationId>) -> bool {
+    fn continues(self, after: Option<ExpiryCursor>) -> bool {
         match self {
             Self::Exact(_) => false,
             Self::Owed { through } => after.is_none() || after == through,
@@ -3285,8 +3285,8 @@ impl ExpirySummary {
     /// of a page that ends a contiguous pass counted, if it could.
     fn swept(
         &mut self,
-        after: Option<PublicationId>,
-        next: Option<PublicationId>,
+        after: Option<ExpiryCursor>,
+        next: Option<ExpiryCursor>,
         recount: Option<u64>,
     ) {
         if !self.continues(after) {
@@ -4977,7 +4977,7 @@ impl DurableStore for SqliteStore {
     fn expire_messages(
         &mut self,
         now: MessageTime,
-        after: Option<PublicationId>,
+        after: Option<ExpiryCursor>,
         limit: u32,
     ) -> Result<MessageExpirySweep, ReadError> {
         let ends_pass = self.expiry.continues(after);

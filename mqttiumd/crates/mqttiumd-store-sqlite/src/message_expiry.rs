@@ -362,12 +362,13 @@ pub(super) fn sweep(
     conn: &Connection,
     meta: &mut Meta,
     now: MessageTime,
-    after: Option<PublicationId>,
+    after: Option<ExpiryCursor>,
     limit: u32,
 ) -> Result<MessageExpirySweep, Fault> {
     if limit == 0 || limit > MESSAGE_EXPIRY_SWEEP_PUBLICATIONS {
         return Err(ReadError::LimitExceeded.into());
     }
+    let after = after.map(ExpiryCursor::publication).transpose()?;
     check_observation(conn, now)?;
     let mut candidates =
         BoundedVec::with_capacity(limit as usize).map_err(|_| ReadError::AllocationFailed)?;
@@ -403,7 +404,7 @@ pub(super) fn sweep(
         removed: BoundedVec::with_capacity(MESSAGE_EXPIRY_SWEEP_DELIVERIES)
             .map_err(|_| ReadError::AllocationFailed)?,
         more,
-        next: if more { last } else { None },
+        next: last.filter(|_| more).map(ExpiryCursor::AfterPublication),
         ..MessageExpirySweep::default()
     };
     for (id, expiry, topic) in candidates.as_slice() {

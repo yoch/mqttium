@@ -54,8 +54,9 @@ use mqttiumd_lab::store::conformance::{
 use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_lab::store::retained_conformance::expiry::at;
 use mqttiumd_store_api::{
-    Applied, Durability, DurableState, DurableStore, Limits, MessageExpirySweep, ReadBudget,
-    ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused, SessionClockReading, WorkPage,
+    Applied, Durability, DurableState, DurableStore, ExpiryCursor, Limits, MessageExpirySweep,
+    ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused, SessionClockReading,
+    WorkPage,
 };
 use mqttiumd_store_sqlite::SqliteStore;
 use mqttiumd_store_volatile::{AdmissionPaths, LogStore, VolatileHandle, VolatileStore};
@@ -390,7 +391,7 @@ impl Trio {
     fn expire(
         &mut self,
         now: MessageTime,
-        after: Option<PublicationId>,
+        after: Option<ExpiryCursor>,
         limit: u32,
     ) -> Result<MessageExpirySweep, ReadError> {
         let vol = self.vol.store.expire_messages(now, after, limit);

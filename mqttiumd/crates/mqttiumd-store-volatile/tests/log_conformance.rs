@@ -122,7 +122,7 @@ impl DurableStore for TempLogStore {
     fn expire_messages(
         &mut self,
         now: mqttiumd_contract::message_expiry::MessageTime,
-        after: Option<mqttiumd_contract::ids::PublicationId>,
+        after: Option<mqttiumd_store_api::ExpiryCursor>,
         limit: u32,
     ) -> Result<mqttiumd_store_api::MessageExpirySweep, mqttiumd_store_api::ReadError> {
         self.store_mut().expire_messages(now, after, limit)

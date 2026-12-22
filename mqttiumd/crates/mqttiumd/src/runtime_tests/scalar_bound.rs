@@ -21,12 +21,12 @@ fn a_stored_scalar_bound_that_an_input_moved_is_caught_by_the_oracle() {
         );
         // A continuation of a sweep is owed at once, and the stored bound
         // is not discarded: the oracle refuses the wait.
-        let after = PublicationId::new(
+        let after = ExpiryCursor::AfterPublication(mqttiumd_contract::ids::PublicationId::new(
             runtime.incarnation,
             runtime.epoch,
             LogicalOwnerId::new(0),
             mqttiumd_contract::ids::PublicationSeq::new(1),
-        );
+        ));
         runtime.message_expiry_after = Some(after);
         let message = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             runtime.after_pass(true, true, now);

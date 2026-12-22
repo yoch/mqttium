@@ -5,7 +5,8 @@ use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots, References};
 use mqttiumd_contract::command::{Recipe, StartupNonce};
 use mqttiumd_contract::effects::{Effect, OwnedEffect};
 use mqttiumd_contract::ids::{
-    ConnectionGeneration, EffectId, OperationId, Revision, SessionId, StoreIncarnation,
+    ConnectionGeneration, EffectId, OperationId, PublicationId, Revision, SessionId,
+    StoreIncarnation,
 };
 use mqttiumd_contract::message_expiry::MessageTime;
 use mqttiumd_contract::outcome::{
@@ -18,7 +19,7 @@ use mqttiumd_contract::receipts::{
 use mqttiumd_contract::session::{SessionAction, SessionDetachment, SessionExpiry};
 use mqttiumd_store_api::progress::Progress;
 use mqttiumd_store_api::{
-    AdminCommand, AdminDone, DurableState, DurableStore, Held, Limits, OverLimit,
+    AdminCommand, AdminDone, DurableState, DurableStore, ExpiryCursor, Held, Limits, OverLimit,
     POLICY_PURGE_PAGE_ROWS, PolicyPurgePage, PurgeScope, ReadBudget, ReadError, ReadPhase,
     RecoveryCursor, RecoveryPage, RecoveryRefused, RunLimits, SessionClockAnchor,
     SessionClockReading, SessionState, StoredPayload, WillPage, WorkPage,
@@ -389,7 +390,7 @@ impl DurableStore for StoreBackend {
     fn expire_messages(
         &mut self,
         now: MessageTime,
-        after: Option<mqttiumd_contract::ids::PublicationId>,
+        after: Option<ExpiryCursor>,
         limit: u32,
     ) -> Result<mqttiumd_store_api::MessageExpirySweep, ReadError> {
         match self {
@@ -683,14 +684,26 @@ pub const STORED_BYTES: u64 = 256 * 1024 * 1024;
 fn hex_domain(domain: [u8; 32]) -> String {
     domain.iter().map(|byte| format!("{byte:02x}")).collect()
 }
-pub fn message_expiry_details(
-    now: MessageTime,
-    after: Option<mqttiumd_contract::ids::PublicationId>,
-) -> serde_json::Value {
+pub fn message_expiry_details(now: MessageTime, after: Option<ExpiryCursor>) -> serde_json::Value {
+    let publication = |id: PublicationId| {
+        format!(
+            "{}/{}/{}/{}",
+            id.incarnation().get(),
+            id.epoch().get(),
+            id.owner().get(),
+            id.sequence().get()
+        )
+    };
     json!({
         "domain": hex_domain(now.domain),
         "tick": now.tick.to_string(),
-        "after": after.map(|id|format!("{}/{}/{}/{}",id.incarnation().get(),id.epoch().get(),id.owner().get(),id.sequence().get())).unwrap_or_default(),
+        "after": match after {
+            None => String::new(),
+            Some(ExpiryCursor::AfterPublication(id)) => publication(id),
+            Some(ExpiryCursor::WithinPublication(id)) => {
+                format!("{}/{}", publication(id.publication), id.index)
+            }
+        },
     })
 }
 /// The most deliveries and retained values of a store, the most receipts, and
@@ -937,7 +950,7 @@ pub enum ControlRequest {
     },
     MessageExpiry {
         now: MessageTime,
-        after: Option<mqttiumd_contract::ids::PublicationId>,
+        after: Option<ExpiryCursor>,
         limit: u32,
     },
     ClockCheckpoint {
@@ -966,7 +979,7 @@ pub enum ControlResponse {
     },
     MessageExpiryUnknown {
         now: MessageTime,
-        after: Option<mqttiumd_contract::ids::PublicationId>,
+        after: Option<ExpiryCursor>,
     },
     /// The store refused the page for now (`ReadError::Unavailable`): a
     /// `log` store at the cap of its second segment while its checkpoint
@@ -974,7 +987,7 @@ pub enum ControlResponse {
     /// of the page is left; it is sent again later.
     MessageExpiryDeferred {
         now: MessageTime,
-        after: Option<mqttiumd_contract::ids::PublicationId>,
+        after: Option<ExpiryCursor>,
     },
     /// The same for a clock checkpoint.
     ClockCheckpointDeferred {
@@ -983,7 +996,7 @@ pub enum ControlResponse {
     },
     MessageExpiry {
         now: MessageTime,
-        after: Option<mqttiumd_contract::ids::PublicationId>,
+        after: Option<ExpiryCursor>,
         result: Result<Arc<mqttiumd_store_api::MessageExpirySweep>, Failure>,
     },
     ClockCheckpoint {

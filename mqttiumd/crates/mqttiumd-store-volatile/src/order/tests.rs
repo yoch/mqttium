@@ -17,9 +17,9 @@ use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::pubsub::NO_ORDER_REV;
 use mqttiumd_lab::store::conformance::{World, altered, operation_id};
 use mqttiumd_store_api::{
-    DurableState, DurableStore, Limits, MESSAGE_EXPIRY_SWEEP_PUBLICATIONS, ObligationPhase,
-    ObligationRecord, OutboundRecord, POLICY_PURGE_PAGE_ROWS, PayloadRecord, PublicationRecord,
-    PurgeScope, RetainedRecord, SessionClockAnchor, SessionClockReading,
+    DurableState, DurableStore, ExpiryCursor, Limits, MESSAGE_EXPIRY_SWEEP_PUBLICATIONS,
+    ObligationPhase, ObligationRecord, OutboundRecord, POLICY_PURGE_PAGE_ROWS, PayloadRecord,
+    PublicationRecord, PurgeScope, RetainedRecord, SessionClockAnchor, SessionClockReading,
 };
 
 use super::*;
@@ -538,7 +538,11 @@ fn a_sweep_page_is_the_one_its_definition_selects() {
             world.store.spill_inline_live();
             let limit = 1 + random.below(u64::from(MESSAGE_EXPIRY_SWEEP_PUBLICATIONS)) as u32;
             let expected = sweep_by_definition(&world.store, after, limit as usize);
-            let page = world.store.expire_messages(NOW, after, limit).unwrap();
+            let page = world
+                .store
+                .expire_messages(NOW, after.map(ExpiryCursor::AfterPublication), limit)
+                .unwrap();
+            let next = page.next.map(|next| next.publication().unwrap());
             let ended: Vec<_> = page
                 .removed
                 .as_slice()
@@ -550,11 +554,11 @@ fn a_sweep_page_is_the_one_its_definition_selects() {
             uncertain += page.quarantined;
             assert_eq!(page.more, expected.3.is_some());
             assert_eq!(
-                (ended, page.retained_removed, page.quarantined, page.next),
+                (ended, page.retained_removed, page.quarantined, next),
                 expected
             );
             check_order(&world.store);
-            after = page.next;
+            after = next;
             if !page.more {
                 break;
             }
@@ -618,7 +622,8 @@ fn a_sweep_page_of_a_large_state_walks_its_own_publications() {
     let mut store = large(200_000);
     for sequence in (0..50_000).step_by(997) {
         let after = mqttiumd_lab::store::conformance::publication_id(RunEpoch::new(1), sequence);
-        let (walked, page) = steps(|| store.expire_messages(NOW, Some(after), 4).unwrap());
+        let after = Some(ExpiryCursor::AfterPublication(after));
+        let (walked, page) = steps(|| store.expire_messages(NOW, after, 4).unwrap());
         assert_eq!((page.removed.len(), page.more), (16, true));
         assert!(
             (16..=64).contains(&walked),

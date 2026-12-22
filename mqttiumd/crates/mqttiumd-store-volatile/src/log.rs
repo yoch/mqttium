@@ -53,9 +53,9 @@ use mqttiumd_contract::receipts::{
 };
 use mqttiumd_contract::retained::MAX_REPLAYS;
 use mqttiumd_store_api::{
-    AdminCommand, AdminDone, AdminRefused, Applied, Durability, DurableState, DurableStore, Limits,
-    MessageExpirySweep, ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused,
-    Resolved, RunLimits, STORED_PAYLOAD_BYTES, STORED_TARGETS, STORED_TOPIC_BYTES,
+    AdminCommand, AdminDone, AdminRefused, Applied, Durability, DurableState, DurableStore,
+    ExpiryCursor, Limits, MessageExpirySweep, ReadBudget, ReadError, RecoveryCursor, RecoveryPage,
+    RecoveryRefused, Resolved, RunLimits, STORED_PAYLOAD_BYTES, STORED_TARGETS, STORED_TOPIC_BYTES,
     SessionClockAnchor, SessionClockReading, UnknownCause, WillPage, WorkPage,
 };
 use mqttiumd_store_sqlite::{
@@ -3214,7 +3214,7 @@ impl DurableStore for LogStore {
     fn expire_messages(
         &mut self,
         now: MessageTime,
-        after: Option<PublicationId>,
+        after: Option<ExpiryCursor>,
         limit: u32,
     ) -> Result<MessageExpirySweep, ReadError> {
         // Dry-run with Failing durability executes all validation and returns
@@ -3230,8 +3230,9 @@ impl DurableStore for LogStore {
         if self.durability == Durability::Failing {
             return Err(ReadError::Unavailable);
         }
+        let publication = after.map(ExpiryCursor::publication).transpose()?;
         self.prepare_frame(1, |buf| {
-            encode_expire_messages_record(buf, now, after, limit);
+            encode_expire_messages_record(buf, now, publication, limit);
         });
         let prev_len = self.flush_prepared_frame()?;
         let rev_before = self.store.revision;
@@ -4440,10 +4441,10 @@ fn replay_frame_body(body: &[u8], store: &mut VolatileStore) -> Result<(), OpenE
                 let has_after = cur.take_u8()?;
                 let after = match has_after {
                     0 => None,
-                    1 => Some(
+                    1 => Some(ExpiryCursor::AfterPublication(
                         PublicationId::from_be_slice(cur.take(32)?)
                             .map_err(|_| OpenError::Corrupt)?,
-                    ),
+                    )),
                     _ => return Err(OpenError::Corrupt),
                 };
                 let limit = cur.take_u32()?;

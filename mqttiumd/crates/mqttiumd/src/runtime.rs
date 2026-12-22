@@ -22,8 +22,8 @@ use mqttiumd_contract::flat_map::{ScopedSeqMap, SegmentedMap, SegmentedSet};
 use mqttiumd_contract::ids::DeadlineToken;
 use mqttiumd_contract::ids::{
     AccountId, ConnectionGeneration, ConnectionKey, DeliveryId, EffectId, LogicalDuration,
-    LogicalOwnerId, LogicalTime, OperationId, OperationSeq, OutboundPacketId, PublicationId,
-    Revision, RunEpoch, SessionId, StoreIncarnation,
+    LogicalOwnerId, LogicalTime, OperationId, OperationSeq, OutboundPacketId, Revision, RunEpoch,
+    SessionId, StoreIncarnation,
 };
 use mqttiumd_contract::message_expiry::{MessageExpiry, MessageTime};
 use mqttiumd_contract::outcome::{CommitFacts, StoreOutcome, StoreReply};
@@ -41,7 +41,9 @@ use mqttiumd_contract::session::{
 use mqttiumd_contract::step::{StepOutcome, TurnGrant};
 use mqttiumd_core::filter_hash::FilterKey;
 use mqttiumd_core::owner::{Owner, OwnerConfig, TURN_WORK};
-use mqttiumd_store_api::{ReadError, ReadPhase, SessionClockAnchor, SessionClockReading};
+use mqttiumd_store_api::{
+    ExpiryCursor, ReadError, ReadPhase, SessionClockAnchor, SessionClockReading,
+};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{SocketAddr, TcpListener};
@@ -1825,7 +1827,7 @@ struct Runtime<'a> {
     auth: crate::auth::gate::AuthState,
     /// The reload of the configuration asked for by SIGHUP.
     reload: reload::Reload,
-    message_expiry_request: Option<(MessageTime, Option<PublicationId>)>,
+    message_expiry_request: Option<(MessageTime, Option<ExpiryCursor>)>,
     message_expiry_retry: bool,
     message_expiry_retry_attempts: u8,
     /// The page the store deferred (`ControlResponse::MessageExpiryDeferred`)
@@ -1833,7 +1835,7 @@ struct Runtime<'a> {
     message_expiry_deferred:
         wait_bound::OwedInstant<{ wait_bound::DeadlineSource::MessageExpiry as u8 }>,
     message_expiry_observation: Option<MessageTime>,
-    message_expiry_after: Option<PublicationId>,
+    message_expiry_after: Option<ExpiryCursor>,
     message_expiry_scan: Instant,
     message_expiry_input: Option<Input>,
     /// The kept part of a wait's bound (`wait_bound::WaitBound`),
@@ -10565,7 +10567,7 @@ impl Runtime<'_> {
     fn ignore_message_expiry_result(
         &self,
         now: MessageTime,
-        after: Option<PublicationId>,
+        after: Option<ExpiryCursor>,
         code: &'static str,
     ) -> Result<(), Failure> {
         let mut details = crate::writer::message_expiry_details(now, after);

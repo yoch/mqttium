@@ -2151,7 +2151,8 @@ pub mod expiry {
         assert_eq!(result.removed.len(), 4);
         assert_eq!(result.retained_removed, 4);
         assert!(result.more);
-        assert_eq!(result.next, Some(publication_id(w.epoch, 4)));
+        let last = ExpiryCursor::AfterPublication(publication_id(w.epoch, 4));
+        assert_eq!(result.next, Some(last));
         assert_eq!(
             w.store.expire_messages(at(1), result.next, 4),
             Err(ReadError::InvalidData)

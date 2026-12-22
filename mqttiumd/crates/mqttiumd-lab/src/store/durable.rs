@@ -2121,12 +2121,13 @@ impl DurableStore for MemoryStore {
     fn expire_messages(
         &mut self,
         now: MessageTime,
-        after: Option<PublicationId>,
+        after: Option<ExpiryCursor>,
         limit: u32,
     ) -> Result<MessageExpirySweep, ReadError> {
         if limit == 0 || limit > MESSAGE_EXPIRY_SWEEP_PUBLICATIONS {
             return Err(ReadError::LimitExceeded);
         }
+        let after = after.map(ExpiryCursor::publication).transpose()?;
         check_message_observation(&self.committed, now)?;
         let mut result = MessageExpirySweep {
             removed: BoundedVec::with_capacity(MESSAGE_EXPIRY_SWEEP_DELIVERIES)
@@ -2156,10 +2157,10 @@ impl DurableStore for MemoryStore {
                 .next()
                 .is_some()
         });
-        result.next = result
-            .more
-            .then(|| candidates.last().map(|(id, _)| *id))
-            .flatten();
+        result.next = candidates
+            .last()
+            .filter(|_| result.more)
+            .map(|(id, _)| ExpiryCursor::AfterPublication(*id));
         let mut staged = self.committed.clone();
         for (id, expiry) in candidates {
             let Some(expiry) = expiry else {
