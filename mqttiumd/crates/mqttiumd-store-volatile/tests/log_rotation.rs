@@ -3392,7 +3392,6 @@ fn a_policy_purge_page_refused_at_the_cap_is_deferred_then_removes_its_copies_on
         .expect("reopens");
     assert_eq!(reopened.snapshot().unwrap(), purged, "the state reopened");
     drop(reopened);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A page of a policy purge or of an expiry sweep, or a clock checkpoint,
@@ -3477,7 +3476,6 @@ fn maintenance_whose_frame_found_no_room_is_deferred() {
         .expect("reopens");
     assert_eq!(reopened.snapshot().unwrap(), served, "the state reopened");
     drop(reopened);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Every reported run of failures ends with one recovery report, a run
