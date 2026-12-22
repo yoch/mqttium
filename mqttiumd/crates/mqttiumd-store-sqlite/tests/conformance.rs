@@ -211,6 +211,13 @@ fn a_file_over_a_limit_only_goes_down() {
     bounds_conformance::a_store_over_a_limit_only_goes_down(&file_of);
 }
 
+#[test]
+fn a_group_over_a_limit_only_goes_down() {
+    limits_conformance::a_group_over_a_limit_only_goes_down(&file_of, &|store, commands| {
+        store.apply_group(commands).expect("a group")
+    });
+}
+
 /// Opening an epoch takes memory for the sessions a file holds, not for the
 /// number it says it may hold.
 #[test]

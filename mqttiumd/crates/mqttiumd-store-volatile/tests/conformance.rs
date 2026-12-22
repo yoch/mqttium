@@ -185,6 +185,14 @@ fn a_store_over_a_limit_only_goes_down() {
 }
 
 #[test]
+fn a_group_over_a_limit_only_goes_down() {
+    limits_conformance::a_group_over_a_limit_only_goes_down(
+        &|state| VolatileStore::reopen(state.clone()),
+        &|store, commands| store.apply_group(commands).expect("a group"),
+    );
+}
+
+#[test]
 fn volatile_apply_group_matches_sqlite_and_memory_differentially() {
     let dir = temp_dir("diff-group");
     let path = dir.join("store.sqlite");

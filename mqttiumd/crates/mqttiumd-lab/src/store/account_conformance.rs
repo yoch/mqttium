@@ -188,7 +188,11 @@ fn frozen(recipe: Recipe) -> Command {
 }
 
 /// The end of a delivery `claimed` for its receiver.
-fn finish_of(operation: OperationId, delivery: DeliveryId, claimed: &OutboundRecord) -> Command {
+pub(super) fn finish_of(
+    operation: OperationId,
+    delivery: DeliveryId,
+    claimed: &OutboundRecord,
+) -> Command {
     frozen(Recipe::FinishDelivery(FinishDelivery {
         operation,
         delivery,

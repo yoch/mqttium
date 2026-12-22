@@ -2772,21 +2772,34 @@ fn a_log_store_recovers_what_it_admitted() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A log in `dir` whose checkpoint is `state`.
+fn log_of(dir: &Path, state: &mqttiumd_store_api::DurableState) -> LogStore {
+    let path = dir.join(format!("{}.sqlite", NEXT.fetch_add(1, Ordering::Relaxed)));
+    let lease = acquire_writer_lock(&path).expect("the lock");
+    save_state_atomic(&path, state, None, &lease).expect("the image is written");
+    drop(lease);
+    let run = RunLimits {
+        limits: state.limits,
+        calculated: true,
+    };
+    LogStore::open_or_create(&path, StoreIncarnation::new(999), run, None, true)
+        .expect("the log opens")
+}
+
 #[test]
 fn a_log_over_a_limit_only_goes_down() {
     let dir = temp_dir("over");
-    bounds_conformance::a_store_over_a_limit_only_goes_down(&|state| {
-        let path = dir.join(format!("{}.sqlite", NEXT.fetch_add(1, Ordering::Relaxed)));
-        let lease = acquire_writer_lock(&path).expect("the lock");
-        save_state_atomic(&path, state, None, &lease).expect("the image is written");
-        drop(lease);
-        let run = RunLimits {
-            limits: state.limits,
-            calculated: true,
-        };
-        LogStore::open_or_create(&path, StoreIncarnation::new(999), run, None, true)
-            .expect("the log opens")
-    });
+    bounds_conformance::a_store_over_a_limit_only_goes_down(&|state| log_of(&dir, state));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_group_over_a_limit_only_goes_down() {
+    let dir = temp_dir("group-over");
+    limits_conformance::a_group_over_a_limit_only_goes_down(
+        &|state| log_of(&dir, state),
+        &|store, commands| store.apply_group(commands).expect("a group"),
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

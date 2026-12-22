@@ -185,14 +185,17 @@ impl Sizing {
 /// The warning of a store that opened `over` a share of its budget.
 #[must_use]
 pub fn over_budget(over: &OverLimit) -> serde_json::Value {
-    let what = match over.limit {
-        "retained_bytes" => "retained messages",
-        "will_bytes" => "Wills",
-        _ => "messages",
+    let (what, until) = match over.limit {
+        "retained_bytes" => (
+            "retained messages",
+            "clients clear enough of them: they do not leave by themselves",
+        ),
+        "will_bytes" => ("Wills", "enough is released"),
+        _ => ("messages", "enough is released"),
     };
     json!({
         "warning": format!(
-            "the {what} take {} bytes, and this run allows {} (mqttiumd_stored_messages_limit): what adds to them is refused until enough is released",
+            "the {what} take {} bytes, and this run allows {} (mqttiumd_stored_messages_limit): what adds to them is refused until {until}",
             over.held, over.allowed
         ),
         "limit": over.limit,
@@ -370,7 +373,7 @@ mod tests {
         let details = over_budget(&over);
         assert_eq!(
             details["warning"],
-            "the retained messages take 2000000 bytes, and this run allows 1024000 (mqttiumd_stored_messages_limit): what adds to them is refused until enough is released"
+            "the retained messages take 2000000 bytes, and this run allows 1024000 (mqttiumd_stored_messages_limit): what adds to them is refused until clients clear enough of them: they do not leave by themselves"
         );
         assert_eq!(details["limit"], "retained_bytes");
         assert_eq!(details["held"], "2000000");

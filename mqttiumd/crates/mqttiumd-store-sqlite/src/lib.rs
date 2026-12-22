@@ -3231,7 +3231,7 @@ fn version_of(path: &Path, access: OpenFlags) -> rusqlite::Result<(Connection, i
 /// opening, after a commit whose call failed, on an impossible step) the
 /// summary owes one complete, contiguous pass of the sweep: the pass checks
 /// every stored publication, and the transaction of its last page counts
-/// them again, as many as the limits of the data set admit.
+/// them again, as many as the format admits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ExpirySummary {
     /// The stored publications with a Message Expiry Interval.
@@ -4496,7 +4496,8 @@ impl SqliteStore {
 
 /// Counts every table before any row of it is read into memory: one that
 /// holds more rows than the format allows is refused. The messages and the
-/// Wills are weighed too, by the lengths their rows give.
+/// Wills are weighed too, by the lengths their rows give: payloads that are
+/// not those the file counted are a damage.
 fn check_row_counts(conn: &Connection, meta: &Meta) -> Result<counts::Messages, Fault> {
     let bounds = InventoryRows::FORMAT;
     count_within(conn, "routes", bounds.routes)?;
@@ -4520,19 +4521,21 @@ fn check_row_counts(conn: &Connection, meta: &Meta) -> Result<counts::Messages, 
         .query_row([past(bounds.obligations)], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })?;
+    let payloads = u64::try_from(payloads).map_err(|_| Fault::Corrupt)?;
+    if payloads > bounds.obligations as u64 {
+        return Err(Fault::Read(ReadError::LimitExceeded));
+    }
+    if u64::try_from(bytes) != Ok(meta.accounts.payload_bytes.get()) {
+        return Err(Fault::Corrupt);
+    }
     let (wills, will_bytes) = counts::wills(conn)?;
-    let held = Accounts {
-        payloads: u64::try_from(payloads).map_err(|_| Fault::Corrupt)?,
-        payload_bytes: PayloadBytes::new(u64::try_from(bytes).map_err(|_| Fault::Corrupt)?),
+    Ok(counts::Messages::of(&Accounts {
+        payloads,
         publication_bytes,
         wills,
         will_bytes,
         ..meta.accounts
-    };
-    if held.payloads > bounds.obligations as u64 {
-        return Err(Fault::Read(ReadError::LimitExceeded));
-    }
-    Ok(counts::Messages::of(&held))
+    }))
 }
 
 /// What a read of the whole state takes of each payload.

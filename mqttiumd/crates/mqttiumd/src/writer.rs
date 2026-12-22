@@ -5994,7 +5994,11 @@ fn create_store(
 fn database_open_error(error: mqttiumd_store_sqlite::OpenError) -> Failure {
     use mqttiumd_store_sqlite::OpenError;
     match error {
-        OpenError::SecurityPolicyMismatch => Failure::plain("security_policy_mismatch"),
+        // The version of the other access mode is one this build reads too.
+        OpenError::SecurityPolicyMismatch
+        | OpenError::SchemaVersion(
+            mqttiumd_store_sqlite::SCHEMA_VERSION | mqttiumd_store_sqlite::SECURE_SCHEMA_VERSION,
+        ) => Failure::plain("security_policy_mismatch"),
         OpenError::OverLimit(over) => Failure::over_limit(&over),
         OpenError::SchemaVersion(version) => Failure::other_format(format!("schema {version}")),
         OpenError::UnsupportedLogFormat => Failure::other_format("log".to_owned()),
@@ -6525,6 +6529,33 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// A store with an owner for each client, and one without, are two formats
+    /// this build reads: started as the other, neither is an unknown one.
+    #[test]
+    fn a_store_of_the_other_access_mode_is_refused_as_such() {
+        let path = std::env::temp_dir().join(format!(
+            "mqttiumd-access-mode-{}-{}.sqlite",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let policy = mqttiumd_store_sqlite::StoragePolicy {
+            fingerprint: [1; 32],
+            owners: BTreeMap::from([(b"sensor".to_vec(), "alice".to_owned())]),
+        };
+        initialize_secured(&path, &policy).unwrap();
+        let refused = bootstrap(&path).err().expect("it has owners");
+        assert_eq!(refused.code, "security_policy_mismatch");
+        let refused = |version| {
+            database_open_error(mqttiumd_store_sqlite::OpenError::SchemaVersion(version)).code
+        };
+        assert_eq!(
+            refused(mqttiumd_store_sqlite::SCHEMA_VERSION),
+            "security_policy_mismatch"
+        );
+        assert_eq!(refused(14), "store_format_unsupported");
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

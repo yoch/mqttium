@@ -817,13 +817,16 @@ fn a_frame_that_left_nothing_is_not_replayed_under_other_limits() {
 /// under a calculated budget it is over.
 fn stopped_at_each_step(prepare: &dyn Fn(&Path) -> (DurableState, Command, Limits)) {
     for other in 0..3 {
-        // The opening has steps to stop at.
-        assert!(
-            (0..)
-                .take_while(|stop| stopped_at(prepare, other, *stop))
-                .count()
-                > if other == 0 { 1 } else { 3 }
-        );
+        // The next runs have the same limits, or those before.
+        for again in [true, false] {
+            // The opening has steps to stop at.
+            assert!(
+                (0..)
+                    .take_while(|stop| stopped_at(prepare, other, *stop, again))
+                    .count()
+                    > if other == 0 { 1 } else { 4 }
+            );
+        }
     }
 }
 
@@ -833,6 +836,7 @@ fn stopped_at(
     prepare: &dyn Fn(&Path) -> (DurableState, Command, Limits),
     other: usize,
     stop: u64,
+    again: bool,
 ) -> bool {
     let dir = temp_dir("limits-stopped");
     let path = dir.join("store.sqlite");
@@ -867,8 +871,7 @@ fn stopped_at(
         true,
         hook,
     ));
-    // The next runs have the same limits, or those before.
-    let next = [next, before.limits.into()][(stop % 2) as usize];
+    let next = if again { next } else { before.limits.into() };
     let limits = next.limits;
     for run in 0..2 {
         let mut store =

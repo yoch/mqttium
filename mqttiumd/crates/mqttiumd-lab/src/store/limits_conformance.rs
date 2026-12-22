@@ -5,21 +5,24 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use super::account_conformance::Reopen;
+use super::account_conformance::{self, Reopen, finish_of};
 use super::conformance::{
-    TOPIC, World, admission_in, budget_for, fixture_limits, open, operation_id, publication_id,
+    TOPIC, World, accounts_match_what_is_held, admission_in, budget_for, fixture_limits, open,
+    operation_id, publication_id,
 };
 use super::durable::*;
-use super::ownership_conformance::{claim_of, open_command, opened};
+use super::ownership_conformance::{claim_of, open_command, opened, will};
+use super::retained_conformance::admitted;
 use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots, ReceiptSlots, References, Resource};
 use mqttiumd_contract::command::{
     ChangeSubscriptions, Command, FinishDelivery, FrozenRecipe, Recipe,
 };
 use mqttiumd_contract::ids::{DeliveryId, OutboundPacketId, Revision, StoreIncarnation};
 use mqttiumd_contract::outcome::{RejectReason, StoreOutcome, StoreReply};
-use mqttiumd_contract::packet::SharedBytes;
+use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::pubsub::SubscriptionChange;
 use mqttiumd_contract::session::{SessionAction, SessionEndReason, SessionGuard, SessionLifecycle};
+use mqttiumd_contract::will::WillSpec;
 
 const PAYLOAD: [u8; 100] = [7; 100];
 
@@ -67,10 +70,29 @@ fn filled<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S) -> Worl
     w
 }
 
+/// The same with retained messages and a Will, so large that each share of
+/// the budget is in turn the one that a budget is too small for.
+fn of_every_share<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S) -> World<S> {
+    let mut w = filled(make);
+    for (sequence, topic) in [(4, b"kept/a"), (5, b"kept/b")] {
+        let message = admitted(&w, sequence, topic, &[7; 1_000], Qos::AtLeastOnce, &[]);
+        assert!(w.store.apply(&message).committed_now());
+    }
+    let will = WillSpec {
+        payload: SharedBytes::copy_from(&PAYLOAD, 256).expect("fits"),
+        ..will(TOPIC, Qos::AtLeastOnce, false)
+    };
+    let open = open_command(w.epoch, 6, b"p1-will", None, None, true, Some(will));
+    assert!(w.store.apply(&open).committed_now());
+    w
+}
+
 /// The lowest limits under which a store that holds `held` opens.
 fn tight(limits: Limits, held: &Held) -> Limits {
+    let messages = budget_for(held.accounts.message_share());
+    let retained = 2 * message_bytes(held.retained, held.retained_bytes);
     Limits {
-        stored_bytes: budget_for(held.accounts.message_share()),
+        stored_bytes: messages.max(retained).max(8 * held.accounts.will_share()),
         references: held.accounts.references,
         exchange_slots: held.accounts.exchange_slots,
         receipt_slots: held.accounts.receipt_slots,
@@ -86,10 +108,17 @@ pub fn a_limit_below_what_is_held_is_refused_by_name<S: DurableStore>(
     make: &dyn Fn(StoreIncarnation, Limits) -> S,
     reopen: Reopen<'_, S>,
 ) {
-    let mut store = filled(make).store;
+    let mut store = of_every_share(make).store;
     let before = store.snapshot().unwrap();
     let held = Held::of(&before);
     let tight = tight(before.limits, &held);
+    let budget = |stored_bytes| Limits {
+        stored_bytes,
+        ..tight
+    };
+    let messages = held.accounts.message_share();
+    let retained = message_bytes(held.retained, held.retained_bytes);
+    let wills = held.accounts.will_share();
     let bounded = [
         (
             "max_sessions",
@@ -131,14 +160,9 @@ pub fn a_limit_below_what_is_held_is_refused_by_name<S: DurableStore>(
                 ..tight
             },
         ),
-        (
-            "message_bytes",
-            tight.message_bytes(),
-            Limits {
-                stored_bytes: budget_for(tight.message_bytes() - 1),
-                ..tight
-            },
-        ),
+        ("message_bytes", messages, budget(budget_for(messages - 1))),
+        ("retained_bytes", retained, budget(2 * (retained - 1))),
+        ("will_bytes", wills, budget(8 * (wills - 1))),
     ];
     for (limit, held, limits) in bounded {
         assert!(held > 0, "the store holds something of {limit}");
@@ -211,6 +235,54 @@ pub fn a_calculated_budget_refuses_no_start<S: DurableStore>(
     w.route_revision = w.store.snapshot().unwrap().route_revision;
     let message = w.admission(12, 12, &PAYLOAD, &[w.producer]);
     assert!(w.store.apply(&message).committed_now());
+}
+
+/// A store over a limit takes a group of commands as it takes them one by one:
+/// each is compared with what the one before it left, not with what the group
+/// found. `from` makes a store of a state, `group` applies commands together.
+pub fn a_group_over_a_limit_only_goes_down<S: DurableStore>(
+    from: &dyn Fn(&DurableState) -> S,
+    group: &dyn Fn(&mut S, &[&Command]) -> Vec<Applied>,
+) {
+    let mut w = World::with_limits(&MemoryStore::create, account_conformance::limits());
+    for sequence in 1..=3 {
+        let message = w.admission(sequence, sequence as u16, &PAYLOAD, &[w.b]);
+        assert!(w.store.apply(&message).committed_now());
+    }
+    let queue: Vec<_> = w
+        .store
+        .snapshot()
+        .unwrap()
+        .obligations
+        .into_keys()
+        .collect();
+    for (sequence, delivery) in (4..).zip(&queue[..2]) {
+        let claim = claim_of(&w, sequence, *delivery, w.b, sequence as u16);
+        assert!(w.store.apply(&claim).committed_now());
+    }
+    let mut state = w.store.snapshot().unwrap();
+    // Over by what a message leaves when it ends: its topic stays with its
+    // exchange. The next is smaller, and there is no room for it before the
+    // second has ended too.
+    let released = message_bytes(1, PAYLOAD.len() as u64);
+    state.limits.stored_bytes = budget_for(state.accounts.message_share() - released);
+    let end = |sequence, delivery| {
+        let claimed = &state.outbound[&delivery];
+        finish_of(operation_id(w.epoch, sequence), delivery, claimed)
+    };
+    let another = |sequence| w.admission(sequence, sequence as u16, b"smaller", &[w.b]);
+    let commands = [end(6, queue[0]), another(7), end(8, queue[1]), another(9)];
+
+    let mut one_by_one = from(&state);
+    let expected: Vec<_> = commands.iter().map(|one| one_by_one.apply(one)).collect();
+    let taken: Vec<_> = expected.iter().map(Applied::committed_now).collect();
+    assert_eq!(taken, [true, false, true, true]);
+    let mut together = from(&state);
+    let commands: Vec<&Command> = commands.iter().collect();
+    assert_eq!(group(&mut together, &commands), expected);
+    let after = together.snapshot().unwrap();
+    assert_eq!(accounts_match_what_is_held(&after), Ok(()));
+    assert_eq!(after, one_by_one.snapshot().unwrap());
 }
 
 /// The bounds of one message are those of the messages to come: what is

@@ -165,12 +165,17 @@ configuration. A store that holds more than it now gives opens, with a start-up
 warning for each share it is over (`limit`, `held`, `allowed`). It delivers,
 acknowledges and removes what it holds, and takes a message that replaces a
 larger retained one; it refuses what adds to that share until enough is
-released.
+released. A retained message sent to a new subscriber adds to it: a SUBSCRIBE
+with a filter that matches one is refused whole (0x97 for each filter, 0x80 in
+MQTT 3.1.1). Retained messages do not leave by themselves: where they fill the
+share, clients have to clear some of them, or the limit has to be raised.
 
 The bounds of one message (its content, its topic, its receivers) are not
 compared: they apply to the next messages, and what is stored is delivered
 whatever they are. A store of another format is refused as well, unchanged,
-with `store_format_unsupported` and its `format`.
+with `store_format_unsupported` and its `format`; one made with pinned client
+certificates and started without them, or the reverse, with
+`security_policy_mismatch`.
 
 **Serving modes.** When neither the command line nor the configuration
 file sets the I/O threads, a plain TCP listener without delivery shards is

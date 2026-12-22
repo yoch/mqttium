@@ -171,9 +171,10 @@ pub enum StorePoint {
     /// is ignored: the point exists for a change of the directory
     /// meanwhile.
     FreshLogRenamed,
-    /// An open under other limits saved the checkpoint that holds them, before
-    /// it starts a log of its own. An error: that log is not created.
-    LimitsChanged,
+    /// An open that writes a whole state, that of a new store or the one under
+    /// other limits, renamed its image over `<path>`, before the directory
+    /// sync and the log that starts there. An error: the open stops.
+    StateRenamed,
     /// The bytes of a frame are written and synced. An error: the sync is
     /// reported failed, and the bytes stay in the file.
     FrameSynced,
@@ -880,6 +881,9 @@ fn save_state_in(
         return Err(error);
     }
     rename_pinned(points, &image, path)?;
+    points
+        .pass(StorePoint::StateRenamed)
+        .map_err(OpenError::WriterLock)?;
     sync_parent_dir(path)
 }
 
@@ -1708,9 +1712,6 @@ impl LogStore {
             self.policy.as_ref(),
             &self.lease,
         )?;
-        self.points
-            .pass(StorePoint::LimitsChanged)
-            .map_err(OpenError::WriterLock)?;
         (self.wal, self.footer_key) = write_fresh_wal_atomic(
             &mut self.points,
             &self.temp_dir,
