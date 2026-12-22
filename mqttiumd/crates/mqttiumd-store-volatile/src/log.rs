@@ -50,6 +50,7 @@ use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, ReceiptClosure, ReceiptCollection,
     ReceiptCollectionReply, ReceiptOrigin,
 };
+use mqttiumd_contract::retained::MAX_REPLAYS;
 use mqttiumd_store_api::{
     AdminCommand, AdminDone, AdminRefused, Applied, Durability, DurableState, DurableStore, Limits,
     MessageExpirySweep, ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused,
@@ -62,7 +63,7 @@ use mqttiumd_store_sqlite::{
 
 use sha2::{Digest, Sha256};
 
-use crate::VolatileStore;
+use crate::{Ruling, VolatileStore};
 
 /// Exact I/O boundaries of one prepared journal frame in instrumented builds.
 #[cfg(feature = "log-write-points")]
@@ -331,6 +332,9 @@ const TAG_EXPIRE_MESSAGES: u8 = 7;
 const TAG_ADMIN: u8 = 8;
 /// The deliveries one page of a policy purge ended; replayed exactly.
 const TAG_END_DELIVERIES: u8 = 9;
+/// A subscription whose retained replay the access policy narrowed: its
+/// command, then the publications served, in order.
+const TAG_SERVED_REPLAY: u8 = 10;
 
 const ADMIN_CREATE_SESSION: u8 = 1;
 const ADMIN_ADD_ROUTE: u8 = 2;
@@ -3000,9 +3004,11 @@ impl LogStore {
     /// write either commit durably as one atomic frame or leave state untouched
     /// and answer `PendingOrUnknown` for every member.
     ///
-    /// Two exceptions: a group whose frame would exceed `MAX_FRAME_BYTES` is
-    /// committed as two groups, the first half before the second; and while
-    /// a purge is under way, the members of a group with a claim or a
+    /// Three exceptions: a group whose frame would exceed `MAX_FRAME_BYTES`
+    /// is committed as two groups, the first half before the second; so is
+    /// one with a retained replay the access policy rules on after a member
+    /// that may change what it serves, split before the replay; and while a
+    /// purge is under way, the members of a group with a claim or a
     /// consumption are committed one by one.
     pub fn apply_group(&mut self, commands: &[&Command]) -> Result<Vec<Applied>, GroupRefused> {
         if commands.len() > LOG_MAX_GROUP {
@@ -3041,6 +3047,20 @@ impl LogStore {
             // depends on the state the members before it leave.
             return Ok(commands.iter().map(|command| self.apply(command)).collect());
         }
+        // What the policy decides of a replay is read on the state before
+        // the group: it holds as long as no member before it changes that.
+        let mut ruled: Vec<(&Command, Ruling)> = Vec::new();
+        if self.store.has_policy() {
+            if let Some(at) = self.first_replay_after_a_change(commands) {
+                return self.apply_in_two(commands, at);
+            }
+            ruled.extend(
+                to_log
+                    .iter()
+                    .filter(|command| command.recipe.get().replay_subscriptions().is_some())
+                    .map(|command| (*command, self.store.ruling(command.recipe.get()))),
+            );
+        }
         if let Some(at) = first_conflicting_member(commands, &to_log) {
             // Both members are valid against the state before the group,
             // but the first one written settles the operation and the
@@ -3048,16 +3068,16 @@ impl LogStore {
             // as damage. The group is committed as two, split before the
             // second: what the caller would have seen had it presented
             // them apart.
-            drop(to_log);
-            let (first, second) = commands.split_at(at);
-            let mut replies = self.apply_group(first)?;
-            replies.extend(self.apply_group(second)?);
-            return Ok(replies);
+            return self.apply_in_two(commands, at);
         }
         let count = u16::try_from(to_log.len()).expect("LOG_MAX_GROUP fits in u16");
         self.prepare_frame(count, |buf| {
+            let mut ruled = ruled.iter().peekable();
             for cmd in &to_log {
-                encode_command_record(buf, cmd);
+                match ruled.next_if(|(of, _)| std::ptr::eq(*of, *cmd)) {
+                    Some((_, ruling)) => encode_ruled_record(buf, cmd, ruling),
+                    None => encode_command_record(buf, cmd),
+                }
             }
         });
         if !self.prepared_frame_is_readable() {
@@ -3066,11 +3086,7 @@ impl LogStore {
             // two groups. A half reduced to one command that still does
             // not fit is answered unknown by `apply`.
             self.encode_buf.clear();
-            drop(to_log);
-            let (first, second) = commands.split_at(commands.len() / 2);
-            let mut replies = self.apply_group(first)?;
-            replies.extend(self.apply_group(second)?);
-            return Ok(replies);
+            return self.apply_in_two(commands, commands.len() / 2);
         }
         let Ok(prev_len) = self.flush_prepared_frame() else {
             let probe = self.on_failing_medium(commands);
@@ -3083,11 +3099,20 @@ impl LogStore {
         };
         let mut any_wrote = false;
         let mut logged = to_log.iter().peekable();
+        let mut ruled = ruled.into_iter().peekable();
         let replies: Vec<Applied> = commands
             .iter()
             .map(|c| {
                 let in_frame = logged.next_if(|l| std::ptr::eq(**l, *c)).is_some();
-                let res = self.store.apply(c);
+                let ruling = if in_frame {
+                    ruled.next_if(|(of, _)| std::ptr::eq(*of, *c))
+                } else {
+                    None
+                };
+                let res = match ruling {
+                    Some((_, ruling)) => self.store.apply_ruled(c, ruling),
+                    None => self.store.apply(c),
+                };
                 // Which members need the frame was decided on the state
                 // before the group: no member may turn a settled one into
                 // a write.
@@ -3102,6 +3127,30 @@ impl LogStore {
             self.maybe_compact();
         }
         Ok(replies)
+    }
+
+    /// `commands` as two groups, the second from `at`.
+    fn apply_in_two(
+        &mut self,
+        commands: &[&Command],
+        at: usize,
+    ) -> Result<Vec<Applied>, GroupRefused> {
+        let (first, second) = commands.split_at(at);
+        let mut replies = self.apply_group(first)?;
+        replies.extend(self.apply_group(second)?);
+        Ok(replies)
+    }
+
+    /// The position in `commands` of the first retained replay after a
+    /// member that may change what it serves, if there is one.
+    fn first_replay_after_a_change(&self, commands: &[&Command]) -> Option<usize> {
+        commands.iter().enumerate().find_map(|(at, command)| {
+            let session = command.recipe.get().replay_subscriptions()?.update.session;
+            commands[..at]
+                .iter()
+                .any(|earlier| self.store.may_change_replay(earlier.recipe.get(), session))
+                .then_some(at)
+        })
     }
 
     /// The fence of a purge (`begin_policy_purge`) stays up until a page
@@ -3305,14 +3354,9 @@ impl DurableStore for LogStore {
         if self.durability == Durability::Failing {
             return self.on_failing_medium(std::slice::from_ref(&command))[0];
         }
-        let recipe = command.recipe.get();
-        let fenced = self.store.fenced_by_purge(recipe);
+        let ruling = self.store.ruling(command.recipe.get());
         self.prepare_frame(1, |buf| {
-            if fenced {
-                encode_resolve_and_fence_record(buf, recipe.operation());
-            } else {
-                encode_command_record(buf, command);
-            }
+            encode_ruled_record(buf, command, &ruling);
         });
         let Ok(prev_len) = self.flush_prepared_frame() else {
             let probe = self.on_failing_medium(std::slice::from_ref(&command))[0];
@@ -3322,11 +3366,7 @@ impl DurableStore for LogStore {
                 probe
             };
         };
-        let res = if fenced {
-            self.store.apply_fenced(recipe.operation())
-        } else {
-            self.store.apply(command)
-        };
+        let res = self.store.apply_ruled(command, ruling);
         if !res.wrote() {
             self.rollback_wal_to(prev_len);
         } else {
@@ -3507,14 +3547,39 @@ fn first_conflicting_member(commands: &[&Command], to_log: &[&Command]) -> Optio
     split
 }
 
-fn encode_command_record(buf: &mut Vec<u8>, cmd: &Command) {
-    buf.push(TAG_COMMAND);
+/// The record of `cmd` as the access policy ruled on it: one that recovery,
+/// which knows no policy, executes as it was.
+fn encode_ruled_record(buf: &mut Vec<u8>, cmd: &Command, ruling: &Ruling) {
+    match ruling {
+        Ruling::Fenced => encode_resolve_and_fence_record(buf, cmd.recipe.operation()),
+        Ruling::Replays {
+            chosen,
+            withheld: true,
+        } => {
+            buf.push(TAG_SERVED_REPLAY);
+            encode_recipe(buf, cmd);
+            let count = u32::try_from(chosen.len()).expect("a replay fits in u32");
+            buf.extend_from_slice(&count.to_be_bytes());
+            for (publication, _) in chosen {
+                buf.extend_from_slice(&publication.to_be_bytes());
+            }
+        }
+        Ruling::AsIs | Ruling::Replays { .. } => encode_command_record(buf, cmd),
+    }
+}
+
+fn encode_recipe(buf: &mut Vec<u8>, cmd: &Command) {
     let len_pos = buf.len();
     buf.extend_from_slice(&0u32.to_be_bytes());
     let recipe_start = buf.len();
     cmd.recipe.encode_canonical_into(buf);
     let rlen = u32::try_from(buf.len() - recipe_start).expect("recipe fits in u32");
     buf[len_pos..len_pos + 4].copy_from_slice(&rlen.to_be_bytes());
+}
+
+fn encode_command_record(buf: &mut Vec<u8>, cmd: &Command) {
+    buf.push(TAG_COMMAND);
+    encode_recipe(buf, cmd);
     match &cmd.payload {
         None => buf.push(0),
         Some(payload) => {
@@ -4088,6 +4153,18 @@ fn replay_wal(
     Ok((pos, true))
 }
 
+/// The recipe of a record.
+fn take_recipe(cur: &mut Cursor<'_>, limits: Limits) -> Result<FrozenRecipe, OpenError> {
+    let len = cur.take_u32()? as usize;
+    let recipe = Recipe::decode_canonical(
+        cur.take(len)?,
+        limits.max_targets_per_admission,
+        limits.max_topic_bytes,
+    )
+    .map_err(|_| OpenError::Corrupt)?;
+    FrozenRecipe::freeze(recipe).map_err(|_| OpenError::Corrupt)
+}
+
 /// Applies the records of one frame again. A frame whose call wrote nothing
 /// is cut from the log, but a crash before the cut leaves it: its replay is
 /// refused by the state as the call was, which is why a refusal here is not
@@ -4100,15 +4177,7 @@ fn replay_frame_body(body: &[u8], store: &mut VolatileStore) -> Result<(), OpenE
         let tag = cur.take_u8()?;
         match tag {
             TAG_COMMAND => {
-                let rlen = cur.take_u32()? as usize;
-                let rbytes = cur.take(rlen)?;
-                let recipe = Recipe::decode_canonical(
-                    rbytes,
-                    limits.max_targets_per_admission,
-                    limits.max_topic_bytes,
-                )
-                .map_err(|_| OpenError::Corrupt)?;
-                let frozen = FrozenRecipe::freeze(recipe).map_err(|_| OpenError::Corrupt)?;
+                let recipe = take_recipe(&mut cur, limits)?;
                 let has_payload = cur.take_u8()?;
                 let payload = match has_payload {
                     0 => None,
@@ -4122,11 +4191,30 @@ fn replay_frame_body(body: &[u8], store: &mut VolatileStore) -> Result<(), OpenE
                     }
                     _ => return Err(OpenError::Corrupt),
                 };
+                let applied = store.apply(&Command { recipe, payload });
+                if matches!(applied.reply(), StoreReply::Violation(_)) {
+                    return Err(OpenError::Corrupt);
+                }
+            }
+            TAG_SERVED_REPLAY => {
                 let cmd = Command {
-                    recipe: frozen,
-                    payload,
+                    recipe: take_recipe(&mut cur, limits)?,
+                    payload: None,
                 };
-                let applied = store.apply(&cmd);
+                let count = cur.take_u32()? as usize;
+                if count > MAX_REPLAYS {
+                    return Err(OpenError::Corrupt);
+                }
+                let mut served = Vec::with_capacity(count);
+                for _ in 0..count {
+                    served.push(
+                        PublicationId::from_be_slice(cur.take(32)?)
+                            .map_err(|_| OpenError::Corrupt)?,
+                    );
+                }
+                let applied = store
+                    .apply_served(&cmd, &served)
+                    .ok_or(OpenError::Corrupt)?;
                 if matches!(applied.reply(), StoreReply::Violation(_)) {
                     return Err(OpenError::Corrupt);
                 }
@@ -4283,13 +4371,91 @@ fn replay_frame_body(body: &[u8], store: &mut VolatileStore) -> Result<(), OpenE
 mod tests {
     use std::fs::OpenOptions;
 
+    use mqttiumd_contract::access::AllowAll;
     use mqttiumd_contract::ids::StoreIncarnation;
+    use mqttiumd_lab::store::conformance::World;
+    use mqttiumd_lab::store::retained_conformance::{hiding_policy, limits, narrowed_replays};
     use mqttiumd_store_sqlite::OpenError;
 
     use super::{
-        FooterKey, WAL_VERSION, crc32c, decode_wal_header, decode_wal_header_v2, encode_wal_header,
+        Arc, AtomicU64, Command, DurableStore, FRAME_FOOTER_LEN, FRAME_HEADER_LEN, FooterKey,
+        LogStore, Ordering, TAG_COMMAND, TAG_SERVED_REPLAY, VolatileStore, WAL_VERSION, crc32c,
+        decode_wal_header, decode_wal_header_v2, encode_wal_header, replay_frame_body,
         seal_segment, tags_equal,
     };
+
+    /// The frame of each of `commands` in a log whose store has `policy`.
+    fn frames(
+        commands: &[Command],
+        policy: Option<mqttiumd_contract::access::SharedAccess>,
+    ) -> Vec<Vec<u8>> {
+        static LOGS: AtomicU64 = AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "mqttiumd-frames-{}-{}",
+            std::process::id(),
+            LOGS.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("store.db");
+        let mut world = World::with_limits(
+            &|incarnation, limits| {
+                LogStore::open_or_create(&path, incarnation, limits, None, false).unwrap()
+            },
+            limits(),
+        );
+        if let Some(policy) = policy {
+            world.store.set_access_policy(policy);
+        }
+        let frames = commands
+            .iter()
+            .map(|command| {
+                let start = (world.store.wal_len + FRAME_HEADER_LEN) as usize;
+                assert!(world.store.apply(command).wrote());
+                let end = (world.store.wal_len - FRAME_FOOTER_LEN) as usize;
+                std::fs::read(&world.store.wal_path).unwrap()[start..end].to_vec()
+            })
+            .collect();
+        drop(world);
+        std::fs::remove_dir_all(&directory).unwrap();
+        frames
+    }
+
+    /// A policy that keeps nothing from a replay changes no byte of the log.
+    #[test]
+    fn a_replay_the_policy_leaves_whole_is_logged_as_without_one() {
+        let mut world = World::with_limits(&VolatileStore::create, limits());
+        let commands = narrowed_replays(&mut world);
+        let whole = frames(&commands, Some(Arc::new(AllowAll)));
+        assert_eq!(whole, frames(&commands, None));
+        assert!(whole.iter().all(|body| body[2] == TAG_COMMAND));
+    }
+
+    /// Recovery serves the publications the record names, in their order,
+    /// and refuses a record that names another.
+    #[test]
+    fn a_served_replay_names_retained_values_its_filters_match() {
+        let mut world = World::with_limits(&VolatileStore::create, limits());
+        let commands = narrowed_replays(&mut world);
+        let body = frames(&commands[..4], Some(hiding_policy())).remove(3);
+        assert_eq!(body[2], TAG_SERVED_REPLAY);
+        let recovered = |body: &[u8]| {
+            let mut world = World::with_limits(&VolatileStore::create, limits());
+            for command in &commands[..3] {
+                assert!(world.store.apply(command).committed_now());
+            }
+            replay_frame_body(body, &mut world.store)
+                .map(|()| world.store.snapshot().unwrap().obligations.len())
+        };
+        assert_eq!(recovered(&body).unwrap(), 4, "r/1 and r/2 for each filter");
+        let last = body.len() - 32;
+        let mut unknown = body.clone();
+        unknown[last..].fill(0xff);
+        assert!(matches!(recovered(&unknown), Err(OpenError::Corrupt)));
+        let mut swapped = body.clone();
+        swapped[last - 96..last - 32].rotate_left(32);
+        assert!(matches!(recovered(&swapped), Err(OpenError::Corrupt)));
+        assert!(matches!(recovered(&body[..last]), Err(OpenError::Corrupt)));
+    }
 
     /// The comparison of two tags: equal only when every byte is, whichever
     /// byte differs, and never for tags of different lengths.

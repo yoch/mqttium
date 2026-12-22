@@ -46,9 +46,7 @@ use mqttiumd_contract::receipts::{
     RECEIPT_CONTROL_RESERVE, RECEIPT_DATA_WINDOW, RECEIPT_WINDOW, ReceiptClass, ReceiptClosure,
     ReceiptCollection, ReceiptCollectionRefusal, ReceiptCollectionReply, ReceiptOrigin,
 };
-use mqttiumd_contract::retained::{
-    MAX_REPLAYS, MAX_RETAINED_BYTES, MAX_RETAINED_TOPICS, ReplaySubscriptions, RetainMask,
-};
+use mqttiumd_contract::retained::{MAX_RETAINED_BYTES, MAX_RETAINED_TOPICS, RetainMask};
 use mqttiumd_contract::scoped_map::ScopedKey;
 use mqttiumd_contract::session::{
     SessionAction, SessionCancellations, SessionChange, SessionDetachment, SessionEndReason,
@@ -396,6 +394,41 @@ pub struct VolatileStore {
     pub(crate) purging: bool,
 }
 
+/// The retained publications a replay serves, in the order it numbers its
+/// copies, each with the QoS its filter grants.
+pub(crate) type Replays = Vec<(PublicationId, Qos)>;
+
+/// What the access policy decides of a command.
+pub(crate) enum Ruling {
+    /// Nothing the command does not say.
+    AsIs,
+    /// The fence of a purge refuses it.
+    Fenced,
+    /// Its retained replay serves `chosen`; `withheld`: the filters matched
+    /// another value, which the policy kept from it.
+    Replays { chosen: Replays, withheld: bool },
+}
+
+/// The changes of `update`, as `exec_route_updates` takes them.
+fn granted_changes(
+    update: &UpdateSubscriptions,
+) -> Vec<(SharedBytes, Option<Qos>, SubscriptionOptions)> {
+    update
+        .changes
+        .as_slice()
+        .iter()
+        .map(|c| (c.topic.clone(), c.granted, c.options))
+        .collect()
+}
+
+/// When a retained replay was observed, if it carries it.
+fn observed(recipe: &Recipe) -> Option<MessageTime> {
+    match recipe {
+        Recipe::TimedReplaySubscriptions(value) => Some(value.observed),
+        _ => None,
+    }
+}
+
 /// The access policy of the retained replay: allow-all until one is set.
 #[derive(Clone, Default)]
 pub(crate) struct ReplayAccess(Option<mqttiumd_contract::access::SharedAccess>);
@@ -654,25 +687,28 @@ impl VolatileStore {
     /// payload. A Will that is published, or a store that is not validated
     /// (where the current session is found by a scan), moves every row.
     fn spill_inline_for_session(&mut self, command: &SessionLifecycle) {
-        let session = match &command.action {
+        if !self.validated || matches!(command.action, SessionAction::EndWill { publish: true, .. })
+        {
+            return self.spill_inline_live();
+        }
+        if let Some(session) = self.session_of(command) {
+            self.spill_inline_where(|_, row| row.target == session);
+        }
+    }
+
+    /// The session `command` ends or replaces, if there is one.
+    fn session_of(&self, command: &SessionLifecycle) -> Option<SessionId> {
+        match &command.action {
             SessionAction::Open { client_id, .. }
             | SessionAction::OpenAt { client_id, .. }
             | SessionAction::OpenWillAt { client_id, .. } => {
-                if !self.validated {
-                    return self.spill_inline_live();
-                }
-                match self.active_by_client.get(client_id.as_slice()) {
-                    Some(&session) => session,
-                    None => return,
-                }
+                self.active_by_client.get(client_id.as_slice()).copied()
             }
-            SessionAction::EndWill { publish: true, .. } => return self.spill_inline_live(),
             SessionAction::EndWill { guard, .. }
             | SessionAction::Detach { guard, .. }
             | SessionAction::Expire { guard, .. }
-            | SessionAction::Close { guard, .. } => guard.session,
-        };
-        self.spill_inline_where(|_, row| row.target == session);
+            | SessionAction::Close { guard, .. } => Some(guard.session),
+        }
     }
 
     /// Moves the inline row of `publication`, if any, to the general tables.
@@ -2256,6 +2292,184 @@ impl VolatileStore {
         )
     }
 
+    /// Whether a retained value is served to `subscriber`: it may read the
+    /// topic, and the value's producer may still write it
+    /// (`check_retain_source`, answered by the policy through `can_write`),
+    /// under the rights in force now.
+    fn may_replay(&self, subscriber: &VSession, topic: &[u8], value: &RetainedRecord) -> bool {
+        self.access.0.as_deref().is_none_or(|policy| {
+            policy.can_read(
+                subscriber.owner.as_ref().map(SharedBytes::as_slice),
+                subscriber.client_id.as_slice(),
+                topic,
+            ) && policy.can_write(
+                value.producer_owner.as_deref(),
+                &value.producer_client_id,
+                topic,
+            )
+        })
+    }
+
+    /// The retained values `changes` replay to `session`, filter by filter
+    /// and in topic order, among those the filters match and `serves`
+    /// accepts.
+    fn choose_replays(
+        &self,
+        session: SessionId,
+        changes: &[(SharedBytes, Option<Qos>, SubscriptionOptions)],
+        observed: Option<MessageTime>,
+        serves: &mut dyn FnMut(&VSession, &[u8], &RetainedRecord) -> bool,
+    ) -> Step<Replays> {
+        let failed = CommitErr::Refused(RejectReason::PreconditionFailed);
+        let subscriber = self.sessions.get(&session).ok_or(failed)?;
+        let client = subscriber.client_id.as_slice();
+        let mut plans = Vec::new();
+        for (step, (topic, granted, options)) in changes.iter().enumerate() {
+            let existed = changes[..step]
+                .iter()
+                .rfind(|(t, _, _)| t == topic)
+                .map_or_else(
+                    || {
+                        self.routes
+                            .get(topic.as_slice())
+                            .is_some_and(|targets| targets.iter().any(|t| t.session == session))
+                    },
+                    |(_, g, _)| g.is_some(),
+                );
+            if let Some(granted) = *granted
+                && (options.retain_handling() == 0 || (options.retain_handling() == 1 && !existed))
+            {
+                for (rtopic, value) in &self.retained {
+                    if mqttiumd_contract::topic::matches(topic.as_slice(), rtopic)
+                        && !(options.no_local() && value.producer_client_id.as_slice() == client)
+                        && serves(subscriber, rtopic, value)
+                    {
+                        let expiry = self
+                            .publications
+                            .get(&value.publication)
+                            .ok_or(failed)?
+                            .expiry();
+                        let eligible = match (expiry, observed) {
+                            (None, _) => true,
+                            (Some(expiry), Some(now)) => matches!(
+                                expiry.state(now).map_err(|_| failed)?,
+                                ExpiryState::Fresh { .. }
+                            ),
+                            (Some(_), None) => false,
+                        };
+                        if eligible {
+                            plans.push((value.publication, granted));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(plans)
+    }
+
+    /// What the access policy decides of `recipe`, a command not settled
+    /// yet. The log asks before it writes: recovery knows neither the policy
+    /// nor a purge under way.
+    pub(crate) fn ruling(&self, recipe: &Recipe) -> Ruling {
+        if self.access.0.is_none() {
+            return Ruling::AsIs;
+        }
+        if self.fenced_by_purge(recipe) {
+            return Ruling::Fenced;
+        }
+        let Some(replay) = recipe.replay_subscriptions() else {
+            return Ruling::AsIs;
+        };
+        let mut withheld = false;
+        self.choose_replays(
+            replay.update.session,
+            &granted_changes(&replay.update),
+            observed(recipe),
+            &mut |subscriber, topic, value| {
+                let serves = self.may_replay(subscriber, topic, value);
+                withheld |= !serves;
+                serves
+            },
+        )
+        // Refused whatever the policy serves: the command says all.
+        .map_or(Ruling::AsIs, |chosen| Ruling::Replays { chosen, withheld })
+    }
+
+    /// Whether the policy rules on retained replays.
+    pub(crate) fn has_policy(&self) -> bool {
+        self.access.0.is_some()
+    }
+
+    /// Whether `earlier`, executed first, may change what a retained replay
+    /// of `session` serves: a retained value, the session or its
+    /// subscriptions.
+    pub(crate) fn may_change_replay(&self, earlier: &Recipe, session: SessionId) -> bool {
+        match earlier {
+            Recipe::ClaimDelivery(_)
+            | Recipe::FinishDelivery(_)
+            | Recipe::PreparePubrel(_)
+            | Recipe::ConsumeDelivery(_)
+            | Recipe::MarkDeliveryStarted(_)
+            | Recipe::ExpireDelivery(_)
+            | Recipe::ReleaseInbound(_) => false,
+            Recipe::ChangeSubscriptions(update) => update.session == session,
+            Recipe::UpdateSubscriptions(update) => update.session == session,
+            // It ends or replaces that session, or may create it. The current
+            // session of a client is not indexed before validation.
+            Recipe::SessionLifecycle(command) => {
+                !self.validated
+                    || self.sessions.get(&session).is_none()
+                    || self.session_of(command) == Some(session)
+            }
+            _ => match (earlier.replay_subscriptions(), earlier.admission()) {
+                (Some(replay), _) => replay.update.session == session,
+                (None, Some(admission)) => admission.retain,
+                // A retained QoS 0 value or a Will.
+                (None, None) => true,
+            },
+        }
+    }
+
+    /// Executes `command` as the policy ruled on it (`ruling`), on the state
+    /// it read.
+    pub(crate) fn apply_ruled(&mut self, command: &Command, ruling: Ruling) -> Applied {
+        let chosen = match ruling {
+            Ruling::AsIs => None,
+            Ruling::Fenced => return self.apply_fenced(command.recipe.operation()),
+            Ruling::Replays { chosen, .. } => Some(chosen),
+        };
+        self.apply_owned_inner(command.recipe.clone(), command.payload.clone(), chosen)
+    }
+
+    /// Executes a replay the log records with the retained values it
+    /// `served`, in order; `None` if they are not values its filters match.
+    pub(crate) fn apply_served(
+        &mut self,
+        command: &Command,
+        served: &[PublicationId],
+    ) -> Option<Applied> {
+        let recipe = command.recipe.get();
+        let replay = recipe.replay_subscriptions()?;
+        let mut left = served.iter();
+        let mut next = left.next();
+        let chosen = self
+            .choose_replays(
+                replay.update.session,
+                &granted_changes(&replay.update),
+                observed(recipe),
+                &mut |_, _, value| {
+                    let serves = next == Some(&value.publication);
+                    if serves {
+                        next = left.next();
+                    }
+                    serves
+                },
+            )
+            .ok()?;
+        (chosen.len() == served.len())
+            .then(|| self.apply_owned_inner(command.recipe.clone(), None, Some(chosen)))
+    }
+
     fn exec_route_updates(
         &mut self,
         session: SessionId,
@@ -2263,6 +2477,7 @@ impl VolatileStore {
         route_revision: Revision,
         changes: &[(SharedBytes, Option<Qos>, SubscriptionOptions)],
         replay: Option<(OperationId, PublicationId, Option<MessageTime>)>,
+        chosen: Option<Replays>,
     ) -> Step<CommitFacts> {
         let failed = CommitErr::Refused(RejectReason::PreconditionFailed);
         if let Some((_, _, Some(now))) = replay {
@@ -2273,81 +2488,19 @@ impl VolatileStore {
         if replay.is_some() && !self.validated {
             read::validate_retained(self, ReadBudget::SNAPSHOT).map_err(|_| failed)?;
         }
-        // Compute retained replay plans BEFORE checking route_revision?
-        // Wait: MemoryStore computes plans first (checking observation, active_session,
+        // MemoryStore computes plans first (checking observation, active_session,
         // retained validate, expiry state), then calls stage_updates (checking
         // route_revision, change validity, capacity). Preserving exact order:
-        let mut plans: Vec<(PublicationId, Qos)> = Vec::new();
-        if let Some((_, _, observed)) = replay {
-            let subscriber = self.sessions.get(&session).ok_or(failed)?;
-            let client = subscriber.client_id.as_slice();
-            // Served only if the subscriber may read it and its producer may
-            // still write it (`check_retain_source`, answered by the writer's
-            // policy through `can_write`), under the rights in force now.
-            let served = |topic: &[u8], value: &RetainedRecord| {
-                self.access.0.as_deref().is_none_or(|policy| {
-                    policy.can_read(
-                        subscriber.owner.as_ref().map(SharedBytes::as_slice),
-                        client,
-                        topic,
-                    ) && policy.can_write(
-                        value.producer_owner.as_deref(),
-                        &value.producer_client_id,
-                        topic,
-                    )
-                })
-            };
-            let reserve = self
-                .retained
-                .len()
-                .saturating_mul(changes.len())
-                .min(MAX_REPLAYS);
-            plans.try_reserve_exact(reserve).map_err(|_| {
-                CommitErr::Refused(RejectReason::CapacityExceeded(Resource::References))
-            })?;
-            for (step, (topic, granted, options)) in changes.iter().enumerate() {
-                let existed = changes[..step]
-                    .iter()
-                    .rfind(|(t, _, _)| t == topic)
-                    .map_or_else(
-                        || {
-                            self.routes
-                                .get(topic.as_slice())
-                                .is_some_and(|targets| targets.iter().any(|t| t.session == session))
-                        },
-                        |(_, g, _)| g.is_some(),
-                    );
-                if let Some(granted) = *granted
-                    && (options.retain_handling() == 0
-                        || (options.retain_handling() == 1 && !existed))
-                {
-                    for (rtopic, value) in &self.retained {
-                        if mqttiumd_contract::topic::matches(topic.as_slice(), rtopic)
-                            && !(options.no_local()
-                                && value.producer_client_id.as_slice() == client)
-                            && served(rtopic, value)
-                        {
-                            let expiry = self
-                                .publications
-                                .get(&value.publication)
-                                .ok_or(failed)?
-                                .expiry();
-                            let eligible = match (expiry, observed) {
-                                (None, _) => true,
-                                (Some(expiry), Some(now)) => matches!(
-                                    expiry.state(now).map_err(|_| failed)?,
-                                    ExpiryState::Fresh { .. }
-                                ),
-                                (Some(_), None) => false,
-                            };
-                            if eligible {
-                                plans.push((value.publication, granted));
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let plans = match (replay, chosen) {
+            (None, _) => Vec::new(),
+            (Some(_), Some(chosen)) => chosen,
+            (Some((_, _, observed)), None) => self.choose_replays(
+                session,
+                changes,
+                observed,
+                &mut |subscriber, topic, value| self.may_replay(subscriber, topic, value),
+            )?,
+        };
         if route_revision != self.route_revision {
             return Err(failed);
         }
@@ -3486,13 +3639,14 @@ impl VolatileStore {
     /// `DirectWriter` execution: moves `command.recipe` and `command.payload`
     /// straight into the store without cloning or dropping `Arc` refcounts.
     pub fn apply_owned(&mut self, command: Command) -> Applied {
-        self.apply_owned_inner(command.recipe, command.payload)
+        self.apply_owned_inner(command.recipe, command.payload, None)
     }
 
     fn apply_owned_inner(
         &mut self,
         frozen: mqttiumd_contract::command::FrozenRecipe,
         mut payload: Option<SharedBytes>,
+        chosen: Option<Replays>,
     ) -> Applied {
         let settled = Applied::settled;
         let operation = frozen.operation();
@@ -3683,42 +3837,16 @@ impl VolatileStore {
                     &mut payload,
                     None,
                 ),
-                Recipe::ReplaySubscriptions(ReplaySubscriptions {
-                    update,
-                    first_publication,
-                }) => {
-                    let changes: Vec<_> = update
-                        .changes
-                        .as_slice()
-                        .iter()
-                        .map(|c| (c.topic.clone(), c.granted, c.options))
-                        .collect();
+                Recipe::ReplaySubscriptions(_) | Recipe::TimedReplaySubscriptions(_) => {
+                    let replay = recipe.replay_subscriptions().expect("a replay");
+                    let update = &replay.update;
                     self.exec_route_updates(
                         update.session,
                         update.session_revision,
                         update.route_revision,
-                        &changes,
-                        Some((update.operation, *first_publication, None)),
-                    )
-                }
-                Recipe::TimedReplaySubscriptions(value) => {
-                    let update = &value.replay.update;
-                    let changes: Vec<_> = update
-                        .changes
-                        .as_slice()
-                        .iter()
-                        .map(|c| (c.topic.clone(), c.granted, c.options))
-                        .collect();
-                    self.exec_route_updates(
-                        update.session,
-                        update.session_revision,
-                        update.route_revision,
-                        &changes,
-                        Some((
-                            update.operation,
-                            value.replay.first_publication,
-                            Some(value.observed),
-                        )),
+                        &granted_changes(update),
+                        Some((update.operation, replay.first_publication, observed(recipe))),
+                        chosen,
                     )
                 }
                 Recipe::ExpiringPublication(value) => {
@@ -3759,28 +3887,17 @@ impl VolatileStore {
                         *route_revision,
                         &list,
                         None,
-                    )
-                }
-                Recipe::UpdateSubscriptions(UpdateSubscriptions {
-                    session,
-                    session_revision,
-                    route_revision,
-                    changes,
-                    ..
-                }) => {
-                    let list: Vec<_> = changes
-                        .as_slice()
-                        .iter()
-                        .map(|c| (c.topic.clone(), c.granted, c.options))
-                        .collect();
-                    self.exec_route_updates(
-                        *session,
-                        *session_revision,
-                        *route_revision,
-                        &list,
                         None,
                     )
                 }
+                Recipe::UpdateSubscriptions(update) => self.exec_route_updates(
+                    update.session,
+                    update.session_revision,
+                    update.route_revision,
+                    &granted_changes(update),
+                    None,
+                    None,
+                ),
                 Recipe::ClaimDelivery(cmd) => self.exec_claim(cmd),
                 Recipe::FinishDelivery(cmd) => self.exec_finish(cmd),
                 Recipe::PreparePubrel(cmd) => self.exec_pubrel(cmd),
@@ -4392,7 +4509,7 @@ impl DurableStore for VolatileStore {
     }
 
     fn apply(&mut self, command: &Command) -> Applied {
-        self.apply_owned_inner(command.recipe.clone(), command.payload.clone())
+        self.apply_owned_inner(command.recipe.clone(), command.payload.clone(), None)
     }
 
     fn established(&self, operation: OperationId) -> Result<Option<StoreOutcome>, ReadError> {

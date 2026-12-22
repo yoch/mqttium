@@ -1300,6 +1300,11 @@ publication destination bound, 1,024, is not a retained inventory bound. Existin
 work discovery and claim/Finish or consume-before-QoS0-emission drain the work;
 notifications remain an optimization. A later replace/clear does not rewrite it.
 
+With an access policy a replay serves only the values the subscriber may read
+and whose producer may still write their topic. The log of the `log` storage
+mode records that choice with the SUBSCRIBE when it left a value out: recovery
+serves the same values and does not consult the policy.
+
 Schema8 adds the retained map, replay version and frozen delivery RETAIN flag.
 Historical SQLite schemas are refused before modification; no migration/reset
 is provided. New canonical tags10/11/12 preserve tags1–9 byte meanings. Readers
