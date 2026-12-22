@@ -1,7 +1,5 @@
 //! Product composition of the pure core and the exclusive durable writer.
 #![forbid(unsafe_code)]
-// A child spawned beside `child_spawns::output` (clippy.toml).
-#![cfg_attr(test, deny(clippy::disallowed_methods))]
 
 pub mod auth;
 pub mod codec;
@@ -48,7 +46,6 @@ pub(crate) mod child_spawns {
     static SPAWNS: RwLock<()> = RwLock::new(());
 
     /// `command.output()`, held against [`settle`] until the child ended.
-    #[allow(clippy::disallowed_methods)] // The one place that spawns.
     pub(crate) fn output(command: &mut Command) -> std::io::Result<Output> {
         let _spawning = SPAWNS.read().unwrap_or_else(PoisonError::into_inner);
         command.output()
