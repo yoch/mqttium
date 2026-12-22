@@ -310,7 +310,8 @@ impl Broker {
     fn start(db: &Path, mode: &str) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
             .args(["--existing-db", db.to_str().unwrap()])
-            .args(["--listen", "127.0.0.1:0", "--storage-mode", mode])
+            .args(["--listen", "127.0.0.1:0", "--storage-mode"])
+            .args(mode.split(' '))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -387,11 +388,11 @@ fn is_sent_its_queue(addr: SocketAddr, name: &[u8], shape: &Shape) {
     }
 }
 
-/// Fills a store of the storage mode `mode`, then starts the broker twice
-/// on it, stopped in between. What the log holds is replayed by the first
+/// Fills a store of the storage mode `mode`, options of the broker after its
+/// name included, then starts the broker twice on it, stopped in between. What the log holds is replayed by the first
 /// start; the rest is written as one image.
 fn starts_again(mode: &str, name: &str, shape: &Shape) {
-    let directory = Directory::new(&format!("{mode}-{name}"));
+    let directory = Directory::new(&format!("{}-{name}", mode.replace(' ', "")));
     let db = directory.0.join("store.sqlite");
     let started = Instant::now();
     let mut image = VolatileHandle::open_or_create(&db, INCARNATION, STORED, None, false).unwrap();
@@ -428,6 +429,18 @@ fn a_durable_store_with_more_deliveries_than_exchange_slots_starts_again() {
 #[test]
 fn a_log_with_more_deliveries_than_exchange_slots_starts_again() {
     starts_again("log", "slots", &PAST_THE_EXCHANGE_SLOTS);
+}
+
+#[test]
+fn a_volatile_store_with_more_deliveries_than_exchange_slots_starts_again() {
+    let mode = "volatile --snapshot-interval 3600";
+    starts_again(mode, "slots", &PAST_THE_EXCHANGE_SLOTS);
+}
+
+#[test]
+fn delivery_shards_start_again_with_more_deliveries_than_exchange_slots() {
+    let mode = "durable --delivery-shards 2";
+    starts_again(mode, "slots", &PAST_THE_EXCHANGE_SLOTS);
 }
 
 #[test]
