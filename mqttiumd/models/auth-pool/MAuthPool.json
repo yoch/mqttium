@@ -3,7 +3,7 @@
   "status": "refinement",
   "acceptance": 2,
   "applies_to": "head",
-  "summary": "The password check of a CONNECT made off the coordinator (auth/pool.rs, auth/gate.rs, runtime.rs): submission (one slot of the source, one job in the bounded queue, then the entry of AuthState::waiting, or busy), two workers that dequeue a job and then read its cancel flag and their clock, drop a job whose connection has gone or whose deadline has passed without sending anything, and otherwise push the verdict on a bounded lane, waiting while it is full, then wake the coordinator; the pass, on one clock reading (the drain of the lane only when a CONNECT waits, read one verdict at a time until empty so that a worker waiting on a full lane joins the batch, settle and its retry under a reloaded table, the reload's install, the takes on a fresh clock and the CONNECT deadlines on the pass's), its sleep in both serving modes, and the broker's stop that drops the lane and the pool. The implementation's order passes, in both modes, at depth at least the workers and a lane of depth plus workers: at most PerSource checks per source and the source counts equal to what waits; no CONNECT decided under a table no longer in force; every check has never two outcomes and never none; a CONNECT answered busy for a full queue, at its submission or at a retry, only when no queued job is of a gone connection; a verdict of a waiting CONNECT never lies on the lane while the coordinator blocks without a signal on its way; every check ends in a quiet system; every verdict of a waiting CONNECT on the lane is received by the drain with time stopped before its deadline; and, with the lane's receiver dropped before the pool, the stop ends while a worker waits on a full lane. Witnessed branches: per-source refusal, a retry admitted by removing the job of a CONNECT closed at its budget (staggered deadlines, a delayed take and a reload in one run), a full queue at submission and at a retry, a retry queued again, a retry decided without a hash, a job dropped as late, a verdict left by the gate, a source reused after an expiry, an arrival during a delayed take, a CONNECT closed at its budget while its verdict is on the lane, a late decision and one in a pass the bound began, a full lane, a stop while a worker waits on it. Defective variants keep their counterexample: the wake before the push and no wake (a lost wake-up, which the budget still bounds, and whose effect is a late decision, not a close), the waiting entry inserted after the gate (and before that pass ends), the wait not bounded by the CONNECT deadline, a stale verdict discarded or accepted, a decision used after a reload of the same pass, a retry that keeps its source's slot when decided without a hash or answered busy under load, a retry refused at depth beside the job of a gone connection. The order as shipped, the pool joined before the lane's receiver drops, deadlocks the stop. Eviction on retry is model-checked at depth 1 with one worker; the preservation of a live sibling job at the production depth is carried by the runtime replay runtime_tests/check_retry_order.rs::a_retry_takes_the_place_of_a_closed_connects_requeued_job. Not covered by the model: a client's own close (the same release as the budget's, without time), several listeners, the queue depth changed by a reload.",
+  "summary": "The password check of a CONNECT made off the coordinator (auth/pool.rs, auth/gate.rs, runtime.rs): submission (one slot of the source, one job in the bounded queue, then the entry of AuthState::waiting; or, with the source at its bound or the queue full, a place in the bounded waiting room, or busy when that is full), a promotion loop that fills the places given back, the sources in rotation and the oldest CONNECT of each first, two workers that dequeue a job and then read its cancel flag and their clock, drop a job whose connection has gone or whose deadline has passed without sending anything, and otherwise push the verdict on a bounded lane, waiting while it is full, then wake the coordinator; the pass, on one clock reading (the CONNECTs past their deadline ended first, the drain of the lane whenever a check was in the pool when it was last read or was queued since, read one verdict at a time until empty so that a worker waiting on a full lane joins the batch, settle and its retry under a reloaded table, the reload's install, the takes on a fresh clock and the closes of clients), its sleep in both serving modes, and the broker's stop that drops the lane and the pool. The implementation's order passes, in both modes, at depth at least the workers and a lane of depth plus workers: at most PerSource checks per source and the source counts equal to the checks in the pool; a CONNECT waits for a place exactly once, within the bounds of its source and of the room, in the order of its source, only while something will end its wait, and never once a reload removed the file; no source gets two turns while another gets none, and one source alone never fills the room; no CONNECT decided under a table no longer in force, nor past its deadline; every check has never two outcomes and never none; the queue refuses a job, at a submission, a promotion or a retry, only when no queued job is of a gone connection; a verdict of a waiting CONNECT never lies on the lane while the coordinator blocks without a signal on its way; every CONNECT whose check is in the pool or that waits for a place ends in a quiet system; with time stopped before its deadline, one that waits for a place gets it; every verdict of a waiting CONNECT on the lane is received by the drain with time stopped before its deadline; and, with the lane's receiver dropped before the pool, the stop ends while a worker waits on a full lane; no worker stays on a lane full of verdicts of clients that closed. Witnessed branches: a wait for a slot of the source and one for a place in the queue, a promotion, a deadline reached while waiting, a reload that removes the file while a CONNECT waits, both busy answers of a full waiting room, a retry admitted by removing the job of a CONNECT closed at its budget (staggered deadlines, a delayed take and a reload in one run), a retry that waits again for a full queue, a retry queued again, a retry decided without a hash, a job dropped as late, a verdict left by the gate, a source reused after an expiry, an arrival during a delayed take, a CONNECT closed at its budget while its verdict is on the lane, a CONNECT ended at its budget although its verdict was pushed in time, a full lane, a stop while a worker waits on it. Defective variants keep their counterexample: the wake before the push and no wake (a lost wake-up, which the budget still bounds: the CONNECT is answered busy although its verdict is on the lane), the waiting entry inserted after the gate (and before that pass ends), the wait not bounded by the CONNECT deadline, a stale verdict discarded or accepted, a decision used after a reload of the same pass, a retry that keeps its source's slot when decided without a hash or made to wait again under load, a retry refused at depth beside the job of a gone connection, one source allowed the whole waiting room, a retry put before older CONNECTs of its source, a rotation that always serves the same source first, a waiting CONNECT counted as holding a slot, a wait with nothing in the pool to end it, a slot given back by an expiry or a reload that removes the file with no promotion, the lane read before the deadlines are judged. Two orders as shipped deadlock: the pool joined before the lane's receiver drops (the stop), and the lane read only while a CONNECT waits (a worker on a lane full of verdicts of clients that closed). Eviction on retry is model-checked at depth 1 with one worker; the preservation of a live sibling job at the production depth is carried by the runtime replay runtime_tests/check_retry_order.rs::a_retry_takes_the_place_of_a_closed_connects_requeued_job. Not covered by the model: a client's own close together with time, the arithmetic of the waiting room's bounds, several listeners, the queue depth changed by a reload.",
   "issues": [
     648
   ],
@@ -18,7 +18,11 @@
     "mqttiumd/crates/mqttiumd/src/runtime_tests/check_pool_shutdown.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/check_retry_order.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/check_deadline_busy.rs",
-    "mqttiumd/crates/mqttiumd/src/runtime_tests/check_pool_schedules.rs"
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/check_pool_schedules.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/check_wait.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+    "mqttiumd/crates/mqttiumd/tests/auth_wait_wire.rs",
+    "mqttiumd/crates/mqttiumd/src/auth/room/tests.rs"
   ],
   "replays": [
     {
@@ -62,8 +66,8 @@
       "test": "the_take_of_a_connect_waiting_for_its_password_check_settles_its_deadline_again"
     },
     {
-      "file": "mqttiumd/crates/mqttiumd/tests/credentials_wire.rs",
-      "test": "per_source_bound_answers_busy"
+      "file": "mqttiumd/crates/mqttiumd/tests/auth_wait_wire.rs",
+      "test": "the_fifth_connect_of_an_address_waits_and_is_accepted"
     },
     {
       "file": "mqttiumd/crates/mqttiumd/tests/credentials_wire.rs",
@@ -72,6 +76,30 @@
     {
       "file": "mqttiumd/crates/mqttiumd/src/wake.rs",
       "test": "a_signal_raised_before_the_wait_is_consumed_without_waiting"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/check_retry_order.rs",
+      "test": "the_fifth_connect_of_an_address_waits_for_a_slot_of_its_address"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/check_wait.rs",
+      "test": "a_new_connect_does_not_pass_those_that_wait"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/check_wait.rs",
+      "test": "a_connect_whose_budget_ends_while_it_waits_for_a_place_is_answered_busy"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/check_wait.rs",
+      "test": "the_slot_of_a_connection_that_closes_goes_to_a_connect_that_waits"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/check_wait.rs",
+      "test": "a_connect_that_waits_is_checked_once_under_the_table_a_reload_installed"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/auth/room/tests.rs",
+      "test": "the_room_keeps_the_order_of_each_address_and_the_turns"
     }
   ],
   "not_replayed": "mut-leak-source-on-retry-full and mut-keep-cancelled-on-retry are held by neighbouring tests, not replays: each configuration's 'neighbour' names the tests and says how their schedule differs from the counterexample (the submission half of mut-keep-cancelled-on-retry is also pinned by a_flood_of_costly_connects_does_not_starve_a_good_one). The lost wake-ups are covered by Loom harnesses and by runtime_tests/check_pool_schedules.rs::a_verdict_signalled_in_the_pass_that_queued_it_is_read_by_the_next_pass, which stops at the next pass's gate and does not run the blocking wait; the single-owner sleep has no replay of its own. runtime_tests/check_pool_schedules.rs::a_check_dropped_unhashed_is_ended_by_the_owner_wait_bound_alone shows the wait's bound in the single-owner loop, with the check dropped after the decision rather than during the wait.",
@@ -81,10 +109,14 @@
   },
   "witnesses": {
     "QuietAuthProgress": [
-      "MAuthPool-reach-waiting.cfg"
+      "MAuthPool-reach-waiting.cfg",
+      "MAuthPool-reach-deferred-source.cfg"
     ],
     "VerdictReceived": [
       "MAuthPool-reach-verdict-ready.cfg"
+    ],
+    "DeferredPromoted": [
+      "MAuthPool-reach-deferred-source.cfg"
     ]
   },
   "configs": [
@@ -95,28 +127,37 @@
       "invariants": [
         "TypeOK",
         "PerSourceBound",
-        "SourceCountMatchesWaiting",
+        "SourceCountMatchesInPool",
         "NoStaleTableDecision",
+        "NoLateDecision",
         "NeverTwoOutcomes",
         "NeverNoOutcome",
         "NoLostWakeup",
         "NoBusyBesideCancelled",
-        "NoLiveEviction"
+        "NoLiveEviction",
+        "DeferredCountsExact",
+        "DeferredBounds",
+        "DeferredNeedsInPool",
+        "FifoWithinSource",
+        "RoundRobinFairness",
+        "NoLockoutByOneSource",
+        "NoDeferredWithoutFile"
       ],
       "disabled_actions": {
+        "Tick": "MaxClock = 0: time is the two-CONNECT configurations'",
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Expire": "MaxClock = 0: time is the two-CONNECT configurations'",
+        "Forget": "Closes = FALSE: a client's close is repaired-wait-close's",
         "OwnerSleep": "threaded mode: the single owner's sleep",
         "OwnerCheck": "threaded mode: the single owner's sleep",
         "OwnerWoken": "threaded mode: the single owner's sleep",
         "OwnerPolled": "threaded mode: the single owner's sleep",
+        "TimerFire": "MaxClock = 0: time is the two-CONNECT configurations'",
         "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "Tick": "MaxClock = 0: time is the two-CONNECT configurations'",
-        "Expire": "MaxClock = 0: time is the two-CONNECT configurations'",
-        "TimerFire": "MaxClock = 0: time is the two-CONNECT configurations'"
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
       }
     },
     {
@@ -126,26 +167,35 @@
       "invariants": [
         "TypeOK",
         "PerSourceBound",
-        "SourceCountMatchesWaiting",
+        "SourceCountMatchesInPool",
         "NoStaleTableDecision",
+        "NoLateDecision",
         "NeverTwoOutcomes",
         "NeverNoOutcome",
         "NoLostWakeup",
         "NoBusyBesideCancelled",
-        "NoLiveEviction"
+        "NoLiveEviction",
+        "DeferredCountsExact",
+        "DeferredBounds",
+        "DeferredNeedsInPool",
+        "FifoWithinSource",
+        "RoundRobinFairness",
+        "NoLockoutByOneSource",
+        "NoDeferredWithoutFile"
       ],
       "disabled_actions": {
+        "Sighup": "MaxReloads = 0: the reload is the threaded run's",
+        "Tick": "MaxClock = 0: time is the two-CONNECT configurations'",
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Expire": "MaxClock = 0: time is the two-CONNECT configurations'",
+        "Forget": "Closes = FALSE: a client's close is repaired-wait-close's",
         "Wait": "single-owner mode: the threaded wait",
+        "TimerFire": "MaxClock = 0: time is the two-CONNECT configurations'",
         "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "Tick": "MaxClock = 0: time is the two-CONNECT configurations'",
-        "Expire": "MaxClock = 0: time is the two-CONNECT configurations'",
-        "TimerFire": "MaxClock = 0: time is the two-CONNECT configurations'",
-        "Sighup": "MaxReloads = 0: the reload is the threaded run's"
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
       }
     },
     {
@@ -155,28 +205,38 @@
       "invariants": [
         "TypeOK",
         "PerSourceBound",
-        "SourceCountMatchesWaiting",
+        "SourceCountMatchesInPool",
         "NoStaleTableDecision",
+        "NoLateDecision",
         "NeverTwoOutcomes",
         "NeverNoOutcome",
         "NoLostWakeup",
         "NoBusyBesideCancelled",
-        "NoLiveEviction"
+        "NoLiveEviction",
+        "DeferredCountsExact",
+        "DeferredBounds",
+        "DeferredNeedsInPool",
+        "FifoWithinSource",
+        "RoundRobinFairness",
+        "NoLockoutByOneSource",
+        "NoDeferredWithoutFile"
       ],
       "disabled_actions": {
+        "Tick": "MaxClock = 0: time is the two-CONNECT configurations'",
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Expire": "MaxClock = 0: time is the two-CONNECT configurations'",
+        "TakeBegin": "no CONNECT waits for a place: no source passes its bound and the pool holds every check",
+        "Forget": "Closes = FALSE: a client's close is repaired-wait-close's",
         "OwnerSleep": "threaded mode: the single owner's sleep",
         "OwnerCheck": "threaded mode: the single owner's sleep",
         "OwnerWoken": "threaded mode: the single owner's sleep",
         "OwnerPolled": "threaded mode: the single owner's sleep",
+        "TimerFire": "MaxClock = 0: time is the two-CONNECT configurations'",
         "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "Tick": "MaxClock = 0: time is the two-CONNECT configurations'",
-        "Expire": "MaxClock = 0: time is the two-CONNECT configurations'",
-        "TimerFire": "MaxClock = 0: time is the two-CONNECT configurations'"
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
       }
     },
     {
@@ -186,15 +246,29 @@
       "invariants": [
         "TypeOK",
         "PerSourceBound",
-        "SourceCountMatchesWaiting",
+        "SourceCountMatchesInPool",
         "NoStaleTableDecision",
+        "NoLateDecision",
         "NeverTwoOutcomes",
         "NeverNoOutcome",
         "NoLostWakeup",
         "NoBusyBesideCancelled",
-        "NoLiveEviction"
+        "NoLiveEviction",
+        "DeferredCountsExact",
+        "DeferredBounds",
+        "DeferredNeedsInPool",
+        "FifoWithinSource",
+        "RoundRobinFairness",
+        "NoLockoutByOneSource",
+        "NoDeferredWithoutFile"
       ],
       "disabled_actions": {
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Promote": "no CONNECT waits for a place: no source passes its bound and the pool holds every check",
+        "PromoteDone": "no CONNECT waits for a place: no source passes its bound and the pool holds every check",
+        "TakeBegin": "no CONNECT waits for a place: no source passes its bound and the pool holds every check",
+        "Forget": "Closes = FALSE: a client's close is repaired-wait-close's",
         "OwnerSleep": "threaded mode: the single owner's sleep",
         "OwnerCheck": "threaded mode: the single owner's sleep",
         "OwnerWoken": "threaded mode: the single owner's sleep",
@@ -202,9 +276,7 @@
         "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
       }
     },
     {
@@ -214,23 +286,35 @@
       "invariants": [
         "TypeOK",
         "PerSourceBound",
-        "SourceCountMatchesWaiting",
+        "SourceCountMatchesInPool",
         "NoStaleTableDecision",
+        "NoLateDecision",
         "NeverTwoOutcomes",
         "NeverNoOutcome",
         "NoLostWakeup",
         "NoBusyBesideCancelled",
-        "NoLiveEviction"
+        "NoLiveEviction",
+        "DeferredCountsExact",
+        "DeferredBounds",
+        "DeferredNeedsInPool",
+        "FifoWithinSource",
+        "RoundRobinFairness",
+        "NoLockoutByOneSource",
+        "NoDeferredWithoutFile"
       ],
       "disabled_actions": {
+        "Sighup": "MaxReloads = 0: the reload is the threaded run's",
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Promote": "no CONNECT waits for a place: no source passes its bound and the pool holds every check",
+        "PromoteDone": "no CONNECT waits for a place: no source passes its bound and the pool holds every check",
+        "TakeBegin": "no CONNECT waits for a place: no source passes its bound and the pool holds every check",
+        "Forget": "Closes = FALSE: a client's close is repaired-wait-close's",
         "Wait": "single-owner mode: the threaded wait",
         "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "Sighup": "MaxReloads = 0: the reload is the threaded run's"
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
       }
     },
     {
@@ -240,15 +324,28 @@
       "invariants": [
         "TypeOK",
         "PerSourceBound",
-        "SourceCountMatchesWaiting",
+        "SourceCountMatchesInPool",
         "NoStaleTableDecision",
+        "NoLateDecision",
         "NeverTwoOutcomes",
         "NeverNoOutcome",
         "NoLostWakeup",
         "NoBusyBesideCancelled",
-        "NoLiveEviction"
+        "NoLiveEviction",
+        "DeferredCountsExact",
+        "DeferredBounds",
+        "DeferredNeedsInPool",
+        "FifoWithinSource",
+        "RoundRobinFairness",
+        "NoLockoutByOneSource",
+        "NoDeferredWithoutFile"
       ],
       "disabled_actions": {
+        "Sighup": "MaxReloads = 0: one source, no reload",
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "TakeBegin": "two CONNECTs: one holds the slot, the other waits, and none is taken after them",
+        "Forget": "Closes = FALSE: a client's close is repaired-wait-close's",
         "OwnerSleep": "threaded mode: the single owner's sleep",
         "OwnerCheck": "threaded mode: the single owner's sleep",
         "OwnerWoken": "threaded mode: the single owner's sleep",
@@ -256,10 +353,7 @@
         "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "Sighup": "MaxReloads = 0: one source, no reload"
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
       }
     },
     {
@@ -268,6 +362,13 @@
       "expect": "pass",
       "property": "QuietAuthProgress",
       "disabled_actions": {
+        "Sighup": "MaxReloads = 0: the reload is the one-CONNECT configuration's (-reload)",
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Promote": "no CONNECT waits for a place: no source passes its bound and the pool holds every check",
+        "PromoteDone": "no CONNECT waits for a place: no source passes its bound and the pool holds every check",
+        "TakeBegin": "no CONNECT waits for a place: no source passes its bound and the pool holds every check",
+        "Forget": "Closes = FALSE: a client's close is repaired-wait-close's",
         "OwnerSleep": "threaded mode: the single owner's sleep",
         "OwnerCheck": "threaded mode: the single owner's sleep",
         "OwnerWoken": "threaded mode: the single owner's sleep",
@@ -275,10 +376,7 @@
         "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "Sighup": "MaxReloads = 0: the reload is the one-CONNECT configuration's (-reload)"
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
       }
     },
     {
@@ -287,14 +385,18 @@
       "expect": "pass",
       "property": "QuietAuthProgress",
       "disabled_actions": {
+        "Sighup": "MaxReloads = 0: the reload is the one-CONNECT configuration's (-reload)",
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Promote": "no CONNECT waits for a place: no source passes its bound and the pool holds every check",
+        "PromoteDone": "no CONNECT waits for a place: no source passes its bound and the pool holds every check",
+        "TakeBegin": "no CONNECT waits for a place: no source passes its bound and the pool holds every check",
+        "Forget": "Closes = FALSE: a client's close is repaired-wait-close's",
         "Wait": "single-owner mode: the threaded wait",
         "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "Sighup": "MaxReloads = 0: the reload is the one-CONNECT configuration's (-reload)"
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
       }
     },
     {
@@ -303,6 +405,12 @@
       "expect": "pass",
       "property": "QuietAuthProgress",
       "disabled_actions": {
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Promote": "one CONNECT: none waits for a place while another holds one",
+        "PromoteDone": "one CONNECT: none waits for a place while another holds one",
+        "TakeBegin": "one CONNECT: none waits for a place while another holds one",
+        "Forget": "Closes = FALSE: a client's close is repaired-wait-close's",
         "OwnerSleep": "threaded mode: the single owner's sleep",
         "OwnerCheck": "threaded mode: the single owner's sleep",
         "OwnerWoken": "threaded mode: the single owner's sleep",
@@ -310,9 +418,7 @@
         "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
       }
     },
     {
@@ -321,13 +427,17 @@
       "expect": "pass",
       "property": "QuietAuthProgress",
       "disabled_actions": {
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Promote": "one CONNECT: none waits for a place while another holds one",
+        "PromoteDone": "one CONNECT: none waits for a place while another holds one",
+        "TakeBegin": "one CONNECT: none waits for a place while another holds one",
+        "Forget": "Closes = FALSE: a client's close is repaired-wait-close's",
         "Wait": "single-owner mode: the threaded wait",
         "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
       }
     },
     {
@@ -336,19 +446,23 @@
       "expect": "pass",
       "property": "VerdictReceived",
       "disabled_actions": {
+        "Sighup": "MaxReloads = 0: the reload is the one-CONNECT configuration's (-reload)",
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Expire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline",
+        "Promote": "no CONNECT waits for a place: no source passes its bound and the pool holds every check",
+        "PromoteDone": "no CONNECT waits for a place: no source passes its bound and the pool holds every check",
+        "TakeBegin": "no CONNECT waits for a place: no source passes its bound and the pool holds every check",
+        "Forget": "Closes = FALSE: a client's close is repaired-wait-close's",
         "OwnerSleep": "threaded mode: the single owner's sleep",
         "OwnerCheck": "threaded mode: the single owner's sleep",
         "OwnerWoken": "threaded mode: the single owner's sleep",
         "OwnerPolled": "threaded mode: the single owner's sleep",
+        "TimerFire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline",
         "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "Sighup": "MaxReloads = 0: the reload is the one-CONNECT configuration's (-reload)",
-        "Expire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline",
-        "TimerFire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline"
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
       }
     },
     {
@@ -357,16 +471,20 @@
       "expect": "pass",
       "property": "VerdictReceived",
       "disabled_actions": {
+        "Sighup": "MaxReloads = 0: the reload is the one-CONNECT configuration's (-reload)",
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Expire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline",
+        "Promote": "no CONNECT waits for a place: no source passes its bound and the pool holds every check",
+        "PromoteDone": "no CONNECT waits for a place: no source passes its bound and the pool holds every check",
+        "TakeBegin": "no CONNECT waits for a place: no source passes its bound and the pool holds every check",
+        "Forget": "Closes = FALSE: a client's close is repaired-wait-close's",
         "Wait": "single-owner mode: the threaded wait",
+        "TimerFire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline",
         "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "Sighup": "MaxReloads = 0: the reload is the one-CONNECT configuration's (-reload)",
-        "Expire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline",
-        "TimerFire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline"
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
       }
     },
     {
@@ -375,18 +493,22 @@
       "expect": "pass",
       "property": "VerdictReceived",
       "disabled_actions": {
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Expire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline",
+        "Promote": "one CONNECT: none waits for a place while another holds one",
+        "PromoteDone": "one CONNECT: none waits for a place while another holds one",
+        "TakeBegin": "one CONNECT: none waits for a place while another holds one",
+        "Forget": "Closes = FALSE: a client's close is repaired-wait-close's",
         "OwnerSleep": "threaded mode: the single owner's sleep",
         "OwnerCheck": "threaded mode: the single owner's sleep",
         "OwnerWoken": "threaded mode: the single owner's sleep",
         "OwnerPolled": "threaded mode: the single owner's sleep",
+        "TimerFire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline",
         "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "Expire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline",
-        "TimerFire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline"
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
       }
     },
     {
@@ -395,15 +517,19 @@
       "expect": "pass",
       "property": "VerdictReceived",
       "disabled_actions": {
-        "Wait": "single-owner mode: the threaded wait",
-        "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "Expire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline",
-        "TimerFire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline"
+        "Promote": "one CONNECT: none waits for a place while another holds one",
+        "PromoteDone": "one CONNECT: none waits for a place while another holds one",
+        "TakeBegin": "one CONNECT: none waits for a place while another holds one",
+        "Forget": "Closes = FALSE: a client's close is repaired-wait-close's",
+        "Wait": "single-owner mode: the threaded wait",
+        "TimerFire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline",
+        "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
       }
     },
     {
@@ -413,20 +539,29 @@
       "invariants": [
         "TypeOK",
         "PerSourceBound",
-        "SourceCountMatchesWaiting",
+        "SourceCountMatchesInPool",
         "NoStaleTableDecision",
+        "NoLateDecision",
         "NeverTwoOutcomes",
         "NeverNoOutcome",
         "NoLostWakeup",
         "NoBusyBesideCancelled",
-        "NoLiveEviction"
+        "NoLiveEviction",
+        "DeferredCountsExact",
+        "DeferredBounds",
+        "DeferredNeedsInPool",
+        "FifoWithinSource",
+        "RoundRobinFairness",
+        "NoLockoutByOneSource",
+        "NoDeferredWithoutFile"
       ],
       "disabled_actions": {
+        "Sighup": "MaxReloads = 0: the lane, not the reload",
+        "Forget": "Closes = FALSE: a client's close is repaired-wait-close's",
         "OwnerSleep": "threaded mode: the single owner's sleep",
         "OwnerCheck": "threaded mode: the single owner's sleep",
         "OwnerWoken": "threaded mode: the single owner's sleep",
-        "OwnerPolled": "threaded mode: the single owner's sleep",
-        "Sighup": "MaxReloads = 0: the lane, not the reload"
+        "OwnerPolled": "threaded mode: the single owner's sleep"
       }
     },
     {
@@ -436,15 +571,27 @@
       "invariants": [
         "TypeOK",
         "PerSourceBound",
-        "SourceCountMatchesWaiting",
+        "SourceCountMatchesInPool",
         "NoStaleTableDecision",
+        "NoLateDecision",
         "NeverTwoOutcomes",
         "NeverNoOutcome",
         "NoLostWakeup",
         "NoBusyBesideCancelled",
-        "NoLiveEviction"
+        "NoLiveEviction",
+        "DeferredCountsExact",
+        "DeferredBounds",
+        "DeferredNeedsInPool",
+        "FifoWithinSource",
+        "RoundRobinFairness",
+        "NoLockoutByOneSource",
+        "NoDeferredWithoutFile"
       ],
       "disabled_actions": {
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "TakeBegin": "two CONNECTs: one holds the slot, the other waits, and none is taken after them",
+        "Forget": "Closes = FALSE: a client's close is repaired-wait-close's",
         "OwnerSleep": "threaded mode: the single owner's sleep",
         "OwnerCheck": "threaded mode: the single owner's sleep",
         "OwnerWoken": "threaded mode: the single owner's sleep",
@@ -452,9 +599,7 @@
         "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
       }
     },
     {
@@ -463,6 +608,10 @@
       "expect": "pass",
       "property": "QuietAuthProgress",
       "disabled_actions": {
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "TakeBegin": "two CONNECTs: one holds the slot, the other waits, and none is taken after them",
+        "Forget": "Closes = FALSE: a client's close is repaired-wait-close's",
         "OwnerSleep": "threaded mode: the single owner's sleep",
         "OwnerCheck": "threaded mode: the single owner's sleep",
         "OwnerWoken": "threaded mode: the single owner's sleep",
@@ -470,9 +619,7 @@
         "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
       }
     },
     {
@@ -481,18 +628,20 @@
       "expect": "pass",
       "property": "VerdictReceived",
       "disabled_actions": {
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Expire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline",
+        "TakeBegin": "two CONNECTs: one holds the slot, the other waits, and none is taken after them",
+        "Forget": "Closes = FALSE: a client's close is repaired-wait-close's",
         "OwnerSleep": "threaded mode: the single owner's sleep",
         "OwnerCheck": "threaded mode: the single owner's sleep",
         "OwnerWoken": "threaded mode: the single owner's sleep",
         "OwnerPolled": "threaded mode: the single owner's sleep",
+        "TimerFire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline",
         "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "Expire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline",
-        "TimerFire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline"
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
       }
     },
     {
@@ -501,13 +650,15 @@
       "expect": "pass",
       "property": "QuietAuthProgress",
       "disabled_actions": {
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "TakeBegin": "two CONNECTs: one holds the slot, the other waits, and none is taken after them",
+        "Forget": "Closes = FALSE: a client's close is repaired-wait-close's",
         "Wait": "single-owner mode: the threaded wait",
         "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
       }
     },
     {
@@ -516,15 +667,325 @@
       "expect": "pass",
       "property": "VerdictReceived",
       "disabled_actions": {
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Expire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline",
+        "TakeBegin": "two CONNECTs: one holds the slot, the other waits, and none is taken after them",
+        "Forget": "Closes = FALSE: a client's close is repaired-wait-close's",
+        "Wait": "single-owner mode: the threaded wait",
+        "TimerFire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline",
+        "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
+      }
+    },
+    {
+      "config": "MAuthPool-repaired-wait-time.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "PerSourceBound",
+        "SourceCountMatchesInPool",
+        "NoStaleTableDecision",
+        "NoLateDecision",
+        "NeverTwoOutcomes",
+        "NeverNoOutcome",
+        "NoLostWakeup",
+        "NoBusyBesideCancelled",
+        "NoLiveEviction",
+        "DeferredCountsExact",
+        "DeferredBounds",
+        "DeferredNeedsInPool",
+        "FifoWithinSource",
+        "RoundRobinFairness",
+        "NoLockoutByOneSource",
+        "NoDeferredWithoutFile"
+      ],
+      "disabled_actions": {
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "TakeBegin": "two CONNECTs: one holds the slot, the other waits, and none is taken after them",
+        "Forget": "Closes = FALSE: a client's close is repaired-wait-close's",
+        "OwnerSleep": "threaded mode: the single owner's sleep",
+        "OwnerCheck": "threaded mode: the single owner's sleep",
+        "OwnerWoken": "threaded mode: the single owner's sleep",
+        "OwnerPolled": "threaded mode: the single owner's sleep",
+        "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
+      }
+    },
+    {
+      "config": "MAuthPool-repaired-wait-time-single.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "PerSourceBound",
+        "SourceCountMatchesInPool",
+        "NoStaleTableDecision",
+        "NoLateDecision",
+        "NeverTwoOutcomes",
+        "NeverNoOutcome",
+        "NoLostWakeup",
+        "NoBusyBesideCancelled",
+        "NoLiveEviction",
+        "DeferredCountsExact",
+        "DeferredBounds",
+        "DeferredNeedsInPool",
+        "FifoWithinSource",
+        "RoundRobinFairness",
+        "NoLockoutByOneSource",
+        "NoDeferredWithoutFile"
+      ],
+      "disabled_actions": {
+        "Sighup": "MaxReloads = 0: the reload is the threaded run's",
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "TakeBegin": "two CONNECTs: one holds the slot, the other waits, and none is taken after them",
+        "Forget": "Closes = FALSE: a client's close is repaired-wait-close's",
         "Wait": "single-owner mode: the threaded wait",
         "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
-        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
+      }
+    },
+    {
+      "config": "MAuthPool-repaired-wait-close.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "PerSourceBound",
+        "SourceCountMatchesInPool",
+        "NoStaleTableDecision",
+        "NoLateDecision",
+        "NeverTwoOutcomes",
+        "NeverNoOutcome",
+        "NoLostWakeup",
+        "NoBusyBesideCancelled",
+        "NoLiveEviction",
+        "DeferredCountsExact",
+        "DeferredBounds",
+        "DeferredNeedsInPool",
+        "FifoWithinSource",
+        "RoundRobinFairness",
+        "NoLockoutByOneSource",
+        "NoDeferredWithoutFile"
+      ],
+      "disabled_actions": {
+        "Tick": "MaxClock = 0: time is the two-CONNECT configurations'",
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Expire": "MaxClock = 0: time is the two-CONNECT configurations'",
+        "OwnerSleep": "threaded mode: the single owner's sleep",
+        "OwnerCheck": "threaded mode: the single owner's sleep",
+        "OwnerWoken": "threaded mode: the single owner's sleep",
+        "OwnerPolled": "threaded mode: the single owner's sleep",
+        "TimerFire": "MaxClock = 0: time is the two-CONNECT configurations'",
+        "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
+      }
+    },
+    {
+      "config": "MAuthPool-repaired-wait-order.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "PerSourceBound",
+        "SourceCountMatchesInPool",
+        "NoStaleTableDecision",
+        "NoLateDecision",
+        "NeverTwoOutcomes",
+        "NeverNoOutcome",
+        "NoLostWakeup",
+        "NoBusyBesideCancelled",
+        "NoLiveEviction",
+        "DeferredCountsExact",
+        "DeferredBounds",
+        "DeferredNeedsInPool",
+        "FifoWithinSource",
+        "RoundRobinFairness",
+        "NoLockoutByOneSource",
+        "NoDeferredWithoutFile"
+      ],
+      "disabled_actions": {
+        "Tick": "MaxClock = 0: time is the two-CONNECT configurations'",
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Expire": "MaxClock = 0: time is the two-CONNECT configurations'",
+        "Forget": "Closes = FALSE: a client's close is repaired-wait-close's",
+        "OwnerSleep": "threaded mode: the single owner's sleep",
+        "OwnerCheck": "threaded mode: the single owner's sleep",
+        "OwnerWoken": "threaded mode: the single owner's sleep",
+        "OwnerPolled": "threaded mode: the single owner's sleep",
+        "TimerFire": "MaxClock = 0: time is the two-CONNECT configurations'",
+        "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
+      }
+    },
+    {
+      "config": "MAuthPool-repaired-wait-flood.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "PerSourceBound",
+        "SourceCountMatchesInPool",
+        "NoStaleTableDecision",
+        "NoLateDecision",
+        "NeverTwoOutcomes",
+        "NeverNoOutcome",
+        "NoLostWakeup",
+        "NoBusyBesideCancelled",
+        "NoLiveEviction",
+        "DeferredCountsExact",
+        "DeferredBounds",
+        "DeferredNeedsInPool",
+        "FifoWithinSource",
+        "RoundRobinFairness",
+        "NoLockoutByOneSource",
+        "NoDeferredWithoutFile"
+      ],
+      "disabled_actions": {
+        "Sighup": "MaxReloads = 0: the reload is repaired-wait-order's",
+        "Tick": "MaxClock = 0: time is the two-CONNECT configurations'",
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Expire": "MaxClock = 0: time is the two-CONNECT configurations'",
+        "Forget": "Closes = FALSE: a client's close is repaired-wait-close's",
+        "OwnerSleep": "threaded mode: the single owner's sleep",
+        "OwnerCheck": "threaded mode: the single owner's sleep",
+        "OwnerWoken": "threaded mode: the single owner's sleep",
+        "OwnerPolled": "threaded mode: the single owner's sleep",
+        "TimerFire": "MaxClock = 0: time is the two-CONNECT configurations'",
+        "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
+      }
+    },
+    {
+      "config": "MAuthPool-repaired-wait-unavailable.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "PerSourceBound",
+        "SourceCountMatchesInPool",
+        "NoStaleTableDecision",
+        "NoLateDecision",
+        "NeverTwoOutcomes",
+        "NeverNoOutcome",
+        "NoLostWakeup",
+        "NoBusyBesideCancelled",
+        "NoLiveEviction",
+        "DeferredCountsExact",
+        "DeferredBounds",
+        "DeferredNeedsInPool",
+        "FifoWithinSource",
+        "RoundRobinFairness",
+        "NoLockoutByOneSource",
+        "NoDeferredWithoutFile"
+      ],
+      "disabled_actions": {
+        "Tick": "MaxClock = 0: time is the two-CONNECT configurations'",
+        "WorkerPop": "PoolStarts = FALSE: the pool takes no job, and no CONNECT waits for a place",
+        "WorkerCheck": "PoolStarts = FALSE: the pool takes no job, and no CONNECT waits for a place",
+        "WorkerHash": "PoolStarts = FALSE: the pool takes no job, and no CONNECT waits for a place",
+        "WorkerPush": "PoolStarts = FALSE: the pool takes no job, and no CONNECT waits for a place",
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerSwap": "PoolStarts = FALSE: the pool takes no job, and no CONNECT waits for a place",
+        "WorkerNotify": "PoolStarts = FALSE: the pool takes no job, and no CONNECT waits for a place",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Expire": "MaxClock = 0: time is the two-CONNECT configurations'",
+        "ReadVerdict": "PoolStarts = FALSE: the pool takes no job, and no CONNECT waits for a place",
+        "ReadDone": "PoolStarts = FALSE: the pool takes no job, and no CONNECT waits for a place",
+        "Settle": "PoolStarts = FALSE: the pool takes no job, and no CONNECT waits for a place",
+        "SettleDone": "PoolStarts = FALSE: the pool takes no job, and no CONNECT waits for a place",
+        "Promote": "PoolStarts = FALSE: the pool takes no job, and no CONNECT waits for a place",
+        "PromoteDone": "PoolStarts = FALSE: the pool takes no job, and no CONNECT waits for a place",
+        "TakeBegin": "PoolStarts = FALSE: the pool takes no job, and no CONNECT waits for a place",
+        "Forget": "Closes = FALSE: a client's close is repaired-wait-close's",
+        "OwnerSleep": "threaded mode: the single owner's sleep",
+        "OwnerCheck": "threaded mode: the single owner's sleep",
+        "OwnerWoken": "threaded mode: the single owner's sleep",
+        "OwnerPolled": "threaded mode: the single owner's sleep",
+        "TimerFire": "MaxClock = 0: time is the two-CONNECT configurations'",
+        "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
+      }
+    },
+    {
+      "config": "MAuthPool-repaired-wait-progress.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "property": "QuietAuthProgress",
+      "disabled_actions": {
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "TakeBegin": "two CONNECTs: one holds the slot, the other waits, and none is taken after them",
+        "Forget": "Closes = FALSE: a client's close is repaired-wait-close's",
+        "OwnerSleep": "threaded mode: the single owner's sleep",
+        "OwnerCheck": "threaded mode: the single owner's sleep",
+        "OwnerWoken": "threaded mode: the single owner's sleep",
+        "OwnerPolled": "threaded mode: the single owner's sleep",
+        "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
+      }
+    },
+    {
+      "config": "MAuthPool-repaired-wait-promoted.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "property": "DeferredPromoted",
+      "disabled_actions": {
+        "Sighup": "MaxReloads = 0: the reload is repaired-wait-order's",
         "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "Expire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline",
-        "TimerFire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline"
+        "Forget": "Closes = FALSE: a client's close is repaired-wait-close's",
+        "OwnerSleep": "threaded mode: the single owner's sleep",
+        "OwnerCheck": "threaded mode: the single owner's sleep",
+        "OwnerWoken": "threaded mode: the single owner's sleep",
+        "OwnerPolled": "threaded mode: the single owner's sleep",
+        "TimerFire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline",
+        "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
+      }
+    },
+    {
+      "config": "MAuthPool-repaired-wait-promoted-single.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "property": "DeferredPromoted",
+      "disabled_actions": {
+        "Sighup": "MaxReloads = 0: the reload is the threaded run's",
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Expire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline",
+        "Forget": "Closes = FALSE: a client's close is repaired-wait-close's",
+        "Wait": "single-owner mode: the threaded wait",
+        "TimerFire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline",
+        "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
       }
     },
     {
@@ -552,16 +1013,16 @@
       "invariant": "NoVerdictReadyWitness"
     },
     {
-      "config": "MAuthPool-reach-source-refusal.cfg",
+      "config": "MAuthPool-reach-deferred-source.cfg",
       "kind": "reach",
       "expect": "violation",
-      "invariant": "NoSourceRefusalWitness"
+      "invariant": "NoDeferredSourceWitness"
     },
     {
-      "config": "MAuthPool-reach-submit-full.cfg",
+      "config": "MAuthPool-reach-deferred-full.cfg",
       "kind": "reach",
       "expect": "violation",
-      "invariant": "NoSubmitFullWitness"
+      "invariant": "NoDeferredFullWitness"
     },
     {
       "config": "MAuthPool-reach-retry.cfg",
@@ -570,10 +1031,10 @@
       "invariant": "NoRetryWitness"
     },
     {
-      "config": "MAuthPool-reach-retry-full.cfg",
+      "config": "MAuthPool-reach-retry-deferred.cfg",
       "kind": "reach",
       "expect": "violation",
-      "invariant": "NoRetryFullWitness"
+      "invariant": "NoRetryDeferredWitness"
     },
     {
       "config": "MAuthPool-reach-hashless.cfg",
@@ -612,16 +1073,10 @@
       "invariant": "NoCancelAfterPushWitness"
     },
     {
-      "config": "MAuthPool-reach-late-decision.cfg",
+      "config": "MAuthPool-reach-on-time-budget.cfg",
       "kind": "reach",
       "expect": "violation",
-      "invariant": "NoLateDecisionWitness"
-    },
-    {
-      "config": "MAuthPool-reach-timer-late-decision.cfg",
-      "kind": "reach",
-      "expect": "violation",
-      "invariant": "NoTimerLateDecisionWitness"
+      "invariant": "NoOnTimeBudgetWitness"
     },
     {
       "config": "MAuthPool-reach-retained-retry.cfg",
@@ -642,6 +1097,36 @@
       "invariant": "NoStopOnFullLaneWitness"
     },
     {
+      "config": "MAuthPool-reach-promoted.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoPromotedWitness"
+    },
+    {
+      "config": "MAuthPool-reach-deferred-expire.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoDeferredExpireWitness"
+    },
+    {
+      "config": "MAuthPool-reach-deferred-hashless.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoDeferredReloadHashlessWitness"
+    },
+    {
+      "config": "MAuthPool-reach-busy-source-wait.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoBusySourceWaitWitness"
+    },
+    {
+      "config": "MAuthPool-reach-busy-global-wait.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoBusyGlobalWaitWitness"
+    },
+    {
       "config": "MAuthPool-released-pool-dropped-first.cfg",
       "kind": "released",
       "expect": "deadlock",
@@ -660,6 +1145,18 @@
         {
           "file": "mqttiumd/crates/mqttiumd/src/auth/pool/loom_tests.rs",
           "test": "loom_auth_pool_stop_with_a_full_lane_drops_the_lane_first"
+        }
+      ]
+    },
+    {
+      "config": "MAuthPool-released-gate-on-waiting.cfg",
+      "kind": "released",
+      "expect": "deadlock",
+      "fixed_by": "70d76b1484f754b3e31dd4b3cef1961620a9fd7e",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/check_pool_shutdown.rs",
+          "test": "a_lane_full_of_verdicts_of_gone_connections_does_not_hold_the_next_check"
         }
       ]
     },
@@ -852,10 +1349,10 @@
         "tests": [
           {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/check_pool_schedules.rs",
-            "test": "a_retry_refused_by_a_full_queue_gives_back_its_sources_slot"
+            "test": "a_retry_that_finds_the_queue_full_waits_again_and_gives_back_its_sources_slot"
           }
         ],
-        "differs": "The final step is the trace's: the verdict of the replaced table is retried with both workers busy and the queue full, answered busy, and the source's count reads 0. The prefix differs in three ways: the reload is AuthState::install between passes, with the verdict pushed before it, where the trace reloads within a pass and pushes after that pass's gate; the workers and the queue are filled by four direct submissions with no source, where the trace uses CONNECTs of four other sources, so the count is read for the retried source only; depth 2 comes from a costly line in the password file, where the model sets it as a constant."
+        "differs": "The final step is the trace's: the verdict of the replaced table is retried with both workers busy and the queue full, its CONNECT waits again, and the source's count reads 0. The prefix differs in three ways: the reload is AuthState::install between passes, with the verdict pushed before it, where the trace reloads within a pass and pushes after that pass's gate; the workers and the queue are filled by four direct submissions with no source, where the trace uses CONNECTs of four other sources, so the count is read for the retried source only; depth 2 comes from a costly line in the password file, where the model sets it as a constant."
       }
     },
     {
@@ -878,6 +1375,102 @@
       }
     },
     {
+      "config": "MAuthPool-mut-equal-bounds.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoLockoutByOneSource",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/check_wait.rs",
+          "test": "one_address_never_keeps_the_others_out_of_the_waiting_room"
+        }
+      ]
+    },
+    {
+      "config": "MAuthPool-mut-retry-push-front.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "FifoWithinSource",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/check_wait.rs",
+          "test": "retries_that_wait_again_keep_the_order_of_their_address"
+        }
+      ]
+    },
+    {
+      "config": "MAuthPool-mut-unfair-source-first.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "RoundRobinFairness",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/check_wait.rs",
+          "test": "the_places_of_the_pool_go_to_the_waiting_addresses_in_turn"
+        }
+      ]
+    },
+    {
+      "config": "MAuthPool-mut-count-deferred-in-held.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "SourceCountMatchesInPool",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/check_retry_order.rs",
+          "test": "the_fifth_connect_of_an_address_waits_for_a_slot_of_its_address"
+        }
+      ]
+    },
+    {
+      "config": "MAuthPool-mut-defer-without-in-pool.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "DeferredNeedsInPool",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/check_wait.rs",
+          "test": "a_connect_does_not_wait_for_a_pool_that_takes_nothing"
+        }
+      ]
+    },
+    {
+      "config": "MAuthPool-mut-skip-promote-on-expire.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "DeferredNeedsInPool",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/check_wait.rs",
+          "test": "the_slot_of_a_check_ended_by_its_budget_goes_to_a_connect_that_waits"
+        }
+      ]
+    },
+    {
+      "config": "MAuthPool-mut-skip-promote-on-reload-drop.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoDeferredWithoutFile",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/check_wait.rs",
+          "test": "a_reload_that_removes_the_password_file_decides_the_connects_that_wait"
+        }
+      ]
+    },
+    {
+      "config": "MAuthPool-mut-drain-before-expiry.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoLateDecision",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "a_verdict_read_past_the_deadline_does_not_displace_an_incumbent"
+        }
+      ]
+    },
+    {
       "config": "MAuthPool-mut-wake-before-push-progress.cfg",
       "kind": "comparison",
       "expect": "pass",
@@ -892,11 +1485,11 @@
       "non_product": "a defective variant that still ends every check: the CONNECT budget bounds the lost wake-up"
     },
     {
-      "config": "MAuthPool-mut-no-wake-late-decision.cfg",
+      "config": "MAuthPool-mut-no-wake-on-time-budget.cfg",
       "kind": "comparison",
       "expect": "violation",
-      "invariant": "NoOnTimeTimerLateDecisionWitness",
-      "non_product": "documents the effect of a lost wake-up (a decision in the pass the bound begins, the drain before the deadline check); the repaired model reaches the same state when the bound beats a notification (reach-timer-late-decision)"
+      "invariant": "NoOnTimeBudgetWitness",
+      "non_product": "documents the effect of a lost wake-up (a busy answer at the budget with the verdict on the lane); the repaired model reaches the same state when a pass that began before the push ends after the deadline (reach-on-time-budget)"
     }
   ]
 }
