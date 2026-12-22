@@ -241,7 +241,7 @@ Anything that cannot be read, resolved or parsed has no digest, and the claim
 is stale. That includes a `mod` or an `include!` under an attribute that may be
 a macro, and a built-in attribute whose name the same file binds to something
 else. The mutant digest and the execution receipts are exact: an edited
-comment needs another run of the gate, not another review.
+comment needs another run of the gate, and in a mutant another review.
 
 The register therefore does not vouch for comments. An author keeps them, and
 `excludes`, consistent with what the witness asserts, and a change to either is
