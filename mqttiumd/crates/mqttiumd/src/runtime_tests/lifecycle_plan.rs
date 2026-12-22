@@ -307,6 +307,68 @@ fn opens_wait_for_a_receipt_without_being_tried_while_an_end_goes() {
     });
 }
 
+/// Property: deliveries that never stop do not keep a client out. A
+/// subscriber has more stored for it than the receipt window holds: its
+/// acknowledgements take every receipt that a delivery may take, and no
+/// collection gives one back. A client that connects then is served.
+#[test]
+fn a_client_connects_while_the_deliveries_hold_every_receipt() {
+    let mode = crate::writer::StorageMode::Volatile {
+        snapshot_interval: None,
+    };
+    super::settled_wait::with_settling_store(Limits::BOUNDED, mode, |runtime, _| {
+        let used = |r: &Runtime<'_>| r.owner.receipt_status().expect("receipts are kept").1;
+        // Sends one packet; whether it took a receipt.
+        let took = |r: &mut Runtime<'_>, from, first, body| {
+            let before = used(r);
+            r.packet(from, first, body).unwrap();
+            for _ in 0..200 {
+                pump(r);
+                if used(r) != before && r.inflight.is_empty() && r.inputs.is_empty() {
+                    return true;
+                }
+            }
+            false
+        };
+        runtime.queue(Input::MaintainReceipts).unwrap();
+        until(runtime, |r| r.owner.collection_ready());
+        runtime.hold_receipts_collected = true;
+        let connect = |r: &mut Runtime<'_>, name: &[u8]| {
+            let (generation, client) = peer(r);
+            r.connect(generation, quiet_connect(name)).unwrap();
+            (generation, client)
+        };
+        let (subscriber, mut deliveries) = connect(runtime, b"subscriber");
+        let (publisher, _answers) = connect(runtime, b"publisher");
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut deliveries).0, 0x20, "CONNACK");
+        let subscribe = vec![0, 1, 0, 0, 1, b't', 1];
+        assert!(took(runtime, subscriber, 0x82, subscribe));
+        assert_eq!(read_frame(&mut deliveries).0, 0x90, "SUBACK");
+        let mut id = 1;
+        while took(runtime, publisher, 0x32, publish_body(id)) {
+            id += 1;
+        }
+        loop {
+            let (first, body) = read_frame(&mut deliveries);
+            assert_eq!(first, 0x32, "PUBLISH");
+            if !took(runtime, subscriber, 0x40, body[3..5].to_vec()) {
+                break;
+            }
+        }
+        let held = used(runtime);
+        let (_, mut late) = connect(runtime, b"late");
+        for _ in 0..200 {
+            pump(runtime);
+        }
+        assert!(
+            runtime.session_requests.is_empty(),
+            "the deliveries hold {held} receipts and the client waits"
+        );
+        assert_eq!(read_frame(&mut late).0, 0x20, "CONNACK");
+    });
+}
+
 /// Property: an ordinary PUBLISH with nothing waiting in the lifecycle
 /// queue and nothing live gains no work of it: no plan, no signature, no
 /// walk, and no call into the queue's work (a member taken or applied, a

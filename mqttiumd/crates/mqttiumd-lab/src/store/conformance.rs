@@ -3770,6 +3770,7 @@ pub fn live_receipt_frontiers_validate_registration_and_bounds<S: DurableStore>(
         ReceiptClosure, ReceiptCollection, ReceiptCollectionRefusal, ReceiptCollectionReply,
         ReceiptOrigin,
     };
+    use mqttiumd_contract::session::{SessionAction, SessionExpiry, SessionLifecycle};
     let mut limits = fixture_limits();
     limits.receipt_slots = ReceiptSlots::new(RECEIPT_WINDOW as u64 + 1024);
     let mut world = World::with_limits(make, limits);
@@ -3860,6 +3861,28 @@ pub fn live_receipt_frontiers_validate_registration_and_bounds<S: DurableStore>(
         StoreOutcome::PendingOrUnknown
     );
     assert_eq!(world.store.snapshot().unwrap(), before);
+    // The owner keeps a part of the window for session opens: one may come
+    // at any position of it, up to the last.
+    let open = |sequence| Command {
+        recipe: FrozenRecipe::freeze(Recipe::SessionLifecycle(SessionLifecycle {
+            operation: operation_id(world.epoch, sequence),
+            action: SessionAction::Open {
+                client_id: SharedBytes::copy_from(b"late", 64).unwrap(),
+                expected: None,
+                clean_start: false,
+                expiry: SessionExpiry::Never,
+            },
+        }))
+        .expect("well formed"),
+        payload: None,
+    };
+    let last = RECEIPT_WINDOW as u64;
+    assert_eq!(
+        outcome(world.store.apply(&open(last + 1)).reply()),
+        StoreOutcome::PendingOrUnknown
+    );
+    assert_eq!(world.store.snapshot().unwrap(), before);
+    assert!(world.store.apply(&open(last)).committed_now());
     for owner in 1..MAX_RECEIPT_ORIGINS {
         let closure = ReceiptClosure::empty(ReceiptOrigin {
             owner: LogicalOwnerId::new(owner as u64),
