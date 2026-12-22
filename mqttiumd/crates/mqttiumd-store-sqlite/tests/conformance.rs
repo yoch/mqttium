@@ -197,6 +197,22 @@ fn the_opening_of_a_file_counts_its_steps() {
 }
 
 #[test]
+fn a_receipt_of_a_wide_or_paged_kind_is_damage() {
+    conformance::a_receipt_of_a_wide_or_paged_kind_is_damage(&|state| {
+        let path = fresh_path();
+        let lease = acquire_writer_lock(&path).expect("the only writer");
+        save_state_atomic(&path, state, None, &lease).expect("the file is written");
+        drop(lease);
+        SqliteStore::open(&path).expect("the file opens")
+    });
+}
+
+#[test]
+fn wide_and_paged_commands_leave_no_trace() {
+    conformance::wide_and_paged_commands_leave_no_trace(&sqlite);
+}
+
+#[test]
 fn the_suite_runs_every_check() {
     conformance::all(&sqlite);
 }

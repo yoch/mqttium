@@ -599,6 +599,10 @@ impl World {
             | Recipe::ConsumeDelivery(_)
             | Recipe::ClaimDelivery(_)
             | Recipe::FinishDelivery(_) => panic!("pubsub command needs its own facts"),
+            Recipe::WideAdmit(_)
+            | Recipe::WideRetainedQos0(_)
+            | Recipe::WideWill(_)
+            | Recipe::ReplayPage(_) => panic!("the owner does not produce this command"),
             Recipe::SessionLifecycle(_) | Recipe::WillPublication(_) => {
                 panic!("lifecycle command needs its own facts")
             }

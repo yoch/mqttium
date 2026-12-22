@@ -2326,7 +2326,7 @@ fn recognise_with_meta(
     let recipe = command.recipe.get();
     let operation = recipe.operation();
 
-    if operation.incarnation() != meta.ledger.incarnation() {
+    if operation.incarnation() != meta.ledger.incarnation() || recipe.is_wide_or_paged() {
         return settled(Settled::Rejected(RejectReason::PreconditionFailed));
     }
     // Logical retirement wins even while a bounded sweep leaves physical rows.
@@ -2508,6 +2508,9 @@ fn stage_command(
                             v.admission.retain.then_some(&v.retain_targets),
                         ),
                         ExpiringAdmission::Qos0(v) => (Admission::from(v), Some(&v.retain_targets)),
+                        ExpiringAdmission::WideQos12(_) | ExpiringAdmission::WideQos0(_) => {
+                            return refused(RejectReason::PreconditionFailed);
+                        }
                     };
                     admit.expiry = Some(value.expiry);
                     admit.properties = props;
@@ -2603,6 +2606,9 @@ fn stage_command(
                     v.admission.retain.then_some(&v.retain_targets),
                 ),
                 ExpiringAdmission::Qos0(v) => (Admission::from(v), Some(&v.retain_targets)),
+                ExpiringAdmission::WideQos12(_) | ExpiringAdmission::WideQos0(_) => {
+                    return refused(RejectReason::PreconditionFailed);
+                }
             };
             admit.expiry = Some(value.expiry);
             stage_publication(
@@ -2646,6 +2652,10 @@ fn stage_command(
             member_delta.sessions_invalidated = true;
             facts
         }
+        Recipe::WideAdmit(_)
+        | Recipe::WideRetainedQos0(_)
+        | Recipe::WideWill(_)
+        | Recipe::ReplayPage(_) => return refused(RejectReason::PreconditionFailed),
     };
     let operation = recipe.operation();
     insert_operation(conn, operation, canonical, Decision::Committed(facts))?;

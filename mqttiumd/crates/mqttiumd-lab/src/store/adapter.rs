@@ -642,6 +642,16 @@ fn describe(work: &Work) -> (WorkKind, Option<OperationId>, Source) {
             Recipe::SessionLifecycle(change) => {
                 (WorkKind::SessionLifecycle, Some(change.operation), None)
             }
+            Recipe::WideAdmit(admit) => (
+                WorkKind::AdmitPublication,
+                Some(admit.operation),
+                Some((admit.source.session, admit.source.packet_id)),
+            ),
+            Recipe::WideRetainedQos0(value) => {
+                (WorkKind::RetainedQos0, Some(value.operation), None)
+            }
+            Recipe::WideWill(value) => (WorkKind::WillPublication, Some(value.operation), None),
+            Recipe::ReplayPage(page) => (WorkKind::ReplaySubscriptions, Some(page.operation), None),
         },
         Work::Resolve(operation) => (WorkKind::ResolveAndFence, Some(*operation), None),
         Work::Open(_) => (WorkKind::OpenEpoch, None, None),

@@ -465,22 +465,30 @@ impl RetainedQos0 {
 impl ReplaySubscriptions {
     pub(crate) fn check_retained(&self) -> Result<(), RecipeError> {
         self.update.check_retained()?;
-        let op = self.update.operation;
-        if self.first_publication.sequence().get() == 0
-            || self.first_publication.incarnation() != op.incarnation()
-            || self.first_publication.epoch() != op.epoch()
-            || self.first_publication.owner() != op.owner()
-            || self
-                .first_publication
-                .sequence()
-                .get()
-                .checked_add(MAX_REPLAYS as u64 - 1)
-                .is_none()
-        {
-            return Err(RecipeError::InvalidField("replay_identity_range"));
-        }
-        Ok(())
+        check_identity_range(
+            self.update.operation,
+            self.first_publication,
+            MAX_REPLAYS as u64,
+        )
     }
+}
+
+/// Checks that `count` consecutive identities, the first of them `first`,
+/// exist and are of the producer of `operation`.
+pub(crate) fn check_identity_range(
+    operation: OperationId,
+    first: PublicationId,
+    count: u64,
+) -> Result<(), RecipeError> {
+    if first.sequence().get() == 0
+        || first.incarnation() != operation.incarnation()
+        || first.epoch() != operation.epoch()
+        || first.owner() != operation.owner()
+        || first.sequence().get().checked_add(count - 1).is_none()
+    {
+        return Err(RecipeError::InvalidField("replay_identity_range"));
+    }
+    Ok(())
 }
 
 impl RetainedPublication {

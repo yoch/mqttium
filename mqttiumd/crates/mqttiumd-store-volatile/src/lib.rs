@@ -1268,6 +1268,7 @@ impl VolatileStore {
                     || !matches!(self.will_receipt_capacity(&command.recipe), Ok(true))
                     || check_charge(self.accounts, self.limits, Accounts::RECEIPT).is_err()
                     || self.revision.checked_add(1).is_none()
+                    || recipe.is_wide_or_paged()
             }
         }
     }
@@ -3751,7 +3752,7 @@ impl VolatileStore {
         let settled = Applied::settled;
         let operation = frozen.operation();
         // Single-pass recognition without touching canonical bytes on the live path.
-        if operation.incarnation() != self.ledger.incarnation() {
+        if operation.incarnation() != self.ledger.incarnation() || frozen.get().is_wide_or_paged() {
             return settled(Settled::Rejected(RejectReason::PreconditionFailed));
         }
         if (operation.epoch() <= self.collected_through && operation.epoch().get() != 0)
@@ -3899,6 +3900,12 @@ impl VolatileStore {
                                 ExpiringAdmission::Qos0(v) => {
                                     (Admission::from(v), Some(&v.retain_targets))
                                 }
+                                ExpiringAdmission::WideQos12(_)
+                                | ExpiringAdmission::WideQos0(_) => {
+                                    return settled(Settled::Rejected(
+                                        RejectReason::PreconditionFailed,
+                                    ));
+                                }
                             };
                             admit.expiry = Some(value.expiry);
                             admit.properties = props;
@@ -3956,6 +3963,9 @@ impl VolatileStore {
                             v.admission.retain.then_some(&v.retain_targets),
                         ),
                         ExpiringAdmission::Qos0(v) => (Admission::from(v), Some(&v.retain_targets)),
+                        ExpiringAdmission::WideQos12(_) | ExpiringAdmission::WideQos0(_) => {
+                            return settled(Settled::Rejected(RejectReason::PreconditionFailed));
+                        }
                     };
                     admit.expiry = Some(value.expiry);
                     self.exec_publication(admit, mask, &mut payload, None)
@@ -4003,6 +4013,12 @@ impl VolatileStore {
                 Recipe::PreparePubrel(cmd) => self.exec_pubrel(cmd),
                 Recipe::ConsumeDelivery(cmd) => self.exec_consume(cmd),
                 Recipe::SessionLifecycle(cmd) => self.exec_session(cmd),
+                Recipe::WideAdmit(_)
+                | Recipe::WideRetainedQos0(_)
+                | Recipe::WideWill(_)
+                | Recipe::ReplayPage(_) => {
+                    Err(CommitErr::Refused(RejectReason::PreconditionFailed))
+                }
             };
             let wb = if res.is_ok() {
                 witness::bounds(recipe).ok().flatten()

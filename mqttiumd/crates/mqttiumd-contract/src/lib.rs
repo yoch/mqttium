@@ -29,8 +29,10 @@ pub mod packet;
 pub mod properties;
 pub mod pubsub;
 pub mod receipts;
+pub mod replay_page;
 pub mod session;
 pub mod step;
+pub mod wide;
 pub mod will;
 
 pub mod topic;

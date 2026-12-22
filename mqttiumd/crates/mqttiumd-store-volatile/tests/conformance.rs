@@ -15,7 +15,9 @@ use mqttiumd_lab::store::conformance::{self, World, fixture_limits, operation_id
 use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_lab::store::retained_conformance;
 use mqttiumd_store_api::{AdminCommand, Durability, DurableStore, ReadError, RecoveryRefused};
-use mqttiumd_store_sqlite::{OpenError, SqliteStore, StoragePolicy};
+use mqttiumd_store_sqlite::{
+    OpenError, SqliteStore, StoragePolicy, acquire_writer_lock, save_state_atomic,
+};
 use mqttiumd_store_volatile::{GroupRefused, MAX_GROUP, VolatileHandle, VolatileStore};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -48,6 +50,22 @@ fn volatile_passes_full_retained_conformance_suite() {
 #[test]
 fn volatile_passes_full_message_expiry_conformance_suite() {
     retained_conformance::expiry::all(&VolatileStore::create);
+}
+
+#[test]
+fn an_image_with_a_wide_or_paged_receipt_is_damaged() {
+    let dir = temp_dir("kinds");
+    conformance::a_receipt_of_a_wide_or_paged_kind_is_damage(&|state| {
+        let next = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("{next}.sqlite"));
+        let lease = acquire_writer_lock(&path).expect("the only writer");
+        save_state_atomic(&path, state, None, &lease).expect("the image is saved");
+        drop(lease);
+        let (incarnation, limits) = (state.ledger.incarnation(), state.limits);
+        VolatileHandle::open_or_create(&path, incarnation, limits, None, true)
+            .expect("the image opens")
+    });
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The image a volatile store saves is what it opens on.

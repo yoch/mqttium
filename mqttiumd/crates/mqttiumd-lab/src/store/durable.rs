@@ -2492,8 +2492,9 @@ impl DurableStore for MemoryStore {
             return settled(Settled::Retired);
         }
         let mut canonical = Vec::new();
-        if recipe.encode_canonical(&mut canonical).is_err() {
-            // A frozen recipe is well formed; one that is not never ran.
+        if recipe.encode_canonical(&mut canonical).is_err() || recipe.is_wide_or_paged() {
+            // A frozen recipe is well formed; one that is not, or of a kind
+            // this store does not have, never ran.
             return settled(Settled::Rejected(RejectReason::PreconditionFailed));
         }
 
@@ -2619,6 +2620,11 @@ impl DurableStore for MemoryStore {
                             ExpiringAdmission::Qos0(v) => {
                                 (Admission::from(v), Some(&v.retain_targets))
                             }
+                            ExpiringAdmission::WideQos12(_) | ExpiringAdmission::WideQos0(_) => {
+                                return settled(Settled::Rejected(
+                                    RejectReason::PreconditionFailed,
+                                ));
+                            }
                         };
                         admit.expiry = Some(value.expiry);
                         admit.properties = props;
@@ -2671,6 +2677,9 @@ impl DurableStore for MemoryStore {
                         v.admission.retain.then_some(&v.retain_targets),
                     ),
                     ExpiringAdmission::Qos0(v) => (Admission::from(v), Some(&v.retain_targets)),
+                    ExpiringAdmission::WideQos12(_) | ExpiringAdmission::WideQos0(_) => {
+                        return settled(Settled::Rejected(RejectReason::PreconditionFailed));
+                    }
                 };
                 admit.expiry = Some(value.expiry);
                 staged.stage_publication(admit, mask, command.payload.as_ref())
@@ -2685,6 +2694,10 @@ impl DurableStore for MemoryStore {
             Recipe::ConsumeDelivery(command) => staged.stage_consume(command, fence),
             Recipe::UpdateSubscriptions(command) => staged.stage_updates(command),
             Recipe::SessionLifecycle(command) => staged.stage_session(command),
+            Recipe::WideAdmit(_)
+            | Recipe::WideRetainedQos0(_)
+            | Recipe::WideWill(_)
+            | Recipe::ReplayPage(_) => Err(RejectReason::PreconditionFailed),
         };
         match facts {
             Ok(facts) => {

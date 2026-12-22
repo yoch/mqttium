@@ -731,7 +731,7 @@ impl CommandKind {
     pub fn of(recipe: &Recipe) -> Self {
         match recipe {
             Recipe::AnnotatedPublication(value) => Self::of(value.inner.as_ref()),
-            Recipe::WillPublication(_) => Self::WillAdmission,
+            Recipe::WillPublication(_) | Recipe::WideWill(_) => Self::WillAdmission,
             Recipe::SessionLifecycle(change) => match change.action {
                 SessionAction::Open { .. }
                 | SessionAction::OpenAt { .. }
@@ -742,8 +742,14 @@ impl CommandKind {
                 SessionAction::Close { .. } => Self::SessionClose,
             },
             Recipe::ExpiringPublication(value) => match value.admission {
-                mqttiumd_contract::message_expiry::ExpiringAdmission::Qos12(_) => Self::Admission,
-                mqttiumd_contract::message_expiry::ExpiringAdmission::Qos0(_) => Self::RetainedQos0,
+                mqttiumd_contract::message_expiry::ExpiringAdmission::Qos12(_)
+                | mqttiumd_contract::message_expiry::ExpiringAdmission::WideQos12(_) => {
+                    Self::Admission
+                }
+                mqttiumd_contract::message_expiry::ExpiringAdmission::Qos0(_)
+                | mqttiumd_contract::message_expiry::ExpiringAdmission::WideQos0(_) => {
+                    Self::RetainedQos0
+                }
             },
             Recipe::TimedReplaySubscriptions(_) => Self::Subscriptions,
             Recipe::MarkDeliveryStarted(_) => Self::DeliveryStarted,
@@ -752,9 +758,10 @@ impl CommandKind {
             Recipe::RetainedPublication(_)
             | Recipe::AdmitPublication(_)
             | Recipe::ClaimedPublication(_)
-            | Recipe::MultiClaimedPublication(_) => Self::Admission,
-            Recipe::RetainedQos0(_) => Self::RetainedQos0,
-            Recipe::ReplaySubscriptions(_) => Self::Subscriptions,
+            | Recipe::MultiClaimedPublication(_)
+            | Recipe::WideAdmit(_) => Self::Admission,
+            Recipe::RetainedQos0(_) | Recipe::WideRetainedQos0(_) => Self::RetainedQos0,
+            Recipe::ReplaySubscriptions(_) | Recipe::ReplayPage(_) => Self::Subscriptions,
             Recipe::ReleaseInbound(_) => Self::Release,
             Recipe::ChangeSubscriptions(_) => Self::Subscriptions,
             Recipe::ClaimDelivery(_) => Self::Claim,
@@ -3888,8 +3895,10 @@ thread_local! {
 pub(crate) fn store_fault_label(recipe: &Recipe) -> &'static str {
     match recipe.inner_publication() {
         Recipe::ExpiringPublication(value) => match value.admission {
-            mqttiumd_contract::message_expiry::ExpiringAdmission::Qos12(_) => "admission",
-            mqttiumd_contract::message_expiry::ExpiringAdmission::Qos0(_) => "retained0",
+            mqttiumd_contract::message_expiry::ExpiringAdmission::Qos12(_)
+            | mqttiumd_contract::message_expiry::ExpiringAdmission::WideQos12(_) => "admission",
+            mqttiumd_contract::message_expiry::ExpiringAdmission::Qos0(_)
+            | mqttiumd_contract::message_expiry::ExpiringAdmission::WideQos0(_) => "retained0",
         },
         other => store_fault_label_plain(other),
     }
@@ -3902,7 +3911,7 @@ fn store_fault_retained0(recipe: &Recipe) -> Option<(Vec<u8>, u64)> {
         Recipe::RetainedQos0(value) => value,
         Recipe::ExpiringPublication(expiring) => match &expiring.admission {
             mqttiumd_contract::message_expiry::ExpiringAdmission::Qos0(value) => value,
-            mqttiumd_contract::message_expiry::ExpiringAdmission::Qos12(_) => return None,
+            _ => return None,
         },
         _ => return None,
     };

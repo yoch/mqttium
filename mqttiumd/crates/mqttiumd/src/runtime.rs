@@ -15622,6 +15622,12 @@ fn recipe_details(recipe: &Recipe) -> serde_json::Value {
             mqttiumd_contract::message_expiry::ExpiringAdmission::Qos0(v) => {
                 (v.publication, &v.topic)
             }
+            mqttiumd_contract::message_expiry::ExpiringAdmission::WideQos12(v) => {
+                (v.publication, &v.message.topic)
+            }
+            mqttiumd_contract::message_expiry::ExpiringAdmission::WideQos0(v) => {
+                (v.publication, &v.message.topic)
+            }
         };
         let mut details = json!({
             "publication": format!("{:?}",publication),

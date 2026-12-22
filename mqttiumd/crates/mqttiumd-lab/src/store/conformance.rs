@@ -13,25 +13,33 @@ use mqttiumd_contract::capacity::{
     BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
 };
 use mqttiumd_contract::command::{
-    AdmitPublication, Command, Costs, DeliveryCause, EpochPhase, FrozenRecipe, OpenEpoch,
-    OpeningAttempt, OpeningRejection, OpeningTicket, PayloadRef, Recipe, ReleaseInbound, Source,
-    StartupNonce, Target,
+    AdmitPublication, AnnotatedPublication, Command, Costs, DeliveryCause, EpochPhase,
+    ExpiringAdmission, ExpiringPublication, FrozenRecipe, OpenEpoch, OpeningAttempt,
+    OpeningRejection, OpeningTicket, PayloadRef, Recipe, ReleaseInbound, Source, StartupNonce,
+    Target,
 };
 use mqttiumd_contract::effects::{InboundPhase, RecoveredFact, RecoveryOrder};
 use mqttiumd_contract::ids::{
-    DeliveryId, ExchangeGeneration, ExchangeId, InboundPacketId, LogicalOwnerId, OperationId,
-    OperationSeq, PayloadId, PayloadSeq, PublicationId, PublicationSeq, RequestId, RequestSeq,
-    Revision, RunEpoch, SessionId, StoreIncarnation,
+    ConnectionGeneration, DeliveryId, ExchangeGeneration, ExchangeId, InboundPacketId,
+    LogicalOwnerId, OperationId, OperationSeq, PayloadId, PayloadSeq, PublicationId,
+    PublicationSeq, RequestId, RequestSeq, Revision, RunEpoch, SessionId, StoreIncarnation,
 };
+use mqttiumd_contract::message_expiry::{MessageExpiry, MessageTime};
 use mqttiumd_contract::outcome::{
     CommitFacts, EpochOpened, Knowledge, OpeningOutcome, RejectReason, StoreOutcome, StoreReply,
     StoreViolation,
 };
 use mqttiumd_contract::packet::{Qos, SharedBytes};
+use mqttiumd_contract::properties::PublishProperties;
+use mqttiumd_contract::replay_page::ReplayPage;
+use mqttiumd_contract::wide::{
+    MIN_WIDE_TARGETS, WideAdmit, WideMessage, WideRetainedQos0, WideTarget, WideTargets, WideWill,
+};
 
 use super::durable::{
-    Accounts, AdminCommand, AdminDone, AdminRefused, Decision, DurableState, DurableStore, Limits,
-    MAX_CLIENT_ID_BYTES, ObligationPhase, ReadBudget, ReadError, RecoveryRefused, Resolved,
+    Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, DurableState, DurableStore,
+    Limits, MAX_CLIENT_ID_BYTES, ObligationPhase, ReadBudget, ReadError, RecoveryRefused, Resolved,
+    UnknownCause,
 };
 
 /// The incarnation every check creates its data set with.
@@ -2363,6 +2371,7 @@ pub fn all<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S) {
     a_rejection_stays_a_rejection_after_quota_is_released(make);
     another_recipe_under_the_same_operation_is_a_violation(make);
     resolve_returns_a_commit_and_fences_an_absence(make);
+    wide_and_paged_commands_leave_no_trace(make);
     a_release_ends_the_inbound_exchange(make);
     a_release_holds_the_slot_of_its_receipt(make);
     a_release_without_a_receipt_slot_changes_nothing(make);
@@ -4562,6 +4571,168 @@ pub fn a_never_started_claim_is_ended_once_by_its_guarded_finish<S: DurableStore
     assert_eq!(other.items.len(), 1);
     assert_eq!(other.items.as_slice()[0].delivery, kept);
     assert_eq!(other.items.as_slice()[0].payload.as_slice(), b"oversized");
+}
+
+/// Commands of the kinds 26 to 29, alone and in their wrappers, all under the
+/// operation `sequence`.
+#[must_use]
+pub fn wide_and_paged<S>(world: &World<S>, sequence: u64) -> Vec<Command> {
+    let command = world.admission(sequence, 7, b"wide", &[]);
+    let Recipe::AdmitPublication(admit) = command.recipe.get() else {
+        unreachable!("an admission")
+    };
+    let message = |retained: bool| WideMessage {
+        topic: admit.topic.clone(),
+        payload: admit.payload,
+        costs: Costs {
+            references: References::new(MIN_WIDE_TARGETS as u64 + u64::from(retained)),
+            ..admit.costs
+        },
+        targets: WideTargets::pack((1..=MIN_WIDE_TARGETS as u64).map(|session| WideTarget {
+            session: SessionId::new(session),
+            session_revision: Revision::new(1),
+            effective_qos: Qos::AtMostOnce,
+            retain: false,
+        }))
+        .expect("in order"),
+    };
+    let wide = || WideAdmit {
+        operation: admit.operation,
+        request: admit.request,
+        publication: admit.publication,
+        source: admit.source,
+        route_revision: admit.route_revision,
+        qos: admit.qos,
+        retain: false,
+        message: message(false),
+    };
+    let wide_qos0 = || WideRetainedQos0 {
+        operation: admit.operation,
+        request: admit.request,
+        publication: admit.publication,
+        session: admit.source.session,
+        session_revision: admit.source.session_revision,
+        connection: ConnectionGeneration::new(1),
+        ingress_order: 1,
+        route_revision: admit.route_revision,
+        message: message(true),
+    };
+    let observed = MessageTime {
+        domain: [1; 32],
+        tick: 1,
+    };
+    let expiring = |admission| {
+        Recipe::ExpiringPublication(ExpiringPublication {
+            admission,
+            expiry: MessageExpiry {
+                observed,
+                interval: 60,
+            },
+        })
+    };
+    let annotated = |inner| {
+        Recipe::AnnotatedPublication(AnnotatedPublication {
+            inner: Box::new(inner),
+            properties: std::sync::Arc::new(PublishProperties {
+                content_type: Some(SharedBytes::copy_from(b"x", 1).expect("fits")),
+                ..PublishProperties::default()
+            }),
+        })
+    };
+    let page = Recipe::ReplayPage(ReplayPage {
+        operation: admit.operation,
+        session: world.b,
+        session_revision: Revision::new(1),
+        filter: admit.topic.clone(),
+        expected_cutoff_rev: Revision::new(1),
+        first_publication: admit.publication,
+        limit: 1,
+        observed,
+    });
+    let will = Recipe::WideWill(WideWill {
+        operation: admit.operation,
+        will: operation_id(world.epoch, sequence + 1),
+        publication: admit.publication,
+        route_revision: admit.route_revision,
+        retain: false,
+        message: message(false),
+    });
+    let mut commands = vec![Command {
+        recipe: FrozenRecipe::freeze(page).expect("well formed"),
+        payload: None,
+    }];
+    commands.extend(
+        [
+            Recipe::WideAdmit(wide()),
+            Recipe::WideRetainedQos0(wide_qos0()),
+            will,
+            expiring(ExpiringAdmission::WideQos12(wide())),
+            expiring(ExpiringAdmission::WideQos0(wide_qos0())),
+            annotated(Recipe::WideAdmit(wide())),
+            annotated(Recipe::WideRetainedQos0(wide_qos0())),
+            annotated(expiring(ExpiringAdmission::WideQos12(wide()))),
+        ]
+        .map(|recipe| Command {
+            recipe: FrozenRecipe::freeze(recipe).expect("well formed"),
+            payload: command.payload.clone(),
+        }),
+    );
+    commands
+}
+
+/// A store whose format does not have a kind writes nothing of a command of
+/// that kind, no receipt either: it could not read the recipe back.
+pub fn wide_and_paged_commands_leave_no_trace<S: DurableStore>(
+    make: &dyn Fn(StoreIncarnation, Limits) -> S,
+) {
+    let mut world = World::new(make);
+    let before = world.store.snapshot().expect("healthy durable snapshot");
+    for command in wide_and_paged(&world, 1) {
+        let applied = world.store.apply(&command);
+        assert_eq!(
+            outcome(applied.reply()),
+            StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed)
+        );
+        assert!(!applied.wrote());
+    }
+    assert_eq!(
+        world.store.snapshot().expect("healthy durable snapshot"),
+        before
+    );
+}
+
+/// A receipt whose recipe is of a kind the format of the store does not have
+/// is damage. `open` opens a data set that holds the given state.
+pub fn a_receipt_of_a_wide_or_paged_kind_is_damage<S: DurableStore>(
+    open: &dyn Fn(&DurableState) -> S,
+) {
+    // The limits have room for the bytes of the wide kinds.
+    let limits = Limits {
+        max_targets_per_admission: 1_024,
+        ..fixture_limits()
+    };
+    let mut world = World::with_limits(&super::durable::MemoryStore::create, limits);
+    let command = world.admission(1, 7, b"payload", &[world.b]);
+    assert!(world.store.apply(&command).committed_now());
+    let state = world.store.snapshot().expect("healthy durable snapshot");
+    let next = world.admission(2, 8, b"payload", &[world.b]);
+    assert!(open(&state).apply(&next).committed_now());
+
+    let operation = command.recipe.operation();
+    let mut unknown = command.recipe.to_canonical_bytes();
+    unknown[6] = 255;
+    let recipes = wide_and_paged(&world, 1)
+        .into_iter()
+        .map(|command| command.recipe.to_canonical_bytes());
+    for recipe in std::iter::once(unknown).chain(recipes) {
+        let mut damaged = state.clone();
+        let record = damaged.operations.get_mut(&operation).expect("a receipt");
+        record.recipe = recipe;
+        assert_eq!(
+            open(&damaged).apply(&next),
+            Applied::unknown(UnknownCause::Read(ReadError::InvalidData))
+        );
+    }
 }
 
 /// Rebuilds a command around the admission of `command`.

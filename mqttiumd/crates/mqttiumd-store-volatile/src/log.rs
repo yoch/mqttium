@@ -4445,15 +4445,15 @@ mod tests {
 
     use mqttiumd_contract::access::AllowAll;
     use mqttiumd_contract::ids::StoreIncarnation;
-    use mqttiumd_lab::store::conformance::World;
+    use mqttiumd_lab::store::conformance::{World, wide_and_paged};
     use mqttiumd_lab::store::retained_conformance::{hiding_policy, limits, narrowed_replays};
     use mqttiumd_store_sqlite::OpenError;
 
     use super::{
         Arc, AtomicU64, Command, DurableStore, FRAME_FOOTER_LEN, FRAME_HEADER_LEN, FooterKey,
         LogStore, Ordering, TAG_COMMAND, TAG_SERVED_REPLAY, VolatileStore, WAL_VERSION, crc32c,
-        decode_wal_header, decode_wal_header_v2, encode_wal_header, replay_frame_body,
-        seal_segment, tags_equal,
+        decode_wal_header, decode_wal_header_v2, encode_command_record, encode_wal_header,
+        replay_frame_body, seal_segment, tags_equal,
     };
 
     /// The frame of each of `commands` in a log whose store has `policy`.
@@ -4527,6 +4527,24 @@ mod tests {
         swapped[last - 96..last - 32].rotate_left(32);
         assert!(matches!(recovered(&swapped), Err(OpenError::Corrupt)));
         assert!(matches!(recovered(&body[..last]), Err(OpenError::Corrupt)));
+    }
+
+    /// A record of a kind the format of the log does not have is damage, not a
+    /// command the store refuses.
+    #[test]
+    fn a_record_of_a_wide_or_paged_kind_is_damage() {
+        let mut world = World::with_limits(&VolatileStore::create, limits());
+        let commands = wide_and_paged(&world, 1);
+        let served = world.admission(1, 7, b"payload", &[]);
+        let mut recovered = |command: &Command| {
+            let mut body = 1u16.to_be_bytes().to_vec();
+            encode_command_record(&mut body, command);
+            replay_frame_body(&body, &mut world.store)
+        };
+        for command in &commands {
+            assert!(matches!(recovered(command), Err(OpenError::Corrupt)));
+        }
+        assert!(recovered(&served).is_ok());
     }
 
     /// The comparison of two tags: equal only when every byte is, whichever

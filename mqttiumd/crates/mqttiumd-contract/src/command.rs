@@ -38,7 +38,7 @@
 //! kind 7, UpdateSubscriptions:
 //!   kind-3 header; each action is 0(remove), 1(grant0), 2(grant1), then topic
 //! kind 13, ExpiringPublication:
-//!   nested_len:u32 nested_legacy_recipe (kind 1, 10 or 11)
+//!   nested_len:u32 nested_legacy_recipe (kind 1, 10, 11, 20, 21, 26 or 27)
 //!   received.domain:32 received.tick:8 interval_seconds:u32
 //! kind 14, TimedReplaySubscriptions:
 //!   nested_len:u32 nested_legacy_recipe (kind 12) observed.domain:32 observed.tick:8
@@ -46,6 +46,8 @@
 //! kind 16, ExpireDelivery:
 //!   the kind-5 fields, received.domain:32 received.tick:8 interval_seconds:u32
 //!   observed.domain:32 observed.tick:8
+//! kinds 26 to 28, publications to more than 1,024 targets: see `wide`
+//! kind 29, ReplayPage: see `replay_page`
 //! ```
 
 use alloc::boxed::Box;
@@ -63,6 +65,10 @@ pub use crate::message_expiry::{
 };
 use crate::packet::{Qos, SharedBytes};
 use crate::pubsub::{GrantedSubscriptionChange, MAX_FILTERS, SubscriptionChange};
+use crate::replay_page::{KIND_REPLAY_PAGE, ReplayPage};
+use crate::wide::{
+    KIND_WIDE_ADMIT, KIND_WIDE_RETAINED_QOS0, KIND_WIDE_WILL, WideAdmit, WideRetainedQos0, WideWill,
+};
 
 const MAGIC: &[u8; 4] = b"MQDR";
 
@@ -80,6 +86,9 @@ const KIND_SUBSCRIPTION_OPTIONS: u8 = 9;
 const KIND_ANNOTATED_PUBLICATION: u8 = 23;
 const KIND_CLAIMED_PUBLICATION: u8 = 24;
 const KIND_MULTI_CLAIMED_PUBLICATION: u8 = 25;
+
+/// The last kind there is.
+pub const LAST_KIND: u8 = KIND_REPLAY_PAGE;
 
 /// Why an obligation exists. The cause stays inspectable by the oracle.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -542,7 +551,9 @@ impl AnnotatedPublication {
             | Recipe::MultiClaimedPublication(_)
             | Recipe::RetainedPublication(_)
             | Recipe::RetainedQos0(_)
-            | Recipe::ExpiringPublication(_) => self.inner.check(),
+            | Recipe::ExpiringPublication(_)
+            | Recipe::WideAdmit(_)
+            | Recipe::WideRetainedQos0(_) => self.inner.check(),
             _ => Err(RecipeError::InvalidField(
                 "annotated_publication_inner_kind",
             )),
@@ -554,19 +565,14 @@ impl AnnotatedPublication {
         self.properties.encode_canonical(&mut props)?;
         let props_len = u32::try_from(props.len())
             .map_err(|_| RecipeError::InvalidField("publish_properties_size"))?;
-        let mut nested = Vec::new();
-        self.inner.encode_canonical(&mut nested)?;
-        let nested_len = u32::try_from(nested.len())
-            .map_err(|_| RecipeError::InvalidField("annotated_publication_nested_length"))?;
         out.push(KIND_ANNOTATED_PUBLICATION);
         out.extend_from_slice(&props_len.to_be_bytes());
         out.extend_from_slice(&props);
-        out.extend_from_slice(&nested_len.to_be_bytes());
-        out.extend_from_slice(&nested);
-        Ok(())
+        crate::message_expiry::encode_nested(out, |out| self.inner.encode_canonical(out))
     }
 
     pub(crate) fn decode(
+        last_kind: u8,
         reader: &mut Reader<'_>,
         max_targets: usize,
         max_topic_len: usize,
@@ -584,12 +590,18 @@ impl AnnotatedPublication {
         let nested_len = usize::try_from(reader.u32()?)
             .map_err(|_| RecipeError::InvalidField("annotated_publication_nested_length"))?;
         let nested = reader.take(nested_len)?;
-        if nested.len() < 7 || !matches!(nested[6], 1 | 10 | 11 | 13 | 20 | 21 | 24 | 25) {
+        if nested.len() < 7
+            || !matches!(
+                nested[6],
+                1 | 10 | 11 | 13 | 20 | 21 | 24 | 25 | KIND_WIDE_ADMIT | KIND_WIDE_RETAINED_QOS0
+            )
+        {
             return Err(RecipeError::InvalidField(
                 "annotated_publication_inner_kind",
             ));
         }
-        let inner = Box::new(Recipe::decode_canonical(
+        let inner = Box::new(Recipe::decode_up_to(
+            last_kind,
             nested,
             max_targets,
             max_topic_len,
@@ -624,6 +636,10 @@ pub enum Recipe {
     PreparePubrel(FinishDelivery),
     ConsumeDelivery(ConsumeDelivery),
     UpdateSubscriptions(UpdateSubscriptions),
+    WideAdmit(WideAdmit),
+    WideRetainedQos0(WideRetainedQos0),
+    WideWill(WideWill),
+    ReplayPage(ReplayPage),
 }
 
 /// A recipe is not well formed, or cannot be decoded.
@@ -720,6 +736,22 @@ impl Recipe {
             other => other,
         }
     }
+    /// Whether this is a recipe of the kinds 26 to 29, or a wrapper of one,
+    /// which [`Recipe::decode_canonical`] does not read back.
+    #[must_use]
+    pub fn is_wide_or_paged(&self) -> bool {
+        match self.inner_publication() {
+            Self::WideAdmit(_)
+            | Self::WideRetainedQos0(_)
+            | Self::WideWill(_)
+            | Self::ReplayPage(_) => true,
+            Self::ExpiringPublication(value) => matches!(
+                value.admission,
+                ExpiringAdmission::WideQos12(_) | ExpiringAdmission::WideQos0(_)
+            ),
+            _ => false,
+        }
+    }
     /// Subscription plus frozen replay, including its timed envelope.
     #[must_use]
     pub fn replay_subscriptions(&self) -> Option<&crate::retained::ReplaySubscriptions> {
@@ -738,6 +770,8 @@ impl Recipe {
             Self::ExpiringPublication(value) => match &value.admission {
                 ExpiringAdmission::Qos12(value) => value.admission.operation,
                 ExpiringAdmission::Qos0(value) => value.operation,
+                ExpiringAdmission::WideQos12(value) => value.operation,
+                ExpiringAdmission::WideQos0(value) => value.operation,
             },
             Self::TimedReplaySubscriptions(value) => value.replay.update.operation,
             Self::MarkDeliveryStarted(value) => value.operation,
@@ -755,6 +789,10 @@ impl Recipe {
             Self::FinishDelivery(finish) | Self::PreparePubrel(finish) => finish.operation,
             Self::ConsumeDelivery(consume) => consume.operation,
             Self::UpdateSubscriptions(change) => change.operation,
+            Self::WideAdmit(value) => value.operation,
+            Self::WideRetainedQos0(value) => value.operation,
+            Self::WideWill(value) => value.operation,
+            Self::ReplayPage(value) => value.operation,
         }
     }
 
@@ -821,6 +859,10 @@ impl Recipe {
                 }
                 Ok(())
             }
+            Self::WideAdmit(value) => value.check(),
+            Self::WideRetainedQos0(value) => value.check(),
+            Self::WideWill(value) => value.check(),
+            Self::ReplayPage(value) => value.check(),
         }
     }
 
@@ -949,6 +991,10 @@ impl Recipe {
                 out.extend_from_slice(&release.packet_id.get().to_be_bytes());
                 put_exchange_generation(out, release.exchange);
             }
+            Self::WideAdmit(value) => value.encode(out),
+            Self::WideRetainedQos0(value) => value.encode(out),
+            Self::WideWill(value) => value.encode(out),
+            Self::ReplayPage(value) => value.encode(out),
         }
         Ok(())
     }
@@ -983,7 +1029,27 @@ impl Recipe {
     /// Decodes a canonical representation, refusing anything that is not the
     /// unique encoding of a well-formed recipe with at most `max_targets`
     /// targets and a topic of at most `max_topic_len` bytes.
+    ///
+    /// It knows the kinds 1 to 25. The wide and the paged recipes are unknown
+    /// to it, within a wrapper too: a reader whose stored format has them says
+    /// so with [`Recipe::decode_up_to`].
     pub fn decode_canonical(
+        bytes: &[u8],
+        max_targets: usize,
+        max_topic_len: usize,
+    ) -> Result<Self, RecipeError> {
+        Self::decode_up_to(
+            KIND_MULTI_CLAIMED_PUBLICATION,
+            bytes,
+            max_targets,
+            max_topic_len,
+        )
+    }
+
+    /// [`Recipe::decode_canonical`] for a reader that knows the kinds 1 to
+    /// `last_kind`.
+    pub fn decode_up_to(
+        last_kind: u8,
         bytes: &[u8],
         max_targets: usize,
         max_topic_len: usize,
@@ -996,8 +1062,13 @@ impl Recipe {
         if format != RECIPE_FORMAT {
             return Err(RecipeError::UnknownFormat(format));
         }
-        let recipe = match reader.u8()? {
+        let kind = reader.u8()?;
+        if kind > last_kind {
+            return Err(RecipeError::UnknownKind(kind));
+        }
+        let recipe = match kind {
             KIND_ANNOTATED_PUBLICATION => Self::AnnotatedPublication(AnnotatedPublication::decode(
+                last_kind,
                 &mut reader,
                 max_targets,
                 max_topic_len,
@@ -1009,6 +1080,7 @@ impl Recipe {
                 tag,
             )?),
             13 => Self::ExpiringPublication(ExpiringPublication::decode(
+                last_kind,
                 &mut reader,
                 max_targets,
                 max_topic_len,
@@ -1243,6 +1315,18 @@ impl Recipe {
                     exchange,
                 })
             }
+            KIND_WIDE_ADMIT => {
+                Self::WideAdmit(WideAdmit::decode(&mut reader, max_targets, max_topic_len)?)
+            }
+            KIND_WIDE_RETAINED_QOS0 => Self::WideRetainedQos0(WideRetainedQos0::decode(
+                &mut reader,
+                max_targets,
+                max_topic_len,
+            )?),
+            KIND_WIDE_WILL => {
+                Self::WideWill(WideWill::decode(&mut reader, max_targets, max_topic_len)?)
+            }
+            KIND_REPLAY_PAGE => Self::ReplayPage(ReplayPage::decode(&mut reader, max_topic_len)?),
             kind => return Err(RecipeError::UnknownKind(kind)),
         };
         if !reader.bytes.is_empty() {

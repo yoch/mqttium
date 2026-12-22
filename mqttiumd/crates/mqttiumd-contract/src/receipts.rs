@@ -143,8 +143,12 @@ impl ReceiptClass {
             | Recipe::ClaimedPublication(_)
             | Recipe::MultiClaimedPublication(_)
             | Recipe::ChangeSubscriptions(_)
-            | Recipe::UpdateSubscriptions(_) => Self::Business,
+            | Recipe::UpdateSubscriptions(_)
+            | Recipe::WideAdmit(_)
+            | Recipe::WideRetainedQos0(_)
+            | Recipe::ReplayPage(_) => Self::Business,
             Recipe::WillPublication(_)
+            | Recipe::WideWill(_)
             | Recipe::ReleaseInbound(_)
             | Recipe::MarkDeliveryStarted(_)
             | Recipe::ExpireDelivery(_)

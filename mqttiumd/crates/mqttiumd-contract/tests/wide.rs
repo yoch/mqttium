@@ -1,0 +1,608 @@
+//! Byte-level and adversarial checks of the publications to more than 1,024
+//! targets, alone and within the wrappers of kinds 13 and 23.
+use std::sync::Arc;
+
+use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
+use mqttiumd_contract::command::{
+    AnnotatedPublication, Costs, ExpiringAdmission, ExpiringPublication, FrozenRecipe, LAST_KIND,
+    PayloadRef, Recipe, RecipeError, Source,
+};
+use mqttiumd_contract::ids::{
+    ConnectionGeneration, ExchangeGeneration, ExchangeId, InboundPacketId, LogicalOwnerId,
+    OperationId, OperationSeq, PayloadId, PayloadSeq, PublicationId, PublicationSeq, RequestId,
+    RequestSeq, Revision, RunEpoch, SessionId, StoreIncarnation,
+};
+use mqttiumd_contract::message_expiry::{MessageExpiry, MessageTime};
+use mqttiumd_contract::packet::{Qos, SharedBytes};
+use mqttiumd_contract::properties::{MAX_PROPERTY_BYTES, MAX_USER_PROPERTIES, PublishProperties};
+use mqttiumd_contract::receipts::ReceiptClass;
+use mqttiumd_contract::wide::{
+    FORMAT_MAX_TARGETS, MIN_WIDE_TARGETS, WideAdmit, WideMessage, WideRetainedQos0, WideTarget,
+    WideTargets, WideWill,
+};
+
+const INCARNATION: StoreIncarnation = StoreIncarnation::new(1);
+const EPOCH: RunEpoch = RunEpoch::new(2);
+const OWNER: LogicalOwnerId = LogicalOwnerId::new(3);
+const MAX_TOPIC: usize = 2_000;
+
+fn operation(n: u64) -> OperationId {
+    OperationId::new(INCARNATION, EPOCH, OWNER, OperationSeq::new(n))
+}
+fn request(n: u64) -> RequestId {
+    RequestId::new(INCARNATION, EPOCH, OWNER, RequestSeq::new(n))
+}
+fn publication(n: u64) -> PublicationId {
+    PublicationId::new(INCARNATION, EPOCH, OWNER, PublicationSeq::new(n))
+}
+fn text(bytes: &[u8]) -> SharedBytes {
+    SharedBytes::copy_from(bytes, bytes.len()).unwrap()
+}
+
+/// The targets of the examples: sessions 100, 101 and so on at revision 9,
+/// the second one with `second`, the others at QoS 0 without RETAIN.
+fn targets(count: usize, second: (Qos, bool)) -> impl Iterator<Item = WideTarget> {
+    (0..count).map(move |index| WideTarget {
+        session: SessionId::new(100 + index as u64),
+        session_revision: Revision::new(9),
+        effective_qos: if index == 1 {
+            second.0
+        } else {
+            Qos::AtMostOnce
+        },
+        retain: index == 1 && second.1,
+    })
+}
+
+/// "a/b", a payload of 5 bytes, 1,025 targets.
+fn message(second: (Qos, bool), retained: bool) -> WideMessage {
+    WideMessage {
+        topic: text(b"a/b"),
+        payload: PayloadRef {
+            id: PayloadId::new(INCARNATION, EPOCH, OWNER, PayloadSeq::new(7)),
+            length: PayloadBytes::new(5),
+        },
+        costs: Costs {
+            payload_bytes: PayloadBytes::new(5),
+            references: References::new(1_025 + u64::from(retained)),
+            exchange_slots: ExchangeSlots::new(0),
+            receipt_slots: ReceiptSlots::new(1),
+        },
+        targets: WideTargets::pack(targets(1_025, second)).unwrap(),
+    }
+}
+fn admit() -> WideAdmit {
+    WideAdmit {
+        operation: operation(4),
+        request: request(5),
+        publication: publication(6),
+        source: Source {
+            session: SessionId::new(8),
+            session_revision: Revision::new(10),
+            packet_id: InboundPacketId::new(11).unwrap(),
+            exchange: ExchangeId {
+                session: SessionId::new(8),
+                generation: ExchangeGeneration::new(12),
+            },
+        },
+        route_revision: Revision::new(13),
+        qos: Qos::ExactlyOnce,
+        retain: true,
+        message: message((Qos::ExactlyOnce, true), true),
+    }
+}
+fn qos0() -> WideRetainedQos0 {
+    WideRetainedQos0 {
+        operation: operation(4),
+        request: request(5),
+        publication: publication(6),
+        session: SessionId::new(8),
+        session_revision: Revision::new(10),
+        connection: ConnectionGeneration::new(14),
+        ingress_order: 15,
+        route_revision: Revision::new(13),
+        message: message((Qos::AtMostOnce, true), true),
+    }
+}
+fn will() -> WideWill {
+    WideWill {
+        operation: operation(4),
+        will: operation(3),
+        publication: publication(6),
+        route_revision: Revision::new(13),
+        retain: false,
+        message: message((Qos::AtLeastOnce, false), false),
+    }
+}
+fn expiry() -> MessageExpiry {
+    MessageExpiry {
+        observed: MessageTime {
+            domain: [7; 32],
+            tick: 100,
+        },
+        interval: 2,
+    }
+}
+fn expiring(admission: ExpiringAdmission) -> Recipe {
+    Recipe::ExpiringPublication(ExpiringPublication {
+        admission,
+        expiry: expiry(),
+    })
+}
+fn annotated(inner: Recipe) -> Recipe {
+    Recipe::AnnotatedPublication(AnnotatedPublication {
+        inner: Box::new(inner),
+        properties: Arc::new(PublishProperties {
+            content_type: Some(text(b"x")),
+            ..PublishProperties::default()
+        }),
+    })
+}
+
+fn encode(recipe: &Recipe) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    recipe.encode_canonical(&mut bytes).unwrap();
+    bytes
+}
+fn decode(bytes: &[u8]) -> Result<Recipe, RecipeError> {
+    Recipe::decode_up_to(LAST_KIND, bytes, FORMAT_MAX_TARGETS, MAX_TOPIC)
+}
+/// Eight bytes for each number.
+fn numbers(out: &mut Vec<u8>, values: &[u64]) {
+    for value in values {
+        out.extend_from_slice(&value.to_be_bytes());
+    }
+}
+
+const HEADER: usize = 7;
+/// Where the message begins in each kind.
+const ADMIT_MESSAGE: usize = HEADER + 96 + 8 + 8 + 2 + 8 + 8 + 1 + 1;
+const QOS0_MESSAGE: usize = HEADER + 96 + 40;
+const WILL_MESSAGE: usize = HEADER + 96 + 8 + 1;
+/// Where its fields are in the message of the examples.
+const TOPIC: usize = 2;
+const LENGTH: usize = TOPIC + 3 + 32;
+const COSTS: usize = LENGTH + 8;
+const COUNT: usize = COSTS + 32;
+const TARGETS: usize = COUNT + 4;
+
+/// The message of the examples, written from the layout.
+fn message_bytes(out: &mut Vec<u8>, references: u64, second_flags: u8) {
+    out.extend_from_slice(&[0, 3, b'a', b'/', b'b']);
+    numbers(out, &[1, 2, 3, 7, 5]);
+    numbers(out, &[5, references, 0, 1]);
+    out.extend_from_slice(&[0, 0, 4, 1]);
+    for index in 0..1_025 {
+        numbers(out, &[100 + index, 9]);
+        out.push(if index == 1 { second_flags } else { 0 });
+    }
+}
+
+#[test]
+fn each_kind_has_the_bytes_of_its_layout() {
+    let mut bytes = b"MQDR\0\x01\x1a".to_vec();
+    numbers(&mut bytes, &[1, 2, 3, 4, 1, 2, 3, 5, 1, 2, 3, 6]);
+    numbers(&mut bytes, &[8, 10]);
+    bytes.extend_from_slice(&[0, 11]);
+    numbers(&mut bytes, &[12, 13]);
+    bytes.extend_from_slice(&[2, 1]);
+    message_bytes(&mut bytes, 1_026, 0b110);
+    assert_eq!(encode(&Recipe::WideAdmit(admit())), bytes);
+    let admit_bytes = bytes;
+
+    let mut bytes = b"MQDR\0\x01\x1b".to_vec();
+    numbers(&mut bytes, &[1, 2, 3, 4, 1, 2, 3, 5, 1, 2, 3, 6]);
+    numbers(&mut bytes, &[8, 10, 14, 15, 13]);
+    message_bytes(&mut bytes, 1_026, 0b100);
+    assert_eq!(encode(&Recipe::WideRetainedQos0(qos0())), bytes);
+
+    let mut bytes = b"MQDR\0\x01\x1c".to_vec();
+    numbers(&mut bytes, &[1, 2, 3, 4, 1, 2, 3, 3, 1, 2, 3, 6]);
+    numbers(&mut bytes, &[13]);
+    bytes.push(0);
+    message_bytes(&mut bytes, 1_025, 0b001);
+    assert_eq!(encode(&Recipe::WideWill(will())), bytes);
+
+    // Kind 13 around kind 26, and kind 23 around both.
+    let mut bytes = b"MQDR\0\x01\x0d".to_vec();
+    bytes.extend_from_slice(&(admit_bytes.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(&admit_bytes);
+    bytes.extend_from_slice(&[7; 32]);
+    bytes.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 100, 0, 0, 0, 2]);
+    let timed = expiring(ExpiringAdmission::WideQos12(admit()));
+    assert_eq!(encode(&timed), bytes);
+    let timed_bytes = bytes;
+
+    let mut bytes = b"MQDR\0\x01\x17".to_vec();
+    bytes.extend_from_slice(&[0, 0, 0, 4, 0x02, 0, 1, b'x']);
+    bytes.extend_from_slice(&(timed_bytes.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(&timed_bytes);
+    assert_eq!(encode(&annotated(timed)), bytes);
+}
+
+/// Every form a wide publication can take.
+fn forms() -> Vec<Recipe> {
+    vec![
+        Recipe::WideAdmit(admit()),
+        Recipe::WideRetainedQos0(qos0()),
+        Recipe::WideWill(will()),
+        expiring(ExpiringAdmission::WideQos12(admit())),
+        expiring(ExpiringAdmission::WideQos0(qos0())),
+        annotated(Recipe::WideAdmit(admit())),
+        annotated(Recipe::WideRetainedQos0(qos0())),
+        annotated(expiring(ExpiringAdmission::WideQos12(admit()))),
+        annotated(expiring(ExpiringAdmission::WideQos0(qos0()))),
+    ]
+}
+
+#[test]
+fn no_part_of_an_encoding_and_nothing_longer_is_one() {
+    for recipe in forms() {
+        let bytes = encode(&recipe);
+        for cut in 0..bytes.len() {
+            assert!(decode(&bytes[..cut]).is_err(), "accepted prefix {cut}");
+        }
+        let mut longer = bytes;
+        longer.push(0);
+        assert_eq!(decode(&longer), Err(RecipeError::TrailingBytes));
+    }
+}
+
+#[test]
+fn a_form_keeps_its_operation_and_its_receipt_class() {
+    for recipe in forms() {
+        assert_eq!(recipe.operation(), operation(4));
+        let class = if matches!(recipe, Recipe::WideWill(_)) {
+            ReceiptClass::Control
+        } else {
+            ReceiptClass::Business
+        };
+        assert_eq!(ReceiptClass::of(&recipe), class);
+    }
+}
+
+struct Random(u64);
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
+        self.0 >> 33
+    }
+    fn below(&mut self, bound: u64) -> u64 {
+        self.next() % bound
+    }
+    fn message(&mut self, qos: Qos, retain: bool) -> WideMessage {
+        let mut session = self.next();
+        let list: Vec<WideTarget> = (0..MIN_WIDE_TARGETS as u64 + self.below(500))
+            .map(|_| {
+                session += 1 + self.below(1 << 40);
+                WideTarget {
+                    session: SessionId::new(session),
+                    session_revision: Revision::new(self.next()),
+                    effective_qos: Qos::from_wire(self.below(3) as u8).unwrap().min(qos),
+                    retain: retain && self.below(2) == 0,
+                }
+            })
+            .collect();
+        let length = PayloadBytes::new(self.below(3) * 1_000);
+        let topic = vec![b'a' + self.below(26) as u8; 1 + self.below(1_000) as usize];
+        WideMessage {
+            topic: text(&topic),
+            payload: PayloadRef {
+                id: PayloadId::new(INCARNATION, EPOCH, OWNER, PayloadSeq::new(self.next())),
+                length,
+            },
+            costs: Costs {
+                payload_bytes: length,
+                references: References::new(
+                    list.len() as u64 + u64::from(retain && length != PayloadBytes::ZERO),
+                ),
+                exchange_slots: ExchangeSlots::new(self.below(2)),
+                receipt_slots: ReceiptSlots::new(1),
+            },
+            targets: WideTargets::pack(list).unwrap(),
+        }
+    }
+    fn recipe(&mut self) -> Recipe {
+        let retain = self.below(2) == 0;
+        let qos = [Qos::AtLeastOnce, Qos::ExactlyOnce][self.below(2) as usize];
+        let timed = self.below(2) == 0;
+        let inner = match self.below(3) {
+            0 => {
+                let value = WideAdmit {
+                    operation: operation(self.next()),
+                    qos,
+                    retain,
+                    message: self.message(qos, retain),
+                    ..admit()
+                };
+                if timed {
+                    expiring(ExpiringAdmission::WideQos12(value))
+                } else {
+                    Recipe::WideAdmit(value)
+                }
+            }
+            1 => {
+                let value = WideRetainedQos0 {
+                    ingress_order: 1 + self.next(),
+                    message: self.message(Qos::AtMostOnce, true),
+                    ..qos0()
+                };
+                if timed {
+                    expiring(ExpiringAdmission::WideQos0(value))
+                } else {
+                    Recipe::WideRetainedQos0(value)
+                }
+            }
+            _ => {
+                return Recipe::WideWill(WideWill {
+                    retain,
+                    message: self.message(Qos::ExactlyOnce, retain),
+                    ..will()
+                });
+            }
+        };
+        if self.below(2) == 0 {
+            annotated(inner)
+        } else {
+            inner
+        }
+    }
+}
+
+#[test]
+fn generated_recipes_round_trip() {
+    let mut random = Random(0x9e37_79b9);
+    for _ in 0..200 {
+        let recipe = random.recipe();
+        let bytes = encode(&recipe);
+        let decoded = decode(&bytes).unwrap();
+        assert_eq!(decoded, recipe);
+        let frozen = FrozenRecipe::freeze(decoded).unwrap();
+        assert_eq!(frozen.to_canonical_bytes(), bytes);
+        assert_eq!(&*frozen.canonical_arc(), bytes);
+        assert_eq!(frozen.canonical_len(), bytes.len());
+    }
+}
+
+#[test]
+fn a_packed_list_gives_back_its_targets() {
+    let list: Vec<WideTarget> = targets(2_000, (Qos::ExactlyOnce, true)).collect();
+    let packed = WideTargets::pack(list.iter().copied()).unwrap();
+    assert_eq!(packed.len(), 2_000);
+    assert_eq!(packed.as_bytes().len(), 2_000 * 17);
+    assert!(packed.iter().eq(list.iter().copied()));
+    assert_eq!(packed.get(1), Some(list[1]));
+    assert_eq!(packed.get(2_000), None);
+}
+
+#[test]
+fn a_list_outside_its_bounds_or_its_order_cannot_be_packed() {
+    let plain = (Qos::AtMostOnce, false);
+    assert_eq!(
+        WideTargets::pack(targets(1_024, plain)),
+        Err(RecipeError::InvalidField("noncanonical_wide_targets"))
+    );
+    assert!(WideTargets::pack(targets(FORMAT_MAX_TARGETS, plain)).is_ok());
+    assert_eq!(
+        WideTargets::pack(targets(FORMAT_MAX_TARGETS + 1, plain)),
+        Err(RecipeError::TooManyTargets {
+            count: FORMAT_MAX_TARGETS + 1,
+            max: FORMAT_MAX_TARGETS
+        })
+    );
+    assert_eq!(
+        WideTargets::pack(targets(1_025, plain).chain(targets(1, plain))),
+        Err(RecipeError::InvalidField("wide_target_order"))
+    );
+}
+
+/// The refusal of `recipe` once `bytes` are written over its encoding at `at`.
+fn refusal(recipe: &Recipe, at: usize, bytes: &[u8]) -> RecipeError {
+    let mut encoded = encode(recipe);
+    encoded[at..at + bytes.len()].copy_from_slice(bytes);
+    decode(&encoded).unwrap_err()
+}
+
+#[test]
+fn the_message_of_each_kind_is_refused_for_the_same_reasons() {
+    let field = RecipeError::InvalidField;
+    for (recipe, message) in [
+        (Recipe::WideAdmit(admit()), ADMIT_MESSAGE),
+        (Recipe::WideRetainedQos0(qos0()), QOS0_MESSAGE),
+        (Recipe::WideWill(will()), WILL_MESSAGE),
+    ] {
+        for (at, bytes, expected) in [
+            (TOPIC, b"a/+".as_slice(), field("topic_name")),
+            (TOPIC, b"a/#", field("topic_name")),
+            (TOPIC, b"a\0b", field("topic_name")),
+            (TOPIC, b"a/\xff", field("topic_name")),
+            // The payload and its cost differ.
+            (LENGTH + 7, &[6], field("wide_costs")),
+            (COSTS + 7, &[6], field("wide_costs")),
+            (COSTS + 15, &[3], field("wide_costs")),
+            // 1,024 targets belong to the other kinds.
+            (COUNT, &[0, 0, 4, 0], field("noncanonical_wide_targets")),
+            (COUNT, &[0, 0, 0, 0], field("noncanonical_wide_targets")),
+            // The count is refused, or found not to be there, before any
+            // room is made for it.
+            (
+                COUNT,
+                &1_000_001u32.to_be_bytes(),
+                RecipeError::TooManyTargets {
+                    count: 1_000_001,
+                    max: 1_000_000,
+                },
+            ),
+            (COUNT, &1_000_000u32.to_be_bytes(), RecipeError::Truncated),
+            // The third session comes again, or before the second.
+            (TARGETS + 2 * 17 + 7, &[101], field("wide_target_order")),
+            (TARGETS + 2 * 17 + 7, &[99], field("wide_target_order")),
+            (TARGETS + 16, &[0b011], field("wide_target_flags")),
+            (TARGETS + 16, &[0b1000], field("wide_target_flags")),
+            (TARGETS + 16, &[0b1000_0000], field("wide_target_flags")),
+        ] {
+            assert_eq!(refusal(&recipe, message + at, bytes), expected);
+        }
+        let bytes = encode(&recipe);
+        assert_eq!(
+            Recipe::decode_up_to(LAST_KIND, &bytes, 1_024, MAX_TOPIC),
+            Err(RecipeError::TooManyTargets {
+                count: 1_025,
+                max: 1_024
+            })
+        );
+        assert_eq!(
+            Recipe::decode_up_to(LAST_KIND, &bytes, 1_025, 2),
+            Err(RecipeError::TopicTooLong(3))
+        );
+        let mut without_topic = bytes;
+        without_topic.splice(message..message + 5, [0, 0]);
+        assert_eq!(decode(&without_topic), Err(field("topic_name")));
+    }
+}
+
+#[test]
+fn a_reader_that_does_not_know_the_kinds_refuses_them_within_a_wrapper_too() {
+    use ExpiringAdmission::{WideQos0, WideQos12};
+    for (recipe, kind) in [
+        (Recipe::WideAdmit(admit()), 26),
+        (Recipe::WideRetainedQos0(qos0()), 27),
+        (Recipe::WideWill(will()), 28),
+        (expiring(WideQos12(admit())), 26),
+        (expiring(WideQos0(qos0())), 27),
+        (annotated(Recipe::WideAdmit(admit())), 26),
+        (annotated(Recipe::WideRetainedQos0(qos0())), 27),
+        (annotated(expiring(WideQos12(admit()))), 26),
+        (annotated(expiring(WideQos0(qos0()))), 27),
+    ] {
+        assert!(recipe.is_wide_or_paged());
+        assert_eq!(
+            Recipe::decode_canonical(&encode(&recipe), FORMAT_MAX_TARGETS, MAX_TOPIC),
+            Err(RecipeError::UnknownKind(kind))
+        );
+    }
+}
+
+#[test]
+fn an_admission_is_refused_outside_its_domain() {
+    let field = RecipeError::InvalidField;
+    let recipe = Recipe::WideAdmit(admit());
+    let packet_id = HEADER + 96 + 16;
+    let qos = ADMIT_MESSAGE - 2;
+    for (at, bytes, expected) in [
+        (packet_id, [0, 0].as_slice(), field("packet_id")),
+        (qos, &[0], field("wide_admit_qos")),
+        (qos, &[3], field("qos")),
+        // The second target is at QoS 2.
+        (qos, &[1], field("effective_qos")),
+        (qos + 1, &[2], field("retain")),
+        // The second target has RETAIN.
+        (qos + 1, &[0], field("final_retain")),
+    ] {
+        assert_eq!(refusal(&recipe, at, bytes), expected);
+    }
+    let mut foreign = admit();
+    foreign.source.exchange.session = SessionId::new(9);
+    assert_eq!(
+        FrozenRecipe::freeze(Recipe::WideAdmit(foreign)),
+        Err(RecipeError::ForeignExchange)
+    );
+}
+
+#[test]
+fn a_retained_qos0_publication_is_refused_outside_its_domain() {
+    let field = RecipeError::InvalidField;
+    let recipe = Recipe::WideRetainedQos0(qos0());
+    assert_eq!(
+        refusal(&recipe, QOS0_MESSAGE - 16, &[0; 8]),
+        field("ingress_order")
+    );
+    assert_eq!(
+        refusal(&recipe, QOS0_MESSAGE + TARGETS + 16, &[0b101]),
+        field("effective_qos")
+    );
+}
+
+#[test]
+fn a_will_is_refused_outside_its_domain() {
+    let field = RecipeError::InvalidField;
+    let recipe = Recipe::WideWill(will());
+    assert_eq!(refusal(&recipe, WILL_MESSAGE - 1, &[2]), field("retain"));
+    assert_eq!(
+        refusal(&recipe, WILL_MESSAGE + TARGETS + 16, &[0b100]),
+        field("final_retain")
+    );
+    let with = |topic: usize, payload: u64| {
+        let mut value = will();
+        value.message.topic = text(&vec![b'a'; topic]);
+        value.message.payload.length = PayloadBytes::new(payload);
+        value.message.costs.payload_bytes = PayloadBytes::new(payload);
+        Recipe::WideWill(value)
+    };
+    let widest = with(1_024, 32_768);
+    assert_eq!(decode(&encode(&widest)), Ok(widest));
+    assert_eq!(with(1_025, 1).check(), Err(field("will_topic")));
+    assert_eq!(with(1, 32_769).check(), Err(field("will_payload")));
+    let mut long = encode(&with(1_024, 1));
+    long[WILL_MESSAGE + 1] = 1;
+    long.insert(WILL_MESSAGE + 2, b'a');
+    assert_eq!(decode(&long), Err(RecipeError::TopicTooLong(1_025)));
+}
+
+#[test]
+fn an_empty_retained_payload_is_not_referred_to() {
+    let mut value = qos0();
+    value.message.payload.length = PayloadBytes::ZERO;
+    value.message.costs.payload_bytes = PayloadBytes::ZERO;
+    value.message.costs.references = References::new(1_025);
+    let recipe = Recipe::WideRetainedQos0(value);
+    assert_eq!(decode(&encode(&recipe)), Ok(recipe));
+}
+
+#[test]
+fn a_will_has_neither_expiry_nor_properties() {
+    let will = Recipe::WideWill(will());
+    assert_eq!(
+        annotated(Recipe::WideWill(self::will())).check(),
+        Err(RecipeError::InvalidField(
+            "annotated_publication_inner_kind"
+        ))
+    );
+    let nested = encode(&will);
+    let mut timed = b"MQDR\0\x01\x0d".to_vec();
+    timed.extend_from_slice(&(nested.len() as u32).to_be_bytes());
+    timed.extend_from_slice(&nested);
+    timed.extend_from_slice(&[7; 44]);
+    assert_eq!(
+        decode(&timed),
+        Err(RecipeError::InvalidField("message_expiry_nested_kind"))
+    );
+    let mut with_properties = b"MQDR\0\x01\x17\0\0\0\x04\x02\0\x01x".to_vec();
+    with_properties.extend_from_slice(&(nested.len() as u32).to_be_bytes());
+    with_properties.extend_from_slice(&nested);
+    assert_eq!(
+        decode(&with_properties),
+        Err(RecipeError::InvalidField(
+            "annotated_publication_inner_kind"
+        ))
+    );
+}
+
+/// The longest wide recipe takes no more than the length a store reads it
+/// with.
+#[test]
+fn the_longest_recipe_is_within_the_canonical_length() {
+    let mut value = admit();
+    value.message.topic = text(&[b'a'; MAX_TOPIC]);
+    let pair = MAX_PROPERTY_BYTES / MAX_USER_PROPERTIES;
+    let recipe = Recipe::AnnotatedPublication(AnnotatedPublication {
+        inner: Box::new(expiring(ExpiringAdmission::WideQos12(value))),
+        properties: Arc::new(PublishProperties {
+            user_properties: (0..MAX_USER_PROPERTIES)
+                .map(|_| (text(b"n"), text(&vec![b'v'; pair - 1])))
+                .collect(),
+            ..PublishProperties::default()
+        }),
+    });
+    assert!(encode(&recipe).len() <= Recipe::max_canonical_len(1_025, MAX_TOPIC));
+}
