@@ -393,6 +393,8 @@ pub struct VolatileStore {
     /// Meanwhile a claim of a copy its target may no longer read under
     /// `access` is refused (`exec_claim`).
     pub(crate) purging: bool,
+    /// The recovery under way, between two of its pages.
+    pub(crate) recovery: std::cell::RefCell<Option<read::RecoveryRows>>,
 }
 
 /// The access policy of the retained replay: allow-all until one is set.
@@ -762,6 +764,7 @@ impl VolatileStore {
             paths: AdmissionPaths::default(),
             access: ReplayAccess::default(),
             purging: false,
+            recovery: std::cell::RefCell::default(),
         }
     }
 
@@ -1066,6 +1069,7 @@ impl VolatileStore {
             paths: AdmissionPaths::default(),
             access: ReplayAccess::default(),
             purging: false,
+            recovery: std::cell::RefCell::default(),
         };
         if !dup_active_client
             && !dup_retained_pub
