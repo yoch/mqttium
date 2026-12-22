@@ -27,16 +27,24 @@ model, which leaves out `ReceiptClosed` alone:
   where the model's step is enabled the function moves (R1) to the model's
   successor under the abstraction (R3); where the model changes nothing the
   function neither stops nor moves the abstract state (R2); a contradiction
-  of the model is a fault of the function (R3). Every disjunct of each action
-  has a named witness. `M1a.json` links each action to its harness under
-  `proved_by`.
+  of the model is a fault of the function (R3). Each represented case of
+  this projection on one identity has a named witness. `M1a.json` links each action to its harness under
+  `proved_by`; the transcription of each action in the proof crate holds the
+  witness of that link, so a harness that checks another action has not
+  got it.
 
-Bounds and what is not shown. `ReceiptClosed`, the store result `Retired`
-and the model's `Mismatch` result have no counterpart on the other side and
-are outside the three refinement harnesses (they are inside `c1`). The
-model's deadlines, history and transport are the owner's and are not
-proved here; neither is the owner that calls the function, nor any
-property of a sequence of steps.
+Bounds and what is not shown. `ReceiptClosed` and the store result
+`Retired` have no counterpart in the model: they are outside the three
+refinement harnesses and inside `c1`. The model's `Mismatch` result has no
+counterpart in the function and is in no harness. The guards of the actions
+are compared on `vKnow` only: that the process runs, that the result is in
+the queue and that a deadline is armed are the owner's part and are
+assumed. A result for a `Prepared` command, for which the function answers
+`Unreachable`, is accepted as a step that changes nothing, and `vFault` is
+observed only as the verdict `Fault`. The transcription of the actions into
+Rust is written by hand and reviewed, not proved. The model's deadlines,
+history and transport are not proved here; neither is the owner that calls
+the function, nor any property of a sequence of steps.
 
 Each of the 19 mutants in `proofs/pins/command.json` changes one arm (or
 the order of two arms) of the function in a copy of the sources; the run

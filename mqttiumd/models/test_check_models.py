@@ -166,6 +166,33 @@ class CheckModels(unittest.TestCase):
             "proved_by DeliverResult by m1a_deliver_result_refines: wrong bound",
         )
 
+    def test_proof_links_exchanged_on_both_sides_are_refused(self) -> None:
+        def exchange(root: Path) -> None:
+            for path, key in (
+                (root / "m1/M1a.json", "proved_by"),
+                (root.parent / "proofs/pins/command.json", "models"),
+            ):
+                data = json.loads(path.read_text(encoding="utf-8"))
+                submit, _, timeout = data[key]
+                submit["harness"], timeout["harness"] = timeout["harness"], submit["harness"]
+                path.write_text(json.dumps(data), encoding="utf-8")
+
+        self.refused(
+            exchange, "m1a_timeout_refines has no cover 'refines m1/M1a Submit under M1a-safety.cfg'"
+        )
+
+    def test_a_proof_link_given_twice_is_refused(self) -> None:
+        self.refused(
+            sidecar("M1a.json", lambda data: data["proved_by"].append(data["proved_by"][0])),
+            "proved_by links an action twice: ['Submit under M1a-safety.cfg']",
+        )
+
+    def test_a_proof_link_to_a_model_with_an_unknown_module_is_refused(self) -> None:
+        self.refused(
+            edit("M1a.tla", "\nEXTENDS ", "\nEXTENDS Absent,\n  "),
+            "module Absent is neither beside it nor standard",
+        )
+
     def test_a_transitive_change_under_a_proof_link_is_refused(self) -> None:
         def change(root: Path) -> None:
             path = root.parent / "crates/mqttiumd-core/src/command.rs"

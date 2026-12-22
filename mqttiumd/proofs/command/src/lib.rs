@@ -24,10 +24,16 @@
 //! a contradiction) and check the single-step refinement of each by the
 //! function: enabledness, rejection or stutter, successor and the
 //! branch-to-cover ledger. `ReceiptClosed` and the store result `Retired`
-//! have no counterpart in the model, nor the model's `Mismatch` result in
-//! the function; they are outside these three harnesses (and inside `c1`).
+//! have no counterpart in the model: they are outside these three harnesses
+//! and inside `c1`. The model's `Mismatch` result has no counterpart in the
+//! function and is in no harness.
 //! The model's other variables (deadlines, the history, the transport) are
-//! the owner's and are not proved here.
+//! the owner's and are not proved here, nor are the parts of the guards
+//! that read them: an armed deadline, a result in the queue, a running
+//! process. A result for a `Prepared` command, which the function declares
+//! unreachable, is accepted as a step that changes nothing; `vFault` is
+//! observed only as the verdict `Fault`. The transcription of the actions
+//! into Rust is written by hand and is not itself proved.
 //!
 //! Each assertion and cover carries a name that the reviewed pin of the
 //! target (`proofs/pins/command.json`) lists; the shared runner
@@ -254,7 +260,9 @@ mod harnesses {
         }
     }
 
-    /// What one action of the model does to `vKnow` and `vFault`.
+    /// What one action of the model does to `vKnow` and `vFault`. Each
+    /// transcription of an action below holds the witness that links it to
+    /// the model: only a harness that calls it reports that witness.
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Step {
         /// The guard is false: the model takes no such step.
@@ -270,6 +278,7 @@ mod harnesses {
     /// `Submit(o)`: `vKnow[o] = "Prepared"`, then `vKnow'[o] = "Submitted"`.
     fn model_submit(k: Know) -> Step {
         if k == Know::Prepared {
+            kani::cover!(true, "refines m1/M1a Submit under M1a-safety.cfg");
             Step::Move(Know::Submitted)
         } else {
             Step::Disabled
@@ -293,9 +302,10 @@ mod harnesses {
         }
     }
 
-    /// `DeliverResult(r)` under `Mutation = "none"`, disjunct by disjunct.
+    /// `DeliverResult(r)` under `Mutation = "none"`, one arm per case.
     fn model_deliver_result(k: Know, out: Out) -> Step {
         let open = matches!(k, Know::Submitted | Know::Unknown);
+        kani::cover!(open, "refines m1/M1a DeliverResult under M1a-safety.cfg");
         match (k, out) {
             (_, Out::Committed) if open => Step::Move(Know::Committed),
             (_, Out::RejectedCertain) if open => Step::Move(Know::Rejected),
@@ -314,6 +324,7 @@ mod harnesses {
     /// is armed) and is not part of the abstraction.
     fn model_timeout(k: Know) -> Step {
         if matches!(k, Know::Submitted | Know::Unknown) {
+            kani::cover!(true, "refines m1/M1a Timeout under M1a-safety.cfg");
             Step::Move(Know::Unknown)
         } else {
             Step::Disabled

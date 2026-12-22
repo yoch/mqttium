@@ -516,6 +516,9 @@ def check_proved_by(
     actions = actions_of(module_text)
     defects: list[str] = []
     named: set[tuple[str, str, str]] = set()
+    twice = run_proofs.repeated(f"{link.get('action')} under {link.get('config')}" for link in links)
+    if twice:
+        defects.append(f"{name}: proved_by links an action twice: {twice}")
     for link in links:
         absent = [k for k in PROVED_BY_KEYS if not isinstance(link.get(k), str) or not link[k]]
         unknown = sorted(set(link) - set(PROVED_BY_KEYS))
@@ -541,7 +544,11 @@ def check_proved_by(
             defects.append(f"{where}: wrong action: {link['action']} is not an action of Next")
         if link["config"] not in passing:
             defects.append(f"{where}: wrong config: {link['config']} is not a passing configuration")
-        current = run_proofs.model_rev(directory, name, str(link["config"]))
+        try:
+            current = run_proofs.model_rev(directory, name, str(link["config"]))
+        except run_proofs.Refusal as refusal:
+            defects.append(f"{where}: missing: {refusal}")
+            continue
         if link["model_rev"] != current:
             defects.append(f"{where}: stale: model_rev {link['model_rev'][:12]}, the model is now {current[:12]}")
         pinned = [m for m in pin.get("models", []) if m["model"] == key and m["harness"] == link["harness"]]  # type: ignore[union-attr]

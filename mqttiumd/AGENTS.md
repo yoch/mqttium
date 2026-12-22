@@ -144,17 +144,17 @@ The shared runner checks every target of `proofs/pins/` (the pilot is
 reproduced there as a known answer, its own scripts above remain its
 reference). A pin is a reviewed input, tracked; a result manifest is
 generated, never tracked. CI runs each target in a job of its own and
-collects the manifests at one revision:
+judges their transcripts again at one revision:
 
 ```bash
 python3 proofs/run_proofs.py run command --coverage --mutants --out /tmp/proofs
 python3 proofs/run_proofs.py record command    # after a reviewed change of an input
-python3 proofs/run_proofs.py collect /tmp/proofs
+python3 proofs/run_proofs.py collect /tmp/proofs    # a result per target, clean checkout
 python3 proofs/selftest.py                     # the runner refuses what it claims to check
 ```
 
-A pin fails closed: a change to a reached Rust file, a manifest, a lock
-file, `proofs/TOOLCHAIN`, the runner or a linked model invalidates it until
+A pin fails closed: a change to a Rust file the pin lists, a manifest, a
+lock file, a toolchain pin, the runner or a linked model invalidates it until
 its owner reviews the change and runs `record`. The `proved_by` links of
 the model sidecars are checked against the pins by `models/check_models.py`.
 

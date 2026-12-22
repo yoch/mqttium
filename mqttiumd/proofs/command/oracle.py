@@ -9,12 +9,14 @@ and `oracle:end`. This script reads that table, and the order of its rows
 and columns, out of the source, and derives the same table from the rules
 of machine `command` in `contracts/v1/p1.transitions.json`: a rule names a
 phase, an event and, for a result or a replay, the outcomes or recipes it
-covers. Rules whose disposition is DEFER hand the input back before the
-command moves (a lack of effect capacity, which the owner tests); they are
-not verdicts of the phase machine and are left out.
+covers. Three rules, exactly, hand the input back before the command moves
+(DEFER: a lack of effect capacity, which the owner tests); they are not
+verdicts of the phase machine and are left out.
 
-Exit code 0 when the two tables are equal and every cell is decided by
-exactly one rule; 1 otherwise, with each differing cell.
+Exit code 0 when the source has exactly the seven phases and the eight
+events, every cell is decided by exactly one rule, no rule carries a guard
+this script does not read, and the two tables are equal; 1 otherwise, with
+each defect.
 """
 
 from __future__ import annotations
@@ -28,6 +30,8 @@ PRODUCT = Path(__file__).resolve().parents[2]
 SOURCE = PRODUCT / "proofs/command/src/lib.rs"
 REGISTRY = PRODUCT / "contracts/v1/p1.transitions.json"
 
+PHASES = ("Prepared", "Submitted", "Indeterminate", "Committed", "RejectedCertain", "Consumed",
+          "ReceiptClosed")
 # The events of the source, as the registry classes and guards them.
 EVENT_OF_SOURCE = {
     "Submit": ("Submit", None),
@@ -39,6 +43,17 @@ EVENT_OF_SOURCE = {
     "Replay { same_recipe: true }": ("Replay", ("recipe", "same")),
     "Replay { same_recipe: false }": ("Replay", ("recipe", "different")),
 }
+# Every guard a rule may carry, by class of event, with its values.
+CAPACITY = {"effect_capacity": {"sufficient", "insufficient"}}
+GUARDS = {
+    "Submit": CAPACITY,
+    "StoreResult": {"outcome": {"committed", "rejected_certain", "unknown", "retired"}},
+    "ResultTimeout": CAPACITY,
+    "Replay": {"recipe": {"same", "different"}},
+}
+# The rules left out: the owner hands the input back for lack of capacity.
+DEFERRED = [(phase, event, {"effect_capacity": ["insufficient"]}) for phase, event in (
+    ("Prepared", "Submit"), ("Submitted", "ResultTimeout"), ("Indeterminate", "ResultTimeout"))]
 VERDICT_OF_SOURCE = {"IGN": "IGNORE_STALE", "REJ": "REJECT", "FLT": "FAULT", "UNR": "UNREACHABLE"}
 
 
@@ -68,48 +83,55 @@ def source_table(text: str) -> tuple[list[str], list[str], dict[tuple[str, str],
     return phase_names, event_names, table
 
 
-def registry_table(registry: dict, phases: list[str], events: list[str]) -> tuple[dict, list[str]]:
+def registry_table(registry: dict) -> tuple[dict[tuple[str, str], str], list[str]]:
     table: dict[tuple[str, str], str] = {}
-    problems = []
+    problems, deferred = [], []
     for rule in registry["rules"]:
-        if rule["machine"] != "command" or rule["disposition"] == "DEFER":
+        if rule["machine"] != "command":
             continue
-        for event in events:
-            event_class, guard = EVENT_OF_SOURCE[event]
-            if rule["event_class"] != event_class or rule["state_class"] not in phases:
+        phase, event_class, guards = rule["state_class"], rule["event_class"], rule["guard_partition"]
+        known = GUARDS.get(event_class, {})
+        if phase not in PHASES or event_class not in GUARDS or not all(
+            values and set(values) <= known.get(guard, set()) for guard, values in guards.items()
+        ):
+            problems.append(f"{rule['id']}: a phase, an event or a guard this script does not read")
+            continue
+        if rule["disposition"] == "DEFER":
+            deferred.append((phase, event_class, guards))
+            continue
+        if guards.get("effect_capacity", ["sufficient"]) != ["sufficient"]:
+            problems.append(f"{rule['id']}: a verdict without effect capacity")
+        verdict = rule["disposition"]
+        if verdict == "TRANSITION":
+            verdict = f"TRANSITION {rule['next_state_class']}"
+        for event, (name, guard) in EVENT_OF_SOURCE.items():
+            if name != event_class or (guard and guard[1] not in guards.get(guard[0], [guard[1]])):
                 continue
-            partition = rule["guard_partition"]
-            if guard is not None and guard[0] in partition and guard[1] not in partition[guard[0]]:
-                continue
-            verdict = rule["disposition"]
-            if verdict == "TRANSITION":
-                verdict = f"TRANSITION {rule['next_state_class']}"
-            cell = (rule["state_class"], event)
-            if cell in table:
-                problems.append(f"{cell}: decided by two rules ({rule['id']})")
-            table[cell] = verdict
+            if (phase, event) in table:
+                problems.append(f"{(phase, event)}: decided by two rules ({rule['id']})")
+            table[(phase, event)] = verdict
+    if sorted(deferred, key=str) != sorted(DEFERRED, key=str):
+        problems.append(f"the deferred inputs are not the three this script leaves out: {deferred}")
     return table, problems
 
 
 def main() -> int:
-    if set(EVENT_OF_SOURCE) != set(source_table(SOURCE.read_text(encoding="utf-8"))[1]):
-        print("oracle: EVENTS of the source are not the eight events this script reads",
-              file=sys.stderr)
-        return 1
     phases, events, ours = source_table(SOURCE.read_text(encoding="utf-8"))
-    theirs, problems = registry_table(json.loads(REGISTRY.read_text(encoding="utf-8")), phases, events)
-    for phase in phases:
-        for event in events:
-            cell = (phase, event)
-            if cell not in theirs:
-                problems.append(f"{cell}: no rule of the registry decides it")
-            elif ours.get(cell) != theirs[cell]:
-                problems.append(f"{cell}: the oracle says {ours.get(cell)}, the registry {theirs[cell]}")
+    theirs, problems = registry_table(json.loads(REGISTRY.read_text(encoding="utf-8")))
+    if sorted(phases) != sorted(PHASES):
+        problems.append(f"PHASES of the source are not the seven phases: {phases}")
+    if sorted(events) != sorted(EVENT_OF_SOURCE):
+        problems.append(f"EVENTS of the source are not the eight events: {events}")
+    for cell in ((phase, event) for phase in PHASES for event in EVENT_OF_SOURCE):
+        if cell not in theirs:
+            problems.append(f"{cell}: no rule of the registry decides it")
+        elif ours.get(cell) != theirs[cell]:
+            problems.append(f"{cell}: the oracle says {ours.get(cell)}, the registry {theirs[cell]}")
     for problem in problems:
         print(f"oracle: {problem}", file=sys.stderr)
     if problems:
         return 1
-    print(f"oracle: {len(ours)} cells equal the {len({c for c in theirs})} cells of the registry")
+    print(f"oracle: {len(ours)} cells equal the {len(theirs)} cells of the registry")
     return 0
 
 

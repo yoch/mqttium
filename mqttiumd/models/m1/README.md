@@ -502,9 +502,13 @@ Three actions, `Submit`, `DeliverResult` and `Timeout`, are also linked
 under `proved_by` in `M1a.json` to harnesses of `proofs/command`: bounded
 model checking (Kani) of the production `CommandPhase::on` shows, for every
 phase with a counterpart in the model, that the function refines each
-action on the knowledge of one identity (`vKnow`, and `vFault` for a
-contradiction) in one step under `M1a-safety.cfg`. The deadlines, the
-history and the transport of the model are the owner's and are not proved
+action on the knowledge of one identity (`vKnow`, and `vFault`, seen as a
+verdict, for a contradiction) in one step under `M1a-safety.cfg`. The
+parts of the guards that read a running process, the queue of results or an
+armed deadline are assumed, not proved; so is the hand-written transcription
+of the actions into Rust. `Mismatch` results are in no harness, and a
+result for a `Prepared` command is accepted as a step that changes nothing.
+The deadlines, the history and the transport of the model are not proved
 there; `models/check_models.py` refuses a link that no longer matches the
 reviewed pin `proofs/pins/command.json`.
 

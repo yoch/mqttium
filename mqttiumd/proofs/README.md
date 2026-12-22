@@ -18,14 +18,20 @@ target, `x86_64-unknown-linux-gnu`.
 
 ## The shared runner
 
-`run_proofs.py` runs a target against its reviewed pin and writes a
-generated result manifest; `collect` judges a set of manifests at one
-revision; `selftest.py` breaks each claim once and expects its refusal. The
-steps, the exit codes and what each refuses are in the docstrings of the
-two scripts. A pin is reviewed input: its harnesses, named witnesses and
-checks, coverage audits, mutants and model links are written by hand;
-`record` rewrites its digests only, after the harnesses and the coverage
-passed. A result manifest is never tracked.
+`run_proofs.py` runs a target against its reviewed pin, keeps the
+transcript of each command and writes a result manifest; `collect` judges
+the transcripts of every target again, at one revision; `selftest.py`
+breaks each claim once and expects its refusal. The steps, the exit codes
+and what each refuses are in the docstrings of the two scripts. A pin is
+reviewed input: its packages, harnesses, named witnesses and checks, the
+regions of each function, covered or audited, mutants and model links are
+written by hand; `record` rewrites its digests only, after the harnesses
+and the coverage passed. A result is never tracked.
+
+The inputs of a pin are the files in which the proof reached a region, the
+manifests, the crates' roots and the tools, not every module of the crates
+it builds: a change to a module that the proof does not reach leaves the
+pin valid.
 
 The pilot's own scripts under `credits/` stay its reference. The runner
 reproduces it as a known answer: the digests it computes, with a lexer of
@@ -47,9 +53,9 @@ Peak memory is the largest resident process of the step's tree.
 | `credits` | 16.6 s, 184 MiB | 40.0 s, 577 MiB | none under this runner | 57 s |
 | `lease-lighten` | 33.2 s, 797 MiB | 73.9 s, 2.18 GiB | 1 in 36.8 s, 798 MiB | 144 s |
 
-`selftest.py`, with its tool cases, took 179 s. These figures are of one
-run each on that machine; the hosted `x86_64` runner was not timed with
-this runner.
+On the hosted `ubuntu-24.04` runner, with the preflight, the whole run took
+88 s for `command`, 35 s for `credits` and 107 s for `lease-lighten`, and
+installing the tools about 25 s more. These figures are of one run each.
 
 ## Reaching the executable crate
 

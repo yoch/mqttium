@@ -1,33 +1,20 @@
 #!/usr/bin/env python3
 """Discriminating tests of the shared proof runner: what its PASS is worth.
 
-    python3 proofs/selftest.py [--only NAME] [--no-tool]
+    python3 proofs/selftest.py [--only TEXT] [--no-tool]
 
 Each case breaks one thing the runner claims to check and expects the
-refusal of that very check, by its exit code or its message. The cases
-marked `tool` copy the sources to a temporary directory, break the copy
-and run the runner of the copy with Kani; the others feed the runner's
-own functions a pin, an output of the tool or a set of result manifests
-built for the case. The production tree is never touched. Each family
-has a control that must pass: a runner that refuses everything would pass
-the other cases.
-
-What is refused, by case: missing, duplicated or swapped evidence in a pin
-(harnesses, covers, checks, mutants, kills); in the tool's output (a
-harness reported twice, missing or unlisted; a cover missing, renamed,
-duplicated, moved to another harness or unsatisfied; a named check missing
-or failed; a report without a verdict or without its total); a mutant
-whose failed checks are not exactly its kills (swapped between two
-mutants, a subset, a superset, a failure elsewhere), whose text is absent,
-or that does not build; an input that changed, a reached product file
-that is not pinned, a body whose digest differs, a pilot record that is
-not reproduced; a flag in the environment, a registry dependency; in the
-collected results, a missing, duplicated or unknown target, another
-revision, a dirty or unclaimable run, another pin, a missing mode.
+refusal of that very check, by its exit code and its message. The tables
+below hold the cases, by what they break: a pin, a transcript of the tool,
+a result under collection, a copy of the sources. The transcripts and the
+results are built from the reviewed pins, the results by the runner's own
+serialiser; a control of each kind must pass, since a runner that refuses
+everything would pass the other cases. The cases of `TOOL` run Kani on a
+copy (`--no-tool` leaves them out); the production tree is never touched.
 
 When the compiler that Kani brings is not the one `proofs/TOOLCHAIN` pins
-(a development machine), the tool cases pass `--allow-host` to the runner
-and say so. Exit code: 0 when every case gives its expected verdict.
+(a development machine), those cases pass `--allow-host` to the runner and
+say so. Exit code: 0 when every case gives its expected verdict.
 """
 
 from __future__ import annotations
@@ -47,717 +34,547 @@ PRODUCT = HERE.parent
 sys.path.insert(0, str(HERE))
 import run_proofs as rp  # noqa: E402
 
-Problems = list[str]
-CASES: list[tuple[str, bool, Callable[[], Problems]]] = []
+Change = Callable[[dict], object]
+Edits = list[tuple[str, str]]
+PIN = rp.load_pin("command")
+C1, RESULT, SUBMIT, TIMEOUT = (h["name"] for h in PIN["harnesses"])
+COVERS, CHECKS = PIN["harnesses"][0]["covers"], PIN["harnesses"][0]["checks"]
+MUTANT = PIN["mutants"][0]
+LIB, COMMAND = "proofs/command/src/lib.rs", "crates/mqttiumd-core/src/command.rs"
+FUNCTION = PIN["functions"][0]["name"]
 
 
-def case(tool: bool = False) -> Callable[[Callable[[], Problems]], Callable[[], Problems]]:
-    def register(function: Callable[[], Problems]) -> Callable[[], Problems]:
-        CASES.append((function.__name__.removeprefix("case_"), tool, function))
-        return function
+def edited(text: str, edits: Edits) -> str:
+    for find, replace in edits:
+        if find not in text:
+            raise SystemExit(f"selftest: {find!r} is not in the text to edit")
+        text = text.replace(find, replace, 1)
+    return text
 
-    return register
 
-
-def refused(action: Callable[[], object], code: int, needle: str = "") -> Problems:
-    """The action raises the refusal of the step with `code`."""
+def problems(action: Callable[[], object], code: int, needle: str) -> list[str]:
+    """Why the action is not refused with this code and message."""
     try:
         action()
     except rp.Refusal as refusal:
-        problems = []
-        if refusal.code != code:
-            problems.append(f"refused with {refusal.code}, expected {code}: {refusal}")
-        if needle not in str(refusal):
-            problems.append(f"the refusal does not say {needle!r}: {refusal}")
-        return problems
-    return [f"not refused (expected exit {code})"]
-
-
-# --- Synthetic outputs of the tool ---------------------------------------------
-
-PIN = rp.load_pin("command")
-
-
-def output(harnesses: dict[str, list[tuple[str, str, str]]], total: int | None = None,
-           verdicts: dict[str, str] | None = None) -> str:
-    """An output in the tool's format: per harness, its checks as (kind,
-    status, description); kind is `cover` or `assertion`."""
-    text = []
-    for name, checks in harnesses.items():
-        text.append(f"Checking harness harnesses::{name}...\nRESULTS:\n")
-        for number, (kind, status, description) in enumerate(checks, start=1):
-            quoted = f'"{description}"' if kind == "assertion" else description
-            text.append(f"Check {number}: harnesses::{name}.{kind}.{number}\n"
-                        f"\t - Status: {status}\n\t - Description: \"{quoted}\"\n"
-                        f"\t - Location: src/lib.rs:1:1 in function harnesses::{name}\n\n")
-        verdict = (verdicts or {}).get(name, "SUCCESSFUL")
-        if verdict:
-            text.append(f"\nVERIFICATION:- {verdict}\n")
-    count = len(harnesses) if total is None else total
-    text.append(f"Complete - {count} successfully verified harnesses, 0 failures, {count} total.\n")
-    return "".join(text)
-
-
-def passing(pin: dict = PIN) -> dict[str, list[tuple[str, str, str]]]:
-    return {h["name"]: [("cover", "SATISFIED", c) for c in h["covers"]]
-            + [("assertion", "SUCCESS", c) for c in h["checks"]]
-            + [("assertion", "SUCCESS", "index out of bounds")] for h in pin["harnesses"]}
-
-
-def judged(harnesses: dict, **kwargs: object) -> Callable[[], object]:
-    return lambda: rp.judge_harnesses(PIN, rp.parse_kani(output(harnesses, **kwargs)))  # type: ignore[arg-type]
-
-
-C1, DR = "c1_on_equals_the_registry_table", "m1a_deliver_result_refines"
-
-
-@case()
-def case_control_output_passes() -> Problems:
-    """A complete, verified output with exactly the pinned evidence passes."""
-    try:
-        judged(passing())()
-        return []
-    except rp.Refusal as refusal:
-        return [f"refused: {refusal}"]
-
-
-@case()
-def case_harness_reported_twice() -> Problems:
-    """A harness the tool reports twice (two modules, one name)."""
-    harnesses = passing()
-    text = output(harnesses)
-    first = text.index(f"Checking harness harnesses::{DR}")
-    twice = text.replace("Complete - 4 successfully verified harnesses, 0 failures, 4 total.\n", "")
-    twice += text[first:text.index("Checking harness", first + 1)].replace("harnesses::", "other::")
-    twice += "Complete - 5 successfully verified harnesses, 0 failures, 5 total.\n"
-    return refused(lambda: rp.parse_kani(twice), rp.HARNESSES, "twice")
-
-
-@case()
-def case_listed_harness_not_run() -> Problems:
-    """A pinned harness the tool did not run."""
-    harnesses = passing()
-    del harnesses[DR]
-    return refused(judged(harnesses), rp.HARNESSES, "not run ['m1a_deliver_result_refines']")
-
-
-@case()
-def case_unlisted_harness_run() -> Problems:
-    """A harness the pin does not name."""
-    harnesses = passing()
-    harnesses["p99_unlisted"] = [("assertion", "SUCCESS", "x")]
-    return refused(judged(harnesses), rp.HARNESSES, "not pinned ['p99_unlisted']")
-
-
-@case()
-def case_harness_without_verdict() -> Problems:
-    """A harness whose section has no verdict."""
-    return refused(judged(passing(), verdicts={DR: ""}), rp.VERDICTS, "no verdict")
-
-
-@case()
-def case_report_without_its_total() -> Problems:
-    """A report whose total does not count the harnesses read."""
-    return refused(judged(passing(), total=5), rp.VERDICTS, "not complete")
-
-
-@case()
-def case_cover_missing() -> Problems:
-    """A pinned cover the tool does not report."""
-    harnesses = passing()
-    harnesses[C1] = [c for c in harnesses[C1] if c[2] != "B07: RejectedCertain, a replay with the same recipe"]
-    return refused(judged(harnesses), rp.VERDICTS, "missing ['B07")
-
-
-@case()
-def case_cover_duplicated() -> Problems:
-    """A cover reported twice in one harness."""
-    harnesses = passing()
-    harnesses[C1].append(("cover", "SATISFIED", harnesses[C1][0][2]))
-    return refused(judged(harnesses), rp.VERDICTS, "covers named twice")
-
-
-@case()
-def case_covers_swapped_between_harnesses() -> Problems:
-    """Two covers exchanged between two harnesses: the counts still match."""
-    harnesses = passing()
-    a = next(i for i, c in enumerate(harnesses[C1]) if c[0] == "cover")
-    b = next(i for i, c in enumerate(harnesses[DR]) if c[0] == "cover")
-    harnesses[C1][a], harnesses[DR][b] = harnesses[DR][b], harnesses[C1][a]
-    return refused(judged(harnesses), rp.VERDICTS, "the covers are not the pinned ones")
-
-
-@case()
-def case_cover_unsatisfied() -> Problems:
-    """A cover the solver cannot satisfy: a branch nobody reaches."""
-    harnesses = passing()
-    harnesses[C1][3] = ("cover", "UNSATISFIABLE", harnesses[C1][3][2])
-    return refused(judged(harnesses), rp.VERDICTS, "witnesses not satisfied")
-
-
-@case()
-def case_named_check_missing() -> Problems:
-    """A pinned check the report does not contain."""
-    harnesses = passing()
-    harnesses[DR] = [c for c in harnesses[DR] if not c[2].startswith("R3: a contradiction")]
-    return refused(judged(harnesses), rp.VERDICTS, "is not in the report")
-
-
-@case()
-def case_named_check_unreachable() -> Problems:
-    """A pinned check the tool reports unreachable: it proves nothing."""
-    harnesses = passing()
-    index = next(i for i, c in enumerate(harnesses[DR]) if c[2].startswith("R1:"))
-    harnesses[DR][index] = ("assertion", "UNREACHABLE", harnesses[DR][index][2])
-    return refused(judged(harnesses), rp.VERDICTS, "UNREACHABLE")
-
-
-@case()
-def case_failed_check() -> Problems:
-    """A failed check, named or not."""
-    harnesses = passing()
-    harnesses[DR].append(("assertion", "FAILURE", "attempt to add with overflow"))
-    return refused(judged(harnesses, verdicts={DR: "FAILED"}), rp.VERDICTS, "not verified")
-
-
-# --- Pins --------------------------------------------------------------------
-
-
-def pin_text(change: Callable[[dict], None]) -> str:
-    data = copy.deepcopy(json.loads(rp.pin_path("command").read_text()))
-    change(data)
-    return json.dumps(data)
-
-
-def validated(text: str) -> Callable[[], object]:
-    return lambda: rp.validate_pin(rp.parse_json(text, "command.json"), "command.json")
-
-
-@case()
-def case_control_pins_load() -> Problems:
-    """Every pin of the tree loads."""
-    try:
-        for target in rp.targets():
-            rp.load_pin(target)
-        return []
-    except rp.Refusal as refusal:
-        return [str(refusal)]
-
-
-@case()
-def case_pin_key_given_twice() -> Problems:
-    """A JSON key given twice: the second would silently win."""
-    text = rp.pin_path("command").read_text().replace('"kani_args": [],', '"kani_args": [],\n  "kani_args": ["--no-assertion-reach-checks"],', 1)
-    return refused(validated(text), rp.PIN, "a key is given twice: kani_args")
-
-
-@case()
-def case_pin_harness_twice() -> Problems:
-    """A harness pinned twice."""
-    return refused(validated(pin_text(lambda d: d["harnesses"].append(d["harnesses"][1]))),
-                   rp.PIN, "harness named twice")
-
-
-@case()
-def case_pin_cover_twice() -> Problems:
-    """A cover pinned twice in one harness."""
-    def change(d: dict) -> None:
-        d["harnesses"][0]["covers"].append(d["harnesses"][0]["covers"][0])
-    return refused(validated(pin_text(change)), rp.PIN, "cover named twice")
-
-
-@case()
-def case_pin_cover_in_two_harnesses() -> Problems:
-    """One witness claimed by two harnesses."""
-    def change(d: dict) -> None:
-        d["harnesses"][1]["covers"].append(d["harnesses"][0]["covers"][0])
-    return refused(validated(pin_text(change)), rp.PIN, "across harnesses")
-
-
-@case()
-def case_pin_mutant_twice() -> Problems:
-    """A mutant pinned twice."""
-    return refused(validated(pin_text(lambda d: d["mutants"].append(d["mutants"][0]))),
-                   rp.PIN, "mutant named twice")
-
-
-@case()
-def case_pin_mutant_kills_no_harness() -> Problems:
-    """A mutant whose kills name a harness the pin does not hold."""
-    def change(d: dict) -> None:
-        d["mutants"][0]["kills"] = {"p99_unlisted": ["x"]}
-    return refused(validated(pin_text(change)), rp.PIN, "kills name pinned harnesses")
-
-
-@case()
-def case_pin_mutant_kills_empty() -> Problems:
-    """A mutant that claims to be killed by nothing."""
-    def change(d: dict) -> None:
-        d["mutants"][0]["kills"] = {}
-    return refused(validated(pin_text(change)), rp.PIN, "kills name pinned harnesses")
-
-
-@case()
-def case_pin_field_unknown_or_missing() -> Problems:
-    """An unknown field, or a missing one."""
-    return (refused(validated(pin_text(lambda d: d.update(stubs=[]))), rp.PIN, "unknown ['stubs']")
-            + refused(validated(pin_text(lambda d: d.pop("bodies"))), rp.PIN, "missing ['bodies']"))
-
-
-@case()
-def case_pin_model_link_to_no_harness() -> Problems:
-    """A model link to a harness the pin does not hold."""
-    def change(d: dict) -> None:
-        d["models"][0]["harness"] = "p99_unlisted"
-    return refused(validated(pin_text(change)), rp.PIN, "not a pinned harness")
-
-
-# --- Mutants -----------------------------------------------------------------
-
-
-def mutant_results(kills: dict[str, list[str]]) -> dict[str, rp.Harness]:
-    harnesses = passing()
-    verdicts = {}
-    for harness, checks in kills.items():
-        harnesses[harness] += [("assertion", "FAILURE", c) for c in checks]
-        verdicts[harness] = "FAILED"
-    return rp.parse_kani(output(harnesses, verdicts=verdicts))
-
-
-NAMES = [h["name"] for h in PIN["harnesses"]]
-
-
-@case()
-def case_control_mutant_killed_exactly() -> Problems:
-    """Every pinned mutant, with exactly its kills, is killed exactly."""
-    problems = []
-    for mutant in PIN["mutants"]:
-        verdict = rp.judge_mutant(mutant, mutant_results(mutant["kills"]), NAMES)
-        if verdict is not None:
-            problems.append(f"{mutant['name']}: {verdict}")
-    return problems
-
-
-@case()
-def case_mutant_kills_swapped() -> Problems:
-    """Two mutants whose kills are exchanged: each fails, but not as pinned."""
-    a, b = PIN["mutants"][0], PIN["mutants"][2]
-    problems = []
-    for mutant, other in ((a, b), (b, a)):
-        if rp.judge_mutant(mutant, mutant_results(other["kills"]), NAMES) is None:
-            problems.append(f"{mutant['name']} accepted with the kills of {other['name']}")
-    return problems
-
-
-@case()
-def case_mutant_kills_subset_superset_elsewhere() -> Problems:
-    """Fewer failures than pinned, more, or a failure in another harness."""
-    mutant = next(m for m in PIN["mutants"] if len(m["kills"]) == 2)
-    first, second = list(mutant["kills"])
-    variants = {
-        "subset": {first: mutant["kills"][first]},
-        "superset": {**mutant["kills"], first: [*mutant["kills"][first], "attempt to add with overflow"]},
-        "elsewhere": {**mutant["kills"], "m1a_timeout_refines": ["R1: an enabled step of the model is a transition of the function"]},
+        if refusal.code == code and needle in str(refusal):
+            return []
+        return [f"refused with {refusal.code}, expected {code} and {needle!r}: {refusal}"]
+    return [] if code == 0 else [f"not refused, expected {code} and {needle!r}"]
+
+
+# --- Transcripts built from a pin -----------------------------------------------
+
+
+def kani(pin: dict, coverage: bool = False, kills: dict | None = None) -> rp.Ran:
+    kills, text = kills or {}, []
+    for harness in pin["harnesses"]:
+        path = f"{pin['module']}::{harness['name']}"
+        failing = kills.get(harness["name"], [])
+        checks = [("cover", "SATISFIED", c) for c in harness["covers"]]
+        checks += [("assertion", "FAILURE" if c in failing else "SUCCESS", f'"{c}"') for c in harness["checks"]]
+        checks += [("pointer_dereference", "SUCCESS", "dereference failure: dead object")]
+        text.append(f"Checking harness {path}...\nCBMC\n\nRESULTS:\n")
+        text += [f'Check {n}: <{path} as T>::f.{kind}.{n}\n\t - Status: {status}\n\t - Description: "{label}"\n'
+                 f"\t - Location: src/lib.rs:{n}:1 in function {path}\n\n"
+                 for n, (kind, status, label) in enumerate(checks, start=1)]
+        covers = len(harness["covers"])
+        text.append(f"\nSUMMARY:\n ** {len(failing)} of {len(checks) - covers} failed\n\n")
+        text.append(f" ** {covers} of {covers} cover properties satisfied\n\n" if covers else "")
+        text.append(f"\nVERIFICATION:- {'FAILED' if failing else 'SUCCESSFUL'}\n")
+        if coverage:
+            text.append("\nSource-based code coverage results:\n\n")
+            for entry in (e for e in pin["coverage"] if e["harness"] == harness["name"]):
+                file = next(f["file"] for f in pin["functions"] if f["name"] == entry["function"])
+                regions = [f" * {r} COVERED\n" for r in entry["covered"]]
+                regions += [f" * {r['region']} UNCOVERED\n" for r in entry["uncovered"]]
+                text.append(f"{PRODUCT / file} ({entry['function']})\n{''.join(regions)}\n")
+        text.append("Verification Time: 1s\n\n")
+    text.append("Manual Harness Summary:\n")
+    text += [f"Verification failed for - {pin['module']}::{name}\n" for name in kills]
+    total = len(pin["harnesses"])
+    text.append(f"Complete - {total - len(kills)} successfully verified harnesses, {len(kills)} failures, "
+                f"{total} total.\n")
+    return rp.Ran(1 if kills else 0, "".join(text))
+
+
+def transcripts(pin: dict) -> dict[str, rp.Ran]:
+    """What every command of a complete, passing proof prints."""
+    tool = rp.pinned_tool(PRODUCT)
+    metadata = {
+        "packages": [{"id": name, "name": name, "manifest_path": str(PRODUCT / p["manifest"]),
+                      "targets": [{"kind": [t.split()[0]], "src_path": str(PRODUCT / t.split()[1])}
+                                  for t in p["targets"]]} for name, p in pin["packages"].items()],
+        "resolve": {"nodes": [{"id": name, "features": p["features"], "dependencies": list(pin["packages"])}
+                              for name, p in pin["packages"].items()]},
     }
-    return [f"{name}: accepted" for name, kills in variants.items()
-            if rp.judge_mutant(mutant, mutant_results(kills), NAMES) is None]
+    preflight = (f"preflight: PASS\n  tool version    Kani Rust Verifier {tool['kani']} (cargo plugin), "
+                 f"CBMC {tool['cbmc']}\n  compiler        rustc 1.0 [{tool['toolchain']}]\n"
+                 f"  target          {tool['toolchain'].split('-', 4)[-1]}\n")
+    runs = {name: rp.Ran(0, "") for name in rp.commands(pin)}
+    runs |= {"packages": rp.Ran(0, json.dumps(metadata)), "preflight": rp.Ran(0, preflight),
+             "harnesses": kani(pin), "coverage": kani(pin, coverage=True)}
+    return runs | {f"mutant-{m['name']}": kani(pin, kills=m["kills"]) for m in pin.get("mutants", [])}
 
 
-@case()
-def case_mutant_without_every_harness() -> Problems:
-    """A mutant run in which a harness did not run to its verdict."""
-    mutant = PIN["mutants"][0]
-    results = mutant_results(mutant["kills"])
-    del results["m1a_timeout_refines"]
-    return [] if rp.judge_mutant(mutant, results, NAMES) else ["accepted"]
+def judge(command: str, change: Change | None, edits: Edits, status: int | None) -> None:
+    """Judge one transcript of the pin of `command`, built from a changed
+    copy of that pin, then edited, after an unchanged clean run."""
+    source = copy.deepcopy(PIN)
+    if change:
+        change(source)
+    ran = transcripts(source)[command]
+    evidence = rp.Evidence(PIN, PRODUCT, PRODUCT)
+    if command not in ("harnesses", "packages", "preflight"):
+        evidence.add("harnesses", kani(PIN))
+    evidence.add(command, rp.Ran(ran.code if status is None else status, edited(ran.output, edits)))
 
 
-# --- Rust items, inputs, known answer ----------------------------------------
+def exchange(d: dict) -> None:
+    a, b = d["harnesses"][0]["covers"], d["harnesses"][2]["covers"]
+    a[0], b[0] = b[0], a[0]
 
 
-@case()
-def case_item_span_reads_rust() -> Problems:
-    """Braces in strings, raw strings, characters and comments do not count;
-    a lifetime is not a character; a method may be indented."""
-    text = (
-        "impl X {\n"
-        "    pub fn f<'a>(x: &'a str) -> char {\n"
-        "        let _ = \"}\"; let _ = r#\"}\"#; let _ = '}'; let _ = '\\'';\n"
-        "        // }\n        /* } /* } */ } */\n"
-        "        if x.is_empty() { '{' } else { 'x' }\n"
-        "    }\n"
-        "    fn g() {}\n"
-        "}\n"
-    )
-    start, end = rp.item_span(text, "pub fn f<'a>(")
-    problems = []
-    if not text[start:end].endswith("else { 'x' }\n    }\n"):
-        problems.append(f"wrong span: {text[start:end]!r}")
-    for signature in ("fn h(", "fn "):
-        try:
-            rp.item_span(text, signature)
-            problems.append(f"{signature!r}: accepted")
-        except ValueError:
-            pass
-    return problems
+def kills(index: int, labels: dict) -> Change:
+    return lambda d: d["mutants"][index].update(kills=labels)
 
 
-@case()
-def case_known_answer_of_the_pilot() -> Problems:
-    """The digests this runner computes reproduce the pilot's record."""
-    try:
-        rp.known_answer(rp.load_pin("credits"), PRODUCT)
-        return []
-    except rp.Refusal as refusal:
-        return [str(refusal)]
+OK = "VERIFICATION:- SUCCESSFUL\n"
+TOTAL = "Complete - 4 successfully verified harnesses, 0 failures, 4 total."
+KILLED = f"mutant-{MUTANT['name']}"
+V, H, C, M, P = rp.VERDICTS, rp.HARNESSES, rp.COVERAGE, rp.MUTANTS, rp.PRECONDITION
+# name: command, change of the pin it is built from, edits of the text, exit
+# status of the command, expected refusal and message.
+TRANSCRIPTS: dict[str, tuple[str, Change | None, Edits, int | None, int, str]] = {
+    "harness missing": ("harnesses", lambda d: d["harnesses"].pop(), [], None, H, f"not run ['harnesses::{TIMEOUT}']"),
+    "harness unlisted": ("harnesses", lambda d: d["harnesses"].append({"name": "p99", "covers": [], "checks": []}),
+                         [], None, H, "not pinned ['harnesses::p99']"),
+    "harness twice": ("harnesses", lambda d: d["harnesses"].append(d["harnesses"][0]), [], None, H, "twice"),
+    "harness of another module": ("harnesses", lambda d: d.update(module="other"), [], None, H,
+                                  f"not pinned ['other::{C1}'"),
+    "no verdict": ("harnesses", None, [(OK, "")], None, V, "the verdicts are []"),
+    "a second, contradictory verdict": ("harnesses", None, [(OK, OK + "VERIFICATION:- FAILED\n")], None, V,
+                                        "'VERIFICATION:- FAILED']"),
+    "account of failures": ("harnesses", None, [(TOTAL, TOTAL.replace("4 succ", "0 succ").replace("0 fail", "4 fail"))],
+                            None, V, "its account is ('0', '4', '4')"),
+    "no account": ("harnesses", None, [(TOTAL, "")], None, V, "not complete"),
+    "two accounts": ("harnesses", None, [(TOTAL, f"{TOTAL}\n{TOTAL}")], None, V, "not complete"),
+    "check of unknown status": ("harnesses", None, [("Status: SUCCESS", "Status: UNDETERMINED")], None, V,
+                                "(UNDETERMINED)"),
+    "malformed check": ("harnesses", None, [("\t - Status: SUCCESS\n", "")], None, V, "malformed at 'Check"),
+    "check left out": ("harnesses", None, [("Check 3:", "Check 4:")], None, V, "where check 3 is expected"),
+    "summary that miscounts": ("harnesses", None, [(" ** 0 of 19 failed", " ** 0 of 18 failed")], None, V,
+                               "does not count the checks read"),
+    "failed check, status zero": ("harnesses", lambda d: d["harnesses"][0]["checks"].append("overflow"),
+                                  [("Status: SUCCESS", "Status: FAILURE")], None, V, "1 failed checks"),
+    "successful transcript, other status": ("harnesses", None, [], 1, V, "exited with 1"),
+    "cover missing": ("harnesses", lambda d: d["harnesses"][0]["covers"].pop(6), [], None, V, f"missing [{COVERS[6]!r}]"),
+    "cover twice": ("harnesses", lambda d: d["harnesses"][0]["covers"].append(COVERS[0]), [], None, V, f"twice [{COVERS[0]!r}]"),
+    "covers exchanged": ("harnesses", exchange, [], None, V, "the covers are not the pinned ones"),
+    "cover not satisfied": ("harnesses", None, [("Status: SATISFIED", "Status: UNSATISFIABLE"),
+                                                ("** 18 of 18", "** 17 of 18")], None, V, f"not satisfied [{COVERS[0]!r}]"),
+    "named check missing": ("harnesses", lambda d: d["harnesses"][0]["checks"].pop(), [], None, V, "is [], not one"),
+    "named check unreachable": ("harnesses", None, [("Status: SUCCESS", "Status: UNREACHABLE")], None, V,
+                                "is ['UNREACHABLE'], not one"),
+    "named check at two places": ("harnesses", lambda d: d["harnesses"][0]["checks"].append(CHECKS[0]), [], None, V,
+                                  "is ['SUCCESS', 'SUCCESS'], not one"),
+    "coverage of no product file": ("coverage", None, [(str(PRODUCT / COMMAND), "/tmp/other.rs")], None, C,
+                                    "not pinned inputs: ['../"),
+    "coverage of a file with a space": ("coverage", None, [(str(PRODUCT / COMMAND), str(PRODUCT / "a b.rs"))], None, C,
+                                        "not pinned inputs: ['a b.rs']"),
+    "coverage in another pinned file": ("coverage", None, [(COMMAND, "crates/mqttiumd-core/src/lib.rs")], None, C,
+                                        "1 reports; regions not as pinned: []"),
+    "coverage cut to one region": ("coverage", lambda d: d["coverage"][0].update(covered=["87:5 - 91:27"]), [], None, C,
+                                   "('94:41 - 94:68', True)"),
+    "coverage region not covered": ("coverage", None, [(" COVERED\n", " UNCOVERED\n")], None, C, "('87:5 - 91:27', False)"),
+    "coverage of the function twice": ("coverage", lambda d: d["coverage"].append(d["coverage"][0]), [], None, C, "2 reports"),
+    "coverage without the function": ("coverage", None, [(FUNCTION, "other")], None, C, "0 reports"),
+    "coverage region malformed": ("coverage", None, [(" COVERED\n", " PARTLY\n")], None, V, "malformed at"),
+    "coverage run of a harness less": ("coverage", lambda d: d["harnesses"].pop(), [], None, H, "not run"),
+    "mutant that survives": (KILLED, kills(0, {}), [], 1, M, "NOT KILLED"),
+    "mutant with the kills of another": (KILLED, kills(0, PIN["mutants"][2]["kills"]), [], None, M, "NOT KILLED"),
+    "mutant with fewer kills": (KILLED, kills(0, {C1: MUTANT["kills"][C1]}), [], None, M, f"{SUBMIT} failed []"),
+    "mutant with more kills": (KILLED, kills(0, {**MUTANT["kills"], C1: CHECKS[:2]}), [], None, M, "NOT KILLED"),
+    "mutant failing another place with the same label": (
+        KILLED, None, [("Status: FAILURE\n\t - Description: \"\"C1-B01: a prepared command is submitted\"\"\n"
+                        "\t - Location: src/lib.rs:", "Status: FAILURE\n\t - Description: \"\"C1-B01: a prepared "
+                        "command is submitted\"\"\n\t - Location: src/lib.rs:9")], None, M, "NOT KILLED"),
+    "mutant failing one label twice": (KILLED, None, [
+        ('Status: SUCCESS\n\t - Description: "dereference failure: dead object"',
+         f'Status: FAILURE\n\t - Description: "{CHECKS[0]}"'), ("** 1 of 19", "** 2 of 19")], None, M, "NOT KILLED"),
+    "mutant that ends by a signal": (KILLED, None, [], -11, M, "exited with -11"),
+    "mutant that exits with another status": (KILLED, None, [], 101, M, "exited with 101"),
+    "mutant run with a harness less": (KILLED, lambda d: d["harnesses"].pop(), [], None, M, "not every pinned harness"),
+    "mutant without a report": (KILLED, None, [(TOTAL.replace("4 succ", "2 succ").replace("0 fail", "2 fail"), "")],
+                                None, M, "inconclusive"),
+    "package with a build script": ("packages", lambda d: d["packages"]["mqttiumd-core"]["targets"].append(
+        "custom-build crates/mqttiumd-core/build.rs"), [], None, P, "mqttiumd-core: "),
+    "package with a feature": ("packages", lambda d: d["packages"]["mqttiumd-core"].update(features=["x"]), [], None, P,
+                               "mqttiumd-core: "),
+    "package that is not pinned": ("packages", lambda d: d["packages"].update(
+        x={"manifest": "x/Cargo.toml", "features": [], "targets": []}), [], None, P, "x: {"),
+    "preflight of another host": ("preflight", None, [("target          x86_64", "target          aarch64")], None, P,
+                                  "does not report the pinned tool"),
+    "preflight of another tool": ("preflight", None, [("Kani Rust Verifier ", "Kani Rust Verifier 9")], None, P,
+                                  "does not report the pinned tool"),
+    "pre-check that fails": ("pre-check-1", None, [], 1, rp.PRE_CHECKS, "exited with 1"),
+}
 
-
-def in_copy(action: Callable[[Path], Problems]) -> Problems:
-    with tempfile.TemporaryDirectory(prefix="mqttiumd-proof-selftest-") as directory:
-        product = Path(directory)
-        rp.copy_sources(product, PRODUCT)
-        return action(product)
-
-
-def edit(product: Path, file: str, find: str, replace: str) -> None:
-    path = product / file
-    text = path.read_text(encoding="utf-8")
-    if text.count(find) != 1:
-        raise SystemExit(f"selftest: {find!r} occurs {text.count(find)} times in {file}")
-    path.write_text(text.replace(find, replace), encoding="utf-8")
-
-
-@case()
-def case_known_answer_refuses_a_changed_body() -> Problems:
-    """A changed body of the pilot's function is not reproduced."""
-    def action(product: Path) -> Problems:
-        edit(product, "crates/mqttiumd-core/src/credits.rs", "    if key != lease.key {\n",
-             "    if lease.key != key {\n")
-        return refused(lambda: rp.known_answer(rp.load_pin("credits", product), product),
-                       rp.INPUTS, "do not reproduce")
-    return in_copy(action)
-
-
-@case()
-def case_input_changes_are_listed() -> Problems:
-    """A changed input, a changed body and a lock file are each listed."""
-    def action(product: Path) -> Problems:
-        edit(product, "crates/mqttiumd-core/src/command.rs", "    /// The verdict of the registry",
-             "    /// The verdict, changed, of the registry")
-        edit(product, "crates/mqttiumd-core/src/command.rs", "        use OutcomeClass as Class;\n",
-             "        use OutcomeClass as Class; // changed\n")
-        (product / "proofs/Cargo.lock").write_text((product / "proofs/Cargo.lock").read_text() + "\n")
-        found = "\n".join(rp.input_differences(rp.load_pin("command", product), product))
-        return [f"not listed: {item}" for item in
-                ("crates/mqttiumd-core/src/command.rs: digest", "body of mqttiumd_core::command::CommandPhase::on",
-                 "proofs/Cargo.lock: digest") if item not in found]
-    return in_copy(action)
-
-
-@case()
-def case_oracle_differs_from_the_registry() -> Problems:
-    """One cell of the oracle changed: the pre-check refuses it."""
-    def action(product: Path) -> Problems:
-        edit(product, "proofs/command/src/lib.rs", "/* Consumed */        [REJ, IGN, FLT,",
-             "/* Consumed */        [REJ, IGN, IGN,")
-        done = subprocess.run([sys.executable, str(product / "proofs/command/oracle.py")],
-                              capture_output=True, text=True, check=False)
-        problems = [] if done.returncode == 1 else [f"oracle exit {done.returncode}"]
-        if "the oracle says IGNORE_STALE, the registry FAULT" not in done.stderr:
-            problems.append(f"the cell is not named: {done.stderr}")
-        return problems
-    return in_copy(action)
-
-
-# --- Preconditions and arguments -------------------------------------------------
-
-
-@case()
-def case_flags_in_the_environment() -> Problems:
-    """A flag in the environment would change what is proved."""
-    saved = os.environ.get("RUSTFLAGS")
-    os.environ["RUSTFLAGS"] = "-C overflow-checks=off"
-    try:
-        return refused(lambda: rp.preconditions(PRODUCT, True), rp.PRECONDITION, "RUSTFLAGS")
-    finally:
-        if saved is None:
-            del os.environ["RUSTFLAGS"]
-        else:
-            os.environ["RUSTFLAGS"] = saved
-
-
-@case()
-def case_registry_dependency() -> Problems:
-    """A package from a registry in the proof workspace's lock file."""
-    def action(product: Path) -> Problems:
-        lock = product / "proofs/Cargo.lock"
-        lock.write_text(lock.read_text() + '\n[[package]]\nname = "x"\nversion = "1.0.0"\n'
-                        'source = "registry+https://github.com/rust-lang/crates.io-index"\n')
-        return refused(lambda: rp.preconditions(product, True), rp.PRECONDITION, "registry")
-    return in_copy(action)
-
-
-@case()
-def case_unknown_argument() -> Problems:
-    """An unknown command or option is a usage error, not ignored."""
-    codes = [rp.main(["frob"]), rp.main(["run", "command", "--recrod"]), rp.main(["run", "nothing"])]
-    return [] if codes == [rp.USAGE] * 3 else [f"exit codes {codes}"]
-
-
-@case()
-def case_timeout_kills_the_whole_group() -> Problems:
-    """A command that exceeds its limit is killed with its children."""
-    marker = f"proof-selftest-orphan-{os.getpid()}"
-    ran = rp.run_bounded(["sh", "-c", f"(exec -a {marker} sleep 60) & sleep 60"], HERE, 1)
-    problems = [] if ran.code is None else [f"the timeout was not reported: {ran.code}"]
-    left = subprocess.run(["pgrep", "-f", marker], capture_output=True, text=True, check=False)
-    if left.stdout.split():
-        problems.append(f"a child still runs: {left.stdout.split()}")
-        subprocess.run(["pkill", "-f", marker], check=False)
-    return problems
+# name: change of the pin, expected message.
+PINS: dict[str, tuple[Change, str]] = {
+    "harness twice": (lambda d: d["harnesses"].append(d["harnesses"][1]), "harnesses entry named twice"),
+    "cover twice": (lambda d: d["harnesses"][0]["covers"].append(COVERS[0]), "cover named twice"),
+    "cover in two harnesses": (lambda d: d["harnesses"][1]["covers"].append(COVERS[0]), "across harnesses"),
+    "mutant twice": (lambda d: d["mutants"].append(d["mutants"][0]), "mutants entry named twice"),
+    "mutant killed by nothing": (kills(0, {}), "kills name pinned harnesses"),
+    "mutant with an empty kill list": (kills(0, {C1: []}), "are not named checks of it: []"),
+    "mutant killed by no harness": (kills(0, {"p99": ["x"]}), "kills name pinned harnesses"),
+    "mutant killed by an unnamed check": (kills(0, {C1: ["overflow"]}), "are not named checks of it"),
+    "mutant that changes nothing": (lambda d: d["mutants"][0].update(replace=MUTANT["find"]), "changes the text"),
+    "field unknown": (lambda d: d.update(stubs=[]), "unknown ['stubs']"),
+    "field missing": (lambda d: d.pop("bodies"), "missing ['bodies']"),
+    "function without coverage": (lambda d: d["coverage"].clear(), "does not hold every pinned function"),
+    "coverage without a region": (lambda d: d["coverage"][0]["covered"].clear(), "lists the covered regions"),
+    "arguments that disable checks": (lambda d: d["kani_args"].append("--no-default-checks"), "not reviewed as safe"),
+    "digest null": (lambda d: d["bodies"].update({FUNCTION: None}), "not a SHA-256"),
+    "link to no harness": (lambda d: d["models"][0].update(harness="p99"), "the harness p99 has no cover"),
+    "link to the harness of another action": (lambda d: d["models"][0].update(harness=TIMEOUT),
+                                              f"{TIMEOUT} has no cover 'refines m1/M1a Submit"),
+    "link twice": (lambda d: d["models"].append(d["models"][0]), "models entry named twice"),
+}
 
 
 # --- Collection ----------------------------------------------------------------
 
+REVISION = "0" * 40
 
-def manifests(directory: Path, revision: str, change: Callable[[dict, str], None] | None = None) -> None:
+
+def results(directory: Path) -> None:
     for target in rp.targets():
-        pin = rp.load_pin(target)
-        data = {
-            "schema": rp.SCHEMA, "target": target, "revision": revision, "dirty": False,
-            "claimable": True, "verdict": "pass",
-            "pin_sha256": rp.sha256(rp.pin_path(target).read_bytes()),
-            "inputs": rp.current_inputs(pin), "bodies": rp.current_bodies(pin),
-            "modes": ["clean", "coverage", "mutants"],
-            "harnesses": {h["name"]: {"verdict": "verified", "covers": sorted(h["covers"])}
-                          for h in pin["harnesses"]},
-            "mutants": {m["name"]: "killed exactly" for m in pin.get("mutants", [])},
-        }
-        if change:
-            change(data, target)
-        (directory / target).mkdir()
-        (directory / target / f"{target}.result.json").write_text(json.dumps(data))
+        pin, out = rp.load_pin(target), directory / target
+        out.mkdir()
+        runs, evidence = transcripts(pin), rp.Evidence(pin, PRODUCT, PRODUCT)
+        for name, ran in runs.items():
+            evidence.add(name, ran)
+            (out / f"{target}.{name}.log").write_text(ran.output)
+        rp.write_result(pin, runs, evidence, out, (REVISION, False), PRODUCT)
 
 
-def collected(change: Callable[[dict, str], None] | None = None,
-              extra: Callable[[Path], None] | None = None) -> list[str]:
+def manifest(change: Change, target: str = "command") -> Callable[[Path], None]:
+    def action(directory: Path) -> None:
+        path = directory / target / f"{target}.result.json"
+        data = json.loads(path.read_text())
+        change(data)
+        path.write_text(json.dumps(data))
+    return action
+
+
+def transcript(name: str, edits: Edits, bind: bool) -> Callable[[Path], None]:
+    """Edit a transcript; `bind` gives the manifest its new digest."""
+    def action(directory: Path) -> None:
+        path = directory / f"command/command.{name}.log"
+        path.write_text(edited(path.read_text(), edits))
+        if bind:
+            manifest(lambda d: d["runs"][name].update(transcript_sha256=rp.sha256(path.read_bytes())))(directory)
+    return action
+
+
+def again(directory: Path) -> None:
+    (directory / "again").mkdir()
+    (directory / "again/command.result.json").write_text((directory / "command/command.result.json").read_text())
+
+
+def put(**values: object) -> Callable[[Path], None]:
+    return manifest(lambda d: d.update(values))
+
+
+# name: change of the results, expected defect.
+COLLECTED: dict[str, tuple[Callable[[Path], object], str]] = {
+    "missing": (lambda d: (d / "credits/credits.result.json").unlink(), "credits: 0 result manifests"),
+    "twice": (again, "command: 2 result manifests"),
+    "unknown target": (put(target="other"), "other: a result for no pinned target"),
+    "revision": (put(revision="1" * 40), "command: revision"),
+    "dirty": (put(dirty=True), "command: dirty"),
+    "not claimable": (put(claimable=False), "command: claimable"),
+    "another pin": (put(pin_sha256="0"), "command: pin_sha256"),
+    "another tool": (put(tool={}), "command: tool"),
+    "another statement": (put(statement="anything"), "command: statement"),
+    "other inputs": (put(inputs={}), "command: inputs"),
+    "another command": (manifest(lambda d: d["runs"]["harnesses"].update(argv=["true"])), "command: the commands"),
+    "a command left out": (manifest(lambda d: d["runs"].pop("coverage")), "a complete proof: ['coverage']"),
+    "a summary of its own": (put(coverage={}), "command: coverage is not what the transcripts say"),
+    "no transcript": (lambda d: (d / "command/command.coverage.log").unlink(), "coverage: no transcript"),
+    "a changed transcript": (transcript("harnesses", [(OK, OK + "\n")], False), "harnesses: another transcript"),
+    "a failed transcript": (transcript("harnesses", [(OK, "VERIFICATION:- FAILED\n")], True), "the verdicts are"),
+    "a failed exit status": (manifest(lambda d: d["runs"]["harnesses"].update(exit=1)), "exited with 1"),
+    "a mutant that survived": (manifest(lambda d: d["runs"][KILLED].update(exit=0)), "Kani exited with 0"),
+}
+
+
+def collected(change: Callable[[Path], object] | None, needle: str) -> list[str]:
     with tempfile.TemporaryDirectory(prefix="mqttiumd-proof-collect-") as directory:
-        manifests(Path(directory), "0" * 40, change)
-        if extra:
-            extra(Path(directory))
-        return rp.collect([Path(directory)], "0" * 40)
+        results(Path(directory))
+        if change:
+            change(Path(directory))
+        found = rp.collect([Path(directory)], REVISION)
+    if needle:
+        return [] if any(needle in defect for defect in found) else [f"no defect says {needle!r}: {found}"]
+    return found
 
 
-@case()
-def case_control_collection_passes() -> Problems:
-    """One passing manifest per target, at the revision expected."""
-    return collected()
-
-
-@case()
-def case_collection_refusals() -> Problems:
-    """Missing, duplicated or unknown targets; another revision, a dirty or
-    unclaimable run, another pin, a missing mode, a mutant not killed."""
-    def only(target: str, update: dict) -> Callable[[dict, str], None]:
-        return lambda data, name: data.update(update) if name == target else None
-
-    def duplicate(directory: Path) -> None:
-        (directory / "again").mkdir()
-        (directory / "again/command.result.json").write_text((directory / "command/command.result.json").read_text())
-
-    def remove(directory: Path) -> None:
-        (directory / "credits/credits.result.json").unlink()
-
-    def unknown(directory: Path) -> None:
-        (directory / "command/other.result.json").write_text(json.dumps({"target": "other"}))
-
-    variants = {
-        "missing": (None, remove, "credits: no result manifest"),
-        "duplicated": (None, duplicate, "command: 2 result manifests"),
-        "unknown": (None, unknown, "other: a result for no pinned target"),
-        "revision": (only("command", {"revision": "1" * 40}), None, "command: revision 1111"),
-        "dirty": (only("command", {"dirty": True}), None, "command: run on a dirty tree"),
-        "unclaimable": (only("command", {"claimable": False}), None, "command: not claimable"),
-        "pin": (only("command", {"pin_sha256": "0"}), None, "command: run against another pin"),
-        "mode": (only("command", {"modes": ["clean", "coverage"]}), None, "command: modes"),
-        "mutant": (only("command", {"mutants": {}}), None, "command: mutants not all killed"),
-        "verdict": (only("lease-lighten", {"verdict": "fail"}), None, "lease-lighten: verdict"),
-    }
-    problems = []
-    for name, (change, extra, needle) in variants.items():
-        found = collected(change, extra)
-        if not any(needle in defect for defect in found):
-            problems.append(f"{name}: not refused as {needle!r}: {found}")
-    return problems
-
-
-# --- Runs of the tool on a copy ----------------------------------------------------
+# --- Copies of the sources ------------------------------------------------------
 
 ALLOW: list[str] = []
 
 
-def run_copy(product: Path, *arguments: str) -> tuple[int, str]:
-    done = subprocess.run(
-        [sys.executable, str(product / "proofs/run_proofs.py"), *arguments, *ALLOW,
-         "--out", str(product / "out")],
-        cwd=product, capture_output=True, text=True, check=False,
+def edit(product: Path, file: str, edits: Edits) -> None:
+    path = product / file
+    path.write_text(edited(path.read_text(encoding="utf-8") if path.is_file() else "", edits), encoding="utf-8")
+
+
+def repin(target: str, change: Change) -> Callable[[Path], None]:
+    def action(product: Path) -> None:
+        path = rp.pin_path(target, product)
+        data = json.loads(path.read_text())
+        change(data)
+        path.write_text(json.dumps(data, indent=2))
+    return action
+
+
+def source(*edits: tuple[str, str, str]) -> Callable[[Path], None]:
+    def action(product: Path) -> None:
+        for file, find, replace in edits:
+            edit(product, file, [(find, replace)])
+    return action
+
+
+def both(*actions: Callable[[Path], None]) -> Callable[[Path], None]:
+    def action(product: Path) -> None:
+        for each in actions:
+            each(product)
+    return action
+
+
+def swap(a: str, b: str) -> Callable[[Path], None]:
+    return source((LIB, f'"{a}"', '"tmp"'), (LIB, f'"{b}"', f'"{a}"'), (LIB, '"tmp"', f'"{b}"'))
+
+
+def in_copy(change: Callable[[Path], object], act: Callable[[Path], list[str]]) -> list[str]:
+    with tempfile.TemporaryDirectory(prefix="mqttiumd-proof-selftest-") as directory:
+        product = Path(directory).resolve()
+        rp.copy_sources(product, PRODUCT)
+        change(product)
+        return act(product)
+
+
+def only(name: str) -> Change:
+    return lambda d: d.update(mutants=[m for m in d["mutants"] if m["name"] == name])
+
+
+PROOF = "    #[kani::proof]\n    fn m1a_timeout_refines() {"
+# name: change of the copy, command and arguments, expected exit, message.
+TOOL: dict[str, tuple[Callable[[Path], object], str, int, str]] = {
+    "control: the copy passes with coverage": (lambda p: None, "run command --coverage", 0, "proof command: PASS"),
+    "harness that is not pinned": (
+        source((LIB, PROOF, "    #[kani::proof]\n    #[kani::unwind(2)]\n    pub fn p99() {}\n\n" + PROOF)),
+        "run command", H, "not pinned ['harnesses::p99']"),
+    "harness no longer declared": (source((LIB, PROOF, PROOF.replace("#[kani::proof]", "#[allow(dead_code)]"))),
+                                   "run command", H, f"not run ['harnesses::{TIMEOUT}']"),
+    "witnesses exchanged": (swap("S2: Submit is disabled", "T3: Timeout is disabled"), "run command", V,
+                            "the covers are not the pinned ones"),
+    "check labels exchanged": (
+        both(swap("C1-B09a: an open command commits", "C1-B09b: an open command is rejected"),
+             repin("command", only("commit-lands-consumed"))), "run command --mutants", M, "NOT KILLED"),
+    "reached file that is not pinned": (repin("credits", lambda d: d["files"].remove("crates/mqttiumd-contract/src/ids.rs")),
+                                        "run credits --coverage", C, "['crates/mqttiumd-contract/src/ids.rs']"),
+    "input changed": (source((COMMAND, "/// Where a command stands.", "/// Where it stands.")), "run command",
+                      rp.INPUTS, f"{COMMAND}: digest"),
+    "mutant that does not build": (repin("command", lambda d: (only(MUTANT["name"])(d), d["mutants"][0].update(replace="?"))),
+                                   "run command --mutants", M, "inconclusive, not a kill"),
+    "mutant whose text is absent": (repin("command", lambda d: d["mutants"][0].update(find="no such text")),
+                                    "run command --mutants", M, "occurs 0 times"),
+    "build script that no manifest names": (
+        lambda p: (p / "crates/mqttiumd-core/build.rs").write_text("fn main() {}\n"), "run command", P, "custom-build"),
+    "package the lock file does not name": (
+        both(source(("crates/mqttiumd-core/Cargo.toml", "[dependencies]\n", '[dependencies]\nx = { path = "../x" }\n')),
+             lambda p: (p / "crates/x/src").mkdir(parents=True),
+             lambda p: (p / "crates/x/Cargo.toml").write_text('[package]\nname = "x"\n'),
+             lambda p: (p / "crates/x/src/lib.rs").write_text("")), "run command", P, "packages: exited with 101"),
+    "record of a body that is not proved": (
+        source((COMMAND, "(_, Submit) => Reject,", "(_, Submit) => Transition(Self::Submitted),")),
+        "record command", V, "not verified; failed checks"),
+    "record of a function that is not found": (repin("command", lambda d: d["functions"][0].update(signature="fn no(")),
+                                               "record command", rp.INPUTS, f"not found: ['{FUNCTION}']"),
+}
+
+
+def rule(number: int, **values: object) -> Callable[[Path], None]:
+    """Change one rule of machine `command` in the registry."""
+    def action(product: Path) -> None:
+        path = product / "contracts/v1/p1.transitions.json"
+        data = json.loads(path.read_text())
+        [r for r in data["rules"] if r["machine"] == "command" and r["disposition"] != "DEFER"][number].update(values)
+        path.write_text(json.dumps(data))
+    return action
+
+
+ORACLES: dict[str, tuple[Callable[[Path], object], str]] = {
+    "one cell changed": (source((LIB, "/* Consumed */        [REJ, IGN, FLT,", "/* Consumed */        [REJ, IGN, IGN,")),
+                         "the oracle says IGNORE_STALE, the registry FAULT"),
+    "a phase named twice": (source((LIB, "RejectedCertain, Consumed, ReceiptClosed,\n    ];",
+                                    "RejectedCertain, Committed, ReceiptClosed,\n    ];"),
+                                   (LIB, "/* Consumed */", "/* Committed */")), "not the seven phases"),
+    "a guard it does not read": (rule(0, guard_partition={"weather": ["fair"]}), "does not read"),
+    "a phase it does not read": (rule(0, state_class="Lost"), "does not read"),
+    "a fourth rule that defers": (rule(5, disposition="DEFER"), "not the three"),
+}
+
+
+def run_tool(product: Path, arguments: str, code: int, needle: str) -> list[str]:
+    pin, out = rp.pin_path("command", product), product / "out"
+    before = pin.read_text()
+    out.mkdir()
+    for target in ("command", "credits"):
+        (out / f"{target}.result.json").write_text("{}")
+    done = subprocess.run([sys.executable, str(product / "proofs/run_proofs.py"), *arguments.split(), *ALLOW,
+                           "--out", str(out)], cwd=product, capture_output=True, text=True, check=False)
+    text = done.stdout + done.stderr
+    wrong = [] if done.returncode == code and needle in text else [
+        f"exit {done.returncode}, expected {code} and {needle!r}: {text[-1500:]}"]
+    if code and (out / f"{arguments.split()[1]}.result.json").exists():
+        wrong.append("the result of an earlier run is still there")
+    if pin.read_text() != before:
+        wrong.append("the pin was rewritten")
+    return wrong
+
+
+def run_oracle(product: Path, needle: str) -> list[str]:
+    done = subprocess.run([sys.executable, str(product / "proofs/command/oracle.py")], capture_output=True,
+                          text=True, check=False)
+    return [] if done.returncode == 1 and needle in done.stderr else [f"exit {done.returncode}: {done.stderr}"]
+
+
+# --- The rest, one by one ---------------------------------------------------------
+
+
+def rust_items() -> list[str]:
+    """Braces in strings, characters and comments do not count; a lifetime
+    is not a character; a method may be indented."""
+    text = (
+        "impl X {\n    pub fn f<'a>(x: &'a str) -> char {\n"
+        "        let _ = \"}\"; let _ = r#\"}\"#; let _ = '}'; let _ = '\\'';\n"
+        "        // }\n        /* } /* } */ } */\n"
+        "        if x.is_empty() { '{' } else { 'x' }\n    }\n    fn g() {}\n}\n"
     )
-    return done.returncode, done.stdout + done.stderr
+    wrong = [] if rp.item_text(text, "pub fn f<'a>(").endswith("else { 'x' }\n    }\n") else ["wrong span"]
+    for signature in ("fn h(", "fn "):
+        try:
+            rp.item_text(text, signature)
+            wrong.append(f"{signature!r}: accepted")
+        except ValueError:
+            pass
+    return wrong
 
 
-def expect(code: int, text: str, expected: int, needle: str = "") -> Problems:
-    problems = [] if code == expected else [f"exit {code}, expected {expected}"]
-    if needle and needle not in text:
-        problems.append(f"the output does not say {needle!r}")
-    return problems + ([text[-1500:]] if problems else [])
+def model_closure() -> list[str]:
+    """A model's digest follows its imports, over lines, instances and
+    comments, and refuses one it cannot find."""
+    wrong = []
+    with tempfile.TemporaryDirectory(prefix="mqttiumd-proof-model-") as directory:
+        place = Path(directory)
+        main = "EXTENDS Naturals, (* a (* nested *) comment *)\n  B \\* , Absent\nI == INSTANCE D WITH x <- 1\n"
+        for name, text in (("A", main), ("B", "1"), ("D", "1")):
+            (place / f"{name}.tla").write_text(text)
+        for name in ("B", "D"):
+            before = rp.model_rev(place, "A", "A.cfg")
+            (place / f"{name}.tla").write_text("2")
+            wrong += [f"{name} changed, the digest did not"] if rp.model_rev(place, "A", "A.cfg") == before else []
+        (place / "D.tla").unlink()
+        wrong += problems(lambda: rp.model_rev(place, "A", "A.cfg"), rp.INPUTS, "module D is neither")
+    return wrong
 
 
-@case(tool=True)
-def case_tool_unmodified_copy_passes() -> Problems:
-    """The unmodified copy passes, with coverage: the runner does not refuse everything."""
-    return in_copy(lambda p: expect(*run_copy(p, "run", "command", "--coverage"), 0, "proof command: PASS"))
+def environment() -> list[str]:
+    wrong = []
+    for name in ("RUSTFLAGS", "RUSTC_WRAPPER", "CARGO_PROFILE_DEV_OVERFLOW_CHECKS"):
+        os.environ[name] = "x"
+        try:
+            wrong += problems(lambda: rp.check_environment(PRODUCT), P, name)
+        finally:
+            del os.environ[name]
+    return wrong
 
 
-@case(tool=True)
-def case_tool_unlisted_harness() -> Problems:
-    """A harness the pin does not name, behind a second attribute."""
-    def action(product: Path) -> Problems:
-        edit(product, "proofs/command/src/lib.rs", "    #[kani::proof]\n    fn m1a_timeout_refines() {",
-             "    #[kani::proof]\n    #[kani::unwind(2)]\n    pub fn p99_unlisted() {\n"
-             "        assert!(kani::any::<u8>() < 255);\n    }\n\n"
-             "    #[kani::proof]\n    fn m1a_timeout_refines() {")
-        return expect(*run_copy(product, "run", "command"), rp.HARNESSES, "not pinned ['p99_unlisted']")
-    return in_copy(action)
+def timeout() -> list[str]:
+    """A command that exceeds its limit is killed with its children."""
+    marker = f"proof-selftest-orphan-{os.getpid()}"
+    ran = rp.run_bounded(["bash", "-c", f"(exec -a {marker} sleep 60) & sleep 60"], HERE, 1)
+    left = subprocess.run(["pgrep", "-f", marker], capture_output=True, text=True, check=False).stdout.split()
+    return [] if ran.code is None and not left else [f"exit {ran.code}, still running {left}"]
 
 
-@case(tool=True)
-def case_tool_listed_harness_missing() -> Problems:
-    """A pinned harness the source no longer declares as one."""
-    def action(product: Path) -> Problems:
-        edit(product, "proofs/command/src/lib.rs", "    #[kani::proof]\n    fn m1a_timeout_refines() {",
-             "    #[allow(dead_code)]\n    fn m1a_timeout_refines() {")
-        return expect(*run_copy(product, "run", "command"), rp.HARNESSES, "not run ['m1a_timeout_refines']")
-    return in_copy(action)
+def usage() -> list[str]:
+    codes = [rp.main(["frob"]), rp.main(["run", "command", "--recrod"]), rp.main(["run", "nothing"])]
+    return [] if codes == [rp.USAGE] * 3 else [f"exit codes {codes}"]
 
 
-@case(tool=True)
-def case_tool_witnesses_swapped() -> Problems:
-    """Two covers of the source exchange their harnesses: the counts match."""
-    def action(product: Path) -> Problems:
-        lib = "proofs/command/src/lib.rs"
-        edit(product, lib, '"S2: Submit is disabled"', '"tmp"')
-        edit(product, lib, '"T3: Timeout is disabled"', '"S2: Submit is disabled"')
-        edit(product, lib, '"tmp"', '"T3: Timeout is disabled"')
-        return expect(*run_copy(product, "run", "command"), rp.VERDICTS, "the covers are not the pinned ones")
-    return in_copy(action)
+def changed_pilot(product: Path) -> list[str]:
+    return problems(lambda: rp.known_answer(rp.load_pin("credits", product), product), rp.INPUTS, "do not reproduce")
 
 
-@case(tool=True)
-def case_tool_check_labels_swapped() -> Problems:
-    """Two assertions of one harness exchange their labels: the harness still
-    passes, and the exact kills of the mutants refuse it."""
-    def action(product: Path) -> Problems:
-        lib = "proofs/command/src/lib.rs"
-        edit(product, lib, '"C1-B09a: an open command commits"', '"tmp"')
-        edit(product, lib, '"C1-B09b: an open command is rejected"', '"C1-B09a: an open command commits"')
-        edit(product, lib, '"tmp"', '"C1-B09b: an open command is rejected"')
-        path = rp.pin_path("command", product)
-        data = json.loads(path.read_text())
-        data["mutants"] = [m for m in data["mutants"] if m["name"] == "commit-lands-consumed"]
-        path.write_text(json.dumps(data, indent=2))
-        return expect(*run_copy(product, "run", "command", "--mutants"), rp.MUTANTS,
-                      "expected exactly ['C1-B09a: an open command commits']")
-    return in_copy(action)
-
-
-@case(tool=True)
-def case_tool_reached_file_not_pinned() -> Problems:
-    """A product file the proof reaches is not a pinned input."""
-    def action(product: Path) -> Problems:
-        path = rp.pin_path("credits", product)
-        data = json.loads(path.read_text())
-        data["files"].remove("crates/mqttiumd-contract/src/ids.rs")
-        path.write_text(json.dumps(data, indent=2))
-        return expect(*run_copy(product, "run", "credits", "--coverage"), rp.COVERAGE,
-                      "crates/mqttiumd-contract/src/ids.rs")
-    return in_copy(action)
-
-
-@case(tool=True)
-def case_tool_input_changed() -> Problems:
-    """A comment of the function's file changes: the proof passes, the inputs do not."""
-    def action(product: Path) -> Problems:
-        edit(product, "crates/mqttiumd-core/src/command.rs", "/// Where a command stands.",
-             "/// Where a command stands (changed).")
-        return expect(*run_copy(product, "run", "command"), rp.INPUTS,
-                      "crates/mqttiumd-core/src/command.rs: digest")
-    return in_copy(action)
-
-
-@case(tool=True)
-def case_tool_mutant_not_killed_as_pinned() -> Problems:
-    """A mutant whose pinned kills are not the checks that fail, and one
-    whose text is absent: each is refused, neither counts as killed."""
-    def action(product: Path) -> Problems:
-        path = rp.pin_path("command", product)
-        data = json.loads(path.read_text())
-        wrong = copy.deepcopy(data["mutants"][0])
-        wrong["kills"] = data["mutants"][2]["kills"]
-        absent = {**copy.deepcopy(data["mutants"][1]), "name": "absent", "find": "no such text"}
-        data["mutants"] = [wrong, absent]
-        path.write_text(json.dumps(data, indent=2))
-        code, text = run_copy(product, "run", "command", "--mutants")
-        return (expect(code, text, rp.MUTANTS, "NOT KILLED")
-                + expect(code, text, rp.MUTANTS, "occurs 0 times"))
-    return in_copy(action)
-
-
-@case(tool=True)
-def case_tool_record_after_a_failed_harness() -> Problems:
-    """`record` on a body that is not proved records nothing."""
-    def action(product: Path) -> Problems:
-        before = rp.pin_path("command", product).read_text()
-        edit(product, "crates/mqttiumd-core/src/command.rs", "(_, Submit) => Reject,",
-             "(_, Submit) => Transition(Self::Submitted),")
-        code, text = run_copy(product, "record", "command")
-        problems = expect(code, text, rp.VERDICTS, "not verified")
-        if rp.pin_path("command", product).read_text() != before:
-            problems.append("the pin was rewritten for a body that is not proved")
-        return problems
-    return in_copy(action)
+def cases() -> dict[str, Callable[[], list[str]]]:
+    found: dict[str, Callable[[], list[str]]] = {
+        "pins: control": lambda: problems(lambda: [rp.load_pin(t) for t in rp.targets()], 0, ""),
+        "pins: a key given twice": lambda: problems(
+            lambda: rp.parse_json('{"kani_args": [], "kani_args": ["x"]}', "pin"), rp.PIN, "given twice: kani_args"),
+        "collection: control": lambda: collected(None, ""),
+        "inputs: the pilot's record is reproduced": lambda: problems(
+            lambda: rp.known_answer(rp.load_pin("credits"), PRODUCT), 0, ""),
+        "inputs: a changed body of the pilot": lambda: in_copy(source(
+            ("crates/mqttiumd-core/src/credits.rs", "if key != lease.key {", "if lease.key != key {")), changed_pilot),
+        "inputs: Rust items": rust_items, "inputs: the modules of a model": model_closure,
+        "run: flags in the environment": environment, "run: a timeout kills the group": timeout,
+        "run: unknown arguments": usage,
+    }
+    for name in rp.commands(PIN):
+        found[f"transcripts: control, {name}"] = lambda n=name: problems(lambda: judge(n, None, [], None), 0, "")
+    for name, (command, change, edits, status, code, needle) in TRANSCRIPTS.items():
+        found[f"transcripts: {name}"] = lambda a=(command, change, edits, status), c=code, n=needle: problems(
+            lambda: judge(*a), c, n)
+    for name, (change, needle) in PINS.items():
+        def validate(change: Change = change) -> None:
+            pin = copy.deepcopy(PIN)
+            change(pin)
+            rp.validate_pin(pin, "pin")
+        found[f"pins: {name}"] = lambda v=validate, n=needle: problems(v, rp.PIN, n)
+    for name, row in COLLECTED.items():
+        found[f"collection: {name}"] = lambda r=row: collected(*r)
+    for name, (action, needle) in ORACLES.items():
+        found[f"oracle: {name}"] = lambda a=action, n=needle: in_copy(a, lambda p: run_oracle(p, n))
+    for name, (action, *rest) in TOOL.items():
+        found[f"tool: {name}"] = lambda a=action, r=rest: in_copy(a, lambda p: run_tool(p, *r))
+    return found
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--only", help="run this case only (name without `case_`)")
-    parser.add_argument("--no-tool", action="store_true", help="skip the cases that run Kani")
-    arguments = parser.parse_args()
-    selected = [c for c in CASES if arguments.only in (None, c[0]) and not (arguments.no_tool and c[1])]
-    if not selected:
-        print(f"selftest: no case is named {arguments.only}", file=sys.stderr)
-        return 1
-    if any(tool for _, tool, _ in selected):
-        try:
-            facts = rp.toolchain_facts(PRODUCT)
-        except rp.Refusal as refusal:
-            print(f"selftest: {refusal}", file=sys.stderr)
-            return 1
-        expected = rp.pinned_value((PRODUCT / "proofs/TOOLCHAIN").read_text(), "KANI_RUST_TOOLCHAIN")
-        if facts["toolchain"] != expected:
+    parser.add_argument("--only", default="", help="run the cases whose name holds this text")
+    parser.add_argument("--no-tool", action="store_true", help="leave out the cases that run Kani")
+    options = parser.parse_args()
+    selected = {name: act for name, act in cases().items()
+                if options.only in name and not (options.no_tool and name.startswith("tool: "))}
+    if any(name.startswith("tool: ") for name in selected):
+        brings, pinned = rp.installed_toolchain(PRODUCT), rp.pinned_tool(PRODUCT)["toolchain"]
+        if brings != pinned:
             ALLOW.append("--allow-host")
-            print(f"selftest: Kani brings {facts['toolchain']}, not {expected}: "
-                  "the tool cases run with --allow-host")
+            print(f"selftest: Kani brings {brings}, not {pinned}: the tool cases run with --allow-host")
     failed = 0
-    for name, tool, function in selected:
-        problems = function()
-        mark = "ok  " if not problems else "FAIL"
-        print(f"{mark}  {name}{' (tool)' if tool else ''}: {function.__doc__.splitlines()[0]}")
-        for problem in problems:
-            for line in str(problem).splitlines():
-                print(f"        {line}")
-        failed += bool(problems)
+    for name, act in selected.items():
+        wrong = act()
+        failed += bool(wrong)
+        print("\n        ".join([f"{'FAIL' if wrong else 'ok  '}  {name}", *wrong]), flush=True)
     print(f"selftest: {len(selected) - failed} of {len(selected)} cases as expected")
-    return 0 if failed == 0 else 1
+    return 0 if selected and not failed else 1
 
 
 if __name__ == "__main__":

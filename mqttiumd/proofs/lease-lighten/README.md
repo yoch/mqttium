@@ -7,8 +7,9 @@ new costs range over both integer dimensions, subject to the old costs
 fitting alongside the other lease. The checked outcomes include reducing
 to the one-slot, zero-byte obligation retained after PUBREC.
 
-For a decrease, the proof checks the exact total account charge, unchanged
-number of held slots, the other lease's identity, the new generation and
+On the constructed table, for a decrease, the proof checks the observed
+totals and identities: the exact total account charge, the unchanged number
+of held slots, the other lease's identity, the new generation and the
 invalidation of the old key. For growth, equality, an exhausted generation
 or a key outside the live entry, it checks the result and preserved state.
 Eight covers require a witness for each named branch. The unwind limit is
@@ -35,8 +36,10 @@ The second command runs the shared runner (`proofs/run_proofs.py`) against
 the reviewed pin `proofs/pins/lease-lighten.json`. It requires the harness
 verified with its eight named witnesses and its named checks; the coverage
 of `lighten`, where every region is covered except the three defensive ones
-the pin audits by name with their reason; every product file the proof
-reaches to be a pinned input; and the digests of every input. It then
+the pin audits by name with their reason; every file with a region in the
+coverage report to be a pinned input; and the digests of every input. That
+report names the files in which a region ran, not every file the crates
+depend on: a change to another module of theirs is not refused. It then
 copies the source to a temporary directory, changes the restore to charge
 the original cost after issuing the new key, and requires the failed checks
 to be exactly the total credit assertion. Compilation errors, timeouts, and

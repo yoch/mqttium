@@ -1,7 +1,38 @@
 {
-  "schema": 1,
+  "schema": 2,
   "target": "lease-lighten",
   "package": "mqttiumd-proof-lease-lighten",
+  "module": "harnesses",
+  "packages": {
+    "mqttiumd-proof-lease-lighten": {
+      "manifest": "proofs/lease-lighten/Cargo.toml",
+      "features": [],
+      "targets": [
+        "lib proofs/lease-lighten/src/lib.rs"
+      ]
+    },
+    "mqttiumd-proof-preflight": {
+      "manifest": "proofs/preflight/Cargo.toml",
+      "features": [],
+      "targets": [
+        "lib proofs/preflight/src/lib.rs"
+      ]
+    },
+    "mqttiumd-core": {
+      "manifest": "crates/mqttiumd-core/Cargo.toml",
+      "features": [],
+      "targets": [
+        "lib crates/mqttiumd-core/src/lib.rs"
+      ]
+    },
+    "mqttiumd-contract": {
+      "manifest": "crates/mqttiumd-contract/Cargo.toml",
+      "features": [],
+      "targets": [
+        "lib crates/mqttiumd-contract/src/lib.rs"
+      ]
+    }
+  },
   "statement": "Bounded model checking (Kani, CBMC) of mqttiumd_core::leases::LeaseTable::lighten on a two-entry table built through the public API, one restored lease and one other held lease, costs over both u64 dimensions, a symbolic generation and four presented keys, unwinding bound 2: the exact total charge, the other lease's identity, the new generation and the refusals. No stub. It establishes nothing about a table of arbitrary size or about asynchronous recovery.",
   "time_limit_seconds": 900,
   "kani_args": [],
@@ -13,14 +44,10 @@
     }
   ],
   "files": [
-    "proofs/lease-lighten/Cargo.toml",
-    "proofs/lease-lighten/src/lib.rs",
     "proofs/lease-lighten/run.py",
     "crates/mqttiumd-core/src/credits.rs",
     "crates/mqttiumd-contract/src/capacity.rs",
-    "crates/mqttiumd-contract/src/ids.rs",
-    "crates/mqttiumd-core/src/lib.rs",
-    "crates/mqttiumd-contract/src/lib.rs"
+    "crates/mqttiumd-contract/src/ids.rs"
   ],
   "harnesses": [
     {
@@ -49,6 +76,21 @@
     {
       "function": "mqttiumd_core::leases::LeaseTable::lighten",
       "harness": "lighten_preserves_the_other_lease_and_accounts_for_both",
+      "covered": [
+        "350:5 - 351:36",
+        "351:13 - 353:39",
+        "351:37 - 351:38",
+        "353:13 - 354:24",
+        "354:28 - 354:51",
+        "354:55 - 354:78",
+        "355:20 - 355:29",
+        "356:9 - 357:53",
+        "357:18 - 360:61",
+        "358:20 - 358:29",
+        "362:9 - 366:39",
+        "367:9 - 367:22",
+        "368:5 - 368:6"
+      ],
       "uncovered": [
         {
           "region": "353:41 - 353:42",
@@ -80,24 +122,27 @@
     }
   ],
   "inputs": {
-    "proofs/run_proofs.py": "9f6dd3557acd12d85367efd3dee773955c2c86a610ffe7b42b2428b0eefbab10",
+    "proofs/run_proofs.py": "8fd2dd933e659142dc896c0385835f276884348a7a366cfc0987f194780bdd29",
     "proofs/Cargo.toml": "460c83d59be523447d9d9e77af67ac884ca489422c128f72b8e72db3ea179a8a",
     "proofs/Cargo.lock": "3efe835248978e8407e0c9d1619015d1c22582815418b5fcd5fc3feca029cb0c",
     "proofs/TOOLCHAIN": "62bdf65f5a68eb8afc606509fca6e1f926bec8dc9e265a3881adcffba1734453",
     "proofs/preflight.sh": "ec1c33f7e0278246ccf02e4a9f13aa9d033aece4fb64773df1b9e3f528c520d0",
     "tools/install-tools.sh": "6b389d5a6d7e40c16dcde483c2a6e89af0e78fd4f3b34249d322381e57a36c12",
+    "rust-toolchain.toml": "ace3c79c83f29843ef6e7ca3fb9057f61bca516dc6d985044a51c4f42de1fa71",
     "Cargo.toml": "b6dcc54ae672a3b390a84e53ec41fe761abe8b6731488e75ab0caa6f3610126f",
     "Cargo.lock": "08d4ab3341367e234536bae93447b090935008b405dfca3473c994c592c7f3f3",
-    "crates/mqttiumd-core/Cargo.toml": "d54297123b0d3d7f5e7f1f15694af851a9b8db10af69148c7443cef2d3caa413",
-    "crates/mqttiumd-contract/Cargo.toml": "cb58895c9656d838ab476435953570c083bda7e80864e6e8f624691248ea3f91",
     "proofs/lease-lighten/Cargo.toml": "fbf75158d71739477359b89b732249dad012b3d33a4691aafc10c53f768827e0",
     "proofs/lease-lighten/src/lib.rs": "db5bf208dfa090111073e10a90f4db3db11d9589a41c4991c3ad23170d0e610d",
+    "proofs/preflight/Cargo.toml": "1861e00b503141a2ddefb0f69164784c3b6925e3b8977445d3832762b1e39740",
+    "proofs/preflight/src/lib.rs": "b5676c4a6b9061779bac799dac714100ebc88eef0803a1b5676e583d9ad85120",
+    "crates/mqttiumd-core/Cargo.toml": "d54297123b0d3d7f5e7f1f15694af851a9b8db10af69148c7443cef2d3caa413",
+    "crates/mqttiumd-core/src/lib.rs": "513028b3c34ccf265dd81f2ed552c4a8aa484ad21cd0798d8f97aa0c2589a968",
+    "crates/mqttiumd-contract/Cargo.toml": "cb58895c9656d838ab476435953570c083bda7e80864e6e8f624691248ea3f91",
+    "crates/mqttiumd-contract/src/lib.rs": "4220e331923b2797c12bdd29b06a372048ffb23f3817b388a8960acb6db7b431",
     "proofs/lease-lighten/run.py": "a64272bd2226ffdf2aacf430cfd2b97f43e32d065a0f7c2b5c3e4ba759beb594",
     "crates/mqttiumd-core/src/credits.rs": "51d60af62dbb7e9f197008e0f86449a81b78ec204f2e92f7487fddadee5e1c40",
     "crates/mqttiumd-contract/src/capacity.rs": "7137872566aeb6892d00a8134b1ba1908c16c89dd75cf1c2790fa4ec2f9e235b",
     "crates/mqttiumd-contract/src/ids.rs": "c7ab95d573bee210f8f2668c4f13770e68ed93a95e9c704b33e63838a317679e",
-    "crates/mqttiumd-core/src/lib.rs": "513028b3c34ccf265dd81f2ed552c4a8aa484ad21cd0798d8f97aa0c2589a968",
-    "crates/mqttiumd-contract/src/lib.rs": "4220e331923b2797c12bdd29b06a372048ffb23f3817b388a8960acb6db7b431",
     "crates/mqttiumd-core/src/leases.rs": "cda2ded40aeca0d845fa2eb6bdcbf1ec90a2285e09b078adc4eda2eccf694934"
   },
   "bodies": {
