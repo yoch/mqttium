@@ -81,6 +81,14 @@ pub fn default_threads() -> usize {
         .clamp(2, 4)
 }
 
+/// The threads of the shared pool: those configured, or the default.
+pub(super) fn threads() -> usize {
+    match CONFIGURED_THREADS.load(Ordering::Relaxed) {
+        0 => default_threads(),
+        n => n,
+    }
+}
+
 /// What one turn of a task did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Turn {
@@ -821,11 +829,7 @@ impl Reactors {
                 if inline_configured() {
                     return Self::new_inline().map_err(|error| error.kind());
                 }
-                let threads = match CONFIGURED_THREADS.load(Ordering::Relaxed) {
-                    0 => default_threads(),
-                    n => n,
-                };
-                Self::new(threads).map_err(|error| error.kind())
+                Self::new(threads()).map_err(|error| error.kind())
             })
             .as_ref()
             .map_err(|kind| io::Error::from(*kind))

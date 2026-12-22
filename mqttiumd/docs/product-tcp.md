@@ -493,6 +493,38 @@ without a byte (`connection_refused` with `connection_limit`); when one
 ends, a new one is served. `crates/mqttiumd/tests/limits_wire.rs` drives
 both limits.
 
+Each connection takes a file descriptor, and the broker keeps some for
+itself, so that the store, the journal, a reload and the stop still open
+their files with every connection taken: 32, 2 for each I/O thread (2 in all
+in the single-owner mode), and 7 for each listening socket (a listener
+without an address has two, IPv4 and IPv6). The default `max_connections` on
+one address needs 4,096 + 32 + 2 + 7 = 4,137 descriptors. A service commonly
+starts with a soft limit of 1,024 and a hard limit of 524,288: the start
+raises the soft limit to the hard limit, and nothing has to be set. A hard
+limit below the need does not refuse the start: the broker serves the
+connections there is room for, refuses the next ones as above, and says so
+on standard error and in the journal (`startup_warning`, with both numbers;
+`max_connections` of the `ready` event is the number served). Raise the hard
+limit of the service then, for example with systemd:
+
+```ini
+[Service]
+LimitNOFILE=8192
+```
+
+If descriptors or memory run out all the same (another program took the
+system's, or the limit was lowered while the broker runs), the connections
+open are served, and a listener that cannot accept tries again ten times a
+second: the next clients wait in its TCP backlog and are served once a
+descriptor is returned. The journal says so when it begins, then every 30
+seconds while it lasts: `accept_stalled`, with the `listener`, the `cause`
+(`EMFILE`, `ENFILE`, `ENOBUFS` or `ENOMEM`), the `failures` since the
+previous record and `recovery: automatic`. The same happens while a rule of
+the system forbids the accept (`EPERM`). A network error of one connection
+is passed over: the listener takes the next one at once. An error of the
+listening socket itself ends the run (`accept_failed`).
+`crates/mqttiumd/tests/descriptor_limit_wire.rs` drives these cases.
+
 Timers, ordinary inputs and the effect box are multiplied for every further
 sixteen connections of the limit; the effect box stops at 4,096 and the commands in flight at 512. A full input queue slows its peer through
 TCP and closes nothing; the store worker commits the commands waiting in
@@ -985,8 +1017,7 @@ destination's outstanding count. Drops after that count was taken (the
 announcement itself, on a full destination, or a write that fails later)
 are counted and not necessarily announced. A gap in `seq` alone does not show that a destination lost a
 record: a change of segment that fails consumes the marker's number and
-offers neither the marker nor the record, and a record refused for its
-size without a journal file keeps its number. With a journal file, each
+offers neither the marker nor the record. With a journal file, each
 destination receives the records in `seq` order; without one, two records
 written at once can reach two destinations in different orders, and each
 destination is put in order by `seq` once collected. After a write, a sync
@@ -1008,6 +1039,19 @@ removes only this incompatibility. A receiver requiring a complete long-run hist
 the run; bounded retention is not a permanent archive. Actual writer SQLite
 settings and receipt policy are emitted before readiness. WAL measurements in
 the receipt reception use the normal build and its normal autocheckpoint.
+
+A record's line is at most 2,048 bytes, 2,085 with `time`. A text that
+comes from outside the broker (a ClientID, a path, the error of a
+configuration line) can be longer, and longer still once escaped in JSON:
+the record is then written shortened, never refused. Each of its texts longer
+than 256 characters is cut to its first 256, and `details.shortened` names
+the members that were cut, separated by commas
+(`"details":{"dropped":3,"shortened":"client_id",...}`); `*` stands for all of
+them, where only the record's own members are left. A topic is cut to that
+length and named in the same way in every record. A record without
+`shortened` carries every text whole: a reader that matches a ClientID or a
+path looks for the member before it compares. A `counters` summary too long
+for one line is written as several records, each count in one of them.
 
 In `--storage-mode log` five events report the state of the store's
 files, each at the `ops` level and once per occurrence

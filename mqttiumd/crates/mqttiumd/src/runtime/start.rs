@@ -561,7 +561,8 @@ fn reconcile_at_startup(runtime: &mut Runtime<'_>, cancel: &AtomicBool) -> Resul
 }
 
 pub fn run(config: Config) -> Result<(), Failure> {
-    // The privilege drop comes first: before any thread (the signal waiter
+    let descriptors = crate::descriptors::raise();
+    // The privilege drop comes next: before any thread (the signal waiter
     // below) and before anything is opened. The `pid_file` is written once
     // the listeners are bound and lives as long as the run.
     let mut pid_file = prepare_process(&config)?;
@@ -601,7 +602,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
     for warning in &store_modes.warnings {
         crate::console::err(format_args!("mqttiumd: warning: {warning}"));
     }
-    let limits = config.limits.with_settings(config.settings.applied());
+    let mut limits = config.limits.with_settings(config.settings.applied());
     let journal = crate::events::Journal {
         file: config.events.clone(),
         sinks: config.sinks.clone(),
@@ -674,6 +675,18 @@ pub fn run(config: Config) -> Result<(), Failure> {
             return Err(failure);
         }
     };
+    // The connections of the run are those its descriptors leave room for.
+    let sockets = endpoints.iter().map(|e| e.bind.addresses.len()).sum();
+    let polls = crate::net::polls();
+    let (connections, scarce) =
+        crate::descriptors::fit(descriptors, limits.connections, polls, sockets);
+    if let Some(warning) = scarce {
+        crate::console::err(format_args!("mqttiumd: warning: {warning}"));
+        events
+            .emit("startup_warning", json!({"details": {"warning": warning}}))
+            .map_err(event_failure)?;
+        limits = Limits::new(connections).with_settings(limits.settings);
+    }
     events
         .emit(
             "starting",
@@ -981,13 +994,119 @@ fn trace_report(stopped_journalled: bool, result_ok: bool) -> crate::model_trace
         }),
     )
 }
+/// How long an acceptor waits before it accepts again after a failure that
+/// passes. Without descriptors `accept` fails at once, whether a client
+/// waits or not: the pause keeps the thread from spinning, and bounds how
+/// late it finds a descriptor returned, or the stop.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+/// The shortest time between two `accept_stalled` records of one listening
+/// socket.
+const ACCEPT_STALLED_INTERVAL: Duration = Duration::from_secs(30);
+
+/// What an acceptor's thread sends in place of a connection.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum AcceptFailure {
+    /// `accept` failed for good: the run ends (`accept_failed`).
+    Ended,
+    /// `accept` fails for now and is tried again: reported, at most once
+    /// per `ACCEPT_STALLED_INTERVAL`.
+    Stalled(AcceptStall),
+}
+
+/// An `accept_stalled` record.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AcceptStall {
+    address: SocketAddr,
+    cause: nix::errno::Errno,
+    /// The accepts that failed since the previous record, this one
+    /// included.
+    failures: u64,
+}
+
+impl AcceptStall {
+    fn journal(self, events: &Events) -> Result<(), Failure> {
+        events
+            .emit(
+                "accept_stalled",
+                json!({"details": {
+                    "listener": self.address.to_string(),
+                    "cause": format!("{:?}", self.cause),
+                    "failures": self.failures,
+                    "recovery": "automatic",
+                }}),
+            )
+            .map_err(event_failure)
+    }
+}
+
+/// The error of the connection an `accept` took, not of the listening
+/// socket: the network errors accept(2) says to try again after, a reset or
+/// a time-out. The next one is not concerned.
+fn error_of_one_connection(error: &std::io::Error) -> bool {
+    use nix::errno::Errno;
+    error.raw_os_error().map(Errno::from_raw).is_some_and(|e| {
+        matches!(
+            e,
+            Errno::ENETDOWN
+                | Errno::EPROTO
+                | Errno::ENOPROTOOPT
+                | Errno::EHOSTDOWN
+                | Errno::ENONET
+                | Errno::EHOSTUNREACH
+                | Errno::EOPNOTSUPP
+                | Errno::ENETUNREACH
+                | Errno::ECONNRESET
+                | Errno::ETIMEDOUT
+        )
+    })
+}
+
+/// The error of an `accept` that fails for now, not for good: the process
+/// or the system is out of descriptors or memory, until some are returned,
+/// or a rule of the system forbids it, which may be so for every one.
+fn passing_accept_error(error: &std::io::Error) -> Option<nix::errno::Errno> {
+    use nix::errno::Errno;
+    let errno = Errno::from_raw(error.raw_os_error()?);
+    matches!(
+        errno,
+        Errno::EMFILE | Errno::ENFILE | Errno::ENOBUFS | Errno::ENOMEM | Errno::EPERM
+    )
+    .then_some(errno)
+}
+
+/// The failures of one acceptor since its last `accept_stalled` record.
+#[derive(Default)]
+struct AcceptStalls {
+    reported: Option<Instant>,
+    failures: u64,
+}
+
+impl AcceptStalls {
+    /// One more failure at `now`: the count to report, when a record is
+    /// due.
+    fn failed(&mut self, now: Instant) -> Option<u64> {
+        self.failures = self.failures.saturating_add(1);
+        if self
+            .reported
+            .is_some_and(|at| now.saturating_duration_since(at) < ACCEPT_STALLED_INTERVAL)
+        {
+            return None;
+        }
+        self.reported = Some(now);
+        Some(std::mem::take(&mut self.failures))
+    }
+}
+
+/// What an acceptor's thread sends on its lane.
+pub(super) type Accepted = Result<std::net::TcpStream, AcceptFailure>;
+
 /// Accepts on its own thread so that the reactor never polls the listener.
 /// The lane is bounded: a reactor that does not take connections leaves
 /// them in the kernel backlog.
 /// One acceptor per listening socket, each with its own lane: a lane held
 /// at its listener's handshake bound never holds another listener's.
 pub(super) struct Acceptor {
-    accepted: std::sync::mpsc::Receiver<Result<std::net::TcpStream, ()>>,
+    accepted: std::sync::mpsc::Receiver<Accepted>,
     /// What the lane may hold for the coordinator to read: each item sent,
     /// counted before it is sent and uncounted when it is taken, and the
     /// end of the acceptor's thread, counted when its loop ends, once its
@@ -1025,6 +1144,7 @@ impl Acceptor {
                 // the lane and finds it closed.
                 let _end = LaneEnd(LaneCount::clone(&counted), wake.clone());
                 let sender = sender;
+                let mut stalls = AcceptStalls::default();
                 while !cancel.load(Ordering::Relaxed) {
                     let item = match listener.accept() {
                         #[cfg(test)]
@@ -1038,11 +1158,31 @@ impl Acceptor {
                                 std::io::ErrorKind::Interrupted
                                     | std::io::ErrorKind::ConnectionAborted
                                     | std::io::ErrorKind::WouldBlock
-                            ) =>
+                            ) || error_of_one_connection(&error) =>
                         {
                             continue;
                         }
-                        Err(_) => Err(()),
+                        Err(error) => match passing_accept_error(&error) {
+                            Some(cause) => {
+                                if let Some(failures) = stalls.failed(Instant::now()) {
+                                    let stall = AcceptStall {
+                                        address,
+                                        cause,
+                                        failures,
+                                    };
+                                    let item = Err(AcceptFailure::Stalled(stall));
+                                    if !send_counted(&counted, &wake, || sender.send(item).is_ok())
+                                    {
+                                        break;
+                                    }
+                                }
+                                if !cancel.load(Ordering::Relaxed) {
+                                    thread::sleep(ACCEPT_PAUSE);
+                                }
+                                continue;
+                            }
+                            None => Err(AcceptFailure::Ended),
+                        },
                     };
                     if cancel.load(Ordering::Relaxed) {
                         break;
@@ -1068,9 +1208,7 @@ impl Acceptor {
 
     /// An acceptor whose lane the test fills itself, without a listener.
     #[cfg(test)]
-    pub(super) fn from_lane(
-        accepted: std::sync::mpsc::Receiver<Result<std::net::TcpStream, ()>>,
-    ) -> Self {
+    pub(super) fn from_lane(accepted: std::sync::mpsc::Receiver<Accepted>) -> Self {
         Self {
             accepted,
             queued: None,
@@ -1645,6 +1783,8 @@ fn install_owner(wake: &crate::wake::Wake) -> Result<(), Failure> {
 pub(super) enum AcceptLane<T> {
     /// A transport the acceptor accepted.
     Accepted(T),
+    /// The acceptor cannot accept for now.
+    Stalled(AcceptStall),
     /// None waits.
     Empty,
     /// The stop closed the lane.
@@ -1754,7 +1894,11 @@ fn accept_lane(
                 taken();
                 Ok(AcceptLane::Accepted(stream))
             }
-            Ok(Err(())) => {
+            Ok(Err(AcceptFailure::Stalled(stall))) => {
+                taken();
+                Ok(AcceptLane::Stalled(stall))
+            }
+            Ok(Err(AcceptFailure::Ended)) => {
                 taken();
                 Err(Failure::plain("accept_failed"))
             }
@@ -1792,6 +1936,7 @@ pub(super) fn accept_from<'r, T>(
                 runtime.progress = runtime.progress.wrapping_add(1);
                 take(runtime, stream)?;
             }
+            AcceptLane::Stalled(stall) => stall.journal(&runtime.events)?,
             AcceptLane::Empty => return Ok(Some(true)),
             AcceptLane::Stopped => return Ok(None),
         }
@@ -2648,6 +2793,9 @@ pub(super) fn run_inner_with(
             }
             Ok(())
         })();
+        // A run that ends on a failure stops its acceptors too: one in its
+        // pause reads the flag.
+        cancel.store(true, Ordering::Relaxed);
         for acceptor in acceptors {
             acceptor.stop();
         }
@@ -3091,6 +3239,72 @@ pub(super) const OWNER_STEPS_FOR_TEST: usize = OWNER_STEPS;
 #[cfg(test)]
 pub(super) const DEFERRED_WAIT_FOR_TEST: Duration = DEFERRED_WAIT;
 
+#[cfg(test)]
+mod accept_stall_tests {
+    use super::{
+        ACCEPT_STALLED_INTERVAL, AcceptStalls, error_of_one_connection, passing_accept_error,
+    };
+    use nix::errno::Errno;
+    use std::time::{Duration, Instant};
+
+    /// The first failure is reported at once, then one in each interval,
+    /// with every failure since the previous report counted once.
+    #[test]
+    fn a_stalled_accept_is_reported_once_per_interval() {
+        let start = Instant::now();
+        let mut stalls = AcceptStalls::default();
+        assert_eq!(stalls.failed(start), Some(1));
+        let mut reported = Vec::new();
+        for step in 1..=900_u32 {
+            let at = start + Duration::from_millis(100) * step;
+            if let Some(failures) = stalls.failed(at) {
+                reported.push((at - start, failures));
+            }
+        }
+        assert_eq!(
+            reported,
+            [1_u32, 2, 3].map(|n| (ACCEPT_STALLED_INTERVAL * n, 300))
+        );
+    }
+
+    /// Out of descriptors or memory, or forbidden, the accept is tried again
+    /// after a pause; after the error of one connection, at once. An error of
+    /// the listening socket ends the acceptor.
+    #[test]
+    fn an_accept_error_passes_or_ends_the_acceptor() {
+        let passes = |errno: Errno| passing_accept_error(&errno.into()) == Some(errno);
+        for errno in [
+            Errno::EMFILE,
+            Errno::ENFILE,
+            Errno::ENOBUFS,
+            Errno::ENOMEM,
+            Errno::EPERM,
+        ] {
+            assert!(passes(errno), "{errno}");
+            assert!(!error_of_one_connection(&errno.into()), "{errno}");
+        }
+        for errno in [
+            Errno::ENETDOWN,
+            Errno::EPROTO,
+            Errno::ENOPROTOOPT,
+            Errno::EHOSTDOWN,
+            Errno::ENONET,
+            Errno::EHOSTUNREACH,
+            Errno::EOPNOTSUPP,
+            Errno::ENETUNREACH,
+            Errno::ECONNRESET,
+            Errno::ETIMEDOUT,
+        ] {
+            assert!(!passes(errno), "{errno}");
+            assert!(error_of_one_connection(&errno.into()), "{errno}");
+        }
+        for errno in [Errno::EBADF, Errno::EFAULT, Errno::EINVAL, Errno::ENOTSOCK] {
+            assert!(!passes(errno), "{errno}");
+            assert!(!error_of_one_connection(&errno.into()), "{errno}");
+        }
+        assert!(passing_accept_error(&std::io::Error::other("not the system's")).is_none());
+    }
+}
 #[cfg(test)]
 mod collision_tests {
     use super::paths_collide_with_db;
