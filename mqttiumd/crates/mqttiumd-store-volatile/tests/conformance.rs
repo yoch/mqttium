@@ -84,11 +84,6 @@ fn a_full_store_takes_the_client_that_empties_it() {
     account_conformance::a_full_store_takes_the_client_that_empties_it(&VolatileStore::create);
 }
 
-#[test]
-fn wills_never_pass_the_budget() {
-    account_conformance::wills_never_pass_the_budget(&VolatileStore::create);
-}
-
 /// Runs a case of a store opened under other limits on an image.
 fn under_other_limits(
     case: fn(
@@ -123,6 +118,12 @@ fn under_other_limits(
 #[test]
 fn an_image_opens_under_another_budget_that_holds_it() {
     under_other_limits(account_conformance::another_budget);
+}
+
+#[test]
+fn wills_never_pass_a_limit() {
+    under_other_limits(account_conformance::wills_never_pass_the_budget);
+    under_other_limits(account_conformance::wills_never_pass_the_recipients);
 }
 
 #[test]

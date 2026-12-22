@@ -89,11 +89,11 @@ fn of_every_share<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S)
 
 /// The lowest limits under which a store that holds `held` opens.
 fn tight(limits: Limits, held: &Held) -> Limits {
-    let messages = budget_for(held.accounts.message_share());
     let retained = 2 * message_bytes(held.retained, held.retained_bytes);
+    let wills = 8 * held.accounts.will_share();
     Limits {
-        stored_bytes: messages.max(retained).max(8 * held.accounts.will_share()),
-        references: held.accounts.references,
+        stored_bytes: held.accounts.stored_bytes().max(retained).max(wills),
+        references: References::new(held.accounts.references.get() + held.accounts.wills),
         exchange_slots: held.accounts.exchange_slots,
         receipt_slots: held.accounts.receipt_slots,
         max_sessions: held.sessions as usize,
@@ -116,7 +116,7 @@ pub fn a_limit_below_what_is_held_is_refused_by_name<S: DurableStore>(
         stored_bytes,
         ..tight
     };
-    let messages = held.accounts.message_share();
+    let stored = held.accounts.stored_bytes();
     let retained = message_bytes(held.retained, held.retained_bytes);
     let wills = held.accounts.will_share();
     let bounded = [
@@ -160,7 +160,7 @@ pub fn a_limit_below_what_is_held_is_refused_by_name<S: DurableStore>(
                 ..tight
             },
         ),
-        ("message_bytes", messages, budget(budget_for(messages - 1))),
+        ("stored_bytes", stored, budget(stored - 1)),
         ("retained_bytes", retained, budget(2 * (retained - 1))),
         ("will_bytes", wills, budget(8 * (wills - 1))),
     ];
@@ -195,9 +195,9 @@ pub fn a_calculated_budget_refuses_no_start<S: DurableStore>(
 ) {
     let mut w = filled(make);
     let before = w.store.snapshot().unwrap();
-    let held = before.accounts.message_share();
+    let held = before.accounts.stored_bytes();
     let limits = Limits {
-        stored_bytes: budget_for(held / 2),
+        stored_bytes: held - 1,
         ..before.limits
     };
     let calculated = RunLimits {
@@ -221,9 +221,9 @@ pub fn a_calculated_budget_refuses_no_start<S: DurableStore>(
     assert_eq!(
         refused,
         Some(OverLimit {
-            limit: "message_bytes",
+            limit: "stored_bytes",
             held,
-            allowed: limits.message_bytes(),
+            allowed: limits.stored_bytes,
         })
     );
     w.store = reopen(None, calculated).expect("it starts");

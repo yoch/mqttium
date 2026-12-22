@@ -65,11 +65,6 @@ fn a_full_store_takes_the_client_that_empties_it() {
     account_conformance::a_full_store_takes_the_client_that_empties_it(&sqlite);
 }
 
-#[test]
-fn wills_never_pass_the_budget() {
-    account_conformance::wills_never_pass_the_budget(&sqlite);
-}
-
 /// Opens the file at `path` under other limits; a refusal leaves it, and its
 /// write-ahead log, as they were.
 fn open_under(path: &Path, run: impl Into<RunLimits>) -> Result<SqliteStore, OverLimit> {
@@ -114,6 +109,12 @@ fn under_other_limits(
 #[test]
 fn a_file_opens_under_another_budget_that_holds_it() {
     under_other_limits(account_conformance::another_budget);
+}
+
+#[test]
+fn wills_never_pass_a_limit() {
+    under_other_limits(account_conformance::wills_never_pass_the_budget);
+    under_other_limits(account_conformance::wills_never_pass_the_recipients);
 }
 
 #[test]
