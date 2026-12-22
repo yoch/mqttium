@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
+use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots, References};
 use mqttiumd_lab::store::child_spawns::{settle, spawning};
 use mqttiumd_lab::store::conformance::{INCARNATION, World, fixture_limits};
 use mqttiumd_lab::store::durable::{DurableStore, Limits};
@@ -43,7 +43,7 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 fn roomy() -> Limits {
     Limits {
-        payload_bytes: PayloadBytes::new(1 << 20),
+        stored_bytes: 1 << 20,
         references: References::new(10_000),
         exchange_slots: ExchangeSlots::new(4),
         receipt_slots: ReceiptSlots::new(10_000),

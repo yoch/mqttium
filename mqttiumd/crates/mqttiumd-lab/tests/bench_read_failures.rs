@@ -557,7 +557,7 @@ fn receive(root: &Path, out: &Path, case: Case) {
             "scope":"deliberately mutated copy of a closed checkpointed fixture, driven through the real child/supervisor; no qualifying business PASS is claimed for a read failure",
             "baseline":"baseline.sqlite", "database":"store/case.sqlite", "quick_check":quick_check,
             "reference_checkpoint":"WAL checkpoint TRUNCATE after closing fixture writer, before copying database",
-            "mutation":format!("{:?}",case.mutation), "recovery_page":case.page, "durable_read_budgets":mqttiumd_lab::bench::failure::read_budgets(mqttiumd_lab::store::fixture::plan(&fixture).unwrap().limits), "valid_pages":pages.len(),
+            "mutation":format!("{:?}",case.mutation), "recovery_page":case.page, "durable_read_budgets":mqttiumd_lab::bench::failure::read_budgets(), "valid_pages":pages.len(),
             "expected_code":case.code, "expected_phase":case.phase, "pids":pids, "children_reaped":true, "writer_released":true,
             "stopped":outcome.stopped, "failure_count":outcome.failure_count.to_string(), "failures":outcome.failures,
             "business_verdict":verdict["verdict"], "reception":"PASS"

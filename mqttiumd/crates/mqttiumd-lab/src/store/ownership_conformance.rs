@@ -52,7 +52,7 @@ fn bytes(value: &[u8]) -> SharedBytes {
     SharedBytes::copy_from(value, 32_768).expect("fits")
 }
 
-fn lifecycle(operation: OperationId, action: SessionAction) -> Command {
+pub(super) fn lifecycle(operation: OperationId, action: SessionAction) -> Command {
     Command {
         recipe: FrozenRecipe::freeze(Recipe::SessionLifecycle(SessionLifecycle {
             operation,
@@ -901,7 +901,7 @@ pub fn reconcile_purge_skips_started_and_is_idempotent<S: DurableStore>(
 
 /// A Will publication of `will` to `target` (or nobody), with
 /// `live_retain` as given.
-fn will_to_nobody(
+pub(super) fn will_message(
     epoch: RunEpoch,
     route_revision: Revision,
     sequence: u64,
@@ -1013,19 +1013,19 @@ pub fn retained_will_refused_at_fire<S: DurableStore>(w: &mut World<S>) {
     // bob's retained Will sets the retained value of the topic.
     let bob = pending_retained_will(w, 300, b"bob-c", b"bob", b"r/w");
     let route_revision = w.store.snapshot().expect("snapshot").route_revision;
-    let fired = will_to_nobody(w.epoch, route_revision, 302, bob, b"r/w", Some(0), None);
+    let fired = will_message(w.epoch, route_revision, 302, bob, b"r/w", Some(0), None);
     assert!(w.store.apply(&fired).committed_now());
     let alice = pending_retained_will(w, 303, b"alice-c", b"alice", b"r/w");
     let before = w.store.snapshot().expect("snapshot");
     // Receivers without a mask on a retained Will: refused, nothing changes.
-    let with_target = will_to_nobody(w.epoch, route_revision, 305, alice, b"r/w", None, Some(w.b));
+    let with_target = will_message(w.epoch, route_revision, 305, alice, b"r/w", None, Some(w.b));
     assert!(!w.store.apply(&with_target).committed_now());
     assert_eq!(
         owned_state(&w.store.snapshot().expect("snapshot")),
         owned_state(&before)
     );
     // Refused at fire: consumed, nothing else changes.
-    let refused_fire = will_to_nobody(w.epoch, route_revision, 306, alice, b"r/w", None, None);
+    let refused_fire = will_message(w.epoch, route_revision, 306, alice, b"r/w", None, None);
     let applied = w.store.apply(&refused_fire);
     assert!(applied.committed_now(), "{applied:?}");
     let after = w.store.snapshot().expect("snapshot");
@@ -1068,7 +1068,7 @@ pub fn retained_will_refused_at_fire<S: DurableStore>(w: &mut World<S>) {
             ))
             .committed_now()
     );
-    let masked = will_to_nobody(
+    let masked = will_message(
         w.epoch,
         route_revision,
         309,

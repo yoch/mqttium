@@ -13,7 +13,7 @@ use mqttiumd_contract::ids::{
 use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_contract::scoped_map::{ScopedKey, ScopedMap};
 use mqttiumd_contract::session::{SessionDetachment, SessionExpiry};
-use mqttiumd_store_api::{Decision, Limits, ReadError, RouteTarget, SessionRecord, SessionState};
+use mqttiumd_store_api::{Decision, ReadError, RouteTarget, SessionRecord, SessionState};
 
 use crate::note_end_visited;
 use crate::witness::{self, IdentityBounds};
@@ -61,15 +61,14 @@ impl VRecipe {
 
     pub(crate) fn receipt_bounds(
         &self,
-        limits: &Limits,
         operation: OperationId,
         decision: Decision,
     ) -> Result<Option<IdentityBounds>, ReadError> {
         match self {
             Self::Frozen(frozen) => {
-                witness::receipt_bounds(limits, operation, &frozen.to_canonical_bytes(), decision)
+                witness::receipt_bounds(operation, &frozen.to_canonical_bytes(), decision)
             }
-            Self::Raw(bytes) => witness::receipt_bounds(limits, operation, bytes, decision),
+            Self::Raw(bytes) => witness::receipt_bounds(operation, bytes, decision),
         }
     }
 }

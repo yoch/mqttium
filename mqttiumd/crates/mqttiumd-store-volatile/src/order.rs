@@ -64,6 +64,12 @@ impl NumberSet {
         self.bits == 0 && self.lower.is_empty()
     }
 
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        let lower: u32 = self.lower.values().map(|bits| bits.count_ones()).sum();
+        (self.bits.count_ones() + lower) as usize
+    }
+
     /// The numbers from `first` on, ascending.
     fn from(&self, first: u64) -> impl Iterator<Item = u64> + '_ {
         self.lower

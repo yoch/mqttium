@@ -319,7 +319,7 @@ fn a_value_that_does_not_decode_is_an_error_of_the_snapshot() {
 fn a_sixteen_page_autocheckpoint_reaches_the_main_database_while_the_writer_lives() {
     let path = fresh_path();
     let limits = Limits {
-        payload_bytes: mqttiumd_contract::capacity::PayloadBytes::new(1 << 20),
+        stored_bytes: 4 << 20,
         max_payload_bytes: 1 << 20,
         ..fixture_limits()
     };

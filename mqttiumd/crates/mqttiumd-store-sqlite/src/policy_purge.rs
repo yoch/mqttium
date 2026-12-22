@@ -109,7 +109,7 @@ pub(super) fn purge(
                 continue;
             }
             let client = reader::borrow_blob(row, 5, MAX_CLIENT_ID_BYTES)?;
-            let topic = reader::borrow_blob(row, 6, meta.limits.max_topic_bytes)?;
+            let topic = reader::borrow_blob(row, 6, STORED_TOPIC_BYTES)?;
             if policy.can_read(owner.as_deref(), client, topic) {
                 continue;
             }
@@ -163,12 +163,9 @@ pub(super) fn purge(
 
 /// One grouped read: per target, its durable QoS 1/2 obligations and the
 /// payload bytes they hold. A stored session has at most one entry.
-pub(super) fn queued_counts(conn: &Connection, meta: &Meta) -> Result<Vec<QueuedCount>, Fault> {
-    let sessions = meta.limits.max_sessions;
-    let deliveries = InventoryRows::admitted_by(meta.limits).obligations;
+pub(super) fn queued_counts(conn: &Connection) -> Result<Vec<QueuedCount>, Fault> {
+    let deliveries = InventoryRows::FORMAT.obligations;
     let mut out = Vec::new();
-    out.try_reserve_exact(sessions.min(4_096))
-        .map_err(|_| ReadError::AllocationFailed)?;
     // The payload length is an 8-byte big-endian BLOB, which SQL cannot
     // sum: one scan ordered by target (index `obligations_by_target`) is
     // grouped here instead.
@@ -198,9 +195,8 @@ pub(super) fn queued_counts(conn: &Connection, meta: &Meta) -> Result<Vec<Queued
                 *payload_bytes = payload_bytes.checked_add(length).ok_or(Corrupt)?;
             }
             _ => {
-                if out.len() >= sessions {
-                    return Err(ReadError::LimitExceeded.into());
-                }
+                out.try_reserve(1)
+                    .map_err(|_| ReadError::AllocationFailed)?;
                 out.push(QueuedCount {
                     target,
                     messages: 1,
