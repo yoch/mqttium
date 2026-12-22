@@ -4,8 +4,10 @@
 //! close that a waiting open of its session depends on taking the open's
 //! stamp, operations parked out of the classes while their session has a
 //! blocking close and promoted when the count of blocking closes reaches
-//! zero on any departure, connection identity, and a room of a few
-//! operations instead of a yes or no.
+//! zero on any departure, connection identity, a room of a few
+//! operations instead of a yes or no, and the receipts free for an open: an
+//! open that finds none waits, and the operations that do not open, which
+//! have receipts of their own behind them, go on.
 //!
 //! Every state reachable from the empty one within the depth is explored
 //! breadth first; the cycle search then looks for a reachable cycle, every
@@ -21,6 +23,9 @@ const LIMITS: Limits = Limits {
     places: 3,
     open_reserve: 1,
 };
+
+/// The most receipts free for an open.
+const RECEIPTS: u8 = 3;
 
 /// The rules of parking under exploration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,6 +118,8 @@ struct D {
     route: bool,
     retry: bool,
     room: u8,
+    /// Receipts free for an open; every live operation holds one.
+    receipts: u8,
     turn: Turn,
     /// The next set formed is executed up to this many members less one.
     cut: u8,
@@ -136,6 +143,8 @@ enum Ev {
     Route,
     Retry,
     Room,
+    /// Receipts taken or given back by operations of another kind.
+    Receipts,
 }
 
 #[derive(Clone, Copy)]
@@ -163,6 +172,7 @@ impl D {
             route: false,
             retry: false,
             room: 3,
+            receipts: RECEIPTS,
             turn: Turn::default(),
             cut: 0,
             hit: false,
@@ -269,7 +279,7 @@ impl std::fmt::Display for D {
         };
         write!(
             f,
-            "closes=[{}] opens=[{}] unsettled=[{}] bg=[{}] parked=[{}] live=[{}] route={} retry={} room={} bg_next={} cohort_bg={}",
+            "closes=[{}] opens=[{}] unsettled=[{}] bg=[{}] parked=[{}] live=[{}] route={} retry={} room={} receipts={} bg_next={} cohort_bg={}",
             ops(&self.closes),
             ops(&self.opens),
             ops(&self.unsettled),
@@ -279,6 +289,7 @@ impl std::fmt::Display for D {
             self.route,
             self.retry,
             self.room,
+            self.receipts,
             self.turn.bg_next,
             self.turn.cohort_bg
         )
@@ -287,10 +298,17 @@ impl std::fmt::Display for D {
 
 // ---- The oracle.
 
+/// An open that finds no receipt: the owner refuses it, and what lets it
+/// go is a receipt, not an operation admitted or answered before it.
+fn lacks_receipt(d: &D, op: &Op) -> bool {
+    op.opens() && d.receipts == 0
+}
+
 /// `Owner::lifecycle_admits` (no fenced end in this model) with the
-/// persistence room, `taken` operations already stepped in this set.
+/// persistence room, `taken` operations already stepped in this set, and
+/// the receipts of an open.
 fn owner_admits(d: &D, op: &Op, taken: usize) -> bool {
-    if usize::from(d.room) <= taken {
+    if usize::from(d.room) <= taken || lacks_receipt(d, op) {
         return false;
     }
     let e = op.entry();
@@ -338,7 +356,7 @@ fn predecessor(d: &D, op: &Op) -> bool {
 }
 
 fn eligible(d: &D, op: &Op) -> bool {
-    !predecessor(d, op) && !d.live.iter().any(|f| f.shares(op))
+    !predecessor(d, op) && !d.live.iter().any(|f| f.shares(op)) && !lacks_receipt(d, op)
 }
 
 fn needs_empty(d: &D, op: &Op) -> bool {
@@ -562,6 +580,7 @@ fn admit(d: &mut D, op: &Op) -> Result<(), Violation> {
         watched: false,
         ..*op
     });
+    d.receipts = d.receipts.saturating_sub(1);
     if was_empty {
         d.turn = d.turn.on_first(class);
     }
@@ -697,7 +716,7 @@ fn events(d: &D, clients: u8) -> Vec<Ev> {
             v.push(Ev::Refuse(k));
         }
     }
-    v.extend([Ev::Route, Ev::Retry, Ev::Room]);
+    v.extend([Ev::Route, Ev::Retry, Ev::Room, Ev::Receipts]);
     v
 }
 
@@ -752,6 +771,7 @@ fn apply(mut d: D, ev: Ev, rules: Rules) -> D {
             for k in (0..d.live.len()).rev() {
                 if mask & (1 << k) != 0 {
                     let f = d.live.remove(k);
+                    d.receipts = (d.receipts + 1).min(RECEIPTS);
                     if f.kind == K::Close {
                         d.promote(f.session());
                     }
@@ -765,6 +785,7 @@ fn apply(mut d: D, ev: Ev, rules: Rules) -> D {
         Ev::Route => d.route = !d.route,
         Ev::Retry => d.retry = !d.retry,
         Ev::Room => d.room = (d.room + 1) % 4,
+        Ev::Receipts => d.receipts = (d.receipts + 1) % (RECEIPTS + 1),
     }
     d
 }
@@ -1159,8 +1180,8 @@ fn run(rules: Rules, clients: u8, depth: usize, cycles: bool) -> (Option<String>
     (found, cycle)
 }
 
-/// The set-forming rules with unsettled closes, re-keying, parking, connections and a room
-/// of 0 to 3: every sequence from the empty state up to the depth, and the
+/// The set-forming rules with unsettled closes, re-keying, parking, connections, a room
+/// of 0 to 3 and 0 to 3 receipts free for an open: every sequence from the empty state up to the depth, and the
 /// cycle search over what it reaches.
 #[test]
 fn the_set_forming_function_with_closes_parking_and_room() {

@@ -215,6 +215,98 @@ fn room_below_the_set_size_admits_what_fits() {
     });
 }
 
+/// The receipts in use reach what the owner keeps from session opens
+/// (`RECEIPT_DATA_WINDOW`), by QoS 1 publications whose collection the test
+/// holds back: ends still find a receipt, opens find none. Two connections:
+/// one to end, and the publisher.
+fn no_receipt_for_an_open(
+    runtime: &mut Runtime<'_>,
+) -> (ConnectionGeneration, TcpStream, TcpStream) {
+    let used = |r: &Runtime<'_>| r.owner.receipt_status().expect("receipts are kept").1;
+    // Receipts are kept from the store's first operation or not at all.
+    runtime.queue(Input::MaintainReceipts).unwrap();
+    until(runtime, |r| r.owner.collection_ready());
+    runtime.hold_receipts_collected = true;
+    let (leaving, left) = connected(runtime, b"leaving");
+    let (publisher, client) = connected(runtime, b"receipts");
+    let deadline = Instant::now() + PATIENCE;
+    let mut id = 0;
+    while used(runtime) < mqttiumd_contract::receipts::RECEIPT_DATA_WINDOW {
+        let before = used(runtime);
+        id += 1;
+        runtime.packet(publisher, 0x32, publish_body(id)).unwrap();
+        while used(runtime) == before {
+            assert!(
+                Instant::now() < deadline,
+                "publication {id} took no receipt"
+            );
+            pump(runtime);
+        }
+    }
+    until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
+    (leaving, left, client)
+}
+
+/// Property: the choice never offers the owner an open that it will refuse
+/// for want of a receipt. Twelve CONNECTs while the publications hold every
+/// receipt an open may take: none is tried, an end goes past them, and once
+/// the receipts come back no more sets are admitted than there are
+/// operations, each of which was therefore tried once.
+#[test]
+fn opens_wait_for_a_receipt_without_being_tried_while_an_end_goes() {
+    let mode = crate::writer::StorageMode::Volatile {
+        snapshot_interval: None,
+    };
+    super::settled_wait::with_settling_store(Limits::BOUNDED, mode, |runtime, _| {
+        let (leaving, _left, _publisher) = no_receipt_for_an_open(runtime);
+        runtime.lifecycle_plans.clear();
+        let mut clients: Vec<TcpStream> = (0..12)
+            .map(|n| {
+                let (generation, client) = peer(runtime);
+                runtime
+                    .connect(generation, quiet_connect(format!("wave-{n}").as_bytes()))
+                    .unwrap();
+                client
+            })
+            .collect();
+        for _ in 0..20 {
+            pump(runtime);
+        }
+        assert_eq!(runtime.session_requests.len(), 12, "every open waits");
+        let sessions = runtime.owner.session_status().bindings;
+        runtime.close(leaving, "test_lost").unwrap();
+        until(runtime, |r| {
+            r.owner.session_status().bindings == sessions - 1 && r.lifecycle_inflight.is_empty()
+        });
+        assert_eq!(runtime.session_requests.len(), 12, "every open still waits");
+        let opened = |plans: &[lifecycle_queue::waiting::Decision]| {
+            plans
+                .iter()
+                .filter_map(|decision| match decision {
+                    lifecycle_queue::waiting::Decision::Admit(members) => Some(members),
+                    _ => None,
+                })
+                .flatten()
+                .filter(|place| matches!(place, lifecycle_queue::waiting::Place::Open(_)))
+                .count()
+        };
+        assert_eq!(opened(&runtime.lifecycle_plans), 0, "an open was tried");
+        runtime.hold_receipts_collected = false;
+        for held in std::mem::take(&mut runtime.held_results) {
+            runtime.queue(held).unwrap();
+        }
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(
+            opened(&runtime.lifecycle_plans),
+            12,
+            "an open was tried more than once"
+        );
+        for client in &mut clients {
+            assert_eq!(read_frame(client).0, 0x20, "CONNACK");
+        }
+    });
+}
+
 /// Property: an ordinary PUBLISH with nothing waiting in the lifecycle
 /// queue and nothing live gains no work of it: no plan, no signature, no
 /// walk, and no call into the queue's work (a member taken or applied, a
