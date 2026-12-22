@@ -121,13 +121,13 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L17-CLAIMS",
-        "note": "Re-read at the stated commit: the only change to the witness since the previous reading is a field initialiser of the shared test helper's draft (queue_planned), with no effect on what the helper plans or applies."
+        "note": "Re-read at the stated commit: the witness is unchanged; the owner configurations of its file name one more bound, the deliveries."
       },
       "excludes": "Excludes treating a QoS 2 PUBLISH that reuses an identifier after a negative PUBREC as a duplicate of the refused exchange, with either value of DUP.",
       "reviewed": {
-        "by": "independent review, L17-CLAIMS",
-        "at": "ddddfae4",
-        "witness": "f371ac0f413aa5c664211ce6c81ebd543f749eb808714c6988ff70de953cbe46",
+        "by": "independent review, assembled repairs",
+        "at": "325eb4322",
+        "witness": "71700513a80b09030b18b72772c994c2c69c9a137faa7bda59a630551c09c77c",
         "mutant": "295cca0066465c2c645662b337695e2e15dceb935d0a69398fc5b266cc3850c6"
       }
     },
@@ -619,10 +619,10 @@
         "source": "audit:L15-CLAIMS"
       },
       "reviewed": {
-        "by": "mqttium-reviewer (Codex)",
-        "at": "c0cc5918",
+        "by": "independent review, assembled repairs",
+        "at": "325eb4322",
         "witness": "4989f31f3dd77ef25e88c3ce11399f01987bdc0970c74722dd022527ff0a033e",
-        "mutant": "c8b47d390f7f54d8c4cb18defa111e1422e31da1f9521ca59caa2f0036a0def0"
+        "mutant": "4ecd4b4ffc25ce6ea1ca3ff90349235e44888d60f8c5824bfbb37459e2db8d07"
       },
       "excludes": "Excludes delivering or retaining queued work for either old/ or old/a after removal of old/+, while the surviving subscription still delivers before and after resume."
     },
@@ -759,10 +759,10 @@
         "source": "audit:L15-CLAIMS"
       },
       "reviewed": {
-        "by": "mqttium-reviewer (Codex)",
-        "at": "c0cc5918",
+        "by": "independent review, assembled repairs",
+        "at": "325eb4322",
         "witness": "cdd3985291e86446a65e82fe1dfb3449540e3433a1c808ae6d19b7967723c181",
-        "mutant": "01af9186904a9d130c8c91d7c186f3013813a3e141d4e2545992e7026d2fa8dd"
+        "mutant": "9421972ebfabdb62b322a1192fac3a306d5b3d76fb4d2eb1a449f4985472f7d0"
       },
       "excludes": "Excludes delivering or retaining queued work for either of two new publications matching the removed filter, including old/ with its empty final topic level."
     },
@@ -1746,12 +1746,12 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L17-CLAIMS",
-        "note": "The MUST of MQTT-3.1.3-8 has no exception for a loaded server. The guard holds the address's checks unqueueable before and after the judged CONNECT; a broker that queues the check first answers 3 while they cannot be queued, and if its check were queued it could answer 2 only after that check ran, by which time the address's pending checks have fallen below their bound and the guard after fails: no schedule lets such a broker pass. The failing-credentials claim passes under this mutant and fails under its own: the two mutants are distinct."
+        "note": "The MUST of MQTT-3.1.3-8 has no exception for a loaded server. The guard fills both bounds of the address, the checks under way and the CONNECTs that wait for one, before and after the judged CONNECT. A broker that queues the check first answers 3 while neither has room; if its check found room it could answer 2 only after that check ran, which frees a place, and the guard after, no longer answered busy, fails: no order of the turns lets such a broker pass. The failing-credentials claim passes under this mutant and fails under its own: the two mutants are distinct."
       },
       "reviewed": {
-        "by": "independent review, L17-CLAIMS",
-        "at": "df30315f",
-        "witness": "f3da26a95da71e060379ca91fa1a26b22be07d261348f5d9a11ff978f6f7549b",
+        "by": "independent review, assembled repairs",
+        "at": "325eb4322",
+        "witness": "9d9b4dfa6cd93325d633ea662fcbfb0a581d44076b44449d75d01a72a14c2b1c",
         "mutant": "e5dd0e17683088b612cad891c33360f95a0ca3406f21c732c6a00c415af6086c"
       }
     },
@@ -5864,9 +5864,9 @@
       },
       "excludes": "Excludes sending PUBACK before the held QoS 1 admission commits or failing to return an accepting PUBACK with the original identifier after the committed store result is released.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "f220b164fe94cd8b94b9110f6412fbbbc44897102b161b58cd6cc593f219c631",
+        "by": "independent review, assembled repairs",
+        "at": "325eb4322",
+        "witness": "05cfb8bddf7a27f8ce6211adf845359f874bbe9369de2390b65b622d7170fdad",
         "mutant": "1f9f8b472503f455b5bc0fec7afc9839520a53ca70de2bc7504d49854574a3c2"
       }
     },
@@ -5895,9 +5895,9 @@
       },
       "excludes": "Excludes sending PUBREC before the held QoS 2 admission commits or failing to return a successful PUBREC with the original identifier after the committed store result is released.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "9fc66a3b15db3d22fb3b01c7c833b888297f5c99dbcfe9d2c998020c3cd9f56b",
+        "by": "independent review, assembled repairs",
+        "at": "325eb4322",
+        "witness": "eb4aafc260f5701a3900e1e3250a8201420a898b95eb8296daaaa3b481f37b30",
         "mutant": "0817830efd90eaeec671bfc73fea088864cf22be032293dcba4a24933df28661"
       }
     },
@@ -6010,9 +6010,9 @@
       },
       "excludes": "Excludes premature PUBREC, missing same-identifier PUBREC or duplicate onward delivery on a repeated PUBLISH before PUBREL, wrong PUBCOMP, and suppressing the new payload when the completed identifier is reused.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "b0d82aa62c1c541445c0307ef9ef882cf4fd5104f63a45b65fe6aaaa76c69865",
+        "by": "independent review, assembled repairs",
+        "at": "325eb4322",
+        "witness": "190c9e7e9384e16160f24287fb66d7621d49defc5d18bf3c969e98088e8c3b49",
         "mutant": "ac901e9dfdebfc9792f7a86b68514bddf49f68042a955af6f87748fbbb0800fc"
       }
     },
@@ -8253,10 +8253,10 @@
       },
       "excludes": "Excludes delivering through the old QoS 1 subscription instead of, or alongside, its identical-filter QoS 0 replacement.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
+        "by": "independent review, assembled repairs",
+        "at": "325eb4322",
         "witness": "d5614f09364fb813235561ab58fc68d3cb0923d40279d98bff12eaf5e58e0566",
-        "mutant": "4e427c19ee202182e14eb29fd269005dfce42e8d2d2670d6ed3a101ef219f39a"
+        "mutant": "2a4c326eb700d3035c827a7c59ab3aae1191f7b4edbf329fd81b9c5183bd74f2"
       }
     },
     {
@@ -8368,9 +8368,9 @@
       },
       "excludes": "Excludes PUBACK before the held ownership commit and excludes dropping the new publication or failing to acknowledge its reused identifier with either DUP setting.",
       "reviewed": {
-        "by": "independent review, wave6",
-        "at": "69af8828",
-        "witness": "d5d24797a12bb8d287c3e855f099c2c92459072f43f104c0a137b905bb5b587e",
+        "by": "independent review, assembled repairs",
+        "at": "325eb4322",
+        "witness": "f2890ecdc49d8048a9ba6b78c1d18686b1941d5ef8dc17c55b14d3fda7da50c7",
         "mutant": "99a2e07bb59f28803b1c05033dcf632379af6a3f6cb052ad33408f39cb356dbb"
       }
     },
