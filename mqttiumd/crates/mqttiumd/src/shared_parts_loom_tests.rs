@@ -3,8 +3,9 @@
 //! (`log/handover.rs`), which starts the thread that reads the state and the
 //! one that frees it. In every interleaving the reader finds what the parts
 //! held when they were shared, whether an image was made before it or not,
-//! the store finds its own changes, and the writer never frees the state: at
-//! most the part it has just copied, if the view was let go during the copy.
+//! the store finds its own changes, and the writer, whose image is installed,
+//! does not free the state: at most the part it has just copied, if the view
+//! was let go during the copy.
 //!
 //! Both files are compiled here from their source, with Loom's `Arc`,
 //! channel and threads: their crates take no dependency on Loom. Bounds: two
