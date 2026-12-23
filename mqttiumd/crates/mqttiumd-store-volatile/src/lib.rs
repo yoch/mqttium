@@ -11,6 +11,7 @@
 
 pub mod log;
 mod order;
+mod ordered;
 mod policy_purge;
 mod read;
 #[cfg(test)]
@@ -62,10 +63,10 @@ use mqttiumd_store_api::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, Durability, DurableState,
     DurableStore, ExpiredDelivery, Held, InboundRecord, InventoryRows, Limits, MAX_CLIENT_ID_BYTES,
     MESSAGE_EXPIRY_SWEEP_DELIVERIES, MESSAGE_EXPIRY_SWEEP_PUBLICATIONS, MessageExpirySweep,
-    ObligationPhase, ObligationRecord, OpenReceipts, OutboundRecord, ReadBudget, ReadError,
-    RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved, RetainedRecord, RouteTarget,
-    RunLimits, SessionClockAnchor, SessionClockReading, SessionState, Settled, UnknownCause,
-    WillPage, WorkPage, exceeds, message_bytes, publication_bytes, will_content,
+    ObligationPhase, ObligationRecord, OpenReceipts, OutboundRecord, PublicationRecord, ReadBudget,
+    ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved, RetainedRecord,
+    RouteTarget, RunLimits, SessionClockAnchor, SessionClockReading, SessionState, Settled,
+    UnknownCause, WillPage, WorkPage, exceeds, message_bytes, publication_bytes, will_content,
 };
 
 pub use log::{LOG_MAX_GROUP, LogStore};
@@ -73,6 +74,7 @@ pub use mqttiumd_store_sqlite::{GroupRefused, MAX_GROUP, OpenError, StoragePolic
 pub use snapshot::VolatileHandle;
 
 use order::{NumberSet, PublicationOrder};
+use ordered::OrderedMap;
 use tables::{OriginOpTable, RouteTargets, SessionObligations, SessionTable, VRecipe, VSession};
 use wills::Wills;
 use witness::{CachedBounds, IdentityBounds, OriginWitness};
@@ -94,6 +96,20 @@ impl VPublication {
     #[inline]
     pub(crate) fn expiry(&self) -> Option<MessageExpiry> {
         self.expiry.as_deref().copied()
+    }
+
+    pub(crate) fn record(&self) -> PublicationRecord {
+        PublicationRecord {
+            expiry: self.expiry(),
+            properties: self.properties.clone(),
+            retained_version: self.retained_version,
+            operation: self.operation,
+            source: self.source,
+            topic: self.topic.as_slice().to_vec(),
+            qos: self.qos,
+            retain: self.retain,
+            payload: self.payload,
+        }
     }
 
     /// What it holds beside its payload (`publication_bytes`).
@@ -369,17 +385,17 @@ pub struct VolatileStore {
     pub(crate) session_clock: Option<SessionClockAnchor>,
     pub(crate) route_revision: Revision,
     pub(crate) sessions: SessionTable,
-    pub(crate) routes: BTreeMap<Vec<u8>, RouteTargets>,
+    pub(crate) routes: OrderedMap<Vec<u8>, RouteTargets>,
     pub(crate) operations: OriginOpTable<VOperation>,
-    pub(crate) fences: BTreeSet<OperationId>,
+    pub(crate) fences: OrderedMap<OperationId, ()>,
     pub(crate) receipt_frontiers: BTreeMap<ReceiptOrigin, ReceiptClosure>,
     pub(crate) hot_frontier: Option<(ReceiptOrigin, ReceiptClosure)>,
-    pub(crate) retained: BTreeMap<Vec<u8>, RetainedRecord>,
+    pub(crate) retained: OrderedMap<Vec<u8>, RetainedRecord>,
     pub(crate) wills: Wills,
     pub(crate) publications: ScopedSharedMap<PublicationId, VPublication>,
     pub(crate) payloads: ScopedSharedMap<PayloadId, VPayload>,
     pub(crate) obligations: ScopedSharedMap<DeliveryId, ObligationRecord>,
-    pub(crate) inbound: BTreeMap<(SessionId, InboundPacketId), InboundRecord>,
+    pub(crate) inbound: OrderedMap<(SessionId, InboundPacketId), InboundRecord>,
     pub(crate) outbound: ScopedSharedMap<DeliveryId, OutboundRecord>,
     /// Live one-to-one QoS 1 inline claims, by publication (`InlineLive`).
     pub(crate) inline_live: ScopedSharedMap<PublicationId, InlineLive>,
@@ -797,17 +813,17 @@ impl VolatileStore {
             session_clock: None,
             route_revision: Revision::new(0),
             sessions: SessionTable::new(limits.max_sessions),
-            routes: BTreeMap::new(),
+            routes: OrderedMap::default(),
             operations: OriginOpTable::new(),
-            fences: BTreeSet::new(),
+            fences: OrderedMap::default(),
             receipt_frontiers: BTreeMap::new(),
             hot_frontier: None,
-            retained: BTreeMap::new(),
+            retained: OrderedMap::default(),
             wills: Wills::default(),
             publications: ScopedSharedMap::new(),
             payloads: ScopedSharedMap::new(),
             obligations: ScopedSharedMap::new(),
-            inbound: BTreeMap::new(),
+            inbound: OrderedMap::default(),
             outbound: ScopedSharedMap::new(),
             inline_live: ScopedSharedMap::new(),
             active_sessions: 0,
@@ -1108,15 +1124,15 @@ impl VolatileStore {
                 .map(|(topic, targets)| (topic, targets.into_iter().collect()))
                 .collect(),
             operations,
-            fences: state.fences,
+            fences: state.fences.into_iter().map(|id| (id, ())).collect(),
             receipt_frontiers: state.receipt_frontiers,
             hot_frontier,
-            retained: state.retained,
+            retained: state.retained.into_iter().collect(),
             wills: Wills::new(state.wills),
             publications,
             payloads,
             obligations,
-            inbound: state.inbound,
+            inbound: state.inbound.into_iter().collect(),
             outbound,
             inline_live: ScopedSharedMap::new(),
             active_sessions,
@@ -1270,7 +1286,7 @@ impl VolatileStore {
         if let Some(record) = self.operations.get(&operation) {
             return Established::Outcome(Settled::from(record.decision));
         }
-        if !self.fences.is_empty() && self.fences.contains(&operation) {
+        if !self.fences.is_empty() && self.fences.contains_key(&operation) {
             return Established::Outcome(Settled::Rejected(RejectReason::Fenced));
         }
         match self.ledger.phase_of(operation.epoch()) {
@@ -1684,11 +1700,11 @@ impl VolatileStore {
             .map_err(|_| AdminRefused::Exhausted)?;
         let marker_keys: Vec<_> = self
             .inbound
-            .range(
-                (session, InboundPacketId::new(1).unwrap())
-                    ..=(session, InboundPacketId::new(u16::MAX).unwrap()),
+            .between(
+                (session, InboundPacketId::new(1).unwrap()),
+                (session, InboundPacketId::new(u16::MAX).unwrap()),
             )
-            .map(|(k, _)| *k)
+            .map(|(key, _)| key)
             .collect();
         let delivery_keys: Vec<_> = self
             .obligations_by_target
@@ -1722,7 +1738,8 @@ impl VolatileStore {
         // The holders each publication loses: exchanges and deliveries.
         let mut left: BTreeMap<PublicationId, (u32, usize)> = BTreeMap::new();
         for key in &marker_keys {
-            left.entry(self.inbound[key].publication).or_default().0 += 1;
+            let marker = self.inbound.get(key).ok_or(broken)?;
+            left.entry(marker.publication).or_default().0 += 1;
         }
         for &delivery in &delivery_keys {
             if !self.obligations.contains_key(&delivery) {
@@ -2426,7 +2443,7 @@ impl VolatileStore {
             if let Some(granted) = *granted
                 && (options.retain_handling() == 0 || (options.retain_handling() == 1 && !existed))
             {
-                for (rtopic, value) in &self.retained {
+                for (rtopic, value) in self.retained.iter() {
                     if mqttiumd_contract::topic::matches(topic.as_slice(), rtopic)
                         && !(options.no_local() && value.producer_client_id.as_slice() == client)
                         && serves(subscriber, rtopic, value)
@@ -2712,7 +2729,9 @@ impl VolatileStore {
                 self.leave_route(topic, session);
             }
             if let Some(target) = held {
-                self.routes.entry(topic.to_vec()).or_default().set(target);
+                self.routes
+                    .get_or_insert_default(topic.to_vec())
+                    .set(target);
                 self.routes_by_session
                     .entry(session)
                     .or_default()
@@ -3610,7 +3629,7 @@ impl VolatileStore {
             PayloadSeq::new(0),
         );
         if self.operations.contains_key(&id(0))
-            || self.fences.contains(&id(0))
+            || self.fences.contains_key(&id(0))
             || self.publications.contains_key(&zero_pub)
             || self.inline_live.contains_key(&zero_pub)
             // An inline row's payload is strictly fresh, never sequence 0.
@@ -3704,7 +3723,7 @@ impl VolatileStore {
             }
             return settled(Settled::from(record.decision));
         }
-        if !self.fences.is_empty() && self.fences.contains(&operation) {
+        if !self.fences.is_empty() && self.fences.contains_key(&operation) {
             return settled(Settled::Rejected(RejectReason::Fenced));
         }
         let phase = match self.ledger.phase_of(operation.epoch()) {
@@ -4161,7 +4180,7 @@ impl DurableStore for VolatileStore {
                     OperationSeq::new(seq),
                 );
                 let record = self.operations.get(&operation);
-                let fence = !self.fences.is_empty() && self.fences.contains(&operation);
+                let fence = !self.fences.is_empty() && self.fences.contains_key(&operation);
                 if record.is_some() && fence {
                     return Err(ReadError::InvalidData);
                 }
@@ -4221,9 +4240,9 @@ impl DurableStore for VolatileStore {
         if !self.fences.is_empty() {
             keys.extend(
                 self.fences
-                    .range(first..=last)
+                    .between(first, last)
                     .take(ceiling)
-                    .map(|id| (*id, true)),
+                    .map(|(id, ())| (id, true)),
             );
             keys.sort_unstable();
             if keys.windows(2).any(|pair| pair[0].0 == pair[1].0) {
@@ -4324,9 +4343,9 @@ impl DurableStore for VolatileStore {
         );
         keys.extend(
             self.fences
-                .range(start..=end)
+                .between(start, end)
                 .take(ceiling)
-                .map(|id| (*id, true)),
+                .map(|(id, ())| (id, true)),
         );
         keys.sort_unstable();
         if keys.windows(2).any(|pair| pair[0].0 == pair[1].0) {
@@ -4520,7 +4539,7 @@ impl DurableStore for VolatileStore {
                     return settled(StoreOutcome::PendingOrUnknown);
                 };
                 self.accounts = next_accounts;
-                self.fences.insert(operation);
+                self.fences.insert(operation, ());
                 self.revision = next_rev;
                 Resolved {
                     outcome: StoreOutcome::RejectedCertain(RejectReason::Fenced),
@@ -4605,8 +4624,7 @@ impl DurableStore for VolatileStore {
                     .next_revision()
                     .map_err(|_| AdminRefused::WriteFailed)?;
                 self.routes
-                    .entry(topic.clone())
-                    .or_default()
+                    .get_or_insert_default(topic.clone())
                     .push(RouteTarget {
                         session,
                         qos,
@@ -4642,8 +4660,8 @@ impl DurableStore for VolatileStore {
                 };
                 let op_keys = self.operations.keys();
                 let mut freed = 0u64;
-                for operation in op_keys.iter().copied().chain(self.fences.iter().copied()) {
-                    if retired(&operation) {
+                for operation in op_keys.iter().chain(self.fences.keys()) {
+                    if retired(operation) {
                         freed = freed.checked_add(1).ok_or(AdminRefused::Exhausted)?;
                     }
                 }
@@ -4662,7 +4680,10 @@ impl DurableStore for VolatileStore {
                         self.remove_operation(&op);
                     }
                 }
-                self.fences.retain(|op| !retired(op));
+                let fences = self.fences.keys().filter(|op| retired(op)).copied();
+                for op in fences.collect::<Vec<_>>() {
+                    self.fences.remove(&op);
+                }
                 if self
                     .hot_witness
                     .as_ref()

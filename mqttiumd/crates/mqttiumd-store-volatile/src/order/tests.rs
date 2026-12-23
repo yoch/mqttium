@@ -382,10 +382,11 @@ impl Run {
 /// The order is that of the tables: every publication that has a row or a
 /// live delivery, every live delivery.
 fn check_order(store: &VolatileStore) {
-    let deliveries: BTreeSet<_> = store.obligations.keys().collect();
+    let deliveries: BTreeSet<_> = store.obligations.iter().map(|(id, _)| id).collect();
     let publications: BTreeSet<_> = store
         .publications
-        .keys()
+        .iter()
+        .map(|(id, _)| id)
         .chain(deliveries.iter().map(|delivery| delivery.publication))
         .collect();
     assert!(store.publication_order.from(None).eq(publications));
@@ -408,7 +409,8 @@ fn purge_by_definition(
 ) -> (Vec<DeliveryId>, Option<DeliveryId>) {
     let mut keys: Vec<_> = store
         .obligations
-        .keys()
+        .iter()
+        .map(|(id, _)| id)
         .filter(|delivery| after.is_none_or(|after| *delivery > after))
         .collect();
     keys.sort_unstable();
@@ -481,7 +483,8 @@ fn sweep_by_definition(
 ) -> (Vec<DeliveryId>, u32, u32, Option<PublicationId>) {
     let mut ids: Vec<_> = store
         .publications
-        .keys()
+        .iter()
+        .map(|(id, _)| id)
         .filter(|id| after.is_none_or(|after| *id > after))
         .collect();
     ids.sort_unstable();
@@ -506,9 +509,15 @@ fn sweep_by_definition(
                     .iter()
                     .filter(|(delivery, claim)| delivery.publication == id && !claim.started)
                     .count() as u32;
-                removed.extend(store.obligations.keys().filter(|delivery| {
-                    delivery.publication == id && !store.outbound.contains_key(delivery)
-                }));
+                removed.extend(
+                    store
+                        .obligations
+                        .iter()
+                        .map(|(id, _)| id)
+                        .filter(|delivery| {
+                            delivery.publication == id && !store.outbound.contains_key(delivery)
+                        }),
+                );
             }
             _ => (),
         }

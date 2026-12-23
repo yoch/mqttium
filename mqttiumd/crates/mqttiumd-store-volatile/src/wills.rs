@@ -6,9 +6,11 @@ use std::ops::Bound;
 use mqttiumd_contract::ids::OperationId;
 use mqttiumd_contract::will::{WillIntent, WillState};
 
+use crate::ordered::OrderedMap;
+
 #[derive(Debug, Default)]
 pub(crate) struct Wills {
-    rows: BTreeMap<OperationId, WillIntent>,
+    rows: OrderedMap<OperationId, WillIntent>,
     /// The Wills of each client that has one.
     by_client: BTreeMap<Vec<u8>, usize>,
     /// Those to publish: to read them does not walk those of the clients
@@ -19,10 +21,10 @@ pub(crate) struct Wills {
 impl Wills {
     pub(crate) fn new(rows: BTreeMap<OperationId, WillIntent>) -> Self {
         let mut wills = Self::default();
-        for (id, intent) in &rows {
-            wills.note(*id, intent);
+        for (id, intent) in rows {
+            wills.note(id, &intent);
+            wills.rows.insert(id, intent);
         }
-        wills.rows = rows;
         wills
     }
 
@@ -38,7 +40,7 @@ impl Wills {
         self.rows.len()
     }
 
-    pub(crate) fn rows(&self) -> &BTreeMap<OperationId, WillIntent> {
+    pub(crate) fn rows(&self) -> &OrderedMap<OperationId, WillIntent> {
         &self.rows
     }
 
@@ -76,9 +78,9 @@ impl Wills {
 
     /// No client is connected any more.
     pub(crate) fn set_all_pending(&mut self) {
-        for (id, intent) in &mut self.rows {
-            intent.state = WillState::Pending;
-            self.pending.insert(*id);
+        let armed = self.rows.keys().filter(|id| !self.pending.contains(id));
+        for id in armed.copied().collect::<Vec<_>>() {
+            self.set_pending(id);
         }
     }
 
@@ -98,10 +100,10 @@ impl Wills {
 
 #[cfg(test)]
 mod tests {
-    use mqttiumd_contract::command::Qos;
     use mqttiumd_contract::ids::{
         LogicalOwnerId, OperationSeq, RunEpoch, SessionId, StoreIncarnation,
     };
+    use mqttiumd_contract::packet::Qos;
     use mqttiumd_contract::packet::SharedBytes;
     use mqttiumd_contract::will::WillSpec;
 
@@ -157,7 +159,7 @@ mod tests {
                     assert_eq!(wills.remove(id), None);
                     wills.set_pending(id);
                 }
-                25 => wills = Wills::new(wills.rows().clone()),
+                25 => wills = Wills::new(wills.rows().to_btree()),
                 _ => {}
             }
             assert_eq!(wills.len(), wills.rows().len());

@@ -21,9 +21,8 @@ use mqttiumd_contract::will::{
 use mqttiumd_store_api::{
     Decision, DurableState, InboundRecord, InventoryRows, MAX_CLIENT_ID_BYTES,
     MESSAGE_EXPIRY_SWEEP_DELIVERIES, ObligationPhase, ObligationRecord, OperationRecord,
-    PayloadRecord, PublicationRecord, ReadBudget, ReadError, RecoveryCursor, RecoveryPage,
-    RecoveryRefused, RouteTarget, STORED_PAYLOAD_BYTES, STORED_TOPIC_BYTES, SessionState, WillPage,
-    WorkPage,
+    PayloadRecord, ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused,
+    RouteTarget, STORED_PAYLOAD_BYTES, STORED_TOPIC_BYTES, SessionState, WillPage, WorkPage,
 };
 
 use crate::VolatileStore;
@@ -136,7 +135,7 @@ pub(crate) fn validate_wills(store: &VolatileStore) -> Result<(), ReadError> {
     if store.wills.len() > MAX_WILL_INTENTS {
         return Err(ReadError::LimitExceeded);
     }
-    for (id, intent) in store.wills.rows() {
+    for (id, intent) in store.wills.rows().iter() {
         if intent.client_id.len() > mqttiumd_contract::session::MAX_SESSION_CLIENT_BYTES
             || intent.spec.topic.len() > MAX_WILL_TOPIC_BYTES
             || intent.spec.payload.len() > MAX_WILL_PAYLOAD_BYTES
@@ -179,7 +178,7 @@ pub(crate) fn validate_retained(
         return Err(ReadError::LimitExceeded);
     }
     let mut meter = ReadMeter::new(budget);
-    for (topic, record) in &store.retained {
+    for (topic, record) in store.retained.iter() {
         meter.field(topic.len(), STORED_TOPIC_BYTES)?;
         meter.field(record.producer_client_id.len(), MAX_CLIENT_ID_BYTES)?;
         meter.charge(
@@ -291,7 +290,7 @@ pub(crate) fn check_inventory_bound(store: &VolatileStore) -> Result<(), ReadErr
     if !held.within_format() {
         return Err(ReadError::LimitExceeded);
     }
-    for (filter, targets) in &store.routes {
+    for (filter, targets) in store.routes.iter() {
         if filter.len() > STORED_TOPIC_BYTES {
             return Err(ReadError::LimitExceeded);
         }
@@ -396,7 +395,7 @@ pub(crate) fn check_message_candidate(
             references = references.checked_add(1).ok_or(ReadError::LimitExceeded)?;
         }
     } else {
-        for (rtopic, value) in &store.retained {
+        for (rtopic, value) in store.retained.iter() {
             if value.publication != id {
                 continue;
             }
@@ -782,7 +781,7 @@ impl RecoveryRows {
         rows.extend(
             store
                 .fences
-                .iter()
+                .keys()
                 .filter(|id| older(id))
                 .map(|id| RowKey::Fence(*id)),
         );
@@ -814,7 +813,7 @@ impl RecoveryRows {
         };
         store
             .routes
-            .range::<[u8], _>((Bound::Included(topic), Bound::Unbounded))
+            .from(Bound::Included(topic))
             .flat_map(|(topic, targets)| {
                 targets
                     .iter()
@@ -965,7 +964,7 @@ pub(crate) fn build_snapshot(
                 .ok_or(ReadError::LimitExceeded)?,
         )?;
     }
-    for (topic, targets) in &store.routes {
+    for (topic, targets) in store.routes.iter() {
         meter.field(topic.len(), STORED_TOPIC_BYTES)?;
         for _ in targets.iter() {
             meter.step(
@@ -993,7 +992,7 @@ pub(crate) fn build_snapshot(
                 .ok_or(ReadError::LimitExceeded)?,
         )?;
     }
-    for _ in &store.fences {
+    for _ in store.fences.keys() {
         meter.field(32, 32)?;
         meter.step(160)?;
     }
@@ -1011,7 +1010,7 @@ pub(crate) fn build_snapshot(
             return Err(ReadError::InvalidData);
         }
     }
-    for (topic, record) in &store.retained {
+    for (topic, record) in store.retained.iter() {
         meter.field(topic.len(), STORED_TOPIC_BYTES)?;
         meter.field(record.producer_client_id.len(), MAX_CLIENT_ID_BYTES)?;
         meter.step(
@@ -1044,20 +1043,7 @@ pub(crate) fn build_snapshot(
                 .and_then(|n| n.checked_add(props_bytes))
                 .ok_or(ReadError::LimitExceeded)?,
         )?;
-        publications.insert(
-            id,
-            PublicationRecord {
-                expiry,
-                properties: record.properties.clone(),
-                retained_version: record.retained_version,
-                operation: record.operation,
-                source: record.source,
-                topic: record.topic.as_slice().to_vec(),
-                qos: record.qos,
-                retain: record.retain,
-                payload: record.payload,
-            },
-        );
+        publications.insert(id, record.record());
     }
     for (id, row) in store.inline_live.iter() {
         meter.field(32, 32)?;
@@ -1067,21 +1053,7 @@ pub(crate) fn build_snapshot(
                 .checked_add(row.topic.len())
                 .ok_or(ReadError::LimitExceeded)?,
         )?;
-        let record = row.publication();
-        publications.insert(
-            id,
-            PublicationRecord {
-                expiry: None,
-                properties: None,
-                retained_version: None,
-                operation: record.operation,
-                source: record.source,
-                topic: record.topic.as_slice().to_vec(),
-                qos: record.qos,
-                retain: record.retain,
-                payload: record.payload,
-            },
-        );
+        publications.insert(id, row.publication().record());
     }
     let mut payloads = BTreeMap::new();
     for (id, record) in store.payloads.iter() {
@@ -1189,14 +1161,14 @@ pub(crate) fn build_snapshot(
             .map(|(topic, targets)| (topic.clone(), targets.iter().copied().collect()))
             .collect(),
         operations,
-        fences: store.fences.clone(),
+        fences: store.fences.keys().copied().collect(),
         receipt_frontiers: store.receipt_frontiers.clone(),
-        retained: store.retained.clone(),
-        wills: store.wills.rows().clone(),
+        retained: store.retained.to_btree(),
+        wills: store.wills.rows().to_btree(),
         publications,
         payloads,
         obligations,
-        inbound: store.inbound.clone(),
+        inbound: store.inbound.to_btree(),
         outbound,
     })
 }
