@@ -73,7 +73,7 @@ fn subscribe(
 }
 
 /// The command an answer persists.
-fn persisted(effects: Vec<(EffectId, Effect)>) -> (EffectId, Command) {
+pub(super) fn persisted(effects: Vec<(EffectId, Effect)>) -> (EffectId, Command) {
     effects
         .into_iter()
         .find_map(|(id, effect)| match effect {

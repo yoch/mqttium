@@ -221,7 +221,7 @@ pub(super) fn subscribe(
     retained.with_changes(&delta.retained_changes, |topics| {
         let changes = update.changes.as_slice();
         let replays = replay_page::replays(changes, |filter| {
-            route(conn, update.session, filter).map(|route| route.is_some())
+            route(conn, update.session, filter.as_slice()).map(|route| route.is_some())
         })?;
         let asked: Vec<_> = changes
             .iter()

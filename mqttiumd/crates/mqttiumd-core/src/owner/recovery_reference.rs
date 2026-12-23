@@ -126,7 +126,26 @@ impl Owner {
                         matches!(other, RecoveredFact::Session { session: id, client_id: name, .. }
                                 if id == session || name == client_id)
                     }),
-                RecoveredFact::ReplayStream { .. } => false,
+                RecoveredFact::ReplayStream {
+                    session, filter, ..
+                } => {
+                    let routes = run(facts, &starts, FactRank::Route, position);
+                    let routed = self
+                        .routes
+                        .as_slice()
+                        .iter()
+                        .any(|held| held.topic == *filter && held.target == *session)
+                        || routes.iter().any(|route| {
+                            matches!(route, RecoveredFact::Route { topic, target, .. }
+                                if topic == filter && target == session)
+                        });
+                    routed
+                        && !self.replays.holds(*session, filter)
+                        && !same.iter().any(|other| {
+                            matches!(other, RecoveredFact::ReplayStream { session: of, filter: name, .. }
+                                if of == session && name == filter)
+                        })
+                }
                 RecoveredFact::InboundExchange {
                     exchange,
                     packet_id,

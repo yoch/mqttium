@@ -509,6 +509,8 @@ pub(super) enum Change {
     Control(alloc::boxed::Box<Control>),
     ControlEnd {
         revision: Option<Revision>,
+        /// Where its replays that come in pages start.
+        cutoff: Option<Revision>,
         finished: Finished,
     },
     Scan {
@@ -3354,20 +3356,27 @@ impl Owner {
                         .ok_or(IMPOSSIBLE)?
                         .checked_next()
                         .map_err(|_| Stop::Exhausted(Exhaustion::IdentityCounter))?;
-                    if !matches!(
-                        facts,
+                    let cutoff = match facts {
                         CommitFacts::SubscriptionsChanged {
                             session,
                             route_revision,
-                            cutoff_rev: None,
+                            cutoff_rev,
                             ..
-                        } if session == c.session && route_revision == revision
-                    ) {
-                        return Err(Stop::Fatal(CoreFault::ContradictoryOutcome { operation }));
-                    }
+                        } if session == c.session
+                            && route_revision == revision
+                            && (cutoff_rev.is_none()
+                                || self.owes_replay(session, c.changes.as_slice())) =>
+                        {
+                            cutoff_rev
+                        }
+                        _ => {
+                            return Err(Stop::Fatal(CoreFault::ContradictoryOutcome { operation }));
+                        }
+                    };
                     self.control_answer(c, c.results, draft)?;
                     return Ok(Some(changed(Change::ControlEnd {
                         revision: Some(revision),
+                        cutoff,
                         finished: done,
                     })));
                 }
@@ -3609,6 +3618,7 @@ impl Owner {
                     self.control_answer(c, results, draft)?;
                     return Ok(Some(changed(Change::ControlEnd {
                         revision: None,
+                        cutoff: None,
                         finished: done,
                     })));
                 }
@@ -4054,6 +4064,15 @@ impl Owner {
         }
     }
 
+    /// Rows of `session` may have become visible anywhere: its next read
+    /// begins at the first one.
+    pub(super) fn read_from_the_start(&mut self, session: SessionId) {
+        if let Some(generation) = self.connection_of(session) {
+            self.pubsub.connections.clear_known_through(generation);
+        }
+        self.mark_session_dirty(session, true);
+    }
+
     /// `session`, with no settled connection, owes a scan, if it still
     /// exists: a retired session owes nothing, and a late result naming it
     /// must not recreate its mark. O(log S).
@@ -4183,9 +4202,11 @@ impl Owner {
     /// its admission. One stored without a claim is open: it is read from
     /// the store after its commit, and the claim would pass it. An earlier
     /// claim has an unknown outcome: it may still commit, and a claim that
-    /// commits after it is sent only once it is known.
+    /// commits after it is sent only once it is known. A replay still has
+    /// copies to store, which go before it.
     pub(super) fn session_claimable(&self, session: SessionId) -> bool {
         !self.pubsub.non_inline_by_session.contains_key(&session)
+            && !self.replaying(session)
             && !self.delegated_inline_unknown(session)
     }
 
@@ -4660,10 +4681,15 @@ impl Owner {
                 }
             }
             Change::Control(control) => self.pubsub.control = Some(*control),
-            Change::ControlEnd { revision, finished } => {
+            Change::ControlEnd {
+                revision,
+                cutoff,
+                finished,
+            } => {
                 let control = self.pubsub.control.take().ok_or(stale)?;
                 if let Some(revision) = revision {
                     let changes = control.changes.as_slice();
+                    self.replays_changed(control.session, changes, cutoff);
                     let mut replaces = false;
                     for (i, change) in changes.iter().enumerate() {
                         // The last change of a filter is the one that holds.
@@ -4699,10 +4725,7 @@ impl Owner {
                     if replaces {
                         self.will_routes_removed();
                     }
-                    if let Some(generation) = self.connection_of(control.session) {
-                        self.pubsub.connections.clear_known_through(generation);
-                    }
-                    self.mark_session_dirty(control.session, true);
+                    self.read_from_the_start(control.session);
                 }
                 self.remember_finished(finished)?;
             }

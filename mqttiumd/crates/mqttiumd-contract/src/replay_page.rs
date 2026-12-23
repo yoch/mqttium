@@ -83,7 +83,7 @@ impl Default for InlineBounds {
 /// removes the filter, and goes on after any other.
 pub fn replays<E>(
     changes: &[GrantedSubscriptionChange],
-    mut held: impl FnMut(&[u8]) -> Result<bool, E>,
+    mut held: impl FnMut(&SharedBytes) -> Result<bool, E>,
 ) -> Result<Vec<Option<Qos>>, E> {
     let mut replays = Vec::with_capacity(changes.len());
     for (step, change) in changes.iter().enumerate() {
@@ -91,7 +91,7 @@ pub fn replays<E>(
             0 => true,
             1 => !match changes[..step].iter().rfind(|c| c.topic == change.topic) {
                 Some(earlier) => earlier.granted.is_some(),
-                None => held(change.topic.as_slice())?,
+                None => held(&change.topic)?,
             },
             _ => false,
         };

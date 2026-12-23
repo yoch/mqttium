@@ -2441,7 +2441,7 @@ impl VolatileStore {
         let client = subscriber.client_id.as_slice();
         let mut plans = Vec::new();
         let replays = replay_page::replays(changes, |filter| {
-            let targets = self.routes.get(filter);
+            let targets = self.routes.get(filter.as_slice());
             Step::Ok(targets.is_some_and(|targets| targets.get(session).is_some()))
         })?;
         for (change, granted) in changes.iter().zip(replays) {

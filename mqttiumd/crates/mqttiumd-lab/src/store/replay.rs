@@ -178,7 +178,7 @@ pub(super) fn subscribe(
     retained_memory::validate(state, ReadBudget::complete()).map_err(|_| FAILED)?;
     let changes = update.changes.as_slice();
     let replays = replay_page::replays(changes, |filter| {
-        Guard::Ok(subscription(state, session, filter).is_some())
+        Guard::Ok(subscription(state, session, filter.as_slice()).is_some())
     })?;
     let asked: Vec<_> = changes
         .iter()
