@@ -68,6 +68,7 @@ mod pubsub;
 mod queue_bound;
 mod receipts;
 mod recovery_index;
+mod replays;
 mod routing;
 mod sessions;
 mod shard;
@@ -1540,6 +1541,7 @@ pub struct Owner {
     /// See `Owner::last_page_read`.
     last_page_read: Option<EffectId>,
     pubsub: pubsub::State,
+    replays: replays::Replays,
     receipts: receipts::State,
     wills: will::State,
     lifecycle: alloc::vec::Vec<sessions::Flight>,
@@ -1789,6 +1791,7 @@ impl Owner {
             last_step_page_refused: false,
             last_page_read: None,
             pubsub,
+            replays: replays::Replays::default(),
             receipts,
             wills: will::State::new(),
             lifecycle: alloc::vec::Vec::new(),
@@ -2227,6 +2230,7 @@ impl Owner {
         }
         self.pubsub.drop_session_cache(removed.id);
         self.pubsub.discovery_owed.remove(&removed.id);
+        self.replays.forget(removed.id);
         if index != last {
             self.moved_session(index);
         }
@@ -5435,8 +5439,17 @@ impl Owner {
                         && !page.session_ids.contains(session)
                         && !page.client_ids.contains(client_id.as_slice())
                 }
-                // The owner asks for no page yet: it would never end this one.
-                RecoveredFact::ReplayStream { .. } => false,
+                // A replay lasts no longer than the route of its filter, and
+                // a filter has one at most.
+                RecoveredFact::ReplayStream {
+                    session, filter, ..
+                } => {
+                    let key = (*session, filter.as_slice());
+                    (page.route_keys.contains(&key)
+                        || self.route_by_key.contains_key(&(*session, filter.clone())))
+                        && !self.replays.holds(*session, filter)
+                        && !page.replays.contains(&key)
+                }
                 RecoveredFact::InboundExchange {
                     exchange,
                     packet_id,
@@ -6319,7 +6332,11 @@ impl Owner {
                 };
                 self.push_session(session)?;
             }
-            RecoveredFact::ReplayStream { .. } => return Err(STALE),
+            RecoveredFact::ReplayStream {
+                session,
+                filter,
+                cutoff_rev,
+            } => self.open_replay(*session, filter.clone(), *cutoff_rev),
             RecoveredFact::InboundExchange {
                 exchange,
                 packet_id,

@@ -1,10 +1,10 @@
 diff --git a/mqttiumd/crates/mqttiumd-contract/src/replay_page.rs b/mqttiumd/crates/mqttiumd-contract/src/replay_page.rs
-index a40c56917..db5053f05 100644
+index 63e3ef44f..ba4420087 100644
 --- a/mqttiumd/crates/mqttiumd-contract/src/replay_page.rs
 +++ b/mqttiumd/crates/mqttiumd-contract/src/replay_page.rs
 @@ -93,7 +93,8 @@ pub fn replays<E>(
                  Some(earlier) => earlier.granted.is_some(),
-                 None => held(change.topic.as_slice())?,
+                 None => held(&change.topic)?,
              },
 -            _ => false,
 +            // MUTANT MQTT-3.3.1-11: Retain Handling 2 replays like 0.

@@ -1,5 +1,5 @@
 diff --git a/mqttiumd/crates/mqttiumd-contract/src/replay_page.rs b/mqttiumd/crates/mqttiumd-contract/src/replay_page.rs
-index a40c56917..7c1a7e0b5 100644
+index 63e3ef44f..4766ef3ef 100644
 --- a/mqttiumd/crates/mqttiumd-contract/src/replay_page.rs
 +++ b/mqttiumd/crates/mqttiumd-contract/src/replay_page.rs
 @@ -88,8 +88,9 @@ pub fn replays<E>(
@@ -12,5 +12,5 @@ index a40c56917..7c1a7e0b5 100644
 +            // replayed again.
 +            0 | 1 => !match changes[..step].iter().rfind(|c| c.topic == change.topic) {
                  Some(earlier) => earlier.granted.is_some(),
-                 None => held(change.topic.as_slice())?,
+                 None => held(&change.topic)?,
              },
