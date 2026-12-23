@@ -212,6 +212,8 @@ and `Owner::shard_fence_scans` with
 | `StoreRead` | Store executes `read_work`, computing the frontier of the active stream in the same read (`MShardReplayHold`). | `a_page_under_a_frontier_moves_no_cursor` |
 | `ReceivePage` | The worker receives the page and moves its scan counter (`DeliveryShardWorker::drain_store_replies`); the core has not seen it (`MShardReplayHold`). | to be written |
 | `ApplyPage` | The core applies the page, or sets it aside (`Connections::complete_page`) (`MShardReplayHold`). | `a_page_under_a_frontier_moves_no_cursor`, `the_end_of_a_stream_reads_from_the_start` |
+| `TurnOfKeptPlace` | `DeliveryShardWorker::wake_page_waiters`, then `Owner::plan_work` (`MLeaseOwnRead`) | `a_kept_place_reads_no_session_whose_lease_is_published` |
+| `OwnPage` | the page of that read, `Connections::complete_page` (`MLeaseOwnRead`) | none: the repair makes no such read under a published lease |
 
 ## MShardReplayHold: one order beside a replay
 
@@ -432,6 +434,34 @@ wait for a removal relies on it. Were a SUBSCRIBE applied before the answer to a
 earlier UNSUBSCRIBE, the count of the replay that this one ended would pass to the
 next: a page of one copy would be asked, and refused, beside copies that have not
 expired, and the coordinator would wait for a removal that is not to come.
+
+## MLeaseOwnRead: a read the shard decides by itself
+
+A session that finds all the reads of its shard in use takes a place in a
+line. If a message of the coordinator has it read before its turn comes,
+the place stays, and gave it one more read later. By then its lease may be
+published, and nothing tells the coordinator, which goes on reserving
+identifiers on it. The read then finds a row whose committed claim is on
+its way to the shard: the subscriber acknowledges the delivery, the claim
+comes, and the row is inserted and sent again.
+
+`MLeaseOwnRead` takes the steps of `MInlineLease` as they are and adds two:
+the turn of a kept place, and its page. With `ReadsLeased` the place reads
+the session whatever its lease, as before the repair. Without it, no read
+starts while the lease is published (`Owner::shard_lease_published`). None
+is needed: the shard is caught up when it publishes the lease, and a stored
+row comes with a message, which withdraws it.
+
+| Configuration | Behaviour | Expected |
+| - | - | - |
+| `repaired-unknown` | the repair, unknown answers | every invariant holds |
+| `repaired-replay` | the repair, a replay, N = 1 | every invariant holds |
+| `released-duplicate` | before the repair | `NoDuplicate` violated |
+| `released-ids` | before the repair | `UniqueIds` violated: the claim found by the read is acknowledged, its identifier goes to the next claim, and the first claim comes |
+
+N = 2 elsewhere, enough for both counterexamples. One place is kept in a run. Under the repair the model lets the place wait
+until the lease is withdrawn, where the code drops it: the model has more
+behaviours than the code.
 
 ## Trace check
 
