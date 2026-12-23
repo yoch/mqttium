@@ -466,9 +466,13 @@ fn a_claim_refused_for_its_answer_is_made_again(mode: Mode) {
         }
         let both = rounds_until(runtime, PATIENCE, |r| r.read_line.len() == 2);
         assert!(both, "{mode:?}: both wait; {}", runtime.rest_report());
-        // Until every answer is applied, the storage is not full.
+        // Until every answer is applied, the message of the held client's read
+        // included, the storage is not full: that claim is not the one refused.
         let quiet = rounds_until(runtime, PATIENCE, |r| {
-            r.inflight.is_empty() && r.inputs.is_empty() && r.owner.outbox_is_empty()
+            r.work_reads.is_empty()
+                && r.inflight.is_empty()
+                && r.inputs.is_empty()
+                && r.owner.outbox_is_empty()
         });
         assert!(quiet, "{mode:?}: at rest; {}", runtime.rest_report());
         let share = page_quota(runtime.limits.in_flight);
