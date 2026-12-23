@@ -32,7 +32,7 @@ use mqttiumd_store_api::{
 use crate::{
     FORMAT, Fault, Meta, OpenError, STATEMENT_STEPS, StoragePolicy, WriterLease, cause_code,
     count_steps, exchange_blob, inbound_phase_code, insert_operation, obligation_phase_code,
-    qos_code, schema, security, session_state_code, sessions, u64_blob, write_meta,
+    parent_dir, qos_code, schema, security, session_state_code, sessions, u64_blob, write_meta,
 };
 
 static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -407,9 +407,14 @@ fn write_snapshot_file(
     // atomic rename.
     let _: String = conn.query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))?;
     conn.execute_batch("PRAGMA synchronous = OFF;")?;
+    // SQLite sorts the rows of an index in a file without a name, by default
+    // in a directory of the system, which a confined service may not have.
+    if let Some(beside) = parent_dir(tmp).to_str() {
+        conn.pragma_update(None, "temp_store_directory", beside)?;
+    }
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute_batch(schema::CREATE)?;
+    tx.execute_batch(schema::TABLES)?;
     tx.execute(
         "INSERT INTO meta (one, format, incarnation, last_opened, collected_through, revision,
              next_session, route_revision, limit_payload_bytes, limit_references,
@@ -683,6 +688,7 @@ fn write_snapshot_file(
         })?;
     }
 
+    tx.execute_batch(schema::INDEXES)?;
     tx.pragma_update(None, "user_version", expected_version)?;
     tx.commit()?;
     conn.close().map_err(|(_, error)| OpenError::Sql(error))?;
