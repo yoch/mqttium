@@ -7082,6 +7082,9 @@ fn a_writer_that_answers_stop_at_its_deadline_has_its_answer_counted() {
     assert_eq!(
         shutdown_steps(&journal),
         [
+            "listeners_stopped",
+            "clients_closed",
+            "transports_closed",
             "shards_joined",
             "writer_stop_requested",
             "writer_stop_accepted",
