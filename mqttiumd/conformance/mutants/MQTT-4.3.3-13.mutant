@@ -22,7 +22,7 @@ index 3e34d917..9f401a22 100644
 +                        self.message_now.is_some_and(|now| {
 +                            matches!(
 +                                e.state(now),
-+                                Ok(crate::contract::message_expiry::ExpiryState::Expired)
++                                crate::contract::message_expiry::ExpiryState::Expired
 +                            )
 +                        })
 +                    });

@@ -1116,7 +1116,9 @@ impl Task {
             }
             Err(_) => return Err("tls_write_io"),
         };
-        let first = !std::mem::replace(&mut encoded.started, true);
+        #[cfg(feature = "test-hooks")]
+        let first = !encoded.started;
+        encoded.started = true;
         encoded.offset += count;
         #[cfg(feature = "test-hooks")]
         if first && encoded.fragment {
