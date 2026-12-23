@@ -28,7 +28,10 @@ of its tests.
 6. **When the first in the line has no room, the contents that cannot be written
    now are given up**, and their rows are read again.
 7. **A session whose window is full does not wait in the line.** It enters it
-   when an acknowledgement opens the window.
+   when an acknowledgement opens the window. Nor does a session whose claim of a
+   message finds no place for its answer: that is not the room of the messages.
+   It keeps its turn. In the line, it would hold a content that the first one
+   lacks, and have no turn to send it.
 8. **No read starts for a client that has one bound to take**, and no claim made
    inline brings its content. What counts is what is loaded for it, not written,
    and follows without a gap, with a place in its window or not. One longer
@@ -322,6 +325,7 @@ been seen to fail with its defect.
 | `Close` | 9 | `RoomNote::close`; then the actions of `MWriteAttempt` | `those_that_advance_wait_until_each_has_had_its_time` (`mut-the-others-are-not-awaited`) |
 | `Receive`, `Report` | the last one | the answer to a packet of the client goes to the transport; the end of its write is reported | `the_report_of_an_answer_is_not_that_of_a_message` (`mut-a-reply-is-taken-for-a-message`) |
 | `Ask`, `Answer` | 6 | the claim or the start of a delivery leaves for the store, and its answer comes | `nothing_that_cannot_be_sent_stays_while_a_read_waits` (`mut-an-operation-keeps-what-cannot-be-sent`) |
+| `Refuse` | 7 | a claim finds no room for its answer (`no_reply_room`), and `Draft::page_refused` is not set | `a_claim_without_room_for_its_answer_is_not_a_read_refused` (`mut-a-refused-claim-waits-as-a-read`) |
 | `Leave`, `Return` | 4, 10 | the connection ends; the client comes back | `a_retired_session_leaves_the_line_of_the_reads`; `a_connection_that_ends_lets_the_next_session_read` (`mut-end-of-connection-wakes-nobody`); `nothing_that_cannot_be_sent_stays_while_a_read_waits` (`mut-an-end-keeps-what-cannot-be-sent`); `a_place_is_that_of_one_connection` (`mut-an-ended-read-keeps-its-place`) |
 | `Drop` | 1, 10 | the answer to a read of a connection that has ended (`Owner::page_gone`) | `a_page_holds_its_room_after_its_connection` (`mut-room-returns-with-the-connection`, `mut-dropped-answer-keeps-the-room`); `a_place_is_that_of_one_connection` (`mut-an-ended-read-ends-the-next-one`) |
 | `Done` | nothing waits, and everything is acknowledged | none | none |

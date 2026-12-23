@@ -108,6 +108,7 @@ Mutations == {
     "a-page-keeps-what-cannot-be-sent",
     "an-end-keeps-what-cannot-be-sent",
     "an-operation-keeps-what-cannot-be-sent",
+    "a-refused-claim-waits-as-a-read",
     "no-bound-for-a-client",
     "the-bound-counts-what-cannot-be-sent",
     "the-bound-forgets-what-waits-for-the-window",
@@ -159,6 +160,8 @@ vars == <<rows, published, written, after, lineVars, readVars, sessionVars, note
           look, overtaken, empty>>
 
 NoOp == [at |-> 0, now |-> FALSE]
+\* The turn of the session was taken for that of a read: it has none before it is the first.
+Lost == [at |-> 0, now |-> TRUE]
 Always == 9
 NoPage == [rows |-> 0, next |-> 0, none |-> FALSE]
 
@@ -442,12 +445,25 @@ Acknowledge(s) ==
 \* The claim of the next message leaves for the store.
 CanAsk(s) ==
     /\ Operations /\ connected[s] /\ op[s].at = 0
+    /\ op[s] = Lost /\ state[s] = "line" => Head(line) = s
     /\ given[s] + 1 \in With(rows[s], written[s])
 Ask(s) ==
     /\ CanAsk(s) /\ op' = [op EXCEPT ![s] = [at |-> given[s] + 1, now |-> TRUE]]
     /\ UNCHANGED <<noteVars, replyVars, rows, published, written, after, lineVars, readVars,
                    connected, left, given, look, overtaken, empty>>
 
+\* The claim finds no place for its answer. This is not the room of the messages: the session
+\* tries again, and does not wait behind the reads with what they lack.
+Refuse(s) ==
+    /\ CanAsk(s)
+    /\ IF Mutation = "a-refused-claim-waits-as-a-read" /\ state[s] = "idle"
+       THEN /\ op' = [op EXCEPT ![s] = Lost] /\ state' = [state EXCEPT ![s] = "line"]
+            /\ line' = Append(line, s) /\ rank' = Append(rank, s)
+            /\ want' = [want EXCEPT ![s] = Bound]
+            /\ StillUnserved /\ look' = (look \/ line = <<>>)
+            /\ UNCHANGED <<timeVars, replyVars, rows, published, written, after, readVars,
+                           connected, left, given, overtaken, empty>>
+       ELSE UNCHANGED vars
 \* The answer: the message goes to the transport, or waits again, which it always does when
 \* the connection has ended. Its content then follows the others.
 Answer(s) ==
@@ -635,7 +651,8 @@ Next ==
     \/ \E s \in Sessions, w \in Weights : Claim(s, w) \/ ClaimWithoutRoom(s, w)
     \/ TakeRoom \/ Wait \/ Unserved
     \/ \E s \in Sessions : \/ Read(s) \/ Apply(s) \/ Write(s) \/ Acknowledge(s) \/ GiveUp(s)
-                           \/ Ask(s) \/ Answer(s) \/ Receive(s) \/ Report(s)
+                           \/ Ask(s) \/ Refuse(s) \/ Answer(s)
+                           \/ Receive(s) \/ Report(s)
                            \/ Leave(s) \/ Close(s) \/ Drop(s) \/ Return(s)
                            \/ Begin(s) \/ Take(s) \/ Over(s)
     \/ Done
