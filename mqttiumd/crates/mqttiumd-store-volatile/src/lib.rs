@@ -1349,8 +1349,7 @@ impl VolatileStore {
                 .sequence()
                 .get()
                 .checked_sub(closure.through.get());
-            let window = class.map_or(RECEIPT_WINDOW, ReceiptClass::window);
-            if span.is_none_or(|span| span > window as u64) {
+            if span.is_none_or(|span| span > RECEIPT_WINDOW as u64) {
                 return false;
             }
         }

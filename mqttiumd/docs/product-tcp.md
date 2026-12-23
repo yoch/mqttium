@@ -1067,8 +1067,9 @@ or an incoming QoS 2 marker can outlast the full admission/claim receipt.
 Each origin has at most 4,096 issued but not durably confirmed positions. New
 business stops at span 3,584, leaving 512 positions for inbound, outgoing and
 session-termination continuations. Of the 3,584, 64 are for session opens
-alone: neither other business nor the continuations take what the opens have
-not taken of them, so a client connects while deliveries fill the rest. Ordinary
+alone and 512 for the other new work alone: neither the other kind nor the
+continuations take what a kind has not taken of its own, so a client connects,
+publishes and subscribes while deliveries and other clients fill the rest. Ordinary
 business cannot spend the final 512 of the 65,536 physical receipt
 slots. Resolution uses its original operation identity. Maintenance itself
 creates neither an OperationId nor another receipt. Its reserved paths can

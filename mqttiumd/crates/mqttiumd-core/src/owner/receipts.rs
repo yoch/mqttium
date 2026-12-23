@@ -13,8 +13,8 @@ const MUTANT_CONFIRM_UNKNOWN: bool = false;
 pub(super) struct Entry {
     boundary: ReceiptClosure,
     consumed: bool,
-    /// Whether a session open took it.
-    open: bool,
+    /// Which kind of command took it.
+    class: ReceiptClass,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -32,8 +32,9 @@ pub(super) struct State {
     acknowledged: ReceiptClosure,
     entries: VecDeque<Entry>,
     unconsumed: usize,
-    /// The entries that session opens took.
+    /// The entries that session opens took, and other new work.
     opens: usize,
+    business: usize,
     pending: Option<Flight>,
     sweep: bool,
 }
@@ -57,6 +58,7 @@ impl State {
             entries,
             unconsumed: 0,
             opens: 0,
+            business: 0,
             pending: None,
             sweep: false,
         })
@@ -77,7 +79,7 @@ impl State {
         if !self.registered {
             return 0;
         }
-        class.free(self.entries.len(), self.opens)
+        class.free(self.entries.len(), self.opens, self.business)
     }
 
     fn check(&self, class: ReceiptClass) -> Result<(), Stop> {
@@ -101,7 +103,7 @@ impl State {
             closure = entry.boundary;
             consumed += 1;
         }
-        let pressured = self.free(ReceiptClass::Business) == 0;
+        let pressured = ReceiptClass::ALL.iter().any(|class| self.free(*class) == 0);
         if self.registered
             && !self.sweep
             && consumed < RECEIPT_COLLECTION_TRIGGER
@@ -123,7 +125,8 @@ impl State {
             if !entry.consumed {
                 self.unconsumed += 1;
             }
-            self.opens += usize::from(entry.open);
+            self.opens += usize::from(entry.class == ReceiptClass::Open);
+            self.business += usize::from(entry.class == ReceiptClass::Business);
             self.entries.push_back(entry);
         }
         Ok(())
@@ -180,7 +183,8 @@ impl State {
                     if !front.consumed {
                         self.unconsumed = self.unconsumed.saturating_sub(1);
                     }
-                    self.opens -= usize::from(front.open);
+                    self.opens -= usize::from(front.class == ReceiptClass::Open);
+                    self.business -= usize::from(front.class == ReceiptClass::Business);
                     let _ = self.entries.pop_front();
                 }
                 self.acknowledged = closure;
@@ -452,7 +456,7 @@ impl Owner {
                     ),
                 },
                 consumed: false,
-                open: class == ReceiptClass::Open,
+                class,
             });
         }
         Ok(())
@@ -465,17 +469,27 @@ mod test_support {
     impl State {
         pub(crate) fn test_fill_consumed_window(&mut self) {
             let first = self.entries[0].boundary;
-            while self.entries.len() < RECEIPT_WINDOW {
-                let sequence = first.through.get() + u64::try_from(self.entries.len()).unwrap();
-                self.entries.push_back(Entry {
-                    boundary: ReceiptClosure {
-                        through: OperationSeq::new(sequence),
-                        ..first
-                    },
-                    consumed: true,
-                    open: false,
-                });
+            // The new work took its parts last: a collection of the oldest
+            // returns what the continuations had.
+            for class in [
+                ReceiptClass::Control,
+                ReceiptClass::Business,
+                ReceiptClass::Open,
+            ] {
+                while self.free(class) > 0 {
+                    let sequence = first.through.get() + u64::try_from(self.entries.len()).unwrap();
+                    self.apply_issued(Some(Entry {
+                        boundary: ReceiptClosure {
+                            through: OperationSeq::new(sequence),
+                            ..first
+                        },
+                        consumed: true,
+                        class,
+                    }))
+                    .unwrap();
+                }
             }
+            assert_eq!(self.entries.len(), RECEIPT_WINDOW);
         }
 
         pub(crate) fn test_request_sweep(&mut self) {
@@ -498,7 +512,9 @@ mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contract::receipts::{RECEIPT_DATA_WINDOW, RECEIPT_OPEN_PART};
+    use crate::contract::receipts::{
+        RECEIPT_BUSINESS_PART, RECEIPT_DATA_WINDOW, RECEIPT_OPEN_PART,
+    };
 
     fn state() -> State {
         let mut state = State::new(ReceiptOrigin {
@@ -521,7 +537,7 @@ mod tests {
                 ..state.acknowledged
             },
             consumed,
-            open: false,
+            class: ReceiptClass::Business,
         }
     }
 
@@ -531,9 +547,8 @@ mod tests {
         let before = state.entries.len();
         while state.check(class).is_ok() {
             *next += 1;
-            let open = class == ReceiptClass::Open;
             let entry = Entry {
-                open,
+                class,
                 ..entry(state, *next, true)
             };
             state.apply_issued(Some(entry)).unwrap();
@@ -580,7 +595,7 @@ mod tests {
         for _ in 0..2 * RECEIPT_WINDOW / usize::from(MAX_COLLECTION_ROWS) {
             fill(&mut state, &mut next, ReceiptClass::Open);
             fill(&mut state, &mut next, ReceiptClass::Control);
-            assert!(state.free(ReceiptClass::Business) > 0);
+            assert_eq!(state.free(ReceiptClass::Business), RECEIPT_BUSINESS_PART);
             collect(&mut state);
         }
     }

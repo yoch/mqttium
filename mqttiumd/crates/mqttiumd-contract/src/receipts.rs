@@ -16,6 +16,9 @@ pub const RECEIPT_DATA_WINDOW: usize = 3_584;
 /// Of the business window, what only session opens may take: a client that
 /// connects does not wait for publications and deliveries to pause.
 pub const RECEIPT_OPEN_PART: usize = 64;
+/// Of the business window, what only the other new work may take: a client
+/// that publishes or subscribes does not wait for clients to stop coming.
+pub const RECEIPT_BUSINESS_PART: usize = 512;
 pub const RECEIPT_CONTROL_RESERVE: u64 = 512;
 pub const MAX_RECEIPT_ORIGINS: usize = 64;
 pub const MAX_COLLECTION_ROWS: u16 = 512;
@@ -128,21 +131,12 @@ pub enum ReceiptClass {
 }
 
 impl ReceiptClass {
+    pub const ALL: [Self; 3] = [Self::Open, Self::Business, Self::Control];
+
     /// The class of a session open, or of any other lifecycle operation.
     #[must_use]
     pub const fn of_lifecycle(opens: bool) -> Self {
         if opens { Self::Open } else { Self::Control }
-    }
-
-    /// The last position past the confirmed prefix at which a store takes a
-    /// command of this class. How the owner shares the window between the
-    /// classes is narrower ([`Self::free`]).
-    #[must_use]
-    pub const fn window(self) -> usize {
-        match self {
-            Self::Business => RECEIPT_DATA_WINDOW,
-            Self::Open | Self::Control => RECEIPT_WINDOW,
-        }
     }
 
     /// Whether the command starts new work, which leaves the last
@@ -153,23 +147,24 @@ impl ReceiptClass {
     }
 
     /// The receipts that commands of this class can still take when the
-    /// window holds `span`, `opens` of them of session opens. What opens
-    /// have not taken of their part is held for them against both other
-    /// classes, so continuations keep the [`RECEIPT_CONTROL_RESERVE`] that
-    /// other new work leaves them.
+    /// window holds `span`, `opens` of them of session opens and `business`
+    /// of other new work. What each of these two kinds has not taken of its
+    /// part is held for it against the other and against the continuations:
+    /// new work is served whatever the rest of the traffic takes, and the
+    /// continuations keep what new work leaves them.
     #[must_use]
-    pub const fn free(self, span: usize, opens: usize) -> usize {
-        let held = RECEIPT_OPEN_PART.saturating_sub(opens);
-        match self {
-            Self::Open => {
-                let shared = RECEIPT_DATA_WINDOW.saturating_sub(span);
-                let free = if shared > held { shared } else { held };
-                let room = RECEIPT_WINDOW.saturating_sub(span);
-                if free < room { free } else { room }
-            }
-            Self::Business => RECEIPT_DATA_WINDOW.saturating_sub(span + held),
-            Self::Control => RECEIPT_WINDOW.saturating_sub(span + held),
-        }
+    pub const fn free(self, span: usize, opens: usize, business: usize) -> usize {
+        let opens = RECEIPT_OPEN_PART.saturating_sub(opens);
+        let business = RECEIPT_BUSINESS_PART.saturating_sub(business);
+        let (own, others) = match self {
+            Self::Open => (opens, business),
+            Self::Business => (business, opens),
+            Self::Control => return RECEIPT_WINDOW.saturating_sub(span + opens + business),
+        };
+        let shared = RECEIPT_DATA_WINDOW.saturating_sub(span + others);
+        let room = RECEIPT_WINDOW.saturating_sub(span + others);
+        let free = if shared > own { shared } else { own };
+        if free < room { free } else { room }
     }
 
     #[must_use]
@@ -203,23 +198,49 @@ impl ReceiptClass {
 mod tests {
     use super::*;
 
-    /// Over every window the rules let appear: no command passes the
-    /// window, the opens keep what they have not taken of their part, and
-    /// other new work leaves the continuations their reserve.
+    /// Around every limit of the windows the rules let appear (between two
+    /// limits only the count changes): no command passes the window, each
+    /// kind of new work finds what it has not taken of its part, and new
+    /// work leaves the continuations their reserve, or takes of its part
+    /// what they never had.
     #[test]
-    fn the_window_is_shared_so_that_opens_and_continuations_keep_their_parts() {
-        let held = |opens: usize| RECEIPT_OPEN_PART.saturating_sub(opens);
-        let allowed = |span, opens| span + held(opens) <= RECEIPT_WINDOW;
-        for opens in 0..=RECEIPT_DATA_WINDOW {
-            for span in (opens..=RECEIPT_WINDOW).filter(|span| allowed(*span, opens)) {
-                let free = |class: ReceiptClass| class.free(span, opens);
-                assert!(free(ReceiptClass::Open) >= held(opens));
-                assert!(free(ReceiptClass::Open) == 0 || allowed(span + 1, opens + 1));
-                assert!(free(ReceiptClass::Control) == 0 || allowed(span + 1, opens));
-                let business = free(ReceiptClass::Business);
-                assert!(business == 0 || span + held(opens) < RECEIPT_DATA_WINDOW);
-                let reserve = RECEIPT_WINDOW - RECEIPT_DATA_WINDOW;
-                assert!(business == 0 || free(ReceiptClass::Control) == business + reserve);
+    fn the_window_is_shared_so_that_every_kind_keeps_its_part() {
+        let held = |opens: usize, business: usize| {
+            let opens = RECEIPT_OPEN_PART.saturating_sub(opens);
+            opens + RECEIPT_BUSINESS_PART.saturating_sub(business)
+        };
+        let reserve = RECEIPT_WINDOW - RECEIPT_DATA_WINDOW;
+        for opens in 0..=RECEIPT_OPEN_PART + 1 {
+            for business in 0..=RECEIPT_BUSINESS_PART + 1 {
+                let (open, both) = (held(opens, RECEIPT_WINDOW), held(opens, business));
+                let limits = [
+                    opens + business + 2,
+                    RECEIPT_DATA_WINDOW - both,
+                    RECEIPT_DATA_WINDOW - both + open,
+                    RECEIPT_DATA_WINDOW - open,
+                    RECEIPT_DATA_WINDOW,
+                    RECEIPT_WINDOW - both,
+                ];
+                for span in limits.into_iter().flat_map(|limit| limit - 2..=limit + 2) {
+                    if span < opens + business || span + both > RECEIPT_WINDOW {
+                        continue;
+                    }
+                    let free = |class: ReceiptClass| class.free(span, opens, business);
+                    assert!(free(ReceiptClass::Open) >= open);
+                    assert!(free(ReceiptClass::Business) >= both - open);
+                    let control = free(ReceiptClass::Control);
+                    assert!(control == RECEIPT_WINDOW - span - both);
+                    for (class, opens, business) in [
+                        (ReceiptClass::Open, opens + 1, business),
+                        (ReceiptClass::Business, opens, business + 1),
+                    ] {
+                        let left = ReceiptClass::Control.free(span + 1, opens, business);
+                        if free(class) > 0 {
+                            assert!(span + 1 + held(opens, business) <= RECEIPT_WINDOW);
+                            assert!(left == control || left >= reserve);
+                        }
+                    }
+                }
             }
         }
     }
