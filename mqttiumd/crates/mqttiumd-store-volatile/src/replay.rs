@@ -255,10 +255,7 @@ impl<'a> Reader<'a> {
         let fresh = match (message.expiry(), self.observed) {
             (None, _) => true,
             (Some(_), None) => false,
-            (Some(expiry), Some(now)) => {
-                let state = expiry.state(now).map_err(|_| FAILED)?;
-                matches!(state, ExpiryState::Fresh { .. })
-            }
+            (Some(expiry), Some(now)) => expiry.state(now) != ExpiryState::Expired,
         };
         Ok(fresh.then(|| (value.publication, message.qos.min(most))))
     }
@@ -638,30 +635,21 @@ impl VolatileStore {
         costs: Accounts,
     ) -> Result<Accounts, RejectReason> {
         self.charged(accounts, costs).or_else(|refusal| {
-            if command.limit > 1 || self.has_a_copy(command.session, command.observed) {
+            if command.limit > 1 || self.has_a_copy(command.session) {
                 return Err(refusal);
             }
             accounts.with(costs).map_err(RejectReason::CapacityExceeded)
         })
     }
 
-    /// Whether `session` has a copy of a replay, expired or not. One of an
-    /// unknown age that is not started does not count: it stays as long as the
-    /// session.
-    fn has_a_copy(&self, session: SessionId, now: MessageTime) -> bool {
+    /// Whether `session` has a copy of a replay, expired or not.
+    fn has_a_copy(&self, session: SessionId) -> bool {
         let Some(work) = self.obligations_by_target.get(&session) else {
             return false;
         };
         work.iter_after(None).any(|place| {
             let copy = self.obligations.get(&place.delivery);
-            if copy.is_none_or(|copy| copy.cause != DeliveryCause::RetainedReplay) {
-                return false;
-            }
-            let claim = self.outbound.get(&place.delivery);
-            let message = self.publications.get(&place.delivery.publication);
-            let stays = (message.and_then(VPublication::expiry))
-                .is_some_and(|e| matches!(e.state(now), Ok(ExpiryState::TemporalUncertain)));
-            !stays || claim.is_some_and(|claim| claim.started)
+            copy.is_some_and(|copy| copy.cause == DeliveryCause::RetainedReplay)
         })
     }
 }

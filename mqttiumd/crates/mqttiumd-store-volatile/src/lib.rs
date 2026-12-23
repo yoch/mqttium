@@ -1839,18 +1839,8 @@ impl VolatileStore {
             return Err(failed);
         }
         let expired = if let Some(expiry) = admit.expiry {
-            read::check_message_observation(self, expiry.observed).map_err(|_| failed)?;
-            expiry.deadline().map_err(|_| failed)?;
-            let anchor = self.session_clock.ok_or(failed)?.reading;
-            expiry.interval == 0
-                || (anchor.tick >= expiry.observed.tick
-                    && matches!(
-                        expiry.state(MessageTime {
-                            domain: anchor.domain,
-                            tick: anchor.tick,
-                        }),
-                        Ok(ExpiryState::Expired)
-                    ))
+            let logical = self.session_clock.ok_or(failed)?.logical;
+            expiry.state(MessageTime { logical }) == ExpiryState::Expired
         } else {
             false
         };
@@ -2774,7 +2764,6 @@ impl VolatileStore {
 
     fn exec_expired(&mut self, command: &ExpireDelivery) -> Step<CommitFacts> {
         let failed = CommitErr::Refused(RejectReason::PreconditionFailed);
-        read::check_message_observation(self, command.observed).map_err(|_| failed)?;
         let slot = self.outbound.get(&command.finish.delivery).ok_or(failed)?;
         let publication = self
             .publications
@@ -2786,7 +2775,7 @@ impl VolatileStore {
                 .get(&command.finish.delivery)
                 .is_none_or(|r| r.phase != ObligationPhase::Pending)
             || publication.expiry() != Some(command.expiry)
-            || command.expiry.state(command.observed) != Ok(ExpiryState::Expired)
+            || command.expiry.state(command.observed) != ExpiryState::Expired
         {
             return Err(failed);
         }
@@ -2864,15 +2853,9 @@ impl VolatileStore {
             | SessionAction::EndWill { observed_at, .. } => Some(*observed_at),
             _ => None,
         };
-        let next_clock = if let (Some(now), Some(mut anchor)) = (observed, self.session_clock)
-            && now > anchor.logical
-        {
-            let delta = now.checked_sub(anchor.logical).ok_or(failed)?;
-            anchor.reading.tick = anchor.reading.tick.checked_add(delta).ok_or(failed)?;
-            anchor.logical = now;
-            Some(anchor)
-        } else {
-            self.session_clock
+        let next_clock = match (observed, self.session_clock) {
+            (Some(now), Some(anchor)) => Some(anchor.at(now).map_err(|_| failed)?),
+            (_, clock) => clock,
         };
         // Check receipt slot before mutations. Note: cancel_session only frees
         // exchange_slots/references/payload_bytes, NEVER receipt_slots.
@@ -3532,7 +3515,6 @@ impl DurableStore for VolatileStore {
         // The sweep reads and ends general rows; inline rows (never expiring)
         // keep their sweep positions there.
         self.spill_inline_live();
-        read::check_message_observation(self, now)?;
         let mut result = MessageExpirySweep {
             removed: BoundedVec::with_capacity(MESSAGE_EXPIRY_SWEEP_DELIVERIES)
                 .map_err(|_| ReadError::AllocationFailed)?,
@@ -3562,46 +3544,35 @@ impl DurableStore for VolatileStore {
         // Preflight all mutations before touching `self`.
         let mut retained_topics_to_release: Vec<SharedBytes> = Vec::new();
         for (id, expiry) in candidates {
-            let Some(expiry) = expiry else {
-                continue;
-            };
-            if expiry.observed.domain == now.domain && expiry.observed.tick > now.tick {
+            if expiry.is_none_or(|expiry| expiry.state(now) != ExpiryState::Expired) {
                 continue;
             }
-            match expiry.state(now).map_err(|_| ReadError::InvalidData)? {
-                ExpiryState::Fresh { .. } => (),
-                ExpiryState::TemporalUncertain => {
-                    result.quarantined += 1;
+            if self.is_retained(id) {
+                let message = self.publications.get(&id);
+                retained_topics_to_release
+                    .push(message.ok_or(ReadError::InvalidData)?.topic.clone());
+                result.retained_removed += 1;
+            }
+            for delivery in self.deliveries_of(id, 0) {
+                if let Some(claim) = self.outbound.get(&delivery) {
+                    // A claimed copy stays; one not seen started may have
+                    // been sent or not.
+                    result.quarantined += u32::from(!claim.started);
+                    continue;
                 }
-                ExpiryState::Expired => {
-                    if self.is_retained(id) {
-                        let message = self.publications.get(&id);
-                        retained_topics_to_release
-                            .push(message.ok_or(ReadError::InvalidData)?.topic.clone());
-                        result.retained_removed += 1;
-                    }
-                    for delivery in self.deliveries_of(id, 0) {
-                        if let Some(claim) = self.outbound.get(&delivery) {
-                            // A claimed copy stays; one not seen started may
-                            // have been sent or not.
-                            result.quarantined += u32::from(!claim.started);
-                            continue;
-                        }
-                        let record = self
-                            .obligations
-                            .get(&delivery)
-                            .ok_or(ReadError::InvalidData)?;
-                        result
-                            .removed
-                            .try_push(ExpiredDelivery {
-                                delivery,
-                                target: record.target,
-                                payload_len: 0,
-                                qos: record.qos,
-                            })
-                            .map_err(|_| ReadError::LimitExceeded)?;
-                    }
-                }
+                let record = self
+                    .obligations
+                    .get(&delivery)
+                    .ok_or(ReadError::InvalidData)?;
+                result
+                    .removed
+                    .try_push(ExpiredDelivery {
+                        delivery,
+                        target: record.target,
+                        payload_len: 0,
+                        qos: record.qos,
+                    })
+                    .map_err(|_| ReadError::LimitExceeded)?;
             }
         }
         if result.removed.is_empty() && result.retained_removed == 0 {

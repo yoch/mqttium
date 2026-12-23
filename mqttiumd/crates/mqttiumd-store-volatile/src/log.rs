@@ -3635,13 +3635,17 @@ fn encode_checkpoint_clock_record(
         None => buf.push(0),
         Some(anchor) => {
             buf.push(1);
-            buf.extend_from_slice(&anchor.reading.domain);
-            buf.extend_from_slice(&anchor.reading.tick.to_be_bytes());
+            encode_clock_reading(buf, anchor.reading);
             buf.extend_from_slice(&anchor.logical.to_be_bytes());
         }
     }
+    encode_clock_reading(buf, reading);
+}
+
+fn encode_clock_reading(buf: &mut Vec<u8>, reading: SessionClockReading) {
     buf.extend_from_slice(&reading.domain);
     buf.extend_from_slice(&reading.tick.to_be_bytes());
+    buf.extend_from_slice(&reading.civil.to_be_bytes());
 }
 
 fn encode_expire_messages_record(
@@ -3651,8 +3655,7 @@ fn encode_expire_messages_record(
     limit: u32,
 ) {
     buf.push(TAG_EXPIRE_MESSAGES);
-    buf.extend_from_slice(&now.domain);
-    buf.extend_from_slice(&now.tick.to_be_bytes());
+    buf.extend_from_slice(&now.logical.to_be_bytes());
     match after {
         None => buf.push(0),
         Some(ExpiryCursor::AfterPublication(publication)) => {
@@ -4024,10 +4027,14 @@ impl<'a> Cursor<'a> {
         ]))
     }
 
-    fn take_32(&mut self) -> Result<[u8; 32], OpenError> {
-        let mut out = [0u8; 32];
-        out.copy_from_slice(self.take(32)?);
-        Ok(out)
+    fn take_clock_reading(&mut self) -> Result<SessionClockReading, OpenError> {
+        let mut domain = [0u8; 32];
+        domain.copy_from_slice(self.take(32)?);
+        Ok(SessionClockReading {
+            domain,
+            tick: self.take_u64()?,
+            civil: self.take_u64()?,
+        })
     }
 }
 
@@ -4395,29 +4402,23 @@ fn replay_frame_body(body: &[u8], store: &mut VolatileStore) -> Result<(), OpenE
                     .map_err(OpenError::Read)?;
             }
             TAG_CHECKPOINT_CLOCK => {
-                let has_expected = cur.take_u8()?;
-                let expected = match has_expected {
+                let expected = match cur.take_u8()? {
                     0 => None,
-                    1 => {
-                        let domain = cur.take_32()?;
-                        let tick = cur.take_u64()?;
-                        let logical = cur.take_u64()?;
-                        Some(SessionClockAnchor {
-                            reading: SessionClockReading { domain, tick },
-                            logical,
-                        })
-                    }
+                    1 => Some(SessionClockAnchor {
+                        reading: cur.take_clock_reading()?,
+                        logical: cur.take_u64()?,
+                    }),
                     _ => return Err(OpenError::Corrupt),
                 };
-                let domain = cur.take_32()?;
-                let tick = cur.take_u64()?;
+                let reading = cur.take_clock_reading()?;
                 store
-                    .checkpoint_session_clock(expected, SessionClockReading { domain, tick })
+                    .checkpoint_session_clock(expected, reading)
                     .map_err(OpenError::Read)?;
             }
             TAG_EXPIRE_MESSAGES => {
-                let domain = cur.take_32()?;
-                let tick = cur.take_u64()?;
+                let now = MessageTime {
+                    logical: cur.take_u64()?,
+                };
                 let publication = |cur: &mut Cursor<'_>| {
                     PublicationId::from_be_slice(cur.take(32)?).map_err(|_| OpenError::Corrupt)
                 };
@@ -4435,7 +4436,7 @@ fn replay_frame_body(body: &[u8], store: &mut VolatileStore) -> Result<(), OpenE
                     return Err(OpenError::Corrupt);
                 }
                 store
-                    .expire_messages(MessageTime { domain, tick }, after, limit)
+                    .expire_messages(now, after, limit)
                     .map_err(OpenError::Read)?;
             }
             TAG_END_DELIVERIES => {
@@ -4848,10 +4849,7 @@ mod tests {
     /// is damage.
     #[test]
     fn a_sweep_out_of_its_bounds_is_damage() {
-        let now = MessageTime {
-            domain: [1; 32],
-            tick: 1,
-        };
+        let now = MessageTime { logical: 1 };
         let sweep = |limit| {
             let mut body = 1u16.to_be_bytes().to_vec();
             encode_expire_messages_record(&mut body, now, None, limit);

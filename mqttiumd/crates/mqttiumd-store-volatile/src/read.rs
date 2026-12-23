@@ -10,7 +10,6 @@ use mqttiumd_contract::effects::RecoveredFact;
 use mqttiumd_contract::ids::{
     DeliveryId, InboundPacketId, OperationId, PublicationId, Revision, SessionId,
 };
-use mqttiumd_contract::message_expiry::MessageTime;
 use mqttiumd_contract::outcome::{CommitFacts, Knowledge, RejectReason};
 use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_contract::pubsub::{
@@ -118,9 +117,6 @@ pub(crate) fn check_delivery_metadata(
     let publication = store
         .publication_view(&delivery.publication)
         .ok_or(ReadError::InvalidData)?;
-    if let Some(expiry) = publication.expiry() {
-        expiry.deadline().map_err(|_| ReadError::InvalidData)?;
-    }
     if (record.retain && !publication.retain)
         || (record.cause == DeliveryCause::RetainedReplay
             && (!record.retain
@@ -189,12 +185,6 @@ pub(crate) fn validate_retained(
             .publications
             .get(&record.publication)
             .ok_or(ReadError::InvalidData)?;
-        if let Some(expiry) = publication.expiry() {
-            if expiry.observed.domain == [0; 32] {
-                return Err(ReadError::InvalidData);
-            }
-            expiry.deadline().map_err(|_| ReadError::InvalidData)?;
-        }
         let payload = store
             .payloads
             .get(&publication.payload)
@@ -223,13 +213,11 @@ pub(crate) fn validate_retained(
 
 pub(crate) fn check_inventory_bound(store: &VolatileStore) -> Result<(), ReadError> {
     validate_wills(store)?;
-    for publication in store.publications.iter().map(|(_, row)| row) {
-        if let Some(expiry) = publication.expiry() {
-            if expiry.observed.domain == [0; 32] {
-                return Err(ReadError::InvalidData);
-            }
-            expiry.deadline().map_err(|_| ReadError::InvalidData)?;
-        }
+    // An instant says something only beside the broker's time.
+    if store.session_clock.is_none()
+        && (store.publications.iter()).any(|(_, row)| row.expiry().is_some())
+    {
+        return Err(ReadError::InvalidData);
     }
     for (&id, row) in store.sessions.iter() {
         let opened_by = store.sessions.opened_by(id, row);
@@ -330,17 +318,6 @@ pub(crate) fn check_inventory_bound(store: &VolatileStore) -> Result<(), ReadErr
     Ok(())
 }
 
-pub(crate) fn check_message_observation(
-    store: &VolatileStore,
-    now: MessageTime,
-) -> Result<(), ReadError> {
-    let anchor = store.session_clock.ok_or(ReadError::InvalidData)?;
-    if now.domain == [0; 32] || now.domain != anchor.reading.domain {
-        return Err(ReadError::InvalidData);
-    }
-    Ok(())
-}
-
 /// Called by the expiry sweep only, after it moved the inline rows to the
 /// general tables.
 pub(crate) fn check_message_candidate(
@@ -349,12 +326,6 @@ pub(crate) fn check_message_candidate(
 ) -> Result<(), ReadError> {
     debug_assert!(store.inline_live.is_empty(), "sweep reads general rows");
     let publication = store.publications.get(&id).ok_or(ReadError::InvalidData)?;
-    if let Some(expiry) = publication.expiry() {
-        if expiry.observed.domain == [0; 32] {
-            return Err(ReadError::InvalidData);
-        }
-        expiry.deadline().map_err(|_| ReadError::InvalidData)?;
-    }
     let topic = publication.topic.as_slice();
     if topic.is_empty()
         || topic.len() > STORED_TOPIC_BYTES
@@ -982,7 +953,7 @@ pub(crate) fn build_snapshot(
     meter.step(256)?;
     if store.session_clock.is_some() {
         budget.check_field(32)?;
-        meter.step(176)?;
+        meter.step(184)?;
     }
     for intent in store.wills.rows().values() {
         for field in [&intent.client_id, &intent.spec.topic, &intent.spec.payload] {
@@ -1080,10 +1051,6 @@ pub(crate) fn build_snapshot(
     }
     let mut publications = BTreeMap::new();
     for (id, record) in store.publications.iter() {
-        let expiry = record.expiry();
-        if let Some(expiry) = expiry {
-            expiry.deadline().map_err(|_| ReadError::InvalidData)?;
-        }
         meter.field(32, 32)?;
         meter.field(record.topic.len(), STORED_TOPIC_BYTES)?;
         let props_bytes = record.properties.as_ref().map_or(0, |p| p.wire_len());
@@ -1095,7 +1062,7 @@ pub(crate) fn build_snapshot(
         }
         meter.step(
             248usize
-                .checked_add(if expiry.is_some() { 44 } else { 0 })
+                .checked_add(if record.expiry().is_some() { 12 } else { 0 })
                 .and_then(|n| n.checked_add(record.topic.len()))
                 .and_then(|n| n.checked_add(props_bytes))
                 .ok_or(ReadError::LimitExceeded)?,
