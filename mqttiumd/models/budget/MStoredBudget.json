@@ -3,7 +3,7 @@
   "status": "specification",
   "acceptance": 2,
   "applies_to": "proposed",
-  "summary": "Two-share stored-message budget, reference shares, and read-only limit- and constant-change opening (records 0032, 0034, 0037, 0048, 0055, and 0075): ordinary messages compare against 7/8 of stored_budget and max_stored_messages, arming a Will compares against 1/8 and against the whole, firing an armed Will compares against the whole only so a cut client whose CONNECT waits for its pending Will (record 0037) always comes back and drains while the whole is never passed across repeated cuts and returns, and an opening under the same limits accepts every store a run can make; plus exact counter telescoping, universal capacity rule, read-only fit_check, and crash-safe append-only log recovery.",
+  "summary": "Two-share stored-message budget, reference shares, and read-only limit- and constant-change opening (records 0032, 0034, 0037, 0048, 0055, and 0075): ordinary messages compare against 7/8 of stored_budget and max_stored_messages, arming a Will compares against 1/8 and against the whole, firing an armed Will compares against the whole only so a cut client whose CONNECT waits for its pending Will (record 0037) always comes back and drains while the whole is never passed across repeated cuts and returns, and an opening under the same limits accepts every store a run can make; replays of retained messages in pages, whose cursor counts by its text and is given back when it moves or its replay ends, and which pass the limits of a full store by one copy and one cursor for each session at most; plus exact counter telescoping, universal capacity rule, read-only fit_check, and crash-safe append-only log recovery.",
   "issues": [
     648
   ],
@@ -12,7 +12,8 @@
     "mqttiumd/crates/mqttiumd-store-sqlite/tests/conformance.rs",
     "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
     "mqttiumd/crates/mqttiumd-store-volatile/tests/log_faults.rs",
-    "mqttiumd/crates/mqttiumd/tests/limits_wire.rs"
+    "mqttiumd/crates/mqttiumd/tests/limits_wire.rs",
+    "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs"
   ],
   "mutant_actions": {},
   "witnesses": {
@@ -62,7 +63,16 @@
         "Step2c_RemoveSidecars": "isolated in-memory budget telescoping configuration",
         "Step2c_WriteImgRlim": "isolated in-memory budget telescoping configuration",
         "Step2d_FreshMlog": "isolated in-memory budget telescoping configuration",
-        "Step2e_OpenEpoch": "isolated in-memory budget telescoping configuration"
+        "Step2e_OpenEpoch": "isolated in-memory budget telescoping configuration",
+        "OthersFill": "tested in repaired-replays",
+        "OthersLeave": "tested in repaired-replays",
+        "StartReplay": "tested in repaired-replays",
+        "RemoveReplay": "tested in repaired-replays",
+        "ServeReplayPage": "tested in repaired-replays",
+        "FinishReplayCopy": "tested in repaired-replays",
+        "ExpireReplayCopy": "tested in repaired-replays",
+        "SweepReplayCopy": "tested in repaired-replays",
+        "EndReplaySession": "tested in repaired-replays"
       }
     },
     {
@@ -105,7 +115,16 @@
         "Step2c_RemoveSidecars": "isolated bytes-full cut-and-return Will recovery configuration",
         "Step2c_WriteImgRlim": "isolated bytes-full cut-and-return Will recovery configuration",
         "Step2d_FreshMlog": "isolated bytes-full cut-and-return Will recovery configuration",
-        "Step2e_OpenEpoch": "isolated bytes-full cut-and-return Will recovery configuration"
+        "Step2e_OpenEpoch": "isolated bytes-full cut-and-return Will recovery configuration",
+        "OthersFill": "tested in repaired-replays",
+        "OthersLeave": "tested in repaired-replays",
+        "StartReplay": "tested in repaired-replays",
+        "RemoveReplay": "tested in repaired-replays",
+        "ServeReplayPage": "tested in repaired-replays",
+        "FinishReplayCopy": "tested in repaired-replays",
+        "ExpireReplayCopy": "tested in repaired-replays",
+        "SweepReplayCopy": "tested in repaired-replays",
+        "EndReplaySession": "tested in repaired-replays"
       }
     },
     {
@@ -148,7 +167,16 @@
         "Step2c_RemoveSidecars": "isolated reference-full cut-and-return Will recovery configuration",
         "Step2c_WriteImgRlim": "isolated reference-full cut-and-return Will recovery configuration",
         "Step2d_FreshMlog": "isolated reference-full cut-and-return Will recovery configuration",
-        "Step2e_OpenEpoch": "isolated reference-full cut-and-return Will recovery configuration"
+        "Step2e_OpenEpoch": "isolated reference-full cut-and-return Will recovery configuration",
+        "OthersFill": "tested in repaired-replays",
+        "OthersLeave": "tested in repaired-replays",
+        "StartReplay": "tested in repaired-replays",
+        "RemoveReplay": "tested in repaired-replays",
+        "ServeReplayPage": "tested in repaired-replays",
+        "FinishReplayCopy": "tested in repaired-replays",
+        "ExpireReplayCopy": "tested in repaired-replays",
+        "SweepReplayCopy": "tested in repaired-replays",
+        "EndReplaySession": "tested in repaired-replays"
       }
     },
     {
@@ -184,7 +212,16 @@
         "FinishFiredWill": "tested in repaired-will-bytes and repaired-will-refs",
         "ReopenSameLimits": "tested in repaired-will-bytes and repaired-will-refs",
         "PersistStateForOpen": "tested in repaired-open-lower and repaired-open-calculated",
-        "RetryAfterRefusal": "tested in repaired-open-lower"
+        "RetryAfterRefusal": "tested in repaired-open-lower",
+        "OthersFill": "tested in repaired-replays",
+        "OthersLeave": "tested in repaired-replays",
+        "StartReplay": "tested in repaired-replays",
+        "RemoveReplay": "tested in repaired-replays",
+        "ServeReplayPage": "tested in repaired-replays",
+        "FinishReplayCopy": "tested in repaired-replays",
+        "ExpireReplayCopy": "tested in repaired-replays",
+        "SweepReplayCopy": "tested in repaired-replays",
+        "EndReplaySession": "tested in repaired-replays"
       }
     },
     {
@@ -223,7 +260,16 @@
         "PersistStateForOpen": "isolated trailing unreceipted frame configuration",
         "RetryAfterRefusal": "tested in repaired-open-lower",
         "Step2a_WriteImgR1": "tested in repaired-open-raise",
-        "Step2a_RenameNext": "tested in repaired-open-raise"
+        "Step2a_RenameNext": "tested in repaired-open-raise",
+        "OthersFill": "tested in repaired-replays",
+        "OthersLeave": "tested in repaired-replays",
+        "StartReplay": "tested in repaired-replays",
+        "RemoveReplay": "tested in repaired-replays",
+        "ServeReplayPage": "tested in repaired-replays",
+        "FinishReplayCopy": "tested in repaired-replays",
+        "ExpireReplayCopy": "tested in repaired-replays",
+        "SweepReplayCopy": "tested in repaired-replays",
+        "EndReplaySession": "tested in repaired-replays"
       }
     },
     {
@@ -259,7 +305,16 @@
         "StartRotation": "tested in repaired-open-raise",
         "AdmitPostRotCmd5": "tested in repaired-open-raise",
         "Step2a_WriteImgR1": "tested in repaired-open-raise",
-        "Step2a_RenameNext": "tested in repaired-open-raise"
+        "Step2a_RenameNext": "tested in repaired-open-raise",
+        "OthersFill": "tested in repaired-replays",
+        "OthersLeave": "tested in repaired-replays",
+        "StartReplay": "tested in repaired-replays",
+        "RemoveReplay": "tested in repaired-replays",
+        "ServeReplayPage": "tested in repaired-replays",
+        "FinishReplayCopy": "tested in repaired-replays",
+        "ExpireReplayCopy": "tested in repaired-replays",
+        "SweepReplayCopy": "tested in repaired-replays",
+        "EndReplaySession": "tested in repaired-replays"
       }
     },
     {
@@ -297,7 +352,16 @@
         "AdmitPostRotCmd5": "tested in repaired-open-raise",
         "RetryAfterRefusal": "lowered calculated budget never refuses start-up",
         "Step2a_WriteImgR1": "tested in repaired-open-raise",
-        "Step2a_RenameNext": "tested in repaired-open-raise"
+        "Step2a_RenameNext": "tested in repaired-open-raise",
+        "OthersFill": "tested in repaired-replays",
+        "OthersLeave": "tested in repaired-replays",
+        "StartReplay": "tested in repaired-replays",
+        "RemoveReplay": "tested in repaired-replays",
+        "ServeReplayPage": "tested in repaired-replays",
+        "FinishReplayCopy": "tested in repaired-replays",
+        "ExpireReplayCopy": "tested in repaired-replays",
+        "SweepReplayCopy": "tested in repaired-replays",
+        "EndReplaySession": "tested in repaired-replays"
       }
     },
     {
@@ -339,7 +403,61 @@
         "PersistStateForOpen": "isolated SQLite WAL checkpoint configuration",
         "RetryAfterRefusal": "isolated SQLite WAL checkpoint configuration",
         "Step2a_WriteImgR1": "isolated SQLite WAL checkpoint configuration",
-        "Step2a_RenameNext": "isolated SQLite WAL checkpoint configuration"
+        "Step2a_RenameNext": "isolated SQLite WAL checkpoint configuration",
+        "OthersFill": "tested in repaired-replays",
+        "OthersLeave": "tested in repaired-replays",
+        "StartReplay": "tested in repaired-replays",
+        "RemoveReplay": "tested in repaired-replays",
+        "ServeReplayPage": "tested in repaired-replays",
+        "FinishReplayCopy": "tested in repaired-replays",
+        "ExpireReplayCopy": "tested in repaired-replays",
+        "SweepReplayCopy": "tested in repaired-replays",
+        "EndReplaySession": "tested in repaired-replays"
+      }
+    },
+    {
+      "config": "MStoredBudget-repaired-replays.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "BudgetExact",
+        "OneCursorEach",
+        "OneCopyAndOneCursorAbove",
+        "EveryCopyCanLeave"
+      ],
+      "disabled_actions": {
+        "AdmitCmd1": "tested in repaired-budget-ops",
+        "AttemptRefusedCmd2": "tested in repaired-open-raise",
+        "CheckpointClean": "tested in repaired-open-noreceipt",
+        "AdmitRetainedV1": "tested in repaired-budget-ops",
+        "EmergencyReplayOverBudget": "tested in repaired-budget-ops",
+        "ReplaceRetainedSmaller": "tested in repaired-budget-ops",
+        "ArmWill": "tested in repaired-budget-ops",
+        "FireWill": "tested in repaired-budget-ops",
+        "FinishOneRef": "tested in repaired-budget-ops",
+        "AdmitClientQueueMsg": "tested in repaired-will-bytes",
+        "CutClient": "tested in repaired-will-bytes",
+        "FireClientWill": "tested in repaired-will-bytes",
+        "ReconnectClientWithWill": "tested in repaired-will-bytes",
+        "ReconnectClientNoWill": "tested in repaired-will-bytes",
+        "DrainClientQueue": "tested in repaired-will-bytes",
+        "FinishFiredWill": "tested in repaired-will-bytes",
+        "ReopenSameLimits": "tested in repaired-will-bytes",
+        "StartRotation": "tested in repaired-open-raise",
+        "AdmitPostRotCmd5": "tested in repaired-open-raise",
+        "PersistStateForOpen": "tested in repaired-open-lower",
+        "Crash": "tested in repaired-open-raise",
+        "OpenReadOnlyPass": "tested in repaired-open-raise",
+        "RetryAfterRefusal": "tested in repaired-open-lower",
+        "Step2_0_WalCheckpoint": "tested in repaired-open-raise",
+        "Step2a_WriteImgR1": "tested in repaired-open-raise",
+        "Step2a_RenameNext": "tested in repaired-open-raise",
+        "Step2b_CleanLog": "tested in repaired-open-raise",
+        "Step2c_RemoveSidecars": "tested in repaired-open-raise",
+        "Step2c_WriteImgRlim": "tested in repaired-open-raise",
+        "Step2d_FreshMlog": "tested in repaired-open-raise",
+        "Step2e_OpenEpoch": "tested in repaired-open-raise"
       }
     },
     {
@@ -353,6 +471,12 @@
       "kind": "reach",
       "expect": "violation",
       "invariant": "NoCutFullRefsWitness"
+    },
+    {
+      "config": "MStoredBudget-reach-two-sessions-above.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoTwoSessionsAboveWitness"
     },
     {
       "config": "MStoredBudget-mut-fire-against-messages-share.cfg",
@@ -472,6 +596,102 @@
         {
           "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_faults.rs",
           "test": "a_killed_file_opened_as_a_log_keeps_its_last_commits"
+        }
+      ]
+    },
+    {
+      "config": "MStoredBudget-mut-page-of-any-replay.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "OneCopyAndOneCursorAbove",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
+          "test": "a_page_is_for_the_first_replay_of_its_session"
+        }
+      ]
+    },
+    {
+      "config": "MStoredBudget-mut-page-skips-expired-copies.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "OneCopyAndOneCursorAbove",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
+          "test": "a_full_store_serves_one_message_at_a_time"
+        }
+      ]
+    },
+    {
+      "config": "MStoredBudget-mut-compares-what-is-not-raised.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "EveryCopyCanLeave",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
+          "test": "a_full_store_serves_one_message_at_a_time"
+        }
+      ]
+    },
+    {
+      "config": "MStoredBudget-mut-page-keeps-the-old-cursor.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "BudgetExact",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
+          "test": "the_place_of_a_replay_is_counted"
+        }
+      ]
+    },
+    {
+      "config": "MStoredBudget-mut-last-page-keeps-the-cursor.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "BudgetExact",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
+          "test": "the_place_of_a_replay_is_counted"
+        }
+      ]
+    },
+    {
+      "config": "MStoredBudget-mut-unsubscribe-keeps-the-cursor.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "BudgetExact",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
+          "test": "the_place_of_a_replay_is_counted"
+        }
+      ]
+    },
+    {
+      "config": "MStoredBudget-mut-subscribe-keeps-the-cursor.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "BudgetExact",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
+          "test": "the_place_of_a_replay_is_counted"
+        }
+      ]
+    },
+    {
+      "config": "MStoredBudget-mut-session-end-keeps-the-cursor.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "BudgetExact",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
+          "test": "the_place_of_a_replay_is_counted"
         }
       ]
     }

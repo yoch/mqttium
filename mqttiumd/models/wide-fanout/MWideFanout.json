@@ -7,7 +7,9 @@
   "issues": [
     648
   ],
-  "tests": [],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-store-sqlite/tests/conformance.rs"
+  ],
   "mutant_actions": {},
   "witnesses": {},
   "configs": [
@@ -89,10 +91,12 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "DigestMismatchDetected",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "Wide fan-out admission not yet built; tests to be written with wide fan-out."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/conformance.rs",
+          "test": "wide_publications_are_those_of_the_reference"
+        }
+      ]
     },
     {
       "config": "MWideFanout-mut-double-release-queue.cfg",

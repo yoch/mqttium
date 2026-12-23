@@ -126,10 +126,12 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoStaleStreamDuplicate",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "The replay by pages (replay_streams, kind 29) is not built: a SUBSCRIBE has no stream to clear."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
+          "test": "a_replay_asked_for_again_without_a_topic_ends"
+        }
+      ]
     },
     {
       "config": "MRetainedOwnership-reach-ownership.cfg",

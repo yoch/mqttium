@@ -10,7 +10,8 @@
   "tests": [
     "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
     "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
-    "mqttiumd/crates/mqttiumd/tests/retained_wire.rs"
+    "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs"
   ],
   "replays": [
     {
@@ -314,10 +315,12 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "InOrder",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "A test of a replay stream and of live messages at QoS 0 comes with the hold on the pages."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "live_qos0_waits_for_the_copies"
+        }
+      ]
     },
     {
       "config": "MQos0Hold-mut-absent-raises-nothing.cfg",

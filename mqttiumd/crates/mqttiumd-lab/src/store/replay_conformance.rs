@@ -13,11 +13,14 @@ use mqttiumd_contract::command::{
     ClaimDelivery, Command, ConsumeDelivery, DeliveryCause, Recipe, UpdateSubscriptions,
 };
 use mqttiumd_contract::effects::RecoveredFact;
-use mqttiumd_contract::ids::{OutboundPacketId, Revision, SessionId, StoreIncarnation};
+use mqttiumd_contract::ids::{OutboundPacketId, PayloadSeq, Revision, SessionId, StoreIncarnation};
 use mqttiumd_contract::message_expiry::{MarkDeliveryStarted, MessageTime};
 use mqttiumd_contract::outcome::{CommitFacts, RejectReason, StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::Qos;
 use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions, WORK_PAGE_LIMIT};
+use mqttiumd_contract::receipts::{
+    ReceiptClosure, ReceiptCollection, ReceiptCollectionReply, ReceiptOrigin,
+};
 use mqttiumd_contract::replay_page::{InlineBounds, PAGE_SIZE, ReplayPage};
 
 type Make<'a, S> = &'a dyn Fn(StoreIncarnation, Limits) -> S;
@@ -377,9 +380,47 @@ pub fn a_page_serves_the_replay_it_was_asked_for<S: DurableStore>(make: Make<'_,
     assert_eq!(r.send(b).len(), 10);
 }
 
+/// The receipt of a page is removed only once every identity given to the page
+/// is closed, those it did not use included: a later message cannot take one.
+pub fn the_identities_of_a_page_are_closed_with_its_receipt<S: DurableStore>(make: Make<'_, S>) {
+    let mut r = Replays::new(make, roomy());
+    let b = r.w.b;
+    r.retain_below("a", 65);
+    let cutoff = r
+        .subscribe(b, &[(b"a/#", Qos::AtMostOnce, 0)])
+        .expect("pages");
+    for (first, served) in [(500_000_000, 64), (500_000_100, 1)] {
+        let page = r.page_from(b, b"a/#", cutoff, PAGE_SIZE, first);
+        assert!(r.serve(&page).is_ok_and(|page| page.served == served));
+    }
+    let last = 500_000_100 + u64::from(PAGE_SIZE) - 1;
+    let page = operation_id(r.w.epoch, r.seq);
+    let mut close = |publication| {
+        let collection = ReceiptCollection {
+            closure: ReceiptClosure {
+                origin: ReceiptOrigin::of(page),
+                through: page.sequence(),
+                publication_through: publication_id(r.w.epoch, publication).sequence(),
+                payload_through: PayloadSeq::new(r.seq),
+            },
+            limit: 128,
+        };
+        r.w.store.collect_receipts(collection).expect("an answer")
+    };
+    assert!(matches!(
+        close(last - 1),
+        ReceiptCollectionReply::Refused(_)
+    ));
+    assert!(matches!(
+        close(last),
+        ReceiptCollectionReply::Applied { .. }
+    ));
+}
+
 /// The replays of a session are served one after the other, the oldest first,
 /// then by their filters: a page of another one is refused, and none but the
-/// first has gone on from its beginning.
+/// first has gone on from its beginning. A message committed between the start
+/// of two of them is shown when the first has ended.
 pub fn a_page_is_for_the_first_replay_of_its_session<S: DurableStore>(make: Make<'_, S>) {
     let failed = Err(RejectReason::PreconditionFailed);
     let mut r = Replays::new(make, roomy());
@@ -389,6 +430,7 @@ pub fn a_page_is_for_the_first_replay_of_its_session<S: DurableStore>(make: Make
     }
     let filters: [&[u8]; 3] = [b"c/#", b"a/#", b"b/#"];
     let first = r.subscribe(b, &[(filters[0], Qos::AtMostOnce, 0)]);
+    r.retain(b"c/live", &[b]);
     let both = filters[1..].iter().map(|f| (*f, Qos::AtMostOnce, 0));
     let second = r.subscribe(b, &both.collect::<Vec<_>>());
     let cutoffs = [first, second, second].map(|cutoff| cutoff.expect("pages"));
@@ -402,6 +444,8 @@ pub fn a_page_is_for_the_first_replay_of_its_session<S: DurableStore>(make: Make
         for served in [64, 1] {
             let page = r.page(b, filter, cutoff, PAGE_SIZE);
             assert!(r.serve(&page).is_ok_and(|page| page.served == served));
+            let live = r.send(b).iter().any(|(_, replay)| !replay);
+            assert_eq!(live, index > 0 || served == 1);
         }
     }
     assert!(r.state().replay_streams.is_empty());
@@ -1105,6 +1149,7 @@ mod tests {
             MemoryStore::reopen(store.snapshot().expect("snapshot"))
         });
         a_page_serves_the_replay_it_was_asked_for(make);
+        the_identities_of_a_page_are_closed_with_its_receipt(make);
         a_page_is_for_the_first_replay_of_its_session(make);
         the_place_of_a_replay_is_counted(make);
         a_small_subscription_during_a_replay_comes_after_it(make);

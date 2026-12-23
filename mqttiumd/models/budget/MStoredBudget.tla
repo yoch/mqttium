@@ -22,6 +22,14 @@
 (* - read-only fit_check: compares a limit only if strictly lowered (or    *)
 (*   for the three budgets only when (M, E) changes; calculated budgets    *)
 (*   never refuse start-up and drain downward under the capacity rule);    *)
+(* - replays of retained messages in pages: the text of the cursor of a    *)
+(*   replay counts with the text of the publications, and is given back    *)
+(*   each time the cursor moves or the replay ends. A session has one      *)
+(*   cursor at most, for the store serves only its first replay. A full    *)
+(*   store takes a page of one copy above its limits if the session has    *)
+(*   no copy left at all, expired or not, so each session with a replay    *)
+(*   can pass them by one copy and one cursor                              *)
+(*   (`OneCopyAndOneCursorAbove`);                                         *)
 (* - append-only log opening with half-done .mlog.next rotation, valid     *)
 (*   trailing unreceipted frame, SQLite WAL checkpoint before sidecar      *)
 (*   removal, revision bump R_lim = R2 + 1, and crashes at every step.     *)
@@ -37,10 +45,16 @@ CONSTANTS
     AllowCalcLower,     \* BOOLEAN: exercise lowered calculated budget
     StartWalPending,    \* BOOLEAN: start from crashed SQLite file with uncheckpointed -wal
     AllowCrashInOpen,   \* BOOLEAN: allow Crash between every pair of opening commit steps
+    ReplaySessions,     \* sessions that replay retained messages in pages; 0: the other modes
+    AllowExpiry,        \* BOOLEAN: the copies of a replay may expire
     Mutation            \* "none", "replay-under-new-limits", "rotation-after-image",
                         \* "rlim-equals-r2", "refused-open-writes", "skip-wal-checkpoint",
                         \* "fire-against-messages-share", "arm-not-against-whole",
-                        \* "opening-against-messages-share"
+                        \* "opening-against-messages-share", "page-of-any-replay",
+                        \* "page-keeps-the-old-cursor", "last-page-keeps-the-cursor",
+                        \* "unsubscribe-keeps-the-cursor", "subscribe-keeps-the-cursor",
+                        \* "session-end-keeps-the-cursor", "page-skips-expired-copies",
+                        \* "compares-what-is-not-raised"
 
 Mutations == {
     "none",
@@ -51,7 +65,15 @@ Mutations == {
     "skip-wal-checkpoint",
     "fire-against-messages-share",
     "arm-not-against-whole",
-    "opening-against-messages-share"
+    "opening-against-messages-share",
+    "page-of-any-replay",
+    "page-keeps-the-old-cursor",
+    "last-page-keeps-the-cursor",
+    "unsubscribe-keeps-the-cursor",
+    "subscribe-keeps-the-cursor",
+    "session-end-keeps-the-cursor",
+    "page-skips-expired-copies",
+    "compares-what-is-not-raised"
 }
 
 FillModes == {"none", "bytes", "refs"}
@@ -88,6 +110,8 @@ L2High    == [budget |-> 56, retBudget |-> 28, willBudget |-> 7, refs |-> 16, wi
 L2Low     == [budget |-> 8,  retBudget |-> 4,  willBudget |-> 1, refs |-> 1,  willRefs |-> 0]
 L2CalcLow == [budget |-> 8,  retBudget |-> 4,  willBudget |-> 1, refs |-> 8,  willRefs |-> 1]
 LWill     == [budget |-> 64, retBudget |-> 32, willBudget |-> 8, refs |-> 16, willRefs |-> 2]
+\* Without a share for Wills, so that the messages of the others can fill it whole.
+LReplay   == [budget |-> 10, retBudget |-> 5,  willBudget |-> 0, refs |-> 4,  willRefs |-> 0]
 
 \* Exact raw counter record.
 ZeroAcc == [
@@ -103,18 +127,27 @@ ZeroAcc == [
 \*   qMsgs:      SUBSET {1, 2, 3}                (client's queued messages in WillFillMode)
 \*   cWill:      "none" | "armed" | "pending_fire" (client's Will in wills table)
 \*   firedWills: SUBSET {1, 2}                   (fired Will publications from cuts 1..2)
+\*   others:     BOOLEAN                         (messages of other clients fill the store)
+\*   streams:    [session -> its replays, the lowest cut-off first: the filter, and the
+\*               topic of the cursor, or 0]
+\*   toSend:     [session -> [topic -> copies left to send]]
+\*   expired:    [session -> [topic -> copies that have expired and still count]]
 \*   acc:        raw meta.used_* counters updated incrementally
+Sessions == 1..ReplaySessions
+Topics == 1..3
+Filters == 1..2
+NoCopies == [topic \in Topics |-> 0]
+
 EmptyState == [
     live |-> {}, retVer |-> 0, replay |-> FALSE, willSt |-> "none",
     qMsgs |-> {}, cWill |-> "none", firedWills |-> {},
+    others |-> FALSE, streams |-> [s \in Sessions |-> <<>>],
+    toSend |-> [s \in Sessions |-> NoCopies], expired |-> [s \in Sessions |-> NoCopies],
     acc |-> ZeroAcc
 ]
 
-WillInitState == [
-    live |-> {}, retVer |-> 0, replay |-> FALSE, willSt |-> "none",
-    qMsgs |-> {}, cWill |-> "armed", firedWills |-> {},
-    acc |-> [ZeroAcc EXCEPT !.wills = 1, !.willBytes = 2]
-]
+WillInitState ==
+    [EmptyState EXCEPT !.cWill = "armed", !.acc.wills = 1, !.acc.willBytes = 2]
 
 \* Queue message dimensions for WillFillMode ("bytes" vs "refs").
 QBytes(id) ==
@@ -129,6 +162,25 @@ QPubH(id) ==
 
 QRefs(id) ==
     IF WillFillMode = "refs" /\ id = 1 THEN 13 ELSE 1
+
+\* Replays: a filter matches the three topics, whose texts have these lengths. A cursor
+\* goes to a longer text and to a shorter one. A copy costs its reference (E) and the text
+\* of its topic; its payload is the one of the retained message.
+TextLen(topic) == IF topic = 0 THEN 0 ELSE <<3, 1, 2>>[topic]
+Longest == 3
+PageMax == 2
+
+\* The messages of the others: they fill both limits of LReplay exactly.
+OthersBytes == 5
+OthersRefs == 4
+
+RECURSIVE SumOver(_, _)
+SumOver(f, S) ==
+    IF S = {} THEN 0 ELSE LET x == CHOOSE x \in S : TRUE IN f[x] + SumOver(f, S \ {x})
+Sum(f) == SumOver(f, DOMAIN f)
+
+TextOf(copies) == Sum([topic \in Topics |-> copies[topic] * TextLen(topic)])
+CursorText(streams) == Sum([i \in DOMAIN streams |-> TextLen(streams[i].after)])
 
 \* Independent recomputation of raw counters from tables (for BudgetExact).
 RecomputeAcc(st) ==
@@ -166,11 +218,16 @@ RecomputeAcc(st) ==
         awN  == (IF st.willSt = "armed" THEN 1 ELSE 0)
                 + (IF st.cWill \in {"armed", "pending_fire"} THEN 1 ELSE 0)
         awB  == 2 * awN
+        \* Replays in pages: the copies and the text of the cursors.
+        othersN == IF st.others THEN 1 ELSE 0
+        rpR == Sum([s \in Sessions |-> Sum(st.toSend[s]) + Sum(st.expired[s])])
+        rpH == Sum([s \in Sessions |-> TextOf(st.toSend[s]) + TextOf(st.expired[s])
+                                       + CursorText(st.streams[s])])
     IN [
-        payloadBytes |-> livePB + retOwnPB + extraReplayPB + fwPB + qPB,
-        payloads     |-> liveN + retN + extraReplayP + fwN + qP,
-        pubBytes     |-> liveH + retOwnH + replayH + fwH + qH,
-        refs         |-> liveN + retN + replayR + fwN + qR,
+        payloadBytes |-> livePB + retOwnPB + extraReplayPB + fwPB + qPB + othersN * OthersBytes,
+        payloads     |-> liveN + retN + extraReplayP + fwN + qP + othersN,
+        pubBytes     |-> liveH + retOwnH + replayH + fwH + qH + rpH,
+        refs         |-> liveN + retN + replayR + fwN + qR + othersN * OthersRefs + rpR,
         wills        |-> awN,
         willBytes    |-> awB,
         retained     |-> retN,
@@ -197,8 +254,10 @@ LimitMsgRefs(lim)  == lim.refs - lim.willRefs
 
 \* Universal capacity rule (record 0048): a limit refuses an operation only if
 \* the operation raises that total (after > before) AND after > limit.
+\* Mutant "compares-what-is-not-raised" forgets the first half.
 FitsRaised(before, after, limit) ==
-    (after <= before) \/ (after <= limit)
+    \/ after <= before /\ Mutation # "compares-what-is-not-raised"
+    \/ after <= limit
 
 \* Arming a Will compares against its 1/8 share AND against the whole (bytes and refs).
 \* Mutant "arm-not-against-whole" skips the whole comparisons.
@@ -353,6 +412,18 @@ willModeVars == <<
     hadFullCutFire, sawCutFullBytesDrained, sawCutFullRefsDrained
 >>
 
+\* Everything but the state of the store, for the actions of the replays.
+allButRam == <<
+    phase, ramRev, ramLim, ramC, ramCalcLow, calcPeakBudget, calcGrewUnderExcess,
+    img, walPending, walImg, mlog, mlogNext,
+    openLim, openC, openCalc, recState, recRev, recR1Img,
+    openStatus, diskMutatedOnOpen,
+    didCmd1, didCmd2, didRetV1, didRetV2, didEmergencyReplay, didWillArm, didWillFire,
+    didFinish, didStartRot, didCmd5, openAttempts,
+    ackedCmds, refusedCmds,
+    willModeVars
+>>
+
 vars == <<
     phase, ram, ramRev, ramLim, ramC, ramCalcLow, calcPeakBudget, calcGrewUnderExcess,
     img, walPending, walImg, mlog, mlogNext,
@@ -364,13 +435,15 @@ vars == <<
     willModeVars
 >>
 
-InitLim == IF WillFillMode # "none" THEN LWill ELSE L1
+InitLim ==
+    IF ReplaySessions > 0 THEN LReplay ELSE IF WillFillMode # "none" THEN LWill ELSE L1
 InitRam == IF WillFillMode # "none" THEN WillInitState ELSE EmptyState
 InitState1 == ApplyCmd(EmptyState, 1, L1, ConstsBase).st
 
 Init ==
     /\ Mutation \in Mutations
     /\ WillFillMode \in FillModes
+    /\ ReplaySessions > 0 => WillFillMode = "none"
     /\ phase = IF StartWalPending THEN "crashed" ELSE "running"
     /\ ram = InitRam
     /\ ramRev = IF StartWalPending THEN 0 ELSE 1
@@ -423,7 +496,8 @@ Init ==
 
 \* 1. Admit live QoS 1 message cmd 1 (L=9, H=2, r=1; fits under L1, logged & acked).
 AdmitCmd1 ==
-    /\ phase = "running" /\ WillFillMode = "none" /\ ~didCmd1 /\ ~didStartRot
+    /\ phase = "running" /\ WillFillMode = "none" /\ ReplaySessions = 0
+    /\ ~didCmd1 /\ ~didStartRot
     /\ LET res == ApplyCmd(ram, 1, ramLim, ramC)
            grew == ramCalcLow /\ TotalBudget(ram.acc, ramC) > ramLim.budget /\ res.ok
        IN /\ res.ok
@@ -793,6 +867,133 @@ ReopenSameLimits ==
                    clientSt, didAdmitQ, cuts,
                    hadFullCutFire, sawCutFullBytesDrained, sawCutFullRefsDrained>>
 
+\* =========================================================================
+\* Replays of retained messages in pages (ReplaySessions > 0)
+\* =========================================================================
+
+\* The store after an operation of a session: pubBytes and references that it adds, then
+\* those that it gives back.
+Charged(bytes, refs, backBytes, backRefs) ==
+    [ram.acc EXCEPT !.pubBytes = (@ + bytes) - backBytes, !.refs = (@ + refs) - backRefs]
+
+FitsLimits(acc1) ==
+    /\ FitsRaised(MessagesBudget(ram.acc, ramC), MessagesBudget(acc1, ramC), LimitMessages(ramLim))
+    /\ FitsRaised(ram.acc.refs, acc1.refs, LimitMsgRefs(ramLim))
+
+\* What the end of a replay gives back, unless the mutant forgets it for this end.
+GivenBack(text, mutant) == IF Mutation = mutant THEN 0 ELSE text
+
+Without(streams, filter) == SelectSeq(streams, LAMBDA r : r.filter # filter)
+CursorOf(streams, filter) == CursorText(SelectSeq(streams, LAMBDA r : r.filter = filter))
+
+\* 8i. The other clients fill the store, and leave it.
+OthersFill ==
+    /\ ReplaySessions > 0 /\ phase = "running" /\ ~ram.others
+    /\ LET acc1 == [ram.acc EXCEPT !.payloadBytes = @ + OthersBytes, !.payloads = @ + 1,
+                                   !.refs = @ + OthersRefs]
+       IN /\ FitsLimits(acc1)
+          /\ ram' = [ram EXCEPT !.others = TRUE, !.acc = acc1]
+    /\ UNCHANGED allButRam
+
+OthersLeave ==
+    /\ phase = "running" /\ ram.others
+    /\ ram' = [ram EXCEPT !.others = FALSE,
+                          !.acc.payloadBytes = @ - OthersBytes, !.acc.payloads = @ - 1,
+                          !.acc.refs = @ - OthersRefs]
+    /\ UNCHANGED allButRam
+
+\* 8j. A SUBSCRIBE starts the replay of a filter, or starts it again, behind the others and
+\*     without a cursor.
+StartReplay ==
+    /\ phase = "running"
+    /\ \E s \in Sessions, filter \in Filters :
+        LET text == CursorOf(ram.streams[s], filter)
+        IN ram' = [ram EXCEPT
+               !.streams[s] = Append(Without(@, filter), [filter |-> filter, after |-> 0]),
+               !.acc = Charged(0, 0, GivenBack(text, "subscribe-keeps-the-cursor"), 0)]
+    /\ UNCHANGED allButRam
+
+\* 8k. An UNSUBSCRIBE ends the replay of its filter.
+RemoveReplay ==
+    /\ phase = "running"
+    /\ \E s \in Sessions : \E i \in DOMAIN ram.streams[s] :
+        LET filter == ram.streams[s][i].filter
+            text == TextLen(ram.streams[s][i].after)
+        IN ram' = [ram EXCEPT
+               !.streams[s] = Without(@, filter),
+               !.acc = Charged(0, 0, GivenBack(text, "unsubscribe-keeps-the-cursor"), 0)]
+    /\ UNCHANGED allButRam
+
+\* 8l. The store serves a page of the first replay of a session. It visits the next topics,
+\*     as many as the limit of the page at most, and copies those that the session is to
+\*     have. The page charges the text of its new cursor and gives back the one of the old,
+\*     which is all it does with the last topic. It must fit the limits, unless it was asked
+\*     for one copy and the session has none left at all: one that has expired still takes
+\*     its place.
+NoCopyLeft(s) ==
+    /\ ram.toSend[s] = NoCopies
+    /\ ram.expired[s] = NoCopies \/ Mutation = "page-skips-expired-copies"
+
+ServeReplayPage ==
+    /\ phase = "running"
+    /\ \E s \in Sessions, limit \in {1, PageMax} : \E i \in DOMAIN ram.streams[s] :
+        /\ i = 1 \/ Mutation = "page-of-any-replay"
+        /\ LET r == ram.streams[s][i]
+               last == Min(r.after + limit, 3)
+               ends == last = 3
+               text == IF ends THEN 0 ELSE TextLen(last)
+               back == GivenBack(TextLen(r.after), IF ends THEN "last-page-keeps-the-cursor"
+                                                   ELSE "page-keeps-the-old-cursor")
+           IN \E copied \in SUBSET ((r.after + 1)..last) :
+               LET new == [topic \in Topics |-> IF topic \in copied THEN 1 ELSE 0]
+                   acc1 == Charged(TextOf(new) + text, Cardinality(copied), back, 0)
+               IN /\ FitsLimits(acc1) \/ (limit = 1 /\ NoCopyLeft(s))
+                  /\ ram' = [ram EXCEPT
+                         !.streams[s] = IF ends THEN Without(@, r.filter)
+                                        ELSE [@ EXCEPT ![i].after = last],
+                         !.toSend[s] = [topic \in Topics |-> @[topic] + new[topic]],
+                         !.acc = acc1]
+    /\ UNCHANGED allButRam
+
+\* 8m. A copy is sent and finished. Its claim comes first, and raises neither total.
+FinishReplayCopy ==
+    /\ phase = "running"
+    /\ \E s \in Sessions, topic \in Topics :
+        /\ ram.toSend[s][topic] > 0
+        /\ FitsLimits(ram.acc)
+        /\ ram' = [ram EXCEPT !.toSend[s][topic] = @ - 1,
+                              !.acc = Charged(0, 0, TextLen(topic), 1)]
+    /\ UNCHANGED allButRam
+
+\* 8n. A copy expires: it is not to be sent any more, but it counts until the sweep has
+\*     removed it.
+ExpireReplayCopy ==
+    /\ phase = "running" /\ AllowExpiry
+    /\ \E s \in Sessions, topic \in Topics :
+        /\ ram.toSend[s][topic] > 0
+        /\ ram' = [ram EXCEPT !.toSend[s][topic] = @ - 1, !.expired[s][topic] = @ + 1]
+    /\ UNCHANGED allButRam
+
+SweepReplayCopy ==
+    /\ phase = "running"
+    /\ \E s \in Sessions, topic \in Topics :
+        /\ ram.expired[s][topic] > 0
+        /\ ram' = [ram EXCEPT !.expired[s][topic] = @ - 1,
+                              !.acc = Charged(0, 0, TextLen(topic), 1)]
+    /\ UNCHANGED allButRam
+
+\* 8o. A session ends, with its copies and its replays; its identity can be taken again.
+EndReplaySession ==
+    /\ phase = "running"
+    /\ \E s \in Sessions :
+        LET copies == [topic \in Topics |-> ram.toSend[s][topic] + ram.expired[s][topic]]
+            text == GivenBack(CursorText(ram.streams[s]), "session-end-keeps-the-cursor")
+        IN /\ ram.streams[s] # <<>> \/ copies # NoCopies
+           /\ ram' = [ram EXCEPT
+                  !.streams[s] = <<>>, !.toSend[s] = NoCopies, !.expired[s] = NoCopies,
+                  !.acc = Charged(0, 0, TextOf(copies) + text, Sum(copies))]
+    /\ UNCHANGED allButRam
+
 \* 9. Start log rotation (seals .mlog at R0, creates unsealed .mlog.next at R1 = ramRev;
 \*    leaves rotation half-done without yet updating img or renaming .mlog.next).
 StartRotation ==
@@ -1139,6 +1340,15 @@ Next ==
     \/ DrainClientQueue
     \/ FinishFiredWill
     \/ ReopenSameLimits
+    \/ OthersFill
+    \/ OthersLeave
+    \/ StartReplay
+    \/ RemoveReplay
+    \/ ServeReplayPage
+    \/ FinishReplayCopy
+    \/ ExpireReplayCopy
+    \/ SweepReplayCopy
+    \/ EndReplaySession
     \/ StartRotation
     \/ AdmitPostRotCmd5
     \/ PersistStateForOpen
@@ -1180,6 +1390,9 @@ TypeOK ==
     /\ ram.qMsgs \subseteq {1, 2, 3}
     /\ ram.cWill \in {"none", "armed", "pending_fire"}
     /\ ram.firedWills \subseteq {1, 2}
+    /\ ram.others \in BOOLEAN
+    /\ \A s \in Sessions : \A i \in DOMAIN ram.streams[s] :
+           ram.streams[s][i].filter \in Filters /\ ram.streams[s][i].after \in 0..2
     /\ clientSt \in {"connected", "cut"}
     /\ didAdmitQ \in 0..3
     /\ cuts \in 0..2
@@ -1203,6 +1416,25 @@ SumWithinBudget ==
     (phase = "running" /\ ~ramCalcLow /\ ~ram.replay) =>
         /\ TotalBudget(ram.acc, ramC) <= ramLim.budget
         /\ TotalRefs(ram.acc) <= ramLim.refs
+
+\* Only the first replay of a session has a cursor.
+OneCursorEach ==
+    \A s \in Sessions : \A i \in DOMAIN ram.streams[s] : i > 1 => ram.streams[s][i].after = 0
+
+\* A session with a replay, or with the last copy of one, passes the limits of the store by
+\* one copy and one cursor at most.
+Replaying ==
+    {s \in Sessions : \/ ram.streams[s] # <<>>
+                      \/ ram.toSend[s] # NoCopies \/ ram.expired[s] # NoCopies}
+OneCopyAndOneCursorAbove ==
+    /\ TotalBudget(ram.acc, ramC)
+           <= ramLim.budget + Cardinality(Replaying) * ((ramC.E + Longest) + Longest)
+    /\ TotalRefs(ram.acc) <= ramLim.refs + Cardinality(Replaying)
+
+\* A copy can be claimed and leave whatever the store holds: above the limits too, for
+\* only what leaves brings it down again.
+EveryCopyCanLeave ==
+    phase = "running" /\ (\E s \in Sessions : ram.toSend[s] # NoCopies) => FitsLimits(ram.acc)
 
 \* An opening under the same limits accepts every store a run can make
 \* (even when fired Wills leave messages_budget or refs above the 7/8 share).
@@ -1248,5 +1480,10 @@ ClientDrains ==
 NoCutFullBytesWitness == ~sawCutFullBytesDrained
 
 NoCutFullRefsWitness == ~sawCutFullRefsDrained
+
+\* Two sessions pass the limits at the same time, each by the longest copy and cursor.
+NoTwoSessionsAboveWitness ==
+    ~(/\ TotalBudget(ram.acc, ramC) = ramLim.budget + 2 * ((ramC.E + Longest) + Longest)
+      /\ TotalRefs(ram.acc) = ramLim.refs + 2)
 
 =============================================================================

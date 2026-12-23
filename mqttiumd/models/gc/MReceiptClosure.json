@@ -9,7 +9,8 @@
   ],
   "tests": [
     "mqttiumd/crates/mqttiumd-core/src/owner/receipts.rs",
-    "mqttiumd/crates/mqttiumd-store-sqlite/tests/receipts.rs"
+    "mqttiumd/crates/mqttiumd-store-sqlite/tests/receipts.rs",
+    "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs"
   ],
   "mutant_actions": {},
   "witnesses": {},
@@ -148,10 +149,12 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "PublicationIdentityUnique",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "The replay by pages (kind 29) is not built: no store takes a ReplayPage yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
+          "test": "the_identities_of_a_page_are_closed_with_its_receipt"
+        }
+      ]
     }
   ]
 }

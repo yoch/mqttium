@@ -10,7 +10,9 @@
   "tests": [
     "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
     "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
-    "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs"
+    "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/replay_pages.rs"
   ],
   "replays": [
     {
@@ -39,7 +41,7 @@
     },
     {
       "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
-      "test": "a_row_committed_after_a_later_one_keeps_the_lane_closed"
+      "test": "a_row_said_after_the_reads_keeps_the_lane_closed"
     },
     {
       "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
@@ -366,7 +368,7 @@
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
-          "test": "a_row_committed_after_a_later_one_keeps_the_lane_closed"
+          "test": "a_row_said_after_the_reads_keeps_the_lane_closed"
         }
       ]
     },
@@ -386,30 +388,40 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "InOrder",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "A test of a replay stream and of live messages at QoS 0 comes with the hold on the pages."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "live_qos0_waits_for_the_copies"
+        }
+      ]
     },
     {
       "config": "MShardQos0Hold-mut-end-of-stream-is-not-told.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "EveryRowIsRead",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "A test of a replay stream and of live messages at QoS 0 comes with the hold on the pages."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "a_shard_is_told_when_a_replay_starts_and_ends"
+        }
+      ]
     },
     {
       "config": "MShardQos0Hold-mut-end-of-stream-asks-for-no-read.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "EveryRowIsRead",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "A test of a replay stream and of live messages at QoS 0 comes with the hold on the pages."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "an_unsubscribe_that_ends_a_replay_names_the_session"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/replay_pages.rs",
+          "test": "a_long_replay_that_is_ended_hides_no_message"
+        }
+      ]
     }
   ]
 }
