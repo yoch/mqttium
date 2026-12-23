@@ -523,11 +523,20 @@ fn threaded_a_claim_refused_for_its_answer_is_made_again() {
     a_claim_refused_for_its_answer_is_made_again(Mode::Threaded);
 }
 
+/// What a client sends before it reads.
+#[derive(Clone, Copy, Debug)]
+enum Sent {
+    /// So many packets that the broker, which has no place for the answers,
+    /// stops reading it.
+    Burst,
+    /// One long message, slowly: the broker reads it all along.
+    Slowly,
+}
+
 /// Two clients whose sockets take nothing hold all the room, and a third waits
-/// to read. The first of the two sends a long burst, and reads once it is sent:
-/// the broker, which has no place for the answers, stops reading it. It is not
+/// to read. The first of the two sends, and reads once it is over. It is not
 /// the silent one: the other is closed, and the third gets its message.
-fn a_client_left_unread_is_not_the_silent_one(mode: Mode) {
+fn a_client_that_sends_is_not_the_silent_one(mode: Mode, what: Sent) {
     with_stored_room(mode, 2_500, |runtime| {
         let mut client = |id: &[u8], topic| subscriber(runtime, id, 8, SessionExpiry::Never, topic);
         let mut clients = [client(b"unread-one", b'a'), client(b"unread-two", b'b')];
@@ -548,20 +557,30 @@ fn a_client_left_unread_is_not_the_silent_one(mode: Mode) {
             clients.swap(0, 1);
         }
         let [(sending, sender_client), (silent, _silent_client)] = &mut clients;
-        // More than its queue of frames, the lane and the transport can hold.
-        let burst = net::OUTPUT_SLOTS + 2 * net::INPUT_SLOTS;
-        sender_client.write_all(&[0xc0, 0].repeat(burst)).unwrap();
-        let unread = rounds_until(runtime, PATIENCE, |r| {
-            r.peers[sending].io.output_progress().input_changes % 2 == 1
+        let begun = match what {
+            // More than its queue of frames, the lane and the transport hold.
+            Sent::Burst => [0xc0, 0].repeat(net::OUTPUT_SLOTS + 2 * net::INPUT_SLOTS),
+            // A PUBLISH of 1,000,000 bytes.
+            Sent::Slowly => vec![0x32, 0xc0, 0x84, 0x3d, 0, 1, b'x', 0, 9, 0],
+        };
+        sender_client.write_all(&begun).unwrap();
+        let sends = rounds_until(runtime, PATIENCE, |r| {
+            let progress = r.peers[sending].io.output_progress();
+            match what {
+                Sent::Burst => progress.input_changes % 2 == 1,
+                Sent::Slowly => progress.received > 0,
+            }
         });
-        assert!(
-            unread,
-            "{mode:?}: its input stops; {}",
-            runtime.rest_report()
-        );
+        assert!(sends, "{mode:?}, {what:?}: {}", runtime.rest_report());
         let message = [&[0, 1, b'c', 0, 3, 0][..], &[b'm'; 1_000]].concat();
         runtime.packet(publisher, 0x32, message).unwrap();
+        let mut sent = Instant::now();
         let served = rounds_until(runtime, PATIENCE, |_| {
+            // The long message lasts 4 s at least.
+            if matches!(what, Sent::Slowly) && sent.elapsed() >= Duration::from_millis(20) {
+                sender_client.write_all(&[b'm'; 4_096]).unwrap();
+                sent = Instant::now();
+            }
             (received(&mut reader_client).iter()).any(|(kind, _)| kind & 0xf6 == 0x32)
         });
         assert!(
@@ -579,10 +598,20 @@ fn a_client_left_unread_is_not_the_silent_one(mode: Mode) {
 
 #[test]
 fn direct_a_client_left_unread_is_not_the_silent_one() {
-    a_client_left_unread_is_not_the_silent_one(Mode::Direct);
+    a_client_that_sends_is_not_the_silent_one(Mode::Direct, Sent::Burst);
 }
 
 #[test]
 fn threaded_a_client_left_unread_is_not_the_silent_one() {
-    a_client_left_unread_is_not_the_silent_one(Mode::Threaded);
+    a_client_that_sends_is_not_the_silent_one(Mode::Threaded, Sent::Burst);
+}
+
+#[test]
+fn direct_a_client_that_sends_slowly_is_not_the_silent_one() {
+    a_client_that_sends_is_not_the_silent_one(Mode::Direct, Sent::Slowly);
+}
+
+#[test]
+fn threaded_a_client_that_sends_slowly_is_not_the_silent_one() {
+    a_client_that_sends_is_not_the_silent_one(Mode::Threaded, Sent::Slowly);
 }

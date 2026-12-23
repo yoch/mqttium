@@ -1434,9 +1434,10 @@ impl Task {
                 .map_err(|_| "tls_control_encode")?;
             settled = !self.state.wants_write();
         }
+        let input_open = (self.core).note_input(&self.machine.parser, self.stalled.as_deref());
         Ok(Turn {
             progress,
-            deadline: self.deadline(self.core.input_open(self.stalled.as_deref())),
+            deadline: self.deadline(input_open),
             settled,
         })
     }
@@ -4063,6 +4064,7 @@ pub(super) mod tests {
             taken.len() == total
         });
         within("the transport never went on", || changes() == 2);
+        assert_eq!(connection.output_progress().received, 2 * total as u64);
     }
 
     /// The lane towards the core is full: the peer's end waits in the task

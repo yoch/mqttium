@@ -118,7 +118,8 @@ impl Progress {
     }
 }
 
-/// How far the output of a connection has gone (`Connection::output_progress`).
+/// How far the output of a connection has gone, and its input
+/// (`Connection::output_progress`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct OutputProgress {
     /// The frames queued so far, counted in their order of admission.
@@ -127,9 +128,11 @@ pub(crate) struct OutputProgress {
     pub written: u64,
     /// The bytes of frames that the peer took so far (`ConnCore::taken`).
     pub taken: u64,
+    /// The bytes that the peer sent so far, as the transport read them.
+    pub received: u64,
     /// How many times its input has stopped or gone on: odd while the
     /// transport leaves it unread, for want of room towards the core
-    /// (`ConnCore::input_open`).
+    /// (`ConnCore::note_input`).
     pub input_changes: u32,
 }
 
@@ -1211,7 +1214,8 @@ pub(super) struct ConnCore {
     /// asked.
     room_queued: AtomicU64,
     room_taken: AtomicU64,
-    /// `OutputProgress::input_changes`. Only the transport's task writes it.
+    /// Those of `OutputProgress`. Only the transport's task writes them.
+    received: AtomicU64,
     input_changes: AtomicU32,
     // Slots held by the coordinator until it consumes or returns the batch.
     incoming_borrowed: AtomicU8,
@@ -1721,13 +1725,16 @@ impl ConnCore {
             queued,
             written,
             taken: self.taken(),
+            received: self.received.load(Ordering::Relaxed),
             input_changes: self.input_changes.load(Ordering::Relaxed),
         }
     }
 
-    /// At the end of a turn: whether the next one reads the socket, as
-    /// `StalledState::input_open` says. The core learns when that changes.
-    fn input_open(&self, stalled: Option<&StalledState>) -> bool {
+    /// At the end of a turn: tells the core what `parser` has read, and when
+    /// the input stops or goes on. Returns whether the next turn reads the
+    /// socket, as `StalledState::input_open` says.
+    fn note_input(&self, parser: &Parser, stalled: Option<&StalledState>) -> bool {
+        (self.received).store(parser.consumed as u64, Ordering::Relaxed);
         let open = stalled.is_none_or(StalledState::input_open);
         let changes = self.input_changes.load(Ordering::Relaxed);
         if open != changes.is_multiple_of(2) {
@@ -1848,6 +1855,7 @@ impl ConnCore {
             input_closed: AtomicBool::new(false),
             room_queued: AtomicU64::new(0),
             room_taken: AtomicU64::new(0),
+            received: AtomicU64::new(0),
             input_changes: AtomicU32::new(0),
             incoming_borrowed: AtomicU8::new(0),
             written_pending: AtomicBool::new(false),
@@ -7143,7 +7151,7 @@ impl Driven for Task {
             && self.stalled.is_none()
             && self.parser.is_idle()
             && !self.core.outgoing_pending.load(Ordering::Acquire);
-        let input_open = self.core.input_open(self.stalled.as_deref()) && !input_held;
+        let input_open = self.core.note_input(&self.parser, self.stalled.as_deref()) && !input_held;
         Ok(Turn {
             progress,
             deadline: self.deadline(input_open),
@@ -9651,6 +9659,7 @@ mod tests {
             queued,
             written,
             taken,
+            received: 0,
             input_changes: 0,
         };
         assert_eq!(connection.output_progress(), progress(0, 0, 0));
@@ -10433,7 +10442,11 @@ mod tests {
             turn_until_rest(&mut task, &mut scratch);
         }
         assert_eq!(incoming.len(), total, "the rest of the burst was not read");
-        assert_eq!(connection.output_progress().input_changes, 2);
+        let progress = connection.output_progress();
+        assert_eq!(
+            (progress.input_changes, progress.received),
+            (2, 2 * total as u64)
+        );
         assert_eq!(rest_and_count(&mut task, &mut scratch, &connection), 0);
     }
 
