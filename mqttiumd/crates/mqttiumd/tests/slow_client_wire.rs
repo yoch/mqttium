@@ -236,8 +236,8 @@ impl Client {
 }
 
 /// Clients that take a byte per second, each with messages of 1 MiB, hold more
-/// than the room: one that reads waits until they are closed, eight at a time,
-/// and not for each message.
+/// than the room: one that reads waits until they are closed, a roomful at a
+/// time, and not for each message.
 #[test]
 fn a_client_that_reads_is_served_beside_those_that_do_not() {
     for run in RUNS {
@@ -252,7 +252,7 @@ fn a_client_that_reads_is_served_beside_those_that_do_not() {
         }
         let mut reader = Client::connect(&broker, "reader");
         reader.subscribe("fast");
-        let patient = Some(Duration::from_secs(30));
+        let patient = Some(Duration::from_secs(15));
         reader.0.set_read_timeout(patient).unwrap();
         std::thread::spawn(move || {
             loop {
@@ -272,9 +272,11 @@ fn a_client_that_reads_is_served_beside_those_that_do_not() {
             publisher.publish(id, "fast", &id.to_be_bytes());
             assert_eq!(reader.next_message("fast"), id.to_be_bytes());
         }
-        // The write limit alone would take 60 s, 2 s for each more than that.
+        // Seven of them fill the room, or three that of a shard, which has
+        // twelve: four rounds of 2.2 s, and the rest is for the store to read
+        // 24 MiB. The write limit alone would take 60 s.
         let took = sent.elapsed();
-        assert!(took < Duration::from_secs(30), "{run:?}: {took:?}");
+        assert!(took < Duration::from_secs(15), "{run:?}: {took:?}");
         assert!(broker.closes_for_room(1) > 0, "{run:?}");
         assert_eq!(broker.closed("write_timeout"), 0, "{run:?}");
     }

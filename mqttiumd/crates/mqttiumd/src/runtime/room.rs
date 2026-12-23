@@ -1,7 +1,8 @@
 //! The room of the outgoing messages comes back as the clients take what
-//! they are given. While some is missing, a note says who holds it and how
-//! far each had got. Those that hardly advance after it are asked to try once
-//! more, then closed.
+//! they are given. While some is missing, each client that holds some has 2 s
+//! from the moment there is something to write for it. If it has hardly taken
+//! anything then, its connection is asked to try once more, then to end; if it
+//! has, its 2 s start again.
 
 use super::turns::ReadLine;
 use crate::net::OutputProgress;
@@ -10,12 +11,18 @@ use mqttiumd_core::owner::{Holder, Owner, Room};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-/// How long the clients have to give room back.
+/// How long a client has to take something of what it is given, and how long
+/// the first read waits for room before those that take some are asked for it.
 pub(crate) const ROOM_WAIT: Duration = Duration::from_secs(2);
 
-/// How long the connections that were asked to try their write again, or to
-/// end, have for it.
+/// How often those that hold room are looked at while some is missing, and so
+/// how long the connections that were asked to try their write again, or to
+/// end, have for it at least.
 const TRY_WAIT: Duration = Duration::from_millis(100);
+
+/// One twentieth of the time at most goes to the looks: each walks all those
+/// that hold room.
+const LOOKS: u32 = 20;
 
 /// A look that comes later than that after its instant: the broker itself was
 /// stopped, and gave its clients nothing to take.
@@ -78,7 +85,7 @@ impl RoomWatch {
     }
 
     /// Whether the read that waits looks `now`. If the broker was stopped, it
-    /// judges nobody: it takes another note.
+    /// judges nobody: the time of each starts again.
     fn is_due(&mut self, now: Instant) -> bool {
         if self.next.is_some_and(|next| now > next + STOPPED) {
             self.pages = RoomNote::default();
@@ -108,32 +115,34 @@ impl RoomWatch {
     }
 }
 
-/// Who held the room of a part when some was missing, and how far each had
-/// got.
+/// The connections that hold the room of a part, as the looks saw them.
 #[derive(Debug, Default)]
 struct RoomNote {
-    /// When it can serve.
-    serves: Option<Instant>,
-    /// Whether those that hardly advanced were asked to try again.
-    asked: bool,
+    /// No look before that, unless the last one asked a connection to end.
+    next: Option<Instant>,
     held: BTreeMap<ConnectionGeneration, Noted>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct Noted {
+    /// Since when it is judged, and how far it had got then, with something to
+    /// write.
+    since: Instant,
     output: OutputProgress,
+    /// Whether it was asked to try again.
+    tried: bool,
     /// Once it was asked to end: the bytes that spare it (`Outputs::end`).
     spared_at: Option<u64>,
 }
 
-/// One that may have to end: the bytes it has taken since the note, or none
+/// One whose time is over: the bytes it has taken since it was noted, or none
 /// if its room is on its way back.
-type Late<'a> = (Option<u64>, &'a Holder);
+type Late = (Option<u64>, Holder);
 
 impl RoomNote {
-    /// Room is `missing`. A note that is old enough serves, once the silent
-    /// ones had one more try, until those it names cannot give the room; then
-    /// another is taken. Returns when to look again.
+    /// Room is `missing`: looks at those that hold some, and closes the silent
+    /// ones whose time is over, once each had one more try. `everyone`: then
+    /// those that advance too. Returns when to look again.
     fn look(
         &mut self,
         now: Instant,
@@ -142,93 +151,103 @@ impl RoomNote {
         holders: impl FnOnce() -> Vec<Holder>,
         outputs: &impl Outputs,
     ) -> Instant {
-        if let Some(serves) = self.serves
-            && now < serves
+        if let Some(next) = self.next
+            && now < next
         {
-            return serves;
+            return next;
         }
-        let holders: Vec<_> = (holders().into_iter())
-            .map(|holder| (holder, outputs.progress(holder.connection)))
-            .collect();
-        let late = self.late(&holders);
-        if !std::mem::replace(&mut self.asked, true) {
-            let mut silent = (late.iter())
-                .filter(|(advanced, _)| advanced.is_some_and(|bytes| bytes < SILENT_BYTES))
-                .peekable();
-            if silent.peek().is_some() {
-                silent.for_each(|(_, holder)| outputs.try_again(holder.connection));
-                self.serves = Some(now + TRY_WAIT);
-                return now + TRY_WAIT;
-            }
-        }
-        if self.close(missing, everyone, late, outputs) {
-            // Some may be spared: others are asked then.
-            return now + TRY_WAIT;
-        }
-        self.serves = Some(now + ROOM_WAIT);
-        self.asked = false;
-        self.held = (holders.iter())
-            .filter_map(|&(holder, output)| Some((holder, output?)))
-            .filter(|(_, output)| output.written < output.queued)
-            .map(|(holder, output)| {
-                let spared_at = None;
-                (holder.connection.generation, Noted { output, spared_at })
-            })
-            .collect();
-        now + ROOM_WAIT
+        let (late, settled) = self.late(now, everyone, holders(), outputs);
+        let asked = self.close(missing, settled, late, outputs);
+        let took = crate::mono::now().saturating_duration_since(now);
+        let next = now + TRY_WAIT.max(took * LOOKS);
+        self.next = (!asked).then_some(next);
+        next
     }
 
     /// Those whose room is on its way back, their connection gone or asked to
-    /// end and not spared; then those of the note that have not written yet
-    /// all they had then, the ones that advanced least first.
-    fn late<'a>(&self, holders: &'a [(Holder, Option<OutputProgress>)]) -> Vec<Late<'a>> {
-        let mut late: Vec<_> = (holders.iter())
-            .filter_map(|(holder, output)| {
-                let Some(output) = output else {
-                    return Some((None, holder));
-                };
-                let noted = self.held.get(&holder.connection.generation)?;
-                let ends = noted.spared_at.is_some_and(|bytes| output.taken < bytes);
-                let advanced = output.taken.saturating_sub(noted.output.taken);
-                (output.written < noted.output.queued)
-                    .then_some(((!ends).then_some(advanced), holder))
-            })
-            .collect();
+    /// end and not spared; then those whose time is over, the ones that took
+    /// least first. Also whether each of the others has had its time.
+    fn late(
+        &mut self,
+        now: Instant,
+        everyone: bool,
+        holders: Vec<Holder>,
+        outputs: &impl Outputs,
+    ) -> (Vec<Late>, bool) {
+        let mut before = std::mem::take(&mut self.held);
+        let (mut late, mut settled) = (Vec::new(), true);
+        for holder in holders {
+            let generation = holder.connection.generation;
+            let Some(output) = outputs.progress(holder.connection) else {
+                late.push((None, holder));
+                continue;
+            };
+            if output.written == output.queued {
+                continue;
+            }
+            let fresh = Noted {
+                since: now,
+                output,
+                tried: false,
+                spared_at: None,
+            };
+            // One that has written all it had then is judged on the rest.
+            let mut noted = (before.remove(&generation))
+                .filter(|noted| output.written < noted.output.queued)
+                .unwrap_or(fresh);
+            let advanced = output.taken.saturating_sub(noted.output.taken);
+            if noted.spared_at.is_some_and(|bytes| output.taken < bytes) {
+                late.push((None, holder));
+            } else if now < noted.since + ROOM_WAIT {
+                settled = false;
+            } else if advanced >= SILENT_BYTES && !everyone {
+                noted = fresh;
+            } else if advanced < SILENT_BYTES && !noted.tried {
+                noted.tried = true;
+                outputs.try_again(holder.connection);
+                settled = false;
+            } else {
+                late.push((Some(advanced), holder));
+            }
+            self.held.insert(generation, noted);
+        }
         late.sort_by_key(|(advanced, _)| *advanced);
-        late
+        (late, settled)
     }
 
-    /// Closes the first ones of `late` until they make the room that is
-    /// `missing`: the silent ones, or `everyone`. Returns whether they make it.
+    /// Asks the first ones of `late` to end until they make the room that is
+    /// `missing`: the silent ones, and once all are `settled`, those that
+    /// advance. Returns whether one was asked.
     fn close(
         &mut self,
         mut missing: Room,
-        everyone: bool,
-        late: Vec<Late<'_>>,
+        settled: bool,
+        late: Vec<Late>,
         outputs: &impl Outputs,
     ) -> bool {
+        let mut asked = false;
         for (advanced, holder) in late {
-            if let Some(advanced) = advanced {
-                if advanced >= SILENT_BYTES && !everyone {
-                    return false;
-                }
-                if let Some(noted) = self.held.get_mut(&holder.connection.generation) {
-                    let taken = if everyone {
-                        u64::MAX
-                    } else {
-                        noted.output.taken.saturating_add(SILENT_BYTES)
-                    };
-                    outputs.end(holder.connection, noted.output.queued, taken);
-                    noted.spared_at = Some(taken);
-                }
+            if let Some(advanced) = advanced
+                && let Some(noted) = self.held.get_mut(&holder.connection.generation)
+            {
+                let taken = if advanced < SILENT_BYTES {
+                    noted.output.taken.saturating_add(SILENT_BYTES)
+                } else if settled {
+                    u64::MAX
+                } else {
+                    break;
+                };
+                outputs.end(holder.connection, noted.output.queued, taken);
+                noted.spared_at = Some(taken);
+                asked = true;
             }
             missing.bytes = missing.bytes.saturating_sub(holder.room.bytes);
             missing.places = missing.places.saturating_sub(holder.room.places);
             if missing == Room::default() {
-                return true;
+                break;
             }
         }
-        false
+        asked
     }
 }
 
@@ -354,104 +373,106 @@ mod tests {
     struct World {
         note: RoomNote,
         clients: Clients,
-        now: Instant,
+        clock: crate::mono::Frozen,
     }
 
     impl World {
+        /// One that has just been looked at, with nothing to close.
         fn new(held: &[u64]) -> Self {
             let clients = Clients::default();
             for (client, &bytes) in (1..).zip(held) {
                 clients.given(client, bytes);
             }
-            Self {
+            let mut world = Self {
                 note: RoomNote::default(),
                 clients,
-                now: Instant::now(),
-            }
+                clock: crate::mono::Frozen::at(Instant::now()),
+            };
+            assert!(world.look_once(MS, KIB, true).is_empty());
+            world
         }
 
         /// `missing` bytes lack `later`. Returns those closed, once those that
-        /// are asked to try again did, and how long after it the next look is.
-        fn look(&mut self, later: Duration, missing: u64, everyone: bool) -> (Vec<u64>, Duration) {
-            let asked = self.clients.tried.borrow().len();
-            let (closed, next) = self.look_once(later, missing, everyone);
-            if self.clients.tried.borrow().len() == asked {
-                return (closed, next);
+        /// are asked to try again did.
+        fn look(&mut self, later: Duration, missing: u64, everyone: bool) -> Vec<u64> {
+            let tried = self.clients.tried.borrow().len();
+            let mut closed = self.look_once(later, missing, everyone);
+            if self.clients.tried.borrow().len() > tried {
+                closed.extend(self.look_once(TRY_WAIT, missing, everyone));
             }
-            assert_eq!((closed, next), (vec![], TRY_WAIT));
-            self.look_once(TRY_WAIT, missing, everyone)
+            closed
         }
 
-        fn look_once(
-            &mut self,
-            later: Duration,
-            missing: u64,
-            everyone: bool,
-        ) -> (Vec<u64>, Duration) {
-            self.now += later;
+        fn look_once(&mut self, later: Duration, missing: u64, everyone: bool) -> Vec<u64> {
+            self.clock.advance(later);
+            let now = self.clock.now();
             let missing = Room {
                 bytes: missing,
                 places: 0,
             };
             let clients = &self.clients;
             let holders = || clients.holders();
-            let next = (self.note).look(self.now, missing, everyone, holders, clients);
-            (self.clients.ended(), next - self.now)
+            let next = (self.note).look(now, missing, everyone, holders, clients);
+            assert_eq!(next, now + TRY_WAIT);
+            self.clients.ended()
         }
     }
 
-    /// Once the note is 2 s old, those that took nothing are closed, then one
-    /// that takes a byte from time to time, no more than it takes. One that
-    /// reads slowly is not.
+    /// After 2 s, those that took nothing are closed, then one that takes a
+    /// byte from time to time, no more than it takes. One that reads slowly is
+    /// not.
     #[test]
     fn those_that_hardly_advance_are_closed_first() {
         let mut world = World::new(&[64 * KIB, 64 * KIB, 64 * KIB, 64 * KIB]);
-        assert_eq!(world.look(MS, 100 * KIB, false), (vec![], ROOM_WAIT));
-        let early = ROOM_WAIT - MS;
         world.clients.takes(1, 40 * KIB);
         world.clients.takes(2, 1);
-        assert_eq!(world.look(early, 100 * KIB, false), (vec![], MS));
-        assert_eq!(world.look(MS, 100 * KIB, false).0, [3, 4]);
+        assert!(world.look(ROOM_WAIT - MS, 100 * KIB, false).is_empty());
+        assert!(world.clients.tried.borrow().is_empty());
+        assert_eq!(world.look(TRY_WAIT, 100 * KIB, false), [3, 4]);
 
         let mut world = World::new(&[64 * KIB, 64 * KIB, 64 * KIB]);
-        world.look(MS, 100 * KIB, false);
         world.clients.takes(1, SILENT_BYTES);
         world.clients.takes(2, SILENT_BYTES - 1);
-        assert_eq!(world.look(ROOM_WAIT, 192 * KIB, false).0, [3, 2]);
+        assert_eq!(world.look(ROOM_WAIT, 192 * KIB, false), [3, 2]);
     }
 
     /// One that reads without a stop is seen without a byte taken, beside one
     /// that takes a byte from time to time: it takes some once it is asked to
-    /// try again, and only the other is closed. A note asks once.
+    /// try again, and only the other is closed. Each is asked once.
     #[test]
     fn one_that_takes_bytes_when_it_tries_again_is_not_silent() {
         let mut world = World::new(&[64 * KIB, 64 * KIB, 64 * KIB]);
-        world.look(MS, 60 * KIB, false);
         world.clients.pending.borrow_mut().insert(1, SILENT_BYTES);
         world.clients.takes(2, 2);
         world.clients.takes(3, 3);
-        assert_eq!(world.look(ROOM_WAIT, 60 * KIB, false).0, [2]);
+        assert_eq!(world.look(ROOM_WAIT, 60 * KIB, false), [2]);
         world.clients.held.borrow_mut().remove(&2);
-        assert_eq!(world.look(MS, 60 * KIB, false).0, [3]);
+        assert_eq!(world.look(TRY_WAIT, 60 * KIB, false), [3]);
         assert_eq!(world.clients.tried.take(), [1, 2, 3]);
     }
 
     /// The room lacks, those that took nothing try again, and nothing more
     /// lacks for 20 s. A client that reads all the while is seen without a
-    /// byte taken: what it is asked then is a new try, which spares it. It is
-    /// not asked again for the same note.
+    /// byte taken: what it is asked then is a new try, which spares it.
     #[test]
     fn an_old_try_closes_nobody() {
         let mut world = World::new(&[64 * KIB, 64 * KIB]);
-        world.look(MS, 60 * KIB, false);
-        assert_eq!(
-            world.look_once(ROOM_WAIT, 60 * KIB, false),
-            (vec![], TRY_WAIT)
-        );
+        assert!(world.look_once(ROOM_WAIT, 60 * KIB, false).is_empty());
+        assert_eq!(*world.clients.tried.borrow(), [1, 2]);
         world.clients.pending.borrow_mut().insert(1, SILENT_BYTES);
-        let later = 10 * ROOM_WAIT;
-        assert_eq!(world.look_once(later, 60 * KIB, false), (vec![], TRY_WAIT));
-        assert_eq!(world.look_once(MS, 60 * KIB, false).0, [2]);
+        assert!(world.look_once(10 * ROOM_WAIT, 60 * KIB, false).is_empty());
+        assert_eq!(world.look_once(TRY_WAIT, 60 * KIB, false), [2]);
+    }
+
+    /// A client that took bytes in its 2 s has 2 s again, and no more: it is
+    /// closed if it takes none of the rest.
+    #[test]
+    fn one_that_stops_is_silent_in_its_next_time() {
+        let mut world = World::new(&[64 * KIB]);
+        world.clients.takes(1, 9 * KIB);
+        assert!(world.look(ROOM_WAIT, 60 * KIB, false).is_empty());
+        assert!(world.look(ROOM_WAIT - MS, 60 * KIB, false).is_empty());
+        assert_eq!(world.look(TRY_WAIT, 60 * KIB, false), [1]);
     }
 
     /// The network does not do at once what it is asked: nobody is closed
@@ -460,11 +481,10 @@ mod tests {
     #[test]
     fn a_client_is_judged_by_the_try_that_the_network_makes() {
         let mut world = World::new(&[64 * KIB, 64 * KIB, 64 * KIB]);
-        world.look(MS, 100 * KIB, false);
         world.clients.busy.set(true);
         world.clients.pending.borrow_mut().insert(1, SILENT_BYTES);
         for wait in [ROOM_WAIT, TRY_WAIT, 10 * TRY_WAIT] {
-            assert!(world.look_once(wait, 100 * KIB, false).0.is_empty());
+            assert!(world.look_once(wait, 100 * KIB, false).is_empty());
         }
         let asked = |world: &World| -> Vec<_> {
             let asked = world.clients.asked.borrow();
@@ -474,27 +494,26 @@ mod tests {
         world.clients.busy.set(false);
         world.clients.served();
         assert_eq!(world.clients.ended(), [2]);
-        assert_eq!(world.look_once(MS, 100 * KIB, false).0, [3]);
+        assert_eq!(world.look_once(TRY_WAIT, 100 * KIB, false), [3]);
     }
 
     /// Two silent clients, and the room of one is enough. The first asked
     /// takes bytes at its last try: the second is asked at the next look, 100
-    /// ms later, or 100 ms at most after the network has served the first.
+    /// ms at most after the network has served the first.
     #[test]
     fn another_is_asked_soon_after_one_is_spared() {
         for late in [0, 3] {
             let mut world = World::new(&[64 * KIB, 64 * KIB]);
-            world.look(MS, 60 * KIB, false);
             world.look_once(ROOM_WAIT, 60 * KIB, false);
             world.clients.pending.borrow_mut().insert(1, SILENT_BYTES);
             world.clients.busy.set(late > 0);
             for _ in 0..=late {
-                let next = world.look_once(TRY_WAIT, 60 * KIB, false);
-                assert_eq!(next, (vec![], TRY_WAIT), "{late}");
+                let closed = world.look_once(TRY_WAIT, 60 * KIB, false);
+                assert!(closed.is_empty(), "{late}");
             }
             world.clients.busy.set(false);
             world.clients.served();
-            assert_eq!(world.look_once(TRY_WAIT, 60 * KIB, false).0, [2]);
+            assert_eq!(world.look_once(TRY_WAIT, 60 * KIB, false), [2]);
         }
     }
 
@@ -503,23 +522,62 @@ mod tests {
     #[test]
     fn a_connection_that_is_gone_counts() {
         let mut world = World::new(&[64 * KIB, 64 * KIB]);
-        world.look(MS, 60 * KIB, false);
         world.clients.lost.borrow_mut().push(2);
-        let next = world.look(ROOM_WAIT, 60 * KIB, false);
-        assert_eq!(next, (vec![], TRY_WAIT));
-        assert_eq!(world.look(MS, 100 * KIB, false).0, [1]);
+        assert!(world.look(ROOM_WAIT, 60 * KIB, false).is_empty());
+        assert_eq!(world.look(TRY_WAIT, 100 * KIB, false), [1]);
     }
 
     /// Those that advance are closed when no read is served any more, the
-    /// least advanced first.
+    /// least advanced first, and one that takes bytes at its last try too.
     #[test]
     fn those_that_advance_are_closed_when_nothing_else_does_it() {
         let mut world = World::new(&[64 * KIB, 64 * KIB, 64 * KIB]);
-        world.look(MS, 100 * KIB, true);
         world.clients.takes(1, 50 * KIB);
         world.clients.takes(2, 9 * KIB);
         world.clients.takes(3, 20 * KIB);
-        assert_eq!(world.look(ROOM_WAIT, 100 * KIB, true).0, [2, 3]);
+        world.clients.pending.borrow_mut().insert(2, 9 * KIB);
+        assert_eq!(world.look(ROOM_WAIT, 100 * KIB, true), [2, 3]);
+    }
+
+    /// One client takes nothing, and another is given something to write 1.2 s
+    /// after it: each is closed when its own 2 s are over, a look and a try
+    /// later at most.
+    #[test]
+    fn the_time_of_each_begins_when_it_has_something_to_write() {
+        let mut world = World::new(&[64 * KIB]);
+        let mut given = vec![world.clock.now()];
+        let mut closed = Vec::new();
+        while closed.len() < 2 {
+            if given.len() == 1 && world.clock.now() >= given[0] + Duration::from_millis(1_250) {
+                world.clients.given(2, 64 * KIB);
+                given.push(world.clock.now());
+            }
+            for client in world.look_once(TRY_WAIT, 100 * KIB, true) {
+                let took = world.clock.now() - given[closed.len()];
+                assert!(
+                    took > ROOM_WAIT && took <= ROOM_WAIT + 2 * TRY_WAIT,
+                    "{took:?}"
+                );
+                closed.push(client);
+                world.clients.held.borrow_mut().remove(&client);
+            }
+        }
+        assert_eq!(closed, [1, 2]);
+    }
+
+    /// No read is served any more, and one of those that advance was given its
+    /// content last: nobody is closed before it has had its time, and it is
+    /// closed first if it took least.
+    #[test]
+    fn those_that_advance_wait_until_each_has_had_its_time() {
+        let mut world = World::new(&[64 * KIB, 64 * KIB]);
+        world.clients.given(3, 64 * KIB);
+        assert!(world.look(ROOM_WAIT / 2, 60 * KIB, true).is_empty());
+        for (client, bytes) in [(1, 9 * KIB), (2, 5 * KIB), (3, 2 * KIB)] {
+            world.clients.takes(client, bytes);
+        }
+        assert!(world.look(ROOM_WAIT / 2, 60 * KIB, true).is_empty());
+        assert_eq!(world.look(ROOM_WAIT / 2, 60 * KIB, true), [3]);
     }
 
     /// One that was closed counts until it is gone: nobody else is closed for
@@ -527,11 +585,10 @@ mod tests {
     #[test]
     fn a_closed_connection_counts_until_it_is_gone() {
         let mut world = World::new(&[64 * KIB, 64 * KIB]);
-        world.look(MS, 60 * KIB, false);
-        assert_eq!(world.look(ROOM_WAIT, 60 * KIB, false).0, [1]);
-        assert!(world.look(MS, 60 * KIB, false).0.is_empty());
+        assert_eq!(world.look(ROOM_WAIT, 60 * KIB, false), [1]);
+        assert!(world.look(TRY_WAIT, 60 * KIB, false).is_empty());
         world.clients.held.borrow_mut().remove(&1);
-        assert_eq!(world.look(MS, 60 * KIB, false).0, [2]);
+        assert_eq!(world.look(TRY_WAIT, 60 * KIB, false), [2]);
     }
 
     /// The broker was stopped, and its clients took nothing meanwhile: those
@@ -539,80 +596,93 @@ mod tests {
     #[test]
     fn a_look_that_comes_long_after_its_instant_judges_nobody() {
         let mut world = World::new(&[64 * KIB]);
-        world.look(MS, 60 * KIB, true);
         let mut watch = RoomWatch {
             pages: std::mem::take(&mut world.note),
-            next: Some(world.now + ROOM_WAIT),
+            next: Some(world.clock.now() + TRY_WAIT),
             ..RoomWatch::default()
         };
-        assert!(!watch.is_due(world.now + ROOM_WAIT - MS));
-        assert!(watch.is_due(world.now + ROOM_WAIT + STOPPED));
-        assert!(watch.pages.serves.is_some());
-        let late = ROOM_WAIT + STOPPED + MS;
-        assert!(watch.is_due(world.now + late));
+        assert!(!watch.is_due(world.clock.now() + TRY_WAIT - MS));
+        assert!(watch.is_due(world.clock.now() + TRY_WAIT + STOPPED));
+        assert!(!watch.pages.held.is_empty());
+        let late = ROOM_WAIT + STOPPED;
+        assert!(watch.is_due(world.clock.now() + late));
         world.note = watch.pages;
-        assert_eq!(world.look(late, 60 * KIB, true), (vec![], ROOM_WAIT));
-        assert_eq!(world.look(ROOM_WAIT, 60 * KIB, true).0, [1]);
+        assert!(world.look(late, 60 * KIB, true).is_empty());
+        assert_eq!(world.look(ROOM_WAIT, 60 * KIB, true), [1]);
     }
 
-    /// A page was on its way when the note was taken: its client had written
-    /// all it had then, and takes a byte from time to time since. The next
-    /// note names it.
+    /// A client writes all it had, and is given more: its 2 s start again,
+    /// whatever it takes of it.
     #[test]
-    fn a_content_given_after_the_note_is_for_the_next_one() {
+    fn one_that_has_written_all_it_had_has_its_time_again() {
         let mut world = World::new(&[64 * KIB]);
-        world.look(MS, 60 * KIB, true);
         world.clients.wrote(1, 1024 * KIB);
-        assert_eq!(world.look(ROOM_WAIT, 60 * KIB, true), (vec![], ROOM_WAIT));
+        assert!(world.look(ROOM_WAIT, 60 * KIB, true).is_empty());
         world.clients.takes(1, 1);
-        assert_eq!(world.look(ROOM_WAIT, 60 * KIB, true).0, [1]);
+        assert_eq!(world.look(ROOM_WAIT, 60 * KIB, true), [1]);
     }
 
     /// While reads are served, a room that is always full closes nobody who
-    /// advances, however old the note is.
+    /// advances, however long it lasts.
     #[test]
     fn a_full_room_that_moves_closes_nobody() {
         let mut world = World::new(&[64 * KIB; 8]);
-        for _ in 0..100 {
+        for _ in 0..1_000 {
             for client in 1..=8 {
-                world.clients.takes(client, 5 * KIB);
+                world.clients.takes(client, KIB / 16);
             }
-            let (closed, next) = world.look(ROOM_WAIT + MS, 10 * KIB, false);
-            assert_eq!((closed, next), (vec![], ROOM_WAIT));
+            assert!(world.look(TRY_WAIT, 10 * KIB, false).is_empty());
         }
     }
 
     /// A thousand clients that take nothing hold the room. The first read
-    /// waits 2 s; the same note then serves all the others without a wait.
+    /// waits 2 s; the others are then served without a wait.
     #[test]
     fn a_thousand_silent_clients_cost_one_wait() {
         let mut world = World::new(&[8 * KIB; 1_000]);
         world.clients.gone.set(true);
         let (limit, page) = (world.clients.bytes(), 64 * KIB);
-        let begun = world.now;
+        let begun = world.clock.now();
         let (mut served, mut closed) = (0, 0);
-        while world.clients.bytes() > 0 {
+        while closed < 1_000 {
             // Each page is written, and leaves its room to the next.
             let missing = (world.clients.bytes() + page).saturating_sub(limit);
             if missing == 0 {
                 served += 1;
                 // Its place is taken by one more that does not read.
-                let client = 1_000 + served;
-                world.clients.given(client, page);
+                world.clients.given(1_000 + served, page);
                 continue;
             }
-            let (ended, next) = world.look(Duration::ZERO, missing + limit / 16, false);
+            let ended = world.look_once(Duration::ZERO, missing + limit / 16, false);
             closed += ended.len();
             if ended.is_empty() {
-                world.now += next;
-                assert!(world.now - begun < 2 * ROOM_WAIT, "{closed} closed");
-            }
-            if closed >= 1_000 {
-                break;
+                world.clock.advance(TRY_WAIT);
+                assert!(world.clock.now() - begun < 2 * ROOM_WAIT, "{closed} closed");
             }
         }
-        assert_eq!(world.now - begun, ROOM_WAIT + TRY_WAIT, "{served} reads");
+        assert_eq!(
+            world.clock.now() - begun,
+            ROOM_WAIT + TRY_WAIT,
+            "{served} reads"
+        );
         assert!(served > 100, "{served} reads");
+    }
+
+    /// A look at very many clients takes time: the next one comes later.
+    #[test]
+    fn long_looks_come_less_often() {
+        let world = World::new(&[]);
+        let missing = Room {
+            bytes: 1,
+            places: 0,
+        };
+        let holders = || {
+            world.clock.advance(20 * MS);
+            Vec::new()
+        };
+        let (now, clients) = (world.clock.now(), &world.clients);
+        let next = RoomNote::default().look(now, missing, false, holders, clients);
+        assert_eq!(next, now + 400 * MS);
     }
 
     /// The clock of the line is not that of its first reader: one that leaves

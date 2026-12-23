@@ -231,16 +231,18 @@ the message reaches the receivers it has room for and is lost for the others,
 with the reason `capacity_exceeded`. One at QoS 1 or 2 waits in the store, and
 is read for a client once less than 64 KiB is being written to it.
 
-When a message lacks room, the broker notes how far the connection of each
-client that holds some has got. If room is still missing 2 s later, or at any
-time after that, it looks at those that have not written yet what they had then.
-Where a connection has taken less than 1 KiB since, it tries to write once more.
-A tenth of a second later it closes those that still have not taken as much, the
-least advanced first, no more of them than the need asks for, each after one
-last attempt (`write_room_needed`). If a stored message has waited 2 s for room and none could
-be read for anybody meanwhile, it goes on with the clients that advance, in the
-same order. A message at QoS 1 or 2 thus waits about 2 s for the slowest clients,
-and 4 s if they were given something after the note. Clients whose connection
+While messages lack room, each client that holds some has 2 s, from the moment
+there is something to write for it, to take 1 KiB. One that takes as much, or
+all that was to be written for it, has 2 s again. For one that does not, the
+connection tries to write once more, and a tenth of a second later it is closed
+after one last attempt (`write_room_needed`): the least advanced first, no more
+of them than the need asks for. If a stored message has waited 2 s for room and
+none could be read for anybody meanwhile, the broker goes on with the clients
+that advance, in the same order, once each has had its 2 s. A message at QoS 1
+or 2 thus waits a little over 2 s for clients that take nothing, as many times
+as they fill the share, and 4 s at most for those that advance. The broker looks
+at the clients ten times a second, and less often if there are so many that it
+would spend more than a twentieth of its time on it. Clients whose connection
 takes 1 KiB or more every 2 s, but slowly, are never closed for a QoS 0 message:
 they can make others lose some, and the journal counts them.
 
