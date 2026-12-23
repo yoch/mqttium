@@ -3,8 +3,9 @@
 `MReadRoom` models who reads next when the memory for the stored messages is
 short. One owner, a delivery shard or the only core, loads the messages of its
 sessions from the store, within one part of the outgoing memory. It is a TLA+
-model of one owner and its clients; it proves nothing of the Rust code and
-replaces none of its tests.
+model of one owner and its clients. `MWriteAttempt` models one step of it: which
+client is closed as silent. They prove nothing of the Rust code and replace none
+of its tests.
 
 ## The rule
 
@@ -36,10 +37,10 @@ replaces none of its tests.
    for each client at that moment. The note is of age two seconds later. If
    there is still no room then, clients that have not taken what it names are
    closed until there is, the least advanced first: at once those that took
-   nothing since, not even when asked to try once more, and the others only if
-   somebody has waited and no read has been under way in all that time. If this
-   is not enough a new note is taken. The first in the line is tried again at
-   each age.
+   nothing since, not even at a last attempt to write to them, and the others
+   only if somebody has waited and no read has been under way in all that time.
+   If this is not enough a new note is taken. The first in the line is tried
+   again at each age.
 10. **What a connection has ends with it.** Its contents leave the memory, that
     of a claim under way once the answer comes. Its read loses its rank at once
     and its room when its page comes, and that page says nothing of the read of
@@ -173,6 +174,35 @@ and not acknowledged, and would add it to what was left.
 slow link its client is closed, comes back and gets the same message again, as
 long as the room is short (`reach-a-close-for-a-long-message`).
 
+## Who is silent
+
+A client that reads can be seen for seconds without a byte taken: the system
+says that a socket takes bytes again only once a third of its buffer has left.
+Until then only a write shows it. The network thread makes the writes, when it
+can, so it is the one that judges (`MWriteAttempt`):
+
+1. The owner asks for the end of a client that no write has shown to take bytes
+   since the note. It does not close it.
+2. The network thread tries to write to it once more, and judges by this
+   attempt. A client that takes bytes is spared; one that takes none is closed,
+   even if room has come in the meantime.
+3. The owner counts on the room of who was asked until it sees that the client
+   was spared. It then asks others, or takes a new note.
+
+The code before asked for the attempt, and closed the client itself 100 ms
+later. So it closed clients that read, in two ways:
+
+- **on an old attempt** (`released-an-old-attempt-counts`). The attempt shows
+  nothing, then room comes before the judgement. The note stays, and says that
+  the attempt was made. The client reads. When there is no room again, however
+  long after, it is closed at once;
+- **without an attempt** (`released-a-request-counts`). The network thread had
+  something else to do in these 100 ms. The client took bytes since the note,
+  which nothing has shown, and it is closed.
+
+A spared client that the owner still counts on would hold the line for ever, if
+it takes nothing afterwards (`mut-a-spared-client-is-awaited`).
+
 ## The answers to a client
 
 The transport has one answer at a time for a client; the next one waits for its
@@ -210,13 +240,16 @@ had filled refused every read, with all its contents to be read.
 | `WhoWaitsReads` | Whoever waits reads in the end, whatever the slow clients do. |
 | `SomebodyReads` | While somebody waits somebody reads in the end, even if those that wait leave and come back for ever. |
 | `EveryReplyLeaves` | While a client waits for an answer, the report that lets the next one go is to come. |
+| `WhoReadsIsNotClosed` | No client that took bytes since the note, and so since it was asked to end, is closed as silent (`MWriteAttempt`). |
+| `TheSilentAreClosed` | A client that takes nothing any more is closed, if there is no room for ever (`MWriteAttempt`). |
 
-`TheLineEmpties`, `WhoWaitsReads` and `SomebodyReads` are liveness properties.
+`TheLineEmpties`, `WhoWaitsReads`, `SomebodyReads` and `TheSilentAreClosed` are
+liveness properties.
 The first is checked in `repaired-line`, `repaired-qos0` and
 `repaired-every-report`, the second in `repaired-slow-clients`, the third in
-`repaired-restless-clients`, under weak fairness of what the owner, the store
-and the transport do, and of the time that passes. The write to a client that is
-not slow always ends.
+`repaired-restless-clients`, the last one in `repaired-attempt`, under weak
+fairness of what the owner, the store and the transport do, and of the time that
+passes. The write to a client that is not slow always ends.
 
 ## Correspondence
 
@@ -240,12 +273,24 @@ defect.
 | `GiveUp` | 6 | `Owner::evict_unsendable_payloads`, then `Owner::give_back_unsendable` while the line waits | `a_silent_client_gives_its_room_and_reads_nothing_until_it_acknowledges` (`mut-waiting-content-stays`); `a_page_takes_the_content_that_waits_behind_a_message_without_it` (`mut-content-behind-a-gap-stays`); `a_stored_qos0_message_behind_a_full_window_gives_its_content_back`, `a_message_finds_room_again_whatever_waits_behind_it` (`released-qos0`) |
 | `Note` | 9 | `RoomNote::look` notes how far the transport has got for each connection that holds some room of the stored messages | `a_content_given_after_the_note_is_for_the_next_one` (`mut-only-one-note`) |
 | `Age` | 9 | the note is two seconds old, and the first read of the line still waits (`RoomWatch::due`) | `a_first_reader_that_leaves_restarts_nothing` (`mut-each-first-reader-starts-the-time-again`) |
-| `Close` | 9 | `RoomNote::close`, and `ReadLine::unserved` for the clients that are not silent | `those_that_advance_are_closed_when_nothing_else_does_it` |
+| `Close` | 9 | `RoomNote::close`, and `ReadLine::unserved` for the clients that are not silent; then the actions of `MWriteAttempt` | `those_that_advance_are_closed_when_nothing_else_does_it` |
 | `Receive`, `Report` | the last one | the answer to a packet of the client goes to the transport; the end of its write is reported | `the_report_of_an_answer_is_not_that_of_a_message` (`mut-a-reply-is-taken-for-a-message`) |
 | `Ask`, `Answer` | 6 | the claim or the start of a delivery leaves for the store, and its answer comes | `nothing_that_cannot_be_sent_stays_while_a_read_waits` (`mut-an-operation-keeps-what-cannot-be-sent`) |
 | `Leave`, `Return` | 4, 10 | the connection ends; the client comes back | `a_retired_session_leaves_the_line_of_the_reads`; `a_connection_that_ends_lets_the_next_session_read` (`mut-end-of-connection-wakes-nobody`); `nothing_that_cannot_be_sent_stays_while_a_read_waits` (`mut-an-end-keeps-what-cannot-be-sent`); `a_place_is_that_of_one_connection` (`mut-an-ended-read-keeps-its-place`) |
 | `Drop` | 1, 10 | the answer to a read of a connection that has ended (`Owner::page_gone`) | `a_page_holds_its_room_after_its_connection` (`mut-room-returns-with-the-connection`, `mut-dropped-answer-keeps-the-room`); `a_place_is_that_of_one_connection` (`mut-an-ended-read-ends-the-next-one`) |
 | `Done` | nothing waits, and everything is acknowledged | none | none |
+
+Those of `MWriteAttempt` are in `runtime/room.rs` and `net.rs` of the broker.
+Its `Note` is that of `MReadRoom`, with the same code.
+
+| Model action | Step | Code | Replay |
+| - | - | - | - |
+| `NoRoom`, `Room` | what the rest of the rules brings | `Owner::page_lack` | none |
+| `Note` | the note is taken when there is nobody left to ask | `RoomNote::look` | `another_is_asked_soon_after_one_is_spared` |
+| `Time` | the note gets its age; clients take bytes, or not | the counter of the socket says nothing of it before a write | `one_that_takes_bytes_when_it_tries_again_is_not_silent` |
+| `Ask` | 1, 3 | `RoomNote::close` calls `Outputs::end`, once for a note, with what spares the client | `a_client_is_judged_by_the_try_that_the_network_makes` (`mut-a-spared-client-is-awaited`) |
+| `Attempt` | 2 | a turn of the task of the connection that leaves some of a write: `ConnCore::give_room` | `the_attempt_that_judges_spares_a_client_that_takes_bytes` (`mut-nobody-is-spared`) |
+| `OwnerCloses` | the code before | `RoomNote::close` ended the connection itself | `an_old_try_closes_nobody` (`released-an-old-attempt-counts`); `a_client_is_judged_by_the_try_that_the_network_makes` (`released-a-request-counts`) |
 
 ## What is not here
 
@@ -259,10 +304,17 @@ defect.
 - The age of the note has no length here: it comes at any later moment. That the
   first in the line waits for two notes at most follows from the rules, as no
   other read starts while it waits, but is not checked.
-- The try that the clients that took nothing get before they are closed. The
-  code looks once more after it, 100 ms later; the model takes that for the age
-  of the note. Tests: `one_that_takes_bytes_when_it_tries_again_is_not_silent`,
-  `a_thousand_silent_clients_cost_one_wait`.
+- How a silent client is told from the others is in `MWriteAttempt`, which has
+  no line and no contents: the lack of room comes and goes there as it likes.
+  `MReadRoom` takes the request and the attempt for one step, `Close`.
+- The attempt and the judgement are one step. A request that comes between the
+  two is judged by the attempt just made.
+- The code also asks all the clients that seem silent for an attempt, 100 ms
+  before the first of them is asked to end. So many clients that read cost one
+  wait, and not one each. No rule depends on it. Test:
+  `one_that_takes_bytes_when_it_tries_again_is_not_silent`.
+- A client that is not silent is asked to end without a condition on what it
+  takes (rule 9): only the end of what the note names spares it.
 - Bytes. A client that the note names may at any age be one that took nothing
   since, or not, and the model closes them in any order. So it does not say that
   a client that reads slowly but always is spared.

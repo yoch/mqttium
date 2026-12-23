@@ -1,0 +1,76 @@
+{
+  "module": "MWriteAttempt.tla",
+  "status": "specification",
+  "acceptance": 2,
+  "applies_to": "head",
+  "summary": "Which client is closed as silent while a read of the stored messages has no room. Only a write shows that a client which reads took bytes, as the system tells of it much later. The owner asks for the end of the clients that no write has shown to take bytes since the note, and the network thread, which makes the writes, tries once more when it can and judges by this attempt: one that takes bytes is spared, and the owner sees it. So no client that took bytes since the note is closed as silent, and one that takes nothing any more is closed if there is no room for ever.",
+  "issues": [
+    648
+  ],
+  "tests": [],
+  "mutant_actions": {
+    "OwnerCloses": "the code before: the owner closed the client itself, a little after it had asked for the attempt"
+  },
+  "witnesses": {},
+  "configs": [
+    {
+      "config": "MWriteAttempt-repaired-attempt.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "WhoReadsIsNotClosed"
+      ],
+      "property": "TheSilentAreClosed"
+    },
+    {
+      "config": "MWriteAttempt-released-an-old-attempt-counts.cfg",
+      "kind": "released",
+      "expect": "violation",
+      "invariant": "WhoReadsIsNotClosed",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      },
+      "fixed_by": "d8f5e95d1"
+    },
+    {
+      "config": "MWriteAttempt-released-a-request-counts.cfg",
+      "kind": "released",
+      "expect": "violation",
+      "invariant": "WhoReadsIsNotClosed",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      },
+      "fixed_by": "d8f5e95d1"
+    },
+    {
+      "config": "MWriteAttempt-mut-nobody-is-spared.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "WhoReadsIsNotClosed",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MWriteAttempt-mut-a-spared-client-is-awaited.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "TheSilentAreClosed",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MWriteAttempt-reach-a-reader-asked-to-end.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoReaderIsAskedToEndWitness"
+    }
+  ]
+}

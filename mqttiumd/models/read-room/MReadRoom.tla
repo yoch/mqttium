@@ -493,8 +493,7 @@ Note ==
                    replyVars, overtaken, empty>>
 
 \* The time of the note passes, whoever is the first in the line then, and that one is tried
-\* again. It may pass at any moment. The code then lets the clients that took nothing try
-\* their write once more, and looks again a little later: here that is a later age.
+\* again. It may pass at any moment.
 Age ==
     /\ ~aged /\ aged' = TRUE
     /\ look' = (look \/ (line # <<>> /\ (Mutation = "only-one-note" => Named)))
@@ -539,7 +538,8 @@ Leave(s) ==
 \* There is still no room at the age of the note: one of those that have not taken what it
 \* names is closed, then the first in the line is tried again. It is one that took nothing
 \* since, or any if no read was under way. The model does not count bytes: any client may be
-\* one that took nothing.
+\* one that took nothing. MWriteAttempt has the request, the last attempt to write to the
+\* client, and what spares it: here they are one step.
 Close(s) == Stopped /\ aged /\ noted[s] > 0 /\ End(s) /\ UNCHANGED left
 
 \* The page of a read whose connection has ended comes. It is dropped, and its room given
