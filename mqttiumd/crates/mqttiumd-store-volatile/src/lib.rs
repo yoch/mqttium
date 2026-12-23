@@ -68,8 +68,8 @@ use mqttiumd_store_api::{
     MessageExpirySweep, ObligationPhase, ObligationRecord, OpenReceipts, OutboundRecord,
     PublicationRecord, ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused,
     Resolved, RetainedRecord, RouteTarget, RunLimits, SessionClockAnchor, SessionClockReading,
-    SessionState, Settled, UnknownCause, WillPage, WorkPage, exceeds, publication_bytes,
-    will_content,
+    SessionState, Settled, UnknownCause, WillPage, WorkPage, client_bytes, exceeds,
+    publication_bytes, will_content,
 };
 
 pub use log::{LOG_MAX_GROUP, LogStore};
@@ -1582,7 +1582,9 @@ impl VolatileStore {
                 (payload.bytes.len() as u64, payload.references == 0)
             };
             self.accounts.retained -= 1;
-            self.accounts.retained_bytes -= payload_len + own_bytes;
+            let client = old.client_bytes();
+            self.accounts.retained_bytes -= payload_len + own_bytes + client;
+            self.accounts.publication_bytes -= client;
             self.release_reference(payload_len, free_payload);
             if free_payload {
                 self.payloads.remove(&payload_id);
@@ -1990,8 +1992,9 @@ impl VolatileStore {
         let mut accounts_after_release = self.accounts;
         if let Some(will) = remove_will {
             let will = self.wills.get(will).ok_or(failed)?;
+            let content = will_content(&will.spec, &will.client_id, will.owner.as_ref());
             accounts_after_release = accounts_after_release
-                .released(Accounts::will(will_content(&will.spec)))
+                .released(Accounts::will(content))
                 .ok_or(failed)?;
         }
         let mut release_old_retained = false;
@@ -1999,12 +2002,24 @@ impl VolatileStore {
             admit.topic.as_slice(),
             admit.properties.map(std::sync::Arc::as_ref),
         );
+        // The client a retained value keeps: that of the Will it was, or of
+        // the session that sent it.
+        let producer = if retained_mask.is_some() && length > 0 && !expired {
+            Some(match admit.will_source {
+                Some(source) => source,
+                None => {
+                    let row = self.sessions.get(&admit.source_session).ok_or(failed)?;
+                    (row.client_id.as_slice(), row.owner.as_ref())
+                }
+            })
+        } else {
+            None
+        };
         if retained_mask.is_some() {
             if !self.validated {
                 read::validate_retained(&self.tables(), ReadBudget::complete())
                     .map_err(|_| failed)?;
             }
-            let new = (length > 0 && !expired).then_some(length + own_bytes);
             let existing = self.retained.get(admit.topic.as_slice());
             if let Some(old) = existing {
                 let old_pub = self.publications.get(&old.publication).ok_or(failed)?;
@@ -2013,24 +2028,26 @@ impl VolatileStore {
                     return Err(failed);
                 }
                 let (length, own_bytes) = (old_payload.bytes.len() as u64, old_pub.own_bytes());
-                let mut old_holds = Accounts {
-                    retained: 1,
-                    retained_bytes: length + own_bytes,
-                    ..delivery_holds(length, old_payload.references == 1)
-                };
+                let mut old_message = delivery_holds(length, old_payload.references == 1);
                 // Its deliveries, or its exchange, may keep the publication.
                 if !self.obligations_by_pub.contains_key(&old.publication)
                     && !self.inbound_by_pub.contains_key(&old.publication)
                 {
-                    old_holds.publication_bytes = own_bytes;
+                    old_message.publication_bytes = own_bytes;
                 }
                 release_old_retained = true;
-                accounts_after_release =
-                    accounts_after_release.released(old_holds).ok_or(failed)?;
+                accounts_after_release = accounts_after_release
+                    .released(Accounts::retained(length + own_bytes, old.client_bytes()))
+                    .and_then(|left| left.released(old_message))
+                    .ok_or(failed)?;
             }
-            if let Some(new) = new {
+            if let Some((client, owner)) = producer {
+                let kept = client_bytes(client, owner.map(SharedBytes::as_slice));
                 accounts_after_release = self
-                    .charged(accounts_after_release, Accounts::retained(new))
+                    .charged(
+                        accounts_after_release,
+                        Accounts::retained(length + own_bytes, kept),
+                    )
                     .map_err(CommitErr::Refused)?;
             }
         }
@@ -2134,26 +2151,16 @@ impl VolatileStore {
                 },
             )
             .map_err(CommitErr::Refused)?;
+        if let Some((client, _)) = producer
+            && (client.is_empty() || client.contains(&0) || std::str::from_utf8(client).is_err())
+        {
+            return Err(failed);
+        }
         // The producer's owner is copied here, at the retained write only.
-        let retained_producer: Option<(Vec<u8>, Option<Vec<u8>>)> =
-            if retained_mask.is_some() && length > 0 && !expired {
-                let (client, owner) = if let Some((client, owner)) = admit.will_source {
-                    (client.to_vec(), owner.map(|o| o.as_slice().to_vec()))
-                } else {
-                    let row = self.sessions.get(&admit.source_session).ok_or(failed)?;
-                    (
-                        row.client_id.as_slice().to_vec(),
-                        row.owner.as_ref().map(|o| o.as_slice().to_vec()),
-                    )
-                };
-                if client.is_empty() || client.contains(&0) || std::str::from_utf8(&client).is_err()
-                {
-                    return Err(failed);
-                }
-                Some((client, owner))
-            } else {
-                None
-            };
+        let retained_producer = producer.map(|(client, owner)| {
+            let owner = owner.map(|owner| owner.as_slice().to_vec());
+            (client.to_vec(), owner)
+        });
         let _next_rev = self.next_revision()?;
 
         // The one-to-one QoS 1 inline claim is held as one row.
@@ -3349,8 +3356,11 @@ impl VolatileStore {
                         .map_or(Some(self.accounts), |(_, plan)| {
                             self.accounts.released(plan.holds)
                         });
-                    self.charged(left.ok_or(failed)?, Accounts::will(will_content(spec)))
-                        .map_err(CommitErr::Refused)?;
+                    self.charged(
+                        left.ok_or(failed)?,
+                        Accounts::will(will_content(spec, client_id, owner)),
+                    )
+                    .map_err(CommitErr::Refused)?;
                 }
                 let _next_rev = self.next_revision()?;
 
@@ -3394,7 +3404,7 @@ impl VolatileStore {
                 };
                 if let Some(spec) = will {
                     self.accounts.wills += 1;
-                    self.accounts.will_bytes += will_content(spec);
+                    self.accounts.will_bytes += will_content(spec, client_id, owner);
                     self.wills.insert(WillIntent {
                         id: command.operation,
                         session,
@@ -3591,7 +3601,8 @@ impl VolatileStore {
     fn remove_will(&mut self, id: OperationId) {
         if let Some(removed) = self.wills.remove(id) {
             self.accounts.wills -= 1;
-            self.accounts.will_bytes -= will_content(&removed.spec);
+            self.accounts.will_bytes -=
+                will_content(&removed.spec, &removed.client_id, removed.owner.as_ref());
         }
     }
 

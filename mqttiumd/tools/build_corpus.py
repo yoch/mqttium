@@ -3639,7 +3639,7 @@ for pointer, edit in [
 shutdown_completed = env("mqttiumd.product-event", seq="14", kind="session_shutdown_completed", pid=1,
     details={"persistent_sessions":128, "owner_bindings":0})
 ok("product-session-shutdown-completed.json", shutdown_completed)
-for member, value in (("persistent_sessions",129),("owner_bindings",1)):
+for member, value in (("persistent_sessions",2**32),("owner_bindings",1)):
     bad("product-session-shutdown-invalid-" + member.replace("_","-") + ".json", "schema-violation", "/details/"+member,
         "Completed session shutdown retains a bounded persistent inventory and no transport binding.",
         edited(shutdown_completed, lambda v, key=member, value=value: v["details"].update({key:value})))
@@ -3648,7 +3648,8 @@ bad("product-session-shutdown-missing-binding-count.json", "schema-violation", "
     edited(shutdown_completed, lambda v: v["details"].pop("owner_bindings")))
 shutdown_unknown = env("mqttiumd.product-event", seq="15", kind="shutdown_incomplete", pid=1,
     operation=OP, details={"code":"pending_or_unknown", "phase":"Shutdown", "lifecycle_pending":True,
-    "retired_flights":256, "in_flight":17, "closing_inputs":32})
+    "retired_flights":256, "in_flight":17, "closing_inputs":32,
+    "control_barrier_pending":True, "peers":3})
 ok("product-session-shutdown-unknown.json", shutdown_unknown)
 ok("product-session-shutdown-closing-input-limit.json", edited(shutdown_unknown,
     lambda v: v["details"].update(closing_inputs=8192)))
@@ -3656,7 +3657,7 @@ ok("product-session-shutdown-business-unknown.json", edited(shutdown_unknown,
     lambda v: (v.pop("operation"), v["details"].update(lifecycle_pending=False))))
 ok("product-writer-shutdown-deadline.json", env("mqttiumd.product-event", seq="16", kind="shutdown_incomplete", pid=1,
     details={"code":"writer_deadline", "accepted_outcome":"unknown"}))
-for member, value in (("phase","Recovery"),("retired_flights",257),("in_flight",18),("closing_inputs",8193)):
+for member, value in (("phase","Recovery"),("retired_flights",2**32),("in_flight",2**32),("closing_inputs",2**32),("peers",2**32)):
     bad("product-session-shutdown-invalid-"+member.replace("_","-")+".json", "schema-violation", "/details/"+member,
         "Uncertain session shutdown retains its phase and configured resource bounds.",
         edited(shutdown_unknown, lambda v, key=member, value=value: v["details"].update({key:value})))
@@ -3815,9 +3816,9 @@ for kind, details in (
     ok("product-" + kind.replace("_", "-") + suffix + ".json",
        env("mqttiumd.product-event", seq="21", kind=kind, pid=1, details=details))
 bad("product-expiry-timer-budget-exceeded.json", "schema-violation", "/details/finite_timers",
-    "A session has at most one keyed wakeup within the unchanged128-session budget.",
+    "The wakeups are counted on 32 bits, one for each session at most.",
     env("mqttiumd.product-event", seq="22", kind="expiry_inventory", pid=1,
-        details={"finite_timers": 129, "checkpoint_inflight": False, "queued": 0, "period_ms": 30000}))
+        details={"finite_timers": 2**32, "checkpoint_inflight": False, "queued": 0, "period_ms": 30000}))
 
 # Hierarchical/options records are descriptive formats, not routing qualification.
 route_options_page = record(15, "store-adapter", 3, "RecoveryPageRead", {
@@ -4142,7 +4143,7 @@ for field in ("will_id", "publication_id"):
         edited(will_published_snapshot, lambda v, field=field: v["operations"][-1]["decision"]["facts"].pop(field)))
 for name, edit, code, pointer in (
     ("invalid-state", lambda v: v["wills"][0].update(state="Published"), "schema-violation", "/wills/0/state"),
-    ("payload-over-limit", lambda v: v["wills"][0].update(payload_hex="00" * 32769), "schema-violation", "/wills/0/payload_hex"),
+    ("payload-over-limit", lambda v: v["wills"][0].update(payload_hex="00" * 65536), "schema-violation", "/wills/0/payload_hex"),
     ("duplicate", lambda v: v["wills"].append(copy.deepcopy(v["wills"][0])), "duplicate-name", "/wills/1/will_id"),
     ("identity-overflow", lambda v: v["wills"][0]["will_id"].update(sequence=OVER), "u64-out-of-range", "/wills/0/will_id/sequence"),
 ):

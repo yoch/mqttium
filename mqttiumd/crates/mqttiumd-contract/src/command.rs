@@ -1024,25 +1024,92 @@ impl Recipe {
     /// it.
     #[must_use]
     pub const fn max_canonical_len(max_targets: usize, max_topic_len: usize) -> usize {
-        // Identities, revisions, costs, lengths and the headers of the recipes
-        // nested in one another.
-        const FIXED: usize = 512;
-        // A target and its claim. A publication with claims has no retain mask,
-        // whose bit for each target takes less.
-        const TARGET: usize = 22 + 4;
         const fn wider(a: usize, b: usize) -> usize {
             if a > b { a } else { b }
         }
         let publication = max_topic_len
             .saturating_add(crate::properties::MAX_CANONICAL_PROPERTY_BYTES)
-            .saturating_add(max_targets.saturating_mul(TARGET));
-        // A filter with its length, its grant and its options.
-        let subscriptions = max_topic_len.saturating_add(4).saturating_mul(MAX_FILTERS);
-        let session = crate::session::MAX_SESSION_CLIENT_BYTES
-            + crate::session::MAX_SESSION_OWNER_BYTES
-            + crate::will::MAX_WILL_TOPIC_BYTES
-            + crate::will::MAX_WILL_PAYLOAD_BYTES;
-        FIXED.saturating_add(wider(wider(publication, subscriptions), session))
+            .saturating_add(max_targets.saturating_mul(Self::TARGET));
+        let subscriptions = max_topic_len
+            .saturating_add(Self::FILTER)
+            .saturating_mul(MAX_FILTERS);
+        let changes = Self::FIXED.saturating_add(wider(publication, subscriptions));
+        wider(changes, Self::MAX_SESSION_LEN)
+    }
+
+    /// Identities, revisions, costs, lengths and the headers of the recipes
+    /// nested in one another.
+    pub(crate) const FIXED: usize = 512;
+    /// A target and its claim. A publication with claims has no retain mask,
+    /// whose bit for each target takes less.
+    pub(crate) const TARGET: usize = 22 + 4;
+    /// The length of a filter, its grant and its options.
+    const FILTER: usize = 4;
+
+    /// The most bytes of a session lifecycle recipe.
+    pub const MAX_SESSION_LEN: usize = Self::FIXED
+        + crate::session::MAX_SESSION_CLIENT_BYTES
+        + crate::session::MAX_SESSION_OWNER_BYTES
+        + crate::will::MAX_WILL_TOPIC_BYTES
+        + crate::will::MAX_WILL_PAYLOAD_BYTES;
+
+    /// The most bytes of the publication of a Will.
+    #[must_use]
+    pub const fn max_will_len(max_targets: usize) -> usize {
+        Self::FIXED + crate::will::MAX_WILL_TOPIC_BYTES + max_targets * Self::TARGET
+    }
+
+    /// No less than the bytes of the receipt a store keeps of this command,
+    /// read from the lengths alone. It is the canonical form, but for a wide
+    /// publication: its receivers, which have their deliveries, are not
+    /// listed again, and a digest stands for them.
+    #[must_use]
+    pub fn receipt_most(&self) -> usize {
+        Self::FIXED + self.varying()
+    }
+
+    /// The part of `receipt_most` that varies.
+    fn varying(&self) -> usize {
+        use crate::message_expiry::ExpiringAdmission;
+        let to = |topic: &SharedBytes, targets: usize| topic.len() + targets * Self::TARGET;
+        let filters = |change: &UpdateSubscriptions| {
+            let changes = change.changes.as_slice().iter();
+            changes.map(|c| c.topic.len() + Self::FILTER).sum()
+        };
+        match self {
+            Self::ClaimDelivery(_)
+            | Self::FinishDelivery(_)
+            | Self::PreparePubrel(_)
+            | Self::ConsumeDelivery(_)
+            | Self::ReleaseInbound(_)
+            | Self::MarkDeliveryStarted(_)
+            | Self::ExpireDelivery(_) => 0,
+            Self::AdmitPublication(v) => to(&v.topic, v.targets.len()),
+            Self::ClaimedPublication(v) => to(&v.admission.topic, v.admission.targets.len()),
+            Self::MultiClaimedPublication(v) => to(&v.admission.topic, v.admission.targets.len()),
+            Self::RetainedPublication(v) => to(&v.admission.topic, v.admission.targets.len()),
+            Self::RetainedQos0(v) => to(&v.topic, v.targets.len()),
+            Self::WideAdmit(v) => v.message.topic.len(),
+            Self::WideRetainedQos0(v) => v.message.topic.len(),
+            Self::WideWill(v) => v.message.topic.len(),
+            Self::ExpiringPublication(v) => match &v.admission {
+                ExpiringAdmission::Qos12(v) => to(&v.admission.topic, v.admission.targets.len()),
+                ExpiringAdmission::Qos0(v) => to(&v.topic, v.targets.len()),
+                ExpiringAdmission::WideQos12(v) => v.message.topic.len(),
+                ExpiringAdmission::WideQos0(v) => v.message.topic.len(),
+            },
+            Self::AnnotatedPublication(v) => v.properties.canonical_len() + v.inner.varying(),
+            Self::WillPublication(v) => to(&v.topic, v.targets.len()),
+            Self::ChangeSubscriptions(v) => {
+                let changes = v.changes.as_slice().iter();
+                changes.map(|c| c.topic.len() + Self::FILTER).sum()
+            }
+            Self::UpdateSubscriptions(v) => filters(v),
+            Self::ReplaySubscriptions(v) => filters(&v.update),
+            Self::TimedReplaySubscriptions(v) => filters(&v.replay.update),
+            Self::ReplayPage(v) => v.filter.len(),
+            Self::SessionLifecycle(v) => v.action.varying(),
+        }
     }
 
     /// Decodes a canonical representation, refusing anything that is not the
@@ -2144,6 +2211,7 @@ mod tests {
     fn encode(recipe: &Recipe) -> Vec<u8> {
         let mut bytes = Vec::new();
         recipe.encode_canonical(&mut bytes).expect("well formed");
+        assert!(bytes.len() <= recipe.receipt_most());
         bytes
     }
 
@@ -2453,9 +2521,10 @@ mod tests {
         // Sixty-four pairs that hold the whole property account.
         let pair = crate::properties::MAX_PROPERTY_BYTES / crate::properties::MAX_USER_PROPERTIES;
         let properties = Arc::new(crate::properties::PublishProperties {
-            user_properties: (0..crate::properties::MAX_USER_PROPERTIES)
-                .map(|_| (text(1), text(pair - 1)))
-                .collect(),
+            user_properties: crate::properties::UserProperties::from_pairs(
+                (0..crate::properties::MAX_USER_PROPERTIES).map(|_| (text(1), text(pair - 1))),
+            )
+            .unwrap(),
             ..Default::default()
         });
         let retained = Recipe::AnnotatedPublication(AnnotatedPublication {
@@ -2554,6 +2623,7 @@ mod tests {
         for recipe in [retained, claimed, subscriptions, session] {
             let bytes = encode(&recipe);
             assert!(bytes.len() <= most, "{} > {most}", bytes.len());
+            assert!(recipe.receipt_most() <= most, "{most}");
             assert_eq!(
                 Recipe::decode_canonical(&bytes, TARGETS, TOPIC).unwrap(),
                 recipe
@@ -2940,6 +3010,7 @@ mod tests {
         let assert_parity = |recipe: Recipe| {
             let mut expected = Vec::new();
             recipe.encode_canonical(&mut expected).unwrap();
+            assert!(expected.len() <= recipe.receipt_most());
             let frozen = FrozenRecipe::freeze(recipe).unwrap();
             assert_eq!(frozen.to_canonical_bytes(), expected);
             assert_eq!(frozen.canonical_len(), expected.len());

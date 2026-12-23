@@ -6767,7 +6767,7 @@ fn inline_preclaim_burst_respects_receive_maximum_and_emits_fifo() {
 fn inline_qos0_direct_emits_within_window_and_spills_in_order() {
     let mut owner = world();
     owner.enable_inline_claims();
-    owner.pubsub.volatile = VolatileQueue::new(nonzero(512), 8).unwrap();
+    owner.pubsub.volatile = VolatileQueue::new(512, 8);
     owner.pubsub.payload_limit = PayloadBytes::new(1_048_576);
     let pub_conn = ConnectionGeneration::new(11);
     let sub_conn = CONNECTION;

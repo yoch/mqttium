@@ -1,4 +1,5 @@
 //! Exclusive SQLite worker. A closed socket never cancels an accepted command.
+use crate::capacities::Capacities;
 use crate::events::{Events, UndecidedCause, operation};
 use crate::session_time::{SessionClock, SystemClock};
 use mqttiumd_contract::capacity::ExchangeSlots;
@@ -21,8 +22,8 @@ use mqttiumd_contract::will::WillIntent;
 use mqttiumd_store_api::progress::Progress;
 use mqttiumd_store_api::{
     AdminCommand, AdminDone, Budget, DurableState, DurableStore, ExpiryCursor, Held, Limits,
-    OverLimit, POLICY_PURGE_PAGE_ROWS, PolicyPurgePage, PurgeScope, ReadBudget, ReadError,
-    ReadPhase, ReceiptLimit, RecoveryCursor, RecoveryPage, RecoveryRefused, RunLimits,
+    OpenReceipts, OverLimit, POLICY_PURGE_PAGE_ROWS, PolicyPurgePage, PurgeScope, ReadBudget,
+    ReadError, ReadPhase, ReceiptLimit, RecoveryCursor, RecoveryPage, RecoveryRefused, RunLimits,
     SessionClockAnchor, SessionClockReading, SessionState, Shares, WillPage, WorkPage,
 };
 use mqttiumd_store_sqlite::SqliteStore;
@@ -724,9 +725,8 @@ const GROUP: usize = if QUEUE < mqttiumd_store_sqlite::MAX_GROUP {
 } else {
     mqttiumd_store_sqlite::MAX_GROUP
 };
-pub const SESSIONS: usize = mqttiumd_core::owner::MAX_SESSIONS;
-pub const MAX_CLIENT: usize = 1024;
-pub const MAX_TOPIC: usize = 1024;
+pub const MAX_CLIENT: usize = mqttiumd_contract::session::MAX_SESSION_CLIENT_BYTES;
+pub const MAX_TOPIC: usize = mqttiumd_contract::topic::MAX_TOPIC_BYTES;
 pub const MAX_PAYLOAD: usize = 1_048_576;
 const _: () = assert!(
     MAX_PAYLOAD <= mqttiumd_store_api::STORED_PAYLOAD_BYTES,
@@ -760,29 +760,33 @@ pub fn message_expiry_details(now: MessageTime, after: Option<ExpiryCursor>) -> 
         },
     })
 }
-/// The most deliveries and retained values of a store, the most receipts, and
-/// the most receivers of one message.
-pub(crate) const MAX_REFERENCES: usize = 65_536;
+/// The most receipts of a store.
 pub(crate) const MAX_RECEIPTS: u64 = 65_536;
-const MAX_TARGETS: usize = 1_024;
 
-/// The limits of a run whose stored messages may take `stored_bytes`.
-pub const fn limits(stored_bytes: u64) -> Limits {
+/// The limits of a run of these `capacities`, whose stored messages may take
+/// `stored_bytes`.
+pub const fn run_limits(stored_bytes: u64, capacities: &Capacities) -> Limits {
     Limits {
         budget: Budget::of(stored_bytes),
-        references: Shares::of(MAX_REFERENCES as u64),
-        exchange_slots: ExchangeSlots::new(32_768),
+        references: Shares::of(capacities.stored_messages as u64),
+        exchange_slots: ExchangeSlots::new(capacities.exchange_slots() as u64),
         receipt_slots: ReceiptLimit::of(MAX_RECEIPTS),
-        max_targets_per_admission: MAX_TARGETS,
+        max_targets_per_admission: capacities.receivers as usize,
         max_topic_bytes: MAX_TOPIC,
         max_payload_bytes: MAX_PAYLOAD,
-        max_sessions: SESSIONS,
-        max_subscriptions: mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS,
-        max_subscriptions_per_session: mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS,
-        max_route_targets: 1_024,
-        max_retained_topics: mqttiumd_contract::retained::MAX_RETAINED_TOPICS,
-        max_wills: mqttiumd_contract::will::MAX_WILL_INTENTS,
+        max_sessions: capacities.sessions(),
+        max_subscriptions: capacities.subscriptions as usize,
+        max_subscriptions_per_session: capacities.subscriptions_per_client as usize,
+        // One more subscriber of a filter than a message has receivers
+        // would have every message for that filter refused.
+        max_route_targets: capacities.receivers as usize,
+        max_retained_topics: capacities.retained_messages as usize,
+        max_wills: capacities.wills as usize,
     }
+}
+/// The limits of a run of the default capacities.
+pub const fn limits(stored_bytes: u64) -> Limits {
+    run_limits(stored_bytes, &Capacities::DEFAULT)
 }
 /// The kind of a command, as the event records name it: a finite set.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -905,15 +909,46 @@ impl Failure {
     }
 
     /// A store that holds more than a limit of this run: it is left as it
-    /// was, and opens again once the limit is high enough.
+    /// was, and opens again once the setting named leaves it room.
     fn over_limit(over: &OverLimit) -> Self {
+        let mut names = vec![
+            ("limit", over.limit.to_owned()),
+            ("held", over.held.to_string()),
+            ("allowed", over.allowed.to_string()),
+        ];
+        if let Some(directive) = crate::capacities::directive(over.limit) {
+            names.push(("setting", directive.to_owned()));
+        }
         Self {
-            names: vec![
-                ("limit", over.limit.to_owned()),
-                ("held", over.held.to_string()),
-                ("allowed", over.allowed.to_string()),
-            ],
+            names,
             ..Self::plain("store_over_limit")
+        }
+    }
+    /// An owner of the run that was not made: the places the system did not
+    /// give, and the setting to lower.
+    pub(crate) fn unmade_owner(
+        code: &'static str,
+        refusal: &mqttiumd_core::owner::OwnerRefusal,
+    ) -> Self {
+        let mut names = Vec::new();
+        if let mqttiumd_core::owner::OwnerRefusal::AllocationFailed {
+            bound,
+            places,
+            bytes,
+        } = refusal
+        {
+            names.extend([
+                ("limit", (*bound).to_owned()),
+                ("places", places.to_string()),
+                ("bytes", bytes.to_string()),
+            ]);
+            if let Some(directive) = crate::capacities::directive(bound) {
+                names.push(("setting", directive.to_owned()));
+            }
+        }
+        Self {
+            names,
+            ..Self::plain(code)
         }
     }
     pub fn read(error: ReadError, phase: ReadPhase) -> Self {
@@ -5417,6 +5452,7 @@ fn replay_controls(
         ExchangeGeneration, OperationSeq, PayloadId, PayloadSeq, PublicationId, PublicationSeq,
         RequestId, RequestSeq,
     };
+    use mqttiumd_contract::retained::MAX_RETAIN_MASK_TARGETS;
     let Some(directory) = &hooks.directory else {
         return Ok(());
     };
@@ -5437,7 +5473,7 @@ fn replay_controls(
             .get()
             .encode_canonical(&mut bytes)
             .map_err(|_| Failure::plain("receipt_replay_recipe"))?;
-        let mut recipe = Recipe::decode_canonical(&bytes, MAX_TARGETS, MAX_TOPIC)
+        let mut recipe = Recipe::decode_canonical(&bytes, MAX_RETAIN_MASK_TARGETS, MAX_TOPIC)
             .map_err(|_| Failure::plain("receipt_replay_recipe"))?;
         let admission = match &mut recipe {
             Recipe::AdmitPublication(a) => a,
@@ -5483,8 +5519,9 @@ fn replay_controls(
             // Refresh the unrelated identity above both the compact guard and
             // every retained recipe, even when its business object was freed.
             for record in before.operations.values() {
-                let known = Recipe::decode_canonical(&record.recipe, MAX_TARGETS, MAX_TOPIC)
-                    .map_err(|_| Failure::plain("receipt_replay_recipe"))?;
+                let known =
+                    Recipe::decode_canonical(&record.recipe, MAX_RETAIN_MASK_TARGETS, MAX_TOPIC)
+                        .map_err(|_| Failure::plain("receipt_replay_recipe"))?;
                 if mqttiumd_contract::receipts::ReceiptOrigin::of(known.operation()) != origin {
                     continue;
                 }
@@ -6403,7 +6440,7 @@ impl Opened {
             }
             let client = SharedBytes::copy_from(&s.client_id, MAX_CLIENT)
                 .map_err(|_| Failure::read(ReadError::LimitExceeded, ReadPhase::Snapshot))?;
-            if sessions.len() >= SESSIONS {
+            if sessions.len() >= run.limits.max_sessions {
                 return Err(Failure::read(ReadError::LimitExceeded, ReadPhase::Snapshot));
             }
             sessions.insert(
@@ -6419,8 +6456,10 @@ impl Opened {
                 },
             );
         }
-        let collect_closed =
-            state.receipt_frontiers.len() >= 32 || state.accounts.receipt_slots.get() >= 4096;
+        let left = state.operations.values().map(|r| r.recipe.len() as u64);
+        let collect_closed = state.receipt_frontiers.len() >= 32
+            || state.accounts.receipt_slots.get() >= 4096
+            || left.sum::<u64>() > OpenReceipts::LEFT_BYTES;
         Ok(Self {
             sessions,
             collect_closed,
@@ -6647,9 +6686,10 @@ mod tests {
 
             let refused = open(2_000, false).err().expect("it holds more");
             assert_eq!(refused.code, "store_over_limit", "{mode}");
+            // 1,024, the topic, the payload and the ClientID.
             let expected = [OverLimit {
                 limit: "will_bytes",
-                held: 1_034,
+                held: 1_024 + 6 + 4 + 6,
                 allowed: 250,
             }];
             // The second start finds the limits of the first in the store.

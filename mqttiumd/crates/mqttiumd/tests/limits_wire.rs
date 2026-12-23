@@ -40,6 +40,8 @@ const CONNECTIONS: usize = 4_096;
 
 /// Quota exceeded.
 const QUOTA_EXCEEDED: u8 = 0x97;
+/// Unspecified error: a CONNECT whose Will has no place.
+const UNSPECIFIED: u8 = 0x80;
 /// Infinite Session Expiry Interval.
 const KEEP: u32 = 0xFFFF_FFFF;
 
@@ -58,6 +60,12 @@ struct Broker {
     read: std::sync::Mutex<(usize, Vec<Value>, u64)>,
 }
 
+fn configuration(dir: &std::path::Path, lines: &str) -> PathBuf {
+    let conf = dir.join("mosquitto.conf");
+    std::fs::write(&conf, format!("allow_anonymous true\n{lines}")).unwrap();
+    conf
+}
+
 impl Broker {
     fn start(extra: &[&str]) -> Self {
         let dir = std::env::temp_dir().join(format!(
@@ -73,6 +81,25 @@ impl Broker {
             extra.extend(["--max-connections".to_owned(), CONNECTIONS.to_string()]);
         }
         Self::run(dir, extra, 0)
+    }
+
+    /// A broker whose configuration file holds `lines`.
+    fn configured(lines: &str, extra: &[&str]) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "mqttiumd-limits-wire-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let conf = configuration(&dir, lines);
+        let mut all = vec!["-c".to_owned(), conf.to_str().unwrap().to_owned()];
+        all.extend(extra.iter().map(|s| (*s).to_owned()));
+        Self::run(dir, all, 0)
+    }
+
+    /// Its configuration file holds `lines` from its next start.
+    fn configure(&self, lines: &str) {
+        configuration(&self.dir, lines);
     }
 
     /// The broker killed (SIGKILL), then started again on the same store.
@@ -853,6 +880,322 @@ fn the_announced_limits_are_the_production_constants() {
     expect("max_targets", TARGETS);
     expect("output_slots", OUTPUT_SLOTS);
     expect("max_connections", CONNECTIONS);
+}
+
+/// The limits a configuration lowers, each at its last unit and one past it,
+/// in every storage mode and with delivery shards.
+fn small(lines: &str, check: impl Fn(&Broker)) {
+    for extra in [
+        &["--storage-mode", "durable"][..],
+        &["--storage-mode", "log"],
+        &["--storage-mode", "volatile"],
+        &["--storage-mode", "durable", "--delivery-shards", "2"],
+    ] {
+        eprintln!("{extra:?}");
+        check(&Broker::configured(lines, extra));
+    }
+}
+
+/// What `attempt` answers once the place it needs, just left, is free.
+fn once_free<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(value) = attempt() {
+            return value;
+        }
+        assert!(Instant::now() < end, "the place left is not free");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// `global_max_clients` 4: two stored sessions and two connected ones; the
+/// next ClientID is refused, the four known ones are served, and a session
+/// that ends leaves its place. As many connections as sessions are served.
+#[test]
+fn a_small_limit_of_sessions() {
+    small("global_max_clients 4\n", |broker| {
+        let addr = broker.addr;
+        let ready = broker.ready();
+        assert_eq!(number(&ready["max_sessions"]), Some(4));
+        assert_eq!(number(&ready["max_connections"]), Some(4));
+        Client::session(addr, "away", true, KEEP).0.disconnect();
+        Client::session(addr, "stored", true, KEEP).0.disconnect();
+        let (first, _) = Client::session(addr, "first", true, 0);
+        let (mut second, _) = Client::session(addr, "second", true, 0);
+        refused(addr, "fifth", None, QUOTA_EXCEEDED);
+        let (mut stored, present) = Client::session(addr, "stored", false, KEEP);
+        assert!(present);
+        assert_eq!(stored.subscribe(1, &[("to/stored", 1)]), vec![1]);
+        assert_eq!(second.publish1("to/stored", false, 1, None, b"served"), 0);
+        assert_eq!(stored.next_message().payload, b"served");
+        stored.disconnect();
+        first.disconnect();
+        let fifth = once_free(|| {
+            let (_, reason, client) = try_session(addr, "fifth", 0, None);
+            (reason == 0).then_some(client)
+        });
+        fifth.disconnect();
+    });
+}
+
+/// `mqttiumd_max_subscriptions` 3 and `mqttiumd_max_subscriptions_per_client`
+/// 2: one more than a client may hold is refused, then one more than the
+/// broker may hold; a subscription made again takes no place, and one given
+/// up leaves its place.
+#[test]
+fn small_limits_of_subscriptions() {
+    let lines = "mqttiumd_max_subscriptions 3\nmqttiumd_max_subscriptions_per_client 2\n";
+    small(lines, |broker| {
+        let addr = broker.addr;
+        assert_eq!(number(&broker.ready()["max_subscriptions"]), Some(3));
+        let (mut one, _) = Client::session(addr, "one", true, 0);
+        assert_eq!(one.subscribe(1, &[("a", 1), ("b", 1)]), vec![1, 1]);
+        assert_eq!(one.subscribe(2, &[("c", 1)]), vec![QUOTA_EXCEEDED]);
+        assert_eq!(one.subscribe(3, &[("b", 0)]), vec![0]);
+        let (mut two, _) = Client::session(addr, "two", true, 0);
+        assert_eq!(two.subscribe(1, &[("a", 1)]), vec![1]);
+        assert_eq!(two.subscribe(2, &[("b", 1)]), vec![QUOTA_EXCEEDED]);
+        assert_eq!(one.unsubscribe(4, &["b"]), vec![0]);
+        assert_eq!(two.subscribe(3, &[("b", 1)]), vec![1]);
+        one.disconnect();
+        two.disconnect();
+    });
+}
+
+/// `mqttiumd_max_stored_messages` 16: 14 messages are stored, an eighth of
+/// the places being for the Wills; the next is refused until a receiver takes
+/// its own.
+#[test]
+fn a_small_limit_of_stored_messages() {
+    small("mqttiumd_max_stored_messages 16\n", |broker| {
+        let addr = broker.addr;
+        let (mut away, _) = Client::session(addr, "away", true, KEEP);
+        assert_eq!(away.subscribe(1, &[("held", 1)]), vec![1]);
+        away.disconnect();
+        let (mut source, _) = Client::session(addr, "source", true, 0);
+        let held = source.publish1_many("held", false, None, &payloads("held", 14));
+        assert!(held.iter().all(|&reason| reason == 0), "{held:02x?}");
+        assert_eq!(
+            source.publish1("held", false, 1, None, b"over"),
+            QUOTA_EXCEEDED
+        );
+        let (mut away, present) = Client::session(addr, "away", false, KEEP);
+        assert!(present);
+        for index in 0..14 {
+            assert_eq!(
+                away.next_message().payload,
+                format!("held:{index}").into_bytes()
+            );
+        }
+        once_free(|| (source.publish1("held", false, 1, None, b"room") == 0).then_some(()));
+        assert_eq!(away.next_message().payload, b"room");
+    });
+}
+
+/// `mqttiumd_max_retained_messages` 2: a third topic is refused, a held one
+/// is replaced, and one cleared leaves its place.
+#[test]
+fn a_small_limit_of_retained_messages() {
+    small("mqttiumd_max_retained_messages 2\n", |broker| {
+        let addr = broker.addr;
+        assert_eq!(number(&broker.ready()["retained_topics"]), Some(2));
+        let (mut source, _) = Client::session(addr, "source", true, 0);
+        assert_eq!(source.publish1("r/1", true, 1, None, b"one"), 0);
+        assert_eq!(source.publish1("r/2", true, 2, None, b"two"), 0);
+        assert_eq!(
+            source.publish1("r/3", true, 3, None, b"three"),
+            QUOTA_EXCEEDED
+        );
+        assert_eq!(source.publish1("r/2", true, 4, None, b"again"), 0);
+        assert_eq!(source.publish1("r/1", true, 5, None, b""), 0);
+        assert_eq!(source.publish1("r/3", true, 6, None, b"three"), 0);
+        let (mut reader, _) = Client::session(addr, "reader", true, 0);
+        assert_eq!(reader.subscribe(1, &[("r/#", 0)]), vec![0]);
+        let mut read = [reader.next_message(), reader.next_message()].map(|m| m.payload);
+        read.sort();
+        assert_eq!(read, [b"again".to_vec(), b"three".to_vec()]);
+    });
+}
+
+/// `mqttiumd_max_wills` 1: a second client with a Will is refused, one
+/// without is served, and the first one's end leaves its place.
+#[test]
+fn a_small_limit_of_wills() {
+    small("mqttiumd_max_wills 1\n", |broker| {
+        let addr = broker.addr;
+        let will = Will {
+            topic: "gone".into(),
+            payload: b"will".to_vec(),
+            retain: false,
+        };
+        let (_, reason, first) = try_session(addr, "first", 0, Some(&will));
+        assert_eq!(reason, 0);
+        refused(addr, "second", Some(&will), UNSPECIFIED);
+        Client::session(addr, "without", true, 0).0.disconnect();
+        first.disconnect();
+        let second = once_free(|| {
+            let (_, reason, client) = try_session(addr, "second", 0, Some(&will));
+            (reason == 0).then_some(client)
+        });
+        second.disconnect();
+    });
+}
+
+/// A ClientID and a Will payload of 65,535 bytes, the longest a CONNECT
+/// carries, under `mqttiumd_max_client_id_bytes` 65535: the Will is published
+/// whole, and the session is found again. A later run under the default bound
+/// opens the store that holds it and refuses its client alone; the session
+/// waits for the setting.
+#[test]
+fn the_longest_client_id_and_will_are_served() {
+    let id = "c".repeat(65_535);
+    let will = Will {
+        topic: "gone".into(),
+        payload: vec![b'w'; 65_535],
+        retain: false,
+    };
+    for (mode, shards) in [
+        ("durable", "0"),
+        ("log", "0"),
+        ("volatile", "0"),
+        ("durable", "2"),
+    ] {
+        let what = format!("{mode}, {shards} shards");
+        let longest = "mqttiumd_max_client_id_bytes 65535\n";
+        let options = ["--storage-mode", mode, "--delivery-shards", shards];
+        let mut broker = Broker::configured(longest, &options);
+        assert_eq!(number(&broker.ready()["max_client_id_bytes"]), Some(65_535));
+        let (mut witness, _) = Client::session(broker.addr, "witness", true, 0);
+        assert_eq!(witness.subscribe(1, &[("gone", 1)]), [1]);
+        let (_, reason, client) = try_session(broker.addr, &id, KEEP, Some(&will));
+        assert_eq!(reason, 0, "{what}");
+        drop_transport(client);
+        assert!(witness.next_message().payload == will.payload, "{what}");
+        if mode != "volatile" {
+            for lines in ["", longest] {
+                broker.configure(lines);
+                broker = broker.restart();
+                if lines.is_empty() {
+                    refused(broker.addr, &id, None, 0x85);
+                    Client::session(broker.addr, &id[..1_024], true, 0);
+                }
+            }
+        }
+        let (_, present) = Client::session(broker.addr, &id, false, KEEP);
+        assert!(present, "{what}");
+    }
+}
+
+/// Topics and filters of 65,535 bytes, the longest, under
+/// `mqttiumd_max_topic_bytes` 65535: eight filters in one SUBSCRIBE, a
+/// PUBLISH with the longest payload too, a Will, a retained message and one
+/// kept for an absent client. A later run under the default bound delivers
+/// what is stored, takes the UNSUBSCRIBE of the filters it holds, and refuses
+/// one byte more than 1,024 in a SUBSCRIBE (its neighbour is granted), in a
+/// PUBLISH and in a Will.
+#[test]
+fn the_longest_topics_are_served() {
+    let filters: Vec<String> = (0..8)
+        .map(|n| {
+            let end = if n % 2 == 0 { "/#" } else { "ff" };
+            format!("{n}/{}{end}", "f".repeat(65_531))
+        })
+        .collect();
+    let requests: Vec<(&str, u8)> = filters.iter().map(|filter| (filter.as_str(), 1)).collect();
+    let names: Vec<&str> = filters.iter().map(String::as_str).collect();
+    let (parent, exact) = (names[0].strip_suffix("/#").unwrap(), names[1]);
+    let payload = vec![b'p'; 1_048_576];
+    let will = |topic: &str| Will {
+        topic: topic.into(),
+        payload: b"gone".to_vec(),
+        retain: false,
+    };
+    let over = "g".repeat(1_025);
+    for (mode, shards) in [
+        ("durable", "0"),
+        ("log", "0"),
+        ("volatile", "0"),
+        ("durable", "2"),
+    ] {
+        let what = format!("{mode}, {shards} shards");
+        let options = ["--storage-mode", mode, "--delivery-shards", shards];
+        let broker = Broker::configured("mqttiumd_max_topic_bytes 65535\n", &options);
+        assert_eq!(number(&broker.ready()["max_topic_bytes"]), Some(65_535));
+        let (mut keeper, _) = Client::session(broker.addr, "keeper", true, KEEP);
+        assert_eq!(keeper.subscribe(1, &requests), [1; 8], "{what}");
+
+        // MQTT 3.1.1, to whose client no packet size is announced.
+        let mut legacy = Client::open(broker.addr, "legacy");
+        legacy.send(&packet(0x10, b"\0\x04MQTT\x04\x02\0\0\0\x06legacy"));
+        assert_eq!(legacy.expect(0x20), [0, 0], "{what}");
+        let mut longest = Vec::new();
+        field(exact.as_bytes(), &mut longest);
+        longest.extend_from_slice(&[0, 1]);
+        longest.extend_from_slice(&payload);
+        legacy.send(&packet(0x33, &longest));
+        assert_eq!(legacy.expect(0x40), [0, 1], "{what}");
+        let got = keeper.next_message();
+        assert!(got.topic == exact && got.payload == payload, "{what}");
+
+        let (_, reason, client) = try_session(broker.addr, "willed", 0, Some(&will(parent)));
+        assert_eq!(reason, 0, "{what}");
+        drop_transport(client);
+        let got = keeper.next_message();
+        assert!(got.topic == parent && got.payload == b"gone", "{what}");
+
+        if mode == "volatile" {
+            assert_eq!(keeper.unsubscribe(2, &names), [0; 8], "{what}");
+            continue;
+        }
+        drop_transport(keeper);
+        let (mut publisher, _) = Client::session(broker.addr, "publisher", true, 0);
+        assert_eq!(publisher.publish1(parent, false, 1, None, b"kept"), 0);
+
+        broker.configure("");
+        let broker = broker.restart();
+        let (mut keeper, present) = Client::session(broker.addr, "keeper", false, KEEP);
+        assert!(present, "{what}");
+        let got = keeper.next_message();
+        assert!(got.topic == parent && got.payload == b"kept", "{what}");
+        let mixed = [(over.as_str(), 1), ("1/#", 1)];
+        assert_eq!(keeper.subscribe(3, &mixed), [QUOTA_EXCEEDED, 1], "{what}");
+        let got = keeper.next_message();
+        assert!(got.topic == exact && got.payload == payload, "{what}");
+        assert!(got.retain, "{what}");
+        assert_eq!(keeper.unsubscribe(4, &names), [0; 8], "{what}");
+        assert_eq!(keeper.unsubscribe(5, &names), [0x11; 8], "{what}");
+
+        let (mut publisher, _) = Client::session(broker.addr, "publisher", true, 0);
+        publisher.send(&publish(&over, 0, false, 0, None, b"p"));
+        assert_eq!(publisher.expect(0xe0)[0], 0x90, "{what}");
+        refused(broker.addr, "willed", Some(&will(&over)), 0x90);
+    }
+}
+
+/// `mqttiumd_max_receivers` 2: a third subscriber of one filter is refused; a
+/// message that three subscribers would have through two filters goes to none,
+/// and to two once one gives up.
+#[test]
+fn a_small_limit_of_receivers() {
+    small("mqttiumd_max_receivers 2\n", |broker| {
+        let addr = broker.addr;
+        assert_eq!(number(&broker.ready()["max_targets"]), Some(2));
+        let mut clients =
+            ["one", "two", "three"].map(|name| Client::session(addr, name, true, 0).0);
+        assert_eq!(clients[0].subscribe(1, &[("a/b", 1)]), vec![1]);
+        assert_eq!(clients[1].subscribe(1, &[("a/b", 1)]), vec![1]);
+        assert_eq!(clients[2].subscribe(1, &[("a/b", 1)]), vec![QUOTA_EXCEEDED]);
+        assert_eq!(clients[2].subscribe(2, &[("a/+", 1)]), vec![1]);
+        let (mut source, _) = Client::session(addr, "source", true, KEEP);
+        source.send(&publish("a/b", 1, false, 1, None, b"to three"));
+        refused_publication(&mut source, 1, 1);
+        assert_eq!(clients[2].unsubscribe(3, &["a/+"]), vec![0]);
+        let (mut source, _) = Client::session(addr, "source", false, KEEP);
+        assert_eq!(source.publish1("a/b", false, 2, None, b"to two"), 0);
+        for client in &mut clients[..2] {
+            assert_eq!(client.next_message().payload, b"to two");
+        }
+    });
 }
 
 // -- 1. References -------------------------------------------------------------

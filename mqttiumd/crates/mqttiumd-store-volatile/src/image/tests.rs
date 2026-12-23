@@ -425,7 +425,7 @@ impl Furnished {
         accounts.publication_bytes = messages.map(PublicationRecord::own_bytes).sum();
         accounts.wills = held.wills.len() as u64;
         accounts.will_bytes = (held.wills.values())
-            .map(|will| will_content(&will.spec))
+            .map(|will| will_content(&will.spec, &will.client_id, will.owner.as_ref()))
             .sum();
         accounts.retained = held.retained.len() as u64;
         accounts.retained_bytes = (held.retained.values())

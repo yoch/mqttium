@@ -16,6 +16,8 @@
     "lifecycle_pending": true,
     "retired_flights": 256,
     "in_flight": 17,
-    "closing_inputs": 8192
+    "closing_inputs": 8192,
+    "control_barrier_pending": true,
+    "peers": 3
   }
 }

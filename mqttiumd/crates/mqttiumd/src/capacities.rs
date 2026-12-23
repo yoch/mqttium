@@ -1,0 +1,428 @@
+//! What a run holds at most: one value for each capacity, read by the store,
+//! the core, the coordinator and the delivery shards.
+use mqttiumd_store_api::InventoryRows;
+
+/// The capacities of a run. A table that serves two of them is sized from
+/// these alone: nothing else in the broker states one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Capacities {
+    /// Sessions, connected or stored.
+    pub sessions: u32,
+    /// Subscriptions of all the clients.
+    pub subscriptions: u32,
+    /// Subscriptions of one client.
+    pub subscriptions_per_client: u32,
+    /// Stored messages: a message counts once for each receiver, a retained
+    /// one and a Will once.
+    pub stored_messages: u32,
+    /// Retained messages.
+    pub retained_messages: u32,
+    /// Wills, those of connected clients included.
+    pub wills: u32,
+    /// Receivers of one message.
+    pub receivers: u32,
+}
+
+impl Capacities {
+    /// The most sessions a configuration may ask for: those of the format of
+    /// a store, as for the subscriptions, the stored messages and the Wills.
+    pub const MOST_SESSIONS: u32 = InventoryRows::FORMAT.sessions as u32;
+    /// The most subscriptions.
+    pub const MOST_SUBSCRIPTIONS: u32 = InventoryRows::FORMAT.routes as u32;
+    /// The most stored messages.
+    pub const MOST_STORED_MESSAGES: u32 = InventoryRows::FORMAT.obligations as u32;
+    /// The most Wills.
+    pub const MOST_WILLS: u32 = InventoryRows::FORMAT.wills as u32;
+    /// The most retained messages: a SUBSCRIBE reserves the identities of the
+    /// copies of as many (`MAX_REPLAYS`).
+    pub const MOST_RETAINED_MESSAGES: u32 = mqttiumd_contract::retained::MAX_RETAINED_TOPICS as u32;
+    /// The most receivers of a message: those one command names.
+    pub const MOST_RECEIVERS: u32 = mqttiumd_contract::retained::MAX_RETAIN_MASK_TARGETS as u32;
+
+    pub const DEFAULT: Self = Self {
+        sessions: 4_096,
+        subscriptions: SUBSCRIPTIONS_PER_SESSION * 4_096,
+        subscriptions_per_client: mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS as u32,
+        stored_messages: 65_536,
+        retained_messages: mqttiumd_contract::retained::MAX_RETAINED_TOPICS as u32,
+        wills: 4_096,
+        receivers: 1_024,
+    };
+
+    /// The most sessions.
+    #[inline]
+    #[must_use]
+    pub const fn sessions(&self) -> usize {
+        self.sessions as usize
+    }
+
+    /// The exchange slots of an owner: every session's window of exchanges,
+    /// which only its client ends (record 0061), whatever the connections.
+    #[must_use]
+    pub const fn exchange_slots(&self) -> u32 {
+        self.sessions * crate::receiving::MAXIMUM as u32
+    }
+
+    /// The rows of an owner's delivery table: every message the store admits,
+    /// since a recovery hands the owner every stored delivery, those of
+    /// absent sessions included. It is also the bound of the outgoing
+    /// bindings (`Limits::outgoing_bindings`).
+    #[inline]
+    #[must_use]
+    pub const fn delivery_rows(&self) -> usize {
+        self.stored_messages as usize
+    }
+
+    /// The work the core may do for one input under these capacities.
+    #[must_use]
+    pub const fn turn_work(&self) -> mqttiumd_contract::capacity::WorkUnits {
+        mqttiumd_core::owner::turn_work(self.sessions, self.subscriptions)
+    }
+}
+
+/// What each session adds to a capacity the configuration leaves out: so many
+/// clients are served with `global_max_clients` alone, a Will each, which is
+/// less than an eighth of their messages.
+const SUBSCRIPTIONS_PER_SESSION: u32 = 5;
+const MESSAGES_PER_SESSION: u32 = 10;
+const _: () = assert!(
+    Capacities::MOST_SESSIONS * SUBSCRIPTIONS_PER_SESSION <= Capacities::MOST_SUBSCRIPTIONS
+        && Capacities::MOST_SESSIONS * MESSAGES_PER_SESSION <= Capacities::MOST_STORED_MESSAGES
+        && Capacities::MOST_SESSIONS <= Capacities::MOST_WILLS
+        && MESSAGES_PER_SESSION >= 8
+);
+
+/// The capacities a configuration writes. One it leaves out has its default,
+/// more where the sessions ask for more, or less where another leaves it less
+/// room.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Written {
+    /// `global_max_clients`.
+    pub sessions: Option<u32>,
+    /// `mqttiumd_max_subscriptions`.
+    pub subscriptions: Option<u32>,
+    /// `mqttiumd_max_subscriptions_per_client`.
+    pub subscriptions_per_client: Option<u32>,
+    /// `mqttiumd_max_stored_messages`.
+    pub stored_messages: Option<u32>,
+    /// `mqttiumd_max_retained_messages`.
+    pub retained_messages: Option<u32>,
+    /// `mqttiumd_max_wills`.
+    pub wills: Option<u32>,
+    /// `mqttiumd_max_receivers`.
+    pub receivers: Option<u32>,
+}
+
+/// Two configurations are equal when their runs are: a default written is no
+/// change.
+impl PartialEq for Written {
+    fn eq(&self, other: &Self) -> bool {
+        self.capacities() == other.capacities()
+    }
+}
+impl Eq for Written {}
+
+/// The Wills that `stored` messages leave room for: an eighth of them is
+/// theirs, and the other messages have the rest.
+const fn of_wills(stored: u32) -> u32 {
+    stored / 8
+}
+
+impl Written {
+    /// The capacities of the run.
+    #[must_use]
+    pub fn capacities(&self) -> Capacities {
+        let default = Capacities::DEFAULT;
+        let sessions = self.sessions.unwrap_or(default.sessions);
+        let subscriptions = self.subscriptions.unwrap_or_else(|| {
+            default
+                .subscriptions
+                .max(SUBSCRIPTIONS_PER_SESSION * sessions)
+        });
+        let stored = self
+            .stored_messages
+            .unwrap_or_else(|| default.stored_messages.max(MESSAGES_PER_SESSION * sessions));
+        let wills = of_wills(stored);
+        let or = |written: Option<u32>, default: u32, room: u32| {
+            written.unwrap_or_else(|| default.min(room))
+        };
+        Capacities {
+            sessions,
+            subscriptions,
+            subscriptions_per_client: or(
+                self.subscriptions_per_client,
+                default.subscriptions_per_client,
+                subscriptions,
+            ),
+            stored_messages: stored,
+            retained_messages: or(
+                self.retained_messages,
+                default.retained_messages,
+                stored - wills,
+            ),
+            wills: or(self.wills, default.wills.max(sessions), wills),
+            receivers: self.receivers.unwrap_or(default.receivers),
+        }
+    }
+
+    /// What the start says of them: each under its directive, whether it is
+    /// written, or what each client adds to it.
+    #[must_use]
+    pub fn line(&self) -> String {
+        let run = self.capacities();
+        let of = |directive: &str, written: Option<u32>, value: u32, each: u32| {
+            let why = match written {
+                Some(_) => " (written)".to_owned(),
+                None if each != 0 && value == each * run.sessions => {
+                    format!(" ({each} per client)")
+                }
+                None => String::new(),
+            };
+            format!("{directive} {value}{why}")
+        };
+        [
+            of("global_max_clients", self.sessions, run.sessions, 0),
+            of(
+                "mqttiumd_max_subscriptions",
+                self.subscriptions,
+                run.subscriptions,
+                SUBSCRIPTIONS_PER_SESSION,
+            ),
+            of(
+                "mqttiumd_max_subscriptions_per_client",
+                self.subscriptions_per_client,
+                run.subscriptions_per_client,
+                0,
+            ),
+            of(
+                "mqttiumd_max_stored_messages",
+                self.stored_messages,
+                run.stored_messages,
+                MESSAGES_PER_SESSION,
+            ),
+            of(
+                "mqttiumd_max_retained_messages",
+                self.retained_messages,
+                run.retained_messages,
+                0,
+            ),
+            of("mqttiumd_max_wills", self.wills, run.wills, 1),
+            of("mqttiumd_max_receivers", self.receivers, run.receivers, 0),
+        ]
+        .join(", ")
+    }
+
+    /// The refusals of the values written that others never let be reached,
+    /// both named.
+    #[must_use]
+    pub fn refusals(&self) -> Vec<String> {
+        let run = self.capacities();
+        let wills = of_wills(run.stored_messages);
+        let mut refusals = Vec::new();
+        let mut within = |directive: &str, value: u32, room: u32, of: &str| {
+            if value > room {
+                refusals.push(format!(
+                    "{directive} {value} is above {room}, {of}: lower it or raise the other"
+                ));
+            }
+        };
+        within(
+            "mqttiumd_max_subscriptions_per_client",
+            run.subscriptions_per_client,
+            run.subscriptions,
+            "the subscriptions of all the clients (mqttiumd_max_subscriptions)",
+        );
+        within(
+            "mqttiumd_max_wills",
+            run.wills,
+            wills,
+            &format!(
+                "the eighth of mqttiumd_max_stored_messages {} that is for the Wills",
+                run.stored_messages
+            ),
+        );
+        within(
+            "mqttiumd_max_retained_messages",
+            run.retained_messages,
+            run.stored_messages - wills,
+            &format!(
+                "what the Wills leave of mqttiumd_max_stored_messages {}",
+                run.stored_messages
+            ),
+        );
+        refusals
+    }
+}
+
+/// The directive that sizes `limit`, a limit of a store as its refusal names it
+/// (`OverLimit`), or a bound of an owner (`OwnerRefusal`); none for those no
+/// directive sizes, as the receipts.
+#[must_use]
+pub fn directive(limit: &str) -> Option<&'static str> {
+    Some(match limit {
+        // Every session has its window of exchanges.
+        "max_sessions" | "exchange_slots" | "max_exchanges" => "global_max_clients",
+        "max_subscriptions" | "max_routes" => "mqttiumd_max_subscriptions",
+        "max_subscriptions_per_session" => "mqttiumd_max_subscriptions_per_client",
+        "max_route_targets" => "mqttiumd_max_receivers",
+        "max_retained_topics" => "mqttiumd_max_retained_messages",
+        "max_wills" => "mqttiumd_max_wills",
+        "references" | "max_deliveries" => "mqttiumd_max_stored_messages",
+        "stored_bytes" | "retained_bytes" | "will_bytes" => "mqttiumd_stored_messages_limit",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::Limits;
+    use crate::settings::Applied;
+
+    /// The tables of the core, of the coordinator and of the store follow the
+    /// capacities of the run.
+    #[test]
+    fn every_table_follows_the_capacities_of_the_run() {
+        let small = Capacities {
+            sessions: 3,
+            subscriptions: 5,
+            subscriptions_per_client: 2,
+            stored_messages: 16,
+            retained_messages: 7,
+            wills: 2,
+            receivers: 4,
+        };
+        let limits = Limits::BOUNDED.with_settings(Applied {
+            capacities: small,
+            ..Applied::DEFAULT
+        });
+        assert_eq!(limits.outgoing_bindings, 16);
+        assert_eq!(limits.turn_work, mqttiumd_core::owner::turn_work(3, 5));
+        let store = crate::writer::run_limits(1 << 20, &small);
+        assert_eq!(
+            (store.max_sessions, store.exchange_slots.get()),
+            (3, 3 * crate::receiving::MAXIMUM as u64)
+        );
+        assert_eq!(
+            (store.max_subscriptions, store.max_subscriptions_per_session),
+            (5, 2)
+        );
+        assert_eq!(
+            (
+                store.references.whole,
+                store.max_retained_topics,
+                store.max_wills
+            ),
+            (16, 7, 2)
+        );
+        assert_eq!(
+            (store.max_targets_per_admission, store.max_route_targets),
+            (4, 4)
+        );
+    }
+
+    /// A value left out gives way to a written one that bounds it; two
+    /// written ones that contradict each other are refused, both named.
+    #[test]
+    fn a_written_capacity_bounds_the_others() {
+        assert_eq!(Written::default().capacities(), Capacities::DEFAULT);
+        let small = Written {
+            subscriptions: Some(5),
+            stored_messages: Some(16),
+            ..Written::default()
+        };
+        assert_eq!(small.refusals(), Vec::<String>::new());
+        let run = small.capacities();
+        assert_eq!(
+            (
+                run.subscriptions_per_client,
+                run.wills,
+                run.retained_messages
+            ),
+            (5, 2, 14)
+        );
+        for (written, directives) in [
+            (
+                Written {
+                    subscriptions_per_client: Some(6),
+                    ..small
+                },
+                [
+                    "mqttiumd_max_subscriptions_per_client",
+                    "mqttiumd_max_subscriptions",
+                ],
+            ),
+            (
+                Written {
+                    wills: Some(3),
+                    ..small
+                },
+                ["mqttiumd_max_wills", "mqttiumd_max_stored_messages"],
+            ),
+            (
+                Written {
+                    retained_messages: Some(15),
+                    ..small
+                },
+                [
+                    "mqttiumd_max_retained_messages",
+                    "mqttiumd_max_stored_messages",
+                ],
+            ),
+        ] {
+            let refusals = written.refusals();
+            assert_eq!(refusals.len(), 1, "{refusals:?}");
+            for directive in directives {
+                assert!(refusals[0].contains(directive), "{refusals:?}");
+            }
+        }
+        // The clients alone bring what they need, and a written value wins.
+        let many = Written {
+            sessions: Some(100_000),
+            ..Written::default()
+        };
+        let run = many.capacities();
+        assert_eq!(
+            (run.subscriptions, run.stored_messages, run.wills),
+            (500_000, 1_000_000, 100_000)
+        );
+        assert_eq!(
+            many.line(),
+            "global_max_clients 100000 (written), \
+             mqttiumd_max_subscriptions 500000 (5 per client), \
+             mqttiumd_max_subscriptions_per_client 16384, \
+             mqttiumd_max_stored_messages 1000000 (10 per client), \
+             mqttiumd_max_retained_messages 4096, \
+             mqttiumd_max_wills 100000 (1 per client), \
+             mqttiumd_max_receivers 1024"
+        );
+        let few = Written {
+            stored_messages: Some(800),
+            ..many
+        };
+        let run = few.capacities();
+        assert_eq!((run.stored_messages, run.wills), (800, 100));
+        // Few clients keep the defaults.
+        let one = Written {
+            sessions: Some(1),
+            ..Written::default()
+        };
+        assert_eq!(
+            one.capacities(),
+            Capacities {
+                sessions: 1,
+                ..Capacities::DEFAULT
+            }
+        );
+        assert!(Written::default().line().starts_with(
+            "global_max_clients 4096, mqttiumd_max_subscriptions 20480 (5 per client), "
+        ));
+        // The largest number of stored messages has room for the most Wills.
+        let largest = Written {
+            stored_messages: Some(Capacities::MOST_STORED_MESSAGES),
+            wills: Some(Capacities::MOST_WILLS),
+            ..Written::default()
+        };
+        assert_eq!(largest.refusals(), Vec::<String>::new());
+    }
+}

@@ -459,11 +459,11 @@ fn with_runtime_at(
         epoch,
         writer: StoreHandle::Threaded(&mut writer),
         events,
-        peers: PeerTable::new(),
+        peers: PeerTable::new(16),
         topic_cache: codec::TopicCache::new(),
         ready_peers: net::ReadyQueue::new(),
         ready_raw: Vec::new(),
-        pending_peers: PendingPeers::new(),
+        pending_peers: PendingPeers::new(16),
         capacity_waiters: 0,
         retiring: Retiring::default(),
         accepted: ListenerLoad::default(),
@@ -487,7 +487,7 @@ fn with_runtime_at(
         scratch_written: Vec::new(),
         scratch_progress: Vec::new(),
         scratch_responses: Vec::new(),
-        queue_dropped: crate::runtime::QueueDroppedJournal::default(),
+        queue_dropped: crate::runtime::QueueDroppedJournal::new(16),
         sink_close: Vec::new(),
         sink_output_ended: Vec::new(),
         sink_mark_pending: Vec::new(),
@@ -499,7 +499,7 @@ fn with_runtime_at(
         ack_streak: 0,
         releases: Releases::default(),
         control_inputs: Lane::default(),
-        closing_inputs: Closes::default(),
+        closing_inputs: Closes::new(16),
         terminal_inputs: Results::default(),
         terminal_effects: ScopedSeqMap::new(),
         deferred_inputs: VecDeque::new(),
@@ -570,8 +570,8 @@ fn with_runtime_at(
         last_session_cardinality: None,
         work_reads: ScopedSeqMap::new(),
         page_permits: ScopedSeqMap::new(),
-        page_waiters: Turns::default(),
-        pending_work: Turns::default(),
+        page_waiters: Turns::new(16),
+        pending_work: Turns::new(16),
         queued_work_sessions: SegmentedSet::default(),
         cached_bindings: SegmentedMap::default(),
         bindings_dirty: true,
@@ -1741,7 +1741,7 @@ fn at_capacity_fresh_open_and_detached_resume_share_one_log_group() {
             && r.closing_facts() == 0
             && r.owner.outbox_is_empty()
     }
-    let capacity = crate::writer::SESSIONS;
+    let capacity = Capacities::DEFAULT.sessions();
     with_runtime_sessions(
         128,
         u32::try_from(capacity).unwrap(),
@@ -4475,12 +4475,18 @@ fn fill_ordinary_inputs(runtime: &mut Runtime<'_>, generation: ConnectionGenerat
 }
 
 /// Every limit builds a runtime with room for at least one connection and
-/// no more than the store has sessions.
+/// no more than the store has sessions. At the most, the frames, the terminal
+/// inputs and the timers are hundreds of millions: each is only a bound a
+/// count is compared with, nothing is allocated from it.
 #[test]
 fn limits_are_brought_within_their_bounds() {
     assert_eq!(Limits::new(0), Limits::new(1));
-    assert_eq!(Limits::new(usize::MAX), Limits::DEFAULT);
-    assert_eq!(Limits::DEFAULT.connections, Limits::MAX_CONNECTIONS);
+    let most = Limits::new(usize::MAX);
+    assert_eq!(most, Limits::new(Limits::MAX_CONNECTIONS));
+    assert_eq!(most.connections, Limits::MAX_CONNECTIONS);
+    let sessions = Capacities::DEFAULT.sessions();
+    assert_eq!(Limits::DEFAULT, Limits::new(sessions));
+    assert_eq!(Limits::DEFAULT.connections, sessions);
     assert_eq!(Limits::new(16), Limits::BOUNDED);
     assert!(Limits::new(1).effect_box >= 1);
 }
@@ -12024,11 +12030,11 @@ fn direct_runtime<'a>(
         epoch,
         writer: StoreHandle::Direct(direct),
         events,
-        peers: PeerTable::new(),
+        peers: PeerTable::new(16),
         topic_cache: codec::TopicCache::new(),
         ready_peers: net::ReadyQueue::new(),
         ready_raw: Vec::new(),
-        pending_peers: PendingPeers::new(),
+        pending_peers: PendingPeers::new(16),
         capacity_waiters: 0,
         retiring: Retiring::default(),
         accepted: ListenerLoad::default(),
@@ -12052,7 +12058,7 @@ fn direct_runtime<'a>(
         scratch_written: Vec::new(),
         scratch_progress: Vec::new(),
         scratch_responses: Vec::new(),
-        queue_dropped: crate::runtime::QueueDroppedJournal::default(),
+        queue_dropped: crate::runtime::QueueDroppedJournal::new(16),
         sink_close: Vec::new(),
         sink_output_ended: Vec::new(),
         sink_mark_pending: Vec::new(),
@@ -12064,7 +12070,7 @@ fn direct_runtime<'a>(
         ack_streak: 0,
         releases: Releases::default(),
         control_inputs: Lane::default(),
-        closing_inputs: Closes::default(),
+        closing_inputs: Closes::new(16),
         terminal_inputs: Results::default(),
         terminal_effects: ScopedSeqMap::new(),
         deferred_inputs: VecDeque::new(),
@@ -12135,8 +12141,8 @@ fn direct_runtime<'a>(
         last_session_cardinality: None,
         work_reads: ScopedSeqMap::new(),
         page_permits: ScopedSeqMap::new(),
-        page_waiters: Turns::default(),
-        pending_work: Turns::default(),
+        page_waiters: Turns::new(16),
+        pending_work: Turns::new(16),
         queued_work_sessions: SegmentedSet::default(),
         cached_bindings: SegmentedMap::default(),
         bindings_dirty: true,

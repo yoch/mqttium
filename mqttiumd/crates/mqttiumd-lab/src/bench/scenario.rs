@@ -6,11 +6,9 @@
 //! and `op_A` stay names of the bench: they select faults and exchanges
 //! and never reach the broker (ADR 0003).
 
-use std::sync::Arc;
-
 use mqttiumd_contract::decimal::parse_u64;
 use mqttiumd_contract::packet::SharedBytes;
-use mqttiumd_contract::properties::{MAX_PROPERTY_BYTES, PublishProperties};
+use mqttiumd_contract::properties::{MAX_PROPERTY_BYTES, PublishProperties, UserProperties};
 use serde_json::Value;
 
 use crate::store::adapter::{FaultAction, FaultPoint, WorkKind};
@@ -246,7 +244,7 @@ fn publish_properties(value: &Value, payload: &[u8]) -> Result<Option<PublishPro
         }
     };
     let user_properties = match obj.get("user_properties") {
-        None => Arc::from([]),
+        None => UserProperties::default(),
         Some(v) => {
             let items = v
                 .as_array()
@@ -273,7 +271,8 @@ fn publish_properties(value: &Value, payload: &[u8]) -> Result<Option<PublishPro
                 )?;
                 pairs.push((k, val));
             }
-            Arc::from(pairs)
+            UserProperties::from_pairs(pairs)
+                .map_err(|error| format!("invalid publish properties: {error:?}"))?
         }
     };
     let props = PublishProperties {

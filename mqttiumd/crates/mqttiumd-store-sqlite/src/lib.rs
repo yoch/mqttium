@@ -109,8 +109,8 @@ use mqttiumd_store_api::{
     ReadBudget, ReadError, ReceiptLimit, RecoveryCursor, RecoveryPage, RecoveryRefused,
     ReplayStreamRecord, Resolved, RetainedRecord, RouteTarget, RunLimits, STORED_PAYLOAD_BYTES,
     STORED_TARGETS, STORED_TOPIC_BYTES, SessionClockAnchor, SessionClockReading, SessionRecord,
-    SessionState, Settled, Shares, UnknownCause, WorkPage, exceeds, publication_bytes,
-    will_content,
+    SessionState, Settled, Shares, UnknownCause, WorkPage, client_bytes, exceeds,
+    publication_bytes, will_content,
 };
 
 use mqttiumd_contract::receipts::{
@@ -1691,6 +1691,20 @@ fn stage_publication(
         admit.topic.as_slice(),
         admit.properties.map(std::sync::Arc::as_ref),
     );
+    // The client a retained value keeps: that of the Will it was, or of the
+    // session that sent it. Copied at the retained write only.
+    let producer = if will_install_retained {
+        Some(if let Some((client, owner)) = admit.will_source {
+            SessionIdentity {
+                client_id: std::sync::Arc::from(client),
+                owner: owner.map(|owner| std::sync::Arc::from(owner.as_slice())),
+            }
+        } else {
+            session_client_cached(conn, caches, delta, admit.source_session)?
+        })
+    } else {
+        None
+    };
     if admit.retained {
         retained::prepare_mutation(
             conn,
@@ -1699,7 +1713,10 @@ fn stage_publication(
             delta,
             member_delta,
             admit.topic.as_slice(),
-            will_install_retained.then_some(length + own_bytes),
+            producer.as_ref().map(|producer| {
+                let kept = client_bytes(&producer.client_id, producer.owner.as_deref());
+                Accounts::retained(length + own_bytes, kept)
+            }),
         )?;
     }
     let props_blob = if let Some(props) = admit.properties {
@@ -1892,16 +1909,7 @@ fn stage_publication(
             ..Accounts::message(admit.costs.payload_bytes, References::new(reference_count))
         },
     )?;
-    if will_install_retained {
-        // The producer's owner is copied here, at the retained write only.
-        let producer = if let Some((client, owner)) = admit.will_source {
-            SessionIdentity {
-                client_id: std::sync::Arc::from(client),
-                owner: owner.map(|owner| std::sync::Arc::from(owner.as_slice())),
-            }
-        } else {
-            session_client_cached(conn, caches, delta, admit.source_session)?
-        };
+    if let Some(producer) = producer {
         retained::install(
             conn,
             member_delta,

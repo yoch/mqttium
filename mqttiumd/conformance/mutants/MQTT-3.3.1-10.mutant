@@ -1,9 +1,9 @@
 diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
-index 92e812e53..806257e56 100644
+index a85877e76..51f4f307f 100644
 --- a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
 +++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
-@@ -829,7 +829,10 @@ pub(super) fn prepare_mutation(
-     new: Option<u64>,
+@@ -834,7 +834,10 @@ pub(super) fn prepare_mutation(
+     new: Option<Accounts>,
  ) -> Guard<()> {
      let base = ensure_loaded(conn, caches)?;
 -    let old = current_entry(base, group_delta, member_delta, topic).cloned();
@@ -11,6 +11,6 @@ index 92e812e53..806257e56 100644
 +    let old = current_entry(base, group_delta, member_delta, topic)
 +        .cloned()
 +        .filter(|_| new.is_some());
-     if let Some(old) = &old {
-         release_content(meta, old.content())?;
-     }
+     if let Some(old) = old {
+         release_retained(meta, old.accounts())?;
+         // The overlay records only a row the statement removed.

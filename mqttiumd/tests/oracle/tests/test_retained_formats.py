@@ -265,9 +265,8 @@ def encode_publish_props(
         out += be(len(correlation_data), 2) + correlation_data
     if user_properties:
         flags |= 0x10
-        out += be(len(user_properties), 2)
-        for k, v in user_properties:
-            out += be(len(k), 2) + k + be(len(v), 2) + v
+        block = b"".join(b"\x26" + be(len(k), 2) + k + be(len(v), 2) + v for k, v in user_properties)
+        out += be(len(block), 4) + block
     return bytes([flags]) + bytes(out)
 
 
@@ -335,6 +334,9 @@ class Recipes20To23(unittest.TestCase):
             wide_will_publication(count=17, live_retain=1 << 17),
             annotated_publication(props_bytes=b"\x00"),
             annotated_publication(props_bytes=b"\x20"),
+            annotated_publication(props_bytes=b"\x10" + be(0, 4)),
+            annotated_publication(props_bytes=b"\x10" + be(5, 4) + b"\x27\x00\x00\x00\x00"),
+            annotated_publication(props_bytes=encode_publish_props(user_properties=((b"n", b"v"),) * 65)),
             annotated_publication(props_bytes=encode_publish_props(pfi=2)),
             annotated_publication(props_bytes=encode_publish_props(response_topic=b"bad/+")),
             annotated_publication(props_bytes=encode_publish_props(content_type=b"\xff")),

@@ -1,8 +1,8 @@
 //! Bounded producer confirmations. Business objects do not retain receipts.
 use super::*;
 use crate::contract::receipts::{
-    MAX_COLLECTION_ROWS, RECEIPT_COLLECTION_TRIGGER, RECEIPT_WINDOW, ReceiptClass, ReceiptClosure,
-    ReceiptCollection, ReceiptCollectionReply, ReceiptOrigin,
+    MAX_COLLECTION_ROWS, RECEIPT_COLLECTION_TRIGGER, RECEIPT_WILL_BYTES, RECEIPT_WINDOW,
+    ReceiptClass, ReceiptClosure, ReceiptCollection, ReceiptCollectionReply, ReceiptOrigin,
 };
 use alloc::collections::VecDeque;
 
@@ -15,6 +15,8 @@ pub(super) struct Entry {
     consumed: bool,
     /// Which kind of command took it.
     class: ReceiptClass,
+    /// What its command counts for (`Recipe::receipt_most`).
+    bytes: u32,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -35,6 +37,8 @@ pub(super) struct State {
     /// The entries that session opens took, and other new work.
     opens: usize,
     business: usize,
+    /// The bytes of the entries of each class.
+    bytes: [usize; ReceiptClass::ALL.len()],
     pending: Option<Flight>,
     sweep: bool,
 }
@@ -59,6 +63,7 @@ impl State {
             unconsumed: 0,
             opens: 0,
             business: 0,
+            bytes: [0; ReceiptClass::ALL.len()],
             pending: None,
             sweep: false,
         })
@@ -66,6 +71,13 @@ impl State {
 
     pub(super) fn control_available(&self) -> bool {
         self.free(ReceiptClass::Control) > 0
+    }
+
+    /// Whether the publication of a Will finds a receipt: the one
+    /// continuation as long as its topic and its targets, it waits for the
+    /// bytes too.
+    pub(super) fn will_available(&self) -> bool {
+        self.control_available() && self.bytes[ReceiptClass::Control as usize] < RECEIPT_WILL_BYTES
     }
 
     /// The receipts that commands of `class` can still take, `usize::MAX`
@@ -79,7 +91,8 @@ impl State {
         if !self.registered {
             return 0;
         }
-        class.free(self.entries.len(), self.opens, self.business)
+        let free = class.free(self.entries.len(), self.opens, self.business);
+        class.within(free, self.bytes[class as usize])
     }
 
     fn check(&self, class: ReceiptClass) -> Result<(), Stop> {
@@ -103,7 +116,8 @@ impl State {
             closure = entry.boundary;
             consumed += 1;
         }
-        let pressured = ReceiptClass::ALL.iter().any(|class| self.free(*class) == 0);
+        let pressured =
+            !self.will_available() || ReceiptClass::ALL.iter().any(|class| self.free(*class) == 0);
         if self.registered
             && !self.sweep
             && consumed < RECEIPT_COLLECTION_TRIGGER
@@ -127,6 +141,7 @@ impl State {
             }
             self.opens += usize::from(entry.class == ReceiptClass::Open);
             self.business += usize::from(entry.class == ReceiptClass::Business);
+            self.bytes[entry.class as usize] += entry.bytes as usize;
             self.entries.push_back(entry);
         }
         Ok(())
@@ -185,6 +200,7 @@ impl State {
                     }
                     self.opens -= usize::from(front.class == ReceiptClass::Open);
                     self.business -= usize::from(front.class == ReceiptClass::Business);
+                    self.bytes[front.class as usize] -= front.bytes as usize;
                     let _ = self.entries.pop_front();
                 }
                 self.acknowledged = closure;
@@ -462,6 +478,7 @@ impl Owner {
                 },
                 consumed: false,
                 class,
+                bytes: u32::try_from(recipe.receipt_most()).unwrap_or(u32::MAX),
             });
         }
         Ok(())
@@ -490,6 +507,7 @@ mod test_support {
                         },
                         consumed: true,
                         class,
+                        bytes: 0,
                     }))
                     .unwrap();
                 }
@@ -518,7 +536,7 @@ mod test_support {
 mod tests {
     use super::*;
     use crate::contract::receipts::{
-        RECEIPT_BUSINESS_PART, RECEIPT_DATA_WINDOW, RECEIPT_OPEN_PART,
+        RECEIPT_BUSINESS_PART, RECEIPT_DATA_WINDOW, RECEIPT_OPEN_PART, RECEIPT_WINDOW_MOST,
     };
 
     fn state() -> State {
@@ -543,6 +561,7 @@ mod tests {
             },
             consumed,
             class: ReceiptClass::Business,
+            bytes: 0,
         }
     }
 
@@ -571,6 +590,63 @@ mod tests {
             .unwrap();
     }
 
+    /// The longest commands of every kind, as many as the window takes: each
+    /// kind waits for its own bytes only, what is short and continues never
+    /// does, the window stays within what a page may read, and with nothing
+    /// in flight but answers applied it empties by itself.
+    #[test]
+    fn the_longest_commands_wait_for_a_collection_that_is_always_possible() {
+        let most = Recipe::max_canonical_len(1_024, usize::from(u16::MAX));
+        for short in [0, 600, RECEIPT_WINDOW] {
+            let (mut state, mut next) = (state(), 0);
+            let mut issue = |state: &mut State, class, bytes: usize| {
+                next += 1;
+                let entry = Entry {
+                    class,
+                    bytes: u32::try_from(bytes).unwrap(),
+                    ..entry(state, next, true)
+                };
+                state.apply_issued(Some(entry)).unwrap();
+            };
+            while state.will_available() {
+                issue(
+                    &mut state,
+                    ReceiptClass::Control,
+                    Recipe::max_will_len(1_024),
+                );
+            }
+            while state.free(ReceiptClass::Business) > 0 {
+                issue(&mut state, ReceiptClass::Business, most);
+            }
+            // Every open announced is admitted, each the longest.
+            loop {
+                let opens = state.free(ReceiptClass::Open);
+                if opens == 0 {
+                    break;
+                }
+                for _ in 0..opens {
+                    state.check(ReceiptClass::Open).unwrap();
+                    issue(&mut state, ReceiptClass::Open, Recipe::MAX_SESSION_LEN);
+                }
+            }
+            for _ in 0..short {
+                if state.control_available() {
+                    issue(&mut state, ReceiptClass::Control, 512);
+                }
+            }
+            assert_eq!(state.control_available(), short < RECEIPT_WINDOW);
+            assert!(state.bytes.iter().sum::<usize>() <= RECEIPT_WINDOW_MOST);
+            while state.next_collection().is_some() {
+                collect(&mut state);
+            }
+            assert!(state.entries.len() < RECEIPT_COLLECTION_TRIGGER);
+            assert!(state.will_available());
+            assert!(ReceiptClass::ALL.iter().all(|class| state.free(*class) > 0));
+            let held = state.entries.iter().map(|entry| entry.bytes as usize);
+            assert_eq!(held.sum::<usize>(), state.bytes.iter().sum::<usize>());
+        }
+    }
+
     #[test]
     fn a_session_open_finds_its_part_whatever_the_rest_takes() {
         let (mut state, mut next) = (state(), 0);
@@ -589,7 +665,11 @@ mod tests {
             fill(&mut state, &mut next, ReceiptClass::Control);
         }
         assert_eq!(state.free(ReceiptClass::Control), 0);
-        assert_eq!(state.free(ReceiptClass::Open), part);
+        // Announced: those of the part that the longest opens can take.
+        assert_eq!(
+            state.free(ReceiptClass::Open),
+            ReceiptClass::Open.within(part, 0)
+        );
         assert_eq!(fill(&mut state, &mut next, ReceiptClass::Open), part);
     }
 

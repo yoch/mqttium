@@ -12,7 +12,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::num::NonZeroUsize;
+use core::num::{NonZeroU32, NonZeroUsize};
 
 use super::connections::Connection;
 use super::deliveries::{Delivery, Phase};
@@ -185,7 +185,10 @@ pub enum ShardStepOutcome {
 
 impl Owner {
     /// Constructs a resident `DeliveryShard` owner that already considers
-    /// recovery closed and uses `limits` discovered by the Coordinator. It
+    /// recovery closed and uses `limits` discovered by the Coordinator. No
+    /// publication comes to it from a client but volatile ones: it has the
+    /// place of one exchange, and `OwnerConfig::max_exchanges` bounds its
+    /// queue of volatile deliveries. It
     /// reports its completions for the queue bound only once
     /// `Owner::report_queue_completions` is called.
     #[expect(
@@ -197,7 +200,7 @@ impl Owner {
         outbox: Outbox,
         limits: ShardLimits,
     ) -> Result<Self, OwnerRefused> {
-        let mut owner = Self::new(config, outbox)?;
+        let mut owner = Self::with_exchanges(config, NonZeroU32::MIN, outbox)?;
         owner.recovery = None;
         owner.epoch_recovered = true;
         owner.limits = Some(limits);

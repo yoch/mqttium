@@ -40,8 +40,8 @@ use mqttiumd_store_api::{
 use mqttiumd_store_volatile::{LogStore, VolatileHandle};
 
 /// The limits every store of this broker holds, written out: they are part
-/// of the store and compared when it is opened, so a build that changed one
-/// would refuse the stores made before it.
+/// of the store and compared when it is opened, so a build that lowered one
+/// could refuse the stores made before it.
 const STORED: Limits = Limits {
     // Messages may take seven eighths of it: what `EVERY_PAYLOAD_BYTE` holds.
     budget: Budget::of(256 * (1_048_576 + TOPIC.len() as u64 + 1_024) / 7 * 8 + 8),
@@ -49,14 +49,14 @@ const STORED: Limits = Limits {
     exchange_slots: ExchangeSlots::new(32_768),
     receipt_slots: ReceiptLimit::of(65_536),
     max_targets_per_admission: 1_024,
-    max_topic_bytes: 1_024,
+    max_topic_bytes: 65_535,
     max_payload_bytes: 1_048_576,
     max_sessions: 4_096,
-    max_subscriptions: 16_384,
+    max_subscriptions: 20_480,
     max_subscriptions_per_session: 16_384,
     max_route_targets: 1_024,
     max_retained_topics: 4_096,
-    max_wills: 1_024,
+    max_wills: 4_096,
 };
 
 const INCARNATION: StoreIncarnation = StoreIncarnation::new(7);

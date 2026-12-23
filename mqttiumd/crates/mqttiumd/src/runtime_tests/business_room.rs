@@ -12,6 +12,9 @@
 use super::settled_wait::with_settling_store_exchanges;
 use super::*;
 
+/// The rows of the default delivery table.
+const ROWS: usize = Capacities::DEFAULT.delivery_rows();
+
 /// The two writers a case runs on.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Mode {
@@ -321,7 +324,7 @@ fn the_binding_table_holds_every_connections_window() {
         crate::writer::StorageMode::Durable,
         4 * MAX_OUTGOING_WINDOW as u32,
         |runtime, _| {
-            assert_eq!(runtime.limits.outgoing_bindings, OWNER_DELIVERY_ROWS);
+            assert_eq!(runtime.limits.outgoing_bindings, ROWS);
             let mut clients = Vec::new();
             for name in [&b"window-a"[..], b"window-b", b"window-publisher"] {
                 clients.push(super::page_admission::subscriber(
@@ -746,7 +749,7 @@ fn sharded_a_resumed_session_awaiting_pubcomps_still_receives_a_fresh_publicatio
     );
 }
 
-/// The binding table at its bound (`OWNER_DELIVERY_ROWS`), filled with the
+/// The binding table at its bound (`ROWS`), filled with the
 /// bindings of 256 connections, each at its window: a segmented table of one
 /// optional entry per slot. What it costs when every delivery row of the
 /// owner is bound, resize transients excluded (the old and the new slots of
@@ -754,8 +757,8 @@ fn sharded_a_resumed_session_awaiting_pubcomps_still_receives_a_fresh_publicatio
 #[test]
 fn the_binding_table_at_its_bound() {
     let window = usize::from(mqttiumd_core::owner::MAX_OUTGOING_WINDOW);
-    let mut table = SegmentedMap::with_limit(OWNER_DELIVERY_ROWS);
-    for row in 0..OWNER_DELIVERY_ROWS {
+    let mut table = SegmentedMap::with_limit(ROWS);
+    for row in 0..ROWS {
         let peer = (row / window) as u64 + 1;
         let connection = ConnectionKey {
             session: SessionId::new(peer),
@@ -764,14 +767,12 @@ fn the_binding_table_at_its_bound() {
         let packet = OutboundPacketId::new((row % window) as u16 + 1).unwrap();
         assert!(table.insert((connection, packet), ()).is_none());
     }
-    assert_eq!(table.len(), OWNER_DELIVERY_ROWS);
+    assert_eq!(table.len(), ROWS);
     let slot = std::mem::size_of::<Option<((ConnectionKey, OutboundPacketId), PubackTarget)>>();
     let slots = table.slots();
     let bytes = slot * slots;
-    println!(
-        "binding table: {OWNER_DELIVERY_ROWS} bindings, {slots} slots of {slot} bytes, {bytes} bytes"
-    );
-    assert_eq!(OWNER_DELIVERY_ROWS, 65_536);
+    println!("binding table: {ROWS} bindings, {slots} slots of {slot} bytes, {bytes} bytes");
+    assert_eq!(ROWS, 65_536);
     assert!(bytes <= 16 << 20, "{bytes} bytes");
 }
 

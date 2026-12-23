@@ -40,13 +40,14 @@ MULTI_CLAIMED_PUBLICATION = 25
 LEGACY_MAX_TARGETS = 16
 MAX_RETAINED_REPLAYS = 32_768
 MAX_RETAINED_TARGETS = 1_024
-MAX_SESSION_CLIENT_BYTES = 1024
+MAX_SESSION_CLIENT_BYTES = 65_535
 MAX_SESSION_OWNER_BYTES = 1024
-MAX_WILL_TOPIC_BYTES = 1024
-MAX_WILL_PAYLOAD_BYTES = 32768
+MAX_WILL_TOPIC_BYTES = 65_535
+MAX_WILL_PAYLOAD_BYTES = 65_535
 MAX_WILL_TARGETS = 1_024
 MAX_USER_PROPERTIES = 64
 MAX_PROPERTY_BYTES = 16_384
+_USER_PROPERTY = 0x26
 _FLAG_PAYLOAD_FORMAT = 0x01
 _FLAG_CONTENT_TYPE = 0x02
 _FLAG_RESPONSE_TOPIC = 0x04
@@ -581,21 +582,18 @@ def _decode_publish_properties(raw: bytes) -> PublishProperties:
         correlation_data = reader.take(length)
     user_properties = []
     if flags & _FLAG_USER_PROPERTIES:
-        count = reader.number(2)
-        if not 1 <= count <= MAX_USER_PROPERTIES:
-            raise RecipeError("invalid user properties count")
-        for _ in range(count):
-            klen = reader.number(2)
-            if klen > MAX_PROPERTY_BYTES:
-                raise RecipeError("publish properties too large")
-            key = reader.take(klen)
-            vlen = reader.number(2)
-            if vlen > MAX_PROPERTY_BYTES:
-                raise RecipeError("publish properties too large")
-            val = reader.take(vlen)
+        # The pairs as in the packet: the identifier, the name, the value.
+        block = _Reader(reader.take(reader.number(4)))
+        while block.at < len(block.data):
+            if block.number(1) != _USER_PROPERTY:
+                raise RecipeError("invalid user property")
+            key = block.take(block.number(2))
+            val = block.take(block.number(2))
             if not _valid_mqtt_utf8(key) or not _valid_mqtt_utf8(val):
                 raise RecipeError("invalid user property")
             user_properties.append((key, val))
+        if not 1 <= len(user_properties) <= MAX_USER_PROPERTIES:
+            raise RecipeError("invalid user properties count")
     if reader.at != len(reader.data):
         raise RecipeError("trailing bytes in publish properties")
     logical_bytes = (

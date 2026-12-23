@@ -10,7 +10,8 @@ use crate::command::RecipeError;
 use crate::ids::{OperationId, Revision, SessionId};
 use crate::packet::SharedBytes;
 
-pub const MAX_SESSION_CLIENT_BYTES: usize = 1024;
+/// Bound of a ClientID: an MQTT string has no more.
+pub const MAX_SESSION_CLIENT_BYTES: usize = 65_535;
 /// Bound of the user name that owns a session (`OpenWillAt.owner`).
 pub const MAX_SESSION_OWNER_BYTES: usize = 1024;
 
@@ -167,6 +168,26 @@ impl SessionAction {
             | Self::Detach { .. }
             | Self::Expire { .. }
             | Self::EndWill { .. } => false,
+        }
+    }
+
+    /// The bytes of its fields without a fixed length.
+    pub(crate) fn varying(&self) -> usize {
+        match self {
+            Self::OpenWillAt {
+                client_id,
+                will,
+                owner,
+                ..
+            } => {
+                let will = will.as_ref().map_or(0, |w| w.topic.len() + w.payload.len());
+                client_id.len() + will + owner.as_ref().map_or(0, SharedBytes::len)
+            }
+            Self::Open { client_id, .. } | Self::OpenAt { client_id, .. } => client_id.len(),
+            Self::Close { .. }
+            | Self::Detach { .. }
+            | Self::Expire { .. }
+            | Self::EndWill { .. } => 0,
         }
     }
 }
@@ -425,9 +446,6 @@ impl SessionLifecycle {
                 };
                 let raw = take(bytes, 2)?;
                 let n = usize::from(u16::from_be_bytes([raw[0], raw[1]]));
-                if n > MAX_SESSION_CLIENT_BYTES {
-                    return Err(RecipeError::InvalidField("session_client_id"));
-                }
                 let client_id = SharedBytes::copy_from(take(bytes, n)?, MAX_SESSION_CLIENT_BYTES)
                     .map_err(|_| RecipeError::AllocationFailed)?;
                 let now = read_u64(bytes)?;
@@ -503,9 +521,6 @@ impl SessionLifecycle {
                 };
                 let raw = take(bytes, 2)?;
                 let len = usize::from(u16::from_be_bytes([raw[0], raw[1]]));
-                if len > MAX_SESSION_CLIENT_BYTES {
-                    return Err(RecipeError::InvalidField("session_client_id"));
-                }
                 let client_id = SharedBytes::copy_from(take(bytes, len)?, MAX_SESSION_CLIENT_BYTES)
                     .map_err(|_| RecipeError::AllocationFailed)?;
                 SessionAction::Open {
@@ -537,9 +552,6 @@ impl SessionLifecycle {
                 };
                 let raw = take(bytes, 2)?;
                 let len = usize::from(u16::from_be_bytes([raw[0], raw[1]]));
-                if len > MAX_SESSION_CLIENT_BYTES {
-                    return Err(RecipeError::InvalidField("session_client_id"));
-                }
                 let client_id = SharedBytes::copy_from(take(bytes, len)?, MAX_SESSION_CLIENT_BYTES)
                     .map_err(|_| RecipeError::AllocationFailed)?;
                 let now = read_u64(bytes)?;

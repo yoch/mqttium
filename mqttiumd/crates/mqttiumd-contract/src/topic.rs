@@ -1,36 +1,55 @@
 //! MQTT 5 topic filters, byte-exact UTF-8 levels, no normalization (ADR 0031).
 
+/// The most bytes of a topic name and of a filter: the length of a string of
+/// MQTT.
+pub const MAX_TOPIC_BYTES: usize = u16::MAX as usize;
+
+/// The most `/` of a topic name and of a filter, as in Mosquitto. The filters
+/// with a wildcard are a tree of one node for each level, that the core walks
+/// by recursion; a retained replay visits each level of the topics it meets.
+pub const MAX_SEPARATORS: usize = 200;
+
 /// Shared subscriptions belong to a separate unsupported profile.
 #[must_use]
 pub fn valid_filter(filter: &[u8]) -> bool {
     if filter.is_empty()
-        || filter.len() > usize::from(u16::MAX)
+        || filter.len() > MAX_TOPIC_BYTES
         || filter.starts_with(b"$share/")
         || filter.contains(&0)
         || core::str::from_utf8(filter).is_err()
     {
         return false;
     }
+    let mut separators = 0;
     for (i, b) in filter.iter().enumerate() {
         let start = i == 0 || filter[i - 1] == b'/';
+        separators += usize::from(*b == b'/');
         if (*b == b'#' && (!start || i + 1 != filter.len()))
             || (*b == b'+' && (!start || (i + 1 != filter.len() && filter[i + 1] != b'/')))
         {
             return false;
         }
     }
-    true
+    separators <= MAX_SEPARATORS
 }
 
-/// A topic name a PUBLISH may carry: not empty, at most 65,535 bytes, UTF-8
-/// without NUL, and no wildcard. A store checks a name it reads back with
-/// it, once per row, so the encoder of an outgoing PUBLISH need not check
-/// it again for every target.
+/// A topic name a PUBLISH may carry: not empty, at most 65,535 bytes and
+/// [`MAX_SEPARATORS`], UTF-8 without NUL, and no wildcard. A store checks a
+/// name it reads back with it, once per row, so the encoder of an outgoing
+/// PUBLISH need not check it again for every target.
 #[must_use]
 pub fn valid_name(name: &[u8]) -> bool {
+    let mut separators = 0;
+    for b in name {
+        match *b {
+            0 | b'+' | b'#' => return false,
+            b'/' => separators += 1,
+            _ => {}
+        }
+    }
     !name.is_empty()
-        && name.len() <= usize::from(u16::MAX)
-        && !name.iter().any(|b| matches!(*b, 0 | b'+' | b'#'))
+        && name.len() <= MAX_TOPIC_BYTES
+        && separators <= MAX_SEPARATORS
         && core::str::from_utf8(name).is_ok()
 }
 
@@ -85,6 +104,17 @@ mod tests {
         }
         for f in ["#", "+", "a/+/#", "/", "a//+", "$SYS/#", "温度/+"] {
             assert!(valid_filter(f.as_bytes()), "{f}");
+        }
+    }
+    #[test]
+    fn a_name_and_a_filter_have_a_most_of_levels() {
+        for level in ["", "a", "+"] {
+            let most = alloc::vec![level; MAX_SEPARATORS + 1].join("/");
+            let more = alloc::vec![level; MAX_SEPARATORS + 2].join("/");
+            assert!(valid_filter(most.as_bytes()));
+            assert!(!valid_filter(more.as_bytes()));
+            assert_eq!(valid_name(most.as_bytes()), level != "+");
+            assert!(!valid_name(more.as_bytes()));
         }
     }
 }

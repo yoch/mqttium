@@ -1511,10 +1511,8 @@ impl LogStore {
                 return Err(OpenError::Read(ReadError::Unavailable));
             }
             let _ = points.pass(StorePoint::Creating);
-            if let Some(p) = policy.as_ref()
-                && (p.owners.is_empty() || p.owners.len() > 4_096)
-            {
-                return Err(OpenError::SecurityPolicyMismatch);
+            if let Some(policy) = &policy {
+                policy.validate()?;
             }
             let lease = acquire_writer_lock(path)?;
             // Decided again under the lease: another process may have

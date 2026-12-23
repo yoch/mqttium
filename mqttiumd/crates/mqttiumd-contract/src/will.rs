@@ -8,10 +8,9 @@ use crate::retained::{LEGACY_MAX_TARGETS, MAX_RETAIN_MASK_TARGETS, RetainMask};
 use alloc::vec::Vec;
 use core::fmt;
 
-pub const MAX_WILL_TOPIC_BYTES: usize = 1024;
-pub const MAX_WILL_PAYLOAD_BYTES: usize = 32_768;
-/// The most Wills of a store, armed or waiting to be published.
-pub const MAX_WILL_INTENTS: usize = 1_024;
+pub const MAX_WILL_TOPIC_BYTES: usize = crate::topic::MAX_TOPIC_BYTES;
+/// Bound of a Will payload: a CONNECT carries no more.
+pub const MAX_WILL_PAYLOAD_BYTES: usize = 65_535;
 
 /// The supported profile has delay=0 and no other properties. `qos` is the
 /// Will QoS the client asked for; the action5/7 Open forms carry QoS 1 only.
@@ -36,12 +35,7 @@ impl WillSpec {
     pub fn check(&self) -> Result<(), RecipeError> {
         if self.topic.is_empty()
             || self.topic.len() > MAX_WILL_TOPIC_BYTES
-            || self
-                .topic
-                .as_slice()
-                .iter()
-                .any(|b| matches!(*b, 0 | b'+' | b'#'))
-            || core::str::from_utf8(self.topic.as_slice()).is_err()
+            || !crate::topic::valid_name(self.topic.as_slice())
         {
             return Err(RecipeError::InvalidField("will_topic"));
         }

@@ -441,11 +441,16 @@ pub(super) fn sweep(
                     .ok_or(ReadError::LimitExceeded)?;
                 if let Some(topic) = topic {
                     // The topic and exact version are checked in this transaction.
-                    let removed = conn
-                        .prepare_cached("DELETE FROM retained WHERE topic=?1 AND publication=?2")?
-                        .execute(params![topic, id.to_be_bytes().as_slice()])?;
-                    if removed == 1 {
-                        retained::release(conn, meta, *id).map_err(guard_failure)?;
+                    let client: Option<i64> = conn
+                        .prepare_cached(
+                            "DELETE FROM retained WHERE topic=?1 AND publication=?2 \
+                             RETURNING length(producer_client_id)+coalesce(length(producer_owner),0)",
+                        )?
+                        .query_row(params![topic, id.to_be_bytes().as_slice()], |row| row.get(0))
+                        .optional()?;
+                    if let Some(client) = client {
+                        let client = u64::try_from(client).map_err(|_| Fault::Corrupt)?;
+                        retained::release(conn, meta, *id, client).map_err(guard_failure)?;
                         result.retained_removed += 1;
                     }
                 }

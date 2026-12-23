@@ -5,7 +5,7 @@
   "kind": "session_shutdown_completed",
   "pid": 1,
   "details": {
-    "persistent_sessions": 129,
+    "persistent_sessions": 4294967296,
     "owner_bindings": 0
   }
 }

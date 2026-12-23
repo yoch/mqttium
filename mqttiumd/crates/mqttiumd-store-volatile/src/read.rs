@@ -498,7 +498,7 @@ pub(crate) fn check_state(tables: &StateTables<'_>) -> Result<(), ReadError> {
     };
     for intent in tables.wills.values() {
         check_owner(intent.owner.as_ref().map(SharedBytes::as_slice))?;
-        held.will_bytes += will_content(&intent.spec);
+        held.will_bytes += will_content(&intent.spec, &intent.client_id, intent.owner.as_ref());
     }
     for record in tables.retained.values() {
         check_owner(record.producer_owner.as_deref())?;

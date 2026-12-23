@@ -33,12 +33,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use mqttiumd_contract::access::{AccessCheck, SharedAccess};
+use mqttiumd_contract::topic::MAX_SEPARATORS;
 
 const READ: u8 = 1;
 const WRITE: u8 = 2;
-
-/// The most levels a rule may have, as Mosquitto's `TOPIC_HIERARCHY_LIMIT`.
-const MAX_SEPARATORS: usize = 200;
 
 /// One grant: a filter and the accesses it gives.
 #[derive(Clone, Debug, PartialEq, Eq)]

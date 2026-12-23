@@ -1,8 +1,8 @@
 //! Static authentication and topic authorization at the transport boundary.
 
+use crate::capacities::Capacities;
 use crate::codec;
 use mqttiumd_contract::packet::InboundPacket;
-use mqttiumd_store_api::InventoryRows;
 use mqttiumd_store_sqlite::StoragePolicy;
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::client::verify_server_cert_signed_by_trust_anchor;
@@ -31,14 +31,36 @@ pub const CHAIN_BYTES: usize = 32 * 1024;
 pub const CHAIN_CERTS: usize = 4;
 pub const TLS_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 const PEM_BYTES: usize = 48 * 1024;
-const CONFIG_BYTES: usize = 4 * 1024 * 1024;
-/// As many ClientIDs as a store holds sessions, and a principal and a
-/// certificate for each.
-const MAX_CLIENT_IDS: usize = InventoryRows::FORMAT.sessions;
-const MAX_PRINCIPALS: usize = MAX_CLIENT_IDS;
-const MAX_PINS: usize = MAX_CLIENT_IDS;
-const MAX_RULES: usize = 16_384;
 const FIELD_BYTES: usize = 1024;
+
+/// What a policy file may hold: as many principals, as many certificates and
+/// as many ClientIDs as the run may have sessions, 4,096 at least; four times
+/// as many rules, and 1,024 bytes for each.
+#[derive(Clone, Copy)]
+pub(crate) struct PolicyRoom {
+    identities: usize,
+}
+
+impl PolicyRoom {
+    /// The room of the commands that serve no client: the most a run may ask.
+    pub(crate) const MOST: Self = Self::of(Capacities::MOST_SESSIONS);
+
+    /// The room of a run of `sessions` sessions.
+    pub(crate) const fn of(sessions: u32) -> Self {
+        let sessions = sessions as usize;
+        Self {
+            identities: if sessions > 4_096 { sessions } else { 4_096 },
+        }
+    }
+
+    const fn rules(self) -> usize {
+        4 * self.identities
+    }
+
+    pub(crate) const fn file_bytes(self) -> usize {
+        1024 * self.identities
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TlsFiles {
@@ -222,7 +244,10 @@ pub(crate) fn bounded_file(path: &Path, maximum: usize) -> Result<Vec<u8>, &'sta
         .open(path)
         .map_err(|_| "security_file_unavailable")?;
     let metadata = file.metadata().map_err(|_| "security_file_unavailable")?;
-    if !metadata.is_file() || metadata.len() > maximum as u64 {
+    if !metadata.is_file() {
+        return Err("security_file_unavailable");
+    }
+    if metadata.len() > maximum as u64 {
         return Err("security_file_budget");
     }
     let mut bytes = Vec::new();
@@ -353,14 +378,18 @@ impl<'a> PolicyChanges<'a> {
 }
 
 impl Policy {
-    pub(crate) fn read(path: &Path) -> Result<Self, &'static str> {
-        Self::parse(&bounded_file(path, CONFIG_BYTES)?)
+    pub(crate) fn read(path: &Path, room: PolicyRoom) -> Result<Self, &'static str> {
+        let bytes = bounded_file(path, room.file_bytes()).map_err(|cause| match cause {
+            "security_file_budget" => "policy_capacity_exceeded",
+            other => other,
+        })?;
+        Self::parse(&bytes, room)
     }
 
-    fn parse(bytes: &[u8]) -> Result<Self, &'static str> {
+    fn parse(bytes: &[u8], room: PolicyRoom) -> Result<Self, &'static str> {
         let mut config: Configuration =
             serde_json::from_slice(bytes).map_err(|_| "invalid_identities_json")?;
-        if config.principals.len() > MAX_PRINCIPALS {
+        if config.principals.len() > room.identities {
             return Err("policy_capacity_exceeded");
         }
         if config.version != 1 || config.principals.is_empty() {
@@ -398,7 +427,7 @@ impl Policy {
             }
             previous = Some(&identity.name);
             for pin in &identity.certificates {
-                if pins.len() == MAX_PINS {
+                if pins.len() == room.identities {
                     return Err("policy_capacity_exceeded");
                 }
                 if pins
@@ -409,7 +438,7 @@ impl Policy {
                 }
             }
             for client in &identity.client_ids {
-                if owners.len() == MAX_CLIENT_IDS {
+                if owners.len() == room.identities {
                     return Err("policy_capacity_exceeded");
                 }
                 if !mqtt_text(client)
@@ -449,7 +478,7 @@ impl Policy {
                 + identity.subscribe.len()
                 + identity.publish_exact.len()
                 + identity.subscribe_exact.len();
-            if rules > MAX_RULES {
+            if rules > room.rules() {
                 return Err("policy_capacity_exceeded");
             }
             if !identity
@@ -716,15 +745,20 @@ impl ClientCertVerifier for AllowedClients {
 }
 
 impl Security {
-    /// [`Security::load_with`] under the default client chain bounds.
+    /// The listener's configuration and policy from `files`, under the default
+    /// client chain bounds and for the most identities a run may ask.
     pub fn load(files: &TlsFiles) -> Result<Self, &'static str> {
-        Self::load_with(files, ClientChain::DEFAULT)
+        Self::load_with(files, ClientChain::DEFAULT, PolicyRoom::MOST)
     }
 
     /// The listener's TLS configuration and policy from `files`, a client's
-    /// chain bounded by `chain`.
-    pub fn load_with(files: &TlsFiles, client_chain: ClientChain) -> Result<Self, &'static str> {
-        let policy = Arc::new(Policy::read(&files.identities)?);
+    /// chain bounded by `chain`, the policy by `room`.
+    pub(crate) fn load_with(
+        files: &TlsFiles,
+        client_chain: ClientChain,
+        room: PolicyRoom,
+    ) -> Result<Self, &'static str> {
+        let policy = Arc::new(Policy::read(&files.identities, room)?);
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut roots = RootCertStore::empty();
         for cert in certificates(&files.client_ca)? {
@@ -917,7 +951,11 @@ mod tests {
 
     #[test]
     fn filter_coverage_uses_literal_mqtt_levels() {
-        let policy = Policy::parse(&serde_json::to_vec(&configuration()).unwrap()).unwrap();
+        let policy = Policy::parse(
+            &serde_json::to_vec(&configuration()).unwrap(),
+            PolicyRoom::MOST,
+        )
+        .unwrap();
         for filter in [
             "atelier/capteur-1",
             "atelier/capteur-1/+/#",
@@ -948,26 +986,56 @@ mod tests {
         assert!(!policy.allows_publish(Principal(0), b"atelier/capteur-1"));
     }
 
+    /// A run has room for as many identities as sessions, 4,096 at least.
+    #[test]
+    fn a_policy_file_holds_as_many_identities_as_the_run_has_sessions() {
+        let with = |count: usize| {
+            let mut value = configuration();
+            let one = value["principals"][0].clone();
+            value["principals"] = (0..count)
+                .map(|index| {
+                    let mut identity = one.clone();
+                    identity["name"] = json!(format!("p{index}"));
+                    identity["certificates"] = json!([format!("{index:064x}")]);
+                    identity["client_ids"] = json!([format!("c{index}")]);
+                    identity
+                })
+                .collect();
+            serde_json::to_vec(&value).unwrap()
+        };
+        for (sessions, room) in [(1, 4_096), (4_096, 4_096), (4_100, 4_100)] {
+            let room_of = PolicyRoom::of(sessions);
+            assert_eq!(room_of.file_bytes(), room * 1024);
+            let policy = Policy::parse(&with(room), room_of).unwrap();
+            assert_eq!(policy.storage().owners.len(), room);
+            assert_eq!(
+                Policy::parse(&with(room + 1), room_of).err(),
+                Some("policy_capacity_exceeded")
+            );
+        }
+    }
+
     #[test]
     fn credential_rotation_and_rule_order_preserve_policy_authority() {
         let mut value = configuration();
-        let before = Policy::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+        let before = Policy::parse(&serde_json::to_vec(&value).unwrap(), PolicyRoom::MOST).unwrap();
         value["principals"][0]["certificates"] = json!(["01".repeat(32), "02".repeat(32)]);
         value["principals"][0]["subscribe"]
             .as_array_mut()
             .unwrap()
             .reverse();
-        let after = Policy::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+        let after = Policy::parse(&serde_json::to_vec(&value).unwrap(), PolicyRoom::MOST).unwrap();
         assert_eq!(before.storage.fingerprint, after.storage.fingerprint);
         value["principals"][0]["subscribe"] = json!(["atelier"]);
-        let changed = Policy::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+        let changed =
+            Policy::parse(&serde_json::to_vec(&value).unwrap(), PolicyRoom::MOST).unwrap();
         assert_ne!(before.storage.fingerprint, changed.storage.fingerprint);
         let mut foreign = value["principals"][0].clone();
         foreign["name"] = json!("another-principal");
         foreign["certificates"] = json!(["cd".repeat(32)]);
         value["principals"].as_array_mut().unwrap().push(foreign);
         assert!(matches!(
-            Policy::parse(&serde_json::to_vec(&value).unwrap()),
+            Policy::parse(&serde_json::to_vec(&value).unwrap(), PolicyRoom::MOST),
             Err("client_id_conflict_or_budget")
         ));
     }
@@ -975,7 +1043,7 @@ mod tests {
     #[test]
     fn exact_rights_survive_rotation_and_cannot_be_widened_implicitly() {
         let parse = |config: &serde_json::Value| {
-            Policy::parse(&serde_json::to_vec(config).unwrap()).unwrap()
+            Policy::parse(&serde_json::to_vec(config).unwrap(), PolicyRoom::MOST).unwrap()
         };
         let mut config = configuration();
         config["principals"][0]["subscribe"] = json!([]);
@@ -1035,11 +1103,13 @@ mod tests {
             for field in ["publish", "subscribe"] {
                 config["principals"][0][field] = json!([previous]);
             }
-            let old = Policy::parse(&serde_json::to_vec(&config).unwrap()).unwrap();
+            let old =
+                Policy::parse(&serde_json::to_vec(&config).unwrap(), PolicyRoom::MOST).unwrap();
             for field in ["publish", "subscribe"] {
                 config["principals"][0][field] = json!([candidate]);
             }
-            let new = Policy::parse(&serde_json::to_vec(&config).unwrap()).unwrap();
+            let new =
+                Policy::parse(&serde_json::to_vec(&config).unwrap(), PolicyRoom::MOST).unwrap();
             let changes = old.changes(&new);
             assert_eq!(
                 changes.refusals.len(),
