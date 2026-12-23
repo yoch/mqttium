@@ -1,5 +1,6 @@
 //! One rustls connection and one bounded non-blocking task per secure transport.
 
+use super::arrival::Place;
 use super::*;
 use crate::security::{HANDSHAKE_BYTES, HANDSHAKE_TIMEOUT};
 use rustls::{CertificateError, Error, ProtocolVersion, ServerConnection};
@@ -61,6 +62,8 @@ pub(super) struct Machine {
     short_rests: bool,
     /// The time the handshake may take (`mqttiumd_tls_handshake_timeout`).
     handshake_timeout: Duration,
+    /// Its place among the handshakes of its listener, until it ends.
+    place: Option<Place>,
 }
 
 impl Machine {
@@ -82,7 +85,17 @@ impl Machine {
             tls_failed: false,
             eof_reported: false,
             handshake_timeout: HANDSHAKE_TIMEOUT,
+            place: None,
         }
+    }
+
+    /// This machine in `place`, after a wait whose edges asked for reads up
+    /// to EAGAIN or not (`Driven::readable`).
+    #[must_use]
+    pub fn with_place(mut self, place: Place, must_drain: bool) -> Self {
+        self.place = Some(place);
+        self.short_rests &= !must_drain;
+        self
     }
 
     /// This machine, its started packets given `timeout`.
@@ -729,10 +742,13 @@ impl Task {
                 .set(principal)
                 .map_err(|_| "tls_duplicate_authentication")?;
         }
-        self.core.handshaking.store(false, Ordering::Release);
+        self.machine.place = None;
         if self
             .core
-            .push_incoming_one(Incoming::Authenticated { elapsed })
+            .push_incoming_one(Incoming::Authenticated {
+                since: start,
+                elapsed,
+            })
             .map_err(|_| "tls_authentication_receipt")?
             .is_some()
         {
@@ -1416,14 +1432,14 @@ impl Driven for Task {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::security::{HANDSHAKE_TIMEOUT, Security, TlsFiles};
     use std::net::TcpListener;
     use std::path::{Path, PathBuf};
 
     /// Demo credentials made for one test, removed with it.
-    struct Pki(PathBuf);
+    pub(in crate::net) struct Pki(pub(in crate::net) PathBuf);
 
     impl Drop for Pki {
         fn drop(&mut self) {
@@ -1431,7 +1447,7 @@ mod tests {
         }
     }
 
-    fn pki() -> Pki {
+    pub(in crate::net) fn pki() -> Pki {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
             "mqttiumd-tls-deadline-{}-{}",
@@ -1451,7 +1467,7 @@ mod tests {
         Pki(path)
     }
 
-    fn socket_pair() -> (TcpStream, TcpStream) {
+    pub(in crate::net) fn socket_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, _) = listener.accept().unwrap();
@@ -1460,7 +1476,7 @@ mod tests {
 
     /// The session clock of every transport of these tests: a frame's
     /// expiry is read in its domain.
-    fn shared_clock() -> Arc<SystemClock> {
+    pub(in crate::net) fn shared_clock() -> Arc<SystemClock> {
         static CLOCK: std::sync::OnceLock<Arc<SystemClock>> = std::sync::OnceLock::new();
         Arc::clone(CLOCK.get_or_init(|| Arc::new(SystemClock::new().unwrap())))
     }
@@ -1584,7 +1600,7 @@ mod tests {
     }
 
     /// A client of the demo credentials, before its handshake.
-    fn client(pki: &Pki) -> rustls::ClientConnection {
+    pub(in crate::net) fn client(pki: &Pki) -> rustls::ClientConnection {
         let certs = |name: &str| {
             rustls_pemfile::certs(&mut std::io::Cursor::new(
                 std::fs::read(pki.0.join(name)).unwrap(),
@@ -1727,7 +1743,7 @@ mod tests {
         total
     }
 
-    fn within(what: &str, done: impl Fn() -> bool) {
+    pub(in crate::net) fn within(what: &str, done: impl Fn() -> bool) {
         let end = Instant::now() + Duration::from_secs(5);
         while !done() {
             assert!(Instant::now() < end, "{what}");
@@ -1737,7 +1753,7 @@ mod tests {
 
     /// Waits for the end of `connection` and returns its reason, the time
     /// since `started` and the timed wake-ups of `pool` since `before`.
-    fn ended(
+    pub(in crate::net) fn ended(
         pool: &Reactors,
         connection: &Connection,
         started: Instant,
