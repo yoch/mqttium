@@ -3089,12 +3089,6 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "excludes": "Excludes publishing the Will while the connection is alive or omitting it after connection loss in the scoped zero-Will-Delay, zero-Session-Expiry case.",
-      "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "edcfc2e0ad2acc9f54639a2e879e7912b9abdf8285d4d522a7ddc7995e6750b9",
-        "mutant": "3f5c5c07ae7f2cc49f7bb97e13994715eb3813fe70e5249daecebf5d6048136f"
-      },
       "reading": "Scoped to the profile's only Will case: a non-zero Will Delay Interval is refused with CONNACK 0x83 (register, 5.0 MQTT-3.1.3-9), so the Will is due on the loss itself; the witness uses Session Expiry 0. Delay expiry, earlier session end and cancellation by a timely reconnect cannot arise here."
     },
     {

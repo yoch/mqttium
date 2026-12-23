@@ -482,7 +482,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_will_is_published_when_the_connection_is_lost`): a client with a QoS 1 Will (Will Delay 0) drops its socket; a subscriber of the Will Topic reads the Will within 40 rounds of fresh markers 50 ms apart (`will-published-after-loss`). Runtime mutant `will-not-published-on-loss` (`runtime.rs`, close intent of a lost connection). DISCONNECT 0x00 and take-over stay cited below; a non-zero Will Delay is refused by the profile. Previous note: The Will is admitted once after a DISCONNECT whose reason code is not 0x00 (0x04, 0x80 and 0x83 are asserted, and the Will PUBLISH is read on a subscriber's socket), after a take-over and after a restart, and not after DISCONNECT 0x00. A non-zero Will Delay Interval is refused, so that branch does not exist."
       },
       {
