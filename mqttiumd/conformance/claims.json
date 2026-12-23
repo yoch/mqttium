@@ -1508,12 +1508,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave10 (217423fa)"
       },
-      "reviewed": {
-        "by": "independent review, wave10",
-        "at": "217423fa",
-        "witness": "23e10bafc3744189d2158dc66fc61246a15512b424188de46513de95ab925e61",
-        "mutant": "953daa355168a8cadbb795cb93fb0c6adb5fc7d978e3d24f58733fa93cd9b3ee"
-      },
       "excludes": "Excludes withholding PUBACK or failing to deliver the incoming QoS 1 publication at zero send quota, and withholding PINGRESP while that quota remains zero."
     },
     {
