@@ -3338,20 +3338,20 @@ impl Runtime<'_> {
     }
 
     /// Whether a deferred `input` is one whose admission needs the session
-    /// lifecycle empty: a PUBLISH, SUBSCRIBE or UNSUBSCRIBE, or the deadline
-    /// at which a fenced retained PUBLISH goes again (no other is deferred,
+    /// lifecycle empty: a SUBSCRIBE, an UNSUBSCRIBE, a PUBLISH that is given
+    /// to the store (not one at QoS 0 without RETAIN), or the deadline at
+    /// which a fenced retained PUBLISH goes again (no other is deferred,
     /// `requeue_needing_capacity`).
     fn is_route_packet(input: &Input) -> bool {
-        matches!(
-            input,
-            Input::Deadline { .. }
-                | Input::Packet {
-                    packet: InboundPacket::Publish { .. }
-                        | InboundPacket::Subscribe { .. }
-                        | InboundPacket::Unsubscribe { .. },
-                    ..
-                }
-        )
+        match input {
+            Input::Deadline { .. } => true,
+            Input::Packet { packet, .. } => match packet {
+                InboundPacket::Publish { qos, retain, .. } => *qos != Qos::AtMostOnce || *retain,
+                InboundPacket::Subscribe { .. } | InboundPacket::Unsubscribe { .. } => true,
+                _ => false,
+            },
+            _ => false,
+        }
     }
     /// Whether a deferred packet may wait for the session lifecycle to
     /// empty: a PUBLISH, SUBSCRIBE or UNSUBSCRIBE (ADR 0069, the drain

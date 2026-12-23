@@ -37,10 +37,11 @@ QoS 1 or 2 and sent at QoS 0 is outside the rule.
   finds the lane full is dropped, and the lane stays closed
   (`mut-full-lane-ends-the-hold`).
 
-While a SUBSCRIBE waits for the store, the owner takes no PUBLISH and attaches
-no session (`State::control_pending`): that is why its commit is early enough
-to raise the key. A row stored for a connected session would need more than
-this rule (`mut-row-for-a-connected-session`).
+While a SUBSCRIBE of the session waits for the store, the owner takes no message
+for it (`Owner::plan_qos0_packet`) and does not attach it: that is why its commit
+is early enough to raise the key (`mut-live-beside-its-subscribe`). A row stored
+for a connected session would need more than this rule
+(`mut-row-for-a-connected-session`).
 
 ## The known gap
 
@@ -132,6 +133,7 @@ the key at its commit, to its cutoff, since the QoS of its copies is not known.
 | `mut-row-waits-for-the-lane` | A row at QoS 0 waits while the lane has messages | deadlock |
 | `mut-open-at-the-attach-holds-nothing` | A command open at the attach does not close the lane | `InOrder` violated |
 | `mut-subscribe-raises-nothing` | The copies of a SUBSCRIBE do not raise the key | `InOrder` violated |
+| `mut-live-beside-its-subscribe` | A message is taken while the session has a SUBSCRIBE open | `InOrder` violated |
 | `mut-absent-raises-nothing` | A row of an absent session does not raise the key | `InOrder` violated |
 | `mut-recovery-forgets`, `mut-end-of-connection-forgets` | The key is lost with the process, or with the connection | `InOrder` violated |
 | `mut-full-lane-ends-the-hold` | A full lane lets its messages go | `InOrder` violated |
@@ -159,6 +161,7 @@ the key at its commit, to its cutoff, since the QoS of its copies is not known.
 | `repaired-cut` | Three of the same, one connection lost and a return | the same |
 | `repaired-restart` | Three of the same, one restart | the same |
 | `mut-close-with-the-suback` | The hold leaves with the SUBACK, behind a live message | `InOrder` violated |
+| `mut-live-beside-its-subscribe` | A message is taken while the session has a SUBSCRIBE open | `InOrder` violated |
 | `mut-coordinator-ends-the-hold` | The request to read ends the hold | `InOrder` violated |
 | `mut-close-needs-a-connection` | The shard ignores a hold while the session has no connection | `InOrder` violated |
 | `mut-detach-forgets-the-hold` | The hold ends with the connection | `InOrder` violated |

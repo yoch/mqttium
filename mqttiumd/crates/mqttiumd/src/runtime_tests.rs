@@ -12796,6 +12796,8 @@ mod read_deferral_wait;
 #[path = "runtime_tests/qos0_access.rs"]
 mod qos0_access;
 
+#[path = "runtime_tests/qos0_beside_commands.rs"]
+mod qos0_beside_commands;
 #[path = "runtime_tests/qos0_order.rs"]
 mod qos0_order;
 #[path = "runtime_tests/read_record_gap.rs"]

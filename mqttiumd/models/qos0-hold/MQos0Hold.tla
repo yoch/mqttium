@@ -34,8 +34,9 @@
 (* One session, one topic, a broker without shards. Here the key of a row  *)
 (* is its place among the commits; MShardQos0Hold has the keys that the    *)
 (* commands are given, which can commit in another order. While a SUBSCRIBE*)
-(* waits for the store, the broker takes no PUBLISH and attaches no        *)
-(* session; while a message with RETAIN does, it takes no other one.       *)
+(* of the session waits for the store, the broker takes no message for it  *)
+(* and does not attach it; while a message with RETAIN waits, it takes no  *)
+(* other one.                                                              *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -68,7 +69,8 @@ Mutations == {
     "older-read-passes",
     "reissue-keeps-its-key",
     "waits-for-a-removed-row",
-    "refused-command-keeps-the-hold"
+    "refused-command-keeps-the-hold",
+    "live-beside-its-subscribe"
 }
 
 Items == 1..N
@@ -174,7 +176,7 @@ Subscribing == \E i \in Items : kind[i] \in {"copy", "stream"} /\ store[i] \in {
 \* A message for a connected session: sent, put in the lane, or dropped. A lost
 \* one, for an absent session, is one without RETAIN.
 ReceiveLive ==
-    /\ next <= N /\ ~Subscribing
+    /\ next <= N /\ (~Subscribing \/ Mutation = "live-beside-its-subscribe")
     /\ next' = next + 1
     /\ kind' = [kind EXCEPT ![next] = "live"]
     /\ value' = [value EXCEPT ![next] = next]
