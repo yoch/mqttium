@@ -9277,8 +9277,10 @@ impl Runtime<'_> {
                     facts.outgoing_binding_prune = OutgoingPrune::Unbound;
                 }
             }
-            Input::Deadline { .. } => {
+            Input::Deadline { token, .. } => {
                 facts.may_raise_lifecycle = true;
+                // The packets that wait for the retained ones may go.
+                facts.returns_credit = self.owner.retained_kept_until(*token);
                 facts.may_change_timers = has_timers;
                 if has_outgoing_bindings {
                     facts.outgoing_binding_prune = OutgoingPrune::Unbound;

@@ -1035,6 +1035,17 @@ impl Owner {
             || (!self.scan_fences.is_empty() && self.scan_fences.contains(&session))
     }
 
+    /// Whether `token` ends the delay of a fenced retained command. It then
+    /// goes again or, its session ended, is dropped: the packets that wait
+    /// for it may have no other answer to wake them.
+    #[must_use]
+    pub fn retained_kept_until(&self, token: DeadlineToken) -> bool {
+        self.pubsub.retained.as_ref().is_some_and(|flight| {
+            flight.in_flight.phase == CommandPhase::RejectedCertain
+                && flight.in_flight.deadline() == Some(token)
+        })
+    }
+
     fn qos0_continuation(&self, draft: &mut Draft) -> Result<ContinuationId, Stop> {
         let continuation = draw(
             &mut draft.counters.continuation,
