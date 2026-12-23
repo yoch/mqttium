@@ -55,7 +55,7 @@
       "kind": "released",
       "expect": "violation",
       "invariant": "NoDuplicate",
-      "fixed_by": "ac6d201386b167b96bc9d5126603fccd3586137a",
+      "fixed_by": "4fb4a167dc3806e56de39e4b5c796d10a85f918c",
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd/src/delivery_shard/fence_tests.rs",
@@ -68,7 +68,7 @@
       "kind": "released",
       "expect": "violation",
       "invariant": "UniqueIds",
-      "fixed_by": "ac6d201386b167b96bc9d5126603fccd3586137a",
+      "fixed_by": "4fb4a167dc3806e56de39e4b5c796d10a85f918c",
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd/src/delivery_shard/fence_tests.rs",
