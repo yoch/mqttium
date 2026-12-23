@@ -2,16 +2,14 @@
   "module": "MMessageExpiry.tla",
   "status": "specification",
   "acceptance": 2,
-  "applies_to": "proposed",
-  "summary": "Finite original-publication Message Expiry and multi-slice ExpiryCursor::WithinPublication wide sweeps: immutable domain/tick/interval, guarded first send, started QoS1 ownership through durable Finish, ambiguous-claim recovery, unknown-continuity quarantine, and multi-slice wide expiry that preserves claimed obligations and releases retained at most once on the final slice.",
+  "applies_to": "head",
+  "summary": "Finite original-publication Message Expiry: immutable domain/tick/interval, guarded first send, started QoS1 ownership through durable Finish, ambiguous-claim recovery and unknown-continuity quarantine.",
   "issues": [
     648
   ],
   "tests": [
     "mqttiumd/crates/mqttiumd-store-sqlite/tests/message_expiry.rs",
-    "mqttiumd/crates/mqttiumd-store-sqlite/tests/message_expiry.rs",
     "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs",
-    "mqttiumd/crates/mqttiumd/src/net.rs",
     "mqttiumd/crates/mqttiumd/src/net.rs"
   ],
   "mutant_actions": {},
@@ -30,14 +28,12 @@
         "NoStaleFirstSend",
         "StartedReferenceHeld",
         "NoAssumedContinuity",
-        "NoLostObligations",
-        "WideRetainedSingleAndFinal"
+        "NoLostObligations"
       ],
       "disabled_actions": {
-        "SweepExpirySlice": "tested in repaired-wide-sweep",
-        "Crash": "tested in recovery, domain-change, and repaired-wide-sweep",
-        "LoseContinuity": "tested in domain-change and repaired-wide-sweep",
-        "Recover": "tested in recovery, domain-change, and repaired-wide-sweep"
+        "Crash": "tested in recovery and domain-change",
+        "LoseContinuity": "tested in domain-change",
+        "Recover": "tested in recovery and domain-change"
       }
     },
     {
@@ -53,12 +49,10 @@
         "NoStaleFirstSend",
         "StartedReferenceHeld",
         "NoAssumedContinuity",
-        "NoLostObligations",
-        "WideRetainedSingleAndFinal"
+        "NoLostObligations"
       ],
       "disabled_actions": {
-        "SweepExpirySlice": "tested in repaired-wide-sweep",
-        "LoseContinuity": "tested in domain-change and repaired-wide-sweep"
+        "LoseContinuity": "tested in domain-change"
       }
     },
     {
@@ -74,12 +68,8 @@
         "NoStaleFirstSend",
         "StartedReferenceHeld",
         "NoAssumedContinuity",
-        "NoLostObligations",
-        "WideRetainedSingleAndFinal"
-      ],
-      "disabled_actions": {
-        "SweepExpirySlice": "tested in repaired-wide-sweep"
-      }
+        "NoLostObligations"
+      ]
     },
     {
       "config": "MMessageExpiry-zero.cfg",
@@ -94,8 +84,7 @@
         "NoStaleFirstSend",
         "StartedReferenceHeld",
         "NoAssumedContinuity",
-        "NoLostObligations",
-        "WideRetainedSingleAndFinal"
+        "NoLostObligations"
       ],
       "disabled_actions": {
         "SelectReplay": "zero-interval publication is immediately due and never fresh",
@@ -105,8 +94,7 @@
         "DurableStarted": "zero-interval publication is immediately due and never fresh",
         "Retry": "zero-interval publication is immediately due and never fresh",
         "Ack": "zero-interval publication is immediately due and never fresh",
-        "DurableFinish": "zero-interval publication is immediately due and never fresh",
-        "SweepExpirySlice": "tested in repaired-wide-sweep"
+        "DurableFinish": "zero-interval publication is immediately due and never fresh"
       }
     },
     {
@@ -122,36 +110,8 @@
         "NoStaleFirstSend",
         "StartedReferenceHeld",
         "NoAssumedContinuity",
-        "NoLostObligations",
-        "WideRetainedSingleAndFinal"
-      ],
-      "disabled_actions": {
-        "SweepExpirySlice": "tested in repaired-wide-sweep"
-      }
-    },
-    {
-      "config": "MMessageExpiry-repaired-wide-sweep.cfg",
-      "kind": "repaired",
-      "expect": "pass",
-      "invariants": [
-        "TypeOK",
-        "PublicationExpiryFixed",
-        "ReferencesExact",
-        "PayloadLifetimeExact",
-        "ClaimOwnershipExact",
-        "NoStaleFirstSend",
-        "StartedReferenceHeld",
-        "NoAssumedContinuity",
-        "NoLostObligations",
-        "WideRetainedSingleAndFinal"
-      ],
-      "disabled_actions": {
-        "SelectReplay": "isolated multi-slice wide expiry configuration",
-        "Retry": "isolated multi-slice wide expiry configuration",
-        "ExpireDelivery": "isolated multi-slice wide expiry configuration",
-        "ExpireRetained": "isolated multi-slice wide expiry configuration",
-        "SourceDeath": "isolated multi-slice wide expiry configuration"
-      }
+        "NoLostObligations"
+      ]
     },
     {
       "config": "MMessageExpiry-mut-ttl-reset.cfg",
@@ -222,16 +182,6 @@
       ]
     },
     {
-      "config": "MMessageExpiry-mut-release-retained-on-first-slice.cfg",
-      "kind": "guard",
-      "expect": "violation",
-      "invariant": "WideRetainedSingleAndFinal",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "The expiry of one publication in several steps (ExpiryCursor::WithinPublication) is not built."
-      }
-    },
-    {
       "config": "MMessageExpiry-reach-past-ttl-finish.cfg",
       "kind": "reach",
       "expect": "violation",
@@ -260,12 +210,6 @@
       "kind": "reach",
       "expect": "violation",
       "invariant": "NoFiniteBoundaryWitness"
-    },
-    {
-      "config": "MMessageExpiry-reach-wide-multi-slice.cfg",
-      "kind": "reach",
-      "expect": "violation",
-      "invariant": "NoWideMultiSliceWitness"
     }
   ]
 }
