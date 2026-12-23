@@ -1,5 +1,6 @@
 //! Bounded MQTT framing and validation for the documented product profiles.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use mqttiumd_contract::ids::{InboundPacketId, OutboundPacketId};
@@ -7,7 +8,7 @@ use mqttiumd_contract::packet::{
     AckReason, InboundPacket, OutboundFrame, PubackReason, Qos, Qos2Ack, SharedBytes,
 };
 use mqttiumd_contract::properties::{
-    MAX_PROPERTY_BYTES, MAX_USER_PROPERTIES, PublishProperties, varint_len,
+    MAX_PROPERTY_BYTES, MAX_USER_PROPERTIES, PublishProperties, UserProperties, varint_len,
 };
 use mqttiumd_contract::pubsub::{FilterList, MAX_FILTERS, SubscriptionFilter, SubscriptionOptions};
 use mqttiumd_contract::session::SessionExpiry;
@@ -507,7 +508,6 @@ enum Property<'a> {
     Four(u32),
     Text(&'a [u8]),
     Binary(&'a [u8]),
-    Pair(&'a [u8], &'a [u8]),
     Other,
 }
 
@@ -550,7 +550,9 @@ fn property<'a>(id: u32, input: &mut Cursor<'a>) -> Result<Property<'a>, Error> 
         0x09 | 0x16 => Property::Binary(input.binary()?),
         #[cfg(feature = "mutants")]
         0x26 if crate::mutant::active(crate::mutant::Mutant::UserPropertyUtf8Unchecked) => {
-            Property::Pair(input.binary()?, input.binary()?)
+            input.binary()?;
+            input.binary()?;
+            Property::Other
         }
         #[cfg(feature = "mutants")]
         0x26 if crate::mutant::active(crate::mutant::Mutant::UserPropertyNulAccepted) => {
@@ -559,9 +561,13 @@ fn property<'a>(id: u32, input: &mut Cursor<'a>) -> Result<Property<'a>, Error> 
                 let without: Vec<u8> = text.iter().copied().filter(|b| *b != 0).collect();
                 utf8(&without)?;
             }
-            Property::Pair(name, value)
+            Property::Other
         }
-        0x26 => Property::Pair(input.string()?, input.string()?),
+        0x26 => {
+            input.string()?;
+            input.string()?;
+            Property::Other
+        }
         _ => return Err(malformed("UnknownProperty")),
     };
     if id == 0x08
@@ -585,7 +591,10 @@ struct Properties<'a> {
     content_type: Option<&'a [u8]>,
     response_topic: Option<&'a [u8]>,
     correlation_data: Option<&'a [u8]>,
-    user_properties: Vec<(&'a [u8], &'a [u8])>,
+    /// Encoded as in the packet, where they are nearly always side by side:
+    /// a part of it.
+    user_properties: Cow<'a, [u8]>,
+    user_property_count: usize,
     unsupported: bool,
     /// An Authentication Method was given: no method is supported.
     authentication: bool,
@@ -596,10 +605,15 @@ fn properties<'a>(input: &mut Cursor<'a>, context: Context) -> Result<Properties
         usize::try_from(input.variable()?).map_err(|_| oversized("PropertyLengthTooLarge"))?;
     let mut cursor = Cursor::new(input.take(length)?);
     let mut seen = 0u64;
-    let mut result = Properties::default();
+    let mut result = Properties {
+        user_properties: Cow::Borrowed(&[]),
+        ..Properties::default()
+    };
     let mut auth_method = false;
     let mut auth_data = false;
+    let mut user_end = 0;
     while !cursor.is_empty() {
+        let start = cursor.at;
         let id = cursor.variable()?;
         let value = property(id, &mut cursor)?;
         if !context.allows(id) {
@@ -660,11 +674,20 @@ fn properties<'a>(input: &mut Cursor<'a>, context: Context) -> Result<Properties
             (Context::Publish, 0x03, Property::Text(s)) => result.content_type = Some(s),
             (Context::Publish, 0x08, Property::Text(s)) => result.response_topic = Some(s),
             (Context::Publish, 0x09, Property::Binary(b)) => result.correlation_data = Some(b),
-            (Context::Publish, 0x26, Property::Pair(k, v)) => {
-                if result.user_properties.len() >= MAX_USER_PROPERTIES {
+            (Context::Publish, 0x26, _) => {
+                if result.user_property_count >= MAX_USER_PROPERTIES {
                     return Err(oversized("TooManyUserProperties"));
                 }
-                result.user_properties.push((k, v));
+                result.user_property_count += 1;
+                match &mut result.user_properties {
+                    Cow::Borrowed(block) if block.is_empty() || user_end == start => {
+                        *block = &cursor.bytes[start - block.len()..cursor.at];
+                    }
+                    block => block
+                        .to_mut()
+                        .extend_from_slice(&cursor.bytes[start..cursor.at]),
+                }
+                user_end = cursor.at;
             }
             (Context::Will, 0x18, Property::Four(n)) => result.will_delay = Some(n),
             (Context::Publish, 0x23, _) => {
@@ -1206,13 +1229,8 @@ fn valid_publish(
             .saturating_add(props.content_type.map_or(0, <[u8]>::len))
             .saturating_add(props.response_topic.map_or(0, <[u8]>::len))
             .saturating_add(props.correlation_data.map_or(0, <[u8]>::len))
-            .saturating_add(
-                props
-                    .user_properties
-                    .iter()
-                    .map(|(k, v)| k.len().saturating_add(v.len()))
-                    .sum::<usize>(),
-            );
+            // The identifier and two lengths beside the text of each pair.
+            .saturating_add(props.user_properties.len() - 5 * props.user_property_count);
         if logical_bytes > MAX_PROPERTY_BYTES {
             return Err(oversized("PublishPropertiesTooLarge"));
         }
@@ -1240,20 +1258,13 @@ fn valid_publish(
             .map(|b| SharedBytes::copy_from(b, MAX_PROPERTY_BYTES))
             .transpose()
             .map_err(|_| oversized("PublishPropertiesTooLarge"))?;
-        let mut pairs = Vec::with_capacity(props.user_properties.len());
-        for (k, v) in props.user_properties {
-            let key = SharedBytes::copy_from(k, MAX_PROPERTY_BYTES)
-                .map_err(|_| oversized("PublishPropertiesTooLarge"))?;
-            let val = SharedBytes::copy_from(v, MAX_PROPERTY_BYTES)
-                .map_err(|_| oversized("PublishPropertiesTooLarge"))?;
-            pairs.push((key, val));
-        }
         Some(Arc::new(PublishProperties {
             payload_format_indicator: props.payload_format_indicator,
             content_type,
             response_topic,
             correlation_data,
-            user_properties: Arc::from(pairs),
+            user_properties: UserProperties::from_block(&props.user_properties)
+                .map_err(|_| malformed("InvalidUserProperty"))?,
         }))
     } else {
         None
@@ -3021,28 +3032,13 @@ fn encode_publication_segments(
                 );
             }
             #[cfg(feature = "mutants")]
-            let reversed = p.user_properties.len() > 1
-                && crate::mutant::active(crate::mutant::Mutant::UserPropertiesReversed);
+            let changed = crate::mutant::outgoing_user_properties(&p.user_properties);
             #[cfg(feature = "mutants")]
-            let pairs: Vec<_> = if reversed {
-                p.user_properties.iter().rev().collect()
-            } else {
-                p.user_properties.iter().collect()
+            let p = &PublishProperties {
+                user_properties: changed,
+                ..PublishProperties::default()
             };
-            #[cfg(not(feature = "mutants"))]
-            let pairs = p.user_properties.iter();
-            for (k, v) in pairs {
-                header.push(0x26);
-                header.extend_from_slice(&(k.len() as u16).to_be_bytes());
-                header.extend_from_slice(k.as_slice());
-                header.extend_from_slice(&(v.len() as u16).to_be_bytes());
-                header.extend_from_slice(v.as_slice());
-                #[cfg(feature = "mutants")]
-                crate::mutant::alter_last(
-                    &mut header,
-                    crate::mutant::Mutant::UserPropertyValueAltered,
-                );
-            }
+            header.extend_from_slice(p.user_properties.as_block());
         }
         offset
     } else {
@@ -4357,9 +4353,27 @@ mod tests {
         else {
             panic!("PUBLISH with User Property must be accepted");
         };
-        assert_eq!(props.user_properties.len(), 1);
-        assert_eq!(props.user_properties[0].0.as_slice(), b"k");
-        assert_eq!(props.user_properties[0].1.as_slice(), b"v");
+        assert!(props.user_properties.iter().eq([(&b"k"[..], &b"v"[..])]));
+        // Other properties between them do not part them.
+        let Packet::Core(InboundPacket::Publish {
+            properties: Some(props),
+            ..
+        }) = decode(
+            0x30,
+            &[
+                &[0, 1, b't'][..],
+                &with(&[USER, USER, b"\x03\0\x01c", USER, b"\x01\x01", USER, USER]),
+                b"x",
+            ]
+            .concat(),
+            BOUNDS,
+        )
+        .unwrap()
+        else {
+            panic!("PUBLISH with User Properties must be accepted");
+        };
+        assert_eq!(props.user_properties.as_block(), USER.repeat(5));
+        assert_eq!(props.content_type.as_ref().unwrap().as_slice(), b"c");
     }
 
     #[test]

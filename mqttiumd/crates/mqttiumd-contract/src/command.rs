@@ -2502,9 +2502,10 @@ mod tests {
         // Sixty-four pairs that hold the whole property account.
         let pair = crate::properties::MAX_PROPERTY_BYTES / crate::properties::MAX_USER_PROPERTIES;
         let properties = Arc::new(crate::properties::PublishProperties {
-            user_properties: (0..crate::properties::MAX_USER_PROPERTIES)
-                .map(|_| (text(1), text(pair - 1)))
-                .collect(),
+            user_properties: crate::properties::UserProperties::from_pairs(
+                (0..crate::properties::MAX_USER_PROPERTIES).map(|_| (text(1), text(pair - 1))),
+            )
+            .unwrap(),
             ..Default::default()
         });
         let retained = Recipe::AnnotatedPublication(AnnotatedPublication {

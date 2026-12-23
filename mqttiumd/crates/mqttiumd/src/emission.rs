@@ -279,7 +279,11 @@ mod tests {
                     content_type: Some(bytes(b"text/plain")),
                     response_topic: Some(bytes(b"r/1")),
                     correlation_data: Some(bytes(b"c")),
-                    user_properties: Arc::from([(bytes(b"k"), bytes(b"v"))]),
+                    user_properties: mqttiumd_contract::properties::UserProperties::from_pairs([(
+                        bytes(b"k"),
+                        bytes(b"v"),
+                    )])
+                    .unwrap(),
                 })),
                 started: true,
             },

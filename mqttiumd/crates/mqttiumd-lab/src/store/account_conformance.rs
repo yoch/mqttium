@@ -27,7 +27,7 @@ use mqttiumd_contract::ids::{
 use mqttiumd_contract::message_expiry::MessageExpiry;
 use mqttiumd_contract::outcome::{RejectReason, StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::{Qos, SharedBytes};
-use mqttiumd_contract::properties::PublishProperties;
+use mqttiumd_contract::properties::{PublishProperties, UserProperties};
 use mqttiumd_contract::session::{
     SessionAction, SessionEndReason, SessionExpiry, SessionGuard, SessionLifecycle,
 };
@@ -356,7 +356,8 @@ impl<S: DurableStore> Run<'_, S> {
         let properties = PublishProperties {
             payload_format_indicator: Some(1),
             correlation_data: (kept == 0).then(|| pairs[0].1.clone()),
-            user_properties: std::sync::Arc::from(&pairs[..kept]),
+            user_properties: UserProperties::from_pairs(pairs[..kept].iter().cloned())
+                .expect("short"),
             ..PublishProperties::default()
         };
         let mut canonical = Vec::new();

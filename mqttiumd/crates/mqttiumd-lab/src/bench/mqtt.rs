@@ -228,8 +228,8 @@ pub mod peer {
             }
             for (k, v) in props.user_properties.iter() {
                 prop_bytes.push(0x26);
-                string(&mut prop_bytes, k.as_slice())?;
-                string(&mut prop_bytes, v.as_slice())?;
+                string(&mut prop_bytes, k)?;
+                string(&mut prop_bytes, v)?;
             }
             remaining_length(&mut body, prop_bytes.len())?;
             body.extend_from_slice(&prop_bytes);
@@ -314,7 +314,7 @@ pub mod transport {
     use mqttiumd_contract::ids::InboundPacketId;
     use mqttiumd_contract::packet::{AckReason, InboundPacket, OutboundFrame, Qos, SharedBytes};
     use mqttiumd_contract::properties::{
-        MAX_PROPERTY_BYTES, MAX_USER_PROPERTIES, PublishProperties,
+        MAX_PROPERTY_BYTES, MAX_USER_PROPERTIES, PublishProperties, UserProperties,
     };
 
     use super::{Kind, no_properties, packet, split, take_string, take_u16, take_varint};
@@ -452,10 +452,6 @@ pub mod transport {
                                     return Err("truncated User Property");
                                 }
                                 at = next_v;
-                                let k = SharedBytes::copy_from(k, MAX_PROPERTY_BYTES)
-                                    .map_err(|_| "User Property key beyond bound")?;
-                                let v = SharedBytes::copy_from(v, MAX_PROPERTY_BYTES)
-                                    .map_err(|_| "User Property value beyond bound")?;
                                 user_properties.push((k, v));
                             }
                             _ => return Err("properties are outside the subset"),
@@ -466,7 +462,8 @@ pub mod transport {
                         content_type,
                         response_topic,
                         correlation_data,
-                        user_properties: Arc::from(user_properties),
+                        user_properties: UserProperties::from_pairs(user_properties)
+                            .map_err(|_| "User Property beyond bound")?,
                     };
                     props.check().map_err(|_| "invalid PUBLISH properties")?;
                     if props.is_empty() {
@@ -649,10 +646,10 @@ mod tests {
 
     #[test]
     fn annotated_publish_properties_round_trip_in_order() {
-        use std::sync::Arc;
-
         use mqttiumd_contract::packet::SharedBytes;
-        use mqttiumd_contract::properties::{MAX_PROPERTY_BYTES, PublishProperties};
+        use mqttiumd_contract::properties::{
+            MAX_PROPERTY_BYTES, PublishProperties, UserProperties,
+        };
 
         let sb = |s: &[u8]| SharedBytes::copy_from(s, MAX_PROPERTY_BYTES).unwrap();
         let props = PublishProperties {
@@ -660,11 +657,12 @@ mod tests {
             content_type: Some(sb(b"text/plain")),
             response_topic: Some(sb(b"replies/p1")),
             correlation_data: Some(sb(&[0x00, 0xfe, 0x01, 0xff])),
-            user_properties: Arc::from([
+            user_properties: UserProperties::from_pairs([
                 (sb(b"trace"), sb(b"first")),
                 (sb(b"trace"), sb(b"second")),
                 (sb(b"env"), sb(b"arm64")),
-            ]),
+            ])
+            .unwrap(),
         };
         let bytes = peer::publish_with_properties(
             b"p1/example",
