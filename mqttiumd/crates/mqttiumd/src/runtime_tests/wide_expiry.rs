@@ -1,7 +1,7 @@
-//! A message that more sessions wait for than a page of the expiry sweep
-//! visits. A broker does not take one yet, by its limits of sessions and of
-//! receivers: the store of this test is given more. The runtime is the real
-//! one, on the direct (volatile) store.
+//! Messages that expire together with more copies than a page of the expiry
+//! sweep visits. By its limit of receivers a broker does not take them yet:
+//! the store of this test is given more. The runtime is the real one, on the
+//! direct (volatile) store.
 use super::settled_wait::START;
 use super::*;
 use crate::writer::{TEST_CLOCK, TEST_CLOCK_READING};
@@ -12,48 +12,39 @@ use mqttiumd_contract::ids::{
     RequestId, RequestSeq,
 };
 use mqttiumd_contract::message_expiry::{ExpiringAdmission, ExpiringPublication};
-use mqttiumd_contract::wide::{WideAdmit, WideMessage, WideTarget, WideTargets};
+use mqttiumd_contract::wide::{MIN_WIDE_TARGETS, WideAdmit, WideMessage, WideTarget, WideTargets};
 use mqttiumd_store_api::{AdminCommand, AdminDone, MESSAGE_EXPIRY_SWEEP_DELIVERIES};
 
-const RECEIVERS: usize = MESSAGE_EXPIRY_SWEEP_DELIVERIES + 1;
+/// The receivers of the two messages: the first are also among the second.
+const RECEIVERS: [usize; 2] = [MIN_WIDE_TARGETS, MESSAGE_EXPIRY_SWEEP_DELIVERIES];
 
-/// Stores a message that waits for `RECEIVERS` sessions, all new, and expires
-/// a second later.
-fn admit(direct: &mut DirectWriter, boot: &crate::writer::Boot) -> PublicationId {
-    let receivers: Vec<WideTarget> = (0..RECEIVERS)
-        .map(|n| {
-            let client_id = format!("receiver-{n}").into_bytes();
-            let created = direct.admin_for_test(AdminCommand::CreateSession { client_id });
-            let Ok(AdminDone::SessionCreated { session, revision }) = created else {
-                panic!("a session: {created:?}");
-            };
-            WideTarget {
-                session,
-                session_revision: revision,
-                effective_qos: Qos::AtLeastOnce,
-                retain: false,
-            }
-        })
-        .collect();
+/// Stores the message `number` for these sessions. It expires a second later.
+fn admit(
+    direct: &mut DirectWriter,
+    boot: &crate::writer::Boot,
+    number: u16,
+    receivers: &[WideTarget],
+) -> PublicationId {
+    let sequence = u64::from(number);
     let (incarnation, epoch) = (boot.grant.incarnation(), boot.grant.epoch());
     let owner = LogicalOwnerId::new(0);
-    let operation = OperationId::new(incarnation, epoch, owner, OperationSeq::new(1));
-    let publication = PublicationId::new(incarnation, epoch, owner, PublicationSeq::new(1));
+    let operation = OperationId::new(incarnation, epoch, owner, OperationSeq::new(sequence));
+    let publication = PublicationId::new(incarnation, epoch, owner, PublicationSeq::new(sequence));
     let producer = receivers[0];
     let payload = SharedBytes::copy_from(b"wide", 4).unwrap();
     let length = PayloadBytes::new(payload.len() as u64);
     let recipe = Recipe::ExpiringPublication(ExpiringPublication {
         admission: ExpiringAdmission::WideQos12(WideAdmit {
             operation,
-            request: RequestId::new(incarnation, epoch, owner, RequestSeq::new(1)),
+            request: RequestId::new(incarnation, epoch, owner, RequestSeq::new(sequence)),
             publication,
             source: Source {
                 session: producer.session,
                 session_revision: producer.session_revision,
-                packet_id: InboundPacketId::new(1).unwrap(),
+                packet_id: InboundPacketId::new(number).unwrap(),
                 exchange: ExchangeId {
                     session: producer.session,
-                    generation: ExchangeGeneration::new(1),
+                    generation: ExchangeGeneration::new(sequence),
                 },
             },
             route_revision: Revision::new(0),
@@ -62,16 +53,16 @@ fn admit(direct: &mut DirectWriter, boot: &crate::writer::Boot) -> PublicationId
             message: WideMessage {
                 topic: SharedBytes::copy_from(b"wide", 4).unwrap(),
                 payload: PayloadRef {
-                    id: PayloadId::new(incarnation, epoch, owner, PayloadSeq::new(1)),
+                    id: PayloadId::new(incarnation, epoch, owner, PayloadSeq::new(sequence)),
                     length,
                 },
                 costs: Costs {
                     payload_bytes: length,
-                    references: References::new(RECEIVERS as u64),
+                    references: References::new(receivers.len() as u64),
                     exchange_slots: ExchangeSlots::new(0),
                     receipt_slots: ReceiptSlots::new(1),
                 },
-                targets: WideTargets::pack(receivers).unwrap(),
+                targets: WideTargets::pack(receivers.iter().copied()).unwrap(),
             },
         }),
         expiry: MessageExpiry {
@@ -91,15 +82,14 @@ fn admit(direct: &mut DirectWriter, boot: &crate::writer::Boot) -> PublicationId
     publication
 }
 
-/// It expires in two pages, the second for the last copy, and the broker goes
-/// on: a page that the store refused would end its run.
+/// The first page ends within the second message, the next one takes the rest,
+/// and the broker goes on: a page that the store refused would end its run.
 #[test]
-fn a_message_to_more_sessions_than_a_page_visits_expires_in_two_pages() {
+fn messages_with_more_copies_than_a_page_visits_expire_in_two_pages() {
     let directory = Directory::new();
     let events = Events::open(&directory.0.join("events.jsonl")).unwrap();
     let limits = mqttiumd_store_api::Limits {
-        max_sessions: RECEIVERS,
-        max_targets_per_admission: RECEIVERS,
+        max_targets_per_admission: RECEIVERS[1],
         ..crate::writer::limits(crate::writer::STORED_BYTES)
     };
     let open = || {
@@ -123,7 +113,23 @@ fn a_message_to_more_sessions_than_a_page_visits_expires_in_two_pages() {
     };
     // The core takes back what an earlier run stored, and nothing of its own.
     let (mut direct, boot) = open();
-    let publication = admit(&mut direct, &boot);
+    let sessions: Vec<WideTarget> = (0..RECEIVERS[1])
+        .map(|n| {
+            let client_id = format!("receiver-{n}").into_bytes();
+            let created = direct.admin_for_test(AdminCommand::CreateSession { client_id });
+            let Ok(AdminDone::SessionCreated { session, revision }) = created else {
+                panic!("a session: {created:?}");
+            };
+            WideTarget {
+                session,
+                session_revision: revision,
+                effective_qos: Qos::AtLeastOnce,
+                retain: false,
+            }
+        })
+        .collect();
+    admit(&mut direct, &boot, 1, &sessions[..RECEIVERS[0]]);
+    let second = admit(&mut direct, &boot, 2, &sessions);
     drop(boot);
     direct
         .finish(&mqttiumd_store_api::progress::Progress::default())
@@ -133,9 +139,9 @@ fn a_message_to_more_sessions_than_a_page_visits_expires_in_two_pages() {
     let clock = TEST_CLOCK
         .with(|c| c.borrow_mut().take())
         .expect("fixed clock");
-    let receivers = RECEIVERS as u32;
-    DIRECT_SESSIONS.with(|sessions| sessions.set(receivers));
-    let mut runtime = direct_runtime(&mut direct, boot, events, 128, receivers, Limits::BOUNDED);
+    let copies = (RECEIVERS[0] + RECEIVERS[1]) as u32;
+    DIRECT_SESSIONS.with(|sessions| sessions.set(RECEIVERS[1] as u32));
+    let mut runtime = direct_runtime(&mut direct, boot, events, 128, copies, Limits::BOUNDED);
     DIRECT_SESSIONS.with(|sessions| sessions.set(128));
     clock.set(SessionClockReading {
         tick: START.tick + 2_000_000_000,
@@ -155,8 +161,8 @@ fn a_message_to_more_sessions_than_a_page_visits_expires_in_two_pages() {
         }
     }
     let last_of_the_first_page = DeliveryId {
-        publication,
-        index: MESSAGE_EXPIRY_SWEEP_DELIVERIES as u32 - 1,
+        publication: second,
+        index: (MESSAGE_EXPIRY_SWEEP_DELIVERIES - RECEIVERS[0]) as u32 - 1,
     };
     assert_eq!(
         stops,
