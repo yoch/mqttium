@@ -3364,8 +3364,17 @@ fn message_command(effects: Vec<(EffectId, Effect)>) -> (EffectId, Command) {
         .expect("durable command")
 }
 fn message_frame(owner: &mut Owner, index: u32) -> (EffectId, ConnectionKey, OutboundPacketId) {
+    message_frame_at(owner, index, Qos::AtLeastOnce)
+}
+fn message_frame_at(
+    owner: &mut Owner,
+    index: u32,
+    qos: Qos,
+) -> (EffectId, ConnectionKey, OutboundPacketId) {
     queued(owner, index);
-    owner.pubsub.deliveries.last_mut().unwrap().expiry = Some(Box::new(message_expiry()));
+    let row = owner.pubsub.deliveries.last_mut().unwrap();
+    row.qos = qos;
+    row.expiry = Some(Box::new(message_expiry()));
     let (effect, command) = message_command(apply(owner, Input::WorkAvailable { session: TARGET }));
     let emitted = known(owner, effect, &command);
     let (effect, connection, packet_id) = emitted
@@ -3493,6 +3502,72 @@ fn message_expiry_every_clocked_product_subscription_freezes_the_observation_and
         message_time(10),
         "replay_refreshed_expiry_origin"
     );
+}
+
+/// A client may answer before the broker has noted its own write. Its answer
+/// stands: no later report of that frame removes the message as one that never
+/// left, though its lifetime has passed.
+#[test]
+fn a_report_after_the_answer_of_a_client_changes_nothing() {
+    let written = FrameProgress::Written {
+        confirmed: 18,
+        total: 18,
+    };
+    for report in [FrameProgress::Expired, FrameProgress::Failed, written] {
+        let mut owner = world();
+        message_clock(&mut owner, 10);
+        let (frame, key, pi) = message_frame(&mut owner, 0);
+        message_clock(&mut owner, 12);
+        let (effect, finish) = message_command(message_puback(&mut owner, key, pi));
+        assert!(matches!(finish.recipe.get(), Recipe::FinishDelivery(_)));
+        assert!(message_progress(&mut owner, frame, key, report).is_empty());
+        let _ = known(&mut owner, effect, &finish);
+        assert!(owner.pubsub.deliveries.is_empty());
+
+        // At QoS 2, before and after its PUBREL is stored.
+        for stored in [false, true] {
+            let mut owner = world();
+            message_clock(&mut owner, 10);
+            let (frame, key, pi) = message_frame_at(&mut owner, 0, Qos::ExactlyOnce);
+            message_clock(&mut owner, 12);
+            let answer = |owner: &mut Owner, kind| {
+                let target = owner.qos2_ack_target(key, pi, kind);
+                assert!(target.is_some(), "{kind:?}");
+                message_command(apply(
+                    owner,
+                    Input::ObservedQos2Ack {
+                        connection: key,
+                        kind,
+                        packet_id: pi,
+                        reason: 0,
+                        target,
+                    },
+                ))
+            };
+            let (effect, prepare) = answer(&mut owner, Qos2Ack::Pubrec);
+            assert!(matches!(prepare.recipe.get(), Recipe::PreparePubrel(_)));
+            if !stored {
+                assert!(message_progress(&mut owner, frame, key, report).is_empty());
+            }
+            let mut sent = known(&mut owner, effect, &prepare);
+            if stored {
+                assert!(message_progress(&mut owner, frame, key, report).is_empty());
+            }
+            sent.extend(apply(&mut owner, Input::WorkAvailable { session: TARGET }));
+            assert!(
+                matches!(
+                    sent[..],
+                    [(_, Effect::EmitFrame { frame: OutboundFrame::Pubrel { packet_id }, .. })]
+                        if packet_id == pi
+                ),
+                "{report:?}, {stored}: {sent:?}"
+            );
+            let (effect, finish) = answer(&mut owner, Qos2Ack::Pubcomp);
+            assert!(matches!(finish.recipe.get(), Recipe::FinishDelivery(_)));
+            let _ = known(&mut owner, effect, &finish);
+            assert!(owner.pubsub.deliveries.is_empty());
+        }
+    }
 }
 
 /// A fenced finish is kept and issued again: the closing shard
@@ -5462,7 +5537,14 @@ fn an_absent_maximum_packet_size_sends_the_largest_admissible_delivery() {
 /// waits for that of the first (counter-audit of bbe1453).
 #[test]
 fn pubrel_leaves_in_the_order_of_the_pubrecs_whatever_the_order_of_the_results() {
+    for expiry in [None, Some(message_expiry())] {
+        pubrels_leave_in_the_order_of_the_pubrecs(expiry);
+    }
+}
+
+fn pubrels_leave_in_the_order_of_the_pubrecs(first: Option<MessageExpiry>) {
     let mut owner = world();
+    message_clock(&mut owner, 10);
     let key = ConnectionKey {
         session: TARGET,
         generation: CONNECTION,
@@ -5470,7 +5552,9 @@ fn pubrel_leaves_in_the_order_of_the_pubrecs_whatever_the_order_of_the_results()
     let mut pids = Vec::new();
     for index in 0..2 {
         queued(&mut owner, index);
-        owner.pubsub.deliveries.row_mut(index as usize).qos = Qos::ExactlyOnce;
+        let row = owner.pubsub.deliveries.row_mut(index as usize);
+        row.qos = Qos::ExactlyOnce;
+        row.expiry = first.filter(|_| index == 0).map(Box::new);
         let claim = apply(&mut owner, Input::WorkAvailable { session: TARGET });
         let (id, Effect::Persist { command }) = &claim[0] else {
             panic!("claim")
