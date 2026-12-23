@@ -80,6 +80,7 @@ use crate::contract::command::StartupNonce;
 use crate::contract::effects::{EffectSink, SubmitResult};
 use crate::contract::outcome::{EpochOpened, EpochOpening, OpeningOutcome, OpeningReply};
 use crate::contract::pubsub::NO_ORDER_REV;
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 impl State {
@@ -272,11 +273,19 @@ fn recovering(max_exchanges: u32, max_deliveries: u32) -> (Owner, Vec<RecoveredF
     ];
     (owner, facts)
 }
+/// One page of the inventory a recovery reads.
+fn recovery_page(facts: &[RecoveredFact], last: bool) -> Input {
+    Input::Recovery {
+        facts: BoundedVec::from_slice(facts, facts.len()).unwrap(),
+        last,
+    }
+}
 /// The stored deliveries of absent sessions are recovered up to the bound
 /// of the delivery table, whatever the exchange slots: a store holds more
 /// queued deliveries than there can be exchanges. One more is refused.
+/// They stay in the store: their session's next connection reads them.
 #[test]
-fn a_recovery_fills_the_delivery_table_past_the_exchange_slots() {
+fn a_recovery_reads_as_many_deliveries_as_the_table_has_rows_and_holds_none() {
     const DELIVERIES: u32 = 40;
     let queued = |index| RecoveredFact::OutboundDelivery {
         delivery: delivery(index),
@@ -289,20 +298,16 @@ fn a_recovery_fills_the_delivery_table_past_the_exchange_slots() {
         cause: DeliveryCause::LiveExact,
         order_rev: NO_ORDER_REV,
     };
-    let page = |facts: &[RecoveredFact], last| Input::Recovery {
-        facts: BoundedVec::from_slice(facts, facts.len()).unwrap(),
-        last,
-    };
     for over in [false, true] {
         let (mut owner, facts) = recovering(1, DELIVERIES);
-        assert!(apply(&mut owner, page(&facts, false)).is_empty());
+        assert!(apply(&mut owner, recovery_page(&facts, false)).is_empty());
         for index in 0..DELIVERIES {
             let last = !over && index == DELIVERIES - 1;
-            assert!(apply(&mut owner, page(&[queued(index)], last)).is_empty());
+            assert!(apply(&mut owner, recovery_page(&[queued(index)], last)).is_empty());
         }
-        assert_eq!(owner.pubsub.deliveries.len(), DELIVERIES as usize);
+        assert!(owner.pubsub.deliveries.is_empty());
         if over {
-            let result = owner.step_checked(page(&[queued(DELIVERIES)], true), TURN);
+            let result = owner.step_checked(recovery_page(&[queued(DELIVERIES)], true), TURN);
             assert!(
                 matches!(result, StepOutcome::Fatal(CoreFault::ImpossibleInput)),
                 "{result:?}"
@@ -7646,6 +7651,93 @@ fn a_shard_keeps_no_discovery_for_sessions_it_never_attached() {
         owner.shard_retire_session(SessionId::new(id)).unwrap();
     }
     assert!(owner.pubsub.discovery_owed.is_empty());
+}
+
+/// Sends the subscriber the `messages` QoS 1 messages its store held at the
+/// start, each answered at once. Returns the most rows its session held,
+/// and the rows it held at each step, added up: a step that looks for the
+/// next message to send visits these rows.
+fn drain_a_recovered_backlog(messages: u32) -> (usize, usize) {
+    let (facts, mut store): (Vec<_>, VecDeque<_>) = (0..messages)
+        .map(|index| recovered(index, Qos::AtLeastOnce, None, b"m"))
+        .unzip();
+    let (mut owner, sessions) = recovering(8, messages);
+    let inventory = [sessions, facts].concat();
+    let whole = TurnGrant {
+        work_limit: WorkUnits::new(u64::MAX),
+    };
+    let read = owner.step_checked(recovery_page(&inventory, true), whole);
+    assert!(matches!(read, StepOutcome::Applied { .. }), "{read:?}");
+    let held = owner.pubsub.deliveries.len();
+    assert_eq!(held, 0, "rows made of messages no connection has taken");
+    resume(&mut owner, CONNECTION);
+    let (mut most, mut visited, mut sent) = (0, 0, 0);
+    let mut inputs = VecDeque::from([Input::WorkAvailable { session: TARGET }]);
+    while let Some(input) = inputs.pop_front() {
+        let held = owner.pubsub.deliveries.len();
+        most = most.max(held);
+        visited += held;
+        let mut effects = VecDeque::from(apply(&mut owner, input));
+        while let Some((effect, item)) = effects.pop_front() {
+            match item {
+                Effect::LoadWork { after, limit, .. } => {
+                    let mut rest = store
+                        .iter()
+                        .filter(|item| after.is_none_or(|after| item.cursor() > after));
+                    let items: Vec<_> = rest.by_ref().take(limit as usize).cloned().collect();
+                    let next = rest.next().and(items.last()).map(WorkItem::cursor);
+                    let items = BoundedVec::from_slice(&items, items.len().max(1)).unwrap();
+                    inputs.push_back(Input::WorkPage {
+                        effect,
+                        session: TARGET,
+                        items,
+                        next,
+                        left_out: 0,
+                        frontier: None,
+                        read_rev: Revision::new(99),
+                    });
+                }
+                Effect::Persist { command } => {
+                    if let Recipe::FinishDelivery(finish) = command.recipe.get() {
+                        let oldest = store.pop_front().map(|item| item.delivery);
+                        assert_eq!(oldest, Some(finish.delivery), "answered in order");
+                    }
+                    effects.extend(known(&mut owner, effect, &command));
+                }
+                Effect::EmitPublish { packet_id, .. } => {
+                    sent += 1;
+                    inputs.push_back(Input::Packet {
+                        connection: CONNECTION,
+                        ingress_order: sent,
+                        packet: InboundPacket::Puback {
+                            packet_id,
+                            reason: 0,
+                        },
+                    });
+                }
+                _ => {}
+            }
+        }
+        if inputs.is_empty() && owner.has_ready_work(TARGET) {
+            inputs.push_back(Input::WorkAvailable { session: TARGET });
+        }
+    }
+    assert_eq!((sent, store.len()), (u64::from(messages), 0));
+    (most, visited)
+}
+
+/// The messages the store held for a session at the start stay there until
+/// the session has room for them: what the owner holds, and what it visits
+/// to send one, does not grow with their number.
+#[test]
+fn a_recovered_backlog_costs_the_same_for_each_message_whatever_its_length() {
+    let (few, visited_few) = drain_a_recovered_backlog(500);
+    let (many, visited_many) = drain_a_recovered_backlog(10_000);
+    assert_eq!(many, few, "the most rows held");
+    assert!(
+        visited_many <= visited_few * 21,
+        "{visited_many} rows visited for 10,000 messages, {visited_few} for 500"
+    );
 }
 
 /// A recovery whose only row awaits its PUBCOMP reads nothing: the

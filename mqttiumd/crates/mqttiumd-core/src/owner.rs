@@ -134,10 +134,10 @@ pub struct OwnerConfig {
     /// the owner can hold at a time, across both QoS levels. The queue of
     /// volatile QoS 0 deliveries has this same bound independently.
     pub max_exchanges: NonZeroU32,
-    /// Outgoing QoS 1 and 2 deliveries the owner can hold at a time. A
-    /// recovery hands it every delivery the store holds, those queued for
-    /// absent sessions included: an owner that recovers a store has room
-    /// for every reference the store admits.
+    /// Outgoing QoS 1 and 2 deliveries the owner can hold at a time. It
+    /// is also the most a recovery reads, those queued for absent sessions
+    /// included, of which it holds the claimed ones: an owner that recovers
+    /// a store has room for every reference the store admits.
     pub max_deliveries: NonZeroU32,
     /// Inbound QoS 2 exchanges one session can hold at a time, across its
     /// connections: the exchanges a client can keep open, between PUBREC

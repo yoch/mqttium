@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
+/// How long a TLS client waits for the broker: a watchdog only.
+const PATIENCE: Duration = Duration::from_secs(10);
+
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "mqttiumd-listeners-{name}-{}-{}",
@@ -44,6 +47,11 @@ impl Broker {
     }
 
     fn start_in(dir: PathBuf, body: &str, sockets: usize) -> Self {
+        Self::start_with(dir, body, sockets, &[])
+    }
+
+    /// `start_in` with more options on the command line.
+    fn start_with(dir: PathBuf, body: &str, sockets: usize, options: &[&str]) -> Self {
         let conf = dir.join("mosquitto.conf");
         std::fs::write(
             &conf,
@@ -55,6 +63,7 @@ impl Broker {
         .unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
             .args(["-c", conf.to_str().unwrap()])
+            .args(options)
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
@@ -408,22 +417,25 @@ fn journal_count(dir: &Path, kind: &str) -> usize {
         .count()
 }
 
-/// Whether `stream` is still open: no byte and no end of input to read.
-fn still_open(stream: &TcpStream) -> bool {
+/// Whether `stream` is still open: no end of input behind what it received,
+/// which is left aside.
+fn still_open(mut stream: &TcpStream) -> bool {
     stream.set_nonblocking(true).unwrap();
-    let open = matches!(
-        stream.peek(&mut [0u8; 1]),
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
-    );
+    let open = loop {
+        match stream.read(&mut [0u8; 4096]) {
+            Ok(0) => break false,
+            Ok(_) => {}
+            Err(error) => break error.kind() == std::io::ErrorKind::WouldBlock,
+        }
+    };
     stream.set_nonblocking(false).unwrap();
     open
 }
 
 /// 64 handshakes stalled on the TLS listener do not hold the plain one:
-/// the handshake bound is per listener. The 64 transports are accepted
-/// (their `connection_opened` records) before the plain CONNECT is sent:
-/// the TLS listener's budget of handshakes is spent. Their deadline is
-/// twenty seconds, and every one of them is still open when the plain
+/// the handshake bound is per listener. Each of the 64 clients has sent its
+/// ClientHello and got its answer before the plain CONNECT is sent: the TLS
+/// listener's places are all taken. Their deadline is twenty seconds, and every one of them is still open when the plain
 /// CONNACK has arrived: the CONNACK did not wait for a handshake to end.
 /// The 30 s read bound is a watchdog only.
 #[test]
@@ -439,18 +451,9 @@ fn stalled_tls_handshakes_do_not_block_other_listener() {
         2,
     );
     let (plain, tls) = (broker.sockets[0], broker.sockets[1]);
-    let stalled: Vec<TcpStream> = (0..64)
-        .map(|_| TcpStream::connect_timeout(&tls, Duration::from_secs(5)).unwrap())
-        .collect();
-    let watchdog = Instant::now() + Duration::from_secs(30);
-    while journal_count(&dir, "connection_opened") < stalled.len() {
-        assert!(
-            Instant::now() < watchdog,
-            "{} of the stalled handshakes accepted",
-            journal_count(&dir, "connection_opened")
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let client = tls_client(&dir.join("ca.crt"), &[&rustls::version::TLS13], None);
+    let stalled = silent(tls, 64, &client_hello(&client, tls));
+    placed(&stalled);
     let mut stream = TcpStream::connect_timeout(&plain, Duration::from_secs(30)).expect("connect");
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
@@ -665,10 +668,20 @@ fn established(
     address: SocketAddr,
     client_id: &str,
 ) -> Result<(u8, rustls::StreamOwned<rustls::ClientConnection, TcpStream>), String> {
+    let sock = TcpStream::connect_timeout(&address, PATIENCE).unwrap();
+    established_on(config, sock, client_id)
+}
+
+/// The same over `sock`, already connected.
+fn established_on(
+    config: &Arc<rustls::ClientConfig>,
+    sock: TcpStream,
+    client_id: &str,
+) -> Result<(u8, rustls::StreamOwned<rustls::ClientConnection, TcpStream>), String> {
+    let address = sock.peer_addr().unwrap();
     let name = rustls::pki_types::ServerName::IpAddress(address.ip().into());
     let conn = rustls::ClientConnection::new(config.clone(), name).unwrap();
-    let sock = TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
-    sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    sock.set_read_timeout(Some(PATIENCE)).unwrap();
     let mut tls = rustls::StreamOwned::new(conn, sock);
     while tls.conn.is_handshaking() {
         tls.conn
@@ -708,4 +721,478 @@ fn established_connections_do_not_hold_the_handshake_budget_of_a_server_only_lis
     }
     drop(kept);
     drop(broker);
+}
+
+/// What a TLS client sends first.
+fn client_hello(config: &Arc<rustls::ClientConfig>, address: SocketAddr) -> Vec<u8> {
+    let name = rustls::pki_types::ServerName::IpAddress(address.ip().into());
+    let mut conn = rustls::ClientConnection::new(config.clone(), name).unwrap();
+    let mut hello = Vec::new();
+    while conn.wants_write() {
+        conn.write_tls(&mut hello).unwrap();
+    }
+    hello
+}
+
+/// `count` connections to `address`, each after the one before it, that send
+/// `first` and nothing more.
+fn silent(address: SocketAddr, count: usize, first: &[u8]) -> Vec<TcpStream> {
+    (0..count)
+        .map(|_| {
+            let mut stream = TcpStream::connect_timeout(&address, PATIENCE).unwrap();
+            stream.write_all(first).unwrap();
+            stream
+        })
+        .collect()
+}
+
+/// Waits until the broker has answered the ClientHello of each of `stalled`:
+/// all of them hold a place. The answers are not read.
+fn placed(stalled: &[TcpStream]) {
+    for stream in stalled {
+        stream.set_read_timeout(Some(PATIENCE)).unwrap();
+        assert_eq!(stream.peek(&mut [0]).unwrap(), 1);
+    }
+}
+
+/// Waits until the journal in `dir` has `count` records of `kind`.
+fn journalled(dir: &Path, kind: &str, count: usize) {
+    let watchdog = Instant::now() + PATIENCE;
+    while journal_count(dir, kind) < count {
+        let seen = journal_count(dir, kind);
+        assert!(Instant::now() < watchdog, "{seen} {kind} of {count}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Which of `streams` the broker still holds open, in order.
+fn open(streams: &[TcpStream]) -> Vec<bool> {
+    streams.iter().map(still_open).collect()
+}
+
+/// A TLS connection takes one of the places of the handshakes (8 here) once
+/// it has sent a whole record, not before: 100 connections that send
+/// nothing, or less than the TLS library needs to answer or to refuse, are
+/// in front of a client, and are all still there once it is connected.
+#[test]
+fn silent_tls_connections_do_not_delay_a_client() {
+    let dir = temp_dir("silent");
+    certificates(&dir);
+    let d = dir.display();
+    let broker = Broker::start_in(
+        dir.clone(),
+        &format!(
+            "allow_anonymous true\nmqttiumd_tls_max_handshakes 8\nmqttiumd_tls_handshake_timeout 30\nmqttiumd_connect_timeout 60\nlistener 0 127.0.0.1\ncertfile {d}/server.crt\nkeyfile {d}/server.key\nmax_connections 600\n"
+        ),
+        1,
+    );
+    let client = tls_client(&dir.join("ca.crt"), &[&rustls::version::TLS13], None);
+    let hello = client_hello(&client, broker.sockets[0]);
+    let largest = [&hello[..3], &[0x47, 0xff], &hello[5..]].concat();
+    let firsts: [(&str, &[u8]); 5] = [
+        ("nothing", b""),
+        ("a byte of a record", &hello[..1]),
+        ("a record but for its last byte", &hello[..hello.len() - 1]),
+        ("the start of the largest record", &largest),
+        ("a byte of something else", b"G"),
+    ];
+    for (n, (what, first)) in firsts.into_iter().enumerate() {
+        let waiting = silent(broker.sockets[0], 100, first);
+        let served = established(&client, broker.sockets[0], &format!("behind-{n}"));
+        let reason = served.as_ref().map(|(reason, _)| *reason);
+        assert_eq!(reason, Ok(0), "behind 100 clients that sent {what}");
+        let held = open(&waiting).iter().filter(|&&open| open).count();
+        assert_eq!(held, 100, "of the clients that sent {what}");
+    }
+}
+
+/// The settings of a TLS listener with room for `connections`, where a client
+/// is late after one second.
+fn late_after_a_second(dir: &Path, connections: usize) -> Broker {
+    certificates(dir);
+    let d = dir.display();
+    Broker::start_in(
+        dir.to_owned(),
+        &format!(
+            "allow_anonymous true\nmqttiumd_tls_handshake_timeout 8\nmqttiumd_connect_timeout 60\nlistener 0 127.0.0.1\ncertfile {d}/server.crt\nkeyfile {d}/server.key\nmax_connections {connections}\n"
+        ),
+        1,
+    )
+}
+
+/// The codes of the connections closed, as journalled in `dir`.
+fn closed_for(dir: &Path, code: &str) -> usize {
+    journal::journal_file_text(dir.join("events.jsonl"))
+        .lines()
+        .filter(|line| line.contains("\"kind\":\"connection_closed\"") && line.contains(code))
+        .count()
+}
+
+/// A silent client keeps its connection as long as its listener has a free
+/// room, however late it is, and is served if it speaks then. On a full
+/// listener the next client has the room of the one that is late, and is
+/// refused when nobody is.
+#[test]
+fn a_late_client_loses_its_room_on_a_full_listener_only() {
+    let dir = temp_dir("late");
+    let broker = late_after_a_second(&dir, 3);
+    let address = broker.sockets[0];
+    let client = tls_client(&dir.join("ca.crt"), &[&rustls::version::TLS13], None);
+    let mut late = silent(address, 2, b"");
+    std::thread::sleep(Duration::from_millis(1500));
+    let (reason, second) = established(&client, address, "second").expect("served");
+    assert_eq!((reason, open(&late)), (0, vec![true, true]));
+    let (reason, first) = established_on(&client, late.remove(1), "late").expect("served");
+    assert_eq!((reason, open(&late)), (0, vec![true]));
+    assert_eq!(closed_for(&dir, "connection_limit"), 0);
+    let (reason, third) = established(&client, address, "third").expect("served");
+    assert_eq!((reason, open(&late)), (0, vec![false]));
+    assert!(established(&client, address, "one-too-many").is_err());
+    let kept = [&first, &second, &third];
+    assert!(kept.iter().all(|session| still_open(&session.sock)));
+    assert_eq!(closed_for(&dir, "connection_limit"), 1);
+    assert_eq!(journal_count(&dir, "connection_refused"), 1);
+}
+
+/// On a full broker, a client of a listener without late connections has the
+/// room of the oldest of all the TLS listeners, and one of a listener that has
+/// some takes that of its own oldest. A plain connection that has sent
+/// nothing, older still, is not closed for them.
+#[test]
+fn a_client_of_any_listener_takes_the_room_of_a_late_connection() {
+    let dir = temp_dir("room-anywhere");
+    certificates(&dir);
+    let d = dir.display();
+    let tls = format!("listener 0 127.0.0.1\ncertfile {d}/server.crt\nkeyfile {d}/server.key\n");
+    let broker = Broker::start_with(
+        dir.clone(),
+        &format!(
+            "allow_anonymous true\nmqttiumd_tls_handshake_timeout 16\nmqttiumd_connect_timeout 60\nlistener 0 127.0.0.1\n{tls}{tls}"
+        ),
+        3,
+        &["--max-connections", "6"],
+    );
+    let [plain, first, second] = broker.sockets[..] else {
+        panic!("three listeners")
+    };
+    let mut waiting = Vec::new();
+    for (n, address) in [plain, second, first, second, first, plain]
+        .into_iter()
+        .enumerate()
+    {
+        waiting.extend(silent(address, 1, b""));
+        journalled(&dir, "connection_opened", n + 1);
+    }
+    std::thread::sleep(Duration::from_millis(2500));
+    let one = plain_client(plain, "one").expect("served");
+    assert_eq!(open(&waiting), [true, false, true, true, true, true]);
+    let client = tls_client(&dir.join("ca.crt"), &[&rustls::version::TLS13], None);
+    let (reason, session) = established(&client, second, "encrypted").expect("served");
+    assert_eq!(reason, 0);
+    assert_eq!(open(&waiting), [true, false, true, false, true, true]);
+    let other = plain_client(plain, "other").expect("served");
+    assert_eq!(open(&waiting), [true, false, false, false, true, true]);
+    assert!([&one, &other, &session.sock].into_iter().all(still_open));
+    assert_eq!(journal_count(&dir, "connection_refused"), 0);
+}
+
+/// The wait for a place is the broker's: a client behind 32 that hold the 8
+/// places one second each, in four turns, is served although the CONNECT
+/// timeout is two seconds. 40 clients that arrive at once then are too.
+#[test]
+fn a_client_that_waits_for_a_place_has_its_whole_connect_timeout() {
+    let dir = temp_dir("turns");
+    certificates(&dir);
+    let d = dir.display();
+    let broker = Broker::start_in(
+        dir.clone(),
+        &format!(
+            "allow_anonymous true\nmqttiumd_tls_max_handshakes 8\nmqttiumd_tls_handshake_timeout 1\nmqttiumd_connect_timeout 2\nlistener 0 127.0.0.1\ncertfile {d}/server.crt\nkeyfile {d}/server.key\nmax_connections 100\n"
+        ),
+        1,
+    );
+    let address = broker.sockets[0];
+    let client = tls_client(&dir.join("ca.crt"), &[&rustls::version::TLS13], None);
+    let stalled = silent(address, 32, &client_hello(&client, address));
+    // One that comes right behind them may be seen before the last of them.
+    std::thread::sleep(Duration::from_millis(300));
+    let started = Instant::now();
+    let (reason, session) = established(&client, address, "behind").expect("served");
+    assert_eq!(reason, 0);
+    assert!(
+        started.elapsed() > Duration::from_secs(2),
+        "it did not wait: {:?}",
+        started.elapsed()
+    );
+    drop((stalled, session));
+    std::thread::scope(|scope| {
+        for n in 0..40 {
+            let client = &client;
+            scope.spawn(move || {
+                let served = established(client, address, &format!("at-once-{n}"));
+                assert_eq!(served.expect("served").0, 0);
+            });
+        }
+    });
+}
+
+/// A broker with a TLS listener, which has the `first` settings, then a plain
+/// one, then a second TLS one: 8 places for handshakes on each, and room for
+/// `connections` in all.
+fn beside_a_tls_listener(dir: &Path, first: &str, connections: usize) -> Broker {
+    certificates(dir);
+    let d = dir.display();
+    let tls = format!("listener 0 127.0.0.1\ncertfile {d}/server.crt\nkeyfile {d}/server.key\n");
+    Broker::start_with(
+        dir.to_owned(),
+        &format!(
+            "allow_anonymous true\nmqttiumd_tls_max_handshakes 8\nmqttiumd_tls_handshake_timeout 30\nmqttiumd_connect_timeout 60\n{tls}{first}listener 0 127.0.0.1\n{tls}"
+        ),
+        3,
+        &["--max-connections", &connections.to_string()],
+    )
+}
+
+/// A client of a plain listener, past its CONNACK; none if it is refused.
+fn plain_client(address: SocketAddr, client_id: &str) -> Option<TcpStream> {
+    let mut stream = TcpStream::connect_timeout(&address, PATIENCE).unwrap();
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
+    let _ = stream.write_all(&connect_packet(5, client_id, true, None));
+    let served = connack(&mut stream)?;
+    assert_eq!(served, (0, None));
+    Some(stream)
+}
+
+/// The clients of a TLS listener that stop before their handshake is over
+/// never take the whole broker, whenever they stop: with four times as many
+/// as it has room for, a client of a plain listener and one of another TLS
+/// listener are served at once, long before any of those is late (3.75 s).
+#[test]
+fn a_flooded_tls_listener_leaves_room_for_the_others() {
+    for (n, what) in ["nothing", "a whole record", "a whole record, together"]
+        .into_iter()
+        .enumerate()
+    {
+        let dir = temp_dir(&format!("flood-{n}"));
+        let broker = beside_a_tls_listener(&dir, "", 12);
+        let [flooded, plain, other] = broker.sockets[..] else {
+            panic!("three listeners")
+        };
+        let client = tls_client(&dir.join("ca.crt"), &[&rustls::version::TLS13], None);
+        let hello = client_hello(&client, flooded);
+        let (at_once, together) = hello.split_at([0, hello.len(), 1][n]);
+        let mut flood = silent(flooded, 48, at_once);
+        std::thread::sleep(Duration::from_millis(500));
+        if n == 2 {
+            for stream in &mut flood {
+                // Some may be closed for the others.
+                let _ = stream.write_all(together);
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let started = Instant::now();
+        let served = plain_client(plain, "plain");
+        assert!(served.is_some(), "plain, beside clients that sent {what}");
+        let served = established(&client, other, "encrypted").map(|(reason, _)| reason);
+        assert_eq!(served, Ok(0), "encrypted, beside clients that sent {what}");
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(2), "{took:?} beside {what}");
+    }
+}
+
+/// Clients that arrive together, as many as a listener has room for, are all
+/// served, whether they speak 200 ms after the last one came or are all late.
+#[test]
+fn clients_that_arrive_together_are_all_served() {
+    let dir = temp_dir("together");
+    let broker = late_after_a_second(&dir, 10);
+    let client = tls_client(&dir.join("ca.crt"), &[&rustls::version::TLS13], None);
+    for (n, pause) in [200, 2500].into_iter().enumerate() {
+        let connected = silent(broker.sockets[0], 10, b"");
+        std::thread::sleep(Duration::from_millis(pause));
+        assert_eq!(speak(&client, connected), 10, "{pause} ms late");
+        assert_eq!(journal_count(&dir, "connection_refused"), 0);
+        // They have left: there is room for the next ones.
+        journalled(&dir, "connection_closed", 10 * (n + 1));
+        assert_eq!(closed_for(&dir, "connection_limit"), 0);
+    }
+}
+
+/// With fewer rooms than late clients, the oldest are closed, as many as have
+/// no room and no more: of 20 on a listener with room for 12, 12 are served.
+#[test]
+fn only_the_excess_of_the_late_clients_is_closed() {
+    let dir = temp_dir("excess");
+    let broker = late_after_a_second(&dir, 12);
+    let client = tls_client(&dir.join("ca.crt"), &[&rustls::version::TLS13], None);
+    let mut connected = silent(broker.sockets[0], 20, b"");
+    journalled(&dir, "connection_opened", 20);
+    journalled(&dir, "connection_closed", 8);
+    let expected = [[false; 8].as_slice(), &[true; 12]].concat();
+    assert_eq!(open(&connected), expected, "the oldest are closed first");
+    connected.drain(..8);
+    assert_eq!(speak(&client, connected), 12);
+    assert_eq!(closed_for(&dir, "connection_limit"), 8);
+    assert_eq!(journal_count(&dir, "connection_refused"), 0);
+}
+
+/// Serves the clients of `connected` at once and returns how many are, while
+/// all of them are connected.
+fn speak(client: &Arc<rustls::ClientConfig>, connected: Vec<TcpStream>) -> usize {
+    let served: Vec<_> = std::thread::scope(|scope| {
+        let serve =
+            |(n, sock)| scope.spawn(move || established_on(client, sock, &format!("c-{n}")));
+        let clients: Vec<_> = connected.into_iter().enumerate().map(serve).collect();
+        clients.into_iter().map(|one| one.join().unwrap()).collect()
+    });
+    served
+        .iter()
+        .filter(|one| matches!(one, Ok((0, _))))
+        .count()
+}
+
+/// Clients that hold all the rooms of the broker silent, then all send a whole
+/// record and stop, do not keep a client of a plain listener out: it has the
+/// room of one that waits for its place, at once. The 8 that have a place
+/// keep theirs.
+#[test]
+fn late_clients_that_all_speak_at_once_leave_room_for_the_others() {
+    let dir = temp_dir("all-at-once");
+    certificates(&dir);
+    let d = dir.display();
+    let broker = Broker::start_with(
+        dir.clone(),
+        &format!(
+            "allow_anonymous true\nmqttiumd_tls_max_handshakes 8\nmqttiumd_tls_handshake_timeout 16\nmqttiumd_connect_timeout 60\nlistener 0 127.0.0.1\ncertfile {d}/server.crt\nkeyfile {d}/server.key\nlistener 0 127.0.0.1\n"
+        ),
+        2,
+        &["--max-connections", "12"],
+    );
+    let [flooded, plain] = broker.sockets[..] else {
+        panic!("two listeners")
+    };
+    let client = tls_client(&dir.join("ca.crt"), &[&rustls::version::TLS13], None);
+    let hello = client_hello(&client, flooded);
+    let mut flood = silent(flooded, 12, b"");
+    journalled(&dir, "connection_opened", 12);
+    // The last six came two seconds after the first; they are late too.
+    std::thread::sleep(Duration::from_millis(2500));
+    for stream in &mut flood {
+        stream.write_all(&hello).unwrap();
+    }
+    let answered = |stream: &TcpStream| {
+        stream.set_nonblocking(true).unwrap();
+        stream.peek(&mut [0]).is_ok_and(|count| count == 1)
+    };
+    let patience = Instant::now() + PATIENCE;
+    while flood.iter().filter(|stream| answered(stream)).count() < 8 {
+        assert!(Instant::now() < patience, "eight places are given");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let started = Instant::now();
+    let served: Vec<_> = (0..4)
+        .map(|n| plain_client(plain, &format!("plain-{n}")).expect("served"))
+        .collect();
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(4), "served after {took:?}");
+    assert!(served.iter().all(still_open));
+    assert_eq!(open(&flood).iter().filter(|&&open| open).count(), 8);
+    assert_eq!(closed_for(&dir, "connection_limit"), 4);
+}
+
+/// A TLS listener at its own limit, with hundreds of silent clients in its
+/// queue, does not stop the listener declared after it: a client of that one is
+/// served while most of them still wait.
+#[test]
+fn a_listener_that_waits_for_room_holds_no_other() {
+    let dir = temp_dir("lanes");
+    let broker = beside_a_tls_listener(&dir, "max_connections 8\n", 100);
+    let [flooded, plain, _] = broker.sockets[..] else {
+        panic!("three listeners")
+    };
+    let flood = silent(flooded, 400, b"");
+    assert!(plain_client(plain, "plain").is_some());
+    let opened = journal_count(&dir, "connection_opened");
+    assert!(opened < 200, "served behind {opened} of the others");
+    drop(flood);
+}
+
+/// At a limit, a client that sent its record in time keeps its connection,
+/// whether it waits for a place or has one. A newcomer waits for the end of a
+/// handshake, on a full broker as on the listener that is crowded.
+#[test]
+fn a_client_that_was_heard_keeps_its_connection_at_a_limit() {
+    let dir = temp_dir("kept");
+    let broker = beside_a_tls_listener(&dir, "", 24);
+    let [first, plain, _] = broker.sockets[..] else {
+        panic!("three listeners")
+    };
+    let client = tls_client(&dir.join("ca.crt"), &[&rustls::version::TLS13], None);
+    // 8 have a place and 4 wait for one: as much room as they leave free.
+    let mut heard = silent(first, 12, &client_hello(&client, first));
+    journalled(&dir, "connection_opened", 12);
+    let mut kept: Vec<_> = (0..12)
+        .map(|n| plain_client(plain, &format!("plain-{n}")).expect("room for 12"))
+        .collect();
+    let late = silent(first, 1, &client_hello(&client, first));
+    std::thread::scope(|scope| {
+        let next = scope.spawn(|| plain_client(plain, "next"));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(open(&heard), [true; 12]);
+        assert_eq!(open(&late), [true]);
+        assert_eq!(journal_count(&dir, "connection_closed"), 0);
+        assert!(!next.is_finished(), "there was no room");
+        // One leaves: the plain client has its room.
+        heard.pop();
+        kept.push(next.join().unwrap().expect("served"));
+    });
+    assert_eq!(open(&heard), [true; 11]);
+    // They leave: the one that waited has its place.
+    drop(heard);
+    placed(&late);
+    assert!(kept.iter().all(still_open));
+    assert_eq!(journal_count(&dir, "connection_refused"), 0);
+}
+
+/// The CONNECT timeout of a TLS connection counts from its place and does
+/// end it: a client that waited for its place, then sends no CONNECT after
+/// its handshake, is closed once that time has passed.
+#[test]
+fn a_client_without_connect_is_closed_after_its_handshake() {
+    let dir = temp_dir("no-connect");
+    certificates(&dir);
+    let d = dir.display();
+    let broker = Broker::start_in(
+        dir.clone(),
+        &format!(
+            "allow_anonymous true\nmqttiumd_tls_max_handshakes 8\nmqttiumd_tls_handshake_timeout 1\nmqttiumd_connect_timeout 2\nlistener 0 127.0.0.1\ncertfile {d}/server.crt\nkeyfile {d}/server.key\n"
+        ),
+        1,
+    );
+    let address = broker.sockets[0];
+    let client = tls_client(&dir.join("ca.crt"), &[&rustls::version::TLS13], None);
+    let stalled = silent(address, 8, &client_hello(&client, address));
+    placed(&stalled);
+    let name = rustls::pki_types::ServerName::IpAddress(address.ip().into());
+    let mut conn = rustls::ClientConnection::new(client, name).unwrap();
+    let mut sock = TcpStream::connect_timeout(&address, PATIENCE).unwrap();
+    sock.set_read_timeout(Some(PATIENCE)).unwrap();
+    let accepted = Instant::now();
+    while conn.is_handshaking() {
+        conn.complete_io(&mut sock).expect("handshake");
+    }
+    while conn.wants_write() {
+        conn.write_tls(&mut sock).expect("handshake");
+    }
+    let placed = Instant::now();
+    sock.read_to_end(&mut Vec::new()).expect("closed");
+    let (since_accept, since_place) = (accepted.elapsed(), placed.elapsed());
+    assert!(
+        since_accept > Duration::from_millis(2500) && since_place > Duration::from_millis(1500),
+        "closed {since_accept:?} after its accept, {since_place:?} after its handshake"
+    );
+    // The record follows the end of the connection, as those of the 8 others.
+    journalled(&dir, "connection_closed", 9);
+    let events = journal::journal_file_text(dir.join("events.jsonl"));
+    assert_eq!(events.matches("\"connect_deadline\"").count(), 1);
 }

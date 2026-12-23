@@ -846,29 +846,36 @@ impl Deliveries {
             .and_then(|d| d.claim_result.as_deref())
     }
 
-    pub(super) fn qos0_consumed_in_flight(
+    /// Whether fewer than `limit` QoS 0 rows of `session` are on their way
+    /// to `generation`: being consumed, held, or being written. A row of the
+    /// window or of an inline claim, and one can be of both, is QoS 1 or 2:
+    /// the rows are visited only when the others are as many as `limit`.
+    pub(super) fn qos0_consumed_below(
         &self,
         session: SessionId,
         generation: ConnectionGeneration,
-    ) -> usize {
+        limit: usize,
+    ) -> bool {
         let Some(sd) = self.by_session.get(&session) else {
-            return 0;
+            return true;
         };
-        sd.all
-            .iter()
-            .filter(|&index| {
-                let d = &self.rows[index];
-                match d.phase {
-                    Phase::Qos0Writing(_) => {
-                        d.frame.is_some_and(|(_, key)| key.generation == generation)
-                    }
-                    Phase::ConsumePending(_, key) | Phase::Qos0Ready(_, key) => {
-                        key.generation == generation
-                    }
-                    _ => false,
+        let consumed = |&index: &usize| {
+            let d = &self.rows[index];
+            match d.phase {
+                Phase::Qos0Writing(_) => {
+                    d.frame.is_some_and(|(_, key)| key.generation == generation)
                 }
-            })
-            .count()
+                Phase::ConsumePending(_, key) | Phase::Qos0Ready(_, key) => {
+                    key.generation == generation
+                }
+                _ => false,
+            }
+        };
+        let visited = || sd.all.iter().filter(consumed).take(limit).count() < limit;
+        let others = sd.inline_pending.len().max(self.active(generation));
+        let below = sd.all.len() < others + limit;
+        debug_assert!(!below || visited(), "a QoS 0 row in the window");
+        below || visited()
     }
 
     pub(super) fn accepts_message_time(&self, now: MessageTime) -> bool {
@@ -2364,5 +2371,42 @@ mod tests {
         let kept = deliveries.index_snapshot();
         deliveries.rebuild_indices();
         assert_eq!(kept, deliveries.index_snapshot());
+    }
+
+    /// An inline claim that has its place in the window is one row, not two:
+    /// it hides no QoS 0 row on its way.
+    #[test]
+    fn a_claim_with_its_place_in_the_window_is_counted_once() {
+        let generation = ConnectionGeneration::new(3);
+        let key = ConnectionKey {
+            session: TARGET,
+            generation,
+        };
+        let mut deliveries = Deliveries::new(NonZeroU32::new(8).unwrap(), 8).unwrap();
+        let operation = |row: &Delivery| row.claim.expect("claimed").operation;
+        let answers = Answers::new(EffectId {
+            epoch: RunEpoch::new(1),
+            owner: LogicalOwnerId::new(0),
+            sequence: EffectSeq::new(1),
+        });
+        let mut inline = claimed(0, 1);
+        inline.phase = Phase::InlineClaimPending(operation(&inline));
+        inline.window = Some(generation);
+        deliveries.push(inline).unwrap();
+        for index in 1..=2 {
+            let mut row = claimed(index, 1);
+            let consumed = Finished::new(
+                operation(&row),
+                answers.clone(),
+                CommandPhase::Consumed,
+                None,
+            );
+            row.qos = Qos::AtMostOnce;
+            row.claim = None;
+            row.phase = Phase::Qos0Ready(alloc::boxed::Box::new(consumed), key);
+            deliveries.push(row).unwrap();
+        }
+        assert!(!deliveries.qos0_consumed_below(TARGET, generation, 2));
+        assert!(deliveries.qos0_consumed_below(TARGET, generation, 3));
     }
 }

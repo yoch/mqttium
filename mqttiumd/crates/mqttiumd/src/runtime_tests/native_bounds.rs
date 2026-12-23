@@ -314,179 +314,408 @@ fn a_stop_inside_a_pass_does_not_spend_the_credit_wait() {
     });
 }
 
-/// `mqttiumd_tls_max_handshakes`: with the configured count (8) of TLS
-/// handshakes in progress on a listener, the next transport of that
-/// listener is held back, while another TLS listener still admits one;
-/// the default (64) would admit it.
+/// Gives `runtime` two TLS listeners with two places each.
+fn two_tls_listeners(runtime: &mut Runtime<'_>, directory: &Path) {
+    let pki = directory.join("pki");
+    let status = crate::child_spawns::output(
+        std::process::Command::new("python3")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/demo-pki.py"))
+            .arg(&pki),
+    )
+    .expect("local demo credential generator");
+    assert!(
+        status.status.success(),
+        "local TLS fixture generation failed"
+    );
+    let security = Security::load(&crate::security::TlsFiles {
+        cert: pki.join("server.crt"),
+        key: pki.join("server.key"),
+        client_ca: pki.join("ca.crt"),
+        identities: pki.join("identities.json"),
+    })
+    .unwrap();
+    runtime.listeners = [0, 1]
+        .map(|id| {
+            let mut listener = ListenerRuntime::single(Some(&security)).remove(0);
+            listener.id = crate::security::ListenerId(id);
+            listener.places = net::Places::new(2);
+            listener
+        })
+        .into();
+}
+
+/// `mqttiumd_tls_max_handshakes`: each TLS listener has its own places. A
+/// client past them waits, whatever the other listener has, until a
+/// handshake of its own listener ends, here by the close of its connection.
 #[test]
 fn the_tls_max_handshakes_holds_back_the_next_handshake() {
     with_runtime(128, |runtime, directory| {
-        let pki = directory.join("pki");
-        let status = crate::child_spawns::output(
-            std::process::Command::new("python3")
-                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/demo-pki.py"))
-                .arg(&pki),
-        )
-        .expect("local demo credential generator");
-        assert!(
-            status.status.success(),
-            "local TLS fixture generation failed"
-        );
-        let security = Security::load(&crate::security::TlsFiles {
-            cert: pki.join("server.crt"),
-            key: pki.join("server.key"),
-            client_ca: pki.join("ca.crt"),
-            identities: pki.join("identities.json"),
-        })
-        .unwrap();
-        // Two TLS listeners: the bound counts each apart.
-        runtime.listeners = ListenerRuntime::single(Some(&security));
-        let mut second = ListenerRuntime::single(Some(&security)).remove(0);
-        second.id = crate::security::ListenerId(1);
-        runtime.listeners.push(second);
-        let (first, other) = (
-            crate::security::ListenerId(0),
-            crate::security::ListenerId(1),
-        );
-        runtime.limits.settings.tls_max_handshakes = 8;
-        let mut clients = Vec::new();
-        for _ in 0..8 {
+        two_tls_listeners(runtime, directory);
+        let places = |runtime: &Runtime<'_>| {
+            let of = |listener: &ListenerRuntime| listener.places.taken_and_waiting();
+            [&runtime.listeners[0], &runtime.listeners[1]].map(of)
+        };
+        let reach = |runtime: &mut Runtime<'_>, expected: [(usize, usize); 2]| {
+            let deadline = Instant::now() + PATIENCE;
+            while places(runtime) != expected {
+                assert!(Instant::now() < deadline, "{:?}", places(runtime));
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let hello = client_hello();
+        let stalled = |runtime: &mut Runtime<'_>, listener: u16| {
+            let (mut client, server) = test_connection();
             assert!(
-                runtime.admits_handshake(first),
-                "held back before the count"
+                runtime
+                    .accept(crate::security::ListenerId(listener), server)
+                    .unwrap()
             );
-            let (generation, previous_client) = peer(runtime);
-            drop(previous_client);
-            let (client, server) = test_connection();
-            // Silent clients: their handshakes stay in progress.
-            let io = net::spawn_tls(
-                server,
-                security.tls.clone(),
-                Some(security.policy.clone()),
-                rustls::ProtocolVersion::TLSv1_3,
-                PATIENCE,
-                crate::net::TransportLimits::DEFAULT,
-                runtime.clock.clone(),
-                runtime.wake.clone(),
-                Some((runtime.ready_peers.clone(), generation.get())),
-                #[cfg(feature = "test-hooks")]
-                (runtime.hooks.clone(), runtime.events.clone()),
-            )
-            .unwrap();
-            runtime.accepted.watch(first, &io);
-            let previous =
-                std::mem::replace(&mut runtime.peers.get_mut(&generation).unwrap().io, io);
-            previous.close();
-            runtime.retiring.push(previous);
-            clients.push(client);
+            client.write_all(&hello).unwrap();
+            client
+        };
+        let mut clients = Vec::new();
+        for expected in [(1, 0), (2, 0), (2, 1), (2, 2)] {
+            clients.push(stalled(runtime, 0));
+            reach(runtime, [expected, (0, 0)]);
         }
-        assert!(
-            !runtime.admits_handshake(first),
-            "a ninth handshake admitted past the configured count"
-        );
-        assert!(
-            runtime.admits_handshake(other),
-            "the handshakes of one listener held another"
-        );
-        runtime.limits.settings.tls_max_handshakes = crate::security::MAX_UNAUTHENTICATED;
-        assert!(runtime.admits_handshake(first));
+        clients.push(stalled(runtime, 1));
+        reach(runtime, [(2, 2), (1, 0)]);
+        let first = *runtime.peers.keys().min().unwrap();
+        runtime.close(first, "test_closed").unwrap();
+        reach(runtime, [(2, 1), (1, 0)]);
     });
 }
 
-/// A TLS handshake on a socket of the test whose client stays silent: it
-/// stays in progress until the patience ends.
-fn silent_handshake(runtime: &Runtime<'_>, security: &Security) -> (net::Connection, TcpStream) {
-    let (client, server) = test_connection();
-    let io = net::spawn_tls(
-        server,
-        security.tls.clone(),
-        Some(security.policy.clone()),
-        rustls::ProtocolVersion::TLSv1_3,
-        PATIENCE,
-        crate::net::TransportLimits::DEFAULT,
-        runtime.clock.clone(),
-        runtime.wake.clone(),
-        None,
-        #[cfg(feature = "test-hooks")]
-        (runtime.hooks.clone(), runtime.events.clone()),
-    )
-    .unwrap();
-    (io, client)
+/// Gives `runtime` two TLS listeners, a plain one, and room for 12 connections;
+/// a handshake may take `timeout`.
+fn twelve_rooms(runtime: &mut Runtime<'_>, directory: &Path, timeout: Duration) {
+    two_tls_listeners(runtime, directory);
+    let mut plain = ListenerRuntime::single(None).remove(0);
+    plain.id = crate::security::ListenerId(2);
+    runtime.listeners.push(plain);
+    runtime.limits.connections = 12;
+    runtime.limits.settings.bounds.tls_handshake = timeout;
 }
 
-/// `mqttiumd_tls_max_handshakes`: a retiring transport still in its
-/// handshake counts against its own listener only, until its task ends. With
-/// the budget minus one handshakes in progress on one listener and a retired
-/// handshake of another, the first still admits one, and the retired one
-/// still counts against its listener.
+/// Whether a client that connects to `listener` is taken at once.
+fn taken_at_once(runtime: &mut Runtime<'_>, clients: &mut Vec<TcpStream>, listener: u16) -> bool {
+    let (client, server) = test_connection();
+    clients.push(client);
+    runtime
+        .accept(crate::security::ListenerId(listener), server)
+        .unwrap()
+}
+
+/// The numbers of the connections open.
+fn held(runtime: &Runtime<'_>) -> Vec<u64> {
+    let mut held: Vec<_> = runtime.peers.keys().map(|peer| peer.get()).collect();
+    held.sort_unstable();
+    held
+}
+
+/// Runs until no more than `waiting` transports wait for room.
+fn until_taken(runtime: &mut Runtime<'_>, waiting: usize) {
+    let deadline = Instant::now() + PATIENCE;
+    while runtime.newcomers.len() > waiting {
+        assert!(Instant::now() < deadline, "the room never came");
+        pump(runtime);
+        runtime.accept_newcomers().unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The connections of a TLS listener whose handshake is not over hold at most
+/// as much room as they leave free, whether their clients have spoken or not.
+/// The next one waits, and nobody is closed for it; the other listeners are
+/// served meanwhile.
 #[test]
-fn a_retiring_handshake_counts_against_its_own_listener_only() {
+fn the_arrivals_of_a_listener_hold_no_more_room_than_they_leave() {
     with_runtime(128, |runtime, directory| {
-        let pki = directory.join("pki");
-        let status = crate::child_spawns::output(
-            std::process::Command::new("python3")
-                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/demo-pki.py"))
-                .arg(&pki),
-        )
-        .expect("local demo credential generator");
-        assert!(
-            status.status.success(),
-            "local TLS fixture generation failed"
-        );
-        let security = Security::load(&crate::security::TlsFiles {
-            cert: pki.join("server.crt"),
-            key: pki.join("server.key"),
-            client_ca: pki.join("ca.crt"),
-            identities: pki.join("identities.json"),
-        })
-        .unwrap();
-        runtime.listeners = ListenerRuntime::single(Some(&security));
-        let mut second = ListenerRuntime::single(Some(&security)).remove(0);
-        second.id = crate::security::ListenerId(1);
-        runtime.listeners.push(second);
-        let (first, other) = (
-            crate::security::ListenerId(0),
-            crate::security::ListenerId(1),
-        );
-        runtime.limits.settings.tls_max_handshakes = 8;
-        let mut clients = Vec::new();
-        for _ in 0..7 {
-            let (generation, previous_client) = peer(runtime);
-            drop(previous_client);
-            let (io, client) = silent_handshake(runtime, &security);
-            let peer = runtime.peers.get_mut(&generation).unwrap();
-            runtime.accepted.left(peer.listener);
-            runtime.accepted.opened(other, &io);
-            peer.listener = other;
-            let previous = std::mem::replace(&mut peer.io, io);
-            previous.close();
-            runtime.retiring.push(previous);
-            clients.push(client);
+        // Nobody is late here.
+        twelve_rooms(runtime, directory, Duration::from_secs(8000));
+        let clients = &mut Vec::new();
+        for _ in 0..6 {
+            assert!(taken_at_once(runtime, clients, 0));
         }
-        // A handshake of the first listener, retired while in progress.
-        let (io, client) = silent_handshake(runtime, &security);
-        clients.push(client);
-        let (ended, end) = io.wire_pause().hold_finish();
-        io.close();
-        assert!(io.is_authenticating());
-        runtime.accepted.watch(first, &io);
-        runtime.retiring.push(io);
-        assert!(
-            runtime.admits_handshake(other),
-            "a retiring handshake of one listener held another"
-        );
+        let first = held(runtime)[0];
+        assert!(!taken_at_once(runtime, clients, 0), "a seventh was taken");
+        assert!(runtime.accept_waits(crate::security::ListenerId(0)));
+        assert!(!runtime.accept_waits(crate::security::ListenerId(2)));
+        // Six rooms are left to the others.
+        for listener in [1, 1, 1, 2, 2, 2] {
+            assert!(taken_at_once(runtime, clients, listener));
+        }
+        let hello = client_hello();
+        for client in &mut clients[..6] {
+            client.write_all(&hello).unwrap();
+        }
+        until(runtime, |r| {
+            r.listeners[0].places.taken_and_waiting() == (2, 4)
+        });
+        // On the full broker a client of the plain listener waits too, for the
+        // end of a handshake.
+        assert!(!taken_at_once(runtime, clients, 2));
+        for _ in 0..3 {
+            runtime.accept_newcomers().unwrap();
+            pump(runtime);
+        }
+        let all: Vec<_> = (first..first + 12).collect();
+        assert_eq!((held(runtime), runtime.newcomers.len()), (all, 2));
+        runtime
+            .close(ConnectionGeneration::new(first), "test_closed")
+            .unwrap();
+        until_taken(runtime, 1);
+        // It has the room; the listener that is crowded still waits.
+        let all: Vec<_> = (first + 1..first + 13).collect();
+        assert_eq!((held(runtime), runtime.newcomers.len()), (all, 1));
+        assert!(runtime.accept_waits(crate::security::ListenerId(0)));
+    });
+}
+
+/// Late connections count as room for the others, and keep theirs as long as
+/// some is free: 12 silent ones fill the broker. Then a newcomer has the room
+/// of the oldest, one for one, first on its own listener. All may speak at
+/// once: a client of the plain listener has the room of one that has no place
+/// yet, never of one that has.
+#[test]
+fn late_connections_lose_their_room_on_a_full_broker_only() {
+    with_runtime(128, |runtime, directory| {
+        // A client is late after two seconds.
+        twelve_rooms(runtime, directory, Duration::from_secs(16));
+        let clients = &mut Vec::new();
+        for _ in 0..4 {
+            assert!(taken_at_once(runtime, clients, 0));
+        }
+        let first = held(runtime)[0];
+        until(runtime, |r| r.listeners[0].places.late() == 4);
+        // Eight rooms are free, and those four can be: six at once leave six.
+        for _ in 0..6 {
+            assert!(taken_at_once(runtime, clients, 1));
+        }
+        assert!(!taken_at_once(runtime, clients, 1), "a seventh was taken");
+        until_taken(runtime, 0);
+        // It has a room once one of the six is late. With the six late, the
+        // next has one at once, and those that lose theirs below are known.
+        until(runtime, |r| r.listeners[1].places.late() >= 6);
+        assert!(taken_at_once(runtime, clients, 1));
+        let numbers = |held: std::ops::Range<u64>| held.map(|n| first + n).collect::<Vec<_>>();
+        assert_eq!(held(runtime), numbers(0..12), "one was closed");
+        assert!(!taken_at_once(runtime, clients, 1), "the broker is full");
+        until_taken(runtime, 0);
+        let expected = [numbers(0..4), numbers(5..13)].concat();
+        assert_eq!(held(runtime), expected, "its own oldest");
+        let hello = client_hello();
+        // A room was taken from under the fifth: it is closed.
+        for client in &mut clients[..12] {
+            let _ = client.write_all(&hello);
+        }
+        until(runtime, |r| {
+            [0, 1].map(|n| r.listeners[n].places.taken_and_waiting()) == [(2, 2), (2, 5)]
+        });
+        for _ in 0..3 {
+            assert!(!taken_at_once(runtime, clients, 2));
+            until_taken(runtime, 0);
+        }
+        let now = held(runtime);
+        assert_eq!(now.len(), 12);
+        // The three that spoke and had no place, the oldest of all first.
+        let gone: Vec<_> = expected.iter().filter(|n| !now.contains(n)).collect();
+        assert_eq!(gone.len(), 3, "{gone:?}");
+        assert!(gone[0] < &(first + 4) && gone[1] < &(first + 4) && gone[2] > &(first + 4));
         assert_eq!(
-            runtime.handshakes(first),
-            1,
-            "the retiring handshake no longer counts against its listener"
+            [0, 1].map(|n| runtime.listeners[n].places.taken_and_waiting()),
+            [(2, 0), (2, 4)]
         );
-        assert_eq!(runtime.handshakes(other), 7);
-        ended.recv_timeout(PATIENCE).unwrap();
-        drop(end);
-        let until = Instant::now() + PATIENCE;
-        while runtime.handshakes(first) != 0 {
-            assert!(Instant::now() < until, "an ended handshake still counts");
+    });
+}
+
+/// A full broker, where one silent client has the last room of each of the TLS
+/// listeners `flooded`, and the next one is always there. A client of the
+/// plain listener comes: how many of those silent ones are taken before it.
+fn taken_before_a_plain_client(flooded: &[u16]) -> usize {
+    let mut before = 0;
+    with_runtime(128, |runtime, directory| {
+        // A client is late after a quarter of a second.
+        twelve_rooms(runtime, directory, Duration::from_secs(2));
+        let clients = &mut Vec::new();
+        for _ in flooded.len()..12 {
+            assert!(taken_at_once(runtime, clients, 2));
+        }
+        for &listener in flooded {
+            assert!(taken_at_once(runtime, clients, listener));
+        }
+        let first = runtime.generation;
+        assert!(!taken_at_once(runtime, clients, 2));
+        let deadline = Instant::now() + PATIENCE;
+        while runtime.accept_waits(crate::security::ListenerId(2)) {
+            for &listener in flooded {
+                if !runtime.accept_waits(crate::security::ListenerId(listener)) {
+                    taken_at_once(runtime, clients, listener);
+                }
+            }
+            pump(runtime);
+            runtime.accept_newcomers().unwrap();
+            before = usize::try_from(runtime.generation.get() - first.get()).unwrap();
+            assert!(before <= 8 && Instant::now() < deadline, "never served");
             thread::sleep(Duration::from_millis(1));
         }
     });
+    // It is the last of those counted.
+    before - 1
+}
+
+/// The room of a late connection goes to the newcomer it was taken for: a
+/// client that waits for the last room of a full broker has the first that
+/// comes, however many silent ones follow each other on another listener.
+#[test]
+fn a_room_goes_to_the_newcomer_it_was_taken_for() {
+    assert_eq!(taken_before_a_plain_client(&[0]), 0);
+}
+
+/// The same beside two such listeners, with the last two rooms: at most one of
+/// each comes before it. A bound, which already held when a client that took a
+/// room went to the end of those that wait: that shut it out only when a single
+/// other one waited, as in the test above.
+#[test]
+fn two_floods_do_not_keep_the_last_rooms_for_themselves() {
+    let before = taken_before_a_plain_client(&[0, 1]);
+    assert!(before <= 2, "behind {before} silent clients");
+}
+
+/// The lane of `listener` with `count` transports accepted, and its other end.
+fn accepted_on(
+    listener: u16,
+    count: usize,
+    clients: &mut Vec<TcpStream>,
+) -> (
+    start::Acceptor,
+    std::sync::mpsc::SyncSender<start::Accepted>,
+) {
+    let (sender, accepted) = std::sync::mpsc::sync_channel(count);
+    for _ in 0..count {
+        let (client, server) = test_connection();
+        clients.push(client);
+        assert!(sender.send(Ok(server)).is_ok());
+    }
+    let mut acceptor = start::Acceptor::from_lane(accepted);
+    acceptor.listener = crate::security::ListenerId(listener);
+    (acceptor, sender)
+}
+
+/// What waits for the room of one listener stops its own lane only: a TLS
+/// listener with `max_connections 2` holds one silent client, the next one
+/// waits with those behind it, and the listener declared after it takes all of
+/// its own in the same pass.
+#[test]
+fn a_lane_that_waits_for_room_stops_no_other() {
+    with_runtime(128, |runtime, directory| {
+        two_tls_listeners(runtime, directory);
+        runtime.listeners[0].max_connections = Some(2);
+        let mut clients = Vec::new();
+        let (first, _first) = accepted_on(0, 8, &mut clients);
+        let (second, _second) = accepted_on(1, 8, &mut clients);
+        let cancel = AtomicBool::new(false);
+        let drained = start::accept_some(runtime, &[first, second], &cancel).unwrap();
+        assert_eq!(drained, Some(true));
+        assert_eq!([0, 1].map(|n| runtime.listeners[n].open), [1, 8]);
+        assert_eq!(runtime.newcomers.len(), 1);
+    });
+}
+
+/// When all the lanes wait for the same thing, here the close credit, they
+/// have it in turn: each time there is some for one connection, the lane after
+/// the last that was served takes it.
+#[test]
+fn the_lanes_share_the_close_credit_in_turn() {
+    with_runtime(128, |runtime, _directory| {
+        runtime.listeners = [0, 1]
+            .map(|id| {
+                let mut listener = ListenerRuntime::single(None).remove(0);
+                listener.id = crate::security::ListenerId(id);
+                listener
+            })
+            .into();
+        let mut clients = Vec::new();
+        let (first, _first) = accepted_on(0, 4, &mut clients);
+        let (second, _second) = accepted_on(1, 4, &mut clients);
+        let acceptors = [first, second];
+        let cancel = AtomicBool::new(false);
+        let mut taken = Vec::new();
+        for connections in 1..=4 {
+            // Each connection owes two closing facts.
+            runtime.limits.closing_inputs = 2 * connections;
+            start::accept_some(runtime, &acceptors, &cancel).unwrap();
+            taken.push([0, 1].map(|n| runtime.listeners[n].open));
+        }
+        assert_eq!(taken, [[1, 0], [1, 1], [2, 1], [2, 2]]);
+    });
+}
+
+/// The rooms that come back on a full broker go to the lanes in turn, when
+/// each has a client at each pass: a client refused is not one served.
+#[test]
+fn the_lanes_share_the_rooms_in_turn() {
+    with_runtime(128, |runtime, _directory| {
+        runtime.listeners = [0, 1]
+            .map(|id| {
+                let mut listener = ListenerRuntime::single(None).remove(0);
+                listener.id = crate::security::ListenerId(id);
+                listener
+            })
+            .into();
+        let mut clients = Vec::new();
+        let cancel = AtomicBool::new(false);
+        let mut taken = Vec::new();
+        for connections in 1..=4 {
+            runtime.limits.connections = connections;
+            let (first, _first) = accepted_on(0, 1, &mut clients);
+            let (second, _second) = accepted_on(1, 1, &mut clients);
+            start::accept_some(runtime, &[first, second], &cancel).unwrap();
+            taken.push([0, 1].map(|n| runtime.listeners[n].open));
+        }
+        assert_eq!(taken, [[1, 0], [1, 1], [2, 1], [2, 2]]);
+    });
+}
+
+/// A pass does not visit the connections whose TLS handshake is not over, which
+/// wait for their client or for a place.
+#[test]
+fn a_connection_that_waits_is_not_visited_at_each_pass() {
+    with_runtime(128, |runtime, directory| {
+        two_tls_listeners(runtime, directory);
+        let hello = client_hello();
+        let _clients: Vec<_> = (0..5)
+            .map(|n| {
+                let (mut client, server) = test_connection();
+                assert!(
+                    runtime
+                        .accept(crate::security::ListenerId(0), server)
+                        .unwrap()
+                );
+                if n > 0 {
+                    client.write_all(&hello).unwrap();
+                }
+                client
+            })
+            .collect();
+        until(runtime, |r| {
+            r.listeners[0].places.taken_and_waiting() == (2, 2) && r.pending_peers.is_empty()
+        });
+        for _ in 0..3 {
+            pump(runtime);
+            assert!(runtime.pending_peers.is_empty());
+        }
+    });
+}
+
+/// What a TLS client sends first.
+fn client_hello() -> Vec<u8> {
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+    let server = "127.0.0.1".try_into().unwrap();
+    let mut client = rustls::ClientConnection::new(Arc::new(config), server).unwrap();
+    let mut hello = Vec::new();
+    client.write_tls(&mut hello).unwrap();
+    hello
 }

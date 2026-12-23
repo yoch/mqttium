@@ -190,6 +190,12 @@ pub struct ListenerRuntime {
     /// is refused at once, as Mosquitto refuses it. `None`: only the
     /// broker's bound.
     pub max_connections: Option<usize>,
+    /// Its open connections.
+    pub(crate) open: usize,
+    /// Its places for TLS handshakes.
+    pub(crate) places: Arc<crate::net::Places>,
+    /// Its connections whose TLS handshake is not over.
+    pub(crate) arriving: usize,
 }
 
 impl ListenerRuntime {
@@ -212,6 +218,9 @@ impl ListenerRuntime {
                 ..crate::config::SecurityScope::default()
             },
             max_connections: None,
+            open: 0,
+            places: crate::net::Places::new(MAX_UNAUTHENTICATED),
+            arriving: 0,
         }]
     }
 }

@@ -445,6 +445,10 @@ fn prepare_listeners(
                 min_tls_version,
                 scope: listener.security.clone(),
                 max_connections: listener.max_connections,
+                // As many as the settings say once the run has them.
+                open: 0,
+                places: crate::net::Places::new(security::MAX_UNAUTHENTICATED),
+                arriving: 0,
             },
             bind: Bind {
                 listener: id,
@@ -1253,8 +1257,7 @@ pub(super) type Accepted = Result<std::net::TcpStream, AcceptFailure>;
 /// Accepts on its own thread so that the reactor never polls the listener.
 /// The lane is bounded: a reactor that does not take connections leaves
 /// them in the kernel backlog.
-/// One acceptor per listening socket, each with its own lane: a lane held
-/// at its listener's handshake bound never holds another listener's.
+/// One acceptor per listening socket, each with its own lane.
 pub(super) struct Acceptor {
     accepted: std::sync::mpsc::Receiver<Accepted>,
     /// What the lane may hold for the coordinator to read: each item sent,
@@ -2102,12 +2105,12 @@ pub(super) enum AcceptLane<T> {
     Stopped,
 }
 
-/// Takes up to 32 accepted transports. `Some(true)`: the lane was found
-/// empty, or what it holds waits for close credit
-/// (`Runtime::accept_waits_for_close_credit`) and the loop may wait: the
-/// pass that returns the credit asks for the next one (`CloseCreditHold`);
-/// `None`: the stop closed it. A transport that waits has no CONNECT
-/// deadline yet: it starts when the runtime takes it (`Runtime::accept`).
+/// Takes up to 32 accepted transports of each lane. `Some(true)`: each was
+/// found empty, or what it holds waits for close credit or for room
+/// (`Runtime::accept_waits`) and the loop may wait: the pass that returns it
+/// asks for the next one (`AcceptHold`); `None`: the stop closed one. A
+/// transport that waits has no CONNECT deadline yet: it starts when the
+/// runtime takes it (`Runtime::accept`).
 /// While the lane's four places are full the acceptor blocks, and further
 /// connections wait in the listener's backlog.
 pub(super) fn accept_some(
@@ -2115,11 +2118,18 @@ pub(super) fn accept_some(
     acceptors: &[Acceptor],
     cancel: &AtomicBool,
 ) -> Result<Option<bool>, Failure> {
+    runtime.accept_newcomers()?;
     let mut drained = true;
-    for acceptor in acceptors {
+    let first = runtime.first_lane;
+    let (last, next) = acceptors.split_at(first.min(acceptors.len()));
+    for (lane, acceptor) in (first..).zip(next).chain((0..).zip(last)) {
+        let before = runtime.generation;
         match accept_lane(runtime, acceptor, cancel)? {
             Some(lane_drained) => drained &= lane_drained,
             None => return Ok(None),
+        }
+        if runtime.generation != before {
+            runtime.first_lane = lane + 1;
         }
     }
     Ok(Some(drained))
@@ -2178,8 +2188,7 @@ fn uncount(queued: &crate::sync::AtomicUsize) -> usize {
 
 /// `accept_some` on the lane of one acceptor. A lane its count says is
 /// open and empty is not read: the answer is the one `accept_from` gives
-/// when it finds the lane empty, whether the listener admits another
-/// handshake.
+/// when it finds the lane empty.
 fn accept_lane(
     runtime: &mut Runtime<'_>,
     acceptor: &Acceptor,
@@ -2190,7 +2199,7 @@ fn accept_lane(
         .as_ref()
         .is_some_and(|queued| lane_is_quiet(queued))
     {
-        return Ok(Some(runtime.admits_handshake(acceptor.listener)));
+        return Ok(Some(true));
     }
     let taken = || {
         if let Some(queued) = &acceptor.queued {
@@ -2226,9 +2235,9 @@ fn accept_lane(
     )
 }
 
-/// `accept_some` over any lane: `next` reads its head, `take` hands an
-/// accepted transport to the runtime (`Runtime::accept`). The
-/// deterministic replay takes its own lane through it.
+/// `accept_some` over any lane, that of `listener`: `next` reads its head,
+/// `take` hands an accepted transport to the runtime (`Runtime::accept`).
+/// The deterministic replay takes its own lane through it.
 pub(super) fn accept_from<'r, T>(
     runtime: &mut Runtime<'r>,
     listener: security::ListenerId,
@@ -2236,10 +2245,8 @@ pub(super) fn accept_from<'r, T>(
     mut take: impl FnMut(&mut Runtime<'r>, T) -> Result<(), Failure>,
 ) -> Result<Option<bool>, Failure> {
     for _ in 0..32 {
-        if !runtime.admits_handshake(listener) {
-            break;
-        }
-        if runtime.accept_waits_for_close_credit() {
+        runtime.accept_newcomers()?;
+        if runtime.accept_waits(listener) {
             return Ok(Some(true));
         }
         match next()? {
@@ -2255,23 +2262,23 @@ pub(super) fn accept_from<'r, T>(
     Ok(Some(false))
 }
 
-/// Whether the accepts of a pass left a transport waiting for close
-/// credit, read after them (`accept_some`). The pass that returns the
-/// credit (`returned`) is followed by another at once, which takes it.
+/// Whether the accepts of a pass left the lanes waiting for close credit,
+/// read after them (`accept_some`). The pass that returns it, or makes room
+/// for a newcomer (`returned`), is followed by another at once, which takes
+/// the transport.
 #[derive(Clone, Copy)]
-pub(super) struct CloseCreditHold(bool);
+pub(super) struct AcceptHold(bool);
 
-impl CloseCreditHold {
+impl AcceptHold {
     /// Read after the accepts of a pass, `accepts_drained` their result.
     pub(super) fn after_accepts(runtime: &Runtime<'_>, accepts_drained: bool) -> Self {
         Self(accepts_drained && runtime.accept_waits_for_close_credit())
     }
 
-    /// Read after the pass: whether it returned the credit a transport
-    /// held by its accepts waits for. The next pass then follows without
-    /// a wait.
+    /// Read after the pass: whether it returned what a transport held by
+    /// its accepts waits for. The next pass then follows without a wait.
     pub(super) fn returned(self, runtime: &Runtime<'_>) -> bool {
-        self.0 && !runtime.accept_waits_for_close_credit()
+        (self.0 && !runtime.accept_waits_for_close_credit()) || runtime.newcomer_is_ready()
     }
 }
 
@@ -2446,7 +2453,7 @@ fn serve_single_owner(
             Some(drained) => drained,
             None => return Ok(()),
         };
-        let held = CloseCreditHold::after_accepts(runtime, accepts_drained);
+        let held = AcceptHold::after_accepts(runtime, accepts_drained);
         let start = crate::net::inline_pass_start(now);
         // The sockets the poll reported are read first, so that the
         // coordinator step below takes what they carried.
@@ -2633,7 +2640,10 @@ pub(super) fn run_inner_with(
     runtime.reload = reload;
     let (runtimes, binds): (Vec<_>, Vec<_>) = endpoints
         .into_iter()
-        .map(|endpoint| (endpoint.runtime, endpoint.bind))
+        .map(|mut endpoint| {
+            endpoint.runtime.places = crate::net::Places::new(limits.settings.tls_max_handshakes);
+            (endpoint.runtime, endpoint.bind)
+        })
         .unzip();
     runtime.listeners = runtimes;
     let (epoch, incarnation) = (runtime.epoch, runtime.incarnation);
@@ -3083,7 +3093,7 @@ pub(super) fn run_inner_with(
                     Some(drained) => drained,
                     None => return Ok(()),
                 };
-                let held = CloseCreditHold::after_accepts(&runtime, accepts_drained);
+                let held = AcceptHold::after_accepts(&runtime, accepts_drained);
                 // One clock reading serves the pass and its interval checks
                 // (the counters summary included): each is at most one pass
                 // late.
@@ -3126,6 +3136,7 @@ pub(super) fn run_inner_with(
         // pause reads the flag.
         cancel.store(true, Ordering::Relaxed);
         stop_acceptors(acceptors, events, stop);
+        runtime.newcomers.clear();
         served
     })();
     cancel.store(true, Ordering::Relaxed);
@@ -3147,9 +3158,9 @@ pub(super) fn run_inner_with(
         }
         Ok(())
     };
-    for (_, p) in std::mem::take(&mut runtime.peers) {
+    for (generation, p) in std::mem::take(&mut runtime.peers) {
         p.io.close();
-        runtime.retiring.push(p.io);
+        runtime.retiring.retire(generation, p.io);
     }
     let socket_result = release_at_stop(&mut runtime, stop);
     if socket_result.is_ok() {
@@ -3289,6 +3300,8 @@ pub(super) fn runtime_on_boot<'a>(
         local_tallies: events.local_tallies(),
         limits,
         listeners: ListenerRuntime::single(security.as_ref()),
+        newcomers: Vec::new(),
+        first_lane: 0,
         security,
         access: std::sync::Arc::new(mqttiumd_contract::access::AllowAll),
         auth: crate::auth::gate::AuthState::new(
@@ -3344,7 +3357,6 @@ pub(super) fn runtime_on_boot<'a>(
         pending_peers: PendingPeers::new(sessions),
         capacity_waiters: 0,
         retiring: Retiring::default(),
-        accepted: ListenerLoad::default(),
         stopping: false,
         session_ids: boot.sessions.values().map(|s| s.id).collect(),
         session_revisions,
@@ -3391,6 +3403,7 @@ pub(super) fn runtime_on_boot<'a>(
         deferred_route_packets: 0,
         effects_awaited: false,
         deferred_retries: 0,
+        deferred_receipt: None,
         credit_progress: crate::mono::now(),
         #[cfg(test)]
         force_result_capacity: None,
