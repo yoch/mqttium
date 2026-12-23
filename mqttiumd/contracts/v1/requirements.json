@@ -167,12 +167,12 @@
     {
       "decision": "0029",
       "path": "docs/decisions/0029-explicit-session-lifecycle.md",
-      "sha256": "4bcee9bc1e9dbc58f3a662dee25d27f7a1e0d1ff86b5e2febf27c97327811b74"
+      "sha256": "34f8cae7294255488e9111c640084295feacfc055039c1e81471b7cbb0c59225"
     },
     {
       "decision": "0030",
       "path": "docs/decisions/0030-finite-session-expiry.md",
-      "sha256": "3bc2f0674e06d0d2c9c665e247fde87859b97d6fd3caedeb699f90878f987a8e"
+      "sha256": "daba9f53e0d3fbfbea90e19a59bb86b61b463ee595962c14ca3253533aa0518b"
     },
     {
       "decision": "0031",
@@ -192,7 +192,7 @@
     {
       "decision": "0034",
       "path": "docs/decisions/0034-durable-will.md",
-      "sha256": "1d992312218163f5eec2821fc9280009056b98c48d4050a76a0430629ed3d610"
+      "sha256": "973e5b8783b16f1fd345a9f7196337884862144bc55a1e859c79645913ff42af"
     },
     {
       "decision": "0035",
@@ -382,7 +382,7 @@
     {
       "decision": "0075",
       "path": "docs/decisions/0075-log-checkpoint-rotation-off-the-acknowledgement-path.md",
-      "sha256": "a1abadbe439e48f4a3aba088404c5c2c34aa0f139f179fbd9a854e3e94662a99"
+      "sha256": "63fb7df571be227474d85dc29da195badb6e58477730694a6ecd83c32ae931b1"
     },
     {
       "decision": "0076",
