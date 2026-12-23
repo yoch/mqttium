@@ -16,8 +16,18 @@
 (* - the store refuses the page, being full: the shard is asked for the    *)
 (*   room again, given back at no copy, for a page of one copy. No other   *)
 (*   event tells the coordinator that the last copy is gone. The store     *)
-(*   never refuses that page, whoever fills it: were it to, nothing of     *)
-(*   this session could end and make room;                                 *)
+(*   takes that page, whoever fills it, from a session that has no copy    *)
+(*   left: were it not to, nothing of this session could end and make      *)
+(*   room. As many copies as a full page holds are asked so, one by one,   *)
+(*   before one is tried again: tried after each copy, in a store that     *)
+(*   stays full, it would have one request out of two refused              *)
+(*   (`FewRefusals`);                                                      *)
+(* - the store refuses even one copy: the session has another that has     *)
+(*   expired. The shard has let it go, the store has it until its sweep.   *)
+(*   The coordinator asks for nothing before it learns that a copy was     *)
+(*   removed, or it would be refused again and again (`NoPageForNothing`). *)
+(*   It may learn it before the refusal, so a page in flight notes it      *)
+(*   (`WaitHasAnEnd`);                                                     *)
 (* - the stream was removed meanwhile: the room stays with the             *)
 (*   coordinator.                                                          *)
 (*                                                                         *)
@@ -35,22 +45,23 @@
 (*                                                                         *)
 (* Live messages published at QoS 0 wait behind the copies, by the rule of *)
 (* MQos0Hold and MShardQos0Hold. The commit of a SUBSCRIBE tells the shard *)
-(* a key, the cutoff of its stream or the revision of its copies, and closes*)
-(* the lane. The shard opens it again once a scan begun after that has     *)
-(* passed the key, no copy being left to send. A scan passes no stream that*)
-(* is still open, and the store says so with what it answers: the shard is *)
-(* not told that the replay is over, only asked for one more read then.    *)
+(* a key, the cutoff of its stream or the revision of its copies, and      *)
+(* closes the lane. The shard opens it again once a scan begun after that  *)
+(* has passed the key, no copy being left to send. A scan passes no stream *)
+(* that is still open, and the store says so with what it answers: the     *)
+(* shard is not told that the replay is over, only asked for one more read *)
+(* then.                                                                   *)
 (*                                                                         *)
 (* A session that leaves and comes back: the shard keeps the rows, the key *)
 (* and the room it owes, so its new connection asks for nothing that was   *)
 (* said already. `Attach` says only what the coordinator had not said yet, *)
 (* because it waited for the SUBACK of the connection that ended. After a  *)
-(* restart nothing was said: recovery tells the key, and `Attach` the rest.*)
+(* restart nothing was said: recovery tells the key, and `Attach` asks for *)
+(* the room if a stream is open.                                           *)
 (*                                                                         *)
 (* The shard decides in a work turn of the session. Every event that can   *)
-(* change a decision must ask for one: a copy sent, acknowledged, expired  *)
-(* or purged, quarantined, or whose claim the store refuses, and the end   *)
-(* of a scan.                                                              *)
+(* change a decision must ask for one: a copy sent, acknowledged, expired, *)
+(* removed, or whose claim the store refuses, and the end of a scan.       *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -59,8 +70,9 @@ CONSTANTS
     MaxLeft,        \* most copies of one SUBSCRIBE
     PageMax,        \* most copies of a page
     Low,            \* copies in memory under which the next page is asked
-    AllowFull,      \* BOOLEAN: the store may be full, whoever fills it
-    AllowRemoval,   \* BOOLEAN: copies expire, are purged or quarantined
+    Full,           \* the store has no room for more than one copy, whoever
+                    \* fills it: "never", "sometimes", at any page, or "always"
+    AllowRemoval,   \* BOOLEAN: copies expire, and are removed unsent
     Busy,           \* times that others take the last place a page needs
     AllowInline,    \* BOOLEAN: a SUBSCRIBE may commit its copies, inline
     AllowUnsub,     \* BOOLEAN: one UNSUBSCRIBE
@@ -73,7 +85,12 @@ Mutations == {
     "none",
     "refused-asks-nobody",
     "refused-asks-at-once",
+    "whole-page-after-one-copy",
+    "one-by-one-asks-low",
     "full-refuses-one-copy",
+    "refused-copy-asks-at-once",
+    "removal-ends-no-wait",
+    "removal-in-flight-is-lost",
     "inline-under-a-stream",
     "inline-under-a-stream-counted",
     "subscribe-plans-nothing",
@@ -82,7 +99,6 @@ Mutations == {
     "attach-plans-nothing",
     "released-plans-nothing",
     "room-before-the-scan",
-    "room-counts-quarantined",
     "fenced-loses-the-room",
     "removed-asks-no-read",
     "news-wait-for-a-dead-suback",
@@ -94,7 +110,7 @@ Mutations == {
     "sent-asks-no-turn",
     "acknowledged-asks-no-turn",
     "expired-asks-no-turn",
-    "quarantined-asks-no-turn",
+    "clock-asks-no-turn",
     "refused-claim-asks-no-turn",
     "scan-asks-no-turn"
 }
@@ -125,10 +141,20 @@ VARIABLES
     subackDue,      \* a SUBACK waits for a place in the output
     room,           \* it may ask for a page
     asked,          \* the page in flight
-    answer,         \* "none", "served", "refused" or "fenced"
-    small,          \* the page before was refused: ask for one copy
-    news,           \* what the shard must be told: "no", "low": a page was
-                    \* served; "zero": a page was refused
+    answer,         \* "none", "served", "empty": served without a copy,
+                    \* "refused" or "fenced"
+    oneByOne,       \* how many more copies it asks for one by one
+    taken,          \* history: the copies that the store has taken since it
+                    \* refused a page of these replays, a full page at most
+    waits,          \* a page of one copy was refused: it asks for no other before
+                    \* it learns that a copy was removed
+    noted,          \* it has learned so since it asked for the page in flight
+    vain,           \* history: a page of one copy was refused, and it has not
+                    \* learned so since it asked for that page
+    swept,          \* how many removals it has still to learn
+    news,           \* what the shard must be told: "no", or that a page was
+                    \* answered, and at how many copies the next one is asked:
+                    \* "low", fewer than Low, or "zero"
     plan,           \* the coordinator will look whether a page can be asked
     busy,           \* others hold the last place a page needs
     turns,          \* times that they took it
@@ -137,7 +163,8 @@ VARIABLES
     chan,           \* messages to the shard, first in, first out
     \* The shard
     attached,
-    mem,            \* [Copies -> "absent", "held", "sent", "quarantined" or "done"]
+    mem,            \* [Copies -> "absent", "held", "sent", "expired": let go
+                    \* before the store has removed it, or "done"]
     scan,           \* "no", "owed" or "reading"
     snap,           \* the copies the store answered with
     hold,           \* the key that closes the lane: a SUBSCRIBE, or 0
@@ -150,7 +177,9 @@ VARIABLES
     leftOnce           \* the session left once
 
 storeVars == <<open, left, removed, store, rev, inline>>
-coordVars == <<subs, known, connected, subackDue, room, asked, answer, small,
+waitVars == <<waits, noted, vain, swept>>
+countVars == <<oneByOne, taken, waitVars>>
+coordVars == <<subs, known, connected, subackDue, room, asked, answer, countVars,
                news, holding>>
 planVars == <<plan, busy, turns>>
 holdVars == <<hold, scanKey, passed>>
@@ -166,7 +195,9 @@ Init ==
     /\ store = [c \in Copies |-> "none"] /\ rev = [c \in Copies |-> 0]
     /\ inline = {}
     /\ subs = 0 /\ known = {} /\ connected = TRUE /\ subackDue = FALSE
-    /\ room = TRUE /\ asked = NoPage /\ answer = "none" /\ small = FALSE
+    /\ room = TRUE /\ asked = NoPage /\ answer = "none"
+    /\ oneByOne = 0 /\ taken = PageMax
+    /\ waits = FALSE /\ noted = FALSE /\ vain = FALSE /\ swept = 0
     /\ news = "no" /\ holding = FALSE
     /\ plan = FALSE /\ busy = FALSE /\ turns = 0
     /\ chan = <<>>
@@ -175,9 +206,9 @@ Init ==
     /\ hold = 0 /\ scanKey = 0 /\ passed = 0
     /\ rooms = 0 /\ qos0 = "none" /\ leftOnce = FALSE
 
-\* Copies the store counts: neither finished nor quarantined.
+\* The copies the store still has, and those of them that have not expired.
 Stored == {c \in Copies : store[c] \in {"stored", "claimed"}}
-Sendable == {c \in Stored : mem[c] # "quarantined"}
+Sendable == {c \in Stored : mem[c] # "expired"}
 
 \* What a read of the store may answer with: nothing beyond the frontier.
 Frontier == IF open = {} THEN Subs ELSE MinOf(open)
@@ -199,12 +230,13 @@ PlanAgain(mutant) == plan' = (plan \/ Mutation # mutant)
 
 \* A SUBSCRIBE commits. It opens a stream, or commits its copies itself if no
 \* stream is open; without any copy it may do nothing. Its key leaves in the same
-\* step.
+\* step. The owner makes one change of subscriptions at a time: it has applied the
+\* answer to the UNSUBSCRIBE before.
 MayInline(n) ==
     \/ open = {} \/ n = 0
     \/ Mutation \in {"inline-under-a-stream", "inline-under-a-stream-counted"}
 Subscribe ==
-    /\ connected /\ subs < Subs
+    /\ connected /\ subs < Subs /\ removed \notin known
     /\ LET s == subs + 1
        IN /\ subs' = s
           /\ \E n \in 0..MaxLeft :
@@ -220,7 +252,7 @@ Subscribe ==
     /\ subackDue' = TRUE
     /\ PlanAgain("subscribe-plans-nothing")
     /\ Send(Msg("Qos0Hold", "no", subs + 1, 0))
-    /\ UNCHANGED <<busy, turns, removed, connected, room, asked, answer, small, news, shardVars,
+    /\ UNCHANGED <<busy, turns, removed, connected, room, asked, answer, countVars, news, shardVars,
                    rooms, qos0, leftOnce>>
 
 \* The SUBACK finds a place in the output of its connection. The mutant waits,
@@ -229,23 +261,25 @@ QueueSuback ==
     /\ subackDue /\ connected
     /\ Mutation = "news-wait-for-a-dead-suback" => ~leftOnce
     /\ subackDue' = FALSE
-    /\ UNCHANGED <<planVars, storeVars, subs, known, connected, room, asked, answer, small,
+    /\ UNCHANGED <<planVars, storeVars, subs, known, connected, room, asked, answer, countVars,
                    news, holding, chan, shardVars, rooms, qos0, leftOnce>>
 
 \* The coordinator plans. It asks for one page, paid with the room, if it holds
-\* it and finds a place for the page; if not, it does nothing and does not look
-\* again by itself.
-MayAsk == connected /\ room /\ known # {} /\ ~busy
+\* it, does not wait for a removal, and finds a place for the page; if not, it does
+\* nothing and does not look again by itself.
+MayAsk == connected /\ room /\ known # {} /\ ~busy /\ ~waits
 AskPage ==
     /\ plan
     /\ plan' = FALSE
     /\ IF MayAsk
        THEN /\ room' = FALSE
-            /\ asked' = [stream |-> MinOf(known), limit |-> IF small THEN 1 ELSE PageMax]
-            /\ small' = FALSE
-       ELSE UNCHANGED <<room, asked, small>>
-    /\ UNCHANGED <<busy, turns, storeVars, subs, known, connected, subackDue, answer, news,
-                   holding, chan, shardVars, rooms, qos0, leftOnce>>
+            /\ asked' = [stream |-> MinOf(known),
+                         limit |-> IF oneByOne > 0 THEN 1 ELSE PageMax]
+            /\ noted' = FALSE
+       ELSE UNCHANGED <<room, asked, noted>>
+    /\ UNCHANGED <<busy, turns, storeVars, subs, known, connected, subackDue, answer,
+                   oneByOne, taken, waits, vain, swept, news, holding, chan, shardVars, rooms,
+                   qos0, leftOnce>>
 
 \* Others take the last place that a page needs, and give it back later.
 TakePlace ==
@@ -261,50 +295,77 @@ ReleasePlace ==
 
 \* The store serves the page and closes the stream with its last copy; or finds
 \* the stream gone; or refuses it, being full, with copies of this session or of
-\* others. A page of one copy, for a session with no sendable one left, goes over
-\* the limit instead: one more reference for each session, at most.
+\* others. A page of one copy, for a session that has none left, expired or not, goes
+\* over the limit instead: one more reference for each session, at most.
+NeedsRoom == asked.limit > 1 \/ Stored # {} \/ Mutation = "full-refuses-one-copy"
 StorePage ==
     /\ asked # NoPage /\ answer = "none"
     /\ LET s == asked.stream
            k == Least(asked.limit, left[s])
        IN \/ /\ s \notin open
              /\ answer' = "fenced"
-             /\ UNCHANGED storeVars
+             /\ UNCHANGED <<storeVars, taken>>
           \/ /\ s \in open
-             /\ answer' = "served"
+             /\ Full = "always" => k = 0 \/ ~NeedsRoom
+             /\ answer' = IF k > 0 THEN "served" ELSE "empty"
+             /\ taken' = Least(PageMax, taken + k)
              /\ Commit(k, s)
              /\ left' = [left EXCEPT ![s] = @ - k]
              /\ open' = IF left[s] = k THEN open \ {s} ELSE open
              /\ UNCHANGED <<removed, inline>>
-          \/ /\ AllowFull /\ s \in open /\ k > 0
-             /\ asked.limit = 1 /\ Sendable = {} => Mutation = "full-refuses-one-copy"
+          \/ /\ Full # "never" /\ s \in open /\ k > 0 /\ NeedsRoom
              /\ answer' = "refused"
-             /\ UNCHANGED storeVars
-    /\ UNCHANGED <<planVars, subs, known, connected, subackDue, room, asked, small, news,
+             /\ UNCHANGED <<storeVars, taken>>
+    /\ UNCHANGED <<planVars, subs, known, connected, subackDue, room, asked, oneByOne,
+                   waitVars, news,
                    holding, chan, shardVars, rooms, qos0, leftOnce>>
 
-\* The coordinator learns the outcome of the page.
+\* The count goes with the last of the replays: the next one starts with a full
+\* page.
+Count(streams, copies, since) ==
+    /\ oneByOne' = IF streams = {} THEN 0 ELSE copies
+    /\ taken' = IF streams = {} THEN PageMax ELSE since
+
+\* It waits after the refusal of a page of one copy, and only then, unless a removal
+\* was learned while the page was in flight.
+Wait(streams) ==
+    LET refused == streams # {} /\ answer = "refused" /\ asked.limit = 1
+    IN /\ waits' = (/\ refused /\ Mutation # "refused-copy-asks-at-once"
+                    /\ ~noted \/ Mutation = "removal-in-flight-is-lost")
+       /\ vain' = (refused /\ ~noted)
+       /\ noted' = FALSE
+
+\* The coordinator learns the outcome of the page. After a refusal it asks for as
+\* many copies as a full page holds, one by one, each at no copy left; a page that
+\* has stored none does not count.
 ApplyAnswer ==
     /\ answer # "none"
     /\ answer = "fenced" => asked.stream \notin known    \* answers come in order
     /\ answer' = "none" /\ asked' = NoPage
-    /\ CASE answer = "served" ->
-              /\ news' = "low"
-              /\ known' = IF left[asked.stream] = 0 THEN known \ {asked.stream} ELSE known
-              /\ UNCHANGED <<room, small, plan>>
-         [] answer = "fenced" ->
+    /\ known' = IF answer \in {"served", "empty"} /\ left[asked.stream] = 0
+                THEN known \ {asked.stream} ELSE known
+    /\ CASE answer = "refused" ->
+              Count(known', IF Mutation = "whole-page-after-one-copy" THEN 1 ELSE PageMax, 0)
+         [] answer = "served" /\ asked.limit = 1 /\ oneByOne > 0 ->
+              Count(known', oneByOne - 1, taken)
+         [] OTHER -> Count(known', oneByOne, taken)
+    /\ Wait(known')
+    /\ CASE answer = "fenced" ->
               /\ room' = (Mutation # "fenced-loses-the-room")
               /\ PlanAgain("fenced-plans-nothing")
-              /\ UNCHANGED <<news, known, small>>
-         [] answer = "refused" ->
-              /\ small' = TRUE
-              /\ room' = (Mutation = "refused-asks-at-once")
-              /\ plan' = (plan \/ Mutation = "refused-asks-at-once")
-              /\ news' = IF Mutation \in {"refused-asks-nobody", "refused-asks-at-once"}
-                         THEN news ELSE "zero"
-              /\ UNCHANGED known
-    /\ UNCHANGED <<busy, turns, storeVars, subs, connected, subackDue, holding, chan, shardVars,
-                   rooms, qos0, leftOnce>>
+              /\ UNCHANGED news
+         [] answer = "refused" /\ Mutation = "refused-asks-at-once" ->
+              /\ room' = TRUE /\ plan' = TRUE
+              /\ UNCHANGED news
+         [] answer = "refused" /\ Mutation = "refused-asks-nobody" ->
+              UNCHANGED <<room, plan, news>>
+         [] OTHER ->
+              /\ news' = IF \/ oneByOne' = 0
+                            \/ answer # "refused" /\ Mutation = "one-by-one-asks-low"
+                         THEN "low" ELSE "zero"
+              /\ UNCHANGED <<room, plan>>
+    /\ UNCHANGED <<busy, turns, storeVars, subs, connected, subackDue, swept, holding, chan,
+                   shardVars, rooms, qos0, leftOnce>>
 
 \* An UNSUBSCRIBE commits; the coordinator learns it later.
 Unsubscribe ==
@@ -318,8 +379,10 @@ Unsubscribe ==
 LearnUnsubscribe ==
     /\ removed \in known
     /\ known' = known \ {removed}
-    /\ UNCHANGED <<planVars, storeVars, subs, connected, subackDue, room, asked, answer, small,
-                   news, holding, chan, shardVars, rooms, qos0, leftOnce>>
+    /\ Count(known', oneByOne, taken)
+    /\ waits' = (waits /\ known' # {}) /\ vain' = (vain /\ known' # {})
+    /\ UNCHANGED <<planVars, storeVars, subs, connected, subackDue, room, asked, answer,
+                   noted, swept, news, holding, chan, shardVars, rooms, qos0, leftOnce>>
 
 \* The replay is over: no stream, no page in flight. The shard needs one more read
 \* to learn it from the store.
@@ -335,15 +398,15 @@ Notify ==
     /\ news' = "no"
     /\ holding' = (holding /\ ~Over)
     /\ UNCHANGED <<planVars, storeVars, subs, known, connected, subackDue, room, asked, answer,
-                   small, shardVars, rooms, qos0, leftOnce>>
+                   countVars, shardVars, rooms, qos0, leftOnce>>
 
 ReceiveRoom ==
     /\ rooms > 0
     /\ rooms' = rooms - 1
     /\ room' = TRUE
     /\ PlanAgain("room-plans-nothing")
-    /\ UNCHANGED <<busy, turns, storeVars, subs, known, connected, subackDue, asked, answer, small,
-                   news, holding, chan, shardVars, qos0, leftOnce>>
+    /\ UNCHANGED <<busy, turns, storeVars, subs, known, connected, subackDue, asked, answer,
+                   countVars, news, holding, chan, shardVars, qos0, leftOnce>>
 
 AdmitQos0 ==
     /\ AllowQos0 /\ connected /\ qos0 = "none"
@@ -351,17 +414,31 @@ AdmitQos0 ==
     /\ Send(Msg("Qos0Deliver", "no", 0, 0))
     /\ UNCHANGED <<planVars, storeVars, coordVars, shardVars, rooms, leftOnce>>
 
-\* A copy never claimed expires or is purged: the store removes it, and the
-\* shard is told on its lane, without the cause.
+\* The store removes a copy never claimed, by the sweep of those that have expired or by
+\* a purge. The shard is told on its lane, without the cause. The coordinator learns it
+\* apart from the answers to its pages: before or after an older one.
 Remove ==
     /\ AllowRemoval
     /\ \E c \in Copies :
-        /\ store[c] = "stored" /\ mem[c] # "quarantined"
+        /\ store[c] = "stored"
         /\ store' = [store EXCEPT ![c] = "gone"]
         /\ rev' = [rev EXCEPT ![c] = 0]
         /\ Send(Msg("MessagesExpired", "no", 0, c))
-    /\ UNCHANGED <<planVars, open, left, removed, inline, coordVars, shardVars, rooms, qos0,
-                   leftOnce>>
+    /\ swept' = swept + 1
+    /\ UNCHANGED <<planVars, open, left, removed, inline, subs, known, connected, subackDue,
+                   room, asked, answer, oneByOne, taken, waits, noted, vain, news, holding,
+                   shardVars, rooms, qos0, leftOnce>>
+
+LearnRemoval ==
+    /\ swept > 0
+    /\ swept' = swept - 1
+    /\ noted' = (asked # NoPage)
+    /\ vain' = FALSE
+    /\ IF waits /\ Mutation # "removal-ends-no-wait"
+       THEN waits' = FALSE /\ plan' = TRUE
+       ELSE UNCHANGED <<waits, plan>>
+    /\ UNCHANGED <<busy, turns, storeVars, subs, known, connected, subackDue, room, asked, answer,
+                   oneByOne, taken, news, holding, chan, shardVars, rooms, qos0, leftOnce>>
 
 \* The connection ends. Its SUBACK will never be queued: nothing waits for it.
 Cut ==
@@ -370,25 +447,28 @@ Cut ==
     /\ connected' = FALSE
     /\ subackDue' = (subackDue /\ Mutation = "news-wait-for-a-dead-suback")
     /\ Send(Msg("Detach", "no", 0, 0))
-    /\ UNCHANGED <<planVars, storeVars, subs, known, room, asked, answer, small, news, holding,
+    /\ UNCHANGED <<planVars, storeVars, subs, known, room, asked, answer, countVars, news, holding,
                    shardVars, rooms, qos0>>
 
 \* The process ends: a page whose answer was not known is committed or not, and
-\* the shard recovers every copy of the store, some for a clock that is gone.
+\* the shard recovers every copy that the store shows it. The room waits for these if the
+\* session has a replay; if not, the coordinator has it.
 Restart ==
     /\ Leave = "restart" /\ ~leftOnce
     /\ leftOnce' = TRUE
     /\ connected' = FALSE /\ subackDue' = FALSE
     /\ known' = open /\ holding' = (open # {})
-    /\ room' = FALSE /\ asked' = NoPage /\ answer' = "none" /\ small' = FALSE
-    /\ news' = "low" /\ plan' = FALSE /\ busy' = FALSE
+    /\ room' = (open = {}) /\ asked' = NoPage /\ answer' = "none"
+    /\ oneByOne' = 0 /\ taken' = PageMax
+    /\ waits' = FALSE /\ noted' = FALSE /\ vain' = FALSE /\ swept' = 0
+    /\ news' = (IF open = {} THEN "no" ELSE "low") /\ plan' = FALSE /\ busy' = FALSE
     /\ LET key == MaxOf(open \cup {rev[c] : c \in Stored})
        IN chan' = IF key = 0 \/ Mutation = "recovery-tells-no-key" THEN <<>>
                   ELSE <<Msg("Qos0Hold", "no", key, 0)>>
     /\ rooms' = 0
     /\ attached' = FALSE
-    /\ mem' = [c \in Copies |->
-                  IF c \in Readable /\ mem[c] # "quarantined" THEN "held" ELSE mem[c]]
+    /\ mem' = [c \in Copies |-> IF c \in Readable THEN "held"
+                               ELSE IF store[c] = "gone" THEN "done" ELSE "absent"]
     /\ scan' = "no" /\ snap' = {} /\ owes' = "no" /\ turn' = FALSE
     /\ hold' = 0 /\ scanKey' = 0 /\ passed' = 0
     /\ qos0' = IF qos0 = "none" THEN "none" ELSE "out"
@@ -408,7 +488,7 @@ Attach ==
        IN /\ Send(Msg("Attach", want, 0, 0))
           /\ news' = IF told THEN "no" ELSE news
           /\ holding' = (holding /\ ~Over)
-    /\ UNCHANGED <<busy, turns, storeVars, subs, known, subackDue, room, asked, answer, small,
+    /\ UNCHANGED <<busy, turns, storeVars, subs, known, subackDue, room, asked, answer, countVars,
                    shardVars, rooms, qos0, leftOnce>>
 
 -----------------------------------------------------------------------------
@@ -500,23 +580,23 @@ Acknowledge ==
     /\ UNCHANGED <<planVars, open, left, removed, inline, coordVars, chan, attached, scan, snap,
                    holdVars, owes, rooms, qos0, leftOnce>>
 
-\* The shard finds that it cannot tell the age of a copy: it stays, unsent, until
-\* the session ends.
-Quarantine ==
+\* The shard finds that a copy has expired, by its clock or because the store refuses the
+\* claim, and lets it go; the store has it until the sweep. One claimed before is sent
+\* again whatever its age.
+Expire ==
     /\ AllowRemoval /\ attached
     /\ \E c \in Copies :
-        /\ mem[c] = "held" /\ store[c] # "gone"
-        /\ mem' = [mem EXCEPT ![c] = "quarantined"]
-    /\ AskTurn("quarantined-asks-no-turn")
+        /\ mem[c] = "held" /\ store[c] # "claimed"
+        /\ mem' = [mem EXCEPT ![c] = "expired"]
+    /\ AskTurn("clock-asks-no-turn")
     /\ UNCHANGED <<planVars, storeVars, coordVars, chan, attached, scan, snap, holdVars, owes,
                    rooms, qos0, leftOnce>>
 
-\* The work turn: the lane opens, the QoS 0 message leaves, the room goes back. The
-\* count is of the copies in memory; one moved by every commit also has those that
-\* no read has answered with.
+\* The work turn: the lane opens, the QoS 0 message leaves, the room goes back. The count
+\* is of the copies in memory; one moved by every commit also has those that no read has
+\* answered with.
 Waiting ==
     {c \in Copies : \/ mem[c] \in {"held", "sent"}
-                    \/ mem[c] = "quarantined" /\ Mutation = "room-counts-quarantined"
                     \/ c \in Sendable /\ Mutation = "inline-under-a-stream-counted"}
 HoldEnds == hold # 0 /\ passed >= hold /\ ~UnsentCopy(mem)
 GivesRoom ==
@@ -538,10 +618,10 @@ Turn ==
 Terminal ==
     /\ connected /\ attached /\ subs = Subs
     /\ open = {} /\ known = {} /\ asked = NoPage /\ news = "no"
-    /\ ~subackDue /\ ~holding /\ ~plan
+    /\ ~subackDue /\ ~holding /\ ~plan /\ swept = 0
     /\ chan = <<>> /\ rooms = 0 /\ room
     /\ scan = "no" /\ ~turn /\ hold = 0 /\ owes = "no"
-    /\ Sendable = {}
+    /\ Stored = {}
     /\ qos0 \in {"none", "out"}
 
 Done == Terminal /\ UNCHANGED vars
@@ -550,8 +630,8 @@ Next ==
     \/ Subscribe \/ QueueSuback \/ AskPage \/ TakePlace \/ ReleasePlace
     \/ StorePage \/ ApplyAnswer
     \/ Unsubscribe \/ LearnUnsubscribe \/ Notify \/ ReceiveRoom \/ AdmitQos0
-    \/ Remove \/ Cut \/ Restart \/ Attach
-    \/ Recv \/ BeginScan \/ EndScan \/ SendCopy \/ Acknowledge \/ Quarantine
+    \/ Remove \/ LearnRemoval \/ Cut \/ Restart \/ Attach
+    \/ Recv \/ BeginScan \/ EndScan \/ SendCopy \/ Acknowledge \/ Expire
     \/ Turn \/ Done
 
 Spec == Init /\ [][Next]_vars
@@ -564,8 +644,11 @@ TypeOK ==
     /\ left \in [Streams -> 0..MaxLeft] /\ removed \in 0..Subs
     /\ store \in [Copies -> {"none", "stored", "claimed", "gone"}]
     /\ rev \in [Copies -> 0..Subs] /\ inline \subseteq Streams
-    /\ mem \in [Copies -> {"absent", "held", "sent", "quarantined", "done"}]
-    /\ answer \in {"none", "served", "refused", "fenced"}
+    /\ mem \in [Copies -> {"absent", "held", "sent", "expired", "done"}]
+    /\ answer \in {"none", "served", "empty", "refused", "fenced"}
+    /\ oneByOne \in 0..PageMax /\ taken \in 0..PageMax
+    /\ waits \in BOOLEAN /\ noted \in BOOLEAN /\ vain \in BOOLEAN
+    /\ swept \in 0..Cardinality(Copies)
     /\ news \in {"no", "low", "zero"} /\ owes \in {"no", "low", "zero"}
     /\ hold \in 0..Subs /\ scanKey \in 0..Subs /\ passed \in 0..Subs
     /\ scan \in {"no", "owed", "reading"}
@@ -589,8 +672,23 @@ PageAskedWithRoom ==
 \* No copy waits for the end of a stream that waits for it.
 NothingBeyondTheFrontier == Stored \subseteq Readable
 
-\* A page of one copy is asked when no sendable one is left: never refused.
-NoPageInVain == answer = "refused" => asked.limit > 1
+\* A page of one copy is asked when no copy is left to send: only one that the shard has
+\* let go may have it refused.
+NoPageInVain ==
+    answer = "refused" /\ asked.limit = 1 => \A c \in Stored : mem[c] = "expired"
+
+\* Between two refusals of a full page the store has taken as many copies, unless every
+\* replay has ended meanwhile. So in a store that stays full a replay has one refused
+\* for each full page of its copies, and one for those that are left.
+FewRefusals == answer = "refused" /\ asked.limit > 1 => taken = PageMax
+
+\* After the refusal of a page of one copy none is asked before a removal is learned. So
+\* there are no more of them than removals, and one.
+NoPageForNothing == asked # NoPage => ~vain
+
+\* The coordinator waits only for a removal that it is still to learn: that of a copy
+\* which has expired.
+WaitHasAnEnd == waits => swept > 0 \/ \E c \in Stored : mem[c] = "expired"
 
 InChan(t) == \E i \in 1..Len(chan) : chan[i].t = t
 
@@ -614,12 +712,14 @@ NoPageForgotten == MayAsk => plan
 -----------------------------------------------------------------------------
 \* Reach witnesses
 
-\* The room comes back because a copy was removed, none being acknowledged.
-NoRoomAfterRemovalWitness ==
-    ~(/\ rooms = 1 /\ known # {}
-      /\ \A c \in Copies : store[c] # "claimed"
-      /\ \E c \in Copies : store[c] = "gone" /\ mem[c] = "done"
-      /\ \E c \in Copies : mem[c] = "quarantined")
+\* The next page waits for the sweep, and for nothing else.
+NoPageWaitsForTheSweepWitness ==
+    ~(/\ waits /\ swept = 0 /\ connected /\ attached /\ room /\ ~busy /\ ~subackDue
+      /\ news = "no" /\ chan = <<>> /\ scan = "no" /\ ~turn /\ Sendable = {})
+
+\* A removal is learned before the refusal that it makes out of date.
+NoRemovalBeforeTheRefusalWitness ==
+    ~(noted /\ answer = "refused" /\ asked.limit = 1 /\ Stored = {} /\ swept = 0)
 
 \* A page refused by a full store while a copy is left waits for the shard.
 NoRefusedPageWaitsWitness ==
@@ -641,7 +741,12 @@ NoPageWaitsForOthersWitness ==
 
 \* A page of one copy for a session without any, the store being full before it.
 NoOneCopyWitness ==
-    ~(asked.limit = 1 /\ answer = "none" /\ Sendable = {} /\ left[asked.stream] > 0)
+    ~(asked.limit = 1 /\ answer = "none" /\ Stored = {} /\ left[asked.stream] > 0)
+
+\* In a store that stays full, a full page is tried again, each time after as many
+\* copies as it would have held.
+NoRefusedAgainWitness ==
+    ~(answer = "refused" /\ Cardinality({c \in Copies : store[c] # "none"}) = 2 * PageMax)
 
 \* The new connection opens while the notice of before it is on its way.
 NoNoticeAcrossAttachWitness ==

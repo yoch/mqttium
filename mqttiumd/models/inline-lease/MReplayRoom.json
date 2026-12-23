@@ -3,7 +3,7 @@
   "status": "specification",
   "acceptance": 2,
   "applies_to": "proposed",
-  "summary": "The exchange between the coordinator, which asks the store for the pages of a retained replay, and the delivery shard, which holds the copies (records 0063, 0066 and 0079): one permission to ask passes between them, given back by the shard once a scan begun after the news of a page has ended and fewer sendable copies than the limit are in memory; a page refused by a full store, asked again for one copy at no copy left, which the store never refuses; a page without a place of the coordinator, held by others, planned again at its release; copies that expire, are purged, quarantined, or whose claim the store refuses; a SUBSCRIBE that commits its copies itself only if no stream is open; two streams, an UNSUBSCRIBE that crosses a page; the key that live QoS 0 messages wait for, passed by the scans of the shard, and the room across a lost connection, a SUBACK never queued, and a restart.",
+  "summary": "The exchange between the coordinator, which asks the store for the pages of a retained replay, and the delivery shard, which holds the copies (records 0063, 0066 and 0079): one permission to ask passes between them, given back by the shard once a scan begun after the news of a page has ended and fewer sendable copies than the limit are in memory; a page refused by a full store, asked again for one copy once the session has none left, expired or not, which the store never refuses, and so on for as many copies as a full page holds before one is tried again; a page without a place of the coordinator, held by others, planned again at its release; copies that expire, that the shard lets go and that the store counts until it removes them, the page of one copy that is refused then waiting for the removal, or copies whose claim it refuses; a SUBSCRIBE that commits its copies itself only if no stream is open; two streams, an UNSUBSCRIBE that crosses a page; the key that live QoS 0 messages wait for, passed by the scans of the shard, and the room across a lost connection, a SUBACK never queued, and a restart.",
   "issues": [
     648
   ],
@@ -21,6 +21,9 @@
         "PageAskedWithRoom",
         "NothingBeyondTheFrontier",
         "NoPageInVain",
+        "FewRefusals",
+        "NoPageForNothing",
+        "WaitHasAnEnd",
         "HoldCoversTheCopies",
         "NothingStranded",
         "NoPageForgotten"
@@ -33,6 +36,35 @@
         "Cut": "tested in repaired-cut",
         "Restart": "tested in repaired-restart",
         "Attach": "tested in repaired-cut and repaired-restart"
+      }
+    },
+    {
+      "config": "MReplayRoom-repaired-full-store.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "OneRoom",
+        "PageAskedWithRoom",
+        "NothingBeyondTheFrontier",
+        "NoPageInVain",
+        "FewRefusals",
+        "NoPageForNothing",
+        "WaitHasAnEnd",
+        "HoldCoversTheCopies",
+        "NothingStranded",
+        "NoPageForgotten"
+      ],
+      "disabled_actions": {
+        "Unsubscribe": "tested in repaired-two-streams",
+        "LearnUnsubscribe": "tested in repaired-two-streams",
+        "AdmitQos0": "tested in repaired-removals",
+        "Remove": "tested in repaired-removals",
+        "Expire": "tested in repaired-removals",
+        "Cut": "tested in repaired-cut",
+        "Restart": "tested in repaired-restart",
+        "Attach": "tested in repaired-cut and repaired-restart",
+        "LearnRemoval": "tested in repaired-removals"
       }
     },
     {
@@ -45,6 +77,9 @@
         "PageAskedWithRoom",
         "NothingBeyondTheFrontier",
         "NoPageInVain",
+        "FewRefusals",
+        "NoPageForNothing",
+        "WaitHasAnEnd",
         "HoldCoversTheCopies",
         "NothingStranded",
         "NoPageForgotten"
@@ -53,10 +88,11 @@
         "TakePlace": "tested in repaired-cut",
         "ReleasePlace": "tested in repaired-cut",
         "Remove": "tested in repaired-removals",
-        "Quarantine": "tested in repaired-removals",
+        "Expire": "tested in repaired-removals",
         "Cut": "tested in repaired-cut",
         "Restart": "tested in repaired-restart",
-        "Attach": "tested in repaired-cut and repaired-restart"
+        "Attach": "tested in repaired-cut and repaired-restart",
+        "LearnRemoval": "tested in repaired-removals"
       }
     },
     {
@@ -69,16 +105,20 @@
         "PageAskedWithRoom",
         "NothingBeyondTheFrontier",
         "NoPageInVain",
+        "FewRefusals",
+        "NoPageForNothing",
+        "WaitHasAnEnd",
         "HoldCoversTheCopies",
         "NothingStranded",
         "NoPageForgotten"
       ],
       "disabled_actions": {
         "Remove": "tested in repaired-removals",
-        "Quarantine": "tested in repaired-removals",
+        "Expire": "tested in repaired-removals",
         "Unsubscribe": "tested in repaired-two-streams",
         "LearnUnsubscribe": "tested in repaired-two-streams",
-        "Restart": "tested in repaired-restart"
+        "Restart": "tested in repaired-restart",
+        "LearnRemoval": "tested in repaired-removals"
       }
     },
     {
@@ -91,6 +131,9 @@
         "PageAskedWithRoom",
         "NothingBeyondTheFrontier",
         "NoPageInVain",
+        "FewRefusals",
+        "NoPageForNothing",
+        "WaitHasAnEnd",
         "HoldCoversTheCopies",
         "NothingStranded",
         "NoPageForgotten"
@@ -99,9 +142,10 @@
         "TakePlace": "tested in repaired-cut",
         "ReleasePlace": "tested in repaired-cut",
         "Remove": "tested in repaired-removals",
-        "Quarantine": "tested in repaired-removals",
+        "Expire": "tested in repaired-removals",
         "AdmitQos0": "tested in repaired-removals",
-        "Restart": "tested in repaired-restart"
+        "Restart": "tested in repaired-restart",
+        "LearnRemoval": "tested in repaired-removals"
       }
     },
     {
@@ -114,6 +158,9 @@
         "PageAskedWithRoom",
         "NothingBeyondTheFrontier",
         "NoPageInVain",
+        "FewRefusals",
+        "NoPageForNothing",
+        "WaitHasAnEnd",
         "HoldCoversTheCopies",
         "NothingStranded",
         "NoPageForgotten"
@@ -128,10 +175,16 @@
       }
     },
     {
-      "config": "MReplayRoom-reach-room-after-removal.cfg",
+      "config": "MReplayRoom-reach-page-waits-for-the-sweep.cfg",
       "kind": "reach",
       "expect": "violation",
-      "invariant": "NoRoomAfterRemovalWitness"
+      "invariant": "NoPageWaitsForTheSweepWitness"
+    },
+    {
+      "config": "MReplayRoom-reach-removal-before-the-refusal.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoRemovalBeforeTheRefusalWitness"
     },
     {
       "config": "MReplayRoom-reach-refused-page-waits.cfg",
@@ -144,6 +197,12 @@
       "kind": "reach",
       "expect": "violation",
       "invariant": "NoOneCopyWitness"
+    },
+    {
+      "config": "MReplayRoom-reach-refused-again.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoRefusedAgainWitness"
     },
     {
       "config": "MReplayRoom-reach-subscribe-under-a-stream.cfg",
@@ -193,7 +252,7 @@
       "expect": "deadlock",
       "pending": {
         "date": "2026-12-23",
-        "reason": "The exchange between coordinator and shard is not yet built; the README names the tests to be written with it."
+        "reason": "The test that the README names comes with the paged replay, which is not in this tree yet."
       }
     },
     {
@@ -203,17 +262,37 @@
       "invariant": "NoPageInVain",
       "pending": {
         "date": "2026-12-23",
-        "reason": "The exchange between coordinator and shard is not yet built; the README names the tests to be written with it."
+        "reason": "The test that the README names comes with the paged replay, which is not in this tree yet."
+      }
+    },
+    {
+      "config": "MReplayRoom-mut-whole-page-after-one-copy.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "FewRefusals",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names comes with the paged replay, which is not in this tree yet."
+      }
+    },
+    {
+      "config": "MReplayRoom-mut-one-by-one-asks-low.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoPageInVain",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names comes with the paged replay, which is not in this tree yet."
       }
     },
     {
       "config": "MReplayRoom-mut-full-refuses-one-copy.cfg",
       "kind": "guard",
       "expect": "violation",
-      "invariant": "NoPageInVain",
+      "invariant": "WaitHasAnEnd",
       "pending": {
         "date": "2026-12-23",
-        "reason": "The exchange between coordinator and shard is not yet built; the README names the tests to be written with it."
+        "reason": "The test that the README names comes with the paged replay, which is not in this tree yet."
       }
     },
     {
@@ -223,7 +302,7 @@
       "invariant": "NoPageInVain",
       "pending": {
         "date": "2026-12-23",
-        "reason": "The exchange between coordinator and shard is not yet built; the README names the tests to be written with it."
+        "reason": "The test that the README names comes with the paged replay, which is not in this tree yet."
       }
     },
     {
@@ -232,7 +311,7 @@
       "expect": "deadlock",
       "pending": {
         "date": "2026-12-23",
-        "reason": "The exchange between coordinator and shard is not yet built; the README names the tests to be written with it."
+        "reason": "The test that the README names comes with the paged replay, which is not in this tree yet."
       }
     },
     {
@@ -262,7 +341,7 @@
       "invariant": "NoPageForgotten",
       "pending": {
         "date": "2026-12-23",
-        "reason": "The exchange between coordinator and shard is not yet built; the README names the tests to be written with it."
+        "reason": "The test that the README names comes with the paged replay, which is not in this tree yet."
       }
     },
     {
@@ -281,7 +360,7 @@
       "expect": "deadlock",
       "pending": {
         "date": "2026-12-23",
-        "reason": "The exchange between coordinator and shard is not yet built; the README names the tests to be written with it."
+        "reason": "The test that the README names comes with the paged replay, which is not in this tree yet."
       }
     },
     {
@@ -291,16 +370,37 @@
       "invariant": "PageAskedWithRoom",
       "pending": {
         "date": "2026-12-23",
-        "reason": "The exchange between coordinator and shard is not yet built; the README names the tests to be written with it."
+        "reason": "The test that the README names comes with the paged replay, which is not in this tree yet."
       }
     },
     {
-      "config": "MReplayRoom-mut-room-counts-quarantined.cfg",
+      "config": "MReplayRoom-mut-refused-copy-asks-at-once.cfg",
       "kind": "guard",
-      "expect": "deadlock",
+      "expect": "violation",
+      "invariant": "NoPageForNothing",
       "pending": {
         "date": "2026-12-23",
-        "reason": "The exchange between coordinator and shard is not yet built; the README names the tests to be written with it."
+        "reason": "The test that the README names comes with the paged replay, which is not in this tree yet."
+      }
+    },
+    {
+      "config": "MReplayRoom-mut-removal-ends-no-wait.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "WaitHasAnEnd",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names comes with the paged replay, which is not in this tree yet."
+      }
+    },
+    {
+      "config": "MReplayRoom-mut-removal-in-flight-is-lost.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "WaitHasAnEnd",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names comes with the paged replay, which is not in this tree yet."
       }
     },
     {
@@ -309,7 +409,7 @@
       "expect": "deadlock",
       "pending": {
         "date": "2026-12-23",
-        "reason": "The exchange between coordinator and shard is not yet built; the README names the tests to be written with it."
+        "reason": "The test that the README names comes with the paged replay, which is not in this tree yet."
       }
     },
     {
@@ -318,7 +418,7 @@
       "expect": "deadlock",
       "pending": {
         "date": "2026-12-23",
-        "reason": "The exchange between coordinator and shard is not yet built; the README names the tests to be written with it."
+        "reason": "The test that the README names comes with the paged replay, which is not in this tree yet."
       }
     },
     {
@@ -337,7 +437,7 @@
       "invariant": "PageAskedWithRoom",
       "pending": {
         "date": "2026-12-23",
-        "reason": "The exchange between coordinator and shard is not yet built; the README names the tests to be written with it."
+        "reason": "The test that the README names comes with the paged replay, which is not in this tree yet."
       }
     },
     {
@@ -397,7 +497,7 @@
       "invariant": "NothingStranded",
       "pending": {
         "date": "2026-12-23",
-        "reason": "The exchange between coordinator and shard is not yet built; the README names the tests to be written with it."
+        "reason": "The test that the README names comes with the paged replay, which is not in this tree yet."
       }
     },
     {
@@ -411,7 +511,7 @@
       }
     },
     {
-      "config": "MReplayRoom-mut-quarantined-asks-no-turn.cfg",
+      "config": "MReplayRoom-mut-clock-asks-no-turn.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NothingStranded",
