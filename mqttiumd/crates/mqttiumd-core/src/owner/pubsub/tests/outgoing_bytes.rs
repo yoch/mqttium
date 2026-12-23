@@ -633,13 +633,8 @@ fn a_received_message_holds_no_content() {
             owner.pubsub.deliveries.drop_content(0);
         }
         let row = owner.pubsub.deliveries.row(0);
-        assert!(!row.wants_content(ConnectionGeneration::new(11), owner.message_now));
-        assert!(
-            !owner
-                .pubsub
-                .deliveries
-                .lacks_content(TARGET, owner.message_now)
-        );
+        assert!(!row.wants_content(ConnectionGeneration::new(11)));
+        assert!(!owner.pubsub.deliveries.lacks_content(TARGET));
         known(&mut owner, *effect, command);
         assert_eq!(owner.pubsub.loaded_bytes(), 0);
     }

@@ -3573,6 +3573,9 @@ fn reload_victims_in_order(tls_first: bool) {
             "pending victim first"
         };
         configure(runtime, &write_config_of(directory, &[ALICE], None));
+        // The pool gives a check up by the real clock: a slow machine must not
+        // have B answered busy before its open.
+        runtime.limits.settings.bounds.connect = PATIENCE;
         let clock = crate::mono::Frozen::at(Instant::now());
         let established = |runtime: &mut Runtime<'_>| {
             let (a, a_client) = tls_test_peer(runtime, directory);

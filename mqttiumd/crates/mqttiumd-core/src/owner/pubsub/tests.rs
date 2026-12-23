@@ -7472,12 +7472,7 @@ fn an_offline_session_gives_its_payload_way_and_reads_it_back() {
         },
     );
     assert_eq!(owner.pubsub.loaded_bytes(), 0);
-    assert!(
-        owner
-            .pubsub
-            .deliveries
-            .lacks_content(TARGET, owner.message_now)
-    );
+    assert!(owner.pubsub.deliveries.lacks_content(TARGET));
     let row = owner.pubsub.delivery(store[0].delivery).unwrap();
     assert!(
         owner.pubsub.deliveries.row(row).claim.is_some(),
