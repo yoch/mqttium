@@ -19,6 +19,39 @@ env:
   PYTHONUNBUFFERED: "1"
 
 jobs:
+  # Whether a pull request changes something outside mqttiumd/. Otherwise the
+  # rest of its tree is that of a commit of main, which passed the jobs that
+  # need this one, and they are skipped. Any other base than main, and a push,
+  # count as a change. `quality` reads the whole repository: it always runs.
+  changes:
+    name: changes
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      python: ${{ steps.compare.outputs.python }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - id: compare
+        env:
+          BASE: ${{ github.base_ref == 'main' && github.event.pull_request.base.sha || '' }}
+        run: |
+          set -euo pipefail
+          differs=1
+          if [ -n "$BASE" ]; then
+            git fetch --quiet --depth=1 origin "$BASE"
+            differs=0
+            git diff --quiet "$BASE" HEAD -- . ':(exclude)mqttiumd' || differs=$?
+          fi
+          case "$differs" in
+            0) echo "python=identical" >> "$GITHUB_OUTPUT" ;;
+            1) echo "python=changed" >> "$GITHUB_OUTPUT" ;;
+            *) exit "$differs" ;;
+          esac
+
   # Keep this job name until branch protection has migrated to "CI required".
   quality:
     name: quality
@@ -91,7 +124,8 @@ jobs:
 
   # Keep the generated contexts test (3.11) ... test (3.15) during migration.
   test:
-    if: github.event.pull_request.draft != true
+    needs: changes
+    if: needs.changes.outputs.python == 'changed'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
@@ -133,7 +167,8 @@ jobs:
 
   resilience:
     name: Resilience
-    if: github.event.pull_request.draft != true
+    needs: changes
+    if: needs.changes.outputs.python == 'changed'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -155,7 +190,8 @@ jobs:
 
   formal:
     name: Formal models (TLC)
-    if: github.event.pull_request.draft != true
+    needs: changes
+    if: needs.changes.outputs.python == 'changed'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -174,7 +210,8 @@ jobs:
 
   cross-platform:
     name: Cross-platform (${{ matrix.os }}, Python ${{ matrix.python-version }})
-    if: github.event.pull_request.draft != true
+    needs: changes
+    if: needs.changes.outputs.python == 'changed'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
@@ -202,7 +239,8 @@ jobs:
   # to give. "CI required" does not wait for it.
   macos:
     name: Cross-platform (${{ matrix.os }}, Python ${{ matrix.python-version }})
-    if: github.event.pull_request.draft != true
+    needs: changes
+    if: needs.changes.outputs.python == 'changed'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
@@ -229,7 +267,8 @@ jobs:
   # Keep this job name until branch protection has migrated to "CI required".
   fuzz:
     name: fuzz
-    if: github.event.pull_request.draft != true
+    needs: changes
+    if: needs.changes.outputs.python == 'changed'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -292,7 +331,8 @@ jobs:
   # Keep this job name until branch protection has migrated to "CI required".
   package:
     name: package
-    if: github.event.pull_request.draft != true
+    needs: changes
+    if: needs.changes.outputs.python == 'changed'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -386,7 +426,7 @@ jobs:
   required:
     name: CI required
     if: always()
-    needs: [quality, test, resilience, formal, cross-platform, fuzz, package, package-python315]
+    needs: [changes, quality, test, resilience, formal, cross-platform, fuzz, package, package-python315]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
@@ -399,10 +439,15 @@ jobs:
           import os
 
           results = json.loads(os.environ["RESULTS"])
+          # A skipped job is accepted on one ground: `changes` succeeded and
+          # found nothing for it to test. `quality` always runs.
+          changes = results["changes"]
+          identical = changes["result"] == "success" and changes["outputs"].get("python") == "identical"
           failed = {
               name: value["result"]
               for name, value in results.items()
               if value["result"] != "success"
+              and not (identical and value["result"] == "skipped" and name != "quality")
           }
           if failed:
               raise SystemExit(f"blocking CI jobs did not succeed: {failed}")
