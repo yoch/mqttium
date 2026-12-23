@@ -1111,6 +1111,12 @@ pub fn accounts_match_what_is_held(state: &DurableState) -> Result<(), &'static 
                 }
                 count(publication.topic.len() + properties.len())
             })
+            .chain(
+                state
+                    .replay_streams
+                    .values()
+                    .map(|stream| count(stream.after_topic.as_ref().map_or(0, Vec::len))),
+            )
             .sum(),
         references: References::new(count(state.obligations.len() + state.retained.len())),
         exchange_slots: ExchangeSlots::new(count(state.inbound.len() + state.outbound.len())),

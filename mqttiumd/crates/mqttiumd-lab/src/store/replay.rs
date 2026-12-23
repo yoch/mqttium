@@ -171,6 +171,7 @@ pub(super) fn subscribe(
 ) -> Guard<CommitFacts> {
     let update = &command.update;
     let session = update.session;
+    let before = state.accounts;
     if let Some(now) = observed {
         check_message_observation(state, now).map_err(|_| FAILED)?;
     }
@@ -222,25 +223,26 @@ pub(super) fn subscribe(
     let revision = commit_revision(state);
     let Some(copies) = copies else {
         for (change, replay) in changes.iter().zip(&replays) {
-            let key = (session, change.topic.as_slice().to_vec());
+            let filter = change.topic.as_slice();
+            if replay.is_some() || change.granted.is_none() {
+                stop(state, session, filter);
+            }
             if replay.is_some() {
                 let stream = ReplayStreamRecord {
                     cutoff_rev: revision,
                     after_topic: None,
                 };
+                let key = (session, filter.to_vec());
                 state.replay_streams.insert(key, stream);
-            } else if change.granted.is_none() {
-                state.replay_streams.remove(&key);
             }
         }
         *cutoff_rev = Some(revision);
         return Ok(facts);
     };
     for (change, _) in asked {
-        let key = (session, change.topic.as_slice().to_vec());
-        state.replay_streams.remove(&key);
+        stop(state, session, change.topic.as_slice());
     }
-    state.charge(costs(state, &copies)?)?;
+    state.charge_after(&before, costs(state, &copies)?)?;
     *replayed = queue(
         state,
         &copies,
@@ -257,7 +259,8 @@ pub(super) fn subscribe(
     Ok(facts)
 }
 
-/// Serves the next page of the replay of one filter.
+/// Serves the next page of the replay of one filter: the first of its session,
+/// the only one that has gone on from its beginning.
 pub(super) fn page(
     state: &mut DurableState,
     command: &ReplayPage,
@@ -268,11 +271,11 @@ pub(super) fn page(
     check_message_observation(state, command.observed).map_err(|_| FAILED)?;
     state.active_session(session, command.session_revision)?;
     retained_memory::validate(state, ReadBudget::complete()).map_err(|_| FAILED)?;
-    let key = (session, filter.to_vec());
-    let stream = state.replay_streams.get(&key).ok_or(FAILED)?.clone();
-    if stream.cutoff_rev != command.expected_cutoff_rev {
+    if first(state, session) != Some((command.expected_cutoff_rev, filter)) {
         return Err(FAILED);
     }
+    let key = (session, filter.to_vec());
+    let stream = state.replay_streams.get(&key).ok_or(FAILED)?.clone();
     // As the subscription is now.
     let &RouteTarget { qos, options, .. } = subscription(state, session, filter).ok_or(FAILED)?;
 
@@ -306,13 +309,16 @@ pub(super) fn page(
     let exhausted = visited == ahead.len();
     let last = (!exhausted).then(|| ahead[visited - 1].path.to_vec());
 
-    state.charge(Accounts::RECEIPT)?;
-    let costs = costs(state, &copies)?;
-    if let Err(full) = state.charge(costs) {
+    let before = state.accounts;
+    state.accounts.publication_bytes -= stream.own_bytes();
+    state.charge_after(&before, Accounts::RECEIPT)?;
+    let mut costs = costs(state, &copies)?;
+    costs.publication_bytes += last.as_ref().map_or(0, Vec::len) as u64;
+    if let Err(full) = state.charge_after(&before, costs) {
         // The room that this session waits for may be held by what waits for
         // the end of its replay: one message goes above the limits, unless a
-        // copy it has gives its place back when it is sent.
-        if command.limit > 1 || has_a_copy_to_send(state, session, command.observed)? {
+        // copy it has gives its place back when it leaves.
+        if command.limit > 1 || has_a_copy(state, session, command.observed)? {
             return Err(full);
         }
         let held = &mut state.accounts;
@@ -341,19 +347,18 @@ pub(super) fn page(
     })
 }
 
-/// Whether `session` has a copy of a replay that is started, or that neither
-/// has expired nor is of an unknown age.
-fn has_a_copy_to_send(state: &DurableState, session: SessionId, now: MessageTime) -> Guard<bool> {
+/// Whether `session` has a copy of a replay, expired or not. One of an unknown
+/// age that is not started does not count: it stays as long as the session.
+fn has_a_copy(state: &DurableState, session: SessionId, now: MessageTime) -> Guard<bool> {
     for (delivery, record) in &state.obligations {
         if record.target != session || record.cause != DeliveryCause::RetainedReplay {
             continue;
         }
         let publication = state.publications.get(&delivery.publication);
-        let fresh = match publication.ok_or(FAILED)?.expiry {
-            None => true,
-            Some(expiry) => matches!(expiry.state(now), Ok(ExpiryState::Fresh { .. })),
-        };
-        if fresh || state.outbound.get(delivery).is_some_and(|c| c.started) {
+        let expiry = publication.ok_or(FAILED)?.expiry;
+        let stays =
+            expiry.is_some_and(|e| matches!(e.state(now), Ok(ExpiryState::TemporalUncertain)));
+        if !stays || state.outbound.get(delivery).is_some_and(|c| c.started) {
             return Ok(true);
         }
     }
@@ -369,21 +374,48 @@ fn subscription<'a>(
     targets.iter().find(|target| target.session == session)
 }
 
-/// The cut-off of the oldest replay of `session` under way: the work committed
-/// after it waits for its end.
-pub(super) fn frontier(state: &DurableState, session: SessionId) -> Option<Revision> {
+/// The cut-off and the filter of the replay of `session` that is served next.
+fn first(state: &DurableState, session: SessionId) -> Option<(Revision, &[u8])> {
     let streams = state.replay_streams.iter();
     streams
         .filter(|((of, _), _)| *of == session)
-        .map(|(_, stream)| stream.cutoff_rev)
+        .map(|((_, filter), stream)| (stream.cutoff_rev, filter.as_slice()))
         .min()
 }
 
-/// A replay ends with its subscription, and started with a commit.
+/// The cut-off of the oldest replay of `session` under way: the work committed
+/// after it waits for its end.
+pub(super) fn frontier(state: &DurableState, session: SessionId) -> Option<Revision> {
+    first(state, session).map(|(cutoff, _)| cutoff)
+}
+
+/// The replay of `filter` ends, if one is under way.
+pub(super) fn stop(state: &mut DurableState, session: SessionId, filter: &[u8]) {
+    if let Some(stream) = state.replay_streams.remove(&(session, filter.to_vec())) {
+        state.accounts.publication_bytes -= stream.own_bytes();
+    }
+}
+
+/// Every replay of `session` ends.
+pub(super) fn stop_all(state: &mut DurableState, session: SessionId) {
+    let accounts = &mut state.accounts;
+    state.replay_streams.retain(|(of, _), stream| {
+        let ends = *of == session;
+        if ends {
+            accounts.publication_bytes -= stream.own_bytes();
+        }
+        !ends
+    });
+}
+
+/// A replay ends with its subscription, and started with a commit. The first
+/// of its session alone has served pages.
 pub(super) fn validate(state: &DurableState) -> Result<(), ReadError> {
     for ((session, filter), stream) in &state.replay_streams {
+        let place = Some((stream.cutoff_rev, filter.as_slice()));
         if subscription(state, *session, filter).is_none()
             || stream.cutoff_rev.get() > state.revision
+            || (stream.after_topic.is_some() && first(state, *session) != place)
         {
             return Err(ReadError::InvalidData);
         }

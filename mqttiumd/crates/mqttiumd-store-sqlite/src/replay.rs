@@ -242,9 +242,9 @@ pub(super) fn subscribe(
             for (change, replay) in changes.iter().zip(&replays) {
                 let filter = change.topic.as_slice();
                 if replay.is_some() {
-                    start(conn, update.session, filter, meta.commit_revision())?;
+                    start(conn, meta, update.session, filter)?;
                 } else if change.granted.is_none() {
-                    stop(conn, update.session, filter)?;
+                    stop(conn, meta, update.session, filter)?;
                 }
             }
             if let CommitFacts::SubscriptionsChanged { cutoff_rev, .. } = &mut facts {
@@ -264,7 +264,7 @@ pub(super) fn subscribe(
         let mut facts = pubsub::updates(conn, meta, routes, update)?;
         // One asked for again when no topic of it is left has nothing to serve.
         for (change, _) in &asked {
-            stop(conn, update.session, change.topic.as_slice())?;
+            stop(conn, meta, update.session, change.topic.as_slice())?;
         }
         charge(meta, copies(plans.iter().map(|(_, entry, _)| *entry)))?;
         if let CommitFacts::SubscriptionsChanged {
@@ -292,7 +292,8 @@ pub(super) fn subscribe(
     })
 }
 
-/// Serves the next page of the replay of one filter.
+/// Serves the next page of the replay of one filter: the first of its session,
+/// the only one that has gone on from its beginning.
 pub(super) fn page(
     conn: &Connection,
     meta: &mut Meta,
@@ -320,12 +321,11 @@ pub(super) fn page(
     )? {
         return refused(failed);
     }
-    let Some(UnderWay { cutoff, after }) = under_way(conn, session, filter)? else {
-        return refused(failed);
+    let cutoff = command.expected_cutoff_rev;
+    let after = match next_replay(conn, session, filter)? {
+        Some(next) if next.asked && next.cutoff == cutoff => next.after,
+        _ => return refused(failed),
     };
-    if cutoff != command.expected_cutoff_rev {
-        return refused(failed);
-    }
     // The options in force now, which a later SUBSCRIBE may have changed.
     let Some((granted, options)) = route(conn, session, filter)? else {
         return refused(failed);
@@ -348,14 +348,12 @@ pub(super) fn page(
                 )
             },
         )?;
-        // First, for the copy may leave the store above its limits.
+        place_left(meta, place(after.as_deref()))?;
+        // Before the copies, which may leave the store above its limits.
         charge(meta, Accounts::RECEIPT)?;
-        charge_page(
-            conn,
-            meta,
-            command,
-            copies(page.served.iter().map(|(_, entry)| *entry)),
-        )?;
+        let mut costs = copies(page.served.iter().map(|(_, entry)| *entry));
+        costs.publication_bytes += place(page.after);
+        charge_page(conn, meta, command, costs)?;
         let queue = Queue {
             operation: command.operation,
             session,
@@ -368,7 +366,7 @@ pub(super) fn page(
         }
         match page.after {
             Some(after) => go_on(conn, session, filter, after)?,
-            None => stop(conn, session, filter)?,
+            None => _ = remove(conn, session, filter)?,
         }
         Ok(CommitFacts::ReplayPageServed {
             session,
@@ -379,36 +377,36 @@ pub(super) fn page(
     })
 }
 
-/// Charges the copies of a page.
+/// Charges `costs`: the copies of a page, and how far it has come.
 ///
-/// A page of one message for a session that has no other copy to send is
-/// compared neither with the memory of the stored messages nor with their
-/// recipients: the messages that fill the store may be those which wait for the
-/// end of this replay, and refusing it would hold them for good. Any other page
-/// is refused as an admission is, and asked for again.
+/// A page of one message for a session that has no other copy is compared
+/// neither with the memory of the stored messages nor with their recipients:
+/// the messages that fill the store may be those which wait for the end of this
+/// replay, and refusing it would hold them for good. Any other page is refused
+/// as an admission is, and asked for again.
 fn charge_page(
     conn: &Connection,
     meta: &mut Meta,
     command: &ReplayPage,
-    copies: Accounts,
+    costs: Accounts,
 ) -> Guard<()> {
-    let refusal = match charge(meta, copies) {
+    let refusal = match charge(meta, costs) {
         Err(Abort::Refused(refusal)) => refusal,
         charged => return charged,
     };
-    if command.limit > 1 || sends_a_copy(conn, command.session, command.observed)? {
+    if command.limit > 1 || has_a_copy(conn, command.session, command.observed)? {
         return refused(refusal);
     }
     meta.accounts = meta
         .accounts
-        .with(copies)
+        .with(costs)
         .map_err(|short| Abort::Refused(RejectReason::CapacityExceeded(short)))?;
     Ok(())
 }
 
-/// Whether `session` has a copy of a replay to send, the room of which its end
-/// gives back: one started, or neither expired nor of an unknown age.
-fn sends_a_copy(conn: &Connection, session: SessionId, now: MessageTime) -> Result<bool, Fault> {
+/// Whether `session` has a copy of a replay, expired or not. One of an unknown
+/// age that is not started does not count: it stays as long as the session.
+fn has_a_copy(conn: &Connection, session: SessionId, now: MessageTime) -> Result<bool, Fault> {
     let mut statement = conn.prepare_cached(
         "SELECT p.expiry_domain,p.expiry_tick,p.expiry_interval,coalesce(c.started,0) \
          FROM obligations o JOIN publications p ON p.id=o.publication \
@@ -419,13 +417,9 @@ fn sends_a_copy(conn: &Connection, session: SessionId, now: MessageTime) -> Resu
     while let Some(row) = rows.next()? {
         let started = message_expiry::started(row, 3)?;
         let expiry = message_expiry::decode(row, 0)?;
-        let kept = expiry.is_some_and(|expiry| {
-            matches!(
-                expiry.state(now),
-                Ok(ExpiryState::Expired | ExpiryState::TemporalUncertain)
-            )
-        });
-        if started || !kept {
+        let stays =
+            expiry.is_some_and(|e| matches!(e.state(now), Ok(ExpiryState::TemporalUncertain)));
+        if started || !stays {
             return Ok(true);
         }
     }
@@ -448,46 +442,68 @@ fn route(
 }
 
 /// The replay of `filter` starts, or starts again, from its first topic.
-fn start(conn: &Connection, session: SessionId, filter: &[u8], cutoff: Revision) -> Guard<()> {
-    conn.prepare_cached(
-        "INSERT OR REPLACE INTO replay_streams (session,filter,cutoff_rev,after_topic) \
-         VALUES(?1,?2,?3,NULL)",
-    )?
-    .execute(params![
-        session.to_be_bytes().as_slice(),
-        filter,
-        cutoff.to_be_bytes().as_slice()
-    ])?;
+fn start(conn: &Connection, meta: &mut Meta, session: SessionId, filter: &[u8]) -> Guard<()> {
+    stop(conn, meta, session, filter)?;
+    conn.prepare_cached("INSERT INTO replay_streams (session,filter,cutoff_rev) VALUES(?1,?2,?3)")?
+        .execute(params![
+            session.to_be_bytes().as_slice(),
+            filter,
+            meta.commit_revision().to_be_bytes().as_slice()
+        ])?;
     Ok(())
 }
 
-/// A replay under way.
-struct UnderWay {
+/// The replay of a session that is served next.
+struct NextReplay {
+    /// Whether it is that of the filter asked for.
+    asked: bool,
     cutoff: Revision,
     /// The last topic it has visited.
     after: Option<Vec<u8>>,
 }
 
-fn under_way(
+const NEXT: &str = "SELECT filter=?2,cutoff_rev,after_topic FROM replay_streams \
+     INDEXED BY replay_streams_by_cutoff WHERE session=?1 ORDER BY cutoff_rev,filter LIMIT 1";
+
+fn next_replay(
     conn: &Connection,
     session: SessionId,
     filter: &[u8],
-) -> Result<Option<UnderWay>, Fault> {
-    conn.prepare_cached(
-        "SELECT cutoff_rev,after_topic FROM replay_streams WHERE session=?1 AND filter=?2",
-    )?
-    .query_row(params![session.to_be_bytes().as_slice(), filter], |row| {
-        Ok((
-            reader::copy_blob(row, 0, 8)?,
-            reader::optional_blob(row, 1, STORED_TOPIC_BYTES)?,
-        ))
-    })
-    .optional()?
-    .map(|(cutoff, after)| {
-        let cutoff = Revision::new(blob_u64(&cutoff)?);
-        Ok(UnderWay { cutoff, after })
-    })
-    .transpose()
+) -> Result<Option<NextReplay>, Fault> {
+    conn.prepare_cached(NEXT)?
+        .query_row(params![session.to_be_bytes().as_slice(), filter], |row| {
+            Ok((
+                row.get(0)?,
+                reader::copy_blob(row, 1, 8)?,
+                reader::optional_blob(row, 2, STORED_TOPIC_BYTES)?,
+            ))
+        })
+        .optional()?
+        .map(|(asked, cutoff, after)| {
+            let cutoff = Revision::new(blob_u64(&cutoff)?);
+            Ok(NextReplay {
+                asked,
+                cutoff,
+                after,
+            })
+        })
+        .transpose()
+}
+
+/// What it takes of the memory of the stored messages to know how far a replay
+/// has come (`ReplayStreamRecord::own_bytes`).
+fn place(after: Option<&[u8]>) -> u64 {
+    after.map_or(0, <[u8]>::len) as u64
+}
+
+/// The place of a replay leaves the accounts.
+fn place_left(meta: &mut Meta, publication_bytes: u64) -> Result<(), Fault> {
+    let place = Accounts {
+        publication_bytes,
+        ..Accounts::NONE
+    };
+    meta.accounts = meta.accounts.released(place).ok_or(Fault::Corrupt)?;
+    Ok(())
 }
 
 fn go_on(conn: &Connection, session: SessionId, filter: &[u8], after: &[u8]) -> Guard<()> {
@@ -501,18 +517,47 @@ fn go_on(conn: &Connection, session: SessionId, filter: &[u8], after: &[u8]) -> 
     }
 }
 
+/// Removes the replay of `filter`, if one is under way, and gives the bytes of
+/// its place.
+fn remove(conn: &Connection, session: SessionId, filter: &[u8]) -> Result<u64, Fault> {
+    let mut removed = conn.prepare_cached(
+        "DELETE FROM replay_streams WHERE session=?1 AND filter=?2 \
+         RETURNING coalesce(length(after_topic),0)",
+    )?;
+    places(removed.query(params![session.to_be_bytes().as_slice(), filter])?)
+}
+
+/// The bytes of the places that a `DELETE` returns.
+fn places(mut removed: rusqlite::Rows<'_>) -> Result<u64, Fault> {
+    let mut bytes = 0;
+    while let Some(row) = removed.next()? {
+        bytes += u64::try_from(row.get::<_, i64>(0)?).map_err(|_| Fault::Corrupt)?;
+    }
+    Ok(bytes)
+}
+
 /// The replay of `filter` ends, if one is under way.
-pub(super) fn stop(conn: &Connection, session: SessionId, filter: &[u8]) -> Result<(), Fault> {
-    conn.prepare_cached("DELETE FROM replay_streams WHERE session=?1 AND filter=?2")?
-        .execute(params![session.to_be_bytes().as_slice(), filter])?;
-    Ok(())
+pub(super) fn stop(
+    conn: &Connection,
+    meta: &mut Meta,
+    session: SessionId,
+    filter: &[u8],
+) -> Result<(), Fault> {
+    let bytes = remove(conn, session, filter)?;
+    place_left(meta, bytes)
 }
 
 /// Every replay of `session` ends.
-pub(super) fn stop_all(conn: &Connection, session: SessionId) -> Result<(), Fault> {
-    conn.prepare_cached("DELETE FROM replay_streams WHERE session=?1")?
-        .execute([session.to_be_bytes().as_slice()])?;
-    Ok(())
+pub(super) fn stop_all(
+    conn: &Connection,
+    meta: &mut Meta,
+    session: SessionId,
+) -> Result<(), Fault> {
+    let mut removed = conn.prepare_cached(
+        "DELETE FROM replay_streams WHERE session=?1 RETURNING coalesce(length(after_topic),0)",
+    )?;
+    let bytes = places(removed.query([session.to_be_bytes().as_slice()])?)?;
+    place_left(meta, bytes)
 }
 
 const OLDEST: &str = "SELECT min(cutoff_rev) FROM replay_streams \
@@ -535,8 +580,8 @@ pub(super) fn frontier(conn: &Connection, session: SessionId) -> Result<Option<R
 mod tests {
     use super::*;
 
-    /// The oldest replay of a session is read without the others: a client may
-    /// have one for each of its filters.
+    /// The replay to serve next, and its cut-off, are read without the others:
+    /// a client may have one for each of its filters.
     #[test]
     fn the_oldest_replay_is_the_first_of_its_index() {
         use rusqlite::StatementStatus;
@@ -544,7 +589,7 @@ mod tests {
         conn.execute_batch(schema::CREATE).expect("schema");
         let session = SessionId::new(7);
         let steps = |filters: std::ops::Range<u64>| {
-            for filter in filters {
+            for filter in filters.clone() {
                 conn.execute(
                     "INSERT INTO replay_streams (session,filter,cutoff_rev) VALUES (?1,?2,?3)",
                     params![
@@ -556,8 +601,16 @@ mod tests {
                 .expect("a replay");
             }
             let oldest = frontier(&conn, session).ok().flatten();
-            let statement = conn.prepare_cached(OLDEST).expect("statement");
-            (oldest, statement.reset_status(StatementStatus::VmStep))
+            let last = filters.end - 1;
+            let next = next_replay(&conn, session, &last.to_be_bytes())
+                .ok()
+                .flatten();
+            assert!(next.is_some_and(|next| next.asked && Some(next.cutoff) == oldest));
+            let steps = [OLDEST, NEXT].map(|sql| {
+                let statement = conn.prepare_cached(sql).expect("statement");
+                statement.reset_status(StatementStatus::VmStep)
+            });
+            (oldest, steps)
         };
         let (oldest, few) = steps(0..2);
         assert_eq!(oldest, Some(Revision::new(999)));

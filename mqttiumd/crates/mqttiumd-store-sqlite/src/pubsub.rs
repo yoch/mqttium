@@ -150,7 +150,7 @@ fn route_updates<'a>(
                 .prepare_cached("DELETE FROM routes WHERE topic=?1 AND session=?2")?
                 .execute(params![topic, target.as_slice()])?;
             meta.routes_staged -= i64::try_from(removed).map_err(|_| Abort::Fault)?;
-            replay::stop(conn, session, topic)?;
+            replay::stop(conn, meta, session, topic)?;
         }
     }
     if meta.routes_staged > staged {

@@ -4352,7 +4352,7 @@ fn check_row_counts(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
     let counted = Accounts {
         payloads,
         payload_bytes: PayloadBytes::new(u64::try_from(bytes).map_err(|_| Fault::Corrupt)?),
-        publication_bytes,
+        publication_bytes: publication_bytes + counts::replay_places(conn)?,
         wills,
         will_bytes,
         retained,

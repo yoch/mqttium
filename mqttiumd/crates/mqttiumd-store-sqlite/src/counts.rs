@@ -44,6 +44,16 @@ pub(super) fn publications(conn: &Connection, bound: usize) -> Result<(usize, u6
     ))
 }
 
+/// The bytes of how far the replays have come
+/// (`ReplayStreamRecord::own_bytes`).
+pub(super) fn replay_places(conn: &Connection) -> Result<u64, Fault> {
+    let (_, bytes) = whole(
+        conn,
+        "SELECT count(*), coalesce(sum(length(after_topic)), 0) FROM replay_streams",
+    )?;
+    Ok(bytes)
+}
+
 /// The Wills and the bytes of their contents (`will_content`).
 pub(super) fn wills(conn: &Connection) -> Result<(u64, u64), Fault> {
     whole(
