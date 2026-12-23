@@ -208,7 +208,7 @@
       "mutant": {
         "runtime": "connack-reason-string"
       },
-      "mutant_does": "Every CONNACK carries a 33-byte Reason String that the peer's Maximum Packet Size no longer stops",
+      "mutant_does": "Every CONNACK that accepts carries a 33-byte Reason String that the peer's Maximum Packet Size no longer stops",
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
@@ -236,7 +236,7 @@
       "mutant": {
         "runtime": "connack-user-property"
       },
-      "mutant_does": "Every CONNACK carries a 31-byte User Property that the peer's Maximum Packet Size no longer stops",
+      "mutant_does": "Every CONNACK that accepts carries a 31-byte User Property that the peer's Maximum Packet Size no longer stops",
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"

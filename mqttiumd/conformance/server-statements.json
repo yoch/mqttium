@@ -1581,7 +1581,7 @@
             "assertion": "connack-reason-string-within-limit"
           }
         ],
-        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::connack_suback_and_disconnect_stay_within_the_maximum_packet_size`): clients announce a Maximum Packet Size of 24, the smallest that admits this broker's CONNACK, and of 34 to 39 and 54 to 57. Each reads the accepting and a refusing (0x8C) CONNACK; none with a Reason String takes more than the size announced (none carries one). The runtime mutant `connack-reason-string` inserts a Reason String of 33 bytes past the size check and fails that assertion; it fits from 38 and 57 bytes on.",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::connack_suback_and_disconnect_stay_within_the_maximum_packet_size`): clients announce a Maximum Packet Size of 24, the smallest that admits this broker's CONNACK, and of 34 to 39 and 54 to 57. Each reads the accepting and a refusing (0x8C) CONNACK; none with a Reason String takes more than the size announced (none carries one). The runtime mutant `connack-reason-string` inserts a Reason String of 33 bytes past the size check, in the CONNACK that accepts, and fails that assertion; it fits from 57 bytes on. The refusal, which this mutant does not change, would admit one from 38.",
         "evidence_kind": "direct",
         "certification": "certified"
       },
@@ -1597,7 +1597,7 @@
             "assertion": "connack-user-property-within-limit"
           }
         ],
-        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::connack_suback_and_disconnect_stay_within_the_maximum_packet_size`): clients announce a Maximum Packet Size of 24, the smallest that admits this broker's CONNACK, and of 34 to 39 and 54 to 57. Each reads the accepting and a refusing (0x8C) CONNACK; none with a User Property takes more than the size announced (none carries one). The runtime mutant `connack-user-property` inserts a User Property of 31 bytes past the size check and fails that assertion; it fits from 36 and 55 bytes on.",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::connack_suback_and_disconnect_stay_within_the_maximum_packet_size`): clients announce a Maximum Packet Size of 24, the smallest that admits this broker's CONNACK, and of 34 to 39 and 54 to 57. Each reads the accepting and a refusing (0x8C) CONNACK; none with a User Property takes more than the size announced (none carries one). The runtime mutant `connack-user-property` inserts a User Property of 31 bytes past the size check, in the CONNACK that accepts, and fails that assertion; it fits from 55 bytes on. The refusal, which this mutant does not change, would admit one from 36.",
         "evidence_kind": "direct",
         "certification": "certified"
       },
