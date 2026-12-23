@@ -93,7 +93,7 @@ fn heading_bytes(topic: &SharedBytes, properties: Option<&PublishProperties>) ->
 
 /// What the packet of a message carries: what a QoS 1 or 2 message counts
 /// while it is loaded for one receiver.
-pub fn carried_bytes(
+pub(super) fn carried_bytes(
     topic: &SharedBytes,
     payload: &SharedBytes,
     properties: Option<&PublishProperties>,
