@@ -199,7 +199,8 @@ impl<S: DurableStore> Replays<S> {
             .min_by_key(|(filter, cutoff)| (*cutoff, filter.clone()))
     }
 
-    /// Everything that `session` has to send, in the pages that are read.
+    /// Everything that `session` has to send, in the pages that are read. A
+    /// store that refuses to be read fails the check.
     fn work(&self, session: SessionId) -> Vec<WorkPage> {
         let read = |after| {
             let page = self
@@ -715,6 +716,9 @@ struct Met {
     /// Subscriptions to at most three topics served in pages: a replay was
     /// under way.
     small_during_a_replay: u32,
+    /// Times that both stores gave the same work for a session, in several
+    /// pages.
+    work_in_pages: u32,
 }
 
 /// The reference, the store it is compared with, and what comes next.
@@ -742,6 +746,7 @@ impl<S: DurableStore> Compared<'_, S> {
         for session in self.sessions() {
             let work = self.store.work(session);
             assert_eq!(work, self.reference.work(session), "{step:?}");
+            self.met.work_in_pages += u32::from(work.len() > 1);
         }
         answers
     }
@@ -950,7 +955,8 @@ pub fn a_store_replays_as_the_reference_does<S: DurableStore>(
         met.replays > 20
             && met.one_after_a_refusal > 0
             && met.above_the_limits > 0
-            && met.small_during_a_replay > 0,
+            && met.small_during_a_replay > 0
+            && met.work_in_pages > 0,
         "{met:?}"
     );
 }
