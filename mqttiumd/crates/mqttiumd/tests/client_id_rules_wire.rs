@@ -264,8 +264,9 @@ fn a_legacy_empty_client_id_with_clean_session_0_is_identifier_rejected_whatever
 /// - `allow_zero_length_clientid true`: an MQTT 5 empty ClientID and an
 ///   MQTT 3.1.1 one with CleanSession 1 are refused on the credentials
 ///   (5 / 0x87, as Mosquitto): no identifier is assigned first;
-/// - a ClientID above the profile's 1,024 bytes is refused by the codec,
-///   return code 2 / reason 0x95 (Mosquitto has no such bound).
+/// - a ClientID above `mqttiumd_max_client_id_bytes`, 1,024 by default, is
+///   refused as such too, whatever `allow_zero_length_clientid` says
+///   (Mosquitto has no such bound).
 #[test]
 fn the_client_id_rules_of_the_connect_precede_the_credentials() {
     let packet = |version: u8, client: &[u8], clean: bool, credentials: Option<&[u8]>| {
@@ -317,7 +318,7 @@ fn the_client_id_rules_of_the_connect_precede_the_credentials() {
                     let long = ask(broker.addr, &packet(version, &long, clean, credentials));
                     assert_eq!(
                         long,
-                        code(version, 0x95, 2),
+                        code(version, 0x85, 2),
                         "long v{version} clean {clean} {credentials:?}"
                     );
                 }

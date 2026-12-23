@@ -588,10 +588,10 @@ fn a_will_is_refused_outside_its_domain() {
         value.message.costs.payload_bytes = PayloadBytes::new(payload);
         Recipe::WideWill(value)
     };
-    let widest = with(1_024, 32_768);
+    let widest = with(1_024, 65_535);
     assert_eq!(decode(&encode(&widest)), Ok(widest));
     assert_eq!(with(1_025, 1).check(), Err(field("will_topic")));
-    assert_eq!(with(1, 32_769).check(), Err(field("will_payload")));
+    assert_eq!(with(1, 65_536).check(), Err(field("will_payload")));
     let mut long = encode(&with(1_024, 1));
     long[WILL_MESSAGE + 1] = 1;
     long.insert(WILL_MESSAGE + 2, b'a');

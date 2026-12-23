@@ -114,6 +114,7 @@ in its `restart_required` record.
 | `mqttiumd_tls_chain_certificates` | Certificates of a client's chain, its leaf included, on a listener that requires client certificates; the chain stays within 32,768 bytes in all | 4 | 4 to 10 | Raising admits deeper client PKIs (more intermediates), at the cost of more signature checks per handshake |
 | `mqttiumd_tls_certificate_bytes` | Size of each certificate of a client's chain, on a listener that requires client certificates; the chain stays within 32,768 bytes in all | 8,192 bytes | 8,192 to 16,384 bytes | Raising admits certificates with large extensions, at the cost of more bytes parsed per unauthenticated handshake |
 | `mqttiumd_auth_per_source` | Password checks of one source address queued or running at once; its next CONNECTs wait their turn within the CONNECT timeout, at most four times this many (at least 64) | 4 | 1 to 64 | Raising serves many clients behind one address (a gateway, a NAT) sooner while other addresses also connect, at the cost of a larger share of the checks one address can take from the others; lowering bounds that share more tightly |
+| `mqttiumd_max_client_id_bytes` | Length of the ClientID of a CONNECT; a longer one is refused (0x85, or return code 2 in MQTT 3.1.1) | 1,024 bytes | 23 to 65,535 bytes | Raising serves clients with longer identifiers. No other limit counts the ClientIDs of the sessions: the broker keeps, in memory and in the store, up to this many bytes for each session `global_max_clients` allows, 4 MiB by default and 6.5 GB for 100,000 clients at 65,535 bytes. Lowering refuses the clients whose ClientID is longer: a store that holds one opens all the same, and its session waits for the setting to be raised, or expires |
 | `global_max_clients` | Sessions, connected or stored; a CONNECT that needs one more is refused (0x97, or return code 3 in MQTT 3.1.1). Mosquitto's directive; `-1`, no limit there, is the default here | 4,096 | 1 to 1,000,000 | Raising serves more clients, and reserves their places at the start: about 3.6 KB of address space each, which takes memory as the clients come. Lowering refuses the clients past it. A policy file (`mqttiumd_identities`) may hold as many principals, certificates and ClientIDs, 4,096 of each at least, with four rules for each |
 | `mqttiumd_max_subscriptions` | Subscriptions of all the clients; a SUBSCRIBE that needs one more is refused (0x97, or 0x80 in MQTT 3.1.1) | 5 for each client of `global_max_clients`, 20,480 at least | 1 to 10,000,000 | Raising reserves about 40 bytes of address space for each |
 | `mqttiumd_max_subscriptions_per_client` | Subscriptions of one client, refused in the same way; at most `mqttiumd_max_subscriptions` | 16,384 | 1 to 10,000,000 | Lowering keeps one client from taking the subscriptions of the others |
@@ -563,9 +564,11 @@ with it, at sixteen connections.
 | Receivers of a publication (`mqttiumd_max_receivers`) | 16 | 1,024 by default |
 | Packet read from the transport, bytes | 65,536 | 1,114,112 |
 | Maximum Packet Size announced, bytes | 32,776 | 1,048,584 |
-| ClientID, topic and filter, bytes | 1,024 | 1,024 |
+| ClientID (`mqttiumd_max_client_id_bytes`), bytes | 1,024 | 1,024 by default |
+| Topic and filter, bytes | 1,024 | 1,024 |
 | `/` of a topic and of a filter | | 200, as Mosquitto |
 | Payload, bytes | 32,768 | 1,048,576 |
+| Payload of a Will, bytes | 32,768 | 65,535, the most a CONNECT carries |
 | Input queue of a connection, items | 4 | 32 |
 | Output queue of a connection, items | 4 | 256 |
 | Writer queue | 32 | 1,024 |
@@ -1680,7 +1683,7 @@ the saved producer ClientID; normal output QoS0/1 and durable Finish apply to it
 targets. Offline recipients remain responsible references after source expiry.
 Existing receipt retirement protects kind17 publication/payload identities.
 
-There are at most 4,096 intentions by default (`mqttiumd_max_wills`), of 32,768 payload bytes and 1,024 topic
+There are at most 4,096 intentions by default (`mqttiumd_max_wills`), of 65,535 payload bytes and 1,024 topic
 bytes each. They and the messages they become have the last eighth of
 `mqttiumd_stored_messages_limit`, and of the number of stored messages, that no
 other message takes. The receipts of the CONNECTs with a Will are bounded in the

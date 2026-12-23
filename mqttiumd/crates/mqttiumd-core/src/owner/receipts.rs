@@ -660,7 +660,11 @@ mod tests {
             fill(&mut state, &mut next, ReceiptClass::Control);
         }
         assert_eq!(state.free(ReceiptClass::Control), 0);
-        assert_eq!(state.free(ReceiptClass::Open), part);
+        // Announced: those of the part that the longest opens can take.
+        assert_eq!(
+            state.free(ReceiptClass::Open),
+            ReceiptClass::Open.within(part, 0)
+        );
         assert_eq!(fill(&mut state, &mut next, ReceiptClass::Open), part);
     }
 

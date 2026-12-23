@@ -2833,7 +2833,7 @@ pub(super) fn run_inner_with(
                 "max_connections": limits.connections,
                 "max_sessions": capacities.sessions,
                 "max_packet_bytes": net::MAX_PACKET_BYTES,
-                "max_client_id_bytes": crate::writer::MAX_CLIENT,
+                "max_client_id_bytes": limits.settings.max_client_id_bytes,
                 "max_topic_bytes": crate::writer::MAX_TOPIC,
                 "max_payload_bytes": crate::writer::MAX_PAYLOAD,
                 "receive_maximum": crate::receiving::MAXIMUM,

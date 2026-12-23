@@ -580,7 +580,7 @@ may outlive its row while obligations toward other destinations remain due.
 Canonical format1 adds kind8 `SessionLifecycle`, leaving kind1--7 bytes
 unchanged. Its OperationId precedes action0(Open) or1(Close). Open holds a strict
 boolean Clean Start, policy0(OnDisconnect)/1(Never), an optional expected guard,
-and a u16-length UTF-8 ClientID of1--1024 bytes without NUL. An optional
+and a u16-length UTF-8 ClientID of1--65535 bytes without NUL. An optional
 expected guard starts with a presence bit. Its contents are SessionId followed
 by a strict opening-token presence bit and optional opening OperationId.
 Close holds that exact guard and reason0(Disconnect),1(TransportLost),2(Replaced),
@@ -773,7 +773,7 @@ with Will Delay absent or zero. Other Will properties, including Message
 Expiry, are explicitly refused. SQLite schema10 is a new explicit format;
 old formats remain refused without modification or implicit migration.
 The separate reserve is 256 installed/pending intentions and 8 MiB of Will
-bytes; each topic is at most1024 bytes and payload at most32768 bytes.
+bytes; each topic is at most1024 bytes and payload at most65535 bytes.
 
 Canonical format1/kind8 retains action subtags0–4 byte for byte. Action5
 `OpenWillAt` carries clean-start, the existing expiry encoding, optional

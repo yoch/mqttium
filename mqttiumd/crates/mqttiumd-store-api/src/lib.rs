@@ -39,10 +39,9 @@ use mqttiumd_contract::receipts::{
 };
 use mqttiumd_contract::will::{WillIntent, WillSpec};
 
-/// The longest ClientID MQTT can carry: a UTF-8 string with a two-byte
-/// length. A session never holds a longer one, and a recovered session
-/// fact is built within this budget.
-pub const MAX_CLIENT_ID_BYTES: usize = 65_535;
+/// The longest ClientID. A session never holds a longer one, and a recovered
+/// session fact is built within this budget.
+pub const MAX_CLIENT_ID_BYTES: usize = mqttiumd_contract::session::MAX_SESSION_CLIENT_BYTES;
 
 /// The rows of a data set, by the section of the recovery inventory they
 /// fill: what a store holds, or the most its format allows (`FORMAT`).

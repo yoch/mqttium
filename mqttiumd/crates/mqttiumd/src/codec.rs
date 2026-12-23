@@ -956,18 +956,16 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
     let max_client_id = crate::mutant::client_id_limit(version, client_id, bounds.max_client_id);
     #[cfg(not(feature = "mutants"))]
     let max_client_id = bounds.max_client_id;
-    let client_id = SharedBytes::copy_from(client_id, max_client_id).map_err(|_| Error {
-        peer_maximum,
-        reason: if version == Version::V311 {
-            #[cfg(feature = "mutants")]
-            let reason = crate::mutant::client_id_reason(version, false, 0x85);
-            #[cfg(not(feature = "mutants"))]
-            let reason = 0x85;
-            reason
-        } else {
-            0x95
-        },
-        ..oversized("ClientIdTooLarge")
+    let client_id = SharedBytes::copy_from(client_id, max_client_id).map_err(|_| {
+        #[cfg(feature = "mutants")]
+        let reason = crate::mutant::client_id_reason(version, false, 0x85);
+        #[cfg(not(feature = "mutants"))]
+        let reason = 0x85;
+        Error {
+            peer_maximum,
+            reason,
+            ..oversized("ClientIdTooLarge")
+        }
     })?;
     let will = will_fields
         .map(|(topic, payload, _)| {

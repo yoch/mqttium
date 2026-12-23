@@ -13079,14 +13079,16 @@ impl Runtime<'_> {
         // A CONNECT's credentials are read only on a listener that offers
         // them; elsewhere the decoder refuses them as outside the profile.
         // Only the decoding of a CONNECT reads the flag.
+        let mut bounds = BOUNDS;
         if first >> 4 == 1 {
             codec::offer_credentials(self.credentials_offered(generation));
+            bounds.max_client_id = self.limits.settings.max_client_id_bytes.into();
         }
         let mut decoded = match codec::decode_frame(
             version.unwrap_or_default(),
             first,
             &mut body,
-            BOUNDS,
+            bounds,
             Some(&mut self.topic_cache),
         ) {
             Ok(v) => v,

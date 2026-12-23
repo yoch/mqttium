@@ -60,6 +60,12 @@ struct Broker {
     read: std::sync::Mutex<(usize, Vec<Value>, u64)>,
 }
 
+fn configuration(dir: &std::path::Path, lines: &str) -> PathBuf {
+    let conf = dir.join("mosquitto.conf");
+    std::fs::write(&conf, format!("allow_anonymous true\n{lines}")).unwrap();
+    conf
+}
+
 impl Broker {
     fn start(extra: &[&str]) -> Self {
         let dir = std::env::temp_dir().join(format!(
@@ -85,11 +91,15 @@ impl Broker {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let conf = dir.join("mosquitto.conf");
-        std::fs::write(&conf, format!("allow_anonymous true\n{lines}")).unwrap();
+        let conf = configuration(&dir, lines);
         let mut all = vec!["-c".to_owned(), conf.to_str().unwrap().to_owned()];
         all.extend(extra.iter().map(|s| (*s).to_owned()));
         Self::run(dir, all, 0)
+    }
+
+    /// Its configuration file holds `lines` from its next start.
+    fn configure(&self, lines: &str) {
+        configuration(&self.dir, lines);
     }
 
     /// The broker killed (SIGKILL), then started again on the same store.
@@ -1029,6 +1039,51 @@ fn a_small_limit_of_wills() {
         });
         second.disconnect();
     });
+}
+
+/// A ClientID and a Will payload of 65,535 bytes, the longest a CONNECT
+/// carries, under `mqttiumd_max_client_id_bytes` 65535: the Will is published
+/// whole, and the session is found again. A later run under the default bound
+/// opens the store that holds it and refuses its client alone; the session
+/// waits for the setting.
+#[test]
+fn the_longest_client_id_and_will_are_served() {
+    let id = "c".repeat(65_535);
+    let will = Will {
+        topic: "gone".into(),
+        payload: vec![b'w'; 65_535],
+        retain: false,
+    };
+    for (mode, shards) in [
+        ("durable", "0"),
+        ("log", "0"),
+        ("volatile", "0"),
+        ("durable", "2"),
+    ] {
+        let what = format!("{mode}, {shards} shards");
+        let longest = "mqttiumd_max_client_id_bytes 65535\n";
+        let options = ["--storage-mode", mode, "--delivery-shards", shards];
+        let mut broker = Broker::configured(longest, &options);
+        assert_eq!(number(&broker.ready()["max_client_id_bytes"]), Some(65_535));
+        let (mut witness, _) = Client::session(broker.addr, "witness", true, 0);
+        assert_eq!(witness.subscribe(1, &[("gone", 1)]), [1]);
+        let (_, reason, client) = try_session(broker.addr, &id, KEEP, Some(&will));
+        assert_eq!(reason, 0, "{what}");
+        drop_transport(client);
+        assert!(witness.next_message().payload == will.payload, "{what}");
+        if mode != "volatile" {
+            for lines in ["", longest] {
+                broker.configure(lines);
+                broker = broker.restart();
+                if lines.is_empty() {
+                    refused(broker.addr, &id, None, 0x85);
+                    Client::session(broker.addr, &id[..1_024], true, 0);
+                }
+            }
+        }
+        let (_, present) = Client::session(broker.addr, &id, false, KEEP);
+        assert!(present, "{what}");
+    }
 }
 
 /// `mqttiumd_max_receivers` 2: a third subscriber of one filter is refused; a

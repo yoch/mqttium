@@ -9,7 +9,8 @@ use alloc::vec::Vec;
 use core::fmt;
 
 pub const MAX_WILL_TOPIC_BYTES: usize = 1024;
-pub const MAX_WILL_PAYLOAD_BYTES: usize = 32_768;
+/// Bound of a Will payload: a CONNECT carries no more.
+pub const MAX_WILL_PAYLOAD_BYTES: usize = 65_535;
 
 /// The supported profile has delay=0 and no other properties. `qos` is the
 /// Will QoS the client asked for; the action5/7 Open forms carry QoS 1 only.

@@ -13,6 +13,8 @@ pub const DEFAULT_MAX_QUEUED_MESSAGES: u32 = 1_000;
 /// Mosquitto's default `max_inflight_messages`: the outgoing window of an
 /// MQTT 3.1.1 client.
 pub const DEFAULT_INFLIGHT_311: u16 = 20;
+/// The longest ClientID without `mqttiumd_max_client_id_bytes`.
+pub const DEFAULT_CLIENT_ID_BYTES: u16 = 1_024;
 /// The outgoing window the broker allows any connection (a v5 client's
 /// Receive Maximum above it is reduced to it).
 pub const MAX_OUTGOING_WINDOW: u16 = mqttiumd_core::owner::MAX_OUTGOING_WINDOW;
@@ -69,6 +71,9 @@ pub struct Settings {
     /// `mqttiumd_auth_per_source`: password checks one source address has
     /// in the pool at once; its next CONNECTs wait.
     pub auth_per_source: u8,
+    /// `mqttiumd_max_client_id_bytes`: the longest ClientID of a CONNECT. A
+    /// session stored under a longer one stays as it is.
+    pub max_client_id_bytes: u16,
     /// `persistent_client_expiration`: the longest a session outlives its
     /// connection, in seconds; `None`: as the client asked.
     pub persistent_client_expiration: Option<u32>,
@@ -117,6 +122,7 @@ impl Default for Settings {
             tls_max_handshakes: crate::security::MAX_UNAUTHENTICATED,
             client_chain: crate::security::ClientChain::DEFAULT,
             auth_per_source: crate::auth::pool::PER_SOURCE,
+            max_client_id_bytes: DEFAULT_CLIENT_ID_BYTES,
             persistent_client_expiration: None,
             max_keepalive: 0,
             log_dest_none: false,
@@ -319,6 +325,18 @@ pub const NATIVE: &[Native] = &[
         get: |settings| settings.auth_per_source.into(),
     },
     Native {
+        directive: "mqttiumd_max_client_id_bytes",
+        // Every server accepts 23 (MQTT-3.1.3-5).
+        min: 23,
+        max: mqttiumd_contract::session::MAX_SESSION_CLIENT_BYTES as u64,
+        unit: "bytes",
+        bounds: "length of the ClientID of a CONNECT (a longer one is refused, its stored session kept)",
+        set: |settings, value| {
+            settings.max_client_id_bytes = u16::try_from(value).unwrap_or(u16::MAX);
+        },
+        get: |settings| settings.max_client_id_bytes.into(),
+    },
+    Native {
         directive: "global_max_clients",
         min: 1,
         max: Capacities::MOST_SESSIONS as u64,
@@ -435,6 +453,7 @@ impl Settings {
             tls_max_handshakes: self.tls_max_handshakes,
             client_chain: self.client_chain,
             auth_per_source: self.auth_per_source,
+            max_client_id_bytes: self.max_client_id_bytes,
             persistent_client_expiration: self.persistent_client_expiration,
             max_keepalive: self.max_keepalive,
         }
@@ -577,6 +596,7 @@ pub struct Applied {
     pub tls_max_handshakes: usize,
     pub client_chain: crate::security::ClientChain,
     pub auth_per_source: u8,
+    pub max_client_id_bytes: u16,
     pub persistent_client_expiration: Option<u32>,
     pub max_keepalive: u16,
 }
@@ -594,6 +614,7 @@ impl Applied {
         tls_max_handshakes: crate::security::MAX_UNAUTHENTICATED,
         client_chain: crate::security::ClientChain::DEFAULT,
         auth_per_source: crate::auth::pool::PER_SOURCE,
+        max_client_id_bytes: DEFAULT_CLIENT_ID_BYTES,
         persistent_client_expiration: None,
         max_keepalive: 0,
     };
