@@ -17,12 +17,14 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots, References};
 use mqttiumd_contract::ids::StoreIncarnation;
 use mqttiumd_lab::store::child_spawns::{settle, spawning};
 use mqttiumd_lab::store::conformance::{World, fixture_limits};
 use mqttiumd_lab::store::limits_conformance::every_file;
+use mqttiumd_store_api::progress::{Progress, advance};
 use mqttiumd_store_api::{AdminCommand, DurableState, DurableStore, Limits};
 use mqttiumd_store_sqlite::{OpenError, StoragePolicy};
 use mqttiumd_store_volatile::LogStore;
@@ -2165,6 +2167,35 @@ fn writes_commit_while_the_checkpoint_image_is_held() {
         expected,
     }
     .recovers("after a held checkpoint");
+}
+
+/// The end of the broker waits for the image of a rotation in progress on
+/// the thread that asked, while the worker writes it: each step of the
+/// image is seen by whoever watches that thread, before the image is done.
+#[test]
+fn the_steps_of_an_image_reach_whoever_watches_the_thread_that_waits_for_it() {
+    let script = Arc::new(Mutex::new(Script::default()));
+    let mut run = Run::new("image-steps", &script);
+    let ending = Progress::default();
+    let seen = Arc::new(AtomicU64::new(0));
+    run.world.store.set_image_gate(Some({
+        let (ending, seen) = (ending.clone(), Arc::clone(&seen));
+        Arc::new(move || {
+            for _ in 0..3 {
+                let (before, asked) = (ending.steps(), Instant::now());
+                assert!(advance());
+                while ending.steps() == before && asked.elapsed() < Duration::from_secs(20) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                seen.fetch_add(u64::from(ending.steps() > before), Ordering::SeqCst);
+            }
+        })
+    }));
+    run.step_until(|r| r.next().exists());
+    ending
+        .watch(|| run.world.store.compact())
+        .expect("the image is installed");
+    assert!(seen.load(Ordering::SeqCst) >= 3, "{seen:?}");
 }
 
 /// A worker that panics is an attempt that failed: the writer keeps its

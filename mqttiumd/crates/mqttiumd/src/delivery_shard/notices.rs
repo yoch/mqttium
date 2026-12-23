@@ -5,6 +5,7 @@ use super::ShardToCoord;
 use crate::wake::Wake;
 use crate::writer::Failure;
 use mqttiumd_contract::ids::ConnectionGeneration;
+use mqttiumd_store_api::progress::Progress;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -22,6 +23,9 @@ pub(super) struct Notices {
     state: Mutex<State>,
     pending: AtomicBool,
     wake: Wake,
+    /// What the shards completed since they stop, all of them together: the
+    /// coordinator, which waits for them, looks at it.
+    pub(super) ending: Progress,
 }
 
 impl Notices {
@@ -30,6 +34,7 @@ impl Notices {
             state: Mutex::default(),
             pending: AtomicBool::new(false),
             wake,
+            ending: Progress::default(),
         }
     }
 

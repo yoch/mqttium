@@ -1,10 +1,10 @@
-//! How the opening of a store tells that it advances, and hears that it must
-//! stop.
+//! How a long work of a store (its opening, its last image) tells that it
+//! advances, and hears that it must stop.
 //!
-//! The time a store takes to open grows with what it holds and with the
-//! medium under it: no fixed time tells a slow start from a stuck one. The
-//! store counts each step it completes; whoever waits looks at the count.
-//! At each step the store also learns whether it is still waited for.
+//! The time it takes grows with what the store holds and with the medium
+//! under it: no fixed time tells a slow work from a stuck one. The store
+//! counts each step it completes; whoever waits looks at the count. At each
+//! step the store also learns whether it is still waited for.
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -61,6 +61,11 @@ impl Progress {
         work()
     }
 
+    /// One step completed by a work that counts its own.
+    pub fn completed(&self) {
+        self.0.steps.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn step(&self) -> bool {
         self.0.steps.fetch_add(1, Ordering::Relaxed);
         let go_on = !self.0.stop.load(Ordering::Relaxed);
@@ -69,6 +74,13 @@ impl Progress {
         }
         go_on
     }
+}
+
+/// Whether the work of this thread was told not to go on: the error it ends
+/// with then says nothing of the store.
+#[must_use]
+pub fn given_up() -> bool {
+    WATCHED.with_borrow(|watched| watched.as_ref().is_some_and(Progress::gave_up))
 }
 
 /// Whether the work of this thread is watched.

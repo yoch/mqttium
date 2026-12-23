@@ -210,3 +210,45 @@ fn a_fenced_retained_qos0_clear_still_removes_the_retained_value() {
         );
     });
 }
+
+/// The publisher of a fenced retained message ends its session: the message
+/// is dropped when its delay ends. That step alone lets go the retained
+/// message of another client, which waited behind it: no answer and no
+/// other packet comes to wake it.
+#[test]
+fn a_fenced_retained_message_that_is_dropped_wakes_the_next_one() {
+    with_runtime(128, |runtime, directory| {
+        let (gone, mut leaving) = peer(runtime);
+        let connect = codec::Connect {
+            expiry: SessionExpiry::OnDisconnect,
+            ..connect_packet(b"fenced-retained-gone")
+        };
+        runtime.connect(gone, connect).unwrap();
+        let (publisher, mut sender) = peer(runtime);
+        runtime
+            .connect(publisher, connect_packet(b"fenced-retained-next"))
+            .unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(served_frame(runtime, &mut leaving).0, 0x20);
+        assert_eq!(served_frame(runtime, &mut sender).0, 0x20);
+        step_retained(runtime, gone, b"r", b"a");
+        fence_pending_retained(runtime);
+        runtime
+            .packet(publisher, 0x31, vec![0, 1, b's', 0, b'b'])
+            .unwrap();
+        runtime.packet(gone, 0xe0, vec![]).unwrap();
+        until(runtime, |r| {
+            r.sessions.len() == 1 && r.lifecycle_inflight.is_empty()
+        });
+        for _ in 0..50 {
+            pump(runtime);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(runtime.deferred_inputs.len(), 1, "it waits");
+        runtime
+            .due_deadlines_at(Instant::now() + Duration::from_secs(3600))
+            .unwrap();
+        until(runtime, |r| r.deferred_inputs.is_empty());
+        until(runtime, |_| retained_topics(directory) == [b"s".to_vec()]);
+    });
+}

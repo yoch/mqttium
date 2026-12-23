@@ -306,6 +306,7 @@ impl ParsedConfig {
             auth: self.auth,
             access,
             reload: None,
+            service_manager: crate::service_manager::ServiceManager::default(),
         })
     }
 }

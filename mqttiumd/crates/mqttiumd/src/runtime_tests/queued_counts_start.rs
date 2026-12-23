@@ -36,7 +36,7 @@ fn queued_counts_requests(max_queued_messages: u32) -> u32 {
         None,
         limits,
         0,
-        &stop,
+        &mut StopWait::new(PATIENCE, events.clone(), Default::default(), stop.clone()),
         Vec::new(),
         None,
         crate::runtime::reload::Reload::default(),
