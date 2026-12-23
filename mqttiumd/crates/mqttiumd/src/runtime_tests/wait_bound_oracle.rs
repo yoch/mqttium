@@ -144,23 +144,6 @@ fn a_counters_summary_read_stale_is_caught() {
 }
 
 #[test]
-fn a_parked_page_expiry_read_stale_is_caught() {
-    with_runtime(128, |runtime, _| {
-        let _uncapped = Uncapped::on();
-        let _skips = SkipsEmptySweeps::on();
-        let clock = crate::mono::Frozen::at(Instant::now());
-        caught(
-            runtime,
-            &clock,
-            Planted::Stale(DeadlineSource::ParkedPage),
-            |r, now| {
-                r.parked_page_due.set(Some(now + Duration::from_millis(5)));
-            },
-        );
-    });
-}
-
-#[test]
 fn a_session_deadline_read_stale_is_caught() {
     with_runtime(128, |runtime, _| {
         let _uncapped = Uncapped::on();
@@ -328,13 +311,13 @@ fn a_scalar_instant_read_stale_behind_the_tick_is_caught() {
         // The tick bounds every wait again (`_uncapped` restores the
         // test's setting).
         UNCAPPED_IDLE.with(|uncapped| uncapped.set(false));
-        let _plant = Plant::on(Planted::Stale(DeadlineSource::ParkedPage));
+        let _plant = Plant::on(Planted::Stale(DeadlineSource::PolicyReload));
         runtime.scalars_moved();
         assert_eq!(runtime.wait_bound(now), now.checked_add(IDLE_TICK));
         let message = panic_of(|| {
-            runtime
-                .parked_page_due
-                .set(Some(now + Duration::from_millis(50)));
+            runtime.reload_begin_rules(super::reconcile_schedules::narrowing_rules());
+            let event = runtime.reload.event.as_deref_mut().expect("an event");
+            event.retry_at.set(Some(now + Duration::from_millis(50)));
             assert_eq!(runtime.wait_bound(now), now.checked_add(IDLE_TICK));
         })
         .expect("the stale scalar instant passed the oracle");
@@ -467,7 +450,6 @@ pub(super) fn stale_witness(source: DeadlineSource) -> fn() {
         DeadlineSource::WillBarrier => a_will_barrier_read_stale_is_caught,
         DeadlineSource::DirectSnapshot => a_direct_snapshot_read_stale_is_caught,
         DeadlineSource::MessageExpiry => a_skipped_sweep_read_stale_is_caught,
-        DeadlineSource::ParkedPage => a_parked_page_expiry_read_stale_is_caught,
         DeadlineSource::PolicyReload => a_deferred_reload_page_read_stale_is_caught,
     }
 }

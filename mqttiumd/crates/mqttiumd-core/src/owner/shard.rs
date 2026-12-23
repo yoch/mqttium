@@ -779,11 +779,17 @@ impl Owner {
                 emitted: false,
             };
         }
+        // Without room for its content, the claim is a row without it, as an
+        // evicted one: its session reads it when its turn comes.
+        let bytes = carried_bytes(&topic, &payload, properties.as_deref());
+        let room = !self.page_reads_wait && self.pubsub.has_room(self.pubsub.taken_bytes(), bytes);
         if let Some(existing_slot) = self.pubsub.delivery(claim.delivery) {
-            if self.connection_of(claim.target).is_some_and(|connection| {
-                let row = self.pubsub.deliveries.row(existing_slot);
-                row.wants_content(connection)
-            }) {
+            if room
+                && self.connection_of(claim.target).is_some_and(|connection| {
+                    let row = self.pubsub.deliveries.row(existing_slot);
+                    row.wants_content(connection)
+                })
+            {
                 self.pubsub.deliveries.rewrite(existing_slot, |d| {
                     d.topic = Some(topic);
                     d.payload = Some(payload);
@@ -796,12 +802,7 @@ impl Owner {
                 emitted: false,
             };
         }
-        if self.pubsub.deliveries.len() >= self.pubsub.deliveries.capacity()
-            || !self.pubsub.has_room(
-                self.pubsub.loaded_bytes(),
-                carried_bytes(&topic, &payload, properties.as_deref()),
-            )
-        {
+        if self.pubsub.free_rows() == 0 {
             return ShardStepOutcome::NeedCapacity(CapacityNeed {
                 resource: Resource::PayloadBytes,
                 amount: 1,
@@ -826,9 +827,11 @@ impl Owner {
         delivery.phase = Phase::AwaitPuback;
         delivery.may_have_started = false;
         delivery.certain_never_started = true;
-        delivery.topic = Some(topic);
-        delivery.payload = Some(payload);
-        delivery.properties = properties;
+        if room {
+            delivery.topic = Some(topic);
+            delivery.payload = Some(payload);
+            delivery.properties = properties;
+        }
 
         let mut draft = self.new_draft();
         let outcome = (|| {
@@ -849,11 +852,17 @@ impl Owner {
                 delivery.may_have_started = true;
                 delivery.local_write_completed = false;
             }
+            let before = (!room).then(|| self.pubsub.deliveries.row_before(&delivery));
             if let Err(fault) = self.pubsub.deliveries.push(delivery) {
                 if let Some(key) = reservation {
                     let _ = self.outbox.release(key);
                 }
                 return ShardStepOutcome::Fatal(fault);
+            }
+            if let Some(before) = before
+                && let Some(generation) = self.connection_of(claim.target)
+            {
+                self.pubsub.connections.read_again(generation, before);
             }
             self.counters = draft.counters;
             self.revision = next_revision;
@@ -1353,6 +1362,7 @@ mod tests {
                         session: sid,
                         items: empty,
                         next: None,
+                        left_out: 0,
                         frontier: None,
                         read_rev: Revision::new(99),
                     },
@@ -1906,6 +1916,7 @@ mod tests {
                     session: SessionId::new(3),
                     items: page,
                     next: None,
+                    left_out: 0,
                     frontier: None,
                     read_rev: Revision::new(99),
                 },
@@ -2490,6 +2501,7 @@ mod tests {
                     session: target,
                     items,
                     next: None,
+                    left_out: 0,
                     frontier: None,
                     read_rev: Revision::new(99),
                 },

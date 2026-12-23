@@ -1118,8 +1118,8 @@ is room. No periodic scan looks for work.
 
 Without delivery shards the coordinator does not wake periodically: it waits
 for a signal of a producer (a transport, the writer, a reactor timer) or for
-the earliest deadline it owes (connection deadlines, session and parked-page
-expiries, the clock checkpoint, throttled receipt maintenance, the Will
+the earliest deadline it owes (connection deadlines, session expiries, the
+clock checkpoint, throttled receipt maintenance, the Will
 inventory read and the message-expiry sweep while one is owed, the counters
 summary). The only bounded re-check is the boot-time timer's fallback
 (`session_timer_fallback`). With delivery shards (`--delivery-shards`, K > 0)
@@ -1598,8 +1598,7 @@ detachment at the first reliable recovery observation.
 A singleton anchor coalesces temporal commits and checkpoints otherwise-idle
 finite offline state every 30 seconds. An observed age beyond 31 seconds
 emits `session_clock_degraded`. At most one checkpoint is in flight. The
-coordinator waits for the earliest session expiry, and for the earliest expiry
-of a work page's row parked for the payload cache, at its instant; a
+coordinator waits for the earliest session expiry, at its instant; a
 `CLOCK_BOOTTIME` timer (`timerfd`) armed at the same instant wakes it when a
 suspend brings that instant forward. While such an expiry is owed and no live
 timer is armed at it (the timer could not be created or armed, its task ended,

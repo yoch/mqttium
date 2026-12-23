@@ -73,6 +73,16 @@ impl Capacities {
         self.stored_messages as usize
     }
 
+    /// The rows of the table itself: `delivery_rows`, and those of a page for
+    /// each read under way. A read takes the rows of a page before it is known
+    /// that the table holds them already, as it holds them all after a
+    /// recovery.
+    #[must_use]
+    pub const fn delivery_table(&self) -> u32 {
+        self.stored_messages
+            + crate::runtime::MOST_READS as u32 * mqttiumd_contract::pubsub::WORK_PAGE_LIMIT
+    }
+
     /// The work the core may do for one input under these capacities.
     #[must_use]
     pub const fn turn_work(&self) -> mqttiumd_contract::capacity::WorkUnits {

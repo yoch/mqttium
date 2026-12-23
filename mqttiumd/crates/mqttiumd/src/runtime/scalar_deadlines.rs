@@ -1,7 +1,7 @@
 //! The coordinator's obligations that hold at most one instant each, the
 //! scalar ones: receipt maintenance, the Will discovery, the retries of
 //! the Will barriers, the snapshot of a direct volatile store, the
-//! message-expiry sweep, the expiry of a parked page's row and the page of
+//! message-expiry sweep and the page of
 //! a policy reload the store deferred. Each instant is computed from the fields the
 //! step that acts on it reads, so the wait after a pass ends when that
 //! step would act (`Runtime::wait_until`), and no tick has to find it.
@@ -23,8 +23,7 @@
 //! instant (`StoredScalars`), which a change of one of those inputs
 //! discards (`Runtime::scalars_moved`). The others are read at each wait:
 //! the Will discovery (the owner's Will inventory), the direct store's
-//! snapshot (its dirty flag), the parked page's expiry and the reload's
-//! deferred page (fields already),
+//! snapshot (its dirty flag) and the reload's deferred page (a field already),
 //! and whether an empty sweep is skipped (the owner's and the store's
 //! expiring messages), and the receipt maintenance owed (it also reads the
 //! control lane and the owner's receipt window). The Will barriers are kept
@@ -155,10 +154,6 @@ impl Runtime<'_> {
             DeadlineSource::MessageExpiry => {
                 self.message_expiry_scan.checked_add(MESSAGE_EXPIRY_SWEEP)
             }
-            DeadlineSource::ParkedPage => self
-                .parked_page_due
-                .get()
-                .or(Some(self.last_message_clock_sync)),
             DeadlineSource::PolicyReload => self
                 .reload
                 .event
@@ -502,37 +497,6 @@ impl Runtime<'_> {
                     }
                 }
             }
-        }
-        // The expiry of a parked page's row: a page holding an unclaimed
-        // row that the owner's message clock has not seen expire owes it.
-        let judged = self.owner_message_time;
-        let expiring_row = self
-            .parked_pages
-            .iter()
-            .filter_map(|page| match page {
-                Input::WorkPage { items, .. } => Some(items.as_slice()),
-                _ => None,
-            })
-            .flatten()
-            .any(|item| {
-                item.claim.is_none()
-                    && item.expiry.is_some_and(|expiry| {
-                        judged.is_some_and(|judged| {
-                            expiry.observed.domain == judged.domain
-                                && expiry.state(judged).is_ok_and(|state| {
-                                    !matches!(
-                                        state,
-                                        mqttiumd_contract::message_expiry::ExpiryState::Expired
-                                    )
-                                })
-                        })
-                    })
-            });
-        if expiring_row {
-            owed.push((
-                DeadlineSource::ParkedPage,
-                self.parked_page_due.get().unwrap_or(now),
-            ));
         }
         // The page of a policy reload the store deferred: sent again by
         // `reload_progress` at its instant, unless a page is out, the

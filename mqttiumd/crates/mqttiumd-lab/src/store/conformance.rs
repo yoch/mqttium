@@ -3210,23 +3210,19 @@ pub fn outgoing_work_is_bounded_and_independent_of_notifications<S: DurableStore
             Err(ReadError::LimitExceeded)
         );
     }
-    for budget in [
-        ReadBudget {
-            max_rows: 0,
-            ..ReadBudget::PAGE
-        },
-        ReadBudget {
-            max_bytes: 1,
-            ..ReadBudget::PAGE
-        },
-        ReadBudget {
-            max_field_bytes: 6,
-            ..ReadBudget::PAGE
-        },
-    ] {
+    let first = world.store.read_work(world.b, None, 1).unwrap();
+    let [item] = first.items.as_slice() else {
+        panic!("a page of one: {first:?}");
+    };
+    let properties = item.properties.as_ref().map_or(0, |p| p.wire_len());
+    let needs = 256 + (item.topic.len() + item.payload.len() + properties) as u64;
+    for bytes in [0, 1, needs - 1] {
+        let page = world.store.read_work_within(world.b, None, 8, bytes);
+        let page = page.unwrap();
         assert_eq!(
-            world.store.read_work_with_budget(world.b, None, 8, budget),
-            Err(ReadError::LimitExceeded)
+            (page.items.len(), page.next, page.left_out),
+            (0, None, needs),
+            "within {bytes} bytes"
         );
     }
     assert_eq!(

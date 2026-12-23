@@ -4,6 +4,7 @@
 
 use super::SessionId;
 use mqttiumd_contract::flat_map::SegmentedMap;
+use mqttiumd_contract::ids::{ConnectionGeneration, EffectId};
 use std::collections::BTreeMap;
 
 pub(crate) struct Turns {
@@ -39,14 +40,31 @@ impl Turns {
         self.places.contains_key(session)
     }
 
+    /// The session that has waited longest, and its place.
+    fn first(&self) -> Option<(u64, SessionId)> {
+        self.order
+            .first_key_value()
+            .map(|(&place, &session)| (place, session))
+    }
+
+    /// A place behind the others.
+    fn take_place(&mut self) -> u64 {
+        self.next += 1;
+        self.next
+    }
+
     /// `session` waits behind the others, unless it waits already.
     pub(crate) fn push_back(&mut self, session: SessionId) {
         if self.places.contains_key(&session) {
             return;
         }
-        self.next += 1;
-        self.places.insert(session, self.next);
-        self.order.insert(self.next, session);
+        let place = self.take_place();
+        self.insert(session, place);
+    }
+
+    fn insert(&mut self, session: SessionId, place: u64) {
+        self.places.insert(session, place);
+        self.order.insert(place, session);
     }
 
     /// The session that has waited longest, which waits no more.
@@ -56,11 +74,172 @@ impl Turns {
         Some(session)
     }
 
-    /// `session`, if it waits, waits no more.
-    pub(crate) fn remove(&mut self, session: &SessionId) {
-        if let Some(place) = self.places.remove(session) {
-            self.order.remove(&place);
+    /// `session`, if it waits, waits no more. Returns its place.
+    pub(crate) fn remove(&mut self, session: &SessionId) -> Option<u64> {
+        let place = self.places.remove(session)?;
+        self.order.remove(&place);
+        Some(place)
+    }
+}
+
+/// The sessions that wait to read stored work, in the order they asked. Only
+/// the first may read: it waits for a permit, then for room for its page. A
+/// session keeps its place until its page has come: one that was empty for
+/// want of bytes is asked for again before the reads of those behind it. The
+/// place is that of a connection: the next one takes another.
+#[derive(Debug)]
+pub(crate) struct ReadLine {
+    waiting: Turns,
+    /// The last read of each session whose page is to come, or came empty.
+    reading: BTreeMap<SessionId, Reading>,
+    /// The bytes that the first did not find, on its connection of then.
+    refused: Option<(Option<ConnectionGeneration>, u64)>,
+}
+
+#[derive(Debug)]
+struct Reading {
+    read: EffectId,
+    connection: Option<ConnectionGeneration>,
+    place: u64,
+}
+
+impl ReadLine {
+    pub(crate) fn new(sessions: usize) -> Self {
+        Self {
+            waiting: Turns::new(sessions),
+            reading: BTreeMap::new(),
+            refused: None,
         }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.waiting.is_empty()
+    }
+
+    /// Whether `session` waits, and how many do. Tests.
+    #[cfg(test)]
+    pub(crate) fn contains(&self, session: &SessionId) -> bool {
+        self.waiting.contains(session)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.waiting.len()
+    }
+
+    /// The place `session` kept on its `connection`.
+    fn kept(&self, session: SessionId, connection: Option<ConnectionGeneration>) -> Option<u64> {
+        self.reading
+            .get(&session)
+            .filter(|kept| kept.connection == connection)
+            .map(|kept| kept.place)
+    }
+
+    /// Whether `session` may read stored work now on its `connection`: none
+    /// waits before it.
+    pub(crate) fn may_read(
+        &self,
+        session: SessionId,
+        connection: impl FnOnce() -> Option<ConnectionGeneration>,
+    ) -> bool {
+        self.waiting.first().is_none_or(|(place, first)| {
+            first == session
+                || self
+                    .kept(session, connection())
+                    .is_some_and(|kept| kept < place)
+        })
+    }
+
+    /// Whether `session` is the one that waits first.
+    pub(crate) fn is_first(&self, session: SessionId) -> bool {
+        self.waiting
+            .first()
+            .is_some_and(|(_, first)| first == session)
+    }
+
+    /// The session to offer its work to. One that found no room is offered it
+    /// again once its bytes `fit`, or if its connection is another: it may
+    /// have nothing to read any more.
+    pub(crate) fn to_offer(
+        &self,
+        connection_of: impl FnOnce(SessionId) -> Option<ConnectionGeneration>,
+        fit: impl FnOnce(u64) -> bool,
+    ) -> Option<SessionId> {
+        let (_, first) = self.waiting.first()?;
+        self.refused
+            .is_none_or(|(connection, bytes)| fit(bytes) || connection_of(first) != connection)
+            .then_some(first)
+    }
+
+    /// The read of `session` is refused on its `connection`: it waits, at the
+    /// place it kept or behind the others.
+    pub(crate) fn wait(&mut self, session: SessionId, connection: Option<ConnectionGeneration>) {
+        match self.kept(session, connection) {
+            Some(place) if !self.waiting.places.contains_key(&session) => {
+                self.waiting.insert(session, place);
+            }
+            _ => self.waiting.push_back(session),
+        }
+        self.reading.remove(&session);
+        if self.is_first(session) {
+            self.refused = None;
+        }
+    }
+
+    /// The first, on its `connection`, found no room for `bytes`.
+    pub(crate) fn refused(&mut self, connection: Option<ConnectionGeneration>, bytes: u64) {
+        self.refused = Some((connection, bytes));
+    }
+
+    /// Whether the first waits for room.
+    pub(crate) fn waits_for_room(&self) -> bool {
+        self.refused.is_some()
+    }
+
+    /// The `read` of `session` is asked for on its `connection`.
+    pub(crate) fn begin(
+        &mut self,
+        session: SessionId,
+        connection: Option<ConnectionGeneration>,
+        read: EffectId,
+    ) {
+        let place = self
+            .waiting
+            .remove(&session)
+            .or_else(|| self.kept(session, connection))
+            .unwrap_or_else(|| self.waiting.take_place());
+        self.refused = None;
+        self.reading.insert(
+            session,
+            Reading {
+                read,
+                connection,
+                place,
+            },
+        );
+    }
+
+    /// The page of the `read` of `session` came, `again` if it is to be read
+    /// again for want of bytes: its place is kept then.
+    pub(crate) fn end(&mut self, session: SessionId, read: EffectId, again: bool) {
+        if !again
+            && self
+                .reading
+                .get(&session)
+                .is_some_and(|last| last.read == read)
+        {
+            self.reading.remove(&session);
+        }
+    }
+
+    /// `session` does not wait any more.
+    pub(crate) fn leave(&mut self, session: SessionId) {
+        if self.is_first(session) {
+            self.refused = None;
+        }
+        self.waiting.remove(&session);
+        self.reading.remove(&session);
     }
 }
 
@@ -80,6 +259,7 @@ impl<const N: usize> PartialEq<[SessionId; N]> for Turns {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mqttiumd_contract::ids::{EffectSeq, LogicalOwnerId, RunEpoch};
 
     /// Against a plain list searched from end to end: the same sessions
     /// wait, in the same order, whatever joins, takes its turn, leaves or
@@ -115,5 +295,69 @@ mod tests {
             assert_eq!(turns.is_empty(), list.is_empty());
             assert_eq!(turns.contains(&session), list.contains(&session));
         }
+    }
+
+    const ON: Option<ConnectionGeneration> = Some(ConnectionGeneration::new(1));
+    const NEXT: Option<ConnectionGeneration> = Some(ConnectionGeneration::new(2));
+
+    /// The read `n`.
+    fn read(n: u64) -> EffectId {
+        EffectId {
+            epoch: RunEpoch::new(1),
+            owner: LogicalOwnerId::new(1),
+            sequence: EffectSeq::new(n),
+        }
+    }
+
+    /// Only the first reads, and one whose page was empty for want of bytes
+    /// goes back before those that asked after it.
+    #[test]
+    fn a_page_empty_for_want_of_bytes_keeps_the_place_of_its_session() {
+        let [a, b, c] = [1, 2, 3].map(SessionId::new);
+        let mut line = ReadLine::new(8);
+        assert!(line.may_read(a, || ON));
+        line.begin(a, ON, read(1));
+        assert!(line.may_read(b, || ON), "nobody waits");
+        line.wait(b, ON);
+        line.wait(c, ON);
+        assert!(line.may_read(b, || ON) && !line.may_read(c, || ON));
+        // Its page was empty: `a` goes before `b`, which waited already.
+        line.end(a, read(1), true);
+        assert!(line.may_read(a, || ON));
+        line.wait(a, ON);
+        assert!(!line.may_read(b, || ON));
+        line.refused(ON, 7);
+        assert_eq!(line.to_offer(|_| ON, |bytes| bytes < 7), None, "no room");
+        assert_eq!(line.to_offer(|_| ON, |bytes| bytes == 7), Some(a));
+        assert_eq!(line.to_offer(|_| None, |_| false), Some(a), "it is gone");
+        line.begin(a, ON, read(2));
+        assert_eq!(line.to_offer(|_| ON, |_| false), Some(b), "the next one");
+        line.end(a, read(2), false);
+        assert!(!line.may_read(a, || ON), "it asks after the others now");
+        line.refused(ON, 8);
+        line.leave(b);
+        assert_eq!(line.to_offer(|_| ON, |_| false), Some(c));
+        line.leave(c);
+        assert!(line.is_empty() && line.may_read(a, || ON) && !line.waits_for_room());
+    }
+
+    /// The place of a session whose page was empty ends with its connection,
+    /// and the page of an earlier connection does not end that of the next.
+    #[test]
+    fn a_place_is_that_of_one_connection() {
+        let [a, b] = [1, 2].map(SessionId::new);
+        let mut line = ReadLine::new(8);
+        line.begin(a, ON, read(1));
+        line.wait(b, ON);
+        line.end(a, read(1), true);
+        assert!(line.may_read(a, || ON));
+        assert!(!line.may_read(a, || NEXT), "it came back, and goes first");
+
+        line.begin(b, ON, read(2));
+        line.begin(a, NEXT, read(3));
+        line.wait(b, ON);
+        line.end(a, read(1), false);
+        line.end(a, read(3), true);
+        assert!(line.may_read(a, || NEXT), "an earlier page took its place");
     }
 }

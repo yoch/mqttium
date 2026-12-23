@@ -5067,6 +5067,7 @@ fn an_invalidated_page_requests_one_rescan_without_periodic_polling() {
         session,
         items: BoundedVec::from_slice(&[work_item(1)], 8).unwrap(),
         next: None,
+        left_out: 0,
         frontier: None,
         read_rev: Revision::new(99),
     });
@@ -5095,6 +5096,7 @@ fn load_work(
         session: SessionId::new(PRODUCER),
         items: BoundedVec::from_slice(items, 8).unwrap(),
         next,
+        left_out: 0,
         frontier: None,
         read_rev: Revision::new(99),
     });
@@ -6061,6 +6063,7 @@ fn nothing_stored(world: &mut World, session: SessionId, effect: EffectId) {
         session,
         items: BoundedVec::from_slice(&[], 8).unwrap(),
         next: None,
+        left_out: 0,
         frontier: None,
         read_rev: Revision::new(99),
     });
@@ -6172,6 +6175,7 @@ fn a_page_that_brings_the_row_opens_the_lane() {
         session,
         items: BoundedVec::from_slice(&[row], 8).unwrap(),
         next: None,
+        left_out: 0,
         frontier: None,
         read_rev: Revision::new(99),
     });
@@ -6231,6 +6235,7 @@ fn a_row_said_between_two_pages_keeps_the_lane_closed() {
         session,
         items: BoundedVec::from_slice(&[row], 8).unwrap(),
         next,
+        left_out: 0,
         frontier: None,
         read_rev: Revision::new(99),
     });
@@ -6275,6 +6280,7 @@ fn a_lane_waits_for_the_rows_up_to_the_first_page() {
             session,
             items: BoundedVec::from_slice(&[item], 8).unwrap(),
             next,
+            left_out: 0,
             frontier: None,
             read_rev: Revision::new(read_rev),
         });
@@ -6741,6 +6747,7 @@ fn product_qos0_old_page_and_old_consumption_result_never_resurrect_work() {
         session: SessionId::new(PRODUCER),
         items: BoundedVec::from_slice(&[old], 8).unwrap(),
         next: None,
+        left_out: 0,
         frontier: None,
         read_rev: Revision::new(99),
     });
@@ -7640,6 +7647,7 @@ fn product_pubsub_late_work_page_cannot_resurrect_a_finished_obligation() {
         session: SessionId::new(PRODUCER),
         items: BoundedVec::from_slice(&[old_item], 8).unwrap(),
         next: None,
+        left_out: 0,
         frontier: None,
         read_rev: Revision::new(99),
     });
@@ -7744,6 +7752,7 @@ fn product_pubsub_work_page_rejects_two_claims_using_the_same_network_identifier
                 session: SessionId::new(PRODUCER),
                 items: BoundedVec::from_slice(&[a, b], 8).unwrap(),
                 next: None,
+                left_out: 0,
                 frontier: None,
                 read_rev: Revision::new(99),
             }),
@@ -7777,6 +7786,7 @@ fn product_pubsub_work_page_must_advance_the_requested_delivery_cursor() {
                 session: SessionId::new(PRODUCER),
                 items: BoundedVec::from_slice(&[work_item(0)], 8).unwrap(),
                 next: Some(work_item(0).cursor()),
+                left_out: 0,
                 frontier: None,
                 read_rev: Revision::new(99),
             }),

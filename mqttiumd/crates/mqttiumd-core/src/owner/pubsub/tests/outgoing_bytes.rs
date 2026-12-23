@@ -191,7 +191,13 @@ fn a_queue_has_room_for_as_many_receivers_as_its_bytes_hold() {
 #[test]
 fn a_message_being_written_counts_after_its_session() {
     let mut owner = world();
-    let mut copy = Delivery::metadata(delivery(0), TARGET, Revision::new(1), Qos::AtMostOnce, None);
+    let mut copy = Delivery::metadata(
+        WorkCursor::unordered(delivery(0)),
+        TARGET,
+        Revision::new(1),
+        Qos::AtMostOnce,
+        None,
+    );
     copy.cause = DeliveryCause::RetainedReplay;
     copy.topic = Some(bytes(b"topic"));
     copy.payload = Some(bytes(b"payload"));
@@ -237,89 +243,125 @@ fn the_part_of_a_receiver_covers_its_records() {
     );
 }
 
-/// The stored messages of a page are loaded up to the first that has no
-/// room; the others are read again after them. One is always loaded when
-/// half of the room is free, whatever it counts, and none beside a full load.
+/// A read of stored work takes the room of its page before it is asked for:
+/// beside at most half of the limit, or within it. It holds it until its page
+/// has come.
 #[test]
-fn a_page_is_loaded_as_far_as_it_has_room() {
-    const LENGTH: usize = 64;
-    const ONE: u64 = LENGTH as u64 + 3;
-    let item = |index| WorkItem {
-        delivery: delivery(index),
-        target: TARGET,
-        target_revision: Revision::new(1),
-        qos: Qos::AtLeastOnce,
-        cause: DeliveryCause::LiveExact,
-        retain: false,
-        expiry: None,
-        properties: None,
-        topic: bytes(b"t/a"),
-        payload: bytes(&[b'p'; LENGTH]),
-        claim: None,
-    };
-    // The limit, what is loaded already, and the messages of a page of three
-    // that are taken.
-    for (limit, beside, taken) in [
-        (3 * ONE, 0, 3),
-        (3 * ONE - 1, 0, 2),
-        (ONE, 0, 1),
-        (1, 0, 1),
-        (3 * ONE, ONE, 2),
-        (3 * ONE, 2 * ONE + 1, 0),
-        (1, 1, 0),
-        // Half of the limit may stay loaded until acknowledgements that
-        // never come: a message longer than the rest is loaded beside it.
-        (ONE, ONE / 2, 1),
-        (ONE, ONE / 2 + 1, 0),
+fn a_read_takes_the_room_of_its_page_before_it_is_asked_for() {
+    // The limit, what is loaded already, and whether the read has room.
+    for (limit, beside, room) in [
+        (1, 0, true),
+        (1, 1, false),
+        (PAGE_BYTES, PAGE_BYTES / 2, true),
+        (PAGE_BYTES, PAGE_BYTES / 2 + 1, false),
+        (3 * PAGE_BYTES, 2 * PAGE_BYTES, true),
+        (3 * PAGE_BYTES, 2 * PAGE_BYTES + 1, false),
     ] {
+        let case = (limit, beside);
         let mut owner = world();
         owner.pubsub.outgoing_limit = limit;
+        if beside > 0 {
+            let mut other = Delivery::metadata(
+                WorkCursor::unordered(delivery(100)),
+                OTHER,
+                Revision::new(1),
+                Qos::AtLeastOnce,
+                None,
+            );
+            other.topic = Some(bytes(b""));
+            let payload = vec![b'q'; beside as usize];
+            other.payload = Some(SharedBytes::copy_from(&payload, payload.len()).unwrap());
+            owner.pubsub.deliveries.push(other).unwrap();
+        }
+        assert_eq!(owner.pubsub.loaded_bytes(), beside, "{case:?}");
         owner.mark_session_dirty(TARGET, true);
         owner.pubsub.rebuild_indices();
-        let read = apply(&mut owner, Input::WorkAvailable { session: TARGET });
-        let [(effect, Effect::LoadWork { .. })] = read.as_slice() else {
-            panic!("a read: {read:?}");
-        };
-        if beside > 0 {
-            queued(&mut owner, 100);
-            let slot = owner.pubsub.delivery(delivery(100)).unwrap();
-            owner.pubsub.deliveries.rewrite(slot, |row| {
-                row.topic = Some(bytes(b""));
-                let payload = vec![b'q'; beside as usize];
-                row.payload = Some(SharedBytes::copy_from(&payload, payload.len()).unwrap());
-            });
-        }
-        assert_eq!(owner.pubsub.loaded_bytes(), beside);
-        let page = Input::WorkPage {
-            effect: *effect,
-            session: TARGET,
-            items: BoundedVec::from_slice(&[item(0), item(1), item(2)], 3).unwrap(),
-            next: None,
-        };
-        let case = (limit, beside);
-        match owner.step_checked(page, TURN) {
+        let refused = match owner.step_checked(Input::WorkAvailable { session: TARGET }, TURN) {
             StepOutcome::NeedCapacity { need, .. } => {
                 assert_eq!(
-                    (need.resource, taken),
-                    (Resource::PayloadBytes, 0),
+                    (need.resource, need.amount),
+                    (Resource::PayloadBytes, PAGE_BYTES),
                     "{case:?}"
                 );
+                true
             }
             StepOutcome::Applied { .. } => {
-                assert_eq!(
-                    owner.pubsub.loaded_bytes(),
-                    beside + taken * ONE,
-                    "{case:?}"
-                );
-                assert_eq!(
-                    owner.pubsub.connections.after_of(CONNECTION),
-                    (taken < 3).then(|| delivery(taken as u32 - 1)),
-                    "{case:?}"
-                );
+                assert_eq!(owner.pubsub.taken_bytes(), beside + PAGE_BYTES, "{case:?}");
+                false
             }
             other => panic!("{case:?}: {other:?}"),
-        }
+        };
+        assert_eq!(refused, !room, "{case:?}");
     }
+    // One session, one read, then its page.
+    let mut owner = world();
+    owner.mark_session_dirty(TARGET, true);
+    let (_, read) = run(&mut owner, Vec::new());
+    assert_eq!(owner.pubsub.taken_bytes(), PAGE_BYTES);
+    let (_, item) = recovered(0, Qos::AtLeastOnce, None, b"payload");
+    page(&mut owner, read.unwrap().0, core::slice::from_ref(&item));
+    assert_eq!(owner.pubsub.taken_bytes(), carried(&item));
+}
+
+/// A read whose connection ended holds the room of its page until the page has
+/// come: the store may still be reading it.
+#[test]
+fn a_page_holds_its_room_after_its_connection() {
+    let mut owner = world();
+    owner.mark_session_dirty(TARGET, true);
+    let read = run(&mut owner, Vec::new()).1.unwrap().0;
+    apply(
+        &mut owner,
+        Input::ConnectionClosed {
+            connection: CONNECTION,
+        },
+    );
+    assert_eq!(owner.pubsub.taken_bytes(), PAGE_BYTES);
+    page(&mut owner, read, &[]);
+    owner.page_gone(read);
+    assert_eq!(owner.pubsub.taken_bytes(), 0);
+}
+
+/// A page that is empty because its first message weighs more than it was to
+/// carry is asked for again from the same place, for the weight of that
+/// message, once: the next read is for an ordinary page.
+#[test]
+fn a_message_longer_than_a_page_is_read_alone() {
+    let mut owner = world();
+    owner.mark_session_dirty(TARGET, true);
+    let ask = |owner: &mut Owner| {
+        owner.pubsub.rebuild_indices();
+        let read = apply(owner, Input::WorkAvailable { session: TARGET });
+        let [(effect, Effect::LoadWork { after, bytes, .. })] = read.as_slice() else {
+            panic!("a read: {read:?}");
+        };
+        (*effect, *after, *bytes)
+    };
+    let (effect, after, bytes) = ask(&mut owner);
+    assert_eq!((after, bytes), (None, PAGE_BYTES));
+    let weight = 3 * PAGE_BYTES;
+    let answer = |effect, items: &[WorkItem], next, left_out| Input::WorkPage {
+        effect,
+        session: TARGET,
+        items: BoundedVec::from_slice(items, items.len()).unwrap(),
+        next,
+        left_out,
+        frontier: None,
+        read_rev: Revision::new(99),
+    };
+    apply(&mut owner, answer(effect, &[], None, weight));
+    assert_eq!(owner.pubsub.taken_bytes(), 0);
+    let (effect, after, bytes) = ask(&mut owner);
+    assert_eq!((after, bytes), (None, weight));
+    assert_eq!(owner.pubsub.taken_bytes(), weight);
+    let (_, item) = recovered(0, Qos::AtLeastOnce, None, b"payload");
+    let next = Some(item.cursor());
+    apply(&mut owner, answer(effect, &[item], next, 0));
+    assert_eq!(
+        owner.pubsub.connections.page_bytes(CONNECTION),
+        PAGE_BYTES,
+        "the weight was for one read"
+    );
 }
 
 /// What `item` counts once it is loaded.
@@ -422,6 +464,9 @@ fn a_page_loads_no_content_that_is_not_to_be_sent() {
             session: TARGET,
             items: BoundedVec::from_slice(&items, 3).unwrap(),
             next: None,
+            left_out: 0,
+            frontier: None,
+            read_rev: Revision::new(99),
         },
     );
     assert_eq!(owner.pubsub.deliveries.len(), 3);
@@ -495,6 +540,9 @@ fn page(owner: &mut Owner, read: EffectId, items: &[WorkItem]) -> Vec<(EffectId,
             session: TARGET,
             items: BoundedVec::from_slice(items, items.len()).unwrap(),
             next: None,
+            left_out: 0,
+            frontier: None,
+            read_rev: Revision::new(99),
         },
     )
 }
@@ -526,7 +574,7 @@ fn run(
     mut effects: Vec<(EffectId, Effect)>,
 ) -> (
     Vec<OutboundPacketId>,
-    Option<(EffectId, Option<DeliveryId>)>,
+    Option<(EffectId, Option<WorkCursor>)>,
 ) {
     let mut sent = Vec::new();
     for _ in 0..64 {
@@ -606,7 +654,7 @@ fn a_silent_client_gives_its_room_and_reads_nothing_until_it_acknowledges() {
     let (sent, read) = run(&mut owner, acked);
     assert!(sent.is_empty());
     let (read, after) = read.expect("the acknowledgement opens a read");
-    assert_eq!(after, Some(store[1].delivery));
+    assert_eq!(after, Some(store[1].cursor()));
     let loaded = page(&mut owner, read, &store[2..]);
     let (sent, read) = run(&mut owner, loaded);
     assert_eq!((sent.len(), read), (1, None));
@@ -653,7 +701,7 @@ fn a_stored_qos0_message_behind_a_full_window_gives_its_content_back() {
         },
     );
     let (read, after) = run(&mut owner, acked).1.expect("a read");
-    assert_eq!(after, Some(store[0].delivery));
+    assert_eq!(after, Some(store[0].cursor()));
     let loaded = page(&mut owner, read, &store[1..]);
     // The three are sent: the second waits for its PUBACK, the others left.
     assert_eq!(run(&mut owner, loaded).0.len(), 1);
@@ -676,6 +724,96 @@ fn a_stored_qos0_message_behind_a_full_window_gives_its_content_back() {
     assert_eq!(owner.evict_unsendable_payloads(1), 2 * one);
 }
 
+/// While the first read waits for room, a session gives back at once what it
+/// cannot send, without another refusal: when a page brings it, when its
+/// connection ends, and when a claim ends after its connection.
+#[test]
+fn nothing_that_cannot_be_sent_stays_while_a_read_waits() {
+    let store: Vec<_> = (0..4)
+        .map(|index| recovered(index, Qos::AtLeastOnce, None, b"payload").1)
+        .collect();
+    let one = carried(&store[0]);
+    let mut owner = world();
+    owner.enable_inline_claims();
+    owner.pubsub.connections.as_mut_slice()[0].receive_maximum = 2;
+    owner.mark_session_dirty(TARGET, true);
+    let read = run(&mut owner, Vec::new()).1.unwrap().0;
+    owner.set_page_reads_wait(true);
+    let mut effects = page(&mut owner, read, &store);
+    assert_eq!(owner.pubsub.loaded_bytes(), 2 * one, "the window has two");
+
+    // A claim is under way when the connection ends.
+    if effects.is_empty() {
+        effects = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+    }
+    let (effect, command) = effects
+        .into_iter()
+        .find_map(|(effect, asked)| match asked {
+            Effect::Persist { command } => Some((effect, command)),
+            _ => None,
+        })
+        .expect("a claim");
+    apply(
+        &mut owner,
+        Input::ConnectionClosed {
+            connection: CONNECTION,
+        },
+    );
+    assert_eq!(owner.pubsub.loaded_bytes(), one, "that of the claim");
+    known(&mut owner, effect, &command);
+    assert_eq!(owner.pubsub.loaded_bytes(), 0);
+}
+
+/// The claims that reach a shard do not wait for the room that silent clients
+/// hold: one that has no room is taken without its content, which its session
+/// reads in its turn.
+#[test]
+fn a_claim_of_a_shard_does_not_wait_for_room() {
+    let mut owner = world();
+    owner.pubsub.connections.as_mut_slice()[0].receive_maximum = 1;
+    queued(&mut owner, 0);
+    queued(&mut owner, 1);
+    owner.pubsub.outgoing_limit = owner.pubsub.loaded_bytes();
+    let claim = super::super::super::shard::DelegatedClaim {
+        delivery: delivery(9),
+        target: OTHER,
+        target_revision: Revision::new(1),
+        qos: Qos::AtLeastOnce,
+        claim_operation: OperationId::new(
+            StoreIncarnation::new(1),
+            RunEpoch::new(1),
+            LogicalOwnerId::new(4),
+            OperationSeq::new(77),
+        ),
+        packet_id: OutboundPacketId::new(1).unwrap(),
+        generation: ConnectionGeneration::new(12),
+    };
+    let outcome =
+        owner.step_shard_inline_committed(&claim, bytes(b"topic"), bytes(b"payload"), None, None);
+    assert!(
+        matches!(outcome, ShardStepOutcome::Applied { .. }),
+        "the claims behind it would wait too: {outcome:?}"
+    );
+    let row = owner.pubsub.delivery(claim.delivery).unwrap();
+    assert!(owner.pubsub.deliveries.row(row).payload.is_none());
+
+    // The same claim again brings its content to the row, if it has room, and
+    // no read waits for that room.
+    let loaded = owner.pubsub.loaded_bytes();
+    for (limit, wait, brought) in [
+        (loaded, false, false),
+        (4 * loaded, true, false),
+        (4 * loaded, false, true),
+    ] {
+        owner.pubsub.outgoing_limit = limit;
+        owner.set_page_reads_wait(wait);
+        owner.step_shard_inline_committed(&claim, bytes(b"topic"), bytes(b"payload"), None, None);
+        let content = owner.pubsub.deliveries.row(row).payload.is_some();
+        assert_eq!(content, brought, "{limit} {wait}");
+        assert_eq!(owner.pubsub.loaded_bytes() > loaded, brought);
+    }
+}
+
 /// TARGET's turns until it has nothing to do: `store` answers its reads, each
 /// PUBLISH is written to its end. `arrived` gets the first byte of each
 /// payload; returns the packet identifier of the last one that has one.
@@ -694,7 +832,7 @@ fn deliver(
                 Effect::LoadWork { after, .. } => {
                     let rest = store
                         .iter()
-                        .filter(|item| after.is_none_or(|after| item.delivery > after));
+                        .filter(|item| after.is_none_or(|after| item.cursor() > after));
                     page(owner, effect, &rest.cloned().collect::<Vec<_>>())
                 }
                 Effect::EmitPublish {
@@ -818,7 +956,7 @@ fn a_page_takes_the_content_that_waits_behind_a_message_without_it() {
     assert_eq!(owner.pubsub.loaded_bytes(), one);
     let (sent, read) = run(&mut owner, Vec::new());
     let (read, after) = read.expect("the others are read again");
-    assert_eq!((sent.len(), after), (1, Some(store[0].delivery)));
+    assert_eq!((sent.len(), after), (1, Some(store[0].cursor())));
     let loaded = page(&mut owner, read, &store[1..]);
     assert_eq!(run(&mut owner, loaded).0.len(), 3);
 }

@@ -61,7 +61,7 @@ use crate::net::{
     Written,
 };
 use crate::runtime::timers::Timers;
-use crate::runtime::turns::Turns;
+use crate::runtime::turns::ReadLine;
 use crate::runtime::waiting_frames::{FrameLink, waiting_frames};
 use crate::runtime::{Fewest, FrameKind, Limits, StopPhase, StopWait};
 use crate::session_time::SessionClock;
@@ -1032,7 +1032,7 @@ impl ShardPool {
             max_sessions: NonZeroU32::new(capacities.sessions).expect("nonzero"),
             max_routes: NonZeroU32::new(1).expect("nonzero"),
             max_exchanges: NonZeroU32::new(capacities.exchange_slots()).expect("nonzero"),
-            max_deliveries: NonZeroU32::new(capacities.stored_messages).expect("nonzero"),
+            max_deliveries: NonZeroU32::new(capacities.delivery_table()).expect("nonzero"),
             session_qos2_exchanges: NonZeroU32::new(1).expect("nonzero"),
             account: AccountId::new(1),
             outgoing_bytes: limits.settings.outgoing_bytes,
@@ -2075,17 +2075,7 @@ struct DeliveryShardWorker {
 
     inputs: VecDeque<Input>,
     store_inputs: VecDeque<Input>,
-    /// Work pages that did not fit the payload cache, in their order of
-    /// arrival, and the progress at which the first of them was set aside.
-    /// They wait apart from `store_inputs`, whose results (a finish among
-    /// them) may be what releases their bytes, and go back to its head
-    /// once the shard has made progress since (as the coordinator defers
-    /// a page until a release). A page set aside later keeps that mark:
-    /// a release between the two would otherwise be lost for the first.
-    parked_pages: VecDeque<Input>,
-    parked_at: u64,
-    /// Work pages received and not yet applied or discarded, set aside or
-    /// not: each keeps the read credit of its read (`work_reads`) until
+    /// Work pages received and not yet applied or discarded: each keeps the read credit of its read (`work_reads`) until
     /// then, so that the pages a shard holds stay within its credits.
     pages_held: usize,
     /// The reads of stored work the owner emitted and the store has not
@@ -2095,10 +2085,9 @@ struct DeliveryShardWorker {
     /// effects behind it, a finish that frees the payload cache among
     /// them.
     planned_reads: usize,
-    /// The sessions whose read of stored work found no credit free, each
-    /// once, oldest first: offered their work again as credits return
-    /// (`DeliveryShardWorker::wake_page_waiters`).
-    page_waiters: Turns,
+    /// The sessions whose read of stored work must wait for others, a credit
+    /// or room (`DeliveryShardWorker::offer_first_reader`).
+    read_line: ReadLine,
     ack_inputs: VecDeque<(Input, net::ShardAckCredit)>,
     control_inputs: VecDeque<Input>,
     terminal_inputs: VecDeque<Input>,
@@ -2181,11 +2170,9 @@ impl DeliveryShardWorker {
             timers: Timers::default(),
             inputs: VecDeque::new(),
             store_inputs: VecDeque::new(),
-            parked_pages: VecDeque::new(),
-            parked_at: 0,
             pages_held: 0,
             planned_reads: 0,
-            page_waiters: Turns::new(sessions),
+            read_line: ReadLine::new(sessions),
             ack_inputs: VecDeque::new(),
             control_inputs: VecDeque::new(),
             terminal_inputs: VecDeque::new(),
@@ -2426,10 +2413,14 @@ impl DeliveryShardWorker {
     }
 
     /// Whether the next step of `Input::WorkAvailable` may emit a read of
-    /// stored work: if a credit is free it is taken now, before the read
-    /// exists, and returned if the step emits none.
-    fn page_read_admitted(&mut self) -> bool {
-        let admitted = self.page_credits_free() > 0;
+    /// stored work of `session`: if none waits before it and a credit is
+    /// free, it is taken now, before the read exists, and returned if the
+    /// step emits none.
+    fn page_read_admitted(&mut self, session: SessionId) -> bool {
+        let admitted = self.page_credits_free() > 0
+            && self
+                .read_line
+                .may_read(session, || self.owner.connection_of(session));
         self.owner.set_page_reads_admitted(admitted);
         if admitted {
             self.planned_reads += 1;
@@ -2437,20 +2428,49 @@ impl DeliveryShardWorker {
         admitted
     }
 
-    /// `session`'s read of stored work found no credit free: it waits for
-    /// one, once whatever it asks.
-    fn await_page_read(&mut self, session: SessionId) {
-        self.page_waiters.push_back(session);
+    /// `Runtime::offer_first_reader` for the sessions of this shard.
+    fn offer_first_reader(&mut self) {
+        if !self.read_line.is_empty()
+            && self.page_credits_free() > 0
+            && let Some(session) = self.read_line.to_offer(
+                |first| self.owner.connection_of(first),
+                |bytes| self.owner.has_page_room(bytes),
+            )
+        {
+            self.queue_work(session);
+        }
     }
 
-    /// Offers their work again to as many waiting sessions as credits are
-    /// free, the oldest first.
-    fn wake_page_waiters(&mut self) {
-        for _ in 0..self.page_credits_free() {
-            let Some(session) = self.page_waiters.pop_front() else {
-                break;
-            };
+    /// `Runtime::reader_stepped` for the sessions of this shard.
+    #[cold]
+    fn reader_stepped(&mut self, session: SessionId) {
+        if !self.read_line.is_first(session) {
+            return;
+        }
+        if self.owner.has_ready_work(session) {
             self.queue_work(session);
+        } else {
+            self.read_line.leave(session);
+            self.owner
+                .set_page_reads_wait(self.read_line.waits_for_room());
+        }
+    }
+
+    /// `session`'s read of stored work must wait: it waits in the line, once
+    /// whatever it asks. One refused for want of `bytes` takes those of the
+    /// messages that cannot be sent now, durable in the store.
+    #[cold]
+    fn await_page_read(&mut self, session: SessionId, bytes: Option<u64>) {
+        let connection = self.owner.connection_of(session);
+        self.read_line.wait(session, connection);
+        if let Some(bytes) = bytes {
+            if self.owner.evict_unsendable_payloads(bytes) > 0 {
+                self.queue_work_front(session);
+            } else {
+                self.read_line.refused(connection, bytes);
+            }
+            self.owner
+                .set_page_reads_wait(self.read_line.waits_for_room());
         }
     }
 
@@ -2470,11 +2490,10 @@ impl DeliveryShardWorker {
                 continue;
             }
             let woken = self.work_reads.values().any(|s| *s == session)
-                || self.page_waiters.contains(&session)
+                || self.read_line.contains(&session)
                 || self
-                    .parked_pages
+                    .inputs
                     .iter()
-                    .chain(self.inputs.iter())
                     .chain(self.store_inputs.iter())
                     .any(|input| {
                         matches!(input, Input::WorkPage { session: s, .. } | Input::WorkAvailable { session: s } if *s == session)
@@ -2702,13 +2721,15 @@ impl DeliveryShardWorker {
                     }
                     let page = result.map_err(|e| Failure::read(e, ReadPhase::Work))?;
                     if !self.sessions.contains_key(&session) {
+                        self.owner.page_gone(effect);
+                        self.offer_first_reader();
                         continue;
                     }
                     if let Some(sess) = self.sessions.get_mut(&session)
                         && sess.in_flight_load.is_some_and(|(eid, _)| eid == effect)
                     {
                         let (_, started_seq) = sess.in_flight_load.take().expect("checked");
-                        if page.next.is_none() {
+                        if page.next.is_none() && page.left_out == 0 {
                             sess.scan_started_dirty_seq =
                                 sess.scan_started_dirty_seq.max(started_seq);
                         }
@@ -2720,6 +2741,7 @@ impl DeliveryShardWorker {
                         session,
                         items: page.items,
                         next: page.next,
+                        left_out: page.left_out,
                         frontier: page.frontier,
                         read_rev: page.read_rev,
                     });
@@ -3361,8 +3383,10 @@ impl DeliveryShardWorker {
                     };
                     self.cleanup_generation_state(connection, held.last_frame);
                 }
-                // A retired session no longer waits for a read credit.
-                self.page_waiters.remove(&session);
+                // A retired session no longer waits to read.
+                self.read_line.leave(session);
+                self.owner
+                    .set_page_reads_wait(self.read_line.waits_for_room());
                 #[cfg(test)]
                 assert!(
                     !self
@@ -3805,14 +3829,7 @@ impl DeliveryShardWorker {
     }
 
     fn drain_inputs(&mut self) -> Result<(), Failure> {
-        if !self.page_waiters.is_empty() {
-            self.wake_page_waiters();
-        }
-        if !self.parked_pages.is_empty() && self.progress != self.parked_at {
-            while let Some(page) = self.parked_pages.pop_back() {
-                self.store_inputs.push_front(page);
-            }
-        }
+        self.offer_first_reader();
         if !(self.inputs.is_empty()
             && self.store_inputs.is_empty()
             && self.ack_inputs.is_empty()
@@ -3908,8 +3925,18 @@ impl DeliveryShardWorker {
             steps_taken += 1;
             // A page applied gives its credit to the read it may submit.
             let is_page = matches!(input, Input::WorkPage { .. });
-            if is_page {
+            if let Input::WorkPage {
+                effect,
+                session,
+                items,
+                left_out,
+                ..
+            } = &input
+            {
                 self.pages_held -= 1;
+                let again = items.is_empty() && *left_out > 0;
+                self.read_line.end(*session, *effect, again);
+                self.owner.page_gone(*effect);
             }
 
             let ready_hint = match &input {
@@ -3995,8 +4022,11 @@ impl DeliveryShardWorker {
             let inputs_before = self.inputs.len();
             // A read of stored work is admitted before its step: it takes
             // a credit then, or the owner hands the input back whole.
-            let offers_work = matches!(input, Input::WorkAvailable { .. });
-            let admitted = offers_work && self.page_read_admitted();
+            let reader = match &input {
+                Input::WorkAvailable { session } => Some(*session),
+                _ => None,
+            };
+            let admitted = reader.is_some_and(|session| self.page_read_admitted(session));
 
             let mut close_notices = Vec::new();
             let mut sink = ShardSink {
@@ -4036,9 +4066,15 @@ impl DeliveryShardWorker {
             );
             let sink_err = sink.error.take();
             // Read at once: a later step replaces the owner's hints.
-            let page_refused = offers_work && self.owner.last_step_page_refused();
-            if admitted && self.owner.last_page_read().is_none() {
-                self.planned_reads -= 1;
+            let page_refused = reader.is_some() && self.owner.last_step_page_refused();
+            if let Some(session) = reader.filter(|_| admitted) {
+                if let Some(read) = self.owner.last_page_read() {
+                    self.read_line
+                        .begin(session, self.owner.connection_of(session), read);
+                    self.owner.set_page_reads_wait(false);
+                } else {
+                    self.planned_reads -= 1;
+                }
             }
             for notice in close_notices {
                 self.notify_coord(notice);
@@ -4135,9 +4171,11 @@ impl DeliveryShardWorker {
                         self.give_replay_room(session);
                         self.try_publish_lease(session);
                     }
-                    // A page disposed of returns its credit.
-                    if is_page && !self.page_waiters.is_empty() {
-                        self.wake_page_waiters();
+                    if !self.read_line.is_empty() {
+                        if let Some(session) = reader {
+                            self.reader_stepped(session);
+                        }
+                        self.offer_first_reader();
                     }
                     if self.inputs.len() > inputs_before {
                         step_budget = step_budget
@@ -4168,24 +4206,6 @@ impl DeliveryShardWorker {
                             );
                             terminal_blocked = true;
                         }
-                        Input::WorkPage { .. }
-                            if need.wake
-                                == mqttiumd_contract::capacity::WakeCondition::ResourceReleased =>
-                        {
-                            // The bytes of messages that cannot be sent now,
-                            // durable in the store, give way: a release the
-                            // page waits for.
-                            let evicted = need.resource
-                                == mqttiumd_contract::capacity::Resource::PayloadBytes
-                                && self.owner.evict_unsendable_payloads(page_bytes(&input)) > 0;
-                            if self.parked_pages.is_empty() {
-                                self.parked_at = self.progress;
-                            }
-                            self.parked_pages.push_back(input);
-                            if evicted {
-                                self.progress = self.progress.wrapping_add(1);
-                            }
-                        }
                         Input::StoreResult { .. }
                         | Input::WorkPage { .. }
                         | Input::MessagesExpired { .. } => {
@@ -4199,10 +4219,13 @@ impl DeliveryShardWorker {
                             ));
                             ack_blocked = true;
                         }
-                        // No credit for the read it selected: the session
-                        // waits for one, and the other inputs go on.
+                        // The read it selected must wait: the other inputs go
+                        // on.
                         Input::WorkAvailable { session } if page_refused => {
-                            self.await_page_read(session);
+                            let bytes = (need.resource
+                                == mqttiumd_contract::capacity::Resource::PayloadBytes)
+                                .then_some(need.amount);
+                            self.await_page_read(session, bytes);
                         }
                         other => {
                             if let Input::WorkAvailable { session } = &other {
@@ -4381,18 +4404,6 @@ fn shard_frame_info(frame: OutboundFrame) -> (&'static str, u16) {
         OutboundFrame::Suback { packet_id, .. } => ("SUBACK", packet_id.get()),
         OutboundFrame::Unsuback { packet_id, .. } => ("UNSUBACK", packet_id.get()),
         OutboundFrame::Pingresp => ("PINGRESP", 0),
-    }
-}
-
-/// What the items of a work page count once they are loaded.
-pub(crate) fn page_bytes(input: &Input) -> u64 {
-    match input {
-        Input::WorkPage { items, .. } => items
-            .as_slice()
-            .iter()
-            .map(|item| carried_bytes(&item.topic, &item.payload, item.properties.as_deref()))
-            .sum(),
-        _ => 0,
     }
 }
 

@@ -5159,15 +5159,15 @@ impl DurableStore for SqliteStore {
         page
     }
 
-    fn read_work_with_budget(
+    fn read_work_within(
         &self,
         session: SessionId,
         after: Option<WorkCursor>,
         limit: usize,
-        budget: ReadBudget,
+        bytes: u64,
     ) -> Result<WorkPage, ReadError> {
         let mut caches = self.caches.borrow_mut();
-        pubsub::work(&self.conn, &mut caches, session, after, limit, budget)
+        pubsub::work(&self.conn, &mut caches, session, after, limit, bytes)
             .map_err(|fault| fault.read_error())
     }
 

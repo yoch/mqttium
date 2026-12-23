@@ -535,6 +535,8 @@ pub(super) struct Deliveries {
     /// finds its own without reading the others. No empty set is kept.
     qos0_ready: BTreeMap<ConnectionGeneration, BTreeMap<WorkCursor, usize>>,
     loaded_bytes: u64,
+    /// How many rows, or contents of one, left (`Owner::page_room_releases`).
+    released: u64,
 }
 
 impl Deliveries {
@@ -560,6 +562,7 @@ impl Deliveries {
             pubrec_pending_count: 0,
             qos0_ready: BTreeMap::new(),
             loaded_bytes: 0,
+            released: 0,
         })
     }
 
@@ -971,6 +974,7 @@ impl Deliveries {
     }
 
     pub(super) fn remove(&mut self, index: usize) {
+        self.released += 1;
         self.unindex(index);
         self.rows.discard(index);
     }
@@ -1206,6 +1210,12 @@ impl Deliveries {
         d.topic = None;
         d.payload = None;
         d.properties = None;
+        self.released += 1;
+    }
+
+    /// How many rows, or contents of one, left.
+    pub(super) fn released(&self) -> u64 {
+        self.released
     }
 
     /// Whether a delivery of `session` lacks the content its next connection
@@ -1494,7 +1504,7 @@ impl Deliveries {
     /// `window`, or at any QoS without content. What follows it is not sent
     /// before it. Returns the bytes freed, and the row known before the first
     /// without content.
-    fn evict_session(
+    pub(super) fn evict_session(
         &mut self,
         session: SessionId,
         connection: Option<ConnectionGeneration>,
@@ -1532,6 +1542,16 @@ impl Deliveries {
             }
         }
         (freed, before)
+    }
+
+    /// The last row of the session of `delivery` before it.
+    pub(super) fn row_before(&self, delivery: &Delivery) -> Option<WorkCursor> {
+        let rows = self.by_session.get(&delivery.target)?;
+        rows.all
+            .iter()
+            .map(|index| self.rows[index].cursor())
+            .filter(|cursor| *cursor < delivery.cursor())
+            .max()
     }
 
     /// `evict_session` for each session, until `need` bytes are freed.

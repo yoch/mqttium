@@ -717,7 +717,7 @@ pub(crate) fn work_page(
     session: SessionId,
     after: Option<WorkCursor>,
     limit: usize,
-    budget: ReadBudget,
+    bytes: u64,
 ) -> Result<WorkPage, ReadError> {
     if limit == 0 || limit > WORK_PAGE_LIMIT as usize {
         return Err(ReadError::LimitExceeded);
@@ -733,7 +733,8 @@ pub(crate) fn work_page(
             }
         }
     }
-    let mut meter = ReadMeter::new(budget);
+    let mut taken = 0;
+    let mut left_out = 0;
     let mut items = BoundedVec::with_capacity(limit).map_err(|_| ReadError::AllocationFailed)?;
     let mut more = false;
     if let Some(set) = store.obligations_by_target.get(&session) {
@@ -754,19 +755,22 @@ pub(crate) fn work_page(
             let payload = tables
                 .payload(&delivery.publication, &publication.payload)
                 .ok_or(ReadError::InvalidData)?;
-            meter.field(publication.topic.len(), STORED_TOPIC_BYTES)?;
-            meter.field(payload.bytes.len(), STORED_PAYLOAD_BYTES)?;
-            let props_bytes = publication.properties.as_ref().map_or(0, |p| p.wire_len());
-            if props_bytes > 0 {
-                meter.field(props_bytes, MAX_CANONICAL_PROPERTY_BYTES)?;
+            let properties = publication.properties.as_ref().map_or(0, |p| p.wire_len());
+            if publication.topic.len() > STORED_TOPIC_BYTES
+                || payload.bytes.len() > STORED_PAYLOAD_BYTES
+                || properties > MAX_CANONICAL_PROPERTY_BYTES
+            {
+                return Err(ReadError::LimitExceeded);
             }
-            meter.charge(
-                256usize
-                    .checked_add(publication.topic.len())
-                    .and_then(|n| n.checked_add(payload.bytes.len()))
-                    .and_then(|n| n.checked_add(props_bytes))
-                    .ok_or(ReadError::LimitExceeded)?,
-            )?;
+            let (topic, payload_len) = (publication.topic.len(), payload.bytes.len());
+            match mqttiumd_store_api::work_row(bytes, taken, topic, payload_len, properties) {
+                Ok(total) => taken = total,
+                Err(row) => {
+                    left_out = row;
+                    more = true;
+                    break;
+                }
+            }
             if !store.validated {
                 check_delivery_metadata(tables, delivery, record)?;
             }
@@ -798,6 +802,7 @@ pub(crate) fn work_page(
     Ok(WorkPage {
         items,
         next,
+        left_out,
         frontier: None,
         read_rev: Revision::new(store.revision),
     })

@@ -1,13 +1,12 @@
-//! The three reservations made before a request is emitted, at their
-//! limits together: the Persist permits of lifecycle and Will `Persist`s
-//! (`permits::Pool::Persist`, sixteen), the page permits of the reads of
-//! stored work (`Pool::Page`, `page_quota` of them admitted at once) and
-//! the business places of the writer's reply storage (`reply_room`). Each
-//! was brought to its limit alone (`reply_permits`, `page_admission`,
-//! `business_room`); here all three are, with the effect box full, and
-//! then only wire capacity is released. Every pending operation must
-//! complete, while `check_reservations`, `check_reply_permits` and
-//! `check_page_permits` run at every dispatch.
+//! The reservations made before a request is emitted, at their limits
+//! together: the Persist permits of lifecycle and Will `Persist`s
+//! (`permits::Pool::Persist`, sixteen), the business places of the writer's
+//! reply storage (`reply_room`) and the room for the stored messages, which
+//! a read takes with its page permit (`Pool::Page`). Each was brought to its
+//! limit alone (`reply_permits`, `business_room`, `page_admission`); here all
+//! are, with the effect box full, and then only wire capacity is released.
+//! Every pending operation must complete, while `check_reservations`,
+//! `check_reply_permits` and `check_page_permits` run at every dispatch.
 //!
 //! Without delivery shards one limit (`Limits::in_flight`) sets both the
 //! pages' share of the reply storage (`page_quota`, reserved whole) and
@@ -66,13 +65,13 @@ const RELEASES: [u8; ROOM + 1] = [21, 22, 23];
 /// The opens whose answers hold every Persist permit.
 const OPENS: usize = 16;
 
-/// Runs `test` on `mode`'s writer, the payload cache holding sixteen
-/// bytes, `READS` reads of work admitted at once, and a reply storage of
+/// Runs `test` on `mode`'s writer, with sixteen bytes for the stored
+/// messages, `READS` reads of work admitted at once, and a reply storage of
 /// `page_quota(READS) + ROOM` places.
 fn with_mode(mode: Mode, test: impl FnOnce(&mut Runtime<'_>)) {
     REFUSED.with(|r| r.set(false));
     let _uncapped = super::peer_deadlines::Uncapped::on();
-    PAYLOAD_BYTES.with(|bytes| bytes.set(Some(16)));
+    OUTGOING_BYTES.with(|bytes| bytes.set(Some(16)));
     let test = |runtime: &mut Runtime<'_>| {
         runtime.set_in_flight_limit(READS);
         test(runtime);
@@ -85,7 +84,7 @@ fn with_mode(mode: Mode, test: impl FnOnce(&mut Runtime<'_>)) {
         ),
         Mode::Threaded => with_runtime(128, |runtime, _| test(runtime)),
     }
-    PAYLOAD_BYTES.with(|bytes| bytes.set(None));
+    OUTGOING_BYTES.with(|bytes| bytes.set(None));
     REPLY_STORAGE_TAKEN.with(|taken| taken.set(0));
     REFUSED.with(|r| r.set(false));
 }
@@ -137,8 +136,8 @@ struct Occupancy {
     persist: usize,
     /// Page permits held, of `page_quota(in_flight)`.
     pages: usize,
-    /// Sessions waiting for a page permit.
-    page_waiters: usize,
+    /// Sessions waiting to read stored work.
+    readers: usize,
     /// Business places free in the reply storage.
     business_free: usize,
     /// Effects in the box, of its sixteen places.
@@ -150,7 +149,7 @@ fn occupancy(runtime: &Runtime<'_>) -> Occupancy {
         persist: Pool::Persist.total() - runtime.reply_pools.free(Pool::Persist)
             + runtime.owner.outbox().control_persists(),
         pages: Pool::Page.total() - runtime.reply_pools.free(Pool::Page),
-        page_waiters: runtime.page_waiters.len(),
+        readers: runtime.read_line.len(),
         business_free: runtime.reply_room(),
         boxed: runtime.owner.outbox().len(),
     }
@@ -170,9 +169,9 @@ fn box_kinds(runtime: &Runtime<'_>) -> Vec<String> {
 }
 
 /// The combined case. Three subscribers of `b` and one of `a` (A); a
-/// publication of ten bytes to A, unacknowledged, holds ten of the sixteen
-/// bytes of the payload cache, then one of ten bytes to `b`: two pages are
-/// parked with the two page permits, the third subscriber waits for one.
+/// publication of ten bytes to A, which its connection has not written, holds
+/// eleven of the sixteen bytes for the stored messages, then one of ten bytes
+/// to `b`: the three subscribers wait to read it, without a permit.
 /// A business connection brings `ROOM + 1` QoS 2 exchanges to PUBREC (a
 /// publication would wait behind the lifecycle operations below: the
 /// core's route barrier). The Will of a lost connection is read and its
@@ -184,16 +183,15 @@ fn box_kinds(runtime: &Runtime<'_>) -> Vec<String> {
 /// connection's `ROOM + 1` PUBRELs, before any is served, and more until
 /// one waits with the box full: the releases take the business places,
 /// the last finds none, the PINGRESPs fill the box, and the answers of the
-/// releases wait for a place for their PUBCOMP. A's PUBACK, which frees
-/// the cache, is read then, and the refusals of the open answers end:
-/// both need places of the box. At that moment all three reservations are
-/// at their limits, and nothing else is held. Only the wire capacity is
-/// released: every CONNACK, the Will's decision, every PUBCOMP, every
+/// releases wait for a place for their PUBCOMP. The refusals of the open
+/// answers end then: they need places of the box. At that moment the two
+/// reservations and the room are at their limits, and nothing else is held.
+/// Only the wire capacity is released, A's too, which makes room: every CONNACK, the Will's decision, every PUBCOMP, every
 /// PINGRESP and the three deliveries of `b` follow, each subscriber
 /// acknowledging what it receives.
-fn the_three_reservations_at_their_limits_release_with_the_wire(mode: Mode) {
+fn the_reservations_at_their_limits_release_with_the_wire(mode: Mode) {
     with_mode(mode, |runtime| {
-        let (a, mut a_client) = subscriber(runtime, b"combined-a", 8, SessionExpiry::Never, b'a');
+        let (a, _a_client) = subscriber(runtime, b"combined-a", 8, SessionExpiry::Never, b'a');
         let mut readers = Vec::new();
         for id in [&b"combined-b1"[..], b"combined-b2", b"combined-b3"] {
             readers.push(subscriber(runtime, id, 8, SessionExpiry::Never, b'b'));
@@ -209,8 +207,8 @@ fn the_three_reservations_at_their_limits_release_with_the_wire(mode: Mode) {
             subscriber(runtime, b"combined-business", 8, SessionExpiry::Never, b'q');
         let (wire, mut wire_client) =
             subscriber(runtime, b"combined-wire", 8, SessionExpiry::Never, b'w');
-        // The page limit: A's delivery holds the cache, the pages of `b`
-        // are parked with every permit, a subscriber waits.
+        // A's delivery leaves no room: the subscribers of `b` wait.
+        runtime.peers[&a].io.hold_output(true);
         runtime
             .packet(
                 publisher,
@@ -219,9 +217,6 @@ fn the_three_reservations_at_their_limits_release_with_the_wire(mode: Mode) {
             )
             .unwrap();
         let mut publisher_frames = Vec::new();
-        let (kind, body) = served_frame(runtime, &mut a_client);
-        assert_eq!(kind & 0xf6, 0x32, "{mode:?}: A's QoS 1 PUBLISH");
-        let a_packet_id = body[3..5].to_vec();
         runtime
             .packet(
                 publisher,
@@ -229,15 +224,14 @@ fn the_three_reservations_at_their_limits_release_with_the_wire(mode: Mode) {
                 vec![0, 1, b'b', 0, 2, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, b'9'],
             )
             .unwrap();
-        let parked = rounds_until(runtime, Duration::from_secs(5), |r| {
+        let wait = rounds_until(runtime, Duration::from_secs(5), |r| {
             publisher_frames.extend(received(&mut publisher_client));
-            r.parked_pages.len() == READS && !r.page_waiters.is_empty()
+            r.read_line.len() == readers.len()
         });
         assert!(
-            parked,
-            "{mode:?}: the pages of `b` were not parked: {} parked, {} waiting; {}",
-            runtime.parked_pages.len(),
-            runtime.page_waiters.len(),
+            wait,
+            "{mode:?}: the subscribers of `b` do not all wait: {}; {}",
+            runtime.read_line.len(),
             runtime.rest_report()
         );
         // The business connection's QoS 2 exchanges reach PUBREC: their
@@ -331,8 +325,7 @@ fn the_three_reservations_at_their_limits_release_with_the_wire(mode: Mode) {
             pings += 1;
         }
         let filled = ping_waits(runtime);
-        // A's PUBACK, and the end of the refusals: both need places.
-        runtime.packet(a, 0x40, a_packet_id).unwrap();
+        // The end of the refusals: the answers need places.
         REFUSED.with(|r| r.set(false));
         runtime.force_result_slots = None;
         for _ in 0..16 {
@@ -376,17 +369,12 @@ fn the_three_reservations_at_their_limits_release_with_the_wire(mode: Mode) {
             at_release,
             Occupancy {
                 persist: Pool::Persist.total(),
-                pages: share,
-                page_waiters: at_release.page_waiters,
+                pages: 0,
+                readers: readers.len(),
                 business_free: 0,
                 boxed: 16,
             },
             "{}",
-            report(runtime)
-        );
-        assert!(
-            at_release.page_waiters > 0,
-            "{mode:?}: no session waits for a page permit: {}",
             report(runtime)
         );
         assert!(
@@ -397,6 +385,7 @@ fn the_three_reservations_at_their_limits_release_with_the_wire(mode: Mode) {
         assert_eq!(outstanding, (0, false, false, false, false), "{mode:?}");
         // Only the wire capacity is released.
         runtime.peers[&wire].io.hold_output(false);
+        runtime.peers[&a].io.hold_output(false);
         let mut delivered = vec![0; readers.len()];
         let mut pingresps = 0;
         let done = rounds_until(runtime, PATIENCE, |r| {
@@ -406,8 +395,6 @@ fn the_three_reservations_at_their_limits_release_with_the_wire(mode: Mode) {
                 .iter()
                 .filter(|(kind, _)| *kind == 0xd0)
                 .count();
-            // Each subscriber acknowledges what it receives: its delivery
-            // then leaves the payload cache to the next page.
             for (count, (generation, client)) in delivered.iter_mut().zip(readers.iter_mut()) {
                 for (kind, body) in received(client) {
                     if kind & 0xf6 == 0x32 && body.last() == Some(&b'9') {
@@ -451,11 +438,11 @@ fn the_three_reservations_at_their_limits_release_with_the_wire(mode: Mode) {
 }
 
 #[test]
-fn direct_the_three_reservations_at_their_limits_release_with_the_wire() {
-    the_three_reservations_at_their_limits_release_with_the_wire(Mode::Direct);
+fn direct_the_reservations_at_their_limits_release_with_the_wire() {
+    the_reservations_at_their_limits_release_with_the_wire(Mode::Direct);
 }
 
 #[test]
-fn threaded_the_three_reservations_at_their_limits_release_with_the_wire() {
-    the_three_reservations_at_their_limits_release_with_the_wire(Mode::Threaded);
+fn threaded_the_reservations_at_their_limits_release_with_the_wire() {
+    the_reservations_at_their_limits_release_with_the_wire(Mode::Threaded);
 }

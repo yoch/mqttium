@@ -167,6 +167,7 @@ fn page(
             session: TARGET,
             items: BoundedVec::from_slice(items, items.len()).unwrap(),
             next,
+            left_out: 0,
             frontier: None,
             read_rev: Revision::new(99),
         },
@@ -564,6 +565,8 @@ fn a_finish_spares_a_read_only_when_key_and_id_are_before_it() {
             },
             session: TARGET,
             after,
+            rows: 1,
+            bytes: 1,
             invalidated: false,
         };
         let connections = &mut owner.pubsub.connections;

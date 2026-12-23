@@ -4735,14 +4735,14 @@ impl DurableStore for VolatileStore {
         read::recover_page(self, cursor, limit, budget)
     }
 
-    fn read_work_with_budget(
+    fn read_work_within(
         &self,
         session: SessionId,
         after: Option<WorkCursor>,
         limit: usize,
-        budget: ReadBudget,
+        bytes: u64,
     ) -> Result<WorkPage, ReadError> {
-        read::work_page(self, session, after, limit, budget)
+        read::work_page(self, session, after, limit, bytes)
     }
 
     fn snapshot_with_budget(&self, budget: ReadBudget) -> Result<DurableState, ReadError> {

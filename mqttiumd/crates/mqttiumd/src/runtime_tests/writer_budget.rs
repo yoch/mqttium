@@ -24,7 +24,7 @@ use super::*;
 /// inputs plus those the writer still owes (business requests and Will
 /// read in flight, reads of stored work at the writer) fit the budget;
 /// the ordinary answers fit beside the whole page share; and the page
-/// share holds every page queued, parked or still read. Returns the
+/// share holds every page queued or still read. Returns the
 /// answers queued (pages, others).
 fn budget_holds(runtime: &Runtime<'_>, what: &str) -> (usize, usize) {
     let queued = runtime.writer_input_count();
@@ -38,10 +38,9 @@ fn budget_holds(runtime: &Runtime<'_>, what: &str) -> (usize, usize) {
     let share = page_quota(runtime.limits.in_flight);
     let state = || {
         format!(
-            "{what}: {queued} answers queued ({pages} pages), {} business requests and {will} Will read in flight, {} reads at the writer, {} pages parked, page share {share}; {}",
+            "{what}: {queued} answers queued ({pages} pages), {} business requests and {will} Will read in flight, {} reads at the writer, page share {share}; {}",
             runtime.inflight.len(),
             runtime.work_reads.len(),
-            runtime.parked_pages.len(),
             runtime.rest_report()
         )
     };
@@ -51,11 +50,7 @@ fn budget_holds(runtime: &Runtime<'_>, what: &str) -> (usize, usize) {
         "{}",
         state()
     );
-    assert!(
-        pages + runtime.parked_pages.len() + runtime.work_reads.len() <= share,
-        "{}",
-        state()
-    );
+    assert!(pages + runtime.work_reads.len() <= share, "{}", state());
     (pages, queued - pages)
 }
 
@@ -63,7 +58,7 @@ fn budget_holds(runtime: &Runtime<'_>, what: &str) -> (usize, usize) {
 /// broker's Receive Maximum, unacknowledged.
 const PUBLICATIONS: u8 = 6;
 
-/// Two subscribers of `b` (the payload cache holds eight bytes, so their
+/// Two subscribers of `b` (the stored messages have eight bytes, so their
 /// deliveries are read as pages of stored work) and two publishers; a pinger
 /// whose output the test holds takes the only frame the coordinator may
 /// have in flight, and the effect box is lowered to sixteen places.
@@ -120,10 +115,10 @@ fn answers_behind_a_full_box(writers: Writers) {
         }
         let what = format!("{writers:?}");
         let seen = std::cell::Cell::new((0, 0));
-        // Pages charged (queued, parked or at the writer), answers queued.
+        // Pages charged (queued or at the writer), answers queued.
         let observe = |r: &Runtime<'_>| {
             let (pages, others) = budget_holds(r, &what);
-            let charged = pages + r.parked_pages.len() + r.work_reads.len();
+            let charged = pages + r.work_reads.len();
             let (most_pages, most_others) = seen.get();
             seen.set((most_pages.max(charged), most_others.max(others)));
             others

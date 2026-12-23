@@ -3511,15 +3511,14 @@ impl DurableStore for LogStore {
         self.store.recover_with_budget(cursor, limit, budget)
     }
 
-    fn read_work_with_budget(
+    fn read_work_within(
         &self,
         session: SessionId,
         after: Option<WorkCursor>,
         limit: usize,
-        budget: ReadBudget,
+        bytes: u64,
     ) -> Result<WorkPage, ReadError> {
-        self.store
-            .read_work_with_budget(session, after, limit, budget)
+        self.store.read_work_within(session, after, limit, bytes)
     }
 
     fn snapshot_with_budget(&self, budget: ReadBudget) -> Result<DurableState, ReadError> {

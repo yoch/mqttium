@@ -59,6 +59,8 @@ use mqttiumd_store_api::{
 use mqttiumd_store_sqlite::SqliteStore;
 use mqttiumd_store_volatile::{AdmissionPaths, LogStore, VolatileHandle, VolatileStore};
 
+const PAGE_BYTES: u64 = ReadBudget::PAGE.max_bytes as u64;
+
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -316,27 +318,27 @@ impl Trio {
         session: SessionId,
         after: Option<WorkCursor>,
         limit: usize,
-        budget: ReadBudget,
+        bytes: u64,
     ) -> Result<WorkPage, ReadError> {
         let vol = self
             .vol
             .store
-            .read_work_with_budget(session, after, limit, budget);
+            .read_work_within(session, after, limit, bytes);
         let mem = self
             .mem
             .store
-            .read_work_with_budget(session, after, limit, budget);
+            .read_work_within(session, after, limit, bytes);
         let sql = self
             .sql
             .store
-            .read_work_with_budget(session, after, limit, budget);
+            .read_work_within(session, after, limit, bytes);
         assert_eq!(
             vol, mem,
-            "memory work page differs at {after:?}/{limit}/{budget:?}"
+            "memory work page differs at {after:?}/{limit}/{bytes}"
         );
         assert_eq!(
             vol, sql,
-            "sqlite work page differs at {after:?}/{limit}/{budget:?}"
+            "sqlite work page differs at {after:?}/{limit}/{bytes}"
         );
         vol
     }
@@ -406,7 +408,7 @@ impl Trio {
         let mut after = None;
         loop {
             let page = self
-                .work(session, after, limit, ReadBudget::PAGE)
+                .work(session, after, limit, PAGE_BYTES)
                 .expect("work page");
             assert!(page.items.len() <= limit);
             seen.extend(page.items.as_slice().iter().map(WorkItem::cursor));
@@ -423,39 +425,41 @@ impl Trio {
         work.iter().map(|cursor| cursor.delivery).collect()
     }
 
-    /// Scans byte and row budgets around the edge of the first work page
-    /// after `after` and requires the three stores to agree on each; returns
-    /// whether both an accepted and a refused budget were seen.
-    fn work_budget_edge(
-        &self,
-        session: SessionId,
-        after: Option<WorkCursor>,
-        limit: usize,
-    ) -> bool {
-        let base = ReadBudget::PAGE;
-        let full = self.work(session, after, limit, base).expect("page");
-        let bytes: usize = full
-            .items
+    /// Reads the first page after `after` with every bound around the end of
+    /// each of its rows: the three stores agree, and the page ends before the
+    /// first row that does not fit, with what it needs. Returns whether some
+    /// page was cut.
+    fn work_page_ends(&self, session: SessionId, after: Option<WorkCursor>, limit: usize) -> bool {
+        let full = self
+            .work(session, after, limit, PAGE_BYTES)
+            .expect("page")
+            .items;
+        let rows: Vec<u64> = full
             .as_slice()
             .iter()
-            .map(|item| 256 + item.topic.len() + item.payload.len())
-            .sum();
-        let rows = full.items.len();
-        let (mut ok, mut refused) = (false, false);
-        for max_bytes in bytes.saturating_sub(3)..=bytes + 3 {
-            for max_rows in [rows.saturating_sub(1), rows, rows + 1] {
-                let budget = ReadBudget {
-                    max_rows,
-                    max_bytes,
-                    max_field_bytes: base.max_field_bytes.min(max_bytes),
-                };
-                match self.work(session, after, limit, budget) {
-                    Ok(_) => ok = true,
-                    Err(_) => refused = true,
+            .map(|item| 256 + (item.topic.len() + item.payload.len()) as u64)
+            .collect();
+        for whole in 0..=rows.len() {
+            let end: u64 = rows[..whole].iter().sum();
+            for bytes in end.saturating_sub(1)..=end + 1 {
+                let page = self.work(session, after, limit, bytes).expect("page");
+                let mut total = 0;
+                let fit = rows
+                    .iter()
+                    .take_while(|&&row| {
+                        total += row;
+                        total <= bytes
+                    })
+                    .count();
+                assert_eq!(page.items.as_slice(), &full.as_slice()[..fit]);
+                assert_eq!(page.left_out, rows.get(fit).copied().unwrap_or(0));
+                if fit < rows.len() {
+                    let last = page.items.as_slice().last();
+                    assert_eq!(page.next, last.map(WorkItem::cursor));
                 }
             }
         }
-        ok && refused
+        !rows.is_empty()
     }
 
     /// Pages the recovery inventory at `limit`, scanning each page's byte
@@ -565,7 +569,7 @@ fn live_inline_claims_page_recover_and_snapshot_like_sqlite_and_memory() {
             let mut edges = 0;
             let starts = std::iter::once(None).chain(all.iter().copied().map(Some));
             for after in starts.take(all.len()) {
-                if t.work_budget_edge(b, after, limit) {
+                if t.work_page_ends(b, after, limit) {
                     edges += 1;
                 }
             }
@@ -1337,7 +1341,7 @@ fn a_zero_length_payload_is_held_compact_like_sqlite() {
     t.commit(&claimed(&t.vol, 2, 11, b"", b));
     t.commit(&claimed(&t.vol, 3, 12, b"", b));
     assert_eq!(t.vol.store.compact_live_rows(), 2, "compact path not taken");
-    let page = t.work(b, None, 8, ReadBudget::PAGE).expect("work");
+    let page = t.work(b, None, 8, PAGE_BYTES).expect("work");
     assert!(
         page.items
             .as_slice()

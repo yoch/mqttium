@@ -335,6 +335,7 @@ pub enum Input {
         session: SessionId,
         items: BoundedVec<WorkItem>,
         next: Option<WorkCursor>,
+        left_out: u64,
         frontier: Option<Revision>,
         read_rev: Revision,
     },
@@ -485,11 +486,13 @@ pub enum Effect {
     /// Reconcile an operation and, if possible, establish a safe fence. It
     /// has its own `EffectId` while targeting the same `OperationId`.
     ResolveAndFence { operation: OperationId },
-    /// Read a coherent bounded page of existing obligations.
+    /// Read a coherent bounded page of existing obligations: `limit` rows at
+    /// most, whose messages fit in `bytes`.
     LoadWork {
         session: SessionId,
         limit: u32,
         after: Option<WorkCursor>,
+        bytes: u64,
     },
     EmitPublish {
         connection: ConnectionKey,
@@ -2017,6 +2020,7 @@ mod tests {
                 session: SessionId::new(sequence),
                 limit: 8,
                 after: None,
+                bytes: 0,
             },
         )
     }

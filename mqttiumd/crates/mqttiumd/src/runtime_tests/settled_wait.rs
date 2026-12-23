@@ -517,31 +517,6 @@ fn an_idle_threaded_writer_leaves_nothing_to_wait_for() {
     });
 }
 
-/// A work page parked for payload room is what the pass leaves: the wait
-/// names it.
-#[test]
-fn a_parked_page_is_a_remainder() {
-    with_settling_runtime(Limits::BOUNDED, |runtime, _| {
-        quiesce(runtime);
-        runtime.parked_pages.push(Input::WorkPage {
-            effect: EffectId {
-                epoch: RunEpoch::new(1),
-                owner: LogicalOwnerId::new(0),
-                sequence: mqttiumd_contract::ids::EffectSeq::new(u64::MAX),
-            },
-            session: SessionId::new(u64::MAX),
-            items: BoundedVec::with_capacity(0).unwrap(),
-            next: None,
-            frontier: None,
-            read_rev: Revision::new(99),
-        });
-        let now = Instant::now();
-        let end = runtime.after_pass(true, true, now);
-        runtime.parked_pages.clear();
-        assert!(!matches!(end, PassEnd::WaitUntil(_)), "{end:?}");
-    });
-}
-
 /// A control lane full of inputs the core refused does not keep out the
 /// store's answer that may release them: the next read of the writer's
 /// replies takes it, with no other publication.

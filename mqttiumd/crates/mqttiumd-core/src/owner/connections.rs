@@ -5,6 +5,7 @@ use crate::contract::flat_map::{ScopedSeqMap, SegmentedMap};
 use crate::contract::ids::{ConnectionGeneration, EffectId, PublicationId, SessionId};
 use crate::contract::pubsub::{WorkCursor, WorkItem};
 use crate::contract::step::CoreFault;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::num::NonZeroU32;
 
@@ -88,12 +89,19 @@ impl DirtyDuringLoad {
     }
 }
 
+/// What a read of outgoing work takes of the room of the stored messages,
+/// before it is asked for, when the length of the next one is not known.
+pub(super) const PAGE_BYTES: u64 = 64 * 1024;
+
 /// A read of outgoing work in flight on a connection.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Read {
     pub(super) effect: EffectId,
     pub(super) session: SessionId,
     pub(super) after: Option<WorkCursor>,
+    /// The room it took: its page holds no more, in rows and in bytes.
+    pub(super) rows: u32,
+    pub(super) bytes: u64,
     pub(super) invalidated: bool,
 }
 
@@ -134,6 +142,14 @@ pub(super) struct Connections {
     after_by_gen: SegmentedMap<ConnectionGeneration, WorkCursor>,
     known_through_by_gen: SegmentedMap<ConnectionGeneration, WorkCursor>,
     loading_by_gen: SegmentedMap<ConnectionGeneration, Read>,
+    /// The room the reads in flight took (`Read::rows`, `Read::bytes`).
+    reading: (usize, u64),
+    /// The reads whose connection ended before their page came: each holds
+    /// its room until then (`Owner::page_gone`).
+    ended_reads: BTreeMap<EffectId, Read>,
+    /// What the next message of a connection needs, when its last page ended
+    /// before it for want of bytes (`WorkPage::left_out`).
+    left_out_by_gen: SegmentedMap<ConnectionGeneration, u64>,
     dirty_by_gen: SegmentedMap<ConnectionGeneration, DirtyDuringLoad>,
 }
 
@@ -150,6 +166,9 @@ impl Connections {
             after_by_gen: SegmentedMap::with_limit(limit),
             known_through_by_gen: SegmentedMap::with_limit(limit),
             loading_by_gen: SegmentedMap::with_limit(limit),
+            reading: (0, 0),
+            ended_reads: BTreeMap::new(),
+            left_out_by_gen: SegmentedMap::with_limit(limit),
             dirty_by_gen: SegmentedMap::with_limit(limit),
         })
     }
@@ -244,11 +263,42 @@ impl Connections {
     ) {
         if let Some(old) = self.loading_by_gen.remove(&generation) {
             self.by_loading_effect.remove(&old.effect);
+            self.end_read(old);
         }
         if let Some(read) = read {
+            self.reading.0 += read.rows as usize;
+            self.reading.1 += read.bytes;
             self.loading_by_gen.insert(generation, read);
             self.by_loading_effect.insert(read.effect, index);
         }
+    }
+
+    fn end_read(&mut self, read: Read) {
+        self.reading.0 -= read.rows as usize;
+        self.reading.1 -= read.bytes;
+    }
+
+    /// The rows and the bytes the reads in flight took.
+    pub(super) fn taken_by_reads(&self) -> (usize, u64) {
+        self.reading
+    }
+
+    pub(super) fn page_gone(&mut self, read: EffectId) {
+        if !self.ended_reads.is_empty()
+            && let Some(read) = self.ended_reads.remove(&read)
+        {
+            self.end_read(read);
+        }
+    }
+
+    /// The room the next read of `generation` takes.
+    pub(super) fn page_bytes(&self, generation: ConnectionGeneration) -> u64 {
+        let left_out = if self.left_out_by_gen.is_empty() {
+            None
+        } else {
+            self.left_out_by_gen.get(&generation).copied()
+        };
+        left_out.unwrap_or(0).max(PAGE_BYTES)
     }
 
     pub(super) fn set_after(
@@ -378,6 +428,7 @@ impl Connections {
         index: usize,
         discard: bool,
         next: Option<WorkCursor>,
+        left_out: u64,
         items: &[WorkItem],
         may_catch_up: bool,
     ) -> Result<(ConnectionGeneration, bool), CoreFault> {
@@ -395,9 +446,12 @@ impl Connections {
         // the read only rewinds `next` or blocks `known_through` when a
         // notified obligation at or below the page bound was missed by `items`.
         let (next_after, allow_advance) = if discard {
+            // A page that is empty for want of bytes is read again from the
+            // cursor of its read, unless a notification says otherwise.
+            let again = next.filter(|_| dirty.is_none() && !c.rescan_needed);
             c.rescan_needed = true;
             c.caught_up = false;
-            (None, false)
+            (again, false)
         } else if let Some(cursor) = next {
             let check = if c.rescan_needed && dirty.is_none() {
                 DirtyCheck {
@@ -444,6 +498,11 @@ impl Connections {
         c.dirty_during_load = false;
         self.set_loading(generation, index, None);
         self.set_after(generation, next_after);
+        if left_out > 0 {
+            self.left_out_by_gen.insert(generation, left_out);
+        } else if !self.left_out_by_gen.is_empty() {
+            self.left_out_by_gen.remove(&generation);
+        }
         Ok((generation, allow_advance))
     }
 
@@ -539,7 +598,10 @@ impl Connections {
             let last = self.rows.len() - 1;
             let removed_gen = self.rows.as_slice()[index].generation;
             self.unindex(index);
-            self.loading_by_gen.remove(&removed_gen);
+            if let Some(read) = self.loading_by_gen.remove(&removed_gen) {
+                self.ended_reads.insert(read.effect, read);
+            }
+            self.left_out_by_gen.remove(&removed_gen);
             self.after_by_gen.remove(&removed_gen);
             self.known_through_by_gen.remove(&removed_gen);
             if !self.dirty_by_gen.is_empty() {

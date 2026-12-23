@@ -1266,14 +1266,33 @@ pub struct OutboundRecord {
     pub started: bool,
 }
 
+/// The bytes of a work page with one more row beside the `taken` ones: the
+/// message, and 256 for its record. `Err`, with what the row needs, when the
+/// page of `bytes` ends before it (`WorkPage::left_out`).
+pub fn work_row(
+    bytes: u64,
+    taken: u64,
+    topic: usize,
+    payload: usize,
+    properties: usize,
+) -> Result<u64, u64> {
+    let row = 256 + (topic + payload + properties) as u64;
+    let total = taken + row;
+    if total > bytes { Err(row) } else { Ok(total) }
+}
+
 /// One coherent live key page, in the order of `WorkCursor`, with the admitted
 /// QoS preserved independently of later subscription changes. A new scan starts
 /// at None.
 #[derive(PartialEq, Eq, Debug)]
 pub struct WorkPage {
     pub items: BoundedVec<WorkItem>,
-    /// Where the next page starts; `None` when this page is the last.
+    /// Where the next page starts; `None` when this page is the last, or
+    /// when it is empty for want of bytes (`left_out`).
     pub next: Option<WorkCursor>,
+    /// The bytes that the row after the last one of the page needs, when
+    /// the page ends there because they did not fit; 0 otherwise.
+    pub left_out: u64,
     /// Up to where the session is served while a retained replay of it goes
     /// page by page: the least cut-off of those that are not finished. The
     /// page then holds no delivery of a later commit, and `next` leads to
@@ -1893,15 +1912,17 @@ pub trait DurableStore {
         after: Option<WorkCursor>,
         limit: usize,
     ) -> Result<WorkPage, ReadError> {
-        self.read_work_with_budget(session, after, limit, ReadBudget::PAGE)
+        self.read_work_within(session, after, limit, ReadBudget::PAGE.max_bytes as u64)
     }
 
-    fn read_work_with_budget(
+    /// `read_work`, whose page ends before the row that would pass `bytes`
+    /// (`WorkPage::left_out`).
+    fn read_work_within(
         &self,
         _session: SessionId,
         _after: Option<WorkCursor>,
         _limit: usize,
-        _budget: ReadBudget,
+        _bytes: u64,
     ) -> Result<WorkPage, ReadError> {
         Err(ReadError::Unavailable)
     }

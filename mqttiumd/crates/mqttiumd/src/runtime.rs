@@ -76,6 +76,10 @@ const MESSAGE_EXPIRY_PAGE_SIZE: u32 = 4;
 // One FIFO with reserved capacity for accepted writer requests and due deadlines.
 const WRITER_INPUTS: usize = crate::writer::QUEUE;
 
+/// The most reads of stored work, and commands, under way at once on a core
+/// (`Limits::in_flight`).
+pub(crate) const MOST_READS: usize = 512;
+
 /// The reads of stored work admitted at once without delivery shards: one
 /// page permit each (`permits::Pool::Page`), inside the writer's reply
 /// storage, its complement left to the other answers.
@@ -239,8 +243,8 @@ const PASS_FACTS: usize = 16;
 /// (K > 0), whose waits have not been audited without it; without shards
 /// it bounds none (tests put it back for a comparison, `UNCAPPED_IDLE`).
 const IDLE_TICK: Duration = Duration::from_millis(20);
-/// Upper bound of a wait while a session deadline or a parked page's
-/// expiry owed on `CLOCK_BOOTTIME` has no live boot-time timer armed at it
+/// Upper bound of a wait while a session deadline owed on
+/// `CLOCK_BOOTTIME` has no live boot-time timer armed at it
 /// (`SessionDeadlines::fallback`): a suspend may bring it forward with
 /// nothing to signal the coordinator, which then checks it this often.
 const TIMER_FALLBACK_RECHECK: Duration = Duration::from_millis(20);
@@ -307,10 +311,6 @@ pub(crate) enum Blocked {
     /// coordinator's lanes have no admission room: the coordinator's own
     /// steps free it.
     WriterReplies,
-    /// Work pages parked for payload room: a step that lowers the room or
-    /// ends a connection, or a finish or an expiry the store answers,
-    /// takes them up.
-    ParkedPages,
     /// Effects an adapter refused (a writer lane, an output queue, a limit
     /// of requests in flight).
     Submission,
@@ -584,8 +584,8 @@ impl Limits {
         } else {
             128 * scale
         };
-        let in_flight = if IN_FLIGHT * scale > 512 {
-            512
+        let in_flight = if IN_FLIGHT * scale > MOST_READS {
+            MOST_READS
         } else {
             IN_FLIGHT * scale
         };
@@ -2034,20 +2034,6 @@ struct Runtime<'a> {
     /// a fenced retained PUBLISH, among `deferred_inputs`, counted where
     /// they are deferred and taken back (`route_admission_deferred`).
     deferred_route_packets: usize,
-    /// Work pages refused for room (`Resource::PayloadBytes`) that no
-    /// eviction could make fit, and the room (`Owner::work_page_room`) at
-    /// the last refusal. They wait for a release, not for the next pass:
-    /// a step that lowers the room or ends a connection (whose session's
-    /// bytes may then give way) takes them up again.
-    parked_pages: Vec<Input>,
-    parked_room: (usize, u64),
-    /// When the session clock reaches the earliest expiry of an unclaimed
-    /// row of a parked page (`parked_page_deadline`), at which the page
-    /// may fit with no release.
-    parked_page_due: wait_bound::OwedInstant<{ wait_bound::DeadlineSource::ParkedPage as u8 }>,
-    /// The message clock the owner last applied: the instant at which it
-    /// judges whether an unclaimed row has expired.
-    owner_message_time: Option<MessageTime>,
     /// A packet waits in `deferred_inputs` for room in the effect box.
     effects_awaited: bool,
     /// How many deferred packets may be tried again, from the oldest,
@@ -2202,13 +2188,13 @@ struct Runtime<'a> {
     /// The page permit of each read of stored work (K = 0), by the effect
     /// of its `LoadWork`: taken before the core emitted the read, held
     /// while the read waits in the outbox, at the writer, and while its
-    /// page is queued or parked, returned at the page's disposition
+    /// page is queued, returned at the page's disposition
     /// (`Runtime::dispose_page`).
     page_permits: ScopedSeqMap<EffectId, crate::writer::ReplyPermit>,
-    /// The sessions whose read of stored work the core selected while no
-    /// page permit was free, each once, oldest first: one is offered its
-    /// work again for each permit returned (`Runtime::wake_page_waiters`).
-    page_waiters: Turns,
+    /// The sessions whose read of stored work the core selected while others
+    /// waited, or without a page permit or room for the page: the first is
+    /// offered its work again once it may read (`Runtime::offer_first_reader`).
+    read_line: ReadLine,
     /// The sessions whose work turn found no place in the ordinary lane,
     /// oldest first.
     pending_work: Turns,
@@ -3588,7 +3574,6 @@ impl Runtime<'_> {
         let pages: Vec<EffectId> = self
             .inputs
             .all()
-            .chain(self.parked_pages.iter())
             .chain(self.deferred_inputs.iter())
             .chain(self.held_results.iter())
             .filter_map(|input| match input {
@@ -4549,9 +4534,6 @@ impl Runtime<'_> {
         if self.writer.replies_queued() {
             return Some(Blocked::WriterReplies);
         }
-        if !self.parked_pages.is_empty() {
-            return Some(Blocked::ParkedPages);
-        }
         if !self.owner.outbox_is_empty() {
             return Some(Blocked::Submission);
         }
@@ -4719,8 +4701,7 @@ impl Runtime<'_> {
 
     /// The live obligations of the coordinator that only a bounded wait
     /// discovers, each with the instant a pass would act on it: one
-    /// re-check interval from `now` (a session's expiry or a parked page's
-    /// row expiry in the boot-time timer's fallback,
+    /// re-check interval from `now` (a session's expiry in the boot-time timer's fallback,
     /// `SessionDeadlines::fallback`). Empty when every
     /// wait is for an event, a core deadline (`Runtime::timers`), a
     /// connection's deadline (`Runtime::peer_deadlines`, checked against a
@@ -4737,15 +4718,10 @@ impl Runtime<'_> {
     pub(super) fn tick_obligations(&self, now: Instant) -> Vec<(&'static str, Instant)> {
         let tick = now + TIMER_FALLBACK_RECHECK;
         let mut live = Vec::new();
-        // A session deadline or a parked page's expiry owed on a clock
-        // that a suspend advances, with no boot-time timer armed for it.
+        // A session deadline owed on a clock that a suspend advances, with no
+        // boot-time timer armed for it.
         if self.session_deadlines.needs_tick(&*self.clock) {
-            let name = if self.session_deadlines.earliest().is_some() {
-                "session_expiry"
-            } else {
-                "parked_page_expiry"
-            };
-            live.push((name, tick));
+            live.push(("session_expiry", tick));
         }
         live
     }
@@ -5053,7 +5029,7 @@ impl Runtime<'_> {
             })
             .collect();
         format!(
-            "inputs={:?} acks={:?} control={:?} closing={:?} terminal={:?} lifecycle={:?} message_expiry={:?} deferred={:?} retries={} requested_releases={} pending_work={:?} parked_pages={} outbox={} retained_output_empty={} pending_peers={:?} will_connects={} results_pending={} timers={:?} untried={} end={:?} tick={:?} peers=[{}]",
+            "inputs={:?} acks={:?} control={:?} closing={:?} terminal={:?} lifecycle={:?} message_expiry={:?} deferred={:?} retries={} requested_releases={} pending_work={:?} outbox={} retained_output_empty={} pending_peers={:?} will_connects={} results_pending={} timers={:?} untried={} end={:?} tick={:?} peers=[{}]",
             self.inputs,
             self.ack_inputs,
             self.control_inputs,
@@ -5065,7 +5041,6 @@ impl Runtime<'_> {
             self.deferred_retries,
             self.owner.releases_requested(),
             self.pending_work,
-            self.parked_pages.len(),
             self.owner.outbox().len(),
             self.retained_output.is_empty(),
             self.pending_peers
@@ -7755,7 +7730,9 @@ impl Runtime<'_> {
             shards.retire_session(retired);
         }
         self.pending_work.remove(&retired);
-        self.page_waiters.remove(&retired);
+        self.read_line.leave(retired);
+        self.owner
+            .set_page_reads_wait(self.read_line.waits_for_room());
         #[cfg(test)]
         assert!(
             self.outgoing_bindings
@@ -7795,12 +7772,7 @@ impl Runtime<'_> {
             let now = self.message_now()?;
             self.message_clock_needed = false;
             self.last_message_clock_sync = self.clock_now();
-            let room_before = self.owner.work_page_room();
-            let page_deadline = if self.parked_pages.is_empty() {
-                None
-            } else {
-                self.parked_page_deadline()
-            };
+            let releases = self.owner.page_room_releases();
             // The message clock's step emits no effect (`Owner::plan`):
             // no reply room is set for it.
             if !matches!(
@@ -7814,30 +7786,15 @@ impl Runtime<'_> {
             ) {
                 return Err(Failure::plain("message_clock_not_applied"));
             }
-            let judged = self.owner_message_time.replace(now);
-            // A parked page one of whose rows the owner now holds expired
-            // may fit, and so may any after a change of the clock's domain,
-            // whatever its rows' deadlines were in the domain left: they are
-            // taken up by this drain.
-            if !self.parked_pages.is_empty()
-                && (judged.is_some_and(|judged| judged.domain != now.domain)
-                    || page_deadline.is_some_and(|deadline| now.tick >= deadline))
-            {
-                self.unpark_pages();
-            }
             // An eviction frees rows or bytes of the payload cache,
             // whether or not it names a session it left work to: what
             // an input parked for them waits for.
-            let room_after = self.owner.work_page_room();
-            if room_after.0 < room_before.0
-                || room_after.1 < room_before.1
+            if self.owner.page_room_releases() != releases
                 || (self.owner.last_step_may_unblock_work()
                     && self.owner.last_inline_ready_target().is_some())
             {
                 self.releases.resource("clock eviction")?;
-                if !self.parked_pages.is_empty() {
-                    self.release_parked_pages(false);
-                }
+                self.offer_first_reader();
             }
             // An eviction names the sessions it left work to, read
             // before the next step replaces them.
@@ -7868,14 +7825,9 @@ impl Runtime<'_> {
         // Work that appears later in the drain (a retry its own dispatch
         // grants) reads it before the round that selects it.
         let mut clock_read = false;
-        if !self.parked_pages.is_empty() {
-            self.take_up_expired_parked_pages(self.clock_now());
-        }
         // A permit free while a session waits for one (returned outside a
         // disposition, or a limit raised): the session is offered its work.
-        if !self.page_waiters.is_empty() {
-            self.wake_page_waiters();
-        }
+        self.offer_first_reader();
         // An input released from aside is taken back by the first round:
         // work of this drain like the queued ones.
         if !(self.inputs.is_empty()
@@ -8146,14 +8098,19 @@ impl Runtime<'_> {
                 // before the core may emit it: the step takes the page
                 // permit first, or the core hands the notification back
                 // before any effect (`Owner::set_page_reads_admitted`).
-                let offers_work = facts.offers_work && forced.is_none();
-                let page_grant = if offers_work {
-                    let grant = self.take_page_permit();
+                let reader = facts.reader.filter(|_| forced.is_none());
+                let page_grant = reader.and_then(|session| {
+                    let grant = if self
+                        .read_line
+                        .may_read(session, || self.owner.connection_of(session))
+                    {
+                        self.take_page_permit()
+                    } else {
+                        None
+                    };
                     self.owner.set_page_reads_admitted(grant.is_some());
                     grant
-                } else {
-                    None
-                };
+                });
                 // The live lifecycle before a step outside the data plane:
                 // its transitions write the kept bits of the lifecycle
                 // choice (`lifecycle_stepped`). A step of the data plane
@@ -8349,12 +8306,15 @@ impl Runtime<'_> {
                     );
                 }
                 // Read at once: a nested step replaces the owner's hints.
-                let page_refused = offers_work && self.owner.last_step_page_refused();
-                if offers_work {
+                let page_refused = reader.is_some() && self.owner.last_step_page_refused();
+                if let Some(session) = reader {
                     if let Some(grant) = page_grant
                         && let Some(read) = self.owner.last_page_read()
                     {
                         self.page_permits.insert(read, grant);
+                        self.read_line
+                            .begin(session, self.owner.connection_of(session), read);
+                        self.owner.set_page_reads_wait(false);
                     }
                     #[cfg(test)]
                     self.check_page_permits("page planning");
@@ -8631,8 +8591,11 @@ impl Runtime<'_> {
                         }
                     }
                 }
-                if applied && !self.parked_pages.is_empty() {
-                    self.release_parked_pages(facts.may_change_bindings);
+                if applied && !self.read_line.is_empty() {
+                    if let Some(session) = reader {
+                        self.reader_stepped(session);
+                    }
+                    self.offer_first_reader();
                 }
                 if applied && self.inputs.len() > inputs_before_dispatch {
                     step_budget = step_budget
@@ -8734,8 +8697,7 @@ impl Runtime<'_> {
 
     /// A step the owner refused for want of capacity (cold): the input is
     /// handed back where what it waits for releases it. `Ok(false)` when
-    /// nothing else of the step remains (a read of stored work waiting for
-    /// a page permit).
+    /// nothing else of the step remains (a read of stored work that waits).
     #[cold]
     #[inline(never)]
     fn step_needs_capacity(
@@ -8750,11 +8712,24 @@ impl Runtime<'_> {
         if need.resource == Resource::Work {
             return Err(self.work_grant_exceeded(&input, work_limit, need.amount));
         }
-        // A read of stored work with no page permit free:
-        // its session waits for one, the notification
-        // handed back whole (nothing was published).
+        // A read of stored work that must wait: its session waits in the
+        // line, the notification handed back whole (nothing was published).
         if page_refused && let Input::WorkAvailable { session } = input {
-            self.await_page_permit(session);
+            let connection = self.owner.connection_of(session);
+            self.read_line.wait(session, connection);
+            if need.resource == Resource::PayloadBytes {
+                // The bytes of messages that cannot be sent now, durable in
+                // the store, give way, for this read and for every input
+                // that waits for them.
+                if self.owner.evict_unsendable_payloads(need.amount) > 0 {
+                    self.releases.resource("payload eviction")?;
+                    self.queue_work_front(session);
+                } else {
+                    self.read_line.refused(connection, need.amount);
+                }
+                self.owner
+                    .set_page_reads_wait(self.read_line.waits_for_room());
+            }
             return Ok(false);
         }
         self.last_refusal = Some(need.resource);
@@ -9074,12 +9049,21 @@ impl Runtime<'_> {
         // is counted there too).
         facts.reply_input = matches!(&*input, Input::StoreResult { .. } | Input::WillPage { .. });
         // A page of stored work, whose permit returns at its
-        // disposition (K = 0).
-        facts.page_effect = match &*input {
-            Input::WorkPage { effect, .. } if self.shards.is_none() => Some(*effect),
-            _ => None,
+        // disposition (K = 0), and whether it is empty for want of bytes.
+        (facts.page, facts.reader) = match &*input {
+            Input::WorkPage {
+                effect,
+                session,
+                items,
+                left_out,
+                ..
+            } if self.shards.is_none() => {
+                let again = items.is_empty() && *left_out > 0;
+                (Some((*effect, *session, again)), None)
+            }
+            Input::WorkAvailable { session } if self.shards.is_none() => (None, Some(*session)),
+            _ => (None, None),
         };
-        facts.offers_work = self.shards.is_none() && matches!(&*input, Input::WorkAvailable { .. });
         let has_outgoing_bindings = !self.outgoing_bindings.is_empty();
         let has_timers = !self.timers.is_empty();
         match &*input {
@@ -9391,7 +9375,8 @@ impl Runtime<'_> {
         {
             return Err(Failure::plain(code));
         }
-        if let Some(effect) = facts.page_effect {
+        if let Some((effect, session, again)) = facts.page {
+            self.read_line.end(session, effect, again);
             self.dispose_page(effect);
         }
         if facts.reply_input && self.reply_room_waits {
@@ -9780,113 +9765,6 @@ impl Runtime<'_> {
         Ok(())
     }
 
-    /// Takes the parked work pages up again after a step that released
-    /// room or ended a connection (`ended`). Called only while one waits.
-    #[cold]
-    /// The parked pages go back to the ordinary lane when the room of the
-    /// payload cache grew (rows or bytes released, a synchronous eviction)
-    /// or a connection ended or changed (a detached session's bytes may
-    /// give way). The two other ways a page fits again have their own
-    /// wakes: one of its rows expires (`parked_page_deadline`, waited for
-    /// on the boot-time timer and as a scalar obligation), and the owner's
-    /// message clock passes such an expiry or changes its domain
-    /// (`refresh_message_clock`).
-    fn release_parked_pages(&mut self, ended: bool) {
-        let (rows, bytes) = self.owner.work_page_room();
-        if ended || rows < self.parked_room.0 || bytes < self.parked_room.1 {
-            self.unpark_pages();
-        }
-    }
-
-    /// Every parked page back to the ordinary lane.
-    fn unpark_pages(&mut self) {
-        self.inputs.extend(self.parked_pages.drain(..));
-        self.parked_page_due.set(None);
-        self.session_deadlines.set_page_expiry(None);
-    }
-
-    /// The earliest expiry, after the owner's message clock, of an
-    /// unclaimed row of a parked page: once the owner's clock reaches it,
-    /// the row costs neither a row nor a byte of the payload cache. A row
-    /// of another clock domain never expires for the owner.
-    #[cold]
-    fn parked_page_deadline(&self) -> Option<u64> {
-        let judged = self.owner_message_time?;
-        self.parked_pages
-            .iter()
-            .filter_map(|page| match page {
-                Input::WorkPage { items, .. } => Some(items.as_slice()),
-                _ => None,
-            })
-            .flatten()
-            .filter(|item| item.claim.is_none())
-            .filter_map(|item| item.expiry)
-            .filter(|expiry| expiry.observed.domain == judged.domain)
-            .filter_map(|expiry| expiry.deadline().ok())
-            .filter(|deadline| *deadline > judged.tick)
-            .min()
-    }
-
-    /// Arms the wait for `parked_page_deadline`: on the boot-time timer
-    /// at the session clock's instant (`SessionDeadlines::settle`, which a
-    /// suspend does not delay), and at the coordinator's instant at which
-    /// the session clock reaches it, from one reading of both, no earlier
-    /// than `floor`.
-    #[cold]
-    fn arm_parked_page_expiry(&mut self, floor: Option<Instant>) {
-        let deadline = self.parked_page_deadline();
-        self.session_deadlines
-            .set_page_expiry(deadline.zip(self.owner_message_time).map(|(tick, judged)| {
-                SessionClockReading {
-                    domain: judged.domain,
-                    tick,
-                }
-            }));
-        self.parked_page_due.set(deadline.map(|deadline| {
-            let at = self.clock_now();
-            let projected = match self.clock.read() {
-                Ok(reading)
-                    if self
-                        .owner_message_time
-                        .is_some_and(|judged| judged.domain == reading.domain)
-                        && reading.tick < deadline =>
-                {
-                    at + Duration::from_nanos(deadline - reading.tick)
-                }
-                _ => at,
-            };
-            floor.map_or(projected, |floor| projected.max(floor))
-        }));
-    }
-
-    /// At each drain while pages are parked, on one reading of the session
-    /// clock: the pages go back to the ordinary lane, on a message clock
-    /// read for them, once that clock has reached the earliest expiry of
-    /// their rows or changed its domain, whether or not the coordinator's
-    /// clock reached the projected instant (a suspend stops only the
-    /// latter; the boot-time timer signals the pass). A projection reached
-    /// before the expiry, from a session clock slower than the
-    /// coordinator's, is taken again a tick later at the earliest.
-    #[cold]
-    fn take_up_expired_parked_pages(&mut self, now: Instant) {
-        let expiry = self.session_deadlines.page_expiry();
-        let reached = match self.clock.read() {
-            Ok(reading) => {
-                self.owner_message_time
-                    .is_some_and(|judged| judged.domain != reading.domain)
-                    || expiry.is_some_and(|expiry| {
-                        expiry.domain != reading.domain || reading.tick >= expiry.tick
-                    })
-            }
-            Err(_) => expiry.is_some(),
-        };
-        if reached {
-            self.message_clock_needed = true;
-            self.unpark_pages();
-        } else if self.parked_page_due.get().is_some_and(|due| due <= now) {
-            self.arm_parked_page_expiry(now.checked_add(IDLE_TICK));
-        }
-    }
     /// An input the core handed back for want of capacity waits where it
     /// can be taken up again (cold: the pairs and bursts loads never wait).
     #[cold]
@@ -10067,31 +9945,6 @@ impl Runtime<'_> {
                 // no retry to the deferred packets.
                 let park = self.park(need);
                 self.inputs.park_front(result, park);
-            }
-            // The bytes of messages that cannot be sent now, durable in the
-            // store, give way to a page that does not fit the payload
-            // cache: no finish may ever release them. The bytes evicted are
-            // a release: the page goes back untried.
-            page @ Input::WorkPage { .. } if need.resource == Resource::PayloadBytes => {
-                if self
-                    .owner
-                    .evict_unsendable_payloads(crate::delivery_shard::page_bytes(&page))
-                    > 0
-                {
-                    // A release for every input parked for the bytes, the
-                    // pages parked before this one included.
-                    self.releases.resource("payload eviction")?;
-                    if !self.parked_pages.is_empty() {
-                        self.release_parked_pages(false);
-                    }
-                    self.inputs.push_back(page);
-                } else {
-                    self.parked_room = self.owner.work_page_room();
-                    self.parked_pages.push(page);
-                    self.arm_parked_page_expiry(None);
-                    #[cfg(test)]
-                    self.check_page_permits("page park");
-                }
             }
             // A fenced retained PUBLISH goes again at this deadline, and
             // waits where a PUBLISH waits for the same thing. At the head:
@@ -11015,6 +10868,7 @@ impl Runtime<'_> {
                             session,
                             items: page.items,
                             next: page.next,
+                            left_out: page.left_out,
                             frontier: page.frontier,
                             read_rev: page.read_rev,
                         })?;
@@ -11117,12 +10971,11 @@ impl Runtime<'_> {
             let held_page = false;
             let woken = held_page
                 || self.pending_work.contains(&session)
-                || self.page_waiters.contains(&session)
+                || self.read_line.contains(&session)
                 || self.work_reads.values().any(|s| *s == session)
                 || self
-                    .parked_pages
-                    .iter()
-                    .chain(self.inputs.all())
+                    .inputs
+                    .all()
                     .chain(self.deferred_inputs.iter())
                     .any(|input| {
                         matches!(input, Input::WorkPage { session: s, .. } | Input::WorkAvailable { session: s } if *s == session)
@@ -11192,37 +11045,50 @@ impl Runtime<'_> {
         self.reply_pools.take(Pool::Page, None)
     }
 
-    /// The core selected a read of `session`'s stored work while no page
-    /// permit was free: the session waits for one, once whatever it asks.
-    /// Its other work is not held back: a step that names it offers its
-    /// work again, and the core plans what needs no read.
-    fn await_page_permit(&mut self, session: SessionId) {
-        self.page_waiters.push_back(session);
-    }
-
     /// The page of `effect` is disposed of (applied, discarded as stale or
-    /// ignored for a retired session): its permit returns, and a session
-    /// that waits for one is offered its work again.
+    /// ignored for a retired session): its permit returns, and the session
+    /// that waits first is offered its work again.
     fn dispose_page(&mut self, effect: EffectId) {
-        if self.page_permits.remove(&effect).is_some() && !self.page_waiters.is_empty() {
-            self.wake_page_waiters();
+        self.owner.page_gone(effect);
+        if self.page_permits.remove(&effect).is_some() {
+            self.offer_first_reader();
         }
         #[cfg(test)]
         self.check_page_permits("page disposition");
     }
 
-    /// Offers their work again to as many waiting sessions as reads may be
-    /// admitted now, the oldest first.
-    fn wake_page_waiters(&mut self) {
+    /// Offers its work again to the session that waits first to read, if a
+    /// permit is free and room came back since it found none.
+    fn offer_first_reader(&mut self) {
         use crate::writer::permits::Pool;
+        if self.read_line.is_empty() {
+            return;
+        }
         let held = Pool::Page.total() - self.reply_pools.free(Pool::Page);
-        let mut room = page_quota(self.limits.in_flight).saturating_sub(held);
-        while room > 0 {
-            let Some(session) = self.page_waiters.pop_front() else {
-                break;
-            };
+        if held < page_quota(self.limits.in_flight)
+            && let Some(session) = self.read_line.to_offer(
+                |first| self.owner.connection_of(first),
+                |bytes| self.owner.has_page_room(bytes),
+            )
+        {
             self.queue_work(session);
-            room -= 1;
+        }
+    }
+
+    /// `session` was offered its work, and the step did other work or none.
+    /// It stays in the line of the reads while it has work: that may be the
+    /// read it waits for.
+    #[cold]
+    fn reader_stepped(&mut self, session: SessionId) {
+        if !self.read_line.is_first(session) {
+            return;
+        }
+        if self.owner.has_ready_work(session) {
+            self.queue_work(session);
+        } else {
+            self.read_line.leave(session);
+            self.owner
+                .set_page_reads_wait(self.read_line.waits_for_room());
         }
     }
 
@@ -15344,6 +15210,7 @@ impl Runtime<'_> {
                     session,
                     items: page.items,
                     next: page.next,
+                    left_out: page.left_out,
                     frontier: page.frontier,
                     read_rev: page.read_rev,
                 })?;
@@ -15576,11 +15443,11 @@ struct StepFacts {
     /// a message-expiry sweep).
     unbounded_work: bool,
     /// A notification of stored work without delivery shards: its read
-    /// takes a page permit first.
-    offers_work: bool,
+    /// takes its turn and a page permit first.
+    reader: Option<SessionId>,
     answer_effect: Option<EffectId>,
     reply_input: bool,
-    page_effect: Option<EffectId>,
+    page: Option<(EffectId, SessionId, bool)>,
     finish: Option<(OperationId, DeliveryId)>,
     collected: Option<(ReceiptCollection, ReceiptClosure, u16, u64, bool)>,
     will_progress: bool,
@@ -16045,7 +15912,7 @@ use sessions::Sessions;
 pub use start::run;
 pub(crate) use start::{STARTUP_BOUND, STOP_BOUND};
 pub(crate) use stop::{Fewest, StopPhase, StopWait};
-use turns::Turns;
+use turns::{ReadLine, Turns};
 use waiting_frames::{FrameLink, waiting_frames};
 
 #[cfg(all(test, not(loom)))]

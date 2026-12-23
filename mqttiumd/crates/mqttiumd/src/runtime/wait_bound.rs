@@ -11,9 +11,7 @@
 //!   earliest entry of the connection-deadline index (`PeerDeadlines`:
 //!   every entry goes in through `PeerDeadlines::push`), the
 //!   counters summary (`counters_due`, written only by
-//!   `Runtime::counters_at`), a parked page's row expiry
-//!   (`parked_page_due`, written only by `arm_parked_page_expiry` and
-//!   `unpark_pages`) and the earliest pending count of copies the queue
+//!   `Runtime::counters_at`) and the earliest pending count of copies the queue
 //!   bound dropped (`QueueDroppedJournal::due`, written only with the
 //!   counts, by `Runtime::write_queue_dropped`);
 //! - the part computed from several of the coordinator's fields, kept
@@ -116,8 +114,6 @@ deadline_sources! {
     DirectSnapshot => "direct-snapshot",
     /// The message-expiry sweep (`Runtime::message_expiry_parts`).
     MessageExpiry => "message-expiry",
-    /// A parked page's row expiry (`Runtime::parked_page_due`).
-    ParkedPage => "parked-page",
     /// A policy reload's deferred page (`Runtime::reload_due`).
     PolicyReload => "policy-reload",
 }
@@ -139,7 +135,6 @@ impl DeadlineSource {
             | Self::WillBarrier
             | Self::DirectSnapshot
             | Self::MessageExpiry
-            | Self::ParkedPage
             | Self::PolicyReload => true,
         }
     }
@@ -301,7 +296,6 @@ pub(super) struct HotScalars {
     sweep: Option<Instant>,
     will_discovery: Option<Instant>,
     direct_snapshot: Option<Instant>,
-    parked_page: Option<Instant>,
     policy_reload: Option<Instant>,
 }
 
@@ -314,15 +308,11 @@ impl HotScalars {
             sweep,
             will_discovery,
             direct_snapshot,
-            parked_page,
             policy_reload,
         } = self;
         earliest(
             earliest(earliest(kept, maintenance), sweep),
-            earliest(
-                earliest(will_discovery, direct_snapshot),
-                earliest(parked_page, policy_reload),
-            ),
+            earliest(earliest(will_discovery, direct_snapshot), policy_reload),
         )
     }
 }
@@ -368,7 +358,6 @@ impl HotBound {
             DeadlineSource::WillBarrier => scalars.kept,
             DeadlineSource::DirectSnapshot => scalars.direct_snapshot,
             DeadlineSource::MessageExpiry => earliest(scalars.kept, scalars.sweep),
-            DeadlineSource::ParkedPage => scalars.parked_page,
             DeadlineSource::PolicyReload => scalars.policy_reload,
         }
     }
@@ -467,8 +456,6 @@ impl Runtime<'_> {
             DeadlineSource::WillBarrier => self.will_barrier_due(now),
             DeadlineSource::DirectSnapshot => self.writer.next_snapshot_due(),
             DeadlineSource::MessageExpiry => self.message_expiry_due(now),
-            // `take_up_expired_parked_pages`, at the start of a drain.
-            DeadlineSource::ParkedPage => self.parked_page_due.get(),
             // `reload_progress`, which sends the deferred page again.
             DeadlineSource::PolicyReload => self.reload_due(),
         }
@@ -618,7 +605,6 @@ impl Runtime<'_> {
                 sweep: self.deadline_of(DeadlineSource::MessageExpiry, now),
                 will_discovery: self.deadline_of(DeadlineSource::WillDiscovery, now),
                 direct_snapshot: self.deadline_of(DeadlineSource::DirectSnapshot, now),
-                parked_page: self.deadline_of(DeadlineSource::ParkedPage, now),
                 policy_reload: self.deadline_of(DeadlineSource::PolicyReload, now),
             };
         }
@@ -658,7 +644,6 @@ impl Runtime<'_> {
                 DeadlineSource::DirectSnapshot,
                 self.writer.next_snapshot_due(),
             ),
-            parked_page: read_source(DeadlineSource::ParkedPage, self.parked_page_due.get()),
             policy_reload: read_source(DeadlineSource::PolicyReload, self.reload_due()),
         }
     }

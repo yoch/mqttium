@@ -1,8 +1,7 @@
 //! A read of a session's stored work is admitted before the core emits it
-//! (K = 0): its page permit is taken first, or the session waits for one
-//! and the core plans the rest of its work. A page parked for the payload
-//! cache keeps its permit; the command that frees the cache is never held
-//! behind a read.
+//! (K = 0): its page permit and its room are taken first, or the session
+//! waits in the line and the core plans the rest of its work. The command that
+//! makes room is never held behind a read.
 //!
 //! Each case runs on the threaded writer and on the direct store, served
 //! as the product's loop serves it, without the coordinator's tick: after
@@ -18,16 +17,16 @@ pub(super) enum Writers {
     Direct,
 }
 
-/// Runs `test` on `writers`, the payload cache holding `cache` bytes, the
+/// Runs `test` on `writers`, with `room` bytes for the stored messages, the
 /// coordinator without its tick, admitting `reads` reads of work at once.
 pub(super) fn with_writers(
     writers: Writers,
-    cache: u64,
+    room: u64,
     reads: usize,
     test: impl FnOnce(&mut Runtime<'_>),
 ) {
     let _uncapped = super::peer_deadlines::Uncapped::on();
-    PAYLOAD_BYTES.with(|bytes| bytes.set(Some(cache)));
+    OUTGOING_BYTES.with(|bytes| bytes.set(Some(room)));
     let test = |runtime: &mut Runtime<'_>| {
         runtime.set_in_flight_limit(reads);
         test(runtime);
@@ -40,7 +39,7 @@ pub(super) fn with_writers(
             |runtime, _| test(runtime),
         ),
     }
-    PAYLOAD_BYTES.with(|bytes| bytes.set(None));
+    OUTGOING_BYTES.with(|bytes| bytes.set(None));
 }
 
 /// Passes of the coordinator as its served loop makes them, without the
@@ -97,9 +96,8 @@ pub(super) fn publications(frames: &[(u8, Vec<u8>)], last: u8) -> usize {
 }
 
 /// The reads of work charged where they wait, by the effect of their read:
-/// in the core's outbox, at the writer, as a page queued in a lane or
-/// parked for the payload cache. Each holds one page permit until its
-/// page is disposed of.
+/// in the core's outbox, at the writer, as a page queued in a lane. Each
+/// holds one page permit until its page is disposed of.
 #[cfg(feature = "test-hooks")]
 pub(super) fn charged_reads(runtime: &Runtime<'_>) -> usize {
     let mut effects: Vec<EffectId> = runtime.work_reads.iter().map(|(id, _)| id).collect();
@@ -111,7 +109,7 @@ pub(super) fn charged_reads(runtime: &Runtime<'_>) -> usize {
             .filter(|effect| matches!(effect.effect(), Effect::LoadWork { .. }))
             .map(mqttiumd_core::contract::effects::OwnedEffect::id),
     );
-    for page in runtime.inputs.all().chain(runtime.parked_pages.iter()) {
+    for page in runtime.inputs.all() {
         if let Input::WorkPage { effect, .. } = page {
             effects.push(*effect);
         }
@@ -124,12 +122,11 @@ pub(super) fn charged_reads(runtime: &Runtime<'_>) -> usize {
 /// What a witness reports of a coordinator that did not deliver.
 pub(super) fn page_state(runtime: &Runtime<'_>, end: &PassEnd) -> String {
     format!(
-        "room {:?}, {} parked, {} reads, {} page permits, waiting {:?}, outbox {}, end {end:?}; {}",
-        runtime.owner.work_page_room(),
-        runtime.parked_pages.len(),
+        "{} releases, {} reads, {} page permits, waiting {:?}, outbox {}, end {end:?}; {}",
+        runtime.owner.page_room_releases(),
         runtime.work_reads.len(),
         runtime.page_permits.len(),
-        runtime.page_waiters,
+        runtime.read_line,
         runtime.owner.outbox().len(),
         runtime.rest_report()
     )
@@ -188,20 +185,16 @@ impl Publisher {
 }
 
 /// Without delivery shards, two reads of work admitted at once: one
-/// publication of ten bytes to six subscribers while A's unacknowledged
-/// delivery of ten bytes holds ten of the sixteen bytes of the payload
-/// cache. No page fits: the first two reads are parked with their
-/// permits, and the third and later scans wait before their read is
-/// emitted. A's PUBACK, whose finish releases the cache, is not held
-/// behind a read: it commits, the parked pages fit, their permits return,
-/// and the waiting sessions read their pages in turn, each subscriber's
-/// acknowledgement making room for the next page. Every subscriber
-/// receives the publication, with no tick, and no more than two reads are
-/// charged at any pass.
+/// publication of ten bytes to six subscribers while A's delivery, which its
+/// connection has not written, holds eleven of the sixteen bytes for the
+/// stored messages. No read has room: every scan waits before its read is
+/// emitted. Once A's delivery is written, unacknowledged, the sessions read
+/// their pages in turn: every subscriber receives the publication, with no
+/// tick, and no more than two reads are charged at any pass.
 #[cfg(feature = "test-hooks")]
-pub(super) fn six_subscribers_wait_for_page_permits(writers: Writers) {
+pub(super) fn six_subscribers_wait_to_read(writers: Writers) {
     with_writers(writers, 16, 2, |runtime| {
-        let (a, mut a_client) = subscriber(runtime, b"charge-a", 8, SessionExpiry::Never, b'a');
+        let (a, _a_client) = subscriber(runtime, b"charge-a", 8, SessionExpiry::Never, b'a');
         let mut subscribers = Vec::new();
         for id in [
             &b"charge-b"[..],
@@ -214,26 +207,21 @@ pub(super) fn six_subscribers_wait_for_page_permits(writers: Writers) {
             subscribers.push(subscriber(runtime, id, 8, SessionExpiry::Never, b'b'));
         }
         let mut publisher = Publisher::new(runtime, b"charge-publisher");
+        runtime.peers[&a].io.hold_output(true);
         publisher.publish(runtime, b'a', b"012345678a");
-        let (kind, body) = served_frame(runtime, &mut a_client);
-        assert_eq!(kind & 0xf6, 0x32, "A's QoS 1 PUBLISH");
-        let packet_id = body[3..5].to_vec();
         publisher.publish(runtime, b'b', b"0123456789");
         let mut most = 0;
         let mut waited = false;
         let (_, end) = served(runtime, Duration::from_secs(2), |r| {
             most = most.max(charged_reads(r));
-            waited |= !r.page_waiters.is_empty();
+            waited |= !r.read_line.is_empty();
             false
         });
-        let parked = runtime.parked_pages.len();
         let before = page_state(runtime, &end);
-        runtime.packet(a, 0x40, packet_id).unwrap();
+        runtime.peers[&a].io.hold_output(false);
         let mut delivered = vec![0; subscribers.len()];
         let (all, end) = served(runtime, PATIENCE, |r| {
             most = most.max(charged_reads(r));
-            // Each subscriber acknowledges what it receives: its delivery
-            // then leaves the cache to the next page.
             for (count, (generation, client)) in delivered.iter_mut().zip(subscribers.iter_mut()) {
                 for (kind, body) in received(client) {
                     if kind & 0xf6 == 0x32 && body.last() == Some(&b'9') {
@@ -244,179 +232,63 @@ pub(super) fn six_subscribers_wait_for_page_permits(writers: Writers) {
             }
             delivered.iter().all(|count| *count >= 1)
         });
-        assert!(
-            parked >= 1,
-            "no page was parked for the payload cache: {before}"
-        );
-        assert!(
-            waited,
-            "no scan waited for a page permit before its read: {before}"
-        );
+        assert!(waited, "no scan waited before its read: {before}");
         assert!(
             most <= 2,
-            "{most} reads were charged at once, two at most (delivered after A's PUBACK: {delivered:?}): {before}"
+            "{most} reads were charged at once, two at most (delivered once A's is written: {delivered:?}): {before}"
         );
         assert!(
             all,
-            "{writers:?}: the subscribers received {delivered:?} after A's PUBACK; before it: {before}; now: {}",
+            "{writers:?}: the subscribers received {delivered:?} once A's was written; before it: {before}; now: {}",
             page_state(runtime, &end)
         );
     });
 }
 
-/// One read admitted at a time. S (Receive Maximum 1) resumes a session
-/// holding two publications, of one and six bytes: one page reads both,
-/// the first is sent and the second stays in the payload cache. T's page
-/// of twelve bytes does not fit (seven plus twelve over sixteen) and is
-/// parked with the only permit. S's PUBACK makes its cached publication
-/// runnable while no page permit is free: it is claimed and sent all the
-/// same, T's page still parked (six plus twelve over sixteen). S's second
-/// PUBACK frees the cache: T's page fits, its permit returns, and S reads
-/// and receives a third publication.
-pub(super) fn cached_work_runs_while_no_page_permit_is_free(writers: Writers) {
+/// One read admitted at a time. A's delivery, which its connection has not
+/// written, leaves no room; B and C wait to read a publication of theirs. The
+/// session of the first of them ends: it leaves the line. Once A's delivery is
+/// written, the other reads and receives the publication.
+pub(super) fn a_retired_session_leaves_the_line_of_the_reads(writers: Writers) {
     with_writers(writers, 16, 1, |runtime| {
-        let (s, mut s_client) = subscriber(runtime, b"cached-s", 1, SessionExpiry::Never, b's');
-        s_client.write_all(&[0xe0, 0]).unwrap();
-        until(runtime, |r| !r.peers.contains_key(&s));
-        drop(s_client);
-        let (_, mut t_client) = subscriber(runtime, b"cached-t", 8, SessionExpiry::Never, b't');
-        let mut publisher = Publisher::new(runtime, b"cached-publisher");
-        publisher.publish(runtime, b's', b"1");
-        publisher.publish(runtime, b's', b"222222");
-        // S resumes: one page reads both publications.
-        let (s, mut s_client) = {
-            let (generation, mut client) = peer(runtime);
-            let connect = codec::Connect {
-                keep_alive: 0,
-                receive_maximum: 1,
-                ..connect_packet(b"cached-s")
-            };
-            runtime.connect(generation, connect).unwrap();
-            until(runtime, |r| r.session_requests.is_empty());
-            assert_eq!(read_frame(&mut client).0, 0x20);
-            (generation, client)
-        };
-        let (kind, body) = served_frame(runtime, &mut s_client);
-        assert_eq!((kind & 0xf6, body.last()), (0x32, Some(&b'1')));
-        let first = body[3..5].to_vec();
-        publisher.publish(runtime, b't', b"33333333333t");
-        publisher.publish(runtime, b's', b"4");
-        let (parked, end) = served(runtime, Duration::from_secs(2), |r| {
-            r.parked_pages.len() == 1
-        });
-        assert!(
-            parked,
-            "T's page is not parked: {}",
-            page_state(runtime, &end)
-        );
-        assert_eq!(
-            runtime.reply_pools.free(crate::writer::permits::Pool::Page),
-            crate::writer::permits::Pool::Page.total() - 1,
-            "the one admitted permit is T's"
-        );
-        runtime.packet(s, 0x40, first).unwrap();
-        let mut frames = Vec::new();
-        let (second, end) = served(runtime, PATIENCE, |r| {
-            frames.extend(received(&mut s_client));
-            publications(&frames, b'2') >= 1 || r.parked_pages.is_empty()
-        });
-        assert!(
-            second && publications(&frames, b'2') == 1,
-            "S's cached publication was not sent: {frames:x?}; {}",
-            page_state(runtime, &end)
-        );
-        assert_eq!(
-            runtime.parked_pages.len(),
-            1,
-            "T's page was still parked when S's cached work ran"
-        );
-        let (_, body) = frames
-            .iter()
-            .find(|(kind, body)| kind & 0xf6 == 0x32 && body.last() == Some(&b'2'))
-            .unwrap();
-        let second_id = body[3..5].to_vec();
-        runtime.packet(s, 0x40, second_id).unwrap();
-        let mut t_frames = Vec::new();
-        let (resumed, end) = served(runtime, PATIENCE, |_| {
-            frames.extend(received(&mut s_client));
-            t_frames.extend(received(&mut t_client));
-            publications(&frames, b'4') >= 1 && publications(&t_frames, b't') >= 1
-        });
-        assert!(
-            resumed,
-            "S {frames:x?} and T {t_frames:x?} after the cache was freed: {}",
-            page_state(runtime, &end)
-        );
-    });
-}
-
-#[test]
-fn threaded_cached_work_runs_while_no_page_permit_is_free() {
-    cached_work_runs_while_no_page_permit_is_free(Writers::Threaded);
-}
-
-#[test]
-fn direct_cached_work_runs_while_no_page_permit_is_free() {
-    cached_work_runs_while_no_page_permit_is_free(Writers::Direct);
-}
-
-/// One read admitted at a time. A's unacknowledged delivery of ten bytes
-/// holds the payload cache; B's page of ten bytes for a publication to B
-/// and C is parked with the only permit, C waiting for it. B's session
-/// ends while its page is parked: the page is disposed of, its permit
-/// returns, and C's read is admitted. A's PUBACK then lets C's page fit:
-/// C receives the publication.
-pub(super) fn a_retired_sessions_parked_page_returns_its_permit(writers: Writers) {
-    with_writers(writers, 16, 1, |runtime| {
-        let (a, mut a_client) = subscriber(runtime, b"retire-a", 8, SessionExpiry::Never, b'a');
+        let (a, _a_client) = subscriber(runtime, b"retire-a", 8, SessionExpiry::Never, b'a');
         let (b, mut b_client) =
             subscriber(runtime, b"retire-b", 8, SessionExpiry::OnDisconnect, b'b');
         let (c, mut c_client) =
             subscriber(runtime, b"retire-c", 8, SessionExpiry::OnDisconnect, b'b');
         let mut publisher = Publisher::new(runtime, b"retire-publisher");
+        runtime.peers[&a].io.hold_output(true);
         publisher.publish(runtime, b'a', b"012345678a");
-        let (kind, body) = served_frame(runtime, &mut a_client);
-        assert_eq!(kind & 0xf6, 0x32, "A's QoS 1 PUBLISH");
-        let packet_id = body[3..5].to_vec();
         publisher.publish(runtime, b'b', b"0123456789");
-        let (parked, end) = served(runtime, Duration::from_secs(2), |r| {
-            r.parked_pages.len() == 1 && r.page_waiters.len() == 1
-        });
+        let (waits, end) = served(runtime, Duration::from_secs(2), |r| r.read_line.len() == 2);
         assert!(
-            parked,
-            "no page parked with a session waiting: {}",
+            waits,
+            "the two sessions do not wait to read: {}",
             page_state(runtime, &end)
         );
-        let Input::WorkPage { session, .. } = &runtime.parked_pages[0] else {
-            panic!("a parked page");
-        };
-        let parked_session = *session;
-        let (ended, waiting) = if runtime.owner.connection_of(parked_session) == Some(b) {
-            ((b, &mut b_client), (c, &mut c_client))
+        let first = [b, c]
+            .into_iter()
+            .map(|connection| runtime.peers[&connection].session.expect("a session"))
+            .find(|&session| runtime.read_line.is_first(session))
+            .expect("one of them is the first");
+        let (ended, waiting) = if runtime.owner.connection_of(first) == Some(b) {
+            (&mut b_client, &mut c_client)
         } else {
-            ((c, &mut c_client), (b, &mut b_client))
+            (&mut c_client, &mut b_client)
         };
-        assert_eq!(runtime.owner.connection_of(parked_session), Some(ended.0));
-        ended.1.write_all(&[0xe0, 0]).unwrap();
+        ended.write_all(&[0xe0, 0]).unwrap();
         let (retired, end) = served(runtime, PATIENCE, |r| {
-            !r.session_ids.contains(&parked_session) && r.page_waiters.is_empty()
+            !r.session_ids.contains(&first) && r.read_line.len() == 1
         });
         assert!(
             retired,
-            "the retirement of the parked page's session admitted no read: {}",
+            "the session that ended still waits to read: {}",
             page_state(runtime, &end)
         );
-        assert!(
-            runtime
-                .parked_pages
-                .iter()
-                .all(|page| !matches!(page, Input::WorkPage { session, .. } if *session == parked_session)),
-            "the retired session's page is still parked"
-        );
-        runtime.packet(a, 0x40, packet_id).unwrap();
+        runtime.peers[&a].io.hold_output(false);
         let mut frames = Vec::new();
         let (delivered, end) = served(runtime, PATIENCE, |_| {
-            frames.extend(received(&mut *waiting.1));
+            frames.extend(received(&mut *waiting));
             publications(&frames, b'9') >= 1
         });
         assert!(
@@ -428,11 +300,125 @@ pub(super) fn a_retired_sessions_parked_page_returns_its_permit(writers: Writers
 }
 
 #[test]
-fn threaded_a_retired_sessions_parked_page_returns_its_permit() {
-    a_retired_sessions_parked_page_returns_its_permit(Writers::Threaded);
+fn threaded_a_retired_session_leaves_the_line_of_the_reads() {
+    a_retired_session_leaves_the_line_of_the_reads(Writers::Threaded);
 }
 
 #[test]
-fn direct_a_retired_sessions_parked_page_returns_its_permit() {
-    a_retired_sessions_parked_page_returns_its_permit(Writers::Direct);
+fn direct_a_retired_session_leaves_the_line_of_the_reads() {
+    a_retired_session_leaves_the_line_of_the_reads(Writers::Direct);
+}
+
+/// Without delivery shards, a message longer than the whole room waits behind
+/// four short ones that their connections have not written, while short ones
+/// keep coming for other sessions. Those wait behind it: it leaves once half
+/// of the room is free, and they follow.
+fn a_long_message_leaves_before_the_short_ones_that_come_after_it(writers: Writers) {
+    with_writers(writers, 64, 4, |runtime| {
+        let mut receivers: Vec<_> = (b'0'..b'8')
+            .map(|topic| {
+                let id = [b't', topic];
+                let (generation, client) = subscriber(runtime, &id, 8, SessionExpiry::Never, topic);
+                (topic, generation, client)
+            })
+            .collect();
+        let (_, mut long) = subscriber(runtime, b"turn-long", 8, SessionExpiry::Never, b'l');
+        let mut publisher = Publisher::new(runtime, b"turn-publisher");
+        // Sixteen bytes each, with the topic.
+        let short = [b's'; 15];
+        for (topic, generation, _) in &receivers[..4] {
+            runtime.peers[generation].io.hold_output(true);
+            publisher.publish(runtime, *topic, &short);
+        }
+        publisher.publish(runtime, b'l', &[b'l'; 200]);
+        let (waits, end) = served(runtime, Duration::from_secs(5), |r| r.read_line.len() == 1);
+        assert!(waits, "it does not wait: {}", page_state(runtime, &end));
+        let mut frames = Vec::new();
+        for made in 0..2 {
+            publisher.publish(runtime, receivers[4 + made].0, &short);
+            frames.extend(received(&mut long));
+            assert!(frames.is_empty(), "sent without room: {frames:x?}");
+            runtime.peers[&receivers[made].1].io.hold_output(false);
+        }
+        let (sent, end) = served(runtime, PATIENCE, |_| {
+            frames.extend(received(&mut long));
+            publications(&frames, b'l') == 1
+        });
+        assert!(
+            sent,
+            "{writers:?}: the long message still waits, half of the room free: {}",
+            page_state(runtime, &end)
+        );
+        for (_, _, client) in &mut receivers[4..6] {
+            let mut frames = Vec::new();
+            let (sent, end) = served(runtime, PATIENCE, |_| {
+                frames.extend(received(client));
+                publications(&frames, b's') == 1
+            });
+            assert!(sent, "{writers:?}: {}", page_state(runtime, &end));
+        }
+        for (_, generation, _) in &receivers[2..4] {
+            runtime.peers[generation].io.hold_output(false);
+        }
+    });
+}
+
+#[test]
+fn threaded_a_long_message_leaves_before_the_short_ones_that_come_after_it() {
+    a_long_message_leaves_before_the_short_ones_that_come_after_it(Writers::Threaded);
+}
+
+#[test]
+fn direct_a_long_message_leaves_before_the_short_ones_that_come_after_it() {
+    a_long_message_leaves_before_the_short_ones_that_come_after_it(Writers::Direct);
+}
+
+/// Without delivery shards, with room for one message at a time: two sessions
+/// wait to read a message longer than a page, a third one a short message. The
+/// first page of a long one is empty, and it is asked for again before the
+/// others read: the three leave in the order they came.
+fn a_message_longer_than_a_page_keeps_its_place(writers: Writers) {
+    with_writers(writers, 1, 4, |runtime| {
+        let (held, _held_client) = subscriber(runtime, b"rank-a", 8, SessionExpiry::Never, b'a');
+        let mut receivers: Vec<_> = [(b'x', 100 << 10), (b'y', 100 << 10), (b'z', 1)]
+            .into_iter()
+            .map(|(topic, length)| {
+                let id = [b'r', topic];
+                let (_, client) = subscriber(runtime, &id, 8, SessionExpiry::Never, topic);
+                (topic, length, client)
+            })
+            .collect();
+        let mut publisher = Publisher::new(runtime, b"rank-publisher");
+        runtime.peers[&held].io.hold_output(true);
+        publisher.publish(runtime, b'a', b"a");
+        for (waiting, (topic, length, _)) in (1..).zip(&receivers) {
+            publisher.publish(runtime, *topic, &vec![*topic; *length]);
+            let (waits, end) = served(runtime, Duration::from_secs(5), |r| {
+                r.read_line.len() == waiting
+            });
+            assert!(waits, "it does not wait: {}", page_state(runtime, &end));
+        }
+        runtime.peers[&held].io.hold_output(false);
+        let mut order = Vec::new();
+        let (all, end) = served(runtime, PATIENCE, |_| {
+            for (topic, _, client) in &mut receivers {
+                if publications(&received(client), *topic) == 1 {
+                    order.push(*topic);
+                }
+            }
+            order.len() == 3
+        });
+        assert!(all, "{writers:?}: {order:?}: {}", page_state(runtime, &end));
+        assert_eq!(order, [b'x', b'y', b'z'], "{writers:?}");
+    });
+}
+
+#[test]
+fn threaded_a_message_longer_than_a_page_keeps_its_place() {
+    a_message_longer_than_a_page_keeps_its_place(Writers::Threaded);
+}
+
+#[test]
+fn direct_a_message_longer_than_a_page_keeps_its_place() {
+    a_message_longer_than_a_page_keeps_its_place(Writers::Direct);
 }

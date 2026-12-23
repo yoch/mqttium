@@ -776,8 +776,8 @@ pub(super) enum Change {
     Page {
         connection: usize,
         discard: bool,
-        /// The first items of the page, which have room.
-        taken: usize,
+        /// Where the next read starts. A page that is dropped has none, but
+        /// one that was empty for want of bytes: the start of its own read.
         next: Option<WorkCursor>,
     },
     Claim {
@@ -946,13 +946,13 @@ impl State {
     }
 
     /// Whether a message loaded from the store that counts `bytes` has room
-    /// beside `loaded`. Beside half of the limit it always has: no release
+    /// beside `taken`. Beside half of the limit it always has: no release
     /// might ever make room for one longer than what is left
     /// (`Owner::unreported_room`).
-    pub(super) fn has_room(&self, loaded: u64, bytes: u64) -> bool {
+    pub(super) fn has_room(&self, taken: u64, bytes: u64) -> bool {
         bytes == 0
-            || loaded <= self.outgoing_limit / 2
-            || loaded.saturating_add(bytes) <= self.outgoing_limit
+            || taken <= self.outgoing_limit / 2
+            || taken.saturating_add(bytes) <= self.outgoing_limit
     }
 
     pub(super) fn work_bound(&self, input: &Input) -> u64 {
@@ -1059,6 +1059,18 @@ impl State {
 
     pub(super) fn loaded_bytes(&self) -> u64 {
         self.deliveries.loaded_bytes()
+    }
+
+    /// The room of the stored messages that is taken: by those loaded, and by
+    /// the reads in flight, whatever their pages will hold.
+    pub(super) fn taken_bytes(&self) -> u64 {
+        self.loaded_bytes() + self.connections.taken_by_reads().1
+    }
+
+    /// The rows neither filled nor taken by a read in flight.
+    pub(super) fn free_rows(&self) -> usize {
+        let taken = self.deliveries.len() + self.connections.taken_by_reads().0;
+        self.deliveries.capacity().saturating_sub(taken)
     }
 
     pub(super) fn accepts_message_time(&self, now: MessageTime) -> bool {
@@ -3193,15 +3205,51 @@ impl Owner {
         Ok(Some(changed(change)))
     }
 
-    /// A read of stored work selected by `plan_work` is emitted only if the
-    /// adapter admitted one (`Owner::set_page_reads_admitted`); otherwise
-    /// the step hands its input back before any effect or correlation.
-    fn admit_page_read(&self) -> Result<(), Stop> {
-        if self.page_reads_admitted {
-            Ok(())
-        } else {
-            Err(Stop::Need(super::PAGE_REFUSED))
+    /// The read of stored work selected by `plan_work`. It is emitted only if
+    /// the adapter admitted one (`Owner::set_page_reads_admitted`) and the
+    /// stored messages have room for its page, which it takes; otherwise the
+    /// step hands its input back before any effect or correlation.
+    fn plan_page_read(
+        &self,
+        session: SessionId,
+        connection: usize,
+        draft: &mut Draft,
+    ) -> Result<super::Change, Stop> {
+        if !self.page_reads_admitted {
+            return Err(Stop::Need(super::PAGE_REFUSED));
         }
+        let connections = &self.pubsub.connections;
+        let generation = connections.as_slice()[connection].generation;
+        let rows = u32::try_from(self.pubsub.free_rows())
+            .map_or(WORK_PAGE_LIMIT, |free| free.min(WORK_PAGE_LIMIT));
+        let bytes = connections.page_bytes(generation);
+        if rows == 0 || !self.pubsub.has_room(self.pubsub.taken_bytes(), bytes) {
+            return Err(Stop::Need(CapacityNeed {
+                resource: Resource::PayloadBytes,
+                amount: bytes,
+                wake: WakeCondition::ResourceReleased,
+            }));
+        }
+        let after = connections
+            .after_of(generation)
+            .or_else(|| connections.known_through_of(generation));
+        let effect = draft.emit(|| Effect::LoadWork {
+            session,
+            limit: rows,
+            after,
+            bytes,
+        })?;
+        Ok(changed(Change::Scan {
+            connection,
+            read: Read {
+                effect,
+                session,
+                after,
+                rows,
+                bytes,
+                invalidated: false,
+            },
+        }))
     }
 
     pub(super) fn plan_work(
@@ -3233,9 +3281,8 @@ impl Owner {
         }
         let settings = self.pubsub.connections.as_slice()[connection];
         let room = self.pubsub.active(generation) < usize::from(settings.receive_maximum);
-        let after = self.pubsub.connections.after_of(generation);
         let loading = self.read_held(session, generation);
-        let needs_scan = settings.rescan_needed || after.is_some();
+        let needs_scan = settings.rescan_needed || self.pubsub.connections.has_after(generation);
         if let Some(sd) = self.pubsub.deliveries.session(session)
             && !sd.all.is_empty()
         {
@@ -3247,23 +3294,7 @@ impl Owner {
                     return Ok(super::Change::Nothing);
                 }
                 if inline_pending == 0 {
-                    self.admit_page_read()?;
-                    let cursor =
-                        after.or_else(|| self.pubsub.connections.known_through_of(generation));
-                    let effect = draft.emit(|| Effect::LoadWork {
-                        session,
-                        limit: WORK_PAGE_LIMIT,
-                        after: cursor,
-                    })?;
-                    return Ok(changed(Change::Scan {
-                        connection,
-                        read: Read {
-                            effect,
-                            session,
-                            after: cursor,
-                            invalidated: false,
-                        },
-                    }));
+                    return self.plan_page_read(session, connection, draft);
                 }
             }
         }
@@ -3445,22 +3476,7 @@ impl Owner {
                     )
                 }))
         {
-            self.admit_page_read()?;
-            let cursor = after.or_else(|| self.pubsub.connections.known_through_of(generation));
-            let effect = draft.emit(|| Effect::LoadWork {
-                session,
-                limit: WORK_PAGE_LIMIT,
-                after: cursor,
-            })?;
-            return Ok(changed(Change::Scan {
-                connection,
-                read: Read {
-                    effect,
-                    session,
-                    after: cursor,
-                    invalidated: false,
-                },
-            }));
+            return self.plan_page_read(session, connection, draft);
         }
         Ok(super::Change::Nothing)
     }
@@ -3471,6 +3487,7 @@ impl Owner {
         session: SessionId,
         items: &[WorkItem],
         next: Option<WorkCursor>,
+        left_out: u64,
         frontier: Option<Revision>,
     ) -> Result<super::Change, Stop> {
         let Some(connection) = self.pubsub.connections.reading(effect, session) else {
@@ -3486,12 +3503,11 @@ impl Owner {
             return Ok(changed(Change::Page {
                 connection,
                 discard: true,
-                taken: 0,
                 next: None,
             }));
         }
         // Nothing committed after the start of a replay under way is shown.
-        if items.len() > WORK_PAGE_LIMIT as usize
+        if items.len() > read.rows as usize
             || frontier
                 .is_some_and(|frontier| items.last().is_some_and(|last| last.order_rev > frontier))
             || items.windows(2).any(|w| w[0].cursor() >= w[1].cursor())
@@ -3507,9 +3523,7 @@ impl Owner {
             .get(&session)
             .and_then(|&idx| self.sessions.as_slice().get(idx))
             .ok_or(IMPOSSIBLE)?;
-        let mut loaded = self.pubsub.loaded_bytes();
-        let mut rows = self.pubsub.deliveries.len();
-        let mut taken = 0;
+        let mut bytes = 0;
         for (position, item) in items.iter().enumerate() {
             if item.target != session
                 || item.target_revision != target.revision
@@ -3595,45 +3609,16 @@ impl Owner {
                     return Err(IMPOSSIBLE);
                 }
             }
-            // Those that have room are taken, up to the first that has none:
-            // an expired one, unclaimed, takes no row and no byte.
-            if taken == position {
-                let mut room = true;
-                if !self.expired_unclaimed_item(item) {
-                    rows += usize::from(known.is_none());
-                    let wanted = match known {
-                        Some(d) => d.wants_content(settings.generation),
-                        None => !item.claim.is_some_and(|claim| claim.await_pubcomp),
-                    };
-                    let bytes = if wanted {
-                        carried_bytes(&item.topic, &item.payload, item.properties.as_deref())
-                    } else {
-                        0
-                    };
-                    room = rows <= self.pubsub.deliveries.capacity()
-                        && self.pubsub.has_room(loaded, bytes);
-                    loaded = loaded.saturating_add(bytes);
-                }
-                taken += usize::from(room);
-            }
+            bytes += carried_bytes(&item.topic, &item.payload, item.properties.as_deref());
         }
-        // The others are read again after those.
-        let next = match items[..taken].last() {
-            Some(last) if taken < items.len() => Some(last.cursor()),
-            _ => next,
-        };
-        if taken == 0 && !items.is_empty() {
-            return Err(Stop::Need(CapacityNeed {
-                resource: Resource::PayloadBytes,
-                amount: 1,
-                wake: WakeCondition::ResourceReleased,
-            }));
-        }
+        debug_assert!(bytes <= read.bytes, "a page over the room of its read");
+        // One that ended before its first message, for want of bytes, is read
+        // again, with room for it.
+        let again = items.is_empty() && left_out > 0;
         Ok(changed(Change::Page {
             connection,
-            discard: false,
-            taken,
-            next,
+            discard: again,
+            next: if again { read.after } else { next },
         }))
     }
 
@@ -4708,15 +4693,75 @@ impl Owner {
         }
     }
 
-    /// The room a work page needs: the rows of the delivery table and the
-    /// bytes of the payload cache in use. A page refused for room
-    /// (`Resource::PayloadBytes`) can fit only once one of them is lower,
-    /// or once a session goes offline and its bytes can give way
-    /// (`Owner::evict_unsendable_payloads`): until then a retry is refused
-    /// again. O(1).
+    /// How many stored messages, or contents of one, left the memory.
     #[must_use]
-    pub fn work_page_room(&self) -> (usize, u64) {
-        (self.pubsub.deliveries.len(), self.pubsub.loaded_bytes())
+    pub fn page_room_releases(&self) -> u64 {
+        self.pubsub.deliveries.released()
+    }
+
+    /// Whether a read refused for want of `bytes` (`Resource::PayloadBytes`)
+    /// would find them now.
+    #[must_use]
+    pub fn has_page_room(&self, bytes: u64) -> bool {
+        self.pubsub.free_rows() > 0 && self.pubsub.has_room(self.pubsub.taken_bytes(), bytes)
+    }
+
+    /// The adapter has disposed of the page of `read`. If its connection had
+    /// ended, its room comes back now, not before.
+    pub fn page_gone(&mut self, read: EffectId) {
+        self.pubsub.connections.page_gone(read);
+    }
+
+    /// The connection of `session` and the window of it, for the messages it
+    /// can send.
+    fn window_of(
+        sessions: &BoundedVec<super::Session>,
+        session_by_id: &SegmentedMap<SessionId, usize>,
+        connections: &Connections,
+        session: SessionId,
+    ) -> Option<(Option<ConnectionGeneration>, usize)> {
+        let &index = session_by_id.get(&session)?;
+        let Some(generation) = sessions.as_slice()[index].connection else {
+            return Some((None, 0));
+        };
+        let settings = connections.as_slice()[connections.index_of(generation)?];
+        Some((Some(generation), usize::from(settings.receive_maximum)))
+    }
+
+    /// While the first read of the line waits for room, no session holds the
+    /// content of a message that it cannot send: those of then gave it back
+    /// (`Self::evict_unsendable_payloads`), and `session` does when it may
+    /// have some: a page came, its connection ended, or an operation on one of
+    /// its messages did.
+    pub(super) fn give_back_unsendable(&mut self, session: SessionId) {
+        if self.page_reads_wait
+            && let Some((connection, window)) = Self::window_of(
+                &self.sessions,
+                &self.session_by_id,
+                &self.pubsub.connections,
+                session,
+            )
+        {
+            let (bytes, before) = self
+                .pubsub
+                .deliveries
+                .evict_session(session, connection, window);
+            if let Some(connection) = connection.filter(|_| bytes > 0) {
+                self.pubsub.connections.read_again(connection, before);
+            }
+        }
+    }
+
+    /// An operation on the row at `slot` ended, and the row stays:
+    /// `Self::give_back_unsendable`, unless it is being sent.
+    fn operation_ended(&mut self, slot: usize) {
+        if self.page_reads_wait
+            && let Some(d) = self.pubsub.deliveries.get(slot)
+            && d.payload.is_some()
+            && (d.window.is_none() || d.window != self.connection_of(d.target))
+        {
+            self.give_back_unsendable(d.target);
+        }
     }
 
     /// Whether `bytes` more of live QoS 0 messages would stay within what
@@ -4726,33 +4771,27 @@ impl Owner {
         self.pubsub.volatile.bytes.saturating_add(bytes) <= self.pubsub.outgoing_limit
     }
 
-    /// A work page of `page_bytes` did not fit the payload cache: the content
-    /// of stored messages that cannot be sent now is dropped until it would
+    /// A read that takes `bytes` found no room: the content of stored messages
+    /// that cannot be sent now is dropped until it has some
     /// (`Deliveries::evict_unsendable`). Those of a session without a
     /// connection are read back on its next one, as after a recovery; those
     /// that wait for an acknowledgement of others, once it has come: a
     /// session whose window is full reads nothing (`plan_work`). Returns the
-    /// bytes freed: nonzero, a release the page may be retried after.
-    pub fn evict_unsendable_payloads(&mut self, page_bytes: u64) -> u64 {
+    /// bytes freed: nonzero, the read may be asked for again. None while reads
+    /// wait already (`Self::give_back_unsendable`).
+    pub fn evict_unsendable_payloads(&mut self, bytes: u64) -> u64 {
         let need = self
             .pubsub
-            .loaded_bytes()
-            .saturating_add(page_bytes)
+            .taken_bytes()
+            .saturating_add(bytes)
             .saturating_sub(self.pubsub.outgoing_limit);
-        if need == 0 {
+        if need == 0 || self.page_reads_wait {
             return 0;
         }
         let sessions = &self.sessions;
         let session_by_id = &self.session_by_id;
         let connections = &self.pubsub.connections;
-        let binding = |session| {
-            let &index = session_by_id.get(&session)?;
-            let Some(generation) = sessions.as_slice()[index].connection else {
-                return Some((None, 0));
-            };
-            let settings = connections.as_slice()[connections.index_of(generation)?];
-            Some((Some(generation), usize::from(settings.receive_maximum)))
-        };
+        let binding = |session| Self::window_of(sessions, session_by_id, connections, session);
         let mut again = alloc::vec::Vec::new();
         let freed = self
             .pubsub
@@ -4866,7 +4905,10 @@ impl Owner {
     }
 
     pub(super) fn inline_claims_globally_allowed(&self) -> bool {
-        self.inline_claim_enabled && self.pubsub.control.is_none() && self.pubsub.retained.is_none()
+        self.inline_claim_enabled
+            && !self.page_reads_wait
+            && self.pubsub.control.is_none()
+            && self.pubsub.retained.is_none()
     }
 
     /// Whether no other publication of `session` forbids to claim one with
@@ -4887,8 +4929,8 @@ impl Owner {
         bytes: u64,
     ) -> Option<(ConnectionGeneration, OutboundPacketId)> {
         if !self.inline_claims_globally_allowed()
-            || self.pubsub.deliveries.len() >= self.pubsub.deliveries.capacity()
-            || !self.pubsub.has_room(self.pubsub.loaded_bytes(), bytes)
+            || self.pubsub.free_rows() == 0
+            || !self.pubsub.has_room(self.pubsub.taken_bytes(), bytes)
         {
             return None;
         }
@@ -5142,6 +5184,9 @@ impl Owner {
                         .pubsub
                         .deliveries
                         .commit_inline_emitted(slot, emission);
+                    if emission.is_none() {
+                        owner.give_back_unsendable(target);
+                    }
                     if emission.is_none() || !owner.session_provably_idle_work(target) {
                         *all_idle = false;
                         owner.push_inline_ready_target(target);
@@ -5430,14 +5475,8 @@ impl Owner {
             Change::Page {
                 connection,
                 discard,
-                taken,
                 next,
             } => {
-                if let Input::WorkPage { items, .. } = &mut *input {
-                    while !discard && items.as_slice().len() > taken {
-                        items.pop();
-                    }
-                }
                 let page_session = match input {
                     Input::WorkPage { session, .. } => Some(*session),
                     _ => None,
@@ -5462,11 +5501,14 @@ impl Owner {
                     .is_some_and(|s| !self.pubsub.non_inline_by_session.contains_key(&s))
                     && self.pubsub.control.is_none()
                     && self.pubsub.retained.is_none();
-                let (page_items, frontier) = match input {
+                let (page_items, left_out, frontier) = match input {
                     Input::WorkPage {
-                        items, frontier, ..
-                    } => (items.as_slice(), *frontier),
-                    _ => (&[][..], None),
+                        items,
+                        left_out,
+                        frontier,
+                        ..
+                    } => (items.as_slice(), *left_out, *frontier),
+                    _ => (&[][..], 0, None),
                 };
                 // The copies of a replay under way will stand at or before
                 // the frontier, and more rows may wait behind it: such a
@@ -5476,6 +5518,7 @@ impl Owner {
                     connection,
                     discard,
                     next,
+                    left_out,
                     page_items,
                     whole && no_pending_non_inline,
                 )?;
@@ -5540,6 +5583,9 @@ impl Owner {
                             .connections
                             .advance_known_through(generation, high);
                     }
+                    if let Some(session) = page_session {
+                        self.give_back_unsendable(session);
+                    }
                 }
             }
             Change::Claim {
@@ -5585,6 +5631,7 @@ impl Owner {
                         d.local_write_completed = false;
                     }
                 });
+                self.operation_ended(slot);
             }
             Change::Emit {
                 slot,
@@ -5713,6 +5760,7 @@ impl Owner {
                 if !self.session_provably_idle_work(target) {
                     self.push_ready_target_once(target);
                 }
+                self.operation_ended(slot);
             }
             Change::Await {
                 operation,
@@ -5824,6 +5872,7 @@ impl Owner {
                         self.pubsub.next_pubrec_rank.max(rank.saturating_add(1));
                 }
                 self.remember_finished(finished)?;
+                self.operation_ended(slot);
             }
             Change::Expire { slot, in_flight } => {
                 if self.pubsub.deliveries.get(slot).is_none() {
@@ -5860,6 +5909,7 @@ impl Owner {
                 });
                 self.push_inline_ready_target(target);
                 self.last_step_may_unblock_work = true;
+                self.operation_ended(slot);
             }
             Change::Reissued { slot, in_flight } => {
                 if self.pubsub.deliveries.get(slot).is_none() {

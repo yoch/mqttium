@@ -1,7 +1,7 @@
 //! What the end of one connection visits in the tables of its delivery
 //! shard, at two sizes of what the other connections hold. Counted in
 //! rows (`note_end_visited`), never timed.
-use super::fence_tests::{Harness, harness, harness_sized, reader};
+use super::fence_tests::{Harness, OUTGOING_BYTES, harness, harness_sized, reader};
 use super::*;
 use crate::runtime::END_VISITED;
 use mqttiumd_contract::ids::{DeliveryId, EffectSeq, OperationSeq, PublicationId, PublicationSeq};
@@ -133,7 +133,7 @@ fn rows_of_a_detach(waiting: u64) -> u64 {
         ..
     } = harness_sized(
         &format!("detaches-{waiting}"),
-        PayloadBytes::new(4096),
+        OUTGOING_BYTES,
         u32::try_from(waiting + 1).unwrap(),
         Limits::BOUNDED,
     );

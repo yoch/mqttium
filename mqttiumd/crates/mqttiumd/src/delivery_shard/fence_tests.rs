@@ -11,6 +11,9 @@ use std::num::NonZeroUsize;
 use std::thread;
 use std::time::Instant;
 
+/// Room for all the messages that a test sends.
+pub(super) const OUTGOING_BYTES: u64 = 1 << 26;
+
 /// A delivery shard worker built by hand, driven by the test: nothing runs
 /// its loop. The ends of its lanes are kept so that none reads as closed.
 pub(super) struct Harness {
@@ -36,21 +39,16 @@ pub(super) fn reader() -> Reader {
 }
 
 pub(super) fn harness(name: &str) -> Harness {
-    harness_with(name, PayloadBytes::new(4096))
+    harness_with(name, OUTGOING_BYTES)
 }
 
-/// `harness` with a payload cache of `payload_bytes`.
-fn harness_with(name: &str, payload_bytes: PayloadBytes) -> Harness {
-    harness_sized(name, payload_bytes, 2, Limits::BOUNDED)
+/// `harness` with `room` bytes for the messages on their way out.
+fn harness_with(name: &str, room: u64) -> Harness {
+    harness_sized(name, room, 2, Limits::BOUNDED)
 }
 
 /// `harness_with` for `max_sessions` sessions, under `limits`.
-pub(super) fn harness_sized(
-    name: &str,
-    payload_bytes: PayloadBytes,
-    max_sessions: u32,
-    limits: Limits,
-) -> Harness {
+pub(super) fn harness_sized(name: &str, room: u64, max_sessions: u32, limits: Limits) -> Harness {
     let incarnation = StoreIncarnation::new(1);
     let epoch = RunEpoch::new(2);
     let mut opening = EpochOpening::new(incarnation, StartupNonce::new([7; 16]));
@@ -78,8 +76,8 @@ pub(super) fn harness_sized(
             max_deliveries: nz(4.max(2 * max_sessions)),
             session_qos2_exchanges: nz(2),
             account: AccountId::new(1),
-            payload_bytes,
-            outgoing_bytes: OUTGOING_BYTES,
+            payload_bytes: PayloadBytes::new(4096),
+            outgoing_bytes: room,
             resolution_delay: LogicalDuration::new(10),
             retained_operations: nz(16),
             remembered_connections: nz(2),
@@ -303,7 +301,7 @@ fn delegated_qos0_waiting_for_the_core_is_bounded() {
         events,
         _lanes,
         ..
-    } = harness_sized("qos0-intake", PayloadBytes::new(4096), 32, Limits::BOUNDED);
+    } = harness_sized("qos0-intake", OUTGOING_BYTES, 32, Limits::BOUNDED);
     let source = ConnectionKey {
         session: SessionId::new(9),
         generation: ConnectionGeneration::new(90),
@@ -475,6 +473,7 @@ fn a_published_lease_keeps_the_identifier_of_a_waiting_committed_claim() {
             result: Ok(mqttiumd_store_api::WorkPage {
                 items: BoundedVec::with_capacity(0).unwrap(),
                 next: None,
+                left_out: 0,
                 frontier: None,
                 read_rev: Revision::new(99),
             }),
@@ -571,6 +570,7 @@ fn a_shard_claim_takes_no_identifier_the_coordinator_reserved() {
                 result: Ok(mqttiumd_store_api::WorkPage {
                     items: page,
                     next: None,
+                    left_out: 0,
                     frontier: None,
                     read_rev: Revision::new(99),
                 }),
@@ -738,6 +738,7 @@ fn a_session_is_read_only_after_the_claims_that_came_before_its_barrier() {
             result: Ok(mqttiumd_store_api::WorkPage {
                 items: BoundedVec::with_capacity(0).unwrap(),
                 next: None,
+                left_out: 0,
                 frontier: None,
                 read_rev: Revision::new(99),
             }),
@@ -857,6 +858,7 @@ fn a_fenced_session_does_not_keep_its_shard_busy() {
             result: Ok(mqttiumd_store_api::WorkPage {
                 items: BoundedVec::with_capacity(0).unwrap(),
                 next: None,
+                left_out: 0,
                 frontier: None,
                 read_rev: Revision::new(99),
             }),
@@ -2132,215 +2134,6 @@ fn an_immediate_dispatch_does_not_overtake_a_retained_replay_of_its_connection()
     socket.close();
 }
 
-/// A page that does not fit the payload cache waits apart from the store
-/// results behind it: here the finish of A's delivery, the only result
-/// that releases the bytes the page needs. Both apply, B's delivery is
-/// claimed, no session is ended and no session is read again.
-#[test]
-fn a_page_that_does_not_fit_lets_the_finish_that_releases_its_bytes_through() {
-    let Harness {
-        incarnation,
-        epoch,
-        mut worker,
-        commands,
-        events,
-        _lanes: (requests, reply, _control, _control_reply),
-    } = harness_with("page-behind-finish", PayloadBytes::new(8));
-    std::fs::remove_file(&events).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let socket = net::spawn(listener.accept().unwrap().0).unwrap();
-    let bytes = |s| SharedBytes::copy_from(s, 1024).unwrap();
-    let a = SessionId::new(1);
-    let b = SessionId::new(2);
-    let a_generation = ConnectionGeneration::new(10);
-    for (session, generation) in [(a, a_generation), (b, ConnectionGeneration::new(11))] {
-        commands
-            .send(CoordToShard::Attach {
-                session,
-                reader: reader(),
-                revision: Revision::new(1),
-                generation,
-                receive_maximum: 4,
-                maximum_packet_size: 1024,
-                version: Version::V5,
-                outgoing: socket.outgoing_handle(),
-                lease: InlineClaimLease::new(),
-                dirty_seq: 1,
-                awaits_qos0: false,
-            })
-            .unwrap();
-    }
-    worker.drain_coord_messages().unwrap();
-    worker.drain_inputs().unwrap();
-    worker.dispatch().unwrap();
-    let mut loads = std::collections::BTreeMap::new();
-    for request in requests.try_iter() {
-        if let Request::Effect(effect) = request
-            && let Effect::LoadWork { session, .. } = effect.effect()
-        {
-            loads.insert(*session, effect.id());
-        }
-    }
-    let (Some(&a_load), Some(&b_load)) = (loads.get(&a), loads.get(&b)) else {
-        panic!("the attaches read {loads:?}");
-    };
-    let empty = || {
-        Ok(mqttiumd_store_api::WorkPage {
-            items: BoundedVec::with_capacity(0).unwrap(),
-            next: None,
-            frontier: None,
-            read_rev: Revision::new(99),
-        })
-    };
-    reply
-        .send(Response::Work {
-            effect: a_load,
-            session: a,
-            result: empty(),
-        })
-        .unwrap();
-    worker.drain_store_replies().unwrap();
-    worker.drain_inputs().unwrap();
-
-    // A's delivery, claimed inline, holds six bytes of the eight.
-    let source = LogicalOwnerId::new(0);
-    let pi = OutboundPacketId::new(1).unwrap();
-    let claim = DelegatedClaim {
-        delivery: DeliveryId {
-            publication: PublicationId::new(incarnation, epoch, source, PublicationSeq::new(1)),
-            index: 0,
-        },
-        target: a,
-        target_revision: Revision::new(1),
-        qos: Qos::AtLeastOnce,
-        claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(1)),
-        packet_id: pi,
-        generation: a_generation,
-    };
-    worker.pending_inline.push_back(PendingInlineItem {
-        claim,
-        topic: bytes(b"t"),
-        payload: bytes(b"aaaaaa"),
-        properties: None,
-    });
-    worker.drain_pending_inline().unwrap();
-    let key = ConnectionKey {
-        session: a,
-        generation: a_generation,
-    };
-    let target = worker
-        .owner
-        .puback_target(key, pi)
-        .expect("A's delivery was emitted");
-    assert!(matches!(
-        worker.owner.step(
-            Input::ObservedPuback {
-                connection: key,
-                packet_id: pi,
-                reason: 0,
-                target: Some(target)
-            },
-            TurnGrant {
-                work_limit: WorkUnits::new(1024)
-            }
-        ),
-        StepOutcome::Applied { .. }
-    ));
-    worker.dispatch().unwrap();
-    let finish = requests
-        .try_iter()
-        .find_map(|request| match request {
-            Request::Effect(effect) => match effect.effect() {
-                Effect::Persist { command }
-                    if matches!(command.recipe.get(), Recipe::FinishDelivery(f) if f.delivery == claim.delivery) =>
-                {
-                    Some((effect.id(), command.recipe.operation()))
-                }
-                _ => None,
-            },
-            _ => None,
-        })
-        .expect("A's finish was submitted");
-
-    // B's page, six bytes more, arrives first; A's finish after it.
-    let b_item = mqttiumd_contract::pubsub::WorkItem {
-        delivery: DeliveryId {
-            publication: PublicationId::new(incarnation, epoch, source, PublicationSeq::new(2)),
-            index: 0,
-        },
-        target: b,
-        target_revision: Revision::new(1),
-        qos: Qos::AtLeastOnce,
-        cause: DeliveryCause::LiveExact,
-        retain: false,
-        expiry: None,
-        properties: None,
-        topic: bytes(b"t"),
-        payload: bytes(b"bbbbbb"),
-        claim: None,
-        order_rev: mqttiumd_contract::pubsub::NO_ORDER_REV,
-    };
-    reply
-        .send(Response::Work {
-            effect: b_load,
-            session: b,
-            result: Ok(mqttiumd_store_api::WorkPage {
-                items: BoundedVec::from_slice(std::slice::from_ref(&b_item), 1).unwrap(),
-                next: None,
-                frontier: None,
-                read_rev: Revision::new(99),
-            }),
-        })
-        .unwrap();
-    reply
-        .send(Response::Store {
-            effect: finish.0,
-            operation: finish.1,
-            reply: StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::DeliveryFinished {
-                delivery: claim.delivery,
-                target: a,
-                packet_id: pi,
-                claim: claim.claim_operation,
-            })),
-            targets: Vec::new(),
-        })
-        .unwrap();
-    worker.drain_store_replies().unwrap();
-    for _ in 0..4 {
-        worker.drain_inputs().unwrap();
-        worker.dispatch().unwrap();
-    }
-    assert!(
-        !worker
-            .store_inputs
-            .iter()
-            .any(|input| matches!(input, Input::StoreResult { .. })),
-        "A's finish never applied: the page ahead of it holds the store lane"
-    );
-    let mut reads = 0;
-    let mut claimed_b = false;
-    for request in requests.try_iter() {
-        if let Request::Effect(effect) = request {
-            match effect.effect() {
-                Effect::LoadWork { .. } => reads += 1,
-                Effect::Persist { command } if matches!(command.recipe.get(), Recipe::ClaimDelivery(c) if c.delivery == b_item.delivery) =>
-                {
-                    claimed_b = true;
-                }
-                _ => {}
-            }
-        }
-    }
-    assert!(claimed_b, "B's delivery was never claimed");
-    assert_eq!(reads, 0, "a session was read again");
-    assert!(
-        worker.owner.connection_of(a).is_some() && worker.owner.connection_of(b).is_some(),
-        "a session was ended"
-    );
-    socket.close();
-}
-
 /// Attaches `sessions` (generation `10 + id`) to `worker` on `socket` and
 /// returns the work read each attach submitted.
 fn attach_all(
@@ -2422,18 +2215,16 @@ fn one_page(
     Ok(mqttiumd_store_api::WorkPage {
         items: BoundedVec::from_slice(std::slice::from_ref(item), 1).unwrap(),
         next: None,
+        left_out: 0,
         frontier: None,
         read_rev: Revision::new(99),
     })
 }
 
-/// Two pages set aside in one drain, with the release the first one needs
-/// between them: B's page of two bytes, the finish of A's delivery of
-/// three, C's page of four. The finish makes room for B's page, not for
-/// C's: B's page applies on the next drain, with no other input to start
-/// it, although C's page was set aside after the release.
+/// A read of stored work that finds no room for its page is not asked for:
+/// its session waits, first in the line, until a write gives room back.
 #[test]
-fn a_second_page_set_aside_does_not_hide_the_release_the_first_one_waits_for() {
+fn a_read_without_room_waits_for_the_write_that_gives_it_back() {
     let Harness {
         incarnation,
         epoch,
@@ -2441,28 +2232,120 @@ fn a_second_page_set_aside_does_not_hide_the_release_the_first_one_waits_for() {
         commands,
         events,
         _lanes: (requests, reply, _control, _control_reply),
-    } = harness_sized("two-parked-pages", PayloadBytes::new(8), 3, Limits::BOUNDED);
+    } = harness_with("read-without-room", 8);
     std::fs::remove_file(&events).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let socket = net::spawn(listener.accept().unwrap().0).unwrap();
-    let bytes = |s| SharedBytes::copy_from(s, 1024).unwrap();
-    let a = SessionId::new(1);
-    let b = SessionId::new(2);
-    let c = SessionId::new(3);
-    let loads = attach_all(&mut worker, &commands, &requests, &socket, &[a, b, c]);
-    let (Some(&a_load), Some(&b_load), Some(&c_load)) =
-        (loads.get(&a), loads.get(&b), loads.get(&c))
-    else {
-        panic!("the attaches read {loads:?}");
-    };
+    let [a, b] = [1, 2].map(SessionId::new);
+    attach_idle(&mut worker, &commands, &(&requests, &reply), &socket, a);
+
+    // A's message, claimed and not written, holds seven bytes of the eight.
+    socket.hold_output(true);
+    worker
+        .pending_inline
+        .push_back(claimed(incarnation, epoch, a, b"aaaaaa"));
+    worker.drain_pending_inline().unwrap();
+    let reads = attach_all(&mut worker, &commands, &requests, &socket, &[b]);
+    assert!(reads.is_empty(), "a read without room for its page");
+    for _ in 0..50 {
+        let _ = worker.pass().unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(worker.read_line.is_first(b) && worker.inputs.is_empty());
+    assert!(requests.try_iter().next().is_none());
+
+    socket.hold_output(false);
+    assert!(
+        read_of(&mut worker, &requests, b).is_some(),
+        "the write gave its room back, and B's work was not read"
+    );
+    socket.close();
+}
+
+/// A claimed message that reaches the shard without room leaves its content
+/// to the store: its session reads it in its turn, and it is sent then.
+#[test]
+fn a_claim_without_room_is_read_in_its_turn() {
+    let Harness {
+        incarnation,
+        epoch,
+        mut worker,
+        commands,
+        events,
+        _lanes: (requests, reply, _control, _control_reply),
+    } = harness_with("claim-without-room", 8);
+    std::fs::remove_file(&events).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let socket = net::spawn(listener.accept().unwrap().0).unwrap();
+    let [a, b] = [1, 2].map(SessionId::new);
+    for session in [a, b] {
+        attach_idle(
+            &mut worker,
+            &commands,
+            &(&requests, &reply),
+            &socket,
+            session,
+        );
+    }
+
+    socket.hold_output(true);
+    for (session, payload) in [(a, b"aaaaaa"), (b, b"bbbbbb")] {
+        worker
+            .pending_inline
+            .push_back(claimed(incarnation, epoch, session, payload));
+    }
+    worker.drain_pending_inline().unwrap();
+    assert!(worker.pending_inline.is_empty(), "B's claim waits apart");
+
+    socket.hold_output(false);
+    let read = read_of(&mut worker, &requests, b).expect("B's work is read once A's is written");
+    let mut item = work_item(incarnation, epoch, b, 2, b"bbbbbb");
+    let claim = claimed(incarnation, epoch, b, b"bbbbbb").claim;
+    item.claim = Some(mqttiumd_contract::pubsub::DeliveryClaim {
+        operation: claim.claim_operation,
+        packet_id: claim.packet_id,
+        started: false,
+        await_pubcomp: false,
+    });
     reply
         .send(Response::Work {
-            effect: a_load,
-            session: a,
+            effect: read,
+            session: b,
+            result: one_page(&item),
+        })
+        .unwrap();
+    for _ in 0..50 {
+        let _ = worker.pass().unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
+    let sent = frames_read(&mut client, Duration::from_millis(300));
+    let ends = |end: &[u8]| sent.iter().filter(|(_, body)| body.ends_with(end)).count();
+    assert_eq!((ends(b"aaaaaa"), ends(b"bbbbbb")), (1, 1), "{sent:x?}");
+    socket.close();
+}
+
+/// Attaches `session`, which has no stored work.
+fn attach_idle(
+    worker: &mut DeliveryShardWorker,
+    commands: &Signalled<CoordToShard>,
+    (requests, reply): &(
+        &crate::wake::LaneReceiver<Request>,
+        &crate::wake::LaneSender<Response>,
+    ),
+    socket: &net::Connection,
+    session: SessionId,
+) {
+    let loads = attach_all(worker, commands, requests, socket, &[session]);
+    reply
+        .send(Response::Work {
+            effect: loads[&session],
+            session,
             result: Ok(mqttiumd_store_api::WorkPage {
                 items: BoundedVec::with_capacity(0).unwrap(),
                 next: None,
+                left_out: 0,
                 frontier: None,
                 read_rev: Revision::new(99),
             }),
@@ -2470,140 +2353,64 @@ fn a_second_page_set_aside_does_not_hide_the_release_the_first_one_waits_for() {
         .unwrap();
     worker.drain_store_replies().unwrap();
     worker.drain_inputs().unwrap();
-
-    // A's two deliveries, claimed inline, hold three and five bytes: the
-    // cache is full.
-    let source = LogicalOwnerId::new(0);
-    let a_generation = ConnectionGeneration::new(11);
-    let claims: Vec<DelegatedClaim> = [(1, b"aaa".as_slice()), (2, b"aaaaa".as_slice())]
-        .into_iter()
-        .map(|(n, payload)| {
-            let claim = DelegatedClaim {
-                delivery: DeliveryId {
-                    publication: PublicationId::new(
-                        incarnation,
-                        epoch,
-                        source,
-                        PublicationSeq::new(n),
-                    ),
-                    index: 0,
-                },
-                target: a,
-                target_revision: Revision::new(1),
-                qos: Qos::AtLeastOnce,
-                claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(n)),
-                packet_id: OutboundPacketId::new(u16::try_from(n).unwrap()).unwrap(),
-                generation: a_generation,
-            };
-            worker.pending_inline.push_back(PendingInlineItem {
-                claim,
-                topic: bytes(b"t"),
-                payload: bytes(payload),
-                properties: None,
-            });
-            claim
-        })
-        .collect();
-    worker.drain_pending_inline().unwrap();
-    let claim = claims[0];
-    let key = ConnectionKey {
-        session: a,
-        generation: a_generation,
-    };
-    let target = worker
-        .owner
-        .puback_target(key, claim.packet_id)
-        .expect("A's delivery was emitted");
-    assert!(matches!(
-        worker.owner.step(
-            Input::ObservedPuback {
-                connection: key,
-                packet_id: claim.packet_id,
-                reason: 0,
-                target: Some(target)
-            },
-            TurnGrant {
-                work_limit: WorkUnits::new(1024)
-            }
-        ),
-        StepOutcome::Applied { .. }
-    ));
-    worker.dispatch().unwrap();
-    let finish = requests
-        .try_iter()
-        .find_map(|request| match request {
-            Request::Effect(effect) => match effect.effect() {
-                Effect::Persist { command }
-                    if matches!(command.recipe.get(), Recipe::FinishDelivery(f) if f.delivery == claim.delivery) =>
-                {
-                    Some((effect.id(), command.recipe.operation()))
-                }
-                _ => None,
-            },
-            _ => None,
-        })
-        .expect("A's finish was submitted");
-
-    // In one drain: B's page, A's finish, C's page.
-    let b_item = work_item(incarnation, epoch, b, 3, b"bb");
-    let c_item = work_item(incarnation, epoch, c, 4, b"cccc");
-    reply
-        .send(Response::Work {
-            effect: b_load,
-            session: b,
-            result: one_page(&b_item),
-        })
-        .unwrap();
-    reply
-        .send(Response::Store {
-            effect: finish.0,
-            operation: finish.1,
-            reply: StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::DeliveryFinished {
-                delivery: claim.delivery,
-                target: a,
-                packet_id: claim.packet_id,
-                claim: claim.claim_operation,
-            })),
-            targets: Vec::new(),
-        })
-        .unwrap();
-    reply
-        .send(Response::Work {
-            effect: c_load,
-            session: c,
-            result: one_page(&c_item),
-        })
-        .unwrap();
-    worker.drain_store_replies().unwrap();
-    worker.drain_inputs().unwrap();
-    worker.dispatch().unwrap();
-    assert!(
-        worker.store_inputs.is_empty() && worker.inputs.is_empty(),
-        "the drain left inputs behind"
-    );
-
-    // No input arrives: the next drain applies B's page.
-    worker.drain_inputs().unwrap();
-    worker.dispatch().unwrap();
-    let claimed_b = requests.try_iter().any(|request| {
-        matches!(request, Request::Effect(effect) if matches!(effect.effect(),
-            Effect::Persist { command } if matches!(command.recipe.get(),
-                Recipe::ClaimDelivery(c) if c.delivery == b_item.delivery)))
-    });
-    assert!(
-        claimed_b,
-        "B's page waits for a release that came before C's page was set aside"
-    );
-    socket.close();
 }
 
-/// The pages a shard holds, read or set aside, stay within its read
-/// credits: with the payload cache full, more sessions than credits each
-/// receive a page that does not fit. The reads outstanding, the pages
-/// received and not applied and the pages set aside never exceed the
-/// credits together.
+/// The first message of `session`, publication `session`, claimed under
+/// packet identifier 1.
+fn claimed(
+    incarnation: StoreIncarnation,
+    epoch: RunEpoch,
+    session: SessionId,
+    payload: &[u8],
+) -> PendingInlineItem {
+    let source = LogicalOwnerId::new(0);
+    PendingInlineItem {
+        claim: DelegatedClaim {
+            delivery: work_item(incarnation, epoch, session, session.get(), payload).delivery,
+            target: session,
+            target_revision: Revision::new(1),
+            qos: Qos::AtLeastOnce,
+            claim_operation: OperationId::new(
+                incarnation,
+                epoch,
+                source,
+                OperationSeq::new(session.get()),
+            ),
+            packet_id: OutboundPacketId::new(1).unwrap(),
+            generation: ConnectionGeneration::new(10 + session.get()),
+        },
+        topic: SharedBytes::copy_from(b"t", 1024).unwrap(),
+        payload: SharedBytes::copy_from(payload, 1024).unwrap(),
+        properties: None,
+    }
+}
+
+/// The read of the work of `session` that the shard asks for, within two
+/// seconds.
+fn read_of(
+    worker: &mut DeliveryShardWorker,
+    requests: &crate::wake::LaneReceiver<Request>,
+    session: SessionId,
+) -> Option<EffectId> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let _ = worker.pass().unwrap();
+        for request in requests.try_iter() {
+            if let Request::Effect(effect) = request
+                && matches!(effect.effect(), Effect::LoadWork { session: s, .. } if *s == session)
+            {
+                return Some(effect.id());
+            }
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    None
+}
+
+/// The pages a shard holds, read or received and not applied, stay within its
+/// read credits: more sessions than credits each have a page of one message.
 #[test]
-fn pages_set_aside_keep_their_read_credit() {
+fn the_pages_received_keep_their_read_credit() {
     let mut limits = Limits::BOUNDED;
     limits.in_flight = 2;
     let Harness {
@@ -2613,55 +2420,15 @@ fn pages_set_aside_keep_their_read_credit() {
         commands,
         events,
         _lanes: (requests, reply, _control, _control_reply),
-    } = harness_sized("parked-page-credits", PayloadBytes::new(8), 6, limits);
+    } = harness_sized("page-credits", OUTGOING_BYTES, 6, limits);
     std::fs::remove_file(&events).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let socket = net::spawn(listener.accept().unwrap().0).unwrap();
-    let a = SessionId::new(1);
-    let loads = attach_all(&mut worker, &commands, &requests, &socket, &[a]);
-    reply
-        .send(Response::Work {
-            effect: loads[&a],
-            session: a,
-            result: Ok(mqttiumd_store_api::WorkPage {
-                items: BoundedVec::with_capacity(0).unwrap(),
-                next: None,
-                frontier: None,
-                read_rev: Revision::new(99),
-            }),
-        })
-        .unwrap();
-    worker.drain_store_replies().unwrap();
-    worker.drain_inputs().unwrap();
-
-    // A's delivery, claimed inline, fills the cache.
-    let source = LogicalOwnerId::new(0);
-    worker.pending_inline.push_back(PendingInlineItem {
-        claim: DelegatedClaim {
-            delivery: DeliveryId {
-                publication: PublicationId::new(incarnation, epoch, source, PublicationSeq::new(1)),
-                index: 0,
-            },
-            target: a,
-            target_revision: Revision::new(1),
-            qos: Qos::AtLeastOnce,
-            claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(1)),
-            packet_id: OutboundPacketId::new(1).unwrap(),
-            generation: ConnectionGeneration::new(11),
-        },
-        topic: SharedBytes::copy_from(b"t", 1024).unwrap(),
-        payload: SharedBytes::copy_from(b"aaaaaaaa", 1024).unwrap(),
-        properties: None,
-    });
-    worker.drain_pending_inline().unwrap();
-
-    // Five sessions more, each with a page of one byte.
-    let others: Vec<SessionId> = (2..=6).map(SessionId::new).collect();
-    let mut loads = attach_all(&mut worker, &commands, &requests, &socket, &others);
+    let sessions: Vec<SessionId> = (1..=6).map(SessionId::new).collect();
+    let mut loads = attach_all(&mut worker, &commands, &requests, &socket, &sessions);
     let held = |worker: &DeliveryShardWorker| {
         worker.work_reads.len()
-            + worker.parked_pages.len()
             + worker
                 .store_inputs
                 .iter()
@@ -2702,87 +2469,55 @@ fn pages_set_aside_keep_their_read_credit() {
     socket.close();
 }
 
-/// A session keeps its place among those that wait for a read credit when a
-/// dirty message has it read meanwhile. That place gives it no read once its
-/// lease is published: the coordinator commits claims from then on, and the
-/// read would deliver one whose message is still on its way, which would
-/// deliver it again once acknowledged.
+/// A turn gives no read to a session whose lease is published: the
+/// coordinator commits claims from then on, and the read would deliver one
+/// whose message is still on its way, which would deliver it again once
+/// acknowledged.
 #[test]
-fn a_kept_place_reads_no_session_whose_lease_is_published() {
-    let mut limits = Limits::BOUNDED;
-    limits.in_flight = 1;
+fn a_turn_reads_no_session_whose_lease_is_published() {
     let Harness {
         mut worker,
         commands,
         events,
         _lanes: (requests, reply, _control, _control_reply),
         ..
-    } = harness_sized("kept-place", PayloadBytes::new(4096), 3, limits);
+    } = harness("leased-turn");
     std::fs::remove_file(&events).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let socket = net::spawn(listener.accept().unwrap().0).unwrap();
-    let [a, b, c] = [1, 2, 3].map(SessionId::new);
-    // One credit: A is read, C then B wait for theirs.
-    let mut reads = attach_all(&mut worker, &commands, &requests, &socket, &[a, c, b]);
-    assert_eq!(reads.keys().collect::<Vec<_>>(), [&a]);
-    assert_eq!(worker.page_waiters, [c, b]);
-
-    // A turn for B comes with A's page, which gives the credit back: B takes
-    // it before C, and keeps its place.
-    let mut turn_of = Some(b);
-    let mut read = |worker: &mut DeliveryShardWorker, session: SessionId| {
-        reply
-            .send(Response::Work {
-                effect: reads.remove(&session).expect("a read in flight"),
-                session,
-                result: Ok(mqttiumd_store_api::WorkPage {
-                    items: BoundedVec::with_capacity(0).unwrap(),
-                    next: None,
-                    frontier: None,
-                    read_rev: Revision::new(99),
-                }),
-            })
-            .unwrap();
-        worker.drain_store_replies().unwrap();
-        if let Some(session) = turn_of.take() {
-            commands
-                .send(CoordToShard::NotifyDirty {
-                    session,
-                    dirty_seq: 2,
-                    clear_known_through: false,
-                })
-                .unwrap();
-            worker.drain_coord_messages().unwrap();
+    let session = SessionId::new(1);
+    let reads = attach_all(&mut worker, &commands, &requests, &socket, &[session]);
+    reply
+        .send(Response::Work {
+            effect: reads[&session],
+            session,
+            result: Ok(mqttiumd_store_api::WorkPage {
+                items: BoundedVec::with_capacity(0).unwrap(),
+                next: None,
+                left_out: 0,
+                frontier: None,
+                read_rev: Revision::new(99),
+            }),
+        })
+        .unwrap();
+    worker.drain_store_replies().unwrap();
+    for turn in 0..3 {
+        if turn > 0 {
+            worker.queue_work(session);
         }
-        for _ in 0..4 {
-            worker.drain_inputs().unwrap();
-            worker.dispatch().unwrap();
-        }
-        for request in requests.try_iter() {
-            if let Request::Effect(effect) = request
-                && let Effect::LoadWork { session, .. } = effect.effect()
-            {
-                reads.insert(*session, effect.id());
-            }
-        }
-        reads.keys().copied().collect::<Vec<_>>()
-    };
-    assert_eq!(read(&mut worker, a), [b]);
-    assert!(worker.page_waiters.contains(&b), "B left its place");
-
-    // B's page is its last: its lease is published, and its place comes.
-    let asked = read(&mut worker, b);
-    assert!(worker.sessions.get(&b).unwrap().lease_published);
-    assert_eq!(asked, [c], "a session is read under a published lease");
+        worker.drain_inputs().unwrap();
+        worker.dispatch().unwrap();
+        assert!(worker.sessions.get(&session).unwrap().lease_published);
+        assert!(requests.try_iter().next().is_none(), "a read, turn {turn}");
+    }
     socket.close();
 }
 
-/// The shard keeps making progress when its read credits are all held by
-/// pages set aside: with the payload cache full of A's delivery and the
-/// credits held by pages that do not fit, A's acknowledgement still
-/// reaches the store, and its finish frees the room the pages wait for.
-/// A read the credits refuse must not stand in front of the finish.
+/// The shard keeps making progress when its read credits are all held: with
+/// two reads the store has not answered, and other sessions waiting, A's
+/// acknowledgement still reaches the store. A read the credits refuse must
+/// not stand in front of the finish.
 #[test]
 fn a_finish_is_not_held_behind_a_read_the_credits_refuse() {
     let mut limits = Limits::BOUNDED;
@@ -2794,7 +2529,7 @@ fn a_finish_is_not_held_behind_a_read_the_credits_refuse() {
         commands,
         events,
         _lanes: (requests, reply, _control, _control_reply),
-    } = harness_sized("refused-read-finish", PayloadBytes::new(8), 6, limits);
+    } = harness_sized("refused-read-finish", OUTGOING_BYTES, 6, limits);
     std::fs::remove_file(&events).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -2808,6 +2543,7 @@ fn a_finish_is_not_held_behind_a_read_the_credits_refuse() {
             result: Ok(mqttiumd_store_api::WorkPage {
                 items: BoundedVec::with_capacity(0).unwrap(),
                 next: None,
+                left_out: 0,
                 frontier: None,
                 read_rev: Revision::new(99),
             }),
@@ -2816,7 +2552,7 @@ fn a_finish_is_not_held_behind_a_read_the_credits_refuse() {
     worker.drain_store_replies().unwrap();
     worker.drain_inputs().unwrap();
 
-    // A's delivery, claimed inline, fills the cache.
+    // A's delivery, claimed inline.
     let source = LogicalOwnerId::new(0);
     let claim = DelegatedClaim {
         delivery: DeliveryId {
@@ -2838,10 +2574,12 @@ fn a_finish_is_not_held_behind_a_read_the_credits_refuse() {
     });
     worker.drain_pending_inline().unwrap();
 
-    // Five sessions more, each with a page of one byte: the store answers
-    // every read the shard submits.
+    // Five sessions more, each with a page of one byte: the store does not
+    // answer the first two reads.
     let others: Vec<SessionId> = (2..=6).map(SessionId::new).collect();
-    let mut loads = attach_all(&mut worker, &commands, &requests, &socket, &others);
+    let unanswered = attach_all(&mut worker, &commands, &requests, &socket, &others);
+    assert_eq!(unanswered.len(), limits.in_flight, "set-up: the credits");
+    let mut loads = std::collections::BTreeMap::new();
     let mut seq = 10;
     let mut finish = None;
     let mut claims = Vec::new();
@@ -2881,18 +2619,6 @@ fn a_finish_is_not_held_behind_a_read_the_credits_refuse() {
             }
         }
     };
-    for _ in 0..16 {
-        serve(&mut worker, &mut loads, &mut finish, &mut claims);
-    }
-    assert!(
-        worker.pages_held > 0,
-        "set-up: no page was set aside for want of payload room"
-    );
-    assert!(
-        claims.is_empty(),
-        "set-up: a page applied with the cache full"
-    );
-
     // A acknowledges its delivery.
     let key = ConnectionKey {
         session: a,
@@ -2921,14 +2647,12 @@ fn a_finish_is_not_held_behind_a_read_the_credits_refuse() {
     }
     assert!(
         finish.is_some(),
-        "A's finish never reached the store: {} reads and {} pages set aside hold {} credits",
+        "A's finish never reached the store: {} reads hold {} credits",
         worker.work_reads.len(),
-        worker.pages_held,
         limits.in_flight
     );
 
-    // The finish commits: its room goes to the pages set aside, whose
-    // deliveries are claimed.
+    // The finish commits, and the store answers: the deliveries are claimed.
     let (finish, operation) = finish.unwrap();
     reply
         .send(Response::Store {
@@ -2944,18 +2668,19 @@ fn a_finish_is_not_held_behind_a_read_the_credits_refuse() {
         })
         .unwrap();
     let mut finish = None;
+    loads = unanswered;
     for _ in 0..16 {
         serve(&mut worker, &mut loads, &mut finish, &mut claims);
     }
     assert!(
         !claims.is_empty(),
-        "no page set aside was applied once the finish freed the payload cache"
+        "no page was applied once the store had answered"
     );
     socket.close();
 }
 
 /// The sessions waiting for a read credit stay bounded by the sessions of
-/// the shard: with every credit held by pages set aside, sessions attach,
+/// the shard: with every credit held by an unanswered read, sessions attach,
 /// wait for a credit, detach and retire, one after the other; each leaves
 /// the waiters as it retires. A live waiter is offered its work again once
 /// credits return.
@@ -2970,7 +2695,7 @@ fn a_retired_session_leaves_the_read_waiters() {
         commands,
         events,
         _lanes: (requests, reply, _control, _control_reply),
-    } = harness_sized("retired-read-waiter", PayloadBytes::new(8), 16, limits);
+    } = harness_sized("retired-read-waiter", OUTGOING_BYTES, 16, limits);
     std::fs::remove_file(&events).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -2984,6 +2709,7 @@ fn a_retired_session_leaves_the_read_waiters() {
             result: Ok(mqttiumd_store_api::WorkPage {
                 items: BoundedVec::with_capacity(0).unwrap(),
                 next: None,
+                left_out: 0,
                 frontier: None,
                 read_rev: Revision::new(99),
             }),
@@ -2992,7 +2718,7 @@ fn a_retired_session_leaves_the_read_waiters() {
     worker.drain_store_replies().unwrap();
     worker.drain_inputs().unwrap();
 
-    // A's delivery, claimed inline, fills the cache.
+    // A's delivery, claimed inline.
     let source = LogicalOwnerId::new(0);
     let claim = DelegatedClaim {
         delivery: DeliveryId {
@@ -3014,10 +2740,12 @@ fn a_retired_session_leaves_the_read_waiters() {
     });
     worker.drain_pending_inline().unwrap();
 
-    // Five sessions more, each with a page of one byte: the store answers
-    // every read the shard submits.
+    // Five sessions more, each with a page of one byte: the store does not
+    // answer the first two reads.
     let others: Vec<SessionId> = (2..=6).map(SessionId::new).collect();
-    let mut loads = attach_all(&mut worker, &commands, &requests, &socket, &others);
+    let unanswered = attach_all(&mut worker, &commands, &requests, &socket, &others);
+    assert_eq!(unanswered.len(), limits.in_flight, "set-up: the credits");
+    let mut loads = std::collections::BTreeMap::new();
     let mut seq = 10;
     let mut finish = None;
     let mut claims = Vec::new();
@@ -3057,18 +2785,6 @@ fn a_retired_session_leaves_the_read_waiters() {
             }
         }
     };
-    for _ in 0..16 {
-        serve(&mut worker, &mut loads, &mut finish, &mut claims);
-    }
-    assert!(
-        worker.pages_held > 0,
-        "set-up: no page was set aside for want of payload room"
-    );
-    assert!(
-        claims.is_empty(),
-        "set-up: a page applied with the cache full"
-    );
-
     // Sessions come and go while no credit is free.
     for n in 7..=14 {
         let session = SessionId::new(n);
@@ -3076,7 +2792,7 @@ fn a_retired_session_leaves_the_read_waiters() {
         let reads = attach_all(&mut worker, &commands, &requests, &socket, &[session]);
         assert!(reads.is_empty(), "set-up: a read with no credit free");
         assert!(
-            worker.page_waiters.contains(&session),
+            worker.read_line.contains(&session),
             "set-up: the session does not wait for a credit"
         );
         let completed = Arc::<AtomicBool>::default();
@@ -3097,16 +2813,16 @@ fn a_retired_session_leaves_the_read_waiters() {
         commands.send(CoordToShard::Retire { session }).unwrap();
         worker.drain_coord_messages().unwrap();
         assert!(
-            !worker.page_waiters.contains(&session),
+            !worker.read_line.contains(&session),
             "the retired session {n} still waits for a credit: {:?}",
-            worker.page_waiters
+            worker.read_line
         );
     }
     // A live session waits.
     let live = SessionId::new(15);
     let reads = attach_all(&mut worker, &commands, &requests, &socket, &[live]);
     assert!(reads.is_empty(), "set-up: a read with no credit free");
-    assert!(worker.page_waiters.contains(&live));
+    assert!(worker.read_line.contains(&live));
 
     // A acknowledges its delivery.
     let key = ConnectionKey {
@@ -3136,14 +2852,12 @@ fn a_retired_session_leaves_the_read_waiters() {
     }
     assert!(
         finish.is_some(),
-        "A's finish never reached the store: {} reads and {} pages set aside hold {} credits",
+        "A's finish never reached the store: {} reads hold {} credits",
         worker.work_reads.len(),
-        worker.pages_held,
         limits.in_flight
     );
 
-    // The finish commits: its room goes to the pages set aside, whose
-    // deliveries are claimed.
+    // The finish commits, and the store answers: the deliveries are claimed.
     let (finish, operation) = finish.unwrap();
     reply
         .send(Response::Store {
@@ -3159,16 +2873,14 @@ fn a_retired_session_leaves_the_read_waiters() {
         })
         .unwrap();
     let mut finish = None;
-    for _ in 0..16 {
-        serve(&mut worker, &mut loads, &mut finish, &mut claims);
-    }
-    for _ in 0..32 {
+    loads = unanswered;
+    for _ in 0..48 {
         serve(&mut worker, &mut loads, &mut finish, &mut claims);
     }
     assert!(
-        !worker.page_waiters.contains(&live),
+        !worker.read_line.contains(&live),
         "the live waiter was not offered its work once credits returned: {:?}",
-        worker.page_waiters
+        worker.read_line
     );
     socket.close();
 }
@@ -3209,14 +2921,13 @@ fn frames_read(client: &mut TcpStream, within: Duration) -> Vec<(u8, Vec<u8>)> {
     frames
 }
 
-/// A quiet persistent session does not pin the payload cache: A, detached
-/// with a QoS 1 delivery of six bytes not acknowledged, its payload in a
-/// cache of eight, stays offline; B's page of six bytes applies, A's
-/// payload evicted (the store holds it). A resumes, its read hands the
-/// row back, and A receives its delivery again with its packet
-/// identifier, DUP and payload.
+/// A session offline does not hold the room of the others: A, detached with a
+/// QoS 1 delivery its connection never wrote, seven bytes of the eight, stays
+/// offline; B's work is read, A's payload evicted (the store holds it). A
+/// resumes, its read hands the row back, and A receives its delivery with its
+/// packet identifier, DUP and payload.
 #[test]
-fn a_detached_session_does_not_pin_the_payload_cache() {
+fn a_detached_session_does_not_hold_the_room_of_the_others() {
     let Harness {
         incarnation,
         epoch,
@@ -3224,64 +2935,25 @@ fn a_detached_session_does_not_pin_the_payload_cache() {
         commands,
         events,
         _lanes: (requests, reply, _control, _control_reply),
-    } = harness_with("detached-payload", PayloadBytes::new(8));
+    } = harness_with("detached-payload", 8);
     std::fs::remove_file(&events).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let socket = net::spawn(listener.accept().unwrap().0).unwrap();
     let a = SessionId::new(1);
     let b = SessionId::new(2);
-    let loads = attach_all(&mut worker, &commands, &requests, &socket, &[a, b]);
-    let (Some(&a_load), Some(&b_load)) = (loads.get(&a), loads.get(&b)) else {
-        panic!("the attaches read {loads:?}");
-    };
-    reply
-        .send(Response::Work {
-            effect: a_load,
-            session: a,
-            result: Ok(mqttiumd_store_api::WorkPage {
-                items: BoundedVec::with_capacity(0).unwrap(),
-                next: None,
-                frontier: None,
-                read_rev: Revision::new(99),
-            }),
-        })
-        .unwrap();
-    worker.drain_store_replies().unwrap();
-    worker.drain_inputs().unwrap();
+    attach_idle(&mut worker, &commands, &(&requests, &reply), &socket, a);
 
-    // A's delivery, claimed inline and sent, holds six bytes of the eight.
-    let source = LogicalOwnerId::new(0);
+    // A's delivery, claimed inline and not written, holds seven bytes.
     let a_generation = ConnectionGeneration::new(11);
     let pi = OutboundPacketId::new(1).unwrap();
-    let claim = DelegatedClaim {
-        delivery: DeliveryId {
-            publication: PublicationId::new(incarnation, epoch, source, PublicationSeq::new(1)),
-            index: 0,
-        },
-        target: a,
-        target_revision: Revision::new(1),
-        qos: Qos::AtLeastOnce,
-        claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(1)),
-        packet_id: pi,
-        generation: a_generation,
-    };
-    worker.pending_inline.push_back(PendingInlineItem {
-        claim,
-        topic: SharedBytes::copy_from(b"t", 1024).unwrap(),
-        payload: SharedBytes::copy_from(b"aaaaaa", 1024).unwrap(),
-        properties: None,
-    });
+    let pending = claimed(incarnation, epoch, a, b"aaaaaa");
+    let claim = pending.claim;
+    socket.hold_output(true);
+    worker.pending_inline.push_back(pending);
     worker.drain_pending_inline().unwrap();
-    let first = frames_read(&mut client, Duration::from_millis(200));
-    assert!(
-        first
-            .iter()
-            .any(|(kind, body)| kind & 0xf8 == 0x30 && body.ends_with(b"aaaaaa")),
-        "A's delivery was not sent: {first:x?}"
-    );
 
-    // A goes offline, its delivery not acknowledged.
+    // A goes offline, its delivery not written.
     let completed = Arc::<AtomicBool>::default();
     commands
         .send(CoordToShard::Detach {
@@ -3307,7 +2979,12 @@ fn a_detached_session_does_not_pin_the_payload_cache() {
         "A was never detached"
     );
 
-    // B's page, six bytes, arrives while A stays offline.
+    // B's work is read while A stays offline.
+    let mut reads = attach_all(&mut worker, &commands, &requests, &socket, &[b]);
+    let b_load = reads
+        .remove(&b)
+        .or_else(|| read_of(&mut worker, &requests, b))
+        .expect("B's work waits for bytes that offline A holds");
     let b_item = work_item(incarnation, epoch, b, 2, b"bbbbbb");
     reply
         .send(Response::Work {
@@ -3331,10 +3008,7 @@ fn a_detached_session_does_not_pin_the_payload_cache() {
         let _ = worker.pass().unwrap();
         thread::sleep(Duration::from_millis(1));
     }
-    assert!(
-        claimed_b(&mut seen, &requests),
-        "B's page waits for bytes that offline A holds"
-    );
+    assert!(claimed_b(&mut seen, &requests), "B's page was not applied");
 
     // B's delivery is claimed, sent, acknowledged and finished: its bytes
     // leave the cache.
@@ -3426,7 +3100,8 @@ fn a_detached_session_does_not_pin_the_payload_cache() {
         "B's finish was not applied"
     );
 
-    // A resumes: its read hands its row back, and A receives it again.
+    // A resumes: its read hands its row back, and A receives it.
+    socket.hold_output(false);
     commands
         .send(CoordToShard::Attach {
             session: a,
@@ -3442,21 +3117,7 @@ fn a_detached_session_does_not_pin_the_payload_cache() {
             awaits_qos0: false,
         })
         .unwrap();
-    let mut a_read = None;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while a_read.is_none() && Instant::now() < deadline {
-        let _ = worker.pass().unwrap();
-        for request in requests.try_iter() {
-            if let Request::Effect(effect) = request
-                && let Effect::LoadWork { session, .. } = effect.effect()
-                && *session == a
-            {
-                a_read = Some(effect.id());
-            }
-        }
-        thread::sleep(Duration::from_millis(1));
-    }
-    let a_read = a_read.expect("A's resumption was never read");
+    let a_read = read_of(&mut worker, &requests, a).expect("A's resumption was never read");
     let mut a_item = work_item(incarnation, epoch, a, 1, b"aaaaaa");
     a_item.claim = Some(mqttiumd_contract::pubsub::DeliveryClaim {
         operation: claim.claim_operation,
@@ -3480,7 +3141,7 @@ fn a_detached_session_does_not_pin_the_payload_cache() {
         again.iter().any(|(kind, body)| *kind == 0x3a
             && body.starts_with(&[0, 1, b't', 0, 1])
             && body.ends_with(b"aaaaaa")),
-        "A did not receive its delivery again, DUP, packet identifier 1: {again:x?}"
+        "A did not receive its delivery, DUP, packet identifier 1: {again:x?}"
     );
     socket.close();
 }

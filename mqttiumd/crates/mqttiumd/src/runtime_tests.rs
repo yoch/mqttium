@@ -24,9 +24,9 @@ const PATIENCE: Duration = Duration::from_secs(30);
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
-    /// The payload cache of the runtimes this thread builds, when a test
-    /// sets one: 4 MiB otherwise.
-    static PAYLOAD_BYTES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// The room for the stored messages of the runtimes this thread builds,
+    /// when a test sets one: 64 MiB otherwise.
+    static OUTGOING_BYTES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     /// The destinations of one admission the owners this thread builds
     /// recover, when a test sets fewer than the store's.
     static ADMISSION_TARGETS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
@@ -386,12 +386,8 @@ fn with_runtime_at(
             max_deliveries: nz(max_exchanges),
             session_qos2_exchanges: nz(crate::receiving::MAXIMUM as u32),
             account: AccountId::new(1),
-            outgoing_bytes: 1 << 26,
-            payload_bytes: PayloadBytes::new(
-                PAYLOAD_BYTES
-                    .with(std::cell::Cell::get)
-                    .unwrap_or(4 * 1024 * 1024),
-            ),
+            outgoing_bytes: OUTGOING_BYTES.with(std::cell::Cell::get).unwrap_or(1 << 26),
+            payload_bytes: PayloadBytes::new(4 * 1024 * 1024),
             resolution_delay: LogicalDuration::new(10000),
             retained_operations: nz(128),
             remembered_connections: nz(8),
@@ -504,10 +500,6 @@ fn with_runtime_at(
         terminal_inputs: Results::default(),
         terminal_effects: ScopedSeqMap::new(),
         deferred_inputs: VecDeque::new(),
-        parked_pages: Vec::new(),
-        parked_room: (0, 0),
-        parked_page_due: super::wait_bound::OwedInstant::NONE,
-        owner_message_time: None,
         deferred_by_conn: SegmentedMap::default(),
         business_reserve: Limits::BOUNDED.control_reserve(),
         deferred_route_packets: 0,
@@ -571,7 +563,7 @@ fn with_runtime_at(
         last_session_cardinality: None,
         work_reads: ScopedSeqMap::new(),
         page_permits: ScopedSeqMap::new(),
-        page_waiters: Turns::new(16),
+        read_line: ReadLine::new(16),
         pending_work: Turns::new(16),
         queued_work_sessions: SegmentedSet::default(),
         cached_bindings: SegmentedMap::default(),
@@ -11961,12 +11953,8 @@ fn direct_runtime<'a>(
             max_deliveries: nz(max_exchanges),
             session_qos2_exchanges: nz(crate::receiving::MAXIMUM as u32),
             account: AccountId::new(1),
-            outgoing_bytes: 1 << 26,
-            payload_bytes: PayloadBytes::new(
-                PAYLOAD_BYTES
-                    .with(std::cell::Cell::get)
-                    .unwrap_or(4 * 1024 * 1024),
-            ),
+            outgoing_bytes: OUTGOING_BYTES.with(std::cell::Cell::get).unwrap_or(1 << 26),
+            payload_bytes: PayloadBytes::new(4 * 1024 * 1024),
             resolution_delay: LogicalDuration::new(10000),
             retained_operations: nz(128),
             remembered_connections: nz(8),
@@ -12076,10 +12064,6 @@ fn direct_runtime<'a>(
         terminal_inputs: Results::default(),
         terminal_effects: ScopedSeqMap::new(),
         deferred_inputs: VecDeque::new(),
-        parked_pages: Vec::new(),
-        parked_room: (0, 0),
-        parked_page_due: super::wait_bound::OwedInstant::NONE,
-        owner_message_time: None,
         deferred_by_conn: SegmentedMap::default(),
         business_reserve: limits.control_reserve(),
         deferred_route_packets: 0,
@@ -12143,7 +12127,7 @@ fn direct_runtime<'a>(
         last_session_cardinality: None,
         work_reads: ScopedSeqMap::new(),
         page_permits: ScopedSeqMap::new(),
-        page_waiters: Turns::new(16),
+        read_line: ReadLine::new(16),
         pending_work: Turns::new(16),
         queued_work_sessions: SegmentedSet::default(),
         cached_bindings: SegmentedMap::default(),

@@ -769,7 +769,7 @@ pub(super) fn work(
     session: SessionId,
     after: Option<WorkCursor>,
     limit: usize,
-    budget: ReadBudget,
+    bytes: u64,
 ) -> Result<WorkPage, Fault> {
     if limit == 0 || limit > WORK_PAGE_LIMIT as usize {
         return Err(Fault::Read(ReadError::LimitExceeded));
@@ -862,7 +862,8 @@ pub(super) fn work(
                              ORDER BY o.order_rev,o.publication,o.idx \
                              LIMIT ?5";
     let mut items = BoundedVec::with_capacity(limit).map_err(|_| ReadError::AllocationFailed)?;
-    let mut meter = reader::Meter::new(budget);
+    let mut taken = 0;
+    let mut left_out = 0;
     let mut more = false;
     let frontier = replay::frontier(&read, session)?;
     let mut decode_rows = |mut rows: rusqlite::Rows<'_>| -> Result<(), Fault> {
@@ -876,7 +877,6 @@ pub(super) fn work(
                 more = true;
                 break;
             }
-            budget.check_field(32)?;
             let topic = reader::topic_name(row, 3, STORED_TOPIC_BYTES)?;
             let payload = reader::borrow_blob(row, 4, STORED_PAYLOAD_BYTES)?;
             let max_props = mqttiumd_contract::properties::MAX_CANONICAL_PROPERTY_BYTES;
@@ -890,18 +890,16 @@ pub(super) fn work(
                 }
                 _ => return Err(Fault::Corrupt),
             };
-            budget.check_field(topic.len())?;
-            budget.check_field(payload.len())?;
-            if let Some(raw) = props_raw {
-                budget.check_field(raw.len())?;
+            let properties = props_raw.map_or(0, <[u8]>::len);
+            match mqttiumd_store_api::work_row(bytes, taken, topic.len(), payload.len(), properties)
+            {
+                Ok(total) => taken = total,
+                Err(row) => {
+                    left_out = row;
+                    more = true;
+                    break;
+                }
             }
-            meter.charge(
-                256usize
-                    .checked_add(topic.len())
-                    .and_then(|n| n.checked_add(payload.len()))
-                    .and_then(|n| n.checked_add(props_raw.map_or(0, <[u8]>::len)))
-                    .ok_or(ReadError::LimitExceeded)?,
-            )?;
             let properties = match props_raw {
                 None => None,
                 Some(raw) => {
@@ -1011,6 +1009,7 @@ pub(super) fn work(
     Ok(WorkPage {
         items,
         next,
+        left_out,
         frontier,
         read_rev: Revision::new(meta.revision),
     })

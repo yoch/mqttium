@@ -18,6 +18,7 @@ fn work_page(effect: EffectId, items: &[WorkItem], frontier: Option<u64>) -> Inp
         session: TARGET,
         items: BoundedVec::from_slice(items, items.len()).unwrap(),
         next: None,
+        left_out: 0,
         frontier: frontier.map(Revision::new),
         read_rev: Revision::new(99),
     }

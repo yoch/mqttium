@@ -992,6 +992,32 @@ fn a_small_limit_of_stored_messages() {
     });
 }
 
+/// The limit lowered to what the store holds: its session still gets all of
+/// it, though no place is free.
+#[test]
+fn a_store_as_full_as_its_limit_is_delivered() {
+    for (mode, shards) in [("durable", "0"), ("durable", "2"), ("log", "0")] {
+        eprintln!("{mode}, {shards} shards");
+        let extra = ["--storage-mode", mode, "--delivery-shards", shards];
+        let broker = Broker::configured("mqttiumd_max_stored_messages 32\n", &extra);
+        let (mut away, _) = Client::session(broker.addr, "away", true, KEEP);
+        assert_eq!(away.subscribe(1, &[("held", 1)]), [1]);
+        away.disconnect();
+        let (mut source, _) = Client::session(broker.addr, "source", true, 0);
+        let held = source.publish1_many("held", false, None, &payloads("held", 28));
+        assert!(held.iter().all(|&reason| reason == 0), "{held:02x?}");
+
+        broker.configure("mqttiumd_max_stored_messages 28\n");
+        let broker = broker.restart();
+        let (mut away, present) = Client::session(broker.addr, "away", false, KEEP);
+        assert!(present);
+        for index in 0..28 {
+            let expected = format!("held:{index}").into_bytes();
+            assert_eq!(away.next_message().payload, expected);
+        }
+    }
+}
+
 /// `mqttiumd_max_retained_messages` 2: a third topic is refused, a held one
 /// is replaced, and one cleared leaves its place.
 #[test]

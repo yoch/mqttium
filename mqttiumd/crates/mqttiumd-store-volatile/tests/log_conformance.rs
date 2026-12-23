@@ -223,15 +223,14 @@ impl DurableStore for TempLogStore {
         self.store().recover_with_budget(cursor, limit, budget)
     }
 
-    fn read_work_with_budget(
+    fn read_work_within(
         &self,
         session: mqttiumd_contract::ids::SessionId,
         after: Option<mqttiumd_contract::pubsub::WorkCursor>,
         limit: usize,
-        budget: mqttiumd_store_api::ReadBudget,
+        bytes: u64,
     ) -> Result<mqttiumd_store_api::WorkPage, mqttiumd_store_api::ReadError> {
-        self.store()
-            .read_work_with_budget(session, after, limit, budget)
+        self.store().read_work_within(session, after, limit, bytes)
     }
 
     fn snapshot_with_budget(

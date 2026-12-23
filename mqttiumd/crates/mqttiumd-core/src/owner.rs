@@ -1574,6 +1574,8 @@ pub struct Owner {
     /// Whether a read of stored work may be emitted now
     /// (`Owner::set_page_reads_admitted`).
     page_reads_admitted: bool,
+    /// See `Owner::set_page_reads_wait`.
+    page_reads_wait: bool,
     /// See `Owner::last_step_page_refused`.
     last_step_page_refused: bool,
     /// See `Owner::last_page_read`.
@@ -1890,6 +1892,7 @@ impl Owner {
             persist_room: PersistRoom::UNBOUNDED,
             reply_room: ReplyRoom::UNBOUNDED,
             page_reads_admitted: true,
+            page_reads_wait: false,
             last_step_page_refused: false,
             last_page_read: None,
             pubsub,
@@ -2299,6 +2302,10 @@ impl Owner {
         }
         if let Some(old) = replaced {
             self.keep_discovery_of(session, old);
+            // The next one, if it is there already, reads them back.
+            if self.page_reads_wait {
+                self.pubsub.deliveries.evict_session(session, None, 0);
+            }
         }
         if let Some(new) = connection {
             self.session_by_conn.insert(new, index);
@@ -2954,9 +2961,18 @@ impl Owner {
         self.page_reads_admitted = admitted;
     }
 
+    /// States whether sessions wait to read stored work. While they do, no
+    /// message is claimed with its admission: it would take the room they
+    /// wait for. It is stored, and its session reads it after them.
+    pub fn set_page_reads_wait(&mut self, wait: bool) {
+        self.page_reads_wait = wait;
+    }
+
     /// Whether the last step handed its input back because the read of
     /// stored work it selected was not admitted
-    /// (`Self::set_page_reads_admitted`). Read right after the step.
+    /// (`Self::set_page_reads_admitted`), or found no room for its page
+    /// (`Resource::PayloadBytes`, with the bytes it takes). Read right after
+    /// the step.
     #[must_use]
     pub fn last_step_page_refused(&self) -> bool {
         self.last_step_page_refused
@@ -3135,9 +3151,14 @@ impl Owner {
         let change = match &mut planned {
             Ok(change) => change,
             Err(stop) => {
-                self.last_step_page_refused = !self.page_reads_admitted
-                    && matches!(input, Input::WorkAvailable { .. })
-                    && *stop == Stop::Need(PAGE_REFUSED);
+                self.last_step_page_refused = matches!(input, Input::WorkAvailable { .. })
+                    && match stop {
+                        Stop::Need(need) => {
+                            need.resource == Resource::PayloadBytes
+                                || (!self.page_reads_admitted && *need == PAGE_REFUSED)
+                        }
+                        _ => false,
+                    };
                 return (stopped(*stop), 0);
             }
         };
@@ -3592,9 +3613,13 @@ impl Owner {
                 session,
                 items,
                 next,
+                left_out,
                 frontier,
                 read_rev: _,
-            } => self.plan_work_page(*effect, *session, items.as_slice(), *next, *frontier),
+            } => {
+                let items = items.as_slice();
+                self.plan_work_page(*effect, *session, items, *next, *left_out, *frontier)
+            }
             Input::SessionEstablished {
                 connection,
                 session,
@@ -4522,12 +4547,8 @@ impl Owner {
         if selected.len() <= 1 || !self.inline_claims_globally_allowed() {
             return (InlineClaimPlans::None, Self::sessions_of(selected));
         }
-        let mut remaining_slots = self
-            .pubsub
-            .deliveries
-            .capacity()
-            .saturating_sub(self.pubsub.deliveries.len());
-        let mut running_bytes = self.pubsub.deliveries.loaded_bytes();
+        let mut remaining_slots = self.pubsub.free_rows();
+        let mut running_bytes = self.pubsub.taken_bytes();
         let mut plans = alloc::vec::Vec::with_capacity(selected.len());
         let mut unclaimed = alloc::vec::Vec::new();
         for (idx, target) in selected.iter().enumerate() {
