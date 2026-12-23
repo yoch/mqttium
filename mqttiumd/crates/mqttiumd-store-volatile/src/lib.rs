@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mqttiumd_contract::admission::{Admission, Kept, WillMessage};
 use mqttiumd_contract::capacity::{
-    BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
+    ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
 };
 use mqttiumd_contract::command::{
     ChangeSubscriptions, ClaimDelivery, Command, ConsumeDelivery, DeliveryCause, EpochLedger,
@@ -3452,10 +3452,7 @@ impl DurableStore for VolatileStore {
                 read::check_message_candidate(self, id, 0)?;
                 continue;
             }
-            if result.removed.capacity() == 0 {
-                result.removed = BoundedVec::with_capacity(MESSAGE_EXPIRY_SWEEP_DELIVERIES)
-                    .map_err(|_| ReadError::AllocationFailed)?;
-            }
+            result.reserve()?;
             let first = match after {
                 Some(ExpiryCursor::WithinPublication(stopped)) if stopped.publication == id => {
                     u64::from(stopped.index) + 1

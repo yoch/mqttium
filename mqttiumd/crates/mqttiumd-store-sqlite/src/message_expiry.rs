@@ -441,11 +441,7 @@ pub(super) fn sweep(
         }
     }
     let ids = ids.as_slice();
-    let mut result = MessageExpirySweep {
-        removed: BoundedVec::with_capacity(MESSAGE_EXPIRY_SWEEP_DELIVERIES)
-            .map_err(|_| ReadError::AllocationFailed)?,
-        ..MessageExpirySweep::default()
-    };
+    let mut result = MessageExpirySweep::default();
     let mut room = MESSAGE_EXPIRY_SWEEP_DELIVERIES;
     for &id in ids.iter().take(limit) {
         result.next = Some(ExpiryCursor::AfterPublication(id));
@@ -455,6 +451,7 @@ pub(super) fn sweep(
             check_payload(conn, &message, 0)?;
             continue;
         }
+        result.reserve()?;
         let after = within.filter(|copy| copy.publication == id);
         let after = after.map(|copy| copy.index);
         let visited = visit(conn, meta, id, &message, after, room, &mut result)?;

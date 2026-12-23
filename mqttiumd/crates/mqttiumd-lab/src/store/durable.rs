@@ -2012,11 +2012,7 @@ impl DurableStore for MemoryStore {
         if limit == 0 || limit > MESSAGE_EXPIRY_SWEEP_PUBLICATIONS {
             return Err(ReadError::LimitExceeded);
         }
-        let mut result = MessageExpirySweep {
-            removed: BoundedVec::with_capacity(MESSAGE_EXPIRY_SWEEP_DELIVERIES)
-                .map_err(|_| ReadError::AllocationFailed)?,
-            ..MessageExpirySweep::default()
-        };
+        let mut result = MessageExpirySweep::default();
         // The place where the last page stopped, whether what stood there is
         // still stored or not.
         let (from, stopped) = match after {
@@ -2045,6 +2041,7 @@ impl DurableStore for MemoryStore {
             if !expired {
                 continue;
             }
+            result.reserve()?;
             room -= visited.len();
             for &(&delivery, record) in &visited {
                 if state.outbound.contains_key(&delivery) {

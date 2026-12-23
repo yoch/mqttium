@@ -195,12 +195,23 @@ impl Default for MessageExpirySweep {
     fn default() -> Self {
         Self {
             // This default is an empty result and allocates no backing storage.
-            // Writers reserve the bounded result they need fallibly instead.
             removed: BoundedVec::with_capacity(0).expect("zero capacity does not allocate"),
             retained_removed: 0,
             more: false,
             next: None,
         }
+    }
+}
+
+impl MessageExpirySweep {
+    /// The room for the copies of a page. A store asks for it at each message
+    /// that has expired: a page without one allocates nothing.
+    pub fn reserve(&mut self) -> Result<(), ReadError> {
+        if self.removed.capacity() == 0 {
+            self.removed = BoundedVec::with_capacity(MESSAGE_EXPIRY_SWEEP_DELIVERIES)
+                .map_err(|_| ReadError::AllocationFailed)?;
+        }
+        Ok(())
     }
 }
 
