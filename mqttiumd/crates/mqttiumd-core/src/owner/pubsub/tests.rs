@@ -89,6 +89,7 @@ impl State {
             self.deliveries.index_snapshot(),
         );
         assert_eq!(kept, rebuilt, "a pub/sub index drifted from its rows");
+        self.retained.check();
     }
 }
 
@@ -1565,6 +1566,10 @@ fn retained_zero(order: u64) -> Input {
         },
     }
 }
+/// The oldest retained QoS 0 command without a last answer.
+fn retained(owner: &Owner) -> Option<RetainedFlight> {
+    owner.pubsub.retained.flights().next().cloned()
+}
 fn pending_retained(owner: &mut Owner) -> (EffectId, Command, RetainedFlight) {
     owner.lifecycle_enabled = true;
     let effects = apply(owner, retained_zero(1));
@@ -1575,7 +1580,7 @@ fn pending_retained(owner: &mut Owner) -> (EffectId, Command, RetainedFlight) {
             _ => None,
         })
         .unwrap();
-    let flight = owner.pubsub.retained.clone().unwrap();
+    let flight = retained(owner).unwrap();
     (effect, command, flight)
 }
 #[test]
@@ -1602,16 +1607,6 @@ fn retained_qos0_unknown_survives_source_termination_and_resolves_without_an_ack
         )
         .is_empty()
     );
-    assert!(matches!(
-        owner.step_checked(retained_zero(2), TURN),
-        StepOutcome::NeedCapacity {
-            need: CapacityNeed {
-                resource: Resource::ResultSlots,
-                ..
-            },
-            ..
-        }
-    ));
     apply(
         &mut owner,
         Input::ConnectionClosed {
@@ -1651,7 +1646,7 @@ fn retained_qos0_unknown_survives_source_termination_and_resolves_without_an_ack
         },
     );
     assert!(
-        owner.pubsub.retained.as_ref().unwrap().retired,
+        retained(&owner).unwrap().retired,
         "source_termination_lost_unknown_retained_qos0"
     );
     assert_eq!(owner.pubsub.retired_flights(), 1);
@@ -1692,7 +1687,7 @@ fn retained_qos0_unknown_survives_source_termination_and_resolves_without_an_ack
         )
         .is_empty()
     );
-    assert!(owner.pubsub.retained.is_none());
+    assert!(owner.pubsub.retained.is_empty());
     assert_eq!(owner.pubsub.retired_flights(), 0);
     assert!(owner.slots.is_empty());
     assert_eq!(owner.leases.held(), 0);
@@ -1719,7 +1714,7 @@ fn retained_qos0_unknown_survives_source_termination_and_resolves_without_an_ack
         *connection = ConnectionGeneration::new(11);
     }
     apply(&mut owner, next);
-    let current = owner.pubsub.retained.clone().unwrap();
+    let current = retained(&owner).unwrap();
     assert_ne!(current.in_flight.operation, operation);
     assert!(
         apply(
@@ -1733,7 +1728,7 @@ fn retained_qos0_unknown_survives_source_termination_and_resolves_without_an_ack
         .is_empty()
     );
     assert_eq!(
-        owner.pubsub.retained.as_ref(),
+        retained(&owner).as_ref(),
         Some(&current),
         "old_retained_qos0_result_rebound"
     );
@@ -1747,7 +1742,7 @@ fn retained_qos0_unknown_survives_source_termination_and_resolves_without_an_ack
             })),
         },
     );
-    assert!(owner.pubsub.retained.is_none());
+    assert!(owner.pubsub.retained.is_empty());
 }
 #[test]
 fn retained_qos0_certain_capacity_refusal_is_an_explicit_drop_without_mqtt_credit() {
@@ -1776,27 +1771,26 @@ fn retained_qos0_certain_capacity_refusal_is_an_explicit_drop_without_mqtt_credi
         ),
         "retained_qos0_refusal_became_success_or_silent_loss"
     );
-    assert!(owner.pubsub.retained.is_none());
+    assert!(owner.pubsub.retained.is_empty());
     assert!(owner.slots.is_empty());
     assert_eq!(owner.leases.held(), 0);
     apply(&mut owner, retained_zero(2));
-    assert!(owner.pubsub.retained.is_some());
+    assert!(!owner.pubsub.retained.is_empty());
 }
 /// A fenced retained QoS 0 command never executed and its mutation is
-/// still owed: no drop is reported, the command is kept in its place, a
-/// late answer of it changes nothing, and every later retained mutation
-/// waits behind it, QoS 0 or QoS 1 (record 0071). One resolution delay
-/// later it is issued again under a fresh operation, with the same topic
-/// and payload; a second fence keeps it again; its commit frees the place.
+/// still owed: no drop is reported, the command is kept, and a late answer
+/// of it changes nothing (record 0071). One resolution delay later it is
+/// issued again under a fresh operation, with the same topic and payload; a
+/// second fence keeps it again; its commit frees the place.
 #[test]
-fn retained_qos0_fenced_is_kept_then_issued_again_ahead_of_later_retained_mutations() {
+fn retained_qos0_fenced_is_kept_then_issued_again() {
     let mut owner = world();
     let (effect, command, _) = pending_retained(&mut owner);
     let fenced = StoreReply::Outcome(StoreOutcome::RejectedCertain(RejectReason::Fenced));
     let mut operation = command.recipe.operation();
     let mut effect = effect;
     let mut operations = vec![operation];
-    for round in 0..2 {
+    for _ in 0..2 {
         let effects = apply(
             &mut owner,
             Input::StoreResult {
@@ -1811,11 +1805,7 @@ fn retained_qos0_fenced_is_kept_then_issued_again_ahead_of_later_retained_mutati
                 .any(|(_, e)| matches!(e, Effect::Qos0Dropped { .. })),
             "fenced_retained_qos0_dropped"
         );
-        let kept = owner
-            .pubsub
-            .retained
-            .clone()
-            .expect("fenced_retained_qos0_forgotten");
+        let kept = retained(&owner).expect("fenced_retained_qos0_forgotten");
         assert_eq!(kept.in_flight.phase, CommandPhase::RejectedCertain);
         assert!(
             apply(
@@ -1828,26 +1818,6 @@ fn retained_qos0_fenced_is_kept_then_issued_again_ahead_of_later_retained_mutati
             )
             .is_empty(),
             "late_answer_of_kept_command_acted_on"
-        );
-        assert!(matches!(
-            owner.step_checked(retained_zero(2 + round), TURN),
-            StepOutcome::NeedCapacity { .. }
-        ));
-        let mut qos1 = retained_zero(2 + round);
-        if let Input::Packet {
-            packet: InboundPacket::Publish { qos, packet_id, .. },
-            ..
-        } = &mut qos1
-        {
-            *qos = Qos::AtLeastOnce;
-            *packet_id = Some(InboundPacketId::new(7).unwrap());
-        }
-        assert!(
-            matches!(
-                owner.step_checked(qos1, TURN),
-                StepOutcome::NeedCapacity { .. }
-            ),
-            "retained_qos1_overtook_kept_retained_qos0"
         );
         let reissue = apply(
             &mut owner,
@@ -1870,7 +1840,7 @@ fn retained_qos0_fenced_is_kept_then_issued_again_ahead_of_later_retained_mutati
         operations.push(operation);
         effect = next_effect;
     }
-    let current = owner.pubsub.retained.clone().unwrap();
+    let current = retained(&owner).unwrap();
     apply(
         &mut owner,
         Input::StoreResult {
@@ -1881,9 +1851,9 @@ fn retained_qos0_fenced_is_kept_then_issued_again_ahead_of_later_retained_mutati
             })),
         },
     );
-    assert!(owner.pubsub.retained.is_none());
+    assert!(owner.pubsub.retained.is_empty());
     apply(&mut owner, retained_zero(4));
-    assert!(owner.pubsub.retained.is_some());
+    assert!(!owner.pubsub.retained.is_empty());
 }
 fn product_subscribe() -> Input {
     Input::Packet {
@@ -4838,7 +4808,7 @@ fn message_expiry_retained_qos0_unknown_result_survives_source_retirement_and_re
         },
     );
     message_clock(&mut owner, 12);
-    let flight = owner.pubsub.retained.clone().unwrap();
+    let flight = self::retained(&owner).unwrap();
     assert!(flight.retired);
     let effects = apply(
         &mut owner,
@@ -4867,7 +4837,7 @@ fn message_expiry_retained_qos0_unknown_result_survives_source_retirement_and_re
         )
         .is_empty()
     );
-    assert!(owner.pubsub.retained.is_none());
+    assert!(owner.pubsub.retained.is_empty());
     assert!(owner.pubsub.deliveries.is_empty());
     assert_eq!(owner.leases.account().used().slots, ExchangeSlots::ZERO);
 }
@@ -7756,7 +7726,7 @@ fn a_retained_qos0_completion_with_no_target_marks_no_session() {
                 _ => None,
             })
             .unwrap();
-        let flight = owner.pubsub.retained.clone().unwrap();
+        let flight = retained(&owner).unwrap();
         let reply = if committed {
             StoreOutcome::Committed(CommitFacts::RetainedQos0Stored {
                 publication: flight.publication,
@@ -7772,7 +7742,7 @@ fn a_retained_qos0_completion_with_no_target_marks_no_session() {
                 reply: StoreReply::Outcome(reply),
             },
         );
-        assert!(owner.pubsub.retained.is_none());
+        assert!(owner.pubsub.retained.is_empty());
         assert!(
             owner.pubsub.discovery_owed.is_empty(),
             "an offline session owes a scan for no delivery (committed: {committed}): {:?}",
@@ -7784,6 +7754,24 @@ fn a_retained_qos0_completion_with_no_target_marks_no_session() {
             "an unrelated page cursor was rewound (committed: {committed})"
         );
     }
+}
+
+/// A second issue serves `most` clients. However many subscribe while a
+/// message is fenced, it notes one more, for the record of the loss.
+#[test]
+fn a_fenced_retained_message_notes_no_more_clients_than_it_can_serve() {
+    let mut owner = world();
+    let _ = pending_retained(&mut owner);
+    let noted = |owner: &Owner| -> alloc::vec::Vec<_> {
+        let notes = retained(owner).expect("in flight").noted;
+        notes.iter().map(|note| note.session.get()).collect()
+    };
+    for session in [5, 3, 3, 9, 7, 1] {
+        let session = SessionId::new(session);
+        owner.pubsub.retained.note(session, 2, |_, _| true);
+        owner.pubsub.retained.check();
+    }
+    assert_eq!(noted(&owner), [3, 5, 9]);
 }
 
 /// The commit of a retained QoS 0 publication visits each of its targets
@@ -7809,13 +7797,12 @@ fn a_retained_qos0_commit_charges_its_targets_to_the_turn() {
         qos: Qos::AtMostOnce,
         rap: false,
     };
-    owner.pubsub.retained.as_mut().unwrap().targets = alloc::boxed::Box::new([selected(TARGET)]);
+    (owner.pubsub.retained).set_targets(alloc::boxed::Box::new([selected(TARGET)]));
     let grant = TurnGrant {
         work_limit: owner.cost(&input()),
     };
-    owner.pubsub.retained.as_mut().unwrap().targets = (1..=1024)
-        .map(|n| selected(SessionId::new(1000 + n)))
-        .collect();
+    let wide = (1..=1024).map(|n| selected(SessionId::new(1000 + n)));
+    owner.pubsub.retained.set_targets(wide.collect());
     owner.pubsub.rebuild_indices();
     match owner.step_checked(input(), grant) {
         StepOutcome::NeedCapacity {
@@ -7826,9 +7813,9 @@ fn a_retained_qos0_commit_charges_its_targets_to_the_turn() {
         }
         other => panic!("a wide fan-out ran on the grant of one target: {other:?}"),
     }
-    assert!(owner.pubsub.retained.is_some(), "the flight was taken");
+    assert!(!owner.pubsub.retained.is_empty(), "the flight was taken");
     apply(&mut owner, input());
-    assert!(owner.pubsub.retained.is_none());
+    assert!(owner.pubsub.retained.is_empty());
 }
 
 /// The coordinator's cache (K = 0) as a shard's: TARGET, offline with m0

@@ -18,6 +18,9 @@ use crate::contract::pubsub::{
 use alloc::collections::{BTreeSet, VecDeque};
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
+mod retained;
+use retained::RetainedList;
+
 // Isolated transition mutants. Production builds retain these false values.
 const MUTANT_EARLY_PI_RELEASE: bool = false;
 const MUTANT_IGNORE_OCCUPIED_PI: bool = false;
@@ -40,7 +43,16 @@ pub(super) struct RetainedFlight {
     publication: PublicationId,
     origin: VolatilePublicationId,
     in_flight: InFlight,
+    /// The operation of its first issue: its place in the order.
+    place: OperationId,
     retired: bool,
+    /// A newer value of its topic is stored: fenced, it is not issued again.
+    outdated: bool,
+    /// The clients whose SUBSCRIBE, stored meanwhile, asked for the value
+    /// of its topic, in order. The store gave them the previous one: a second
+    /// issue goes to them too, unless they had a later message meanwhile and
+    /// would end on this one.
+    noted: alloc::vec::Vec<Note>,
     /// The sessions its recipe stores a delivery for, at the revision it
     /// matched: on its commit, those that still exist at that revision
     /// owe a scan, and the step names them, also when the commit is known
@@ -52,6 +64,18 @@ pub(super) struct RetainedFlight {
     /// The message has its record without a target: it has one at most,
     /// whatever is lost of it later.
     loss_recorded: bool,
+}
+
+/// A client of `RetainedFlight::noted`. It leaves once it had a later message
+/// of the same publisher ([MQTT-4.6.0-6] of MQTT 3.1.1, [MQTT-4.6.0-5] of MQTT
+/// 5.0).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Note {
+    session: SessionId,
+    /// The place of the first later retained message, of another publisher,
+    /// that it had at once. It gets those after it too, at once or as a copy:
+    /// if one of them is stored in the end, it is the value.
+    had: Option<OperationId>,
 }
 
 impl RetainedFlight {
@@ -166,6 +190,18 @@ pub(super) enum Live {
     Queued(alloc::vec::Vec<Volatile>, Option<ContinuationId>),
     /// For the delivery shards.
     Delegated(alloc::boxed::Box<super::DelegatedQos0Batch>),
+}
+
+impl Live {
+    /// Whether it goes to `session`: its clients are in order.
+    fn reaches(&self, session: SessionId) -> bool {
+        match self {
+            Self::Queued(items, _) => items.binary_search_by_key(&session, |to| to.target).is_ok(),
+            Self::Delegated(batch) => {
+                (batch.targets.binary_search_by_key(&session, |to| to.target)).is_ok()
+            }
+        }
+    }
 }
 
 impl Volatile {
@@ -607,7 +643,7 @@ pub(super) struct State {
     /// These publications (`open_stored`).
     pub(super) pending_non_inline_pubs: BTreeSet<PublicationId>,
     pub(super) control: Option<Control>,
-    pub(super) retained: Option<RetainedFlight>,
+    pub(super) retained: RetainedList,
     payload_limit: PayloadBytes,
     pub(super) volatile: VolatileQueue,
     pub(super) continuation: Option<ContinuationId>,
@@ -638,9 +674,20 @@ pub(super) enum Change {
         finished: Finished,
         deadline: DeadlineToken,
     },
-    /// The kept command issued again, or dropped (`None`).
+    /// The command kept until `token`, issued again.
     RetainedReissued {
-        flight: Option<alloc::boxed::Box<RetainedFlight>>,
+        token: DeadlineToken,
+        flight: alloc::boxed::Box<RetainedFlight>,
+        live: Option<Live>,
+    },
+    /// It is kept until `deadline`: an answer is missing.
+    RetainedKept {
+        token: DeadlineToken,
+        deadline: DeadlineToken,
+    },
+    /// It is dropped.
+    RetainedDropped {
+        token: DeadlineToken,
     },
     Qos0Admit {
         connection: usize,
@@ -868,7 +915,7 @@ impl State {
             qos0_holds_told: alloc::vec::Vec::new(),
             pending_non_inline_pubs: BTreeSet::new(),
             control: None,
-            retained: None,
+            retained: RetainedList::new(max_sessions),
             payload_limit: config.payload_bytes,
             volatile: VolatileQueue::new(config.max_exchanges, max_sessions)?,
             continuation: None,
@@ -1020,21 +1067,14 @@ impl State {
     }
 
     pub(super) fn retired_flights(&self) -> usize {
-        self.deliveries.retired_flights()
-            + usize::from(self.retained.as_ref().is_some_and(|flight| flight.retired))
+        self.deliveries.retired_flights() + self.retained.retired()
     }
 
     pub(super) fn retire_session(
         &mut self,
         session: SessionId,
     ) -> alloc::vec::Vec<(DeliveryId, SessionId, Finished)> {
-        if let Some(flight) = self
-            .retained
-            .as_mut()
-            .filter(|f| f.origin.source.session == session)
-        {
-            flight.retired = true;
-        }
+        self.retained.retire_session(session);
         self.deliveries.retire_session(session)
     }
 
@@ -1057,9 +1097,8 @@ impl State {
     }
 
     pub(super) fn deadline_is_live(&self, token: DeadlineToken) -> bool {
-        self.retained
-            .as_ref()
-            .is_some_and(|f| f.in_flight.deadline() == Some(token))
+        self.retained.late_at(token).is_some()
+            || self.retained.kept_until(token).is_some()
             || self
                 .control
                 .as_ref()
@@ -1132,12 +1171,7 @@ impl Owner {
     pub(super) fn retained_work_bound(&self, input: &Input) -> u64 {
         if let Input::StoreResult { operation, .. } = input {
             // Its commit visits each of its targets.
-            return self
-                .pubsub
-                .retained
-                .as_ref()
-                .filter(|flight| flight.in_flight.operation == *operation)
-                .map_or(0, |flight| stored_targets_work(flight.targets.len()));
+            return stored_targets_work(self.pubsub.retained.receivers_of(*operation));
         }
         if (self.lifecycle_enabled || self.message_now.is_some())
             && matches!(
@@ -1359,10 +1393,8 @@ impl Owner {
     /// replay under way, may store a message published at QoS 0 for `session`.
     #[must_use]
     pub fn stored_qos0_open(&self, session: SessionId) -> bool {
-        self.pubsub.retained.as_ref().is_some_and(|flight| {
-            (flight.targets.iter())
-                .any(|target| target.session == session && self.survives(session, target.revision))
-        }) || self.will_qos0_open(session)
+        self.pubsub.retained.owes(session)
+            || self.will_qos0_open(session)
             || self.replaying(session)
     }
 
@@ -1421,15 +1453,12 @@ impl Owner {
         Ok(())
     }
 
-    /// Whether `token` ends the delay of a fenced retained command. It then
-    /// goes again or, its session ended, is dropped: the packets that wait
-    /// for it may have no other answer to wake them.
+    /// Whether `token` ends the delay of a fenced retained command. Dropped, it
+    /// leaves its place in the list to a packet that waits for one, and gives
+    /// no other answer to wake it.
     #[must_use]
     pub fn retained_kept_until(&self, token: DeadlineToken) -> bool {
-        self.pubsub.retained.as_ref().is_some_and(|flight| {
-            flight.in_flight.phase == CommandPhase::RejectedCertain
-                && flight.in_flight.deadline() == Some(token)
-        })
+        self.pubsub.retained.kept_until(token).is_some()
     }
 
     fn qos0_continuation(&self, draft: &mut Draft) -> Result<ContinuationId, Stop> {
@@ -1476,7 +1505,10 @@ impl Owner {
         if ingress_order <= self.pubsub.connections.as_slice()[connection].last_qos0_ingress {
             return Self::plan_close(generation, Some(session), CloseReason::ProtocolError, draft);
         }
-        if self.pubsub.retained.is_some() || self.retained_will_first() {
+        // A Will is given once it is stored, this message at once: behind a
+        // Will of its topic, it would pass it.
+        let limit = self.pubsub.payload_limit.get();
+        if !self.pubsub.retained.admits(payload.len(), limit) || self.retained_will_on(topic) {
             return Err(blocked());
         }
         let limits = self.limits.ok_or(IMPOSSIBLE)?;
@@ -1533,8 +1565,9 @@ impl Owner {
             properties: properties.clone(),
         };
         let count = lanes.len();
-        let live = self.plan_live(message, lanes.into_iter(), count, draft)?;
-        flight.loss_recorded = selected.is_none() || (count != 0 && live.is_none());
+        flight.loss_recorded = selected.is_none();
+        let recorded = &mut flight.loss_recorded;
+        let live = self.plan_live(message, lanes.into_iter(), count, recorded, draft)?;
         Ok(changed(Change::RetainedSubmit {
             connection,
             flight: alloc::boxed::Box::new(flight),
@@ -1663,7 +1696,10 @@ impl Owner {
                 ingress_order,
             },
             in_flight,
+            place: operation,
             retired: false,
+            outdated: false,
+            noted: alloc::vec::Vec::new(),
             targets: selected,
             packet: packet.clone(),
             loss_recorded: false,
@@ -1676,19 +1712,11 @@ impl Owner {
         reply: &StoreReply,
         draft: &mut Draft,
     ) -> Result<Option<super::Change>, Stop> {
-        let Some(flight) = self
-            .pubsub
-            .retained
-            .as_ref()
-            .filter(|f| f.in_flight.operation == operation)
-        else {
-            return Ok(None);
-        };
         // A fenced command kept for its reissue is finished: a late answer
         // of it is judged as such.
-        if flight.in_flight.phase == CommandPhase::RejectedCertain {
+        let Some(flight) = self.pubsub.retained.get(operation) else {
             return Ok(None);
-        }
+        };
         if !flight.in_flight.answers.names(effect) {
             return Ok(Some(super::Change::Nothing));
         }
@@ -1720,14 +1748,15 @@ impl Owner {
             }
             // A fenced command never executed, and the retained mutation
             // is still owed: a clear must remove the previous value
-            // ([MQTT-3.3.1-6]). It is kept in its place, which holds every
-            // later retained mutation behind it, and issued again one
-            // resolution delay later under a fresh operation. Its source's
-            // session gone, it can no longer be admitted: dropped.
+            // ([MQTT-3.3.1-6]). It is kept, and issued again one resolution
+            // delay later under a fresh operation, before the later ones of
+            // its topic. A newer value of its topic is stored, or its
+            // source's session gone, so that it can no longer be admitted:
+            // dropped.
             (
                 Verdict::Transition(CommandPhase::RejectedCertain),
                 StoreOutcome::RejectedCertain(RejectReason::Fenced),
-            ) if !flight.retired => {
+            ) if !flight.retired && !flight.outdated => {
                 draft.receipt_consumed = Some(operation);
                 let deadline = self.arm_deadline(draft)?;
                 return Ok(Some(changed(Change::RetainedFenceKept {
@@ -1908,7 +1937,7 @@ impl Owner {
                 }),
             retain: false,
         });
-        admit(self.plan_live(message, targets, selected.len(), draft)?)
+        admit(self.plan_live(message, targets, selected.len(), &mut false, draft)?)
     }
 
     /// The receivers of a message `source` publishes at QoS 0 to `topic`;
@@ -1944,12 +1973,13 @@ impl Owner {
 
     /// `message`, published at QoS 0, for the lanes of its `count` receivers
     /// `targets`, in the order it was received. It is dropped for all when
-    /// the queue has no room for it.
+    /// the queue has no room for it, with a record unless it has one.
     pub(super) fn plan_live(
         &self,
         message: LiveMessage,
         targets: impl Iterator<Item = super::DelegatedQos0Target>,
         count: usize,
+        recorded: &mut bool,
         draft: &mut Draft,
     ) -> Result<Option<Live>, Stop> {
         if count == 0 {
@@ -1968,11 +1998,13 @@ impl Owner {
             message.payload.len() as u64,
             self.pubsub.payload_limit.get(),
         ) {
-            draft.emit(|| Effect::Qos0Dropped {
-                origin: message.origin,
-                target: None,
-                reason: Qos0DropReason::CapacityExceeded,
-            })?;
+            if !core::mem::replace(recorded, true) {
+                draft.emit(|| Effect::Qos0Dropped {
+                    origin: message.origin,
+                    target: None,
+                    reason: Qos0DropReason::CapacityExceeded,
+                })?;
+            }
             return Ok(None);
         }
         let shared = alloc::sync::Arc::new(QueuedMessage::from(message));
@@ -2801,18 +2833,6 @@ impl Owner {
                     draft,
                 );
             }
-            return Err(blocked());
-        }
-        // The store replays the retained values it holds: a retained QoS 0
-        // command without an answer may have to be issued again, for the
-        // receivers it has (`plan_fenced_retained_reissue`).
-        if subscribing
-            && self
-                .pubsub
-                .retained
-                .as_ref()
-                .is_some_and(|flight| flight.in_flight.phase != CommandPhase::Submitted)
-        {
             return Err(blocked());
         }
         if self.pubsub.connection(connection).is_none() {
@@ -3741,7 +3761,7 @@ impl Owner {
         reply: &StoreReply,
         draft: &mut Draft,
     ) -> Result<Option<super::Change>, Stop> {
-        if self.pubsub.retained.is_some()
+        if !self.pubsub.retained.is_empty()
             && let Some(change) = self.plan_retained_qos0_result(effect, operation, reply, draft)?
         {
             return Ok(Some(change));
@@ -4197,12 +4217,16 @@ impl Owner {
         token: DeadlineToken,
         draft: &mut Draft,
     ) -> Result<Option<super::Change>, Stop> {
+        if let Some(kept) = self.pubsub.retained.kept_until(token) {
+            return self
+                .plan_fenced_retained_reissue(kept, token, draft)
+                .map(Some);
+        }
         let waiting = self
             .pubsub
             .retained
-            .as_ref()
-            .map(|f| &f.in_flight)
-            .filter(|f| f.deadline() == Some(token))
+            .late_at(token)
+            .map(|flight| &flight.in_flight)
             .or_else(|| {
                 self.pubsub
                     .control
@@ -4221,10 +4245,10 @@ impl Owner {
             return Ok(None);
         };
         if in_flight.phase == CommandPhase::RejectedCertain {
-            if let Some(slot) = self.pubsub.deliveries.slot_by_deadline(token) {
-                return self.plan_fenced_delivery_reissue(slot, draft).map(Some);
-            }
-            return self.plan_fenced_retained_reissue(draft).map(Some);
+            let slot = self.pubsub.deliveries.slot_by_deadline(token);
+            return self
+                .plan_fenced_delivery_reissue(slot.ok_or(IMPOSSIBLE)?, draft)
+                .map(Some);
         }
         let Verdict::Transition(phase) = in_flight.phase.on(CommandEvent::ResultTimeout) else {
             return Err(IMPOSSIBLE);
@@ -4249,54 +4273,64 @@ impl Owner {
         })))
     }
 
-    /// Issues the kept fenced retained QoS 0 command again, under a fresh
-    /// operation, for those of its receivers that `reissue_targets` keeps:
-    /// the connected ones had it at once. Nothing retained was submitted behind
-    /// it meanwhile, so it overwrites no newer value. Its source's session
-    /// gone, it is dropped.
+    /// Issues the fenced retained QoS 0 command kept until `token` again,
+    /// under a fresh operation, for those of its receivers that
+    /// `reissue_targets` keeps: the connected ones had it at once. It goes
+    /// before the later ones of its topic (`RetainedList::goes_next`), so it
+    /// overwrites no newer value.
+    /// One is stored already, or its source's session gone, it is dropped.
     ///
     /// It passes the gate of a PUBLISH (`routes_may_move`), and nothing it
     /// waits for waits for it: a session command is held for the route
     /// commands with the writer (the sink's `inflight_route_ops`), and a
     /// fenced command is not one of them.
-    fn plan_fenced_retained_reissue(&self, draft: &mut Draft) -> Result<super::Change, Stop> {
-        let kept = self.pubsub.retained.as_ref().ok_or(IMPOSSIBLE)?;
+    fn plan_fenced_retained_reissue(
+        &self,
+        kept: &RetainedFlight,
+        token: DeadlineToken,
+        draft: &mut Draft,
+    ) -> Result<super::Change, Stop> {
         let source = kept.origin.source;
-        let session = (!kept.retired)
+        let session = (!kept.retired && !kept.outdated)
             .then(|| self.session_by_id.get(&source.session).copied())
             .flatten();
-        let flight = match session {
-            Some(_) if self.routes_may_move() => return Err(blocked()),
-            Some(session) => {
-                let mut flight = self.retained_qos0_flight(
-                    session,
-                    (source.generation, kept.origin.ingress_order),
-                    &kept.packet,
-                    self.reissue_targets(kept),
-                    draft,
-                )?;
-                flight.loss_recorded = kept.loss_recorded;
-                Some(flight)
-            }
-            None => {
-                kept.dropped(Qos0DropReason::WriteFailed, draft)?;
-                None
-            }
+        let Some(session) = session else {
+            kept.dropped(Qos0DropReason::WriteFailed, draft)?;
+            return Ok(changed(Change::RetainedDropped { token }));
         };
+        // First: behind an older one that waits for the same, it goes next.
+        if self.routes_may_move() {
+            return Err(blocked());
+        }
+        if !self.pubsub.retained.goes_next(kept) {
+            let deadline = self.arm_deadline(draft)?;
+            return Ok(changed(Change::RetainedKept { token, deadline }));
+        }
+        let mut stored = self.reissue_targets(kept);
+        let mut recorded = kept.loss_recorded;
+        let live = self.plan_noted_subscribers(kept, &mut stored, &mut recorded, draft)?;
+        let mut flight = self.retained_qos0_flight(
+            session,
+            (source.generation, kept.origin.ingress_order),
+            &kept.packet,
+            stored.into(),
+            draft,
+        )?;
+        flight.place = kept.place;
+        flight.loss_recorded = recorded;
         Ok(changed(Change::RetainedReissued {
-            flight: flight.map(alloc::boxed::Box::new),
+            token,
+            flight: alloc::boxed::Box::new(flight),
+            live,
         }))
     }
 
-    /// The receivers a reissue of `kept` stores a copy for, among those of the
-    /// first issue. Each still exists, still subscribes to its topic, since an
+    /// The receivers a reissue of `kept` stores a copy for, among those it had
+    /// one for. Each still exists, still subscribes to its topic, since an
     /// UNSUBSCRIBE already answered lets no message be added (MQTT-3.10.4-2),
     /// and may read it under the policy in force: the purge of a reload that
     /// ended since the first issue finds no copy stored later.
-    fn reissue_targets(
-        &self,
-        kept: &RetainedFlight,
-    ) -> alloc::boxed::Box<[super::routing::Selected]> {
+    fn reissue_targets(&self, kept: &RetainedFlight) -> alloc::vec::Vec<super::routing::Selected> {
         let InboundPacket::Publish { topic, .. } = &kept.packet else {
             return Default::default();
         };
@@ -4311,6 +4345,157 @@ impl Owner {
                 Some(super::routing::Selected { rap, ..*target })
             })
             .collect()
+    }
+
+    /// The second issue of `kept` for the clients that asked for its value
+    /// meanwhile, if they still subscribe to its topic and may read it: by the
+    /// lane of those that are connected, or a copy in `stored` for one that is
+    /// away or owed another copy, which its lane would come after. A value has
+    /// RETAIN set, as in any answer to a SUBSCRIBE (MQTT 5.0, 3.8.3.1; MQTT
+    /// 3.1.1, [MQTT-3.3.1-8]). A clear answers none: it has the bit of a
+    /// message for an established subscription (MQTT 5.0, [MQTT-3.3.1-12] and
+    /// [MQTT-3.3.1-13]; MQTT 3.1.1, [MQTT-3.3.1-9]). `recorded` says whether
+    /// the message has its record of a loss.
+    fn plan_noted_subscribers(
+        &self,
+        kept: &RetainedFlight,
+        stored: &mut alloc::vec::Vec<super::routing::Selected>,
+        recorded: &mut bool,
+        draft: &mut Draft,
+    ) -> Result<Option<Live>, Stop> {
+        let InboundPacket::Publish {
+            topic,
+            payload,
+            expiry,
+            properties,
+            ..
+        } = &kept.packet
+        else {
+            return Err(IMPOSSIBLE);
+        };
+        let most = self.limits.ok_or(IMPOSSIBLE)?.max_targets as usize;
+        let last = self.pubsub.retained.last_to_go_again(topic);
+        let mut lanes = alloc::vec::Vec::new();
+        for &Note { session, had } in &kept.noted {
+            if had.is_some_and(|later| last >= Some(later))
+                || stored.iter().any(|copy| copy.session == session)
+                || !self.may_read(session, topic.as_slice())
+            {
+                continue;
+            }
+            let Some(as_published) = self.subscribed(session, topic.as_slice()) else {
+                continue;
+            };
+            let retain = as_published || !payload.is_empty();
+            if stored.len() + lanes.len() >= most {
+                kept.dropped(Qos0DropReason::CapacityExceeded, draft)?;
+                *recorded = true;
+                break;
+            }
+            let connected = self.settled_connection(session);
+            if let Some(generation) = connected.filter(|_| !self.pubsub.retained.owes(session)) {
+                lanes.push(super::DelegatedQos0Target {
+                    target: session,
+                    connection: Some(ConnectionKey {
+                        session,
+                        generation,
+                    }),
+                    retain,
+                });
+            } else if let Some(&index) = self.session_by_id.get(&session) {
+                stored.push(super::routing::Selected {
+                    session,
+                    revision: self.sessions.as_slice()[index].revision,
+                    qos: Qos::AtMostOnce,
+                    rap: retain,
+                });
+            }
+        }
+        if lanes.is_empty() {
+            return Ok(None);
+        }
+        let message = LiveMessage {
+            access_revision: self.access_revision(),
+            origin: Qos0Origin::Volatile {
+                publication: kept.origin,
+            },
+            topic: topic.clone(),
+            payload: payload.clone(),
+            expiry: *expiry,
+            properties: properties.clone(),
+        };
+        let count = lanes.len();
+        self.plan_live(message, lanes.into_iter(), count, recorded, draft)
+    }
+
+    /// The retained command `operation` has its last answer. Committed, it
+    /// ends the older ones of its topic, and the lanes that wait for a copy of
+    /// theirs wait for it no more.
+    pub(super) fn retained_decided(
+        &mut self,
+        operation: OperationId,
+        committed: bool,
+    ) -> Option<alloc::boxed::Box<RetainedFlight>> {
+        let mut spared = alloc::vec::Vec::new();
+        let flight = (self.pubsub.retained).decided(operation, committed, &mut spared);
+        self.stored_qos0_answered(spared.iter().map(|t| (t.session, t.revision)), false);
+        flight
+    }
+
+    /// The PUBLISH of `input` goes to the subscribers of its topic, at QoS 0 to
+    /// those that are connected (`note_later`). Retained at QoS 0, it has the
+    /// place `place` in the list.
+    pub(super) fn passes_older(&mut self, input: &Input, place: Option<OperationId>) {
+        if self.pubsub.retained.has_notes()
+            && let Input::Packet {
+                connection,
+                packet: InboundPacket::Publish { topic, qos, .. },
+                ..
+            } = input
+            && let Some(source) = self.session_for_connection(*connection)
+        {
+            self.note_later(source, topic, place, *qos == Qos::AtMostOnce);
+        }
+    }
+
+    /// A message of `source` on `topic` goes to its subscribers, if `live` to
+    /// those that are connected alone: the second issue of an older one would
+    /// come after it (`RetainedFlight::noted`).
+    pub(super) fn note_later(
+        &mut self,
+        source: SessionId,
+        topic: &SharedBytes,
+        place: Option<OperationId>,
+        live: bool,
+    ) {
+        if self.pubsub.retained.has_notes() {
+            let mut retained = core::mem::take(&mut self.pubsub.retained);
+            retained.passed_by(source, topic, place, |session| {
+                !live || self.settled_connection(session).is_some()
+            });
+            self.pubsub.retained = retained;
+        }
+    }
+
+    /// The SUBSCRIBE `control` is stored, its routes not applied yet: it is
+    /// owed the retained messages of its filters, as the store finds them. A
+    /// retained command submitted before it and not decided may turn out to be
+    /// fenced: it was not among them (`RetainedFlight::noted`).
+    fn note_subscriber(&mut self, control: &Control) {
+        if self.pubsub.retained.is_empty() {
+            return;
+        }
+        let session = control.session;
+        let changes = control.changes.as_slice();
+        let replayed = self.replayed(session, changes);
+        let most = self.limits.map_or(0, |limits| limits.max_targets as usize);
+        self.pubsub.retained.note(session, most, |source, topic| {
+            changes.iter().zip(&replayed).any(|(change, replayed)| {
+                replayed.is_some()
+                    && !(change.options.no_local() && source == session)
+                    && crate::contract::topic::matches(change.topic.as_slice(), topic)
+            })
+        });
     }
 
     /// Issues a kept fenced finish or PUBREL readiness again, under a fresh
@@ -4658,14 +4843,6 @@ impl Owner {
         Ok(())
     }
 
-    /// The operation of the retained QoS 0 publication in flight, if any.
-    pub(super) fn retained_qos0_operation(&self) -> Option<OperationId> {
-        self.pubsub
-            .retained
-            .as_ref()
-            .map(|flight| flight.in_flight.operation)
-    }
-
     /// A publication that stores a delivery for each of `targets` is
     /// committed: each target that still exists at the revision it matched
     /// owes a scan from `publication`, and the step names it so that the
@@ -4723,7 +4900,9 @@ impl Owner {
     }
 
     pub(super) fn inline_claims_globally_allowed(&self) -> bool {
-        self.inline_claim_enabled && self.pubsub.control.is_none() && self.pubsub.retained.is_none()
+        self.inline_claim_enabled
+            && self.pubsub.control.is_none()
+            && self.pubsub.retained.is_empty()
     }
 
     /// Whether no other publication of `session` forbids to claim one with
@@ -5068,11 +5247,16 @@ impl Owner {
                 self.pubsub
                     .connections
                     .record_qos0_ingress(connection, flight.origin.ingress_order)?;
+                if live.is_some() {
+                    self.passes_older(input, Some(flight.place));
+                }
                 self.apply_live(live)?;
-                self.pubsub.retained = Some(*flight);
+                self.pubsub.retained.submitted(flight);
             }
             Change::RetainedDone { finished, whole } => {
-                let flight = self.pubsub.retained.take().ok_or(stale)?;
+                let committed = finished.facts.is_some();
+                let decided = self.retained_decided(finished.operation, committed);
+                let flight = decided.ok_or(stale)?;
                 let targets = || flight.targets.iter().map(|t| (t.session, t.revision));
                 self.stored_qos0_answered(targets(), whole);
                 if whole {
@@ -5081,26 +5265,46 @@ impl Owner {
                 self.remember_finished(finished)?;
             }
             Change::RetainedFenceKept { finished, deadline } => {
-                let flight = self.pubsub.retained.as_mut().ok_or(stale)?;
-                flight.in_flight.phase = CommandPhase::RejectedCertain;
-                flight.in_flight.deadline = deadline;
+                if !self.pubsub.retained.keep(finished.operation, deadline) {
+                    return Err(stale);
+                }
                 self.remember_finished(finished)?;
             }
-            Change::RetainedReissued { flight } => {
-                let kept = self.pubsub.retained.take().ok_or(stale)?;
-                self.pubsub.retained = flight.map(|flight| *flight);
-                // No copy comes for the receivers it no longer has, all of
-                // them when it is dropped: their lanes wait for none. The
-                // others are in the order of the first issue.
-                let mut stays = (self.pubsub.retained.iter())
-                    .flat_map(|flight| flight.targets.iter())
-                    .map(|target| target.session)
-                    .peekable();
+            Change::RetainedReissued {
+                token,
+                flight,
+                live,
+            } => {
+                // An older one, unknown until now, may still be fenced.
+                if let Some(live) = &live
+                    && let Some(topic) = flight.topic()
+                {
+                    let source = flight.origin.source.session;
+                    let place = Some(flight.place);
+                    (self.pubsub.retained)
+                        .passed_by(source, topic, place, |session| live.reaches(session));
+                }
+                self.apply_live(live)?;
+                let kept = self.pubsub.retained.release(token).ok_or(stale)?;
+                // No copy comes for the receivers it no longer has: their
+                // lanes wait for none. The others are in the order they had.
+                let mut stays = flight.targets.iter().map(|t| t.session).peekable();
                 let gone: alloc::vec::Vec<_> = (kept.targets.iter())
                     .filter(|target| stays.next_if_eq(&target.session).is_none())
                     .map(|target| (target.session, target.revision))
                     .collect();
+                self.pubsub.retained.submitted(flight);
                 self.stored_qos0_answered(gone.into_iter(), false);
+            }
+            Change::RetainedKept { token, deadline } => {
+                if !self.pubsub.retained.keep_longer(token, deadline) {
+                    return Err(stale);
+                }
+            }
+            Change::RetainedDropped { token } => {
+                let kept = self.pubsub.retained.release(token).ok_or(stale)?;
+                let targets = kept.targets.iter().map(|t| (t.session, t.revision));
+                self.stored_qos0_answered(targets, false);
             }
             Change::Qos0Admit {
                 connection,
@@ -5113,6 +5317,9 @@ impl Owner {
                 if matches!(live, Some(Live::Delegated(_))) {
                     self.last_step_may_unblock_work = false;
                 }
+                if live.is_some() {
+                    self.passes_older(input, None);
+                }
                 self.apply_live(live)?;
             }
             Change::Qos0Direct {
@@ -5124,6 +5331,7 @@ impl Owner {
                 self.pubsub
                     .connections
                     .record_qos0_ingress(connection, ingress_order)?;
+                self.passes_older(input, None);
                 self.pubsub
                     .volatile
                     .push_inflight_direct(effect, inflight)?;
@@ -5230,6 +5438,9 @@ impl Owner {
             } => {
                 let control = self.pubsub.control.take().ok_or(stale)?;
                 if let Some(revision) = revision {
+                    if matches!(control.packet, InboundPacket::Subscribe { .. }) {
+                        self.note_subscriber(&control);
+                    }
                     let changes = control.changes.as_slice();
                     let replaying = self.replaying(control.session);
                     self.replays_changed(control.session, changes, cutoff);
@@ -5317,7 +5528,7 @@ impl Owner {
                 let no_pending_non_inline = page_session
                     .is_some_and(|s| !self.pubsub.non_inline_by_session.contains_key(&s))
                     && self.pubsub.control.is_none()
-                    && self.pubsub.retained.is_none();
+                    && self.pubsub.retained.is_empty();
                 let (page_items, frontier) = match input {
                     Input::WorkPage {
                         items, frontier, ..
@@ -5382,7 +5593,7 @@ impl Owner {
                         && whole
                         && self.inline_claim_enabled
                         && self.pubsub.control.is_none()
-                        && self.pubsub.retained.is_none()
+                        && self.pubsub.retained.is_empty()
                         && let Some(high) = next.or(last)
                         && self
                             .pubsub
@@ -5574,13 +5785,11 @@ impl Owner {
                 armed,
             } => {
                 let control = self.pubsub.control.as_mut().map(|c| &mut c.in_flight);
-                let retained = self.pubsub.retained.as_mut().map(|f| &mut f.in_flight);
-                if let Some(in_flight) = control
-                    .into_iter()
-                    .chain(retained)
-                    .find(|in_flight| in_flight.operation == operation)
-                {
+                if let Some(in_flight) = control.filter(|f| f.operation == operation) {
                     in_flight.still_unknown(phase, resolution, armed);
+                } else if self.pubsub.retained.wait_on(operation, |in_flight| {
+                    in_flight.still_unknown(phase, resolution, armed);
+                }) {
                 } else if let Some(mut page) = self.replays.take_page(operation) {
                     page.in_flight.still_unknown(phase, resolution, armed);
                     self.replays.put_page(page);

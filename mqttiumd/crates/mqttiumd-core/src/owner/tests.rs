@@ -14,6 +14,8 @@ use crate::contract::outcome::{
 };
 use crate::contract::step::PlanStamp;
 
+mod retained_order;
+
 /// A refused plan, with the work its planning spent.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Refusal {
@@ -195,7 +197,7 @@ struct Snapshot {
     outgoing_connections: Vec<pubsub::Connection>,
     outgoing_deliveries: Vec<pubsub::Delivery>,
     volatile: (Vec<pubsub::InFlightVolatile>, Vec<pubsub::Volatile>),
-    retained_qos0: Option<pubsub::RetainedFlight>,
+    retained_qos0: Vec<pubsub::RetainedFlight>,
     continuation: (Option<crate::contract::ids::ContinuationId>, bool),
     subscription: Option<ControlSnapshot>,
     leases: (Credits, Vec<crate::leases::LeaseSlotView>),
@@ -711,7 +713,7 @@ impl World {
             outgoing_connections: owner.pubsub.connections.as_slice().to_vec(),
             outgoing_deliveries: owner.pubsub.deliveries.to_vec(),
             volatile: owner.pubsub.volatile.to_vec(),
-            retained_qos0: owner.pubsub.retained.clone(),
+            retained_qos0: owner.pubsub.retained.flights().cloned().collect(),
             continuation: (
                 owner.pubsub.continuation,
                 owner.pubsub.continuations_started,
@@ -5447,6 +5449,7 @@ fn burst_world_of(payload_bytes: u64) -> World {
     let mut wide = config();
     wide.max_routes = bound(4);
     wide.max_exchanges = bound(4096);
+    wide.max_deliveries = bound(8);
     wide.payload_bytes = PayloadBytes::new(payload_bytes);
     let mut world = World::with(wide, EPOCH, CAPACITY);
     world.applied(page(&fixture(EPOCH), true));
@@ -5888,7 +5891,7 @@ fn a_retained_qos0_message_lost_then_fenced_has_one_record() {
         .expect("the publisher's");
     world.applied(again(kept));
     let said = run_volatile(&mut world);
-    assert!(world.owner.pubsub.retained.is_none());
+    assert!(world.owner.pubsub.retained.is_empty());
     assert!(lost_for_all(&said).is_empty(), "{said:?}");
 }
 

@@ -637,9 +637,9 @@ fn beyond(input: &Input) -> Option<u64> {
     match input {
         Input::Recovery { .. } | Input::MessagesExpired { .. } => None,
         // The commit of a retained publication or of a Will visits each of
-        // its targets.
+        // its targets, and those of the older retained messages it ends.
         Input::StoreResult { .. } => {
-            Some(pubsub::stored_targets_work(routing::MAX_TARGETS) + CLOSE)
+            Some(pubsub::stored_targets_work(2 * routing::MAX_TARGETS) + CLOSE)
         }
         // The page of a Will closes no connection.
         Input::WillPage { .. } => Some(0),

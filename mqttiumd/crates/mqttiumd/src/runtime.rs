@@ -85,6 +85,11 @@ pub(super) const fn page_quota(in_flight: usize) -> usize {
         WRITER_INPUTS - 1
     }
 }
+/// The retained messages at QoS 0 with the writer at once: half of its
+/// commands, the rest is for the others (`Owner::set_retained_in_flight`).
+const fn retained_in_flight(in_flight: usize) -> usize {
+    in_flight / 2
+}
 const DEADLINE_INPUTS: usize = 4;
 /// The core's continuations at a time (`Reserved::Continuation`): its
 /// QoS 0 continuation and its release wake.
@@ -5545,9 +5550,17 @@ impl Runtime<'_> {
         self.deferred_inputs.push_back(input);
     }
 
+    /// The deadlines of the retained messages kept go in their order.
     fn push_deferred_front(&mut self, input: Input) {
         self.note_deferred_push(&input);
-        self.deferred_inputs.push_front(input);
+        let at = if let Input::Deadline { token, .. } = &input {
+            (self.deferred_inputs.iter())
+                .take_while(|other| matches!(other, Input::Deadline { token: t, .. } if t < token))
+                .count()
+        } else {
+            0
+        };
+        self.deferred_inputs.insert(at, input);
     }
 
     fn pop_deferred_front(&mut self) -> Option<Input> {
@@ -7123,7 +7136,7 @@ impl Runtime<'_> {
         self.leave_waiting_ends();
         // The next start publishes the Wills, armed and pending: a page
         // already asked for is the last one read.
-        self.hold_wills();
+        self.owner.set_will_gated(true);
         let mut generations: Vec<_> = self.peers.keys().copied().collect();
         generations.sort_unstable();
         // Before the first close, which may drain the inputs: every
@@ -9027,8 +9040,7 @@ impl Runtime<'_> {
                 && self.lifecycle.cohort_closed(&self.owner);
             self.owner
                 .set_lifecycle_barrier(self.route_admission_deferred() || will_connect || closed);
-            self.owner
-                .set_will_read_first(will_connect || self.owner.retained_will_read_due());
+            self.owner.set_will_read_first(will_connect);
         }
         // Any of these steps may emit a business `Persist`, a resolution
         // or a Will read. The answer this step disposes of is out of its
@@ -9205,8 +9217,6 @@ impl Runtime<'_> {
             }
             Input::WillPage { next, .. } => {
                 facts.will_progress = next.is_some();
-                // The retained messages behind it go on if the Will is gone.
-                facts.wakes_business = self.owner.retained_will_first();
             }
             Input::MaintainReceipts => {
                 facts.may_change_timers = has_timers;
@@ -9302,7 +9312,8 @@ impl Runtime<'_> {
             }
             Input::Deadline { token, .. } => {
                 facts.may_raise_lifecycle = true;
-                // The packets that wait for the retained ones may go.
+                // The packets that wait for a place among the retained commands
+                // may go.
                 facts.returns_credit = self.owner.retained_kept_until(*token);
                 facts.may_change_timers = has_timers;
                 if has_outgoing_bindings {
@@ -10059,8 +10070,8 @@ impl Runtime<'_> {
                 }
             }
             // A fenced retained PUBLISH goes again at this deadline, and
-            // waits where a PUBLISH waits for the same thing. At the head:
-            // the retained ones behind it wait for it.
+            // waits where a PUBLISH waits for the same thing. At the head: it
+            // has its turn before any further change of the routes.
             reissue @ Input::Deadline { token, .. }
                 if need.wake == WakeCondition::ResultDelivered
                     && self.owner.retained_kept_until(token) =>
@@ -11223,19 +11234,9 @@ impl Runtime<'_> {
     }
     /// Whether the read of the Will inventory is asked for without the
     /// discovery's throttle: a CONNECT waits for its Will and a lifecycle
-    /// answer was applied since the last read was asked, or a retained Will
-    /// waited for a retained QoS 0 command that is done, the next ones
-    /// waiting for it. While that command is held, the Will is read again
-    /// at the throttle, not at every pass.
+    /// answer was applied since the last read was asked.
     fn will_read_prompt(&self) -> bool {
-        (self.lifecycle_answered_since_scan && self.will_connect_waits())
-            || self.owner.retained_will_read_due()
-    }
-    /// Holds the Wills (`Owner::set_will_gated`): the retained messages that
-    /// waited for one are tried again.
-    fn hold_wills(&mut self) {
-        self.owner.set_will_gated(true);
-        self.retry_deferred();
+        self.lifecycle_answered_since_scan && self.will_connect_waits()
     }
     /// Whether a CONNECT waits for its own Will, still stored: the store
     /// refuses its open until the Will is published, which needs a read of
@@ -11280,8 +11281,8 @@ impl Runtime<'_> {
         // (`will_discovery_owed`): an idle broker reads none.
         // While a CONNECT waits for its Will, the read is asked for as soon
         // as the owner would start it after a lifecycle answer that may
-        // have emptied the lifecycle (record 0069): not after the throttle.
-        // Nor a retained Will whose turn has come (`will_read_prompt`).
+        // have emptied the lifecycle (record 0069): not after the throttle
+        // (`will_read_prompt`).
         if (now.saturating_duration_since(self.last_will_scan) >= Duration::from_millis(100)
             || self.will_read_prompt())
             && self.will_discovery_startable()

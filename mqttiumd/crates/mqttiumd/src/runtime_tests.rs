@@ -113,10 +113,13 @@ struct TurnGate {
     /// The medium takes no write (a durable store), once the run was told
     /// to stop.
     refuses: AtomicBool,
+    /// The groups it committed.
+    commits: AtomicU64,
 }
 
 impl TurnGate {
     fn before_commit(&self, members: &[crate::writer::Member]) {
+        self.commits.fetch_add(1, Ordering::AcqRel);
         let consumes = members
             .iter()
             .filter(|member| {
@@ -401,6 +404,7 @@ fn with_runtime_at(
     .unwrap();
     owner.watch_bindings();
     owner.set_open_resolution_delay(open_resolution_delay());
+    owner.set_retained_in_flight(retained_in_flight(Limits::BOUNDED.in_flight));
     if shards != 0 {
         owner.enable_inline_claims();
         owner.enable_delegated_deliveries();
@@ -11969,6 +11973,7 @@ fn direct_runtime<'a>(
     .unwrap();
     owner.watch_bindings();
     owner.set_open_resolution_delay(open_resolution_delay());
+    owner.set_retained_in_flight(retained_in_flight(limits.in_flight));
     owner.enable_inline_claims();
     let mut runtime = Runtime {
         progress: 0,

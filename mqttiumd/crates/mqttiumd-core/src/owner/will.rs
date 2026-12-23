@@ -48,6 +48,9 @@ pub(super) struct Flight {
     /// Whether it is published at QoS 0: its targets are sessions that
     /// were not connected.
     qos0: bool,
+    /// Whose Will it is, and its topic.
+    source: SessionId,
+    topic: SharedBytes,
     /// A retained Will: its commit clears or replaces a retained value.
     retain: bool,
     /// What choosing its receivers did to the per-session queue bound;
@@ -83,9 +86,6 @@ pub(super) struct State {
     /// inventory's start: a stored delivery that ends, or a retained value
     /// cleared or replaced, owes that read.
     stored: bool,
-    /// A retained Will was read behind a retained QoS 0 command the owner
-    /// holds: it goes next (`Owner::retained_will_first`).
-    held: bool,
     /// A policy reload is under way, or the broker stops: no Will
     /// publication is planned meanwhile (`Owner::set_will_gated`).
     gated: bool,
@@ -102,7 +102,6 @@ impl State {
             fanout: false,
             receipts: false,
             stored: false,
-            held: false,
             gated: false,
         }
     }
@@ -128,8 +127,6 @@ pub(super) enum Change {
         deferred: Option<(OperationId, WillDeferredReason)>,
         /// The Will is read again from the same place.
         again: bool,
-        /// It is, for it waits for a retained QoS 0 command.
-        held: bool,
         retry: Option<DeadlineToken>,
     },
     Submit(Flight),
@@ -224,21 +221,10 @@ impl Owner {
     /// next start, loses none.
     pub fn set_will_gated(&mut self, gated: bool) {
         self.wills.gated = gated;
-        // A Will that is not published holds nobody.
-        self.wills.held &= !gated;
     }
-    /// Whether the retained QoS 0 messages wait for a retained Will: one
-    /// that waited for the command held when it was read, or one in flight.
-    /// Without it, a constant flow of them would keep the Will waiting.
-    #[must_use]
-    pub fn retained_will_first(&self) -> bool {
-        self.wills.held || self.wills.flight.as_ref().is_some_and(|will| will.retain)
-    }
-    /// Whether the command a retained Will waited for is done: its turn has
-    /// come, and it is read again now.
-    #[must_use]
-    pub fn retained_will_read_due(&self) -> bool {
-        self.wills.held && self.pubsub.retained.is_none()
+    /// Whether a retained Will on `topic` is in flight.
+    pub(super) fn retained_will_on(&self, topic: &SharedBytes) -> bool {
+        (self.wills.flight.as_ref()).is_some_and(|will| will.retain && will.topic == *topic)
     }
     /// The deadline at which the Wills refused or deferred are read again.
     #[must_use]
@@ -358,7 +344,6 @@ impl Owner {
                 next: None,
                 deferred: None,
                 again: false,
-                held: false,
                 retry: None,
             }));
         };
@@ -385,20 +370,6 @@ impl Owner {
                 next: read.after,
                 deferred: None,
                 again: true,
-                held: false,
-                retry: None,
-            }));
-        }
-        // Retained mutations are stored in the order they were admitted:
-        // a retained QoS 0 command the owner holds, which a fence may make
-        // it issue again, goes first (record 0071). The Will is read again
-        // by a later scan, and no other such command is admitted before it.
-        if intent.spec.retain && self.pubsub.retained.is_some() {
-            return Ok(changed(Change::Page {
-                next: read.after,
-                deferred: None,
-                again: true,
-                held: true,
                 retry: None,
             }));
         }
@@ -409,7 +380,6 @@ impl Owner {
                 next,
                 deferred: Some((intent.id, reason)),
                 again: false,
-                held: false,
                 retry,
             }))
         };
@@ -557,6 +527,8 @@ impl Owner {
                 .collect(),
             live,
             qos0: intent.spec.qos == Qos::AtMostOnce,
+            source: intent.session,
+            topic: intent.spec.topic.clone(),
             retain,
             queue,
         })))
@@ -647,7 +619,13 @@ impl Owner {
                         }),
                     retain,
                 });
-                self.plan_live(live.message.clone(), targets, live.receivers.len(), draft)?
+                self.plan_live(
+                    live.message.clone(),
+                    targets,
+                    live.receivers.len(),
+                    &mut false,
+                    draft,
+                )?
             }
             _ => None,
         };
@@ -723,11 +701,9 @@ impl Owner {
                 next,
                 deferred,
                 again,
-                held,
                 retry,
             } => {
                 self.wills.read = None;
-                self.wills.held = held;
                 self.wills.after = next;
                 self.wills.deferred = deferred;
                 self.wills.fanout |= matches!(deferred, Some((_, WillDeferredReason::Fanout)));
@@ -740,7 +716,14 @@ impl Owner {
             }
             Change::Submit(mut flight) => {
                 self.wills.read = None;
-                self.wills.held = false;
+                // It takes its place among the retained commands: one kept
+                // since before it does not come back over it. One that is not
+                // retained is only a later message of its client.
+                if flight.retain {
+                    (self.pubsub.retained).admitted_behind(&flight.in_flight, &flight.topic);
+                } else if flight.live.is_some() || !flight.targets.is_empty() {
+                    self.note_later(flight.source, &flight.topic, None, false);
+                }
                 if let Some(queue) = flight.queue.take() {
                     self.apply_queue(flight.in_flight.operation, *queue, oracle);
                 }
@@ -771,6 +754,7 @@ impl Owner {
                 let flight = self.wills.flight.take().ok_or(CoreFault::StalePlan)?;
                 self.apply_live(live)?;
                 self.settle_queue(flight.in_flight.operation, !deferred);
+                self.retained_decided(flight.in_flight.operation, !deferred);
                 self.pubsub.close_stored(
                     flight.publication,
                     flight.targets.iter().map(|&(session, _)| session),
