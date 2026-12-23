@@ -244,7 +244,13 @@ impl RoomNote {
             }
             self.held.insert(generation, noted);
         }
-        seen.late.sort_by_key(|(advanced, _)| *advanced);
+        // Of two that took as much, the one whose time began first: one that is
+        // spared does not come before the others again.
+        let since = |holder: &Holder| {
+            let noted = self.held.get(&holder.connection.generation);
+            noted.map(|noted| noted.since)
+        };
+        (seen.late).sort_by_key(|(advanced, holder)| (*advanced, since(holder)));
         seen
     }
 
@@ -550,6 +556,28 @@ mod tests {
             world.clients.served();
             assert_eq!(world.look_once(TRY_WAIT, 60 * KIB, false), [2]);
         }
+    }
+
+    /// Two clients take bytes at their last try only, and the network answers
+    /// so late that the time of the first one is over again when the second is
+    /// spared: the silent one is asked next all the same.
+    #[test]
+    fn a_silent_one_is_asked_before_one_that_was_spared() {
+        let mut world = World::new(&[64 * KIB; 3]);
+        world.clients.busy.set(true);
+        assert!(world.look_once(ROOM_WAIT, 60 * KIB, false).is_empty());
+        let mut asked = Vec::new();
+        for _ in 0..3 {
+            for _ in 0..23 {
+                assert!(world.look_once(TRY_WAIT, 60 * KIB, false).is_empty());
+            }
+            asked.push(world.clients.asked.borrow()[0].0);
+            let reads = [(1, SILENT_BYTES), (2, SILENT_BYTES)];
+            world.clients.pending.borrow_mut().extend(reads);
+            world.clients.served();
+        }
+        assert_eq!(asked, [1, 2, 3]);
+        assert_eq!(world.clients.ended(), [3]);
     }
 
     /// A connection that is gone, which the core does not know yet, gives its
