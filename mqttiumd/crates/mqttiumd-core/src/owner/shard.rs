@@ -680,11 +680,13 @@ impl Owner {
 
     /// The lease of `session` is published: until `shard_notify_dirty`, or
     /// another attachment, the coordinator may commit claims for it, each
-    /// told by a message that comes after the commit. No read of the session
-    /// starts meanwhile: it would find such a claim before its message, which
-    /// would then deliver it again, or name an identifier given to another
-    /// since. None is needed: a session is caught up when its lease is
-    /// published, and a stored message for it comes with a notification.
+    /// told by a message that comes after the commit. A read of the session
+    /// would find such a claim before its message, which would then deliver
+    /// it again, or name an identifier given to another since. So it takes no
+    /// message that the shard does not know, and only starts to give their
+    /// content back to those it knows. No other read is needed: a session is
+    /// caught up when its lease is published, and a stored message for it
+    /// comes with a notification.
     pub fn shard_lease_published(&mut self, session: SessionId) {
         if let Some(generation) = self.connection_of(session) {
             self.pubsub.connections.set_leased(generation, true);

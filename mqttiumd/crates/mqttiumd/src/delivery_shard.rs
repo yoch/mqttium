@@ -4553,10 +4553,18 @@ impl EffectSink for ShardSink<'_> {
                 let session = *session;
                 match self.store.sender.try_send(Request::Effect(effect)) {
                     Ok(()) => {
+                        // Under a published lease it discovers nothing: no
+                        // scan of the model.
                         #[cfg(feature = "model-trace")]
-                        lease_trace::shard_emit(Some(session), |_| {
-                            lease_trace::shard("Scan", json!({}))
-                        });
+                        if self
+                            .sessions
+                            .get(&session)
+                            .is_some_and(|sess| !sess.lease_published)
+                        {
+                            lease_trace::shard_emit(Some(session), |_| {
+                                lease_trace::shard("Scan", json!({}))
+                            });
+                        }
                         self.work_reads.insert(id, session);
                         debug_assert!(*self.planned_reads > 0, "a read emitted without its credit");
                         *self.planned_reads = self.planned_reads.saturating_sub(1);

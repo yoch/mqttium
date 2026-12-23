@@ -814,6 +814,102 @@ fn a_claim_of_a_shard_does_not_wait_for_room() {
     }
 }
 
+/// While the lease of a session is published, its coordinator commits claims
+/// that the shard learns after. A message that lost its content, or came when
+/// there was no room for it, is read then, and the read does not bring a claim
+/// whose message is still on its way: that message would deliver it a second
+/// time, once the first is acknowledged.
+#[test]
+fn a_read_under_a_lease_only_gives_contents_back() {
+    for came_without_room in [true, false] {
+        let mut owner = world();
+        owner.enable_inline_claims();
+        owner.pubsub.connections.as_mut_slice()[0].receive_maximum = 2;
+        owner.mark_session_dirty(TARGET, true);
+        let read = run(&mut owner, Vec::new()).1.unwrap().0;
+        page(&mut owner, read, &[]);
+        owner.shard_lease_published(TARGET);
+        assert!(!owner.has_ready_work(TARGET));
+
+        // Four claims, committed one after the other. The payload of each is
+        // its number.
+        let store: Vec<_> = (0..4u8)
+            .map(|index| {
+                let claim = DeliveryClaim {
+                    operation: OperationId::new(
+                        StoreIncarnation::new(1),
+                        RunEpoch::new(1),
+                        LogicalOwnerId::new(4),
+                        OperationSeq::new(70 + u64::from(index)),
+                    ),
+                    packet_id: OutboundPacketId::new(1 + u16::from(index)).unwrap(),
+                    started: false,
+                    await_pubcomp: false,
+                };
+                recovered(u32::from(index), Qos::AtLeastOnce, Some(claim), &[index]).1
+            })
+            .collect();
+        let arrives = |owner: &mut Owner, item: &WorkItem| {
+            let claim = item.claim.unwrap();
+            let claim = super::super::super::shard::DelegatedClaim {
+                delivery: item.delivery,
+                target: TARGET,
+                target_revision: item.target_revision,
+                qos: item.qos,
+                claim_operation: claim.operation,
+                packet_id: claim.packet_id,
+                generation: CONNECTION,
+            };
+            let (topic, payload) = (item.topic.clone(), item.payload.clone());
+            let outcome = owner.step_shard_inline_committed(&claim, topic, payload, None, None);
+            assert!(matches!(outcome, ShardStepOutcome::Applied { .. }));
+            drain(owner)
+        };
+        let puback = |owner: &mut Owner, order: u64, item: &WorkItem| {
+            let packet_id = item.claim.unwrap().packet_id;
+            apply(
+                owner,
+                Input::Packet {
+                    connection: CONNECTION,
+                    ingress_order: order,
+                    packet: InboundPacket::Puback {
+                        packet_id,
+                        reason: 0,
+                    },
+                },
+            )
+        };
+
+        let mut arrived = Vec::new();
+        for item in &store[..2] {
+            let effects = arrives(&mut owner, item);
+            deliver(&mut owner, effects, &store, &mut arrived);
+        }
+        assert_eq!(arrived, [0, 1]);
+        // The third has no content, for want of room or for want of a place.
+        owner.set_page_reads_wait(came_without_room);
+        let effects = arrives(&mut owner, &store[2]);
+        deliver(&mut owner, effects, &store, &mut arrived);
+        owner.set_page_reads_wait(false);
+        if !came_without_room {
+            owner.pubsub.outgoing_limit = 1;
+            assert!(owner.evict_unsendable_payloads(1) > 0);
+        }
+        assert_eq!(owner.pubsub.loaded_bytes(), 0);
+
+        // Two places: the third message is read and sent, the last is not.
+        for (order, item) in (1..).zip(&store[..2]) {
+            let effects = puback(&mut owner, order, item);
+            deliver(&mut owner, effects, &store[2..], &mut arrived);
+        }
+        assert_eq!(arrived, [0, 1, 2], "came without room: {came_without_room}");
+        assert!(!owner.has_ready_work(TARGET));
+        let effects = arrives(&mut owner, &store[3]);
+        deliver(&mut owner, effects, &store[3..], &mut arrived);
+        assert_eq!(arrived, [0, 1, 2, 3]);
+    }
+}
+
 /// TARGET's turns until it has nothing to do: `store` answers its reads, each
 /// PUBLISH is written to its end. `arrived` gets the first byte of each
 /// payload; returns the packet identifier of the last one that has one.

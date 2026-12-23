@@ -776,6 +776,8 @@ pub(super) enum Change {
     Page {
         connection: usize,
         discard: bool,
+        /// See `Read::known_only`.
+        known_only: bool,
         /// Where the next read starts. A page that is dropped has none, but
         /// one that was empty for want of bytes: the start of its own read.
         next: Option<WorkCursor>,
@@ -1369,13 +1371,14 @@ impl Owner {
     }
 
     /// Whether no read of `session`'s work may start now: one is in flight,
-    /// its lease is published (`Owner::shard_lease_published`), or the
-    /// delivery shard that owns the session fences it
-    /// (`Owner::shard_fence_scans`). A held session waits as during a read,
-    /// and is not ready work.
+    /// its lease is published (`Owner::shard_lease_published`) and no message
+    /// of it lost its content, or the delivery shard that owns the session
+    /// fences it (`Owner::shard_fence_scans`). A held session waits as during
+    /// a read, and is not ready work.
     fn read_held(&self, session: SessionId, generation: ConnectionGeneration) -> bool {
-        self.pubsub.connections.is_loading(generation)
-            || self.pubsub.connections.is_leased(generation)
+        let connections = &self.pubsub.connections;
+        connections.is_loading(generation)
+            || connections.is_leased(generation) && !connections.needs_read(generation)
             || (!self.scan_fences.is_empty() && self.scan_fences.contains(&session))
     }
 
@@ -3248,6 +3251,7 @@ impl Owner {
                 rows,
                 bytes,
                 invalidated: false,
+                known_only: connections.is_leased(generation),
             },
         }))
     }
@@ -3503,6 +3507,7 @@ impl Owner {
             return Ok(changed(Change::Page {
                 connection,
                 discard: true,
+                known_only: read.known_only,
                 next: None,
             }));
         }
@@ -3525,6 +3530,10 @@ impl Owner {
             .ok_or(IMPOSSIBLE)?;
         let mut bytes = 0;
         for (position, item) in items.iter().enumerate() {
+            bytes += carried_bytes(&item.topic, &item.payload, item.properties.as_deref());
+            if read.known_only && self.pubsub.delivery(item.delivery).is_none() {
+                continue;
+            }
             if item.target != session
                 || item.target_revision != target.revision
                 || (item.cause == DeliveryCause::RetainedReplay && !item.retain)
@@ -3609,7 +3618,6 @@ impl Owner {
                     return Err(IMPOSSIBLE);
                 }
             }
-            bytes += carried_bytes(&item.topic, &item.payload, item.properties.as_deref());
         }
         debug_assert!(bytes <= read.bytes, "a page over the room of its read");
         // One that ended before its first message, for want of bytes, is read
@@ -3618,6 +3626,7 @@ impl Owner {
         Ok(changed(Change::Page {
             connection,
             discard: again,
+            known_only: read.known_only,
             next: if again { read.after } else { next },
         }))
     }
@@ -5467,6 +5476,7 @@ impl Owner {
                 self.last_page_read = Some(read.effect);
                 if let Some(hold) = self.pubsub.qos0_holds.get_mut(&read.session)
                     && read.after.is_none()
+                    && !read.known_only
                 {
                     hold.asked = true;
                 }
@@ -5475,6 +5485,7 @@ impl Owner {
             Change::Page {
                 connection,
                 discard,
+                known_only,
                 next,
             } => {
                 let page_session = match input {
@@ -5482,6 +5493,7 @@ impl Owner {
                     _ => None,
                 };
                 if !discard
+                    && !known_only
                     && let Input::WorkPage {
                         session,
                         frontier,
@@ -5520,7 +5532,7 @@ impl Owner {
                     next,
                     left_out,
                     page_items,
-                    whole && no_pending_non_inline,
+                    whole && no_pending_non_inline && !known_only,
                 )?;
                 if !discard {
                     let Input::WorkPage { items, .. } = input else {
@@ -5545,7 +5557,7 @@ impl Owner {
                                     d.payload = Some(item.payload);
                                 });
                             }
-                        } else if !self.expired_unclaimed_item(&item) {
+                        } else if !known_only && !self.expired_unclaimed_item(&item) {
                             let mut d = Delivery::metadata(
                                 item.cursor(),
                                 item.target,
@@ -5569,6 +5581,7 @@ impl Owner {
                     // was missed and no lower non-inline admission is pending.
                     if allow_advance
                         && whole
+                        && !known_only
                         && self.inline_claim_enabled
                         && self.pubsub.control.is_none()
                         && self.pubsub.retained.is_none()
@@ -5585,6 +5598,10 @@ impl Owner {
                     }
                     if let Some(session) = page_session {
                         self.give_back_unsendable(session);
+                        if known_only && !self.pubsub.deliveries.wants_content(session, generation)
+                        {
+                            self.pubsub.connections.leave_rest(generation);
+                        }
                     }
                 }
             }

@@ -103,6 +103,10 @@ pub(super) struct Read {
     pub(super) rows: u32,
     pub(super) bytes: u64,
     pub(super) invalidated: bool,
+    /// Asked for while the lease of the session is published
+    /// (`Owner::shard_lease_published`): its page only gives their content
+    /// back to the messages that the shard knows.
+    pub(super) known_only: bool,
 }
 
 /// Whether a read that begins after `after` may bring back the row that
@@ -232,6 +236,15 @@ impl Connections {
             || self.is_loading(generation)
     }
 
+    /// Whether a read of `generation` is asked for: it left something to read,
+    /// or a rescan was requested.
+    pub(super) fn needs_read(&self, generation: ConnectionGeneration) -> bool {
+        self.has_after(generation)
+            || self
+                .index_of(generation)
+                .is_some_and(|index| self.rows.as_slice()[index].rescan_needed)
+    }
+
     pub(super) fn is_leased(&self, generation: ConnectionGeneration) -> bool {
         self.index_of(generation)
             .is_some_and(|index| self.rows.as_slice()[index].leased)
@@ -239,7 +252,19 @@ impl Connections {
 
     pub(super) fn set_leased(&mut self, generation: ConnectionGeneration, leased: bool) {
         if let Some(index) = self.index_of(generation) {
-            self.rows.as_mut_slice()[index].leased = leased;
+            let before = core::mem::replace(&mut self.rows.as_mut_slice()[index].leased, leased);
+            if before && !leased {
+                // What the reads of then passed is still to be read.
+                self.leave_rest(generation);
+            }
+        }
+    }
+
+    /// Nothing is to be read after the last page of `generation`.
+    pub(super) fn leave_rest(&mut self, generation: ConnectionGeneration) {
+        self.set_after(generation, None);
+        if !self.left_out_by_gen.is_empty() {
+            self.left_out_by_gen.remove(&generation);
         }
     }
 

@@ -568,6 +568,7 @@ fn a_finish_spares_a_read_only_when_key_and_id_are_before_it() {
             rows: 1,
             bytes: 1,
             invalidated: false,
+            known_only: false,
         };
         let connections = &mut owner.pubsub.connections;
         connections.begin_scan(index, read).unwrap();

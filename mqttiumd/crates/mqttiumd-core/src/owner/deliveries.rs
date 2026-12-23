@@ -1218,6 +1218,21 @@ impl Deliveries {
         self.released
     }
 
+    /// Whether a delivery of `session` waits for a page to bring the content
+    /// that `connection` is to be sent. O(rows of the session).
+    pub(super) fn wants_content(
+        &self,
+        session: SessionId,
+        connection: ConnectionGeneration,
+    ) -> bool {
+        self.by_session.get(&session).is_some_and(|sd| {
+            sd.all.iter().any(|index| {
+                let d = &self.rows[index];
+                !d.retired && d.wants_content(connection)
+            })
+        })
+    }
+
     /// Whether a delivery of `session` lacks the content its next connection
     /// is to be sent. O(rows of the session).
     pub(super) fn lacks_content(&self, session: SessionId) -> bool {
