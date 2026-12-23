@@ -564,61 +564,6 @@ impl VolatileStore {
         self.paths
     }
 
-    /// The publication row of `id`, general or inline.
-    pub(crate) fn publication_view(
-        &self,
-        id: &PublicationId,
-    ) -> Option<std::borrow::Cow<'_, VPublication>> {
-        match self.publications.get(id) {
-            Some(row) => Some(std::borrow::Cow::Borrowed(row)),
-            None => self
-                .inline_live
-                .get(id)
-                .map(|row| std::borrow::Cow::Owned(row.publication())),
-        }
-    }
-
-    /// The payload row `payload` of publication `publication`, general or
-    /// inline.
-    pub(crate) fn payload_view(
-        &self,
-        publication: &PublicationId,
-        payload: &PayloadId,
-    ) -> Option<std::borrow::Cow<'_, VPayload>> {
-        match self.payloads.get(payload) {
-            Some(row) => Some(std::borrow::Cow::Borrowed(row)),
-            None => self
-                .inline_live
-                .get(publication)
-                .filter(|row| row.payload_id == *payload)
-                .map(|row| std::borrow::Cow::Owned(row.payload_row())),
-        }
-    }
-
-    /// The obligation of `delivery`, general or inline.
-    pub(crate) fn obligation_view(&self, delivery: &DeliveryId) -> Option<ObligationRecord> {
-        match self.obligations.get(delivery) {
-            Some(row) => Some(*row),
-            None if delivery.index == 0 => self
-                .inline_live
-                .get(&delivery.publication)
-                .map(InlineLive::obligation),
-            None => None,
-        }
-    }
-
-    /// The outbound claim of `delivery`, general or inline.
-    pub(crate) fn outbound_view(&self, delivery: &DeliveryId) -> Option<OutboundRecord> {
-        match self.outbound.get(delivery) {
-            Some(row) => Some(*row),
-            None if delivery.index == 0 => self
-                .inline_live
-                .get(&delivery.publication)
-                .map(InlineLive::outbound),
-            None => None,
-        }
-    }
-
     /// Writes the general rows an inline row stands for; the indexes it
     /// shares with them (`obligations_by_target`, `outbound_by_target_pi`)
     /// and the accounts already hold it.
@@ -1099,8 +1044,8 @@ impl VolatileStore {
         };
         if !dup_active_client
             && all_receipts_valid
-            && read::check_inventory_bound(&store).is_ok()
-            && read::validate_retained(&store, ReadBudget::complete()).is_ok()
+            && read::check_inventory_bound(&store.tables()).is_ok()
+            && read::validate_retained(&store.tables(), ReadBudget::complete()).is_ok()
         {
             store.validated = true;
         }
@@ -1171,7 +1116,7 @@ impl VolatileStore {
     /// Bounded attachment barrier, O(log N).
     pub fn has_will_for_client(&self, client: &[u8]) -> Result<bool, ReadError> {
         if !self.validated {
-            read::validate_wills(self)?;
+            read::validate_wills(&self.tables())?;
         }
         Ok(self.wills.has_client(client))
     }
@@ -1950,7 +1895,8 @@ impl VolatileStore {
         );
         if admit.retained {
             if !self.validated {
-                read::validate_retained(self, ReadBudget::complete()).map_err(|_| failed)?;
+                read::validate_retained(&self.tables(), ReadBudget::complete())
+                    .map_err(|_| failed)?;
             }
             let new = (length > 0 && !expired).then_some(length + own_bytes);
             let existing = self.retained.get(admit.topic.as_slice());
@@ -3580,8 +3526,8 @@ impl DurableStore for VolatileStore {
                     .obligations
                     .get(&delivery)
                     .ok_or(ReadError::InvalidData)?;
-                read::check_delivery_metadata(self, delivery, record)?;
-                if let Some(claim) = read::delivery_claim(self, delivery, record)? {
+                read::check_delivery_metadata(&self.tables(), delivery, record)?;
+                if let Some(claim) = read::delivery_claim(&self.tables(), delivery, record)? {
                     // A claimed copy stays; one not seen started may have
                     // been sent or not.
                     result.quarantined += u32::from(!claim.started);
@@ -3985,7 +3931,7 @@ impl DurableStore for VolatileStore {
         if let LedgerOpening::Opens { ledger } = self.ledger.open(command) {
             self.spill_inline_live();
             if !self.validated {
-                read::check_inventory_bound(self)?;
+                read::check_inventory_bound(&self.tables())?;
             }
             let now = self.session_clock.map(|anchor| anchor.logical);
             let mut expired = Vec::new();

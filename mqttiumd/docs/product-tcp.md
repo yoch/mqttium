@@ -157,6 +157,13 @@ The journal's `stored_messages_limit` record gives what the run obtained:
 the whole, and its shares `message_bytes`, `retained_bytes` and `will_bytes`.
 A limit above `available_bytes` draws a start-up warning.
 
+In the `log` mode, what an image of the store takes while it is written is not
+in the limit: until then the messages that end keep their memory, and the rows
+that change are copied. That is at most as much again as the state took when
+it began, and about 60 bytes a message for the thread that writes it.
+With 400,000 messages of 100 bytes, which took 1,119 bytes each, 623 bytes a
+message were added once three of four had ended during the image.
+
 **A store under other limits.** The limits belong to the run, not to the store.
 The same or higher ones never refuse a start. An amount lower than at the last
 one does when the store holds more of it,
@@ -1308,7 +1315,7 @@ files, each at the `ops` level and once per occurrence
 | - | - | - |
 | `log_store_stalled` | `cause: checkpoint_rename_undetermined`, `recovery: reopen` | a rename's effect could not be told: nothing more is written (writes answered unknown) until the broker is restarted, which reads which checkpoint holds |
 | `log_checkpoint_stalled` | `cause: image_write_pending`, `recovery: automatic` | the log reached twice the checkpoint size while the checkpoint image was still being written: writes are refused at once (operations stay undecided, are resolved later, and are refused or issued again) until the image is written, then the store writes again by itself. At the default size this needs 256 MiB of log during one image write (an overloaded or hung medium); a small configured checkpoint size makes it ordinary |
-| `log_checkpoint_failed` | `cause: <read error>`, `forced: false`, and `refusing_since_ms` while writes are refused | an attempt of the automatic checkpoint failed (no space, an error of the medium in `<db>.mqttiumd-tmp`; a promotion or directory sync that failed; or a checkpoint that could not begin, after which the log keeps growing and the next attempt waits for one more checkpoint size of it): reported once at the failure, without `refusing_since_ms`. After a failed image, if the second segment then reaches its cap, writes are refused there: reported again at that moment with `refusing_since_ms: 0`, then every 30 s with the milliseconds since; attempts go on once a second and the broker keeps serving, its own maintenance writes waiting. A failed promotion or directory sync is not waited for at the cap (see below). Free the space or repair the medium: the end of every run so reported is reported by `log_checkpoint_saved` |
+| `log_checkpoint_failed` | `cause: <read error>`, `forced: false`, and `refusing_since_ms` while writes are refused | an attempt of the automatic checkpoint failed (no space, an error of the medium in `<db>.mqttiumd-tmp`; a promotion or directory sync that failed; a checkpoint that could not begin, after which the log keeps growing and the next attempt waits for one more checkpoint size of it; or, with `cause: InvalidData`, a state that no start would accept, a defect of the broker with which every attempt fails, while the files keep every acknowledged write): reported once at the failure, without `refusing_since_ms`. After a failed image, if the second segment then reaches its cap, writes are refused there: reported again at that moment with `refusing_since_ms: 0`, then every 30 s with the milliseconds since; attempts go on once a second and the broker keeps serving, its own maintenance writes waiting. A failed promotion or directory sync is not waited for at the cap (see below). Free the space or repair the medium: the end of every run so reported is reported by `log_checkpoint_saved` |
 | `log_checkpoint_saved` | `forced: false` | the automatic checkpoint completed after a run of failures (with `forced: true`, the checkpoint of a clean stop) |
 
 The checkpoint of a clean stop that fails is reported as

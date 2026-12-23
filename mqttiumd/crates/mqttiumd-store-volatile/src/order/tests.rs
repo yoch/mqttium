@@ -308,9 +308,9 @@ impl Run {
         // What the pages and the session's end took is no longer a command's.
         let store = &world.store;
         self.pending
-            .retain(|(delivery, _)| store.obligation_view(delivery).is_some());
+            .retain(|(delivery, _)| store.tables().obligation(delivery).is_some());
         self.claimed
-            .retain(|(delivery, ..)| store.obligation_view(delivery).is_some());
+            .retain(|(delivery, ..)| store.tables().obligation(delivery).is_some());
         let command = match random.below(3) {
             0 => {
                 let targets = &[world.b, world.c, world.producer][..random.below(4) as usize];
