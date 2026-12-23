@@ -35,7 +35,7 @@
 (* a deadline is served before time goes on. A connection has one packet   *)
 (* in the line here, eight in the program.                                 *)
 (***************************************************************************)
-EXTENDS Naturals, Sequences
+EXTENDS Naturals, Sequences, TLC
 
 CONSTANTS
     Conns,      \* the connections
@@ -60,6 +60,7 @@ VARIABLES
     lost        \* what was dropped: a "packet" of the line before the limit, a
                 \* "disconnect" that was received
 
+ConnSym == Permutations(Conns)
 vars == <<line, held, state, age, over, asked, lost>>
 
 InLine(c) == \E i \in 1..Len(line) : line[i][1] = c
@@ -76,6 +77,7 @@ Ages(left, own, moved) ==
         IF c = own \/ (moved /\ \E i \in 1..Len(left) : left[i][1] = c)
         THEN 0 ELSE age[c]]
 
+Received(c) == {held[c][i] : i \in 1..Len(held[c])}
 \* `give_up_waiting`: what is left of `sequence` at the limit.
 Kept(sequence) == SelectSeq(sequence, LAMBDA kind : kind = "leave")
 
@@ -99,7 +101,8 @@ CanGiveUpWindow(c) ==
 CanLeave(c) ==
     /\ state[c] \in Ends
     /\ ~InLine(c) \/ over[c] \/ Mutation = "DiscardAtClose"
-    /\ state[c] = "input" => held[c] = <<>>
+    /\ \/ state[c] = "close" \/ held[c] = <<>>
+       \/ Mutation = "DisconnectLostAtTheLimit" /\ over[c]
 
 Init ==
     /\ line = <<>> /\ held \in [Conns -> Brought]
@@ -153,6 +156,8 @@ Leave(c) ==
     /\ state' = [state EXCEPT ![c] = "gone"]
     /\ held' = [held EXCEPT ![c] = <<>>]
     /\ lost' = lost \cup (IF InLine(c) /\ ~over[c] THEN {"packet"} ELSE {})
+                    \cup (IF state[c] = "input" /\ "leave" \in Received(c)
+                          THEN {"disconnect"} ELSE {})
     /\ line' = Without(c)
     /\ age' = Ages(line', c, HeadOf(c) \/ (Mutation = "AnyPacketIsProgress" /\ InLine(c)))
     /\ over' = [over EXCEPT ![c] = FALSE]
@@ -161,16 +166,13 @@ Leave(c) ==
 \* The deadline of the wait: the limit is reached. The publications that the
 \* connection holds are given up, and it asks for its next visit, which reads
 \* its DISCONNECT, if it holds one, or takes its end.
-\* DisconnectLostAtTheLimit takes the end at once. LimitWithoutVisit asks for
-\* no visit, and the connection has no deadline left.
+\* DisconnectLostAtTheLimit takes the end without it. LimitWithoutVisit asks
+\* for no visit, and the connection has no deadline left.
 GiveUp(c) ==
     /\ state[c] \in Ends /\ Waits(c) /\ age[c] = Limit
     /\ over' = [over EXCEPT ![c] = TRUE]
-    /\ LET kept == Kept(held[c])
-           drops == Mutation = "DisconnectLostAtTheLimit" /\ state[c] = "input" /\ kept # <<>>
-       IN  /\ held' = [held EXCEPT ![c] = IF drops THEN <<>> ELSE kept]
-           /\ lost' = lost \cup (IF drops THEN {"disconnect"} ELSE {})
-    /\ UNCHANGED <<line, state, age>>
+    /\ held' = [held EXCEPT ![c] = Kept(@)]
+    /\ UNCHANGED <<line, state, age, lost>>
     /\ IF Mutation = "LimitWithoutVisit" THEN asked' = [asked EXCEPT ![c] = FALSE] ELSE Ask(c)
 
 \* No PUBREL can come after the end: the publication is given up at once.
