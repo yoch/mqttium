@@ -240,6 +240,7 @@ pub(super) fn publish(
             payload: value.payload,
             costs: value.costs,
             targets: value.targets.as_slice(),
+            kept: Kept::Whole,
         },
         value.live_retain.as_ref(),
         payload,

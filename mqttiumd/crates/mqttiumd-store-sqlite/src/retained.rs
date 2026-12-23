@@ -282,7 +282,10 @@ pub(super) fn receipt_bounds(
         }) => recipe
             .admission()
             .is_some_and(|a| a.publication == publication && a.source.exchange == exchange),
-        Decision::Committed(CommitFacts::RetainedQos0Stored { publication }) => recipe
+        Decision::Committed(
+            CommitFacts::RetainedQos0Stored { publication }
+            | CommitFacts::RetainedQos0Short { publication, .. },
+        ) => recipe
             .retained_qos0()
             .is_some_and(|a| a.publication == publication),
         Decision::Committed(CommitFacts::SubscriptionsChanged { session, .. }) => recipe

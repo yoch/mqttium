@@ -21,9 +21,9 @@ use mqttiumd_contract::capacity::{
     BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
 };
 use mqttiumd_contract::command::{
-    AdmitPublication, ChangeSubscriptions, ClaimDelivery, Command, ConsumeDelivery, EpochLedger,
-    EpochPhase, FinishDelivery, InlineClaim, LedgerOpening, OpenEpoch, Recipe, RecipeError,
-    ReleaseInbound, UpdateSubscriptions,
+    AdmitPublication, ChangeSubscriptions, ClaimDelivery, Command, ConsumeDelivery, Costs,
+    EpochLedger, EpochPhase, FinishDelivery, InlineClaim, LedgerOpening, OpenEpoch, Recipe,
+    RecipeError, ReleaseInbound, UpdateSubscriptions,
 };
 use mqttiumd_contract::effects::{InboundPhase, RecoveredFact};
 use mqttiumd_contract::ids::{
@@ -110,6 +110,7 @@ struct Admission<'a> {
     payload: mqttiumd_contract::command::PayloadRef,
     costs: mqttiumd_contract::command::Costs,
     targets: &'a [mqttiumd_contract::command::Target],
+    kept: Kept,
 }
 impl<'a> From<&'a AdmitPublication> for Admission<'a> {
     fn from(a: &'a AdmitPublication) -> Self {
@@ -131,6 +132,7 @@ impl<'a> From<&'a AdmitPublication> for Admission<'a> {
             payload: a.payload,
             costs: a.costs,
             targets: a.targets.as_slice(),
+            kept: Kept::Whole,
         }
     }
 }
@@ -154,6 +156,23 @@ impl<'a> From<&'a mqttiumd_contract::retained::RetainedQos0> for Admission<'a> {
             payload: a.payload,
             costs: a.costs,
             targets: a.targets.as_slice(),
+            kept: Kept::Whole,
+        }
+    }
+}
+
+impl Admission<'_> {
+    /// The same message at QoS 0, of which `kept` is kept: no copy.
+    fn keeping(self, kept: Kept) -> Self {
+        let value = self.payload.length.get() > 0;
+        Self {
+            targets: &[],
+            costs: Costs {
+                references: References::new(u64::from(value)),
+                ..self.costs
+            },
+            kept,
+            ..self
         }
     }
 }
@@ -937,6 +956,8 @@ impl Staging for DurableState {
         } else {
             false
         };
+        // Nothing is kept either of a message there is no room for.
+        let expired = expired || admit.kept == Kept::Nothing;
         let targets = admit.targets;
         if targets.len() > self.limits.max_targets_per_admission
             || (admit.will_source.is_none() && admit.topic.len() > self.limits.max_topic_bytes)
@@ -1141,9 +1162,7 @@ impl Staging for DurableState {
                 publication: admit.publication,
                 exchange,
             },
-            None => CommitFacts::RetainedQos0Stored {
-                publication: admit.publication,
-            },
+            None => admit.kept.facts(admit.publication),
         })
     }
 
@@ -2555,7 +2574,7 @@ impl DurableStore for MemoryStore {
             .as_deref()
             .filter(|_| self.purging)
             .map(|policy| policy as &dyn mqttiumd_contract::access::AccessCheck);
-        let facts = match recipe {
+        let mut facts = match recipe {
             Recipe::AnnotatedPublication(annotated) => {
                 let props = Some(&annotated.properties);
                 match annotated.inner.as_ref() {
@@ -2678,6 +2697,20 @@ impl DurableStore for MemoryStore {
             Recipe::UpdateSubscriptions(command) => staged.stage_updates(command),
             Recipe::SessionLifecycle(command) => staged.stage_session(command),
         };
+        // Less of a retained message at QoS 0, each time on another copy.
+        let mut kept = Kept::Whole;
+        while let Err(reason) = facts
+            && let Some(less) = kept.less(recipe, reason)
+            && let Some(value) = recipe.retained_qos0()
+        {
+            kept = less;
+            let mut admit = Admission::from(value).keeping(kept);
+            admit.expiry = recipe.message_expiry();
+            admit.properties = recipe.properties();
+            staged = self.committed.clone();
+            let payload = command.payload.as_ref();
+            facts = staged.stage_publication(admit, Some(&value.retain_targets), payload);
+        }
         match facts {
             Ok(facts) => {
                 staged.operations.insert(

@@ -48,6 +48,7 @@ or a reception stays bound to the digest it names.
 | 22 December 2026 | The texts signed by the project owner on 22 December 2026: records 0021, 0027, 0055, 0061, 0075 and 0083 amended, records 0080 and 0081 amended at point 6, record 0084 accepted. Only the register moves | `789c053e709e8be35ec0f32ada40400d86ac3b9eb7e94bd1a60d167855fd907d` | `f19d7615c530edf849e28a378ffac9a94576ea6326039b066d4b654b10e4b0ed` |
 | 22 December 2026 | Records 0007 (the rules on the tokens of the sources removed) and 0056 (the hash of the exact routes has a secret) amended by the project owner. Only the register moves | `f19d7615c530edf849e28a378ffac9a94576ea6326039b066d4b654b10e4b0ed` | `ebf1cdbb4e66e01cbb7ccef980759c637734187f45dd8a458def1878de5561a1` |
 | 22 December 2026 | Record 0083 (at `ops` a run goes on without a journal file that refuses its lines) amended by the project owner. Only the register moves | `ebf1cdbb4e66e01cbb7ccef980759c637734187f45dd8a458def1878de5561a1` | `eff90809a55250a223cf11c182d62a650b6e6df6742089dc47e7286cd6a764fd` |
+| 23 December 2026 | The store-snapshot schema admits the facts `RetainedQos0Short`: the store had no room for the whole of a retained message at QoS 0, none of whose copies is stored; `value_kept` says whether its value is, or whether the topic has none | `eff90809a55250a223cf11c182d62a650b6e6df6742089dc47e7286cd6a764fd` | `f481129163b9792baf190ff94f517e1ce13e4a852b3759dec7b380ff6be40c7c` |
 
 Earlier digests are named by the reports and journals of the receptions that
 used them (`docs/reports/`, `docs/reception/`).

@@ -9112,7 +9112,8 @@ impl Runtime<'_> {
                         CommitFacts::InboundReleased { .. } => {
                             facts.fast_batch_step = true;
                         }
-                        CommitFacts::RetainedQos0Stored { .. } => {}
+                        CommitFacts::RetainedQos0Stored { .. }
+                        | CommitFacts::RetainedQos0Short { .. } => {}
                         CommitFacts::SubscriptionsChanged { session, .. } => {
                             facts.ready_work = Some((*session, false));
                             if let Some(shards) = self.shards.as_mut()

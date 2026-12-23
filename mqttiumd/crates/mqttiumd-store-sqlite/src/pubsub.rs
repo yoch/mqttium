@@ -566,6 +566,11 @@ pub(super) fn facts_blob(facts: CommitFacts) -> Option<(i64, Vec<u8>)> {
             bytes.extend_from_slice(&publication.to_be_bytes());
             9
         }
+        CommitFacts::RetainedQos0Short { publication, value } => {
+            bytes.extend_from_slice(&publication.to_be_bytes());
+            bytes.push(u8::from(value));
+            14
+        }
         CommitFacts::DeliveryConsumed { delivery, target } => {
             bytes.extend_from_slice(&delivery.publication.to_be_bytes());
             bytes.extend_from_slice(&delivery.index.to_be_bytes());
@@ -642,6 +647,17 @@ pub(super) fn decode_facts(code: i64, bytes: &[u8]) -> Result<CommitFacts, Corru
     if code == 9 {
         return Ok(CommitFacts::RetainedQos0Stored {
             publication: PublicationId::from_be_slice(bytes).map_err(|_| Corrupt)?,
+        });
+    }
+    if code == 14 {
+        let (value, publication) = bytes.split_last().ok_or(Corrupt)?;
+        return Ok(CommitFacts::RetainedQos0Short {
+            publication: PublicationId::from_be_slice(publication).map_err(|_| Corrupt)?,
+            value: match value {
+                0 => false,
+                1 => true,
+                _ => return Err(Corrupt),
+            },
         });
     }
     if code == 8 {

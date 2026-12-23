@@ -5,7 +5,8 @@
 //! topics and properties, its retained values and its Wills take, counted one
 //! by one (`accounts_match_what_is_held`), within the limit they share. A
 //! message is refused for want of room exactly when what the state before it
-//! holds, without what the command itself releases, leaves none.
+//! holds, without what the command itself releases, leaves none. A retained
+//! one at QoS 0 is not refused then: it loses its copies, or its value too.
 use super::conformance::{
     INCARNATION, TOPIC, World, accounts_match_what_is_held, admission_in, altered, budget_for,
     fixture_limits, open, operation_id, publication_id,
@@ -25,7 +26,7 @@ use mqttiumd_contract::ids::{
     PublicationId, RunEpoch, SessionId, StoreIncarnation,
 };
 use mqttiumd_contract::message_expiry::MessageExpiry;
-use mqttiumd_contract::outcome::{RejectReason, StoreOutcome, StoreReply};
+use mqttiumd_contract::outcome::{CommitFacts, RejectReason, StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::properties::PublishProperties;
 use mqttiumd_contract::session::{
@@ -176,6 +177,10 @@ pub struct Met {
     /// Messages that Wills became, in the place of those Wills: there was no
     /// room for them among the others.
     pub in_the_place_of_a_will: u32,
+    /// Retained messages at QoS 0 kept without their copies, and those of
+    /// which nothing was kept.
+    pub without_its_copies: u32,
+    pub discarded: u32,
     pub restarts: u32,
 }
 
@@ -370,7 +375,7 @@ impl<S: DurableStore> Run<'_, S> {
     ) -> bool {
         let applied = self.w.store.apply(command);
         let held = taken(before, NOBODY);
-        let after = taken(before, gone).and(*adds);
+        let left = taken(before, gone);
         let over = |before: u64, after: u64, most: u64| after > before && after > most;
         // Seven eighths of a limit are for the messages, one is for the
         // Wills, and the whole is for the messages of the Wills.
@@ -382,34 +387,60 @@ impl<S: DurableStore> Run<'_, S> {
                 messages,
             ]
         };
-        let [messages, wills, first] = shared(
-            self.limits.stored_bytes,
-            (held.messages, held.will_bytes),
-            (after.messages, after.will_bytes),
-        );
-        let [recipients, count, second] = shared(
-            self.limits.references.get(),
-            (held.recipients, held.wills),
-            (after.recipients, after.wills),
-        );
-        let retained = over(held.retained, after.retained, self.limits.stored_bytes / 2);
-        let short = if messages || wills || retained {
-            Some(Resource::PayloadBytes)
+        // What there is no room for, and what a Will makes room for.
+        let limits = self.limits;
+        let judged = |adds: &Taken| {
+            let after = left.and(*adds);
+            let [messages, wills, first] = shared(
+                limits.stored_bytes,
+                (held.messages, held.will_bytes),
+                (after.messages, after.will_bytes),
+            );
+            let [recipients, count, second] = shared(
+                limits.references.get(),
+                (held.recipients, held.wills),
+                (after.recipients, after.wills),
+            );
+            let retained = over(held.retained, after.retained, limits.stored_bytes / 2);
+            let short = if messages || wills || retained {
+                Some(Resource::PayloadBytes)
+            } else {
+                (recipients || count).then_some(Resource::References)
+            };
+            (short, [messages, wills, retained, first || second])
+        };
+        let (short, [messages, wills, retained, in_the_place_of_a_will]) = judged(adds);
+        let refusal = |resource| {
+            StoreReply::Outcome(StoreOutcome::RejectedCertain(
+                RejectReason::CapacityExceeded(resource),
+            ))
+        };
+        if let (Some(_), Some(message)) = (short, command.recipe.get().retained_qos0()) {
+            let alone = Taken {
+                messages: adds.retained,
+                retained: adds.retained,
+                recipients: 1,
+                ..Taken::default()
+            };
+            let value = message.payload.length.get() > 0 && judged(&alone).0.is_none();
+            let facts = CommitFacts::RetainedQos0Short {
+                publication: message.publication,
+                value,
+            };
+            assert_eq!(applied, Applied::committed(facts), "{held:?}, {adds:?}");
+            self.met.without_its_copies += u32::from(value);
+            self.met.discarded += u32::from(!value);
         } else {
-            (recipients || count).then_some(Resource::References)
-        };
-        let refused = match applied.reply() {
-            StoreReply::Outcome(StoreOutcome::RejectedCertain(RejectReason::CapacityExceeded(
-                resource,
-            ))) => Some(resource),
-            _ => None,
-        };
-        assert_eq!(
-            refused,
-            short,
-            "{applied:?}: {held:?}, then {after:?}, {:?}",
-            command.recipe.get()
-        );
+            let refused = [Resource::PayloadBytes, Resource::References]
+                .into_iter()
+                .find(|resource| applied.reply() == refusal(*resource));
+            assert_eq!(
+                refused,
+                short,
+                "{applied:?}: {held:?}, {left:?}, then {adds:?}, {:?}",
+                command.recipe.get()
+            );
+        }
         let committed = applied.committed_now();
         self.answers.push((command.recipe.clone(), applied));
         self.met.committed += u32::from(committed);
@@ -417,7 +448,7 @@ impl<S: DurableStore> Run<'_, S> {
         self.met.refused_for_the_retained += u32::from(retained);
         self.met.refused_for_the_wills += u32::from(wills);
         self.met.refused_for_the_recipients += u32::from(short == Some(Resource::References));
-        self.met.in_the_place_of_a_will += u32::from(committed && (first || second));
+        self.met.in_the_place_of_a_will += u32::from(committed && in_the_place_of_a_will);
         committed
     }
 
@@ -898,6 +929,8 @@ pub fn all<S: DurableStore>(
                 "messages in the place of a Will",
                 met.in_the_place_of_a_will,
             ),
+            ("messages without their copies", met.without_its_copies),
+            ("messages of which nothing is kept", met.discarded),
             ("restarts", met.restarts),
         ] {
             assert!(times > 0, "seed {seed} met no {what}: {met:?}");

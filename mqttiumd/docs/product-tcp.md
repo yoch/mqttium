@@ -134,23 +134,26 @@ payload, its topic and 1,024 bytes.
 
 The messages may take seven eighths of the limit, the retained ones, which are
 among them, half of it: a new message past that is refused, those accepted are
-kept. The last eighth is for the Wills of the clients that are connected or
-left without a DISCONNECT, and for the messages they become: that of a Will
-takes the place its Will had. So the client whose queue fills the store and
-whose connection is cut has its Will published at once, comes back, and
-empties its queue. The whole limit is never passed: as long as the store stays
-full, the messages of the Wills that no receiver has acknowledged take from
-the last eighth. Once they fill it, a CONNECT with a Will is refused (0x80, or
-return code 3 in MQTT 3.1.1), and a Will for several absent receivers may have
-to wait, each of them after the first counting 256 bytes more. The number of
-the stored messages is limited in the same way: of 65,536, a message counting
-for one with each of its receivers and a Will for one, seven eighths (57,344)
-are for the messages. The journal's
-`stored_messages_limit` record gives what the run obtained: `setting`, `of`
-(what it is a part of), `total_bytes`, `available_bytes` (`durable` only: what
-is free, or taken by the store already), `stored_bytes`, the whole, and its
-shares `message_bytes`, `retained_bytes` and `will_bytes`. A limit above
-`available_bytes` draws a start-up warning.
+kept. A retained message at QoS 0 is not refused, since its clients may have
+read it already: without room for all of it, its value is kept and the absent
+sessions miss it; without room for its value, the topic has no retained value
+any more. Either is one `qos0_dropped` record, with `capacity_exceeded`. The
+last eighth is for the Wills of the clients that are connected or left without
+a DISCONNECT, and for the messages they become: that of a Will takes the place
+its Will had. So the client whose queue fills the store and whose connection
+is cut has its Will published at once, comes back, and empties its queue. The
+whole limit is never passed: as long as the store stays full, the messages of
+the Wills that no receiver has acknowledged take from the last eighth. Once
+they fill it, a CONNECT with a Will is refused (0x80, or return code 3 in MQTT
+3.1.1), and a Will for several absent receivers may have to wait, each of them
+after the first counting 256 bytes more. The number of the stored messages is
+limited in the same way: of 65,536, a message counting for one with each of
+its receivers and a Will for one, seven eighths (57,344) are for the messages.
+The journal's `stored_messages_limit` record gives what the run obtained:
+`setting`, `of` (what it is a part of), `total_bytes`, `available_bytes`
+(`durable` only: what is free, or taken by the store already), `stored_bytes`,
+the whole, and its shares `message_bytes`, `retained_bytes` and `will_bytes`.
+A limit above `available_bytes` draws a start-up warning.
 
 **A store under other limits.** The limits belong to the run, not to the store.
 Higher ones never refuse a start. An amount the store holds more of does,
@@ -870,11 +873,16 @@ waits longer. The queue keeps the oldest 1,024 and drops the newest, as above:
 while many retained values are sent to a slow client, the live messages beyond
 that number are dropped and counted.
 
-At QoS 0, a message may be lost, and in three rare cases a client may miss a
+At QoS 0, a message may be lost, and in four rare cases a client may miss a
 retained value or read an older one after it:
 
 - A session that ends its connection before a message was sent on it does not
   receive it later, with RETAIN or not.
+- A retained message is sent to the connected sessions before the store commits
+  it. These clients have read a value that the broker does not hold, and the
+  next SUBSCRIBE brings the value before it, if there was one, when the broker
+  stops or loses power between the two, or when the store gives no answer, never
+  ran the command, and the session of the publisher has ended meanwhile.
 - A SUBSCRIBE is received while a retained message waits for its commit. If that
   command gets no answer and never ran, it is submitted again after the
   SUBSCRIBE, whose client misses that value until the next one.
@@ -1541,7 +1549,8 @@ operation without a Packet Identifier, acknowledgement, inbound slot or Receive
 Maximum credit. At most one such owner flight retains its payload and its
 target descriptors, within the payload and destination limits, while uncertain;
 further retained QoS0 inputs wait. Ordinary QoS0 remains volatile. Client QoS0 completion alone is
-not evidence of broker commit; observe the value at another client or after
+not evidence of broker commit, nor is the message at a client that was already
+connected; observe the value at a client that subscribes afterwards, or after a
 restart. Unknown commands keep their exact operation and recipe; historical
 lookup precedes execution and collection preserves non-execution frontiers.
 

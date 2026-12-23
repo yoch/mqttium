@@ -305,7 +305,7 @@ pub fn admission_in(
     });
     Command {
         recipe: FrozenRecipe::freeze(recipe).expect("well formed"),
-        payload: Some(SharedBytes::copy_from(payload, 1024).expect("fits")),
+        payload: Some(SharedBytes::copy_from(payload, 65_535).expect("fits")),
     }
 }
 

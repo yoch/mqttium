@@ -488,6 +488,7 @@ pub(super) fn publish(
         payload: value.payload,
         costs: value.costs,
         targets: value.targets.as_slice(),
+        kept: Kept::Whole,
     };
     stage_publication(
         conn,

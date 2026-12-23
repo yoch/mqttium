@@ -605,8 +605,10 @@ pub(super) enum Change {
         flight: alloc::boxed::Box<RetainedFlight>,
         live: Option<Live>,
     },
+    /// `whole`: its copies are stored, with its value.
     RetainedDone {
         finished: Finished,
+        whole: bool,
     },
     /// A fenced retained QoS 0 command, kept for its reissue at `deadline`.
     RetainedFenceKept {
@@ -1634,14 +1636,27 @@ impl Owner {
             .in_flight
             .phase
             .on(CommandEvent::StoreResult(OutcomeClass::of(&outcome)));
+        let mut dropped = |reason| {
+            draft.emit(|| Effect::Qos0Dropped {
+                origin: Qos0Origin::Volatile {
+                    publication: flight.origin,
+                },
+                target: None,
+                reason,
+            })
+        };
         let (phase, facts) = match (verdict, outcome) {
             (Verdict::Transition(CommandPhase::Committed), StoreOutcome::Committed(facts)) => {
-                if facts
-                    != (CommitFacts::RetainedQos0Stored {
-                        publication: flight.publication,
-                    })
-                {
-                    return Err(Stop::Fatal(CoreFault::ContradictoryOutcome { operation }));
+                match facts {
+                    CommitFacts::RetainedQos0Stored { publication }
+                        if publication == flight.publication => {}
+                    // Dropped for the absent sessions.
+                    CommitFacts::RetainedQos0Short { publication, .. }
+                        if publication == flight.publication =>
+                    {
+                        dropped(Qos0DropReason::CapacityExceeded)?;
+                    }
+                    _ => return Err(Stop::Fatal(CoreFault::ContradictoryOutcome { operation })),
                 }
                 (CommandPhase::Consumed, Some(facts))
             }
@@ -1671,16 +1686,10 @@ impl Owner {
                 Verdict::Transition(CommandPhase::RejectedCertain),
                 StoreOutcome::RejectedCertain(reason),
             ) => {
-                draft.emit(|| Effect::Qos0Dropped {
-                    origin: Qos0Origin::Volatile {
-                        publication: flight.origin,
-                    },
-                    target: None,
-                    reason: if matches!(reason, RejectReason::CapacityExceeded(_)) {
-                        Qos0DropReason::CapacityExceeded
-                    } else {
-                        Qos0DropReason::WriteFailed
-                    },
+                dropped(if matches!(reason, RejectReason::CapacityExceeded(_)) {
+                    Qos0DropReason::CapacityExceeded
+                } else {
+                    Qos0DropReason::WriteFailed
                 })?;
                 (CommandPhase::RejectedCertain, None)
             }
@@ -1700,6 +1709,7 @@ impl Owner {
         };
         draft.receipt_consumed = Some(operation);
         Ok(Some(changed(Change::RetainedDone {
+            whole: matches!(facts, Some(CommitFacts::RetainedQos0Stored { .. })),
             finished: Finished::new(operation, flight.in_flight.answers.clone(), phase, facts),
         })))
     }
@@ -4521,18 +4531,18 @@ impl Owner {
     }
 
     /// A command that stores `publication`, published at QoS 0, for each of
-    /// `targets` has its last answer (`hold_qos0`). Refused, no read may
-    /// follow: the end of the hold is work of its own.
+    /// `targets` has its last answer (`hold_qos0`). When none is `stored`,
+    /// no read may follow: the end of the hold is work of its own.
     pub(super) fn stored_qos0_answered(
         &mut self,
         publication: PublicationId,
         targets: impl Iterator<Item = (SessionId, Revision)>,
-        committed: bool,
+        stored: bool,
     ) {
         for (session, revision) in targets {
             if self.survives(session, revision) {
-                self.hold_qos0(session, committed.then(|| row_of(publication)));
-                if !committed {
+                self.hold_qos0(session, stored.then(|| row_of(publication)));
+                if !stored {
                     self.push_ready_target_once(session);
                 }
             }
@@ -4884,6 +4894,7 @@ impl Owner {
                     | CommitFacts::DeliveryExpired { .. }
                     | CommitFacts::DeliveryConsumed { .. }
                     | CommitFacts::RetainedQos0Stored { .. }
+                    | CommitFacts::RetainedQos0Short { .. }
             ),
             Input::MessagesExpired { .. } => true,
             _ => false,
@@ -4912,12 +4923,11 @@ impl Owner {
                 self.apply_live(live)?;
                 self.pubsub.retained = Some(*flight);
             }
-            Change::RetainedDone { finished } => {
+            Change::RetainedDone { finished, whole } => {
                 let flight = self.pubsub.retained.take().ok_or(stale)?;
                 let targets = || flight.targets.iter().map(|t| (t.session, t.revision));
-                let committed = finished.facts.is_some();
-                self.stored_qos0_answered(flight.publication, targets(), committed);
-                if committed {
+                self.stored_qos0_answered(flight.publication, targets(), whole);
+                if whole {
                     self.stored_targets_committed(flight.publication, targets());
                 }
                 self.remember_finished(finished)?;

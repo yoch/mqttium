@@ -18,7 +18,7 @@ use mqttiumd_contract::access::{AccessCheck, SharedAccess};
 use mqttiumd_contract::capacity::{
     BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
 };
-use mqttiumd_contract::command::{Command, DeliveryCause, EpochLedger, OpenEpoch};
+use mqttiumd_contract::command::{Command, DeliveryCause, EpochLedger, OpenEpoch, Recipe};
 use mqttiumd_contract::effects::{InboundPhase, RecoveredFact};
 use mqttiumd_contract::ids::{
     DeliveryId, ExchangeId, InboundPacketId, OperationId, OutboundPacketId, PayloadId,
@@ -625,6 +625,48 @@ pub const fn message_bytes(messages: u64, content: u64) -> u64 {
 #[must_use]
 pub const fn exceeds(limit: u64, before: u64, after: u64) -> bool {
     after > limit && after > before
+}
+
+/// What a store keeps of a retained message at QoS 0. Its clients may have
+/// read it already, so a lack of room refuses less and less of it, and never
+/// leaves the value before it ([MQTT-3.3.1-7] of MQTT 3.1.1, [MQTT-3.3.1-5]
+/// of MQTT 5).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kept {
+    /// Its value and its copies.
+    Whole,
+    /// Its value.
+    Value,
+    /// Nothing: its topic has no retained value.
+    Nothing,
+}
+
+impl Kept {
+    /// What to try next when `reason` refuses to keep this of the message of
+    /// `recipe`. `None`: the refusal stands.
+    #[must_use]
+    pub fn less(self, recipe: &Recipe, reason: RejectReason) -> Option<Self> {
+        let message = recipe
+            .retained_qos0()
+            .filter(|_| matches!(reason, RejectReason::CapacityExceeded(_)))?;
+        match self {
+            Self::Whole if message.payload.length.get() > 0 => Some(Self::Value),
+            Self::Whole | Self::Value => Some(Self::Nothing),
+            Self::Nothing => None,
+        }
+    }
+
+    /// The facts of a message at QoS 0 of which this is kept.
+    #[must_use]
+    pub const fn facts(self, publication: PublicationId) -> CommitFacts {
+        match self {
+            Self::Whole => CommitFacts::RetainedQos0Stored { publication },
+            Self::Value | Self::Nothing => CommitFacts::RetainedQos0Short {
+                publication,
+                value: matches!(self, Self::Value),
+            },
+        }
+    }
 }
 
 /// The receipts of the openings that may install a Will. Each holds the Will

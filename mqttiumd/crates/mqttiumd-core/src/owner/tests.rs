@@ -657,9 +657,9 @@ impl World {
             | CommitFacts::DeliveryExpired { .. }
             | CommitFacts::DeliveryClaimed { .. }
             | CommitFacts::DeliveryFinished { .. } => RejectReason::PreconditionFailed,
-            CommitFacts::SessionLifecycle(_) | CommitFacts::RetainedQos0Stored { .. } => {
-                RejectReason::PreconditionFailed
-            }
+            CommitFacts::SessionLifecycle(_)
+            | CommitFacts::RetainedQos0Stored { .. }
+            | CommitFacts::RetainedQos0Short { .. } => RejectReason::PreconditionFailed,
             CommitFacts::InboundReleased { .. } => RejectReason::Fenced,
             CommitFacts::PublicationAdmitted { .. } => {
                 RejectReason::CapacityExceeded(Resource::PayloadBytes)
@@ -6049,11 +6049,17 @@ fn a_live_qos0_message_waits_for_the_last_answer_of_an_earlier_command() {
     #[derive(Debug, PartialEq, Eq)]
     enum Last {
         Committed,
+        WithoutItsCopies,
         Refused,
         FencedThenCommitted,
     }
     let session = SessionId::new(2);
-    for last in [Last::Committed, Last::Refused, Last::FencedThenCommitted] {
+    for last in [
+        Last::Committed,
+        Last::WithoutItsCopies,
+        Last::Refused,
+        Last::FencedThenCommitted,
+    ] {
         let mut world = burst_world();
         let (mut effect, mut command, _) = retained_qos0_to_one_absent(&mut world);
         world.applied(connect(13, b"p1-b"));
@@ -6097,25 +6103,38 @@ fn a_live_qos0_message_waits_for_the_last_answer_of_an_earlier_command() {
         let Recipe::RetainedQos0(value) = command.recipe.get() else {
             panic!("{command:?}")
         };
-        let reply = if last == Last::Refused {
-            reject(RejectReason::CapacityExceeded(Resource::References))
-        } else {
-            StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::RetainedQos0Stored {
-                publication: value.publication,
-            }))
+        let publication = value.publication;
+        let commit = |facts| StoreReply::Outcome(StoreOutcome::Committed(facts));
+        let reply = match last {
+            Last::Refused => reject(RejectReason::CapacityExceeded(Resource::References)),
+            Last::WithoutItsCopies => commit(CommitFacts::RetainedQos0Short {
+                publication,
+                value: true,
+            }),
+            _ => commit(CommitFacts::RetainedQos0Stored { publication }),
         };
+        let copied = !matches!(last, Last::Refused | Last::WithoutItsCopies);
         world.applied(Input::StoreResult {
             effect,
             operation: command.recipe.operation(),
             reply,
         });
-        assert!(volatile_frames(&run_volatile(&mut world), 13).is_empty());
-        if last == Last::Refused {
-            // No read is owed: the end of the hold is what wakes the session.
-            assert!(world.owner.has_ready_work(session));
-        } else {
+        let said = run_volatile(&mut world);
+        assert!(volatile_frames(&said, 13).is_empty());
+        let drops = |(_, effect): &&(EffectId, Effect)| {
+            use crate::contract::pubsub::Qos0DropReason::CapacityExceeded;
+            matches!(
+                effect,
+                Effect::Qos0Dropped { target: None, reason, .. } if *reason == CapacityExceeded
+            )
+        };
+        assert_eq!(said.iter().filter(drops).count(), usize::from(!copied));
+        if copied {
             let read = work_turn(&mut world, session).expect("a read");
             nothing_stored(&mut world, session, read);
+        } else {
+            // No read is owed: the end of the hold is what wakes the session.
+            assert!(world.owner.has_ready_work(session));
         }
         let _ = work_turn(&mut world, session);
         let frames = volatile_frames(&run_volatile(&mut world), 13);
