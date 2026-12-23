@@ -115,18 +115,27 @@ in its `restart_required` record.
 | `mqttiumd_tls_certificate_bytes` | Size of each certificate of a client's chain, on a listener that requires client certificates; the chain stays within 32,768 bytes in all | 8,192 bytes | 8,192 to 16,384 bytes | Raising admits certificates with large extensions, at the cost of more bytes parsed per unauthenticated handshake |
 | `mqttiumd_auth_per_source` | Password checks of one source address queued or running at once; its next CONNECTs wait their turn within the CONNECT timeout, at most four times this many (at least 64) | 4 | 1 to 64 | Raising serves many clients behind one address (a gateway, a NAT) sooner while other addresses also connect, at the cost of a larger share of the checks one address can take from the others; lowering bounds that share more tightly |
 | `global_max_clients` | Sessions, connected or stored; a CONNECT that needs one more is refused (0x97, or return code 3 in MQTT 3.1.1). Mosquitto's directive; `-1`, no limit there, is the default here | 4,096 | 1 to 1,000,000 | Raising serves more clients, and reserves their places at the start: about 3.6 KB of address space each, which takes memory as the clients come. Lowering refuses the clients past it. A policy file (`mqttiumd_identities`) may hold as many principals, certificates and ClientIDs, 4,096 of each at least, with four rules for each |
-| `mqttiumd_max_subscriptions` | Subscriptions of all the clients; a SUBSCRIBE that needs one more is refused (0x97, or 0x80 in MQTT 3.1.1) | 16,384 | 1 to 10,000,000 | Raising reserves about 40 bytes of address space for each |
-| `mqttiumd_max_subscriptions_per_client` | Subscriptions of one client, refused in the same way; at most `mqttiumd_max_subscriptions` | All of them | 1 to 10,000,000 | Lowering keeps one client from taking the subscriptions of the others |
-| `mqttiumd_max_stored_messages` | Stored messages: a message counts once for each of its receivers, a retained one and a Will once. An eighth of them is for the Wills. Past it a publication is refused (0x97) | 65,536 | 8 to 100,000,000 | Raising keeps more messages for absent clients, and reserves about 360 bytes of address space for each |
+| `mqttiumd_max_subscriptions` | Subscriptions of all the clients; a SUBSCRIBE that needs one more is refused (0x97, or 0x80 in MQTT 3.1.1) | 5 for each client of `global_max_clients`, 20,480 at least | 1 to 10,000,000 | Raising reserves about 40 bytes of address space for each |
+| `mqttiumd_max_subscriptions_per_client` | Subscriptions of one client, refused in the same way; at most `mqttiumd_max_subscriptions` | 16,384 | 1 to 10,000,000 | Lowering keeps one client from taking the subscriptions of the others |
+| `mqttiumd_max_stored_messages` | Stored messages: a message counts once for each of its receivers, a retained one and a Will once. An eighth of them is for the Wills. Past it a publication is refused (0x97) | 10 for each client of `global_max_clients`, 65,536 at least | 8 to 100,000,000 | Raising keeps more messages for absent clients, and reserves about 360 bytes of address space for each |
 | `mqttiumd_max_retained_messages` | Retained messages; one for a further topic is refused (0x97). At most seven eighths of `mqttiumd_max_stored_messages` | 4,096 | 1 to 4,096 | Lowering bounds what one subscription may be sent at once |
-| `mqttiumd_max_wills` | Wills, those of the connected clients included; past it a CONNECT with a Will is refused (0x80, or return code 3 in MQTT 3.1.1). At most an eighth of `mqttiumd_max_stored_messages` | 1,024 | 1 to 1,000,000 | Raising lets more clients have a Will |
+| `mqttiumd_max_wills` | Wills, those of the connected clients included; past it a CONNECT with a Will is refused (0x80, or return code 3 in MQTT 3.1.1). At most an eighth of `mqttiumd_max_stored_messages` | 1 for each client of `global_max_clients`, 4,096 at least | 1 to 1,000,000 | Raising lets more clients have a Will |
 | `mqttiumd_max_receivers` | Receivers of one message, and subscribers of one filter. A message for more is delivered to none and its publisher is told (0x97); a SUBSCRIBE of one more client to the same filter is refused | 1,024 | 1 to 1,024 | Lowering bounds what one publication may cost |
 
-These seven, and `max_connections`, say what the broker holds at most. A
+These seven, and `max_connections`, say what the broker holds at most.
+`global_max_clients 100000` alone is enough to serve so many clients: the
+subscriptions, the stored messages and the Wills left out follow it. A
 setting left out whose default would pass one that is written is lowered to
 it: `mqttiumd_max_stored_messages 800` leaves 100 places for the Wills. Two
 settings written that contradict each other refuse the configuration, and the
-refusal names both.
+refusal names both. The start says the seven on standard error, which are
+written and which follow the clients, and when
+`mqttiumd_stored_messages_limit` has no room for so many messages or Wills,
+how many it has room for:
+
+```text
+mqttiumd: limits: global_max_clients 100000 (written), mqttiumd_max_subscriptions 500000 (5 per client), mqttiumd_max_subscriptions_per_client 16384, mqttiumd_max_stored_messages 1000000 (10 per client), mqttiumd_max_retained_messages 4096, mqttiumd_max_wills 100000 (1 per client), mqttiumd_max_receivers 1024; the 268435456 bytes of mqttiumd_stored_messages_limit 25% hold at most 229376 messages of one receiver and 32768 Wills
+```
 
 `mqttiumd_stored_messages_limit` (`--stored-messages-limit` on the command
 line, which wins) bounds what the stored messages may take, retained messages
@@ -546,7 +555,7 @@ with it, at sixteen connections.
 | - | -: | -: |
 | Connections (`--max-connections`) | 16 | As many as sessions |
 | Sessions (`global_max_clients`) | 128 | 4,096 by default |
-| Subscriptions (`mqttiumd_max_subscriptions`) | 128 | 16,384 by default |
+| Subscriptions (`mqttiumd_max_subscriptions`) | 128 | 20,480 by default |
 | Filters per core request | 8 | 8; a larger SUBSCRIBE is split |
 | Receivers of a publication (`mqttiumd_max_receivers`) | 16 | 1,024 by default |
 | Packet read from the transport, bytes | 65,536 | 1,114,112 |
@@ -558,7 +567,7 @@ with it, at sixteen connections.
 | Writer queue | 32 | 1,024 |
 | Commands in flight | 16 | 16 per sixteen connections, at most 512 |
 | Timers | 512 | 512 per sixteen connections |
-| Stored messages, one for each receiver (`mqttiumd_max_stored_messages`, `references` in the journal) | - | 65,536 by default: seven eighths, 57,344, for the messages, and the whole for those the Wills become. The Wills, armed or waiting to be published, may take an eighth of the number, 8,192: more than the 1,024 a store keeps by default (`mqttiumd_max_wills`) |
+| Stored messages, one for each receiver (`mqttiumd_max_stored_messages`, `references` in the journal) | - | 65,536 by default: seven eighths, 57,344, for the messages, and the whole for those the Wills become. The Wills, armed or waiting to be published, may take an eighth of the number, 8,192: more than the 4,096 a store keeps by default (`mqttiumd_max_wills`) |
 | Physical receipts | 8,192 | 65,536 |
 | Closed generations remembered | 8 | 8 |
 | TLS handshakes in progress at once | 8 | 64 per TLS listener (`mqttiumd_tls_max_handshakes`) |
@@ -1660,7 +1669,7 @@ the saved producer ClientID; normal output QoS0/1 and durable Finish apply to it
 targets. Offline recipients remain responsible references after source expiry.
 Existing receipt retirement protects kind17 publication/payload identities.
 
-There are at most 1,024 intentions by default (`mqttiumd_max_wills`), of 32,768 payload bytes and 1,024 topic
+There are at most 4,096 intentions by default (`mqttiumd_max_wills`), of 32,768 payload bytes and 1,024 topic
 bytes each. They and the messages they become have the last eighth of
 `mqttiumd_stored_messages_limit`, and of the number of stored messages, that no
 other message takes. Large canonical Open receipts have a separate 8 MiB ceiling;

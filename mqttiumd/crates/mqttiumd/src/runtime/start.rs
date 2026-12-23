@@ -766,6 +766,11 @@ pub fn run(config: Config) -> Result<(), Failure> {
             .map_err(event_failure)?;
     }
     let store_limits = stored.limits(limits.capacities());
+    let mut line = config.settings.capacities.line();
+    if let Some(short) = stored.short_of(limits.capacities()) {
+        line = format!("{line}; {short}");
+    }
+    crate::console::err(format_args!("mqttiumd: limits: {line}"));
     let delivery_shards = config
         .delivery_shards
         .min(crate::delivery_shard::MAX_DELIVERY_SHARDS);

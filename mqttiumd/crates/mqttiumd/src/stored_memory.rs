@@ -181,6 +181,25 @@ impl Sizing {
             )
         })
     }
+
+    /// What the start says when the size has no room for the messages or the
+    /// Wills of `capacities`, however short: each takes `Budget::message`
+    /// beside its content.
+    pub fn short_of(&self, capacities: &Capacities) -> Option<String> {
+        let limits = self.limits(capacities).limits;
+        let (budget, wills) = (limits.budget, u64::from(capacities.wills));
+        let room = |share: u64| share / budget.message;
+        (room(budget.messages()) < limits.references.messages() || room(budget.wills) < wills)
+            .then(|| {
+                format!(
+                    "the {} bytes of mqttiumd_stored_messages_limit {} hold at most {} messages of one receiver and {} Wills",
+                    self.bytes,
+                    self.limit,
+                    room(budget.messages()),
+                    room(budget.wills)
+                )
+            })
+    }
 }
 
 /// The warning of a store that opened `over` a share of its budget.
@@ -507,6 +526,33 @@ mod tests {
             ),
             machine_of(8 * GIB)
         );
+    }
+
+    /// The start says the numbers the size has no room for, and nothing when
+    /// it has room for all.
+    #[test]
+    fn a_size_short_of_the_capacities_is_told_with_both_numbers() {
+        let of = |bytes| {
+            Sizing::of(
+                Some(StoredMessagesLimit::Bytes(bytes)),
+                Err(ReadError::Unavailable),
+            )
+            .unwrap()
+        };
+        let many = Capacities {
+            stored_messages: 1_000_000,
+            wills: 100_000,
+            ..Capacities::DEFAULT
+        };
+        // 875,000 messages and 125,000 Wills of 1,024 bytes.
+        assert_eq!(of(1_024_000_000).short_of(&many), None);
+        assert_eq!(
+            of(256 << 20).short_of(&many).as_deref(),
+            Some(
+                "the 268435456 bytes of mqttiumd_stored_messages_limit 268435456 hold at most 229376 messages of one receiver and 32768 Wills"
+            )
+        );
+        assert_eq!(of(256 << 20).short_of(&Capacities::DEFAULT), None);
     }
 
     #[test]

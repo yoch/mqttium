@@ -10,8 +10,6 @@ use core::fmt;
 
 pub const MAX_WILL_TOPIC_BYTES: usize = 1024;
 pub const MAX_WILL_PAYLOAD_BYTES: usize = 32_768;
-/// The most Wills of a store, armed or waiting to be published.
-pub const MAX_WILL_INTENTS: usize = 1_024;
 
 /// The supported profile has delay=0 and no other properties. `qos` is the
 /// Will QoS the client asked for; the action5/7 Open forms carry QoS 1 only.

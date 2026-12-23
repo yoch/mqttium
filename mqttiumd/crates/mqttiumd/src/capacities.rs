@@ -41,11 +41,11 @@ impl Capacities {
 
     pub const DEFAULT: Self = Self {
         sessions: 4_096,
-        subscriptions: mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS as u32,
+        subscriptions: SUBSCRIPTIONS_PER_SESSION * 4_096,
         subscriptions_per_client: mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS as u32,
         stored_messages: 65_536,
         retained_messages: mqttiumd_contract::retained::MAX_RETAINED_TOPICS as u32,
-        wills: mqttiumd_contract::will::MAX_WILL_INTENTS as u32,
+        wills: 4_096,
         receivers: 1_024,
     };
 
@@ -80,8 +80,21 @@ impl Capacities {
     }
 }
 
+/// What each session adds to a capacity the configuration leaves out: so many
+/// clients are served with `global_max_clients` alone, a Will each, which is
+/// less than an eighth of their messages.
+const SUBSCRIPTIONS_PER_SESSION: u32 = 5;
+const MESSAGES_PER_SESSION: u32 = 10;
+const _: () = assert!(
+    Capacities::MOST_SESSIONS * SUBSCRIPTIONS_PER_SESSION <= Capacities::MOST_SUBSCRIPTIONS
+        && Capacities::MOST_SESSIONS * MESSAGES_PER_SESSION <= Capacities::MOST_STORED_MESSAGES
+        && Capacities::MOST_SESSIONS <= Capacities::MOST_WILLS
+        && MESSAGES_PER_SESSION >= 8
+);
+
 /// The capacities a configuration writes. One it leaves out has its default,
-/// or less where another leaves it less room.
+/// more where the sessions ask for more, or less where another leaves it less
+/// room.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Written {
     /// `global_max_clients`.
@@ -120,14 +133,21 @@ impl Written {
     #[must_use]
     pub fn capacities(&self) -> Capacities {
         let default = Capacities::DEFAULT;
-        let subscriptions = self.subscriptions.unwrap_or(default.subscriptions);
-        let stored = self.stored_messages.unwrap_or(default.stored_messages);
+        let sessions = self.sessions.unwrap_or(default.sessions);
+        let subscriptions = self.subscriptions.unwrap_or_else(|| {
+            default
+                .subscriptions
+                .max(SUBSCRIPTIONS_PER_SESSION * sessions)
+        });
+        let stored = self
+            .stored_messages
+            .unwrap_or_else(|| default.stored_messages.max(MESSAGES_PER_SESSION * sessions));
         let wills = of_wills(stored);
         let or = |written: Option<u32>, default: u32, room: u32| {
             written.unwrap_or_else(|| default.min(room))
         };
         Capacities {
-            sessions: self.sessions.unwrap_or(default.sessions),
+            sessions,
             subscriptions,
             subscriptions_per_client: or(
                 self.subscriptions_per_client,
@@ -140,9 +160,56 @@ impl Written {
                 default.retained_messages,
                 stored - wills,
             ),
-            wills: or(self.wills, default.wills, wills),
+            wills: or(self.wills, default.wills.max(sessions), wills),
             receivers: self.receivers.unwrap_or(default.receivers),
         }
+    }
+
+    /// What the start says of them: each under its directive, whether it is
+    /// written, or what each client adds to it.
+    #[must_use]
+    pub fn line(&self) -> String {
+        let run = self.capacities();
+        let of = |directive: &str, written: Option<u32>, value: u32, each: u32| {
+            let why = match written {
+                Some(_) => " (written)".to_owned(),
+                None if each != 0 && value == each * run.sessions => {
+                    format!(" ({each} per client)")
+                }
+                None => String::new(),
+            };
+            format!("{directive} {value}{why}")
+        };
+        [
+            of("global_max_clients", self.sessions, run.sessions, 0),
+            of(
+                "mqttiumd_max_subscriptions",
+                self.subscriptions,
+                run.subscriptions,
+                SUBSCRIPTIONS_PER_SESSION,
+            ),
+            of(
+                "mqttiumd_max_subscriptions_per_client",
+                self.subscriptions_per_client,
+                run.subscriptions_per_client,
+                0,
+            ),
+            of(
+                "mqttiumd_max_stored_messages",
+                self.stored_messages,
+                run.stored_messages,
+                MESSAGES_PER_SESSION,
+            ),
+            of(
+                "mqttiumd_max_retained_messages",
+                self.retained_messages,
+                run.retained_messages,
+                0,
+            ),
+            of("mqttiumd_max_wills", self.wills, run.wills, 1),
+            of("mqttiumd_max_receivers", self.receivers, run.receivers, 0),
+        ]
+        .join(", ")
     }
 
     /// The refusals of the values written that others never let be reached,
@@ -309,6 +376,47 @@ mod tests {
                 assert!(refusals[0].contains(directive), "{refusals:?}");
             }
         }
+        // The clients alone bring what they need, and a written value wins.
+        let many = Written {
+            sessions: Some(100_000),
+            ..Written::default()
+        };
+        let run = many.capacities();
+        assert_eq!(
+            (run.subscriptions, run.stored_messages, run.wills),
+            (500_000, 1_000_000, 100_000)
+        );
+        assert_eq!(
+            many.line(),
+            "global_max_clients 100000 (written), \
+             mqttiumd_max_subscriptions 500000 (5 per client), \
+             mqttiumd_max_subscriptions_per_client 16384, \
+             mqttiumd_max_stored_messages 1000000 (10 per client), \
+             mqttiumd_max_retained_messages 4096, \
+             mqttiumd_max_wills 100000 (1 per client), \
+             mqttiumd_max_receivers 1024"
+        );
+        let few = Written {
+            stored_messages: Some(800),
+            ..many
+        };
+        let run = few.capacities();
+        assert_eq!((run.stored_messages, run.wills), (800, 100));
+        // Few clients keep the defaults.
+        let one = Written {
+            sessions: Some(1),
+            ..Written::default()
+        };
+        assert_eq!(
+            one.capacities(),
+            Capacities {
+                sessions: 1,
+                ..Capacities::DEFAULT
+            }
+        );
+        assert!(Written::default().line().starts_with(
+            "global_max_clients 4096, mqttiumd_max_subscriptions 20480 (5 per client), "
+        ));
         // The largest number of stored messages has room for the most Wills.
         let largest = Written {
             stored_messages: Some(Capacities::MOST_STORED_MESSAGES),
