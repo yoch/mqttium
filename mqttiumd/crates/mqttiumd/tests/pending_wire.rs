@@ -1439,83 +1439,98 @@ fn an_unfinished_qos2_exchange_stays_within_the_receive_maximum() {
     }
 }
 
-/// MQTT-3.1.2-25: a subscriber of Maximum Packet Size 128 and Receive
-/// Maximum 1. On topic `tl/t` (4 bytes) with QoS 1 and empty properties, the
-/// variable header is 9 bytes, so a 117-byte payload produces a 126-byte
-/// Remaining Length and an exact 128-byte packet (1 + 1 + 126 = 128), while a
-/// 118-byte payload produces a 127-byte Remaining Length and a 129-byte packet
-/// (1 + 1 + 127 = 129: body <= 128, whole packet > 128). The exact-fit packet
-/// is delivered, both the 129-byte and 300-byte packets are discarded without
-/// holding Receive Maximum, and a following short message arrives.
+/// MQTT-3.1.2-25: a subscriber of Maximum Packet Size 128, then 300, and
+/// Receive Maximum 1. On topic `tl/t` (4 bytes) with QoS 1 and empty
+/// properties, the variable header is 9 bytes. Under 128, a 117-byte payload
+/// makes an exact 128-byte packet (1 + 1 + 126 = 128) and a 118-byte one a
+/// 129-byte packet (1 + 1 + 127 = 129: body <= 128, whole packet > 128); under
+/// 300, where the Remaining Length takes two bytes, these are payloads of 288
+/// (1 + 2 + 297) and 289. The exact-fit packet is delivered, the one a byte
+/// longer and a much longer one are discarded without holding Receive
+/// Maximum, and a following short message arrives.
 #[test]
 fn a_too_large_delivery_is_discarded_as_if_completed() {
-    let broker = Broker::start();
-    let mut subscriber = Client::open(&broker);
-    subscriber.send(&connect_v5(
-        0x02,
-        &[0x21, 0, 1, 0x27, 0, 0, 0, 128],
-        b"too-large",
-    ));
-    assert!(
-        is_success(&subscriber.read()),
-        "conformance-guard: connected"
-    );
-    subscribe(&mut subscriber, V5, 1, b"tl/t", 1, 1);
-    subscribe(&mut subscriber, V5, 2, b"tl/m", 0, 0);
-    let mut publisher = connected(&broker, V5, b"too-large-publisher");
-    // Exact fit: 1 (fixed) + 1 (rem=126) + 2+4 (topic) + 2 (pid) + 1 (props) + 117 = 128 bytes.
-    publish_acknowledged(&mut publisher, V5, 1, b"tl/t", &[], &[b'E'; 117]);
-    let exact = subscriber.read();
-    let Read1::Packet(first, exact_body) = &exact else {
-        panic!("conformance-guard: exact-fit-delivery ({exact:02x?})");
-    };
-    assert!(
-        *first >> 4 == 3
-            && wire_packet_len(exact_body.len()) == 128
-            && exact_body.ends_with(&[b'E'; 117]),
-        "conformance-guard: exact-fit-128 (wire len {}, first {first:#04x})",
-        wire_packet_len(exact_body.len())
-    );
-    let exact_id = [exact_body[6], exact_body[7]];
-    subscriber.send(&packet(0x40, &exact_id));
-    // One byte over (body 127 <= 128, whole packet 1 + 1 + 127 = 129 > 128),
-    // a larger 300-byte payload, then a fitting short message.
-    publish_acknowledged(&mut publisher, V5, 2, b"tl/t", &[], &[b'O'; 118]);
-    publish_acknowledged(&mut publisher, V5, 3, b"tl/t", &[], &[b'L'; 300]);
-    publish_acknowledged(&mut publisher, V5, 4, b"tl/t", &[], b"short");
-    let mut read = Vec::new();
-    for _ in 0..40 {
-        marker(&mut publisher, V5, b"tl/m");
-        loop {
-            let Read1::Packet(first, body) = subscriber.read() else {
-                panic!("conformance-guard: delivery (read {read:02x?})");
-            };
-            assert!(first >> 4 == 3, "conformance-guard: publish ({first:02x})");
-            let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
-            if body[2..2 + length] == *b"tl/m" {
+    for (maximum, exact_fit) in [(128u16, 117), (300, 288)] {
+        let broker = Broker::start();
+        let mut subscriber = Client::open(&broker);
+        let [high, low] = maximum.to_be_bytes();
+        subscriber.send(&connect_v5(
+            0x02,
+            &[0x21, 0, 1, 0x27, 0, 0, high, low],
+            b"too-large",
+        ));
+        assert!(
+            is_success(&subscriber.read()),
+            "conformance-guard: connected"
+        );
+        let maximum = usize::from(maximum);
+        subscribe(&mut subscriber, V5, 1, b"tl/t", 1, 1);
+        subscribe(&mut subscriber, V5, 2, b"tl/m", 0, 0);
+        let mut publisher = connected(&broker, V5, b"too-large-publisher");
+        let payload = vec![b'E'; exact_fit];
+        publish_acknowledged(&mut publisher, V5, 1, b"tl/t", &[], &payload);
+        let exact = subscriber.read();
+        let Read1::Packet(first, exact_body) = &exact else {
+            panic!("conformance-guard: exact-fit-delivery ({maximum}: {exact:02x?})");
+        };
+        assert!(
+            *first >> 4 == 3
+                && wire_packet_len(exact_body.len()) == maximum
+                && exact_body.ends_with(&payload),
+            "conformance-guard: exact-fit-{maximum} (wire len {}, first {first:#04x})",
+            wire_packet_len(exact_body.len())
+        );
+        let exact_id = [exact_body[6], exact_body[7]];
+        subscriber.send(&packet(0x40, &exact_id));
+        // One byte over (the body alone would fit), a much larger payload,
+        // then a fitting short message.
+        let over = vec![b'O'; exact_fit + 1];
+        publish_acknowledged(&mut publisher, V5, 2, b"tl/t", &[], &over);
+        publish_acknowledged(
+            &mut publisher,
+            V5,
+            3,
+            b"tl/t",
+            &[],
+            &vec![b'L'; 3 * maximum],
+        );
+        publish_acknowledged(&mut publisher, V5, 4, b"tl/t", &[], b"short");
+        let mut read = Vec::new();
+        for _ in 0..40 {
+            marker(&mut publisher, V5, b"tl/m");
+            loop {
+                let Read1::Packet(first, body) = subscriber.read() else {
+                    panic!("conformance-guard: delivery ({maximum}: read {read:02x?})");
+                };
+                assert!(first >> 4 == 3, "conformance-guard: publish ({first:02x})");
+                let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
+                if body[2..2 + length] == *b"tl/m" {
+                    break;
+                }
+                if first & 0x06 != 0 {
+                    subscriber.send(&packet(0x40, &body[2 + length..4 + length]));
+                }
+                read.push(body);
+            }
+            if read.iter().any(|body| body.ends_with(b"short")) {
                 break;
             }
-            if first & 0x06 != 0 {
-                subscriber.send(&packet(0x40, &body[2 + length..4 + length]));
-            }
-            read.push(body);
+            std::thread::sleep(Duration::from_millis(50));
         }
-        if read.iter().any(|body| body.ends_with(b"short")) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !read
+                .iter()
+                .any(|body| wire_packet_len(body.len()) > maximum),
+            "conformance-assert: too-large-not-sent (maximum {maximum}, wire lengths {:?})",
+            read.iter()
+                .map(|b| wire_packet_len(b.len()))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            read.len() == 1 && read[0].ends_with(b"short"),
+            "conformance-assert: discarded-as-completed (maximum {maximum}, read {read:02x?})"
+        );
     }
-    assert!(
-        !read.iter().any(|body| wire_packet_len(body.len()) > 128),
-        "conformance-assert: too-large-not-sent (wire lengths {:?})",
-        read.iter()
-            .map(|b| wire_packet_len(b.len()))
-            .collect::<Vec<_>>()
-    );
-    assert!(
-        read.len() == 1 && read[0].ends_with(b"short"),
-        "conformance-assert: discarded-as-completed (read {read:02x?})"
-    );
 }
 
 #[test]
@@ -2915,29 +2930,64 @@ fn a_subscribe_is_answered_with_a_suback() {
 
 #[test]
 fn a_session_with_an_expiry_is_kept_after_its_connection_closes() {
-    let broker = Broker::start();
-    let (mut first, present) = session(&broker, 0x02, b"kept-client");
-    assert!(!present, "conformance-guard: fresh-session");
-    subscribe(&mut first, V5, 1, b"ke/t", 1, 1);
-    // The network connection closes without DISCONNECT.
-    drop(first);
-    std::thread::sleep(Duration::from_millis(300));
-    let mut publisher = connected(&broker, V5, b"kept-publisher");
-    publish_acknowledged(&mut publisher, V5, 7, b"ke/t", &[], b"kept");
-    let (mut second, present) = session(&broker, 0x00, b"kept-client");
-    let delivered = subscribe_resumed(&mut second, V5, b"ke/marker", b"ke/t", b"kept")
-        || delivered_within_markers(
-            &mut second,
-            &mut publisher,
-            V5,
-            b"ke/marker",
-            b"ke/t",
-            b"kept",
+    /// Whether the session of a Session Expiry Interval of `expiry` seconds
+    /// is present, and delivers a message published while it was absent, on
+    /// a connection made after the first one closed; and how long after.
+    fn kept(expiry: u32) -> (bool, bool, Duration) {
+        let broker = Broker::start();
+        let mut property = vec![0x11];
+        property.extend_from_slice(&expiry.to_be_bytes());
+        let connect = |flags: u8| {
+            let mut client = Client::open(&broker);
+            client.send(&connect_v5(flags, &property, b"kept-client"));
+            let read = client.read();
+            assert!(
+                is_success(&read),
+                "conformance-guard: connected ({read:02x?})"
+            );
+            let Read1::Packet(_, body) = read else {
+                unreachable!()
+            };
+            (client, body[0] & 1 == 1)
+        };
+        let mut publisher = connected(&broker, V5, b"kept-publisher");
+        let (mut first, present) = connect(0x02);
+        assert!(!present, "conformance-guard: fresh-session");
+        subscribe(&mut first, V5, 1, b"ke/t", 1, 1);
+        // The network connection closes without DISCONNECT.
+        let closed = Instant::now();
+        drop(first);
+        std::thread::sleep(Duration::from_millis(300));
+        publish_acknowledged(&mut publisher, V5, 7, b"ke/t", &[], b"kept");
+        let (mut second, present) = connect(0x00);
+        let away = closed.elapsed();
+        let delivered = subscribe_resumed(&mut second, V5, b"ke/marker", b"ke/t", b"kept")
+            || delivered_within_markers(
+                &mut second,
+                &mut publisher,
+                V5,
+                b"ke/marker",
+                b"ke/t",
+                b"kept",
+            );
+        (present, delivered, away)
+    }
+
+    // A short interval, one of five minutes, and the one that never ends.
+    for expiry in [2, 300, u32::MAX] {
+        // A machine that took longer than the interval to come back proves
+        // nothing: once more, five times at most.
+        let within = (0..5)
+            .map(|_| kept(expiry))
+            .find(|(_, _, away)| away.as_secs() < u64::from(expiry));
+        let Some((present, delivered, away)) = within else {
+            panic!("conformance-guard: back-within-the-interval ({expiry} s)");
+        };
+        assert!(
+            present && delivered,
+            "conformance-assert: session-stored-after-close (Session Expiry Interval {expiry} s, back after {away:?}: Session Present {present}, stored message delivered {delivered})"
         );
-    assert!(
-        present && delivered,
-        "conformance-assert: session-stored-after-close (Session Present {present}, stored message delivered {delivered})"
-    );
+    }
 }
 
 #[test]

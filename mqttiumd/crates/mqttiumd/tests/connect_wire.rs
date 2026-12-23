@@ -1138,14 +1138,25 @@ fn still_open(client: &mut Client) -> Vec<Read1> {
 #[test]
 fn a_wrong_protocol_name_is_refused_then_closed() {
     let broker = Broker::start();
-    let (first, closed) = refused_and_closed(&broker, &connect_named(b"MQIsdp", V5, b"wrong-name"));
-    // The broker MAY close at once, or reveal that it is an MQTT server
-    // with CONNACK 0x84 (Unsupported Protocol Version) before the close.
-    let refusal = first == Read1::Closed
-        || matches!(&first, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] == 0x84);
+    // The 3.1 name, the right name in lower case, and a near match.
+    let accepted: Vec<_> = [&b"MQIsdp"[..], b"mqtt", b"MQTTx"]
+        .into_iter()
+        .map(|name| {
+            let (first, closed) =
+                refused_and_closed(&broker, &connect_named(name, V5, b"wrong-name"));
+            (String::from_utf8_lossy(name).into_owned(), first, closed)
+        })
+        // The broker MAY close at once, or reveal that it is an MQTT server
+        // with CONNACK 0x84 (Unsupported Protocol Version) before the close.
+        .filter(|(_, first, closed)| {
+            let refusal = *first == Read1::Closed
+                || matches!(first, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] == 0x84);
+            !(refusal && *closed)
+        })
+        .collect();
     assert!(
-        refusal && closed,
-        "conformance-assert: protocol-name-refused (Protocol Name MQIsdp: {first:02x?}, closed {closed})"
+        accepted.is_empty(),
+        "conformance-assert: protocol-name-refused (name, answer, closed: {accepted:02x?})"
     );
 }
 
@@ -1888,14 +1899,22 @@ fn a_refusal_connack_has_session_present_0() {
 
 #[test]
 fn a_legacy_refusal_connack_has_session_present_0() {
-    // A refused CONNECT of a ClientID whose session is stored (Clean Start
-    // 0; level 5: a Will with a Will Delay Interval, level 4: a User Name,
-    // both outside the profile).
-    let refused_on_a_stored_session = |level: u8| -> Read1 {
+    let control = refusal_with_a_stored_session(V311);
+    assert!(
+        matches!(&control, Read1::Packet(0x20, body) if body[..] == [1, 0]),
+        "conformance-guard: session-stored ({control:02x?})"
+    );
+    // Two CONNECTs of a ClientID whose session is stored (Clean Session 0)
+    // that are refused, each with its return code: a User Name on a listener
+    // without credentials (4), and a Will Topic longer than the broker takes
+    // (3, server unavailable).
+    let mut user = Vec::new();
+    bytes_field(b"user", &mut user);
+    let will = concatenated(&will_fields(V311, &[b'w'; 1_025], b"gone"));
+    for (flags, tail, code) in [(0x80, user, 4), (0x04 | 0x08, will, 3)] {
         let broker = Broker::start();
-        let stored = lasting_connect(level, 0x00, b"stored", &[]);
         let mut first = Client::open(&broker);
-        first.send(&stored);
+        first.send(&lasting_connect(V311, 0x00, b"stored", &[]));
         assert!(is_success(&first.read()), "conformance-guard: connected");
         first.send(&[0xe0, 0]);
         assert_eq!(
@@ -1904,32 +1923,17 @@ fn a_legacy_refusal_connack_has_session_present_0() {
             "conformance-guard: disconnected"
         );
         let mut refused = Client::open(&broker);
-        if level == V5 {
-            let mut will = vec![5, 0x18, 0, 0, 0, 10];
-            bytes_field(b"will/t", &mut will);
-            bytes_field(b"gone", &mut will);
-            refused.send(&lasting_connect(level, 0x04 | 0x08, b"stored", &will));
-        } else {
-            let mut user = Vec::new();
-            bytes_field(b"user", &mut user);
-            refused.send(&lasting_connect(level, 0x80, b"stored", &user));
-        }
-        refused.read()
-    };
-    let control = refusal_with_a_stored_session(V311);
-    assert!(
-        matches!(&control, Read1::Packet(0x20, body) if body[..] == [1, 0]),
-        "conformance-guard: session-stored ({control:02x?})"
-    );
-    let read = refused_on_a_stored_session(V311);
-    assert!(
-        matches!(&read, Read1::Packet(0x20, body) if body.len() == 2 && body[1] != 0),
-        "conformance-guard: refused ({read:02x?})"
-    );
-    assert!(
-        matches!(&read, Read1::Packet(0x20, body) if body[0] == 0),
-        "conformance-assert: legacy-refusal-session-present-0 ({read:02x?})"
-    );
+        refused.send(&lasting_connect(V311, flags, b"stored", &tail));
+        let read = refused.read();
+        assert!(
+            matches!(&read, Read1::Packet(0x20, body) if body.len() == 2 && body[1] == code),
+            "conformance-guard: refused-with-code-{code} ({read:02x?})"
+        );
+        assert!(
+            matches!(&read, Read1::Packet(0x20, body) if body[0] == 0),
+            "conformance-assert: legacy-refusal-session-present-0 (return code {code}: {read:02x?})"
+        );
+    }
 }
 
 /// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)

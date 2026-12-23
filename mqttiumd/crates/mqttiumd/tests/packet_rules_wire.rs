@@ -389,7 +389,9 @@ fn a_legacy_nul_in_a_topic_name_is_closed() {
 }
 
 /// MQTT-1.5.5-1 for the Remaining Length: a PINGREQ whose length 0 is
-/// written on two bytes (C0 80 00) is malformed; C0 00 gets a PINGRESP.
+/// written on two bytes (C0 80 00) is malformed; C0 00 gets a PINGRESP. So
+/// is a QoS 1 PUBLISH whose length 127 takes two bytes, or 128 three; the
+/// same PUBLISH with the shortest form is acknowledged.
 #[test]
 fn a_remaining_length_on_more_bytes_than_needed_is_refused() {
     let valid = answer(V5, &[0xc0, 0]);
@@ -402,28 +404,73 @@ fn a_remaining_length_on_more_bytes_than_needed_is_refused() {
         refused(&read),
         "conformance-assert: noncanonical-remaining-length-refused ({read:02x?})"
     );
+    for (length, shortest, longer) in [
+        (127, &[0x7f][..], &[0xff, 0x00][..]),
+        (128, &[0x80, 0x01], &[0x80, 0x81, 0x00]),
+    ] {
+        // Its topic fills the PUBLISH: 12 bytes are around it.
+        let publish = publish_qos1(V5, &vec![b't'; length - 12], 7);
+        let (head, body) = publish.split_at(1 + shortest.len());
+        assert!(
+            head[1..] == *shortest && body.len() == length,
+            "conformance-guard: remaining-length-{length}"
+        );
+        let valid = answer(V5, &publish);
+        assert!(
+            matches!(valid, Read1::Packet(0x40, _)),
+            "conformance-guard: valid-publish-answered ({length}: {valid:02x?})"
+        );
+        let read = answer(V5, &[&[0x32], longer, body].concat());
+        assert!(
+            refused(&read),
+            "conformance-assert: noncanonical-remaining-length-refused ({length}: {read:02x?})"
+        );
+    }
 }
 
 /// MQTT-1.5.5-1 for a Variable Byte Integer inside a packet: a PUBLISH whose
-/// Property Length 0 is written on two bytes (80 00) is malformed. The same
-/// PUBLISH with the one-byte length is acknowledged.
+/// Property Length 0 is written on two bytes (80 00) is malformed, and so is
+/// one whose Property Length 127 takes two bytes, or 128 three. The same
+/// PUBLISH with the shortest form is acknowledged.
 #[test]
 fn a_property_length_on_more_bytes_than_needed_is_refused() {
-    let valid = answer(V5, &publish_qos1(V5, b"q/t", 7));
-    assert!(
-        matches!(valid, Read1::Packet(0x40, _)),
-        "conformance-guard: valid-publish-answered ({valid:02x?})"
-    );
-    let mut body = Vec::new();
-    bytes_field(b"q/t", &mut body);
-    body.extend_from_slice(&7u16.to_be_bytes());
-    body.extend_from_slice(&[0x80, 0x00]);
-    body.extend_from_slice(b"payload");
-    let read = answer(V5, &packet(0x32, &body));
-    assert!(
-        refused(&read),
-        "conformance-assert: noncanonical-property-length-refused ({read:02x?})"
-    );
+    let publish = |property_length: &[u8], properties: &[u8]| {
+        let mut body = Vec::new();
+        bytes_field(b"q/t", &mut body);
+        body.extend_from_slice(&7u16.to_be_bytes());
+        body.extend_from_slice(property_length);
+        body.extend_from_slice(properties);
+        body.extend_from_slice(b"payload");
+        answer(V5, &packet(0x32, &body))
+    };
+    for (length, shortest, longer) in [
+        (0, &[0x00][..], &[0x80, 0x00][..]),
+        (127, &[0x7f], &[0xff, 0x00]),
+        (128, &[0x80, 0x01], &[0x80, 0x81, 0x00]),
+    ] {
+        // One User Property fills them: 6 bytes are around its value.
+        let mut properties = Vec::new();
+        if length > 0 {
+            properties.push(0x26);
+            bytes_field(b"n", &mut properties);
+            bytes_field(&vec![b'v'; length - 6], &mut properties);
+        }
+        assert_eq!(
+            properties.len(),
+            length,
+            "conformance-guard: property-length"
+        );
+        let valid = publish(shortest, &properties);
+        assert!(
+            matches!(valid, Read1::Packet(0x40, _)),
+            "conformance-guard: valid-publish-answered ({length}: {valid:02x?})"
+        );
+        let read = publish(longer, &properties);
+        assert!(
+            refused(&read),
+            "conformance-assert: noncanonical-property-length-refused ({length}: {read:02x?})"
+        );
+    }
 }
 
 #[test]
@@ -479,6 +526,7 @@ fn an_ill_formed_utf8_topic_name_is_refused() {
     let accepted = not_refused(
         vec![
             ("ill-formed UTF-8", publish_answer(V5, b"t/\xff")),
+            ("surrogate", publish_answer(V5, b"t/\xed\xa0\x80")),
             (
                 "identifier before the Topic Name",
                 answer(V5, &packet(0x32, &reordered)),
@@ -913,7 +961,10 @@ fn ill_formed_filters_answered(level: u8, subscribe: bool) -> Vec<(&'static str,
 
 #[test]
 fn an_ill_formed_utf8_subscribe_filter_is_refused() {
-    let accepted = not_refused(ill_formed_filters_answered(V5, true), refused);
+    let mut answers = ill_formed_filters_answered(V5, true);
+    let surrogate = list_body(V5, &[], &[(b"s/\xed\xa0\x80", Some(1))]);
+    answers.push(("surrogate", answer(V5, &packet(0x82, &surrogate))));
+    let accepted = not_refused(answers, refused);
     assert!(
         accepted.is_empty(),
         "conformance-assert: subscribe-filter-utf8 (not refused: {accepted:02x?})"
@@ -922,7 +973,10 @@ fn an_ill_formed_utf8_subscribe_filter_is_refused() {
 
 #[test]
 fn an_ill_formed_utf8_unsubscribe_filter_is_refused() {
-    let accepted = not_refused(ill_formed_filters_answered(V5, false), refused);
+    let mut answers = ill_formed_filters_answered(V5, false);
+    let surrogate = list_body(V5, &[], &[(b"s/\xed\xa0\x80", None)]);
+    answers.push(("surrogate", answer(V5, &packet(0xa2, &surrogate))));
+    let accepted = not_refused(answers, refused);
     assert!(
         accepted.is_empty(),
         "conformance-assert: unsubscribe-filter-utf8 (not refused: {accepted:02x?})"
@@ -931,7 +985,10 @@ fn an_ill_formed_utf8_unsubscribe_filter_is_refused() {
 
 #[test]
 fn a_legacy_ill_formed_utf8_subscribe_filter_is_closed() {
-    let open = not_refused(ill_formed_filters_answered(V311, true), closed);
+    let mut answers = ill_formed_filters_answered(V311, true);
+    let surrogate = list_body(V311, &[], &[(b"s/\xed\xa0\x80", Some(1))]);
+    answers.push(("surrogate", answer(V311, &packet(0x82, &surrogate))));
+    let open = not_refused(answers, closed);
     assert!(
         open.is_empty(),
         "conformance-assert: legacy-subscribe-filter-utf8 (not closed: {open:02x?})"
@@ -941,6 +998,8 @@ fn a_legacy_ill_formed_utf8_subscribe_filter_is_closed() {
 #[test]
 fn a_legacy_ill_formed_utf8_unsubscribe_filter_is_closed() {
     let mut answers = ill_formed_filters_answered(V311, false);
+    let surrogate = list_body(V311, &[], &[(b"s/\xed\xa0\x80", None)]);
+    answers.push(("surrogate", answer(V311, &packet(0xa2, &surrogate))));
     // Insert a 0x00 padding byte between two valid filters: a decoder that
     // packs filters contiguously must close the connection rather than skip it.
     let mut padded = 5u16.to_be_bytes().to_vec();
