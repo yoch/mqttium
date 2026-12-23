@@ -65,7 +65,8 @@ at admission; later replacement or removal never reroutes an old obligation.
 The destination limit, 1,024, applies to distinct sessions after aggregation,
 not matching filters. Exactly 1,024 is allowed. One more refuses the complete
 durable admission or explicitly drops the whole volatile occurrence before any
-output. The per-literal route limit, 1,024, and the total subscription limit,
+output. The limit is on the receivers: a retained message at QoS 0 dropped for
+all of them still replaces the retained value of its topic. The per-literal route limit, 1,024, and the total subscription limit,
 16,384, remain in force. [ADR 0031](decisions/0031-hierarchical-subscriptions.md) records
 the decision and versioned canonical options; current schema 16 and schema 17 (pinned certificates) refuse older formats
 without modification or implicit migration.

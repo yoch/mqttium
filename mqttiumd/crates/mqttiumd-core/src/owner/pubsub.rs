@@ -1435,20 +1435,16 @@ impl Owner {
                 ingress_order,
             },
         };
-        let Some(selected) = self.select_qos0(source, topic, live, draft)? else {
-            return Ok(changed(Change::Qos0Admit {
-                connection,
-                ingress_order,
-                live: None,
-            }));
-        };
+        // Dropped for more receivers than an admission takes, the message
+        // still gives its topic its value.
+        let selected = self.select_qos0(source, topic, live, draft)?;
         // A connected receiver, that is one whose settings are installed,
         // gets the message by its lane, at once, as any published at QoS 0:
         // it keeps its order with them. The store keeps the value, and a
         // copy for each of the others (record 0032).
         let mut lanes = alloc::vec::Vec::new();
         let mut absent = alloc::vec::Vec::new();
-        for target in selected.iter() {
+        for target in selected.iter().flat_map(|selected| selected.iter()) {
             match self.settled_connection(target.session) {
                 Some(generation) => lanes.push(super::DelegatedQos0Target {
                     target: target.session,

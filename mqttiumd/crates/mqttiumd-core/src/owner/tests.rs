@@ -5683,13 +5683,9 @@ fn close_wide(world: &mut World, connection: u64) {
     );
 }
 
-/// A retained QoS 0 message for sessions 2 and 3, session 2 absent: its
-/// command and what else the step sent.
-fn retained_qos0_to_one_absent(world: &mut World) -> (EffectId, Command, Vec<(EffectId, Effect)>) {
-    world.owner.lifecycle_enabled = true;
-    close_wide(world, 11);
-    let _ = world.drain();
-    let mut packet = qos0_packet(CONN, 1, b"p1/example");
+/// The producer's message `order` at QoS 0 to sessions 2 and 3, with RETAIN.
+fn retained_qos0_packet(order: u64) -> Input {
+    let mut packet = qos0_packet(CONN, order, b"p1/example");
     if let Input::Packet {
         packet: InboundPacket::Publish { retain, .. },
         ..
@@ -5697,7 +5693,16 @@ fn retained_qos0_to_one_absent(world: &mut World) -> (EffectId, Command, Vec<(Ef
     {
         *retain = true;
     }
-    world.applied(packet);
+    packet
+}
+
+/// A retained QoS 0 message for sessions 2 and 3, session 2 absent: its
+/// command and what else the step sent.
+fn retained_qos0_to_one_absent(world: &mut World) -> (EffectId, Command, Vec<(EffectId, Effect)>) {
+    world.owner.lifecycle_enabled = true;
+    close_wide(world, 11);
+    let _ = world.drain();
+    world.applied(retained_qos0_packet(1));
     let mut sent = run_volatile(world);
     let at = sent
         .iter()
@@ -5727,6 +5732,48 @@ fn a_retained_qos0_message_is_stored_for_the_absent_sessions_only() {
     assert_eq!(stored, [SessionId::new(2)]);
     let frames = volatile_frames(&sent, 12);
     assert_eq!(frames.len(), 1, "{sent:?}");
+}
+
+/// A retained QoS 0 message for more receivers than an admission takes is
+/// dropped for all of them. Its value still replaces the one of its topic.
+#[test]
+fn a_retained_qos0_message_for_too_many_receivers_keeps_its_value() {
+    use crate::contract::pubsub::Qos0DropReason;
+    let mut facts = fixture(EPOCH);
+    facts[1] = RecoveredFact::Limits {
+        max_targets_per_admission: 1,
+        max_topic_bytes: 16,
+        max_payload_bytes: PayloadBytes::new(8),
+    };
+    let mut world = World::cold(EPOCH, CAPACITY);
+    world.applied(page(&facts, true));
+    world.applied(connect(CONN, b"p1-producer"));
+    world.applied(product_settings(CONN, 8));
+    let _ = world.drain();
+    world.owner.lifecycle_enabled = true;
+    world.applied(retained_qos0_packet(1));
+    let sent = run_volatile(&mut world);
+    let [
+        (
+            _,
+            Effect::Qos0Dropped {
+                target: None,
+                reason,
+                ..
+            },
+        ),
+        (_, Effect::Persist { command }),
+        (_, Effect::ArmDeadline { .. }),
+    ] = &sent[..]
+    else {
+        panic!("{sent:?}")
+    };
+    assert_eq!(*reason, Qos0DropReason::CapacityExceeded);
+    let Recipe::RetainedQos0(value) = command.recipe.get() else {
+        panic!("{command:?}")
+    };
+    assert!(value.targets.is_empty());
+    assert_eq!(value.costs.references, References::new(1));
 }
 
 /// One work turn of `session`: the read of the store it asks for, if any.
