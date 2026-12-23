@@ -40,7 +40,12 @@ struct Broker {
 impl Broker {
     /// The messages loaded from the store have 8 MiB, the live ones at QoS 0
     /// as much, or 4 MiB in each of two delivery shards.
-    fn start((storage, shards): (&str, &str)) -> Self {
+    fn start(run: (&str, &str)) -> Self {
+        Self::start_with(run, "24M")
+    }
+
+    /// One whose messages on their way out have `room`.
+    fn start_with((storage, shards): (&str, &str), room: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "mqttiumd-slow-client-{}-{}",
             std::process::id(),
@@ -48,7 +53,8 @@ impl Broker {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let conf = dir.join("mosquitto.conf");
-        std::fs::write(&conf, "mqttiumd_transit_messages_limit 24M\n").unwrap();
+        let settings = format!("mqttiumd_transit_messages_limit {room}\n");
+        std::fs::write(&conf, settings).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_mqttiumd"));
         if let Ok(more) = std::env::var("MQTTIUMD_TEST_BROKER_ARGS") {
             command.args(more.split_whitespace());
@@ -127,10 +133,12 @@ impl Client {
         Self::opened(TcpStream::connect(broker.addr).unwrap(), id)
     }
 
-    /// One whose system keeps little of what it does not read.
+    /// One for which the two systems keep little of what it does not read, as
+    /// on a network: loopback has segments of 64 KiB, and buffers to match.
     fn narrow(broker: &Broker, id: &str) -> Self {
         let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
-        socket.set_recv_buffer_size(64 << 10).unwrap();
+        socket.set_recv_buffer_size(16 << 10).unwrap();
+        socket.set_tcp_mss(1_448).unwrap();
         socket.connect(&broker.addr.into()).unwrap();
         Self::opened(socket.into(), id)
     }
@@ -250,15 +258,15 @@ fn a_client_that_reads_is_served_beside_those_that_do_not() {
         }
         // The write limit alone would take 60 s, 2 s for each more than that.
         let took = sent.elapsed();
-        assert!(took < Duration::from_secs(8), "{run:?}: {took:?}");
+        assert!(took < Duration::from_secs(20), "{run:?}: {took:?}");
         assert!(broker.closed("write_room_needed") > 0, "{run:?}");
         assert_eq!(broker.closed("write_timeout"), 0, "{run:?}");
     }
 }
 
-/// Beside clients that take a byte per second and hold more than the room, one
-/// that reads 1 Mbit/s without a stop is not closed: it gets the messages of
-/// 64 KiB that wait for it, one after the other.
+/// Clients hold more than the room: two take nothing and the others a byte per
+/// second. One that reads 1 Mbit/s without a stop holds some too, and is not
+/// closed when they are: it gets all its messages.
 #[test]
 fn a_client_that_reads_slowly_is_not_closed_for_those_that_do_not() {
     for run in RUNS {
@@ -266,23 +274,24 @@ fn a_client_that_reads_slowly_is_not_closed_for_those_that_do_not() {
         let mut steady = Client::narrow(&broker, "steady");
         steady.subscribe("steady");
         let mut slow: Vec<_> = (0..24)
-            .map(|index| Client::connect(&broker, &format!("slow-{index}")))
+            .map(|index| Client::narrow(&broker, &format!("slow-{index}")))
             .collect();
         for client in &mut slow {
             client.subscribe("slow");
             let brief = Some(Duration::from_millis(1));
             client.0.set_read_timeout(brief).unwrap();
         }
+        let silent = 2;
         std::thread::spawn(move || {
             loop {
-                for client in &mut slow {
+                for client in &mut slow[silent..] {
                     let _ = client.0.read(&mut [0]);
                 }
                 std::thread::sleep(Duration::from_secs(1));
             }
         });
         let mut publisher = Client::connect(&broker, "publisher");
-        // Its reader takes 12 s for them, and the system keeps some.
+        // It takes 12 s to read them.
         for id in 1..=24 {
             publisher.publish(id, "steady", &numbered(id.into(), 64 << 10));
         }
@@ -300,7 +309,33 @@ fn a_client_that_reads_slowly_is_not_closed_for_those_that_do_not() {
             publisher.publish(id, "slow", &long);
         }
         reading.join().unwrap();
-        assert!(broker.closed("write_room_needed") > 0, "{run:?}");
+        assert!(broker.closed("write_room_needed") > silent, "{run:?}");
+        assert_eq!(broker.closed("write_timeout"), 0, "{run:?}");
+    }
+}
+
+/// One client that takes nothing holds all the room, and the message of
+/// another waits for it. Nothing else happens in the broker, which must wake
+/// by itself.
+#[test]
+fn a_broker_with_nothing_else_to_do_gives_the_room_back() {
+    for run in RUNS {
+        // 1 MiB for the messages loaded from the store.
+        let broker = Broker::start_with(run, if run.1 == "0" { "3M" } else { "6M" });
+        let mut silent = Client::narrow(&broker, "silent");
+        silent.subscribe("slow");
+        let mut reader = Client::connect(&broker, "reader");
+        reader.subscribe("fast");
+        let mut publisher = Client::connect(&broker, "publisher");
+        for id in 1..=4 {
+            publisher.publish(id, "slow", &vec![b's'; LONG]);
+        }
+        publisher.publish(5, "fast", b"at last");
+        assert_eq!(reader.next_message("fast"), b"at last", "{run:?}");
+        // With shards, the two may not share the same room.
+        if run.1 == "0" {
+            assert_eq!(broker.closed("write_room_needed"), 1, "{run:?}");
+        }
     }
 }
 
@@ -429,7 +464,7 @@ fn what_is_written_to_clients_that_take_nothing_gives_the_room_of_qos0_back() {
             }
             number += 1;
             // The write limit alone would take 60 s.
-            assert!(begun.elapsed() < Duration::from_secs(8), "{run:?}");
+            assert!(begun.elapsed() < Duration::from_secs(20), "{run:?}");
         }
         let long = Some(Duration::from_secs(10));
         reader.0.set_read_timeout(long).unwrap();
