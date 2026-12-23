@@ -8,7 +8,7 @@
 //! connection, 0 while it has none) is skipped where the receivers of a
 //! publication are chosen; the publication goes on for the others and its
 //! publisher is answered as usual. A subscription's retained replay is
-//! never truncated and is counted at its commit, so it may take a session
+//! never truncated and is counted at its commits, so it may take a session
 //! past the threshold; a detach makes W zero without removing what is
 //! queued. Such a session takes no new publication until definitive
 //! outcomes bring it below. The count is a reservation: taken
@@ -257,8 +257,8 @@ impl Owner {
     /// What an applied store answer or sweep changes in the counts: a
     /// finished or expired delivery ends one obligation; the sweep ends
     /// each QoS 1/2 copy it removed (on the coordinator only: a shard is
-    /// told of the same removals); a subscription's retained replay adds
-    /// the QoS 1/2 copies it queued.
+    /// told of the same removals); a subscription's retained replay, or a
+    /// page of one, adds the QoS 1/2 copies it queued.
     pub(super) fn queue_input_applied(&mut self, input: &Input) {
         // Without a bound the counts are never read (`queue_cap`), and the
         // bound is set once, before any traffic; a shard's owner, which has
@@ -274,6 +274,9 @@ impl Owner {
                 CommitFacts::DeliveryFinished { target, .. }
                 | CommitFacts::DeliveryExpired { target, .. } => self.release_queued(target, 1),
                 CommitFacts::SubscriptionsChanged {
+                    session, replayed, ..
+                }
+                | CommitFacts::ReplayPageServed {
                     session, replayed, ..
                 } if replayed > 0 && !self.queue.reports => {
                     if let Some(&index) = self.session_by_id.get(&session) {

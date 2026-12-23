@@ -543,6 +543,25 @@ impl InFlight {
     fn deadline(&self) -> Option<DeadlineToken> {
         (self.deadline != NO_DEADLINE).then_some(self.deadline)
     }
+
+    /// Its outcome is not known yet: `resolution`, or the deadline `armed`
+    /// alone, brings the next answer. The answers asked before still count.
+    fn still_unknown(
+        &mut self,
+        phase: CommandPhase,
+        resolution: Option<(DeadlineToken, EffectId)>,
+        armed: Option<DeadlineToken>,
+    ) {
+        self.phase = phase;
+        if let Some((deadline, effect)) = resolution {
+            self.deadline = deadline;
+            let asked = core::mem::replace(&mut self.answers, Answers::new(effect));
+            self.answers = asked.with(effect);
+        }
+        if let Some(deadline) = armed {
+            self.deadline = deadline;
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
