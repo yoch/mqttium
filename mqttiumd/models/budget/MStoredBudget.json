@@ -70,8 +70,8 @@
         "RemoveReplay": "tested in repaired-replays",
         "ServeReplayPage": "tested in repaired-replays",
         "FinishReplayCopy": "tested in repaired-replays",
-        "ExpireReplayCopy": "tested in repaired-replays",
-        "SweepReplayCopy": "tested in repaired-replays",
+        "ExpireReplayCopy": "tested in repaired-replays-expiry",
+        "SweepReplayCopy": "tested in repaired-replays-expiry",
         "EndReplaySession": "tested in repaired-replays"
       }
     },
@@ -122,8 +122,8 @@
         "RemoveReplay": "tested in repaired-replays",
         "ServeReplayPage": "tested in repaired-replays",
         "FinishReplayCopy": "tested in repaired-replays",
-        "ExpireReplayCopy": "tested in repaired-replays",
-        "SweepReplayCopy": "tested in repaired-replays",
+        "ExpireReplayCopy": "tested in repaired-replays-expiry",
+        "SweepReplayCopy": "tested in repaired-replays-expiry",
         "EndReplaySession": "tested in repaired-replays"
       }
     },
@@ -174,8 +174,8 @@
         "RemoveReplay": "tested in repaired-replays",
         "ServeReplayPage": "tested in repaired-replays",
         "FinishReplayCopy": "tested in repaired-replays",
-        "ExpireReplayCopy": "tested in repaired-replays",
-        "SweepReplayCopy": "tested in repaired-replays",
+        "ExpireReplayCopy": "tested in repaired-replays-expiry",
+        "SweepReplayCopy": "tested in repaired-replays-expiry",
         "EndReplaySession": "tested in repaired-replays"
       }
     },
@@ -219,8 +219,8 @@
         "RemoveReplay": "tested in repaired-replays",
         "ServeReplayPage": "tested in repaired-replays",
         "FinishReplayCopy": "tested in repaired-replays",
-        "ExpireReplayCopy": "tested in repaired-replays",
-        "SweepReplayCopy": "tested in repaired-replays",
+        "ExpireReplayCopy": "tested in repaired-replays-expiry",
+        "SweepReplayCopy": "tested in repaired-replays-expiry",
         "EndReplaySession": "tested in repaired-replays"
       }
     },
@@ -267,8 +267,8 @@
         "RemoveReplay": "tested in repaired-replays",
         "ServeReplayPage": "tested in repaired-replays",
         "FinishReplayCopy": "tested in repaired-replays",
-        "ExpireReplayCopy": "tested in repaired-replays",
-        "SweepReplayCopy": "tested in repaired-replays",
+        "ExpireReplayCopy": "tested in repaired-replays-expiry",
+        "SweepReplayCopy": "tested in repaired-replays-expiry",
         "EndReplaySession": "tested in repaired-replays"
       }
     },
@@ -312,8 +312,8 @@
         "RemoveReplay": "tested in repaired-replays",
         "ServeReplayPage": "tested in repaired-replays",
         "FinishReplayCopy": "tested in repaired-replays",
-        "ExpireReplayCopy": "tested in repaired-replays",
-        "SweepReplayCopy": "tested in repaired-replays",
+        "ExpireReplayCopy": "tested in repaired-replays-expiry",
+        "SweepReplayCopy": "tested in repaired-replays-expiry",
         "EndReplaySession": "tested in repaired-replays"
       }
     },
@@ -359,8 +359,8 @@
         "RemoveReplay": "tested in repaired-replays",
         "ServeReplayPage": "tested in repaired-replays",
         "FinishReplayCopy": "tested in repaired-replays",
-        "ExpireReplayCopy": "tested in repaired-replays",
-        "SweepReplayCopy": "tested in repaired-replays",
+        "ExpireReplayCopy": "tested in repaired-replays-expiry",
+        "SweepReplayCopy": "tested in repaired-replays-expiry",
         "EndReplaySession": "tested in repaired-replays"
       }
     },
@@ -410,13 +410,60 @@
         "RemoveReplay": "tested in repaired-replays",
         "ServeReplayPage": "tested in repaired-replays",
         "FinishReplayCopy": "tested in repaired-replays",
-        "ExpireReplayCopy": "tested in repaired-replays",
-        "SweepReplayCopy": "tested in repaired-replays",
+        "ExpireReplayCopy": "tested in repaired-replays-expiry",
+        "SweepReplayCopy": "tested in repaired-replays-expiry",
         "EndReplaySession": "tested in repaired-replays"
       }
     },
     {
       "config": "MStoredBudget-repaired-replays.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "BudgetExact",
+        "OneCursorEach",
+        "OneCopyAndOneCursorAbove",
+        "EveryCopyCanLeave"
+      ],
+      "disabled_actions": {
+        "AdmitCmd1": "tested in repaired-budget-ops",
+        "AttemptRefusedCmd2": "tested in repaired-open-raise",
+        "CheckpointClean": "tested in repaired-open-noreceipt",
+        "AdmitRetainedV1": "tested in repaired-budget-ops",
+        "EmergencyReplayOverBudget": "tested in repaired-budget-ops",
+        "ReplaceRetainedSmaller": "tested in repaired-budget-ops",
+        "ArmWill": "tested in repaired-budget-ops",
+        "FireWill": "tested in repaired-budget-ops",
+        "FinishOneRef": "tested in repaired-budget-ops",
+        "AdmitClientQueueMsg": "tested in repaired-will-bytes",
+        "CutClient": "tested in repaired-will-bytes",
+        "FireClientWill": "tested in repaired-will-bytes",
+        "ReconnectClientWithWill": "tested in repaired-will-bytes",
+        "ReconnectClientNoWill": "tested in repaired-will-bytes",
+        "DrainClientQueue": "tested in repaired-will-bytes",
+        "FinishFiredWill": "tested in repaired-will-bytes",
+        "ReopenSameLimits": "tested in repaired-will-bytes",
+        "StartRotation": "tested in repaired-open-raise",
+        "AdmitPostRotCmd5": "tested in repaired-open-raise",
+        "PersistStateForOpen": "tested in repaired-open-lower",
+        "Crash": "tested in repaired-open-raise",
+        "OpenReadOnlyPass": "tested in repaired-open-raise",
+        "RetryAfterRefusal": "tested in repaired-open-lower",
+        "Step2_0_WalCheckpoint": "tested in repaired-open-raise",
+        "Step2a_WriteImgR1": "tested in repaired-open-raise",
+        "Step2a_RenameNext": "tested in repaired-open-raise",
+        "Step2b_CleanLog": "tested in repaired-open-raise",
+        "Step2c_RemoveSidecars": "tested in repaired-open-raise",
+        "Step2c_WriteImgRlim": "tested in repaired-open-raise",
+        "Step2d_FreshMlog": "tested in repaired-open-raise",
+        "Step2e_OpenEpoch": "tested in repaired-open-raise",
+        "ExpireReplayCopy": "tested in repaired-replays-expiry",
+        "SweepReplayCopy": "tested in repaired-replays-expiry"
+      }
+    },
+    {
+      "config": "MStoredBudget-repaired-replays-expiry.cfg",
       "kind": "repaired",
       "expect": "pass",
       "invariants": [
