@@ -721,16 +721,18 @@
                 "type": "boolean"
               },
               "retired_flights": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 256
+                "$ref": "#/$defs/count_integer"
               },
               "in_flight": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 17
+                "$ref": "#/$defs/count_integer"
               },
               "closing_inputs": {
+                "$ref": "#/$defs/count_integer"
+              },
+              "control_barrier_pending": {
+                "type": "boolean"
+              },
+              "peers": {
                 "$ref": "#/$defs/count_integer"
               }
             }

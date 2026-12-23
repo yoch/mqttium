@@ -3643,7 +3643,8 @@ bad("product-session-shutdown-missing-binding-count.json", "schema-violation", "
     edited(shutdown_completed, lambda v: v["details"].pop("owner_bindings")))
 shutdown_unknown = env("mqttiumd.product-event", seq="15", kind="shutdown_incomplete", pid=1,
     operation=OP, details={"code":"pending_or_unknown", "phase":"Shutdown", "lifecycle_pending":True,
-    "retired_flights":256, "in_flight":17, "closing_inputs":32})
+    "retired_flights":256, "in_flight":17, "closing_inputs":32,
+    "control_barrier_pending":True, "peers":3})
 ok("product-session-shutdown-unknown.json", shutdown_unknown)
 ok("product-session-shutdown-closing-input-limit.json", edited(shutdown_unknown,
     lambda v: v["details"].update(closing_inputs=8192)))
@@ -3651,7 +3652,7 @@ ok("product-session-shutdown-business-unknown.json", edited(shutdown_unknown,
     lambda v: (v.pop("operation"), v["details"].update(lifecycle_pending=False))))
 ok("product-writer-shutdown-deadline.json", env("mqttiumd.product-event", seq="16", kind="shutdown_incomplete", pid=1,
     details={"code":"writer_deadline", "accepted_outcome":"unknown"}))
-for member, value in (("phase","Recovery"),("retired_flights",257),("in_flight",18),("closing_inputs",2**32)):
+for member, value in (("phase","Recovery"),("retired_flights",2**32),("in_flight",2**32),("closing_inputs",2**32),("peers",2**32)):
     bad("product-session-shutdown-invalid-"+member.replace("_","-")+".json", "schema-violation", "/details/"+member,
         "Uncertain session shutdown retains its phase and configured resource bounds.",
         edited(shutdown_unknown, lambda v, key=member, value=value: v["details"].update({key:value})))

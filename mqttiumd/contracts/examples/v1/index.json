@@ -2343,6 +2343,12 @@
       "why": "Uncertain session shutdown retains its phase and configured resource bounds."
     },
     {
+      "file": "contracts/examples/v1/invalid/product-session-shutdown-invalid-peers.json",
+      "code": "schema-violation",
+      "pointer": "/details/peers",
+      "why": "Uncertain session shutdown retains its phase and configured resource bounds."
+    },
+    {
       "file": "contracts/examples/v1/invalid/product-session-shutdown-missing-original-operation.json",
       "code": "schema-violation",
       "pointer": "",

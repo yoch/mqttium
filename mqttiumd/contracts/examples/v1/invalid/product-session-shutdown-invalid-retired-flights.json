@@ -14,8 +14,10 @@
     "code": "pending_or_unknown",
     "phase": "Shutdown",
     "lifecycle_pending": true,
-    "retired_flights": 257,
+    "retired_flights": 4294967296,
     "in_flight": 17,
-    "closing_inputs": 32
+    "closing_inputs": 32,
+    "control_barrier_pending": true,
+    "peers": 3
   }
 }

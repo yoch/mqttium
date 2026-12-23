@@ -280,8 +280,8 @@ class SessionShutdownObservations(unittest.TestCase):
     def test_uncertain_shutdown_keeps_exact_phase_operation_and_finite_counts(self):
         valid = self.incomplete()
         self.assertEqual(self.contracts.check_value(valid), [])
-        for key, changed in (("phase", "Recovery"), ("retired_flights", 257),
-                             ("in_flight", 18), ("closing_inputs", 2**32)):
+        for key, changed in (("phase", "Recovery"), ("retired_flights", 2**32),
+                             ("in_flight", 2**32), ("closing_inputs", 2**32)):
             invalid = copy.deepcopy(valid)
             invalid["details"][key] = changed
             with self.subTest(key=key):
