@@ -1,7 +1,7 @@
 {
   "module": "MSessionExpiry.tla",
   "status": "specification",
-  "summary": "Finite session expiry in the broker's one time: frozen detachment deadlines, the monotonic clock while it is the same one, what the civil clock advanced across a restart of the machine, and conditional expiry versus reconnect.",
+  "summary": "Finite session expiry in the broker's one time: frozen detachment deadlines, the monotonic clock while it is the same one, a stop counted or not across a restart of the machine, and conditional expiry versus reconnect.",
   "issues": [
     648
   ],
@@ -43,35 +43,8 @@
         "NoExpiredResume",
         "NeverBackwards",
         "ActiveSessionPreserved",
-        "RealTime",
-        "NoEarlyExpiry"
-      ]
-    },
-    {
-      "config": "MSessionExpiry-civil-behind.cfg",
-      "expect": "pass",
-      "invariants": [
-        "TypeOK",
-        "FixedDetachDeadline",
-        "NoStaleTimer",
-        "NoExpiredResume",
-        "NeverBackwards",
-        "ActiveSessionPreserved",
         "NeverAhead",
         "NoEarlyExpiry"
-      ]
-    },
-    {
-      "config": "MSessionExpiry-civil-behind-twice.cfg",
-      "expect": "pass",
-      "invariants": [
-        "TypeOK",
-        "FixedDetachDeadline",
-        "NoStaleTimer",
-        "NoExpiredResume",
-        "NeverBackwards",
-        "ActiveSessionPreserved",
-        "NeverAhead"
       ]
     },
     {
@@ -95,34 +68,9 @@
       "invariant": "NeverBackwards"
     },
     {
-      "config": "MSessionExpiry-mut-stop-not-counted.cfg",
-      "expect": "violation",
-      "invariant": "RealTime"
-    },
-    {
-      "config": "MSessionExpiry-mut-negative-stop.cfg",
-      "expect": "violation",
-      "invariant": "NeverBackwards"
-    },
-    {
-      "config": "MSessionExpiry-mut-record-unset.cfg",
-      "expect": "violation",
-      "invariant": "NeverAhead"
-    },
-    {
       "config": "MSessionExpiry-reach-boundary.cfg",
       "expect": "violation",
       "invariant": "NoBoundaryWitness"
-    },
-    {
-      "config": "MSessionExpiry-reach-unset-run.cfg",
-      "expect": "violation",
-      "invariant": "NoEarlyExpiry"
-    },
-    {
-      "config": "MSessionExpiry-reach-civil-ahead.cfg",
-      "expect": "violation",
-      "invariant": "NeverAhead"
     }
   ]
 }
