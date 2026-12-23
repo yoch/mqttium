@@ -52,6 +52,12 @@
 (* no read was under way, those that took some are closed too, once each   *)
 (* has had its time. The first in the line is tried again after each time. *)
 (*                                                                         *)
+(* A client that does not read while it sends takes nothing, for as long   *)
+(* as its message is on its way, or as the broker leaves its socket unread *)
+(* because it has no place for what comes. It has done nothing wrong. It   *)
+(* is judged as one that took some: after those that are silent, but in    *)
+(* the end it is closed too.                                               *)
+(*                                                                         *)
 (* The transport also reports the end of the answers to what a client      *)
 (* publishes. The next answer waits for that report.                       *)
 (***************************************************************************)
@@ -72,6 +78,7 @@ CONSTANTS
     Leaves,         \* how many connections end; Always: those of the clients that are not slow end
                     \* as often as they like
     Slow,           \* sessions whose client may take bytes for ever and never a whole message
+    Senders,        \* those of them whose client does not read while it sends
     Operations,     \* TRUE: a message is claimed in the store before the transport gets it
     Replies,        \* most answers to its own messages that a client waits for at once
     Mutation        \* "none", or the one rule left out
@@ -104,6 +111,10 @@ Mutations == {
     "a-time-stays-for-the-next-content",
     "the-others-are-not-awaited",
     "each-first-reader-starts-the-time-again",
+    "one-left-unread-is-silent",
+    "one-that-sends-is-silent",
+    "a-stop-counts-only-at-the-end",
+    "one-left-unread-is-spared",
     "a-reply-is-taken-for-a-message",
     "a-page-keeps-what-cannot-be-sent",
     "an-end-keeps-what-cannot-be-sent",
@@ -114,6 +125,8 @@ Mutations == {
     "the-bound-forgets-what-waits-for-the-window",
     "reads-take-rows-of-the-table"
 }
+
+ASSUME Senders \subseteq Slow
 
 VARIABLES
     rows,           \* [Sessions -> its rows in order: [q: the QoS, 0 or 1; w: what it
@@ -137,6 +150,9 @@ VARIABLES
                     \* its time began; 0 without a time]
     over,           \* [Sessions -> BOOLEAN: this time is over]
     took,           \* [Sessions -> BOOLEAN: the client took something since it began]
+    stopped,        \* [Sessions -> BOOLEAN: the broker leaves its socket unread]
+    sends,          \* [Sessions -> what the broker knows of a send of its own in this time:
+                    \* "no" one, "bytes" of one, or it was left "unread" at some moment]
     unserved,       \* BOOLEAN: somebody has waited as long as such a time, and no read was under
                     \* way in all of it
     given,          \* [Sessions -> the transport has the rows up to this one]
@@ -154,7 +170,7 @@ lineVars == <<state, line, rank, want>>
 readVars == <<taken, page, again, old>>
 sessionVars == <<connected, left, given, op>>
 replyVars == <<replies, reporting>>
-timeVars == <<noted, over, took>>
+timeVars == <<noted, over, took, stopped, sends>>
 noteVars == <<timeVars, unserved>>
 vars == <<rows, published, written, after, lineVars, readVars, sessionVars, noteVars, replyVars,
           look, overtaken, empty>>
@@ -183,6 +199,7 @@ Init ==
     /\ connected = [s \in Sessions |-> Stored = 0] /\ left = 0
     /\ noted = [s \in Sessions |-> 0] /\ given = [s \in Sessions |-> 0]
     /\ over = [s \in Sessions |-> FALSE] /\ took = [s \in Sessions |-> FALSE]
+    /\ stopped = [s \in Sessions |-> FALSE] /\ sends = [s \in Sessions |-> "no"]
     /\ unserved = FALSE
     /\ replies = [s \in Sessions |-> 0] /\ reporting = [s \in Sessions |-> FALSE]
     /\ op = [s \in Sessions |-> NoOp]
@@ -413,7 +430,7 @@ CanWrite(s) ==
     /\ connected[s] /\ written[s] < Len(rows[s]) /\ (Operations => written[s] < given[s])
     /\ LET m == rows[s][written[s] + 1] IN m.in = "memory" /\ (m.q = 0 \/ written[s] < Window)
 Write(s) ==
-    /\ CanWrite(s)
+    /\ CanWrite(s) /\ ~stopped[s]
     /\ LET i == written[s] + 1
            stays == /\ rows[s][i].q = 1
                     /\ \/ AllLoaded + rows[s][i].w <= Threshold
@@ -427,14 +444,15 @@ Write(s) ==
           /\ over' = [over EXCEPT ![s] =
                         @ /\ (noted[s] > 1 \/ Mutation = "a-time-stays-for-the-next-content")]
           /\ took' = [took EXCEPT ![s] = noted[s] > 1]
+          /\ sends' = [sends EXCEPT ![s] = IF noted[s] > 1 THEN @ ELSE "no"]
           /\ Settle(s, rows'[s], written'[s], TRUE)
     /\ StillUnserved
-    /\ UNCHANGED <<replyVars, taken, old, connected, left, overtaken>>
+    /\ UNCHANGED <<stopped, replyVars, taken, old, connected, left, overtaken>>
     /\ IF Mutation = "written-content-wakes-nobody" THEN UNCHANGED look ELSE LookAgain
 
 \* An acknowledgement, which opens the window. No fairness: it may never come.
 Acknowledge(s) ==
-    /\ connected[s] /\ written[s] > 0
+    /\ connected[s] /\ written[s] > 0 /\ ~stopped[s]
     /\ Remove(s, 1) /\ written' = [written EXCEPT ![s] = @ - 1]
     /\ IF Mutation = "opened-window-asks-nothing" THEN UNCHANGED lineVars
        ELSE Settle(s, rows'[s], written'[s], TRUE)
@@ -507,33 +525,64 @@ NothingToGiveUp ==
     Mutation = "waiting-content-stays" \/ \A s \in Sessions : Unsendable(s) = {}
 Stopped == Refused /\ NothingToGiveUp
 
+\* The client took and sent nothing since its time began, though the broker read its socket in all
+\* of it. Otherwise it may be one that does not read before its send returns: it is not silent,
+\* and is asked after those that are.
+Silent(s) ==
+    /\ ~took[s]
+    /\ CASE Mutation = "one-left-unread-is-silent" -> sends[s] # "bytes"
+         [] Mutation = "one-that-sends-is-silent" -> sends[s] # "unread"
+         [] Mutation = "a-stop-counts-only-at-the-end" -> sends[s] # "bytes" /\ ~stopped[s]
+         [] OTHER -> sends[s] = "no"
+
 \* The time of a client begins when it is seen to have something to take: while there is no
 \* room, all of them are looked at again and again. It begins again when all that the client
 \* had then has left, and once it is over if the client took something: but not if the line
-\* has waited as long.
+\* has waited as long. The same if it sent something, or was left unread at some moment of it.
 Lacks == line # <<>> /\ ~(Fits(want[Head(line)]) /\ RowsAreFree)
 Begin(s) ==
     /\ Lacks /\ Slow # {} /\ Given(s) # {}
     /\ \/ noted[s] = 0 /\ (Mutation = "only-the-first-look-sees-them" => look)
-       \/ /\ over[s] /\ took[s]
-          /\ ~unserved \/ Mutation = "a-time-starts-again-while-nobody-reads"
+       \/ /\ over[s] /\ ~Silent(s)
+          /\ \/ ~unserved
+             \/ Mutation = "a-time-starts-again-while-nobody-reads"
+             \/ Mutation = "one-left-unread-is-spared" /\ sends[s] = "unread"
     /\ noted' = [noted EXCEPT ![s] = Cardinality(Given(s))]
     /\ over' = [over EXCEPT ![s] = @ /\ Mutation = "a-time-stays-for-the-next-content"]
     /\ took' = [took EXCEPT ![s] = FALSE]
-    /\ UNCHANGED <<unserved, rows, published, written, after, lineVars, readVars, sessionVars,
-                   replyVars, look, overtaken, empty>>
+    /\ sends' = [sends EXCEPT ![s] = IF stopped[s] THEN "unread" ELSE "no"]
+    /\ UNCHANGED <<stopped, unserved, rows, published, written, after, lineVars, readVars,
+                   sessionVars, replyVars, look, overtaken, empty>>
 
 \* A client takes some of a message. No fairness: it may never do it.
 Take(s) ==
-    /\ noted[s] > 0 /\ ~took[s] /\ took' = [took EXCEPT ![s] = TRUE]
-    /\ UNCHANGED <<noted, over, unserved, rows, published, written, after, lineVars, readVars,
-                   sessionVars, replyVars, look, overtaken, empty>>
+    /\ noted[s] > 0 /\ ~took[s] /\ ~stopped[s] /\ took' = [took EXCEPT ![s] = TRUE]
+    /\ UNCHANGED <<noted, over, stopped, sends, unserved, rows, published, written, after,
+                   lineVars, readVars, sessionVars, replyVars, look, overtaken, empty>>
+
+\* A client is in the middle of a send, and reads nothing before it returns. Some of what it
+\* sends comes, or the broker leaves its socket unread because it has no place for it. No
+\* fairness: the client may send for ever, and the broker may stop and go on for ever.
+Send(s) ==
+    /\ s \in Senders /\ noted[s] > 0 /\ sends[s] = "no" /\ sends' = [sends EXCEPT ![s] = "bytes"]
+    /\ UNCHANGED <<noted, over, took, stopped, unserved, rows, published, written, after, lineVars,
+                   readVars, sessionVars, replyVars, look, overtaken, empty>>
+Stop(s) ==
+    /\ s \in Senders /\ connected[s] /\ ~stopped[s]
+    /\ stopped' = [stopped EXCEPT ![s] = TRUE]
+    /\ sends' = [sends EXCEPT ![s] = IF noted[s] > 0 /\ @ = "no" THEN "unread" ELSE @]
+    /\ UNCHANGED <<noted, over, took, unserved, rows, published, written, after, lineVars,
+                   readVars, sessionVars, replyVars, look, overtaken, empty>>
+Resume(s) ==
+    /\ stopped[s] /\ stopped' = [stopped EXCEPT ![s] = FALSE]
+    /\ UNCHANGED <<noted, over, took, sends, unserved, rows, published, written, after, lineVars,
+                   readVars, sessionVars, replyVars, look, overtaken, empty>>
 
 \* The time of a client is over. This may come at any moment after the beginning.
 Over(s) ==
     /\ noted[s] > 0 /\ ~over[s] /\ over' = [over EXCEPT ![s] = TRUE]
-    /\ UNCHANGED <<noted, took, unserved, rows, published, written, after, lineVars, readVars,
-                   sessionVars, replyVars, look, overtaken, empty>>
+    /\ UNCHANGED <<noted, took, stopped, sends, unserved, rows, published, written, after,
+                   lineVars, readVars, sessionVars, replyVars, look, overtaken, empty>>
 
 \* Somebody has waited as long, whoever was the first, and no read was under way.
 Unserved ==
@@ -542,13 +591,12 @@ Unserved ==
     /\ UNCHANGED <<timeVars, rows, published, written, after, lineVars, readVars, sessionVars,
                    replyVars, look, overtaken, empty>>
 
-\* Who is closed while there is no room: one whose time is over and that took nothing. If there
-\* is none, and the line has waited as long, one that took something, once each of the others
-\* has had its time.
-Silent(s) == over[s] /\ ~took[s]
+\* Who is closed while there is no room: one whose time is over and that is silent. If there is
+\* none, and the line has waited as long, one that is not, once each of the others has had its
+\* time.
 Late(s) ==
-    \/ Silent(s)
-    \/ /\ over[s] /\ unserved
+    \/ over[s] /\ Silent(s)
+    \/ /\ over[s] /\ unserved /\ ~(Mutation = "one-left-unread-is-spared" /\ sends[s] = "unread")
        /\ \/ \A t \in Sessions : Given(t) # {} => over[t] /\ ~Silent(t)
           \/ Mutation = "the-others-are-not-awaited"
 
@@ -567,6 +615,7 @@ End(s) ==
     /\ connected' = [connected EXCEPT ![s] = FALSE]
     /\ noted' = [noted EXCEPT ![s] = 0] /\ over' = [over EXCEPT ![s] = FALSE]
     /\ took' = [took EXCEPT ![s] = FALSE] /\ given' = [given EXCEPT ![s] = 0]
+    /\ stopped' = [stopped EXCEPT ![s] = FALSE] /\ sends' = [sends EXCEPT ![s] = "no"]
     /\ replies' = [replies EXCEPT ![s] = 0] /\ reporting' = [reporting EXCEPT ![s] = FALSE]
     /\ op' = [op EXCEPT ![s].now = FALSE]
     /\ written' = [written EXCEPT ![s] = 0] /\ after' = [after EXCEPT ![s] = 0]
@@ -654,7 +703,8 @@ Next ==
                            \/ Ask(s) \/ Refuse(s) \/ Answer(s)
                            \/ Receive(s) \/ Report(s)
                            \/ Leave(s) \/ Close(s) \/ Drop(s) \/ Return(s)
-                           \/ Begin(s) \/ Take(s) \/ Over(s)
+                           \/ Begin(s) \/ Take(s) \/ Over(s) \/ Send(s) \/ Stop(s)
+                           \/ Resume(s)
     \/ Done
 
 \* What the owner, the store and the transport do is done in the end; what a client or a
@@ -681,7 +731,9 @@ TypeOK ==
                            /\ after[s] <= Len(rows[s])
     /\ Cardinality({line[i] : i \in 1..Len(line)}) = Len(line)
     /\ \A s \in Sessions : /\ noted[s] <= Cardinality(Given(s))
-                           /\ took[s] => noted[s] > 0
+                           /\ took[s] \/ sends[s] # "no" => noted[s] > 0
+                           /\ sends[s] \in {"no", "bytes", "unread"}
+                           /\ stopped[s] => s \in Senders /\ connected[s]
     /\ unserved => line # <<>>
 
 \* What is loaded or may come stays within the part. The only excess is one message beside
@@ -735,11 +787,13 @@ NothingHoldsTheLine ==
 \* Whoever may be closed had something to take, has it still, and had its time for it.
 NobodyIsClosedBeforeItsTime == \A s \in Sessions : Late(s) => noted[s] > 0
 
-\* A client that took something is closed only if each of those that have something to take
-\* took some too.
+\* A client that took or sent something, or was left unread, is closed only if each of those
+\* that have something to take is in one of these two cases, and nobody reads.
+Excused(s) == took[s] \/ sends[s] # "no"
 TheSilentAreClosedFirst ==
     \A s \in Sessions :
-        Late(s) /\ took[s] => \A t \in Sessions : Given(t) # {} => took[t]
+        Late(s) /\ Excused(s) =>
+            unserved /\ \A t \in Sessions : Given(t) # {} => Excused(t)
 
 \* Who has a row to read and could send it reads in the end, if its client acknowledges.
 \* (NobodyIsForgotten says that it waits; this one, that what it has loaded lets it.)
@@ -804,6 +858,10 @@ NoReportAmongMessagesWitness ==
 NoCloseForALongMessageWitness ==
     ~\E s \in Sessions : /\ left = 0 /\ ~connected[s] /\ rows[s] # <<>>
                          /\ rows[s][1].w > Bound /\ line # <<>>
+
+\* A client that the broker left unread, and that took nothing, is closed in the end.
+NoCloseOfOneLeftUnreadWitness ==
+    ~\E s \in Sessions : sends[s] = "unread" /\ ~took[s] /\ Late(s) /\ Lacks
 
 \* A message at QoS 0 is written though the window is full.
 NoQos0WithAFullWindowWitness ==

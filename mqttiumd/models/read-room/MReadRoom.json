@@ -53,7 +53,10 @@
         "Receive": "tested in repaired-replies",
         "Refuse": "tested in repaired-operations",
         "Report": "tested in repaired-replies",
+        "Resume": "tested in repaired-senders",
         "Return": "tested in repaired-leave",
+        "Send": "tested in repaired-senders",
+        "Stop": "tested in repaired-senders",
         "Take": "no client is slow; tested in repaired-slow-clients",
         "Unserved": "no client is slow; tested in repaired-slow-clients"
       }
@@ -90,6 +93,9 @@
         "Receive": "tested in repaired-replies",
         "Refuse": "tested in repaired-operations",
         "Report": "tested in repaired-replies",
+        "Resume": "tested in repaired-senders",
+        "Send": "tested in repaired-senders",
+        "Stop": "tested in repaired-senders",
         "Take": "no client is slow; tested in repaired-slow-clients",
         "Unserved": "no client is slow; tested in repaired-slow-clients"
       }
@@ -126,6 +132,9 @@
         "Receive": "tested in repaired-replies",
         "Refuse": "tested in repaired-operations",
         "Report": "tested in repaired-replies",
+        "Resume": "tested in repaired-senders",
+        "Send": "tested in repaired-senders",
+        "Stop": "tested in repaired-senders",
         "Take": "no client is slow; tested in repaired-slow-clients",
         "Unserved": "no client is slow; tested in repaired-slow-clients"
       }
@@ -159,7 +168,10 @@
         "Receive": "tested in repaired-replies",
         "Refuse": "tested in repaired-operations",
         "Report": "tested in repaired-replies",
+        "Resume": "tested in repaired-senders",
         "Return": "tested in repaired-leave",
+        "Send": "tested in repaired-senders",
+        "Stop": "tested in repaired-senders",
         "Take": "no client is slow; tested in repaired-slow-clients",
         "Unserved": "no client is slow; tested in repaired-slow-clients"
       }
@@ -194,7 +206,10 @@
         "Receive": "tested in repaired-replies",
         "Refuse": "tested in repaired-operations",
         "Report": "tested in repaired-replies",
+        "Resume": "tested in repaired-senders",
         "Return": "tested in repaired-leave",
+        "Send": "tested in repaired-senders",
+        "Stop": "tested in repaired-senders",
         "Take": "no client is slow; tested in repaired-slow-clients",
         "Unserved": "no client is slow; tested in repaired-slow-clients"
       }
@@ -228,6 +243,9 @@
         "Receive": "tested in repaired-replies",
         "Refuse": "tested in repaired-operations",
         "Report": "tested in repaired-replies",
+        "Resume": "tested in repaired-senders",
+        "Send": "tested in repaired-senders",
+        "Stop": "tested in repaired-senders",
         "Take": "no client is slow; tested in repaired-slow-clients",
         "Unserved": "no client is slow; tested in repaired-slow-clients"
       }
@@ -264,7 +282,10 @@
         "Receive": "tested in repaired-replies",
         "Refuse": "tested in repaired-operations",
         "Report": "tested in repaired-replies",
+        "Resume": "tested in repaired-senders",
         "Return": "tested in repaired-leave",
+        "Send": "tested in repaired-senders",
+        "Stop": "tested in repaired-senders",
         "Take": "no client is slow; tested in repaired-slow-clients",
         "Unserved": "no client is slow; tested in repaired-slow-clients"
       }
@@ -301,6 +322,9 @@
         "Receive": "tested in repaired-replies",
         "Refuse": "tested in repaired-operations",
         "Report": "tested in repaired-replies",
+        "Resume": "tested in repaired-senders",
+        "Send": "tested in repaired-senders",
+        "Stop": "tested in repaired-senders",
         "Take": "no client is slow; tested in repaired-slow-clients",
         "Unserved": "no client is slow; tested in repaired-slow-clients"
       }
@@ -334,12 +358,53 @@
         "Receive": "tested in repaired-replies",
         "Refuse": "tested in repaired-operations",
         "Report": "tested in repaired-replies",
+        "Resume": "tested in repaired-senders",
+        "Send": "tested in repaired-senders",
+        "Stop": "tested in repaired-senders",
         "Take": "no client is slow; tested in repaired-slow-clients",
         "Unserved": "no client is slow; tested in repaired-slow-clients"
       }
     },
     {
       "config": "MReadRoom-repaired-slow-clients.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "WithinThePart",
+        "TheSilentKeepLittle",
+        "InOrderOfArrival",
+        "OneEmptyPage",
+        "OneClientKeepsLittle",
+        "RoomIsForARead",
+        "NothingIsHeldInVain",
+        "OnlyWhoCanSendWaits",
+        "NobodyIsForgotten",
+        "NobodyStopsItself",
+        "NothingHoldsTheLine",
+        "NobodyIsClosedBeforeItsTime",
+        "TheSilentAreClosedFirst"
+      ],
+      "property": "WhoWaitsReads",
+      "disabled_actions": {
+        "Answer": "tested in repaired-operations",
+        "Ask": "tested in repaired-operations",
+        "Claim": "tested in repaired-claims",
+        "ClaimWithoutRoom": "tested in repaired-claims",
+        "Drop": "a client that is closed has no read under way; tested in repaired-long-messages",
+        "GiveUp": "every message is as long as the bound, so none waits behind the window; tested in repaired-long-messages",
+        "Leave": "tested in repaired-leave",
+        "Publish": "the messages are in the store from the start; tested in repaired-line",
+        "Receive": "tested in repaired-replies",
+        "Refuse": "tested in repaired-operations",
+        "Report": "tested in repaired-replies",
+        "Resume": "tested in repaired-senders",
+        "Send": "tested in repaired-senders",
+        "Stop": "tested in repaired-senders"
+      }
+    },
+    {
+      "config": "MReadRoom-repaired-senders.cfg",
       "kind": "repaired",
       "expect": "pass",
       "invariants": [
@@ -403,7 +468,10 @@
         "Publish": "the messages are in the store from the start; tested in repaired-line",
         "Receive": "tested in repaired-replies",
         "Refuse": "tested in repaired-operations",
-        "Report": "tested in repaired-replies"
+        "Report": "tested in repaired-replies",
+        "Resume": "tested in repaired-senders",
+        "Send": "tested in repaired-senders",
+        "Stop": "tested in repaired-senders"
       }
     },
     {
@@ -436,7 +504,10 @@
         "Leave": "tested in repaired-leave",
         "Receive": "tested in repaired-replies",
         "Refuse": "tested in repaired-operations",
-        "Report": "tested in repaired-replies"
+        "Report": "tested in repaired-replies",
+        "Resume": "tested in repaired-senders",
+        "Send": "tested in repaired-senders",
+        "Stop": "tested in repaired-senders"
       }
     },
     {
@@ -469,7 +540,10 @@
         "Publish": "the messages are in the store from the start; tested in repaired-line",
         "Receive": "tested in repaired-replies",
         "Refuse": "tested in repaired-operations",
-        "Report": "tested in repaired-replies"
+        "Report": "tested in repaired-replies",
+        "Resume": "tested in repaired-senders",
+        "Send": "tested in repaired-senders",
+        "Stop": "tested in repaired-senders"
       }
     },
     {
@@ -480,6 +554,47 @@
       "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
       "pending": {
         "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-one-left-unread-is-silent.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "TheSilentAreClosedFirst",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-one-that-sends-is-silent.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "TheSilentAreClosedFirst",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-a-stop-counts-only-at-the-end.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "TheSilentAreClosedFirst",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-one-left-unread-is-spared.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "WhoWaitsReads",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "pending": {
+        "date": "2026-12-24",
         "reason": "The test that the README names has not been seen to fail with this defect yet."
       }
     },
@@ -512,6 +627,9 @@
         "GiveUp": "too few messages behind the window; tested in repaired-window",
         "Over": "no client is slow; tested in repaired-slow-clients",
         "Refuse": "tested in repaired-operations",
+        "Resume": "tested in repaired-senders",
+        "Send": "tested in repaired-senders",
+        "Stop": "tested in repaired-senders",
         "Take": "no client is slow; tested in repaired-slow-clients",
         "Unserved": "no client is slow; tested in repaired-slow-clients",
         "Wait": "the only message always has room; tested in repaired-line"
@@ -559,6 +677,9 @@
         "Receive": "tested in repaired-replies",
         "Refuse": "tested in repaired-operations",
         "Report": "tested in repaired-replies",
+        "Resume": "tested in repaired-senders",
+        "Send": "tested in repaired-senders",
+        "Stop": "tested in repaired-senders",
         "Take": "no client is slow; tested in repaired-slow-clients",
         "Unserved": "no client is slow; tested in repaired-slow-clients"
       }
@@ -592,7 +713,10 @@
         "Publish": "the messages are in the store from the start; tested in repaired-line",
         "Receive": "tested in repaired-replies",
         "Refuse": "tested in repaired-operations",
-        "Report": "tested in repaired-replies"
+        "Report": "tested in repaired-replies",
+        "Resume": "tested in repaired-senders",
+        "Send": "tested in repaired-senders",
+        "Stop": "tested in repaired-senders"
       }
     },
     {
@@ -639,6 +763,9 @@
         "Receive": "tested in repaired-replies",
         "Refuse": "tested in repaired-operations",
         "Report": "tested in repaired-replies",
+        "Resume": "tested in repaired-senders",
+        "Send": "tested in repaired-senders",
+        "Stop": "tested in repaired-senders",
         "Take": "no client is slow; tested in repaired-slow-clients",
         "Unserved": "no client is slow; tested in repaired-slow-clients"
       }
@@ -980,7 +1107,10 @@
         "Claim": "tested in repaired-claims",
         "ClaimWithoutRoom": "tested in repaired-claims",
         "Receive": "tested in repaired-replies",
-        "Report": "tested in repaired-replies"
+        "Report": "tested in repaired-replies",
+        "Resume": "tested in repaired-senders",
+        "Send": "tested in repaired-senders",
+        "Stop": "tested in repaired-senders"
       }
     },
     {
@@ -1056,6 +1186,12 @@
       "kind": "reach",
       "expect": "violation",
       "invariant": "NoCloseForALongMessageWitness"
+    },
+    {
+      "config": "MReadRoom-reach-a-close-of-one-left-unread.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoCloseOfOneLeftUnreadWitness"
     }
   ]
 }

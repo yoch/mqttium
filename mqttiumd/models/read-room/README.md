@@ -44,7 +44,8 @@ of its tests.
    and no read has been under way in all that time, those that take some are
    closed too, the least advanced first, once each client has had its time. No
    more are closed than the need asks for. The first in the line is tried again
-   after each time.
+   after each time. What a client sends counts as what it takes, and so does a
+   stop of the broker in reading it, at any moment of the two seconds.
 10. **What a connection has ends with it.** Its contents leave the memory, that
     of a claim under way once the answer comes. Its read loses its rank at once
     and its room when its page comes, and that page says nothing of the read of
@@ -195,6 +196,27 @@ as many contents as its window has places, all from live messages
 must go for the same reason: the next connection reads again what was written
 and not acknowledged, and would add it to what was left.
 
+**A client that sends.** Many clients read nothing before their own send
+returns. Such a client takes nothing while a long message of its own is on its
+way, or while the broker leaves its socket unread, having no place for what
+comes: a slow store is enough. It is not silent, so it is not asked first. Four
+rules get it wrong:
+
+- **what it sends does not count** (`mut-one-that-sends-is-silent`). It is
+  closed after two seconds, in the middle of a message that the broker reads;
+- **a stop of the broker does not count** (`mut-one-left-unread-is-silent`). It
+  is closed for what the broker does;
+- **only a stop that lasts at the end of the time counts**
+  (`mut-a-stop-counts-only-at-the-end`). The broker reads again just before the
+  look, and the client has had no time to take or send anything;
+- **it is never closed** (`mut-one-left-unread-is-spared`). A client may send
+  for ever and read nothing. Its time always starts again, and the first read
+  waits for ever.
+
+In `repaired-senders` such a client may send for ever, and the broker may leave
+it unread for ever, or stop and go on as often as it likes: whoever waits still
+reads in the end (`reach-a-close-of-one-left-unread`).
+
 **A known cost.** A message longer than the bound is counted as the others. On a
 slow link its client is closed, comes back and gets the same message again, as
 long as the room is short (`reach-a-close-for-a-long-message`).
@@ -280,7 +302,7 @@ had filled refused every read, with all its contents to be read.
 | `NobodyStopsItself` | Who has a row to read and a place in its window waits, reads, or has something to be written. |
 | `NothingHoldsTheLine` | While the first in the line is refused, a page, the answer to a claim, the end of a write or, if a slow client has something to take, the end of its time is to come: nothing depends on a client. |
 | `NobodyIsClosedBeforeItsTime` | Whoever may be closed had something to take, has it still, and had its time for it. |
-| `TheSilentAreClosedFirst` | A client that took something is closed only if each of those that have something to take took some too. |
+| `TheSilentAreClosedFirst` | A client that took or sent something, or that the broker left unread, is closed only if each of those that have something to take is in one of these two cases, and no read was under way for as long. |
 | `TheLineEmpties` | After the last message the line empties, whoever stays silent. So the first in it always reads in the end, and no two sessions give way to each other for ever. |
 | `WhoWaitsReads` | Whoever waits reads in the end, whatever the slow clients do. |
 | `SomebodyReads` | While somebody waits somebody reads in the end, even if those that wait leave and come back for ever. |
@@ -293,10 +315,10 @@ had filled refused every read, with all its contents to be read.
 liveness properties.
 The first is checked in `repaired-line`, `repaired-qos0` and
 `repaired-every-report`, the second in `repaired-slow-clients`,
-`repaired-long-messages` and `repaired-endless-messages`, the third in
-`repaired-restless-clients`, the last one in `repaired-attempt`, under weak
-fairness of what the owner, the store and the transport do, and of the time that
-passes. The write to a client that is not slow always ends.
+`repaired-senders`, `repaired-long-messages` and `repaired-endless-messages`,
+the third in `repaired-restless-clients`, the last one in `repaired-attempt`,
+under weak fairness of what the owner, the store and the transport do, and of
+the time that passes. The write to a client that is not slow always ends.
 
 ## Correspondence
 
@@ -321,9 +343,11 @@ been seen to fail with its defect.
 | `GiveUp` | 6 | `Owner::evict_unsendable_payloads`, then `Owner::give_back_unsendable` while the line waits | `a_silent_client_gives_its_room_and_reads_nothing_until_it_acknowledges` (`mut-waiting-content-stays`); `a_page_takes_the_content_that_waits_behind_a_message_without_it` (`mut-content-behind-a-gap-stays`); `a_stored_qos0_message_behind_a_full_window_gives_its_content_back`, `a_message_finds_room_again_whatever_waits_behind_it` (`released-qos0`) |
 | `Begin` | 9 | `RoomNote::see` notes what the transport has got for a connection that holds some room of the stored messages, at the first look that sees something to write (`Noted`) | `the_time_of_each_begins_when_it_has_something_to_write` (`mut-only-the-first-look-sees-them`); `one_that_has_written_all_it_had_has_its_time_again` (`mut-a-time-stays-for-the-next-content`); `one_that_stops_is_silent_in_its_next_time`; `those_that_advance_are_closed_when_nothing_else_does_it` (`mut-a-time-starts-again-while-nobody-reads`) |
 | `Take` | 9 | the socket takes 1 KiB of what the client is given (`OutputProgress::taken`) | `those_that_hardly_advance_are_closed_first` |
+| `Send` | 9 | the parser has read some bytes (`OutputProgress::received`, stored by `ConnCore::note_input`) | `one_that_sends_is_not_silent`, `a_client_that_sends_slowly_is_not_the_silent_one` (`mut-one-that-sends-is-silent`) |
+| `Stop`, `Resume` | 9 | the transport leaves the socket unread, or reads it again, at the end of a turn (`ConnCore::note_input`), and `OutputProgress::input_changes` counts it; `RoomNote::see` looks at the count | `a_read_stopped_by_a_full_lane_is_resumed_without_a_new_edge`, `an_input_left_unread_is_told_to_the_core`; `one_that_was_left_unread_is_not_silent` (`mut-one-left-unread-is-silent`, `mut-a-stop-counts-only-at-the-end`); `a_client_left_unread_is_not_the_silent_one` (`mut-one-left-unread-is-silent`) |
 | `Over` | 9 | `ROOM_WAIT` has passed since `Noted::since`, and one more try was made if nothing was taken (`Noted::tried`) | `an_old_try_closes_nobody` |
 | `Unserved` | 9 | `ReadLine::unserved` is as old as `ROOM_WAIT` | `a_first_reader_that_leaves_restarts_nothing` (`mut-each-first-reader-starts-the-time-again`) |
-| `Close` | 9 | `RoomNote::close`; then the actions of `MWriteAttempt` | `those_that_advance_wait_until_each_has_had_its_time` (`mut-the-others-are-not-awaited`) |
+| `Close` | 9 | `RoomNote::close`; then the actions of `MWriteAttempt` | `those_that_advance_wait_until_each_has_had_its_time` (`mut-the-others-are-not-awaited`); `one_left_unread_is_closed_when_nothing_else_does_it` (`mut-one-left-unread-is-spared`) |
 | `Receive`, `Report` | the last one | the answer to a packet of the client goes to the transport; the end of its write is reported | `the_report_of_an_answer_is_not_that_of_a_message` (`mut-a-reply-is-taken-for-a-message`) |
 | `Ask`, `Answer` | 6 | the claim or the start of a delivery leaves for the store, and its answer comes | `nothing_that_cannot_be_sent_stays_while_a_read_waits` (`mut-an-operation-keeps-what-cannot-be-sent`) |
 | `Refuse` | 7 | a claim finds no room for its answer (`no_reply_room`), and `Draft::page_refused` is not set | `a_claim_without_room_for_its_answer_is_not_a_read_refused`, `a_claim_refused_for_its_answer_is_made_again` (`mut-a-refused-claim-waits-as-a-read`) |
@@ -361,6 +385,8 @@ In the code before, `RoomNote::close` ended the connection itself:
 - How a silent client is told from the others is in `MWriteAttempt`, which has
   no line and no contents: the lack of room comes and goes there as it likes.
   `MReadRoom` takes the request and the attempt for one step, `Close`.
+  Between the two, only what a client takes spares it: not what it sends, nor a
+  stop of the broker.
 - The attempt and the judgement are one step. A request that comes between the
   two is judged by the attempt just made.
 - The time between two looks. While a client is at its last try the next look
