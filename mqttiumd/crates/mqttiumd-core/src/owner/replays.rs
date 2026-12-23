@@ -28,9 +28,12 @@ struct Replay {
 struct SessionReplays {
     under_way: BTreeSet<Replay>,
     /// How many more copies to ask for one by one. The store refused a page
-    /// for want of room: it always takes one copy of a session that has none
-    /// left to send, but no more while it is full.
+    /// for want of room: it always takes one copy of a session that has none,
+    /// but no more while it is full.
     one_by_one: u16,
+    /// It refused even one copy: it has another that has expired, which the
+    /// owner has let go. Nothing is asked before the store has removed it.
+    expired_copy: bool,
 }
 
 impl SessionReplays {
@@ -67,6 +70,9 @@ pub(super) struct Page {
     session_revision: Revision,
     replay: Replay,
     limit: u16,
+    /// The store has removed an expired message of the session since the page
+    /// was asked: its refusal may be older than that.
+    expired_removed: bool,
     pub(super) in_flight: InFlight,
 }
 
@@ -77,7 +83,7 @@ pub(super) enum PageOutcome {
     Served { messages: u32, exhausted: bool },
     /// The store has no such replay any more.
     ReplayOver,
-    /// The store has no room for it.
+    /// The store has no room for its copies.
     StoreFull,
     /// Nothing was done: the page is still to be served.
     NotServed,
@@ -272,7 +278,8 @@ impl Owner {
     pub(super) fn replay_page_due(&self, session: SessionId) -> Option<u16> {
         let replays = self.replays.sessions.get(&session)?;
         self.settled_connection(session)?;
-        if self.message_now.is_none()
+        if replays.expired_copy
+            || self.message_now.is_none()
             || self.replays.pages.contains_key(&session)
             || self.session_is_changing(session)
             || self.receipts.free(ReceiptClass::Business) == 0
@@ -351,6 +358,20 @@ impl Owner {
         due
     }
 
+    /// The store has removed a message of `session` that had expired, which the
+    /// owner may have let go long before.
+    pub(super) fn expired_removed(&mut self, session: SessionId) {
+        if let Some(page) = self.replays.pages.get_mut(&session) {
+            page.expired_removed = true;
+        }
+        let Some(replays) = self.replays.sessions.get_mut(&session) else {
+            return;
+        };
+        if core::mem::take(&mut replays.expired_copy) && self.replay_page_due(session).is_some() {
+            self.push_ready_target_once(session);
+        }
+    }
+
     /// Something that every replay may have waited for has come: names each
     /// session that has a page to ask for. First in its step to name any.
     pub(super) fn wake_replays(&mut self) {
@@ -391,6 +412,7 @@ impl Owner {
             session_revision,
             replay,
             limit,
+            expired_removed: false,
             in_flight: self.plan_submission(operation, recipe, None, draft)?,
         }))
     }
@@ -415,8 +437,10 @@ impl Owner {
                     PageOutcome::NotServed
                 })
             }
+            RejectReason::Fenced | RejectReason::CapacityExceeded(Resource::ReceiptSlots) => {
+                Ok(PageOutcome::NotServed)
+            }
             RejectReason::CapacityExceeded(_) => Ok(PageOutcome::StoreFull),
-            RejectReason::Fenced => Ok(PageOutcome::NotServed),
             _ => Err(IMPOSSIBLE),
         }
     }
@@ -445,6 +469,8 @@ impl Owner {
                 _ if page.limit == 1 && stored => replays.one_by_one.saturating_sub(1),
                 _ => replays.one_by_one,
             };
+            replays.expired_copy =
+                outcome == PageOutcome::StoreFull && page.limit == 1 && !page.expired_removed;
         }
         if ended {
             self.end_replay(session, |replay| *replay == page.replay);
