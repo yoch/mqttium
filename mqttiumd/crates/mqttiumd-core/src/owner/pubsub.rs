@@ -49,11 +49,36 @@ pub(super) struct RetainedFlight {
     /// The retained PUBLISH it stores: a fenced command is issued again
     /// from it (record 0071). Its topic and payload are shared, not copied.
     packet: InboundPacket,
+    /// The message has its record without a target: it has one at most,
+    /// whatever is lost of it later.
+    loss_recorded: bool,
+}
+
+impl RetainedFlight {
+    /// Records that the store keeps nothing of the message for some of those
+    /// it owed it to, unless the message has its record.
+    fn dropped(&self, reason: Qos0DropReason, draft: &mut Draft) -> Result<(), Stop> {
+        if self.loss_recorded {
+            return Ok(());
+        }
+        draft.emit(|| Effect::Qos0Dropped {
+            origin: Qos0Origin::Volatile {
+                publication: self.origin,
+            },
+            target: None,
+            reason,
+        })?;
+        Ok(())
+    }
 }
 
 /// A message published at QoS 0, for its connected receivers.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct LiveMessage {
+    /// The revision of the access policy they were chosen under
+    /// (`Owner::access_revision`): once it is replaced, each is judged again
+    /// as the message leaves.
+    pub access_revision: u64,
     pub origin: Qos0Origin,
     pub topic: SharedBytes,
     pub payload: SharedBytes,
@@ -1497,8 +1522,10 @@ impl Owner {
                 None => absent.push(*target),
             }
         }
-        let flight = self.retained_qos0_flight(session, origin, packet, absent.into(), draft)?;
+        let mut flight =
+            self.retained_qos0_flight(session, origin, packet, absent.into(), draft)?;
         let message = LiveMessage {
+            access_revision: self.access_revision(),
             origin: live,
             topic: topic.clone(),
             payload: payload.clone(),
@@ -1506,10 +1533,12 @@ impl Owner {
             properties: properties.clone(),
         };
         let count = lanes.len();
+        let live = self.plan_live(message, lanes.into_iter(), count, draft)?;
+        flight.loss_recorded = selected.is_none() || (count != 0 && live.is_none());
         Ok(changed(Change::RetainedSubmit {
             connection,
             flight: alloc::boxed::Box::new(flight),
-            live: self.plan_live(message, lanes.into_iter(), count, draft)?,
+            live,
         }))
     }
     /// Submits the retained QoS 0 command of `packet` from the session at
@@ -1637,6 +1666,7 @@ impl Owner {
             retired: false,
             targets: selected,
             packet: packet.clone(),
+            loss_recorded: false,
         })
     }
     fn plan_retained_qos0_result(
@@ -1672,15 +1702,7 @@ impl Owner {
             .in_flight
             .phase
             .on(CommandEvent::StoreResult(OutcomeClass::of(&outcome)));
-        let mut dropped = |reason| {
-            draft.emit(|| Effect::Qos0Dropped {
-                origin: Qos0Origin::Volatile {
-                    publication: flight.origin,
-                },
-                target: None,
-                reason,
-            })
-        };
+        let mut dropped = |reason| flight.dropped(reason, draft);
         let (phase, facts) = match (verdict, outcome) {
             (Verdict::Transition(CommandPhase::Committed), StoreOutcome::Committed(facts)) => {
                 match facts {
@@ -1718,6 +1740,12 @@ impl Owner {
                     deadline,
                 })));
             }
+            // `PreconditionFailed` cannot come here while the publisher's
+            // session exists. A session keeps its revision until it ends,
+            // and the route revision moves with a subscription change or
+            // the end of a session. None is open when the command leaves
+            // (`routes_may_move`); a later change reaches the store behind
+            // it, and a later end waits for its answer.
             (
                 Verdict::Transition(CommandPhase::RejectedCertain),
                 StoreOutcome::RejectedCertain(reason),
@@ -1863,6 +1891,7 @@ impl Owner {
             }
         }
         let message = LiveMessage {
+            access_revision: self.access_revision(),
             origin,
             topic: topic.clone(),
             payload: payload.clone(),
@@ -2007,7 +2036,7 @@ impl Owner {
             if !closed && window >= QOS0_WINDOW {
                 return Err(IMPOSSIBLE);
             }
-            let reason = self.qos0_drop_reason(v)?;
+            let reason = self.qos0_drop_reason(v, true)?;
             let window = window + usize::from(reason.is_none());
             let stays =
                 self.pubsub.volatile.parked(generation) > 1 && (closed || window < QOS0_WINDOW);
@@ -2044,7 +2073,10 @@ impl Owner {
         } else {
             None
         };
-        if let Some(reason) = self.qos0_drop_reason(v)? {
+        let leaves = v
+            .connection
+            .is_some_and(|key| self.pubsub.volatile.open(key.generation));
+        if let Some(reason) = self.qos0_drop_reason(v, leaves)? {
             draft.emit(|| Effect::Qos0Dropped {
                 origin: v.message().origin,
                 target: Some(v.target),
@@ -2056,7 +2088,7 @@ impl Owner {
         // The window of the connection is full, its lane is closed, or
         // earlier deliveries wait: this one waits behind them, in its
         // order. Past what a connection may keep waiting, it is dropped.
-        if !self.pubsub.volatile.open(generation) {
+        if !leaves {
             if self
                 .pubsub
                 .volatile
@@ -2078,8 +2110,10 @@ impl Owner {
         }))
     }
 
-    /// Why a volatile delivery cannot be sent now, if it cannot.
-    fn qos0_drop_reason(&self, v: &Volatile) -> Result<Option<Qos0DropReason>, Stop> {
+    /// Why a volatile delivery cannot be sent now, if it cannot. Its receiver
+    /// is judged again only as it `leaves`, when the access policy is no
+    /// longer the one it was chosen under: the policy then in force decides.
+    fn qos0_drop_reason(&self, v: &Volatile, leaves: bool) -> Result<Option<Qos0DropReason>, Stop> {
         let message = v.message();
         let expiry = message.expiry;
         let reason = if let Some(expiry) = expiry {
@@ -2096,6 +2130,13 @@ impl Owner {
             None => Some(Qos0DropReason::DestinationAbsent),
             Some(key) if self.connection_of(v.target) != Some(key.generation) => {
                 Some(Qos0DropReason::ConnectionClosed)
+            }
+            Some(_)
+                if leaves
+                    && message.access_revision != self.access_revision()
+                    && !self.may_read(v.target, message.topic.as_slice()) =>
+            {
+                Some(Qos0DropReason::AccessRevoked)
             }
             Some(key)
                 if !self.qos0_fits(
@@ -4209,10 +4250,15 @@ impl Owner {
     }
 
     /// Issues the kept fenced retained QoS 0 command again, under a fresh
-    /// operation, for those of its receivers that still exist: the
-    /// connected ones had it at once. Nothing retained was submitted behind
+    /// operation, for those of its receivers that `reissue_targets` keeps:
+    /// the connected ones had it at once. Nothing retained was submitted behind
     /// it meanwhile, so it overwrites no newer value. Its source's session
     /// gone, it is dropped.
+    ///
+    /// It passes the gate of a PUBLISH (`routes_may_move`), and nothing it
+    /// waits for waits for it: a session command is held for the route
+    /// commands with the writer (the sink's `inflight_route_ops`), and a
+    /// fenced command is not one of them.
     fn plan_fenced_retained_reissue(&self, draft: &mut Draft) -> Result<super::Change, Stop> {
         let kept = self.pubsub.retained.as_ref().ok_or(IMPOSSIBLE)?;
         let source = kept.origin.source;
@@ -4220,32 +4266,51 @@ impl Owner {
             .then(|| self.session_by_id.get(&source.session).copied())
             .flatten();
         let flight = match session {
+            Some(_) if self.routes_may_move() => return Err(blocked()),
             Some(session) => {
-                let exists = |target: &&super::routing::Selected| {
-                    self.survives(target.session, target.revision)
-                };
-                Some(self.retained_qos0_flight(
+                let mut flight = self.retained_qos0_flight(
                     session,
                     (source.generation, kept.origin.ingress_order),
                     &kept.packet,
-                    kept.targets.iter().filter(exists).copied().collect(),
+                    self.reissue_targets(kept),
                     draft,
-                )?)
+                )?;
+                flight.loss_recorded = kept.loss_recorded;
+                Some(flight)
             }
             None => {
-                draft.emit(|| Effect::Qos0Dropped {
-                    origin: Qos0Origin::Volatile {
-                        publication: kept.origin,
-                    },
-                    target: None,
-                    reason: Qos0DropReason::WriteFailed,
-                })?;
+                kept.dropped(Qos0DropReason::WriteFailed, draft)?;
                 None
             }
         };
         Ok(changed(Change::RetainedReissued {
             flight: flight.map(alloc::boxed::Box::new),
         }))
+    }
+
+    /// The receivers a reissue of `kept` stores a copy for, among those of the
+    /// first issue. Each still exists, still subscribes to its topic, since an
+    /// UNSUBSCRIBE already answered lets no message be added (MQTT-3.10.4-2),
+    /// and may read it under the policy in force: the purge of a reload that
+    /// ended since the first issue finds no copy stored later.
+    fn reissue_targets(
+        &self,
+        kept: &RetainedFlight,
+    ) -> alloc::boxed::Box<[super::routing::Selected]> {
+        let InboundPacket::Publish { topic, .. } = &kept.packet else {
+            return Default::default();
+        };
+        kept.targets
+            .iter()
+            .filter(|target| {
+                self.survives(target.session, target.revision)
+                    && self.may_read(target.session, topic.as_slice())
+            })
+            .filter_map(|target| {
+                let rap = self.subscribed(target.session, topic.as_slice())?;
+                Some(super::routing::Selected { rap, ..*target })
+            })
+            .collect()
     }
 
     /// Issues a kept fenced finish or PUBREL readiness again, under a fresh
@@ -5023,11 +5088,19 @@ impl Owner {
             }
             Change::RetainedReissued { flight } => {
                 let kept = self.pubsub.retained.take().ok_or(stale)?;
-                if flight.is_none() {
-                    let targets = kept.targets.iter().map(|t| (t.session, t.revision));
-                    self.stored_qos0_answered(targets, false);
-                }
                 self.pubsub.retained = flight.map(|flight| *flight);
+                // No copy comes for the receivers it no longer has, all of
+                // them when it is dropped: their lanes wait for none. The
+                // others are in the order of the first issue.
+                let mut stays = (self.pubsub.retained.iter())
+                    .flat_map(|flight| flight.targets.iter())
+                    .map(|target| target.session)
+                    .peekable();
+                let gone: alloc::vec::Vec<_> = (kept.targets.iter())
+                    .filter(|target| stays.next_if_eq(&target.session).is_none())
+                    .map(|target| (target.session, target.revision))
+                    .collect();
+                self.stored_qos0_answered(gone.into_iter(), false);
             }
             Change::Qos0Admit {
                 connection,

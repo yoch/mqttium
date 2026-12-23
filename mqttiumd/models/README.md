@@ -144,6 +144,7 @@ loom"`) and runs each selected harness alone, then prints a table of
 harness, kind (`must pass` or `should panic`), outcome and seconds.
 
 CI (`.github/workflows/mqttiumd.yml`) runs on every change under
-`mqttiumd/` or `tools/formal/`: the self-tests of both checkers, the gate,
+`mqttiumd/` or `tools/formal/`, on a pull request once it is no longer a
+draft: the self-tests of both checkers, the gate,
 `check_trace.py --kept`, `run_tlc.py` on every model directory (one job
 each, `fail-fast: false`), and `run_loom.py` on every harness.

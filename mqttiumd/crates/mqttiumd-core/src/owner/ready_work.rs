@@ -278,6 +278,7 @@ fn a_shard_transition_examines_only_the_held_qos0_deliveries_it_ends() {
     owner
         .shard_attach_session(
             session,
+            crate::owner::Reader::anonymous(b"reader"),
             Revision::new(1),
             ConnectionGeneration::new(50),
             8,
@@ -288,6 +289,7 @@ fn a_shard_transition_examines_only_the_held_qos0_deliveries_it_ends() {
     owner
         .shard_attach_session(
             session,
+            crate::owner::Reader::anonymous(b"reader"),
             Revision::new(1),
             ConnectionGeneration::new(51),
             8,
@@ -302,6 +304,7 @@ fn a_shard_transition_examines_only_the_held_qos0_deliveries_it_ends() {
     owner
         .shard_attach_session(
             session,
+            crate::owner::Reader::anonymous(b"reader"),
             Revision::new(2),
             ConnectionGeneration::new(52),
             8,
