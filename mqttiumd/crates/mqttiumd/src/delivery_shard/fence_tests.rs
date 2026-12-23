@@ -111,7 +111,7 @@ pub(super) fn harness_sized(
         ShardInbox::new(wake.clone(), 8, 8),
         Arc::new(Notices::new(wake)),
         events,
-        Arc::new(crate::session_time::SystemClock::new().unwrap()),
+        crate::session_time::testing::system(),
         limits,
         Arc::default(),
         SyncArc::new(SyncAtomicBool::new(false)),
@@ -1660,7 +1660,6 @@ fn shard_write_report_for_another_connection_is_frame_connection_mismatch() {
         } else {
             Written::NotStarted {
                 correlation: Some((effect, reported)),
-                reason: mqttiumd_contract::message_expiry::MessageExpiryBlock::Expired,
             }
         };
         let result = worker.handle_written(reported.generation, written);
@@ -1732,7 +1731,6 @@ fn shard_write_report_is_checked_before_it_changes_anything() {
             other.generation,
             |e, k| Written::NotStarted {
                 correlation: Some((e, k)),
-                reason: mqttiumd_contract::message_expiry::MessageExpiryBlock::Expired,
             },
             other,
         ),

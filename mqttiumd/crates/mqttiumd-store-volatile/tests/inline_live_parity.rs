@@ -50,11 +50,11 @@ use mqttiumd_lab::store::conformance::{
     self, World, accounts_match_what_is_held, fixture_limits, operation_id, publication_id,
 };
 use mqttiumd_lab::store::durable::MemoryStore;
-use mqttiumd_lab::store::retained_conformance::expiry::at;
+use mqttiumd_lab::store::retained_conformance::expiry::{at, reading};
 use mqttiumd_store_api::{
     Applied, Budget, Durability, DurableState, DurableStore, ExpiryCursor, Limits,
     MessageExpirySweep, ReadBudget, ReadError, ReceiptLimit, RecoveryCursor, RecoveryPage,
-    RecoveryRefused, SessionClockReading, Shares, WorkPage,
+    RecoveryRefused, Shares, WorkPage,
 };
 use mqttiumd_store_sqlite::SqliteStore;
 use mqttiumd_store_volatile::{AdmissionPaths, LogStore, VolatileHandle, VolatileStore};
@@ -294,10 +294,7 @@ impl Trio {
     }
 
     fn clock(&mut self, now: MessageTime) {
-        let reading = SessionClockReading {
-            domain: now.domain,
-            tick: now.tick,
-        };
+        let reading = reading(now);
         let expected = self.vol.store.snapshot().unwrap().session_clock;
         let vol = self.vol.store.checkpoint_session_clock(expected, reading);
         assert_eq!(

@@ -166,11 +166,10 @@ an unbounded state archive or format migration. Current schemas 12 and 13 refuse
 
 Message Expiry is implemented for retained and non-retained publications,
 including offline responsibilities and outgoingQoS0/1. Its system reception is
-separate from fixture qualification. Raw-domain continuity is required for fresh
-expiring delivery. Unrecognized continuity quarantines existing expiring values;
-no elapsed time is invented, and no strict cross-domain compliance is claimed.
-Quarantined references remain charged until explicit replacement/clearing or
-session termination releases the corresponding responsibility. An unmarked
+separate from fixture qualification. Across a restart of the machine the stop is
+what the civil clock advanced: a clock that is behind makes messages expire late,
+one that is ahead early, and what is received in a run whose clock is never set
+can expire early by the length of the stop before it. An unmarked
 recovered claim can be transmission-uncertain; expiry does not free a possibly
 started QoS1 PI or payload. A known Started claim can finish after its lifetime.
 Physical wire-departure timestamps, arbitrary host scheduling bounds, universal

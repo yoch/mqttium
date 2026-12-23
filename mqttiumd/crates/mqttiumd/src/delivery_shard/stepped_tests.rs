@@ -3,7 +3,7 @@
 //! and stops are explicit steps, and nothing here waits for an actor that
 //! runs on this thread.
 use super::*;
-use crate::session_time::SystemClock;
+use crate::session_time::{SessionClock, SystemClock};
 use crate::writer::{Hooks, StorageMode, Writer, WriterLoop, WriterTurn};
 use mqttiumd_contract::effects::OwnerAuthority;
 use std::num::NonZeroUsize;
@@ -52,7 +52,7 @@ fn build(name: &str) -> Built {
         events.clone(),
         Hooks::default(),
         Arc::clone(&cancel),
-        Arc::clone(&clock),
+        clock,
         None,
         false,
         StorageMode::Durable,
@@ -84,7 +84,7 @@ fn build(name: &str) -> Built {
         },
         Limits::BOUNDED,
         events,
-        clock,
+        boot.clock,
         Wake::new(),
         cancel,
     );

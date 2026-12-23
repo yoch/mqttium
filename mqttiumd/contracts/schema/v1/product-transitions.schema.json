@@ -135,7 +135,6 @@
               "ClockReady",
               "Fresh",
               "Expired",
-              "Quarantined",
               "TransmissionPending",
               "Started",
               "StartPending",
@@ -191,7 +190,6 @@
               "ClockReady",
               "Fresh",
               "Expired",
-              "Quarantined",
               "TransmissionPending",
               "Started",
               "StartPending",
@@ -265,7 +263,7 @@
           "const": "seconds"
         },
         "unknown_origin_policy": {
-          "const": "quarantine-on-unknown-origin"
+          "const": "broker-time"
         }
       }
     },

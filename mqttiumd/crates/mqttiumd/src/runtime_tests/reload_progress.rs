@@ -201,6 +201,7 @@ fn a_purge_page_read_before_a_sweeps_answer_loses_neither() {
     let reading = |tick| SessionClockReading {
         domain: [0x5f; 32],
         tick,
+        civil: 0,
     };
     const START: u64 = 1_000_000_000_000;
     let clock = Arc::new(FakeClock::new(reading(START)));
@@ -332,6 +333,7 @@ fn a_lost_sweep_answer_under_a_queue_bound_stops_the_run() {
     let reading = |tick| SessionClockReading {
         domain: [0x60; 32],
         tick,
+        civil: 0,
     };
     const START: u64 = 1_000_000_000_000;
     let clock = Arc::new(FakeClock::new(reading(START)));

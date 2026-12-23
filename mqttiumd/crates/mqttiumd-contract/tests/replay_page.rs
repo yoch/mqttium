@@ -43,7 +43,6 @@ const FILTER: usize = 7 + 48;
 const CUTOFF: usize = FILTER + 2 + 3;
 const FIRST: usize = CUTOFF + 8;
 const LIMIT: usize = FIRST + 32;
-const OBSERVED: usize = LIMIT + 2;
 
 #[test]
 fn a_page_has_the_bytes_of_its_layout() {
@@ -56,7 +55,6 @@ fn a_page_has_the_bytes_of_its_layout() {
         bytes.extend_from_slice(&number.to_be_bytes());
     }
     bytes.extend_from_slice(&[0, 64]);
-    bytes.extend_from_slice(&[7; 32]);
     bytes.extend_from_slice(&11u64.to_be_bytes());
     assert_eq!(encode(page()), bytes);
     let recipe = Recipe::ReplayPage(page());

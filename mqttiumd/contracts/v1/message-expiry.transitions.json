@@ -6,17 +6,17 @@
   "status": "Proposed",
   "scope": "product-system-tests",
   "partition_complete": false,
-  "description": "Implemented Message Expiry subset for retained and nonretained QoS0/1/2 inputs and QoS0/1 outputs. Descriptive system evidence; the historical fixture oracle does not qualify expiry, retained replay, transmission start or temporal quarantine.",
+  "description": "Implemented Message Expiry subset for retained and nonretained QoS0/1/2 inputs and QoS0/1 outputs. Descriptive system evidence; the historical fixture oracle does not qualify expiry, retained replay or transmission start.",
   "authority": "The adapter supplies bounded clock observations; the pure owner preserves exact recipes and frame/claim identities; the durable writer owns atomic mutation and cleanup; only positive socket bytes can establish transmission start. Timers and queued effects grant no delivery or credit authority.",
   "time": {
     "clock": "CLOCK_BOOTTIME",
     "unit": "nanoseconds",
     "wire_unit": "seconds",
-    "unknown_origin_policy": "quarantine-on-unknown-origin"
+    "unknown_origin_policy": "broker-time"
   },
   "limitations": [
-    "Unknown or unrecognized restart continuity quarantines old expiring values and unsent work, retaining bounded references. This sacrifices availability and does not claim strict cross-restart lifetime compliance in that environment.",
-    "A recovered claim without durable Started may already have sent bytes. After established freshness is lost it is quarantined; claim existence never proves transmission or certain nontransmission.",
+    "Across a restart of the machine the length of the stop is what the civil clock advanced since the last anchor: a clock that is behind makes values expire late, one that is ahead early.",
+    "A recovered claim without durable Started may already have sent bytes. After its lifetime it keeps its identifier and its references; claim existence never proves transmission or certain nontransmission.",
     "Outgoing QoS2, Will, migration, universal clock continuity, performance and power-loss claims remain outside this subset. Product, model and historical oracle evidence retain their separate scopes."
   ],
   "rules": [
@@ -25,7 +25,7 @@
       "machine": "MessageExpiry",
       "state_class": "Idle",
       "event_class": "Publish",
-      "guard": "Absent property means no lifetime. Present u32 is finite, including0 and0xffffffff; reception fixes domain/tick before input deferral and checked deadline arithmetic.",
+      "guard": "Absent property means no lifetime. Present u32 is finite, including0 and0xffffffff; reception fixes the instant in the broker's time before input deferral and checked deadline arithmetic.",
       "next_state_class": "Fresh",
       "required_actions": [
         "FreezeReceptionOrigin",
@@ -33,7 +33,7 @@
       ],
       "forbidden_actions": [
         "RenewLifetimeOnRetry",
-        "UseUtcForDeletion"
+        "ReadCivilClockWithinARun"
       ],
       "reception_groups": [
         "A",
@@ -54,7 +54,7 @@
       ],
       "forbidden_actions": [
         "ResetTtlAtSubscription",
-        "ReplayExpiredOrUncertainValue"
+        "ReplayExpiredValue"
       ],
       "reception_groups": [
         "B",
@@ -62,19 +62,19 @@
       ]
     },
     {
-      "id": "message.expiry.unknown.quarantine",
+      "id": "message.expiry.stop.counts",
       "machine": "MessageExpiry",
       "state_class": "Fresh",
-      "event_class": "DomainChanged",
-      "guard": "An expiring value and current reading have different domains. No elapsed time or renewed origin can be established.",
-      "next_state_class": "Quarantined",
+      "event_class": "ClockOriginChanged",
+      "guard": "The monotonic clock is not proven to be that of the anchor. The broker's time advances by what the civil clock did since, never backwards; the value keeps its instant of reception, and is then fresh or has expired.",
+      "next_state_class": "Fresh",
       "required_actions": [
-        "PreserveBoundedResponsibilities",
-        "BlockNewTransmission"
+        "CommitAnchor",
+        "PreserveOriginalExpiry"
       ],
       "forbidden_actions": [
-        "InventDowntime",
-        "DeleteAsEstablishedExpired",
+        "MoveTimeBackwards",
+        "IgnoreTheStop",
         "AssignNewOrigin"
       ],
       "reception_groups": [
@@ -193,7 +193,7 @@
       "machine": "MessageExpiry",
       "state_class": "Expired",
       "event_class": "ReceiptlessResultLost",
-      "guard": "One maintenance reply is deliberately dropped after a real SQLite transaction. The retry keeps the same domain/tick and key cursor; no OperationId or historical cursor row is created.",
+      "guard": "One maintenance reply is deliberately dropped after a real SQLite transaction. The retry keeps the same instant and key cursor; no OperationId or historical cursor row is created.",
       "next_state_class": "Expired",
       "required_actions": [
         "RetrySameObservationAndCursor",

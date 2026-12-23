@@ -1,5 +1,5 @@
 //! One bounded owner reactor, independent socket tasks and a single SQLite writer.
-use crate::session_time::{SessionClock, logical_now};
+use crate::session_time::{BrokerClock, CivilClock};
 use crate::{
     codec::{self, Bounds, Packet, Version},
     events::{Events, operation},
@@ -1883,7 +1883,9 @@ struct Runtime<'a> {
     message_last_time: Option<MessageTime>,
     last_message_clock_sync: Instant,
     message_clock_needed: bool,
-    clock: Arc<dyn SessionClock>,
+    clock: Arc<BrokerClock>,
+    /// The civil clock, as the next anchor records it.
+    civil: CivilClock,
     system_clock: bool,
     clock_anchor: SessionClockAnchor,
     clock_checkpoint: Option<(SessionClockReading, Instant)>,
@@ -2270,18 +2272,11 @@ impl Runtime<'_> {
     }
 
     fn message_now(&mut self) -> Result<MessageTime, Failure> {
-        let reading = self
+        let now = self
             .clock
-            .read()
+            .now()
             .map_err(|error| Failure::plain(error.code()))?;
-        let now = MessageTime {
-            domain: reading.domain,
-            tick: reading.tick,
-        };
-        if self
-            .message_last_time
-            .is_some_and(|last| last.domain == now.domain && now.tick < last.tick)
-        {
+        if self.message_last_time.is_some_and(|last| now < last) {
             return Err(Failure::plain("message_clock_regressed"));
         }
         self.message_last_time = Some(now);
@@ -2377,7 +2372,6 @@ impl Runtime<'_> {
                 return Ok(());
             }
             if skips_empty_message_expiry_sweeps()
-                && now.domain == self.clock_anchor.reading.domain
                 && !self.owner.has_expiring_messages()
                 && self.writer.skip_empty_message_expiry_sweep()
             {
@@ -2416,27 +2410,24 @@ impl Runtime<'_> {
         Ok(())
     }
     fn emit_session_clock_anchor(&self) -> Result<(), Failure> {
-        let domain: String = self
-            .clock_anchor
-            .reading
-            .domain
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let reading = self.clock_anchor.reading;
         self.events
             .emit(
                 "session_clock_anchor",
                 json!({"details":{
-                    "domain":domain,"tick":self.clock_anchor.reading.tick.to_string(),
+                    "domain":hex_domain(reading.domain),"tick":reading.tick.to_string(),
+                    "civil":reading.civil.to_string(),
                     "logical":self.clock_anchor.logical.to_string(),
-                    "origin_status":self.clock.origin_status()
+                    "origin_status":self.clock.host().origin_status()
                 }}),
             )
             .map_err(event_failure)
     }
     fn session_now(&self) -> Result<u64, Failure> {
-        let reading = self.clock.read().map_err(|e| Failure::plain(e.code()))?;
-        logical_now(self.clock_anchor, reading).map_err(|e| Failure::plain(e.code()))
+        self.clock
+            .now()
+            .map(|now| now.logical)
+            .map_err(|e| Failure::plain(e.code()))
     }
 
     fn closure_input(
@@ -2581,7 +2572,7 @@ impl Runtime<'_> {
                 budget -= 1;
             }
         }
-        if !self.expiry_timers.is_empty()
+        if self.anchor_is_used()
             && self
                 .clock_now()
                 .saturating_duration_since(self.last_clock_checkpoint)
@@ -2593,7 +2584,10 @@ impl Runtime<'_> {
                     .get()
                     .is_none_or(|at| self.clock_now() >= at)
             {
-                let reading = self.clock.read().map_err(|e| Failure::plain(e.code()))?;
+                let host = self.clock.host().read();
+                let reading = self
+                    .civil
+                    .record(host.map_err(|e| Failure::plain(e.code()))?);
                 match self
                     .writer
                     .try_send_control(ControlRequest::ClockCheckpoint {
@@ -2783,9 +2777,8 @@ impl Runtime<'_> {
         #[cfg(test)]
         self.assert_closing_abandoned();
         if !self.session_deadlines.at_rest() {
-            self.session_deadlines
-                .settle(&*self.clock, self.clock_anchor, &self.wake);
-            if let Some(fallback) = self.session_deadlines.fallback_changed(&*self.clock) {
+            self.session_deadlines.settle(&self.clock, &self.wake);
+            if let Some(fallback) = self.session_deadlines.fallback_changed(&self.clock) {
                 self.report_timer_fallback(fallback)?;
             }
         }
@@ -4580,12 +4573,7 @@ impl Runtime<'_> {
     /// instant is never later than the one the session clock gives.
     fn expiry_instant(&self, due: u64, now: Instant) -> Option<Instant> {
         let at = crate::mono::now();
-        let Ok(logical) = self
-            .clock
-            .read()
-            .map_err(|_| ())
-            .and_then(|reading| logical_now(self.clock_anchor, reading).map_err(|_| ()))
-        else {
+        let Ok(logical) = self.session_now() else {
             return Some(now);
         };
         if due <= logical {
@@ -4594,14 +4582,21 @@ impl Runtime<'_> {
         at.checked_add(Duration::from_nanos(due - logical))
     }
 
-    /// The instant of the clock checkpoint's next threshold while a
-    /// finite session deadline is held: its submission at 30 s, unless it
+    /// Whether the store holds an instant that a later run judges: the
+    /// deadline of a detached session, or a message that can expire. The
+    /// anchor is then written every 30 s.
+    fn anchor_is_used(&self) -> bool {
+        !self.expiry_timers.is_empty() || !self.writer.skip_empty_message_expiry_sweep()
+    }
+
+    /// The instant of the clock checkpoint's next threshold while the
+    /// anchor is used (`anchor_is_used`): its submission at 30 s, unless it
     /// is in flight or waits for room in the writer's control lane (whose
     /// release signals), and its degradation one nanosecond after 31 s
     /// until that is recorded. A reply that advances the checkpoint moves
     /// both.
     fn checkpoint_due(&self) -> Option<Instant> {
-        if self.expiry_timers.is_empty() {
+        if !self.anchor_is_used() {
             return None;
         }
         let submit = (self.clock_checkpoint.is_none()
@@ -4644,7 +4639,7 @@ impl Runtime<'_> {
             return now.checked_add(IDLE_TICK);
         }
         self.session_deadlines
-            .fallback(&*self.clock)
+            .fallback(&self.clock)
             .and_then(|_| now.checked_add(TIMER_FALLBACK_RECHECK))
     }
 
@@ -4721,7 +4716,12 @@ impl Runtime<'_> {
         let Ok(asked) = self.session_now() else {
             return;
         };
+        let used = self.anchor_is_used();
         let until = self.session_wait_until(now);
+        if self.anchor_is_used() != used {
+            // The writer just removed the last message that could expire.
+            return;
+        }
         let Ok(logical) = self.session_now() else {
             return;
         };
@@ -4744,7 +4744,7 @@ impl Runtime<'_> {
                 owed.push((format!("session {}", session.get()), instant));
             }
         }
-        if !self.expiry_timers.is_empty() {
+        if used {
             let age = now.saturating_duration_since(self.last_clock_checkpoint);
             if self.clock_checkpoint.is_none() && !self.session_deadlines.checkpoint_refused {
                 let at = self.last_clock_checkpoint + Duration::from_secs(30);
@@ -4801,8 +4801,7 @@ impl Runtime<'_> {
             "the index's earliest deadline {first:?} is not the scan's {earliest:?}"
         );
         self.session_deadlines.check_owed(&self.expiry_timers);
-        self.session_deadlines
-            .check_boot_arm(&*self.clock, self.clock_anchor);
+        self.session_deadlines.check_boot_arm(&self.clock);
     }
 
     /// The oracle of the connections' deadline index, at a point where the
@@ -7764,15 +7763,10 @@ impl Runtime<'_> {
             ) {
                 return Err(Failure::plain("message_clock_not_applied"));
             }
-            let judged = self.owner_message_time.replace(now);
+            self.owner_message_time = Some(now);
             // A parked page one of whose rows the owner now holds expired
-            // may fit, and so may any after a change of the clock's domain,
-            // whatever its rows' deadlines were in the domain left: they are
-            // taken up by this drain.
-            if !self.parked_pages.is_empty()
-                && (judged.is_some_and(|judged| judged.domain != now.domain)
-                    || page_deadline.is_some_and(|deadline| now.tick >= deadline))
-            {
+            // may fit: they are taken up by this drain.
+            if page_deadline.is_some_and(|deadline| now.logical >= deadline) {
                 self.unpark_pages();
             }
             // An eviction frees rows or bytes of the payload cache,
@@ -9732,8 +9726,7 @@ impl Runtime<'_> {
     /// give way). The two other ways a page fits again have their own
     /// wakes: one of its rows expires (`parked_page_deadline`, waited for
     /// on the boot-time timer and as a scalar obligation), and the owner's
-    /// message clock passes such an expiry or changes its domain
-    /// (`refresh_message_clock`).
+    /// message clock passes such an expiry (`refresh_message_clock`).
     fn release_parked_pages(&mut self, ended: bool) {
         let (rows, bytes) = self.owner.work_page_room();
         if ended || rows < self.parked_room.0 || bytes < self.parked_room.1 {
@@ -9750,8 +9743,7 @@ impl Runtime<'_> {
 
     /// The earliest expiry, after the owner's message clock, of an
     /// unclaimed row of a parked page: once the owner's clock reaches it,
-    /// the row costs neither a row nor a byte of the payload cache. A row
-    /// of another clock domain never expires for the owner.
+    /// the row costs neither a row nor a byte of the payload cache.
     #[cold]
     fn parked_page_deadline(&self) -> Option<u64> {
         let judged = self.owner_message_time?;
@@ -9764,40 +9756,23 @@ impl Runtime<'_> {
             .flatten()
             .filter(|item| item.claim.is_none())
             .filter_map(|item| item.expiry)
-            .filter(|expiry| expiry.observed.domain == judged.domain)
-            .filter_map(|expiry| expiry.deadline().ok())
-            .filter(|deadline| *deadline > judged.tick)
+            .map(|expiry| expiry.deadline())
+            .filter(|deadline| *deadline > judged.logical)
             .min()
     }
 
     /// Arms the wait for `parked_page_deadline`: on the boot-time timer
-    /// at the session clock's instant (`SessionDeadlines::settle`, which a
-    /// suspend does not delay), and at the coordinator's instant at which
-    /// the session clock reaches it, from one reading of both, no earlier
-    /// than `floor`.
+    /// (`SessionDeadlines::settle`, which a suspend does not delay), and at
+    /// the coordinator's instant at which the session clock reaches it, no
+    /// earlier than `floor`.
     #[cold]
     fn arm_parked_page_expiry(&mut self, floor: Option<Instant>) {
         let deadline = self.parked_page_deadline();
-        self.session_deadlines
-            .set_page_expiry(deadline.zip(self.owner_message_time).map(|(tick, judged)| {
-                SessionClockReading {
-                    domain: judged.domain,
-                    tick,
-                }
-            }));
+        self.session_deadlines.set_page_expiry(deadline);
         self.parked_page_due.set(deadline.map(|deadline| {
-            let at = self.clock_now();
-            let projected = match self.clock.read() {
-                Ok(reading)
-                    if self
-                        .owner_message_time
-                        .is_some_and(|judged| judged.domain == reading.domain)
-                        && reading.tick < deadline =>
-                {
-                    at + Duration::from_nanos(deadline - reading.tick)
-                }
-                _ => at,
-            };
+            let projected = self
+                .expiry_instant(deadline, self.clock_now())
+                .unwrap_or_else(|| self.clock_now());
             floor.map_or(projected, |floor| projected.max(floor))
         }));
     }
@@ -9805,24 +9780,16 @@ impl Runtime<'_> {
     /// At each drain while pages are parked, on one reading of the session
     /// clock: the pages go back to the ordinary lane, on a message clock
     /// read for them, once that clock has reached the earliest expiry of
-    /// their rows or changed its domain, whether or not the coordinator's
-    /// clock reached the projected instant (a suspend stops only the
-    /// latter; the boot-time timer signals the pass). A projection reached
+    /// their rows, whether or not the coordinator's clock reached the
+    /// projected instant (a suspend stops only the latter; the boot-time
+    /// timer signals the pass). A projection reached
     /// before the expiry, from a session clock slower than the
     /// coordinator's, is taken again a tick later at the earliest.
     #[cold]
     fn take_up_expired_parked_pages(&mut self, now: Instant) {
         let expiry = self.session_deadlines.page_expiry();
-        let reached = match self.clock.read() {
-            Ok(reading) => {
-                self.owner_message_time
-                    .is_some_and(|judged| judged.domain != reading.domain)
-                    || expiry.is_some_and(|expiry| {
-                        expiry.domain != reading.domain || reading.tick >= expiry.tick
-                    })
-            }
-            Err(_) => expiry.is_some(),
-        };
+        let reached =
+            expiry.is_some_and(|expiry| self.session_now().map_or(true, |now| now >= expiry));
         if reached {
             self.message_clock_needed = true;
             self.unpark_pages();
@@ -12804,10 +12771,7 @@ impl Runtime<'_> {
         first: u8,
         body: impl Into<net::FrameBytes>,
     ) -> Result<(), Failure> {
-        let observed = self.clock.read().map(|reading| MessageTime {
-            domain: reading.domain,
-            tick: reading.tick,
-        });
+        let observed = self.clock.now();
         self.packet_at(generation, first, body.into(), observed)
     }
 
@@ -13225,14 +13189,7 @@ impl Runtime<'_> {
                 // This may be older than the reactor's latest clock reading:
                 // channel and pending-CONNECT waits consume message lifetime.
                 let observed = observed.map_err(|error| Failure::plain(error.code()))?;
-                if observed.domain != self.clock_anchor.reading.domain {
-                    return Err(Failure::plain("session_clock_domain_changed"));
-                }
-                let _ = self.session_now()?;
                 let expiry = MessageExpiry { observed, interval };
-                expiry
-                    .deadline()
-                    .map_err(|_| Failure::plain("message_expiry_overflow"))?;
                 let InboundPacket::Publish {
                     expiry: saved,
                     topic,
@@ -13253,8 +13210,7 @@ impl Runtime<'_> {
                             "retain": retain,
                             "interval": interval,
                             "authority": "reader_frame_completion",
-                            "domain": hex_domain(observed.domain),
-                            "tick": observed.tick.to_string(),
+                            "logical": observed.logical.to_string(),
                         });
                         crate::events::insert_text(&mut details, "topic", topic);
                         json!({
@@ -14735,10 +14691,7 @@ impl Runtime<'_> {
                             })?;
                         }
                     }
-                    net::Written::NotStarted {
-                        correlation,
-                        reason,
-                    } => {
+                    net::Written::NotStarted { correlation } => {
                         if let Some((effect, connection)) = correlation
                             && let Some(pending) = self.frames.remove(&effect)
                         {
@@ -14753,27 +14706,23 @@ impl Runtime<'_> {
                                         "connection": connection.generation.get().to_string(),
                                         "details": {
                                             "effect": effect_text(effect),
-                                            "reason": format!("{reason:?}"),
+                                            "reason": "Expired",
                                             "authority": "zero_socket_bytes",
                                         },
                                     }),
                                 )
                                 .map_err(event_failure)?;
                             if pending.kind == FrameKind::Publish0 {
-                                let reason = match reason {
-                                    mqttiumd_contract::message_expiry::MessageExpiryBlock::Expired => Qos0DropReason::MessageExpired,
-                                    mqttiumd_contract::message_expiry::MessageExpiryBlock::TemporalUncertain => Qos0DropReason::TemporalUncertain,
-                                };
                                 self.queue(Input::Qos0EmitRefused {
                                     effect,
                                     connection,
-                                    reason,
+                                    reason: Qos0DropReason::MessageExpired,
                                 })?;
                             } else {
                                 self.queue(Input::FrameResult {
                                     effect,
                                     connection,
-                                    progress: FrameProgress::NotStarted { reason },
+                                    progress: FrameProgress::Expired,
                                 })?;
                             }
                         }
@@ -15756,8 +15705,7 @@ fn recipe_details(recipe: &Recipe) -> serde_json::Value {
         };
         let mut details = json!({
             "publication": format!("{:?}",publication),
-            "message_expiry_domain": hex_domain(value.expiry.observed.domain),
-            "message_expiry_tick": value.expiry.observed.tick.to_string(),
+            "message_expiry_from": value.expiry.observed.logical.to_string(),
             "message_expiry_interval": value.expiry.interval,
         });
         let topic = String::from_utf8_lossy(topic.as_slice());
@@ -16182,11 +16130,11 @@ impl Runtime<'_> {
                 connection,
                 progress,
             } => {
-                // Started and NotStarted are not steps of MTakeoverInFlight.
+                // Started and Expired are not steps of MTakeoverInFlight.
                 let kind = match progress {
                     FrameProgress::Written { .. } => "Complete",
                     FrameProgress::Failed => "Failed",
-                    FrameProgress::Started | FrameProgress::NotStarted { .. } => return None,
+                    FrameProgress::Started | FrameProgress::Expired => return None,
                 };
                 Some(TakeoverInput::Frame(
                     self.takeover_role(connection.generation)?,

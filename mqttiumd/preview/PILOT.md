@@ -132,9 +132,9 @@ not cap physical database size, WAL, backup files or filesystem use.
 Offline policy maintenance accepts every file the broker opens, whatever its
 size.
 
-If clock continuity is unknown after restart, Message Expiry can quarantine
-messages. Report temporal quarantine separately from proven expiration. Keep
-session-expiry conservative fallback within its published assumptions.
+After a restart of the machine the civil clock says how long the broker was
+stopped: check that it is right when the broker starts. Without a battery, let
+the start wait for it (`mqttiumd_clock_timeout`, 60 s by default).
 TLS credentials and authorization are static during a process. Certificate pin
 rotation preserves a principal's existing rights. Reductions and ownership
 transfers are refused by the offline transition tool. Keep copies of both policy

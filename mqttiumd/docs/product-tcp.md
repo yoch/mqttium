@@ -104,6 +104,7 @@ in its `restart_required` record.
 | `mqttiumd_events_max_bytes` | Size of the event journal's file before it rotates to `.previous` | 16,777,216 bytes | 1,048,576 to 1,073,741,824 bytes | Raising keeps a longer history on disk, at up to twice the value; lowering rotates sooner and keeps less |
 | `mqttiumd_log_checkpoint_bytes` | Size of the log of `mqttiumd_storage_mode log` before a checkpoint compacts it into a new image | 134,217,728 bytes | 16,777,216 to 1,073,741,824 bytes | Raising checkpoints less often, at the cost of more disk (while an image is written, the next segment may reach twice the value) and a longer start-up replay; lowering bounds both, at the cost of more frequent image writes |
 | `mqttiumd_startup_timeout` | Time the store may take to open, and the broker epoch to be written, without completing a step (pages checked, a row read, a record of the log replayed, 16 MiB of a new image synced) before the start is refused with `startup_deadline`, and bound of each later step of the start-up, each from its own start: a recovery page (`recovery_deadline`), the queued counts (`queued_counts_deadline`), the collection of closed receipts (`startup_collection_deadline`, from the last pass that removed some), the registration of the run's receipts (`receipt_registration_deadline`), the access policy's reconciliation (`startup_reconcile_deadline`, from the last page it read or session it ended) and, with delivery shards, the registration of every shard's receipts, one bound for them all (`shard_startup_deadline`, `shard_receipt_registration_deadline`) | 60 s | 10 to 600 s | A large store or a long `log` replay does not need it raised: it advances. Raising tolerates a disk that stops answering for longer; it also delays the refusal of a start-up that cannot end |
+| `mqttiumd_clock_timeout` | How long the machine has been up when the start waits no more for the civil clock to be set, after a restart of the machine and only if the store was used before ([the broker's time](#the-brokers-time-record-0030)) | 60 s | 0 to 600 s; 0 never waits | Raising gives a slow network the time to set the clock of a machine without a battery; lowering opens the broker sooner, and a stop may then not be counted |
 | `mqttiumd_stop_timeout` | Time a phase of the stop may take without completing a step (a connection closed, a command committed, 16 MiB of the last image synced) before it is given up and the stop reported incomplete (`shutdown_incomplete`): the clients, then their transports, the delivery shards and the store | 60 s | 5 to 600 s | Many clients or a large final image do not need it raised: the stop advances. Raising tolerates a disk that stops answering for longer; it also delays the exit of a broker whose store does not answer |
 | `mqttiumd_connect_timeout` | Time from a connection's acceptance to the reception of its CONNECT, and then, from the instant the broker takes that CONNECT, the budget of what the broker does for it until its CONNACK enters the connection's output, judged at the start of the broker's first turn past it; a connection still pending past either is closed (`connect_deadline`, or `server_busy` after a busy CONNACK). The session open's prompt resolution waits a third of it, and at most the fixed 10 s resolution delay (from a CONNECT timeout of 30 s up it is that delay), and a CONNECT past it is never advanced: with no takeover begun for it (no live connection of its ClientID selected for closure), one whose password check or its verdict, reload hold, Will lookup or session open not yet with the owner still waits is answered Server busy at it; one whose takeover began, or whose open was planned or may still commit in the store, is closed without a CONNACK | 3 s | 1 to 60 s | Raising lets a burst of reconnections on a slow disk complete, at the cost of holding unauthenticated connections longer; lowering closes slow or silent clients sooner. A CONNECT for which a takeover began has that budget extended once by a fixed 2 s (the close-flush fallback of the connection it replaces), the total measured from the take, with no part of it reserved for the store |
 | `mqttiumd_credit_timeout` | Silence of the broker (no credit returned, no store answer applied) a publication waiting for a credit tolerates before its connection is closed (`input_capacity`) | 5 s | 1 to 60 s | Raising keeps a publisher waiting through a longer store stall; lowering closes it sooner, its session kept |
@@ -858,7 +859,7 @@ projection, captures destination generations and shares immutable bytes.
 
 Absent subscribers get no retained volatile work. A later connection or restart
 cannot replay it. The owner records `qos0_dropped` with origin, target when
-applicable, and one of `message_expired`, `temporal_uncertain`,
+applicable, and one of `message_expired`,
 `no_subscribers`, `destination_absent`, `capacity_exceeded`,
 `packet_too_large`, `connection_closed`, `output_saturated` or
 `write_failed`. An unavailable fanout budget drops the new batch; a closed,
@@ -1458,25 +1459,53 @@ The mqttium helper uses only public APIs; it does not expose DISCONNECT expiry
 properties, so Paho and the independent TCP probe exercise those overrides.
 Local DISCONNECT completion is not proof of durable detachment or deletion.
 
-Safe Linux CLOCK_BOOTTIME supplies checked nanoseconds outside the core.
-Continuity requires the same boot UUID and proven effective BOOTTIME namespace
-origin; boot UUID alone is insufficient. Missing/unverified namespace evidence
-uses a fresh process domain, reported in `session_clock_anchor`. Same-domain
-process restarts count elapsed BOOTTIME. Changed/unproven domains preserve
-committed progress but count no unknown downtime, so expiry may be delayed.
-No UTC jump authorizes deletion. A session already durably detached never starts
-its TTL again. A finite connection lost in a crash gets one persisted initial
-detachment at the first reliable recovery observation.
+### The broker's time (record 0030)
 
-A singleton anchor coalesces temporal commits and checkpoints otherwise-idle
-finite offline state every 30 seconds. An observed age beyond 31 seconds
-emits `session_clock_degraded`. At most one checkpoint is in flight. The
+The broker has one time, for the sessions and the messages that expire. While
+it runs, that time is `CLOCK_BOOTTIME`, which counts a suspend: a civil clock
+that is set, forwards or backwards, moves no expiry. A broker started again on
+the same machine goes on with the same clock, which the boot identifier and the
+origin of the boot-time clock prove. After a restart of the machine, or in a
+time namespace with another origin, the broker's time advances by what the
+civil clock (`CLOCK_REALTIME`) did since the last anchor, and never goes
+backwards. `session_clock_anchor` reports the clocks and the broker's time.
+
+The civil clock must then be right at the start. Without a battery it is wrong
+until the network answers. When the store was used before a restart of the
+machine, the start waits until that clock is known to be set, and no longer
+than until the machine has been up for `mqttiumd_clock_timeout`;
+`session_clock_wait` says that it waits. The clock is known to be set when
+systemd-timesyncd says that it synchronized it, when it is seen to change by
+half a second or more, or when it agrees with a hardware clock and is not
+behind the last anchor. Other time services (chrony, ntpd) are recognized by the
+change that they make while the start waits.
+
+What a wrong civil clock does, after a restart of the machine:
+
+| The civil clock at the start | The sessions and the messages |
+| - | - |
+| Right | Expire at their second, the stop counted |
+| Behind the last anchor | The stop is not counted: they expire late by its length, never early |
+| Behind the right time, ahead of the last anchor | The stop is counted in part: they expire late, never early |
+| Ahead of the right time | They expire early, by as much |
+
+A run whose civil clock is never set, between two runs whose clock is right,
+keeps the first of these stops from being counted until the last start: what
+it received can then expire early, by the length of that stop.
+
+A session already durably detached never starts its lifetime again. A finite
+connection lost in a crash gets one persisted initial detachment at the first
+reliable recovery observation.
+
+One anchor is committed with each instant that is stored, and every 30 seconds
+while a detached session or a stored message can expire. An observed age beyond
+31 seconds emits `session_clock_degraded`. At most one checkpoint is in flight. The
 coordinator waits for the earliest session expiry, and for the earliest expiry
 of a work page's row parked for the payload cache, at its instant; a
 `CLOCK_BOOTTIME` timer (`timerfd`) armed at the same instant wakes it when a
 suspend brings that instant forward. While such an expiry is owed and no live
-timer is armed at it (the timer could not be created or armed, its task ended,
-or the reading that converts the deadline failed), the wait is bounded by a
+timer is armed at it (the timer could not be created or armed, or its task
+ended), the wait is bounded by a
 20 ms re-check instead, and `session_timer_fallback` records `state` `entered`
 with its `cause` (`timer_unavailable`, `arm_failed`, `timer_ended`,
 `not_armed`), then `left` when a timer is armed again or nothing is owed. Each
@@ -1575,17 +1604,17 @@ subscriptions and Subscription Identifiers remain outside the profile.
 Property0x02 is accepted only for PUBLISH, once, as four-byte seconds. Absence
 is unlimited, zero expires at reception and every positive value including
 0xffffffff is finite. Other unsupported properties retain their refusals.
-The original domain/tick/interval is frozen at TCP frame completion before the
-reader channel, pending CONNECT or core input deferral and copied
-unchanged through retained replay and old owed versions. Tags13..16 preserve
-all historical tags1..12. Current SQLite schema 18/19 refuses older formats before modification.
+The interval and the instant of reception, in the broker's time, are frozen at
+TCP frame completion before the reader channel, pending CONNECT or core input
+deferral and copied unchanged through retained replay and old owed versions.
+Tags13..16 preserve all historical tags1..12. Current SQLite schema 18/19 refuses older formats before modification.
 
-Known same-origin time can establish expiry across process restarts. Unknown
-continuity quarantines expiring state, with bounded references and no fresh
-emission; it never resets a lifetime or infers elapsed time from UTC. The normal
-package demo reports physical expiry separately from quarantine. A new state
-without expiry remains usable. Unreadable/regressive/overflowing observations
-refuse or suspend the affected path, not silently expire it.
+A stored message is fresh or has expired, whatever stopped in between: the time
+that the broker is stopped counts, as [the broker's
+time](#the-brokers-time-record-0030) does. One that expired is never sent for
+the first time, and gives back its place. A monotonic clock that cannot be read
+expires nothing: the connection concerned is closed, and the broker stops when
+the reading was its own.
 
 The network writer checks every zero-progress write attempt, including queue
 and retry delay, and patches the remaining property before first-byte admission.
@@ -1597,8 +1626,9 @@ The exact pre-attempt reading is the local decision boundary; physical departure
 and arbitrary host scheduling are not timestamped or bounded by this preview.
 A separate durable Started marker allows the same QoS1 claim to complete after
 expiry, reporting zero remaining on an overdue retry. The crash window before
-that marker is conservative: an expired/uncertain unmarked recovered claim is
-quarantined with its PI/reference, not treated as certainly unsent or fresh.
+that marker is conservative: a recovered claim without it whose lifetime has
+passed keeps its Packet Identifier and its reference, not treated as certainly
+unsent or fresh.
 
 A receiptless maintenance lane scans four publications per request with a live
 key cursor and one outstanding request. It preserves unknown outcomes and

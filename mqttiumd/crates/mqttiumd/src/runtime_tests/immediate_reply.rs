@@ -600,6 +600,7 @@ fn with_twins(config: TwinConfig, test: impl FnOnce(&mut Pair<'_>)) {
     let reading = SessionClockReading {
         domain: [0x5a; 32],
         tick: 1_000_000_000,
+        civil: 0,
     };
     let cancel = Arc::new(AtomicBool::new(false));
     let mut opened = Vec::new();
@@ -619,6 +620,7 @@ fn with_twins(config: TwinConfig, test: impl FnOnce(&mut Pair<'_>)) {
                 snapshot_interval: None,
             },
             crate::writer::limits(crate::writer::STORED_BYTES).into(),
+            std::time::Duration::ZERO,
         )
         .unwrap();
         TEST_INCARNATION.with(|c| c.set(None));

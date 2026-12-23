@@ -504,15 +504,8 @@ impl VolatileStore {
         }
     }
 
-    /// Whether a replay may be served to `session` at `observed`.
-    fn check_replay(
-        &self,
-        (session, revision): (SessionId, Revision),
-        observed: Option<MessageTime>,
-    ) -> Step<()> {
-        if let Some(now) = observed {
-            read::check_message_observation(self, now).map_err(|_| FAILED)?;
-        }
+    /// Whether a replay may be served to `session`.
+    fn check_replay(&self, (session, revision): (SessionId, Revision)) -> Step<()> {
         self.active_session(session, revision)
             .map_err(CommitErr::Refused)?;
         if !self.validated {
@@ -533,7 +526,7 @@ impl VolatileStore {
         let update = &command.update;
         let session = (update.session, update.session_revision);
         let changes = update.changes.as_slice();
-        self.check_replay(session, observed)?;
+        self.check_replay(session)?;
         let replay = ruled
             .unwrap_or_else(|| self.replay_of(command, observed, self.inline_replays, None))?;
         let owed = self.owed(update.session, changes)?;
@@ -595,7 +588,7 @@ impl VolatileStore {
         ruled: Option<Step<Page>>,
     ) -> Step<CommitFacts> {
         let session = (command.session, command.session_revision);
-        self.check_replay(session, Some(command.observed))?;
+        self.check_replay(session)?;
         let Page { served, after, .. } = ruled.unwrap_or_else(|| self.page_of(command, None))?;
         let copies = self.copies(command.operation, &served, command.first_publication)?;
         let mut left = self.accounts;

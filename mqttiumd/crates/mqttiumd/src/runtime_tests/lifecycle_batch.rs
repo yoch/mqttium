@@ -9,6 +9,7 @@ pub(super) fn sample(tick: u64) -> SessionClockReading {
     SessionClockReading {
         domain: [53; 32],
         tick,
+        civil: 0,
     }
 }
 

@@ -353,6 +353,18 @@ pub struct SessionClockReading {
     pub civil: u64,
 }
 
+impl SessionClockReading {
+    /// What the monotonic clock counted since `before`, if it is proven to be
+    /// the same one.
+    #[must_use]
+    pub fn ticks_since(self, before: Self) -> Option<u64> {
+        if self.domain != before.domain {
+            return None;
+        }
+        self.tick.checked_sub(before.tick)
+    }
+}
+
 /// The one durable anchor: the broker's time `logical` at `reading`.
 /// Checkpoints overwrite it, never append history.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -373,10 +385,9 @@ impl SessionClockAnchor {
             None => 0,
             Some(anchor) => {
                 let before = anchor.reading;
-                let passed = match reading.tick.checked_sub(before.tick) {
-                    Some(ticks) if reading.domain == before.domain => ticks,
-                    _ => reading.civil.saturating_sub(before.civil),
-                };
+                let passed = reading
+                    .ticks_since(before)
+                    .unwrap_or_else(|| reading.civil.saturating_sub(before.civil));
                 anchor
                     .logical
                     .checked_add(passed)

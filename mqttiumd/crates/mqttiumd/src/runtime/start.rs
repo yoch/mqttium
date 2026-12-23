@@ -789,6 +789,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
                     config.require_existing_db,
                     config.storage_mode,
                     store_limits,
+                    limits.settings.bounds.clock,
                 )
             },
         );
@@ -826,6 +827,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
         store_access,
         config.settings.log_checkpoint_bytes,
         store_limits,
+        limits.settings.bounds.clock,
     )
     .map_err(|failure| refused(&events, failure))?;
     let result = run_inner_with(
@@ -1773,10 +1775,8 @@ pub(super) fn announce_clocks(
             "message_expiry_clock",
             json!({
                 "details": {
-                    "domain": hex_domain(now.domain),
-                    "tick": now.tick.to_string(),
-                    "origin_status": runtime.clock.origin_status(),
-                    "policy": "quarantine-on-unknown-origin",
+                    "logical": now.logical.to_string(),
+                    "policy": "broker-time",
                     "time_unit": "nanoseconds",
                     "scan_ms": 100,
                     "batch": MESSAGE_EXPIRY_PAGE_SIZE,
@@ -3268,6 +3268,7 @@ pub(super) fn runtime_on_boot<'a>(
         last_message_clock_sync: crate::mono::now(),
         message_clock_needed: true,
         clock: boot.clock,
+        civil: boot.civil,
         system_clock: boot.system_clock,
         clock_anchor: boot.clock_anchor,
         clock_checkpoint: None,

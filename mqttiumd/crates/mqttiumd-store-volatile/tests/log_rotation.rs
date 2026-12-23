@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots, References};
+use mqttiumd_contract::capacity::ExchangeSlots;
 use mqttiumd_contract::command::{
     ClaimedPublication, Command, FinishDelivery, FrozenRecipe, InlineClaim, Recipe,
 };
@@ -2193,10 +2193,10 @@ fn an_image_is_the_state_at_its_rotation_whatever_comes_and_goes_since() {
     let dir = temp_dir("in-and-out");
     let path = dir.join("store.sqlite");
     let limits = Limits {
-        stored_bytes: 64 * 1024 * 1024,
-        references: References::new(16_384),
+        budget: Budget::of(64 * 1024 * 1024),
+        references: Shares::of(16_384),
         exchange_slots: ExchangeSlots::new(1_024),
-        receipt_slots: ReceiptSlots::new(65_536),
+        receipt_slots: ReceiptLimit::of(65_536),
         ..limits()
     };
     let create = |incarnation, limits| {
@@ -3503,8 +3503,8 @@ fn a_policy_purge_page_refused_at_the_cap_is_deferred_then_removes_its_copies_on
 /// deferral.
 #[test]
 fn maintenance_whose_frame_found_no_room_is_deferred() {
-    use mqttiumd_lab::store::retained_conformance::expiry::{at, retained_value};
-    use mqttiumd_store_api::{PurgeScope, ReadError, SessionClockReading};
+    use mqttiumd_lab::store::retained_conformance::expiry::{at, reading, retained_value};
+    use mqttiumd_store_api::{PurgeScope, ReadError};
     let script = Arc::new(Mutex::new(Script::default()));
     let Run {
         dir: _dir,
@@ -3515,11 +3515,8 @@ fn maintenance_whose_frame_found_no_room_is_deferred() {
     world.store.set_checkpoint_bytes(1 << 20);
     let checkpoint = |store: &mut LogStore, seconds| {
         let expected = store.snapshot()?.session_clock;
-        let reading = SessionClockReading {
-            domain: at(seconds).domain,
-            tick: at(seconds).tick,
-        };
-        store.checkpoint_session_clock(expected, reading).map(drop)
+        let now = reading(at(seconds));
+        store.checkpoint_session_clock(expected, now).map(drop)
     };
     checkpoint(&mut world.store, 0).unwrap();
     let queued = world.admission(1, 1, b"queued", &[world.b]);

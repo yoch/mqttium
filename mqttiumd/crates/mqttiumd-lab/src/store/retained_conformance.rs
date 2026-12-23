@@ -2155,30 +2155,15 @@ pub mod expiry {
             );
             commit(&mut w.store, &c);
         }
-        let mut state = w.store.snapshot().unwrap();
-        state
-            .publications
-            .get_mut(&publication_id(w.epoch, 5))
-            .unwrap()
-            .expiry
-            .as_mut()
-            .unwrap()
-            .observed
-            .tick = u64::MAX;
-        w.store = MemoryStore::reopen(state);
-        let result = w
-            .store
-            .expire_messages(at(1), None, 4)
-            .expect("sweep_read_past_publication_budget");
+        let result = w.store.expire_messages(at(1), None, 4).unwrap();
         assert_eq!(result.removed.len(), 4);
         assert_eq!(result.retained_removed, 4);
         assert!(result.more);
         let last = ExpiryCursor::AfterPublication(publication_id(w.epoch, 4));
         assert_eq!(result.next, Some(last));
-        assert_eq!(
-            w.store.expire_messages(at(1), result.next, 4),
-            Err(ReadError::InvalidData)
-        );
+        let result = w.store.expire_messages(at(1), result.next, 4).unwrap();
+        assert_eq!((result.removed.len(), result.retained_removed), (1, 1));
+        assert!(!result.more);
     }
 
     pub fn all<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S) {

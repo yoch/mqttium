@@ -81,10 +81,6 @@ pub(super) struct InFlightVolatile {
 }
 
 impl InFlightVolatile {
-    fn expiry(&self) -> Option<MessageExpiry> {
-        self.expiry.as_deref().copied()
-    }
-
     fn from_volatile(item: Volatile) -> Result<Self, CoreFault> {
         let connection = item.connection.ok_or(CoreFault::StalePlan)?;
         Ok(Self {
@@ -1093,7 +1089,7 @@ impl Owner {
             packet_id: None,
             topic,
             payload,
-            expiry,
+            expiry: _,
             properties,
         } = packet
         else {

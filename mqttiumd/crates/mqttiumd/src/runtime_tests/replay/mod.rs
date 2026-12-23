@@ -98,6 +98,7 @@
 use super::start::CollectionStep;
 use super::*;
 use crate::delivery_shard::{Registration, ShardPass, SteppedShard};
+use crate::session_time::SessionClock;
 use crate::wake::Wake;
 use crate::writer::{WriterLoop, WriterStart, WriterTurn};
 use std::cell::RefCell;

@@ -9,6 +9,7 @@ fn sample(tick: u64) -> SessionClockReading {
     SessionClockReading {
         domain: [0x6d; 32],
         tick,
+        civil: 0,
     }
 }
 
@@ -138,6 +139,7 @@ fn a_retry_granted_by_the_drains_own_dispatch_steps_on_a_fresh_message_clock() {
         session_clock.set(SessionClockReading {
             domain: start.domain,
             tick: start.tick + 2_000_000_000,
+            civil: 0,
         });
         let clock = crate::mono::Frozen::at(Instant::now() + Duration::from_secs(2));
         assert!(

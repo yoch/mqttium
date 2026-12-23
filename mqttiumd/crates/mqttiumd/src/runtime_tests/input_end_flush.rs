@@ -423,6 +423,7 @@ fn a_refusals_close_instant_is_the_decision_not_the_end_of_its_flush() {
     let sample = |tick| SessionClockReading {
         domain: [76; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(FakeClock::new(sample(100)));
     with_runtime_clock(128, clock.clone(), |runtime, directory| {
@@ -577,6 +578,7 @@ fn a_takeovers_session_clock_is_the_decision_not_the_incumbents_next_visit() {
     let sample = |tick| SessionClockReading {
         domain: [77; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(FakeClock::new(sample(100)));
     with_runtime_clock(128, clock.clone(), |runtime, _| {
@@ -722,6 +724,7 @@ fn a_credit_wait_cleared_during_the_ends_drain_keeps_the_ends_session_clock() {
     let sample = |tick| SessionClockReading {
         domain: [78; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(MovesAfterNextRead::new(sample(100)));
     with_runtime_clock(128, clock.clone(), |runtime, directory| {
@@ -777,6 +780,7 @@ fn a_header_refused_during_a_takeover_latches_the_session_clock_of_the_decision(
     let sample = |tick| SessionClockReading {
         domain: [79; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(FakeClock::new(sample(100)));
     with_runtime_clock(128, clock.clone(), |runtime, _| {

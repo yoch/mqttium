@@ -56,8 +56,10 @@ fn volatile_passes_full_message_expiry_conformance_suite() {
     retained_conformance::expiry::all(&VolatileStore::create);
 }
 
-/// Runs a case of a store opened on an image that holds a given state.
-fn from_an_image(case: fn(&dyn Fn(&DurableState) -> VolatileHandle)) {
+/// A case of a store opened on an image that holds a given state.
+type ImageCase = fn(&dyn Fn(&DurableState) -> VolatileHandle);
+
+fn from_an_image(case: ImageCase) {
     let dir = temp_dir("kinds");
     let open = |state: &DurableState| {
         let next = NEXT.fetch_add(1, Ordering::Relaxed);

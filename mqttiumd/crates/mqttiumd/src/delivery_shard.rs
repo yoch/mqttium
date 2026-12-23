@@ -61,7 +61,7 @@ use crate::runtime::timers::Timers;
 use crate::runtime::turns::Turns;
 use crate::runtime::waiting_frames::{FrameLink, waiting_frames};
 use crate::runtime::{Fewest, FrameKind, Limits, StopPhase, StopWait};
-use crate::session_time::SessionClock;
+use crate::session_time::BrokerClock;
 use crate::wake::{Signalled, Wake};
 use crate::writer::{
     ControlRequest, ControlResponse, Failure, Request, Response, ShardStoreHandle,
@@ -583,7 +583,7 @@ pub(crate) struct ShardStart {
     inbox: Arc<ShardInbox>,
     notices: Arc<Notices>,
     events: Events,
-    clock: Arc<dyn SessionClock>,
+    clock: Arc<BrokerClock>,
     limits: Limits,
     cancel: Arc<AtomicBool>,
     stop: SyncArc<SyncAtomicBool>,
@@ -906,7 +906,7 @@ impl ShardPool {
         shard_limits: ShardLimits,
         limits: Limits,
         events: Events,
-        clock: Arc<dyn SessionClock>,
+        clock: Arc<BrokerClock>,
         coord_wake: Wake,
         cancel: Arc<AtomicBool>,
     ) -> Result<Self, SpawnFailure> {
@@ -940,7 +940,7 @@ impl ShardPool {
         shard_limits: ShardLimits,
         limits: Limits,
         events: Events,
-        clock: Arc<dyn SessionClock>,
+        clock: Arc<BrokerClock>,
         coord_wake: Wake,
         cancel: Arc<AtomicBool>,
     ) -> Result<(Self, Vec<SteppedShard>), (SpawnFailure, Vec<SteppedShard>)> {
@@ -974,7 +974,7 @@ impl ShardPool {
         shard_limits: ShardLimits,
         limits: Limits,
         events: Events,
-        clock: Arc<dyn SessionClock>,
+        clock: Arc<BrokerClock>,
         coord_wake: Wake,
         cancel: Arc<AtomicBool>,
         mut launch: impl FnMut(
@@ -2009,7 +2009,7 @@ struct DeliveryShardWorker {
     io_inbox: Arc<ShardInbox>,
     notices: Arc<Notices>,
     events: Events,
-    clock: Arc<dyn SessionClock>,
+    clock: Arc<BrokerClock>,
     limits: Limits,
     cancel: Arc<AtomicBool>,
     started: Instant,
@@ -2103,7 +2103,7 @@ impl DeliveryShardWorker {
         io_inbox: Arc<ShardInbox>,
         notices: Arc<Notices>,
         events: Events,
-        clock: Arc<dyn SessionClock>,
+        clock: Arc<BrokerClock>,
         limits: Limits,
         cancel: Arc<AtomicBool>,
         stop: SyncArc<SyncAtomicBool>,
@@ -2348,18 +2348,11 @@ impl DeliveryShardWorker {
     }
 
     fn message_now(&mut self) -> Result<MessageTime, Failure> {
-        let reading = self
+        let now = self
             .clock
-            .read()
+            .now()
             .map_err(|error| Failure::plain(error.code()))?;
-        let now = MessageTime {
-            domain: reading.domain,
-            tick: reading.tick,
-        };
-        if self
-            .message_last_time
-            .is_some_and(|last| last.domain == now.domain && now.tick < last.tick)
-        {
+        if self.message_last_time.is_some_and(|last| now < last) {
             return Err(Failure::plain("message_clock_regressed"));
         }
         self.message_last_time = Some(now);
@@ -2778,13 +2771,13 @@ impl DeliveryShardWorker {
                     #[cfg(feature = "model-trace")]
                     let traced = match &written {
                         Written::Started { correlation }
-                        | Written::NotStarted { correlation, .. }
+                        | Written::NotStarted { correlation }
                         | Written::Complete { correlation, .. }
                         | Written::Failed { correlation, .. } => *correlation,
                     };
                     let reported = match &written {
                         Written::Started { correlation }
-                        | Written::NotStarted { correlation, .. }
+                        | Written::NotStarted { correlation }
                         | Written::Complete { correlation, .. }
                         | Written::Failed { correlation, .. } => *correlation,
                     };
@@ -2857,30 +2850,21 @@ impl DeliveryShardWorker {
             }
             Written::NotStarted {
                 correlation: Some((effect, connection)),
-                reason,
             } => {
                 if self.written_frame_is_pending(route, effect, connection)?
                     && let Some(frame) = self.frames.remove(&effect)
                 {
                     if frame.kind == FrameKind::Publish0 {
-                        let drop_reason = match reason {
-                            mqttiumd_contract::message_expiry::MessageExpiryBlock::Expired => {
-                                Qos0DropReason::MessageExpired
-                            }
-                            mqttiumd_contract::message_expiry::MessageExpiryBlock::TemporalUncertain => {
-                                Qos0DropReason::TemporalUncertain
-                            }
-                        };
                         self.push_terminal_back(Input::Qos0EmitRefused {
                             effect,
                             connection,
-                            reason: drop_reason,
+                            reason: Qos0DropReason::MessageExpired,
                         });
                     } else {
                         self.push_terminal_back(Input::FrameResult {
                             effect,
                             connection,
-                            progress: FrameProgress::NotStarted { reason },
+                            progress: FrameProgress::Expired,
                         });
                     }
                 }

@@ -1,6 +1,7 @@
 //! Regressions of the real product reactor and its socket/writer adapters.
 use super::start::run_inner;
 use super::*;
+use crate::session_time::SessionClock;
 
 /// The ordinary lane of the bounded profile these tests run with: the
 /// share of sixteen connections and the window of each.
@@ -436,6 +437,7 @@ fn with_runtime_at(
         last_message_clock_sync: Instant::now(),
         message_clock_needed: true,
         clock: boot.clock,
+        civil: boot.civil,
         system_clock: boot.system_clock,
         clock_anchor: boot.clock_anchor,
         clock_checkpoint: None,
@@ -2553,10 +2555,7 @@ fn mqtt311_lookahead(case: LookaheadCase) {
         publish(runtime, source, window + 1);
         let waiting = runtime.peers.get_mut(&source).unwrap();
         assert!(waiting.deferred_publish().is_some());
-        let observed = Ok(MessageTime {
-            domain: [1; 32],
-            tick: 0,
-        });
+        let observed = Ok(MessageTime { logical: 0 });
         if matches!(case, LookaheadCase::ByteBound) {
             // Two ordinary QoS 0 bodies, each within the supported payload bound.
             for size in [BEHIND_BYTES / 2, BEHIND_BYTES - BEHIND_BYTES / 2] {
@@ -4922,6 +4921,7 @@ fn a_framed_publish_waiting_for_connack_keeps_its_reader_expiry_origin() {
     let sample = |tick| SessionClockReading {
         domain: [83; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(FakeClock::new(sample(100)));
     with_runtime_clock(128, clock.clone(), |runtime, directory| {
@@ -4966,7 +4966,7 @@ fn a_framed_publish_waiting_for_connack_keeps_its_reader_expiry_origin() {
             .find(|event| event["kind"] == "message_expiry_received")
             .unwrap();
         assert_eq!(
-            ingress["details"]["tick"], "100",
+            ingress["details"]["logical"], "0",
             "queued_expiry_origin_was_refreshed"
         );
         assert_eq!(ingress["details"]["authority"], "reader_frame_completion");
@@ -4987,6 +4987,7 @@ fn the_largest_client_topic_fits_the_journal_record_budget() {
     let clock = Arc::new(FakeClock::new(SessionClockReading {
         domain: [0xab; 32],
         tick: u64::MAX / 2,
+        civil: 0,
     }));
     with_runtime_clock(128, clock, |runtime, directory| {
         let (generation, mut client) = peer(runtime);
@@ -5054,6 +5055,7 @@ fn a_regressed_reader_sample_is_not_reclassified_as_message_expiration() {
     let sample = |tick| SessionClockReading {
         domain: [87; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(FakeClock::new(sample(10_000_000_000)));
     with_runtime_clock(128, clock.clone(), |runtime, directory| {
@@ -5094,69 +5096,51 @@ fn a_regressed_reader_sample_is_not_reclassified_as_message_expiration() {
 }
 
 #[test]
-fn a_frozen_reader_clock_error_or_domain_change_cannot_refresh_a_timed_publish() {
+fn a_frozen_reader_clock_error_cannot_refresh_a_timed_publish() {
     use crate::session_time::{TimeError, testing::FakeClock};
-    for reader_error in [true, false] {
-        let sample = |tick| SessionClockReading {
-            domain: [84; 32],
-            tick,
+    let sample = |tick| SessionClockReading {
+        domain: [84; 32],
+        tick,
+        civil: 0,
+    };
+    let clock = Arc::new(FakeClock::new(sample(100)));
+    with_runtime_clock(128, clock.clone(), |runtime, directory| {
+        let (generation, mut client) = peer(runtime);
+        runtime
+            .connect(generation, connect_packet(b"expiry-reader-error"))
+            .unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut client).0, 0x20);
+        clock.fail(TimeError::ClockUnavailable);
+        client
+            .write_all(&[0x31, 10, 0, 1, b't', 5, 2, 0, 0, 0, 1, b'v'])
+            .unwrap();
+        let net::Incoming::Packet {
+            first,
+            body,
+            observed,
+        } = runtime.peers[&generation]
+            .io
+            .incoming
+            .recv_timeout(PATIENCE)
+            .unwrap()
+        else {
+            panic!("actual framed PUBLISH");
         };
-        let clock = Arc::new(FakeClock::new(sample(100)));
-        with_runtime_clock(128, clock.clone(), |runtime, directory| {
-            let (generation, mut client) = peer(runtime);
-            runtime
-                .connect(generation, connect_packet(b"expiry-reader-error"))
-                .unwrap();
-            until(runtime, |r| r.session_requests.is_empty());
-            assert_eq!(read_frame(&mut client).0, 0x20);
-            if reader_error {
-                clock.fail(TimeError::ClockUnavailable);
-            }
-            client
-                .write_all(&[0x31, 10, 0, 1, b't', 5, 2, 0, 0, 0, 1, b'v'])
-                .unwrap();
-            let net::Incoming::Packet {
-                first,
-                body,
-                observed,
-            } = runtime.peers[&generation]
-                .io
-                .incoming
-                .recv_timeout(PATIENCE)
-                .unwrap()
-            else {
-                panic!("actual framed PUBLISH");
-            };
-            assert_eq!(observed.is_err(), reader_error);
-            if reader_error {
-                clock.set(sample(2_000_000_100));
-            } else {
-                clock.set(SessionClockReading {
-                    domain: [85; 32],
-                    tick: 2_000_000_100,
-                });
-            }
-            let error = runtime
-                .packet_at(generation, first, body, observed)
-                .expect_err("uncertain_reader_observation_was_refreshed");
-            assert_eq!(
-                error.code,
-                if reader_error {
-                    "session_clock_unavailable"
-                } else {
-                    "session_clock_domain_changed"
-                }
-            );
-            let state =
-                mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
-                    .unwrap();
-            assert!(
-                state.retained.is_empty(),
-                "uncertain_reader_observation_created_fresh_retained"
-            );
-            assert!(state.publications.is_empty());
-        });
-    }
+        assert!(observed.is_err());
+        clock.set(sample(2_000_000_100));
+        let error = runtime
+            .packet_at(generation, first, body, observed)
+            .expect_err("uncertain_reader_observation_was_refreshed");
+        assert_eq!(error.code, "session_clock_unavailable");
+        let state =
+            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+        assert!(
+            state.retained.is_empty(),
+            "uncertain_reader_observation_created_fresh_retained"
+        );
+        assert!(state.publications.is_empty());
+    });
 }
 
 #[test]
@@ -5165,6 +5149,7 @@ fn an_untimed_packet_does_not_acquire_a_reader_clock_dependency() {
     let sample = |tick| SessionClockReading {
         domain: [86; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(FakeClock::new(sample(100)));
     with_runtime_clock(128, clock.clone(), |runtime, _| {
@@ -6265,6 +6250,7 @@ fn the_first_refusal_stays_the_result_of_a_direct_run() {
                 snapshot_interval: None,
             },
             crate::writer::limits(crate::writer::STORED_BYTES).into(),
+            std::time::Duration::ZERO,
         )
         .unwrap();
         if failing == "events_dropped" {
@@ -8063,6 +8049,7 @@ fn a_real_duplicated_message_expiry_reply_cannot_reapply_removed_deliveries() {
     let sample = |tick| SessionClockReading {
         domain: [77; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(FakeClock::new(sample(100)));
     with_runtime_clock(128, clock.clone(), |runtime, directory| {
@@ -8154,6 +8141,7 @@ fn a_stopped_clock_cannot_reuse_a_completed_message_expiry_header() {
     let sample = |tick| SessionClockReading {
         domain: [78; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(FakeClock::new(sample(100)));
     with_runtime_clock(128, clock.clone(), |runtime, directory| {
@@ -8201,6 +8189,7 @@ fn all_pages_of_a_real_message_expiry_scan_keep_the_first_observation() {
     let sample = |tick| SessionClockReading {
         domain: [81; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(FakeClock::new(sample(100)));
     with_runtime_clock(128, clock.clone(), |runtime, directory| {
@@ -8272,6 +8261,7 @@ fn the_real_writer_duplicate_expiry_hook_is_applied_once() {
     let clock = Arc::new(FakeClock::new(SessionClockReading {
         domain: [82; 32],
         tick: 100,
+        civil: 0,
     }));
     with_runtime_clock_hooks(
         128,
@@ -8314,6 +8304,7 @@ fn a_lost_real_expiry_reply_retries_its_frozen_header_and_observes_empty_success
     let sample = |tick| SessionClockReading {
         domain: [79; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(FakeClock::new(sample(100)));
     with_runtime_clock_hooks(
@@ -8359,13 +8350,13 @@ fn a_lost_real_expiry_reply_retries_its_frozen_header_and_observes_empty_success
                 .iter()
                 .find(|event| event["kind"] == "message_expiry_retry_applied")
                 .expect("empty_retry_success_not_observed");
-            for field in ["domain", "tick", "after"] {
+            for field in ["logical", "after"] {
                 assert_eq!(
                     retry["details"][field], applied["details"][field],
                     "retry_header_changed"
                 );
             }
-            assert_eq!(applied["details"]["tick"], "100");
+            assert_eq!(applied["details"]["logical"], "0");
             assert_eq!(applied["details"]["after"], "");
             assert_eq!(applied["details"]["removed"], 0);
             assert!(
@@ -8386,6 +8377,7 @@ fn repeated_real_expiry_reply_loss_stops_at_the_finite_retry_budget() {
     let clock = Arc::new(FakeClock::new(SessionClockReading {
         domain: [80; 32],
         tick: 100,
+        civil: 0,
     }));
     with_runtime_clock_hooks(
         128,
@@ -9298,6 +9290,7 @@ fn finite_expiry_uses_exact_clock_boundary_and_never_expires_an_active_transport
     let sample = |tick| SessionClockReading {
         domain: [42; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(FakeClock::new(sample(100)));
     with_runtime_clock(128, clock.clone(), |runtime, directory| {
@@ -9345,6 +9338,7 @@ fn due_connect_cannot_resume_while_the_expiration_timer_is_deliberately_unpolled
     let sample = |tick| SessionClockReading {
         domain: [43; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(FakeClock::new(sample(0)));
     with_runtime_clock(128, clock.clone(), |runtime, _| {
@@ -9382,6 +9376,7 @@ fn expired_session_replacement_waits_for_pending_route_admission() {
     let sample = |tick| SessionClockReading {
         domain: [44; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(FakeClock::new(sample(0)));
     with_runtime_clock(128, clock.clone(), |runtime, _| {
@@ -9774,6 +9769,7 @@ fn early_finite_disconnect_keeps_observed_time_when_open_result_is_already_relay
     let sample = |tick| SessionClockReading {
         domain: [44; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(FakeClock::new(sample(0)));
     with_runtime_clock(128, clock.clone(), |runtime, directory| {
@@ -9813,6 +9809,7 @@ fn blocked_expiration_keeps_its_reserved_lane_when_ordinary_inputs_are_full() {
     let sample = |tick| SessionClockReading {
         domain: [45; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(FakeClock::new(sample(0)));
     with_runtime_clock(128, clock.clone(), |runtime, _| {
@@ -9899,6 +9896,7 @@ fn coalesced_clock_cas_reply_does_not_hide_an_uncheckpointed_interval() {
     let sample = |tick| SessionClockReading {
         domain: [46; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(FakeClock::new(sample(0)));
     with_runtime_clock(128, clock.clone(), |runtime, directory| {
@@ -9954,6 +9952,7 @@ fn simultaneous_expiration_is_batched_while_an_independent_connection_pings() {
     let sample = |tick| SessionClockReading {
         domain: [47; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(FakeClock::new(sample(0)));
     with_runtime_clock(128, clock.clone(), |runtime, directory| {
@@ -11997,6 +11996,7 @@ fn direct_runtime<'a>(
         last_message_clock_sync: Instant::now(),
         message_clock_needed: true,
         clock: boot.clock,
+        civil: boot.civil,
         system_clock: boot.system_clock,
         clock_anchor: boot.clock_anchor,
         clock_checkpoint: None,
@@ -12218,6 +12218,7 @@ fn direct_volatile_store_commits_inline_and_saves_snapshot() {
             snapshot_interval: Some(Duration::from_secs(60)),
         },
         crate::writer::limits(crate::writer::STORED_BYTES).into(),
+        std::time::Duration::ZERO,
     )
     .unwrap();
     let mut runtime = direct_runtime(&mut direct, boot, events, 128, 128, Limits::BOUNDED);

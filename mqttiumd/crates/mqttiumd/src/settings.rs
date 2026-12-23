@@ -145,6 +145,10 @@ pub struct Bounds {
     /// The time a peer may take to finish a packet it started, once no
     /// more of its bytes are there to read.
     pub partial_packet: Duration,
+    /// How long the machine has been up when the start waits no more for its
+    /// civil clock to be set (`session_time::start_reading`); zero: it never
+    /// waits.
+    pub clock: Duration,
 }
 
 impl Bounds {
@@ -155,6 +159,7 @@ impl Bounds {
         credit: crate::runtime::CAPACITY_WAIT,
         tls_handshake: crate::security::HANDSHAKE_TIMEOUT,
         partial_packet: crate::net::PARTIAL_PACKET_TIMEOUT,
+        clock: crate::session_time::CLOCK_TIMEOUT,
     };
 }
 
@@ -224,6 +229,15 @@ pub const NATIVE: &[Native] = &[
         bounds: "time without progress of the opening of the store before `startup_deadline`, and wait for each later start-up step (recovery, queued counts, closed receipts, access reconciliation) before its own refusal",
         set: |settings, value| settings.bounds.startup = Duration::from_secs(value),
         get: |settings| settings.bounds.startup.as_secs(),
+    },
+    Native {
+        directive: "mqttiumd_clock_timeout",
+        min: 0,
+        max: 600,
+        unit: "seconds",
+        bounds: "time the machine has been up when the start waits no more for its clock to be set, after a restart of the machine and only if the store was used before (0: it never waits)",
+        set: |settings, value| settings.bounds.clock = Duration::from_secs(value),
+        get: |settings| settings.bounds.clock.as_secs(),
     },
     Native {
         directive: "mqttiumd_stop_timeout",

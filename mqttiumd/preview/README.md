@@ -113,17 +113,14 @@ It publishes a retained temperature with a two-second lifetime before any
 subscriber exists, observes its durable admission and physical cleanup, checks
 that a new wildcard dashboard receives no expired value, and verifies a new
 state without expiry. It then repeats with a broker interruption on the same
-file. `expiry-demo-data/expiry-demo.json` identifies the actual restart outcome:
+file: the time the broker is stopped counts. `expiry-demo-data/expiry-demo.json`
+says which clock measured it, the boot-time clock when its origin is recognized
+as the same, else the civil clock.
 
-- same recognized clock origin: elapsed BOOTTIME can establish expiry;
-- changed or unrecognized origin: old expiring state is **quarantined**, not
-  offered as fresh and not claimed to have physically expired. Its references
-  remain charged until replacement, clearing or applicable session cleanup.
-
-The managed test environment may report `boottime_namespace_unavailable`.
-A new process then has a new private time domain; UTC or an external elapsed
-measurement does not silently turn this into recognized continuity. Sessions
-have their own retention policy and are not expired by a message's lifetime.
+A kernel without time namespaces reports `boottime_origin_unavailable` or
+`boottime_namespace_unavailable`: each start is then taken as one after a
+restart of the machine. Sessions have their own retention policy and are not
+expired by a message's lifetime.
 
 For individual commands on a broker launched with `./start.sh ./data`:
 
@@ -234,16 +231,15 @@ per-client historical Will row is kept after cancellation or admission.
 
 This section describes the trusted-local-machine loopback profile.
 Will variants outside the profile above, shared subscriptions, Subscription Identifiers, outgoing
-QoS2, MQTT3.1.1 and schema migration are unsupported. Finite session expiry uses
-a conservative logical clock when time-domain continuity cannot be established;
-no UTC jump authorizes deletion. Message Expiry instead preserves the original
-raw time domain/tick/interval and blocks fresh delivery on unknown continuity.
+QoS2, MQTT3.1.1 and schema migration are unsupported. Sessions and messages
+expire in the broker's one time: the boot-time clock while it is the same one,
+and what the civil clock advanced across a restart of the machine. That clock
+must be right when the broker starts.
 Absent expiry differs from zero; 0xffffffff is finite, not infinity. Outgoing
 QoS0/1 preserves the property with remaining seconds (whole elapsed seconds
-subtracted). A known-started QoS1 exchange can finish after expiry; an ambiguous
-claimed transmission after a crash can remain in bounded quarantine until its
-session is explicitly ended. This availability limit is not strict cross-domain
-MQTT expiry compliance. The first-byte gate checks a pre-write clock sample;
+subtracted). A known-started QoS1 exchange can finish after expiry; a
+transmission that a crash left without a proof of its start keeps its place
+until its session ends. The first-byte gate checks a pre-write clock sample;
 it does not timestamp physical network departure or bound host preemption. It is not a complete Mosquitto replacement.
 
 The separate source and system-reception archives identify exact clients,

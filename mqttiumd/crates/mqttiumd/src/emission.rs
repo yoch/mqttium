@@ -268,10 +268,7 @@ mod tests {
                 dup: true,
                 retain: true,
                 expiry: Some(Box::new(MessageExpiry {
-                    observed: mqttiumd_contract::message_expiry::MessageTime {
-                        domain: [12; 32],
-                        tick: 13,
-                    },
+                    observed: mqttiumd_contract::message_expiry::MessageTime { logical: 13 },
                     interval: 14,
                 })),
                 properties: Some(Arc::new(PublishProperties {

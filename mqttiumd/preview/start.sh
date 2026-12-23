@@ -9,7 +9,7 @@ preview_listen=${MQTTIUMD_LISTEN:-127.0.0.1:1883}
 mkdir -p -- "$preview_data/logs"
 preview_run=$(mktemp -d "$preview_data/logs/run.XXXXXXXX")
 preview_events=$preview_run/events.jsonl
-printf '%s\n' "mqttiumd local MQTT 5 preview" "listen=$preview_listen" "database=$preview_data/broker.sqlite" "events=$preview_events" "profile: MQTT5 input QoS0/1/2, output QoS0/1, +/#, retained, Message Expiry, No Local, Will QoS1 optional Retain delay0; no authentication/TLS" "clock recognition, expiry quarantine and readiness: see session_clock_anchor, message_expiry_clock and ready events"
+printf '%s\n' "mqttiumd local MQTT 5 preview" "listen=$preview_listen" "database=$preview_data/broker.sqlite" "events=$preview_events" "profile: MQTT5 input QoS0/1/2, output QoS0/1, +/#, retained, Message Expiry, No Local, Will QoS1 optional Retain delay0; no authentication/TLS" "clocks and readiness: see session_clock_anchor, message_expiry_clock and ready events"
 # After the exec below this shell's process is the broker: the watcher reads
 # its events until it is ready, or until it has ended without being ready.
 preview_broker=$$

@@ -385,6 +385,7 @@ fn a_page_refused_for_the_payload_cache_is_taken_up_at_its_rows_expiry() {
         clock.set(SessionClockReading {
             domain: start.domain,
             tick: start.tick + 2_000_000_000,
+            civil: 0,
         });
         let deadline = Instant::now() + Duration::from_secs(3);
         while !runtime.parked_pages.is_empty() && Instant::now() < deadline {
@@ -464,6 +465,7 @@ fn with_a_page_parked_with_an_expiring_row(
     let start = SessionClockReading {
         domain: [0x7e; 32],
         tick: 1_000_000_000,
+        civil: 0,
     };
     let clock = Arc::new(crate::session_time::testing::FakeClock::new(start));
     with_runtime_clock(128, clock.clone(), |runtime, _| {
@@ -692,6 +694,7 @@ fn a_session_clock_stopped_before_a_parked_rows_expiry_makes_no_short_waits() {
         clock.set(SessionClockReading {
             domain: start.domain,
             tick: start.tick + 1_000_000_000 - 1,
+            civil: 0,
         });
         let frozen = crate::mono::Frozen::at(Instant::now());
         let origin = frozen.now();
@@ -746,53 +749,6 @@ fn a_session_clock_stopped_before_a_parked_rows_expiry_makes_no_short_waits() {
              the passes:\n{}",
             projected.len(),
             passes.join("\n")
-        );
-    });
-}
-
-/// A change of the session clock's domain reconsiders every parked page,
-/// also one whose rows yield no deadline in the domain the owner last
-/// judged. B's page is parked in the domain of its row; the clock moves to
-/// another domain, where the row's expiry is uncertain and the page still
-/// does not fit; it moves back past the row's expiry: the page is taken
-/// up, and the expired row is disposed of (MQTT-3.3.2-5).
-#[test]
-fn a_change_of_clock_domain_reconsiders_every_parked_page() {
-    with_a_page_parked_with_an_expiring_row(|runtime, clock, start, page| {
-        let elsewhere = SessionClockReading {
-            domain: [0x7f; 32],
-            tick: 5_000_000_000,
-        };
-        // The store's message-expiry sweep would refuse a reading of
-        // another domain: none falls due during these passes.
-        let pass_with_work = |runtime: &mut Runtime<'_>, a: ConnectionGeneration| {
-            runtime.message_expiry_scan = Instant::now();
-            runtime.packet(a, 0xc0, Vec::new()).unwrap();
-            for _ in 0..4 {
-                runtime.turn_at(Instant::now()).unwrap();
-            }
-        };
-        clock.set(elsewhere);
-        pass_with_work(runtime, page.a);
-        let parked_elsewhere = runtime.parked_pages.len();
-        clock.set(SessionClockReading {
-            domain: start.domain,
-            tick: start.tick + 2_000_000_000,
-        });
-        pass_with_work(runtime, page.a);
-        let parked_back = runtime.parked_pages.len();
-        let published = no_publication_to_b(runtime, page);
-        assert_eq!(
-            parked_elsewhere, 1,
-            "the page fits in a domain where its row's expiry is uncertain"
-        );
-        assert_eq!(
-            parked_back, 0,
-            "back in its row's domain past the expiry, the page stays parked"
-        );
-        assert!(
-            published.is_empty(),
-            "B received the expired publication: {published:x?}"
         );
     });
 }

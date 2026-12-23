@@ -299,14 +299,11 @@ impl Runtime<'_> {
     }
 
     /// Whether the next fresh sweep would be skipped: the build skips an
-    /// empty one, the last observation of the message clock is in the
-    /// anchor's domain, and neither the owner nor the store holds
-    /// anything that can expire.
+    /// empty one, a sweep was already asked for, and neither the owner nor
+    /// the store holds anything that can expire.
     pub(super) fn empty_sweep_skipped(&self) -> bool {
         super::skips_empty_message_expiry_sweeps()
-            && self
-                .message_expiry_observation
-                .is_some_and(|observed| observed.domain == self.clock_anchor.reading.domain)
+            && self.message_expiry_observation.is_some()
             && !self.owner.has_expiring_messages()
             && self.store_skips_empty_sweep()
     }
@@ -489,8 +486,7 @@ impl Runtime<'_> {
                 (None, None, Some(_)) => owed.push((DeadlineSource::MessageExpiry, now)),
                 (None, None, None) => {
                     let skipped = super::skips_empty_message_expiry_sweeps()
-                        && self.message_expiry_observation.map(|o| o.domain)
-                            == Some(self.clock_anchor.reading.domain)
+                        && self.message_expiry_observation.is_some()
                         && !self.owner.has_expiring_messages()
                         && store_skips;
                     if !skipped {
@@ -517,13 +513,8 @@ impl Runtime<'_> {
                 item.claim.is_none()
                     && item.expiry.is_some_and(|expiry| {
                         judged.is_some_and(|judged| {
-                            expiry.observed.domain == judged.domain
-                                && expiry.state(judged).is_ok_and(|state| {
-                                    !matches!(
-                                        state,
-                                        mqttiumd_contract::message_expiry::ExpiryState::Expired
-                                    )
-                                })
+                            expiry.state(judged)
+                                != mqttiumd_contract::message_expiry::ExpiryState::Expired
                         })
                     })
             });

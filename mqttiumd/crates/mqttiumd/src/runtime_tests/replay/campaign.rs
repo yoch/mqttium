@@ -86,6 +86,7 @@ pub(super) fn install_session_clock() {
             mqttiumd_store_api::SessionClockReading {
                 domain: SESSION_DOMAIN,
                 tick: SESSION_TICK0,
+                civil: 0,
             },
         )));
     });

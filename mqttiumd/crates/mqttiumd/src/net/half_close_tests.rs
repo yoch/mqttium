@@ -4,6 +4,7 @@
 //! of its socket or at the write budget of a frame the peer does not read.
 
 use super::*;
+use crate::session_time::testing::system;
 use mqttiumd_contract::ids::{EffectSeq, RunEpoch, SessionId};
 use std::net::TcpListener;
 
@@ -24,7 +25,7 @@ fn manual() -> (Connection, Task, TcpStream) {
     let (_, connection) = open(server, Wake::new(), None, false).unwrap();
     let task = Task {
         core: Arc::clone(&connection.core),
-        clock: Arc::new(SystemClock::new().unwrap()),
+        clock: system(),
         leftover: None,
         parser: Parser::default(),
         stalled: None,
@@ -452,10 +453,7 @@ fn the_peers_end_held_behind_a_full_lane_wakes_the_core() {
         .map(|_| Incoming::Packet {
             first: 0xc0,
             body: FrameBytes::default(),
-            observed: Ok(MessageTime {
-                domain: [1; 32],
-                tick: 1,
-            }),
+            observed: Ok(MessageTime { logical: 1 }),
         })
         .collect();
     let mut kept = None;

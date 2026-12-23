@@ -1,6 +1,6 @@
 //! Exclusive SQLite worker. A closed socket never cancels an accepted command.
 use crate::events::{Events, UndecidedCause, operation};
-use crate::session_time::{SessionClock, SystemClock};
+use crate::session_time::{BrokerClock, CivilClock, SessionClock, SystemClock, start_reading};
 use mqttiumd_contract::capacity::ExchangeSlots;
 use mqttiumd_contract::command::{Recipe, StartupNonce};
 use mqttiumd_contract::effects::{Effect, OwnedEffect};
@@ -735,9 +735,6 @@ const _: () = assert!(
 /// The memory of the stored messages of a writer nobody sized: one of a test
 /// or of a tool. A run sizes its own (`stored_memory`).
 pub const STORED_BYTES: u64 = 256 * 1024 * 1024;
-fn hex_domain(domain: [u8; 32]) -> String {
-    domain.iter().map(|byte| format!("{byte:02x}")).collect()
-}
 pub fn message_expiry_details(now: MessageTime, after: Option<ExpiryCursor>) -> serde_json::Value {
     let publication = |id: PublicationId| {
         format!(
@@ -749,8 +746,7 @@ pub fn message_expiry_details(now: MessageTime, after: Option<ExpiryCursor>) -> 
         )
     };
     json!({
-        "domain": hex_domain(now.domain),
-        "tick": now.tick.to_string(),
+        "logical": now.logical.to_string(),
         "after": match after {
             None => String::new(),
             Some(ExpiryCursor::AfterPublication(id)) => publication(id),
@@ -951,7 +947,8 @@ pub struct Boot {
     pub collect_closed: bool,
     pub sqlite: Option<mqttiumd_store_sqlite::Settings>,
     pub storage_mode: StorageMode,
-    pub clock: Arc<dyn SessionClock>,
+    pub clock: Arc<BrokerClock>,
+    pub civil: CivilClock,
     pub(crate) system_clock: bool,
     pub clock_anchor: SessionClockAnchor,
     /// The shares of its budget the store is over: the budget of this run is
@@ -1427,6 +1424,7 @@ impl Writer {
             None,
             mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
             limits(STORED_BYTES).into(),
+            Duration::ZERO,
         )
     }
 
@@ -1446,6 +1444,7 @@ impl Writer {
         access: Option<mqttiumd_contract::access::SharedAccess>,
         log_checkpoint_bytes: u64,
         limits: RunLimits,
+        clock_timeout: Duration,
     ) -> Result<Self, Failure> {
         let clock = Arc::new(SystemClock::new().map_err(|error| Failure::plain(error.code()))?);
         Self::spawn_bound_with(
@@ -1462,6 +1461,7 @@ impl Writer {
             access,
             log_checkpoint_bytes,
             limits,
+            clock_timeout,
         )
     }
 
@@ -1545,6 +1545,7 @@ impl Writer {
             None,
             mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
             limits(STORED_BYTES).into(),
+            Duration::ZERO,
         )
     }
 
@@ -1563,6 +1564,7 @@ impl Writer {
         access: Option<mqttiumd_contract::access::SharedAccess>,
         log_checkpoint_bytes: u64,
         limits: RunLimits,
+        clock_timeout: Duration,
     ) -> Result<Self, Failure> {
         let (mut writer, mut start) = Self::unspawned(
             path,
@@ -1579,6 +1581,7 @@ impl Writer {
         start.access = access;
         start.log_checkpoint_bytes = log_checkpoint_bytes;
         start.limits = limits;
+        start.clock_timeout = clock_timeout;
         let handle = thread::Builder::new()
             .name(match storage_mode {
                 StorageMode::Durable => "sqlite-writer".into(),
@@ -1758,6 +1761,7 @@ impl Writer {
                 idle,
                 access: None,
                 log_checkpoint_bytes: mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
+                clock_timeout: Duration::ZERO,
                 limits: limits(STORED_BYTES).into(),
             },
         ))
@@ -1825,6 +1829,9 @@ pub(crate) struct WriterStart {
     log_checkpoint_bytes: u64,
     /// The limits the store opens under.
     limits: RunLimits,
+    /// Until when the start waits for the civil clock to be set
+    /// (`mqttiumd_clock_timeout`).
+    clock_timeout: Duration,
 }
 
 impl WriterStart {
@@ -1886,6 +1893,7 @@ impl WriterStart {
             access,
             log_checkpoint_bytes,
             limits,
+            clock_timeout,
         } = self;
         let opened = bootstrap_bound(
             &opening,
@@ -1896,6 +1904,10 @@ impl WriterStart {
             require_existing,
             storage_mode,
             limits,
+            ClockWait {
+                uptime: clock_timeout,
+                events: Some(&events),
+            },
         );
         let (store, boot) = match opened {
             Ok(value) => value,
@@ -2900,6 +2912,7 @@ impl DirectWriter {
         require_existing: bool,
         storage_mode: StorageMode,
         limits: RunLimits,
+        clock_timeout: Duration,
     ) -> Result<(Self, Boot), Failure> {
         if !hooks.supports_store(storage_mode) {
             return Err(Failure::plain("volatile_test_hooks_unsupported"));
@@ -2926,6 +2939,10 @@ impl DirectWriter {
             require_existing,
             storage_mode,
             limits,
+            ClockWait {
+                uptime: clock_timeout,
+                events: Some(&events),
+            },
         )?;
         Ok((
             Self {
@@ -5718,8 +5735,7 @@ fn control_response(
                             json!({
                                 "details": {
                                     "source": "durable_commit",
-                                    "domain": hex_domain(now.domain),
-                                    "tick": now.tick.to_string(),
+                                    "logical": now.logical.to_string(),
                                     "removed": removed,
                                     "retained_removed": sweep.retained_removed,
                                     "quarantined": sweep.quarantined,
@@ -6082,6 +6098,7 @@ fn bootstrap_with_clock(
         false,
         StorageMode::Durable,
         limits(STORED_BYTES).into(),
+        ClockWait::NONE,
     )
 }
 
@@ -6130,6 +6147,21 @@ pub fn initialize_secured(
     Ok(())
 }
 
+/// How the start waits for the civil clock to be set
+/// (`session_time::start_reading`), and where it says that it does.
+struct ClockWait<'a> {
+    uptime: Duration,
+    events: Option<&'a Events>,
+}
+
+#[cfg(test)]
+impl ClockWait<'_> {
+    const NONE: Self = Self {
+        uptime: Duration::ZERO,
+        events: None,
+    };
+}
+
 /// Opens the store and the epoch of this run, counted in `opening`. Told to
 /// stop, the opening gives up at its next step and says so, whatever the
 /// step it left was doing.
@@ -6143,6 +6175,7 @@ fn bootstrap_bound(
     require_existing: bool,
     storage_mode: StorageMode,
     limits: RunLimits,
+    clock_wait: ClockWait<'_>,
 ) -> Result<(StoreBackend, Boot), Failure> {
     opening
         .watch(|| {
@@ -6154,6 +6187,7 @@ fn bootstrap_bound(
                 require_existing,
                 storage_mode,
                 limits,
+                clock_wait,
             )
         })
         .map_err(|error| {
@@ -6165,6 +6199,9 @@ fn bootstrap_bound(
         })
 }
 
+/// Between two looks at a clock that the start waits for.
+const CLOCK_POLL: Duration = Duration::from_secs(1);
+
 /// A run asked to stop writes nothing more to the store it opens.
 fn still_starting() -> Result<(), Failure> {
     if mqttiumd_store_api::progress::advance() {
@@ -6174,6 +6211,7 @@ fn still_starting() -> Result<(), Failure> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_store_and_epoch(
     path: &Path,
     clock: Arc<dyn SessionClock>,
@@ -6182,6 +6220,7 @@ fn open_store_and_epoch(
     require_existing: bool,
     storage_mode: StorageMode,
     limits: RunLimits,
+    clock_wait: ClockWait<'_>,
 ) -> Result<(StoreBackend, Boot), Failure> {
     // The state of an existing store is read whole before anything is written:
     // an opened one read it already to compare it with the limits.
@@ -6293,10 +6332,25 @@ fn open_store_and_epoch(
                 .session_clock
         }
     };
-    // Establish the logical domain before new-epoch cleanup derives any
-    // deadline. A new domain keeps only committed progress; existing detached
-    // deadlines remain immutable. Typed snapshot validation above precedes it.
-    let reading = clock.read().map_err(|error| Failure::plain(error.code()))?;
+    // The broker's time is established before the cleanup of the new epoch
+    // derives any deadline from it, the length of the stop included. Each
+    // look at the clock is a step of the opening, which a stop ends.
+    let mut said = false;
+    let start = start_reading(&*clock, session_clock, clock_wait.uptime, || {
+        if !std::mem::replace(&mut said, true)
+            && let Some(events) = clock_wait.events
+        {
+            let _ = events.emit(
+                "session_clock_wait",
+                json!({"details": {"until_uptime_s": clock_wait.uptime.as_secs()}}),
+            );
+        }
+        thread::sleep(CLOCK_POLL);
+        mqttiumd_store_api::progress::advance()
+    });
+    let Some((reading, civil)) = start.map_err(|error| Failure::plain(error.code()))? else {
+        return Err(Failure::plain("startup_cancelled"));
+    };
     still_starting()?;
     let clock_anchor = store
         .checkpoint_session_clock(session_clock, reading)
@@ -6355,7 +6409,8 @@ fn open_store_and_epoch(
             collect_closed,
             sqlite,
             storage_mode,
-            clock,
+            clock: Arc::new(BrokerClock::new(clock, clock_anchor)),
+            civil,
             system_clock,
             clock_anchor,
             over_budget,
@@ -6512,6 +6567,7 @@ mod tests {
                     false,
                     storage_mode,
                     limits(STORED_BYTES).into(),
+                    ClockWait::NONE,
                 )
             };
             let last_opened = |store: &StoreBackend| store.ledger().unwrap().last_opened();
@@ -6546,6 +6602,68 @@ mod tests {
             drop(store);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// A store of before a restart of the machine opens once the machine has
+    /// been up for the time given, and the journal says so once; a stop asked
+    /// for during the wait ends it.
+    #[test]
+    fn the_opening_waits_for_a_civil_clock_and_hears_a_stop() {
+        /// The machine is up for as many seconds as it has been read, its civil
+        /// clock is not set, and its reading asks for a stop at the end of
+        /// `stop`.
+        struct Up(AtomicU64, Option<(u64, Arc<AtomicBool>)>);
+        impl SessionClock for Up {
+            fn read(&self) -> Result<SessionClockReading, crate::session_time::TimeError> {
+                let up = self.0.fetch_add(1, Ordering::Relaxed);
+                if let Some((end, stop)) = &self.1 {
+                    stop.store(up >= *end, Ordering::Relaxed);
+                }
+                Ok(SessionClockReading {
+                    domain: [2; 32],
+                    tick: up * 1_000_000_000,
+                    civil: up * 1_000_000_000,
+                })
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "mqttiumd-clock-wait-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let db = dir.join("store.sqlite");
+        let (store, _) = bootstrap_with_clock(&db, Arc::new(SystemClock::new().unwrap())).unwrap();
+        drop(store);
+        let journal = dir.join("events.jsonl");
+        let events = Events::open_at(&journal, crate::events::Level::Ops).unwrap();
+        let open = |opening: &Progress, clock| {
+            crate::child_spawns::settle();
+            bootstrap_bound(
+                opening,
+                &db,
+                Arc::new(clock),
+                false,
+                None,
+                false,
+                StorageMode::Durable,
+                limits(STORED_BYTES).into(),
+                ClockWait {
+                    uptime: Duration::from_secs(2),
+                    events: Some(&events),
+                },
+            )
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let opening = Progress::until(Arc::clone(&stop));
+        let refused = open(&opening, Up(AtomicU64::new(0), Some((1, stop))));
+        assert_eq!(refused.err().unwrap().code, "startup_cancelled");
+        let (store, boot) = open(&Progress::default(), Up(AtomicU64::new(0), None)).unwrap();
+        assert_eq!(boot.clock_anchor.reading.tick, 2_000_000_000);
+        drop((store, boot));
+        let said = std::fs::read_to_string(&journal).unwrap();
+        assert_eq!(said.matches("session_clock_wait").count(), 2, "{said}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A store that holds more than the budget calculated for this run starts,
@@ -6584,6 +6702,7 @@ mod tests {
                         limits: limits(stored_bytes),
                         calculated,
                     },
+                    ClockWait::NONE,
                 )
             };
             let (mut store, boot) = open(STORED_BYTES, true).unwrap();
@@ -7472,11 +7591,12 @@ mod tests {
         ));
         std::fs::create_dir(&path).unwrap();
         let db = path.join("store.sqlite");
-        let reading = |domain, tick| SessionClockReading {
+        let reading = |domain, tick, civil| SessionClockReading {
             domain: [domain; 32],
             tick,
+            civil,
         };
-        let clock = Arc::new(FakeClock::new(reading(1, 100)));
+        let clock = Arc::new(FakeClock::new(reading(1, 100, 0)));
         let (mut store, boot) = bootstrap_with_clock(&db, clock.clone()).unwrap();
         assert_eq!(boot.clock_anchor.logical, 0);
         assert_eq!(
@@ -7525,7 +7645,7 @@ mod tests {
             session,
             opened_by: Some(open),
         };
-        clock.set(reading(1, 100 + 2 * SECOND));
+        clock.set(reading(1, 100 + 2 * SECOND, 0));
         let reply = apply(
             &mut store,
             2,
@@ -7544,7 +7664,8 @@ mod tests {
         assert_eq!(detached.deadline, Some(12 * SECOND));
         drop(store);
         for seconds in [4, 8] {
-            clock.set(reading(1, 100 + seconds * SECOND));
+            // The civil clock says nothing here: the monotonic one is the same.
+            clock.set(reading(1, 100 + seconds * SECOND, 50 * SECOND));
             let (store, boot) = bootstrap_with_clock(&db, clock.clone()).unwrap();
             assert_eq!(boot.clock_anchor.logical, seconds * SECOND);
             assert_eq!(
@@ -7553,17 +7674,17 @@ mod tests {
                 "same-domain restart must not rearm the TTL"
             );
         }
-        // UTC is deliberately absent from this input. A different boot/origin
-        // retains committed eight seconds, even with a much larger raw tick.
-        clock.set(reading(2, 100 * SECOND));
+        // The machine starts again: its tick says nothing, and its civil
+        // clock three seconds more than at the anchor.
+        clock.set(reading(2, 100 * SECOND, 53 * SECOND));
         let (store, boot) = bootstrap_with_clock(&db, clock.clone()).unwrap();
-        assert_eq!(boot.clock_anchor.logical, 8 * SECOND);
+        assert_eq!(boot.clock_anchor.logical, 11 * SECOND);
         assert_eq!(
             store.snapshot().unwrap().sessions[&session].detached,
             Some(detached)
         );
         drop(store);
-        clock.set(reading(2, 104 * SECOND));
+        clock.set(reading(2, 101 * SECOND, 0));
         let (store, boot) = bootstrap_with_clock(&db, clock).unwrap();
         assert_eq!(boot.clock_anchor.logical, 12 * SECOND);
         assert!(
@@ -7639,7 +7760,7 @@ mod tests {
             })
             .unwrap();
         let reply = writer.control_receiver.recv_timeout(Duration::from_secs(2));
-        let clock_reading = boot.clock.read().unwrap();
+        let clock_reading = boot.clock.host().read().unwrap();
         writer
             .control_sender
             .send(ControlRequest::ClockCheckpoint {
@@ -8812,6 +8933,7 @@ mod tests {
         SessionClockReading {
             domain: [0x5c; 32],
             tick,
+            civil: 0,
         }
     }
 
@@ -9270,6 +9392,7 @@ mod tests {
             false,
             StorageMode::Durable,
             limits(STORED_BYTES).into(),
+            Duration::ZERO,
         )
         .unwrap();
         assert!(

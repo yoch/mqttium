@@ -642,8 +642,7 @@ fn expired_left_oracle(run: &Run, dir: &Path, outcome: &mut SeedOutcome) {
     let expired = |publication: &mqttiumd_store_api::PublicationRecord| {
         publication
             .expiry
-            .and_then(|e| e.deadline().ok())
-            .is_some_and(|deadline| deadline <= tick)
+            .is_some_and(|expiry| expiry.deadline() <= logical)
     };
     for (topic, retained) in &state.retained {
         if state

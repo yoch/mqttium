@@ -659,6 +659,7 @@ fn work_released_from_aside_steps_on_a_fresh_message_clock() {
         session_clock.set(SessionClockReading {
             domain: start.domain,
             tick: start.tick + 2_000_000_000,
+            civil: 0,
         });
         let clock = crate::mono::Frozen::at(Instant::now() + Duration::from_secs(2));
         assert!(
