@@ -47,8 +47,8 @@ pub(crate) const KIND_REPLAY_PAGE: u8 = 29;
 /// all of them within these bounds, else none ([`inline`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct InlineBounds {
-    nodes: u32,
-    messages: usize,
+    pub nodes: u32,
+    pub messages: usize,
 }
 
 impl InlineBounds {
@@ -57,12 +57,15 @@ impl InlineBounds {
         messages: PAGE_SIZE as usize,
     };
 
-    /// Every message, however many: the core does not ask for pages yet, and
-    /// refuses the answer that promises them.
-    pub const UNTIL_THE_CORE_ASKS_FOR_PAGES: Self = Self {
+    /// Every message, however far the walk goes.
+    pub const WHOLE: Self = Self {
         nodes: u32::MAX,
         messages: MAX_REPLAYS,
     };
+
+    /// The core does not ask for pages yet, and refuses the answer that
+    /// promises them.
+    pub const UNTIL_THE_CORE_ASKS_FOR_PAGES: Self = Self::WHOLE;
 }
 
 /// The bounds of a store that is told of no others.

@@ -7,7 +7,9 @@ use std::ops::Bound;
 use mqttiumd_contract::capacity::{BoundedVec, PayloadBytes};
 use mqttiumd_contract::command::DeliveryCause;
 use mqttiumd_contract::effects::RecoveredFact;
-use mqttiumd_contract::ids::{DeliveryId, InboundPacketId, OperationId, PublicationId, SessionId};
+use mqttiumd_contract::ids::{
+    DeliveryId, InboundPacketId, OperationId, PublicationId, Revision, SessionId,
+};
 use mqttiumd_contract::message_expiry::MessageTime;
 use mqttiumd_contract::outcome::{CommitFacts, Knowledge, RejectReason};
 use mqttiumd_contract::packet::SharedBytes;
@@ -275,7 +277,7 @@ pub(crate) fn check_inventory_bound(store: &VolatileStore) -> Result<(), ReadErr
             .values()
             .fold(0usize, |rows, targets| rows.saturating_add(targets.len())),
         sessions: store.sessions.len(),
-        replay_streams: 0,
+        replay_streams: store.streams.len(),
         inbound: store.inbound.len(),
         obligations: store.obligations.len().saturating_add(inline),
         receipts: store.operations.len().saturating_add(store.fences.len()),
@@ -295,6 +297,15 @@ pub(crate) fn check_inventory_bound(store: &VolatileStore) -> Result<(), ReadErr
             || targets.iter().any(|target| {
                 SubscriptionOptions::from_bits(target.options.bits()) != Some(target.options)
             })
+        {
+            return Err(ReadError::InvalidData);
+        }
+    }
+    for ((session, filter), stream) in store.streams.rows().iter() {
+        // It ends with its subscription, and started with a commit.
+        let targets = store.routes.get(filter.as_slice());
+        if targets.is_none_or(|targets| targets.get(*session).is_none())
+            || stream.cutoff_rev.get() > store.revision
         {
             return Err(ReadError::InvalidData);
         }
@@ -484,12 +495,17 @@ pub(crate) fn work_page(
     let mut meter = ReadMeter::new(budget);
     let mut items = BoundedVec::with_capacity(limit).map_err(|_| ReadError::AllocationFailed)?;
     let mut more = false;
+    let frontier = store.streams.frontier(session);
     if let Some(set) = store.obligations_by_target.get(&session) {
         for WorkCursor {
             order_rev,
             delivery,
         } in set.iter_after(after)
         {
+            // The rows come in this order: none after it is within the frontier.
+            if frontier.is_some_and(|frontier| order_rev > frontier) {
+                break;
+            }
             if items.len() == limit {
                 more = true;
                 break;
@@ -551,7 +567,7 @@ pub(crate) fn work_page(
     Ok(WorkPage {
         items,
         next,
-        frontier: None,
+        frontier,
     })
 }
 
@@ -564,6 +580,7 @@ enum FactRef<'a> {
     Table,
     Route(&'a [u8], &'a RouteTarget),
     Session(SessionId, &'a VSession),
+    ReplayStream(SessionId, &'a SharedBytes, Revision),
     Inbound(mqttiumd_contract::ids::InboundPacketId, &'a InboundRecord),
     Operation(OperationId, &'a crate::VOperation),
     Fence(OperationId),
@@ -580,6 +597,7 @@ impl FactRef<'_> {
         let dynamic = match self {
             Self::Route(topic, _) => topic.len(),
             Self::Session(_, record) => record.client_id.len(),
+            Self::ReplayStream(_, filter, _) => filter.len(),
             _ => 0,
         };
         meter.charge(
@@ -629,6 +647,14 @@ impl FactRef<'_> {
                     opened_by: store.sessions.opened_by(session, record),
                     detached: record.detached(),
                     owner: record.owner.clone(),
+                }
+            }
+            Self::ReplayStream(session, filter, cutoff_rev) => {
+                meter.field(filter.len(), STORED_TOPIC_BYTES)?;
+                RecoveredFact::ReplayStream {
+                    session,
+                    filter: filter.clone(),
+                    cutoff_rev,
                 }
             }
             Self::Inbound(packet_id, marker) => {
@@ -684,6 +710,8 @@ impl FactRef<'_> {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum RowKey {
     Session(SessionId),
+    /// By its cut-off and its place among those of that cut-off.
+    ReplayStream(SessionId, Revision, usize),
     Inbound(SessionId, InboundPacketId),
     Outbound(DeliveryId),
     ReceiptFrontier(ReceiptOrigin),
@@ -695,6 +723,10 @@ impl RowKey {
     fn row(self, store: &VolatileStore) -> Option<FactRef<'_>> {
         Some(match self {
             Self::Session(id) => FactRef::Session(id, store.sessions.get(&id)?),
+            Self::ReplayStream(session, cutoff, place) => {
+                let filter = store.streams.at(session, cutoff, place)?;
+                FactRef::ReplayStream(session, filter, cutoff)
+            }
             Self::Inbound(session, packet) => {
                 FactRef::Inbound(packet, store.inbound.get(&(session, packet))?)
             }
@@ -740,6 +772,7 @@ impl RecoveryRows {
         let mut rows = Vec::new();
         rows.try_reserve_exact(
             store.sessions.len()
+                + store.streams.len()
                 + store.inbound.len()
                 + store.obligations.len()
                 + store.inline_live.len()
@@ -754,6 +787,10 @@ impl RecoveryRows {
                 .iter()
                 .filter(|(_, record)| record.state == SessionState::Active)
                 .map(|(id, _)| RowKey::Session(*id)),
+        );
+        rows.extend(
+            (store.streams.in_order())
+                .map(|(session, cutoff, place)| RowKey::ReplayStream(session, cutoff, place)),
         );
         rows.extend(
             store
@@ -978,6 +1015,19 @@ pub(crate) fn build_snapshot(
             )?;
         }
     }
+    let mut replay_streams = BTreeMap::new();
+    for ((session, filter), stream) in store.streams.rows().iter() {
+        let after = stream.after_topic.as_ref().map_or(0, Vec::len);
+        meter.field(filter.len(), STORED_TOPIC_BYTES)?;
+        meter.field(after, STORED_TOPIC_BYTES)?;
+        meter.step(
+            128usize
+                .checked_add(filter.len())
+                .and_then(|n| n.checked_add(after))
+                .ok_or(ReadError::LimitExceeded)?,
+        )?;
+        replay_streams.insert((*session, filter.as_slice().to_vec()), stream.clone());
+    }
     for record in store.operations.values() {
         let rlen = record.canonical_len as usize;
         meter.field(32, 32)?;
@@ -1164,7 +1214,7 @@ pub(crate) fn build_snapshot(
             .iter()
             .map(|(topic, targets)| (topic.clone(), targets.iter().copied().collect()))
             .collect(),
-        replay_streams: BTreeMap::new(),
+        replay_streams,
         operations,
         fences: store.fences.keys().copied().collect(),
         receipt_frontiers: store.receipt_frontiers.clone(),

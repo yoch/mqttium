@@ -14,6 +14,7 @@ pub mod log;
 mod order;
 mod policy_purge;
 mod read;
+mod replay;
 #[cfg(test)]
 mod session_end_size;
 mod snapshot;
@@ -53,7 +54,7 @@ use mqttiumd_contract::receipts::{
     RECEIPT_CONTROL_RESERVE, RECEIPT_WINDOW, ReceiptClass, ReceiptClosure, ReceiptCollection,
     ReceiptCollectionRefusal, ReceiptCollectionReply, ReceiptOrigin,
 };
-use mqttiumd_contract::replay_page;
+use mqttiumd_contract::replay_page::InlineBounds;
 use mqttiumd_contract::retained::RetainMask;
 use mqttiumd_contract::retained_trie::RetainedTrie;
 use mqttiumd_contract::scoped_map::ScopedKey;
@@ -78,6 +79,7 @@ pub use mqttiumd_store_sqlite::{GroupRefused, MAX_GROUP, OpenError, StoragePolic
 pub use snapshot::VolatileHandle;
 
 use order::{NumberSet, PublicationOrder};
+use replay::{Page, Replay, Streams};
 use tables::{OriginOpTable, RouteTargets, SessionObligations, SessionTable, VRecipe, VSession};
 use wills::Wills;
 use witness::{CachedBounds, IdentityBounds, OriginWitness};
@@ -300,6 +302,21 @@ impl<'a> From<&'a mqttiumd_contract::retained::RetainedQos0> for Admission<'a> {
     }
 }
 
+/// What a command leaves of the filters it changes, at most eight.
+struct RoutePlan<'a> {
+    changed: BTreeMap<&'a SharedBytes, Changed>,
+    total_routes: usize,
+    revision: Revision,
+}
+
+/// What a command leaves of one filter: the target of its session, whether it
+/// gives up the place it had, and how many others there are.
+struct Changed {
+    held: Option<RouteTarget>,
+    leaves: bool,
+    others: usize,
+}
+
 enum Established {
     Outcome(Settled),
     Absent,
@@ -397,6 +414,7 @@ pub struct VolatileStore {
     pub(crate) hot_frontier: Option<(ReceiptOrigin, ReceiptClosure)>,
     /// By topic; each shares its text with the message it names.
     pub(crate) retained: RetainedTrie<RetainedRecord>,
+    pub(crate) streams: Streams,
     pub(crate) wills: Wills,
     pub(crate) publications: ScopedSharedMap<PublicationId, VPublication>,
     pub(crate) payloads: ScopedSharedMap<PayloadId, VPayload>,
@@ -434,6 +452,9 @@ pub struct VolatileStore {
     pub(crate) durability: Durability,
     /// Test observability (`admission_paths`), never part of durable state.
     pub(crate) paths: AdmissionPaths,
+    /// What a SUBSCRIBE serves itself of the retained messages it asks for;
+    /// never part of durable state.
+    inline_replays: InlineBounds,
     /// The access policy the retained replay serves under, installed by
     /// `DurableStore::set_access_policy`; never part of durable state.
     pub(crate) access: ReplayAccess,
@@ -449,27 +470,18 @@ pub struct VolatileStore {
     pub(crate) recovery_read: core::cell::Cell<u64>,
 }
 
-/// The retained publications a replay serves, in the order it numbers its
-/// copies, each with the QoS its filter grants.
-pub(crate) type Replays = Vec<(PublicationId, Qos)>;
-
-/// What the access policy decides of a command.
+/// What was decided of a command before it runs: by the policy and the
+/// settings of this run (`ruling`), or by the frame that says how it ran
+/// (`apply_framed`).
 pub(crate) enum Ruling {
     /// Nothing the command does not say.
     AsIs,
     /// The fence of a purge refuses it.
     Fenced,
-    /// Its retained replay serves `chosen`; `withheld`: the filters matched
-    /// another value, which the policy kept from it.
-    Replays { chosen: Replays, withheld: bool },
-}
-
-/// When a retained replay was observed, if it carries it.
-fn observed(recipe: &Recipe) -> Option<MessageTime> {
-    match recipe {
-        Recipe::TimedReplaySubscriptions(value) => Some(value.observed),
-        _ => None,
-    }
+    /// How the retained messages it asks for are served.
+    Subscribe(Step<Replay>),
+    /// What the page serves.
+    Page(Step<Page>),
 }
 
 /// The access policy of the retained replay: allow-all until one is set.
@@ -768,8 +780,8 @@ impl VolatileStore {
     /// are not strictly fresh), finishes (which finish an inline row in place
     /// or move it), inbound releases (which only reach QoS 2 rows) and
     /// subscription changes. A subscription change reads and writes routes,
-    /// the session and the accounts; with a replay it also reads retained
-    /// publications (never inline) and inserts new publications whose
+    /// the session and the accounts; a replay reads retained publications
+    /// (never inline) and inserts new publications whose
     /// identities `identity_was_used` checked, having moved any inline row
     /// in that identity range first.
     fn handles_inline_rows(recipe: &Recipe) -> bool {
@@ -788,6 +800,7 @@ impl VolatileStore {
                 | Recipe::UpdateSubscriptions(_)
                 | Recipe::ReplaySubscriptions(_)
                 | Recipe::TimedReplaySubscriptions(_)
+                | Recipe::ReplayPage(_)
         )
     }
 
@@ -811,6 +824,7 @@ impl VolatileStore {
             receipt_frontiers: BTreeMap::new(),
             hot_frontier: None,
             retained: RetainedTrie::default(),
+            streams: Streams::default(),
             wills: Wills::default(),
             publications: ScopedSharedMap::new(),
             payloads: ScopedSharedMap::new(),
@@ -839,6 +853,7 @@ impl VolatileStore {
             validated: true,
             durability: Durability::Available,
             paths: AdmissionPaths::default(),
+            inline_replays: InlineBounds::default(),
             access: ReplayAccess::default(),
             purging: false,
             recovery: std::cell::RefCell::default(),
@@ -947,22 +962,9 @@ impl VolatileStore {
         self.witnesses.remove(origin);
     }
 
-    /// `import`, for a state without retained replays under way.
-    ///
-    /// # Panics
-    ///
-    /// If there is one: it is not left out of the store without a word.
+    /// A store of what `state` holds (such as a SQLite snapshot).
     #[must_use]
     pub fn reopen(state: DurableState) -> Self {
-        Self::import(state).expect("a state without retained replays under way")
-    }
-
-    /// A store of all `state` holds (such as a SQLite snapshot), or none: it
-    /// has no place for a retained replay under way.
-    pub(crate) fn import(state: DurableState) -> Result<Self, OpenError> {
-        if !state.replay_streams.is_empty() {
-            return Err(OpenError::UnsupportedReplays);
-        }
         let mut active_sessions = 0usize;
         let mut active_by_client = BTreeMap::new();
         let mut dup_active_client = false;
@@ -1126,6 +1128,7 @@ impl VolatileStore {
             receipt_frontiers: state.receipt_frontiers,
             hot_frontier,
             retained,
+            streams: Streams::new(state.replay_streams),
             wills: Wills::new(state.wills),
             publications,
             payloads,
@@ -1154,6 +1157,7 @@ impl VolatileStore {
             validated: false,
             durability: Durability::Available,
             paths: AdmissionPaths::default(),
+            inline_replays: InlineBounds::default(),
             access: ReplayAccess::default(),
             purging: false,
             recovery: std::cell::RefCell::default(),
@@ -1166,7 +1170,7 @@ impl VolatileStore {
         {
             store.validated = true;
         }
-        Ok(store)
+        store
     }
 
     /// Sets whether the medium accepts writes.
@@ -1319,7 +1323,7 @@ impl VolatileStore {
                     || !matches!(self.will_receipt_capacity(&command.recipe), Ok(true))
                     || self.charged(self.accounts, Accounts::RECEIPT).is_err()
                     || self.revision.checked_add(1).is_none()
-                    || recipe.is_wide_or_paged()
+                    || recipe.is_wide()
             }
         }
     }
@@ -1425,12 +1429,10 @@ impl VolatileStore {
         let pub_used = if incoming.first == incoming.last {
             self.publications.contains_key(&incoming.first)
         } else {
-            !self.publications.is_empty()
-                && self
-                    .publications
-                    .iter()
-                    .map(|(id, _)| id)
-                    .any(|id| id >= incoming.first && id <= incoming.last)
+            self.publication_order
+                .from(Some(incoming.first))
+                .take_while(|id| *id <= incoming.last)
+                .any(|id| self.publications.contains_key(&id))
         };
         if pub_used
             || incoming.payload.is_some_and(|p| {
@@ -1532,11 +1534,11 @@ impl VolatileStore {
             Ok(next_rev) => next_rev,
             Err(cause) => return Applied::unknown(cause),
         };
-        let witness_bounds = if recipe.replay_subscriptions().is_some() {
-            witness::bounds(recipe).ok().flatten()
-        } else {
-            None
-        };
+        // A refused replay burns the identities it reserved, as a served one.
+        let witness_bounds = witness::bounds(recipe)
+            .ok()
+            .flatten()
+            .filter(|bounds| bounds.payload.is_none());
         self.accounts = next_accounts;
         self.record_operation(
             operation,
@@ -1852,6 +1854,7 @@ impl VolatileStore {
             self.end_obligation_in_place(delivery);
         }
         self.obligations_by_target.remove(&session);
+        self.streams.stop_all(session);
         if let Some(topics) = self.routes_by_session.remove(&session) {
             for topic in topics {
                 if self.leave_route(&topic, session) {
@@ -2401,106 +2404,6 @@ impl VolatileStore {
         )
     }
 
-    /// Whether a retained value is served to `subscriber`: it may read the
-    /// topic, and the value's producer may still write it
-    /// (`check_retain_source`, answered by the policy through `can_write`),
-    /// under the rights in force now.
-    fn may_replay(&self, subscriber: &VSession, topic: &[u8], value: &RetainedRecord) -> bool {
-        self.access.0.as_deref().is_none_or(|policy| {
-            policy.can_read(
-                subscriber.owner.as_ref().map(SharedBytes::as_slice),
-                subscriber.client_id.as_slice(),
-                topic,
-            ) && policy.can_write(
-                value.producer_owner.as_deref(),
-                &value.producer_client_id,
-                topic,
-            )
-        })
-    }
-
-    /// The retained values `changes` replay to `session`, filter by filter
-    /// and in the order of the levels, among those the filters match and `serves`
-    /// accepts.
-    fn choose_replays(
-        &self,
-        session: SessionId,
-        changes: &[GrantedSubscriptionChange],
-        observed: Option<MessageTime>,
-        serves: &mut dyn FnMut(&VSession, &[u8], &RetainedRecord) -> bool,
-    ) -> Step<Replays> {
-        let failed = CommitErr::Refused(RejectReason::PreconditionFailed);
-        let subscriber = self.sessions.get(&session).ok_or(failed)?;
-        let client = subscriber.client_id.as_slice();
-        let mut plans = Vec::new();
-        let replays = replay_page::replays(changes, |filter| {
-            let targets = self.routes.get(filter);
-            Step::Ok(targets.is_some_and(|targets| targets.get(session).is_some()))
-        })?;
-        for (change, granted) in changes.iter().zip(replays) {
-            let (topic, options) = (&change.topic, change.options);
-            if let Some(granted) = granted {
-                for node in self.retained.walk(topic.as_slice(), None) {
-                    let Some(value) = node.value else { continue };
-                    if !(options.no_local() && value.producer_client_id.as_slice() == client)
-                        && serves(subscriber, node.path, value)
-                    {
-                        let expiry = self
-                            .publications
-                            .get(&value.publication)
-                            .ok_or(failed)?
-                            .expiry();
-                        let eligible = match (expiry, observed) {
-                            (None, _) => true,
-                            (Some(expiry), Some(now)) => matches!(
-                                expiry.state(now).map_err(|_| failed)?,
-                                ExpiryState::Fresh { .. }
-                            ),
-                            (Some(_), None) => false,
-                        };
-                        if eligible {
-                            plans.push((value.publication, granted));
-                        }
-                    }
-                }
-            }
-        }
-        Ok(plans)
-    }
-
-    /// What the access policy decides of `recipe`, a command not settled
-    /// yet. The log asks before it writes: recovery knows neither the policy
-    /// nor a purge under way.
-    pub(crate) fn ruling(&self, recipe: &Recipe) -> Ruling {
-        if self.access.0.is_none() {
-            return Ruling::AsIs;
-        }
-        if self.fenced_by_purge(recipe) {
-            return Ruling::Fenced;
-        }
-        let Some(replay) = recipe.replay_subscriptions() else {
-            return Ruling::AsIs;
-        };
-        let mut withheld = false;
-        self.choose_replays(
-            replay.update.session,
-            replay.update.changes.as_slice(),
-            observed(recipe),
-            &mut |subscriber, topic, value| {
-                let serves = self.may_replay(subscriber, topic, value);
-                withheld |= !serves;
-                serves
-            },
-        )
-        // Refused whatever the policy serves: the command says all.
-        .map_or(Ruling::AsIs, |chosen| Ruling::Replays { chosen, withheld })
-    }
-
-    /// Whether the policy rules on retained replays.
-    pub(crate) fn has_policy(&self) -> bool {
-        self.access.0.is_some()
-    }
-
     /// Whether `earlier`, executed first, may change what a retained replay
     /// of `session` serves: a retained value, the session or its
     /// subscriptions.
@@ -2515,6 +2418,7 @@ impl VolatileStore {
             | Recipe::ReleaseInbound(_) => false,
             Recipe::ChangeSubscriptions(update) => update.session == session,
             Recipe::UpdateSubscriptions(update) => update.session == session,
+            Recipe::ReplayPage(page) => page.session == session,
             // It ends or replaces that session, or may create it. The current
             // session of a client is not indexed before validation.
             Recipe::SessionLifecycle(command) => {
@@ -2531,44 +2435,12 @@ impl VolatileStore {
         }
     }
 
-    /// Executes `command` as the policy ruled on it (`ruling`), on the state
-    /// it read.
+    /// Executes `command` as it was ruled on, on the state the ruling read.
     pub(crate) fn apply_ruled(&mut self, command: &Command, ruling: Ruling) -> Applied {
-        let chosen = match ruling {
-            Ruling::AsIs => None,
-            Ruling::Fenced => return self.apply_fenced(command.recipe.operation()),
-            Ruling::Replays { chosen, .. } => Some(chosen),
-        };
-        self.apply_owned_inner(command.recipe.clone(), command.payload.clone(), chosen)
-    }
-
-    /// Executes a replay the log records with the retained values it
-    /// `served`, in order; `None` if they are not values its filters match.
-    pub(crate) fn apply_served(
-        &mut self,
-        command: &Command,
-        served: &[PublicationId],
-    ) -> Option<Applied> {
-        let recipe = command.recipe.get();
-        let replay = recipe.replay_subscriptions()?;
-        let mut left = served.iter();
-        let mut next = left.next();
-        let chosen = self
-            .choose_replays(
-                replay.update.session,
-                replay.update.changes.as_slice(),
-                observed(recipe),
-                &mut |_, _, value| {
-                    let serves = next == Some(&value.publication);
-                    if serves {
-                        next = left.next();
-                    }
-                    serves
-                },
-            )
-            .ok()?;
-        (chosen.len() == served.len())
-            .then(|| self.apply_owned_inner(command.recipe.clone(), None, Some(chosen)))
+        if let Ruling::Fenced = ruling {
+            return self.apply_fenced(command.recipe.operation());
+        }
+        self.apply_owned_inner(command.recipe.clone(), command.payload.clone(), ruling)
     }
 
     fn exec_route_updates(
@@ -2577,43 +2449,38 @@ impl VolatileStore {
         revision: Revision,
         route_revision: Revision,
         changes: &[GrantedSubscriptionChange],
-        replay: Option<(OperationId, PublicationId, Option<MessageTime>)>,
-        chosen: Option<Replays>,
     ) -> Step<CommitFacts> {
-        let failed = CommitErr::Refused(RejectReason::PreconditionFailed);
-        if let Some((_, _, Some(now))) = replay {
-            read::check_message_observation(self, now).map_err(|_| failed)?;
-        }
         self.active_session(session, revision)
             .map_err(CommitErr::Refused)?;
-        if replay.is_some() && !self.validated {
-            read::validate_retained(self, ReadBudget::complete()).map_err(|_| failed)?;
-        }
-        // MemoryStore computes plans first (checking observation, active_session,
-        // retained validate, expiry state), then calls stage_updates (checking
-        // route_revision, change validity, capacity). Preserving exact order:
-        let plans = match (replay, chosen) {
-            (None, _) => Vec::new(),
-            (Some(_), Some(chosen)) => chosen,
-            (Some((_, _, observed)), None) => self.choose_replays(
-                session,
-                changes,
-                observed,
-                &mut |subscriber, topic, value| self.may_replay(subscriber, topic, value),
-            )?,
-        };
+        let plan = self.plan_routes(session, route_revision, changes)?;
+        let accounts = self
+            .charged(self.accounts, Accounts::RECEIPT)
+            .map_err(CommitErr::Refused)?;
+        self.next_revision()?;
+        self.change_routes(session, plan);
+        self.accounts = accounts;
+        Ok(CommitFacts::SubscriptionsChanged {
+            session,
+            route_revision: self.route_revision,
+            replayed: 0,
+            replayed_qos0: 0,
+            cutoff_rev: None,
+        })
+    }
+
+    /// What `changes` leave of the subscriptions of `session`, if they are
+    /// valid and there is room for them.
+    fn plan_routes<'a>(
+        &self,
+        session: SessionId,
+        route_revision: Revision,
+        changes: &'a [GrantedSubscriptionChange],
+    ) -> Step<RoutePlan<'a>> {
+        let failed = CommitErr::Refused(RejectReason::PreconditionFailed);
         if route_revision != self.route_revision {
             return Err(failed);
         }
-        // What the command leaves of each filter it changes (<= 8 topics):
-        // the target of this session, whether it gives up the place it had,
-        // and how many others there are.
-        struct Changed {
-            held: Option<RouteTarget>,
-            leaves: bool,
-            others: usize,
-        }
-        let mut changed: BTreeMap<&[u8], Changed> = BTreeMap::new();
+        let mut changed: BTreeMap<&SharedBytes, Changed> = BTreeMap::new();
         let mut delta_total: isize = 0;
         for change in changes {
             let GrantedSubscriptionChange {
@@ -2628,7 +2495,7 @@ impl VolatileStore {
             {
                 return Err(failed);
             }
-            let entry = changed.entry(topic.as_slice()).or_insert_with(|| {
+            let entry = changed.entry(topic).or_insert_with(|| {
                 let targets = self.routes.get(topic.as_slice());
                 let held = targets.and_then(|targets| targets.get(session)).copied();
                 Changed {
@@ -2658,12 +2525,12 @@ impl VolatileStore {
                 delta_total -= 1;
             }
         }
-        let next_total_routes = self
+        let total_routes = self
             .total_routes
             .checked_add_signed(delta_total)
             .ok_or(failed)?;
         if delta_total > 0
-            && (next_total_routes > self.limits.max_subscriptions
+            && (total_routes > self.limits.max_subscriptions
                 || self
                     .subscriptions_of(session)
                     .saturating_add_signed(delta_total)
@@ -2673,137 +2540,39 @@ impl VolatileStore {
                 Resource::References,
             )));
         }
-        let next_route_rev = self.route_revision.checked_next().map_err(|_| failed)?;
-        // First charge RECEIPT (stage_updates), then what the replays hold!
-        let accounts_after_receipt = self
-            .charged(self.accounts, Accounts::RECEIPT)
-            .map_err(CommitErr::Refused)?;
-        // Each replay has a publication of its own, on the payload it shares.
-        let mut replays = Accounts {
-            references: References::new(plans.len() as u64),
-            ..Accounts::NONE
-        };
-        for (version, _) in &plans {
-            replays.publication_bytes += self.publications.get(version).ok_or(failed)?.own_bytes();
-        }
-        let final_accounts = self
-            .charged(accounts_after_receipt, replays)
-            .map_err(CommitErr::Refused)?;
-        // Preflight replay IDs and payload refcount increments.
-        let mut replay_ids: Vec<(PublicationId, PublicationId, Qos)> = Vec::new();
-        let mut replayed_qos0 = 0;
-        if let Some((_, first, _)) = replay {
-            replay_ids.reserve(plans.len());
-            let mut payload_adds: BTreeMap<PayloadId, u64> = BTreeMap::new();
-            for (index, (version, granted)) in plans.into_iter().enumerate() {
-                let pub_id = PublicationId::new(
-                    first.incarnation(),
-                    first.epoch(),
-                    first.owner(),
-                    PublicationSeq::new(
-                        first
-                            .sequence()
-                            .get()
-                            .checked_add(index as u64)
-                            .ok_or(failed)?,
-                    ),
-                );
-                if self.publications.contains_key(&pub_id)
-                    || self.obligations.contains_key(&DeliveryId {
-                        publication: pub_id,
-                        index: 0,
-                    })
-                {
-                    return Err(failed);
-                }
-                let src = self.publications.get(&version).ok_or(failed)?;
-                *payload_adds.entry(src.payload).or_insert(0) += 1;
-                replayed_qos0 += u32::from(src.qos == Qos::AtMostOnce);
-                replay_ids.push((pub_id, version, src.qos.min(granted)));
-            }
-            for (pid, add) in payload_adds {
-                let payload = self.payloads.get(&pid).ok_or(failed)?;
-                payload.references.checked_add(add).ok_or(failed)?;
-            }
-        }
-        let _next_rev = self.next_revision()?;
-        // The QoS 1/2 copies the replay queues (the per-session queue bound).
-        let replayed = replay_ids
-            .iter()
-            .filter(|(_, _, qos)| *qos != Qos::AtMostOnce)
-            .count() as u32;
+        let revision = self.route_revision.checked_next().map_err(|_| failed)?;
+        Ok(RoutePlan {
+            changed,
+            total_routes,
+            revision,
+        })
+    }
 
-        // --- Infallible mutation phase ---
-        for (topic, Changed { held, leaves, .. }) in changed {
+    /// Changes the subscriptions of `session` as planned. A replay ends with
+    /// its subscription.
+    fn change_routes(&mut self, session: SessionId, plan: RoutePlan<'_>) {
+        for (topic, Changed { held, leaves, .. }) in plan.changed {
             if leaves {
-                self.leave_route(topic, session);
+                self.leave_route(topic.as_slice(), session);
+                self.streams.stop(session, topic);
             }
             if let Some(target) = held {
                 self.routes
-                    .get_or_insert_default(topic.to_vec())
+                    .get_or_insert_default(topic.as_slice().to_vec())
                     .set(target);
                 self.routes_by_session
                     .entry(session)
                     .or_default()
-                    .insert(topic.to_vec());
+                    .insert(topic.as_slice().to_vec());
             } else if let Some(set) = self.routes_by_session.get_mut(&session) {
-                set.remove(topic);
+                set.remove(topic.as_slice());
                 if set.is_empty() {
                     self.routes_by_session.remove(&session);
                 }
             }
         }
-        self.total_routes = next_total_routes;
-        self.route_revision = next_route_rev;
-        self.accounts = final_accounts;
-        if let Some((op, _, _)) = replay {
-            for (pub_id, version, qos) in replay_ids {
-                let mut source = self
-                    .publications
-                    .get(&version)
-                    .expect("preflighted version")
-                    .clone();
-                source.operation = op;
-                source.retained_version = Some(version);
-                source.retain = true;
-                let payload_id = source.payload;
-                self.payloads
-                    .get_mut(&payload_id)
-                    .expect("preflighted payload")
-                    .references += 1;
-                *self
-                    .publications_by_payload
-                    .get_or_insert_default(payload_id) += 1;
-                self.insert_publication(pub_id, source);
-                let delivery = DeliveryId {
-                    publication: pub_id,
-                    index: 0,
-                };
-                let obligation = ObligationRecord {
-                    retain: true,
-                    target: session,
-                    target_revision: revision,
-                    qos,
-                    cause: DeliveryCause::RetainedReplay,
-                    phase: ObligationPhase::Pending,
-                    order_rev: self.commit_revision(),
-                };
-                self.obligations.insert(delivery, obligation);
-                self.obligations_by_target
-                    .get_or_insert_default(session)
-                    .insert(obligation.place(delivery));
-                self.obligations_by_pub
-                    .get_or_insert_default(pub_id)
-                    .insert(u64::from(delivery.index));
-            }
-        }
-        Ok(CommitFacts::SubscriptionsChanged {
-            session,
-            route_revision: self.route_revision,
-            replayed,
-            replayed_qos0,
-            cutoff_rev: None,
-        })
+        self.total_routes = plan.total_routes;
+        self.route_revision = plan.revision;
     }
 
     /// While a policy purge is under way, a copy its target may no longer
@@ -3675,19 +3444,19 @@ impl VolatileStore {
     /// `DirectWriter` execution: moves `command.recipe` and `command.payload`
     /// straight into the store without cloning or dropping `Arc` refcounts.
     pub fn apply_owned(&mut self, command: Command) -> Applied {
-        self.apply_owned_inner(command.recipe, command.payload, None)
+        self.apply_owned_inner(command.recipe, command.payload, Ruling::AsIs)
     }
 
     fn apply_owned_inner(
         &mut self,
         frozen: mqttiumd_contract::command::FrozenRecipe,
         mut payload: Option<SharedBytes>,
-        chosen: Option<Replays>,
+        ruling: Ruling,
     ) -> Applied {
         let settled = Applied::settled;
         let operation = frozen.operation();
         // Single-pass recognition without touching canonical bytes on the live path.
-        if operation.incarnation() != self.ledger.incarnation() || frozen.get().is_wide_or_paged() {
+        if operation.incarnation() != self.ledger.incarnation() || frozen.get().is_wide() {
             return settled(Settled::Rejected(RejectReason::PreconditionFailed));
         }
         if (operation.epoch() <= self.collected_through && operation.epoch().get() != 0)
@@ -3880,16 +3649,18 @@ impl VolatileStore {
                     None,
                 ),
                 Recipe::ReplaySubscriptions(_) | Recipe::TimedReplaySubscriptions(_) => {
-                    let replay = recipe.replay_subscriptions().expect("a replay");
-                    let update = &replay.update;
-                    self.exec_route_updates(
-                        update.session,
-                        update.session_revision,
-                        update.route_revision,
-                        update.changes.as_slice(),
-                        Some((update.operation, replay.first_publication, observed(recipe))),
-                        chosen,
-                    )
+                    let ruled = match ruling {
+                        Ruling::Subscribe(ruled) => Some(ruled),
+                        _ => None,
+                    };
+                    self.exec_subscribe(recipe, ruled)
+                }
+                Recipe::ReplayPage(command) => {
+                    let ruled = match ruling {
+                        Ruling::Page(ruled) => Some(ruled),
+                        _ => None,
+                    };
+                    self.exec_page(command, ruled)
                 }
                 Recipe::ExpiringPublication(value) => {
                     let (mut admit, mask) = match &value.admission {
@@ -3924,32 +3695,20 @@ impl VolatileStore {
                             options: SubscriptionOptions::DEFAULT,
                         })
                         .collect();
-                    self.exec_route_updates(
-                        *session,
-                        *session_revision,
-                        *route_revision,
-                        &list,
-                        None,
-                        None,
-                    )
+                    self.exec_route_updates(*session, *session_revision, *route_revision, &list)
                 }
                 Recipe::UpdateSubscriptions(update) => self.exec_route_updates(
                     update.session,
                     update.session_revision,
                     update.route_revision,
                     update.changes.as_slice(),
-                    None,
-                    None,
                 ),
                 Recipe::ClaimDelivery(cmd) => self.exec_claim(cmd),
                 Recipe::FinishDelivery(cmd) => self.exec_finish(cmd),
                 Recipe::PreparePubrel(cmd) => self.exec_pubrel(cmd),
                 Recipe::ConsumeDelivery(cmd) => self.exec_consume(cmd),
                 Recipe::SessionLifecycle(cmd) => self.exec_session(cmd),
-                Recipe::WideAdmit(_)
-                | Recipe::WideRetainedQos0(_)
-                | Recipe::WideWill(_)
-                | Recipe::ReplayPage(_) => {
+                Recipe::WideAdmit(_) | Recipe::WideRetainedQos0(_) | Recipe::WideWill(_) => {
                     Err(CommitErr::Refused(RejectReason::PreconditionFailed))
                 }
             };
@@ -4535,7 +4294,11 @@ impl DurableStore for VolatileStore {
     }
 
     fn apply(&mut self, command: &Command) -> Applied {
-        self.apply_owned_inner(command.recipe.clone(), command.payload.clone(), None)
+        self.apply_owned_inner(
+            command.recipe.clone(),
+            command.payload.clone(),
+            Ruling::AsIs,
+        )
     }
 
     fn established(&self, operation: OperationId) -> Result<Option<StoreOutcome>, ReadError> {

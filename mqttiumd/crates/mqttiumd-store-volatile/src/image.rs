@@ -13,6 +13,7 @@ use mqttiumd_contract::ids::{
     DeliveryId, InboundPacketId, OperationId, PayloadId, PublicationId, Revision, SessionId,
 };
 use mqttiumd_contract::ordered_map::OrderedMap;
+use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_contract::receipts::{ReceiptClosure, ReceiptOrigin};
 use mqttiumd_contract::retained_trie::RetainedTrie;
 use mqttiumd_contract::will::{WillIntent, WillState};
@@ -32,6 +33,7 @@ pub(crate) struct StateView {
     sessions: SessionsView,
     wills: OrderedMap<OperationId, WillIntent>,
     routes: OrderedMap<Vec<u8>, RouteTargets>,
+    streams: OrderedMap<(SessionId, SharedBytes), ReplayStreamRecord>,
     operations: OperationsView<VOperation>,
     fences: OrderedMap<OperationId, ()>,
     receipt_frontiers: BTreeMap<ReceiptOrigin, ReceiptClosure>,
@@ -61,6 +63,7 @@ impl VolatileStore {
             sessions: self.sessions.share(),
             wills: self.wills.rows().clone(),
             routes: self.routes.clone(),
+            streams: self.streams.rows().clone(),
             operations: self.operations.share(),
             fences: self.fences.clone(),
             receipt_frontiers: self.receipt_frontiers.clone(),
@@ -98,7 +101,7 @@ impl StateView {
         let held = InventoryRows {
             routes: self.routes.values().map(RouteTargets::len).sum(),
             sessions: self.sessions.len,
-            replay_streams: 0,
+            replay_streams: self.streams.len(),
             inbound: self.inbound.len(),
             obligations: self.obligations.len() + inline,
             receipts: self.operations.len + self.fences.len(),
@@ -127,6 +130,7 @@ impl StateView {
         let mut inline = self.inline_live.iter();
         let mut retained = self.retained.values();
         let mut wills = self.wills.iter();
+        let mut streams = self.streams.iter();
         let whole = copies.all(|(id, _)| {
             self.publications.contains_key(&id.publication)
                 || self.inline_live.contains_key(&id.publication)
@@ -146,6 +150,11 @@ impl StateView {
                             && session.client_id.as_slice() == intent.client_id.as_slice()
                             && session.detached.is_none()
                     })
+            })
+            && streams.all(|((session, filter), stream)| {
+                (self.routes.get(filter.as_slice()))
+                    .is_some_and(|targets| targets.get(*session).is_some())
+                    && stream.cutoff_rev.get() <= self.meta.revision
             });
         whole.then_some(()).ok_or(ReadError::InvalidData)
     }
@@ -250,12 +259,12 @@ impl StateRows for StateView {
         })
     }
 
-    /// This store does not open a state that has any.
     fn replay_streams(
         &self,
-        _: impl FnMut(SessionId, &[u8], &ReplayStreamRecord) -> Written,
+        mut write: impl FnMut(SessionId, &[u8], &ReplayStreamRecord) -> Written,
     ) -> Written {
-        Ok(())
+        (self.streams.iter())
+            .try_for_each(|((session, filter), stream)| write(*session, filter.as_slice(), stream))
     }
 
     fn outbound(&self, mut write: impl FnMut(DeliveryId, &OutboundRecord) -> Written) -> Written {

@@ -267,8 +267,8 @@ fn a_shared_state_stays_that_of_its_instant_under_every_command() {
     retained_conformance::expiry::all(&Imaged::create);
 }
 
-/// A message with two copies, one of them claimed, a retained message and
-/// an armed Will, with the identities of all.
+/// A message with two copies, one of them claimed, a retained message, a
+/// replay under way and an armed Will, with the identities of all.
 struct Furnished {
     store: VolatileStore,
     claimed: DeliveryId,
@@ -326,6 +326,9 @@ fn furnished() -> Furnished {
             producer_owner: None,
         },
     );
+    let topic = SharedBytes::copy_from(conformance::TOPIC, 64).unwrap();
+    let cutoff = Revision::new(store.revision);
+    store.streams.start(target, &topic, cutoff);
     store.sessions.set_opened_by(owner, Some(will));
     store.wills.insert(WillIntent {
         id: will,
@@ -349,7 +352,7 @@ fn furnished() -> Furnished {
 #[test]
 fn a_state_with_a_broken_relation_is_not_written() {
     type Break = fn(&mut Furnished);
-    let broken: [(&str, Break); 10] = [
+    let broken: [(&str, Break); 12] = [
         ("a copy of no message", |f| {
             f.store.publications.remove(&f.claimed.publication);
         }),
@@ -377,6 +380,12 @@ fn a_state_with_a_broken_relation_is_not_written() {
         }),
         ("an armed Will of an earlier connection", |f| {
             f.store.sessions.set_opened_by(f.owner, None);
+        }),
+        ("a replay that outlives its subscription", |f| {
+            f.store.routes.remove(conformance::TOPIC);
+        }),
+        ("a replay that started after this state", |f| {
+            f.store.revision = 0;
         }),
         (
             "an armed Will of a session that waits for its client",

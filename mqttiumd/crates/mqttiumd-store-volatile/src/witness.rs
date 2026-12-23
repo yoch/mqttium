@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use mqttiumd_contract::command::{Recipe, RecipeError};
+use mqttiumd_contract::command::{LAST_KIND, Recipe, RecipeError};
 use mqttiumd_contract::ids::{
     LogicalOwnerId, OperationId, PayloadId, PayloadSeq, PublicationId, PublicationSeq, RunEpoch,
     StoreIncarnation,
@@ -301,27 +301,25 @@ pub(crate) fn bounds(recipe: &Recipe) -> Result<Option<IdentityBounds>, ReadErro
     if let Some(a) = recipe.retained_qos0() {
         return Ok(one(a.publication, a.payload.id));
     }
-    Ok(if let Some(a) = recipe.replay_subscriptions() {
-        let first = a.first_publication;
-        Some(IdentityBounds {
-            first,
-            last: PublicationId::new(
-                first.incarnation(),
-                first.epoch(),
-                first.owner(),
-                PublicationSeq::new(
-                    first
-                        .sequence()
-                        .get()
-                        .checked_add(MAX_REPLAYS as u64 - 1)
-                        .ok_or(ReadError::InvalidData)?,
-                ),
-            ),
-            payload: None,
-        })
+    // The identities a replay reserves for the copies it may make.
+    let (first, count) = if let Some(a) = recipe.replay_subscriptions() {
+        (a.first_publication, MAX_REPLAYS as u64)
+    } else if let Recipe::ReplayPage(a) = recipe {
+        (a.first_publication, u64::from(a.limit))
     } else {
-        None
-    })
+        return Ok(None);
+    };
+    let last = first.sequence().get().checked_add(count - 1);
+    Ok(Some(IdentityBounds {
+        first,
+        last: PublicationId::new(
+            first.incarnation(),
+            first.epoch(),
+            first.owner(),
+            PublicationSeq::new(last.ok_or(ReadError::InvalidData)?),
+        ),
+        payload: None,
+    }))
 }
 
 pub(crate) fn receipt_bounds(
@@ -329,10 +327,13 @@ pub(crate) fn receipt_bounds(
     recipe_bytes: &[u8],
     decision: Decision,
 ) -> Result<Option<IdentityBounds>, ReadError> {
-    if matches!(decision, Decision::Rejected(_)) && !matches!(recipe_bytes.get(6), Some(12 | 14)) {
+    // A refused replay burns the identities it reserved, as a served one.
+    if matches!(decision, Decision::Rejected(_))
+        && !matches!(recipe_bytes.get(6), Some(12 | 14 | 29))
+    {
         return Ok(None);
     }
-    let recipe = Recipe::decode_canonical(recipe_bytes, STORED_TARGETS, STORED_TOPIC_BYTES)
+    let recipe = Recipe::decode_up_to(LAST_KIND, recipe_bytes, STORED_TARGETS, STORED_TOPIC_BYTES)
         .map_err(|error| match error {
             RecipeError::AllocationFailed => ReadError::AllocationFailed,
             RecipeError::TooManyTargets { .. } | RecipeError::TopicTooLong(_) => {
@@ -340,14 +341,15 @@ pub(crate) fn receipt_bounds(
             }
             _ => ReadError::InvalidData,
         })?;
-    if recipe.operation() != operation {
+    // The recipe of a wide publication is not kept.
+    if recipe.operation() != operation || recipe.is_wide() {
         return Err(ReadError::InvalidData);
     }
     let Some(bounds) = bounds(&recipe)? else {
         return Ok(None);
     };
     let valid = match decision {
-        Decision::Rejected(_) => recipe.replay_subscriptions().is_some(),
+        Decision::Rejected(_) => bounds.payload.is_none(),
         Decision::Committed(CommitFacts::WillPublished { will, publication }) => {
             matches!(&recipe, Recipe::WillPublication(a) if a.will == will && a.publication == publication)
         }
@@ -363,6 +365,9 @@ pub(crate) fn receipt_bounds(
         Decision::Committed(CommitFacts::SubscriptionsChanged { session, .. }) => recipe
             .replay_subscriptions()
             .is_some_and(|a| a.update.session == session),
+        Decision::Committed(CommitFacts::ReplayPageServed { session, .. }) => {
+            matches!(&recipe, Recipe::ReplayPage(a) if a.session == session)
+        }
         _ => false,
     };
     let scope = |p: PublicationId| {

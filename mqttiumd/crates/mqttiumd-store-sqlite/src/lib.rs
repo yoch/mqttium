@@ -479,9 +479,6 @@ pub enum OpenError {
     /// read (a v2 log written before its footers were keyed): refused from
     /// its header, whose version this is, before anything is replayed or cut.
     UnsupportedLogFormat(u16),
-    /// The data set has retained replays under way, which a store in memory
-    /// does not finish yet: refused before anything is written.
-    UnsupportedReplays,
     /// A bounded semantic read refused the file without exposing its value.
     Read(ReadError),
     /// `PRAGMA quick_check` found the file damaged; its first lines.

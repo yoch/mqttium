@@ -32,7 +32,6 @@ use mqttiumd_contract::outcome::{
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::properties::PublishProperties;
 use mqttiumd_contract::pubsub::{WorkCursor, WorkItem};
-use mqttiumd_contract::replay_page::ReplayPage;
 use mqttiumd_contract::wide::{
     MIN_WIDE_TARGETS, WideAdmit, WideMessage, WideRetainedQos0, WideTarget, WideTargets, WideWill,
 };
@@ -4851,29 +4850,6 @@ pub fn wide_from<S>(world: &World<S>, sequence: u64, first: SessionId) -> Vec<Co
         payload: command.payload.clone(),
     })
     .into()
-}
-
-/// Those of [`wide`], and a page of a retained replay.
-pub fn wide_and_paged<S>(world: &World<S>, sequence: u64) -> Vec<Command> {
-    let page = Recipe::ReplayPage(ReplayPage {
-        operation: operation_id(world.epoch, sequence),
-        session: world.b,
-        session_revision: Revision::new(1),
-        filter: SharedBytes::copy_from(b"atelier/7", 9).expect("fits"),
-        expected_cutoff_rev: Revision::new(1),
-        first_publication: publication_id(world.epoch, sequence),
-        limit: 1,
-        observed: MessageTime {
-            domain: [1; 32],
-            tick: 1,
-        },
-    });
-    let mut commands = wide(world, sequence);
-    commands.push(Command {
-        recipe: FrozenRecipe::freeze(page).expect("well formed"),
-        payload: None,
-    });
-    commands
 }
 
 /// A store whose format does not have a kind writes nothing of a command of

@@ -81,7 +81,7 @@ impl VolatileHandle {
         let exists = path.try_exists().map_err(OpenError::WriterLock)?;
         if exists {
             let (state, stored) = StoredState::read(path, policy.as_ref())?;
-            let mut store = VolatileStore::import(state)?;
+            let mut store = VolatileStore::reopen(state);
             store.adopt(&run)?;
             let lease = stored.into_lease()?;
             Ok(Self {

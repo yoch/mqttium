@@ -37,7 +37,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use mqttiumd_contract::command::{
-    Command, EpochLedger, FrozenRecipe, LedgerOpening, OpenEpoch, OpeningAttempt, Recipe,
+    Command, EpochLedger, FrozenRecipe, LAST_KIND, LedgerOpening, OpenEpoch, OpeningAttempt, Recipe,
 };
 use mqttiumd_contract::ids::{
     DeliveryId, LogicalOwnerId, OperationId, OperationSeq, PayloadSeq, PublicationId,
@@ -51,6 +51,7 @@ use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, ReceiptClosure, ReceiptCollection,
     ReceiptCollectionReply, ReceiptOrigin,
 };
+use mqttiumd_contract::replay_page::InlineBounds;
 use mqttiumd_contract::retained::MAX_REPLAYS;
 use mqttiumd_contract::will::WillIntent;
 use mqttiumd_store_api::progress::Progress;
@@ -68,6 +69,7 @@ use mqttiumd_store_sqlite::{
 use sha2::{Digest, Sha256};
 
 use crate::image::StateView;
+use crate::replay::{Framed, Page, Replay};
 use crate::{Ruling, VolatileStore};
 
 mod handover;
@@ -343,9 +345,13 @@ const TAG_EXPIRE_MESSAGES: u8 = 7;
 const TAG_ADMIN: u8 = 8;
 /// The deliveries one page of a policy purge ended; replayed exactly.
 const TAG_END_DELIVERIES: u8 = 9;
-/// A subscription whose retained replay the access policy narrowed: its
-/// command, then the publications served, in order.
+/// A SUBSCRIBE or a page of a replay from which the access policy kept a
+/// message: its command, then the publications served, in order.
 const TAG_SERVED_REPLAY: u8 = 10;
+/// A SUBSCRIBE whose retained messages come in pages: its command. Under any
+/// other tag they were served with it, whatever the settings of the run that
+/// reads the log would do.
+const TAG_REPLAY_IN_PAGES: u8 = 11;
 
 const ADMIN_CREATE_SESSION: u8 = 1;
 const ADMIN_ADD_ROUTE: u8 = 2;
@@ -1608,7 +1614,7 @@ impl LogStore {
         let (state, checkpoint) = StoredState::read(path, policy.as_ref())?;
         let checkpoint_rev = state.revision;
         let incarnation = state.ledger.incarnation();
-        let mut store = VolatileStore::import(state)?;
+        let mut store = VolatileStore::reopen(state);
         let paths = LogPaths {
             path,
             wal_path: &wal_path,
@@ -3068,8 +3074,8 @@ impl LogStore {
     ///
     /// Three exceptions: a group whose frame would exceed `MAX_FRAME_BYTES`
     /// is committed as two groups, the first half before the second; so is
-    /// one with a retained replay the access policy rules on after a member
-    /// that may change what it serves, split before the replay; and while a
+    /// one with a retained replay after a member that may change what it
+    /// serves, split before the replay; and while a
     /// purge is under way, the members of a group with a claim or a
     /// consumption its fence may refuse are committed one by one.
     pub fn apply_group(&mut self, commands: &[&Command]) -> Result<Vec<Applied>, GroupRefused> {
@@ -3105,20 +3111,16 @@ impl LogStore {
             // depends on the state the members before it leave.
             return Ok(commands.iter().map(|command| self.apply(command)).collect());
         }
-        // What the policy decides of a replay is read on the state before
-        // the group: it holds as long as no member before it changes that.
-        let mut ruled: Vec<(&Command, Ruling)> = Vec::new();
-        if self.store.has_policy() {
-            if let Some(at) = self.first_replay_after_a_change(commands) {
-                return self.apply_in_two(commands, at);
-            }
-            ruled.extend(
-                to_log
-                    .iter()
-                    .filter(|command| command.recipe.get().replay_subscriptions().is_some())
-                    .map(|command| (*command, self.store.ruling(command.recipe.get()))),
-            );
+        // What a replay serves is read on the state before the group: it
+        // holds as long as no member before it changes that.
+        if let Some(at) = self.first_replay_after_a_change(commands) {
+            return self.apply_in_two(commands, at);
         }
+        let ruled: Vec<(&Command, Ruling)> = to_log
+            .iter()
+            .filter(|command| replaying_session(command.recipe.get()).is_some())
+            .map(|command| (*command, self.store.ruling(command.recipe.get())))
+            .collect();
         if let Some(at) = first_conflicting_member(commands, &to_log) {
             // Both members are valid against the state before the group,
             // but the first one written settles the operation and the
@@ -3203,7 +3205,7 @@ impl LogStore {
     /// member that may change what it serves, if there is one.
     fn first_replay_after_a_change(&self, commands: &[&Command]) -> Option<usize> {
         commands.iter().enumerate().find_map(|(at, command)| {
-            let session = command.recipe.get().replay_subscriptions()?.update.session;
+            let session = replaying_session(command.recipe.get())?;
             commands[..at]
                 .iter()
                 .any(|earlier| self.store.may_change_replay(earlier.recipe.get(), session))
@@ -3230,6 +3232,14 @@ impl Drop for LogStore {
         for worker in self.ended_workers.drain(..) {
             let _ = worker.join();
         }
+    }
+}
+
+impl LogStore {
+    /// `VolatileStore::set_inline_replays`: the log says how each SUBSCRIBE
+    /// was served, and is read whatever the bounds then are.
+    pub fn set_inline_replays(&mut self, bounds: InlineBounds) {
+        self.store.set_inline_replays(bounds);
     }
 }
 
@@ -3614,24 +3624,45 @@ fn first_conflicting_member(commands: &[&Command], to_log: &[&Command]) -> Optio
     split
 }
 
-/// The record of `cmd` as the access policy ruled on it: one that recovery,
-/// which knows no policy, executes as it was.
+/// The session that `recipe` serves retained messages to, if it serves any.
+fn replaying_session(recipe: &Recipe) -> Option<SessionId> {
+    match recipe {
+        Recipe::ReplayPage(page) => Some(page.session),
+        _ => recipe
+            .replay_subscriptions()
+            .map(|replay| replay.update.session),
+    }
+}
+
+/// The record of `cmd` as it was ruled on: one that recovery, which knows
+/// neither the policy nor the settings of this run, executes as it was.
 fn encode_ruled_record(buf: &mut Vec<u8>, cmd: &Command, ruling: &Ruling) {
     match ruling {
         Ruling::Fenced => encode_resolve_and_fence_record(buf, cmd.recipe.operation()),
-        Ruling::Replays {
-            chosen,
+        Ruling::Subscribe(Ok(Replay::InPages)) => {
+            buf.push(TAG_REPLAY_IN_PAGES);
+            encode_recipe(buf, cmd);
+        }
+        Ruling::Subscribe(Ok(Replay::AtOnce {
+            served,
             withheld: true,
-        } => {
+        }))
+        | Ruling::Page(Ok(Page {
+            served,
+            withheld: true,
+            ..
+        })) => {
             buf.push(TAG_SERVED_REPLAY);
             encode_recipe(buf, cmd);
-            let count = u32::try_from(chosen.len()).expect("a replay fits in u32");
+            let count = u32::try_from(served.len()).expect("a replay fits in u32");
             buf.extend_from_slice(&count.to_be_bytes());
-            for (publication, _) in chosen {
+            for (publication, _) in served {
                 buf.extend_from_slice(&publication.to_be_bytes());
             }
         }
-        Ruling::AsIs | Ruling::Replays { .. } => encode_command_record(buf, cmd),
+        // One refused is refused again when it is run as served at once: the
+        // reasons are in the state, and in the command.
+        Ruling::AsIs | Ruling::Subscribe(_) | Ruling::Page(_) => encode_command_record(buf, cmd),
     }
 }
 
@@ -4360,9 +4391,26 @@ fn replay_wal(
 /// The recipe of a record.
 fn take_recipe(cur: &mut Cursor<'_>) -> Result<FrozenRecipe, OpenError> {
     let len = cur.take_u32()? as usize;
-    let recipe = Recipe::decode_canonical(cur.take(len)?, STORED_TARGETS, STORED_TOPIC_BYTES)
-        .map_err(|_| OpenError::Corrupt)?;
+    let recipe = Recipe::decode_up_to(
+        LAST_KIND,
+        cur.take(len)?,
+        STORED_TARGETS,
+        STORED_TOPIC_BYTES,
+    )
+    .map_err(|_| OpenError::Corrupt)?;
     FrozenRecipe::freeze(recipe).map_err(|_| OpenError::Corrupt)
+}
+
+/// Runs a command again as its record says that it ran.
+fn replay_command(
+    store: &mut VolatileStore,
+    command: &Command,
+    framed: Framed<'_>,
+) -> Result<(), OpenError> {
+    match store.apply_framed(command, framed) {
+        Some(applied) if !matches!(applied.reply(), StoreReply::Violation(_)) => Ok(()),
+        _ => Err(OpenError::Corrupt),
+    }
 }
 
 /// Applies the records of one frame again. A frame whose call wrote nothing
@@ -4390,10 +4438,14 @@ fn replay_frame_body(body: &[u8], store: &mut VolatileStore) -> Result<(), OpenE
                     }
                     _ => return Err(OpenError::Corrupt),
                 };
-                let applied = store.apply(&Command { recipe, payload });
-                if matches!(applied.reply(), StoreReply::Violation(_)) {
-                    return Err(OpenError::Corrupt);
-                }
+                replay_command(store, &Command { recipe, payload }, Framed::AsIs)?;
+            }
+            TAG_REPLAY_IN_PAGES => {
+                let cmd = Command {
+                    recipe: take_recipe(&mut cur)?,
+                    payload: None,
+                };
+                replay_command(store, &cmd, Framed::InPages)?;
             }
             TAG_SERVED_REPLAY => {
                 let cmd = Command {
@@ -4411,12 +4463,7 @@ fn replay_frame_body(body: &[u8], store: &mut VolatileStore) -> Result<(), OpenE
                             .map_err(|_| OpenError::Corrupt)?,
                     );
                 }
-                let applied = store
-                    .apply_served(&cmd, &served)
-                    .ok_or(OpenError::Corrupt)?;
-                if matches!(applied.reply(), StoreReply::Violation(_)) {
-                    return Err(OpenError::Corrupt);
-                }
+                replay_command(store, &cmd, Framed::Served(&served))?;
             }
             TAG_OPEN_EPOCH => {
                 let attempt =
@@ -4576,9 +4623,11 @@ mod tests {
     use mqttiumd_contract::ids::{Revision, StoreIncarnation};
     use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions};
     use mqttiumd_contract::retained::ReplaySubscriptions;
-    use mqttiumd_lab::store::conformance::{World, operation_id, publication_id, wide_and_paged};
+    use mqttiumd_lab::store::conformance::{World, operation_id, publication_id, wide};
+    use mqttiumd_lab::store::replay_conformance;
     use mqttiumd_lab::store::retained_conformance::{hiding_policy, limits, narrowed_replays};
-    use mqttiumd_store_sqlite::OpenError;
+    use mqttiumd_store_api::DurableState;
+    use mqttiumd_store_sqlite::{OpenError, StoredState};
 
     use super::{
         AdminCommand, AdminDone, Arc, AtomicU64, Command, DurableStore, FRAME_FOOTER_LEN,
@@ -4587,6 +4636,8 @@ mod tests {
         decode_wal_header, decode_wal_header_v2, encode_command_record, encode_wal_header,
         replay_frame_body, seal_segment, tags_equal,
     };
+    use super::{InlineBounds, LogPaths, Path, TAG_REPLAY_IN_PAGES, read_log};
+    use super::{next_path_for, wal_path_for};
 
     /// The frame of each of `commands` in a log whose store has `policy`.
     fn frames(
@@ -4745,12 +4796,142 @@ mod tests {
         assert!(matches!(recovered(&body[..last]), Err(OpenError::Corrupt)));
     }
 
+    /// What the store at `path` holds for a program whose SUBSCRIBEs serve
+    /// themselves what `bounds` allow.
+    fn read_under(path: &Path, bounds: InlineBounds) -> DurableState {
+        let (image, _) = StoredState::read(path, None).unwrap();
+        let (revision, incarnation) = (image.revision, image.ledger.incarnation());
+        let mut store = VolatileStore::reopen(image);
+        store.set_inline_replays(bounds);
+        let paths = LogPaths {
+            path,
+            wal_path: &wal_path_for(path),
+            next_path: &next_path_for(path),
+        };
+        read_log(&paths, &mut store, revision, incarnation).unwrap();
+        store.snapshot().unwrap()
+    }
+
+    /// No replay with a message is served at once.
+    const ALWAYS_IN_PAGES: InlineBounds = InlineBounds {
+        nodes: 0,
+        messages: 0,
+    };
+    const READERS: [InlineBounds; 3] = [InlineBounds::WHOLE, InlineBounds::FORMAT, ALWAYS_IN_PAGES];
+
+    /// The log says how each SUBSCRIBE was served: a program that would serve
+    /// it otherwise comes to the same state.
+    #[test]
+    fn a_log_gives_the_state_it_was_written_from_whatever_serves_a_replay_now() {
+        let directory =
+            std::env::temp_dir().join(format!("mqttiumd-bounds-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let last = std::cell::RefCell::new(directory.clone());
+        let create = |written, incarnation, limits| {
+            static LOGS: AtomicU64 = AtomicU64::new(0);
+            let name = format!("{}.db", LOGS.fetch_add(1, Ordering::Relaxed));
+            *last.borrow_mut() = directory.join(name);
+            let mut store =
+                LogStore::open_or_create(&last.borrow(), incarnation, limits, None, false).unwrap();
+            store.set_inline_replays(written);
+            store
+        };
+        let read_by_all = |state: &DurableState| {
+            for bounds in READERS {
+                assert_eq!(read_under(&last.borrow(), bounds), *state, "{bounds:?}");
+            }
+        };
+
+        // In one group: three messages, a SUBSCRIBE, two messages, and two
+        // SUBSCRIBEs, the last of which adds to the replays of the first. The
+        // policy keeps a message from each.
+        let mut world = World::with_limits(&VolatileStore::create, limits());
+        let commands = narrowed_replays(&mut world);
+        for written in READERS {
+            let mut world = World::with_limits(&|i, l| create(written, i, l), limits());
+            world.store.set_access_policy(hiding_policy());
+            let mut one_by_one = World::with_limits(&VolatileStore::create, limits());
+            one_by_one.store.set_inline_replays(written);
+            one_by_one.store.set_access_policy(hiding_policy());
+            let group: Vec<_> = commands[..8].iter().collect();
+            let replies = world.store.apply_group(&group).unwrap();
+            let alone: Vec<_> = (group.iter())
+                .map(|command| one_by_one.store.apply(command))
+                .collect();
+            assert_eq!(replies, alone);
+            let state = world.store.snapshot().unwrap();
+            assert_eq!(state, one_by_one.store.snapshot().unwrap());
+            let in_pages = written == ALWAYS_IN_PAGES;
+            assert_eq!(!state.replay_streams.is_empty(), in_pages);
+            assert_eq!(state.obligations.is_empty(), in_pages);
+            drop(world);
+            read_by_all(&state);
+        }
+
+        // Every history of the replays in pages, at each of its restarts.
+        replay_conformance::a_store_replays_as_the_reference_does(
+            &|i, l| create(InlineBounds::FORMAT, i, l),
+            &|store| {
+                let (state, limits) = (store.snapshot().unwrap(), store.limits().unwrap());
+                drop(store);
+                read_by_all(&state);
+                let incarnation = state.ledger.incarnation();
+                let mut store =
+                    LogStore::open_or_create(&last.borrow(), incarnation, limits, None, true)
+                        .unwrap();
+                store.set_inline_replays(InlineBounds::FORMAT);
+                store
+            },
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A SUBSCRIBE served in pages has a record of its own, and no other
+    /// command has it.
+    #[test]
+    fn only_a_subscribe_is_served_in_pages() {
+        let mut world = World::with_limits(&VolatileStore::create, limits());
+        let commands = narrowed_replays(&mut world);
+        let bodies = frames(&commands[..4], None);
+        let recovered = |body: &[u8]| {
+            let mut world = World::with_limits(&VolatileStore::create, limits());
+            for body in &bodies[..3] {
+                replay_frame_body(body, &mut world.store).unwrap();
+            }
+            replay_frame_body(body, &mut world.store).map(|()| world.store.snapshot().unwrap())
+        };
+        let in_pages = |body: &[u8]| {
+            assert_eq!((body[2], body.last()), (TAG_COMMAND, Some(&0)));
+            let mut body = body[..body.len() - 1].to_vec();
+            body[2] = TAG_REPLAY_IN_PAGES;
+            body
+        };
+        let state = recovered(&in_pages(&bodies[3])).unwrap();
+        assert_eq!(
+            (state.replay_streams.len(), state.obligations.len()),
+            (2, 0)
+        );
+        let claim = world.admission(1, 7, b"payload", &[]);
+        let mut body = 1u16.to_be_bytes().to_vec();
+        encode_command_record(
+            &mut body,
+            &Command {
+                payload: None,
+                ..claim
+            },
+        );
+        assert!(matches!(
+            recovered(&in_pages(&body)),
+            Err(OpenError::Corrupt)
+        ));
+    }
+
     /// A record of a kind the format of the log does not have is damage, not a
     /// command the store refuses.
     #[test]
-    fn a_record_of_a_wide_or_paged_kind_is_damage() {
+    fn a_record_of_a_wide_kind_is_damage() {
         let mut world = World::with_limits(&VolatileStore::create, limits());
-        let commands = wide_and_paged(&world, 1);
+        let commands = wide(&world, 1);
         let served = world.admission(1, 7, b"payload", &[]);
         let mut recovered = |command: &Command| {
             let mut body = 1u16.to_be_bytes().to_vec();
