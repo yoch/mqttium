@@ -1465,7 +1465,8 @@ fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command 
 
 /// A message stored at QoS 0 keeps its place across a restart: a live one
 /// published once its session is back waits for it, though the store is not
-/// read before the message at QoS 1 ahead of it is acknowledged.
+/// read that far before the messages at QoS 1 ahead of it are acknowledged:
+/// as many as one read brings.
 #[test]
 fn a_qos0_message_does_not_pass_the_one_stored_before_a_restart() {
     // Its session lasts 300 s, with a Receive Maximum of 1.
@@ -1489,10 +1490,12 @@ fn a_qos0_message_does_not_pass_the_one_stored_before_a_restart() {
         subscriber.send(&packet(0xe0, &[]));
         assert_eq!(subscriber.read(), Read1::Closed);
         let mut publisher = connected(&broker, V5, b"publisher");
-        publish(&mut publisher, V5, 1, b"r/u", 1, false, b"x");
+        for packet_id in 1..=8 {
+            publish(&mut publisher, V5, packet_id, b"r/u", 1, false, b"x");
+        }
         publisher.send(&packet(0x31, b"\0\x03r/t\0a"));
         // Its answer says that the store holds what came before it.
-        publish(&mut publisher, V5, 2, b"r/nobody", 1, false, b"");
+        publish(&mut publisher, V5, 9, b"r/nobody", 1, false, b"");
         let broker = Broker::start_at(broker.stop(), &extra, true);
 
         let mut subscriber = back(&broker);

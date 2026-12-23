@@ -384,6 +384,33 @@ fn a_qos0_message_does_not_pass_the_retained_one_of_a_subscribe() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// The same while the SUBACK waits for a place in the output of the
+/// subscriber.
+#[test]
+fn a_qos0_message_does_not_pass_the_retained_one_of_a_waiting_suback() {
+    both_modes(|mode, runtime, directory| {
+        let (subscriber, mut subscribed) = client(runtime, b"subscriber", 8);
+        let (publisher, _publishing) = client(runtime, b"publisher", 8);
+        publish(runtime, publisher, KEPT, TOPIC, b'a');
+        settle(runtime);
+        runtime.peers[&subscriber].io.hold_output(true);
+        for _ in 0..net::OUTPUT_SLOTS {
+            runtime.packet(subscriber, 0xc0, Vec::new()).unwrap();
+            runtime.drain_inputs().unwrap();
+        }
+        subscribe(runtime, subscriber, TOPIC, 0);
+        committed(runtime, directory, 1);
+        settle(runtime);
+        let queued = runtime.peers[&subscriber].io.queued_first_bytes();
+        assert!(!queued.contains(&0x90), "{mode}: the SUBACK found a place");
+        publish(runtime, publisher, PLAIN, TOPIC, b'b');
+        quiet(runtime);
+        runtime.peers[&subscriber].io.hold_output(false);
+        let read = payloads(runtime, &mut subscribed, 2, true);
+        assert_eq!(read, "ab", "{mode}");
+    });
+}
+
 /// The same behind a full Receive Maximum: the copy, though sent at QoS 0,
 /// is not read before the window opens.
 #[test]
@@ -413,7 +440,8 @@ fn a_qos0_message_does_not_pass_a_retained_one_behind_a_full_window() {
 }
 
 /// A message stored at QoS 1 closes no lane: the first is not acknowledged,
-/// the second waits for it in the store, and a live one at QoS 0 is sent.
+/// the last waits in the store, behind those one read brings, and a live one
+/// at QoS 0 is sent.
 #[test]
 fn a_message_stored_at_qos1_closes_no_lane() {
     both_modes(|mode, runtime, _| {
@@ -424,12 +452,12 @@ fn a_message_stored_at_qos1_closes_no_lane() {
             settle(runtime);
         }
         leave(runtime, subscriber);
-        for body in *b"xy" {
+        for body in *b"123456789" {
             publish(runtime, publisher, 0x32, b'u', body);
             settle(runtime);
         }
         let (_, mut subscribed) = client(runtime, b"subscriber", 1);
-        assert_eq!(payloads(runtime, &mut subscribed, 1, false), "x", "{mode}");
+        assert_eq!(payloads(runtime, &mut subscribed, 1, false), "1", "{mode}");
         publish(runtime, publisher, PLAIN, TOPIC, b'b');
         assert_eq!(payloads(runtime, &mut subscribed, 1, false), "b", "{mode}");
     });

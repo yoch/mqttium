@@ -5820,8 +5820,9 @@ fn a_read_begun_before_the_row_opens_no_lane() {
     }
 }
 
-/// The row is said while a read is in flight, and the page of that read
-/// brings it: the lane opens all the same, once the next read has ended.
+/// The row is said while a read from an earlier one is in flight, and the
+/// page of that read brings it: the next read starts from the first row,
+/// and the lane opens once it has ended.
 #[test]
 fn a_page_that_brings_the_row_opens_the_lane() {
     let session = SessionId::new(2);
@@ -5832,6 +5833,20 @@ fn a_page_that_brings_the_row_opens_the_lane() {
         qos: Qos::AtMostOnce,
         ..work_item(1)
     };
+    let earlier = DeliveryId {
+        publication: PublicationId::new(
+            StoreIncarnation::new(INCARNATION),
+            RunEpoch::new(EPOCH - 1),
+            LogicalOwnerId::new(4),
+            PublicationSeq::new(0),
+        ),
+        index: 1,
+    };
+    world
+        .owner
+        .pubsub
+        .connections
+        .advance_known_through(ConnectionGeneration::new(11), earlier);
     world.owner.mark_session_dirty(session, true);
     let read = work_turn(&mut world, session).expect("a read");
     let _ = world.drain();
