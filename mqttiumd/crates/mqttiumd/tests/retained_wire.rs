@@ -1578,8 +1578,9 @@ fn a_qos0_message_is_retained_without_the_copy_the_store_has_no_room_for() {
         absent.send(&packet(0xe0, &[]));
         assert_eq!(absent.read(), Read1::Closed);
         // Its message takes what "a" leaves of the seven eighths, 1,024
-        // bytes a message besides its topic and its payload.
-        let rest = vec![b'x'; 917_504 - 2 * (1_024 + 3) - 1];
+        // bytes a message besides its topic and its payload, and the ClientID
+        // of its publisher for a retained one.
+        let rest = vec![b'x'; 917_504 - 2 * (1_024 + 3) - 1 - b"publisher".len()];
         publish(&mut publisher, V5, 2, b"r/f", 1, false, &rest);
         publisher.send(&packet(0x32, b"\0\x03r/f\0\x03\0"));
         let refused = publisher.read();

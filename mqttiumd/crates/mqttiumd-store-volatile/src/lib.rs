@@ -1581,10 +1581,9 @@ impl VolatileStore {
                 payload.references -= 1;
                 (payload.bytes.len() as u64, payload.references == 0)
             };
-            self.accounts.retained -= 1;
-            let client = old.client_bytes();
-            self.accounts.retained_bytes -= payload_len + own_bytes + client;
-            self.accounts.publication_bytes -= client;
+            self.accounts = (self.accounts)
+                .released(old.accounts(payload_len + own_bytes))
+                .expect("counted retained message");
             self.release_reference(payload_len, free_payload);
             if free_payload {
                 self.payloads.remove(&payload_id);
@@ -2037,7 +2036,7 @@ impl VolatileStore {
                 }
                 release_old_retained = true;
                 accounts_after_release = accounts_after_release
-                    .released(Accounts::retained(length + own_bytes, old.client_bytes()))
+                    .released(old.accounts(length + own_bytes))
                     .and_then(|left| left.released(old_message))
                     .ok_or(failed)?;
             }
