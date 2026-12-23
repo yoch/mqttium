@@ -830,8 +830,8 @@ outstanding: a write whose every byte the
 socket accepted is complete whatever the clock reads, and an overdue write
 gets at most one more attempt, so a broker that stalled past the deadline
 while the peer drained its window sends the write instead of closing the
-connection. On TLS a frame is encrypted by steps of 64 KiB, each once the
-socket has taken the one before: one step at most is held twice. A plain write is activated when an immediate write leaves bytes
+connection. On TLS a frame is encrypted by records of 16 KiB, each once the
+socket has taken the one before: one record at most is held twice. A plain write is activated when an immediate write leaves bytes
 outstanding, or before the first attempt of a frame with message expiry (an
 immediate write that completes has no limit); an encrypted frame before it
 is sealed; a TLS control output at its first attempt. Cancellation, and a
