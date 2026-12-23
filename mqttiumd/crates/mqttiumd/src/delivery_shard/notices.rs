@@ -1,6 +1,8 @@
 //! A close is a terminal decision for one live connection generation. Reserving
 //! its slot at attachment lets any shard report a close while the coordinator
-//! is busy sending to another bounded lane. A fatal error has its own slot.
+//! is busy sending to another bounded lane. A fatal error has its own slot. The
+//! room of a retained replay is given back at most once for each time it was
+//! asked, so there is one at most for each session.
 use super::ShardToCoord;
 use crate::wake::Wake;
 use crate::writer::Failure;
@@ -15,7 +17,8 @@ struct State {
     /// True once this generation has requested its close. Keep the first
     /// reason, including while the coordinator flushes the DISCONNECT.
     requested: BTreeMap<ConnectionGeneration, bool>,
-    closes: Vec<ShardToCoord>,
+    /// Closes, and rooms given back.
+    queued: Vec<ShardToCoord>,
     fatal: Option<Failure>,
 }
 
@@ -53,7 +56,7 @@ impl Notices {
     pub(super) fn detach(&self, generation: ConnectionGeneration) {
         let mut state = self.lock();
         if state.requested.remove(&generation) == Some(true) {
-            state.closes.retain(|notice| {
+            state.queued.retain(|notice| {
                 !matches!(notice,
                     ShardToCoord::CloseConnection { generation: g, .. } if *g == generation
                 )
@@ -72,8 +75,9 @@ impl Notices {
                     return;
                 }
                 *requested = true;
-                state.closes.push(notice);
+                state.queued.push(notice);
             }
+            ShardToCoord::ReplayRoom { .. } => state.queued.push(notice),
             ShardToCoord::Fatal(failure) => {
                 state.fatal.get_or_insert(failure);
             }
@@ -88,7 +92,7 @@ impl Notices {
             return None;
         }
         let mut state = self.lock();
-        out.append(&mut state.closes);
+        out.append(&mut state.queued);
         self.pending.store(false, Ordering::Release);
         state.fatal.take()
     }

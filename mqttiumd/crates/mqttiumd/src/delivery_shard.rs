@@ -313,6 +313,13 @@ pub(crate) enum CoordToShard {
         dirty_seq: u64,
         clear_known_through: bool,
     },
+    /// `Owner::shard_request_replay_room`. The copies of the last page are
+    /// read first: it comes after the `NotifyDirty` or the `Attach` that has
+    /// the session read from the start.
+    ReplayRoom {
+        session: SessionId,
+        most_left: usize,
+    },
     DirtyBarrier {
         session: SessionId,
         dirty_seq: u64,
@@ -533,6 +540,10 @@ pub(crate) enum ShardToCoord {
         /// transport, closed after what the transport decoded
         /// (`Runtime::close_at_transport_end`).
         transport_ended: bool,
+    },
+    /// `Owner::replay_room_given`: the answer to `CoordToShard::ReplayRoom`.
+    ReplayRoom {
+        session: SessionId,
     },
     Fatal(Failure),
 }
@@ -1399,6 +1410,14 @@ impl ShardPool {
                 clear_known_through,
             },
         );
+    }
+
+    /// Asks the shard of `session` to say when at most `most_left` copies of
+    /// retained messages are left to send, once it has read those stored
+    /// before its last `notify_dirty` or `attach_session`.
+    pub(crate) fn request_replay_room(&mut self, session: SessionId, most_left: usize) {
+        let idx = self.shard_index(session);
+        self.send_to(idx, CoordToShard::ReplayRoom { session, most_left });
     }
 
     pub(crate) fn flush_dirty_barrier_if_pending(&mut self, session: SessionId) {
@@ -2404,9 +2423,10 @@ impl DeliveryShardWorker {
     }
 
     /// `Runtime::stranded_work` for the sessions of this shard: a
-    /// connected session with ready work has a work turn queued or a wake
-    /// pending (a read of its work in flight, a page waiting). The turn is
-    /// read in the lanes, never from the once-only flag. Tests.
+    /// connected session with ready work, or with room to give back for its
+    /// next page, has a work turn queued or a wake pending (a read of its work
+    /// in flight, a page waiting). The turn is read in the lanes, never from
+    /// the once-only flag. Tests.
     #[cfg(test)]
     pub(crate) fn stranded_work(&self) -> Option<String> {
         for (session, _) in self.sessions.iter() {
@@ -2414,7 +2434,7 @@ impl DeliveryShardWorker {
             let Some(generation) = self.owner.connection_of(session) else {
                 continue;
             };
-            if !self.owner.has_ready_work(session) {
+            if !self.owner.has_ready_work(session) && !self.owner.replay_room_due(session) {
                 continue;
             }
             let woken = self.work_reads.values().any(|s| *s == session)
@@ -2450,17 +2470,32 @@ impl DeliveryShardWorker {
         let Some(first) = self.owner.last_inline_ready_target() else {
             return;
         };
-        if Some(first) != except && self.owner.has_ready_work(first) {
-            self.queue_work_front(first);
+        if Some(first) != except {
+            self.reported_ready(first);
         }
         if self.owner.last_inline_ready_extra().is_empty() {
             return;
         }
         let extra = self.owner.last_inline_ready_extra().to_vec();
         for session in extra {
-            if Some(session) != except && self.owner.has_ready_work(session) {
-                self.queue_work_front(session);
+            if Some(session) != except {
+                self.reported_ready(session);
             }
+        }
+    }
+
+    fn reported_ready(&mut self, session: SessionId) {
+        if self.owner.has_ready_work(session) {
+            self.queue_work_front(session);
+        }
+        self.give_replay_room(session);
+    }
+
+    /// Tells the coordinator that `session` has room for the next page of its
+    /// retained replay, if it asked and it is time.
+    fn give_replay_room(&mut self, session: SessionId) {
+        if self.owner.shard_take_replay_room(session) {
+            self.notify_coord(ShardToCoord::ReplayRoom { session });
         }
     }
 
@@ -3335,6 +3370,10 @@ impl DeliveryShardWorker {
                 self.fence_after_message(session, dirty_seq);
                 self.queue_work(session);
             }
+            CoordToShard::ReplayRoom { session, most_left } => {
+                self.owner.shard_request_replay_room(session, most_left);
+                self.queue_work(session);
+            }
             CoordToShard::DirtyBarrier { session, dirty_seq } => {
                 if let Some(sess) = self.sessions.get_mut(&session) {
                     sess.lease_published = false;
@@ -4054,6 +4093,7 @@ impl DeliveryShardWorker {
                         // Every other session the step names, not the
                         // first only: one step can free several windows.
                         self.queue_reported_ready(Some(session));
+                        self.give_replay_room(session);
                         self.try_publish_lease(session);
                     }
                     // A page disposed of returns its credit.

@@ -2915,6 +2915,10 @@ impl Runtime<'_> {
                     } => {
                         self.shard_close(generation, code, disconnect_reason, transport_ended)?;
                     }
+                    crate::delivery_shard::ShardToCoord::ReplayRoom { session } => {
+                        self.owner.replay_room_given(session);
+                        self.ask_replay_page(session);
+                    }
                     crate::delivery_shard::ShardToCoord::Fatal(err) => return Err(err),
                 }
             }
@@ -2966,7 +2970,11 @@ impl Runtime<'_> {
                     pending_inline,
                     self.owner.stored_qos0_open(connection.session),
                 );
+                if let Some(most_left) = self.owner.take_replay_room_request(connection.session) {
+                    shards.request_replay_room(connection.session, most_left);
+                }
             }
+            self.ask_replay_page(connection.session);
         }
         Ok(())
     }
@@ -11027,8 +11035,9 @@ impl Runtime<'_> {
     /// connected session whose work is ready has a work turn queued or a
     /// wake pending (a turn deferred for room, a read of its work in
     /// flight, a page waiting). The first session that breaks it, with its
-    /// connection and its first queued row. With delivery shards the
-    /// shards own the work turns (`DeliveryShard::stranded_work`). Tests.
+    /// connection and its first queued row. With delivery shards, the only
+    /// ready work is a page of a retained replay to ask for: the shards have
+    /// the rest (`DeliveryShard::stranded_work`). Tests.
     ///
     /// A turn is read where it waits (a lane, `pending_work`), never from
     /// the once-only flag `queued_work_sessions`: a flag left set with no
@@ -11036,9 +11045,6 @@ impl Runtime<'_> {
     /// `TurnForReadyWork`).
     #[cfg(test)]
     pub(crate) fn stranded_work(&self) -> Option<String> {
-        if self.shards.is_some() {
-            return None;
-        }
         for session in self.sessions.values().map(|s| s.id) {
             let Some(generation) = self.owner.connection_of(session) else {
                 continue;
@@ -11082,13 +11088,6 @@ impl Runtime<'_> {
     }
 
     fn queue_work_front(&mut self, session: SessionId) {
-        if self.shards.is_some() {
-            let pending = self.owner.pending_delegated_inline_count(session);
-            if let Some(shards) = self.shards.as_mut() {
-                shards.notify_dirty(session, true, pending);
-            }
-            return;
-        }
         if self.ordinary_room() != 0 {
             if self.queued_work_sessions.insert(session) {
                 self.inputs.push_front(Input::WorkAvailable { session });
@@ -11098,13 +11097,28 @@ impl Runtime<'_> {
         }
     }
     fn queue_work(&mut self, session: SessionId) {
-        if self.shards.is_some() {
+        if let Some(shards) = self.shards.as_mut() {
             let pending = self.owner.pending_delegated_inline_count(session);
-            if let Some(shards) = self.shards.as_mut() {
-                shards.notify_dirty(session, true, pending);
+            shards.notify_dirty(session, true, pending);
+            if let Some(most_left) = self.owner.take_replay_room_request(session) {
+                shards.request_replay_room(session, most_left);
             }
-            return;
+            self.ask_replay_page(session);
+        } else {
+            self.queue_work_turn(session);
         }
+    }
+
+    /// With delivery shards, all that the coordinator does itself of the work
+    /// of `session`: it asks for the next page of its retained replay, if it
+    /// is time.
+    fn ask_replay_page(&mut self, session: SessionId) {
+        if self.owner.has_ready_work(session) {
+            self.queue_work_turn(session);
+        }
+    }
+
+    fn queue_work_turn(&mut self, session: SessionId) {
         if self.ordinary_room() != 0 {
             if self.queued_work_sessions.insert(session) {
                 self.inputs.push_back(Input::WorkAvailable { session });

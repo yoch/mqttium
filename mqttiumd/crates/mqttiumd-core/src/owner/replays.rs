@@ -316,8 +316,9 @@ impl Owner {
             && !(pubsub.deliveries).has_more_copies_than(most_left, session, now)
     }
 
-    /// Whether the owner of a shard has the room of `session` to give back.
-    fn replay_room_due(&self, session: SessionId) -> bool {
+    /// On a shard: whether the room of `session` is to be given back now.
+    #[must_use]
+    pub fn replay_room_due(&self, session: SessionId) -> bool {
         match self.replays.rooms.get(&session) {
             Some(Room::Held { most_left }) => self.few_copies_left(session, *most_left),
             _ => false,
@@ -360,8 +361,7 @@ impl Owner {
         self.replays.rooms.insert(session, room);
     }
 
-    /// On a shard: whether the room of `session` is to be given back now, which
-    /// is said once.
+    /// `replay_room_due`, said once.
     pub fn shard_take_replay_room(&mut self, session: SessionId) -> bool {
         let due = self.replay_room_due(session);
         if due {

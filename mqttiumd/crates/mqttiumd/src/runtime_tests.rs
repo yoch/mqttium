@@ -12798,6 +12798,8 @@ mod read_deferral_wait;
 mod qos0_order;
 #[path = "runtime_tests/read_record_gap.rs"]
 mod read_record_gap;
+#[path = "runtime_tests/replay_pages.rs"]
+mod replay_pages;
 
 #[path = "runtime_tests/connect_tls_handshake.rs"]
 mod connect_tls_handshake;

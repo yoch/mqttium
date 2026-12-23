@@ -612,6 +612,7 @@ impl Owner {
         self.scan_fences.remove(&session);
         self.pubsub.discovery_owed.remove(&session);
         self.pubsub.qos0_holds.remove(&session);
+        self.replays.forget(session);
         let dropped = self.pubsub.retire_session(session);
         self.finish_shard_dropped_qos0(dropped)?;
         if let Some(&idx) = self.session_by_id.get(&session) {
