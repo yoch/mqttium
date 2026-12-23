@@ -83,6 +83,30 @@ use crate::contract::pubsub::NO_ORDER_REV;
 use alloc::vec::Vec;
 
 impl State {
+    /// The messages that are loaded, as the store holds them, in their order.
+    pub(in crate::owner) fn stored(&self) -> Vec<WorkItem> {
+        let mut items: Vec<_> = (self.deliveries.iter())
+            .filter_map(|(_, row)| {
+                Some(WorkItem {
+                    order_rev: row.order_rev,
+                    delivery: row.id,
+                    target: row.target,
+                    target_revision: row.revision,
+                    qos: row.qos,
+                    cause: row.cause,
+                    retain: row.retain,
+                    expiry: row.expiry(),
+                    properties: row.properties.clone(),
+                    topic: row.topic.clone()?,
+                    payload: row.payload.clone()?,
+                    claim: row.claim,
+                })
+            })
+            .collect();
+        items.sort_by_key(WorkItem::cursor);
+        items
+    }
+
     pub(in crate::owner) fn assert_indices_kept(&mut self) {
         let kept = (
             self.connections.index_snapshot(),
@@ -316,6 +340,26 @@ fn resume_with(owner: &mut Owner, connection: ConnectionGeneration, receive_maxi
         )
         .is_empty()
     );
+}
+/// The session of the subscriber reads back `items`, which its last connection
+/// took from the memory; then its next work is asked for.
+fn read_back(owner: &mut Owner, items: &[WorkItem]) -> Vec<(EffectId, Effect)> {
+    assert!(!items.is_empty(), "nothing was loaded");
+    let read = apply(owner, Input::WorkAvailable { session: TARGET });
+    let [(effect, Effect::LoadWork { .. })] = read[..] else {
+        panic!("one read: {read:?}");
+    };
+    let page = Input::WorkPage {
+        effect,
+        session: TARGET,
+        items: BoundedVec::from_slice(items, items.len()).unwrap(),
+        next: None,
+        left_out: 0,
+        frontier: None,
+        read_rev: Revision::new(99),
+    };
+    assert!(apply(owner, page).is_empty(), "a page alone sends nothing");
+    apply(owner, Input::WorkAvailable { session: TARGET })
 }
 #[test]
 fn a_work_notification_during_a_read_survives_the_old_empty_page() {
@@ -1443,6 +1487,7 @@ fn takeover_keeps_claim_and_number_but_replaces_the_connection_and_emission_targ
         generation: CONNECTION,
     };
     let original = owner.puback_target(old_key, pi).unwrap();
+    let store = owner.pubsub.stored();
     let replacement = ConnectionGeneration::new(11);
     let _ = apply(
         &mut owner,
@@ -1464,7 +1509,7 @@ fn takeover_keeps_claim_and_number_but_replaces_the_connection_and_emission_targ
     );
     assert_eq!(owner.puback_target(old_key, pi), None);
     assert_eq!(owner.pubsub.free_packet_id(TARGET, 4).unwrap().get(), 2);
-    let replay = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+    let replay = read_back(&mut owner, &store);
     assert!(
         matches!(replay[0].1,Effect::EmitPublish {packet_id,claim,dup:true,..} if packet_id==pi && claim==original.claim)
     );
@@ -3474,6 +3519,7 @@ fn closing_shard_with_early_puback_requires_a_reported_first_byte() {
     let mut owner = world();
     message_clock(&mut owner, 10);
     let (frame, key, pi) = message_frame(&mut owner, 0);
+    let store = owner.pubsub.stored();
     assert!(message_puback(&mut owner, key, pi).is_empty());
     assert!(message_progress(&mut owner, frame, key, FrameProgress::Failed).is_empty());
     assert_eq!(owner.shard_ack_progress(key), ShardAckProgress::Settled);
@@ -3495,7 +3541,7 @@ fn closing_shard_with_early_puback_requires_a_reported_first_byte() {
             65536,
         )
         .unwrap();
-    let replay = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+    let replay = read_back(&mut owner, &store);
     let replay = replay
         .into_iter()
         .find_map(|(id, e)| {
@@ -3675,6 +3721,7 @@ fn message_expiry_started_claim_replays_past_ttl_and_old_facts_cannot_hit_reused
         FrameProgress::Started,
     ));
     assert!(known(&mut owner, start_effect, &start).is_empty());
+    let store = owner.pubsub.stored();
     message_clock(&mut owner, 13);
     apply(
         &mut owner,
@@ -3700,7 +3747,7 @@ fn message_expiry_started_claim_replays_past_ttl_and_old_facts_cannot_hit_reused
             maximum_packet_size: 65536,
         },
     );
-    let replay = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+    let replay = read_back(&mut owner, &store);
     assert!(replay.iter().any(|(_, e)| matches!(e, Effect::EmitPublish { started: true, expiry: Some(expiry), packet_id, claim, dup: true, .. } if **expiry == message_expiry() && *packet_id == pi && *claim == original.claim)), "known_started_not_replayed_past_ttl");
     let current = ConnectionKey {
         session: TARGET,
@@ -5601,8 +5648,9 @@ fn a_fenced_discard_closes_nothing_and_is_decided_again() {
         assert_eq!(owner.pubsub.deliveries.len(), 1, "the claim stands");
         assert_eq!(owner.pubsub.free_packet_id(TARGET, 4).unwrap().get(), 2);
         if larger {
+            let store = owner.pubsub.stored();
             let _ = reconnect_larger(&mut owner);
-            let sent = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+            let sent = read_back(&mut owner, &store);
             assert!(
                 matches!(&sent[..], [(_, Effect::EmitPublish { delivery: d, .. })] if *d == delivery(0)),
                 "decided again against the connection of that moment: {sent:?}"
@@ -7252,26 +7300,26 @@ fn reads_until_idle(owner: &mut Owner, store: &[WorkItem]) -> usize {
 
 /// The discovery a resumed connection may owe costs nothing where there
 /// is nothing to discover: a connection whose session holds no delivery
-/// takes the one read its first turn always took; a session whose
-/// deliveries, 32 of them, hold their bytes in the cache, rebound to a
-/// fresh connection with nothing committed while it was offline, takes
-/// none, and its binding visits none of them.
+/// takes the one read its first turn always took. The messages of a session,
+/// whose contents left the memory with its last connection, come back in that
+/// same read.
 #[test]
 fn a_new_connection_with_nothing_to_hydrate_takes_no_extra_read() {
     let mut empty = world();
     assert_eq!(reads_until_idle(&mut empty, &[]), 1);
-    let mut cached = world_with_exchanges(32);
-    for index in 0..32 {
-        queued(&mut cached, index);
+    let mut back = world_with_exchanges(16);
+    for index in 0..8 {
+        queued(&mut back, index);
     }
+    let store = back.pubsub.stored();
     apply(
-        &mut cached,
+        &mut back,
         Input::ConnectionClosed {
             connection: CONNECTION,
         },
     );
-    resume(&mut cached, ConnectionGeneration::new(11));
-    assert_eq!(reads_until_idle(&mut cached, &[]), 0);
+    resume(&mut back, ConnectionGeneration::new(11));
+    assert_eq!(reads_until_idle(&mut back, &store), 1);
 }
 
 /// A recovered queued row already expired when its session binds is
@@ -7863,23 +7911,20 @@ fn a_retained_qos0_commit_charges_its_targets_to_the_turn() {
 }
 
 /// The coordinator's cache (K = 0) as a shard's: TARGET, offline with m0
-/// sent and not acknowledged, gives m0's bytes way to a page that needs
-/// them. Resumed, it reads m0 back and is handed it again, a repeat, with
+/// sent and not acknowledged, holds none of m0's bytes. Resumed, it reads m0 back and is handed it again, a repeat, with
 /// its packet identifier and payload.
 #[test]
 fn an_offline_session_gives_its_payload_way_and_reads_it_back() {
     let mut owner = world();
     let (packet_id, store) = sent_and_next(&mut owner);
+    let loaded = owner.pubsub.loaded_bytes();
+    assert_eq!(loaded, b"topicpayload".len() as u64);
     apply(
         &mut owner,
         Input::ConnectionClosed {
             connection: CONNECTION,
         },
     );
-    let loaded = owner.pubsub.loaded_bytes();
-    assert_eq!(loaded, b"topicpayload".len() as u64);
-    let page = owner.pubsub.outgoing_limit - loaded + 1;
-    assert_eq!(owner.evict_unsendable_payloads(page), loaded);
     assert_eq!(owner.pubsub.loaded_bytes(), 0);
     assert!(
         owner
