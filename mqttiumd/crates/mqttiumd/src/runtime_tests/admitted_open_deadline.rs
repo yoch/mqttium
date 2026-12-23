@@ -698,8 +698,9 @@ fn a_takeover_before_a_reload_hold_is_not_withdrawn(after: AfterReloadHold) {
                 let lookup_retry = runtime
                     .will_connects
                     .get(&successor)
-                    .filter(|p| !p.awaiting && p.retry_at > clock.now())
-                    .map(|p| p.retry_at);
+                    .filter(|p| !p.awaiting)
+                    .and_then(|p| p.retry_at)
+                    .filter(|&at| at > clock.now());
                 if runtime.reload_pages().is_some_and(|(.., retry)| retry) {
                     // The page's pause (`reload::PAGE_RETRY`).
                     clock.advance(Duration::from_millis(50));

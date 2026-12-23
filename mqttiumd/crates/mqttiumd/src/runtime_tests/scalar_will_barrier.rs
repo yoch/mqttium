@@ -37,7 +37,7 @@ pub(super) fn pending_barrier(
             connect,
             awaiting: false,
             reported_pending: true,
-            retry_at,
+            retry_at: Some(retry_at),
         },
     );
     (generation, socket)

@@ -593,6 +593,15 @@ impl Owner {
             .find(|f| f.in_flight.operation == operation)
             .map(|flight| &flight.command.action)
     }
+    /// The client of the session that the lifecycle command `operation` opens
+    /// or ends.
+    #[must_use]
+    pub fn lifecycle_client_of(&self, operation: OperationId) -> Option<&SharedBytes> {
+        self.lifecycle
+            .iter()
+            .find(|f| f.in_flight.operation == operation)
+            .map(|flight| &flight.client_id)
+    }
     #[must_use]
     pub fn lifecycle_operation_is_live(&self, operation: OperationId) -> bool {
         self.lifecycle

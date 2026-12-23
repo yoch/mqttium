@@ -146,7 +146,7 @@ impl Runtime<'_> {
             DeadlineSource::WillBarrier => self
                 .will_connects
                 .values()
-                .map(|pending| pending.retry_at)
+                .filter_map(|pending| pending.retry_at)
                 .min(),
             DeadlineSource::DirectSnapshot => self
                 .writer
@@ -448,9 +448,9 @@ impl Runtime<'_> {
         // nothing blocks, of which one the writer's lane refused waits for
         // a place.
         for (connection, pending) in &self.will_connects {
-            if pending.awaiting {
+            let Some(retry_at) = pending.retry_at.filter(|_| !pending.awaiting) else {
                 continue;
-            }
+            };
             let client = pending.connect.client_id.as_slice();
             let open_incumbent = self
                 .live_incumbent(client, *connection)
@@ -458,12 +458,12 @@ impl Runtime<'_> {
             let owed_now = match open_incumbent {
                 Some(not_closing) => not_closing,
                 None => {
-                    !(self.will_barrier_blocked && pending.retry_at <= now)
+                    !(self.will_barrier_blocked && retry_at <= now)
                         && self.takeover_blocked_by(client, *connection).is_none()
                 }
             };
             if owed_now {
-                owed.push((DeadlineSource::WillBarrier, pending.retry_at));
+                owed.push((DeadlineSource::WillBarrier, retry_at));
             }
         }
         // The direct store's snapshot: `DirectWriter::maybe_periodic_snapshot`.

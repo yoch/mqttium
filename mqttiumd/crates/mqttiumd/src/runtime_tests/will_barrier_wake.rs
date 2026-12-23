@@ -34,7 +34,7 @@ fn a_quiet_will_barrier_is_signalled_when_a_later_takeover_fails() {
             connect,
             awaiting: false,
             reported_pending: false,
-            retry_at: crate::mono::now(),
+            retry_at: Some(crate::mono::now()),
         };
         let (first, second) = (
             ConnectionGeneration::new(1_000),

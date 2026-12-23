@@ -38,6 +38,7 @@ struct LiveWill {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) struct Flight {
     will: OperationId,
+    client_id: SharedBytes,
     publication: PublicationId,
     next: Option<OperationId>,
     in_flight: InFlight,
@@ -203,6 +204,15 @@ impl Owner {
                 && (flight.targets.iter())
                     .any(|&(target, revision)| target == session && self.survives(target, revision))
         })
+    }
+
+    /// The client of the Will that `operation` publishes.
+    #[must_use]
+    pub fn will_client_of(&self, operation: OperationId) -> Option<&SharedBytes> {
+        let flight = self.wills.flight.as_ref();
+        flight
+            .filter(|flight| flight.in_flight.operation == operation)
+            .map(|flight| &flight.client_id)
     }
     /// The read of the Will inventory whose page the owner awaits.
     #[must_use]
@@ -561,6 +571,7 @@ impl Owner {
             self.plan_submission(operation, recipe, Some(intent.spec.payload.clone()), draft)?;
         Ok(changed(Change::Submit(Flight {
             will: intent.id,
+            client_id: intent.client_id.clone(),
             publication,
             next,
             in_flight,

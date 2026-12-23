@@ -238,7 +238,7 @@ fn the_will_barriers_cost_one_lookup_per_pending_connect() {
                     connect,
                     awaiting: false,
                     reported_pending: false,
-                    retry_at: now + Duration::from_secs(1),
+                    retry_at: Some(now + Duration::from_secs(1)),
                 },
             );
         }
@@ -251,7 +251,7 @@ fn the_will_barriers_cost_one_lookup_per_pending_connect() {
         let due = runtime.session_requests.visits.get() - before;
         assert_eq!(due, PENDING as u64, "the barrier's deadline");
         for pending in runtime.will_connects.values_mut() {
-            pending.retry_at = now;
+            pending.retry_at = Some(now);
         }
         let before = runtime.session_requests.visits.get();
         runtime.pump_will_connects().unwrap();

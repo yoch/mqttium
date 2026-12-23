@@ -283,7 +283,7 @@ fn resume_while_a_will_is_pending(k: usize) -> Waited {
         runtime.connect(again, holder_connect).unwrap();
         read_will_checks(runtime);
         if let Some(waiting) = runtime.will_connects.get_mut(&again) {
-            waiting.retry_at = crate::mono::now() + Duration::from_secs(3600);
+            waiting.retry_at = None;
         }
         queue_expiries(runtime, &clock, k);
         runtime.discover_work();
@@ -296,7 +296,7 @@ fn resume_while_a_will_is_pending(k: usize) -> Waited {
             r.discover_work();
         }));
         if let Some(waiting) = runtime.will_connects.get_mut(&again) {
-            waiting.retry_at = crate::mono::now();
+            waiting.retry_at = Some(crate::mono::now());
         }
         settle(runtime);
     });

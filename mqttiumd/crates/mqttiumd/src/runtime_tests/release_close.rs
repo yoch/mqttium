@@ -335,7 +335,7 @@ fn a_barrier_answered_while_its_incumbent_is_open_defers_its_open() {
                 connect,
                 awaiting: true,
                 reported_pending: false,
-                retry_at: Instant::now(),
+                retry_at: None,
             },
         );
         runtime

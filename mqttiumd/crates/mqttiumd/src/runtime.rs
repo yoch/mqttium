@@ -1500,7 +1500,9 @@ struct PendingWillConnect {
     connect: codec::Connect,
     awaiting: bool,
     reported_pending: bool,
-    retry_at: Instant,
+    /// When it asks the store, not before, whether its client still has a
+    /// Will. None once it asked, until that Will goes (`will_went`).
+    retry_at: Option<Instant>,
 }
 struct PendingSession {
     client_id: mqttiumd_contract::packet::SharedBytes,
@@ -9351,6 +9353,9 @@ impl Runtime<'_> {
                         }
                         CommitFacts::WillPublished { .. } => {
                             facts.will_progress = true;
+                            if let Some(client) = self.owner.will_client_of(*operation).cloned() {
+                                self.will_went(Some(&client));
+                            }
                         }
                         CommitFacts::SessionLifecycle(_) => {
                             self.lifecycle_answered_since_scan = true;
@@ -9359,10 +9364,21 @@ impl Runtime<'_> {
                             if has_outgoing_bindings {
                                 facts.outgoing_binding_prune = OutgoingPrune::Unbound;
                             }
-                            facts.will_progress = matches!(
-                                self.owner.lifecycle_action_of(*operation),
-                                Some(SessionAction::EndWill { .. })
+                            let action = self.owner.lifecycle_action_of(*operation);
+                            facts.will_progress =
+                                matches!(action, Some(SessionAction::EndWill { .. }));
+                            // The Will of its client may have gone with it,
+                            // published by nobody; with a revoked user, the
+                            // pending Wills of other clients too.
+                            let revoked = matches!(
+                                action,
+                                Some(SessionAction::Close {
+                                    reason: SessionEndReason::PolicyRevoked,
+                                    ..
+                                })
                             );
+                            let client = self.owner.lifecycle_client_of(*operation).cloned();
+                            self.will_went(client.as_ref().filter(|_| !revoked));
                         }
                     },
                     StoreReply::Outcome(StoreOutcome::RejectedCertain(reason)) => {
@@ -10741,8 +10757,13 @@ impl Runtime<'_> {
                                 .map_err(event_failure)?;
                             waiting.reported_pending = true;
                         }
-                        waiting.retry_at = self.pass_now.unwrap_or_else(crate::mono::now)
-                            + Duration::from_millis(100);
+                        // Behind its Will, it asks again when that goes, at
+                        // once if it went while the store answered
+                        // (`will_went`); behind a connection, when that
+                        // blocks it no longer.
+                        if !pending {
+                            waiting.retry_at = Some(self.pass_now.unwrap_or_else(crate::mono::now));
+                        }
                     } else {
                         let waiting = self
                             .will_connects
@@ -12249,7 +12270,7 @@ impl Runtime<'_> {
                 connect,
                 awaiting: false,
                 reported_pending: false,
-                retry_at: self.clock_now(),
+                retry_at: Some(self.clock_now()),
             },
         );
         self.pump_will_connects()?;
@@ -12907,7 +12928,7 @@ impl Runtime<'_> {
                 connect,
                 awaiting: false,
                 reported_pending: false,
-                retry_at: self.clock_now(),
+                retry_at: Some(self.clock_now()),
             },
         );
         Ok(())
@@ -12928,17 +12949,30 @@ impl Runtime<'_> {
         if pending.awaiting {
             return None;
         }
+        let retry_at = pending.retry_at?;
         let client = pending.connect.client_id.as_slice();
         if let Some(old) = self.live_incumbent(client, connection) {
             return self
                 .peers
                 .get(&old)
                 .is_some_and(|peer| peer.closing().is_none())
-                .then_some(pending.retry_at);
+                .then_some(retry_at);
         }
-        (!(self.will_barrier_blocked && pending.retry_at <= now)
+        (!(self.will_barrier_blocked && retry_at <= now)
             && self.takeover_blocked_by(client, connection).is_none())
-        .then_some(pending.retry_at)
+        .then_some(retry_at)
+    }
+    /// The Will of `client` may have gone, or Wills of clients not known
+    /// here if none: the CONNECTs that wait for it ask the store again. Asked
+    /// from time to time instead, as many clients as there are Wills would
+    /// give it more questions than Wills.
+    fn will_went(&mut self, client: Option<&SharedBytes>) {
+        let now = self.clock_now();
+        for waiting in self.will_connects.values_mut() {
+            if client.is_none_or(|client| *client == waiting.connect.client_id) {
+                waiting.retry_at = Some(now);
+            }
+        }
     }
     /// Sends the Will barriers due whose takeover nothing blocks
     /// (`takeover_blocked_by`), and closes an incumbent still open that a
@@ -12965,7 +12999,7 @@ impl Runtime<'_> {
                 deviated || !self.peer_closing(*connection),
                 "a closing connection's Will waiter is still indexed"
             );
-            if pending.awaiting || pending.retry_at > now {
+            if pending.awaiting || pending.retry_at.is_none_or(|at| at > now) {
                 continue;
             }
             let client = pending.connect.client_id.as_slice();
@@ -13028,6 +13062,7 @@ impl Runtime<'_> {
                 match self.writer.try_send_control_quiet(request) {
                     Ok(()) => {
                         pending.awaiting = true;
+                        pending.retry_at = None;
                         sent = true;
                         self.progress = self.progress.wrapping_add(1);
                         #[cfg(feature = "model-trace")]
