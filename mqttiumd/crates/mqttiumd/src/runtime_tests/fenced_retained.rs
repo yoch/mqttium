@@ -6,7 +6,7 @@
 //! discarded). On the real writer and SQLite store, a fresh subscriber
 //! must not receive the value the clear replaced.
 use super::lifecycle_tables::{group, queue_expiries, quiet_connect, sample, settle};
-use super::qos0_order::{client, payloads, publish, subscribe};
+use super::qos0_order::{client, leave, payloads, publish, subscribe};
 use super::*;
 use crate::session_time::testing::FakeClock;
 use mqttiumd_contract::outcome::RejectReason;
@@ -419,4 +419,53 @@ fn a_fenced_retained_message_has_its_turn_among_clients_that_come_and_go() {
         assert!(groups <= 2, "{mode}: its turn came after {groups} groups");
         the_newer_value_is_kept(runtime, mode);
     });
+}
+
+/// The receiver of a fenced retained message comes back and unsubscribes
+/// before the second issue. Its UNSUBACK sent, that filter brings it nothing
+/// more (MQTT-3.10.4-2). Another one that matches the topic still brings the
+/// message, once, with RETAIN as that one asks. A later message is received
+/// in both cases.
+#[test]
+fn a_fenced_retained_message_is_not_stored_for_a_filter_removed_since() {
+    /// The option Retain As Published.
+    const AS_PUBLISHED: u8 = 0x08;
+    let seen = std::cell::RefCell::new(Vec::new());
+    for (other, expected) in [
+        (b'u', &[(0x30, b'c')][..]),
+        (b'+', &[(0x30, b'b'), (0x30, b'c')][..]),
+    ] {
+        in_both_modes(|mode, runtime, _, _| {
+            let label = format!("{mode}, the other filter {:?}", char::from(other));
+            let (publisher, _publishing) = client(runtime, b"publisher", 8);
+            let (receiver, mut receiving) = client(runtime, b"receiver", 8);
+            for (filter, options) in [(b'r', AS_PUBLISHED), (other, 0)] {
+                subscribe(runtime, receiver, filter, options);
+                assert_eq!(served_frame(runtime, &mut receiving).0, 0x90, "{label}");
+            }
+            leave(runtime, receiver);
+            step_retained(runtime, publisher, b"r", b"b");
+            fence_pending_retained(runtime);
+            let (receiver, mut receiving) = client(runtime, b"receiver", 8);
+            runtime
+                .packet(receiver, 0xa2, vec![0, 2, 0, 0, 1, b'r'])
+                .unwrap();
+            assert_eq!(served_frame(runtime, &mut receiving).0, 0xb0, "{label}");
+            let kept = |r: &Runtime<'_>| r.timers.keys().find(|t| r.owner.retained_kept_until(*t));
+            let token = kept(runtime).expect("a fenced retained command is kept");
+            let now = LogicalTime::new(0);
+            runtime.queue(Input::Deadline { token, now }).unwrap();
+            until(runtime, |r| kept(r).is_none() && r.inflight.is_empty());
+            publish(runtime, publisher, 0x30, b'u', b'c');
+            let mut read = Vec::new();
+            while read.last().is_none_or(|(_, payload)| *payload != b'c') {
+                let (header, body) = served_frame(runtime, &mut receiving);
+                read.push((header, *body.last().unwrap()));
+            }
+            seen.borrow_mut().push((label, read, expected));
+        });
+    }
+    let mut wrong = seen.into_inner();
+    wrong.retain(|(_, read, expected)| read != expected);
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

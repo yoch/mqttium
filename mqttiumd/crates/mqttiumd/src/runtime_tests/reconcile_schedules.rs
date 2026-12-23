@@ -531,7 +531,7 @@ fn reconcile_store_fault_other_than_unavailable_is_fatal() {
 
 /// Listeners that offer credentials, anonymous access allowed, no
 /// password file: a claimed user name is the principal.
-fn claimed_names() -> crate::auth::gate::AuthState {
+pub(super) fn claimed_names() -> crate::auth::gate::AuthState {
     crate::auth::gate::AuthState::new(
         vec![crate::auth::gate::ListenerAuth {
             offered: true,
@@ -543,7 +543,7 @@ fn claimed_names() -> crate::auth::gate::AuthState {
 }
 
 /// A CONNECT of `client` that claims the user name `user`.
-fn connect_as(client: &[u8], user: &str) -> codec::Connect {
+pub(super) fn connect_as(client: &[u8], user: &str) -> codec::Connect {
     codec::Connect {
         credentials: codec::Credentials {
             user_name: Some(user.into()),

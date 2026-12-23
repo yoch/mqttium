@@ -8,15 +8,22 @@ use super::fenced_retained::{
 use super::*;
 use mqttiumd_contract::outcome::RejectReason;
 
-const TOPIC: u8 = b't';
+pub(super) const TOPIC: u8 = b't';
 /// The later message, at QoS 0: without RETAIN, and with it.
-const PLAIN: u8 = 0x30;
-const KEPT: u8 = 0x31;
+pub(super) const PLAIN: u8 = 0x30;
+pub(super) const KEPT: u8 = 0x31;
 
-fn both_modes(test: impl Fn(&str, &mut Runtime<'_>, &Path)) {
-    with_runtime(128, |runtime, directory| test("alone", runtime, directory));
+pub(super) fn both_modes(test: impl Fn(&str, &mut Runtime<'_>, &Path)) {
+    both_modes_with(128, test);
+}
+
+/// `both_modes` with room for `queued` live messages.
+pub(super) fn both_modes_with(queued: u32, test: impl Fn(&str, &mut Runtime<'_>, &Path)) {
+    with_runtime(queued, |runtime, directory| {
+        test("alone", runtime, directory)
+    });
     with_runtime_layout(
-        128,
+        queued,
         TestWriter::Sharded(NonZeroUsize::new(2).unwrap()),
         Hooks::default(),
         |runtime, directory| test("shards", runtime, directory),
@@ -66,12 +73,12 @@ pub(super) fn subscribe(runtime: &mut Runtime<'_>, from: ConnectionGeneration, t
 }
 
 /// Serves the runtime until the store owes it nothing.
-fn settle(runtime: &mut Runtime<'_>) {
+pub(super) fn settle(runtime: &mut Runtime<'_>) {
     until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
 }
 
 /// Serves the runtime long enough for a thread of it to read the store.
-fn quiet(runtime: &mut Runtime<'_>) {
+pub(super) fn quiet(runtime: &mut Runtime<'_>) {
     let until = Instant::now() + Duration::from_millis(200);
     while Instant::now() < until {
         pump(runtime);
@@ -172,6 +179,30 @@ fn a_subscribe_waits_for_the_second_issue_of_a_fenced_retained_message() {
     });
 }
 
+/// A client whose Will is `body`, at QoS 0 on the topic.
+pub(super) fn client_with_will(
+    runtime: &mut Runtime<'_>,
+    body: u8,
+) -> (ConnectionGeneration, TcpStream) {
+    let (dying, mut socket) = peer(runtime);
+    let connect = codec::Connect {
+        keep_alive: 0,
+        clean_start: true,
+        expiry: SessionExpiry::OnDisconnect,
+        will: Some(mqttiumd_contract::will::WillSpec {
+            retain: false,
+            qos: mqttiumd_contract::packet::Qos::AtMostOnce,
+            topic: SharedBytes::copy_from(&[TOPIC], 1).unwrap(),
+            payload: SharedBytes::copy_from(&[body], 1).unwrap(),
+        }),
+        ..connect_packet(b"dying")
+    };
+    runtime.connect(dying, connect).unwrap();
+    until(runtime, |r| r.session_requests.is_empty());
+    assert_eq!(read_frame(&mut socket).0, 0x20);
+    (dying, socket)
+}
+
 /// A Will at QoS 0 reaches a connected session by the lane, once it is
 /// committed: in order with the live messages, and stored for nobody.
 #[test]
@@ -182,22 +213,7 @@ fn a_qos0_will_reaches_a_connected_session_in_order() {
         subscribe(runtime, subscriber, TOPIC, 0);
         settle(runtime);
         assert_eq!(read_frame(&mut subscribed).0, 0x90);
-        let (dying, mut dying_client) = peer(runtime);
-        let connect = codec::Connect {
-            keep_alive: 0,
-            clean_start: true,
-            expiry: SessionExpiry::OnDisconnect,
-            will: Some(mqttiumd_contract::will::WillSpec {
-                retain: false,
-                qos: mqttiumd_contract::packet::Qos::AtMostOnce,
-                topic: SharedBytes::copy_from(&[TOPIC], 1).unwrap(),
-                payload: SharedBytes::copy_from(b"w", 1).unwrap(),
-            }),
-            ..connect_packet(b"dying")
-        };
-        runtime.connect(dying, connect).unwrap();
-        until(runtime, |r| r.session_requests.is_empty());
-        assert_eq!(read_frame(&mut dying_client).0, 0x20);
+        let (dying, _dying_client) = client_with_will(runtime, b'w');
         publish(runtime, publisher, PLAIN, TOPIC, b'a');
         runtime.close(dying, "test_close").unwrap();
         assert_eq!(payloads(runtime, &mut subscribed, 2, true), "aw", "{mode}");
@@ -207,7 +223,7 @@ fn a_qos0_will_reaches_a_connected_session_in_order() {
 }
 
 /// `connection` ends with a DISCONNECT, and its session is absent.
-fn leave(runtime: &mut Runtime<'_>, connection: ConnectionGeneration) {
+pub(super) fn leave(runtime: &mut Runtime<'_>, connection: ConnectionGeneration) {
     runtime.packet(connection, 0xe0, Vec::new()).unwrap();
     until(runtime, |r| {
         !r.peers.contains_key(&connection) && r.owner.session_for_connection(connection).is_none()
@@ -219,7 +235,7 @@ fn leave(runtime: &mut Runtime<'_>, connection: ConnectionGeneration) {
 /// comes back to a session that is owed `backlog` messages at QoS 1, read
 /// here but not acknowledged, and `a`, stored after them. With a backlog it
 /// came back once before, and left without `a`.
-fn back_to_a_stored_message(
+pub(super) fn back_to_a_stored_message(
     runtime: &mut Runtime<'_>,
     publisher: ConnectionGeneration,
     backlog: u8,
@@ -251,7 +267,7 @@ fn back_to_a_stored_message(
 }
 
 /// Acknowledges the first `count` messages at QoS 1.
-fn acknowledge(socket: &mut TcpStream, count: u8) {
+pub(super) fn acknowledge(socket: &mut TcpStream, count: u8) {
     for id in 1..=count {
         socket.write_all(&[0x40, 2, 0, id]).unwrap();
     }
