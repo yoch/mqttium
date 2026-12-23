@@ -455,6 +455,7 @@ impl Furnished {
             reading: SessionClockReading {
                 domain: [1; 32],
                 tick: 1,
+                civil: 1,
             },
             logical: 1,
         });

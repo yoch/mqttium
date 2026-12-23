@@ -4739,7 +4739,7 @@ impl Runtime<'_> {
         let mut live = Vec::new();
         // A session deadline or a parked page's expiry owed on a clock
         // that a suspend advances, with no boot-time timer armed for it.
-        if self.session_deadlines.needs_tick(&*self.clock) {
+        if self.session_deadlines.needs_tick(&self.clock) {
             let name = if self.session_deadlines.earliest().is_some() {
                 "session_expiry"
             } else {

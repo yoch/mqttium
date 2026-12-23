@@ -1556,7 +1556,7 @@ impl Writer {
             None,
             mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
             limits(STORED_BYTES).into(),
-            Duration::ZERO,
+            ClockStart::DEFAULT,
         )
     }
 
