@@ -1495,9 +1495,11 @@ struct DeferredPublish {
     packet: InboundPacket,
     ingress_order: u64,
     since: Instant,
-    /// The window is held by a frame whose write is not yet reported: a
-    /// short, bounded wait. Otherwise the publication waits for the
-    /// acknowledgements of a 3.1.1 client's earlier ones.
+    /// MQTT 5: the client may publish past its window once it has an answer,
+    /// so that answer has left and only its report is missing: a short,
+    /// bounded wait. MQTT 3.1.1 announces no window: the publication waits
+    /// for the answers of the earlier ones as long as they take to leave,
+    /// which the time of a write bounds.
     wire: bool,
 }
 struct PendingFrame {
@@ -13635,7 +13637,7 @@ impl Runtime<'_> {
                             packet,
                             ingress_order,
                             since: crate::mono::now(),
-                            wire: pending_terminal,
+                            wire: pending_terminal && !unannounced,
                         });
                         self.pending_peers.insert(generation);
                         self.events

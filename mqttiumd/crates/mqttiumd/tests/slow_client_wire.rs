@@ -274,9 +274,10 @@ fn a_client_that_reads_is_served_beside_those_that_do_not() {
         }
         // Seven of them fill the room, or three that of a shard, which has
         // twelve: four rounds of 2.2 s, and the rest is for the store to read
-        // 24 MiB. The write limit alone would take 60 s.
+        // 24 MiB beside the other tests. Closed one at a time, ten of those
+        // twelve would take 22 s, and the write limit alone 60 s.
         let took = sent.elapsed();
-        assert!(took < Duration::from_secs(15), "{run:?}: {took:?}");
+        assert!(took < Duration::from_secs(20), "{run:?}: {took:?}");
         assert!(broker.closes_for_room(1) > 0, "{run:?}");
         assert_eq!(broker.closed("write_timeout"), 0, "{run:?}");
     }
@@ -398,6 +399,44 @@ fn numbered(number: u32, length: usize) -> Vec<u8> {
 
 fn number_of(payload: &[u8]) -> u32 {
     u32::from_be_bytes(payload[..4].try_into().unwrap())
+}
+
+/// A client receives a message of 1 MiB at 2 Mbit/s and sends nine messages
+/// meanwhile, one more than the exchanges the broker keeps for a connection.
+/// MQTT 3.1.1 announces it no such number: the ninth waits until the answers of
+/// the others have left, behind the long message, and nobody is closed.
+#[test]
+fn a_ninth_message_waits_for_the_answers_behind_a_long_one() {
+    for run in RUNS {
+        let broker = Broker::start(run);
+        let mut slow = Client::narrow(&broker, "slow");
+        slow.subscribe("long");
+        let mut publisher = Client::connect(&broker, "publisher");
+        publisher.publish(1, "long", &vec![b's'; LONG]);
+        // The long message is on its way.
+        let mut left = 1 + 3 + 2 + "long".len() + 2 + LONG;
+        let mut part = vec![0; 16 << 10];
+        slow.0.read_exact(&mut part[..1]).unwrap();
+        left -= 1;
+        for id in 1u16..=9 {
+            if id == 9 {
+                // The answers of the others are ready, and cannot leave.
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            slow.send(0x32, &[&text("in")[..], &id.to_be_bytes(), b"m"].concat());
+        }
+        while left > 0 {
+            let length = left.min(part.len());
+            slow.0
+                .read_exact(&mut part[..length])
+                .unwrap_or_else(|error| panic!("{run:?}: {left} bytes left: {error}"));
+            left -= length;
+            std::thread::sleep(Duration::from_millis(62));
+        }
+        for id in 1u16..=9 {
+            assert_eq!(slow.expect(0x40), id.to_be_bytes(), "{run:?}");
+        }
+    }
 }
 
 /// One client takes nothing of the messages at QoS 0 that a hundred others
