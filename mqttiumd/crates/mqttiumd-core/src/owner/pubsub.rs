@@ -1001,6 +1001,10 @@ impl Owner {
         if self.replay_page_due(session).is_some() {
             return Some(generation);
         }
+        if self.delegated_deliveries {
+            // The rest is the work of its shard.
+            return None;
+        }
         let settings = self.pubsub.connections.as_slice()[index];
         let room = self.pubsub.active(generation) < usize::from(settings.receive_maximum);
         let needs_scan = settings.rescan_needed || self.pubsub.connections.has_after(generation);
@@ -2718,6 +2722,9 @@ impl Owner {
         };
         if let Some(page) = self.plan_replay_page(session, draft)? {
             return Ok(changed(Change::ReplayPage(alloc::boxed::Box::new(page))));
+        }
+        if self.delegated_deliveries {
+            return Ok(super::Change::Nothing);
         }
         let settings = self.pubsub.connections.as_slice()[connection];
         let room = self.pubsub.active(generation) < usize::from(settings.receive_maximum);
@@ -4471,7 +4478,7 @@ impl Owner {
         let settings = self.pubsub.connections.as_slice()[index];
         if settings.rescan_needed
             || self.pubsub.connections.has_after(generation)
-            || self.replay_page_due(session).is_some()
+            || self.replay_step_due(session)
         {
             return false;
         }

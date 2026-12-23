@@ -542,6 +542,11 @@ fn with_copies(copies: u64, expiry: Option<MessageExpiry>) -> Owner {
     let mut owner = replaying_in(world_with_exchanges(64), &[(b"a", 5)]);
     let (read, _) = scan(&mut owner);
     page(&mut owner, read, &[], Some(5));
+    hold_copies(&mut owner, copies, expiry);
+    owner
+}
+
+fn hold_copies(owner: &mut Owner, copies: u64, expiry: Option<MessageExpiry>) {
     for seq in 1..=copies {
         let place = at(5, stored(seq));
         let revision = Revision::new(1);
@@ -552,7 +557,6 @@ fn with_copies(copies: u64, expiry: Option<MessageExpiry>) -> Owner {
         row.payload = Some(bytes(b"1"));
         owner.pubsub.deliveries.push(row).unwrap();
     }
-    owner
 }
 
 /// The target claims a copy, sends it and has it acknowledged.
@@ -707,4 +711,117 @@ fn a_page_waits_for_a_receipt() {
     }
     assert!(reported_ready(&owner, TARGET));
     assert!(asks(&mut owner, Some(5)).is_some());
+}
+
+/// An owner whose deliveries are those of shards, the target having the replay
+/// of `a` under way.
+fn with_shards() -> Owner {
+    let mut owner = world();
+    owner.enable_delegated_deliveries();
+    replaying_in(owner, &[(b"a", 5)])
+}
+
+/// With shards, one page is asked for each room that the shard gives back. It
+/// is told once, after a page that was served or refused by a full store, how
+/// many copies may be left then; the outcome names the target, or it would not
+/// be told.
+#[test]
+fn a_page_waits_for_the_room_of_the_shard() {
+    let mut owner = with_shards();
+    let steps = [
+        (64, served(64, false), Some(31)),
+        (64, refused(FULL), Some(0)),
+        (1, served(1, false), Some(0)),
+        // Nothing was done: the room is still there.
+        (1, refused(RejectReason::Fenced), None),
+        (1, served(1, true), Some(31)),
+    ];
+    for (limit, outcome, most_left) in steps {
+        let asked = asks(&mut owner, None).expect("a page");
+        assert_eq!(asked.page().limit, limit);
+        asked.answered(&mut owner, outcome);
+        assert!(reported_ready(&owner, TARGET));
+        assert_eq!(owner.take_replay_room_request(TARGET), most_left);
+        assert_eq!(owner.take_replay_room_request(TARGET), None);
+        if most_left.is_some() {
+            assert!(asks(&mut owner, None).is_none());
+            owner.replay_room_given(TARGET);
+        }
+    }
+    assert!(!owner.replaying(TARGET));
+}
+
+/// The last page of a replay has copies too: the first page of the next one
+/// waits for them.
+#[test]
+fn a_new_replay_waits_for_the_room_of_the_last_one() {
+    let mut owner = with_shards();
+    let asked = asks(&mut owner, None).expect("a page");
+    asked.answered(&mut owner, served(64, true));
+    change(&mut owner, subscribe(&[(b"b", 0)]), Some(9));
+    assert!(asks(&mut owner, None).is_none());
+    // The shard has not been told yet: this is not its answer.
+    owner.replay_room_given(TARGET);
+    assert!(asks(&mut owner, None).is_none());
+    assert_eq!(owner.take_replay_room_request(TARGET), Some(31));
+    owner.replay_room_given(TARGET);
+    let asked = asks(&mut owner, None).expect("a page");
+    assert_eq!(asked.replay(), (9, bytes(b"b")));
+}
+
+/// After a restart the shard reads the copies that are left before the next
+/// page is asked: it is told so.
+#[test]
+fn a_recovered_replay_waits_for_its_shard() {
+    for shards in [false, true] {
+        let (mut owner, facts) = with_replays(&[b"a"], &[(3, b"a")]);
+        if shards {
+            owner.enable_delegated_deliveries();
+        }
+        assert!(apply(&mut owner, facts).is_empty());
+        let request = owner.take_replay_room_request(TARGET);
+        assert_eq!(request, shards.then_some(31));
+    }
+}
+
+/// The room of a session that has ended goes with it, on both sides, and the
+/// outcome of its last page brings none back.
+#[test]
+fn a_room_does_not_outlive_its_session() {
+    let mut owner = with_shards();
+    let asked = asks(&mut owner, None).expect("a page");
+    owner.retire_session(TARGET).unwrap();
+    asked.answered(&mut owner, served(64, false));
+    assert_eq!(owner.take_replay_room_request(TARGET), None);
+
+    let mut shard = world();
+    shard.shard_request_replay_room(TARGET, 0);
+    shard.shard_retire_session(TARGET).unwrap();
+    assert!(shard.replays.has_no_room());
+}
+
+/// A shard gives the room back once a read begun after it was told has ended
+/// and few enough copies are left: 31, or none if the store was full. The
+/// step that comes to it names the session. It is given once.
+#[test]
+fn a_shard_gives_the_room_when_few_copies_are_left() {
+    for most_left in [31, 0] {
+        let mut shard = world_with_exchanges(64);
+        message_clock(&mut shard, 10);
+        let (before, _) = scan(&mut shard);
+        shard.shard_request_replay_room(TARGET, most_left);
+        shard.shard_notify_dirty(TARGET, true);
+        // This read began before the copies were stored.
+        page(&mut shard, before, &[], None);
+        assert!(!shard.shard_take_replay_room(TARGET));
+        let (read, _) = scan(&mut shard);
+        assert!(!shard.shard_take_replay_room(TARGET));
+        page(&mut shard, read, &[], Some(5));
+        hold_copies(&mut shard, most_left as u64 + 1, None);
+        assert!(!shard.shard_take_replay_room(TARGET));
+        deliver_one(&mut shard);
+        assert!(reported_ready(&shard, TARGET));
+        assert!(shard.shard_take_replay_room(TARGET));
+        assert!(!shard.shard_take_replay_room(TARGET));
+    }
 }

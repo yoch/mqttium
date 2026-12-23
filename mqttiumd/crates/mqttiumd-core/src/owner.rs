@@ -6361,7 +6361,7 @@ impl Owner {
                 session,
                 filter,
                 cutoff_rev,
-            } => self.open_replay(*session, filter.clone(), *cutoff_rev),
+            } => self.recover_replay(*session, filter.clone(), *cutoff_rev),
             RecoveredFact::InboundExchange {
                 exchange,
                 packet_id,

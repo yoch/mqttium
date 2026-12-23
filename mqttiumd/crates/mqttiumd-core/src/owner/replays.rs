@@ -33,6 +33,33 @@ struct SessionReplays {
     one_by_one: u16,
 }
 
+impl SessionReplays {
+    /// The most messages to ask for in the next page, and the most copies that
+    /// may be left to send when it is asked.
+    fn next_page(&self) -> (u16, usize) {
+        if self.one_by_one > 0 {
+            (1, 0)
+        } else {
+            (PAGE_SIZE, COPIES_AHEAD - 1)
+        }
+    }
+}
+
+/// With delivery shards, the owner that asks for the pages of a session does
+/// not know how many copies it has left to send: its shard does. The
+/// permission to ask for one page, the room, passes between them. It is with
+/// the owner that asks, unless this says where else.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Room {
+    /// The shard is still to be told to give it back, when it has at most
+    /// `most_left` copies.
+    ToRequest { most_left: usize },
+    /// The shard was told.
+    Requested,
+    /// On the shard: to give back, when it has at most `most_left` copies.
+    Held { most_left: usize },
+}
+
 /// A page asked of the store, whose outcome is not known.
 #[derive(Debug)]
 pub(super) struct Page {
@@ -91,6 +118,8 @@ pub(super) struct Replays {
     /// which their outcome is asked again.
     asked: BTreeMap<OperationId, SessionId>,
     waiting: BTreeMap<DeadlineToken, SessionId>,
+    /// Where the room of a session is, if not with the owner that asks.
+    rooms: BTreeMap<SessionId, Room>,
 }
 
 impl Replays {
@@ -131,6 +160,7 @@ impl Replays {
     /// The session has ended.
     pub(super) fn forget(&mut self, session: SessionId) {
         self.sessions.remove(&session);
+        self.rooms.remove(&session);
     }
 }
 
@@ -150,6 +180,29 @@ impl Owner {
     ) {
         let replays = self.replays.sessions.entry(session).or_default();
         replays.under_way.insert(Replay { cutoff, filter });
+    }
+
+    /// A replay that was under way before a restart. The shard of its session
+    /// has not been told of the copies that are left.
+    pub(super) fn recover_replay(
+        &mut self,
+        session: SessionId,
+        filter: SharedBytes,
+        cutoff: Revision,
+    ) {
+        self.open_replay(session, filter, cutoff);
+        self.lend_replay_room(session);
+    }
+
+    /// The shard of `session`, if there are shards, has copies to send before
+    /// the next page is asked.
+    fn lend_replay_room(&mut self, session: SessionId) {
+        if self.delegated_deliveries && self.session_by_id.contains_key(&session) {
+            let replays = self.replays.sessions.get(&session);
+            let most_left = replays.map_or(COPIES_AHEAD - 1, |replays| replays.next_page().1);
+            let room = Room::ToRequest { most_left };
+            self.replays.rooms.insert(session, room);
+        }
     }
 
     /// Ends the replays of `session` that `ended` names, if there are any.
@@ -209,28 +262,89 @@ impl Owner {
     }
 
     /// The most messages to ask for in the next page of a replay of `session`,
-    /// if it is time to ask for it: the page before is answered, all that the
-    /// store shows is read, few copies are left to send, and there is a
-    /// receipt for it. Without one the session goes on with the rest of its
+    /// if it is time to ask for it: the page before is answered, few copies are
+    /// left to send, or the shard has said so, and there is a receipt for it. Without one the session goes on with the rest of its
     /// work, and a collection names it (`wake_replays`).
     pub(super) fn replay_page_due(&self, session: SessionId) -> Option<u16> {
         let replays = self.replays.sessions.get(&session)?;
-        let generation = self.settled_connection(session)?;
+        self.settled_connection(session)?;
         if self.message_now.is_none()
             || self.replays.pages.contains_key(&session)
-            || self.pubsub.connections.discovery_unfinished(generation)
             || self.session_is_changing(session)
             || self.receipts.free(ReceiptClass::Business) == 0
         {
             return None;
         }
-        let (limit, most_left) = if replays.one_by_one > 0 {
-            (1, 0)
+        let (limit, most_left) = replays.next_page();
+        let due = if self.delegated_deliveries {
+            !self.replays.rooms.contains_key(&session)
         } else {
-            (PAGE_SIZE, COPIES_AHEAD - 1)
+            self.few_copies_left(session, most_left)
         };
-        let deliveries = &self.pubsub.deliveries;
-        (!deliveries.has_more_copies_than(most_left, session, self.message_now)).then_some(limit)
+        due.then_some(limit)
+    }
+
+    /// Whether `session` is connected, all that the store shows of it is read,
+    /// and at most `most_left` copies of retained messages are left to send.
+    fn few_copies_left(&self, session: SessionId, most_left: usize) -> bool {
+        let (pubsub, now) = (&self.pubsub, self.message_now);
+        self.settled_connection(session)
+            .is_some_and(|generation| !pubsub.connections.discovery_unfinished(generation))
+            && !(pubsub.deliveries).has_more_copies_than(most_left, session, now)
+    }
+
+    /// Whether the owner of a shard has the room of `session` to give back.
+    fn replay_room_due(&self, session: SessionId) -> bool {
+        match self.replays.rooms.get(&session) {
+            Some(Room::Held { most_left }) => self.few_copies_left(session, *most_left),
+            _ => false,
+        }
+    }
+
+    /// Whether the next step for the replays of `session` can be taken: its
+    /// page asked, or, on a shard, its room given back.
+    pub(super) fn replay_step_due(&self, session: SessionId) -> bool {
+        self.replay_page_due(session).is_some() || self.replay_room_due(session)
+    }
+
+    /// How many copies the shard of `session` may have left when it gives back
+    /// the room of the next page, if it is to be told so: once for each page
+    /// that was served, or refused by a full store. For its connection, after
+    /// the SUBACK of the last SUBSCRIBE; the shard is told at the same time to
+    /// read the stored work from the start.
+    pub fn take_replay_room_request(&mut self, session: SessionId) -> Option<usize> {
+        let room = self.replays.rooms.get_mut(&session)?;
+        let Room::ToRequest { most_left } = *room else {
+            return None;
+        };
+        *room = Room::Requested;
+        Some(most_left)
+    }
+
+    /// The shard of `session` has given back the room that it was told of: the
+    /// session may have work.
+    pub fn replay_room_given(&mut self, session: SessionId) {
+        if self.replays.rooms.get(&session) == Some(&Room::Requested) {
+            self.replays.rooms.remove(&session);
+        }
+    }
+
+    /// On a shard: the owner that asks for the pages of `session` waits until
+    /// at most `most_left` copies are left. The session may be detached: the
+    /// room stays, for its next connection.
+    pub fn shard_request_replay_room(&mut self, session: SessionId, most_left: usize) {
+        let room = Room::Held { most_left };
+        self.replays.rooms.insert(session, room);
+    }
+
+    /// On a shard: whether the room of `session` is to be given back now, which
+    /// is said once.
+    pub fn shard_take_replay_room(&mut self, session: SessionId) -> bool {
+        let due = self.replay_room_due(session);
+        if due {
+            self.replays.rooms.remove(&session);
+        }
+        due
     }
 
     /// Something that every replay may have waited for has come: names each
@@ -331,6 +445,9 @@ impl Owner {
         if ended {
             self.end_replay(session, |replay| *replay == page.replay);
         }
+        if matches!(outcome, PageOutcome::Served { .. } | PageOutcome::StoreFull) {
+            self.lend_replay_room(session);
+        }
         // Its copies, or the messages that its end shows, may stand before
         // what the session has read.
         if stored || ended {
@@ -348,6 +465,13 @@ impl Owner {
         sessions
             .filter(|session| !self.session_by_id.contains_key(session))
             .count()
+    }
+}
+
+#[cfg(test)]
+impl Replays {
+    pub(super) fn has_no_room(&self) -> bool {
+        self.rooms.is_empty()
     }
 }
 
