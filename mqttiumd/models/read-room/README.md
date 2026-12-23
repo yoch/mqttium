@@ -1,0 +1,270 @@
+# The room of the stored messages
+
+`MReadRoom` models who reads next when the memory for the stored messages is
+short. One owner, a delivery shard or the only core, loads the messages of its
+sessions from the store, within one part of the outgoing memory. It is a TLA+
+model of one owner and its clients; it proves nothing of the Rust code and
+replaces none of its tests.
+
+## The rule
+
+1. **The room is taken before the read.** What is loaded, what the reads under
+   way have taken and the bound of the new read stay within the part. The store
+   stops before the row that would pass the bound, and says what that row
+   counts. The real size replaces the room taken when the page arrives.
+2. **The next read asks for the weight of the row left out**, or for the first
+   bound if that is more. If the first row alone passes the bound, the page is
+   empty and carries that weight.
+3. **One line, in order of arrival.** Nobody passes in front of the first. After
+   an empty page a session goes back to its rank; after a page with rows it
+   begins again at the end. A message claimed with its admission takes room only
+   if nobody waits; without room it gives its content up, and its session reads
+   it as any other.
+4. **A content leaves the memory once it is written**, not when it is
+   acknowledged. After a reconnection it is read again.
+5. **Any message has room while no more than the threshold is taken.** The only
+   excess is one message that counts more than what is left.
+6. **When the first in the line has no room, the contents that cannot be written
+   now are given up**, and their rows are read again.
+7. **A session whose window is full does not wait in the line.** It enters it
+   when an acknowledgement opens the window.
+8. **No read starts for a client that has one bound to take**, and no claim made
+   inline brings its content. What counts is what is loaded for it, not written,
+   and follows without a gap, with a place in its window or not. One longer
+   message still leaves, alone.
+9. **When there is nothing to give up, a note is taken**: what the transport has
+   for each client at that moment. The note is of age two seconds later. If
+   there is still no room then, clients that have not taken what it names are
+   closed until there is, the least advanced first: at once those that took
+   nothing since, not even when asked to try once more, and the others only if
+   somebody has waited and no read has been under way in all that time. If this
+   is not enough a new note is taken. The first in the line is tried again at
+   each age.
+10. **What a connection has ends with it.** Its contents leave the memory, that
+    of a claim under way once the answer comes. Its read loses its rank at once
+    and its room when its page comes, and that page says nothing of the read of
+    the next connection.
+
+Rules 4 to 7 are there for clients that take what is written and never
+acknowledge it. `Acknowledge` has no fairness: the model includes the behaviours
+in which any number of clients stay silent for ever. Rules 8 and 9 are there for
+clients that take their bytes for ever and never a whole message (`Slow`): for
+them a write has no fairness either.
+
+A last rule is not about room. The transport reports the end of the messages and
+also that of the answers to what a client publishes: PUBACK, PUBREC, PUBCOMP,
+SUBACK. **The report of an answer is not that of a message.**
+
+## The threshold
+
+The report of a write costs a step of the owner. `Threshold` is what may be
+loaded without asking for it, and both forms are checked:
+
+- **half of the part** (2 of 4): contents that were written without a report
+  wait for their acknowledgement, no more than half in all, and rule 5 gives
+  room beside them. If the longest messages were read only when nothing else is
+  loaded, the line would wait for these acknowledgements
+  (`mut-the-longest-only-alone`);
+- **0** (the `repaired-every-report` configurations): every write is reported,
+  nothing waits for an acknowledgement, and the only excess is one message that
+  counts more than the whole part, alone.
+
+## What the rank is for
+
+Two reads may be under way at once. A session that is put back at the front of
+the line after an empty page passes one that came before it
+(`mut-empty-page-goes-first`):
+
+1. A, then B, wait. Both get the first bound.
+2. A's page is empty: the line is A.
+3. B's page is empty: at the front, the line is B, A. B reads first.
+
+At its rank, B goes behind A.
+
+## A content behind a gap
+
+A content is given up while a read of rows further on is under way. The page
+then loads a row behind the gap. When acknowledgements open the window, this row
+is within it, but it cannot be written: the row before it goes first, and that
+one waits for the room that the loaded one holds
+(`mut-content-behind-a-gap-stays`). So what is given up is every content that
+cannot be written now: beyond the window, or behind a row whose content is not
+here.
+
+## A stored message at QoS 0
+
+It takes no place in the window, and is written with a full window if nothing
+before it waits. But it is never written before what precedes it, so behind a
+gap or beyond the window it waits for the same acknowledgements as the others,
+and gives its content up as they do. It makes a gap itself when its content is
+not here.
+
+`released-qos0` is the code before this rule: it passed over the rows at QoS 0.
+In its trace one client with a window of one stops the line for ever, though it
+acknowledges:
+
+1. Two messages at QoS 1 and a long one at QoS 0 are loaded.
+2. The next read has no room: the second one gives its content up, the one at
+   QoS 0 does not.
+3. The first one is written and acknowledged. The second is to be read again;
+   the one at QoS 0 holds the room, and waits behind it.
+
+The model lets a session read again before its first message is written. The
+code takes the places of the window first, so behind a gap one session holds the
+rest of one page at most, and it takes several clients to fill the room.
+
+A session whose window is full does not wait in the line, even if its next row
+is at QoS 0: it reads that row after an acknowledgement.
+
+## When the line is looked at
+
+When the first in the line is refused, all the sessions are looked at, once.
+While it waits, it is tried again only when it has room, or when another one
+takes its place. A content that leaves the memory, a read that ends and a
+connection that ends may each give this room. Without one of them the line can
+stop for ever:
+`mut-written-content-wakes-nobody`, `mut-page-wakes-nobody`,
+`mut-end-of-connection-wakes-nobody`.
+
+So nothing may appear in the meantime that only a new look would find:
+
+- **a content that cannot be sent** is given up at once when a page brings it,
+  and when a claim ends and the message stays, which may come long after its
+  connection has ended. When a connection ends its contents go whether or not
+  somebody waits. Each of the three has a mutant that breaks
+  `NothingIsHeldInVain`;
+- **a content that the transport gets** may go to a slow client after the note.
+  Nothing has to be done at once: the first in the line is tried again when the
+  note is of age, and a new note then names that client.
+
+## Slow clients
+
+What the note names is to be taken whole: a little of it from time to time
+spares a client only as long as reads leave. So the rule bounds the time between
+two reads, not the time that one reader waits. Two shorter rules let the line
+wait for ever:
+
+- **one note only** (`mut-only-one-note`). A page is under way when the note is
+  taken, and brings its content to a slow client after it. When the note is of
+  age it names nobody, nothing is closed, and nobody looks again;
+- **a time without a read that starts again with each first in the line**
+  (`mut-each-first-reader-starts-the-time-again`). One slow client holds the
+  room, and takes a little of its message in each two seconds: it is closed only
+  if no read was under way in all that time. Two others wait, and leave in turn
+  before the time has passed: the one that becomes the first starts it again.
+  Each of them comes back before the other leaves, so the line is never empty,
+  and nobody ever reads.
+
+The bound of rule 8 counts more than what the transport has: also what waits for
+a place in the window, since several acknowledgements may come at once and give
+it all to the transport (`mut-the-bound-forgets-what-waits-for-the-window`). But
+it does not count what is behind a gap. A client that is not slow could then
+stop for good, alone (`mut-the-bound-counts-what-cannot-be-sent`): the row in
+the gap is to be read before anything else can be written, and no read starts.
+
+Messages claimed inline need the bound too. A slow client would otherwise hold
+as many contents as its window has places, all from live messages
+(`mut-a-claim-forgets-the-bound`). The contents of a connection that has ended
+must go for the same reason: the next connection reads again what was written
+and not acknowledged, and would add it to what was left.
+
+**A known cost.** A message longer than the bound is named like the others. On a
+slow link its client is closed, comes back and gets the same message again, as
+long as the room is short (`reach-a-close-for-a-long-message`).
+
+## The answers to a client
+
+The transport has one answer at a time for a client; the next one waits for its
+report. That report may come while the transport has messages for the same
+client (`reach-a-report-among-messages`). Taken for the report of one of them,
+it is lost: no other report of that answer comes, its exchange never ends, and
+the next answer is never sent (`mut-a-reply-is-taken-for-a-message`, which
+breaks `EveryReplyLeaves`).
+
+## The rows of the table
+
+The owner keeps the rows that it knows in a table with a limit. After a restart
+every stored message is a row without content. A read may bring rows that the
+owner does not know, and nobody knows it before the page is there, so the table
+has a margin for the reads under way. `released-rows-of-the-table` is the code
+before: a read took its rows from the table itself, and a table that the store
+had filled refused every read, with all its contents to be read.
+
+## Properties
+
+| Property | Meaning |
+| - | - |
+| `WithinThePart` | What is loaded or may come stays within the part. The only excess is one message beside no more than the threshold. |
+| `TheSilentKeepLittle` | What waits for acknowledgements keeps no more than the threshold. |
+| `InOrderOfArrival` | Nobody takes room before one that has waited longer and waits still. |
+| `OneEmptyPage` | After an empty page the next one is not. |
+| `OneClientKeepsLittle` | However slow, a client keeps less than one bound and one read. |
+| `NothingIsHeldInVain` | While the first in the line waits, nobody holds a content that it cannot send. |
+| `RoomIsForARead` | Room is taken only for a read under way. |
+| `OnlyWhoCanSendWaits` | Who waits is connected and has a place in its window. |
+| `NobodyIsForgotten` | An idle session that can send has nothing to read. |
+| `NobodyStopsItself` | Who has a row to read and a place in its window waits, reads, or has something to be written. |
+| `NothingHoldsTheLine` | While the first in the line is refused, a page, the answer to a claim, the end of a write or, if a slow client has something to take, the age of the note is to come: nothing depends on a client. |
+| `TheLineEmpties` | After the last message the line empties, whoever stays silent. So the first in it always reads in the end, and no two sessions give way to each other for ever. |
+| `WhoWaitsReads` | Whoever waits reads in the end, whatever the slow clients do. |
+| `SomebodyReads` | While somebody waits somebody reads in the end, even if those that wait leave and come back for ever. |
+| `EveryReplyLeaves` | While a client waits for an answer, the report that lets the next one go is to come. |
+
+`TheLineEmpties`, `WhoWaitsReads` and `SomebodyReads` are liveness properties.
+The first is checked in `repaired-line`, `repaired-qos0` and
+`repaired-every-report`, the second in `repaired-slow-clients`, the third in
+`repaired-restless-clients`, under weak fairness of what the owner, the store
+and the transport do, and of the time that passes. The write to a client that is
+not slow always ends.
+
+## Correspondence
+
+The tests are in `owner/pubsub/tests/outgoing_bytes.rs` and `owner/tests.rs` of
+the core; in the broker those of the line are in
+`runtime_tests/page_admission.rs`, and those of the note in `runtime/room.rs`. A
+guard is pending until the test named beside it has been seen to fail with its
+defect. Where no name is given the test is still to be chosen.
+
+| Model action | Rule | Code | Replay |
+| - | - | - | - |
+| `Publish` | a stored message makes its session wait | `Connections::mark_dirty_from` | none |
+| `Claim`, `ClaimWithoutRoom` | 3 | an inline claim committed with its admission (`Owner::plan_inline_claim`) | `a_claim_of_a_shard_does_not_wait_for_room` |
+| `TakeRoom` | 1, 3, 5 | `Owner::plan_page_read` | `a_read_takes_the_room_of_its_page_before_it_is_asked_for` (`mut-room-after-the-read`) |
+| `Wait` | 3, 6 | `ReadLine::wait`: the first in the line stays refused until the next event | `a_long_message_leaves_before_the_short_ones_that_come_after_it` (`mut-any-room-is-enough`) |
+| `Read` | 1, 2 | `Effect::LoadWork`, whose page stops at its bound in bytes | `a_message_longer_than_a_page_is_read_alone` (`mut-same-bound-again`) |
+| `Apply` | 1, 2, 3 | `Owner::plan_work_page` | `a_message_longer_than_a_page_keeps_its_place` (`mut-empty-page-goes-behind`) |
+| `Write` | 4, 7 | the transport has taken the last byte of the PUBLISH: `Deliveries::mark_written`, or `Deliveries::written_through` for one without a report of its own | `a_written_message_gives_its_content_back` (`mut-content-leaves-at-the-acknowledgement`) |
+| `Acknowledge` | 7 | PUBACK, or the end of a QoS 2 exchange | `a_silent_client_gives_its_room_and_reads_nothing_until_it_acknowledges` (`mut-full-window-stays-in-line`, `mut-opened-window-asks-nothing`) |
+| `GiveUp` | 6 | `Owner::evict_unsendable_payloads`, then `Owner::give_back_unsendable` while the line waits | the same (`mut-waiting-content-stays`); `a_page_takes_the_content_that_waits_behind_a_message_without_it` (`mut-content-behind-a-gap-stays`); `a_stored_qos0_message_behind_a_full_window_gives_its_content_back`, `a_message_finds_room_again_whatever_waits_behind_it` (`released-qos0`) |
+| `Note` | 9 | `RoomNote::look` notes how far the transport has got for each connection that holds some room of the stored messages | `a_content_given_after_the_note_is_for_the_next_one` (`mut-only-one-note`) |
+| `Age` | 9 | the note is two seconds old, and the first read of the line still waits (`RoomWatch::due`) | `a_first_reader_that_leaves_restarts_nothing` (`mut-each-first-reader-starts-the-time-again`) |
+| `Close` | 9 | `RoomNote::close`, and `ReadLine::unserved` for the clients that are not silent | `those_that_advance_are_closed_when_nothing_else_does_it` |
+| `Receive`, `Report` | the last one | the answer to a packet of the client goes to the transport; the end of its write is reported | `the_report_of_an_answer_is_not_that_of_a_message` (`mut-a-reply-is-taken-for-a-message`) |
+| `Ask`, `Answer` | 6 | the claim or the start of a delivery leaves for the store, and its answer comes | `nothing_that_cannot_be_sent_stays_while_a_read_waits` (`mut-an-operation-keeps-what-cannot-be-sent`) |
+| `Leave`, `Return` | 4, 10 | the connection ends; the client comes back | `a_retired_session_leaves_the_line_of_the_reads` |
+| `Drop` | 1, 10 | the answer to a read of a connection that has ended (`Owner::page_gone`) | `a_page_holds_its_room_after_its_connection` (`mut-room-returns-with-the-connection`) |
+| `Done` | nothing waits, and everything is acknowledged | none | none |
+
+## What is not here
+
+- Live QoS 0 messages have a part of their own and take nothing from this one.
+- A read also takes a number of rows, which has its own limit.
+- One content shared by several sessions is counted once for each of them.
+- How many sessions read at once has no bound here but the room.
+- Expiry, removals and the frontier of a replay are in `message-expiry`,
+  `scan-frontier` and `inline-lease`.
+- The window of a client is the same on each of its connections.
+- The age of the note has no length here: it comes at any later moment. That the
+  first in the line waits for two notes at most follows from the rules, as no
+  other read starts while it waits, but is not checked.
+- The try that the clients that took nothing get before they are closed. The
+  code looks once more after it, 100 ms later; the model takes that for the age
+  of the note. Tests: `one_that_takes_bytes_when_it_tries_again_is_not_silent`,
+  `a_thousand_silent_clients_cost_one_wait`.
+- Bytes. A client that the note names may at any age be one that took nothing
+  since, or not, and the model closes them in any order. So it does not say that
+  a client that reads slowly but always is spared.
+- Above the threshold the owner knows of each write when it ends. The code may
+  ask for one report for several writes.
+- A message at QoS 0 leaves the store and is written in one step. How many are
+  written at once has a bound in the code, which only the end of a write frees.

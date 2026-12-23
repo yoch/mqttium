@@ -1,0 +1,745 @@
+----------------------------- MODULE MReadRoom ------------------------------
+(***************************************************************************)
+(* Who reads next when the memory for the stored messages is short. One    *)
+(* owner, a shard or the only core, reads the rows of its sessions from    *)
+(* the store. The contents it has loaded, and those its reads may bring,   *)
+(* stay within one part of the memory.                                     *)
+(*                                                                         *)
+(* A read takes its room before it leaves: what is loaded, what the other  *)
+(* reads have taken and its own bound stay within the part. The store      *)
+(* stops before the row that would pass the bound, and says what that row  *)
+(* counts. The real size then replaces the room that was taken, and is     *)
+(* never more: no page is refused, kept aside or cut once it is there. The *)
+(* next read asks for what that row counts, or for the first bound if that *)
+(* is more. If the first row alone passes the bound the page is empty and  *)
+(* says so.                                                                *)
+(*                                                                         *)
+(* Who has no room waits in one line, in the order in which it began to,   *)
+(* and nobody passes in front of it. A session keeps its rank until it     *)
+(* gets a page with rows: after an empty one it goes back to its rank,     *)
+(* which is not always the front, as two reads may be under way. A message *)
+(* claimed with its admission takes room only if nobody waits; without     *)
+(* room it gives its content up, and is read as the others are.            *)
+(*                                                                         *)
+(* A subscriber may take what is written and never acknowledge it, and any *)
+(* number of them may. So the room must not wait for them:                 *)
+(* - a content leaves the memory once it is written, not when it is        *)
+(*   acknowledged. After a reconnection it is read again. The report of a  *)
+(*   write costs a step, so it may be asked for only above a threshold,    *)
+(*   half of the part: at most this much then waits for acknowledgements;  *)
+(* - beside no more than the threshold there is room for any message. So   *)
+(*   the only excess is one message that counts more than what is left.    *)
+(*   With a threshold of 0 it is alone;                                    *)
+(* - when the first in the line has no room, the contents that cannot be   *)
+(*   written now are given up: their rows have no place in the window of   *)
+(*   their client, or go behind a row whose content is not here;           *)
+(* - a session whose window is full does not wait in the line. It does     *)
+(*   when an acknowledgement opens the window.                             *)
+(*                                                                         *)
+(* A stored message may have to be sent at QoS 0. It needs no place in the *)
+(* window, but waits behind what is before it, and so for the same         *)
+(* acknowledgements: its content is given up as the others are.            *)
+(*                                                                         *)
+(* The line is not looked at all the time, only when something may have    *)
+(* made room: a content or a room given back, a page that arrives, a       *)
+(* connection that ends; and a session that enters an empty line.          *)
+(*                                                                         *)
+(* A client may also take its bytes for ever and never a whole message.    *)
+(* When there is no room and nothing to give up, a note says what the      *)
+(* transport has for each client at that moment. Once the note has its     *)
+(* age, if there is still no room, those that have not taken what it names *)
+(* are closed until there is: the ones that took nothing since at once,    *)
+(* and the others if no read has been under way in all that time. If this  *)
+(* is not enough a new note is taken. The first in the line is tried again *)
+(* at each age.                                                            *)
+(*                                                                         *)
+(* The transport also reports the end of the answers to what a client      *)
+(* publishes. The next answer waits for that report.                       *)
+(***************************************************************************)
+EXTENDS Naturals, Sequences, FiniteSets
+
+CONSTANTS
+    Sessions,       \* a set of numbers
+    Stored,         \* messages in the store when the clients come back; 0: all are here
+    Messages,       \* most messages for them in all, these included
+    Weights,        \* what a message at QoS 1 may count
+    WeightsOfQos0,  \* what a stored message to send at QoS 0 may count, {} without any
+    Limit,          \* the part of the memory
+    Threshold,      \* what may be loaded without a report of the writes: 0, or half of it
+    Bound,          \* the first bound of a read
+    Window,         \* most messages written to a client and not acknowledged
+    AllowClaims,    \* BOOLEAN: a message may be claimed with its admission
+    Leaves,         \* how many connections end; Always: those of the clients that are not slow end
+                    \* as often as they like
+    Slow,           \* sessions whose client may take bytes for ever and never a whole message
+    Operations,     \* TRUE: a message is claimed in the store before the transport gets it
+    Replies,        \* most answers to its own messages that a client waits for at once
+    Mutation        \* "none", or the one rule left out
+
+Mutations == {
+    "none",
+    "room-after-the-read",
+    "empty-page-goes-behind",
+    "empty-page-goes-first",
+    "same-bound-again",
+    "any-room-is-enough",
+    "the-longest-only-alone",
+    "claim-passes-the-line",
+    "a-claim-forgets-the-bound",
+    "dropped-answer-keeps-the-room",
+    "content-leaves-at-the-acknowledgement",
+    "waiting-content-stays",
+    "content-behind-a-gap-stays",
+    "qos0-content-stays",
+    "full-window-stays-in-line",
+    "opened-window-asks-nothing",
+    "written-content-wakes-nobody",
+    "page-wakes-nobody",
+    "end-of-connection-wakes-nobody",
+    "room-returns-with-the-connection",
+    "an-ended-read-ends-the-next-one",
+    "an-ended-read-keeps-its-place",
+    "only-one-note",
+    "each-first-reader-starts-the-time-again",
+    "a-reply-is-taken-for-a-message",
+    "a-page-keeps-what-cannot-be-sent",
+    "an-end-keeps-what-cannot-be-sent",
+    "an-operation-keeps-what-cannot-be-sent",
+    "no-bound-for-a-client",
+    "the-bound-counts-what-cannot-be-sent",
+    "the-bound-forgets-what-waits-for-the-window",
+    "reads-take-rows-of-the-table"
+}
+
+VARIABLES
+    rows,           \* [Sessions -> its rows in order: [q: the QoS, 0 or 1; w: what it
+                    \* counts; in: where its content is, "memory", or in the "store" only]]
+    published,      \* messages so far
+    written,        \* [Sessions -> how many rows, the first ones, wait for their
+                    \* acknowledgement only: they are at QoS 1]
+    after,          \* [Sessions -> its next read starts after so many rows]
+    state,          \* [Sessions -> "idle", "line", "asked" or "answered"]
+    line,           \* those that wait for room, the next one first
+    rank,           \* those that wait for a row, in the order in which they began to
+    want,           \* [Sessions -> the bound of its next read]
+    taken,          \* [Sessions -> the room of its read under way, or 0]
+    page,           \* [Sessions -> the answer: how many rows of it are left, what the next
+                    \* one counts, and whether it was empty]
+    again,          \* [Sessions -> a content was given up during the read under way: the
+                    \* next one starts after so many rows; Messages if none was]
+    connected,      \* [Sessions -> BOOLEAN]
+    old,            \* [Sessions -> the rooms of its reads whose connection has ended]
+    noted,          \* [Sessions -> how many messages, the next ones, the note names]
+    aged,           \* BOOLEAN: the note has its age
+    unserved,       \* BOOLEAN: since the note was taken somebody has always waited, and no read
+                    \* has been under way
+    given,          \* [Sessions -> the transport has the rows up to this one]
+    op,             \* [Sessions -> the row whose claim is under way in the store, 0 without
+                    \* one, and whether its connection is still the same]
+    left,           \* connections ended
+    replies,        \* [Sessions -> how many answers to its messages the client waits for: the
+                    \* transport has the first one, the others wait for its report]
+    reporting,      \* [Sessions -> BOOLEAN: this report is to come]
+    look,           \* BOOLEAN: the first in the line is to be tried
+    overtaken,      \* history: one took room before another that had waited longer
+    empty           \* [Sessions -> history: empty pages, one after the other]
+
+lineVars == <<state, line, rank, want>>
+readVars == <<taken, page, again, old>>
+sessionVars == <<connected, left, noted, given, op>>
+replyVars == <<replies, reporting>>
+noteVars == <<aged, unserved>>
+vars == <<rows, published, written, after, lineVars, readVars, sessionVars, noteVars, replyVars,
+          look, overtaken, empty>>
+
+NoOp == [at |-> 0, now |-> FALSE]
+Always == 9
+NoPage == [rows |-> 0, next |-> 0, none |-> FALSE]
+
+RECURSIVE Total(_, _)
+Total(f, S) == IF S = {} THEN 0 ELSE LET s == CHOOSE x \in S : TRUE IN f[s] + Total(f, S \ {s})
+Kinds == ({1} \X Weights) \cup ({0} \X WeightsOfQos0)
+Row(k, in) == [q |-> k[1], w |-> k[2], in |-> in]
+Rows == UNION {[1..n -> {Row(k, "store") : k \in Kinds}] : n \in 0..Stored}
+Backlogs == {r \in [Sessions -> Rows] : Total([s \in Sessions |-> Len(r[s])], Sessions) = Stored}
+
+Init ==
+    /\ Mutation \in Mutations
+    /\ rows \in Backlogs /\ published = Stored
+    /\ written = [s \in Sessions |-> 0] /\ after = [s \in Sessions |-> 0]
+    /\ state = [s \in Sessions |-> "idle"] /\ line = <<>> /\ rank = <<>>
+    /\ want = [s \in Sessions |-> Bound] /\ taken = [s \in Sessions |-> 0]
+    /\ page = [s \in Sessions |-> NoPage]
+    /\ again = [s \in Sessions |-> Messages] /\ old = [s \in Sessions |-> <<>>]
+    /\ connected = [s \in Sessions |-> Stored = 0] /\ left = 0
+    /\ noted = [s \in Sessions |-> 0] /\ given = [s \in Sessions |-> 0] /\ aged = TRUE
+    /\ unserved = FALSE
+    /\ replies = [s \in Sessions |-> 0] /\ reporting = [s \in Sessions |-> FALSE]
+    /\ op = [s \in Sessions |-> NoOp]
+    /\ look = FALSE /\ overtaken = FALSE /\ empty = [s \in Sessions |-> 0]
+
+RECURSIVE Sum(_)
+Sum(q) == IF q = <<>> THEN 0 ELSE Head(q) + Sum(Tail(q))
+Loaded(q) == Sum([i \in 1..Len(q) |-> IF q[i].in = "memory" THEN q[i].w ELSE 0])
+AllLoaded == Total([s \in Sessions |-> Loaded(rows[s])], Sessions)
+Ended == Total([s \in Sessions |-> Sum(old[s])], Sessions)
+Used == AllLoaded + Total(taken, Sessions) + Ended
+Fits(w) ==
+    LET used == Used - (IF Mutation = "room-returns-with-the-connection" THEN Ended ELSE 0)
+    IN \/ used + w <= Limit
+       \/ used <= (IF Mutation = "the-longest-only-alone" THEN 0 ELSE Threshold)
+       \/ Mutation = "any-room-is-enough" /\ used < Limit
+Min(a, b) == IF a < b THEN a ELSE b
+
+Without(q, s) == SelectSeq(q, LAMBDA x : x # s)
+\* Of two that wait, s began to first.
+First(r, s, t) == \E i, j \in 1..Len(r) : i < j /\ r[i] = s /\ r[j] = t
+\* The session goes back to its rank in the line.
+AtItsRank(q, s) ==
+    SelectSeq(q, LAMBDA x : First(rank, x, s)) \o <<s>>
+        \o SelectSeq(q, LAMBDA x : ~First(rank, x, s))
+
+Reads(s) == state[s] \in {"asked", "answered"}
+
+\* The session has something to wait for: a row to read while its window is open.
+ToRead(q, n) == \E i \in (n + 1)..Len(q) : q[i].in = "store"
+\* The transport has the messages that nothing holds back: their contents are here, up to the
+\* first that is not, and they have a place in the window.
+Full(q, i) == q[i].q = 1 /\ Cardinality({j \in 1..i : q[j].q = 1}) > Window
+With(q, n) ==
+    {i \in (n + 1)..Len(q) : \A j \in (n + 1)..i : q[j].in = "memory" /\ ~Full(q, j)}
+\* What it has or gets without another read: the contents that are here one behind the other,
+\* those that wait for a place in the window too, as acknowledgements may open it at any time.
+InARow(q, n) == {i \in (n + 1)..Len(q) : \A j \in (n + 1)..i : q[j].in = "memory"}
+Unwritten(q, n) ==
+    LET S == CASE Mutation = "the-bound-counts-what-cannot-be-sent" ->
+                      {i \in (n + 1)..Len(q) : q[i].in = "memory"}
+               [] Mutation = "the-bound-forgets-what-waits-for-the-window" -> With(q, n)
+               [] OTHER -> InARow(q, n)
+    IN Total([i \in S |-> q[i].w], S)
+Waits(q, n) ==
+    /\ ToRead(q, n)
+    /\ n < Window \/ Mutation = "full-window-stays-in-line"
+    /\ Unwritten(q, n) < Bound \/ Mutation = "no-bound-for-a-client"
+
+\* The rows of a session whose contents are not its own to give up: the transport has them,
+\* or their claim is under way.
+Held(s) == 1..given[s] \cup {op[s].at}
+
+\* What a session that has the rows q, n of them written, cannot send now: no place in the
+\* window, or behind a row whose content is not here, or no connection. All but `held'.
+\* The code before this rule passed over the rows at QoS 0.
+Seen(q, i) == q[i].q = 1 \/ Mutation # "qos0-content-stays"
+CannotBeWritten(q, n, on, held) ==
+    {i \in ((n + 1)..Len(q)) \ held :
+        /\ Seen(q, i) /\ q[i].in = "memory"
+        /\ \/ ~on
+           \/ \E j \in (n + 1)..i : Full(q, j)
+           \/ /\ Mutation # "content-behind-a-gap-stays"
+              /\ \E j \in (n + 1)..(i - 1) : Seen(q, j) /\ q[j].in = "store"}
+Emptied(q, S) == [i \in 1..Len(q) |-> IF i \in S THEN [q[i] EXCEPT !.in = "store"] ELSE q[i]]
+Before(S) == IF S = {} THEN Messages ELSE (CHOOSE x \in S : \A y \in S : x <= y) - 1
+
+\* An idle session with the rows q, n of them written, goes to the end of the line if it
+\* has something to wait for; one in the line that has not leaves it.
+Settle(s, q, n, on) ==
+    LET waits == on /\ Waits(q, n)
+    IN CASE state[s] = "idle" /\ waits ->
+                /\ state' = [state EXCEPT ![s] = "line"]
+                /\ line' = Append(line, s) /\ rank' = Append(rank, s)
+                /\ want' = [want EXCEPT ![s] = Bound]
+         [] state[s] = "line" /\ ~waits ->
+                /\ state' = [state EXCEPT ![s] = "idle"]
+                /\ line' = Without(line, s) /\ rank' = Without(rank, s)
+                /\ UNCHANGED want
+         [] OTHER -> UNCHANGED lineVars
+
+\* An action that changes the line, and is not a read that leaves.
+StillUnserved ==
+    unserved' = /\ unserved /\ line' # <<>>
+                /\ \/ Mutation # "each-first-reader-starts-the-time-again"
+                   \/ Head(line') = Head(line)
+
+-----------------------------------------------------------------------------
+\* A message is stored for a session.
+Publish(s, k) ==
+    /\ published < Messages
+    /\ published' = published + 1
+    /\ rows' = [rows EXCEPT ![s] = Append(@, Row(k, "store"))]
+    /\ Settle(s, rows'[s], written[s], connected[s])
+    /\ StillUnserved
+    /\ UNCHANGED <<aged, replyVars, written, after, readVars, sessionVars, overtaken, empty>>
+    /\ look' = (look \/ line = <<>>)
+
+\* A message is claimed with its admission, for a session that has nothing to read and a
+\* place in its window. Its content is here, and takes room if nobody waits for some and its
+\* client does not hold one bound already.
+CanClaim(s) ==
+    /\ AllowClaims /\ published < Messages
+    /\ connected[s] /\ state[s] = "idle"
+    /\ ~ToRead(rows[s], written[s]) /\ Len(rows[s]) < Window
+    /\ published' = published + 1
+HasRoom(s, w) ==
+    /\ Fits(w) /\ (line = <<>> \/ Mutation = "claim-passes-the-line")
+    /\ Unwritten(rows[s], written[s]) < Bound \/ Mutation = "a-claim-forgets-the-bound"
+Claim(s, w) ==
+    /\ CanClaim(s) /\ HasRoom(s, w)
+    /\ rows' = [rows EXCEPT ![s] = Append(@, Row(<<1, w>>, "memory"))]
+    /\ after' = [after EXCEPT ![s] = Len(rows'[s])]
+    /\ overtaken' = (overtaken \/ line # <<>>)
+    /\ UNCHANGED <<noteVars, replyVars, written, lineVars, readVars, sessionVars, look, empty>>
+
+\* Without room it gives its content up, and its session reads it as any other.
+ClaimWithoutRoom(s, w) ==
+    /\ CanClaim(s) /\ ~HasRoom(s, w)
+    /\ rows' = [rows EXCEPT ![s] = Append(@, Row(<<1, w>>, "store"))]
+    /\ Settle(s, rows'[s], written[s], TRUE)
+    /\ StillUnserved
+    /\ UNCHANGED <<aged, replyVars, written, after, readVars, sessionVars, overtaken, empty>>
+    /\ look' = (look \/ line = <<>>)
+
+\* A read may bring rows that the owner does not know. The table of the rows has a margin
+\* for the reads under way. Without it the rows of the store alone may fill it.
+RowsAreFree ==
+    Mutation = "reads-take-rows-of-the-table" =>
+        Total([s \in Sessions |-> Len(rows[s]) + (IF taken[s] # 0 THEN 1 ELSE 0)], Sessions)
+            < Messages
+
+\* What the transport has for a client.
+Given(s) ==
+    CASE ~connected[s] -> {}
+      [] Operations -> (written[s] + 1)..given[s]
+      [] OTHER -> With(rows[s], written[s])
+Weight(s, S) == Total([i \in S |-> rows[s][i].w], S)
+
+\* The first in the line has been refused, and waits.
+Waiting == line # <<>> /\ ~look
+\* It is tried again when it has room, and another one is when it becomes the first. The last
+\* part of each action that may bring this about.
+LookAgain ==
+    look' = \/ look
+            \/ /\ line' # <<>>
+               /\ line = <<>> \/ Head(line') # Head(line) \/ Fits(want[Head(line)])'
+
+\* The first in the line has room: its read leaves.
+TakeRoom ==
+    /\ look /\ line # <<>>
+    /\ LET s == Head(line)
+           late == Mutation = "room-after-the-read"
+       IN /\ (Fits(want[s]) \/ late) /\ RowsAreFree
+          /\ overtaken' = (overtaken \/ \E i \in 1..Len(line) : First(rank, line[i], s))
+          /\ state' = [state EXCEPT ![s] = "asked"] /\ line' = Tail(line)
+          /\ taken' = [taken EXCEPT ![s] = IF late THEN 0 ELSE want[s]]
+    /\ unserved' = FALSE
+    /\ UNCHANGED <<aged, replyVars, rows, published, written, after, rank, want, page, again, old,
+                   sessionVars, look, empty>>
+
+\* The store answers with the rows that the bound allows, and with what the next one
+\* counts. It does not know which of them the owner has already.
+Counts(q, from, n) == Sum([i \in 1..n |-> q[from + i].w])
+Read(s) ==
+    /\ state[s] = "asked"
+    /\ state' = [state EXCEPT ![s] = "answered"]
+    /\ LET q == rows[s]
+           rest == Len(q) - after[s]
+           may == {n \in 0..rest : Counts(q, after[s], n) <= want[s]}
+           n == CHOOSE x \in may : \A y \in may : y <= x
+       IN page' = [page EXCEPT ![s] =
+                    [rows |-> n, next |-> IF n = rest THEN 0 ELSE q[after[s] + n + 1].w,
+                     none |-> n = 0 /\ rest # 0]]
+    /\ UNCHANGED <<noteVars, replyVars, rows, published, written, after, line, rank, want, taken,
+                   again, old, sessionVars, look, overtaken, empty>>
+
+\* The page arrives. What it brings replaces the room of the read: a row that is written,
+\* or whose content is here, brings nothing.
+Apply(s) ==
+    /\ state[s] = "answered"
+    /\ LET from == after[s]
+           to == from + page[s].rows
+           none == page[s].none
+           here == [i \in 1..Len(rows[s]) |->
+                    IF i > from /\ i <= to /\ i > written[s] /\ rows[s][i].in = "store"
+                    THEN [rows[s][i] EXCEPT !.in = "memory"] ELSE rows[s][i]]
+           no == IF Waiting /\ Mutation # "a-page-keeps-what-cannot-be-sent"
+                 THEN CannotBeWritten(here, written[s], TRUE, Held(s)) ELSE {}
+           q == Emptied(here, no)
+           waits == Waits(q, written[s])
+       IN /\ rows' = [rows EXCEPT ![s] = q]
+          /\ after' = [after EXCEPT ![s] = Min(Min(to, again[s]), Before(no))]
+          /\ want' = [want EXCEPT ![s] = IF page[s].next > Bound /\ Mutation # "same-bound-again"
+                                         THEN page[s].next ELSE Bound]
+          /\ state' = [state EXCEPT ![s] = IF waits THEN "line" ELSE "idle"]
+          /\ line' = CASE ~waits -> line
+                       [] none /\ Mutation = "empty-page-goes-first" -> <<s>> \o line
+                       [] none /\ Mutation # "empty-page-goes-behind" -> AtItsRank(line, s)
+                       [] OTHER -> Append(line, s)
+          /\ rank' = IF ~waits THEN Without(rank, s)
+                     ELSE IF none THEN rank ELSE Append(Without(rank, s), s)
+          /\ empty' = [empty EXCEPT ![s] = IF none THEN @ + 1 ELSE 0]
+    /\ taken' = [taken EXCEPT ![s] = 0] /\ page' = [page EXCEPT ![s] = NoPage]
+    /\ again' = [again EXCEPT ![s] = Messages]
+    /\ StillUnserved
+    /\ UNCHANGED <<aged, replyVars, published, written, old, sessionVars, overtaken>>
+    /\ IF Mutation = "page-wakes-nobody" THEN look' = (look \/ line = <<>>)
+       ELSE LookAgain
+
+\* A row leaves the queue. The places of the read under way, and of the next one, follow.
+Remove(s, i) ==
+    /\ rows' = [rows EXCEPT ![s] = SubSeq(@, 1, i - 1) \o SubSeq(@, i + 1, Len(@))]
+    /\ after' = [after EXCEPT ![s] = IF @ >= i THEN @ - 1 ELSE @]
+    /\ again' = [again EXCEPT ![s] = IF @ # Messages /\ @ >= i THEN @ - 1 ELSE @]
+    /\ page' = IF after[s] < i /\ i <= after[s] + page[s].rows
+               THEN [page EXCEPT ![s].rows = @ - 1] ELSE page
+    /\ given' = [given EXCEPT ![s] = IF @ >= i THEN @ - 1 ELSE @]
+    /\ op' = [op EXCEPT ![s].at = IF @ > i THEN @ - 1 ELSE @]
+    /\ empty' = [empty EXCEPT ![s] = 0]
+
+\* The transport has taken the last byte of the next message, which has a place in the
+\* window at QoS 1 and needs none at QoS 0. Its content leaves the memory, unless it is at
+\* QoS 1 and the report of the write was not asked for. If this fills the window the
+\* session leaves the line.
+CanWrite(s) ==
+    /\ connected[s] /\ written[s] < Len(rows[s]) /\ (Operations => written[s] < given[s])
+    /\ LET m == rows[s][written[s] + 1] IN m.in = "memory" /\ (m.q = 0 \/ written[s] < Window)
+Write(s) ==
+    /\ CanWrite(s)
+    /\ LET i == written[s] + 1
+           stays == /\ rows[s][i].q = 1
+                    /\ \/ AllLoaded + rows[s][i].w <= Threshold
+                       \/ Mutation = "content-leaves-at-the-acknowledgement"
+       IN /\ IF rows[s][i].q = 0
+             THEN Remove(s, i) /\ UNCHANGED written
+             ELSE /\ written' = [written EXCEPT ![s] = i]
+                  /\ rows' = [rows EXCEPT ![s][i].in = IF stays THEN @ ELSE "store"]
+                  /\ UNCHANGED <<after, again, page, empty, given, op>>
+          /\ noted' = [noted EXCEPT ![s] = IF @ = 0 THEN 0 ELSE @ - 1]
+          /\ Settle(s, rows'[s], written'[s], TRUE)
+    /\ StillUnserved
+    /\ UNCHANGED <<aged, replyVars, published, taken, old, connected, left, overtaken>>
+    /\ IF Mutation = "written-content-wakes-nobody" THEN UNCHANGED look ELSE LookAgain
+
+\* An acknowledgement, which opens the window. No fairness: it may never come.
+Acknowledge(s) ==
+    /\ connected[s] /\ written[s] > 0
+    /\ Remove(s, 1) /\ written' = [written EXCEPT ![s] = @ - 1]
+    /\ IF Mutation = "opened-window-asks-nothing" THEN UNCHANGED lineVars
+       ELSE Settle(s, rows'[s], written'[s], TRUE)
+    /\ StillUnserved
+    /\ UNCHANGED <<aged, replyVars, published, taken, old, connected, left, noted, overtaken>>
+    /\ LookAgain
+
+\* The claim of the next message leaves for the store.
+CanAsk(s) ==
+    /\ Operations /\ connected[s] /\ op[s].at = 0
+    /\ given[s] + 1 \in With(rows[s], written[s])
+Ask(s) ==
+    /\ CanAsk(s) /\ op' = [op EXCEPT ![s] = [at |-> given[s] + 1, now |-> TRUE]]
+    /\ UNCHANGED <<noteVars, replyVars, rows, published, written, after, lineVars, readVars,
+                   connected, left, noted, given, look, overtaken, empty>>
+
+\* The answer: the message goes to the transport, or waits again, which it always does when
+\* the connection has ended. Its content then follows the others.
+Answer(s) ==
+    /\ op[s].at # 0 /\ op' = [op EXCEPT ![s] = NoOp]
+    /\ \/ op[s].now /\ given' = [given EXCEPT ![s] = op[s].at] /\ UNCHANGED <<rows, after, again>>
+       \/ /\ UNCHANGED given
+          /\ LET no == CASE Mutation = "an-operation-keeps-what-cannot-be-sent" -> {}
+                         [] OTHER -> (IF op[s].now THEN {} ELSE {op[s].at}) \cup
+                                (IF Waiting
+                                 THEN CannotBeWritten(rows[s], written[s], connected[s],
+                                                      1..given[s])
+                                 ELSE {})
+             IN /\ rows' = [rows EXCEPT ![s] = Emptied(@, no)]
+                /\ IF Reads(s)
+                   THEN again' = [again EXCEPT ![s] = Min(@, Before(no))] /\ UNCHANGED after
+                   ELSE after' = [after EXCEPT ![s] = Min(@, Before(no))] /\ UNCHANGED again
+    /\ Settle(s, rows'[s], written[s], connected[s])
+    /\ StillUnserved
+    /\ UNCHANGED <<aged, replyVars, published, written, taken, page, old, connected, left, noted,
+                   overtaken, empty>>
+    /\ LookAgain
+
+\* The first in the line has no room: every session gives up what it cannot send now. While
+\* that one waits, a session gives it up at once when it appears: when a page comes, and when
+\* a connection ends. The rows are read again, from the first of them.
+Unsendable(s) == CannotBeWritten(rows[s], written[s], connected[s], Held(s))
+Refused == look /\ line # <<>> /\ ~(Fits(want[Head(line)]) /\ RowsAreFree)
+GiveUp(s) ==
+    /\ Refused /\ Mutation # "waiting-content-stays" /\ Unsendable(s) # {}
+    /\ rows' = [rows EXCEPT ![s] = Emptied(@, Unsendable(s))]
+    /\ IF Reads(s)
+       THEN again' = [again EXCEPT ![s] = Min(@, Before(Unsendable(s)))] /\ UNCHANGED after
+       ELSE after' = [after EXCEPT ![s] = Min(@, Before(Unsendable(s)))] /\ UNCHANGED again
+    /\ Settle(s, rows'[s], written[s], connected[s])
+    /\ StillUnserved
+    /\ UNCHANGED <<aged, replyVars, published, written, taken, page, old, sessionVars, look,
+                   overtaken, empty>>
+
+\* What cannot be sent has been given up.
+NothingToGiveUp ==
+    Mutation = "waiting-content-stays" \/ \A s \in Sessions : Unsendable(s) = {}
+Stopped == Refused /\ NothingToGiveUp
+
+\* The note is taken when there is none. One that has its age and names nobody any more is
+\* the same as none. So is one whose clients all took something since, if a read was under
+\* way in the meantime or nobody waited: they are left alone.
+Named == \E s \in Sessions : noted[s] > 0
+Note ==
+    /\ Stopped /\ Slow # {} /\ aged /\ ~(Named /\ unserved)
+    /\ noted' = [s \in Sessions |-> Cardinality(Given(s))] /\ aged' = FALSE
+    /\ unserved' = \A s \in Sessions : ~Reads(s) /\ old[s] = <<>>
+    /\ look' = FALSE
+    /\ UNCHANGED <<rows, published, written, after, lineVars, readVars, connected, left, given, op,
+                   replyVars, overtaken, empty>>
+
+\* The time of the note passes, whoever is the first in the line then, and that one is tried
+\* again. It may pass at any moment. The code then lets the clients that took nothing try
+\* their write once more, and looks again a little later: here that is a later age.
+Age ==
+    /\ ~aged /\ aged' = TRUE
+    /\ look' = (look \/ (line # <<>> /\ (Mutation = "only-one-note" => Named)))
+    /\ UNCHANGED <<unserved, rows, published, written, after, lineVars, readVars, sessionVars,
+                   replyVars, overtaken, empty>>
+
+\* The line waits for the next event. With no slow client every write ends soon, and the
+\* note is left out.
+Wait ==
+    /\ Stopped /\ (Slow = {} \/ ~aged)
+    /\ look' = FALSE
+    /\ UNCHANGED <<rows, published, written, after, lineVars, readVars, sessionVars, noteVars,
+                   replyVars, overtaken, empty>>
+
+\* The connection ends, and the contents that it had loaded go with it, but the one whose
+\* claim is under way. What was written and not acknowledged is to be sent again. A read under
+\* way ends too, and gives its room back when its page comes.
+End(s) ==
+    /\ connected' = [connected EXCEPT ![s] = FALSE]
+    /\ noted' = [noted EXCEPT ![s] = 0] /\ given' = [given EXCEPT ![s] = 0]
+    /\ replies' = [replies EXCEPT ![s] = 0] /\ reporting' = [reporting EXCEPT ![s] = FALSE]
+    /\ op' = [op EXCEPT ![s].now = FALSE]
+    /\ written' = [written EXCEPT ![s] = 0] /\ after' = [after EXCEPT ![s] = 0]
+    /\ old' = [old EXCEPT ![s] = IF Reads(s) THEN Append(@, taken[s]) ELSE @]
+    /\ taken' = [taken EXCEPT ![s] = 0] /\ page' = [page EXCEPT ![s] = NoPage]
+    /\ again' = [again EXCEPT ![s] = Messages] /\ empty' = [empty EXCEPT ![s] = 0]
+    /\ state' = [state EXCEPT ![s] = "idle"] /\ want' = [want EXCEPT ![s] = Bound]
+    /\ line' = Without(line, s)
+    /\ rank' = IF Mutation = "an-ended-read-keeps-its-place" /\ page[s].none
+               THEN rank ELSE Without(rank, s)
+    /\ rows' = [rows EXCEPT ![s] =
+                   IF Mutation = "an-end-keeps-what-cannot-be-sent" THEN @
+                   ELSE Emptied(@, CannotBeWritten(@, 0, FALSE, {op[s].at}))]
+    /\ StillUnserved
+    /\ UNCHANGED <<published, overtaken, aged>>
+    /\ IF Mutation = "end-of-connection-wakes-nobody" THEN UNCHANGED look ELSE LookAgain
+Leave(s) ==
+    /\ connected[s] /\ End(s)
+    /\ IF Leaves = Always THEN s \notin Slow /\ UNCHANGED left
+       ELSE left < Leaves /\ left' = left + 1
+
+\* There is still no room at the age of the note: one of those that have not taken what it
+\* names is closed, then the first in the line is tried again. It is one that took nothing
+\* since, or any if no read was under way. The model does not count bytes: any client may be
+\* one that took nothing.
+Close(s) == Stopped /\ aged /\ noted[s] > 0 /\ End(s) /\ UNCHANGED left
+
+\* The page of a read whose connection has ended comes. It is dropped, and its room given
+\* back. It says nothing of the read that the next connection may have under way.
+Drop(s) ==
+    /\ old[s] # <<>>
+    /\ old' = [old EXCEPT ![s] = Tail(@)]
+    /\ taken' = [taken EXCEPT ![s] =
+                    IF Mutation = "dropped-answer-keeps-the-room" THEN @ + Head(old[s]) ELSE @]
+    /\ IF Mutation = "an-ended-read-ends-the-next-one" /\ state[s] = "line"
+       THEN /\ state' = [state EXCEPT ![s] = "idle"] /\ UNCHANGED want
+            /\ line' = Without(line, s) /\ rank' = Without(rank, s)
+       ELSE UNCHANGED lineVars
+    /\ StillUnserved
+    /\ UNCHANGED <<aged, replyVars, rows, published, written, after, page, again, sessionVars,
+                   overtaken, empty>>
+    /\ LookAgain
+
+\* The client comes back, and waits behind those that wait already.
+Return(s) ==
+    /\ ~connected[s]
+    /\ connected' = [connected EXCEPT ![s] = TRUE]
+    /\ IF \E i \in 1..Len(rank) : rank[i] = s
+       THEN /\ state' = [state EXCEPT ![s] = "line"] /\ line' = AtItsRank(line, s)
+            /\ overtaken' = (overtaken \/ line'[Len(line')] # s) /\ UNCHANGED <<rank, want>>
+       ELSE Settle(s, rows[s], 0, TRUE) /\ UNCHANGED overtaken
+    /\ look' = (look \/ line = <<>>)
+    /\ StillUnserved
+    /\ UNCHANGED <<aged, replyVars, rows, published, written, after, readVars, left, noted, given,
+                   op, empty>>
+
+\* An answer to a message of the client. The transport gets it if no other one is there.
+Receive(s) ==
+    /\ connected[s] /\ replies[s] < Replies
+    /\ replies' = [replies EXCEPT ![s] = @ + 1] /\ reporting' = [reporting EXCEPT ![s] = TRUE]
+    /\ UNCHANGED <<rows, published, written, after, lineVars, readVars, sessionVars, noteVars, look,
+                   overtaken, empty>>
+
+\* The transport reports the end of that answer, and gets the next one. The reports of the
+\* messages come in between, and are not told apart by the time at which they come.
+Report(s) ==
+    /\ reporting[s]
+    /\ LET mistaken == Mutation = "a-reply-is-taken-for-a-message" /\ Given(s) # {}
+       IN /\ replies' = [replies EXCEPT ![s] = IF mistaken THEN @ ELSE @ - 1]
+          /\ reporting' = [reporting EXCEPT ![s] = ~mistaken /\ replies[s] > 1]
+    /\ UNCHANGED <<rows, published, written, after, lineVars, readVars, sessionVars, noteVars, look,
+                   overtaken, empty>>
+
+Terminal ==
+    /\ published = Messages /\ line = <<>>
+    /\ \A s \in Sessions : /\ connected[s] /\ state[s] = "idle" /\ rows[s] = <<>>
+                           /\ replies[s] = 0
+Done == Terminal /\ UNCHANGED vars
+
+Next ==
+    \/ \E s \in Sessions, k \in Kinds : Publish(s, k)
+    \/ \E s \in Sessions, w \in Weights : Claim(s, w) \/ ClaimWithoutRoom(s, w)
+    \/ TakeRoom \/ Wait \/ Note \/ Age
+    \/ \E s \in Sessions : \/ Read(s) \/ Apply(s) \/ Write(s) \/ Acknowledge(s) \/ GiveUp(s)
+                           \/ Ask(s) \/ Answer(s) \/ Receive(s) \/ Report(s)
+                           \/ Leave(s) \/ Close(s) \/ Drop(s) \/ Return(s)
+    \/ Done
+
+\* What the owner, the store and the transport do is done in the end; what a client or a
+\* publisher does may never come. So the write to a slow client may never end. What a
+\* configuration never does needs no fairness, which takes time to check.
+Fair ==
+    /\ WF_vars(TakeRoom \/ Wait \/ Note \/ \E s \in Sessions : Close(s))
+    /\ Slow = {} \/ WF_vars(Age)
+    /\ \A s \in Sessions \ Slow : WF_vars(Write(s))
+    /\ \A s \in Sessions : WF_vars(Read(s)) /\ WF_vars(Apply(s)) /\ WF_vars(GiveUp(s))
+    /\ \A s \in (IF Leaves = 0 /\ Slow = {} THEN {} ELSE Sessions) : WF_vars(Drop(s))
+    /\ \A s \in (IF Operations THEN Sessions ELSE {}) : WF_vars(Ask(s)) /\ WF_vars(Answer(s))
+Spec == Init /\ [][Next]_vars /\ Fair
+
+-----------------------------------------------------------------------------
+\* Properties
+
+TypeOK ==
+    /\ published \in 0..Messages /\ left \in 0..Leaves
+    /\ state \in [Sessions -> {"idle", "line", "asked", "answered"}]
+    /\ \A s \in Sessions : /\ (state[s] = "line") = (\E i \in 1..Len(line) : line[i] = s)
+                           /\ written[s] <= Window /\ written[s] <= Len(rows[s])
+                           /\ after[s] <= Len(rows[s])
+    /\ Cardinality({line[i] : i \in 1..Len(line)}) = Len(line)
+    /\ \A s \in Sessions : noted[s] <= Cardinality(Given(s))
+    /\ unserved => line # <<>>
+
+\* What is loaded or may come stays within the part. The only excess is one message beside
+\* no more than the threshold.
+WithinThePart ==
+    Used > Limit => \E k \in Kinds : k[2] > Limit - Threshold /\ Used <= Threshold + k[2]
+
+\* What waits for acknowledgements keeps no more than the threshold.
+TheSilentKeepLittle ==
+    Total([s \in Sessions |-> Loaded(SubSeq(rows[s], 1, written[s]))], Sessions) <= Threshold
+
+\* While the first in the line waits, nobody holds a content that it cannot send.
+NothingIsHeldInVain == Waiting => \A s \in Sessions : Unsendable(s) = {}
+
+\* Nobody takes room before one that has waited longer and waits still.
+InOrderOfArrival == ~overtaken
+
+\* After an empty page the next one is not.
+OneEmptyPage == \A s \in Sessions : empty[s] <= 1
+
+\* However slow, a client keeps less than one bound and one read.
+Largest == CHOOSE x \in {k[2] : k \in Kinds} \cup {Bound} : \A k \in Kinds : k[2] <= x /\ Bound <= x
+OneClientKeepsLittle ==
+    \A s \in Sessions :
+        LET S == InARow(rows[s], written[s])
+        IN Weight(s, S) + taken[s] < Bound + Largest
+
+\* Room is taken only for a read under way.
+RoomIsForARead == \A s \in Sessions : taken[s] # 0 => state[s] \in {"asked", "answered"}
+
+\* Who waits can send what it gets.
+OnlyWhoCanSendWaits ==
+    \A i \in 1..Len(line) :
+        connected[line[i]] /\ written[line[i]] < Window
+
+\* Who can send and has a row to read waits for it, or reads.
+NobodyIsForgotten ==
+    \A s \in Sessions : state[s] = "idle" /\ connected[s] => ~Waits(rows[s], written[s])
+
+\* While the first in the line is refused, something is to come that does not depend on a
+\* client: a page, the answer to a claim, the end of a write, or the age of the note while
+\* a slow client has something that it did not take.
+NothingHoldsTheLine ==
+    line # <<>> /\ ~look =>
+        \E s \in Sessions : \/ Reads(s)
+                            \/ old[s] # <<>> \/ op[s].at # 0 \/ CanAsk(s)
+                            \/ CanWrite(s) /\ (s \notin Slow \/ ~aged)
+
+\* Who has a row to read and could send it reads in the end, if its client acknowledges.
+\* (NobodyIsForgotten says that it waits; this one, that what it has loaded lets it.)
+NobodyStopsItself ==
+    \A s \in Sessions :
+        /\ connected[s] /\ state[s] = "idle" /\ ToRead(rows[s], written[s])
+        /\ written[s] < Window
+        => With(rows[s], written[s]) # {}
+
+\* Whoever waits reads in the end, whoever acknowledges nothing: with the last message the
+\* line empties. So the first in it always reads, and no two sessions give way to each
+\* other for ever.
+TheLineEmpties == line # <<>> ~> line = <<>>
+
+\* The same when clients are closed and come back: each one that waits reads in the end.
+WhoWaitsReads == \A s \in Sessions : state[s] = "line" ~> state[s] # "line"
+
+\* While somebody waits somebody reads in the end, even if those that wait leave and come
+\* back for ever.
+SomebodyReads == line # <<>> ~> line = <<>> \/ \E s \in Sessions : Reads(s)
+
+\* The client gets each answer that it waits for: the report that lets the next one go is to
+\* come.
+EveryReplyLeaves == \A s \in Sessions : replies[s] > 0 => reporting[s]
+
+-----------------------------------------------------------------------------
+\* Reach witnesses
+
+\* Two empty pages at once: the one that came first is answered last.
+NoTwoEmptyPagesWitness ==
+    ~\E s, t \in Sessions :
+        /\ First(rank, s, t) /\ state[s] = "answered" /\ page[s].none
+        /\ state[t] = "line" /\ empty[t] = 1
+
+\* A session waits, and all the others have a full window, more to be sent, and a client
+\* that has acknowledged nothing.
+NoSilentClientsWitness ==
+    ~(/\ line # <<>>
+      /\ \A s \in Sessions \ {Head(line)} : written[s] = Window /\ Len(rows[s]) > Window)
+
+\* The first in the line has no room, and nothing can be given up.
+NoRefusalWitness == ~(line # <<>> /\ ~look)
+
+\* A message is loaded beside others, and passes the part.
+NoExcessWitness ==
+    ~(AllLoaded > Limit /\ Cardinality({s \in Sessions : Loaded(rows[s]) # 0}) > 1)
+
+\* A content is loaded behind a row whose content was given up.
+NoGapWitness ==
+    ~\E s \in Sessions : \E i, j \in (written[s] + 1)..Len(rows[s]) :
+        i < j /\ rows[s][i].in = "store" /\ rows[s][j].in = "memory"
+
+\* The client is back before the answer to the read of its last connection.
+NoLateAnswerWitness == ~\E s \in Sessions : old[s] # <<>> /\ state[s] = "asked"
+
+\* The report of an answer comes while the transport has messages for the same client, and
+\* another answer waits for it.
+NoReportAmongMessagesWitness ==
+    ~\E s \in Sessions : reporting[s] /\ replies[s] > 1 /\ Given(s) # {}
+
+\* A client that did not take a long message in time is closed, and gets it again.
+NoCloseForALongMessageWitness ==
+    ~\E s \in Sessions : /\ left = 0 /\ ~connected[s] /\ rows[s] # <<>>
+                         /\ rows[s][1].w > Bound /\ line # <<>>
+
+\* A message at QoS 0 is written though the window is full.
+NoQos0WithAFullWindowWitness ==
+    ~\E s \in Sessions : written[s] = Window /\ CanWrite(s)
+
+=============================================================================
