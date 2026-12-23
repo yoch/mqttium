@@ -211,6 +211,13 @@ fn a_long_replay_that_is_ended_hides_no_message() {
 /// The connection of `reader` is lost, and its session goes on without one.
 fn leave(runtime: &mut Runtime<'_>, reader: ConnectionGeneration, socket: &TcpStream) {
     socket.shutdown(std::net::Shutdown::Both).unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    // Read before any answer of the store that waits.
+    while (runtime.peers.get(&reader)).is_some_and(|peer| peer.closing().is_none()) {
+        assert!(Instant::now() < deadline, "the connection stays");
+        runtime.connections().unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
     until(runtime, |r| {
         !r.peers.contains_key(&reader)
             && r.closing_facts() == 0
@@ -279,6 +286,27 @@ fn a_page_due_while_the_client_is_away_is_asked_when_it_returns() {
         leave(runtime, reader, &socket);
         runtime.owner.replay_room_given(session);
         assert!(!runtime.owner.has_ready_work(session));
+        rest(Vec::new(), runtime, 1);
+    });
+}
+
+/// The client leaves before the store has answered its SUBSCRIBE. The shard
+/// was to learn of the replay after the SUBACK, which will not come: the next
+/// connection tells it, and nothing else would.
+#[test]
+fn a_long_replay_begins_without_the_suback_of_a_lost_connection() {
+    let _pages = Pages::on();
+    let directory = Directory::new();
+    at(&directory.0, 1, |runtime, _| {
+        let (_, _publishing) = fill(runtime, false);
+        let (reader, socket) = connected(runtime, b"reader");
+        subscribe(runtime, reader, 1, REPLAYED);
+        runtime.drain_inputs().unwrap();
+        runtime.dispatch().unwrap();
+        assert!(!runtime.inflight.is_empty(), "the store has the SUBSCRIBE");
+        leave(runtime, reader, &socket);
+        until(runtime, |r| r.inflight.is_empty());
+        assert!(!runtime.pending_suback_notify.is_empty(), "no SUBACK went");
         rest(Vec::new(), runtime, 1);
     });
 }
