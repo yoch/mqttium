@@ -170,6 +170,7 @@ const OPS_KINDS: &[&str] = &[
     "session_shutdown_completed",
     "session_timer_fallback",
     "shutdown_incomplete",
+    "shutdown_progress",
     "shutdown_step",
     "sqlite_configuration",
     "starting",
@@ -178,6 +179,7 @@ const OPS_KINDS: &[&str] = &[
     "stopped",
     "store_file_mode_tightened",
     "store_result_undecided",
+    "stored_messages_limit",
     "tls_authenticated",
     "tls_profile",
     "volatile_snapshot_failed",
@@ -899,6 +901,12 @@ impl Events {
 
     pub fn open(path: &Path) -> io::Result<Self> {
         Self::open_at(path, Level::Audit)
+    }
+
+    /// A journal without an output.
+    #[cfg(test)]
+    pub(crate) fn nowhere() -> Self {
+        Self::from_outputs(None, Vec::new(), Level::Ops, Clock::Off)
     }
 
     /// Whether a record of this kind is written at the current level. A

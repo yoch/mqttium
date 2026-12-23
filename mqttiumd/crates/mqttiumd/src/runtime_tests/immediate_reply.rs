@@ -608,6 +608,7 @@ fn with_twins(config: TwinConfig, test: impl FnOnce(&mut Pair<'_>)) {
         TEST_CLOCK_READING.with(|c| c.set(Some(reading)));
         let events = Events::open(&directory.0.join("events.jsonl")).unwrap();
         let (direct, boot) = DirectWriter::open(
+            &mqttiumd_store_api::progress::Progress::default(),
             directory.0.join("store.sqlite"),
             events.clone(),
             Hooks::default(),
@@ -617,6 +618,7 @@ fn with_twins(config: TwinConfig, test: impl FnOnce(&mut Pair<'_>)) {
             crate::writer::StorageMode::Volatile {
                 snapshot_interval: None,
             },
+            crate::writer::limits(crate::writer::STORED_BYTES).into(),
         )
         .unwrap();
         TEST_INCARNATION.with(|c| c.set(None));

@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 
-use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
+use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots, References};
 use mqttiumd_contract::decimal::parse_u64;
 use mqttiumd_contract::ids::{Revision, SessionId, StoreIncarnation};
 use mqttiumd_contract::packet::Qos;
@@ -133,7 +133,7 @@ pub fn plan(fixture: &Value) -> Result<FixturePlan, FixtureError> {
     Ok(FixturePlan {
         incarnation,
         limits: Limits {
-            payload_bytes: PayloadBytes::new(decimal(capacities, "payload_bytes")?),
+            stored_bytes: decimal(capacities, "payload_bytes")?,
             references: References::new(decimal(capacities, "references")?),
             exchange_slots: ExchangeSlots::new(decimal(capacities, "exchange_slots")?),
             receipt_slots: ReceiptSlots::new(decimal(capacities, "receipt_slots")?),

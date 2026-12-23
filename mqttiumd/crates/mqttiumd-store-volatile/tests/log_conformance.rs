@@ -9,16 +9,19 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
+use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots, References};
 use mqttiumd_contract::command::{ClaimDelivery, Command, FinishDelivery, FrozenRecipe, Recipe};
 use mqttiumd_contract::ids::{DeliveryId, OutboundPacketId, Revision, StoreIncarnation};
 use mqttiumd_contract::outcome::{StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::Qos;
-use mqttiumd_lab::store::bounds_conformance;
+use mqttiumd_contract::session::SessionExpiry;
 use mqttiumd_lab::store::child_spawns::{settle, spawning};
 use mqttiumd_lab::store::conformance::{self, World, fixture_limits, operation_id, publication_id};
-use mqttiumd_lab::store::retained_conformance;
-use mqttiumd_store_api::{AdminCommand, AdminDone, Durability, DurableStore, Limits};
+use mqttiumd_lab::store::ownership_conformance::{open_command, opened};
+use mqttiumd_lab::store::{
+    account_conformance, bounds_conformance, limits_conformance, retained_conformance,
+};
+use mqttiumd_store_api::{AdminCommand, AdminDone, Durability, DurableStore, Limits, RunLimits};
 use mqttiumd_store_sqlite::{
     OpenError, SqliteStore, StoragePolicy, acquire_writer_lock, save_state_atomic,
 };
@@ -41,12 +44,12 @@ fn temp_dir(name: &str) -> PathBuf {
 fn open_log(
     path: &Path,
     incarnation: StoreIncarnation,
-    limits: Limits,
+    run: impl Into<RunLimits>,
     policy: Option<StoragePolicy>,
     require_existing: bool,
 ) -> Result<LogStore, OpenError> {
     settle();
-    LogStore::open_or_create(path, incarnation, limits, policy, require_existing)
+    LogStore::open_or_create(path, incarnation, run, policy, require_existing)
 }
 
 /// Wrapper that cleans up its temporary directory when dropped during the
@@ -364,7 +367,7 @@ fn log_reopens_after_a_group_larger_than_one_frame() {
     let dir = temp_dir("large-group");
     let path = dir.join("store.sqlite");
     let limits = Limits {
-        payload_bytes: mqttiumd_contract::capacity::PayloadBytes::new(128 * 1024 * 1024),
+        stored_bytes: 128 * 1024 * 1024,
         references: mqttiumd_contract::capacity::References::new(256),
         exchange_slots: mqttiumd_contract::capacity::ExchangeSlots::new(128),
         receipt_slots: mqttiumd_contract::capacity::ReceiptSlots::new(256),
@@ -432,7 +435,7 @@ fn log_does_not_write_a_command_larger_than_one_frame() {
     let dir = temp_dir("large-command");
     let path = dir.join("store.sqlite");
     let limits = Limits {
-        payload_bytes: mqttiumd_contract::capacity::PayloadBytes::new(128 * 1024 * 1024),
+        stored_bytes: 128 * 1024 * 1024,
         max_payload_bytes: PAYLOAD,
         ..fixture_limits()
     };
@@ -1237,7 +1240,7 @@ fn log_refuses_a_zeroed_first_sector_when_a_committed_frame_follows_within_one_f
     let path2 = dir2.join("store.sqlite");
     let wal_path2 = dir2.join("store.sqlite.mlog");
     let wide_limits = Limits {
-        payload_bytes: mqttiumd_contract::capacity::PayloadBytes::new(64 * 1024),
+        stored_bytes: 64 * 1024,
         references: mqttiumd_contract::capacity::References::new(32),
         exchange_slots: mqttiumd_contract::capacity::ExchangeSlots::new(32),
         receipt_slots: mqttiumd_contract::capacity::ReceiptSlots::new(64),
@@ -1719,7 +1722,7 @@ fn log_refuses_last_frame_whose_nonzero_header_contradicts_its_own_footer() {
 fn log_straddling_footer_detection_boundary_and_documented_limit() {
     let base_limits = fixture_limits();
     let wide_limits = Limits {
-        payload_bytes: mqttiumd_contract::capacity::PayloadBytes::new(64 * 1024),
+        stored_bytes: 64 * 1024,
         references: mqttiumd_contract::capacity::References::new(64),
         exchange_slots: mqttiumd_contract::capacity::ExchangeSlots::new(64),
         receipt_slots: mqttiumd_contract::capacity::ReceiptSlots::new(128),
@@ -1945,7 +1948,7 @@ fn log_does_not_retry_a_failed_checkpoint_at_every_commit() {
     let dir = temp_dir("checkpoint-retry");
     let path = dir.join("store.sqlite");
     let limits = Limits {
-        payload_bytes: mqttiumd_contract::capacity::PayloadBytes::new(1024 * 1024),
+        stored_bytes: 1024 * 1024,
         references: mqttiumd_contract::capacity::References::new(256),
         exchange_slots: mqttiumd_contract::capacity::ExchangeSlots::new(128),
         receipt_slots: mqttiumd_contract::capacity::ReceiptSlots::new(256),
@@ -2046,7 +2049,7 @@ fn multi_owner_admission_and_shard_finish_collect_and_recover_identically_in_log
     use mqttiumd_contract::receipts::{
         ReceiptClosure, ReceiptCollection, ReceiptCollectionReply, ReceiptOrigin,
     };
-    use mqttiumd_contract::session::{SessionAction, SessionExpiry, SessionLifecycle};
+    use mqttiumd_contract::session::{SessionAction, SessionLifecycle};
 
     let dir = temp_dir("multi-owner-sharding");
     let log_path = dir.join("log.sqlite");
@@ -2279,7 +2282,7 @@ fn log_refuses_a_journal_admission_whose_topic_name_is_invalid() {
 /// Limits wide enough for a payload that spans several sectors.
 fn wide_limits() -> Limits {
     Limits {
-        payload_bytes: mqttiumd_contract::capacity::PayloadBytes::new(64 * 1024),
+        stored_bytes: 64 * 1024,
         references: mqttiumd_contract::capacity::References::new(32),
         exchange_slots: mqttiumd_contract::capacity::ExchangeSlots::new(32),
         receipt_slots: mqttiumd_contract::capacity::ReceiptSlots::new(64),
@@ -2575,14 +2578,15 @@ fn log_reopens_after_a_group_whose_members_share_a_fresh_operation_with_differen
 }
 
 /// The log rotates and is checkpointed whatever the store holds within its
-/// limits: here every reference is taken, and the rows of all the tables
-/// together are more than one of them admits. The checkpoint holds that
-/// state, and the store opens on it.
+/// limits: here every reference is taken, seven eighths by messages and the
+/// last one by those of Wills, and the rows of all the tables together are
+/// more than one of them admits. The checkpoint holds that state, and the
+/// store opens on it.
 #[test]
 fn a_log_holding_every_reference_is_rotated_while_it_serves() {
     const SESSIONS: usize = 64;
     let limits = Limits {
-        payload_bytes: PayloadBytes::new(256 * 1024 * 1024),
+        stored_bytes: 256 * 1024 * 1024,
         references: References::new(65_536),
         exchange_slots: ExchangeSlots::new(32_768),
         receipt_slots: ReceiptSlots::new(65_536),
@@ -2617,16 +2621,43 @@ fn a_log_holding_every_reference_is_rotated_while_it_serves() {
         }
     }
     let publications = limits.references.get() / SESSIONS as u64;
-    for sequence in 1..publications {
+    let wills = publications / 8;
+    let (messages, epoch) = (publications - wills, world.epoch);
+    for sequence in 1..=messages {
         let packet = u16::try_from(sequence).unwrap();
         let command = world.admission(sequence, packet, b"queued", &targets);
         assert!(world.store.apply(&command).committed_now(), "{sequence}");
     }
-    // The last admission brings the log to its threshold.
-    world.store.set_checkpoint_bytes(world.store.wal_len());
-    let packet = u16::try_from(publications).unwrap();
-    let command = world.admission(publications, packet, b"queued", &targets);
-    assert!(world.store.apply(&command).committed_now());
+    let will_of = |will: u64| messages + 2 * will;
+    for will in 1..=wills {
+        let client = format!("cut-{will}").into_bytes();
+        let a_will = Some(account_conformance::a_will());
+        let connect = open_command(epoch, will_of(will), &client, None, None, true, a_will);
+        let connected = world.store.apply(&connect);
+        assert!(connected.committed_now(), "{will}");
+        let cut = account_conformance::end_will(
+            operation_id(epoch, will_of(will) + 1),
+            opened(connected.reply(), epoch, will_of(will)),
+            SessionExpiry::OnDisconnect,
+            true,
+        );
+        assert!(world.store.apply(&cut).committed_now(), "{will}");
+    }
+    let cut = world.store.snapshot().expect("state");
+    for will in 1..=wills {
+        // The last message brings the log to its threshold.
+        if will == wills {
+            world.store.set_checkpoint_bytes(world.store.wal_len());
+        }
+        let message = account_conformance::will_message(
+            &cut,
+            epoch,
+            will_of(wills) + 1 + will,
+            operation_id(epoch, will_of(will)),
+            &targets,
+        );
+        assert!(world.store.apply(&message).committed_now(), "{will}");
+    }
     let stats = world.store.checkpoint_stats();
     assert_eq!((stats.rotations, stats.failures), (1, 0), "{stats:?}");
     assert_eq!(world.store.take_checkpoint_failure_notice(), None);
@@ -2641,6 +2672,105 @@ fn a_log_holding_every_reference_is_rotated_while_it_serves() {
     assert!(reopened.snapshot().expect("state") == expected);
     drop(reopened);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_account_is_the_sum_of_the_messages() {
+    let dir = temp_dir("account");
+    let path = RefCell::new(PathBuf::new());
+    account_conformance::all(
+        &|incarnation, limits| {
+            let next = NEXT.fetch_add(1, Ordering::Relaxed);
+            *path.borrow_mut() = dir.join(format!("{next}.sqlite"));
+            open_log(&path.borrow(), incarnation, limits, None, false).expect("a new store")
+        },
+        &|store| {
+            let limits = store.limits().expect("limits");
+            drop(store);
+            open_log(
+                &path.borrow(),
+                StoreIncarnation::new(999),
+                limits,
+                None,
+                true,
+            )
+            .expect("the log opens")
+        },
+        400,
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Runs a case of a store opened under other limits on a log.
+fn under_other_limits(
+    case: fn(
+        &dyn Fn(StoreIncarnation, Limits) -> LogStore,
+        account_conformance::Reopen<'_, LogStore>,
+    ),
+) {
+    let dir = temp_dir("limits");
+    let path = dir.join("store.sqlite");
+    let open = |incarnation, limits: RunLimits, existing| {
+        open_log(&path, incarnation, limits, None, existing)
+    };
+    case(
+        &|incarnation, limits| open(incarnation, limits.into(), false).expect("a new store"),
+        &|store, limits| {
+            drop(store);
+            let before = limits_conformance::every_file(&dir);
+            match open(StoreIncarnation::new(999), limits, true) {
+                Err(OpenError::OverLimit(over)) => {
+                    assert_eq!(limits_conformance::every_file(&dir), before, "{over:?}");
+                    Err(over)
+                }
+                opened => Ok(opened.expect("the log opens")),
+            }
+        },
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The commands a log holds were decided under the budget of their run: a
+/// later run replays those decisions, not its own.
+#[test]
+fn a_log_opens_under_another_budget_that_holds_it() {
+    under_other_limits(account_conformance::another_budget);
+}
+
+#[test]
+fn wills_never_pass_a_limit() {
+    under_other_limits(account_conformance::wills_never_pass_the_budget);
+    under_other_limits(account_conformance::wills_never_pass_the_recipients);
+}
+
+#[test]
+fn a_log_over_a_limit_is_refused_by_its_name() {
+    under_other_limits(limits_conformance::a_limit_below_what_is_held_is_refused_by_name);
+}
+
+#[test]
+fn a_log_over_a_calculated_budget_opens() {
+    under_other_limits(limits_conformance::a_calculated_budget_refuses_no_start);
+}
+
+#[test]
+fn a_bound_of_one_message_applies_to_the_next_ones() {
+    under_other_limits(limits_conformance::a_bound_of_one_message_applies_to_the_next_ones);
+}
+
+#[test]
+fn a_refused_subscription_stays_refused_in_the_next_run() {
+    under_other_limits(limits_conformance::a_refused_subscription_stays_refused);
+}
+
+#[test]
+fn a_refused_message_stays_refused_in_the_next_run() {
+    under_other_limits(limits_conformance::a_refused_message_stays_refused);
+}
+
+#[test]
+fn a_refused_session_stays_refused_in_the_next_run() {
+    under_other_limits(limits_conformance::a_refused_session_stays_refused);
 }
 
 /// The log alone, and the checkpoint with the log after it, are what a
@@ -2674,6 +2804,37 @@ fn a_log_store_recovers_what_it_admitted() {
             .expect("the log opens")
         },
         120,
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A log in `dir` whose checkpoint is `state`.
+fn log_of(dir: &Path, state: &mqttiumd_store_api::DurableState) -> LogStore {
+    let path = dir.join(format!("{}.sqlite", NEXT.fetch_add(1, Ordering::Relaxed)));
+    let lease = acquire_writer_lock(&path).expect("the lock");
+    save_state_atomic(&path, state, None, &lease).expect("the image is written");
+    drop(lease);
+    let run = RunLimits {
+        limits: state.limits,
+        calculated: true,
+    };
+    LogStore::open_or_create(&path, StoreIncarnation::new(999), run, None, true)
+        .expect("the log opens")
+}
+
+#[test]
+fn a_log_over_a_limit_only_goes_down() {
+    let dir = temp_dir("over");
+    bounds_conformance::a_store_over_a_limit_only_goes_down(&|state| log_of(&dir, state));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_group_over_a_limit_only_goes_down() {
+    let dir = temp_dir("group-over");
+    limits_conformance::a_group_over_a_limit_only_goes_down(
+        &|state| log_of(&dir, state),
+        &|store, commands| store.apply_group(commands).expect("a group"),
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

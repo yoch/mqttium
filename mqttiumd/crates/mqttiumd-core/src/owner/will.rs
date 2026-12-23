@@ -12,7 +12,6 @@ pub(super) const PAGE_WORK: u64 = 256;
 pub enum WillDeferredReason {
     Fanout,
     ReceiptCapacity,
-    PayloadLimit,
     StoreRefusal,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -70,8 +69,8 @@ pub(super) struct State {
     /// inventory's start: a stored delivery that ends, or a retained value
     /// cleared or replaced, owes that read.
     stored: bool,
-    /// A policy reload is under way: no Will publication is planned until
-    /// it is done (`Owner::set_will_gated`).
+    /// A policy reload is under way, or the broker stops: no Will
+    /// publication is planned meanwhile (`Owner::set_will_gated`).
     gated: bool,
 }
 impl State {
@@ -189,11 +188,17 @@ impl Owner {
     /// Holds (`true`) or releases the planning of Will publications while
     /// a policy reload is under way: a Will is judged under the policy in
     /// force when it fires, never published by a user the reload removed.
-    /// While held no read of the inventory starts and a page read before
-    /// is answered "again"; the Wills stay owed, so the discovery the
-    /// caller asks for after releasing loses none.
+    /// A stop holds it too, for good. While held no read of the inventory
+    /// starts and a page read before is answered "again"; the Wills stay
+    /// owed, so the discovery the caller asks for after releasing, or the
+    /// next start, loses none.
     pub fn set_will_gated(&mut self, gated: bool) {
         self.wills.gated = gated;
+    }
+    /// The deadline at which the Wills refused or deferred are read again.
+    #[must_use]
+    pub fn will_retry(&self) -> Option<DeadlineToken> {
+        self.wills.retry
     }
     /// Whether `token` is a deadline of the Wills.
     #[must_use]
@@ -348,14 +353,9 @@ impl Owner {
                 retry: None,
             }));
         }
-        // A deferred Will is read again at the retry deadline; one refused
-        // for the run's limits waits for a restart with other limits.
+        // A deferred Will is read again at the retry deadline.
         let mut defer = |reason| -> Result<super::Change, Stop> {
-            let retry = if reason == WillDeferredReason::PayloadLimit {
-                None
-            } else {
-                self.retry_deadline(draft)?
-            };
+            let retry = self.retry_deadline(draft)?;
             Ok(changed(Change::Page {
                 next,
                 deferred: Some((intent.id, reason)),
@@ -363,12 +363,6 @@ impl Owner {
                 retry,
             }))
         };
-        let limits = self.limits.ok_or(IMPOSSIBLE)?;
-        if intent.spec.topic.len() > limits.max_topic_bytes as usize
-            || intent.spec.payload.len() as u64 > limits.max_payload_bytes.get()
-        {
-            return defer(WillDeferredReason::PayloadLimit);
-        }
         if !self.receipts.control_available() {
             return defer(WillDeferredReason::ReceiptCapacity);
         }
@@ -385,6 +379,7 @@ impl Owner {
                 intent.client_id.as_slice(),
                 intent.spec.topic.as_slice(),
             );
+        let max_targets = self.limits.ok_or(IMPOSSIBLE)?.max_targets;
         let mut selected = if refused {
             super::routing::Selection::empty()
         } else {
@@ -396,7 +391,7 @@ impl Owner {
                 intent.spec.topic.as_slice(),
                 // The Will is published at the QoS its client asked for.
                 intent.spec.qos,
-                limits.max_targets.min(super::routing::MAX_TARGETS as u32),
+                max_targets.min(super::routing::MAX_TARGETS as u32),
             ) {
                 Ok(selected) => selected,
                 Err(super::routing::Refusal::Capacity) => return defer(WillDeferredReason::Fanout),

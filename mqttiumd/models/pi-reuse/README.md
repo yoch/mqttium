@@ -173,7 +173,7 @@ The owner predicates and named core tests are in
 allocator itself is in
 [`owner/deliveries.rs`](../../crates/mqttiumd-core/src/owner/deliveries.rs).
 The TCP predicates are `Runtime::packet_at`,
-`Runtime::prune_outgoing_bindings` and `Sink::try_submit`, for
+`Runtime::prune_outgoing_binding_key` and `Sink::try_submit`, for
 `Effect::EmitPublish`, in
 [`runtime.rs`](../../crates/mqttiumd/src/runtime.rs); reader-channel regression
 tests are in [`runtime_tests.rs`](../../crates/mqttiumd/src/runtime_tests.rs).

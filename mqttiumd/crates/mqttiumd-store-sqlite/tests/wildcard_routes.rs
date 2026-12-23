@@ -1,8 +1,6 @@
 //! Durable wildcard subscription options. These are implementation checks,
 //! independent of the network/system reception and its public clients.
-use mqttiumd_contract::capacity::{
-    BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References,
-};
+use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots, ReceiptSlots, References};
 use mqttiumd_contract::command::{
     Command, FrozenRecipe, OpenEpoch, OpeningAttempt, OpeningTicket, Recipe, StartupNonce,
     UpdateSubscriptions,
@@ -40,7 +38,7 @@ impl Drop for Directory {
 }
 fn limits() -> Limits {
     Limits {
-        payload_bytes: PayloadBytes::new(4096),
+        stored_bytes: 64 * 1024,
         references: References::new(16),
         exchange_slots: ExchangeSlots::new(4),
         receipt_slots: ReceiptSlots::new(8192),
@@ -375,8 +373,8 @@ fn schema_six_is_refused_before_any_existing_content_is_modified() {
 fn oversized_durable_filter_preserves_the_limit_diagnostic_in_both_stores() {
     use mqttiumd_lab::store::conformance::World;
     use mqttiumd_lab::store::durable::MemoryStore;
-    use mqttiumd_store_api::{ReadError, RecoveryRefused};
-    let oversized = vec![b'a'; limits().max_topic_bytes + 1];
+    use mqttiumd_store_api::{ReadError, RecoveryRefused, STORED_TOPIC_BYTES};
+    let oversized = vec![b'a'; STORED_TOPIC_BYTES + 1];
     let directory = Directory::new();
     let (mut store, session) = setup(&directory.db());
     assert!(

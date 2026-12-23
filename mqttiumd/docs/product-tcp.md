@@ -81,7 +81,7 @@ cargo build --locked -p mqttiumd
 python -m pip install -r tests/system/requirements.txt
 ```
 
-Four options size and observe the executable (records 0044, 0046, 0051
+Five options size and observe the executable (records 0044, 0046, 0051
 and 0066):
 
 | Option | Values | Default |
@@ -89,6 +89,7 @@ and 0066):
 | `--io-threads N` | 0 to 32. `0` is the single-owner mode: the coordinator thread also does the network I/O, with no reactor thread; it serves plain TCP with `--delivery-shards 0` only, and is refused at start-up with TLS or delivery shards. `N >= 1` runs `N` reactor threads beside the coordinator (the threaded mode). The configuration file sets the same with `mqttiumd_io_threads N`; the command line wins | Single-owner for a plain TCP listener without delivery shards; otherwise the threaded mode, with as many reactor threads as the CPUs available, within 2 to 4 |
 | `--delivery-shards K` | 0 to 16. With `K >= 1`, deliveries to subscribers are served by `K` more threads, each the owner of the sessions it is given. **Experimental**: the readiness line says so; of the protocol between the threads only the inline-claim lease has a model (`models/inline-lease`), and the open conditions are listed in `docs/reception/open-conditions.md` | 0: one owner, the runtime of record 0044 |
 | `--max-connections N` | 1 to 4,096, the number of durable sessions; another value is refused | 4,096; 16 in a build with `test-hooks`, the profile of the earlier receptions |
+| `--stored-messages-limit LIMIT` | What the stored messages may take, a percentage or a size: `mqttiumd_stored_messages_limit` below | 25% |
 | `--event-level LEVEL` | `ops` writes lifecycle, refusal and fault records and counts every per-message observation in one `counters` record per second; `audit` writes every record. A journal file that refuses its lines ends the run at `audit`, not at `ops` | `ops`; `audit` in a build with `test-hooks` |
 
 Native settings with explicit bounds open values this version fixed
@@ -102,8 +103,8 @@ in its `restart_required` record.
 | - | - | - | - | - |
 | `mqttiumd_events_max_bytes` | Size of the event journal's file before it rotates to `.previous` | 16,777,216 bytes | 1,048,576 to 1,073,741,824 bytes | Raising keeps a longer history on disk, at up to twice the value; lowering rotates sooner and keeps less |
 | `mqttiumd_log_checkpoint_bytes` | Size of the log of `mqttiumd_storage_mode log` before a checkpoint compacts it into a new image | 134,217,728 bytes | 16,777,216 to 1,073,741,824 bytes | Raising checkpoints less often, at the cost of more disk (while an image is written, the next segment may reach twice the value) and a longer start-up replay; lowering bounds both, at the cost of more frequent image writes |
-| `mqttiumd_startup_timeout` | Time the store may take to open, and the broker epoch to be written, without completing a step (pages checked, a row read, a record of the log replayed, 16 MiB of a new image synced) before the start is refused with `startup_deadline`, and bound of each later step of the start-up, each from its own start: a recovery page (`recovery_deadline`), the queued counts (`queued_counts_deadline`), the collection of closed receipts (`startup_collection_deadline`, from the last pass that removed some), the registration of the run's receipts (`receipt_registration_deadline`), the access policy's reconciliation (`startup_reconcile_deadline`, from the last page it read or session it ended) and, with delivery shards, the registration of every shard's receipts, one bound for them all (`shard_startup_deadline`, `shard_receipt_registration_deadline`) | 10 s | 10 to 600 s | A large store or a long `log` replay does not need it raised: it advances. Raising tolerates a disk that stops answering for longer; it also delays the refusal of a start-up that cannot end |
-| `mqttiumd_stop_timeout` | Wait for the store to stop (in `log` mode, a final checkpoint) before the stop is reported incomplete (`shutdown_incomplete`, `writer_deadline`) | 5 s | 5 to 600 s | Raising lets a large final checkpoint end cleanly; it also delays the exit of a broker whose store does not answer |
+| `mqttiumd_startup_timeout` | Time the store may take to open, and the broker epoch to be written, without completing a step (pages checked, a row read, a record of the log replayed, 16 MiB of a new image synced) before the start is refused with `startup_deadline`, and bound of each later step of the start-up, each from its own start: a recovery page (`recovery_deadline`), the queued counts (`queued_counts_deadline`), the collection of closed receipts (`startup_collection_deadline`, from the last pass that removed some), the registration of the run's receipts (`receipt_registration_deadline`), the access policy's reconciliation (`startup_reconcile_deadline`, from the last page it read or session it ended) and, with delivery shards, the registration of every shard's receipts, one bound for them all (`shard_startup_deadline`, `shard_receipt_registration_deadline`) | 60 s | 10 to 600 s | A large store or a long `log` replay does not need it raised: it advances. Raising tolerates a disk that stops answering for longer; it also delays the refusal of a start-up that cannot end |
+| `mqttiumd_stop_timeout` | Time a phase of the stop may take without completing a step (a connection closed, a command committed, 16 MiB of the last image synced) before it is given up and the stop reported incomplete (`shutdown_incomplete`): the clients, then their transports, the delivery shards and the store | 60 s | 5 to 600 s | Many clients or a large final image do not need it raised: the stop advances. Raising tolerates a disk that stops answering for longer; it also delays the exit of a broker whose store does not answer |
 | `mqttiumd_connect_timeout` | Time from a connection's acceptance to the reception of its CONNECT, and then, from the instant the broker takes that CONNECT, the budget of what the broker does for it until its CONNACK enters the connection's output, judged at the start of the broker's first turn past it; a connection still pending past either is closed (`connect_deadline`, or `server_busy` after a busy CONNACK). The session open's prompt resolution waits a third of it, and at most the fixed 10 s resolution delay (from a CONNECT timeout of 30 s up it is that delay), and a CONNECT past it is never advanced: with no takeover begun for it (no live connection of its ClientID selected for closure), one whose password check or its verdict, reload hold, Will lookup or session open not yet with the owner still waits is answered Server busy at it; one whose takeover began, or whose open was planned or may still commit in the store, is closed without a CONNACK | 3 s | 1 to 60 s | Raising lets a burst of reconnections on a slow disk complete, at the cost of holding unauthenticated connections longer; lowering closes slow or silent clients sooner. A CONNECT for which a takeover began has that budget extended once by a fixed 2 s (the close-flush fallback of the connection it replaces), the total measured from the take, with no part of it reserved for the store |
 | `mqttiumd_credit_timeout` | Silence of the broker (no credit returned, no store answer applied) a publication waiting for a credit tolerates before its connection is closed (`input_capacity`) | 5 s | 1 to 60 s | Raising keeps a publisher waiting through a longer store stall; lowering closes it sooner, its session kept |
 | `mqttiumd_partial_packet_timeout` | Time a peer may take to finish a packet it started, counted from the first moment no more of its bytes are there to read; past it the connection ends (`partial_packet_timeout`) | 5 s | 1 to 120 s | Raising serves peers on slow or lossy links that send large packets in pieces, at the cost of holding a started packet's memory (up to the packet bound) longer for a peer that never finishes; lowering frees it sooner. It does not change the fixed 5 s for which a deadline charged to the peer waits while what the peer sent is read (see [Bounds and transport](#bounds-and-transport)) |
@@ -112,6 +113,74 @@ in its `restart_required` record.
 | `mqttiumd_tls_chain_certificates` | Certificates of a client's chain, its leaf included, on a listener that requires client certificates; the chain stays within 32,768 bytes in all | 4 | 4 to 10 | Raising admits deeper client PKIs (more intermediates), at the cost of more signature checks per handshake |
 | `mqttiumd_tls_certificate_bytes` | Size of each certificate of a client's chain, on a listener that requires client certificates; the chain stays within 32,768 bytes in all | 8,192 bytes | 8,192 to 16,384 bytes | Raising admits certificates with large extensions, at the cost of more bytes parsed per unauthenticated handshake |
 | `mqttiumd_auth_per_source` | Password checks of one source address queued or running at once; its next CONNECTs wait their turn within the CONNECT timeout, at most four times this many (at least 64) | 4 | 1 to 64 | Raising serves many clients behind one address (a gateway, a NAT) sooner while other addresses also connect, at the cost of a larger share of the checks one address can take from the others; lowering bounds that share more tightly |
+
+`mqttiumd_stored_messages_limit` (`--stored-messages-limit` on the command
+line, which wins) bounds what the stored messages may take, retained messages
+and Wills included. It is a percentage, from `1%` to `100%`, or a size of at
+least `1M` (`K`, `M`, `G` and `T` are powers of 1,024), and `25%` by default.
+A percentage is that of the memory of the machine, or of the limit of its
+container (control groups, version 2 or 1) when that is lower, in the `log`
+and `volatile` modes; in the `durable` mode it is that of the file system that
+holds the store. It is read once, at the start. Where the system does not tell
+that size (the memory, on macOS; a file system that reports none), the stored
+messages may take 256 MiB if nothing is written, and a percentage that is
+written refuses the start (`stored_messages_limit_unmeasured`): a size must be
+given. A message counts its content (its payload, its topic and its
+properties) and 1,024 bytes, and 256 bytes for each receiver after the first.
+A retained message sent to a new subscriber counts 256 bytes, its topic and
+its properties again, not its payload; a QoS 2 message that waits for its
+PUBREL once every receiver has it, its topic and its properties; a Will, its
+payload, its topic and 1,024 bytes.
+
+The messages may take seven eighths of the limit, the retained ones, which are
+among them, half of it: a new message past that is refused, those accepted are
+kept. The last eighth is for the Wills of the clients that are connected or
+left without a DISCONNECT, and for the messages they become: that of a Will
+takes the place its Will had. So the client whose queue fills the store and
+whose connection is cut has its Will published at once, comes back, and
+empties its queue. The whole limit is never passed: as long as the store stays
+full, the messages of the Wills that no receiver has acknowledged take from
+the last eighth. Once they fill it, a CONNECT with a Will is refused (0x80, or
+return code 3 in MQTT 3.1.1), and a Will for several absent receivers may have
+to wait, each of them after the first counting 256 bytes more. The number of
+the stored messages is limited in the same way: of 65,536, a message counting
+for one with each of its receivers and a Will for one, seven eighths (57,344)
+are for the messages. The journal's
+`stored_messages_limit` record gives what the run obtained: `setting`, `of`
+(what it is a part of), `total_bytes`, `available_bytes` (`durable` only: what
+is free, or taken by the store already), `stored_bytes`, the whole, and its
+shares `message_bytes`, `retained_bytes` and `will_bytes`. A limit above
+`available_bytes` draws a start-up warning.
+
+**A store under other limits.** The limits belong to the run, not to the store.
+Higher ones never refuse a start. An amount the store holds more of does,
+`mqttiumd_stored_messages_limit` written as a size among them: the start is
+refused with `store_over_limit`, whose record names the `limit`
+(`max_sessions`, `max_route_targets`, `references`, `exchange_slots`,
+`receipt_slots`, `stored_bytes`, `retained_bytes` or `will_bytes`), what the
+store holds (`held`) and what is `allowed`. That is decided before the run
+writes anything: a refused start changes nothing of what the store holds, a log
+whose end is torn or a checkpoint in progress included, and it opens again
+under limits that have room. Only a change of the file that a power cut
+stopped halfway is undone first, which gives back its last committed content.
+
+A percentage never refuses a start: the machine may be smaller than at the last
+one, or measure its memory otherwise, with nothing changed in the
+configuration. A store that holds more than it now gives opens, with a start-up
+warning for the limit and for each share it is over (`limit`, `held`,
+`allowed`). It delivers, acknowledges and removes what it holds, and takes a
+message that replaces a larger retained one; it refuses what adds to them until
+enough is released. A retained message sent to a new subscriber adds to it: a SUBSCRIBE
+with a filter that matches one is refused whole (0x97 for each filter, 0x80 in
+MQTT 3.1.1). Retained messages do not leave by themselves: where they fill the
+share, clients have to clear some of them, or the limit has to be raised.
+
+The bounds of one message (its content, its topic, its receivers) are not
+compared: they apply to the next messages, and what is stored is delivered
+whatever they are. A store of another format is refused as well, unchanged,
+with `store_format_unsupported` and its `format`; one made with pinned client
+certificates and started without them, or the reverse, with
+`security_policy_mismatch`.
 
 **Serving modes.** When neither the command line nor the configuration
 file sets the I/O threads, a plain TCP listener without delivery shards is
@@ -143,7 +212,7 @@ recipient queue. An epoch belongs to the broker lifetime, not each connection.
 
 The coordinator waits for the writer's start-up (the store opened and the
 broker epoch written) as long as it advances: once it has completed no step
-for 10 seconds, neither pages checked, a row read, a record of the log
+for 60 seconds, neither pages checked, a row read, a record of the log
 replayed nor a part of a new image synced, the start is refused with `startup_deadline`. The time a store
 takes to open grows with what it holds, up to its limits, and is not bounded.
 A stop asked for meanwhile is heard at the next step: the start ends with
@@ -157,7 +226,7 @@ start, or from its last progress for the two whose work grows with the store
 `startup_collection_deadline`, `receipt_registration_deadline`,
 `startup_reconcile_deadline`, `shard_startup_deadline` or
 `shard_receipt_registration_deadline`).
-`mqttiumd_startup_timeout` sets the bound (10 s by default, settable from 10
+`mqttiumd_startup_timeout` sets the bound (60 s by default, settable from 10
 to 600 s).
 With an available journal, every refusal, at start-up or while serving,
 is journalled as `startup_or_runtime_refused` with its code; a failure
@@ -169,17 +238,14 @@ before it exits with status 2. One exception: a delivery shard left
 running at the stop (`shard_shutdown_deadline`, journalled as
 `shutdown_incomplete`) is the run's result, and an earlier failure is
 journalled before it as a refusal.
-The writer is then given `mqttiumd_stop_timeout` to stop (5 s by default,
-settable from 5 to 600 s). A writer that has not ended by
-then is journalled after the refusal as `shutdown_incomplete`
-(`writer_deadline`, outcome unknown), and no `stopped` record follows; it
-does not replace the refusal's code. Only a run with no failure of its own
-returns `writer_shutdown_deadline`. The process exits without waiting for
-that writer: the store's lease, a lock on a file beside the database, ends
-with the process, and the store is left as after a loss of the process. In
-`--storage-mode log` the writer's stop writes a checkpoint image, so a
-start-up or stop on a slow medium reaches these bounds sooner than in
-`durable` mode.
+The writer is then waited for as in any stop (below, "Stopping the
+broker"). One given up is journalled after the refusal as
+`shutdown_incomplete` (`writer_deadline`, outcome unknown), and no `stopped`
+record follows; it does not replace the refusal's code. Only a run with no
+failure of its own returns `writer_shutdown_deadline`. The process exits
+without waiting for that writer: the store's lease, a lock on a file beside
+the database, ends with the process, and the store is left as after a loss
+of the process.
 
 For initially QoS 0, keep the subscribers online. In two separate terminals,
 run these commands and wait for `subscription_ready` in their new event files:
@@ -475,6 +541,7 @@ with it, at sixteen connections.
 | Writer queue | 32 | 1,024 |
 | Commands in flight | 16 | 16 per sixteen connections, at most 512 |
 | Timers | 512 | 512 per sixteen connections |
+| Stored messages, one for each receiver (`references`) | - | 65,536: seven eighths, 57,344, for the messages, and the whole for those the Wills become. The Wills, armed or waiting to be published, may take an eighth of the number, 8,192: more than the 1,024 a store keeps |
 | Physical receipts | 8,192 | 65,536 |
 | Closed generations remembered | 8 | 8 |
 | TLS handshakes in progress at once | 8 | 64 per TLS listener (`mqttiumd_tls_max_handshakes`) |
@@ -520,6 +587,8 @@ limit of the service then, for example with systemd:
 [Service]
 LimitNOFILE=8192
 ```
+
+(["Stopping the broker"](#stopping-the-broker) has the whole unit.)
 
 If descriptors or memory run out all the same (another program took the
 system's, or the limit was lowered while the broker runs), the connections
@@ -593,8 +662,8 @@ a volatile queue of 32,768 entries whose payload is charged per recipient
 reference, although immutable payload bytes are shared, against a limit of
 64 MiB. A new fanout that does not fit is dropped as a batch with
 `capacity_exceeded`. The frozen profile had 128 entries and 4 MiB for each. The durable
-account has 256 MiB payload, 65,536 references and 32,768 exchange slots shared by
-incoming QoS 2 and claimed outgoing QoS 1 and 2. For outgoing QoS 1 and 2 the broker caps the active PUBLISH window at
+account has 65,536 references and 32,768 exchange slots, and the memory
+`mqttiumd_stored_messages_limit` gives the stored messages, shared by incoming QoS 2 and claimed outgoing QoS 1 and 2. Seven eighths of the references are for the messages, the whole for those the Wills become. For outgoing QoS 1 and 2 the broker caps the active PUBLISH window at
 256 per connection and honors a smaller Receive Maximum from the peer. The
 eight announced by the broker is the incoming limit. QoS 0 uses no such slot.
 
@@ -954,6 +1023,8 @@ removes the cumulative receipt ceiling described below. Outgoing QoS 1 numbers
 are recycled after known durable Finish application; session capacity, active
 claims, checked causal identities and storage budgets remain finite.
 
+### Stopping the broker
+
 SIGINT and SIGTERM close sockets and drain accepted writer work before releasing
 the writer; SIGHUP reloads the configuration (see the migration guide). At the
 stop, before the first connection is closed, every taken CONNECT not yet
@@ -975,12 +1046,69 @@ when the calling thread has not blocked them, the run installs a process-wide
 handler instead, and any of the three signals, SIGHUP included, stops the run
 cleanly.
 
-Accepted commands are not called certainly rejected. Shutdown has
-a finite deadline; a stuck storage operation reports incomplete shutdown with
-unknown outcome. SIGKILL has no graceful drain and depends on SQLite recovery.
-Normal shutdown gives zero-policy session ends two seconds to complete while
-preserving persistent state. An unresolved end is reported as incomplete;
-the next actual epoch opening still finalizes previous zero-policy sessions.
+The stop lasts as long as it advances. The listeners end first. Then its
+phases follow one another: the clients (their connections closed, the ends of
+their sessions and the commands already accepted committed), the transports,
+the delivery shards, and the store with its last image (`log` and `volatile`
+modes); the journal has a `shutdown_step` for each one complete. A phase
+is given up once it has completed no step for `mqttiumd_stop_timeout`
+(60 s by default, settable from 5 to 600 s); one that waits for a store
+already found stuck is given one second, unless the store completes something
+again. A step is something that
+cannot happen twice in one stop, so the stop always ends: a store that
+refuses every write completes none. Every five seconds, and at once when
+SIGINT or SIGTERM is received again, the journal says where the stop is:
+`shutdown_progress`, with the `phase`, what is `left`, the `steps` completed
+and the time `since_last_step_ms`. A signal received again shortens nothing.
+
+The stop commits only what the next start could not find out by itself. A
+session whose expiry is zero is left as it is: the next start erases it, with
+its subscriptions and its queue, before the broker serves. A Will is left too:
+the next start publishes it, as soon as it serves, and the stop publishes
+none. What is committed is the instant from which a finite Session Expiry
+Interval is counted, the interval a DISCONNECT changed, and the Will a normal
+DISCONNECT discarded. So is the end of a session whose interval had passed.
+
+A phase given up is reported by `shutdown_incomplete`, whose `code` names it
+(`pending_or_unknown` for the clients, `socket_deadline`,
+`boot_timer_deadline`, `shard_deadline`, `writer_deadline`); the next ones
+follow all the same, no `stopped` record is written and the exit status is 2.
+Nor is one written when the broker stops because it failed while it served: it
+then commits no end at all.
+Accepted commands are not called certainly rejected: their outcome is unknown.
+The next start finds the store as after a loss of the process: it erases the
+sessions of zero expiry, counts a finite interval from that start, and
+publishes the Will of each client whose end was not committed.
+
+Under systemd, the broker says when it is ready, when it stops, and that it
+still advances, so the two timeouts of the unit only bound a broker that says
+nothing:
+
+```ini
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/mqttiumd --config /etc/mqttiumd/mqttiumd.conf
+ExecReload=/bin/kill -HUP $MAINPID
+TimeoutStartSec=90
+TimeoutStopSec=90
+LimitNOFILE=8192
+```
+
+Keep both above `mqttiumd_startup_timeout` and `mqttiumd_stop_timeout`. A
+container runtime hears nothing of this and kills the broker a fixed time
+after its signal, 10 s for Docker and 30 s for Kubernetes: raise it
+(`--stop-timeout`, `terminationGracePeriodSeconds`) above the time a stop
+takes with your clients and your store. In `volatile` mode that time must
+cover one whole image of the store, and in `log` mode two: the one under way
+at the signal is finished, and another follows if anything was committed
+since. The journal of a stop shows how
+long it took: from the `shutdown_step` before the image's record
+(`log_checkpoint_saved` or `volatile_snapshot_saved`, with `forced` true) to
+that record. A broker killed before its end is found in `durable` and `log`
+modes as after any loss of the process; in `volatile` mode everything since
+the last whole snapshot is lost. A periodic snapshot under way at the signal
+is given up and none starts after it, since the last one holds all of it: a
+broker killed during the last one goes back to the snapshot before both.
 
 ## Live receipt retirement
 
@@ -1368,8 +1496,9 @@ Will variants outside the received profile and general migration remain separate
 
 ## Durable retained values (record 0032)
 
-The normal preview stores up to 4,096 exact retained topics and 64 MiB of
-current retained payload (32 topics and 1 MiB in the frozen profile). Each topic owns one reference independently of subscribers
+The normal preview stores up to 4,096 exact retained topics, which may take
+half of `mqttiumd_stored_messages_limit` (32 topics and 1 MiB in the frozen
+profile). Each topic owns one reference independently of subscribers
 and producer session lifetime. It records the original producer ClientID for
 No Local. The durable payload and reference quotas also apply; old
 versions still owed to recipients remain charged. Replacing or clearing a value
@@ -1500,8 +1629,10 @@ the saved producer ClientID; normal output QoS0/1 and durable Finish apply to it
 targets. Offline recipients remain responsible references after source expiry.
 Existing receipt retirement protects kind17 publication/payload identities.
 
-There are at most 1,024 intentions and 32 MiB of Will payload, 32,768 payload
-bytes and 1,024 topic bytes each. Large canonical Open receipts have a separate 8 MiB ceiling;
+There are at most 1,024 intentions, of 32,768 payload bytes and 1,024 topic
+bytes each. They and the messages they become have the last eighth of
+`mqttiumd_stored_messages_limit`, and of the number of stored messages, that no
+other message takes. Large canonical Open receipts have a separate 8 MiB ceiling;
 pressure returns Unknown without writes, so reserved Resolve/fence capacity can
 establish nonexecution. The session, message reference and receipt limits
 remain unchanged. Full intention storage refuses a new Will CONNECT.
@@ -1512,7 +1643,8 @@ resolution delay later (record 0071), or as soon as the core observes the capaci
 it waits for released, whichever comes first: a Will deferred for its fan-out when
 an UNSUBSCRIBE or a subscription replacement removes or replaces a route; one
 refused for message references or payload bytes, of the accounts or of the retained
-inventory, when a stored delivery ends or a retained value is cleared or replaced;
+inventory, when a stored delivery ends, a retained value is cleared or replaced, or
+a QoS 2 exchange is released;
 one refused for the receipt window when receipts are collected. A reconnect of its
 ClientID waiting behind it is then answered within the CONNECT deadline. A fenced
 Will keeps the delay. A retained value removed by message expiry, and a delivery
@@ -1546,8 +1678,12 @@ Already owed deliveries preserve their original payloads and QoS.
 Kind 8 action 7 installs the retained intent. Kind 18 admits it and appends a
 live RAP bitmap. Older canonical encodings are unchanged. The retained reference,
 live obligations, intent consumption and receipt have one commit boundary.
-Same-ClientID CONNECT waits on the durable Will barrier, including while the
-retained inventory or fanout is at capacity. The event `will_connect_deferred`
+Same-ClientID CONNECT waits on the durable Will barrier, so that nothing the
+client publishes once back comes before its Will. Messages that fill the store
+do not make it wait, the Will having its place; two causes may, until its
+deadline: a retained inventory with no room for a retained Will (another topic,
+or more bytes than the value it replaces), and a Will for more than 1,024
+receivers. The event `will_connect_deferred`
 identifies a waiting transport. A reconnect timeout can require another attempt.
 Existing and unrelated connections keep progressing. SQLite schemas 16 and
 17 reject older formats before modification. The [decision](decisions/0037-retained-will.md)

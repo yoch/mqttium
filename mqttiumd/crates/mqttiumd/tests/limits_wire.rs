@@ -857,12 +857,14 @@ fn the_announced_limits_are_the_production_constants() {
 
 // -- 1. References -------------------------------------------------------------
 
-/// The message references (65,536): offline QoS 1 obligations hold all but
-/// one; a publication to two online subscribers (QoS 0 and QoS 1) needs
-/// two and is refused whole (PUBACK 0x97, `publication_rejected`), neither
-/// subscriber receiving it; the publication that takes the last reference
-/// is accepted, the next refused. When one held session drains its 128
-/// deliveries, exactly 128 references are usable again, and the mixed
+/// The message references the messages may hold (57,344, seven eighths of
+/// 65,536): offline QoS 1 obligations hold all but one; a publication to two
+/// online subscribers (QoS 0 and QoS 1) needs two and is refused whole
+/// (PUBACK 0x97, `publication_rejected`), neither subscriber receiving it; the
+/// publication that takes the last reference is accepted, the next refused.
+/// A client is cut there, its Will for one of the held sessions: the Will is
+/// published, and the client comes back. When that session drains its 113
+/// deliveries, exactly 112 references are usable again, and the mixed
 /// publication is then admitted and served to both.
 #[test]
 fn references_at_their_limit() {
@@ -887,13 +889,13 @@ fn references_at_their_limit() {
     let (mut one, _) = Client::session(addr, "mixed-one", true, 0);
     assert_eq!(one.subscribe(1, &[("mixed", 1)]), vec![1]);
     let (mut source, _) = Client::session(addr, "source", true, 0);
-    // 64 x 1,023 + 63 = 65,535 references: one left.
-    assert_eq!(64 * HELD + 63, REFERENCES - 1);
-    let most = source.publish1_many("held/most", false, None, &payloads("most", 64));
+    // 56 x 1,023 + 55 = 57,343 references: one left.
+    assert_eq!(56 * HELD + 55, REFERENCES / 8 * 7 - 1);
+    let most = source.publish1_many("held/most", false, None, &payloads("most", 56));
     assert!(most.iter().all(|&r| r == 0), "held/most: {most:02x?}");
-    let ones = source.publish1_many("held/one", false, None, &payloads("one", 63));
+    let ones = source.publish1_many("held/one", false, None, &payloads("one", 55));
     assert!(ones.iter().all(|&r| r == 0), "held/one: {ones:02x?}");
-    elapsed(start, "65,535 references held");
+    elapsed(start, "57,343 references held");
 
     // Two references needed, one left: refused whole.
     let mark = broker.mark();
@@ -916,48 +918,61 @@ fn references_at_their_limit() {
     assert_eq!(
         source.publish1("held/one", false, 1, None, b"last"),
         0,
-        "the 65,536th reference"
+        "the 57,344th reference"
     );
     assert_eq!(
         source.publish1("held/one", false, 1, None, b"over"),
         QUOTA_EXCEEDED,
-        "the 65,537th reference"
+        "the 57,345th reference"
     );
+    let will = Will {
+        topic: "held/one".into(),
+        payload: b"cut".to_vec(),
+        retain: false,
+    };
+    let mut cut = Client::open(addr, "cut");
+    assert_eq!(
+        cut.connect(&connect("cut", true, 0, Some(&will))),
+        (false, 0)
+    );
+    drop_transport(cut);
+    let mut back = Client::open(addr, "cut, back");
+    assert_eq!(back.connect(&connect("cut", true, 0, None)), (false, 0));
+    back.disconnect();
 
-    // Release: session 0 drains its 128 deliveries.
+    // Release: session 0 drains its 112 deliveries, and the Will.
     let finished = broker.count(|e| kind(e) == "core_finish_observed");
     let (mut drain, present) = Client::session(addr, "held-0000", false, KEEP);
     assert!(present);
-    let mut seen = 0;
-    while seen < 128 {
+    for _ in 0..112 {
         let value = drain.next_message();
         assert_eq!(value.qos, 1);
         assert!(
             value.topic == "held/most" || value.topic == "held/one",
             "{value:?}"
         );
-        seen += 1;
     }
+    assert_eq!(drain.next_message().payload, will.payload);
     drain.silent_for(Duration::from_millis(200));
     drain.disconnect();
-    wait_for_release(&broker, finished + 128);
-    // Exactly the 128 released references are usable again.
-    let refill = source.publish1_many("held/one", false, None, &payloads("refill", 128));
+    wait_for_release(&broker, finished + 113);
+    // Exactly the 112 references of the messages are usable again.
+    let refill = source.publish1_many("held/one", false, None, &payloads("refill", 112));
     assert!(refill.iter().all(|&r| r == 0), "refill: {refill:02x?}");
     assert_eq!(
         source.publish1("held/one", false, 1, None, b"over-again"),
         QUOTA_EXCEEDED,
-        "the 129th reference after a release of 128"
+        "the 113th reference after a release of 112"
     );
     // Release again, then the mixed publication is admitted and served.
     let finished = broker.count(|e| kind(e) == "core_finish_observed");
     let (mut drain, _) = Client::session(addr, "held-0000", false, KEEP);
-    for _ in 0..128 {
+    for _ in 0..112 {
         assert_eq!(drain.next_message().topic, "held/one");
     }
     drain.silent_for(Duration::from_millis(200));
     drain.disconnect();
-    wait_for_release(&broker, finished + 128);
+    wait_for_release(&broker, finished + 112);
     assert_eq!(
         source.publish1("mixed", false, 1, None, b"capacity-restored"),
         0
@@ -1437,6 +1452,78 @@ fn a_will_with_the_session_store_full() {
     after.disconnect();
     refused(addr, "full-after-over", None, QUOTA_EXCEEDED);
     elapsed(start, "will at full sessions");
+}
+
+/// The store full of the messages one client has yet to acknowledge, and
+/// that client cut: its Will finds no room. The client comes back, which is
+/// the only way to make some: it is let in within the CONNECT deadline and
+/// receives its messages; the Will then reaches the watcher, once, and
+/// publications are accepted again. `noticed`: the broker saw the cut before
+/// the client came back, or takes the old connection over.
+fn a_cut_client_empties_the_store_it_fills(mode: &str) {
+    let broker = Broker::start(&["--storage-mode", mode, "--stored-messages-limit", "1M"]);
+    let addr = broker.addr;
+    let will = Will {
+        topic: "status/reader".into(),
+        payload: vec![b'w'; 32_768],
+        retain: false,
+    };
+    let (mut watcher, _) = Client::session(addr, "watcher", true, 0);
+    assert_eq!(watcher.subscribe(1, &[("status/#", 1)]), [1]);
+    let (mut producer, _) = Client::session(addr, "producer", true, 0);
+    let mut reader = Client::open(addr, "reader");
+    let connect = connect("reader", false, KEEP, Some(&will));
+    assert_eq!(reader.connect(&connect), (false, 0));
+    assert_eq!(reader.subscribe(1, &[("work/#", 1)]), [1]);
+    for noticed in [true, false] {
+        // Half the size of the Will: once one is refused, so is the Will.
+        let mut held = 0;
+        while producer.publish1("work/item", false, 1, None, &[b'm'; 16_384]) == 0 {
+            // Received, not acknowledged.
+            assert_eq!(reader.read().0 >> 4, 3);
+            held += 1;
+        }
+        assert!(held > 8, "{mode}: refused after {held} messages");
+        let mark = broker.mark();
+        if noticed {
+            drop_transport(reader);
+            broker.wait_event("the cut", Duration::from_secs(10), |e| {
+                seq(e) > mark && kind(e) == "connection_closed"
+            });
+        }
+        let mut back = Client::open(addr, "reader, back");
+        let sent = Instant::now();
+        back.send(&connect);
+        let answer = back.read_within(Duration::from_secs(20));
+        assert!(
+            matches!(&answer, Read1::Packet(0x20, body) if body[..2] == [1, 0]),
+            "{mode}, cut noticed {noticed}: the CONNECT of the client whose {held} messages fill \
+             the store was answered {answer:?} after {:?}",
+            sent.elapsed()
+        );
+        for _ in 0..held {
+            assert_eq!(back.next_message().topic, "work/item");
+        }
+        assert_eq!(watcher.next_message().payload, will.payload);
+        watcher.silent_for(Duration::from_millis(300));
+        reader = back;
+    }
+    assert_eq!(producer.publish1("work/item", false, 1, None, b"m"), 0);
+}
+
+#[test]
+fn a_cut_client_empties_the_durable_store_it_fills() {
+    a_cut_client_empties_the_store_it_fills("durable");
+}
+
+#[test]
+fn a_cut_client_empties_the_log_store_it_fills() {
+    a_cut_client_empties_the_store_it_fills("log");
+}
+
+#[test]
+fn a_cut_client_empties_the_volatile_store_it_fills() {
+    a_cut_client_empties_the_store_it_fills("volatile");
 }
 
 /// `count` offline sessions `{prefix}-{index}` hold `filter`, and one
@@ -2301,6 +2388,11 @@ fn the_tls_handshake_limit() {
     let mut silent: Vec<TcpStream> = (0..TLS_HANDSHAKES)
         .map(|_| TcpStream::connect(addr).unwrap())
         .collect();
+    let opened = || {
+        let events = broker.events_after(mark);
+        let opened = events.iter().filter(|e| kind(e) == "connection_opened");
+        opened.count()
+    };
     let (pki_ref, over_started) = (&pki, Instant::now());
     let over_done = std::thread::scope(|scope| {
         let over = scope.spawn(move || {
@@ -2311,32 +2403,23 @@ fn the_tls_handshake_limit() {
         });
         control.ping();
         last.ping();
+        while opened() < TLS_HANDSHAKES {
+            assert!(over_started.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
         std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            opened(),
+            TLS_HANDSHAKES,
+            "a 65th handshake was taken while 64 were in progress"
+        );
         // One silent connection leaves: its slot frees.
         drop(silent.remove(0));
         over.join().unwrap()
     });
     eprintln!("the 65th handshake completed {over_done:?} after its connect");
     let events = broker.events_after(mark);
-    let opened: Vec<u64> = events
-        .iter()
-        .filter(|e| kind(e) == "connection_opened")
-        .map(seq)
-        .collect();
-    let first_close = events
-        .iter()
-        .find(|e| kind(e) == "connection_closed")
-        .map(seq)
-        .expect("a silent connection closed");
-    assert_eq!(opened.len(), TLS_HANDSHAKES + 1, "{opened:?}");
-    assert!(
-        opened[..TLS_HANDSHAKES].iter().all(|&o| o < first_close),
-        "the 64 silent handshakes were not all taken at once"
-    );
-    assert!(
-        opened[TLS_HANDSHAKES] > first_close,
-        "a 65th handshake was taken while 64 were in progress"
-    );
+    assert_eq!(opened(), TLS_HANDSHAKES + 1);
     assert!(
         events.iter().all(|e| kind(e) != "connection_refused"),
         "a connection was refused"

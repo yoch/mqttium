@@ -504,7 +504,7 @@ pub fn snapshot(state: &DurableState, context: SnapshotContext<'_>) -> Value {
                 "receipt_slots": decimal(used.receipt_slots.get()),
             },
             "limits": {
-                "payload_bytes": decimal(limits.payload_bytes.get()),
+                "payload_bytes": decimal(limits.stored_bytes),
                 "references": decimal(limits.references.get()),
                 "exchange_slots": decimal(limits.exchange_slots.get()),
                 "receipt_slots": decimal(limits.receipt_slots.get()),

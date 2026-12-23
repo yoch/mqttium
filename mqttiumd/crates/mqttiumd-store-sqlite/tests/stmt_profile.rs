@@ -142,7 +142,7 @@ fn measure_case(label: &str, group_exchanges: usize, total_exchanges: usize) {
     assert_eq!(total_exchanges % group_exchanges, 0);
     let path = fresh_path(label);
     let limits = Limits {
-        payload_bytes: PayloadBytes::new(1 << 20),
+        stored_bytes: 1 << 20,
         references: References::new(100_000),
         exchange_slots: ExchangeSlots::new(1_024),
         receipt_slots: ReceiptSlots::new(100_000),
@@ -419,7 +419,7 @@ fn setup_retained_world(
 ) -> (World<SqliteStore>, Vec<Vec<u8>>, u64) {
     let path = fresh_path(label);
     let limits = Limits {
-        payload_bytes: PayloadBytes::new(16 << 20),
+        stored_bytes: 16 << 20,
         references: References::new(100_000),
         exchange_slots: ExchangeSlots::new(1_024),
         receipt_slots: ReceiptSlots::new(100_000),

@@ -76,6 +76,7 @@ pub(super) fn with_settling_store_in(
     TEST_CLOCK_READING.with(|c| c.set(Some(START)));
     let events = Events::open(&directory.0.join("events.jsonl")).unwrap();
     let opened = DirectWriter::open(
+        &mqttiumd_store_api::progress::Progress::default(),
         directory.0.join("store.sqlite"),
         events.clone(),
         Hooks::default(),
@@ -83,6 +84,7 @@ pub(super) fn with_settling_store_in(
         None,
         false,
         mode,
+        crate::writer::limits(crate::writer::STORED_BYTES).into(),
     );
     TEST_CLOCK_READING.with(|c| c.set(None));
     let clock = TEST_CLOCK

@@ -938,7 +938,7 @@ impl Runtime<'_> {
         if self.reload.event.is_some() {
             return Ok(());
         }
-        self.owner.set_will_gated(false);
+        self.owner.set_will_gated(self.stopping);
         self.continue_will_discovery()?;
         for (generation, connect) in held {
             if !self
@@ -1362,6 +1362,10 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
     );
     named |= check(s.max_keepalive != t.max_keepalive, "max_keepalive");
     named |= check(s.log_timestamp != t.log_timestamp, "log_timestamp");
+    named |= check(
+        s.stored_messages_limit != t.stored_messages_limit,
+        "mqttiumd_stored_messages_limit",
+    );
     for native in crate::settings::NATIVE {
         named |= check((native.get)(s) != (native.get)(t), native.directive);
     }

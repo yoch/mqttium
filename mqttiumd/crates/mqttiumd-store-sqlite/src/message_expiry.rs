@@ -225,7 +225,7 @@ fn candidate(
         .map(PublicationId::from_be_slice)
         .transpose()
         .map_err(|_| Fault::Corrupt)?;
-    let topic = reader::borrow_blob(row, 3, meta.limits.max_topic_bytes)?;
+    let topic = reader::borrow_blob(row, 3, STORED_TOPIC_BYTES)?;
     if topic.is_empty()
         || topic.contains(&0)
         || topic.iter().any(|b| matches!(b, b'+' | b'#'))
@@ -242,7 +242,7 @@ fn candidate(
     )?;
     let mut entries = retained.query([id.to_be_bytes().as_slice()])?;
     if let Some(row) = entries.next()? {
-        let name = reader::borrow_blob(row, 0, meta.limits.max_topic_bytes)?;
+        let name = reader::borrow_blob(row, 0, STORED_TOPIC_BYTES)?;
         let client = reader::borrow_blob(row, 1, MAX_CLIENT_ID_BYTES)?;
         if name != topic
             || !retain
@@ -253,7 +253,7 @@ fn candidate(
         {
             return Err(Fault::Corrupt);
         }
-        retained_topic = Some(reader::copy_blob(row, 0, meta.limits.max_topic_bytes)?);
+        retained_topic = Some(reader::copy_blob(row, 0, STORED_TOPIC_BYTES)?);
         if entries.next()?.is_some() {
             return Err(Fault::Corrupt);
         }
@@ -342,8 +342,7 @@ fn candidate(
         let refs = blob_u64(reader::borrow_blob(row, 0, 8)?)?;
         let length = blob_u64(reader::borrow_blob(row, 1, 8)?)?;
         if refs < count as u64 + u64::from(retained_topic.is_some())
-            || refs > meta.limits.references.get()
-            || length > meta.limits.max_payload_bytes as u64
+            || length > STORED_PAYLOAD_BYTES as u64
             || u64::try_from(row.get::<_, i64>(2)?).map_err(|_| Fault::Corrupt)? != length
             || (retained_topic.is_some() && length == 0)
         {

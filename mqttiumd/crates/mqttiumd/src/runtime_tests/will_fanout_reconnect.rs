@@ -8,7 +8,7 @@ use super::*;
 
 const TOPIC: &[u8] = b"atelier/presence/status";
 /// The destinations of one admission.
-const LIMIT: u32 = 2;
+pub(super) const LIMIT: u32 = 2;
 
 /// The first frame `client` reads within `budget` while the runtime is
 /// served, or none.
@@ -62,7 +62,7 @@ fn subscriber(runtime: &mut Runtime<'_>, name: &[u8]) -> (ConnectionGeneration, 
 /// Three destinations for two: the retained Will of `presence` is
 /// deferred for its fan-out (its connection lost), and nothing else is
 /// owed. The three destinations.
-fn deferred_will(runtime: &mut Runtime<'_>) -> Vec<(ConnectionGeneration, TcpStream)> {
+pub(super) fn deferred_will(runtime: &mut Runtime<'_>) -> Vec<(ConnectionGeneration, TcpStream)> {
     let destinations: Vec<_> = [b"dest-a".as_slice(), b"dest-b", b"dest-c"]
         .into_iter()
         .map(|name| subscriber(runtime, name))

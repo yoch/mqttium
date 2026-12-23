@@ -287,8 +287,9 @@ def closed_lists() -> dict[str, tuple[set[str], set[str], set[str]]]:
         "ready.durability_guarantee": (
             returned_names(writer, "impl StorageMode", "pub const fn durability_guarantee"),
             set(ready["durability_guarantee"]["enum"]), set()),
-        # The Will capabilities moved to their own event (`will_capabilities`).
-        "ready.details": (emitted_ready_fields(), set(ready), will),
+        # The Will capabilities moved to their own event (`will_capabilities`),
+        # the part of the retained messages to `stored_messages_limit`.
+        "ready.details": (emitted_ready_fields(), set(ready), will | {"retained_bytes"}),
         "receipt_policy.details": (detail_keys(start, 'events.emit("receipt_policy"'),
                                    set(document["$defs"]["receipt_policy_details"]["properties"]), set()),
         "tls_profile.details": (detail_keys(start, '"tls_profile",'),

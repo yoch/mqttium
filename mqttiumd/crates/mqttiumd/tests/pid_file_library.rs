@@ -44,6 +44,7 @@ fn config(dir: &Path, name: &str, pid_file: PathBuf) -> Config {
         auth: Vec::new(),
         access: None,
         reload: None,
+        service_manager: Default::default(),
     }
 }
 

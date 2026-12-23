@@ -587,7 +587,14 @@ impl Wake {
 /// the run has one. A stop sets the run's cancel flag, which every thread
 /// reads where it decides to go on.
 #[derive(Clone, Debug, Default)]
-pub struct StopWaiter(std::sync::Arc<std::sync::Mutex<Option<Wake>>>);
+pub struct StopWaiter(std::sync::Arc<StopRequests>);
+
+#[derive(Debug, Default)]
+struct StopRequests {
+    waiter: std::sync::Mutex<Option<Wake>>,
+    /// How many times a stop was asked for.
+    asked: std::sync::atomic::AtomicU64,
+}
 
 impl StopWaiter {
     /// Raises the stop: sets `cancel`, then signals the installed waiter,
@@ -595,8 +602,12 @@ impl StopWaiter {
     /// the installer reads the flag after it (`Self::install`).
     pub fn stop(&self, cancel: &std::sync::atomic::AtomicBool) {
         cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.0
+            .asked
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let waiter = self
             .0
+            .waiter
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
@@ -606,11 +617,16 @@ impl StopWaiter {
         }
     }
 
+    /// How many times a stop was asked for so far.
+    pub(crate) fn asked(&self) -> u64 {
+        self.0.asked.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Installs `wake` as the waiter. The caller reads its cancel flag
     /// after this returns: a stop raised before, which found no waiter, is
     /// seen there.
     pub fn install(&self, wake: &Wake) {
-        let mut waiter = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut waiter = self.0.waiter.lock().unwrap_or_else(|e| e.into_inner());
         *waiter = Some(wake.clone());
     }
 }
@@ -1190,7 +1206,6 @@ impl<T> Signalled<T> {
 }
 
 /// What a lane holds, read under its lock: nothing is taken or signalled.
-#[cfg(test)]
 fn queued_in<T>(shared: &LaneShared<T>) -> usize {
     shared.inner.lock().map_or(0, |inner| inner.queue.len())
 }
@@ -1204,7 +1219,6 @@ impl<T> LaneReceiver<T> {
     }
 }
 
-#[cfg(test)]
 impl<T> LaneSender<T> {
     /// What the lane holds, without taking it.
     pub(crate) fn queued(&self) -> usize {
@@ -1212,7 +1226,6 @@ impl<T> LaneSender<T> {
     }
 }
 
-#[cfg(test)]
 impl<T> Signalled<T> {
     /// What the lane holds, without taking it.
     pub(crate) fn queued(&self) -> usize {

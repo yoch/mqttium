@@ -1,0 +1,485 @@
+//! What the time the broker is stopped does to a duration a client asked
+//! for: the Session Expiry Interval of a detached session (MQTT 5,
+//! 3.1.2.11.2 and 4.1) and the Message Expiry Interval of a stored or
+//! retained publication (3.3.2.3.3).
+//!
+//! The real executable on the clock of the machine, stopped cleanly and
+//! started again on the same store without a restart of the machine: the
+//! only place where the origin of the clock has to be recognised from one
+//! process to the next. Each scenario is played in every storage mode, the
+//! volatile one with the snapshot that a clean stop writes. Durations are
+//! measured here with `Instant`, around the broker, so a slow machine
+//! widens what is accepted instead of failing.
+//!
+//! Without time namespaces in the kernel the broker has no evidence of the
+//! origin and promises less (a stop is then not counted, record 0030): the
+//! scenarios do not apply and return at once.
+#![cfg(target_os = "linux")]
+#[path = "support/journal.rs"]
+mod journal;
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Stdio};
+use std::time::{Duration, Instant};
+
+/// Plays the scenario in the three storage modes at once, on a store of its
+/// own each.
+fn in_every_mode(name: &str, scenario: fn(&Store)) {
+    if !Path::new("/proc/self/timens_offsets").exists() {
+        eprintln!("no time namespaces in this kernel: {name} is not played");
+        return;
+    }
+    std::thread::scope(|scope| {
+        for mode in ["durable", "log", "volatile"] {
+            std::thread::Builder::new()
+                .name(format!("{name}, {mode}"))
+                .spawn_scoped(scope, move || scenario(&Store::new(name, mode)))
+                .unwrap();
+        }
+    });
+}
+
+struct Store {
+    dir: PathBuf,
+    mode: &'static str,
+}
+
+impl Store {
+    fn new(name: &str, mode: &'static str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "mqttiumd-restart-time-{name}-{mode}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        Self { dir, mode }
+    }
+
+    fn start(&self) -> Broker {
+        let events = self.dir.join("events.jsonl");
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+            .arg("--db")
+            .arg(self.dir.join("store.sqlite"))
+            .args(["--listen", "127.0.0.1:0", "--storage-mode", self.mode])
+            .args(match self.mode {
+                "volatile" => &["--snapshot-interval", "60"][..],
+                _ => &[],
+            })
+            .arg("--events")
+            .arg(&events)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn mqttiumd");
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().expect("stdout"))
+            .read_line(&mut line)
+            .expect("read readiness");
+        let addr = line
+            .strip_prefix("mqttiumd ready ")
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|text| text.parse().ok());
+        let broker = Broker {
+            child: Some(child),
+            addr: addr.unwrap_or_else(|| ([127, 0, 0, 1], 0).into()),
+            events,
+        };
+        assert!(addr.is_some(), "unexpected readiness line: {line:?}");
+        broker
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+struct Broker {
+    child: Option<Child>,
+    addr: SocketAddr,
+    events: PathBuf,
+}
+
+impl Broker {
+    /// A clean stop (SIGTERM), which must succeed.
+    fn stop(mut self) {
+        let mut child = self.child.take().expect("a running broker");
+        let pid = nix::unistd::Pid::from_raw(child.id() as i32);
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success(), "clean stop: {status}");
+    }
+
+    /// `details.<field>` of this run's `message_expiry_clock` event. The
+    /// journal is written anew by each run.
+    fn clock(&self, field: &str) -> String {
+        let journal = journal::journal_file_text(&self.events);
+        let line = journal
+            .lines()
+            .find(|line| line.contains("\"message_expiry_clock\""))
+            .unwrap_or_else(|| panic!("no message_expiry_clock in {journal}"));
+        let event: serde_json::Value = serde_json::from_str(line).unwrap();
+        event["details"][field].as_str().unwrap().to_owned()
+    }
+}
+
+impl Drop for Broker {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn text(value: &str, out: &mut Vec<u8>) {
+    out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    out.extend_from_slice(value.as_bytes());
+}
+
+/// Every packet written here has less than 128 bytes.
+fn packet(first: u8, body: &[u8]) -> Vec<u8> {
+    let length = u8::try_from(body.len()).unwrap();
+    assert!(length < 128);
+    [&[first, length], body].concat()
+}
+
+#[derive(Debug)]
+struct Publish {
+    payload: String,
+    id: Option<u16>,
+    duplicate: bool,
+    retain: bool,
+    /// The Message Expiry Interval it carries.
+    remaining: Option<u32>,
+    read: Instant,
+}
+
+struct Client {
+    stream: TcpStream,
+    session_present: bool,
+}
+
+impl Client {
+    /// Clean Start 0 with this Session Expiry Interval, in seconds.
+    fn connect(addr: SocketAddr, id: &str, expiry: u32) -> Self {
+        let stream = TcpStream::connect(addr).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut body = Vec::new();
+        text("MQTT", &mut body);
+        body.extend_from_slice(&[5, 0, 0, 60, 5, 0x11]);
+        body.extend_from_slice(&expiry.to_be_bytes());
+        text(id, &mut body);
+        let mut client = Self {
+            stream,
+            session_present: false,
+        };
+        client.send(&packet(0x10, &body));
+        let (first, connack) = client.read();
+        assert!(first == 0x20 && connack[1] == 0, "{id}: {connack:02x?}");
+        client.session_present = connack[0] & 1 == 1;
+        client
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        self.stream.write_all(bytes).unwrap();
+    }
+
+    fn read(&mut self) -> (u8, Vec<u8>) {
+        let mut byte = [0u8; 1];
+        self.stream.read_exact(&mut byte).expect("packet type");
+        let first = byte[0];
+        let (mut length, mut shift) = (0usize, 0);
+        loop {
+            self.stream.read_exact(&mut byte).expect("packet length");
+            length |= usize::from(byte[0] & 0x7f) << shift;
+            shift += 7;
+            if byte[0] & 0x80 == 0 {
+                break;
+            }
+        }
+        let mut body = vec![0u8; length];
+        self.stream.read_exact(&mut body).expect("packet body");
+        (first, body)
+    }
+
+    /// Ends the connection with DISCONNECT 0x00; returns once the broker
+    /// has closed it.
+    fn disconnect(mut self) {
+        self.send(&[0xe0, 0]);
+        let mut rest = Vec::new();
+        self.stream.read_to_end(&mut rest).expect("end of stream");
+    }
+
+    fn subscribe(&mut self, filter: &str) {
+        let mut body = vec![0, 1, 0];
+        text(filter, &mut body);
+        body.push(2);
+        self.send(&packet(0x82, &body));
+        let (first, suback) = self.read();
+        assert!(first == 0x90 && suback == [0, 1, 0, 2], "{suback:02x?}");
+    }
+
+    /// Publishes and completes the exchange. `expiry`: the Message Expiry
+    /// Interval, in seconds.
+    fn publish(&mut self, topic: &str, payload: &str, qos: u8, retain: bool, expiry: Option<u32>) {
+        let mut body = Vec::new();
+        text(topic, &mut body);
+        body.extend_from_slice(&[0, 9]);
+        match expiry {
+            Some(seconds) => {
+                body.extend_from_slice(&[5, 2]);
+                body.extend_from_slice(&seconds.to_be_bytes());
+            }
+            None => body.push(0),
+        }
+        body.extend_from_slice(payload.as_bytes());
+        self.send(&packet(0x30 | (qos << 1) | u8::from(retain), &body));
+        let (first, ack) = self.read();
+        assert_eq!(ack[..2], [0, 9], "{first:#04x} {ack:02x?}");
+        if qos == 2 {
+            assert_eq!(first, 0x50, "{ack:02x?}");
+            self.send(&[0x62, 2, 0, 9]);
+            let (first, ack) = self.read();
+            assert_eq!((first, &ack[..2]), (0x70, &[0, 9][..]));
+        } else {
+            assert_eq!(first, 0x40, "{ack:02x?}");
+        }
+    }
+
+    /// The next PUBLISH; it is not acknowledged.
+    fn next_publish(&mut self) -> Publish {
+        let (first, body) = self.read();
+        let read = Instant::now();
+        assert_eq!(first & 0xf0, 0x30, "a PUBLISH: {first:#04x} {body:02x?}");
+        let mut at = 2 + usize::from(u16::from_be_bytes([body[0], body[1]]));
+        let id = (first & 6 != 0).then(|| {
+            at += 2;
+            u16::from_be_bytes([body[at - 2], body[at - 1]])
+        });
+        let properties = usize::from(body[at]);
+        at += 1;
+        let remaining = match properties {
+            0 => None,
+            5 if body[at] == 2 => {
+                Some(u32::from_be_bytes(body[at + 1..at + 5].try_into().unwrap()))
+            }
+            _ => panic!("properties not published here: {body:02x?}"),
+        };
+        Publish {
+            payload: String::from_utf8(body[at + properties..].to_vec()).unwrap(),
+            id,
+            duplicate: first & 8 != 0,
+            retain: first & 1 != 0,
+            remaining,
+            read,
+        }
+    }
+
+    /// What is received before `last`, sorted by payload.
+    fn publishes_before(&mut self, last: &str) -> Vec<Publish> {
+        let mut received = Vec::new();
+        loop {
+            let publish = self.next_publish();
+            if publish.payload == last {
+                received.sort_by(|a: &Publish, b| a.payload.cmp(&b.payload));
+                return received;
+            }
+            received.push(publish);
+        }
+    }
+}
+
+fn payloads(received: &[Publish]) -> Vec<&str> {
+    received.iter().map(|one| one.payload.as_str()).collect()
+}
+
+fn sleep_until(instant: Instant) {
+    std::thread::sleep(instant.saturating_duration_since(Instant::now()));
+}
+
+/// The interval received is `interval` less the time spent in the broker,
+/// its stop included (MQTT-3.3.2-6), rounded up to a second: `published`
+/// is taken before the publication was sent, and `stopped` is only a part
+/// of the wait.
+fn assert_remaining(one: &Publish, interval: u32, published: Instant, stopped: Duration) {
+    let least = (Duration::from_secs(interval.into()) - (one.read - published)).as_secs();
+    let most = (Duration::from_secs(interval.into()) - stopped).as_secs();
+    let remaining = u64::from(one.remaining.expect("a Message Expiry Interval"));
+    assert!(
+        (least..=most).contains(&remaining),
+        "{one:?}: {least}..={most} expected of {interval} s"
+    );
+}
+
+/// Stops the broker, waits for `stopped` and starts it again.
+fn restart(store: &Store, broker: Broker, stopped: Duration) -> Broker {
+    broker.stop();
+    std::thread::sleep(stopped);
+    store.start()
+}
+
+const STOPPED: Duration = Duration::from_secs(3);
+
+#[test]
+fn the_clock_has_the_same_origin_after_a_restart() {
+    in_every_mode("origin", |store| {
+        let broker = store.start();
+        let first = (broker.clock("origin_status"), broker.clock("domain"));
+        let broker = restart(store, broker, Duration::ZERO);
+        let second = (broker.clock("origin_status"), broker.clock("domain"));
+        assert_eq!(first.0, "boottime_origin_recognized");
+        assert_eq!(first, second);
+        broker.stop();
+    });
+}
+
+/// 4 s of Session Expiry, and the broker stopped until the fifth: the
+/// session has ended. A stop that is not counted leaves it more than 3 s.
+#[test]
+fn a_session_ends_while_the_broker_is_stopped() {
+    in_every_mode("ended", |store| {
+        let broker = store.start();
+        Client::connect(broker.addr, "ended", 4).disconnect();
+        let closed = Instant::now();
+        broker.stop();
+        sleep_until(closed + Duration::from_secs(5));
+        let broker = store.start();
+        let client = Client::connect(broker.addr, "ended", 4);
+        assert!(
+            !client.session_present,
+            "a session of 4 s resumed {:?} after its connection ended",
+            closed.elapsed()
+        );
+        broker.stop();
+    });
+}
+
+/// 9 s of Session Expiry, and the broker stopped for the first four: the
+/// session is there at the restart, and ends at its ninth second, not at
+/// the thirteenth.
+#[test]
+fn a_session_keeps_what_is_left_after_a_stop() {
+    in_every_mode("left", |store| {
+        const EXPIRY: Duration = Duration::from_secs(9);
+        let broker = store.start();
+        let kept = Client::connect(broker.addr, "kept", 9);
+        let ended = Client::connect(broker.addr, "ended", 9);
+        let closing = Instant::now();
+        kept.disconnect();
+        ended.disconnect();
+        let closed = Instant::now();
+        broker.stop();
+        sleep_until(closed + Duration::from_secs(4));
+        let broker = store.start();
+        let client = Client::connect(broker.addr, "kept", 9);
+        let elapsed = closing.elapsed();
+        assert!(
+            client.session_present || elapsed >= EXPIRY,
+            "a session of {EXPIRY:?} was gone {elapsed:?} after its connection ended"
+        );
+        sleep_until(closed + EXPIRY + Duration::from_secs(1));
+        let client = Client::connect(broker.addr, "ended", 9);
+        assert!(
+            !client.session_present,
+            "a session of {EXPIRY:?} resumed {:?} after its connection ended",
+            closed.elapsed()
+        );
+        broker.stop();
+    });
+}
+
+/// Publications kept for a client that is away over a restart: those whose
+/// interval has not passed are delivered, with what is left of it; the one
+/// whose interval passed during the stop is not (MQTT-3.3.2-5).
+#[test]
+fn a_held_message_is_delivered_with_what_is_left() {
+    in_every_mode("held", |store| {
+        let broker = store.start();
+        let mut away = Client::connect(broker.addr, "away", 300);
+        away.subscribe("held/#");
+        away.disconnect();
+        let mut publisher = Client::connect(broker.addr, "publisher", 0);
+        let published = Instant::now();
+        publisher.publish("held/a", "a: QoS 1, 60 s", 1, false, Some(60));
+        publisher.publish("held/b", "b: QoS 2, 60 s", 2, false, Some(60));
+        publisher.publish("held/c", "c: QoS 1, 2 s", 1, false, Some(2));
+        publisher.publish("held/d", "d: QoS 1, for ever", 1, false, None);
+        let broker = restart(store, broker, STOPPED);
+
+        let mut back = Client::connect(broker.addr, "away", 300);
+        assert!(back.session_present);
+        let mut publisher = Client::connect(broker.addr, "publisher", 0);
+        publisher.publish("held/z", "last", 1, false, None);
+        let received = back.publishes_before("last");
+        assert_eq!(
+            payloads(&received),
+            ["a: QoS 1, 60 s", "b: QoS 2, 60 s", "d: QoS 1, for ever"]
+        );
+        assert_remaining(&received[0], 60, published, STOPPED);
+        assert_remaining(&received[1], 60, published, STOPPED);
+        assert_eq!(received[2].remaining, None);
+        broker.stop();
+    });
+}
+
+/// Publications sent to a client that acknowledged nothing before the
+/// restart: sent again with their Packet Identifiers and what is left of
+/// their interval.
+#[test]
+fn an_unacknowledged_message_is_sent_again_with_what_is_left() {
+    in_every_mode("unacknowledged", |store| {
+        let broker = store.start();
+        let mut subscriber = Client::connect(broker.addr, "subscriber", 300);
+        subscriber.subscribe("sent/#");
+        let mut publisher = Client::connect(broker.addr, "publisher", 0);
+        let published = Instant::now();
+        publisher.publish("sent/a", "a: QoS 1", 1, false, Some(60));
+        publisher.publish("sent/b", "b: QoS 2", 2, false, Some(60));
+        let mut sent = [subscriber.next_publish(), subscriber.next_publish()];
+        sent.sort_by(|a, b| a.payload.cmp(&b.payload));
+        subscriber.disconnect();
+        let broker = restart(store, broker, STOPPED);
+
+        let mut subscriber = Client::connect(broker.addr, "subscriber", 300);
+        assert!(subscriber.session_present);
+        let mut publisher = Client::connect(broker.addr, "publisher", 0);
+        publisher.publish("sent/z", "last", 1, false, None);
+        let again = subscriber.publishes_before("last");
+        assert_eq!(payloads(&again), payloads(&sent));
+        for (again, sent) in again.iter().zip(&sent) {
+            assert_eq!((again.id, again.duplicate), (sent.id, true), "{again:?}");
+            assert_remaining(again, 60, published, STOPPED);
+        }
+        broker.stop();
+    });
+}
+
+/// Retained publications over a restart, read by a new subscription.
+#[test]
+fn a_retained_message_is_sent_with_what_is_left() {
+    in_every_mode("retained", |store| {
+        let broker = store.start();
+        let mut publisher = Client::connect(broker.addr, "publisher", 0);
+        let published = Instant::now();
+        publisher.publish("kept/a", "a: 60 s", 1, true, Some(60));
+        publisher.publish("kept/b", "b: 2 s", 1, true, Some(2));
+        publisher.publish("kept/c", "c: for ever", 1, true, None);
+        let broker = restart(store, broker, STOPPED);
+
+        let mut subscriber = Client::connect(broker.addr, "subscriber", 0);
+        subscriber.subscribe("kept/#");
+        let mut publisher = Client::connect(broker.addr, "publisher", 0);
+        publisher.publish("kept/z", "last", 1, false, None);
+        let received = subscriber.publishes_before("last");
+        assert_eq!(payloads(&received), ["a: 60 s", "c: for ever"]);
+        assert!(received.iter().all(|one| one.retain), "{received:?}");
+        assert_remaining(&received[0], 60, published, STOPPED);
+        broker.stop();
+    });
+}

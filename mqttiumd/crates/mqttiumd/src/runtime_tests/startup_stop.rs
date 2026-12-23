@@ -52,8 +52,8 @@ fn a_writer_that_refused_its_store_at_start_up_ends_the_journal_with_stopped() {
         matches!(
             &run,
             Err(Failure {
-                code: "durable_read",
-                read: Some((ReadError::InvalidData, ReadPhase::Open)),
+                code: "store_format_unsupported",
+                ..
             })
         ),
         "the refusal is the run's outcome: {run:?}"

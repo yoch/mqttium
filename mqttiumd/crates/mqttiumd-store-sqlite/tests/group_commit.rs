@@ -41,12 +41,13 @@ use mqttiumd_contract::session::{
 use mqttiumd_contract::will::WillSpec;
 use mqttiumd_lab::store::child_spawns::settle;
 use mqttiumd_lab::store::conformance::{
-    TOPIC, World, accounts_match_what_is_held, admission_in, altered, fixture_limits, operation_id,
-    publication_id,
+    TOPIC, World, accounts_match_what_is_held, admission_in, altered, budget_for, fixture_limits,
+    operation_id, publication_id,
 };
 use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_store_api::{
     Applied, Decision, Durability, DurableStore, Limits, ReadError, Resolved, UnknownCause,
+    message_bytes,
 };
 use mqttiumd_store_sqlite::{GroupRefused, MAX_GROUP, SqliteStore};
 
@@ -66,7 +67,7 @@ fn fresh_path(name: &str) -> PathBuf {
 /// The fixture limits with room for many exchanges and receipts.
 fn roomy() -> Limits {
     Limits {
-        payload_bytes: PayloadBytes::new(1 << 20),
+        stored_bytes: 1 << 20,
         references: References::new(100_000),
         exchange_slots: ExchangeSlots::new(4),
         receipt_slots: ReceiptSlots::new(100_000),
@@ -418,7 +419,7 @@ fn retained_publications_and_their_replay_commit_as_one_group() {
     let limits = Limits {
         references: References::new(128),
         receipt_slots: ReceiptSlots::new(8192),
-        payload_bytes: PayloadBytes::new(4 * 1024 * 1024),
+        stored_bytes: 4 * 1024 * 1024,
         ..fixture_limits()
     };
     let mut twin = Twin::new("retained", limits);
@@ -1196,7 +1197,7 @@ fn the_largest_group_of_the_largest_admissions_is_bounded_by_the_accounts() {
     // The largest payload of the fixture; the product's is 32 768 bytes.
     const PAYLOAD: usize = 1024;
     let limits = Limits {
-        payload_bytes: PayloadBytes::new((MAX_GROUP * PAYLOAD - 1) as u64),
+        stored_bytes: budget_for(message_bytes(MAX_GROUP as u64, (MAX_GROUP * PAYLOAD) as u64) - 1),
         exchange_slots: ExchangeSlots::new(MAX_GROUP as u64),
         ..roomy()
     };

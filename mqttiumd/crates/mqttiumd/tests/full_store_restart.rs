@@ -41,7 +41,8 @@ use mqttiumd_store_volatile::{LogStore, VolatileHandle};
 /// of the store and compared when it is opened, so a build that changed one
 /// would refuse the stores made before it.
 const STORED: Limits = Limits {
-    payload_bytes: PayloadBytes::new(256 * 1024 * 1024),
+    // Messages may take seven eighths of it: what `EVERY_PAYLOAD_BYTE` holds.
+    stored_bytes: 256 * (1_048_576 + TOPIC.len() as u64 + 1_024) / 7 * 8 + 8,
     references: References::new(65_536),
     exchange_slots: ExchangeSlots::new(32_768),
     receipt_slots: ReceiptSlots::new(65_536),
@@ -94,15 +95,16 @@ const MANY_RECEIPTS: Shape = Shape {
     logged: 8,
     payload_bytes: 8,
 };
-/// Every reference, every session (the producer is one), every subscription
-/// but for four, and every receipt but for those a run keeps for itself.
+/// Every reference the messages may hold, seven eighths of them, every session
+/// (the producer is one), every subscription but for four, and every receipt
+/// but for those a run keeps for itself.
 const EVERY_ROW: Shape = Shape {
-    receipts: 65_536 - 1_024 - RECEIPT_CONTROL_RESERVE,
+    receipts: 65_536 - 896 - RECEIPT_CONTROL_RESERVE,
     queued: 64,
     idle: 4_095 - 64,
     filters: 4,
-    publications: 1_024,
-    logged: 1_024,
+    publications: 896,
+    logged: 896,
     payload_bytes: 8,
 };
 /// The whole payload account, for one absent session.
@@ -323,6 +325,7 @@ impl Broker {
     fn start(db: &Path, mode: &str) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
             .args(["--existing-db", db.to_str().unwrap()])
+            .args(["--stored-messages-limit", &STORED.stored_bytes.to_string()])
             .args(["--listen", "127.0.0.1:0", "--storage-mode"])
             .args(mode.split(' '))
             .stdout(Stdio::piped())
@@ -493,5 +496,5 @@ fn a_log_with_every_payload_byte_starts_again() {
 
 #[test]
 fn the_limits_written_in_a_store_do_not_change() {
-    assert_eq!(mqttiumd::writer::limits(), STORED);
+    assert_eq!(mqttiumd::writer::limits(STORED.stored_bytes), STORED);
 }

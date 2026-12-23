@@ -2792,7 +2792,7 @@ fn held_qos0_ready_emits_drop_and_closes_receipt_on_close_and_shard_close() {
         let held = owner.outbox.reserve(free).unwrap();
         assert_eq!(
             owner.shard_ack_progress(key),
-            ShardAckProgress::Waiting,
+            ShardAckProgress::WaitingForRoom,
             "a detach without room for the drop of a held QoS 0 delivery would lose it"
         );
         owner.outbox.release(held).unwrap();
@@ -2801,7 +2801,7 @@ fn held_qos0_ready_emits_drop_and_closes_receipt_on_close_and_shard_close() {
             .outbox
             .reserve(core::num::NonZeroUsize::new(free - 1).unwrap())
             .unwrap();
-        assert_ne!(owner.shard_ack_progress(key), ShardAckProgress::Waiting);
+        assert!(!owner.shard_ack_progress(key).is_waiting());
         owner.shard_detach_session(TARGET, CONNECTION).unwrap();
         owner.outbox.release(held).unwrap();
         let drained = drain(&mut owner);
