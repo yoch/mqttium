@@ -16,6 +16,10 @@ pub(crate) const ROOM_WAIT: Duration = Duration::from_secs(2);
 /// How long a connection that was asked to try its write again has for it.
 const TRY_WAIT: Duration = Duration::from_millis(100);
 
+/// A look that comes later than that after its instant: the broker itself was
+/// stopped, and gave its clients nothing to take.
+const STOPPED: Duration = Duration::from_secs(1);
+
 /// A client that takes less in that time is silent: it is not even a segment.
 const SILENT_BYTES: u64 = 1024;
 
@@ -69,6 +73,15 @@ impl RoomWatch {
         }
     }
 
+    /// Whether the read that waits looks `now`. If the broker was stopped, it
+    /// judges nobody: it takes another note.
+    fn is_due(&mut self, now: Instant) -> bool {
+        if self.next.is_some_and(|next| now > next + STOPPED) {
+            self.pages = RoomNote::default();
+        }
+        self.next.is_none_or(|next| now >= next)
+    }
+
     #[cold]
     fn look_for_page(
         &mut self,
@@ -78,7 +91,7 @@ impl RoomWatch {
         outputs: &impl Outputs,
     ) {
         let now = crate::mono::now();
-        if self.next.is_some_and(|next| now < next) {
+        if !self.is_due(now) {
             return;
         }
         let next = owner.page_lack(bytes).map(|missing| {
@@ -398,6 +411,27 @@ mod tests {
         assert_eq!(world.look(MS, 60 * KIB, false).0, []);
         world.clients.held.borrow_mut().remove(&1);
         assert_eq!(world.look(MS, 60 * KIB, false).0, [2]);
+    }
+
+    /// The broker was stopped, and its clients took nothing meanwhile: those
+    /// that hold the room have 2 s again.
+    #[test]
+    fn a_look_that_comes_long_after_its_instant_judges_nobody() {
+        let mut world = World::new(&[64 * KIB]);
+        world.look(MS, 60 * KIB, true);
+        let mut watch = RoomWatch {
+            pages: std::mem::take(&mut world.note),
+            next: Some(world.now + ROOM_WAIT),
+            ..RoomWatch::default()
+        };
+        assert!(!watch.is_due(world.now + ROOM_WAIT - MS));
+        assert!(watch.is_due(world.now + ROOM_WAIT + STOPPED));
+        assert!(watch.pages.serves.is_some());
+        let late = ROOM_WAIT + STOPPED + MS;
+        assert!(watch.is_due(world.now + late));
+        world.note = watch.pages;
+        assert_eq!(world.look(late, 60 * KIB, true), (vec![], ROOM_WAIT));
+        assert_eq!(world.look(ROOM_WAIT, 60 * KIB, true).0, [1]);
     }
 
     /// A page was on its way when the note was taken: its client had written
