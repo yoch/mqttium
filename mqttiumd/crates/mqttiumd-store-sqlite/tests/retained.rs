@@ -32,6 +32,10 @@ fn thirty_two_topics_and_ordered_options() {
     retained_conformance::thirty_two_topics_and_ordered_options(&sqlite);
 }
 #[test]
+fn a_subscription_counts_its_copies_by_qos() {
+    retained_conformance::a_subscription_counts_its_copies_by_qos(&sqlite);
+}
+#[test]
 fn quota_full_replacement_and_no_local_client_identity() {
     retained_conformance::quota_full_replacement_and_no_local_client_identity(&sqlite);
 }

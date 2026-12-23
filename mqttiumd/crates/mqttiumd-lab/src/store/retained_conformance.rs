@@ -424,6 +424,51 @@ pub fn thirty_two_topics_and_ordered_options<S: DurableStore>(
     assert_eq!(state.accounts.references.get(), 64);
 }
 
+/// The answer to a SUBSCRIBE counts its copies at QoS 1 or 2 and those of
+/// messages published at QoS 0, and its receipt gives the same counts. A copy
+/// that its subscription brings down to QoS 0 is in neither.
+pub fn a_subscription_counts_its_copies_by_qos<S: DurableStore>(
+    make: &dyn Fn(StoreIncarnation, Limits) -> S,
+) {
+    let mut w = World::with_limits(make, limits());
+    let levels = [Qos::AtMostOnce, Qos::AtLeastOnce, Qos::ExactlyOnce];
+    for (seq, qos) in (1..).zip(levels) {
+        let topic = format!("a/{seq}");
+        let command = admitted(&w, seq, topic.as_bytes(), b"1", qos, &[]);
+        commit(&mut w.store, &command);
+    }
+    let cases: [(&[(&[u8], Qos, u8)], _); 5] = [
+        (&[(b"a/#", Qos::AtLeastOnce, 0)], (2, 1)),
+        (
+            &[(b"a/#", Qos::ExactlyOnce, 0), (b"a/2", Qos::AtMostOnce, 0)],
+            (2, 1),
+        ),
+        (&[(b"a/#", Qos::AtMostOnce, 0)], (0, 1)),
+        (&[(b"b", Qos::AtMostOnce, 0)], (0, 0)),
+        (&[(b"a/#", Qos::AtMostOnce, 2 << 4)], (0, 0)),
+    ];
+    for (seq, (filters, expected)) in (4..).zip(cases) {
+        let command = subscribe(&w, seq, w.b, seq * 1_000_000, filters);
+        let facts = commit(&mut w.store, &command);
+        let CommitFacts::SubscriptionsChanged {
+            replayed,
+            replayed_qos0,
+            ..
+        } = facts
+        else {
+            panic!("not a subscription change: {facts:?}");
+        };
+        assert_eq!((replayed, replayed_qos0), expected, "{filters:?}");
+        let committed = StoreOutcome::Committed(facts);
+        let again = w.store.apply(&command);
+        assert!(!again.committed_now());
+        assert_eq!(again.reply(), StoreReply::Outcome(committed));
+        // A resolution and a late answer agree in the core.
+        let resolved = w.store.resolve_and_fence(command.recipe.operation());
+        assert_eq!(resolved.outcome, committed);
+    }
+}
+
 pub fn quota_full_replacement_and_no_local_client_identity<S: DurableStore>(
     make: &dyn Fn(StoreIncarnation, Limits) -> S,
 ) {
@@ -1124,6 +1169,7 @@ pub fn all<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S) {
     retained_survives_without_targets_and_producer(make);
     retained_replacement_clear_and_replay_freeze(make);
     thirty_two_topics_and_ordered_options(make);
+    a_subscription_counts_its_copies_by_qos(make);
     quota_full_replacement_and_no_local_client_identity(make);
 }
 

@@ -217,6 +217,7 @@ fn facts(facts: CommitFacts) -> Value {
             session: id,
             route_revision,
             replayed,
+            replayed_qos0,
             cutoff_rev,
         } => {
             let mut row = json!({
@@ -224,6 +225,7 @@ fn facts(facts: CommitFacts) -> Value {
                 "session": session(id),
                 "route_revision": decimal(route_revision.get()),
                 "replayed": decimal(u64::from(replayed)),
+                "replayed_qos0": decimal(u64::from(replayed_qos0)),
             });
             if let Some(revision) = cutoff_rev {
                 row["cutoff_rev"] = json!(decimal(revision.get()));

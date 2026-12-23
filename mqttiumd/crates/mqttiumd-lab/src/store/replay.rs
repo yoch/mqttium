@@ -225,6 +225,7 @@ pub(super) fn subscribe(
     let mut facts = state.stage_updates(update)?;
     let CommitFacts::SubscriptionsChanged {
         replayed,
+        replayed_qos0,
         cutoff_rev,
         ..
     } = &mut facts
@@ -261,6 +262,11 @@ pub(super) fn subscribe(
         (session, update.session_revision),
         revision,
     )?;
+    let published_at_qos0 = copies.iter().filter(|(version, _)| {
+        let source = state.publications.get(version);
+        source.is_some_and(|source| source.qos == Qos::AtMostOnce)
+    });
+    *replayed_qos0 = u32::try_from(published_at_qos0.count()).map_err(|_| FAILED)?;
     Ok(facts)
 }
 

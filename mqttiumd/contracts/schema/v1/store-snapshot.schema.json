@@ -359,7 +359,8 @@
                               "kind",
                               "session",
                               "route_revision",
-                              "replayed"
+                              "replayed",
+                              "replayed_qos0"
                             ],
                             "properties": {
                               "kind": {
@@ -372,6 +373,9 @@
                                 "$ref": "primitives.schema.json#/$defs/u64"
                               },
                               "replayed": {
+                                "$ref": "primitives.schema.json#/$defs/u32"
+                              },
+                              "replayed_qos0": {
                                 "$ref": "primitives.schema.json#/$defs/u32"
                               },
                               "cutoff_rev": {

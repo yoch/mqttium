@@ -276,8 +276,17 @@ pub(super) fn subscribe(
             stop(conn, update.session, filter)?;
         }
         charge(meta, copies(plans.iter().map(|(_, entry, _)| *entry)))?;
-        if let CommitFacts::SubscriptionsChanged { replayed, .. } = &mut facts {
+        if let CommitFacts::SubscriptionsChanged {
+            replayed,
+            replayed_qos0,
+            ..
+        } = &mut facts
+        {
             *replayed = queued(plans.iter().map(|(.., qos)| *qos))?;
+            let published_at_qos0 = plans
+                .iter()
+                .filter(|(_, entry, _)| entry.qos == Qos::AtMostOnce);
+            *replayed_qos0 = u32::try_from(published_at_qos0.count()).map_err(|_| Abort::Fault)?;
         }
         let queue = Queue {
             operation: update.operation,

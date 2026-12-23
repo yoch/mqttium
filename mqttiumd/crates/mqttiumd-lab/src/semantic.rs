@@ -2026,18 +2026,19 @@ const COMPONENTS: [&str; 54] = [
 /// Names of the members that hold a 32-bit quantity as a decimal string.
 /// The schema-walk test holds this list to the members that refer to the
 /// `u32` primitive.
-const U32_COMPONENTS: [&str; 4] = [
+const U32_COMPONENTS: [&str; 5] = [
     "max_targets_per_admission",
     "max_topic_bytes",
     "served",
     "replayed",
+    "replayed_qos0",
 ];
 
 /// The bound of a 32-bit member: `u32::MAX`, or the member's own tighter
-/// bound. `replayed` counts the copies one retained replay queued, and a
-/// replay holds at most `MAX_REPLAYS` copies.
+/// bound. `replayed` and `replayed_qos0` count the copies one retained replay
+/// queued, and a replay holds at most `MAX_REPLAYS` copies.
 fn u32_bound(key: &str) -> u64 {
-    if key == "replayed" {
+    if matches!(key, "replayed" | "replayed_qos0") {
         MAX_REPLAYS as u64
     } else {
         u64::from(u32::MAX)

@@ -2712,6 +2712,7 @@ impl VolatileStore {
             .map_err(CommitErr::Refused)?;
         // Preflight replay IDs and payload refcount increments.
         let mut replay_ids: Vec<(PublicationId, PublicationId, Qos)> = Vec::new();
+        let mut replayed_qos0 = 0;
         if let Some((_, first, _)) = replay {
             replay_ids.reserve(plans.len());
             let mut payload_adds: BTreeMap<PayloadId, u64> = BTreeMap::new();
@@ -2738,6 +2739,7 @@ impl VolatileStore {
                 }
                 let src = self.publications.get(&version).ok_or(failed)?;
                 *payload_adds.entry(src.payload).or_insert(0) += 1;
+                replayed_qos0 += u32::from(src.qos == Qos::AtMostOnce);
                 replay_ids.push((pub_id, version, src.qos.min(granted)));
             }
             for (pid, add) in payload_adds {
@@ -2818,6 +2820,7 @@ impl VolatileStore {
             session,
             route_revision: self.route_revision,
             replayed,
+            replayed_qos0,
             cutoff_rev: None,
         })
     }

@@ -5113,6 +5113,7 @@ fn pubsub_flight(world: &mut World, input: Input) -> Flight {
             session: c.update.session,
             route_revision: c.update.route_revision.checked_next().unwrap(),
             replayed: 0,
+            replayed_qos0: 0,
             cutoff_rev: None,
         },
         Recipe::RetainedQos0(c) => CommitFacts::RetainedQos0Stored {
@@ -5126,6 +5127,7 @@ fn pubsub_flight(world: &mut World, input: Input) -> Flight {
             session: c.session,
             route_revision: c.route_revision.checked_next().unwrap(),
             replayed: 0,
+            replayed_qos0: 0,
             cutoff_rev: None,
         },
         Recipe::ClaimDelivery(c) => CommitFacts::DeliveryClaimed {
@@ -5144,6 +5146,7 @@ fn pubsub_flight(world: &mut World, input: Input) -> Flight {
             session: c.session,
             route_revision: c.route_revision.checked_next().unwrap(),
             replayed: 0,
+            replayed_qos0: 0,
             cutoff_rev: None,
         },
         _ => panic!("pubsub command"),
@@ -6968,6 +6971,7 @@ fn product_pubsub_suback_requires_commit_then_routing_projection() {
             session: SessionId::new(PRODUCER),
             route_revision: Revision::new(4),
             replayed: 0,
+            replayed_qos0: 0,
             cutoff_rev: None,
         })),
     });

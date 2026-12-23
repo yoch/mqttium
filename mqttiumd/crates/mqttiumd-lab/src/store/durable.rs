@@ -1179,6 +1179,7 @@ impl Staging for DurableState {
             session,
             route_revision: self.route_revision,
             replayed: 0,
+            replayed_qos0: 0,
             cutoff_rev: None,
         })
     }

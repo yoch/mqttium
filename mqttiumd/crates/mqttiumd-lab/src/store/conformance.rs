@@ -2921,6 +2921,7 @@ pub fn subscriptions_replace_and_remove_without_duplicate_or_hole<S: DurableStor
             session: world.b,
             route_revision: before.route_revision.checked_next().unwrap(),
             replayed: 0,
+            replayed_qos0: 0,
             cutoff_rev: None,
         }));
     assert_eq!(

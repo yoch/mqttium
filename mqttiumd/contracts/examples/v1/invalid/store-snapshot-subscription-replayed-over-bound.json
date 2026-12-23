@@ -100,7 +100,8 @@
           "kind": "SubscriptionsChanged",
           "session": "2",
           "route_revision": "3",
-          "replayed": "32769"
+          "replayed": "32769",
+          "replayed_qos0": "0"
         }
       }
     }

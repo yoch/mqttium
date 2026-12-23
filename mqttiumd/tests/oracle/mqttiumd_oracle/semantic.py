@@ -46,10 +46,11 @@ def _get(document, pointer):
 # The capacities of a fixture that are 32-bit quantities, as the fixture
 # schema declares them through the ``u32`` primitive.
 U32_CAPACITIES = ("max_targets_per_admission", "max_topic_bytes")
-# A 32-bit member with a tighter bound of its own: the `replayed` count of
-# a SubscriptionsChanged fact is the copies one retained replay queued, at
-# most 8 filters times 4,096 retained topics (contracts/README.md).
-U32_BOUNDS = {"replayed": MAX_RETAINED_REPLAYS}
+# The 32-bit members with a tighter bound of their own: the `replayed` and
+# `replayed_qos0` counts of a SubscriptionsChanged fact are the copies one
+# retained replay queued, at most 8 filters times 4,096 retained topics
+# (contracts/README.md).
+U32_BOUNDS = {"replayed": MAX_RETAINED_REPLAYS, "replayed_qos0": MAX_RETAINED_REPLAYS}
 
 
 def _u64(document, pointer, out):
