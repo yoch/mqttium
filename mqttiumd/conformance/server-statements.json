@@ -4118,7 +4118,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Core level. Certified by the native witness `a_refused_qos2_publish_identifier_can_start_a_new_admission` (design 5): after a negative PUBREC(7) for each current refusal reason is written, a PUBLISH with identifier 7 on the same connection, DUP clear and DUP set, is a fresh admission (a new operation) whose commit is answered by a successful PUBREC; its mutant (`conformance/mutants/MQTT-4.3.3-9.mutant`, the refused exchange kept) fails at `conformance-assert: second-use-admitted`. The receive-credit test stays as complementary evidence. Previous note: After a refusing PUBREC the identifier is free and its receive credit returned."
+        "note": "Core level. Certified by the native witness `a_refused_qos2_publish_identifier_can_start_a_new_admission` (design 5): after a negative PUBREC(7) for each current refusal reason is written, a PUBLISH with identifier 7 on the same connection, DUP clear and DUP set, is a fresh admission (a new operation) whose commit is answered by a successful PUBREC; its mutant (`conformance/mutants/MQTT-4.3.3-9.mutant`, the refused exchange kept) fails at `conformance-assert: second-use-admitted`. The reasons tried are 0x97 and 0x83, those of an admission the store refuses (`AckReason::refusing`). 0x87 refuses a PUBLISH before any admission. 0x80 is left out because this broker never sends it in a PUBREC: `AckReason` has no such value. The receive-credit test stays as complementary evidence. Previous note: After a refusing PUBREC the identifier is free and its receive credit returned."
       },
       {
         "id": "MQTT-4.3.3-10",
