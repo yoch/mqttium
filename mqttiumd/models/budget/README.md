@@ -19,7 +19,7 @@ MQTTIUM_MODELS_ALLOW_PENDING=1 python models/check_models.py
 | `repaired-will-refs` | Same cut-and-return proof when the client's queue fills `7/8` of `max_stored_messages` references instead of bytes (`SumWithinBudget`, `SameLimitsOpenAccepts`, `ClientDrains`). |
 | `repaired-open-raise` | Half-done `.mlog.next` rotation with accepted and capacity-refused commands survives crashes at every opening step and opens under raised limits or changed `(M, E)`. |
 | `repaired-open-noreceipt` | Valid trailing unreceipted frame at `R2 = C` stays rejected across crashes at every opening step when limits are raised because `R_lim = R2 + 1`. |
-| `repaired-open-lower` | Lowered explicit limits, changed `(M, E)` budget checks, and secured client-owner checks refuse without changing disk content (`RefusedOpenWritesNothing`), and a subsequent valid open succeeds. |
+| `repaired-open-lower` | Lowered explicit limits and changed `(M, E)` budget checks refuse without changing disk content (`RefusedOpenWritesNothing`), and a subsequent valid open succeeds. |
 | `repaired-open-calculated` | Lowered calculated budget opens without refusal, preserves every acknowledged message, and drains strictly downward (`CalculatedDrainsDown`). |
 | `repaired-open-sqlite-wal` | Crashed SQLite database with uncheckpointed `-wal` opened in log mode under a limit change checkpoints `-wal` before sidecar removal, preserving every acknowledged message across crashes. |
 | `reach-cut-full-bytes` | Reaches a cut client whose Will fired above `7/8` bytes, reconnected past the record 0037 wait, and drained its queue (`NoCutFullBytesWitness`). |
@@ -35,39 +35,41 @@ MQTTIUM_MODELS_ALLOW_PENDING=1 python models/check_models.py
 
 ## Correspondence
 
-The sidecar stays `specification` and `tests: []` pending implementation.
+The sidecar stays `specification`, applied to `proposed`: the budget, its two shares and the opening under other limits are built, on the format of `main`; the counters in `meta`, the constants `(M, E)` recorded there and the emergency replay page come with schemas 18 and 19.
+
+Each of the eight guards names the tests that replay it (`replayed_by`). For five of them those tests were seen failing with the mutation made in the code. Three were not tried yet: `rotation-after-image`, `refused-open-writes` and `skip-wal-checkpoint`. A test named below without a file is in `tests/conformance.rs` of `mqttiumd-store-sqlite` and, for those of the log, in `tests/log_conformance.rs` or `tests/log_faults.rs` of `mqttiumd-store-volatile`; `a_will_keeps_its_place_when_it_becomes_a_message` is a unit test of `mqttiumd-store-api`, and those on the wire are in `mqttiumd/tests/limits_wire.rs`.
 
 | Model action | Implementation predicate | Replay |
 | - | - | - |
-| `AdmitCmd1` | Ordinary live QoS 1 admission charges payload, topic, properties, overhead, and reference against the `7/8` messages share and logs a frame. | to be written with the stored budget |
-| `AttemptRefusedCmd2` | Over-limit admission is refused under active `meta` limits and logged (receipted or valid trailing unreceipted frame). | to be written with the stored budget |
-| `CheckpointClean` | Clean checkpoint image stamped with active limits and fresh empty `.mlog` at current revision. | to be written with the stored budget |
-| `AdmitRetainedV1` | Retained admission charges the `7/8` messages share, retained sub-cap, and `7/8` references. | to be written with the stored budget |
-| `EmergencyReplayOverBudget` | Single-copy emergency replay page shares retained payload, charges `E + H` and +1 reference on a full store. | to be written with the stored budget |
-| `ReplaceRetainedSmaller` | Retained replacement credits old retained reference first (preserving payload while replay holds a ref) before charging the new value. | to be written with the stored budget |
-| `ArmWill` | Arming a Will charges `topic + payload + M` and 1 Will count against the `1/8` Wills share and against the whole budget and reference limit. | to be written with the stored budget |
-| `FireWill` | Firing an armed Will moves its charge from Wills to messages, compared against the whole budget and whole reference limit only. | to be written with the stored budget |
-| `FinishOneRef` | Finishing a delivery credits `E` (or `L + M` on last ref) and exact publication header bytes `H`. | to be written with the stored budget |
-| `AdmitClientQueueMsg` | Ordinary queued message admission charges the `7/8` messages share (bytes and references) and refuses growth past `7/8`. | to be written with the stored budget |
-| `CutClient` | Network disconnect transitions a connected client's armed Will to pending publication. | to be written with the stored budget |
-| `FireClientWill` | Pending Will publishes into messages, compared against the whole budget and whole reference limit only so it succeeds when messages fill `7/8`. | to be written with the stored budget |
-| `ReconnectClientWithWill` | Returning client waits until its pending Will has published (record 0037), then opens and arms a new Will against `1/8` and the whole. | to be written with the stored budget |
-| `ReconnectClientNoWill` | Returning client waits until its pending Will has published (record 0037), then opens without a Will when the `1/8` share is occupied by unreceived fired Wills. | to be written with the stored budget |
-| `DrainClientQueue` | Connected client acknowledges and drains its queued messages. | to be written with the stored budget |
-| `FinishFiredWill` | Subscriber acknowledges and finishes a fired Will delivery. | to be written with the stored budget |
-| `ReopenSameLimits` | Store reopening under the same limits checks messages and Wills together against the whole budget and whole reference limit. | to be written with the stored budget |
-| `StartRotation` | Log rotation seals `.mlog` and creates unsealed `.mlog.next` at `R1` before image rewrite. | to be written with the stored budget |
-| `AdmitPostRotCmd5` | Post-rotation admission appends to `.mlog.next` and acknowledges to the client. | to be written with the stored budget |
-| `PersistStateForOpen` | Clean snapshot persistence of current state before reopening under changed limits or constants. | to be written with the stored budget |
-| `Crash` | Process loss discards volatile state at any point in live operation or the opening commit pass. | to be written with the stored budget |
-| `OpenReadOnlyPass` | Read-only pass reads image, replays logs under `meta` limits and constants, and runs `fit_check` without changing store content. | to be written with the stored budget |
-| `RetryAfterRefusal` | Following a refused opening, retrying with fitting limits succeeds against the unchanged store. | to be written with the stored budget |
-| `Step2_0_WalCheckpoint` | Commit pass checkpoints any SQLite `-wal` into the checkpoint file before sidecar removal. | to be written with the stored budget |
-| `Step2a_WriteImgR1` | Completes old rotation by writing `state_at_R1` under old limits when `C == R0` before renaming `.mlog.next`. | to be written with the stored budget |
-| `Step2a_RenameNext` | Renames `.mlog.next` over `.mlog` before any limit-change checkpoint. | to be written with the stored budget |
-| `Step2b_CleanLog` | Completes unrotated log housekeeping or creates a fresh empty `.mlog` at `C` when limits are unchanged. | to be written with the stored budget |
-| `Step2c_RemoveSidecars` | Removes SQLite sidecars before renaming the new limit-change image. | to be written with the stored budget |
-| `Step2c_WriteImgRlim` | Stamps new limit-change image at `R_lim = R2 + 1` so prior frames under old limits can never replay under new limits. | to be written with the stored budget |
-| `Step2d_FreshMlog` | Writes fresh empty `.mlog` at `base_revision = R_lim`. | to be written with the stored budget |
-| `Step2e_OpenEpoch` | Installs new limits and constants in memory and opens the new epoch. | to be written with the stored budget |
-| `Idle` | Terminal idle step once modeled obligations complete. | to be written with the stored budget |
+| `AdmitCmd1` | Ordinary live QoS 1 admission charges payload, topic, properties, overhead, and reference against the `7/8` messages share and logs a frame. | `the_account_is_the_sum_of_the_messages`: random histories against an account counted from scratch |
+| `AttemptRefusedCmd2` | Over-limit admission is refused under active `meta` limits and logged (receipted or valid trailing unreceipted frame). | `a_refused_message_stays_refused_in_the_next_run` (with its receipt), `a_frame_that_left_nothing_is_not_replayed_under_other_limits` (without) |
+| `CheckpointClean` | Clean checkpoint image stamped with active limits and fresh empty `.mlog` at current revision. | `a_frame_that_left_nothing_is_not_replayed_under_other_limits` |
+| `AdmitRetainedV1` | Retained admission charges the `7/8` messages share, retained sub-cap, and `7/8` references. | `the_account_is_the_sum_of_the_messages` |
+| `EmergencyReplayOverBudget` | Single-copy emergency replay page shares retained payload, charges `E + H` and +1 reference on a full store. | waits for the format (schemas 18 and 19): today a retained message sent to a new subscriber is refused when there is no room, and never goes over |
+| `ReplaceRetainedSmaller` | Retained replacement credits old retained reference first (preserving payload while replay holds a ref) before charging the new value. | `the_account_is_the_sum_of_the_messages`; over a limit, `a_file_over_a_limit_only_goes_down` |
+| `ArmWill` | Arming a Will charges `topic + payload + M` and 1 Will count against the `1/8` Wills share and against the whole budget and reference limit. | `a_will_keeps_its_place_when_it_becomes_a_message`, `wills_never_pass_a_limit` |
+| `FireWill` | Firing an armed Will moves its charge from Wills to messages, compared against the whole budget and whole reference limit only. | `a_will_keeps_its_place_when_it_becomes_a_message`, `wills_never_pass_a_limit` |
+| `FinishOneRef` | Finishing a delivery credits `E` (or `L + M` on last ref) and exact publication header bytes `H`. | `the_account_is_the_sum_of_the_messages` |
+| `AdmitClientQueueMsg` | Ordinary queued message admission charges the `7/8` messages share (bytes and references) and refuses growth past `7/8`. | `a_full_store_takes_the_client_that_empties_it`, by bytes and by references |
+| `CutClient` | Network disconnect transitions a connected client's armed Will to pending publication. | `a_full_store_takes_the_client_that_empties_it`; on the wire, `a_cut_client_empties_the_durable_store_it_fills` |
+| `FireClientWill` | Pending Will publishes into messages, compared against the whole budget and whole reference limit only so it succeeds when messages fill `7/8`. | `a_full_store_takes_the_client_that_empties_it`; on the wire, `a_cut_client_empties_the_durable_store_it_fills` |
+| `ReconnectClientWithWill` | Returning client waits until its pending Will has published (record 0037), then opens and arms a new Will against `1/8` and the whole. | `a_full_store_takes_the_client_that_empties_it`; the wait itself on the wire, `a_cut_client_empties_the_durable_store_it_fills` |
+| `ReconnectClientNoWill` | Returning client waits until its pending Will has published (record 0037), then opens without a Will when the `1/8` share is occupied by unreceived fired Wills. | `wills_never_pass_a_limit`, by bytes and by references; on the wire `references_at_their_limit`, with the messages at seven eighths and room left in the last eighth |
+| `DrainClientQueue` | Connected client acknowledges and drains its queued messages. | `a_full_store_takes_the_client_that_empties_it`; on the wire, `a_cut_client_empties_the_durable_store_it_fills` |
+| `FinishFiredWill` | Subscriber acknowledges and finishes a fired Will delivery. | on the wire, `references_at_their_limit` |
+| `ReopenSameLimits` | Store reopening under the same limits checks messages and Wills together against the whole budget and whole reference limit. | `wills_never_pass_a_limit`, by bytes and by references |
+| `StartRotation` | Log rotation seals `.mlog` and creates unsealed `.mlog.next` at `R1` before image rewrite. | `a_rotation_left_half_done_is_completed_before_a_change_of_limits` |
+| `AdmitPostRotCmd5` | Post-rotation admission appends to `.mlog.next` and acknowledges to the client. | `a_rotation_left_half_done_is_completed_before_a_change_of_limits` |
+| `PersistStateForOpen` | Clean snapshot persistence of current state before reopening under changed limits or constants. | `a_log_over_a_limit_is_refused_by_its_name`, `a_log_over_a_calculated_budget_opens`; changed `(M, E)` waits for the format (schemas 18 and 19) |
+| `Crash` | Process loss discards volatile state at any point in live operation or the opening commit pass. | an error injected at each step of the opening, one after the other: the tests of `log_faults.rs` named in this table. No process is killed between two steps |
+| `OpenReadOnlyPass` | Read-only pass reads image, replays logs under `meta` limits and constants, and runs `fit_check` without changing store content. | `a_log_over_a_limit_is_refused_by_its_name`, `a_change_of_limits_stopped_at_any_step_replays_the_same_answers`; changed `(M, E)` waits for the format (schemas 18 and 19) |
+| `RetryAfterRefusal` | Following a refused opening, retrying with fitting limits succeeds against the unchanged store. | `a_log_over_a_limit_is_refused_by_its_name` |
+| `Step2_0_WalCheckpoint` | Commit pass checkpoints any SQLite `-wal` into the checkpoint file before sidecar removal. | `a_killed_file_opened_as_a_log_keeps_its_last_commits` |
+| `Step2a_WriteImgR1` | Completes old rotation by writing `state_at_R1` under old limits when `C == R0` before renaming `.mlog.next`. | `a_rotation_left_half_done_is_completed_before_a_change_of_limits` |
+| `Step2a_RenameNext` | Renames `.mlog.next` over `.mlog` before any limit-change checkpoint. | `a_rotation_left_half_done_is_completed_before_a_change_of_limits` |
+| `Step2b_CleanLog` | Completes unrotated log housekeeping or creates a fresh empty `.mlog` at `C` when limits are unchanged. | `a_change_of_limits_stopped_at_any_step_replays_the_same_answers` |
+| `Step2c_RemoveSidecars` | Removes SQLite sidecars before renaming the new limit-change image. | `a_killed_file_opened_as_a_log_keeps_its_last_commits` |
+| `Step2c_WriteImgRlim` | Stamps new limit-change image at `R_lim = R2 + 1` so prior frames under old limits can never replay under new limits. | `a_change_of_limits_stopped_at_any_step_replays_the_same_answers`, `a_frame_that_left_nothing_is_not_replayed_under_other_limits` |
+| `Step2d_FreshMlog` | Writes fresh empty `.mlog` at `base_revision = R_lim`. | `a_change_of_limits_stopped_at_any_step_replays_the_same_answers` |
+| `Step2e_OpenEpoch` | Installs new limits and constants in memory and opens the new epoch. | `wills_never_pass_a_limit`, `a_log_over_a_calculated_budget_opens`; the constants wait for the format (schemas 18 and 19) |
+| `Idle` | Terminal idle step once modeled obligations complete. | none: a step of the model alone |

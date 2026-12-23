@@ -20,9 +20,8 @@
 (* - universal capacity rule: a limit refuses an operation only if the     *)
 (*   operation raises that total and the total after it exceeds the limit; *)
 (* - read-only fit_check: compares a limit only if strictly lowered (or    *)
-(*   for the three budgets only when (M, E) changes; secured client owners *)
-(*   compared on every opening; calculated budgets never refuse start-up   *)
-(*   and drain downward under the capacity rule);                          *)
+(*   for the three budgets only when (M, E) changes; calculated budgets    *)
+(*   never refuse start-up and drain downward under the capacity rule);    *)
 (* - append-only log opening with half-done .mlog.next rotation, valid     *)
 (*   trailing unreceipted frame, SQLite WAL checkpoint before sidecar      *)
 (*   removal, revision bump R_lim = R2 + 1, and crashes at every step.     *)
@@ -34,7 +33,7 @@ CONSTANTS
     WillFillMode,       \* "none", "bytes", "refs": exercise cut/return with record 0037 wait
     AllowRotation,      \* BOOLEAN: exercise half-done .mlog.next rotation and limit raise
     AllowNoReceiptLog,  \* BOOLEAN: exercise valid trailing unreceipted frame at R2 = C
-    AllowLowerOpen,     \* BOOLEAN: exercise lowered explicit limit, changed (M,E), secured owners
+    AllowLowerOpen,     \* BOOLEAN: exercise lowered explicit limit, changed (M,E)
     AllowCalcLower,     \* BOOLEAN: exercise lowered calculated budget
     StartWalPending,    \* BOOLEAN: start from crashed SQLite file with uncheckpointed -wal
     AllowCrashInOpen,   \* BOOLEAN: allow Crash between every pair of opening commit steps
@@ -84,15 +83,11 @@ ConstsRaised == [M |-> 4, E |-> 2]  \* Raised overhead constants (B = 2)
 \*                 q1+q2 = 56 == limitMessages(LWill); q3 refused (64 > 56)
 \*     refs mode:  q1 (L=1,H=13,p=1,r=13 -> 28, 13 refs), q2 (L=1,H=1,r=1 -> 4, 1 ref), q3 (same)
 \*                 q1+q2 = 14 refs == limitMsgRefs(LWill); q3 refused (15 > 14)
-L1        == [budget |-> 32, retBudget |-> 16, willBudget |-> 4, refs |-> 8,  willRefs |-> 1, sessions |-> 4]
-L2High    == [budget |-> 56, retBudget |-> 28, willBudget |-> 7, refs |-> 16, willRefs |-> 2, sessions |-> 4]
-L2Low     == [budget |-> 8,  retBudget |-> 4,  willBudget |-> 1, refs |-> 1,  willRefs |-> 0, sessions |-> 4]
-L2CalcLow == [budget |-> 8,  retBudget |-> 4,  willBudget |-> 1, refs |-> 8,  willRefs |-> 1, sessions |-> 4]
-L2SecLow  == [budget |-> 32, retBudget |-> 16, willBudget |-> 4, refs |-> 8,  willRefs |-> 1, sessions |-> 1]
-LWill     == [budget |-> 64, retBudget |-> 32, willBudget |-> 8, refs |-> 16, willRefs |-> 2, sessions |-> 4]
-
-\* Secured client-owner count (written by policy outside run admissions).
-SecClientOwners == 2
+L1        == [budget |-> 32, retBudget |-> 16, willBudget |-> 4, refs |-> 8,  willRefs |-> 1]
+L2High    == [budget |-> 56, retBudget |-> 28, willBudget |-> 7, refs |-> 16, willRefs |-> 2]
+L2Low     == [budget |-> 8,  retBudget |-> 4,  willBudget |-> 1, refs |-> 1,  willRefs |-> 0]
+L2CalcLow == [budget |-> 8,  retBudget |-> 4,  willBudget |-> 1, refs |-> 8,  willRefs |-> 1]
+LWill     == [budget |-> 64, retBudget |-> 32, willBudget |-> 8, refs |-> 16, willRefs |-> 2]
 
 \* Exact raw counter record.
 ZeroAcc == [
@@ -290,9 +285,8 @@ ReplaySeq(st0, rev0, seq, lim, c) ==
 \* - compares a limit only if strictly lowered (or for the 3 budgets only when (M,E) changed);
 \* - stored_memory_budget compares the whole (messages + wills <= budget);
 \* - max_stored_messages compares the whole (refs + wills <= refs);
-\* - calculated budgets never refuse start-up;
-\* - secured store compares security_client_owners on every opening.
-FitCheck(st, metaLim, metaC, runLim, runC, isCalc, isSecured) ==
+\* - calculated budgets never refuse start-up.
+FitCheck(st, metaLim, metaC, runLim, runC, isCalc) ==
     LET constsChanged == (runC # metaC)
         bOk == (isCalc \/ (~(runLim.budget < metaLim.budget) /\ ~constsChanged))
                \/ (TotalBudget(st.acc, runC) <= runLim.budget)
@@ -301,8 +295,7 @@ FitCheck(st, metaLim, metaC, runLim, runC, isCalc, isSecured) ==
         wOk == (isCalc \/ (~(runLim.willBudget < metaLim.willBudget) /\ ~constsChanged))
                \/ (WillsBudget(st.acc, runC) <= runLim.willBudget)
         refOk == (~(runLim.refs < metaLim.refs)) \/ (TotalRefs(st.acc) <= runLim.refs)
-        secOk == (~isSecured) \/ (SecClientOwners <= runLim.sessions)
-    IN bOk /\ rOk /\ wOk /\ refOk /\ secOk
+    IN bOk /\ rOk /\ wOk /\ refOk
 
 EmptyLog == [present |-> FALSE, sealed |-> FALSE, baseRev |-> 0, frames |-> <<>>]
 
@@ -326,7 +319,6 @@ VARIABLES
     openLim,                \* Target run limits
     openC,                  \* Target run constants
     openCalc,               \* Target budget is calculated rather than explicit
-    openSec,                \* Secured store check enabled
     recState,               \* Recovered business state from read-only pass
     recRev,                 \* Recovered revision R2 from read-only pass
     recR1Img,               \* Retained state_at_R1 when C == R0 and .mlog.next exists
@@ -364,7 +356,7 @@ willModeVars == <<
 vars == <<
     phase, ram, ramRev, ramLim, ramC, ramCalcLow, calcPeakBudget, calcGrewUnderExcess,
     img, walPending, walImg, mlog, mlogNext,
-    openLim, openC, openCalc, openSec, recState, recRev, recR1Img,
+    openLim, openC, openCalc, recState, recRev, recR1Img,
     openStatus, diskMutatedOnOpen,
     didCmd1, didCmd2, didRetV1, didRetV2, didEmergencyReplay, didWillArm, didWillFire,
     didFinish, didStartRot, didCmd5, openAttempts,
@@ -399,7 +391,6 @@ Init ==
     /\ openLim = InitLim
     /\ openC = ConstsBase
     /\ openCalc = FALSE
-    /\ openSec = FALSE
     /\ recState = EmptyState
     /\ recRev = 1
     /\ recR1Img = [rev |-> 1, limits |-> InitLim, consts |-> ConstsBase, st |-> EmptyState]
@@ -444,7 +435,7 @@ AdmitCmd1 ==
           /\ calcGrewUnderExcess' = (calcGrewUnderExcess \/ grew)
           /\ UNCHANGED <<phase, ramLim, ramC, ramCalcLow, calcPeakBudget,
                          img, walPending, walImg, mlogNext,
-                         openLim, openC, openCalc, openSec, recState, recRev,
+                         openLim, openC, openCalc, recState, recRev,
                          recR1Img, openStatus, diskMutatedOnOpen,
                          didCmd2, didRetV1, didRetV2, didEmergencyReplay,
                          didWillArm, didWillFire, didFinish, didStartRot,
@@ -465,7 +456,7 @@ AttemptRefusedCmd2 ==
             /\ UNCHANGED <<phase, ram, ramRev, ramLim, ramC, ramCalcLow,
                            calcPeakBudget, calcGrewUnderExcess,
                            img, walPending, walImg, mlogNext,
-                           openLim, openC, openCalc, openSec, recState, recRev,
+                           openLim, openC, openCalc, recState, recRev,
                            recR1Img, openStatus, diskMutatedOnOpen,
                            didCmd1, didRetV1, didRetV2, didEmergencyReplay,
                            didWillArm, didWillFire, didFinish, didStartRot,
@@ -479,7 +470,7 @@ AttemptRefusedCmd2 ==
                   /\ UNCHANGED <<phase, ram, ramRev, ramLim, ramC, ramCalcLow,
                                  calcPeakBudget, calcGrewUnderExcess,
                                  img, walPending, walImg, mlogNext,
-                                 openLim, openC, openCalc, openSec, recState, recRev,
+                                 openLim, openC, openCalc, recState, recRev,
                                  recR1Img, openStatus, diskMutatedOnOpen,
                                  didCmd1, didRetV1, didRetV2, didEmergencyReplay,
                                  didWillArm, didWillFire, didFinish, didStartRot,
@@ -495,7 +486,7 @@ CheckpointClean ==
     /\ UNCHANGED <<phase, ram, ramRev, ramLim, ramC, ramCalcLow,
                    calcPeakBudget, calcGrewUnderExcess,
                    walPending, walImg, mlogNext,
-                   openLim, openC, openCalc, openSec, recState, recRev,
+                   openLim, openC, openCalc, recState, recRev,
                    recR1Img, openStatus, diskMutatedOnOpen,
                    didCmd1, didCmd2, didRetV1, didRetV2, didEmergencyReplay,
                    didWillArm, didWillFire, didFinish, didStartRot,
@@ -518,7 +509,7 @@ AdmitRetainedV1 ==
           /\ didRetV1' = TRUE
           /\ UNCHANGED <<phase, ramLim, ramC, ramCalcLow, calcPeakBudget,
                          calcGrewUnderExcess, img, walPending, walImg, mlog, mlogNext,
-                         openLim, openC, openCalc, openSec, recState, recRev,
+                         openLim, openC, openCalc, recState, recRev,
                          recR1Img, openStatus, diskMutatedOnOpen,
                          didCmd1, didCmd2, didRetV2, didEmergencyReplay,
                          didWillArm, didWillFire, didFinish, didStartRot,
@@ -535,7 +526,7 @@ EmergencyReplayOverBudget ==
           /\ didEmergencyReplay' = TRUE
           /\ UNCHANGED <<phase, ramLim, ramC, ramCalcLow, calcPeakBudget,
                          calcGrewUnderExcess, img, walPending, walImg, mlog, mlogNext,
-                         openLim, openC, openCalc, openSec, recState, recRev,
+                         openLim, openC, openCalc, recState, recRev,
                          recR1Img, openStatus, diskMutatedOnOpen,
                          didCmd1, didCmd2, didRetV1, didRetV2,
                          didWillArm, didWillFire, didFinish, didStartRot,
@@ -563,7 +554,7 @@ ReplaceRetainedSmaller ==
           /\ didRetV2' = TRUE
           /\ UNCHANGED <<phase, ramLim, ramC, ramCalcLow, calcPeakBudget,
                          calcGrewUnderExcess, img, walPending, walImg, mlog, mlogNext,
-                         openLim, openC, openCalc, openSec, recState, recRev,
+                         openLim, openC, openCalc, recState, recRev,
                          recR1Img, openStatus, diskMutatedOnOpen,
                          didCmd1, didCmd2, didRetV1, didEmergencyReplay,
                          didWillArm, didWillFire, didFinish, didStartRot,
@@ -579,7 +570,7 @@ ArmWill ==
           /\ didWillArm' = TRUE
           /\ UNCHANGED <<phase, ramLim, ramC, ramCalcLow, calcPeakBudget,
                          calcGrewUnderExcess, img, walPending, walImg, mlog, mlogNext,
-                         openLim, openC, openCalc, openSec, recState, recRev,
+                         openLim, openC, openCalc, recState, recRev,
                          recR1Img, openStatus, diskMutatedOnOpen,
                          didCmd1, didCmd2, didRetV1, didRetV2, didEmergencyReplay,
                          didWillFire, didFinish, didStartRot,
@@ -598,7 +589,7 @@ FireWill ==
           /\ didWillFire' = TRUE
           /\ UNCHANGED <<phase, ramLim, ramC, ramCalcLow, calcPeakBudget,
                          calcGrewUnderExcess, img, walPending, walImg, mlog, mlogNext,
-                         openLim, openC, openCalc, openSec, recState, recRev,
+                         openLim, openC, openCalc, recState, recRev,
                          recR1Img, openStatus, diskMutatedOnOpen,
                          didCmd1, didCmd2, didRetV1, didRetV2, didEmergencyReplay,
                          didWillArm, didFinish, didStartRot,
@@ -630,7 +621,7 @@ FinishOneRef ==
     /\ calcPeakBudget' = IF ramCalcLow THEN Min(calcPeakBudget, TotalBudget(ram'.acc, ramC)) ELSE calcPeakBudget
     /\ UNCHANGED <<phase, ramLim, ramC, ramCalcLow, calcGrewUnderExcess,
                    img, walPending, walImg, mlog, mlogNext,
-                   openLim, openC, openCalc, openSec, recState, recRev,
+                   openLim, openC, openCalc, recState, recRev,
                    recR1Img, openStatus, diskMutatedOnOpen,
                    didCmd1, didCmd2, didRetV1, didRetV2, didEmergencyReplay,
                    didWillArm, didWillFire, didStartRot,
@@ -656,7 +647,7 @@ AdmitClientQueueMsg ==
           /\ didAdmitQ' = didAdmitQ + 1
           /\ UNCHANGED <<phase, ramRev, ramLim, ramC, ramCalcLow, calcPeakBudget,
                          calcGrewUnderExcess, img, walPending, walImg, mlog, mlogNext,
-                         openLim, openC, openCalc, openSec, recState, recRev,
+                         openLim, openC, openCalc, recState, recRev,
                          recR1Img, openStatus, diskMutatedOnOpen,
                          didCmd1, didCmd2, didRetV1, didRetV2, didEmergencyReplay,
                          didWillArm, didWillFire, didFinish, didStartRot,
@@ -674,7 +665,7 @@ CutClient ==
     /\ cuts' = cuts + 1
     /\ UNCHANGED <<phase, ramRev, ramLim, ramC, ramCalcLow, calcPeakBudget,
                    calcGrewUnderExcess, img, walPending, walImg, mlog, mlogNext,
-                   openLim, openC, openCalc, openSec, recState, recRev,
+                   openLim, openC, openCalc, recState, recRev,
                    recR1Img, openStatus, diskMutatedOnOpen,
                    didCmd1, didCmd2, didRetV1, didRetV2, didEmergencyReplay,
                    didWillArm, didWillFire, didFinish, didStartRot,
@@ -701,7 +692,7 @@ FireClientWill ==
           /\ hadFullCutFire' = (hadFullCutFire \/ overShare)
           /\ UNCHANGED <<phase, ramRev, ramLim, ramC, ramCalcLow, calcPeakBudget,
                          calcGrewUnderExcess, img, walPending, walImg, mlog, mlogNext,
-                         openLim, openC, openCalc, openSec, recState, recRev,
+                         openLim, openC, openCalc, recState, recRev,
                          recR1Img, openStatus, diskMutatedOnOpen,
                          didCmd1, didCmd2, didRetV1, didRetV2, didEmergencyReplay,
                          didWillArm, didWillFire, didFinish, didStartRot,
@@ -721,7 +712,7 @@ ReconnectClientWithWill ==
           /\ ram' = [ram EXCEPT !.cWill = "armed", !.acc = acc1]
           /\ UNCHANGED <<phase, ramRev, ramLim, ramC, ramCalcLow, calcPeakBudget,
                          calcGrewUnderExcess, img, walPending, walImg, mlog, mlogNext,
-                         openLim, openC, openCalc, openSec, recState, recRev,
+                         openLim, openC, openCalc, recState, recRev,
                          recR1Img, openStatus, diskMutatedOnOpen,
                          didCmd1, didCmd2, didRetV1, didRetV2, didEmergencyReplay,
                          didWillArm, didWillFire, didFinish, didStartRot,
@@ -737,7 +728,7 @@ ReconnectClientNoWill ==
     /\ clientSt' = "connected"
     /\ UNCHANGED <<phase, ram, ramRev, ramLim, ramC, ramCalcLow, calcPeakBudget,
                    calcGrewUnderExcess, img, walPending, walImg, mlog, mlogNext,
-                   openLim, openC, openCalc, openSec, recState, recRev,
+                   openLim, openC, openCalc, recState, recRev,
                    recR1Img, openStatus, diskMutatedOnOpen,
                    didCmd1, didCmd2, didRetV1, didRetV2, didEmergencyReplay,
                    didWillArm, didWillFire, didFinish, didStartRot,
@@ -761,7 +752,7 @@ DrainClientQueue ==
                   (sawCutFullRefsDrained \/ (WillFillMode = "refs" /\ hadFullCutFire /\ rem = {}))
            /\ UNCHANGED <<phase, ramRev, ramLim, ramC, ramCalcLow, calcPeakBudget,
                           calcGrewUnderExcess, img, walPending, walImg, mlog, mlogNext,
-                          openLim, openC, openCalc, openSec, recState, recRev,
+                          openLim, openC, openCalc, recState, recRev,
                           recR1Img, openStatus, diskMutatedOnOpen,
                           didCmd1, didCmd2, didRetV1, didRetV2, didEmergencyReplay,
                           didWillArm, didWillFire, didFinish, didStartRot,
@@ -778,7 +769,7 @@ FinishFiredWill ==
         IN /\ ram' = [ram EXCEPT !.firedWills = @ \ {w}, !.acc = acc1]
            /\ UNCHANGED <<phase, ramRev, ramLim, ramC, ramCalcLow, calcPeakBudget,
                           calcGrewUnderExcess, img, walPending, walImg, mlog, mlogNext,
-                          openLim, openC, openCalc, openSec, recState, recRev,
+                          openLim, openC, openCalc, recState, recRev,
                           recR1Img, openStatus, diskMutatedOnOpen,
                           didCmd1, didCmd2, didRetV1, didRetV2, didEmergencyReplay,
                           didWillArm, didWillFire, didFinish, didStartRot,
@@ -794,7 +785,7 @@ ReopenSameLimits ==
     /\ didReopenCheck' = TRUE
     /\ UNCHANGED <<phase, ram, ramRev, ramLim, ramC, ramCalcLow, calcPeakBudget,
                    calcGrewUnderExcess, img, walPending, walImg, mlog, mlogNext,
-                   openLim, openC, openCalc, openSec, recState, recRev,
+                   openLim, openC, openCalc, recState, recRev,
                    recR1Img, diskMutatedOnOpen,
                    didCmd1, didCmd2, didRetV1, didRetV2, didEmergencyReplay,
                    didWillArm, didWillFire, didFinish, didStartRot,
@@ -814,7 +805,7 @@ StartRotation ==
     /\ UNCHANGED <<phase, ram, ramRev, ramLim, ramC, ramCalcLow,
                    calcPeakBudget, calcGrewUnderExcess,
                    img, walPending, walImg,
-                   openLim, openC, openCalc, openSec, recState, recRev,
+                   openLim, openC, openCalc, recState, recRev,
                    recR1Img, openStatus, diskMutatedOnOpen,
                    didCmd1, didCmd2, didRetV1, didRetV2, didEmergencyReplay,
                    didWillArm, didWillFire, didFinish,
@@ -834,7 +825,7 @@ AdmitPostRotCmd5 ==
           /\ UNCHANGED <<phase, ramLim, ramC, ramCalcLow,
                          calcPeakBudget, calcGrewUnderExcess,
                          img, walPending, walImg, mlog,
-                         openLim, openC, openCalc, openSec, recState, recRev,
+                         openLim, openC, openCalc, recState, recRev,
                          recR1Img, openStatus, diskMutatedOnOpen,
                          didCmd1, didCmd2, didRetV1, didRetV2, didEmergencyReplay,
                          didWillArm, didWillFire, didFinish, didStartRot,
@@ -849,7 +840,7 @@ PersistStateForOpen ==
     /\ UNCHANGED <<phase, ram, ramRev, ramLim, ramC, ramCalcLow,
                    calcPeakBudget, calcGrewUnderExcess,
                    walPending, walImg, mlogNext,
-                   openLim, openC, openCalc, openSec, recState, recRev,
+                   openLim, openC, openCalc, recState, recRev,
                    recR1Img, openStatus, diskMutatedOnOpen,
                    didCmd1, didCmd2, didRetV1, didRetV2, didEmergencyReplay,
                    didWillArm, didWillFire, didFinish, didStartRot,
@@ -878,23 +869,22 @@ Crash ==
     /\ diskMutatedOnOpen' = FALSE
     /\ UNCHANGED <<ramLim, ramC, calcPeakBudget, calcGrewUnderExcess,
                    img, walPending, walImg, mlog, mlogNext,
-                   openLim, openC, openCalc, openSec, recState, recRev, recR1Img,
+                   openLim, openC, openCalc, recState, recRev, recR1Img,
                    didCmd1, didCmd2, didRetV1, didRetV2, didEmergencyReplay,
                    didWillArm, didWillFire, didFinish, didStartRot,
                    didCmd5, openAttempts, ackedCmds, refusedCmds, willModeVars>>
 
-\* Candidate opening profiles (run limits, run constants, isCalc, isSecured) per config.
+\* Candidate opening profiles (run limits, run constants, isCalc) per config.
 OpenTargets ==
     IF AllowRotation \/ AllowNoReceiptLog \/ StartWalPending
-    THEN { [lim |-> L2High, c |-> ConstsBase,   calc |-> FALSE, sec |-> FALSE],
-           [lim |-> L2High, c |-> ConstsRaised, calc |-> FALSE, sec |-> FALSE] }
+    THEN { [lim |-> L2High, c |-> ConstsBase,   calc |-> FALSE],
+           [lim |-> L2High, c |-> ConstsRaised, calc |-> FALSE] }
     ELSE IF AllowLowerOpen
-    THEN { [lim |-> L2Low,    c |-> ConstsBase,   calc |-> FALSE, sec |-> FALSE],
-           [lim |-> L1,       c |-> ConstsRaised, calc |-> FALSE, sec |-> FALSE],
-           [lim |-> L2SecLow, c |-> ConstsBase,   calc |-> FALSE, sec |-> TRUE],
-           [lim |-> L2High,   c |-> ConstsBase,   calc |-> FALSE, sec |-> FALSE] }
+    THEN { [lim |-> L2Low,    c |-> ConstsBase,   calc |-> FALSE],
+           [lim |-> L1,       c |-> ConstsRaised, calc |-> FALSE],
+           [lim |-> L2High,   c |-> ConstsBase,   calc |-> FALSE] }
     ELSE IF AllowCalcLower
-    THEN { [lim |-> L2CalcLow, c |-> ConstsBase, calc |-> TRUE, sec |-> FALSE] }
+    THEN { [lim |-> L2CalcLow, c |-> ConstsBase, calc |-> TRUE] }
     ELSE {}
 
 \* 13. Read-only pass: read img (through -wal if walPending), verify headers,
@@ -918,7 +908,7 @@ OpenReadOnlyPass ==
                 /\ UNCHANGED <<phase, ram, ramRev, ramLim, ramC, ramCalcLow,
                                calcPeakBudget, calcGrewUnderExcess,
                                img, walPending, walImg, mlog, mlogNext,
-                               openLim, openC, openCalc, openSec, recState,
+                               openLim, openC, openCalc, recState,
                                recRev, recR1Img, diskMutatedOnOpen,
                                didCmd1, didCmd2, didRetV1, didRetV2,
                                didEmergencyReplay, didWillArm, didWillFire,
@@ -937,7 +927,7 @@ OpenReadOnlyPass ==
                         THEN ReplaySeq(baseImg.st, baseImg.rev, mlog.frames, rLim, rC)
                         ELSE [st |-> baseImg.st, rev |-> baseImg.rev]
                     fits == FitCheck(afterAll.st, baseImg.limits, baseImg.consts,
-                                     tgt.lim, tgt.c, tgt.calc, tgt.sec)
+                                     tgt.lim, tgt.c, tgt.calc)
                 IN IF ~fits
                    THEN /\ openStatus' = "refused"
                         /\ openAttempts' = openAttempts + 1
@@ -945,7 +935,7 @@ OpenReadOnlyPass ==
                         /\ UNCHANGED <<phase, ram, ramRev, ramLim, ramC, ramCalcLow,
                                        calcPeakBudget, calcGrewUnderExcess,
                                        img, walPending, walImg, mlog, mlogNext,
-                                       openLim, openC, openCalc, openSec,
+                                       openLim, openC, openCalc,
                                        recState, recRev, recR1Img,
                                        didCmd1, didCmd2, didRetV1, didRetV2,
                                        didEmergencyReplay, didWillArm, didWillFire,
@@ -955,7 +945,6 @@ OpenReadOnlyPass ==
                         /\ openLim' = tgt.lim
                         /\ openC' = tgt.c
                         /\ openCalc' = tgt.calc
-                        /\ openSec' = tgt.sec
                         /\ recState' = afterAll.st
                         /\ recRev' = afterAll.rev
                         /\ recR1Img' = r1Img
@@ -978,7 +967,7 @@ RetryAfterRefusal ==
     /\ UNCHANGED <<phase, ram, ramRev, ramLim, ramC, ramCalcLow,
                    calcPeakBudget, calcGrewUnderExcess,
                    img, walPending, walImg, mlog, mlogNext,
-                   openLim, openC, openCalc, openSec, recState, recRev, recR1Img,
+                   openLim, openC, openCalc, recState, recRev, recR1Img,
                    didCmd1, didCmd2, didRetV1, didRetV2, didEmergencyReplay,
                    didWillArm, didWillFire, didFinish, didStartRot,
                    didCmd5, openAttempts, ackedCmds, refusedCmds, willModeVars>>
@@ -995,7 +984,7 @@ Step2_0_WalCheckpoint ==
     /\ UNCHANGED <<ram, ramRev, ramLim, ramC, ramCalcLow,
                    calcPeakBudget, calcGrewUnderExcess,
                    walImg, mlog, mlogNext,
-                   openLim, openC, openCalc, openSec, recState, recRev, recR1Img,
+                   openLim, openC, openCalc, recState, recRev, recR1Img,
                    openStatus, didCmd1, didCmd2, didRetV1, didRetV2,
                    didEmergencyReplay, didWillArm, didWillFire, didFinish,
                    didStartRot, didCmd5, openAttempts, ackedCmds, refusedCmds, willModeVars>>
@@ -1012,7 +1001,7 @@ Step2a_WriteImgR1 ==
     /\ UNCHANGED <<ram, ramRev, ramLim, ramC, ramCalcLow,
                    calcPeakBudget, calcGrewUnderExcess,
                    walPending, walImg, mlog, mlogNext,
-                   openLim, openC, openCalc, openSec, recState, recRev, recR1Img,
+                   openLim, openC, openCalc, recState, recRev, recR1Img,
                    openStatus, didCmd1, didCmd2, didRetV1, didRetV2,
                    didEmergencyReplay, didWillArm, didWillFire, didFinish,
                    didStartRot, didCmd5, openAttempts, ackedCmds, refusedCmds, willModeVars>>
@@ -1028,7 +1017,7 @@ Step2a_RenameNext ==
     /\ UNCHANGED <<ram, ramRev, ramLim, ramC, ramCalcLow,
                    calcPeakBudget, calcGrewUnderExcess,
                    img, walPending, walImg,
-                   openLim, openC, openCalc, openSec, recState, recRev, recR1Img,
+                   openLim, openC, openCalc, recState, recRev, recR1Img,
                    openStatus, didCmd1, didCmd2, didRetV1, didRetV2,
                    didEmergencyReplay, didWillArm, didWillFire, didFinish,
                    didStartRot, didCmd5, openAttempts, ackedCmds, refusedCmds, willModeVars>>
@@ -1047,7 +1036,7 @@ Step2b_CleanLog ==
     /\ UNCHANGED <<ram, ramRev, ramLim, ramC, ramCalcLow,
                    calcPeakBudget, calcGrewUnderExcess,
                    img, walPending, walImg, mlogNext,
-                   openLim, openC, openCalc, openSec, recState, recRev, recR1Img,
+                   openLim, openC, openCalc, recState, recRev, recR1Img,
                    openStatus, didCmd1, didCmd2, didRetV1, didRetV2,
                    didEmergencyReplay, didWillArm, didWillFire, didFinish,
                    didStartRot, didCmd5, openAttempts, ackedCmds, refusedCmds, willModeVars>>
@@ -1062,7 +1051,7 @@ Step2c_RemoveSidecars ==
     /\ UNCHANGED <<ram, ramRev, ramLim, ramC, ramCalcLow,
                    calcPeakBudget, calcGrewUnderExcess,
                    img, walImg, mlog, mlogNext,
-                   openLim, openC, openCalc, openSec, recState, recRev, recR1Img,
+                   openLim, openC, openCalc, recState, recRev, recR1Img,
                    openStatus, didCmd1, didCmd2, didRetV1, didRetV2,
                    didEmergencyReplay, didWillArm, didWillFire, didFinish,
                    didStartRot, didCmd5, openAttempts, ackedCmds, refusedCmds, willModeVars>>
@@ -1079,7 +1068,7 @@ Step2c_WriteImgRlim ==
           /\ UNCHANGED <<ram, ramRev, ramLim, ramC, ramCalcLow,
                          calcPeakBudget, calcGrewUnderExcess,
                          walPending, walImg, mlog, mlogNext,
-                         openLim, openC, openCalc, openSec, recState, recR1Img,
+                         openLim, openC, openCalc, recState, recR1Img,
                          openStatus, didCmd1, didCmd2, didRetV1, didRetV2,
                          didEmergencyReplay, didWillArm, didWillFire, didFinish,
                          didStartRot, didCmd5, openAttempts, ackedCmds, refusedCmds, willModeVars>>
@@ -1094,7 +1083,7 @@ Step2d_FreshMlog ==
     /\ UNCHANGED <<ram, ramRev, ramLim, ramC, ramCalcLow,
                    calcPeakBudget, calcGrewUnderExcess,
                    img, walPending, walImg,
-                   openLim, openC, openCalc, openSec, recState, recRev, recR1Img,
+                   openLim, openC, openCalc, recState, recRev, recR1Img,
                    openStatus, didCmd1, didCmd2, didRetV1, didRetV2,
                    didEmergencyReplay, didWillArm, didWillFire, didFinish,
                    didStartRot, didCmd5, openAttempts, ackedCmds, refusedCmds, willModeVars>>
@@ -1111,7 +1100,7 @@ Step2e_OpenEpoch ==
     /\ ramCalcLow' = (openCalc /\ TotalBudget(recState.acc, openC) > openLim.budget)
     /\ calcPeakBudget' = TotalBudget(recState.acc, openC)
     /\ UNCHANGED <<calcGrewUnderExcess, img, walPending, walImg, mlog, mlogNext,
-                   openLim, openC, openCalc, openSec, recState, recRev, recR1Img,
+                   openLim, openC, openCalc, recState, recRev, recR1Img,
                    openStatus, diskMutatedOnOpen,
                    didCmd1, didCmd2, didRetV1, didRetV2, didEmergencyReplay,
                    didWillArm, didWillFire, didFinish, didStartRot,

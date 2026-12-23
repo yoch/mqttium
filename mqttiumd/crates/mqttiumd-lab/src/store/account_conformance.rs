@@ -1142,6 +1142,9 @@ fn wills_never_pass<S: DurableStore>(
         let end = end_will(operation, guard, SessionExpiry::OnDisconnect, true);
         assert!(w.store.apply(&end).committed_now());
         let state = w.store.snapshot().unwrap();
+        let held = state.accounts;
+        assert!(held.stored_bytes() <= limits.stored_bytes);
+        assert!(held.references.get() + held.wills <= limits.references.get());
         let will = *state.wills.keys().next().expect("the Will waits");
         let message = will_message(&state, w.epoch, sequence + 2, will, &[w.c]);
         assert!(w.store.apply(&message).committed_now());
