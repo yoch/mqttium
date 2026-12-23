@@ -1,4 +1,5 @@
-//! Atomic Schema-14 / Schema-15 snapshot writer for `DurableState`.
+//! Atomic snapshot writer for the rows of a state (`StateRows`), in the
+//! schema of the store that opens it.
 //!
 //! Writes a complete, self-contained SQLite database image into a sibling
 //! temporary file in `journal_mode = DELETE`, syncs the file descriptor,
@@ -14,9 +15,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 
-use mqttiumd_contract::will::WillState;
+use mqttiumd_contract::command::EpochLedger;
+use mqttiumd_contract::ids::{
+    DeliveryId, InboundPacketId, OperationId, PayloadId, PublicationId, Revision, RunEpoch,
+    SessionId,
+};
+use mqttiumd_contract::receipts::ReceiptClosure;
+use mqttiumd_contract::will::{WillIntent, WillState};
 use mqttiumd_store_api::progress::{advance, watched};
-use mqttiumd_store_api::{DurableState, ReadError};
+use mqttiumd_store_api::{
+    Accounts, DurableState, InboundRecord, Limits, ObligationRecord, OperationRecord,
+    OutboundRecord, PayloadRecord, PublicationRecord, ReadError, RetainedRecord, RouteTarget,
+    SessionClockAnchor, SessionRecord,
+};
 
 use crate::{
     FORMAT, Fault, Meta, OpenError, STATEMENT_STEPS, StoragePolicy, WriterLease, cause_code,
@@ -25,6 +36,127 @@ use crate::{
 };
 
 static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// The values of a state that are not rows.
+#[derive(Clone, Copy, Debug)]
+pub struct StateMeta {
+    pub ledger: EpochLedger,
+    pub collected_through: RunEpoch,
+    pub revision: u64,
+    pub limits: Limits,
+    pub accounts: Accounts,
+    pub next_session: SessionId,
+    pub session_clock: Option<SessionClockAnchor>,
+    pub route_revision: Revision,
+}
+
+/// A state as the image writer reads it: each table in the order of its key,
+/// a row at a time. The writer borrows a record during its call, so that a
+/// source that keeps its rows in another form may build each in the same
+/// place. A table ends at the first error of the writer.
+pub trait StateRows {
+    fn meta(&self) -> StateMeta;
+    fn sessions(&self, write: impl FnMut(SessionId, &SessionRecord) -> Written) -> Written;
+    fn wills(&self, write: impl FnMut(OperationId, &WillIntent) -> Written) -> Written;
+    /// The targets of a topic with their positions, in the order they
+    /// subscribed.
+    fn routes(&self, write: impl FnMut(&[u8], usize, &RouteTarget) -> Written) -> Written;
+    fn operations(&self, write: impl FnMut(OperationId, &OperationRecord) -> Written) -> Written;
+    fn fences(&self, write: impl FnMut(OperationId) -> Written) -> Written;
+    fn receipt_frontiers(&self, write: impl FnMut(&ReceiptClosure) -> Written) -> Written;
+    fn publications(
+        &self,
+        write: impl FnMut(PublicationId, &PublicationRecord) -> Written,
+    ) -> Written;
+    fn retained(&self, write: impl FnMut(&[u8], &RetainedRecord) -> Written) -> Written;
+    fn payloads(&self, write: impl FnMut(PayloadId, &PayloadRecord) -> Written) -> Written;
+    fn obligations(&self, write: impl FnMut(DeliveryId, &ObligationRecord) -> Written) -> Written;
+    fn outbound(&self, write: impl FnMut(DeliveryId, &OutboundRecord) -> Written) -> Written;
+    fn inbound(
+        &self,
+        write: impl FnMut(SessionId, InboundPacketId, &InboundRecord) -> Written,
+    ) -> Written;
+}
+
+/// What the image writer answers to a row.
+pub type Written = Result<(), OpenError>;
+
+impl StateRows for DurableState {
+    fn meta(&self) -> StateMeta {
+        StateMeta {
+            ledger: self.ledger,
+            collected_through: self.collected_through,
+            revision: self.revision,
+            limits: self.limits,
+            accounts: self.accounts,
+            next_session: self.next_session,
+            session_clock: self.session_clock,
+            route_revision: self.route_revision,
+        }
+    }
+
+    fn sessions(&self, mut write: impl FnMut(SessionId, &SessionRecord) -> Written) -> Written {
+        (self.sessions.iter()).try_for_each(|(id, row)| write(*id, row))
+    }
+
+    fn wills(&self, mut write: impl FnMut(OperationId, &WillIntent) -> Written) -> Written {
+        (self.wills.iter()).try_for_each(|(id, intent)| write(*id, intent))
+    }
+
+    fn routes(&self, mut write: impl FnMut(&[u8], usize, &RouteTarget) -> Written) -> Written {
+        (self.routes.iter()).try_for_each(|(topic, targets)| {
+            (targets.iter().enumerate()).try_for_each(|(at, target)| write(topic, at, target))
+        })
+    }
+
+    fn operations(
+        &self,
+        mut write: impl FnMut(OperationId, &OperationRecord) -> Written,
+    ) -> Written {
+        (self.operations.iter()).try_for_each(|(id, record)| write(*id, record))
+    }
+
+    fn fences(&self, write: impl FnMut(OperationId) -> Written) -> Written {
+        self.fences.iter().copied().try_for_each(write)
+    }
+
+    fn receipt_frontiers(&self, write: impl FnMut(&ReceiptClosure) -> Written) -> Written {
+        self.receipt_frontiers.values().try_for_each(write)
+    }
+
+    fn publications(
+        &self,
+        mut write: impl FnMut(PublicationId, &PublicationRecord) -> Written,
+    ) -> Written {
+        (self.publications.iter()).try_for_each(|(id, row)| write(*id, row))
+    }
+
+    fn retained(&self, mut write: impl FnMut(&[u8], &RetainedRecord) -> Written) -> Written {
+        (self.retained.iter()).try_for_each(|(topic, row)| write(topic, row))
+    }
+
+    fn payloads(&self, mut write: impl FnMut(PayloadId, &PayloadRecord) -> Written) -> Written {
+        (self.payloads.iter()).try_for_each(|(id, payload)| write(*id, payload))
+    }
+
+    fn obligations(
+        &self,
+        mut write: impl FnMut(DeliveryId, &ObligationRecord) -> Written,
+    ) -> Written {
+        (self.obligations.iter()).try_for_each(|(id, row)| write(*id, row))
+    }
+
+    fn outbound(&self, mut write: impl FnMut(DeliveryId, &OutboundRecord) -> Written) -> Written {
+        (self.outbound.iter()).try_for_each(|(id, row)| write(*id, row))
+    }
+
+    fn inbound(
+        &self,
+        mut write: impl FnMut(SessionId, InboundPacketId, &InboundRecord) -> Written,
+    ) -> Written {
+        (self.inbound.iter()).try_for_each(|((session, packet), row)| write(*session, *packet, row))
+    }
+}
 
 fn sibling_temp_path(path: &Path) -> PathBuf {
     let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -72,8 +204,8 @@ pub fn sync_parent_dir(path: &Path) -> Result<(), OpenError> {
         .map_err(OpenError::WriterLock)
 }
 
-/// Atomically writes `state` as a complete Schema-14 (or Schema-15 when
-/// `policy` is `Some`) SQLite database at `path`.
+/// Atomically writes `state` as a complete SQLite database at `path`, in the
+/// schema with a security policy when `policy` is `Some`.
 ///
 /// The caller must hold the exclusive `WriterLease` for `path`.
 /// Preserves existing file permissions on `path` and verifies `fsync` of both
@@ -83,7 +215,7 @@ pub fn sync_parent_dir(path: &Path) -> Result<(), OpenError> {
 /// sync that follows the rename can fail after the rename took effect.
 pub fn save_state_atomic(
     path: &Path,
-    state: &DurableState,
+    state: &impl StateRows,
     policy: Option<&StoragePolicy>,
     lease: &WriterLease,
 ) -> Result<(), OpenError> {
@@ -108,7 +240,7 @@ pub fn save_state_atomic(
 /// `path`; the image takes the permissions of the file it will replace.
 pub fn prepare_state_image(
     path: &Path,
-    state: &DurableState,
+    state: &impl StateRows,
     policy: Option<&StoragePolicy>,
     lease: &WriterLease,
 ) -> Result<PathBuf, OpenError> {
@@ -130,7 +262,7 @@ pub struct PreparedImage {
 pub fn prepare_state_image_in(
     dir: &Path,
     path: &Path,
-    state: &DurableState,
+    state: &impl StateRows,
     policy: Option<&StoragePolicy>,
     lease: &WriterLease,
 ) -> Result<PreparedImage, OpenError> {
@@ -142,7 +274,7 @@ pub fn prepare_state_image_in(
 fn prepare_image_at(
     tmp: PathBuf,
     path: &Path,
-    state: &DurableState,
+    state: &impl StateRows,
     policy: Option<&StoragePolicy>,
     lease: &WriterLease,
 ) -> Result<PreparedImage, OpenError> {
@@ -255,7 +387,7 @@ impl ImageParts {
 
 fn write_snapshot_file(
     tmp: &Path,
-    state: &DurableState,
+    state: &impl StateRows,
     policy: Option<&StoragePolicy>,
     expected_version: i64,
 ) -> Result<(), OpenError> {
@@ -287,15 +419,16 @@ fn write_snapshot_file(
          VALUES (1, ?1, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2)",
         params![FORMAT, u64_blob(0).as_slice()],
     )?;
+    let values = state.meta();
     let meta = Meta {
-        ledger: state.ledger,
-        collected_through: state.collected_through,
-        revision: state.revision,
-        limits: state.limits,
-        accounts: state.accounts,
-        before: state.accounts,
-        next_session: state.next_session,
-        route_revision: state.route_revision,
+        ledger: values.ledger,
+        collected_through: values.collected_through,
+        revision: values.revision,
+        limits: values.limits,
+        accounts: values.accounts,
+        before: values.accounts,
+        next_session: values.next_session,
+        route_revision: values.route_revision,
         expiring_staged: 0,
         sessions_staged: 0,
         routes_staged: 0,
@@ -306,7 +439,7 @@ fn write_snapshot_file(
         policy.install(&tx)?;
     }
 
-    if let Some(anchor) = state.session_clock {
+    if let Some(anchor) = values.session_clock {
         tx.execute(
             "INSERT INTO session_clock (one, domain, tick, logical) VALUES (1, ?1, ?2, ?3)",
             params![
@@ -322,7 +455,7 @@ fn write_snapshot_file(
             "INSERT INTO sessions (id, revision, state, expiry, opened_by, detached_by, deadline, client_id, owner)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
-        for (id, row) in &state.sessions {
+        state.sessions(|id, row| {
             let opened = row.opened_by.map(|op| op.to_be_bytes());
             let detached_op = row.detached.map(|d| d.operation.to_be_bytes());
             let deadline = row.detached.and_then(|d| d.deadline).map(u64_blob);
@@ -338,8 +471,8 @@ fn write_snapshot_file(
                 row.owner.as_deref(),
             ])?;
             let owner = row.owner.as_ref().map_or(0, |name| name.len());
-            parts.written(&tx, row.client_id.len() + owner)?;
-        }
+            parts.written(&tx, row.client_id.len() + owner)
+        })?;
     }
 
     {
@@ -347,7 +480,7 @@ fn write_snapshot_file(
             "INSERT INTO wills (id, session, state, client_id, topic, payload, retain, qos, owner)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
-        for (id, intent) in &state.wills {
+        state.wills(|id, intent| {
             let state_code = match intent.state {
                 WillState::Armed => 1i64,
                 WillState::Pending => 2i64,
@@ -368,8 +501,8 @@ fn write_snapshot_file(
             ])?;
             let owner = intent.owner.as_ref().map_or(0, |name| name.len());
             let will = intent.spec.topic.len() + intent.spec.payload.len();
-            parts.written(&tx, intent.client_id.len() + owner + will)?;
-        }
+            parts.written(&tx, intent.client_id.len() + owner + will)
+        })?;
     }
 
     {
@@ -377,31 +510,29 @@ fn write_snapshot_file(
             "INSERT INTO routes (topic, position, session, qos, options)
              VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
-        for (topic, targets) in &state.routes {
-            for (pos, target) in targets.iter().enumerate() {
-                stmt.execute(params![
-                    topic.as_slice(),
-                    u64_blob(pos as u64).as_slice(),
-                    target.session.to_be_bytes().as_slice(),
-                    qos_code(target.qos),
-                    i64::from(target.options.bits()),
-                ])?;
-                parts.written(&tx, topic.len())?;
-            }
-        }
+        state.routes(|topic, position, target| {
+            stmt.execute(params![
+                topic,
+                u64_blob(position as u64).as_slice(),
+                target.session.to_be_bytes().as_slice(),
+                qos_code(target.qos),
+                i64::from(target.options.bits()),
+            ])?;
+            parts.written(&tx, topic.len())
+        })?;
     }
 
-    for (operation, record) in &state.operations {
-        insert_operation(&tx, *operation, &record.recipe, record.decision)
-            .map_err(fault_to_open)?;
-        parts.written(&tx, record.recipe.len())?;
-    }
+    state.operations(|operation, record| {
+        insert_operation(&tx, operation, &record.recipe, record.decision).map_err(fault_to_open)?;
+        parts.written(&tx, record.recipe.len())
+    })?;
 
     {
         let mut stmt = tx.prepare("INSERT INTO fences (id) VALUES (?1)")?;
-        for fence in &state.fences {
+        state.fences(|fence| {
             stmt.execute([fence.to_be_bytes().as_slice()])?;
-        }
+            Ok(())
+        })?;
     }
 
     {
@@ -409,7 +540,7 @@ fn write_snapshot_file(
             "INSERT INTO receipt_origins (epoch, owner, consumed_through, publication_through, payload_through)
              VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
-        for closure in state.receipt_frontiers.values() {
+        state.receipt_frontiers(|closure| {
             stmt.execute(params![
                 closure.origin.epoch.to_be_bytes().as_slice(),
                 closure.origin.owner.to_be_bytes().as_slice(),
@@ -417,7 +548,8 @@ fn write_snapshot_file(
                 u64_blob(closure.publication_through.get()).as_slice(),
                 u64_blob(closure.payload_through.get()).as_slice(),
             ])?;
-        }
+            Ok(())
+        })?;
     }
 
     {
@@ -427,7 +559,7 @@ fn write_snapshot_file(
                   expiry_domain, expiry_tick, expiry_interval, topic, properties)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         )?;
-        for (id, pub_row) in &state.publications {
+        state.publications(|id, pub_row| {
             let rv = pub_row.retained_version.map(|v| v.to_be_bytes());
             let exp_domain = pub_row.expiry.map(|e| e.observed.domain);
             let exp_tick = pub_row.expiry.map(|e| u64_blob(e.observed.tick));
@@ -459,8 +591,8 @@ fn write_snapshot_file(
                 props_blob.as_deref(),
             ])?;
             let properties = props_blob.as_ref().map_or(0, Vec::len);
-            parts.written(&tx, pub_row.topic.len() + properties)?;
-        }
+            parts.written(&tx, pub_row.topic.len() + properties)
+        })?;
     }
 
     {
@@ -468,14 +600,15 @@ fn write_snapshot_file(
             "INSERT INTO retained (topic, publication, producer_client_id, producer_owner)
              VALUES (?1, ?2, ?3, ?4)",
         )?;
-        for (topic, row) in &state.retained {
+        state.retained(|topic, row| {
             stmt.execute(params![
-                topic.as_slice(),
+                topic,
                 row.publication.to_be_bytes().as_slice(),
                 row.producer_client_id.as_slice(),
                 row.producer_owner.as_deref(),
             ])?;
-        }
+            Ok(())
+        })?;
     }
 
     {
@@ -483,15 +616,15 @@ fn write_snapshot_file(
             "INSERT INTO payloads (id, refs, length, bytes)
              VALUES (?1, ?2, ?3, ?4)",
         )?;
-        for (id, payload) in &state.payloads {
+        state.payloads(|id, payload| {
             stmt.execute(params![
                 id.to_be_bytes().as_slice(),
                 u64_blob(payload.references).as_slice(),
                 u64_blob(payload.bytes.len() as u64).as_slice(),
                 payload.bytes.as_slice(),
             ])?;
-            parts.written(&tx, payload.bytes.len())?;
-        }
+            parts.written(&tx, payload.bytes.len())
+        })?;
     }
 
     {
@@ -499,7 +632,7 @@ fn write_snapshot_file(
             "INSERT INTO obligations (publication, idx, target, target_revision, qos, cause, retain, phase)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
-        for (delivery, row) in &state.obligations {
+        state.obligations(|delivery, row| {
             stmt.execute(params![
                 delivery.publication.to_be_bytes().as_slice(),
                 i64::from(delivery.index),
@@ -510,7 +643,8 @@ fn write_snapshot_file(
                 i64::from(row.retain),
                 obligation_phase_code(row.phase),
             ])?;
-        }
+            Ok(())
+        })?;
     }
 
     {
@@ -518,7 +652,7 @@ fn write_snapshot_file(
             "INSERT INTO outbound (publication, idx, target, target_revision, packet_id, claim, started)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )?;
-        for (delivery, row) in &state.outbound {
+        state.outbound(|delivery, row| {
             stmt.execute(params![
                 delivery.publication.to_be_bytes().as_slice(),
                 i64::from(delivery.index),
@@ -528,7 +662,8 @@ fn write_snapshot_file(
                 row.claim.to_be_bytes().as_slice(),
                 i64::from(row.started),
             ])?;
-        }
+            Ok(())
+        })?;
     }
 
     {
@@ -536,7 +671,7 @@ fn write_snapshot_file(
             "INSERT INTO inbound (session, packet_id, exchange, publication, phase)
              VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
-        for ((session, packet_id), row) in &state.inbound {
+        state.inbound(|session, packet_id, row| {
             stmt.execute(params![
                 session.to_be_bytes().as_slice(),
                 i64::from(packet_id.get()),
@@ -544,7 +679,8 @@ fn write_snapshot_file(
                 row.publication.to_be_bytes().as_slice(),
                 inbound_phase_code(row.phase),
             ])?;
-        }
+            Ok(())
+        })?;
     }
 
     tx.pragma_update(None, "user_version", expected_version)?;
