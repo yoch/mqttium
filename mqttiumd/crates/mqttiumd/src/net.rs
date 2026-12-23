@@ -64,9 +64,11 @@ pub(crate) const PARTIAL_PACKET_TIMEOUT: Duration = Duration::from_secs(5);
 /// `mqttiumd_write_timeout` says otherwise: each byte taken starts it again.
 pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 /// The time without a byte once the core has decided to close the
-/// connection, or the peer has ended its input; and all the time of a write, however it advances, whose room
-/// others wait for (`Connection::room_needed`).
-const SHORT_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
+/// connection, or the peer has ended its input, unless the general one is
+/// shorter. A socket takes bytes in lumps: a client that never stops reading
+/// at 1 Mbit/s may leave it a second without one. The unit tests wait for it
+/// on real sockets: shorter there.
+const SHORT_WRITE_TIMEOUT: Duration = Duration::from_millis(if cfg!(test) { 250 } else { 2_000 });
 
 /// How long a transport waits for its peer.
 #[derive(Clone, Copy, Debug)]
@@ -84,62 +86,17 @@ impl Timeouts {
     };
 }
 
-/// When a write that its first attempt did not finish began, and when the
-/// peer last took a byte of it (its beginning, before the first).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct WriteTime {
-    began: Instant,
-    advanced: Instant,
-}
-
-impl WriteTime {
-    fn from(now: Instant) -> Self {
-        Self {
-            began: now,
-            advanced: now,
-        }
-    }
-}
-
-/// How far a connection has got: the frames it was given, those written, and
-/// the bytes its client has taken.
+/// How far the output of a connection has gone (`Connection::output_progress`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct OutputProgress {
-    pub(crate) queued: u64,
-    pub(crate) written: u64,
-    pub(crate) taken: u64,
+    /// The frames queued so far, counted in their order of admission.
+    pub queued: u64,
+    /// Those that finished on the wire, all of them before the others.
+    pub written: u64,
+    /// The bytes of frames that the peer took so far (`ConnCore::taken`).
+    pub taken: u64,
 }
 
-/// The frames of a connection whose room the core needs: those queued up to
-/// a number, in their order of admission (`OutgoingState::admitted`).
-struct RoomNeeded(crate::sync::AtomicU64);
-
-impl RoomNeeded {
-    fn none() -> Self {
-        Self(crate::sync::AtomicU64::new(0))
-    }
-
-    /// The frames up to `queued` are among them. The caller then asks a run
-    /// of the task, which reads it (`reactor::Link::notify`): Relaxed is
-    /// enough. Never lowered: a caller may come late with an older number.
-    fn mark(&self, queued: u64) {
-        self.0.fetch_max(queued, Ordering::Relaxed);
-    }
-
-    /// Whether the frame that follows the first `before` is one of them.
-    fn covers(&self, before: u64) -> bool {
-        before < self.0.load(Ordering::Relaxed)
-    }
-}
-
-/// The instant from which an attempt that leaves bytes ends its connection,
-/// and why.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct WriteLimit {
-    at: Instant,
-    /// Its room is needed: under the general limit it had time left.
-    room_needed: bool,
-}
 /// Bytes one reactor thread scratch read buffer holds per turn.
 pub(crate) const READ_BUFFER: usize = 32_768;
 /// Packets or frames one turn may move before other tasks are served.
@@ -1090,11 +1047,13 @@ impl OutgoingHandle {
 
     /// `Connection::output_progress`.
     pub(crate) fn output_progress(&self) -> OutputProgress {
-        OutputProgress::default()
+        self.core.output_progress()
     }
 
     /// `Connection::end_for_room`.
-    pub(crate) fn end_for_room(&self, _queued: u64) {}
+    pub(crate) fn end_for_room(&self, queued: u64) {
+        self.core.end_for_room(queued);
+    }
 
     /// Only the owning shard admits its correlated writes. I/O threads can
     /// return credit between this check and admission but cannot consume it.
@@ -1155,10 +1114,11 @@ pub(super) struct ConnCore {
     /// before its first byte, and the receipt it asked for is in its
     /// owner's lane. Written by the task only (`advance_published_seq`).
     published_seq: AtomicU64,
+    /// The bytes of frames that the socket took. Written by the task only.
+    sent: AtomicU64,
     /// The target of the core's closing flush (`arm_flush`), 0 for none:
     /// the watermark reaching it wakes the core.
     flush_target: AtomicU64,
-    room_needed: RoomNeeded,
     pub(super) cancelled: AtomicBool,
     closing: AtomicBool,
     outgoing_waiter: AtomicBool,
@@ -1636,48 +1596,45 @@ impl ConnCore {
         })
     }
 
-    /// The core needs the room that the frames queued so far hold: each of
-    /// them has `SHORT_WRITE_TIMEOUT` from the beginning of its write, no
-    /// frame queued later does. Nothing to do when all of them are written.
-    #[allow(dead_code)]
-    fn room_needed(&self) {
-        let Ok(queued) = self.outgoing.lock().map(|state| state.admitted) else {
-            return;
-        };
+    /// The bytes of frames that the peer took so far: those the socket took.
+    fn taken(&self) -> u64 {
+        self.sent.load(Ordering::Relaxed)
+    }
+
+    /// `Connection::output_progress`.
+    fn output_progress(&self) -> OutputProgress {
+        let written = self.published_seq.load(Ordering::SeqCst);
+        let queued = (self.outgoing.lock()).map_or(written, |state| state.admitted);
+        OutputProgress {
+            queued,
+            written,
+            taken: self.taken(),
+        }
+    }
+
+    /// `Connection::end_for_room`.
+    fn end_for_room(&self, queued: u64) {
         if self.published_seq.load(Ordering::SeqCst) < queued {
-            self.room_needed.mark(queued);
-            // The task may sleep until the general limit: the run asked here
-            // reads the mark (`reactor::run_wanted`).
+            self.stop("write_room_needed");
             self.link.notify();
         }
     }
 
-    /// The limit of a write in progress, whose frames follow the first
-    /// `before` that the task took from the output lane.
-    fn write_limit(&self, time: WriteTime, before: u64) -> WriteLimit {
-        let idle = if self.is_closing() || self.input_closed.load(Ordering::Relaxed) {
-            SHORT_WRITE_TIMEOUT
+    /// The instant from which an attempt that leaves bytes ends the
+    /// connection, the peer having last taken one at `advanced`.
+    fn write_limit(&self, advanced: Instant) -> Instant {
+        let general = Duration::from_millis(u64::from(self.write_timeout_ms));
+        let ends = self.is_closing() || self.input_closed.load(Ordering::Relaxed);
+        let idle = if ends {
+            general.min(SHORT_WRITE_TIMEOUT)
         } else {
-            Duration::from_millis(u64::from(self.write_timeout_ms))
+            general
         };
-        let general = time.advanced + idle;
-        if self.room_needed.covers(before) {
-            let short = time.began + SHORT_WRITE_TIMEOUT;
-            if short < general {
-                return WriteLimit {
-                    at: short,
-                    room_needed: true,
-                };
-            }
-        }
-        WriteLimit {
-            at: general,
-            room_needed: false,
-        }
+        advanced + idle
     }
 
     /// The monotonic reading the time of a write is counted on
-    /// (`WriteTime`); a test may give its readings (`set_write_clock`).
+    /// (`write_limit`); a test may give its readings (`set_write_clock`).
     #[inline]
     fn write_now(&self) -> Instant {
         #[cfg(test)]
@@ -1695,11 +1652,21 @@ impl ConnCore {
         Instant::now()
     }
 
-    /// One socket write of `head`, then `tail`. An interruption by a
-    /// signal is returned: the frame's attempt asks again at once, after
-    /// its expiry and deadline checks (`Attempt::Interrupted`).
+    /// One socket write of the bytes of frames, `head` then `tail`, counted
+    /// (`taken`). An interruption by a signal is returned: the frame's
+    /// attempt asks again at once, after its expiry and deadline checks
+    /// (`Attempt::Interrupted`).
     #[inline]
     fn send_bytes(&self, head: &[u8], tail: &[u8]) -> io::Result<usize> {
+        let count = self.write_socket(head, tail)?;
+        let sent = self.sent.load(Ordering::Relaxed);
+        self.sent.store(sent + count as u64, Ordering::Relaxed);
+        Ok(count)
+    }
+
+    /// One socket write of `head`, then `tail`.
+    #[inline]
+    fn write_socket(&self, head: &[u8], tail: &[u8]) -> io::Result<usize> {
         #[cfg(test)]
         if let Some(result) = self.test_write(head) {
             return result;
@@ -1731,8 +1698,8 @@ impl ConnCore {
             heard: crate::sync::AtomicU64::new(0),
             reading: crate::sync::AtomicBool::new(false),
             published_seq: AtomicU64::new(0),
+            sent: AtomicU64::new(0),
             flush_target: AtomicU64::new(0),
-            room_needed: RoomNeeded::none(),
             cancelled: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             outgoing_waiter: AtomicBool::new(false),
@@ -4693,19 +4660,19 @@ impl Connection {
         self.core.arm_flush()
     }
 
-    #[cfg(test)]
-    pub(crate) fn room_needed(&self) {
-        self.core.room_needed();
-    }
-
-    /// How far the connection has got.
+    /// How far the output of this connection has gone. Two readings say what
+    /// the peer took between them, and whether a frame queued at the first
+    /// has not left.
     pub(crate) fn output_progress(&self) -> OutputProgress {
-        OutputProgress::default()
+        self.core.output_progress()
     }
 
-    /// Others wait for the room that this connection holds: it ends, unless
-    /// its first `queued` frames have left.
-    pub(crate) fn end_for_room(&self, _queued: u64) {}
+    /// Ends the connection at once (`write_room_needed`) if one of its first
+    /// `queued` frames has not left: others need the room it holds. A TLS
+    /// client gets no alert, which a frame cut short forbids.
+    pub(crate) fn end_for_room(&self, queued: u64) {
+        self.core.end_for_room(queued);
+    }
 
     /// A test's schedule: a closing flush of this transport is armed only
     /// once its task wrote every frame admitted before it.
@@ -6079,7 +6046,8 @@ struct Active {
     frame: Write,
     batch: Vec<CoalescedEntry>,
     offset: usize,
-    time: WriteTime,
+    /// When the peer last took a byte of it; its beginning, before the first.
+    advanced: Instant,
     /// Every byte left in time; only the receipts remain.
     written: bool,
 }
@@ -6090,7 +6058,7 @@ impl Active {
             frame,
             batch: Vec::new(),
             offset: 0,
-            time: WriteTime::from(Instant::now()),
+            advanced: Instant::now(),
             written: false,
         }
     }
@@ -6142,11 +6110,6 @@ impl Active {
             self.batch.into_iter().map(|(c, _, _)| c).collect()
         }
     }
-
-    /// The frames of this write.
-    fn frame_count(&self) -> usize {
-        self.batch.len().max(1)
-    }
 }
 
 /// One attempt to write the rest of a frame. Cancellation, and expiry while
@@ -6162,7 +6125,7 @@ fn write_attempt(
     cancelled: &AtomicBool,
     clock: &dyn SessionClock,
     now: &impl Fn() -> Instant,
-    limit: &impl Fn(WriteTime) -> WriteLimit,
+    limit: &impl Fn(Instant) -> Instant,
     write: &mut impl FnMut(&[u8], &[u8]) -> io::Result<usize>,
     started: &mut impl FnMut() -> bool,
 ) -> Result<Attempt, WriteFailure> {
@@ -6221,15 +6184,10 @@ fn write_attempt(
         };
         let now = now();
         if attempt == Attempt::Advanced {
-            active.time.advanced = now;
+            active.advanced = now;
         }
-        let limit = limit(active.time);
-        if now >= limit.at {
-            return Err(WriteFailure::Failed(if limit.room_needed {
-                "write_room_needed"
-            } else {
-                "write_timeout"
-            }));
+        if now >= limit(active.advanced) {
+            return Err(WriteFailure::Failed("write_timeout"));
         }
         return Ok(attempt);
     }
@@ -6255,12 +6213,9 @@ fn write_attempts(
         expiry: expiry.map(Box::new),
         report: WriteReport::CompleteAndWireProgress,
     });
-    let limit = |time: WriteTime| WriteLimit {
-        at: time.advanced + SHORT_WRITE_TIMEOUT,
-        room_needed: false,
-    };
+    let limit = |advanced: Instant| advanced + SHORT_WRITE_TIMEOUT;
     let result = loop {
-        let at = limit(active.time).at;
+        let at = limit(active.advanced);
         let mut bounded = |part: &[u8], _tail: &[u8]| {
             write(part, at.saturating_duration_since(Instant::now()).min(POLL))
         };
@@ -6377,8 +6332,7 @@ impl Task {
     fn deadline(&self, input_held: bool) -> Option<Instant> {
         let unfinished = self.active.as_ref().filter(|active| !active.written);
         let write = unfinished.map(|active| {
-            let before = self.watermark.finished(active.frame_count());
-            let limit = self.core.write_limit(active.time, before).at;
+            let limit = self.core.write_limit(active.advanced);
             let expiry = (active.offset == 0)
                 .then(|| active.frame.expiry.as_deref().copied())
                 .flatten()
@@ -6704,13 +6658,12 @@ impl Task {
                 #[cfg(feature = "model-trace")]
                 let frames = active.frames();
                 let reports_out = &mut scratch.reports_batch;
-                let before = self.watermark.finished(active.frame_count());
                 let attempt = write_attempt(
                     active,
                     &self.core.cancelled,
                     self.clock.as_ref(),
                     &|| sender.write_now(),
-                    &|time| sender.write_limit(time, before),
+                    &|advanced| sender.write_limit(advanced),
                     &mut |head, tail| {
                         let written = sender.send_bytes(head, tail);
                         if let Ok(count) = &written {
@@ -9173,13 +9126,9 @@ mod tests {
         }
     }
 
-    /// The limit of a write whose connection stays open and whose room
-    /// nobody needs.
-    fn general(time: WriteTime) -> WriteLimit {
-        WriteLimit {
-            at: time.advanced + TEST_WRITE_TIMEOUT,
-            room_needed: false,
-        }
+    /// The limit of a write whose connection stays open.
+    fn general(advanced: Instant) -> Instant {
+        advanced + TEST_WRITE_TIMEOUT
     }
 
     /// The active write of `frames`, coalesced when there are several,
@@ -9207,7 +9156,7 @@ mod tests {
             active
         };
         active.offset = offset;
-        active.time = WriteTime::from(deadline - TEST_WRITE_TIMEOUT);
+        active.advanced = deadline - TEST_WRITE_TIMEOUT;
         active
     }
 
@@ -9380,7 +9329,7 @@ mod tests {
             ] {
                 let case = format!("{kind:?}, read {after:?} for {deadline:?}");
                 let mut active = active_write(late_frames(false), 0, deadline);
-                let began = active.time.began;
+                let began = active.advanced;
                 let clock = Cell::new(deadline - NS - NS);
                 let (writes, starts) = (Cell::new(0), Cell::new(0));
                 let mut write = |_: &[u8], _: &[u8]| {
@@ -9414,7 +9363,7 @@ mod tests {
                 let short = usize::from(kind == io::ErrorKind::Other);
                 assert_eq!((active.offset, starts.get()), (short, short), "{case}");
                 let advanced = if short == 1 { after } else { began };
-                assert_eq!(active.time, WriteTime { began, advanced }, "{case}");
+                assert_eq!(active.advanced, advanced, "{case}");
             }
         }
     }
@@ -9446,7 +9395,7 @@ mod tests {
         // The write begins with the clock of the process, not the test's.
         let turn = refused_at(&connection, &mut task, &mut scratch, Instant::now()).unwrap();
         assert!(turn.deadline.is_some() && task.active.is_some());
-        let mut now = task.active.as_ref().unwrap().time.began;
+        let mut now = task.active.as_ref().unwrap().advanced;
         for byte in 1..=6 {
             now += TEST_WRITE_TIMEOUT - NS;
             connection.script_writes(&[ScriptedWrite::AtMost(1), ScriptedWrite::WouldBlock]);
@@ -9476,7 +9425,7 @@ mod tests {
             .try_send_outgoing(tracked(1, &[0x30, 4, 0, 1, b't', 1]))
             .unwrap();
         refused_at(&connection, &mut task, &mut scratch, Instant::now()).unwrap();
-        let began = task.active.as_ref().unwrap().time.began;
+        let began = task.active.as_ref().unwrap().advanced;
         connection.arm_flush();
         assert_eq!(task.deadline(false), Some(began + SHORT_WRITE_TIMEOUT));
         let now = began + SHORT_WRITE_TIMEOUT;
@@ -9495,71 +9444,12 @@ mod tests {
         );
     }
 
-    /// The room of a connection is needed: each frame queued before has the
-    /// short time from the beginning of its own write, whatever bytes leave;
-    /// a frame queued after has the general limit.
-    #[test]
-    fn a_needed_room_shortens_the_writes_of_the_frames_already_queued_only() {
-        let (connection, _peer) = manual_pair();
-        let mut task = manual_task(&connection);
-        let mut scratch = ReactorScratch::new();
-        // A frame with an expiry is written alone, not with its neighbours.
-        let alone = |sequence| {
-            let (bytes, expiry) = timed_frame();
-            Write {
-                bytes: FrameBytes::from(bytes),
-                expiry: Some(Box::new(WriteExpiry {
-                    started: true,
-                    ..expiry
-                })),
-                ..tracked(sequence, &[])
-            }
-        };
-        connection.try_send_outgoing(alone(1)).unwrap();
-        connection.try_send_outgoing(alone(2)).unwrap();
-        refused_at(&connection, &mut task, &mut scratch, Instant::now()).unwrap();
-        connection.room_needed();
-        connection.try_send_outgoing(alone(3)).unwrap();
-        for sequence in 1..=3_u64 {
-            // The frame before leaves whole, and the socket refuses this one.
-            if sequence > 1 {
-                connection
-                    .script_writes(&[ScriptedWrite::AtMost(usize::MAX), ScriptedWrite::WouldBlock]);
-                task.turn(&mut scratch).unwrap();
-            }
-            let active = task.active.as_ref().expect("the write waits");
-            assert_eq!(active.frame.correlation, correlation(sequence));
-            let began = active.time.began;
-            let short = began + SHORT_WRITE_TIMEOUT;
-            // A byte leaves just before the short limit.
-            connection.script_writes(&[ScriptedWrite::AtMost(1), ScriptedWrite::WouldBlock]);
-            connection.set_write_clock(&[short - NS]);
-            let turn = task.turn(&mut scratch).unwrap();
-            let expected = if sequence < 3 {
-                short
-            } else {
-                short - NS + TEST_WRITE_TIMEOUT
-            };
-            assert_eq!(turn.deadline, Some(expected), "frame {sequence}");
-        }
-        // The same limit closes the connection, with a reason of its own.
-        let (connection, _peer) = manual_pair();
-        let mut task = manual_task(&connection);
-        connection.try_send_outgoing(alone(1)).unwrap();
-        refused_at(&connection, &mut task, &mut scratch, Instant::now()).unwrap();
-        connection.room_needed();
-        let short = task.active.as_ref().unwrap().time.began + SHORT_WRITE_TIMEOUT;
-        connection.script_writes(&[ScriptedWrite::AtMost(1)]);
-        connection.set_write_clock(&[short]);
-        assert_eq!(task.turn(&mut scratch), Err("write_room_needed"));
-    }
-
     /// The task of a silent client sleeps until the general limit, a minute
-    /// here. The core that begins its closing flush, or needs its room,
-    /// wakes it: the client is closed at the short limit. On a connection
-    /// that has written everything, neither asks a run.
+    /// here. The core that begins its closing flush wakes it, and the client
+    /// is closed at the short limit. The core that needs its room ends it at
+    /// once.
     #[test]
-    fn a_sleeping_task_is_woken_by_what_shortens_its_write() {
+    fn a_sleeping_task_is_woken_by_the_core_that_closes_or_needs_the_room() {
         for (needed, code) in [(false, "write_timeout"), (true, "write_room_needed")] {
             let (server, _peer) = socket_pair();
             fill_socket(&server);
@@ -9576,7 +9466,8 @@ mod tests {
             );
             let started = Instant::now();
             if needed {
-                connection.room_needed();
+                connection.end_for_room(1);
+                assert_eq!(connection.terminal_reason(), Some(code));
             } else {
                 connection.arm_flush();
             }
@@ -9584,15 +9475,56 @@ mod tests {
                 thread::sleep(Duration::from_millis(1));
             }
             assert_eq!(connection.terminal_reason(), Some(code));
+            assert!(connection.is_finished());
         }
-        let (connection, _peer) = manual_pair();
+    }
+
+    /// The progress of an output counts the frames queued, those that left
+    /// and the bytes the socket took, of whole writes and of parts. A
+    /// connection is ended for its room if one of the frames named has not
+    /// left, not if only later ones wait: the socket is shut at once, and the
+    /// frame cut short is reported failed.
+    #[test]
+    fn a_connection_is_ended_for_its_room_unless_the_frames_named_have_left() {
+        let (connection, mut peer) = manual_pair();
         let mut task = manual_task(&connection);
-        connection
-            .try_send_outgoing(tracked(1, &[0xd0, 0]))
-            .unwrap();
-        task.turn(&mut ReactorScratch::new()).unwrap();
-        connection.room_needed();
-        assert!(!connection.core.room_needed.covers(0));
+        let mut scratch = ReactorScratch::new();
+        let progress = |queued, written, taken| OutputProgress {
+            queued,
+            written,
+            taken,
+        };
+        assert_eq!(connection.output_progress(), progress(0, 0, 0));
+        let ping = |sequence| tracked(sequence, &[0xd0, 0]);
+        connection.try_send_outgoing(ping(1)).unwrap();
+        task.turn(&mut scratch).unwrap();
+        assert_eq!(connection.output_progress(), progress(1, 1, 2));
+        connection.try_send_outgoing(ping(2)).unwrap();
+        connection.script_writes(&[ScriptedWrite::AtMost(1), ScriptedWrite::WouldBlock]);
+        task.turn(&mut scratch).unwrap();
+        connection.try_send_outgoing(ping(3)).unwrap();
+        assert_eq!(connection.output_progress(), progress(3, 1, 3));
+        connection.end_for_room(1);
+        assert_eq!(connection.terminal_reason(), None);
+        connection.end_for_room(2);
+        assert_eq!(connection.terminal_reason(), Some("write_room_needed"));
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received).unwrap();
+        assert_eq!(received, [0xd0, 0, 0xd0]);
+        let code = task.turn(&mut scratch).unwrap_err();
+        Box::new(task).finish(code);
+        assert_eq!(connection.terminal_reason(), Some("write_room_needed"));
+        assert_eq!(connection.output_progress(), progress(3, 1, 3));
+        let mut written = Vec::new();
+        connection.drain_written(&mut written, 8);
+        assert!(
+            matches!(written.as_slice(), [
+                Written::Complete { correlation: first, bytes: 2 },
+                Written::Failed { correlation: second, .. },
+                Written::Failed { correlation: third, .. },
+            ] if *first == correlation(1) && *second == correlation(2) && *third == correlation(3)),
+            "{written:?}"
+        );
     }
 
     /// A client that reads nothing and ends its input is closed at the short
@@ -9677,11 +9609,10 @@ mod tests {
         );
     }
 
-    /// The receipts of a write that an incomplete attempt ends, at the task,
-    /// its room being needed: a coalesced write whose short attempt crosses
-    /// the limit reports the frames that left whole complete and the rest
-    /// failed, each once, after one socket write; a timed frame whose first
-    /// bytes left in that attempt is reported started, then failed, once.
+    /// The receipts of a write that its limit ends, at the task, after an
+    /// attempt that took a part of it: a coalesced write reports the frames
+    /// that left whole complete and the rest failed, each once; a timed frame
+    /// whose first bytes left is reported started, then failed, once.
     #[test]
     fn an_overdue_incomplete_write_reports_its_prefix_and_its_remainder_once() {
         // Three coalesced frames of two bytes; the attempt takes three.
@@ -9693,19 +9624,18 @@ mod tests {
             .collect();
         task.active = Some(Box::new(active_write(frames, 0, deadline)));
         task.watermark.took(3);
-        connection.core.room_needed.mark(3);
-        connection.script_writes(&[ScriptedWrite::AtMost(3)]);
-        connection.set_write_clock(&[deadline]);
+        connection.script_writes(&[ScriptedWrite::AtMost(3), ScriptedWrite::WouldBlock]);
+        connection.set_write_clock(&[deadline, deadline + TEST_WRITE_TIMEOUT]);
         let code = task.turn(&mut ReactorScratch::new()).unwrap_err();
-        assert_eq!((code, connection.socket_writes()), ("write_room_needed", 1));
+        assert_eq!((code, connection.socket_writes()), ("write_timeout", 2));
         Box::new(task).finish(code);
         let mut written = Vec::new();
         connection.drain_written(&mut written, 8);
         assert!(
             matches!(written.as_slice(), [
                 Written::Complete { correlation: first, bytes: 2 },
-                Written::Failed { correlation: second, code: "write_room_needed" },
-                Written::Failed { correlation: third, code: "write_room_needed" },
+                Written::Failed { correlation: second, code: "write_timeout" },
+                Written::Failed { correlation: third, code: "write_timeout" },
             ] if *first == correlation(1) && *second == correlation(2) && *third == correlation(3)),
             "{written:?}"
         );
@@ -9713,8 +9643,7 @@ mod tests {
         let mut received = Vec::new();
         peer.read_to_end(&mut received).unwrap();
         assert_eq!(received, [0xd0, 0, 0xd0]);
-        // A timed frame: its write is built by the turn, and the attempt
-        // that takes its first bytes returns past its limit.
+        // A timed frame: its write is built by the turn.
         let (connection, _peer) = manual_pair();
         let mut task = manual_task(&connection);
         let (bytes, expiry) = timed_frame();
@@ -9725,18 +9654,18 @@ mod tests {
                 ..tracked(1, &[])
             })
             .unwrap();
-        connection.room_needed();
-        connection.script_writes(&[ScriptedWrite::AtMost(1)]);
-        connection.set_write_clock(&[Instant::now() + 2 * TEST_WRITE_TIMEOUT]);
+        connection.script_writes(&[ScriptedWrite::AtMost(1), ScriptedWrite::WouldBlock]);
+        let now = Instant::now();
+        connection.set_write_clock(&[now, now + TEST_WRITE_TIMEOUT]);
         let code = task.turn(&mut ReactorScratch::new()).unwrap_err();
-        assert_eq!((code, connection.socket_writes()), ("write_room_needed", 1));
+        assert_eq!((code, connection.socket_writes()), ("write_timeout", 2));
         Box::new(task).finish(code);
         let mut written = Vec::new();
         connection.drain_written(&mut written, 8);
         assert!(
             matches!(written.as_slice(), [
                 Written::Started { correlation: started },
-                Written::Failed { correlation: failed, code: "write_room_needed" },
+                Written::Failed { correlation: failed, code: "write_timeout" },
             ] if *started == correlation(1) && *failed == correlation(1)),
             "{written:?}"
         );

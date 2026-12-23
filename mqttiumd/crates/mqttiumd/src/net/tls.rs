@@ -37,7 +37,9 @@ pub(super) struct Machine {
     phase: Phase,
     parser: Parser,
     output: Option<Box<Encoded>>,
-    control_pending: Option<WriteTime>,
+    /// When the peer last took a byte of the control output that waits; its
+    /// first attempt, before that.
+    control_pending: Option<Instant>,
     /// Frame correlations taken from the lane that could not be sealed.
     unsealed: Vec<Option<(EffectId, ConnectionKey)>>,
     /// The frames taken from the output lane and the watermark published
@@ -185,7 +187,7 @@ struct CiphertextOut<'a> {
 
 impl io::Write for CiphertextOut<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.core.send_bytes(bytes, &[])
+        self.core.write_socket(bytes, &[])
     }
 
     fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
@@ -266,7 +268,8 @@ struct Encoded {
     sealed: usize,
     /// The socket has taken a byte of the frame.
     started: bool,
-    time: WriteTime,
+    /// When the peer last took a byte of it; its beginning, before the first.
+    advanced: Instant,
     #[cfg(feature = "test-hooks")]
     fragment: bool,
 }
@@ -297,14 +300,14 @@ enum Next {
     /// or a coalesced batch, and the time of its write, read before sealing
     /// as for a boxed frame. Boxed only if its first write does not take it
     /// whole (`Task::write_sealed`).
-    Sealed(WriteTime),
+    Sealed(Instant),
 }
 
 /// The frames of a record sealed into the scratch that its first write did
 /// not take whole, boxed with what remains and the time of their write.
 #[cold]
 #[inline(never)]
-fn spill(scratch: &mut ReactorScratch, offset: usize, time: WriteTime) -> Box<Encoded> {
+fn spill(scratch: &mut ReactorScratch, offset: usize, advanced: Instant) -> Box<Encoded> {
     let (frame, batch) = if scratch.write_batch.len() == 1 {
         (scratch.write_batch.pop().expect("len == 1"), Vec::new())
     } else {
@@ -329,7 +332,7 @@ fn spill(scratch: &mut ReactorScratch, offset: usize, time: WriteTime) -> Box<En
         batch,
         ciphertext: std::mem::take(&mut scratch.ciphertext),
         offset,
-        time,
+        advanced,
         #[cfg(feature = "test-hooks")]
         fragment: false,
     })
@@ -618,11 +621,11 @@ impl Task {
         if !matches!(self.machine.phase, Phase::Active) {
             return self.send_control();
         }
-        let mut time = match self.machine.control_pending {
-            Some(time) => time,
-            None => WriteTime::from(self.core.write_now()),
+        let mut advanced = match self.machine.control_pending {
+            Some(advanced) => advanced,
+            None => self.core.write_now(),
         };
-        self.machine.control_pending = Some(time);
+        self.machine.control_pending = Some(advanced);
         let flushed = self.send_control()?;
         if !self.state.wants_write() {
             self.machine.control_pending = None;
@@ -630,18 +633,13 @@ impl Task {
         }
         let now = self.core.write_now();
         if matches!(flushed, Flush::Sent(count) if count > 0) {
-            time.advanced = now;
+            advanced = now;
         }
-        if now >= self.control_limit(time) {
+        if now >= self.core.write_limit(advanced) {
             return Err("tls_control_write_timeout");
         }
-        self.machine.control_pending = Some(time);
+        self.machine.control_pending = Some(advanced);
         Ok(flushed)
-    }
-
-    /// The limit of a control output: it holds no room of the core.
-    fn control_limit(&self, time: WriteTime) -> Instant {
-        self.core.write_limit(time, u64::MAX).at
     }
 
     /// RFC 8446 §6.1: close_notify precedes the end of the write side unless
@@ -660,7 +658,7 @@ impl Task {
         let control_expired = |machine: &Machine| {
             machine
                 .control_pending
-                .is_some_and(|time| time.advanced.elapsed() >= SHORT_WRITE_TIMEOUT)
+                .is_some_and(|advanced| advanced.elapsed() >= SHORT_WRITE_TIMEOUT)
         };
         if !matches!(self.machine.phase, Phase::Active)
             || code != "cancelled"
@@ -846,7 +844,7 @@ impl Task {
             || (scratch.write_batch[0].expiry.is_none()
                 && scratch.write_batch[0].total_len() <= RECORD_BODY)
         {
-            let time = WriteTime::from(self.core.write_now());
+            let time = self.core.write_now();
             let sealed = if let [frame] = scratch.write_batch.as_slice() {
                 frame_ciphertext(
                     &mut self.state,
@@ -875,9 +873,9 @@ impl Task {
             return Ok(Next::Sealed(time));
         }
         #[cfg(feature = "test-hooks")]
-        let mut time = WriteTime::from(self.core.write_now());
+        let mut time = self.core.write_now();
         #[cfg(not(feature = "test-hooks"))]
-        let time = WriteTime::from(self.core.write_now());
+        let time = self.core.write_now();
         let (frame, ciphertext, sealed) = {
             let mut frame = scratch.write_batch.pop().expect("len == 1");
             if let Some(expiry) = frame.expiry.as_deref().copied() {
@@ -937,7 +935,7 @@ impl Task {
                     self.machine.unsealed.push(frame.correlation);
                     return Err(code);
                 }
-                time = WriteTime::from(self.core.write_now());
+                time = self.core.write_now();
             }
         }
         Ok(Next::Boxed(Box::new(Encoded {
@@ -947,7 +945,7 @@ impl Task {
             offset: 0,
             sealed,
             started: false,
-            time,
+            advanced: time,
             #[cfg(feature = "test-hooks")]
             fragment,
         })))
@@ -962,7 +960,7 @@ impl Task {
         &mut self,
         output: &mut Option<Box<Encoded>>,
         scratch: &mut ReactorScratch,
-        time: WriteTime,
+        time: Instant,
     ) -> Result<bool, &'static str> {
         let (count, progress) = match self.core.send_bytes(&scratch.ciphertext, &[]) {
             Ok(count) if count == scratch.ciphertext.len() => {
@@ -999,22 +997,12 @@ impl Task {
     fn unfinished(&self, encoded: &mut Encoded, advanced: bool) -> Result<(), &'static str> {
         let now = self.core.write_now();
         if advanced {
-            encoded.time.advanced = now;
+            encoded.advanced = now;
         }
-        let limit = self.output_limit(encoded);
-        if now < limit.at {
-            return Ok(());
+        if now >= self.core.write_limit(encoded.advanced) {
+            return Err("tls_write_timeout");
         }
-        Err(if limit.room_needed {
-            "write_room_needed"
-        } else {
-            "tls_write_timeout"
-        })
-    }
-
-    fn output_limit(&self, encoded: &Encoded) -> WriteLimit {
-        let before = self.machine.watermark.finished(encoded.frame_count());
-        self.core.write_limit(encoded.time, before)
+        Ok(())
     }
 
     /// Seals the next step of a frame whose last one has left, behind the
@@ -1145,7 +1133,7 @@ impl Task {
             if self.core.is_cancelled() {
                 return Err("cancelled");
             }
-            encoded.time = WriteTime::from(self.core.write_now());
+            encoded.advanced = self.core.write_now();
         }
         if encoded.offset < encoded.ciphertext.len() || encoded.sealed < encoded.frame.total_len() {
             self.unfinished(encoded, true)?;
@@ -1449,7 +1437,7 @@ impl Task {
     fn deadline(&self) -> Option<Instant> {
         let open = self.stalled.as_ref().is_none_or(|s| s.input_open());
         let output = self.machine.output.as_ref().map(|encoded| {
-            let limit = self.output_limit(encoded).at;
+            let limit = self.core.write_limit(encoded.advanced);
             let expiry = (!encoded.started)
                 .then(|| encoded.frame.expiry.as_deref().copied())
                 .flatten()
@@ -1460,7 +1448,7 @@ impl Task {
             output,
             self.machine
                 .control_pending
-                .map(|time| self.control_limit(time)),
+                .map(|advanced| self.core.write_limit(advanced)),
             self.stalled.as_ref().and_then(|s| s.reports_deadline()),
             open.then(|| self.machine.parser.deadline()).flatten(),
         ])
@@ -3070,14 +3058,7 @@ mod tests {
     fn an_encrypted_write_is_judged_after_its_attempt() {
         let pki = pki();
         for boxed in [false, true] {
-            for case in [
-                "writable",
-                "blocked",
-                "short",
-                "short, room needed",
-                "interrupted",
-                "early",
-            ] {
+            for case in ["writable", "blocked", "short", "interrupted", "early"] {
                 let what = format!("boxed {boxed}, {case}");
                 let (mut task, connection, mut client, mut scratch) = direct(&pki);
                 let frame = if boxed {
@@ -3094,9 +3075,7 @@ mod tests {
                 let (script, after) = match case {
                     "writable" => (None, deadline + NS),
                     "blocked" => (Some(super::ScriptedWrite::WouldBlock), deadline),
-                    "short" | "short, room needed" => {
-                        (Some(super::ScriptedWrite::AtMost(5)), deadline)
-                    }
+                    "short" => (Some(super::ScriptedWrite::AtMost(5)), deadline),
                     "interrupted" => (Some(super::ScriptedWrite::Interrupted), deadline),
                     _ => (Some(super::ScriptedWrite::WouldBlock), deadline - NS),
                 };
@@ -3104,9 +3083,6 @@ mod tests {
                 // The budget's origin, then every later reading.
                 connection.set_write_clock(&[start, after]);
                 connection.try_send_outgoing(frame).unwrap();
-                if case == "short, room needed" {
-                    connection.room_needed();
-                }
                 let before = connection.socket_writes();
                 if case == "short" {
                     // The byte taken starts the time again, and the socket
@@ -3119,7 +3095,14 @@ mod tests {
                     assert_eq!(turn.deadline, Some(deadline + TEST_WRITE_TIMEOUT), "{what}");
                     connection.set_write_clock(&[deadline + TEST_WRITE_TIMEOUT]);
                     connection.script_writes(&[super::ScriptedWrite::WouldBlock]);
-                    assert_eq!(task.turn(&mut scratch), Err("tls_write_timeout"), "{what}");
+                    let code = task.turn(&mut scratch).expect_err(&what);
+                    Box::new(task).finish(code);
+                    let mut expected = vec!["Failed 1 tls_write_timeout"];
+                    if boxed {
+                        expected.insert(0, "Started 1");
+                    }
+                    assert_eq!(receipt_names(&connection), expected, "{what}");
+                    assert_eq!(raw_to_end(&mut client).len(), 5, "{what}");
                     continue;
                 }
                 let turn = task.turn(&mut scratch);
@@ -3153,20 +3136,15 @@ mod tests {
                         assert_eq!(next, [0xd0, 0], "{what}");
                     }
                     _ => {
-                        let needed = case == "short, room needed";
                         let code = turn.expect_err(&what);
-                        let expected_code = if needed {
-                            "write_room_needed"
-                        } else {
-                            "tls_write_timeout"
-                        };
-                        assert_eq!(code, expected_code, "{what}");
+                        assert_eq!(code, "tls_write_timeout", "{what}");
                         Box::new(task).finish(code);
-                        let mut expected = if needed { started } else { vec![] };
-                        expected.push(format!("Failed 1 {code}"));
-                        assert_eq!(receipt_names(&connection), expected, "{what}");
-                        let sent = if needed { 5 } else { 0 };
-                        assert_eq!(raw_to_end(&mut client).len(), sent, "{what}");
+                        assert_eq!(
+                            receipt_names(&connection),
+                            ["Failed 1 tls_write_timeout"],
+                            "{what}"
+                        );
+                        assert_eq!(raw_to_end(&mut client).len(), 0, "{what}");
                     }
                 }
             }
@@ -3189,6 +3167,32 @@ mod tests {
         connection.script_writes(&[super::ScriptedWrite::WouldBlock]);
         let turn = task.turn(&mut scratch).unwrap();
         assert_eq!(turn.deadline, Some(now + SHORT_WRITE_TIMEOUT));
+    }
+
+    /// A client whose room is needed with a record cut short gets the end of
+    /// the stream after it, no alert, and the bytes it took are those of the
+    /// record.
+    #[test]
+    fn a_connection_ended_for_its_room_gets_no_alert_after_a_record_cut_short() {
+        let pki = pki();
+        let (mut task, connection, mut client, mut scratch) = direct(&pki);
+        connection.try_send_outgoing(timed(1)).unwrap();
+        connection.script_writes(&[
+            super::ScriptedWrite::AtMost(5),
+            super::ScriptedWrite::WouldBlock,
+        ]);
+        task.turn(&mut scratch).unwrap();
+        let progress = connection.output_progress();
+        assert_eq!(
+            (progress.queued, progress.written, progress.taken),
+            (1, 0, 5)
+        );
+        connection.end_for_room(progress.queued);
+        assert_eq!(connection.terminal_reason(), Some("write_room_needed"));
+        let code = task.turn(&mut scratch).unwrap_err();
+        Box::new(task).finish(code);
+        assert_eq!(connection.terminal_reason(), Some("write_room_needed"));
+        assert_eq!(raw_to_end(&mut client).len(), 5);
     }
 
     /// A PUBLISH of `payload` bytes, each its position, correlated 1.
@@ -3345,12 +3349,14 @@ mod tests {
         // The origin and the attempt's judgment, then past the deadline.
         connection.set_write_clock(&[start, start, deadline + NS]);
         let turn = task.turn(&mut scratch).unwrap();
-        assert_eq!(task.machine.control_pending, Some(WriteTime::from(start)));
+        assert_eq!(task.machine.control_pending, Some(start));
         assert!(!turn.settled && turn.deadline == Some(deadline), "{turn:?}");
         let before = connection.socket_writes();
         task.turn(&mut scratch).unwrap();
         assert_eq!(connection.socket_writes() - before, 1);
         assert!(!task.state.wants_write(), "the answer is still queued");
+        // It is no byte of a frame.
+        assert_eq!(connection.output_progress().taken, 0);
         assert_eq!(task.machine.control_pending, None);
         // The client reads the frames sealed under the transport's new keys.
         connection.try_send_outgoing(pingresp()).unwrap();
@@ -3364,7 +3370,7 @@ mod tests {
         connection.script_writes(&[WouldBlock]);
         connection.set_write_clock(&[later]);
         task.turn(&mut scratch).unwrap();
-        assert_eq!(task.machine.control_pending, Some(WriteTime::from(later)));
+        assert_eq!(task.machine.control_pending, Some(later));
         // Still outstanding after an attempt at its deadline.
         for (kind, after, ends) in [
             (WouldBlock, deadline - NS, false),
@@ -3392,11 +3398,8 @@ mod tests {
                 assert_eq!(turn.unwrap_err(), "tls_control_write_timeout", "{what}");
             } else {
                 assert!(turn.is_ok(), "{what}: {turn:?}");
-                let time = WriteTime {
-                    began: start,
-                    advanced: if short { after } else { start },
-                };
-                assert_eq!(task.machine.control_pending, Some(time), "{what}");
+                let advanced = if short { after } else { start };
+                assert_eq!(task.machine.control_pending, Some(advanced), "{what}");
             }
         }
         // A burst whose attempts were each judged in time: one refused, then
@@ -3413,7 +3416,7 @@ mod tests {
         assert_eq!(connection.socket_writes() - before, 2);
         assert!(turn.is_ok(), "{turn:?}");
         assert!(task.state.wants_write());
-        assert_eq!(task.machine.control_pending, Some(WriteTime::from(start)));
+        assert_eq!(task.machine.control_pending, Some(start));
         task.turn(&mut scratch).unwrap();
         assert!(!task.state.wants_write());
         assert_eq!(task.machine.control_pending, None);

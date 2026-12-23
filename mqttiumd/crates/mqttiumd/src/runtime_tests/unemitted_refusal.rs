@@ -6,7 +6,7 @@
 //! still full and no further packet from the client.
 //!
 //! On the wire this case is a race: once the connection is closing, a
-//! stalled writer ends it within 250 ms. Here the precondition is constructed. The peer's
+//! stalled writer ends it within the short write timeout. Here the precondition is constructed. The peer's
 //! output is a bounded channel of `OUTPUT_SLOTS` frames, already full, and
 //! the test keeps a second sender to show that it stays full.
 use super::*;
