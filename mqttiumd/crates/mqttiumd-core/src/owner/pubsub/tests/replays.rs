@@ -1,6 +1,7 @@
 //! Retained replays that come in pages (`Owner::replays`).
 use super::order::{at, claimable, is_claimed, item, persisted, publish, scan, stored};
 use super::*;
+use crate::contract::message_expiry::ExpiredDelivery;
 use crate::contract::pubsub::{FilterList, SubscriptionFilter, SubscriptionOptions};
 use crate::contract::replay_page::{PAGE_SIZE, ReplayPage};
 
@@ -639,6 +640,73 @@ fn a_refused_page_is_asked_again_with_one_copy() {
     assert!(reported_ready(&owner, TARGET));
     let asked = asks(&mut owner, Some(5)).expect("a page");
     assert_eq!(asked.page().limit, 1);
+}
+
+/// A copy that expires leaves the owner at once, and the store later, which
+/// takes no other for the target until then. The target asks for its page when
+/// the store says that it has removed the copy, not before: it would be refused
+/// again and again. That may be said before the refusal is known.
+#[test]
+fn a_page_waits_until_an_expired_copy_is_removed() {
+    let removed = ExpiredDelivery {
+        delivery: stored(1),
+        target: TARGET,
+        payload_len: 1,
+        qos: Qos::AtLeastOnce,
+    };
+    let removal = || Input::MessagesExpired {
+        deliveries: BoundedVec::from_slice(&[removed], 1).unwrap(),
+    };
+    for said_before in [false, true] {
+        let expiry = MessageExpiry {
+            observed: message_time(10),
+            interval: 60,
+        };
+        let mut owner = with_copies(1, Some(expiry));
+        let asked = asks(&mut owner, Some(5)).expect("a page");
+        asked.answered(&mut owner, refused(FULL));
+        assert_eq!(owner.replay_page_due(TARGET), None);
+        message_clock(&mut owner, 80);
+        assert_eq!(owner.pubsub.deliveries.len(), 0);
+
+        let asked = asks(&mut owner, Some(5)).expect("a page of one");
+        assert_eq!(asked.page().limit, 1);
+        if said_before {
+            apply(&mut owner, removal());
+        }
+        asked.answered(&mut owner, refused(FULL));
+        if !said_before {
+            assert!(asks(&mut owner, Some(5)).is_none());
+            apply(&mut owner, removal());
+        }
+        assert!(reported_ready(&owner, TARGET));
+        let asked = asks(&mut owner, Some(5)).expect("the page again");
+        assert_eq!(asked.page().limit, 1);
+    }
+}
+
+/// A copy that was claimed, and expired before it was sent, is not let go: the
+/// page waits for its end.
+#[test]
+fn a_claimed_copy_that_expires_is_still_a_copy() {
+    let expiry = MessageExpiry {
+        observed: message_time(10),
+        interval: 60,
+    };
+    let mut row = Delivery::metadata(
+        at(5, stored(1)),
+        TARGET,
+        Revision::new(1),
+        Qos::AtLeastOnce,
+        None,
+    );
+    row.cause = DeliveryCause::RetainedReplay;
+    row.expiry = Some(alloc::boxed::Box::new(expiry));
+    let mut owner = with_copies(0, None);
+    owner.pubsub.deliveries.push(row).unwrap();
+    let copies = |now| (owner.pubsub.deliveries).has_more_copies_than(0, TARGET, now);
+    assert!(copies(Some(message_time(20))) && copies(Some(message_time(80))));
+    assert!(!copies(None), "of an unknown age");
 }
 
 /// In a store that stays full, one page in 65 is refused: the owner tries a

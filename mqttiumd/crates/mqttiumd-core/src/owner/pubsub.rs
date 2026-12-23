@@ -5242,6 +5242,7 @@ impl Owner {
                     return Err(stale);
                 };
                 for expired in deliveries.as_slice() {
+                    self.expired_removed(expired.target);
                     let Some(slot) = self.pubsub.delivery(expired.delivery) else {
                         continue;
                     };
