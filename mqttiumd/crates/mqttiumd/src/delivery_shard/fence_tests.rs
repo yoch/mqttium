@@ -90,6 +90,7 @@ pub(super) fn harness_sized(
             max_topic_bytes: 32,
             max_payload_bytes: PayloadBytes::new(1024),
         },
+        (Arc::new(mqttiumd_contract::access::AllowAll), 0),
     )
     .unwrap();
 

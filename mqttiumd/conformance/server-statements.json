@@ -4695,7 +4695,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (design 7, `crates/mqttiumd/tests/send_quota_wire.rs`): a subscriber announcing Receive Maximum 1 holds a QoS 2 PUBLISH unacknowledged, so the broker's quota toward it is zero. Its PUBREC is answered by PUBREL, read within one second with no other traffic (`pubrel-at-zero-quota`, diff mutant `MQTT-3.3.4-10.mutant`: PUBREL held like a PUBLISH). The subscriber's own QoS 1 PUBLISH is answered by PUBACK(9), read in the same way; another subscriber receives its payload and a PINGREQ is answered, all before the quota is given back (`puback-at-zero-quota`, diff mutant `MQTT-4.9.0-3.mutant`: inbound QoS 1/2 PUBLISH not processed at zero quota). `a_full_publish_window_still_answers_every_other_control_packet` also shows PINGREQ, UNSUBSCRIBE and an inbound QoS 2 exchange answered and a waiting PUBLISH held until PUBCOMP (no mutant of its own). Not exercised: a malformed packet at zero quota."
       },
       {
