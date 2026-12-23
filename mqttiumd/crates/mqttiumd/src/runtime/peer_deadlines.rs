@@ -187,14 +187,14 @@ pub(super) fn deadline_of(
                     .filter(|d| d.wire && c.wire_fired != Some(d.ingress_order))
             })
             .and_then(|d| fire_instant(d.since, WIRE_PROGRESS, true)),
+        // Once the close is decided, its flush has the limit.
+        _ if closing.is_some() => None,
         PeerDeadline::CapacityWait => {
             let credit = cold
-                .filter(|_| closing.is_none())
                 .and_then(|c| c.capacity_wait)
                 .and_then(|since| fire_instant(since.max(progress.credit), bounds.credit, true));
             [credit, end()].into_iter().flatten().min()
         }
-        _ if closing.is_some() => None,
         PeerDeadline::Connect => (peer.pending || !peer.connected)
             .then(|| peer.connect_at(started, bounds.connect))
             .flatten(),

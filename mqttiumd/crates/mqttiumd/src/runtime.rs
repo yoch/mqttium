@@ -923,9 +923,8 @@ impl PeerCold {
             || self.requests.is_some()
     }
 
-    /// Only the core's line holds the end of the connection: a visit does
-    /// nothing until a packet of it leaves the line
-    /// (`Runtime::note_deferred_pop_of`) or its limit is reached.
+    /// Only the core's line holds the end of the connection, but for what its
+    /// transport has read since (`Runtime::rests_in_line`).
     fn waits_in_line(&self) -> bool {
         self.end_wait
             .as_ref()
@@ -5153,7 +5152,10 @@ impl Runtime<'_> {
                 owed.push((kind, at));
             }
         };
-        if let Some(wait) = cold.and_then(|c| c.end_wait.as_ref()) {
+        if let Some(wait) = cold
+            .filter(|c| c.closing.is_none() || c.retire_code.is_some())
+            .and_then(|c| c.end_wait.as_ref())
+        {
             owe(
                 PeerDeadline::CapacityWait,
                 wait.limit(self.progress_at.line, self.limits.settings.bounds.credit),
@@ -7157,7 +7159,7 @@ impl Runtime<'_> {
     /// core has put aside. It waits until its turn, or until nothing of the
     /// client was taken for `Bounds::credit` (`EndWait::limit`). One that
     /// waits behind other packets of the line only is not visited meanwhile
-    /// (`PeerCold::waits_in_line`).
+    /// (`rests_in_line`).
     #[cold]
     #[inline(never)]
     fn end_waits(&mut self, generation: ConnectionGeneration, input: Option<CloseFacts>) -> bool {
@@ -7197,18 +7199,24 @@ impl Runtime<'_> {
             in_line,
         });
         wait.stands(in_line, progress.line);
-        if wait
+        let at_limit = wait
             .limit(progress.line, credit)
-            .is_none_or(|limit| now >= limit)
-        {
-            wait.since = None;
+            .is_none_or(|limit| now >= limit);
+        if at_limit {
+            self.give_up_before_end(generation);
+        }
+        let peer = self.peers.get_mut(&generation).expect("live peer");
+        let cold = peer.cold_mut();
+        // What is left then asks for no new work, and may be a DISCONNECT: it
+        // is read first.
+        if at_limit && !(input.is_some() && cold.holds_packets()) {
             return false;
         }
-        wait.input = input;
+        cold.end_wait.as_mut().expect("the wait above").input = input;
         cold.input_end = None;
         self.peer_deadlines
             .arm(generation, peer, self.started, progress);
-        if peer.cold.as_deref().is_some_and(PeerCold::waits_in_line) {
+        if self.rests_in_line(generation) {
             self.pending_peers.remove(&generation);
         } else {
             self.pending_peers.insert(generation);
@@ -7260,22 +7268,74 @@ impl Runtime<'_> {
             .limit(progress.line, credit)
             .is_none_or(|limit| now >= limit)
         {
-            wait.since = None;
-            cold.give_up_waiting();
-            self.pending_peers.insert(generation);
+            self.give_up_before_end(generation);
         } else if window_stuck && !read_on && cold.deferred_publish.is_some() {
             cold.give_up_deferred();
-            self.pending_peers.insert(generation);
+            self.visit_again(generation);
         }
-        let end = peer
-            .cold
-            .as_deref_mut()
+        let end = self
+            .peers
+            .get_mut(&generation)
+            .and_then(|peer| peer.cold.as_deref_mut())
             .and_then(|cold| cold.end_wait.as_mut())
             .and_then(|wait| wait.input.take());
         match end {
             Some(end) => self.take_input_end(generation, end),
             None => Ok(()),
         }
+    }
+
+    /// Whether a visit of `generation`, whose end waits, does nothing until a
+    /// packet of it leaves the line (`note_deferred_pop_of`) or its limit is
+    /// reached: nothing else of it is left to read, or what is next waits for
+    /// the same (`business_waits`).
+    fn rests_in_line(&self, generation: ConnectionGeneration) -> bool {
+        let Some(peer) = self.peers.get(&generation) else {
+            return false;
+        };
+        let Some(cold) = peer.cold.as_deref().filter(|cold| cold.waits_in_line()) else {
+            return false;
+        };
+        if cold.retire_code.is_some() {
+            return true;
+        }
+        match cold.behind.front().or(cold.held_packet.as_ref()) {
+            Some(&(first, ..)) => {
+                business_header(first)
+                    && self
+                        .deferred_by_conn
+                        .get(&generation)
+                        .is_some_and(|&packets| packets >= crate::receiving::MAXIMUM)
+            }
+            None => !peer.io.has_pending_incoming(),
+        }
+    }
+
+    /// The end of `generation` reached its limit: it waits for nothing more,
+    /// and the requests for new work that the connection holds are given up.
+    /// The next visit reads what is left. The first time it asks for that
+    /// visit: no deadline and no answer may come any more.
+    fn give_up_before_end(&mut self, generation: ConnectionGeneration) {
+        let Some(cold) = self
+            .peers
+            .get_mut(&generation)
+            .and_then(|peer| peer.cold.as_deref_mut())
+        else {
+            return;
+        };
+        cold.give_up_waiting();
+        if let Some(wait) = cold.end_wait.as_mut()
+            && wait.since.take().is_some()
+        {
+            self.visit_again(generation);
+        }
+    }
+
+    /// The connection is visited again without a wait: a visit changed what
+    /// it holds, which signals nothing.
+    fn visit_again(&mut self, generation: ConnectionGeneration) {
+        self.pending_peers.insert(generation);
+        self.progress = self.progress.wrapping_add(1);
     }
 
     /// A packet that came before an end that waits was taken.
@@ -15011,9 +15071,9 @@ impl Runtime<'_> {
                         }
                         self.peer_deadlines
                             .arm(generation, peer, self.started, self.progress_at);
-                        if !peer.cold.as_deref().is_some_and(PeerCold::waits_in_line)
-                            && (peer.needs_poll() || !drained_incoming || peer.io.has_pending())
-                        {
+                        let left = peer.needs_poll() || !drained_incoming || peer.io.has_pending();
+                        let in_line = peer.cold.as_deref().is_some_and(PeerCold::waits_in_line);
+                        if left && !(in_line && self.rests_in_line(generation)) {
                             self.pending_peers.insert(generation);
                         } else if !self.pending_peers.is_empty() {
                             self.pending_peers.remove(&generation);

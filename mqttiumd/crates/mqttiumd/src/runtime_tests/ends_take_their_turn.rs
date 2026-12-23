@@ -4,6 +4,7 @@
 //! limit, at which what is left is given up and counted
 //! (`models/connection-end`). Each case runs without and with a delivery
 //! shard, where a connection leaves in two steps.
+use super::page_admission::served;
 use super::qos0_beside_commands::{
     AT_LEAST_ONCE, DISCONNECT, World, passes, passing, with_held_store_on,
 };
@@ -452,6 +453,84 @@ fn nothing_is_taken_after_the_limit() {
     });
 }
 
+/// The connection has read everything as the limit comes, the DISCONNECT and
+/// the end of the input behind the messages that wait: these are given up, and
+/// the DISCONNECT is the end, not the end of the input. It removes the Will.
+#[test]
+fn a_disconnect_behind_what_is_given_up_is_read() {
+    with_held_stores(|mut world| {
+        let (generation, _sender) = leaves_behind(&mut world, 12, true);
+        until(world.runtime, |r| {
+            end_wait(r, generation).is_some_and(|wait| wait.input.is_some())
+        });
+        at_its_limit(world.runtime, generation);
+        let details = closed(world.runtime, world.directory, generation);
+        assert_eq!(details["code"], "client_disconnect");
+        assert_eq!(details["not_taken"], not_taken(0, 12, 0));
+        world.gate.free();
+        settle(world.runtime);
+        assert_eq!(world.reads(), "");
+    });
+}
+
+/// The coordinator sleeps when a pass did nothing. No answer comes from this
+/// store and the connection has no deadline left at its limit: the limit
+/// itself asks for the next visit, which reads the DISCONNECT that is still in
+/// the transport.
+#[test]
+fn the_limit_of_an_end_asks_for_the_next_visit() {
+    with_held_stores(|mut world| {
+        let moment = Duration::from_secs(1);
+        limit(world.runtime, moment);
+        let (generation, _sender) = leaves_behind(&mut world, 60, true);
+        let sent = Instant::now();
+        let gives_up = |r: &mut Runtime<'_>| {
+            let cold = r.peers[&generation].cold.as_deref();
+            cold.is_some_and(|cold| cold.not_taken[1] != 0)
+        };
+        let (given_up, end) = served(world.runtime, PATIENCE, gives_up);
+        assert!(given_up && sent.elapsed() >= moment);
+        // What the served loop does between two passes.
+        if let Some(until) = end.wait_until() {
+            world.runtime.wake.wait_until(until);
+        }
+        let is_gone = |r: &mut Runtime<'_>| !r.peers.contains_key(&generation);
+        assert!(served(world.runtime, PATIENCE, is_gone).0);
+        // An answer that never came is given up after 10 s, and would end the
+        // wait of a coordinator that sleeps.
+        assert!(sent.elapsed() < moment * 5, "{:?}: {end:?}", sent.elapsed());
+        assert!(
+            end.wait_until().is_none(),
+            "it sleeps at the limit: {end:?}"
+        );
+    });
+}
+
+/// A visit reads 32 packets at most. What its transport still has is read
+/// too while the line holds the end: it may be what the line waits for.
+#[test]
+fn what_is_left_to_read_is_read_while_the_line_holds_the_end() {
+    with_held_stores(|mut world| {
+        world.runtime.close(world.other.0, "test_close").unwrap();
+        world.given();
+        world.publishes(AT_LEAST_ONCE, b'a');
+        let generation = world.publisher.0;
+        // As after a visit that a packet kept in the connection ended.
+        let peer = world.runtime.peers.get_mut(&generation).unwrap();
+        peer.cold_mut().end_wait = Some(EndWait {
+            since: Some(Instant::now()),
+            input: None,
+            in_line: true,
+        });
+        let pings = [0xc0, 0].repeat(net::INPUT_SLOTS);
+        ends_with(world.runtime, generation, &world.publisher.1, &pings);
+        until(world.runtime, |r| {
+            end_wait(r, generation).is_some_and(|wait| wait.input.is_some())
+        });
+        assert!(world.runtime.deferred_by_conn.contains_key(&generation));
+    });
+}
+
 /// A SUBSCRIBE of nine filters is served in parts. It is given up when the
 /// core has the first part: the answer to that one is no answer to the whole.
 #[test]
@@ -555,6 +634,50 @@ fn an_end_that_waits_goes_at_its_limit() {
         assert!(ended.elapsed() >= moment);
         assert_eq!(details["code"], "client_disconnect");
         assert_eq!(details["not_taken"], not_taken(0, 1, 0));
+    });
+}
+
+/// Once the close is decided its flush has a limit of its own; the end waits
+/// again when the connection retires.
+#[test]
+fn the_limit_of_an_end_does_not_count_during_the_closing_flush() {
+    with_runtime(128, |runtime, _| {
+        let (generation, _client) = connected(runtime, b"flushing");
+        let owed = |r: &Runtime<'_>| {
+            let bounds = &r.limits.settings.bounds;
+            let kind = PeerDeadline::CapacityWait;
+            super::super::peer_deadlines::deadline_of(
+                &r.peers[&generation],
+                kind,
+                r.started,
+                r.progress_at,
+                bounds,
+            )
+        };
+        let now = Instant::now();
+        let cold = |r: &mut Runtime<'_>, change: fn(&mut PeerCold, Instant)| {
+            change(r.peers.get_mut(&generation).unwrap().cold_mut(), now);
+        };
+        cold(runtime, |cold, now| {
+            cold.end_wait = Some(EndWait {
+                since: Some(now),
+                input: None,
+                in_line: true,
+            });
+        });
+        assert!(owed(runtime).is_some());
+        cold(runtime, |cold, now| {
+            cold.closing = Some(CloseFacts {
+                code: "test_close",
+                decided: now,
+                observed_at: None,
+                expiry: None,
+                will: None,
+            });
+        });
+        assert_eq!(owed(runtime), None);
+        cold(runtime, |cold, _| cold.retire_code = Some("test_close"));
+        assert!(owed(runtime).is_some());
     });
 }
 
