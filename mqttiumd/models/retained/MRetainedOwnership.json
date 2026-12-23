@@ -2,7 +2,7 @@
   "module": "MRetainedOwnership.tla",
   "status": "specification",
   "acceptance": 2,
-  "applies_to": "proposed",
+  "applies_to": "head",
   "summary": "Finite durable retained ownership: independent retained/delivery references, exact used_retained / used_retained_bytes / used_publication_bytes counters, immutable replay versions across the reserved inline range, inline restart clearing stale replay_streams rows, replacement/clear, producer disappearance, and same-operation resolution/retirement.",
   "issues": [
     648

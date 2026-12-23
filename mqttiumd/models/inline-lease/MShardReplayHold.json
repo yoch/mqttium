@@ -2,7 +2,7 @@
   "module": "MShardReplayHold.tla",
   "status": "specification",
   "acceptance": 2,
-  "applies_to": "proposed",
+  "applies_to": "head",
   "summary": "Single-order sharded delivery, shard-side synthetic inline keys, and uniform finish read-invalidation (records 0032, 0063, 0066, and 0079): every delivery on the shard uses (order_rev, pub) with no ordering flag, no per-row mark, and no commit revision carried from the coordinator; inline claims take (max order_rev in memory, pub) on entering shard memory and send from memory even on receipt resolution with Receive Maximum 1; a finish spares an in-flight paginated read only if both its key and its DeliveryId strictly precede the cursor; read_work computes and returns the active replay frontier on WorkPage; the commit of a SUBSCRIBE takes the lease back in its own step, before the SUBACK.",
   "issues": [
     648

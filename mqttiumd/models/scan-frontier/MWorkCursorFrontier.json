@@ -2,7 +2,7 @@
   "module": "MWorkCursorFrontier.tla",
   "status": "specification",
   "acceptance": 2,
-  "applies_to": "proposed",
+  "applies_to": "head",
   "summary": "Commit-order work-page pagination using WorkCursor = (order_rev, publication, idx) (records 0032, 0051, and 0079): read_work scanning in commit order with store-computed replay frontier F, plan_work_page strict-order and cursor-progress validation by WorkCursor for every session (covering control-lane will vs ordinary-lane publish inversions and paged replay with higher publication id at lower order_rev), the four publication-id comparisons that stay by id, for ordinary publishes and for a Will alike, alongside unconditional invalidation on replay and frontier transitions, finish invalidation by WorkCursor and by publication, and disconnect/rebind discovery debt. Inline claims, in the owner's memory before their commit, finish during a read of their rows.",
   "issues": [
     648

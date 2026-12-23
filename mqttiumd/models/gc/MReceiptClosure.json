@@ -2,7 +2,7 @@
   "module": "MReceiptClosure.tla",
   "status": "specification",
   "acceptance": 2,
-  "applies_to": "proposed",
+  "applies_to": "head",
   "summary": "Bounded confirmed per-origin closure, separate publication/payload guards, compact wide digest receipts (MQDD), ReplayPage reserved publication-identity range closure, and exact receipt collection credits under lost and reordered maintenance answers.",
   "issues": [
     648
