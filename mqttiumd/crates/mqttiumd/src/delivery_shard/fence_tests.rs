@@ -288,8 +288,8 @@ fn a_write_fits_in_what_a_receiver_counts() {
 
 /// What the coordinator delegates to a shard whose core cannot take it yet
 /// waits in `pending_qos0`. That line and the queue of the core have one
-/// bound in bytes: beyond it a QoS 0 message is shed, as the core sheds one
-/// its queue cannot hold, and the drop is journaled.
+/// bound in bytes: beyond it the oldest of the line are shed, and the drops are
+/// journaled.
 #[test]
 fn delegated_qos0_waiting_for_the_core_is_bounded() {
     const LENGTH: usize = 1 << 20;
@@ -347,6 +347,11 @@ fn delegated_qos0_waiting_for_the_core_is_bounded() {
         .filter(|line| line.contains("\"qos0_dropped\"") && line.contains("capacity_exceeded"))
         .count();
     assert_eq!(drops as u64, SENT - waiting as u64);
+    let newest = worker.pending_qos0.back().map(|batch| batch.message.origin);
+    assert!(
+        matches!(newest, Some(Qos0Origin::Volatile { publication }) if publication.ingress_order == SENT),
+        "{newest:?}"
+    );
     std::fs::remove_file(&events).unwrap();
 }
 
