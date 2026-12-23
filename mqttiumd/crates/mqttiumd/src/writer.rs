@@ -6663,9 +6663,10 @@ mod tests {
 
             let refused = open(2_000, false).err().expect("it holds more");
             assert_eq!(refused.code, "store_over_limit", "{mode}");
+            // 1,024, the topic, the payload and the ClientID.
             let expected = [OverLimit {
                 limit: "will_bytes",
-                held: 1_034,
+                held: 1_024 + 6 + 4 + 6,
                 allowed: 250,
             }];
             // The second start finds the limits of the first in the store.
