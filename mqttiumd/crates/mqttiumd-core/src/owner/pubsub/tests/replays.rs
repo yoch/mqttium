@@ -332,7 +332,10 @@ fn asks(owner: &mut Owner, frontier: Option<u64>) -> Option<Asked> {
 
 /// A target with the replays `cutoffs` under way, and a clock.
 fn replaying(cutoffs: &[(&[u8], u64)]) -> Owner {
-    let mut owner = world();
+    replaying_in(world(), cutoffs)
+}
+
+fn replaying_in(mut owner: Owner, cutoffs: &[(&[u8], u64)]) -> Owner {
     message_clock(&mut owner, 10);
     for (filter, cutoff) in cutoffs {
         change(&mut owner, subscribe(&[(filter, 0)]), Some(*cutoff));
@@ -532,4 +535,154 @@ fn a_page_outlives_its_session() {
     asked.answered(&mut owner, served(1, true));
     assert_eq!(owner.session_status().retired_flights, 0);
     assert!(!owner.replaying(TARGET) && !owner.has_ready_work(TARGET));
+}
+
+/// A replay with its next page to ask for, `copies` of the ones before being
+/// in memory, still to be sent.
+fn with_copies(copies: u64, expiry: Option<MessageExpiry>) -> Owner {
+    let mut owner = replaying_in(world_with_exchanges(64), &[(b"a", 5)]);
+    let (read, _) = scan(&mut owner);
+    page(&mut owner, read, &[], Some(5));
+    for seq in 1..=copies {
+        let place = at(5, stored(seq));
+        let revision = Revision::new(1);
+        let mut row = Delivery::metadata(place, TARGET, revision, Qos::AtLeastOnce, None);
+        row.cause = DeliveryCause::RetainedReplay;
+        row.expiry = expiry.map(alloc::boxed::Box::new);
+        row.topic = Some(bytes(b"a"));
+        row.payload = Some(bytes(b"1"));
+        owner.pubsub.deliveries.push(row).unwrap();
+    }
+    owner
+}
+
+/// The target claims a copy, sends it and has it acknowledged.
+fn deliver_one(owner: &mut Owner) {
+    let effects = apply(owner, Input::WorkAvailable { session: TARGET });
+    let (effect, command) = persisted(effects);
+    let effects = known(owner, effect, &command);
+    let Some((_, Effect::EmitPublish { packet_id, .. })) = effects.first() else {
+        panic!("{effects:?}");
+    };
+    let acknowledged = Input::Packet {
+        connection: CONNECTION,
+        ingress_order: 1,
+        packet: InboundPacket::Puback {
+            packet_id: *packet_id,
+            reason: 0,
+        },
+    };
+    let (effect, command) = persisted(apply(owner, acknowledged));
+    let _ = known(owner, effect, &command);
+}
+
+/// The next page waits until fewer than 32 copies are left to send, those sent
+/// and not acknowledged included. The one that makes it 31 names the target.
+#[test]
+fn a_page_waits_until_few_copies_are_left() {
+    assert_eq!(
+        with_copies(31, None).replay_page_due(TARGET),
+        Some(PAGE_SIZE)
+    );
+    let mut owner = with_copies(32, None);
+    assert_eq!(owner.replay_page_due(TARGET), None);
+    deliver_one(&mut owner);
+    assert!(reported_ready(&owner, TARGET));
+    assert_eq!(owner.replay_page_due(TARGET), Some(PAGE_SIZE));
+}
+
+/// A copy of an unknown age is kept and not sent: the replay goes on without
+/// it, as soon as the clock says so.
+#[test]
+fn quarantined_copies_do_not_close_the_gate() {
+    let expiry = MessageExpiry {
+        observed: message_time(10),
+        interval: 60,
+    };
+    let mut owner = with_copies(40, Some(expiry));
+    assert_eq!(owner.replay_page_due(TARGET), None);
+    let elsewhere = MessageTime {
+        domain: [8; 32],
+        tick: 0,
+    };
+    assert!(apply(&mut owner, Input::MessageClock { now: elsewhere }).is_empty());
+    assert_eq!(owner.pubsub.deliveries.len(), 40);
+    assert!(reported_ready(&owner, TARGET));
+    let asked = asks(&mut owner, Some(5)).expect("a page");
+    assert_eq!(asked.page().observed, elsewhere);
+    asked.answered(&mut owner, refused(FULL));
+    assert_eq!(owner.replay_page_due(TARGET), Some(1), "no copy is left");
+}
+
+const FULL: RejectReason = RejectReason::CapacityExceeded(Resource::References);
+
+/// The store has no room for a page. It takes one copy, whoever fills it, once
+/// the target has none left to send; before, it would refuse it again.
+#[test]
+fn a_refused_page_is_asked_again_with_one_copy() {
+    let mut owner = with_copies(2, None);
+    let effects = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+    let (effect, command) = persisted(effects);
+    Asked { effect, command }.answered(&mut owner, refused(FULL));
+    for _ in 0..2 {
+        assert_eq!(owner.replay_page_due(TARGET), None);
+        deliver_one(&mut owner);
+    }
+    assert!(reported_ready(&owner, TARGET));
+    let asked = asks(&mut owner, Some(5)).expect("a page");
+    assert_eq!(asked.page().limit, 1);
+}
+
+/// In a store that stays full, one page in 65 is refused: the owner tries a
+/// whole one again only after as many copies as it would have held.
+#[test]
+fn a_full_store_refuses_few_pages() {
+    let mut owner = replaying(&[(b"a", 5)]);
+    let (mut copies, mut refusals) = (0, 0);
+    while let Some(asked) = asks(&mut owner, Some(5)) {
+        let outcome = if asked.page().limit > 1 {
+            refusals += 1;
+            refused(FULL)
+        } else {
+            copies += 1;
+            served(1, copies == 200)
+        };
+        asked.answered(&mut owner, outcome);
+    }
+    assert_eq!((copies, refusals), (200, 4));
+}
+
+/// A copy recovered while it awaits its PUBCOMP needs no bytes, so no read
+/// brings it back. It is still one of the copies left.
+#[test]
+fn a_recovered_copy_is_still_a_copy() {
+    let claim = DeliveryClaim {
+        operation: OperationId::new(
+            StoreIncarnation::new(1),
+            RunEpoch::new(1),
+            LogicalOwnerId::new(4),
+            OperationSeq::new(1),
+        ),
+        packet_id: OutboundPacketId::new(1).unwrap(),
+        started: false,
+        await_pubcomp: true,
+    };
+    let fact = RecoveredFact::OutboundDelivery {
+        delivery: delivery(0),
+        target: TARGET,
+        target_revision: Revision::new(1),
+        qos: Qos::ExactlyOnce,
+        claim: Some(claim),
+        expiry: None,
+        started: false,
+        cause: DeliveryCause::RetainedReplay,
+        order_rev: Revision::new(5),
+    };
+    let owner = world_recovered(8, &[fact]);
+    assert!(
+        owner
+            .pubsub
+            .deliveries
+            .has_more_copies_than(0, TARGET, None)
+    );
 }

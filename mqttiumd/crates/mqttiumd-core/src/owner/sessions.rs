@@ -2249,7 +2249,7 @@ impl Owner {
                 // The session stays as it was: what waited for the answer
                 // goes on.
                 if let Some(session) = Self::target_session(&refused.command.action)
-                    && self.replay_page_due(session)
+                    && self.replay_page_due(session).is_some()
                 {
                     self.push_ready_target_once(session);
                 }

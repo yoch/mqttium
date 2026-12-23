@@ -5741,7 +5741,12 @@ impl Owner {
                 self.last_step_absorbed = true;
             }
             Change::MessageClock(now) => {
-                self.message_now = Some(now);
+                let before = self.message_now.replace(now);
+                // In another domain a copy that expires has an unknown age: a
+                // replay does not wait for it any more.
+                if before.is_none_or(|before| before.domain != now.domain) {
+                    self.wake_replays();
+                }
                 let mut evicted = alloc::vec::Vec::new();
                 self.pubsub.evict_expired_cache(now, &mut evicted);
                 // A copy evicted in front of a sendable one leaves its
@@ -6285,7 +6290,7 @@ impl Owner {
                 claim,
                 expiry,
                 started,
-                cause: _,
+                cause,
                 order_rev,
             } => self.add_outbound_fact(
                 crate::contract::pubsub::WorkCursor {
@@ -6294,6 +6299,7 @@ impl Owner {
                 },
                 *target,
                 *target_revision,
+                *cause,
                 (*qos, *claim, *expiry, *started),
             )?,
             RecoveredFact::Epoch { .. } => self.epoch_recovered = true,

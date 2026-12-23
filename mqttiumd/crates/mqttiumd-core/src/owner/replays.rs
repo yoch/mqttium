@@ -10,6 +10,9 @@ use crate::contract::replay_page::{self, PAGE_SIZE, ReplayPage};
 use alloc::vec::Vec;
 use core::convert::Infallible;
 
+/// The next page is asked when fewer copies than this are left to send.
+const COPIES_AHEAD: usize = 32;
+
 /// The replay of one filter of a session. In the order in which they are
 /// served.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -17,6 +20,16 @@ struct Replay {
     /// The revision of the SUBSCRIBE that started it.
     cutoff: Revision,
     filter: SharedBytes,
+}
+
+/// The replays of a session.
+#[derive(Debug, Default)]
+struct SessionReplays {
+    under_way: BTreeSet<Replay>,
+    /// How many more copies to ask for one by one. The store refused a page
+    /// for want of room: it always takes one copy of a session that has none
+    /// left to send, but no more while it is full.
+    one_by_one: u16,
 }
 
 /// A page asked of the store, whose outcome is not known.
@@ -36,6 +49,8 @@ pub(super) enum PageOutcome {
     Served { messages: u32, exhausted: bool },
     /// The store has no such replay any more.
     ReplayOver,
+    /// The store has no room for it.
+    StoreFull,
     /// Nothing was done: the page is still to be served.
     NotServed,
 }
@@ -67,7 +82,7 @@ impl Page {
 #[derive(Debug, Default)]
 pub(super) struct Replays {
     /// Those of each session that has one.
-    sessions: BTreeMap<SessionId, BTreeSet<Replay>>,
+    sessions: BTreeMap<SessionId, SessionReplays>,
     /// The page asked for each session: one at most, which stays until its
     /// outcome is known, even if the replay or the session ends before.
     pages: BTreeMap<SessionId, Page>,
@@ -83,7 +98,8 @@ impl Replays {
     }
 
     fn of(&self, session: SessionId) -> impl Iterator<Item = &Replay> {
-        self.sessions.get(&session).into_iter().flatten()
+        let session = self.sessions.get(&session).into_iter();
+        session.flat_map(|replays| &replays.under_way)
     }
 
     pub(super) fn page(&self, operation: OperationId) -> Option<&Page> {
@@ -132,14 +148,14 @@ impl Owner {
         cutoff: Revision,
     ) {
         let replays = self.replays.sessions.entry(session).or_default();
-        replays.insert(Replay { cutoff, filter });
+        replays.under_way.insert(Replay { cutoff, filter });
     }
 
     /// Ends the replays of `session` that `ended` names, if there are any.
     fn end_replay(&mut self, session: SessionId, ended: impl Fn(&Replay) -> bool) {
         if let Some(replays) = self.replays.sessions.get_mut(&session) {
-            replays.retain(|replay| !ended(replay));
-            if replays.is_empty() {
+            replays.under_way.retain(|replay| !ended(replay));
+            if replays.under_way.is_empty() {
                 self.replays.sessions.remove(&session);
             }
         }
@@ -191,18 +207,38 @@ impl Owner {
         }
     }
 
-    /// Whether to ask now for the next page of a replay of `session`. Its
-    /// copies stand before every message committed since the replay started,
-    /// so nothing else is worth reading first; those of the page before have
-    /// been read.
-    pub(super) fn replay_page_due(&self, session: SessionId) -> bool {
-        self.replaying(session)
-            && !self.replays.pages.contains_key(&session)
-            && self.message_now.is_some()
-            && self
-                .settled_connection(session)
-                .is_some_and(|generation| !self.pubsub.connections.discovery_unfinished(generation))
-            && !self.session_is_changing(session)
+    /// The most messages to ask for in the next page of a replay of `session`,
+    /// if it is time to ask for it: the page before is answered, all that the
+    /// store shows is read, and few copies are left to send.
+    pub(super) fn replay_page_due(&self, session: SessionId) -> Option<u16> {
+        let replays = self.replays.sessions.get(&session)?;
+        let generation = self.settled_connection(session)?;
+        if self.message_now.is_none()
+            || self.replays.pages.contains_key(&session)
+            || self.pubsub.connections.discovery_unfinished(generation)
+            || self.session_is_changing(session)
+        {
+            return None;
+        }
+        let (limit, most_left) = if replays.one_by_one > 0 {
+            (1, 0)
+        } else {
+            (PAGE_SIZE, COPIES_AHEAD - 1)
+        };
+        let deliveries = &self.pubsub.deliveries;
+        (!deliveries.has_more_copies_than(most_left, session, self.message_now)).then_some(limit)
+    }
+
+    /// Something that every replay may have waited for has come: names each
+    /// session that has a page to ask for. First in its step to name any.
+    pub(super) fn wake_replays(&mut self) {
+        let sessions = self.replays.sessions.keys().copied();
+        let due: Vec<SessionId> = sessions
+            .filter(|session| self.replay_page_due(*session).is_some())
+            .collect();
+        for session in due {
+            self.push_inline_ready_target(session);
+        }
     }
 
     /// Asks for the next page of the replay to serve first, if it is time.
@@ -211,14 +247,13 @@ impl Owner {
         session: SessionId,
         draft: &mut Draft,
     ) -> Result<Option<Page>, Stop> {
-        if !self.replay_page_due(session) {
+        let Some(limit) = self.replay_page_due(session) else {
             return Ok(None);
-        }
+        };
         let replay = self.replays.of(session).next().ok_or(IMPOSSIBLE)?.clone();
         let &index = self.session_by_id.get(&session).ok_or(IMPOSSIBLE)?;
         let session_revision = self.sessions.as_slice()[index].revision;
         let operation = self.operation(draft)?;
-        let limit = PAGE_SIZE;
         let recipe = Recipe::ReplayPage(ReplayPage {
             operation,
             session,
@@ -258,7 +293,8 @@ impl Owner {
                     PageOutcome::NotServed
                 })
             }
-            RejectReason::CapacityExceeded(_) | RejectReason::Fenced => Ok(PageOutcome::NotServed),
+            RejectReason::CapacityExceeded(_) => Ok(PageOutcome::StoreFull),
+            RejectReason::Fenced => Ok(PageOutcome::NotServed),
             _ => Err(IMPOSSIBLE),
         }
     }
@@ -279,8 +315,15 @@ impl Owner {
                 exhausted,
             } => (messages > 0, exhausted),
             PageOutcome::ReplayOver => (false, true),
-            PageOutcome::NotServed => (false, false),
+            PageOutcome::StoreFull | PageOutcome::NotServed => (false, false),
         };
+        if let Some(replays) = self.replays.sessions.get_mut(&session) {
+            replays.one_by_one = match outcome {
+                PageOutcome::StoreFull => PAGE_SIZE,
+                _ if page.limit == 1 && stored => replays.one_by_one.saturating_sub(1),
+                _ => replays.one_by_one,
+            };
+        }
         if ended {
             self.end_replay(session, |replay| *replay == page.replay);
         }

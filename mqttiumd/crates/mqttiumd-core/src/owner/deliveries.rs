@@ -1580,6 +1580,24 @@ impl Deliveries {
         None
     }
 
+    /// Whether `session` has more than `most` copies of retained messages left
+    /// to send: those started, or neither expired nor of an unknown age. The
+    /// store counts the same ones for a page of one copy.
+    pub(super) fn has_more_copies_than(
+        &self,
+        most: usize,
+        session: SessionId,
+        now: Option<MessageTime>,
+    ) -> bool {
+        let rows = self.by_session.get(&session).into_iter();
+        rows.flat_map(|sd| &sd.all)
+            .map(|index| &self.rows[index])
+            .filter(|d| d.cause == DeliveryCause::RetainedReplay && !d.retired)
+            .filter(|d| d.expiry_allows_send(now))
+            .nth(most)
+            .is_some()
+    }
+
     pub(super) fn next_send(
         &self,
         session: SessionId,

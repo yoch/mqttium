@@ -555,6 +555,7 @@ fn recovered_qos2_phase_selects_pubrel_even_with_publish_bytes_available() {
             WorkCursor::unordered(delivery(0)),
             TARGET,
             Revision::new(1),
+            DeliveryCause::LiveExact,
             (Qos::ExactlyOnce, Some(claim), None, false),
         )
         .unwrap();
@@ -603,6 +604,7 @@ fn resumed_qos2_pubrel_is_independent_of_the_reduced_publish_window() {
                     WorkCursor::unordered(delivery(index as u32)),
                     TARGET,
                     Revision::new(1),
+                    DeliveryCause::LiveExact,
                     (Qos::ExactlyOnce, Some(claim), None, false),
                 )
                 .unwrap();
@@ -5385,6 +5387,7 @@ fn recovered_claim(owner: &mut Owner) -> DeliveryClaim {
             WorkCursor::unordered(delivery(0)),
             TARGET,
             Revision::new(1),
+            DeliveryCause::LiveExact,
             (Qos::AtLeastOnce, Some(claim), None, false),
         )
         .unwrap();
