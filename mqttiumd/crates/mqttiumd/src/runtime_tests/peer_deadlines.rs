@@ -139,6 +139,30 @@ fn a_waiting_publication_past_its_wire_deadline_is_closed_under_a_full_lane() {
     });
 }
 
+/// A packet that does not decode waits behind a publication past its wire
+/// deadline. The DISCONNECT that refuses it is sent, although the deadline is
+/// due in the visit that finds it.
+#[test]
+fn a_refusal_decided_at_the_wire_deadline_is_sent() {
+    let reason = codec::decode_for(codec::Version::V5, 0xc0, &[0], BOUNDS)
+        .expect_err("a PINGREQ with a payload does not decode")
+        .reason_code();
+    with_runtime(128, |runtime, _| {
+        let (generation, mut socket) = established(runtime, b"wire-refusal", 0);
+        let now = crate::mono::now();
+        defer_on_the_wire(runtime, generation, now - Duration::from_millis(600), true);
+        let observed = Ok(MessageTime {
+            domain: [1; 32],
+            tick: 0,
+        });
+        let peer = runtime.peers.get_mut(&generation).unwrap();
+        peer.keep_behind((0xc0, vec![0].into(), observed)).unwrap();
+        runtime.settle_peer_deadlines(now);
+        assert_eq!(served_frame(runtime, &mut socket), (0xe0, vec![reason, 0]));
+        until(runtime, |r| !r.peers.contains_key(&generation));
+    });
+}
+
 /// A connection that never sends its CONNECT is closed for its CONNECT
 /// deadline: not at three seconds, one nanosecond after.
 #[test]

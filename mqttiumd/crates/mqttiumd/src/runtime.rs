@@ -4942,12 +4942,12 @@ impl Runtime<'_> {
                 owed.push((kind, at));
             }
         };
-        // The retry of a waiting publication runs whether or not its
-        // connection is closing; past its deadline, a publication whose
-        // window still refuses it closes its connection, one the window
-        // would take waits for room.
+        // Past its deadline, a waiting publication whose window still
+        // refuses it closes its connection, unless its close is decided; one
+        // the window would take waits for room.
         if let Some(deferred) = peer.deferred_publish()
             && deferred.wire
+            && peer.closing().is_none()
         {
             let at = fire_instant(deferred.since, peer_deadlines::WIRE_PROGRESS, true);
             let parked_for_room = at.is_some_and(|at| at <= now)
@@ -14670,7 +14670,8 @@ impl Runtime<'_> {
     }
 
     /// Closes `generation` when its waiting publication is past its wire
-    /// progress deadline and its window still refuses it (cold).
+    /// progress deadline and its window still refuses it (cold). A close
+    /// that is decided goes on: its flush has its own limit.
     #[cold]
     #[inline(never)]
     fn close_overdue_wire(

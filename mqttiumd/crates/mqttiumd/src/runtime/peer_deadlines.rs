@@ -140,8 +140,8 @@ type Entry = (u64, ConnectionGeneration, PeerDeadline);
 /// The instant at which `peer` is due for `kind`, from its own fields, or
 /// `None` when it does not owe it. A retiring connection owes nothing: its
 /// end waits for its task and its terminal facts, which signal. Closing
-/// suspends the CONNECT deadline, the credit wait, Keep Alive and
-/// shrinking, as in `Runtime::peer_deadline_check`.
+/// suspends the CONNECT deadline, the wire progress, the credit wait, Keep
+/// Alive and shrinking, as in `Runtime::peer_deadline_check`.
 pub(super) fn deadline_of(
     peer: &Peer,
     kind: PeerDeadline,
@@ -161,9 +161,10 @@ pub(super) fn deadline_of(
         PeerDeadline::TlsGrace => closing
             .filter(|_| cold.is_some_and(|c| c.tls_grace))
             .and_then(|(_, since)| fire_instant(since, TLS_TERMINAL_GRACE, false)),
-        // The retry of a waiting publication runs whether or not its
-        // connection is closing.
+        // Once the close is decided, the waiting publication is not taken
+        // (`Runtime::retry_deferred_publish`), and the flush has its limit.
         PeerDeadline::DeferredWire => cold
+            .filter(|_| closing.is_none())
             .and_then(|c| {
                 c.deferred_publish
                     .as_ref()
@@ -214,13 +215,17 @@ fn may_owe(peer: &Peer) -> u8 {
 }
 
 /// Whether the publication `peer` keeps waiting for its window is past
-/// its wire progress deadline at `now` while its window still refuses it:
-/// the condition on which `Runtime::retry_deferred_publish` closes the
-/// connection, decided without the room that retry needs to queue it.
+/// its wire progress deadline at `now` while its window still refuses it,
+/// the connection not closing: the condition on which
+/// `Runtime::retry_deferred_publish` closes the connection, decided without
+/// the room that retry needs to queue it.
 pub(super) fn wire_progress_overdue(peer: &Peer, now: Instant) -> bool {
     let Some(deferred) = peer.deferred_publish().filter(|d| d.wire) else {
         return false;
     };
+    if peer.closing().is_some() {
+        return false;
+    }
     if fire_instant(deferred.since, WIRE_PROGRESS, true).is_none_or(|at| now < at) {
         return false;
     }
