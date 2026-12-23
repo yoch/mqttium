@@ -121,7 +121,13 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L17-CLAIMS",
-        "note": "Re-read at the stated commit: the witness is unchanged; the helpers of its file refuse the commands of the next storage format and give its new facts the value that means none, which this witness never reaches."
+        "note": "Re-read at the stated commit: the test and the planted defect are unchanged; of the helpers it calls, one names the new commands, which it refuses."
+      },
+      "reviewed": {
+        "by": "independent review, replay pages",
+        "at": "c1c7b5a0f",
+        "witness": "9f7d6fb0d773c2096dd722a00a43dbde2f0c3e5d3e2076212f33051fd255cc78",
+        "mutant": "295cca0066465c2c645662b337695e2e15dceb935d0a69398fc5b266cc3850c6"
       },
       "excludes": "Excludes treating a QoS 2 PUBLISH that reuses an identifier after a negative PUBREC as a duplicate of the refused exchange, with either value of DUP."
     },
