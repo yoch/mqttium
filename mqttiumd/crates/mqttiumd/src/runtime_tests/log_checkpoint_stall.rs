@@ -93,12 +93,14 @@ fn a_stop_with_the_image_held_returns_within_the_writer_budget_incomplete() {
             }
         }
     });
-    // The instants at which the stop's wait begins one of its pauses.
+    // The instants at which the stop's wait begins one of its pauses, and how
+    // many steps the writer has completed then.
     let pauses = Rc::new(RefCell::new(Vec::new()));
     let seen = pauses.clone();
+    let ending = writer.ending.clone();
     crate::delivery_shard::STOP_WAIT.with(|seam| {
         *seam.borrow_mut() = Some(Box::new(move || {
-            seen.borrow_mut().push(Instant::now());
+            seen.borrow_mut().push((Instant::now(), ending.steps()));
             std::thread::sleep(Duration::from_millis(2));
         }));
     });
@@ -114,15 +116,21 @@ fn a_stop_with_the_image_held_returns_within_the_writer_budget_incomplete() {
         matches!(&run, Err(failure) if failure.code == "writer_shutdown_deadline"),
         "{run:?}"
     );
-    // One deadline, five seconds after the wait began. It was set before the
-    // first pause, so a pause that begins later than five seconds after the
-    // first is the one whose check came just before the deadline: at most
-    // one, however slow the machine. A longer budget or a second wait makes
-    // hundreds.
+    // One deadline, five seconds after the check that saw the last step of
+    // the writer. The first pause that finds this step counted may follow a
+    // check that did not see it; the check before the next pause did. So a
+    // pause that begins later than five seconds after that next one is the
+    // one whose check came just before the deadline: at most one, however
+    // slow the machine. A longer budget or a second wait makes hundreds.
     let budget = Duration::from_secs(5);
     let pauses = pauses.borrow();
-    let first = *pauses.first().expect("the stop waits for the writer");
-    let late = pauses.iter().filter(|at| **at > first + budget).count();
+    let (_, steps) = *pauses.last().expect("the stop waits for the writer");
+    let seen = 1 + pauses.partition_point(|(_, then)| *then < steps);
+    let last_step = pauses.get(seen).expect("the stop waits on after it").0;
+    let late = pauses
+        .iter()
+        .filter(|(at, _)| *at > last_step + budget)
+        .count();
     assert!(late <= 1, "{late} pauses past the deadline of the stop");
     assert!(took >= budget, "the stop gave up after {took:?}");
     // A watchdog, not the budget.

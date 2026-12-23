@@ -11201,7 +11201,7 @@ mod tests {
 
             wait_task_rests(&conn1, "subtest A conn1 initial");
             wait_task_rests(&conn2, "subtest A conn2 initial");
-            assert_eq!(pool.blocked_bound_for_test(0), None);
+            assert_eq!(pool.settled_bound_for_test(0), None);
 
             let mut drained = Vec::new();
             ready.drain_into(&mut drained);
@@ -11222,7 +11222,7 @@ mod tests {
                 .unwrap();
             drop(peer2);
             wait_gate_deferred(&gate, 2, "subtest A conn2 deferred second");
-            assert_eq!(pool.blocked_bound_for_test(0), None);
+            assert_eq!(pool.settled_bound_for_test(0), None);
 
             {
                 let _hold = pool.hold();
@@ -11315,7 +11315,7 @@ mod tests {
 
             wait_task_rests(&conn1, "subtest B conn1 initial");
             wait_task_rests(&conn2, "subtest B conn2 initial");
-            assert_eq!(pool.blocked_bound_for_test(0), None);
+            assert_eq!(pool.settled_bound_for_test(0), None);
 
             let mut drained = Vec::new();
             ready.drain_into(&mut drained);
@@ -11333,7 +11333,7 @@ mod tests {
             armed.store(true, Ordering::SeqCst);
             conn2.core.link.notify();
             wait_gate_deferred(&gate, 2, "subtest B conn2 deferred second");
-            assert_eq!(pool.blocked_bound_for_test(0), None);
+            assert_eq!(pool.settled_bound_for_test(0), None);
 
             {
                 let _hold = pool.hold();
@@ -11867,7 +11867,7 @@ mod tests {
 
         wait_task_rests(&conn1, "slow-turn conn1 initial");
         wait_task_rests(&conn2, "slow-turn conn2 initial");
-        assert_eq!(pool.blocked_bound_for_test(0), None);
+        assert_eq!(pool.settled_bound_for_test(0), None);
         let mut drained = Vec::new();
         ready.drain_into(&mut drained);
         let _ = conn1.take_activity();
@@ -11879,7 +11879,7 @@ mod tests {
         armed.store(true, Ordering::SeqCst);
         core2.link.notify();
         wait_gate_deferred(&gate, 2, "slow-turn conn2 deferred second");
-        assert_eq!(pool.blocked_bound_for_test(0), None);
+        assert_eq!(pool.settled_bound_for_test(0), None);
 
         {
             let _hold = pool.hold();
@@ -11970,7 +11970,7 @@ mod tests {
             reactor::ungate_new_links_for_test(&gate);
             wait_task_rests(&conn1, "interrupted conn1 initial");
             wait_task_rests(&conn2, "interrupted conn2 initial");
-            assert_eq!(pool.blocked_bound_for_test(0), None);
+            assert_eq!(pool.settled_bound_for_test(0), None);
             let mut drained = Vec::new();
             ready.drain_into(&mut drained);
             let _ = conn1.take_activity();
@@ -11987,7 +11987,7 @@ mod tests {
             wait_gate_deferred(&gate, 1, "interrupted conn1 deferred");
             peer2.write_all(&[0xc0, 0]).unwrap();
             wait_gate_deferred(&gate, 2, "interrupted conn2 deferred");
-            assert_eq!(pool.blocked_bound_for_test(0), None);
+            assert_eq!(pool.settled_bound_for_test(0), None);
 
             {
                 let _hold = pool.hold();
@@ -12278,7 +12278,7 @@ mod tests {
 
             wait_task_rests(&conn1, "custom-clock conn1 initial");
             wait_task_rests(&conn2, "custom-clock conn2 initial");
-            assert_eq!(pool.blocked_bound_for_test(0), None);
+            assert_eq!(pool.settled_bound_for_test(0), None);
             let mut drained = Vec::new();
             ready.drain_into(&mut drained);
             let _ = conn1.take_activity();
@@ -12291,7 +12291,7 @@ mod tests {
             armed.store(true, Ordering::SeqCst);
             peer2.write_all(&[0xc0, 0]).unwrap();
             wait_gate_deferred(&gate, 2, "custom-clock conn2 deferred second");
-            assert_eq!(pool.blocked_bound_for_test(0), None);
+            assert_eq!(pool.settled_bound_for_test(0), None);
 
             {
                 let _hold = pool.hold();
