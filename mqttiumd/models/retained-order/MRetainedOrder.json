@@ -1,0 +1,261 @@
+{
+  "module": "MRetainedOrder.tla",
+  "status": "specification",
+  "acceptance": 2,
+  "applies_to": "proposed",
+  "summary": "The retained QoS 0 messages in flight between the owner and the store as one ordered list instead of one slot (proposed; Owner::plan_retained_qos0 and record 0071 section 4 hold one today). Messages of two topics enter without waiting for one another, up to three at a time, under a flow that never ends; the writer commits them in groups of two; a group fails, or commits and says so to nobody, or a command times out. Unknown or fenced, a command closes the list until it is decided: fenced, it is issued again in its place once every command has its answer, or dropped when its topic has a later committed one. A retained Will closes the list from its reading to its answer. One client reads one of the topics: connected, by the lane of its connection, at once; away, by a row that the command stores; it returns, and its lane waits until a count kept beside the list says that no command may store it another row; or it subscribes under the flow, behind a command that is then fenced. Checked: the store ends on the last value admitted on each topic, the client reads that value last, the count is exact; the Will is published, the SUBSCRIBE answered, a failure decided and the lane opened, whatever the flow does. Not modelled: retained QoS 1 and 2 admissions (same order, no second issue by the broker), a refusal by the store, the bounds of the list and of the lane, the delay before a second issue, a session that ends, the delivery shards, a crash.",
+  "issues": [
+    648
+  ],
+  "tests": [],
+  "witnesses": {
+    "WillIsPublished": [
+      "MRetainedOrder-reach-will-behind-flow.cfg"
+    ],
+    "SubscribeIsAnswered": [
+      "MRetainedOrder-reach-subscribe-after-failure.cfg"
+    ],
+    "FailureIsDecided": [
+      "MRetainedOrder-reach-dropped.cfg"
+    ],
+    "LaneOpens": [
+      "MRetainedOrder-reach-return-before-second-issue.cfg"
+    ]
+  },
+  "mutant_actions": {},
+  "configs": [
+    {
+      "config": "MRetainedOrder-repaired-safety-subscribes.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "LastValueStored",
+        "ClientHasStoredValue",
+        "CountExact"
+      ],
+      "disabled_actions": {
+        "Return": "the client is connected from the start"
+      }
+    },
+    {
+      "config": "MRetainedOrder-repaired-safety-returns.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "LastValueStored",
+        "ClientHasStoredValue",
+        "CountExact"
+      ],
+      "disabled_actions": {
+        "Subscribe": "the client is subscribed from the start",
+        "DeliverSubscribe": "the client is subscribed from the start",
+        "ResolveSubscribe": "the client is subscribed from the start"
+      }
+    },
+    {
+      "config": "MRetainedOrder-repaired-safety-subscribes-two-faults.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "LastValueStored",
+        "ClientHasStoredValue",
+        "CountExact"
+      ],
+      "disabled_actions": {
+        "Return": "the client is connected from the start"
+      }
+    },
+    {
+      "config": "MRetainedOrder-repaired-safety-returns-two-faults.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "LastValueStored",
+        "ClientHasStoredValue",
+        "CountExact"
+      ],
+      "disabled_actions": {
+        "Subscribe": "the client is subscribed from the start",
+        "DeliverSubscribe": "the client is subscribed from the start",
+        "ResolveSubscribe": "the client is subscribed from the start"
+      }
+    },
+    {
+      "config": "MRetainedOrder-repaired-liveness-will.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "property": "WillIsPublished",
+      "disabled_actions": {
+        "Return": "the client is connected from the start"
+      }
+    },
+    {
+      "config": "MRetainedOrder-repaired-liveness-subscribe.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "property": "SubscribeIsAnswered",
+      "disabled_actions": {
+        "Return": "the client is connected from the start"
+      }
+    },
+    {
+      "config": "MRetainedOrder-repaired-liveness-failure.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "property": "FailureIsDecided",
+      "disabled_actions": {
+        "Return": "the client is connected from the start"
+      }
+    },
+    {
+      "config": "MRetainedOrder-repaired-liveness-lane.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "property": "LaneOpens",
+      "disabled_actions": {
+        "Subscribe": "the client is subscribed from the start",
+        "DeliverSubscribe": "the client is subscribed from the start",
+        "ResolveSubscribe": "the client is subscribed from the start"
+      }
+    },
+    {
+      "config": "MRetainedOrder-mut-ignore-newer.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "LastValueStored",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "the list is not written: the code comes after the retained QoS 0 messages take the lane of the connected clients, and brings the test of this schedule"
+      }
+    },
+    {
+      "config": "MRetainedOrder-mut-reissue-at-once.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "LastValueStored",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "the list is not written: the code comes after the retained QoS 0 messages take the lane of the connected clients, and brings the test of this schedule"
+      }
+    },
+    {
+      "config": "MRetainedOrder-mut-stays-open.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "FailureIsDecided",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "the list is not written: the code comes after the retained QoS 0 messages take the lane of the connected clients, and brings the test of this schedule"
+      },
+      "allow_deadlock": "the flow may stop for good; the temporal violation is the verdict"
+    },
+    {
+      "config": "MRetainedOrder-mut-will-waits-open.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "WillIsPublished",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "the list is not written: the code comes after the retained QoS 0 messages take the lane of the connected clients, and brings the test of this schedule"
+      },
+      "allow_deadlock": "the flow may stop for good; the temporal violation is the verdict"
+    },
+    {
+      "config": "MRetainedOrder-mut-subscribe-waits-for-all.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "SubscribeIsAnswered",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "the list is not written: the code comes after the retained QoS 0 messages take the lane of the connected clients, and brings the test of this schedule"
+      },
+      "allow_deadlock": "the flow may stop for good; the temporal violation is the verdict"
+    },
+    {
+      "config": "MRetainedOrder-mut-forget-subscriber.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ClientHasStoredValue",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "the list is not written: the code comes after the retained QoS 0 messages take the lane of the connected clients, and brings the test of this schedule"
+      }
+    },
+    {
+      "config": "MRetainedOrder-mut-pass-subscribe.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ClientHasStoredValue",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "the list is not written: the code comes after the retained QoS 0 messages take the lane of the connected clients, and brings the test of this schedule"
+      }
+    },
+    {
+      "config": "MRetainedOrder-mut-forget-fenced.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "CountExact",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "the list is not written: the code comes after the retained QoS 0 messages take the lane of the connected clients, and brings the test of this schedule"
+      }
+    },
+    {
+      "config": "MRetainedOrder-mut-forget-fenced-order.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ClientHasStoredValue",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "the list is not written: the code comes after the retained QoS 0 messages take the lane of the connected clients, and brings the test of this schedule"
+      }
+    },
+    {
+      "config": "MRetainedOrder-reach-will-behind-flow.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoWillBehindFlowWitness"
+    },
+    {
+      "config": "MRetainedOrder-reach-subscribe-after-failure.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoSubscribeAfterFailureWitness"
+    },
+    {
+      "config": "MRetainedOrder-reach-subscribe-in-flow.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoSubscribeInFlowWitness"
+    },
+    {
+      "config": "MRetainedOrder-reach-dropped.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoDroppedWitness"
+    },
+    {
+      "config": "MRetainedOrder-reach-two-second-issues.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoTwoSecondIssuesWitness"
+    },
+    {
+      "config": "MRetainedOrder-reach-second-issue-to-subscriber.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoSecondIssueToSubscriberWitness"
+    },
+    {
+      "config": "MRetainedOrder-reach-return-before-second-issue.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoReturnBeforeSecondIssueWitness"
+    }
+  ]
+}
