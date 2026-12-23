@@ -1,5 +1,6 @@
 //! What a run holds at most: one value for each capacity, read by the store,
 //! the core, the coordinator and the delivery shards.
+use mqttiumd_store_api::InventoryRows;
 
 /// The capacities of a run. A table that serves two of them is sized from
 /// these alone: nothing else in the broker states one.
@@ -23,14 +24,15 @@ pub struct Capacities {
 }
 
 impl Capacities {
-    /// The most sessions a configuration may ask for: the tables of the
-    /// sessions keep their short pauses up to a million entries
-    /// (`SegmentedMap`).
-    pub const MOST_SESSIONS: u32 = 1_000_000;
+    /// The most sessions a configuration may ask for: those of the format of
+    /// a store, as for the subscriptions, the stored messages and the Wills.
+    pub const MOST_SESSIONS: u32 = InventoryRows::FORMAT.sessions as u32;
     /// The most subscriptions.
-    pub const MOST_SUBSCRIPTIONS: u32 = 10_000_000;
-    /// The most stored messages: those of the format of a store.
-    pub const MOST_STORED_MESSAGES: u32 = 100_000_000;
+    pub const MOST_SUBSCRIPTIONS: u32 = InventoryRows::FORMAT.routes as u32;
+    /// The most stored messages.
+    pub const MOST_STORED_MESSAGES: u32 = InventoryRows::FORMAT.obligations as u32;
+    /// The most Wills.
+    pub const MOST_WILLS: u32 = InventoryRows::FORMAT.wills as u32;
     /// The most retained messages: a SUBSCRIBE reserves the identities of the
     /// copies of as many (`MAX_REPLAYS`).
     pub const MOST_RETAINED_MESSAGES: u32 = mqttiumd_contract::retained::MAX_RETAINED_TOPICS as u32;
@@ -310,7 +312,7 @@ mod tests {
         // The largest number of stored messages has room for the most Wills.
         let largest = Written {
             stored_messages: Some(Capacities::MOST_STORED_MESSAGES),
-            wills: Some(Capacities::MOST_STORED_MESSAGES / 8),
+            wills: Some(Capacities::MOST_WILLS),
             ..Written::default()
         };
         assert_eq!(largest.refusals(), Vec::<String>::new());

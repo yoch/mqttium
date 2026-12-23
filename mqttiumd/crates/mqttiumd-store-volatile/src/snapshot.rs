@@ -56,7 +56,7 @@ impl VolatileHandle {
         policy: Option<StoragePolicy>,
     ) -> Result<Self, OpenError> {
         if let Some(p) = policy.as_ref()
-            && (p.owners.is_empty() || p.owners.len() > 4_096)
+            && !p.within_format()
         {
             return Err(OpenError::SecurityPolicyMismatch);
         }
@@ -96,7 +96,7 @@ impl VolatileHandle {
             Err(OpenError::Read(ReadError::Unavailable))
         } else {
             if let Some(p) = policy.as_ref()
-                && (p.owners.is_empty() || p.owners.len() > 4_096)
+                && !p.within_format()
             {
                 return Err(OpenError::SecurityPolicyMismatch);
             }

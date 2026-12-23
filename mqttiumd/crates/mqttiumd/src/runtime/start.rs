@@ -352,6 +352,7 @@ fn prepare_listeners(
     auth: &[crate::auth::gate::ListenerAuth],
     access: bool,
     client_chain: security::ClientChain,
+    room: security::PolicyRoom,
 ) -> Result<(Vec<Endpoint>, Option<Security>), Failure> {
     use crate::config::{BindTo, ListenerTransport, TlsFloor};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
@@ -414,7 +415,13 @@ fn prepare_listeners(
                 (SecurityMode::Open, Some(config), min)
             }
             ListenerTransport::Pinned(files) => {
-                let loaded = Security::load_with(files, client_chain).map_err(Failure::plain)?;
+                let loaded = Security::load_with(files, client_chain, room).map_err(|cause| {
+                    let mut failure = Failure::plain(cause);
+                    if cause == "policy_capacity_exceeded" {
+                        failure.names = vec![("setting", "global_max_clients".to_owned())];
+                    }
+                    failure
+                })?;
                 let config = loaded.tls.clone();
                 pinned = Some(loaded);
                 (
@@ -700,6 +707,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
         &config.auth,
         config.access.is_some(),
         config.settings.client_chain,
+        security::PolicyRoom::of(config.settings.capacities.capacities().sessions),
     ) {
         Ok(prepared) => prepared,
         Err(failure) => {

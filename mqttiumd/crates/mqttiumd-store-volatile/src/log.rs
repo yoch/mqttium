@@ -1496,7 +1496,7 @@ impl LogStore {
             }
             let _ = points.pass(StorePoint::Creating);
             if let Some(p) = policy.as_ref()
-                && (p.owners.is_empty() || p.owners.len() > 4_096)
+                && !p.within_format()
             {
                 return Err(OpenError::SecurityPolicyMismatch);
             }

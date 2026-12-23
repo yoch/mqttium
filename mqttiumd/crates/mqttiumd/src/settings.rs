@@ -386,7 +386,7 @@ pub const NATIVE: &[Native] = &[
     Native {
         directive: "mqttiumd_max_wills",
         min: 1,
-        max: (Capacities::MOST_STORED_MESSAGES / 8) as u64,
+        max: Capacities::MOST_WILLS as u64,
         unit: "Wills",
         bounds: "Wills, those of connected clients included (the next CONNECT with a Will is refused)",
         set: |settings, value| settings.capacities.wills = Some(count(value)),
