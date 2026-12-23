@@ -2386,7 +2386,9 @@ impl WriterLoop {
         // and its answer handed over at once. Consecutive
         // ControlRequest::Lifecycle(Persist) items on owner 0
         // batch into one atomic store.apply_group transaction
-        // (reserve R4 / MSessionOpenBatch). An answer the owner
+        // (reserve R4 / MSessionOpenBatch). The question whether a client
+        // still has a Will, asked by each CONNECT, does not end a batch:
+        // it is answered after its commit. An answer the owner
         // has no room for waits in `pending_control` and stops the
         // lane until the next pass. A lane that spends its budget asks
         // for another pass: what it left queued may have spent its
@@ -2423,8 +2425,20 @@ impl WriterLoop {
                             lc_permits.push((eid, permit));
                         }
                         let first_answer = lane.pending_control.len();
-                        while lc_batch.len() < group.min(CONTROL_QUEUE) {
+                        // Asked behind a member of this batch, which may
+                        // install or remove the Will that it is about. The
+                        // answer may be newer than the question: a member
+                        // behind it may have removed the Will. None can
+                        // install one, because an open of the client waits
+                        // for the answer.
+                        let mut will_questions = Vec::new();
+                        while lc_batch.len() < group.min(CONTROL_QUEUE)
+                            && will_questions.len() < CONTROL_QUEUE
+                        {
                             match lane.crx.try_recv() {
+                                Ok(question @ ControlRequest::WillBarrier { .. }) => {
+                                    will_questions.push(question);
+                                }
                                 Ok(ControlRequest::Lifecycle(more, permit))
                                     if matches!(more.effect(), Effect::Persist { .. }) =>
                                 {
@@ -2484,6 +2498,11 @@ impl WriterLoop {
                         #[cfg(test)]
                         lost_open_answers(&lc_batch, &mut lane.pending_control);
                         move_permits(&mut lc_permits, &mut lane.pending_control, first_answer);
+                        for question in will_questions {
+                            let answer =
+                                control_response(store, question, events, hooks, cancel, state);
+                            lane.pending_control.push_back(answer);
+                        }
                         worker_has_expiring
                             .store(store.has_expiring_publications(), Ordering::Release);
                         let mut woke = false;
