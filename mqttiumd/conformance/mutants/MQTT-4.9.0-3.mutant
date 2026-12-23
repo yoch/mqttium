@@ -1,5 +1,5 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner.rs b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-index 27b6fb957..14a922d40 100644
+index ced239a..204cce6 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
 @@ -3746,6 +3746,20 @@ impl Owner {
@@ -20,11 +20,11 @@ index 27b6fb957..14a922d40 100644
 +                wake: WakeCondition::ResultDelivered,
 +            }));
 +        }
-         if matches!(packet, InboundPacket::Publish { .. }) && self.routes_may_move() {
-             return Err(pubsub::blocked());
-         }
+         // At QoS 0 without RETAIN the store is told nothing of it: it waits
+         // for less (`plan_qos0_packet`).
+         if let InboundPacket::Publish { qos, retain, .. } = packet
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-index 9da220fd5..90fcd7708 100644
+index 38ff543..5a21f47 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
 @@ -903,7 +903,7 @@ impl State {
