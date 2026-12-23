@@ -1,7 +1,7 @@
 name: mqttiumd on demand
 
-# Compiles or tests one crate of a branch or a commit on a hosted machine,
-# without a pull request:
+# Compiles or tests a crate, or the workspace, of a branch or a commit on a
+# hosted machine, without a pull request:
 #   gh workflow run mqttiumd-on-demand.yml -f ref=BRANCH -f crate=mqttiumd \
 #     -f program=lib -f filter=net::arrival -f machine=both
 # It says nothing for a merge: `mqttiumd.yml` does.
@@ -21,10 +21,11 @@ on:
         options: [test, clippy, check]
         default: test
       crate:
-        description: Crate
+        description: Crate, or the whole workspace
         required: true
         type: choice
         options:
+          - workspace
           - mqttiumd
           - mqttiumd-contract
           - mqttiumd-core
@@ -43,6 +44,12 @@ on:
         required: false
         type: string
         default: ""
+      feature:
+        description: "test-hooks: mqttiumd; kill-points: mqttiumd-lab, mqttiumd-store-sqlite; both: workspace"
+        required: true
+        type: choice
+        options: [none, test-hooks, kill-points]
+        default: none
       machine:
         description: Machine
         required: true
@@ -70,6 +77,9 @@ jobs:
     name: ${{ inputs.action }} (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
+    env:
+      # The tests of the bench read the history and call the oracle.
+      BENCH: ${{ inputs.crate == 'mqttiumd-lab' || inputs.crate == 'workspace' }}
     strategy:
       fail-fast: false
       matrix:
@@ -78,8 +88,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.ref }}
-          # The tests of the bench read the history, as in `contracts`.
-          fetch-depth: ${{ inputs.crate == 'mqttiumd-lab' && '0' || '1' }}
+          fetch-depth: ${{ env.BENCH == 'true' && '0' || '1' }}
           persist-credentials: false
       # The toolchain is pinned by mqttiumd/rust-toolchain.toml.
       - name: Install the pinned toolchain
@@ -87,13 +96,12 @@ jobs:
           channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
           rustup toolchain install "$channel" --profile minimal --component rustfmt --component clippy
           rustc --version --verbose
-      # The tests of the bench call the oracle.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
-        if: inputs.crate == 'mqttiumd-lab'
+        if: env.BENCH == 'true'
         with:
           python-version: "3.13"
       - name: Install the oracle
-        if: inputs.crate == 'mqttiumd-lab'
+        if: env.BENCH == 'true'
         run: python -m pip install --disable-pip-version-check -r tests/oracle/requirements.txt
       - name: Run cargo
         env:
@@ -102,11 +110,15 @@ jobs:
           PROGRAM: ${{ inputs.program }}
           FILTER: ${{ inputs.filter }}
           BUILD: ${{ inputs.profile }}
+          FEATURE: ${{ inputs.feature }}
         run: |
           set -euo pipefail
           git log -1 --format='%H %s'
-          options=(-p "$CRATE" --locked)
+          options=(--locked)
+          if [ "$CRATE" = workspace ]; then options+=(--workspace); else options+=(-p "$CRATE"); fi
           if [ "$BUILD" = release ]; then options+=(--release); fi
+          # Cargo refuses a crate without the feature, and names those that have it.
+          if [ "$FEATURE" != none ]; then options+=(--features "$FEATURE"); fi
           case "$ACTION" in
             check) cargo check "${options[@]}" --all-targets ;;
             clippy) cargo clippy "${options[@]}" --all-targets -- -D warnings ;;
