@@ -74,7 +74,8 @@ Mutations == {
     "raise-asks-for-no-read",
     "stopped-read-passes",
     "end-of-stream-is-not-told",
-    "end-of-stream-asks-for-no-read"
+    "end-of-stream-asks-for-no-read",
+    "live-beside-its-subscribe"
 }
 
 Items == 1..N
@@ -176,7 +177,8 @@ RowOpen(ans) == \E i \in Items : kind[i] \in Stored /\ store[i] # "none" /\ i \n
 \* A message published at QoS 0 while the session is connected. While a SUBSCRIBE
 \* waits for its answer, none is taken; one with RETAIN waits for the one before.
 ReceiveLive ==
-    /\ next <= N /\ conn # 0 /\ Waiting("copy") = {}
+    /\ next <= N /\ conn # 0
+    /\ Waiting("copy") = {} \/ Mutation = "live-beside-its-subscribe"
     /\ next' = next + 1
     /\ kind' = [kind EXCEPT ![next] = "live"]
     /\ value' = [value EXCEPT ![next] = next]

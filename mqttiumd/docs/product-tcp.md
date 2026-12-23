@@ -107,9 +107,9 @@ in its `restart_required` record.
 | `mqttiumd_events_max_bytes` | Size of the event journal's file before it rotates to `.previous` | 16,777,216 bytes | 1,048,576 to 1,073,741,824 bytes | Raising keeps a longer history on disk, at up to twice the value; lowering rotates sooner and keeps less |
 | `mqttiumd_log_checkpoint_bytes` | Size of the log of `mqttiumd_storage_mode log` before a checkpoint compacts it into a new image | 134,217,728 bytes | 16,777,216 to 1,073,741,824 bytes | Raising checkpoints less often, at the cost of more disk (while an image is written, the next segment may reach twice the value) and a longer start-up replay; lowering bounds both, at the cost of more frequent image writes |
 | `mqttiumd_startup_timeout` | Time the store may take to open, and the broker epoch to be written, without completing a step (pages checked, a row read, a record of the log replayed, 16 MiB of a new image synced) before the start is refused with `startup_deadline`, and bound of each later step of the start-up, each from its own start: a recovery page (`recovery_deadline`), the queued counts (`queued_counts_deadline`), the collection of closed receipts (`startup_collection_deadline`, from the last pass that removed some), the registration of the run's receipts (`receipt_registration_deadline`), the access policy's reconciliation (`startup_reconcile_deadline`, from the last page it read or session it ended) and, with delivery shards, the registration of every shard's receipts, one bound for them all (`shard_startup_deadline`, `shard_receipt_registration_deadline`) | 60 s | 10 to 600 s | A large store or a long `log` replay does not need it raised: it advances. Raising tolerates a disk that stops answering for longer; it also delays the refusal of a start-up that cannot end |
-| `mqttiumd_stop_timeout` | Time a phase of the stop may take without completing a step (a connection closed, a command committed, 16 MiB of the last image synced) before it is given up and the stop reported incomplete (`shutdown_incomplete`): the clients, then their transports, the delivery shards and the store | 60 s | 5 to 600 s | Many clients or a large final image do not need it raised: the stop advances. Raising tolerates a disk that stops answering for longer; it also delays the exit of a broker whose store does not answer |
+| `mqttiumd_stop_timeout` | Time a phase of the stop may take without completing a step (a connection closed, a command committed, 16 MiB of the last image synced) before it is given up and the stop reported incomplete (`shutdown_incomplete`): the clients, then their transports, the delivery shards and the store | 60 s | 5 to 600 s | Many clients or a large final image do not need it raised: the stop advances. Raising tolerates a disk that stops answering for longer; it also delays the exit of a broker whose store does not answer. Keep it longer than `mqttiumd_credit_timeout`: the end of a connection may wait that long for what its client sent before it |
 | `mqttiumd_connect_timeout` | Time from a connection's acceptance, or on a TLS listener from the start of its handshake, to the reception of its CONNECT, and then, from the instant the broker takes that CONNECT, the budget of what the broker does for it until its CONNACK enters the connection's output, judged at the start of the broker's first turn past it; a connection still pending past either is closed (`connect_deadline`, or `server_busy` after a busy CONNACK). The session open's prompt resolution waits a third of it, and at most the fixed 10 s resolution delay (from a CONNECT timeout of 30 s up it is that delay), and a CONNECT past it is never advanced: with no takeover begun for it (no live connection of its ClientID selected for closure), one whose password check or its verdict, reload hold, Will lookup or session open not yet with the owner still waits is answered Server busy at it; one whose takeover began, or whose open was planned or may still commit in the store, is closed without a CONNACK | 3 s | 1 to 60 s | Raising lets a burst of reconnections on a slow disk complete, at the cost of holding unauthenticated connections longer; lowering closes slow or silent clients sooner. A CONNECT for which a takeover began has that budget extended once by a fixed 2 s (the close-flush fallback of the connection it replaces), the total measured from the take, with no part of it reserved for the store |
-| `mqttiumd_credit_timeout` | Silence of the broker (no credit returned, no store answer applied) a publication waiting for a credit tolerates before its connection is closed (`input_capacity`) | 5 s | 1 to 60 s | Raising keeps a publisher waiting through a longer store stall; lowering closes it sooner, its session kept |
+| `mqttiumd_credit_timeout` | Silence of the broker (no credit returned, no store answer applied) a publication waiting for a credit tolerates before its connection is closed (`input_capacity`); also how long the end of a connection waits, without progress, for the packets received before it | 5 s | 1 to 60 s | Raising keeps a publisher waiting through a longer store stall; lowering closes it sooner, its session kept, and gives up sooner what a client sent just before it left |
 | `mqttiumd_partial_packet_timeout` | Time a packet a client has started may wait without a byte of it arriving: past it the connection ends (`partial_packet_timeout`). Each byte starts the time again, so a client on a slow link sends a long packet whole; on TLS, each record. When unfinished packets hold more than their third of `mqttiumd_transit_messages_limit`, the largest have 5 s in all, counted from the first moment no more of their bytes were there to read (`packet_room_needed`). A CONNECT must also be whole within `mqttiumd_connect_timeout` of the accept, however it advances | 60 s | 1 to 3,600 s | Raising serves clients whose link stops for longer in the middle of a packet; lowering frees sooner what a client that disappeared had begun to send. It does not change the fixed 5 s for which a deadline charged to the peer waits while what the peer sent is read (see [Bounds and transport](#bounds-and-transport)) |
 | `mqttiumd_write_timeout` | Time a client may take no byte of what the broker writes to it: past it the connection ends (`write_timeout`, `tls_write_timeout`). Each byte its socket takes starts the time again, so a client on a slow link receives a long message whole. It is 2 s at most once the broker has decided to close the connection, or the client has ended its input. It can be closed sooner when others need the memory it holds (`write_room_needed`, see `mqttiumd_transit_messages_limit`) | 60 s | 1 to 3,600 s | Raising keeps a client whose link is cut for longer; lowering closes a client that no longer reads sooner, and with it one whose link was only silent |
 | `mqttiumd_tls_handshake_timeout` | Time a client of a TLS listener may take to send its first TLS record, from the accept, and then time its handshake may take, from the place it is given (`mqttiumd_tls_max_handshakes`); past either `tls_handshake_deadline` closes it. The wait for a place, between the two, is the broker's and is not counted | 2 s | 1 to 30 s | Raising serves clients on slow links or with slow certificate checks, at the cost of holding a silent connection, or a handshake place for a client that never finishes, longer; lowering frees them sooner. With a TLS listener it must stay shorter than `mqttiumd_connect_timeout`, which counts from the same place there: otherwise the start and `check-config` refuse the configuration |
@@ -498,26 +498,48 @@ local client completion alone does not establish durable termination.
 The end of a client's input (a FIN, its close_notify, a packet cut short)
 does not end the transport
 ([record 0076](decisions/0076-half-closed-transport.md)). The broker stops
-reading, applies the packets decoded before the end, and closes once every
-frame admitted to the connection before that decision is written, at once
-when nothing is owed. A reply queued meanwhile, a DISCONNECT that answers a
-refusal for instance, reaches the client before the end of the stream. The
-flush is bounded by the 2-second closing fallback, and a frame the client
-does not read may fail sooner, 2 s after the last byte it took. On TLS the close
-sends close_notify when the session is healthy and no frame is left
-partly or never written; otherwise the client reads a truncated stream.
+reading and takes every packet received before the end, in order, as if the
+client had stayed; then it closes, once every frame admitted to the
+connection before that decision is written, at once when nothing is owed. A
+reply queued meanwhile, a DISCONNECT that answers a refusal for instance,
+reaches the client before the end of the stream. The flush is bounded by the
+2-second closing fallback, and a frame the client does not read may fail
+sooner, 2 s after the last byte it took. On TLS the close sends close_notify
+when the session is healthy and no frame is left partly or never written;
+otherwise the client reads a truncated stream.
+
+A DISCONNECT waits its turn in the same way: the publications received before
+it are taken first. The acknowledgements of the last ones may not be written,
+since the client said that it leaves; a client that wants them waits for them
+before its DISCONNECT. A new connection with the same ClientID, and any close that the
+broker decides, waits for the packets that the core has already put aside, a
+few milliseconds as a rule.
+
+An end does not wait for ever. When nothing of the client was taken for the
+time of `mqttiumd_credit_timeout`, 5 s by default, the PUBLISH, SUBSCRIBE and
+UNSUBSCRIBE packets still waiting are given up, and those behind them as well:
+none is taken after an earlier one was given up. A DISCONNECT behind them is
+read all the same, with its own expiry and Will decision. At QoS 2 the broker
+takes at most eight publications without a PUBREL, whether the client stays or
+not: after the end of the input no PUBREL can come, so the ninth and every
+publication at QoS 1 or 2 behind it are given up at once. A client that sends
+its DISCONNECT behind such a ninth publication and leaves its socket open has
+not ended its input: only its Keep Alive closes it. `connection_closed`
+counts the PUBLISH packets given up, by QoS, in `not_taken`:
+`{"qos0": 0, "qos1": 0, "qos2": 1}`; the field is absent when there is none.
 
 A close's facts (its code, its instant and session clock, and for a
 DISCONNECT its expiry and Will decision) are fixed by the first decision to
 close, and neither the flush nor a write that fails during it changes them:
 `connection_closed` records that code, and a finite session expiry runs
-from that clock. When the end of the input or a transport failure comes
-while packets wait behind a publication held for capacity, those packets
-are read once, in order, and none is admitted: the first protocol error
-among them decides the close as a loss; otherwise the first valid
-DISCONNECT decides it, with its own expiry and Will decision. A held
-PUBLISH, SUBSCRIBE or UNSUBSCRIBE is then neither admitted nor
-acknowledged; a client that did not receive its acknowledgement sends the
+from that clock. When the transport fails, a new connection takes the session
+over, or the broker decides the close for a reason of its own, while packets
+wait behind a publication held for capacity, those packets are read once, in
+order, and none is admitted: the first protocol error among them decides the
+close as a loss; otherwise the first valid DISCONNECT decides it, with its own
+expiry and Will decision. A held PUBLISH, SUBSCRIBE or UNSUBSCRIBE is then
+neither admitted nor acknowledged, and the publications are counted in
+`not_taken`; a client that did not receive its acknowledgement sends the
 request again when it resumes.
 
 The broker closes the transport before it commits the end of the session
@@ -1014,9 +1036,11 @@ or remove/add gap. An unknown mutation retains its OperationId and authorizes
 no positive SUBACK.
 
 FIFO submissions and routing revision define the cut. Earlier admissions
-precede a mutation. Dependent new admissions, including initially volatile
-QoS 0 routing, wait rather than use its stale projection. A known mutation
-installs the new projection before SUBACK/UNSUBACK and subsequent admissions.
+precede a mutation. New admissions wait rather than use its stale projection. A
+QoS 0 PUBLISH without RETAIN, of which the store is told nothing, waits only for
+an open SUBSCRIBE or UNSUBSCRIBE of its own client or of one of its receivers,
+never for a session that opens or ends. A known mutation installs the new
+projection before SUBACK/UNSUBACK and subsequent admissions.
 UNSUBSCRIBE prevents new matching work while preserving obligations already
 admitted, including their original effective QoS.
 

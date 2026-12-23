@@ -97,6 +97,8 @@ enum TestWriter {
     /// The log store, its writer's loop run on a thread of the test that
     /// takes turns only when the test lets it (`TurnGate`).
     LogGated(Arc<TurnGate>),
+    /// The same with delivery shards.
+    ShardedLogGated(NonZeroUsize, Arc<TurnGate>),
     /// The same for the durable store.
     DurableGated(Arc<TurnGate>),
 }
@@ -200,6 +202,7 @@ fn writer_gated(
     cancel: Arc<AtomicBool>,
     gate: Arc<TurnGate>,
     mode: crate::writer::StorageMode,
+    shards: usize,
 ) -> Result<Writer, Failure> {
     let told_to_stop = Arc::clone(&cancel);
     let (writer, start) = Writer::stepped(
@@ -211,7 +214,7 @@ fn writer_gated(
         None,
         false,
         mode,
-        0,
+        shards,
     )?;
     let exit = writer.stepped_exit_cell();
     // The thread ends with the writer's loop: `Writer::is_finished` reads
@@ -320,8 +323,21 @@ fn with_runtime_at(
                 cancel.clone(),
                 gate,
                 crate::writer::StorageMode::Log,
+                0,
             ),
             0,
+        ),
+        TestWriter::ShardedLogGated(count, gate) => (
+            writer_gated(
+                path,
+                events.clone(),
+                hooks.clone(),
+                cancel.clone(),
+                gate,
+                crate::writer::StorageMode::Log,
+                count.get(),
+            ),
+            count.get(),
         ),
         TestWriter::DurableGated(gate) => (
             writer_gated(
@@ -331,6 +347,7 @@ fn with_runtime_at(
                 cancel.clone(),
                 gate,
                 crate::writer::StorageMode::Durable,
+                0,
             ),
             0,
         ),
@@ -515,7 +532,10 @@ fn with_runtime_at(
         effects_awaited: false,
         deferred_retries: 0,
         deferred_receipt: None,
-        credit_progress: Instant::now(),
+        progress_at: super::peer_deadlines::Progress {
+            credit: Instant::now(),
+            line: Instant::now(),
+        },
         #[cfg(test)]
         force_result_capacity: None,
         #[cfg(test)]
@@ -865,7 +885,7 @@ fn peer_with_budget(
         }
         runtime
             .peer_deadlines
-            .arm(generation, peer, runtime.started, runtime.credit_progress);
+            .arm(generation, peer, runtime.started, runtime.progress_at);
     }
     (generation, client)
 }
@@ -12071,7 +12091,10 @@ fn direct_runtime<'a>(
         effects_awaited: false,
         deferred_retries: 0,
         deferred_receipt: None,
-        credit_progress: Instant::now(),
+        progress_at: super::peer_deadlines::Progress {
+            credit: Instant::now(),
+            line: Instant::now(),
+        },
         #[cfg(test)]
         force_result_capacity: None,
         #[cfg(test)]
@@ -12528,6 +12551,8 @@ mod deferred_route_retry;
 mod disconnect_behind_deferred;
 #[path = "runtime_tests/ended_session.rs"]
 mod ended_session;
+#[path = "runtime_tests/ends_take_their_turn.rs"]
+mod ends_take_their_turn;
 #[path = "runtime_tests/expiry_batch.rs"]
 mod expiry_batch;
 #[path = "runtime_tests/expiry_wake.rs"]
@@ -12802,6 +12827,8 @@ mod read_deferral_wait;
 #[path = "runtime_tests/qos0_access.rs"]
 mod qos0_access;
 
+#[path = "runtime_tests/qos0_beside_commands.rs"]
+mod qos0_beside_commands;
 #[path = "runtime_tests/qos0_order.rs"]
 mod qos0_order;
 #[path = "runtime_tests/read_record_gap.rs"]

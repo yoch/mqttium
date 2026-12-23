@@ -1,0 +1,154 @@
+{
+  "module": "MEndWaits.tla",
+  "status": "refinement",
+  "acceptance": 2,
+  "applies_to": "head",
+  "summary": "The end of a connection waits for what its client sent before it (runtime.rs take_input_end, end_waits, input_end_turn, finish_close, EndWait::limit, note_deferred_pop_of, seal_inputs). The packets that the core puts aside form one line for all the connections, served from its head; the end of the client's input waits for them and for what its connection still holds, any other end for them only. The wait has a limit without progress: a packet of the client taken, or the head of the line gone for a connection that has something in it. A packet put aside is taken, or given up at that limit and not before (TakenOrGivenUp); a DISCONNECT that was received is read, also behind the publications given up at the limit (DisconnectRead); every end that waits is taken, and with it the open of a successor, though a connection is visited only when something asks for it (EndTaken); every packet of the line leaves it, also behind one that waits for ever (LineGoesOn). Not modelled: the visit that an event of another connection gives to all those that are listed, what the store answers, several packets of one connection in the line, the limit of a write, a CONNECT not answered yet, the frames of the old connection at a takeover (MTakeoverInFlight), the count of what is given up (not_taken), and the credits that prolong the wait of an open connection (Progress::credit).",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/ends_take_their_turn.rs"
+  ],
+  "replays": [
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/ends_take_their_turn.rs",
+      "test": "a_disconnect_waits_for_what_the_core_put_aside"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/ends_take_their_turn.rs",
+      "test": "the_line_goes_on_past_the_end_of_a_connection_that_never_gets_its_exchange"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/ends_take_their_turn.rs",
+      "test": "a_ninth_qos2_message_does_not_hold_the_end"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/ends_take_their_turn.rs",
+      "test": "a_disconnect_behind_what_is_given_up_is_read"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/ends_take_their_turn.rs",
+      "test": "the_limit_of_an_end_asks_for_the_next_visit"
+    }
+  ],
+  "not_replayed": "No test replays the endless schedule of mut-any-packet-is-progress, in which connections that give up from behind a stuck head keep coming: the_line_goes_on_past_the_end_of_a_connection_that_never_gets_its_exchange has one such connection, and checks that it moves no limit but its own.",
+  "mutant_actions": {},
+  "witnesses": {
+    "EndTaken": [
+      "MEndWaits-reach-end-behind-another.cfg"
+    ],
+    "LineGoesOn": [
+      "MEndWaits-reach-limit-behind-a-stuck-head.cfg"
+    ]
+  },
+  "configs": [
+    {
+      "config": "MEndWaits-repaired.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TakenOrGivenUp",
+        "DisconnectRead",
+        "GoneLeavesNothing"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MEndWaits-repaired-end.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "property": "EndTaken",
+      "disabled_actions": {}
+    },
+    {
+      "config": "MEndWaits-repaired-line.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "property": "LineGoesOn",
+      "disabled_actions": {}
+    },
+    {
+      "config": "MEndWaits-reach-end-behind-another.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoEndBehindAnotherWitness"
+    },
+    {
+      "config": "MEndWaits-reach-limit-behind-a-stuck-head.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoLimitBehindAStuckHeadWitness"
+    },
+    {
+      "config": "MEndWaits-reach-disconnect-after-the-limit.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoDisconnectAfterTheLimitWitness"
+    },
+    {
+      "config": "MEndWaits-mut-discard-at-close.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "TakenOrGivenUp",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/ends_take_their_turn.rs",
+          "test": "a_disconnect_waits_for_what_the_core_put_aside"
+        }
+      ]
+    },
+    {
+      "config": "MEndWaits-mut-disconnect-lost-at-the-limit.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "DisconnectRead",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/ends_take_their_turn.rs",
+          "test": "a_disconnect_behind_what_is_given_up_is_read"
+        }
+      ]
+    },
+    {
+      "config": "MEndWaits-mut-any-packet-is-progress.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "LineGoesOn",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/ends_take_their_turn.rs",
+          "test": "the_line_goes_on_past_the_end_of_a_connection_that_never_gets_its_exchange"
+        }
+      ],
+      "allow_deadlock": "no state deadlocks: a connection that is gone can always come back; the flag is what a liveness counterexample asks for"
+    },
+    {
+      "config": "MEndWaits-mut-window-without-limit.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EndTaken",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/ends_take_their_turn.rs",
+          "test": "a_ninth_qos2_message_does_not_hold_the_end"
+        }
+      ],
+      "allow_deadlock": "no state deadlocks: a connection that is gone can always come back; the flag is what a liveness counterexample asks for"
+    },
+    {
+      "config": "MEndWaits-mut-limit-without-visit.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EndTaken",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/ends_take_their_turn.rs",
+          "test": "the_limit_of_an_end_asks_for_the_next_visit"
+        }
+      ],
+      "allow_deadlock": "no state deadlocks: a connection that is gone can always come back; the flag is what a liveness counterexample asks for"
+    }
+  ]
+}

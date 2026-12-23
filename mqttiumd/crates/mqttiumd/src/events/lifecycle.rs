@@ -169,17 +169,27 @@ pub fn session_changed(
 
 /// `connection_closed`: the logical close of a connection, with the
 /// monotonic time its TCP close was observed (a string of digits), when
-/// it was.
+/// it was, and, when there are any, the PUBLISH packets received whole and
+/// not taken, by QoS.
 pub fn connection_closed(
     events: &Events,
     connection: ConnectionGeneration,
     code: &str,
     observed_monotonic_ns: Option<u64>,
+    not_taken: [u32; 3],
 ) -> io::Result<()> {
     events.emit_fields("connection_closed", |line| {
         line.u64_text("connection", connection.get());
         line.object("details", |details| {
             details.str("code", code);
+            if not_taken != [0; 3] {
+                details.object("not_taken", |lost| {
+                    let [qos0, qos1, qos2] = not_taken;
+                    lost.u64("qos0", qos0.into());
+                    lost.u64("qos1", qos1.into());
+                    lost.u64("qos2", qos2.into());
+                });
+            }
             if let Some(ns) = observed_monotonic_ns {
                 details.u64_text("observed_monotonic_ns", ns);
             }

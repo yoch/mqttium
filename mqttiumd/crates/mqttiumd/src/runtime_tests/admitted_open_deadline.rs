@@ -2152,11 +2152,13 @@ fn tls_accepted_peer(
     let peer = runtime.peers.get_mut(&generation).unwrap();
     peer.created_ns = peer.created_ns.saturating_sub(shift);
     // Its CONNECT entry, armed at the earlier stamp, is armed again.
-    let (started, now) = (runtime.started, runtime.clock_now());
+    let (started, progress) = (runtime.started, runtime.progress_at);
     let peer = runtime.peers.get_mut(&generation).unwrap();
     runtime.peer_deadlines.forget(generation, peer, started);
     peer.armed = 0;
-    runtime.peer_deadlines.arm(generation, peer, started, now);
+    runtime
+        .peer_deadlines
+        .arm(generation, peer, started, progress);
     (generation, client)
 }
 

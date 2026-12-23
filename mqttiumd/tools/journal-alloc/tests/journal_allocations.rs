@@ -328,8 +328,14 @@ fn life(events: &Events, generation: ConnectionGeneration, connect: &Connect) {
     .unwrap();
     lifecycle::session_established(events, Some(generation), by, session, false, connect.expiry)
         .unwrap();
-    lifecycle::connection_closed(events, generation, "client_disconnect", Some(123_456_789))
-        .unwrap();
+    lifecycle::connection_closed(
+        events,
+        generation,
+        "client_disconnect",
+        Some(123_456_789),
+        [0; 3],
+    )
+    .unwrap();
     lifecycle::session_changed(
         events,
         None,

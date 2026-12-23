@@ -302,7 +302,7 @@ fn a_stop_inside_a_pass_does_not_spend_the_credit_wait() {
         runtime.pass_now = None;
         returned.unwrap();
         assert_eq!(
-            runtime.credit_progress,
+            runtime.progress_at.credit,
             clock.now(),
             "the credit progress is not the instant the credit returned"
         );

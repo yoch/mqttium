@@ -43,7 +43,7 @@ fn a_connection_deadline_bounding_the_wait_is_named_by_the_census() {
         let peer = runtime.peers.get_mut(&generation).unwrap();
         runtime
             .peer_deadlines
-            .arm(generation, peer, runtime.started, runtime.credit_progress);
+            .arm(generation, peer, runtime.started, runtime.progress_at);
         let until = runtime
             .peer_deadlines
             .earliest()

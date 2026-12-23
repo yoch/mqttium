@@ -2367,8 +2367,8 @@ impl Owner {
     }
 
     /// Whether the answer to an open subscription change or session command
-    /// may move the route revision: a publication names it, and waits, when
-    /// it is submitted and when it is issued again.
+    /// may move the route revision: the command of a publication names it,
+    /// and waits, when it is submitted and when it is issued again.
     fn routes_may_move(&self) -> bool {
         self.pubsub.control_pending() || !self.lifecycle.is_empty()
     }
@@ -3870,7 +3870,12 @@ impl Owner {
         if self.control_collision(connection, packet) {
             return protocol_error(draft);
         }
-        if matches!(packet, InboundPacket::Publish { .. }) && self.routes_may_move() {
+        // At QoS 0 without RETAIN the store is told nothing of it: it waits
+        // for less (`plan_qos0_packet`).
+        if let InboundPacket::Publish { qos, retain, .. } = packet
+            && (*qos != Qos::AtMostOnce || *retain)
+            && self.routes_may_move()
+        {
             return Err(pubsub::blocked());
         }
         match packet {

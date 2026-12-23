@@ -17,6 +17,7 @@
 //!
 //! The runtime is the real one on the direct (volatile) store, the only
 //! store with which a productive pass may wait at once.
+use super::ends_take_their_turn::at_its_limit;
 use super::*;
 use crate::session_time::testing::FakeClock;
 use crate::writer::{TEST_CLOCK, TEST_CLOCK_READING};
@@ -136,6 +137,23 @@ pub(super) fn passes_until_wait(runtime: &mut Runtime<'_>) -> usize {
         }
     }
     panic!("64 passes without a wait");
+}
+
+/// The end of `generation` has waited for its whole limit: passes until the
+/// connection is gone, then until the first wait; the number of these.
+#[track_caller]
+pub(super) fn passes_until_gone(
+    runtime: &mut Runtime<'_>,
+    generation: ConnectionGeneration,
+) -> usize {
+    at_its_limit(runtime, generation);
+    let deadline = Instant::now() + PATIENCE;
+    while runtime.peers.contains_key(&generation) {
+        assert!(Instant::now() < deadline, "its limit never came");
+        thread::sleep(Duration::from_millis(1));
+        passes_until_wait(runtime);
+    }
+    passes_until_wait(runtime)
 }
 
 /// Lets the transports and the store finish what the set-up started, then
@@ -404,11 +422,11 @@ fn maintenance_asked_by_a_refused_packet_is_taken_before_a_wait() {
     });
 }
 
-/// A close queued behind a packet of its connection that then needs a
-/// store result: the connection is sealed, so the packet refused is
-/// discarded, never deferred where no peer and no timer would wake it.
-/// The close is taken only after the packet (it never overtakes it), and
-/// the passes come to a wait with neither left.
+/// A close behind a packet of its connection that then needs a store
+/// result: the close waits for it, and the passes come to a wait, which ends
+/// at the limit of an end (`EndWait`). Then the packet is given up, the close
+/// is taken (it never overtakes the packet), and the passes come to a wait
+/// with neither left.
 #[test]
 fn a_close_behind_a_packet_refused_after_the_seal_goes_once_it_is_discarded() {
     with_settling_runtime(Limits::BOUNDED, |runtime, _| {
@@ -416,16 +434,20 @@ fn a_close_behind_a_packet_refused_after_the_seal_goes_once_it_is_discarded() {
         let (_other, _other_socket) = connected(runtime, b"unrelated", SessionExpiry::Never);
         quiesce(runtime);
         runtime.force_packet_capacity = Some((generation, Resource::ResultSlots));
-        // The packet is queued, then its transport ends: the close is
-        // ordered behind it, and the packet is refused after the close was
-        // queued.
+        // The packet is queued, then its transport ends; the packet is
+        // refused afterwards.
+        runtime.selection_trace = Some(Vec::new());
         runtime
             .packet(generation, 0x30, unmatched_publication(0))
             .unwrap();
         runtime.close(generation, "test_lost").unwrap();
-        assert!(!(runtime.closing_facts() == 0), "the close was queued");
-        runtime.selection_trace = Some(Vec::new());
-        let passes = passes_until_wait(runtime);
+        passes_until_wait(runtime);
+        assert!(
+            runtime.peers.contains_key(&generation) && runtime.deferred_inputs.len() == 1,
+            "the close did not wait for the packet: {}",
+            runtime.rest_report()
+        );
+        let passes = passes_until_gone(runtime, generation);
         let trace = runtime.selection_trace.take().unwrap_or_default();
         assert!(
             runtime.closing_facts() == 0 && runtime.deferred_inputs.is_empty(),

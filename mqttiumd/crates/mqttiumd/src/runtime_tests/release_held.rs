@@ -7,6 +7,7 @@
 //! disposition, and the durable state and the successor's wire show it.
 //! Both writers wherever the scenario does not script the store itself.
 use super::business_room::{Mode, round, with_exchanges};
+use super::ends_take_their_turn::{at_its_limit, end_wait};
 use super::release_close::{
     at_await_pubrel, connack, detached, no_reply_room, record, requested, until_gone, with_store,
 };
@@ -703,8 +704,8 @@ fn threaded_returned_room_serves_releases_and_ordinary_work() {
 /// Same identifier through the close: the exchange is at PUBREC; the
 /// client sends its PUBLISH again, which the core cannot take (it waits,
 /// deferred, for as long as the test runs), then its PUBREL, which waits
-/// behind it, then a normal DISCONNECT. The close discards the deferred
-/// PUBLISH of the closed connection: the PUBREL, its predecessor gone,
+/// behind it, then a normal DISCONNECT. At the limit of its end (`EndWait`)
+/// the close discards the deferred PUBLISH of the connection: the PUBREL, its predecessor gone,
 /// must still be applied, the release committed before the detach (no
 /// record left at AwaitPubrel). Alone, then behind another client's
 /// publication waiting for the one exchange slot the release frees: that
@@ -757,7 +758,15 @@ fn a_release_behind_its_discarded_publish_completes_at_the_close(
         for _ in 0..4 {
             round(runtime, crate::mono::now());
         }
+        // The end of the releaser waits for the two, up to its limit.
         runtime.packet(releaser, 0xe0, Vec::new()).unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while end_wait(runtime, releaser).is_none() {
+            assert!(Instant::now() < deadline, "its end never waited");
+            round(runtime, crate::mono::now());
+            thread::sleep(Duration::from_millis(1));
+        }
+        at_its_limit(runtime, releaser);
         // Waits for what must happen, bounded in real time by the harness's
         // patience; the rounds read the coordinator's clock, frozen or not.
         let deadline = Instant::now() + PATIENCE;
@@ -774,6 +783,9 @@ fn a_release_behind_its_discarded_publish_completes_at_the_close(
             round(runtime, crate::mono::now());
             thread::sleep(Duration::from_millis(1));
         }
+        // One visit more: it arms what the waiter owes since the last commits,
+        // which the report checks.
+        round(runtime, crate::mono::now());
         let report = runtime.rest_report();
         runtime.force_result_slots = None;
         assert!(detached(directory, session), "{label}: no detach; {report}");
