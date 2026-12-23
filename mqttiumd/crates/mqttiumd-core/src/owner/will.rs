@@ -56,7 +56,14 @@ pub(super) struct Flight {
 }
 #[derive(Debug)]
 pub(super) struct State {
+    /// Where the pass under way goes on: a pass reads the inventory from
+    /// its start, one Will at a time.
     after: Option<OperationId>,
+    /// The first operation of the Wills newer than the pass, none if there
+    /// can be none. The pass ends there and the next one is owed: clients
+    /// that come and go would otherwise keep it going without end, and a
+    /// Will behind it, pending since, would never be read.
+    newer: Option<OperationId>,
     read: Option<Read>,
     flight: Option<Flight>,
     deferred: Option<(OperationId, WillDeferredReason)>,
@@ -94,6 +101,7 @@ impl State {
     pub(super) const fn new() -> Self {
         Self {
             after: None,
+            newer: None,
             read: None,
             flight: None,
             deferred: None,
@@ -108,6 +116,11 @@ impl State {
     }
     fn owed(&self) -> bool {
         self.rescan || self.after.is_some()
+    }
+    /// The pass goes on after `next`, or ends there.
+    fn go_on(&mut self, next: Option<OperationId>) {
+        self.after = next.filter(|&next| self.newer.is_none_or(|newer| next < newer));
+        self.rescan |= self.after != next;
     }
     pub(super) fn has_flight(&self) -> bool {
         self.flight.is_some()
@@ -716,6 +729,10 @@ impl Owner {
                     self.wills.fanout = false;
                     self.wills.receipts = false;
                     self.wills.stored = false;
+                    let (incarnation, epoch) = (self.incarnation, self.epoch);
+                    let next = self.counters.operation;
+                    self.wills.newer =
+                        next.map(|next| OperationId::new(incarnation, epoch, self.id, next));
                 }
                 self.wills.read = Some(read);
             }
@@ -728,7 +745,7 @@ impl Owner {
             } => {
                 self.wills.read = None;
                 self.wills.held = held;
-                self.wills.after = next;
+                self.wills.go_on(next);
                 self.wills.deferred = deferred;
                 self.wills.fanout |= matches!(deferred, Some((_, WillDeferredReason::Fanout)));
                 self.wills.receipts |=
@@ -783,7 +800,7 @@ impl Owner {
                 if retry.is_some() {
                     self.wills.retry = retry;
                 }
-                self.wills.after = flight.next;
+                self.wills.go_on(flight.next);
                 self.wills.deferred =
                     deferred.then_some((flight.will, WillDeferredReason::StoreRefusal));
                 if flight.qos0 {
@@ -824,6 +841,8 @@ impl Owner {
 mod behind_retained;
 #[cfg(test)]
 mod capacity_wake;
+#[cfg(test)]
+mod passes;
 #[cfg(test)]
 mod route_wake;
 #[cfg(test)]

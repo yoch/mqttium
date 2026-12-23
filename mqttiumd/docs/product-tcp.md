@@ -1793,6 +1793,10 @@ ClientID waiting behind it is then answered within the CONNECT deadline. A fence
 Will keeps the delay. A retained value removed by message expiry, and a delivery
 finished by a delivery shard, are not observed: such a release waits for the retry
 deadline.
+The Wills are read in the order in which their clients connected, in passes over
+those there were when the pass began: newer clients that keep dying do not hold
+back the Will of an older one. A CONNECT that waits for the Will of its ClientID
+asks the store for it once, then again when that Will has gone.
 No historical intention row remains after cancellation or admission.
 
 The original Will uses kind 8 actions 5/6 and kind 17 for the admission. The
