@@ -763,32 +763,40 @@ impl EffectSink for Sink<'_, '_> {
                 // The answer of one unit request of a larger SUBSCRIBE or
                 // UNSUBSCRIBE: it is kept for the one acknowledgement of
                 // the whole request and reported to the core as written.
-                let part_of = matches!(frame, OutboundFrame::Unsuback { .. });
-                if let Some(answered) = packet_id
-                    && matches!(kind, FrameKind::Suback | FrameKind::Unsuback)
-                    && let Some(requests) = peer.cold.as_mut().and_then(|c| c.requests.as_mut())
-                    && requests.awaiting
-                    && requests.packet_id.get() == answered
-                    && requests.unsubscribe == part_of
+                if matches!(kind, FrameKind::Suback | FrameKind::Unsuback)
+                    && let Some(cold) = peer.cold.as_deref_mut()
                 {
-                    let version = peer.version.unwrap_or_default();
-                    let Ok(bytes) = codec::encode_for(version, frame) else {
-                        self.close.push((generation, "failure_without_wire_ack"));
-                        return offer.refuse(SubmitBlock::Closed);
-                    };
-                    requests
-                        .served
-                        .extend_from_slice(codec::filter_ack_codes(version, &bytes));
-                    requests.awaiting = false;
-                    self.push_terminal(Input::FrameResult {
-                        effect: id,
-                        connection,
-                        progress: FrameProgress::Written {
-                            confirmed: bytes.len() as u64,
-                            total: bytes.len() as u64,
-                        },
+                    // An end that reached its limit gave up the rest of such
+                    // a request: a part of its answer is no answer.
+                    let given_up = cold.end_wait.as_ref().is_some_and(|w| w.since.is_none());
+                    let part_of = matches!(frame, OutboundFrame::Unsuback { .. });
+                    let part = cold.requests.as_mut().filter(|requests| {
+                        requests.awaiting
+                            && Some(requests.packet_id.get()) == packet_id
+                            && requests.unsubscribe == part_of
                     });
-                    return offer.accept_mut(|_| {});
+                    if given_up || part.is_some() {
+                        let version = peer.version.unwrap_or_default();
+                        let Ok(bytes) = codec::encode_for(version, frame) else {
+                            self.close.push((generation, "failure_without_wire_ack"));
+                            return offer.refuse(SubmitBlock::Closed);
+                        };
+                        if let Some(requests) = part {
+                            requests
+                                .served
+                                .extend_from_slice(codec::filter_ack_codes(version, &bytes));
+                            requests.awaiting = false;
+                        }
+                        self.push_terminal(Input::FrameResult {
+                            effect: id,
+                            connection,
+                            progress: FrameProgress::Written {
+                                confirmed: bytes.len() as u64,
+                                total: bytes.len() as u64,
+                            },
+                        });
+                        return offer.accept_mut(|_| {});
+                    }
                 }
                 let bytes = match codec::encode_frame_bytes(peer.version.unwrap_or_default(), frame)
                 {

@@ -26,7 +26,7 @@ fn owed(runtime: &Runtime<'_>, generation: ConnectionGeneration) -> Option<Insta
                 peer,
                 kind,
                 runtime.started,
-                runtime.credit_progress,
+                runtime.progress_at,
                 &runtime.peer_deadlines.bounds,
             )
         })

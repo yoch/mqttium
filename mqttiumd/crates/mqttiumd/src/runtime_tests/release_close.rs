@@ -6,6 +6,7 @@
 //! a successor wait for the release, and nothing of the closed connection
 //! waits for ever.
 use super::business_room::{Mode, round};
+use super::ends_take_their_turn::at_its_limit;
 use super::release_path::{
     at_pubrec, has, hold_the_last_reply_place, release_the_room, serve_for, serve_frames,
 };
@@ -162,21 +163,21 @@ fn threaded_a_protocol_close_waits_for_a_requested_release() {
     a_protocol_close_waits_for_a_requested_release(Mode::Threaded);
 }
 
-/// A packet refused after its connection's transport is gone does not
-/// hold the close: one exchange slot, which A's exchange 7 holds at
-/// PUBREC. A QoS 1 PUBLISH of A is queued, then A's transport is lost
-/// before it is stepped: the close's purge of deferred packets cannot see
-/// it, and the owner refuses it for the slot. It is disposed of as the
-/// close disposes of A's deferred packets: nothing of A stays deferred,
-/// and A's client, connecting again, has its CONNACK with Session Present
-/// and completes exchange 7 with its PUBREL.
+/// A packet refused after its connection's transport is gone holds the
+/// close for the limit of an end (`EndWait`) and no longer: one exchange
+/// slot, which A's exchange 7 holds at PUBREC. A QoS 1 PUBLISH of A is
+/// queued, then A's transport is lost before it is stepped, and the owner
+/// refuses it for the slot. At the limit it is given up: nothing of A stays
+/// deferred, and A's client, connecting again, has its CONNACK with Session
+/// Present and completes exchange 7 with its PUBREL.
 fn a_packet_refused_after_the_close_does_not_hold_it(mode: Mode) {
     with_store(mode, 1, |runtime, directory| {
         let (old, _client, session) =
             at_pubrec(runtime, mode, b"refused-late", SessionExpiry::Never);
         runtime.packet(old, 0x32, publish_body(3)).unwrap();
         runtime.close(old, "transport_error").unwrap();
-        until_gone(runtime, old, "the transport closed");
+        at_its_limit(runtime, old);
+        until_gone(runtime, old, "closed at its limit");
         serve_for(runtime, Duration::from_millis(100));
         assert!(
             !runtime

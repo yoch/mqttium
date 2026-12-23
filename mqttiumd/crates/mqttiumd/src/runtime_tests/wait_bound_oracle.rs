@@ -118,7 +118,7 @@ fn a_connection_deadline_read_stale_is_caught() {
                 socket = Some(client);
                 let peer = r.peers.get_mut(&generation).unwrap();
                 r.peer_deadlines
-                    .arm(generation, peer, r.started, r.credit_progress);
+                    .arm(generation, peer, r.started, r.progress_at);
                 assert!(r.peer_deadlines.earliest().is_some(), "no deadline armed");
             },
         );

@@ -5,6 +5,7 @@
 //! successor of the same Client Identifier opens only once its release is
 //! resolved.
 use super::business_room::{Mode, round};
+use super::ends_take_their_turn::at_its_limit;
 use super::release_close::{
     connack, detached, inspect, no_reply_room, record, releases_committed, requested, until_gone,
     with_store,
@@ -206,7 +207,8 @@ fn a_sealed_generation_never_defers(mode: Mode, fresh: bool) {
         }
         runtime.packet(a, 0x62, vec![0, 7]).unwrap();
         runtime.close(a, "transport_error").unwrap();
-        assert!(!runtime.peers.contains_key(&a), "{label}: A sealed at once");
+        at_its_limit(runtime, a);
+        until_gone(runtime, a, "sealed at its limit");
         serve_for(runtime, Duration::from_millis(100));
         let report = runtime.rest_report();
         assert!(

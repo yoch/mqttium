@@ -44,6 +44,16 @@ pub(super) const WIRE_PROGRESS: Duration = Duration::from_millis(500);
 /// How long a connection stays idle before its queues are shrunk.
 pub(super) const IDLE_SHRINK: Duration = Duration::from_millis(200);
 
+/// When the broker last moved what a connection may wait for.
+#[derive(Clone, Copy)]
+pub(super) struct Progress {
+    /// It returned a credit while a connection waited for one.
+    pub(super) credit: Instant,
+    /// The head of the packets put aside (`Runtime::deferred_inputs`) was
+    /// taken or given up: every packet behind it is nearer to its turn.
+    pub(super) line: Instant,
+}
+
 /// How early the earliest entry may stay before a wait: an entry whose
 /// deadline moved later within the same cell of this grid (counted from
 /// the run's start) is not moved (`PeerDeadlines::settle`). A busy
@@ -107,8 +117,9 @@ pub(super) enum PeerDeadline {
     /// A publication waiting for a window held by an unreported write
     /// (`WIRE_PROGRESS`, strict).
     DeferredWire,
-    /// A packet waiting for a credit while the broker returns none
-    /// (`CAPACITY_WAIT`, strict).
+    /// A packet waiting for a credit while the broker returns none, or the
+    /// end of a connection waiting for what its client sent before it while
+    /// none of it is taken (`EndWait`) (`CAPACITY_WAIT`, strict).
     CapacityWait,
     /// One and a half Keep Alive of silence (strict).
     KeepAlive,
@@ -138,20 +149,25 @@ impl PeerDeadline {
 type Entry = (u64, ConnectionGeneration, PeerDeadline);
 
 /// The instant at which `peer` is due for `kind`, from its own fields, or
-/// `None` when it does not owe it. A retiring connection owes nothing: its
-/// end waits for its task and its terminal facts, which signal. Closing
-/// suspends the CONNECT deadline, the wire progress, the credit wait, Keep
-/// Alive and shrinking, as in `Runtime::peer_deadline_check`.
+/// `None` when it does not owe it. A retiring connection owes the wait of its
+/// end for the packets the core has put aside, if any (`EndWait`), and nothing
+/// else: its task and its terminal facts signal. Closing suspends the CONNECT
+/// deadline, the credit wait, the wire progress, Keep Alive and shrinking, as
+/// in `Runtime::peer_deadline_check`.
 pub(super) fn deadline_of(
     peer: &Peer,
     kind: PeerDeadline,
     started: Instant,
-    credit_progress: Instant,
+    progress: Progress,
     bounds: &Bounds,
 ) -> Option<Instant> {
     let cold = peer.cold.as_deref();
+    let end = || {
+        cold.and_then(|c| c.end_wait.as_ref())
+            .and_then(|wait| wait.limit(progress.line, bounds.credit))
+    };
     if cold.is_some_and(|c| c.retire_code.is_some()) {
-        return None;
+        return (kind == PeerDeadline::CapacityWait).then(end).flatten();
     }
     let closing = cold.and_then(|c| c.closing).map(|f| (f.code, f.decided));
     match kind {
@@ -171,13 +187,17 @@ pub(super) fn deadline_of(
                     .filter(|d| d.wire && c.wire_fired != Some(d.ingress_order))
             })
             .and_then(|d| fire_instant(d.since, WIRE_PROGRESS, true)),
+        PeerDeadline::CapacityWait => {
+            let credit = cold
+                .filter(|_| closing.is_none())
+                .and_then(|c| c.capacity_wait)
+                .and_then(|since| fire_instant(since.max(progress.credit), bounds.credit, true));
+            [credit, end()].into_iter().flatten().min()
+        }
         _ if closing.is_some() => None,
         PeerDeadline::Connect => (peer.pending || !peer.connected)
             .then(|| peer.connect_at(started, bounds.connect))
             .flatten(),
-        PeerDeadline::CapacityWait => cold
-            .and_then(|c| c.capacity_wait)
-            .and_then(|since| fire_instant(since.max(credit_progress), bounds.credit, true)),
         PeerDeadline::KeepAlive => peer.keep_alive_at(peer.last_heard_or_packet(started), started),
         PeerDeadline::IdleShrink => peer
             .shrink_eligible()
@@ -207,7 +227,7 @@ fn may_owe(peer: &Peer) -> u8 {
         if cold.deferred_publish.is_some() {
             kinds |= PeerDeadline::DeferredWire.bit();
         }
-        if cold.capacity_wait.is_some() {
+        if cold.capacity_wait.is_some() || cold.end_wait.is_some() {
             kinds |= PeerDeadline::CapacityWait.bit();
         }
     }
@@ -458,7 +478,7 @@ impl PeerDeadlines {
         generation: ConnectionGeneration,
         peer: &mut Peer,
         started: Instant,
-        credit_progress: Instant,
+        progress: Progress,
     ) {
         #[cfg(test)]
         {
@@ -468,7 +488,7 @@ impl PeerDeadlines {
         if missing == 0 {
             return;
         }
-        self.arm_missing(generation, peer, missing, started, credit_progress);
+        self.arm_missing(generation, peer, missing, started, progress);
     }
 
     #[cold]
@@ -479,7 +499,7 @@ impl PeerDeadlines {
         peer: &mut Peer,
         missing: u8,
         started: Instant,
-        credit_progress: Instant,
+        progress: Progress,
     ) {
         for kind in PeerDeadline::ALL {
             if missing & kind.bit() == 0 {
@@ -489,7 +509,7 @@ impl PeerDeadlines {
             if planted_unarmed(peer, kind) {
                 continue;
             }
-            if let Some(at) = deadline_of(peer, kind, started, credit_progress, &self.bounds) {
+            if let Some(at) = deadline_of(peer, kind, started, progress, &self.bounds) {
                 self.push(at, generation, kind, peer, started);
             }
         }
@@ -504,14 +524,14 @@ impl PeerDeadlines {
         now: Instant,
         peers: &mut PeerTable,
         started: Instant,
-        credit_progress: Instant,
+        progress: Progress,
         keys: &mut Vec<ConnectionGeneration>,
     ) {
         #[cfg(test)]
         {
             self.settled = None;
         }
-        self.revalidate(now, peers, started, credit_progress, Some(keys));
+        self.revalidate(now, peers, started, progress, Some(keys));
     }
 
     /// Takes the CONNECT deadlines due at `now` of the CONNECTs the
@@ -529,7 +549,7 @@ impl PeerDeadlines {
         now: Instant,
         peers: &mut PeerTable,
         started: Instant,
-        credit_progress: Instant,
+        progress: Progress,
         due: &mut Vec<ConnectionGeneration>,
     ) {
         if self.earliest().is_none_or(|at| at > now) {
@@ -551,7 +571,7 @@ impl PeerDeadlines {
                 self.discard(entry, started);
                 continue;
             };
-            match deadline_of(peer, kind, started, credit_progress, &self.bounds) {
+            match deadline_of(peer, kind, started, progress, &self.bounds) {
                 #[cfg(test)]
                 None if PLANTED.with(std::cell::Cell::get) == Planted::NoRevalidation => {}
                 None => self.remove(generation, kind, peer, started),
@@ -579,9 +599,9 @@ impl PeerDeadlines {
         now: Instant,
         peers: &mut PeerTable,
         started: Instant,
-        credit_progress: Instant,
+        progress: Progress,
     ) {
-        self.revalidate(now, peers, started, credit_progress, None);
+        self.revalidate(now, peers, started, progress, None);
     }
 
     /// Settles the earliest entry before a wait at `now` takes its
@@ -604,7 +624,7 @@ impl PeerDeadlines {
         now: Instant,
         peers: &mut PeerTable,
         started: Instant,
-        credit_progress: Instant,
+        progress: Progress,
     ) {
         if let Some(settled) = self.last_settle
             && now.saturating_duration_since(settled.at) < SETTLE_GRID
@@ -616,7 +636,7 @@ impl PeerDeadlines {
         {
             return;
         }
-        self.settle_at(now, peers, started, credit_progress);
+        self.settle_at(now, peers, started, progress);
     }
 
     #[inline(never)]
@@ -625,9 +645,9 @@ impl PeerDeadlines {
         now: Instant,
         peers: &mut PeerTable,
         started: Instant,
-        credit_progress: Instant,
+        progress: Progress,
     ) {
-        let heard = self.settle_head(peers, started, credit_progress);
+        let heard = self.settle_head(peers, started, progress);
         #[cfg(test)]
         if let Some(between) = BETWEEN_SETTLE_READS.with(|seam| seam.borrow_mut().take()) {
             between(peers);
@@ -662,7 +682,7 @@ impl PeerDeadlines {
         &mut self,
         peers: &mut PeerTable,
         started: Instant,
-        credit_progress: Instant,
+        progress: Progress,
     ) -> Option<u64> {
         #[cfg(test)]
         if PLANTED.with(std::cell::Cell::get) == Planted::NoRevalidation {
@@ -675,7 +695,7 @@ impl PeerDeadlines {
                 continue;
             };
             let heard = peer.io.heard_mark();
-            match deadline_of(peer, kind, started, credit_progress, &self.bounds) {
+            match deadline_of(peer, kind, started, progress, &self.bounds) {
                 Some(actual) if actual <= at => return Some(heard),
                 // Still in the entry's cell: a lower bound less than
                 // `SETTLE_GRID` early, kept as it is (activity slides a
@@ -694,7 +714,7 @@ impl PeerDeadlines {
         now: Instant,
         peers: &mut PeerTable,
         started: Instant,
-        credit_progress: Instant,
+        progress: Progress,
         mut fire: Option<&mut Vec<ConnectionGeneration>>,
     ) {
         #[cfg(test)]
@@ -713,7 +733,7 @@ impl PeerDeadlines {
                 self.discard(entry, started);
                 continue;
             };
-            match deadline_of(peer, kind, started, credit_progress, &self.bounds) {
+            match deadline_of(peer, kind, started, progress, &self.bounds) {
                 #[cfg(test)]
                 None if PLANTED.with(std::cell::Cell::get) == Planted::NoRevalidation => {}
                 None => self.remove(generation, kind, peer, started),

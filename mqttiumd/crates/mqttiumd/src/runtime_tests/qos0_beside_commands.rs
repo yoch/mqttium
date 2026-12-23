@@ -5,21 +5,22 @@
 use super::qos0_order::{KEPT, PLAIN, TOPIC, client, payloads, publish, quiet, settle, subscribe};
 use super::*;
 
-const AT_LEAST_ONCE: u8 = 0x32;
-const DISCONNECT: u8 = 0xe0;
+pub(super) const AT_LEAST_ONCE: u8 = 0x32;
+pub(super) const DISCONNECT: u8 = 0xe0;
 const UNSUBSCRIBE: u8 = 0xa2;
 
-struct World<'r, 'w> {
-    runtime: &'r mut Runtime<'w>,
-    gate: Arc<TurnGate>,
-    reader: (ConnectionGeneration, TcpStream),
-    publisher: (ConnectionGeneration, TcpStream),
-    other: (ConnectionGeneration, TcpStream),
+pub(super) struct World<'r, 'w> {
+    pub(super) runtime: &'r mut Runtime<'w>,
+    pub(super) directory: &'r Path,
+    pub(super) gate: Arc<TurnGate>,
+    pub(super) reader: (ConnectionGeneration, TcpStream),
+    pub(super) publisher: (ConnectionGeneration, TcpStream),
+    pub(super) other: (ConnectionGeneration, TcpStream),
 }
 
 /// A client whose session ends with its connection: the store has a command
 /// for both.
-fn passing(client_id: &[u8]) -> codec::Connect {
+pub(super) fn passing(client_id: &[u8]) -> codec::Connect {
     codec::Connect {
         keep_alive: 0,
         clean_start: true,
@@ -28,9 +29,12 @@ fn passing(client_id: &[u8]) -> codec::Connect {
     }
 }
 
-fn passes(runtime: &mut Runtime<'_>, client_id: &[u8]) -> (ConnectionGeneration, TcpStream) {
+pub(super) fn passes(
+    runtime: &mut Runtime<'_>,
+    connect: codec::Connect,
+) -> (ConnectionGeneration, TcpStream) {
     let (generation, mut socket) = peer(runtime);
-    runtime.connect(generation, passing(client_id)).unwrap();
+    runtime.connect(generation, connect).unwrap();
     until(runtime, |r| r.session_requests.is_empty());
     assert_eq!(read_frame(&mut socket).0, 0x20);
     (generation, socket)
@@ -48,19 +52,28 @@ impl Drop for Held {
 /// A reader of `TOPIC` at QoS 0, a publisher and another client, on a store
 /// that takes nothing more.
 fn with_held_store(test: impl FnOnce(World<'_, '_>)) {
+    with_held_store_on(0, test);
+}
+
+/// The same with `shards` delivery shards.
+pub(super) fn with_held_store_on(shards: usize, test: impl FnOnce(World<'_, '_>)) {
     let gate = Arc::new(TurnGate::default());
-    let writer = TestWriter::LogGated(Arc::clone(&gate));
-    with_runtime_layout(128, writer, Hooks::default(), |runtime, _| {
+    let writer = match NonZeroUsize::new(shards) {
+        Some(shards) => TestWriter::ShardedLogGated(shards, Arc::clone(&gate)),
+        None => TestWriter::LogGated(Arc::clone(&gate)),
+    };
+    with_runtime_layout(128, writer, Hooks::default(), |runtime, directory| {
         let mut reader = client(runtime, b"reader", 20);
         subscribe(runtime, reader.0, TOPIC, 0);
         assert_eq!(served_frame(runtime, &mut reader.1).0, 0x90);
-        let publisher = passes(runtime, b"publisher");
-        let other = passes(runtime, b"other");
+        let publisher = passes(runtime, passing(b"publisher"));
+        let other = passes(runtime, passing(b"other"));
         settle(runtime);
         gate.close();
         let _held = Held(Arc::clone(&gate));
         test(World {
             runtime,
+            directory,
             gate: Arc::clone(&gate),
             reader,
             publisher,
@@ -71,18 +84,18 @@ fn with_held_store(test: impl FnOnce(World<'_, '_>)) {
 
 impl World<'_, '_> {
     /// Serves the runtime until the store has a command it does not answer.
-    fn given(&mut self) {
+    pub(super) fn given(&mut self) {
         until(self.runtime, |r| {
             !r.inflight.is_empty() || !r.lifecycle_inflight.is_empty()
         });
     }
 
-    fn publishes(&mut self, header: u8, body: u8) {
+    pub(super) fn publishes(&mut self, header: u8, body: u8) {
         publish(self.runtime, self.publisher.0, header, TOPIC, body);
     }
 
     /// What the reader has while the store is held.
-    fn reads(&mut self) -> String {
+    pub(super) fn reads(&mut self) -> String {
         quiet(self.runtime);
         let mut read = String::new();
         self.reader.1.set_nonblocking(true).unwrap();

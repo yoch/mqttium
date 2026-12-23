@@ -749,6 +749,12 @@ struct PeerCold {
     /// was weighed against the receive window (`Runtime::packet_at`): the
     /// visit closes on it once the packets read with it are applied.
     write_failure: Option<&'static str>,
+    /// An end of the connection that waits for what its client sent before
+    /// it.
+    end_wait: Option<EndWait>,
+    /// The publications the client sent and the broker did not take, by QoS
+    /// (`connection_closed`).
+    not_taken: [u32; 3],
     blocked_output: Option<EffectId>,
     retire_code: Option<&'static str>,
     shard_detached: Option<Arc<AtomicBool>>,
@@ -773,6 +779,43 @@ struct PeerCold {
     /// did since (tests: the oracle's own observation of the grace).
     #[cfg(test)]
     grace_entered: bool,
+}
+
+/// An end of a connection that waits for what its client sent before it: the
+/// end of the client's input for all of it (`Runtime::take_input_end`), any
+/// other end for what the core has put aside (`Runtime::finish_close`).
+struct EndWait {
+    /// Since when nothing of the client was taken: the end came, or a packet
+    /// of it was last taken. `None` once the limit was reached: the end waits
+    /// for nothing more.
+    since: Option<Instant>,
+    /// The end of the input, read and not yet taken.
+    input: Option<CloseFacts>,
+    /// Packets of the connection wait in `Runtime::deferred_inputs`.
+    in_line: bool,
+}
+
+impl EndWait {
+    /// The connection has packets in the line, or not, now that the head of
+    /// it last left at `line`. While it had some, each such move was progress
+    /// of its own, the last of them the one that took its packet.
+    fn stands(&mut self, in_line: bool, line: Instant) {
+        if self.in_line
+            && let Some(since) = &mut self.since
+        {
+            *since = (*since).max(line);
+        }
+        self.in_line = in_line;
+    }
+
+    /// The instant from which the end waits for nothing more: `credit` after
+    /// the last progress. For a connection that waits in the line, the head
+    /// that leaves it is progress too.
+    fn limit(&self, line: Instant, credit: Duration) -> Option<Instant> {
+        let since = self.since?;
+        let since = if self.in_line { since.max(line) } else { since };
+        peer_deadlines::fire_instant(since, credit, true)
+    }
 }
 
 /// What an MQTT 5 success CONNACK tells the client of the values the
@@ -808,6 +851,8 @@ impl PeerCold {
             && self.deferred_publish.is_none()
             && self.behind.is_empty()
             && self.write_failure.is_none()
+            && self.end_wait.is_none()
+            && self.not_taken == [0; 3]
             && self.blocked_output.is_none()
             && self.retire_code.is_none()
             && self.shard_detached.is_none()
@@ -823,6 +868,7 @@ impl PeerCold {
             || self.deferred_publish.is_some()
             || !self.behind.is_empty()
             || self.write_failure.is_some()
+            || self.end_wait.as_ref().is_some_and(|w| w.since.is_some())
             || self.requests.is_some()
             || self.blocked_output.is_some()
             || self.closing.is_some()
@@ -831,6 +877,89 @@ impl PeerCold {
     #[inline]
     fn needs_poll(&self) -> bool {
         self.state_active() || self.capacity_wait.is_some()
+    }
+
+    /// A packet that came before the end of the input waits in the
+    /// connection.
+    fn holds_packets(&self) -> bool {
+        self.deferred_publish.is_some()
+            || !self.behind.is_empty()
+            || self.held_packet.is_some()
+            || self.requests.is_some()
+    }
+
+    /// Only the core's line holds the end of the connection: a visit does
+    /// nothing until a packet of it leaves the line
+    /// (`Runtime::note_deferred_pop_of`) or its limit is reached.
+    fn waits_in_line(&self) -> bool {
+        self.end_wait
+            .as_ref()
+            .is_some_and(|wait| wait.in_line && wait.since.is_some())
+            && (self.retire_code.is_some()
+                || self.deferred_publish.is_none()
+                    && self.requests.is_none()
+                    && self.write_failure.is_none()
+                    && self.blocked_output.is_none())
+    }
+
+    /// The limit of its end was reached: the end waits for nothing more, a
+    /// blocked output included.
+    fn end_overdue(&self) -> bool {
+        self.end_wait
+            .as_ref()
+            .is_some_and(|wait| wait.since.is_none())
+    }
+
+    /// Counts a publication that is not taken.
+    fn note_not_taken(&mut self, first: u8) {
+        if first >> 4 == 3
+            && let Some(count) = self.not_taken.get_mut(usize::from((first >> 1) & 3))
+        {
+            *count = count.saturating_add(1);
+        }
+    }
+
+    /// Whether a packet of first byte `first`, read before the end of the
+    /// input, is given up in its turn: any request for new work once the
+    /// limit of the wait was reached, and a publication at QoS 1 or 2 once an
+    /// earlier one was given up. None is then taken out of its order.
+    fn gives_up(&self, first: u8) -> bool {
+        let [_, qos1, qos2] = self.not_taken;
+        self.end_wait.is_some()
+            && (business_header(first) && self.end_overdue()
+                || first >> 4 == 3 && first & 0x06 != 0 && (qos1 | qos2) != 0)
+    }
+
+    /// Gives up the publication that waits for a place of its window.
+    fn give_up_deferred(&mut self) {
+        if let Some(deferred) = self.deferred_publish.take()
+            && let InboundPacket::Publish { qos, .. } = &deferred.packet
+        {
+            self.note_not_taken((3 << 4) | ((*qos as u8) << 1));
+        }
+    }
+
+    /// Gives up the requests for new work that wait in the connection. What
+    /// else its client sent, its DISCONNECT included, is read to its end.
+    fn give_up_waiting(&mut self) {
+        self.give_up_deferred();
+        self.requests = None;
+        let mut kept = VecDeque::new();
+        for packet in std::mem::take(&mut self.behind) {
+            if business_header(packet.0) {
+                self.note_not_taken(packet.0);
+            } else {
+                kept.push_back(packet);
+            }
+        }
+        self.behind_bytes = kept.iter().map(|(_, body, _)| body.len()).sum();
+        self.behind = kept;
+        if let Some((first, ..)) = self.held_packet
+            && business_header(first)
+        {
+            self.held_packet = None;
+            self.note_not_taken(first);
+        }
     }
 }
 
@@ -1035,6 +1164,40 @@ fn raw_publish_id(first: u8, body: &[u8]) -> Option<u16> {
 }
 
 impl Peer {
+    /// The publications that its transport decoded and the broker does not
+    /// take, by QoS, once its close is decided: what waited in the
+    /// connection, and what its lane still has.
+    fn not_taken(&mut self) -> [u32; 3] {
+        let mut lane = VecDeque::new();
+        if self.io.has_pending_incoming() {
+            let _ = self.io.drain_incoming(&mut lane, net::INPUT_SLOTS + 1);
+        }
+        if self.cold.is_none() && lane.is_empty() {
+            return [0; 3];
+        }
+        let cold = self.cold_mut();
+        cold.give_up_waiting();
+        for incoming in lane {
+            if let net::Incoming::Packet { first, .. } = incoming {
+                cold.note_not_taken(first);
+            }
+        }
+        cold.not_taken
+    }
+
+    /// Whether its packets wait for room in its output: neither when its
+    /// transport failed nor past the limit of its end.
+    fn output_awaited(&self) -> bool {
+        self.io.terminal_reason().is_none()
+            && !self.cold.as_deref().is_some_and(PeerCold::end_overdue)
+    }
+
+    /// Whether only the end of its input may be left: nothing that came
+    /// before it is known to wait in the connection.
+    fn may_reach_end(&self) -> bool {
+        self.io.input_ended() && !self.cold.as_deref().is_some_and(PeerCold::holds_packets)
+    }
+
     /// The packets behind its CONNECT wait: its session is being opened,
     /// or its password checked.
     fn input_held(&self) -> bool {
@@ -1193,7 +1356,13 @@ impl Peer {
     /// representable.
     #[inline]
     fn keep_alive_at(&self, basis: Instant, started: Instant) -> Option<Instant> {
-        if self.keep_alive == 0 {
+        // A client that ended its input has nothing more to say.
+        if self.keep_alive == 0
+            || self
+                .cold
+                .as_deref()
+                .is_some_and(|cold| cold.end_wait.is_some())
+        {
             return None;
         }
         let fire = peer_deadlines::fire_instant(
@@ -2068,10 +2237,12 @@ struct Runtime<'a> {
     /// only a collection brings one back, so no other wake grants a retry.
     deferred_receipt: Option<Park>,
     /// When the broker last ended an exchange or applied an answer of the
-    /// store. A connection that waits for a credit is closed only when
-    /// nothing of the kind happened for [`CAPACITY_WAIT`]: a wait behind
-    /// other work that progresses is pressure, however long it lasts.
-    credit_progress: Instant,
+    /// store, and when the head of `deferred_inputs` last left. A connection
+    /// that waits for a credit, or its end for what it has in that line
+    /// (`EndWait`), is closed only when nothing of the kind happened for
+    /// [`CAPACITY_WAIT`]: a wait behind other work that progresses is
+    /// pressure, however long it lasts.
+    progress_at: peer_deadlines::Progress,
     /// The store result a test makes the core refuse once for want of an
     /// effect slot, as a full effect box does.
     #[cfg(test)]
@@ -2844,11 +3015,11 @@ impl Runtime<'_> {
         for generation in self.pending_peers.iter() {
             if let Some(peer) = self.peers.get_mut(generation) {
                 self.peer_deadlines
-                    .arm(*generation, peer, self.started, self.credit_progress);
+                    .arm(*generation, peer, self.started, self.progress_at);
             }
         }
         self.peer_deadlines
-            .prune(now, &mut self.peers, self.started, self.credit_progress);
+            .prune(now, &mut self.peers, self.started, self.progress_at);
     }
 
     /// Before a wait after a pass at `now`: the earliest connection
@@ -2859,7 +3030,7 @@ impl Runtime<'_> {
     /// finds nothing due and moves the entry to its instant.
     pub(super) fn settle_wait(&mut self, now: Instant) {
         self.peer_deadlines
-            .settle(now, &mut self.peers, self.started, self.credit_progress);
+            .settle(now, &mut self.peers, self.started, self.progress_at);
     }
 
     /// A delivery shard's notice that a connection must close: its
@@ -4934,14 +5105,20 @@ impl Runtime<'_> {
     ) {
         use peer_deadlines::fire_instant;
         let cold = peer.cold.as_deref();
-        if cold.is_some_and(|c| c.retire_code.is_some()) {
-            return;
-        }
         let mut owe = |kind, at: Option<Instant>| {
             if let Some(at) = at {
                 owed.push((kind, at));
             }
         };
+        if let Some(wait) = cold.and_then(|c| c.end_wait.as_ref()) {
+            owe(
+                PeerDeadline::CapacityWait,
+                wait.limit(self.progress_at.line, self.limits.settings.bounds.credit),
+            );
+        }
+        if cold.is_some_and(|c| c.retire_code.is_some()) {
+            return;
+        }
         // Past its deadline, a waiting publication whose window still
         // refuses it closes its connection, unless its close is decided; one
         // the window would take waits for room.
@@ -4989,7 +5166,7 @@ impl Runtime<'_> {
             owe(
                 PeerDeadline::CapacityWait,
                 fire_instant(
-                    since.max(self.credit_progress),
+                    since.max(self.progress_at.credit),
                     self.limits.settings.bounds.credit,
                     true,
                 ),
@@ -5261,7 +5438,7 @@ impl Runtime<'_> {
             }
             peer.created_ns = since;
             self.peer_deadlines
-                .arm(generation, peer, self.started, self.credit_progress);
+                .arm(generation, peer, self.started, self.progress_at);
         }
         crate::events::lifecycle::tls_authenticated(
             &self.events,
@@ -5410,7 +5587,7 @@ impl Runtime<'_> {
         );
         if let Some(peer) = self.peers.get_mut(&self.generation) {
             self.peer_deadlines
-                .arm(self.generation, peer, self.started, self.credit_progress);
+                .arm(self.generation, peer, self.started, self.progress_at);
         }
         crate::events::lifecycle::connection_opened(&self.events, self.generation, sendbuf)
             .map_err(event_failure)?;
@@ -5576,7 +5753,7 @@ impl Runtime<'_> {
     /// packet of it in a lane of the core); each further one once the
     /// visit owes as many frames as the output can take (`room`, read
     /// once a visit). A client that reads keeps its room and never waits.
-    /// A connection whose input ended is read to its end.
+    /// Past the limit of its end, a connection is read to its end.
     #[cold]
     #[inline(never)]
     fn answer_waits(
@@ -5588,7 +5765,7 @@ impl Runtime<'_> {
         let Some(peer) = self
             .peers
             .get(&generation)
-            .filter(|peer| peer.io.terminal_reason().is_none() && !peer.io.input_ended())
+            .filter(|peer| peer.output_awaited())
         else {
             return false;
         };
@@ -5667,6 +5844,14 @@ impl Runtime<'_> {
             if *count == 0 {
                 self.deferred_by_conn.remove(&conn);
             }
+        }
+        if self
+            .peers
+            .get(&conn)
+            .and_then(|peer| peer.cold.as_deref())
+            .is_some_and(|cold| cold.end_wait.is_some())
+        {
+            self.pending_peers.insert(conn);
         }
     }
 
@@ -5848,6 +6033,7 @@ impl Runtime<'_> {
                 .ok_or_else(|| Failure::plain("ingress_exhausted"))?;
             let ingress_order = p.ingress;
             self.progress = self.progress.wrapping_add(1);
+            self.note_end_progress(generation);
             return self.queue(Input::Packet {
                 connection: generation,
                 ingress_order,
@@ -6081,10 +6267,17 @@ impl Runtime<'_> {
     /// front of the ordinary lane, ahead of its connection's later inputs,
     /// where the core consumes it (a release short of capacity is recorded
     /// on its exchange, never deferred). Then its inputs in the lanes are
-    /// counted once: its close waits for them.
+    /// counted once: its close waits for them. The line has something of it
+    /// only when the limit of `EndWait` was reached; `not_taken` counts the
+    /// publications discarded.
     #[cold]
     #[inline(never)]
-    fn seal_inputs(&mut self, generation: ConnectionGeneration, closing: &mut ClosingGeneration) {
+    fn seal_inputs(
+        &mut self,
+        generation: ConnectionGeneration,
+        closing: &mut ClosingGeneration,
+        not_taken: &mut [u32; 3],
+    ) {
         if !self.deferred_inputs.is_empty() {
             let mut releases = Vec::new();
             let mut index = 0;
@@ -6104,15 +6297,16 @@ impl Runtime<'_> {
                 }
                 match &input {
                     Input::Packet {
-                        packet:
-                            InboundPacket::Publish {
-                                packet_id: Some(id),
-                                ..
-                            },
+                        packet: InboundPacket::Publish { packet_id, qos, .. },
                         ingress_order,
                         ..
                     } => {
-                        if self.fresh_publication(closing.session, *id) {
+                        let fresh =
+                            packet_id.is_none_or(|id| self.fresh_publication(closing.session, id));
+                        if fresh {
+                            not_taken[*qos as usize] += 1;
+                        }
+                        if fresh && let Some(id) = packet_id {
                             closing.suppress(*id, *ingress_order);
                         }
                     }
@@ -6132,6 +6326,7 @@ impl Runtime<'_> {
             }
             if head_removed {
                 self.deferred_retries = self.deferred_inputs.len();
+                self.progress_at.line = crate::mono::now();
             }
             for release in releases.into_iter().rev() {
                 self.inputs.push_front(release);
@@ -6505,6 +6700,7 @@ impl Runtime<'_> {
                 prefix.push(packet.clone());
             }
         }
+        let kept = prefix.len();
         if peer.io.has_pending_incoming() {
             let mut lane = VecDeque::new();
             let _ = peer.io.drain_incoming(&mut lane, net::INPUT_SLOTS + 1);
@@ -6523,10 +6719,20 @@ impl Runtime<'_> {
         if prefix.is_empty() {
             return None;
         }
-        let (at, decision) = self.judge_prefix(
+        let decided = self.judge_prefix(
             generation,
             prefix.iter().map(|(first, body, _)| (*first, &body[..])),
-        )?;
+        );
+        // What the lane had before that packet is read once and goes with it.
+        let end = decided.map_or(prefix.len(), |(at, _)| at);
+        for &(first, ..) in prefix.get(kept..end).unwrap_or_default() {
+            if first >> 4 == 3
+                && let Some(peer) = self.peers.get_mut(&generation)
+            {
+                peer.cold_mut().note_not_taken(first);
+            }
+        }
+        let (at, decision) = decided?;
         Some((prefix.swap_remove(at), decision))
     }
 
@@ -6850,38 +7056,195 @@ impl Runtime<'_> {
         self.close(generation, code)
     }
 
-    /// The peer ended its input (`code`) and its transport still writes.
-    /// The end is the decision to close, unless one came before. Its facts
-    /// are reserved (`PeerCold::input_end`) before the inputs already
-    /// queued are applied, as the connection's last: their replies are
-    /// queued, and a closing reply or a close among them takes the end's
-    /// facts (the end was decided before it), even when its flush is done
-    /// at once. Then everything queued for the connection is flushed
-    /// before it retires.
+    /// The peer ended its input (`code`) and its transport still writes:
+    /// the end is taken once everything received before it is
+    /// (`take_input_end`), as a DISCONNECT is.
     fn on_input_ended(
         &mut self,
         generation: ConnectionGeneration,
         code: &'static str,
     ) -> Result<(), Failure> {
-        self.take_up_decoded_prefix(generation)?;
-        let Some(peer) = self.peers.get(&generation) else {
-            return Ok(());
+        let end = CloseFacts {
+            code,
+            decided: crate::mono::now(),
+            observed_at: Some(self.session_now()?),
+            expiry: None,
+            will: None,
         };
-        if !peer.cold.as_ref().is_some_and(|c| c.closing.is_some()) {
-            let end = CloseFacts {
-                code,
-                decided: crate::mono::now(),
-                observed_at: Some(self.session_now()?),
-                expiry: None,
-                will: None,
-            };
-            if let Some(peer) = self.peers.get_mut(&generation) {
-                peer.cold_mut().input_end = Some(end);
-            }
+        self.take_input_end(generation, end)
+    }
+
+    /// Takes the end of the peer's input, or keeps it until nothing that
+    /// was received before it waits (`end_waits`). It is the decision to
+    /// close, unless one came before. Its facts are reserved
+    /// (`PeerCold::input_end`) before the inputs already queued are applied,
+    /// as the connection's last: their replies are queued, and a closing
+    /// reply or a close among them takes the end's facts (the end was
+    /// decided before it), even when its flush is done at once. Then
+    /// everything queued for the connection is flushed before it retires.
+    fn take_input_end(
+        &mut self,
+        generation: ConnectionGeneration,
+        mut end: CloseFacts,
+    ) -> Result<(), Failure> {
+        let closing = |runtime: &Self| {
+            runtime
+                .peers
+                .get(&generation)
+                .is_none_or(|peer| peer.closing().is_some() || peer.retire_code().is_some())
+        };
+        if !closing(self)
+            && let Some(peer) = self.peers.get_mut(&generation)
+        {
+            // The flush that follows has its whole time.
+            end.decided = crate::mono::now();
+            peer.cold_mut().input_end = Some(end);
         }
         self.abandon_unanswered_at_end(generation);
         self.drain_inputs()?;
-        self.begin_closing_flush(generation, code)
+        if !closing(self) && self.end_waits(generation, Some(end)) {
+            return Ok(());
+        }
+        self.begin_closing_flush(generation, end.code)
+    }
+
+    /// Whether an end of `generation` waits: the end `input` of its input
+    /// for everything received before it, any other (`None`) for what the
+    /// core has put aside. It waits until its turn, or until nothing of the
+    /// client was taken for `Bounds::credit` (`EndWait::limit`). One that
+    /// waits behind other packets of the line only is not visited meanwhile
+    /// (`PeerCold::waits_in_line`).
+    #[cold]
+    #[inline(never)]
+    fn end_waits(&mut self, generation: ConnectionGeneration, input: Option<CloseFacts>) -> bool {
+        let in_line = self.deferred_by_conn.contains_key(&generation);
+        let in_core = in_line
+            || self.inputs.all().any(|input| {
+                matches!(input, Input::Packet { connection, .. } if *connection == generation)
+            });
+        let progress = self.progress_at;
+        let credit = self.limits.settings.bounds.credit;
+        let Some(peer) = self.peers.get_mut(&generation) else {
+            return false;
+        };
+        let behind = input.is_some() && peer.cold.as_deref().is_some_and(PeerCold::holds_packets);
+        if !in_core && !behind {
+            // Nothing is before it. The limit, once reached, stays so.
+            if let Some(cold) = peer.cold.as_mut()
+                && cold
+                    .end_wait
+                    .as_ref()
+                    .is_some_and(|wait| wait.since.is_some())
+            {
+                cold.end_wait = None;
+            }
+            return false;
+        }
+        let now = crate::mono::now();
+        let cold = peer.cold_mut();
+        // A connection that waited for a credit already goes on with that
+        // wait: closed for it, it waits no more.
+        let since = cold
+            .capacity_wait
+            .map_or(now, |since| since.max(progress.credit));
+        let wait = cold.end_wait.get_or_insert(EndWait {
+            since: Some(since),
+            input: None,
+            in_line,
+        });
+        wait.stands(in_line, progress.line);
+        if wait
+            .limit(progress.line, credit)
+            .is_none_or(|limit| now >= limit)
+        {
+            wait.since = None;
+            return false;
+        }
+        wait.input = input;
+        cold.input_end = None;
+        self.peer_deadlines
+            .arm(generation, peer, self.started, progress);
+        if peer.cold.as_deref().is_some_and(PeerCold::waits_in_line) {
+            self.pending_peers.remove(&generation);
+        } else {
+            self.pending_peers.insert(generation);
+        }
+        true
+    }
+
+    /// The turn, in a visit, of the end of an input that waits
+    /// (`EndWait`), or that the transport reported and the connection has
+    /// not reached: taken if nothing is before it any more. At its limit,
+    /// the requests for new work that the connection still holds are given
+    /// up; so is, once everything received is read, a publication that waits
+    /// for its window when each place of it waits for a PUBREL, which cannot
+    /// come.
+    #[cold]
+    #[inline(never)]
+    fn input_end_turn(&mut self, generation: ConnectionGeneration) -> Result<(), Failure> {
+        let in_line = self.deferred_by_conn.contains_key(&generation);
+        let progress = self.progress_at;
+        let credit = self.limits.settings.bounds.credit;
+        let Some(peer) = self.peers.get_mut(&generation) else {
+            return Ok(());
+        };
+        if !peer.connected || peer.closing().is_some() || peer.retire_code().is_some() {
+            return Ok(());
+        }
+        let ended = peer.io.input_ended();
+        let blocked = peer.lookahead_blocked();
+        let window_stuck = peer
+            .receiving
+            .as_ref()
+            .is_some_and(|window| window.all_wait_for_remote_pubrel());
+        let Some(cold) = peer.cold.as_deref_mut() else {
+            return Ok(());
+        };
+        if cold.end_wait.is_none() && !(ended && cold.holds_packets()) {
+            return Ok(());
+        }
+        let now = crate::mono::now();
+        let wait = cold.end_wait.get_or_insert(EndWait {
+            since: Some(now),
+            input: None,
+            in_line,
+        });
+        wait.stands(in_line, progress.line);
+        // Nothing of the transport is left to read, or nothing can be.
+        let read_on = wait.input.is_none() && !blocked;
+        if wait
+            .limit(progress.line, credit)
+            .is_none_or(|limit| now >= limit)
+        {
+            wait.since = None;
+            cold.give_up_waiting();
+            self.pending_peers.insert(generation);
+        } else if window_stuck && !read_on && cold.deferred_publish.is_some() {
+            cold.give_up_deferred();
+            self.pending_peers.insert(generation);
+        }
+        let end = peer
+            .cold
+            .as_deref_mut()
+            .and_then(|cold| cold.end_wait.as_mut())
+            .and_then(|wait| wait.input.take());
+        match end {
+            Some(end) => self.take_input_end(generation, end),
+            None => Ok(()),
+        }
+    }
+
+    /// A packet that came before an end that waits was taken.
+    fn note_end_progress(&mut self, generation: ConnectionGeneration) {
+        if let Some(since) = self
+            .peers
+            .get_mut(&generation)
+            .and_then(|peer| peer.cold.as_deref_mut())
+            .and_then(|cold| cold.end_wait.as_mut())
+            .and_then(|wait| wait.since.as_mut())
+        {
+            *since = crate::mono::now();
+        }
     }
 
     /// The end of a connection's input, or of its transport, reserved
@@ -7063,6 +7426,10 @@ impl Runtime<'_> {
         generation: ConnectionGeneration,
         code: &'static str,
     ) -> Result<(), Failure> {
+        // What the core has put aside of the client is taken before its end.
+        if self.end_waits(generation, None) {
+            return Ok(());
+        }
         if let Some(shards) = self.shards.as_mut()
             && let Some(peer) = self.peers.get_mut(&generation)
             && let Some(session) = peer.session
@@ -7092,7 +7459,7 @@ impl Runtime<'_> {
                 generation,
             });
         }
-        if let Some(peer) = self.peers.remove(&generation) {
+        if let Some(mut peer) = self.peers.remove(&generation) {
             if let Some(on) = self.listeners.get_mut(peer.listener.index()) {
                 on.open = on.open.saturating_sub(1);
                 on.arriving -= usize::from(peer.is_arriving());
@@ -7230,10 +7597,11 @@ impl Runtime<'_> {
                     })?;
                 }
             }
+            let mut not_taken = peer.not_taken();
             // Nothing of the sealed generation stays deferred: its
             // deferred PUBRELs of known exchanges are consumed in the
             // ordinary lane, the rest discarded (`seal_inputs`).
-            self.seal_inputs(generation, &mut closing);
+            self.seal_inputs(generation, &mut closing, &mut not_taken);
             self.closing_generations.insert(generation, closing);
             peer.io.close();
             self.retiring.retire(generation, peer.io);
@@ -7242,6 +7610,7 @@ impl Runtime<'_> {
                 generation,
                 code,
                 observed_monotonic_ns,
+                not_taken,
             )
             .map_err(event_failure)?;
             self.queue(Input::ConnectionClosed {
@@ -8476,6 +8845,9 @@ impl Runtime<'_> {
                 match step_outcome {
                     mqttiumd_core::owner::StepResult::Applied { .. } => {
                         applied = true;
+                        if from_retry {
+                            self.progress_at.line = crate::mono::now();
+                        }
                         if facts.other {
                             self.applied_other_first(&facts)?;
                             // An answer, a deadline or a lifecycle step may
@@ -8550,7 +8922,7 @@ impl Runtime<'_> {
                             // a process stopped since that reading would
                             // charge the stop to the waiting connections.
                             if self.capacity_waiters != 0 {
-                                self.credit_progress = crate::mono::now();
+                                self.progress_at.credit = crate::mono::now();
                             }
                             // What the deferred packets wait for may be there
                             // now, whatever receipt pressure another input
@@ -10130,7 +10502,7 @@ impl Runtime<'_> {
                         self.capacity_waiters += 1;
                     }
                     self.peer_deadlines
-                        .arm(key, peer, self.started, self.credit_progress);
+                        .arm(key, peer, self.started, self.progress_at);
                     self.pending_peers.insert(key);
                 }
                 self.defer(packet, need, from_retry)
@@ -12133,7 +12505,7 @@ impl Runtime<'_> {
             p.last_packet_ns = now_ns;
             self.peer_deadlines.touch(generation);
             self.peer_deadlines
-                .arm(generation, p, self.started, self.credit_progress);
+                .arm(generation, p, self.started, self.progress_at);
         }
         #[cfg(feature = "test-hooks")]
         if self.captured.is_none() {
@@ -12342,7 +12714,7 @@ impl Runtime<'_> {
             now,
             &mut self.peers,
             self.started,
-            self.credit_progress,
+            self.progress_at,
             &mut due,
         );
         let mut after = Vec::new();
@@ -13813,7 +14185,7 @@ impl Runtime<'_> {
             now,
             &mut self.peers,
             self.started,
-            self.credit_progress,
+            self.progress_at,
             &mut keys,
         );
         if keys.len() > 1 {
@@ -13879,12 +14251,8 @@ impl Runtime<'_> {
                     // credit wait another visit's drain applied) may leave
                     // a deadline owed again: its idle shrink.
                     if let Some(peer) = self.peers.get_mut(&generation) {
-                        self.peer_deadlines.arm(
-                            generation,
-                            peer,
-                            self.started,
-                            self.credit_progress,
-                        );
+                        self.peer_deadlines
+                            .arm(generation, peer, self.started, self.progress_at);
                     }
                     if !self.pending_peers.is_empty() {
                         self.pending_peers.remove(&generation);
@@ -13892,6 +14260,10 @@ impl Runtime<'_> {
                     continue;
                 }
                 if let Some(code) = is_retiring {
+                    // Visited until it is gone, also from its deadline; an
+                    // end that waits in the line takes it out again
+                    // (`end_waits`).
+                    self.pending_peers.insert(generation);
                     self.step_retiring(generation, code)?;
                     continue;
                 }
@@ -14160,7 +14532,12 @@ impl Runtime<'_> {
                         for _ in 0..max_non_ack_per_peer {
                             // A CONNECT can use one slot now and reserve one for Open.
                             // Leave the bytes with their socket reader until both fit.
-                            if backpressured {
+                            // Behind a blocked output, the end of the input or a
+                            // DISCONNECT is taken if it is next; any other packet is
+                            // kept, and has its limit.
+                            if backpressured
+                                && !self.peers.get(&generation).is_some_and(Peer::may_reach_end)
+                            {
                                 break;
                             }
                             if self.ordinary_room() < 2 {
@@ -14274,6 +14651,22 @@ impl Runtime<'_> {
                                     body,
                                     observed,
                                 }) => {
+                                    if let Some(cold) = self
+                                        .peers
+                                        .get_mut(&generation)
+                                        .and_then(|peer| peer.cold.as_deref_mut())
+                                        && cold.gives_up(first)
+                                    {
+                                        cold.note_not_taken(first);
+                                        continue;
+                                    }
+                                    if backpressured
+                                        && first >> 4 != 14
+                                        && let Some(peer) = self.peers.get_mut(&generation)
+                                    {
+                                        peer.cold_mut().held_packet = Some((first, body, observed));
+                                        break;
+                                    }
                                     #[cfg(feature = "mutants")]
                                     if first >> 4 == 12
                                         && let Some(p) =
@@ -14388,6 +14781,7 @@ impl Runtime<'_> {
                                         break;
                                     }
                                     answers += usize::from(Self::answered_with_frame(first));
+                                    self.note_end_progress(generation);
                                     self.packet_at(generation, first, body, observed)?
                                 }
                                 Ok(net::Incoming::Refused { code }) => {
@@ -14444,13 +14838,21 @@ impl Runtime<'_> {
                     }
                     // A closing reply the packets just read queued
                     // (`Peer::set_closing`) begins its flush in this step.
-                    let (unsettled, flushing) = self
+                    let (unsettled, flushing, holds) = self
                         .peers
                         .get(&generation)
                         .and_then(|peer| peer.cold.as_deref())
-                        .and_then(|cold| cold.closing.map(|facts| (facts, cold.flush_target)))
-                        .map_or((false, false), |(facts, target)| {
-                            (facts.observed_at.is_none(), target.is_some())
+                        .map_or((false, false, false), |cold| match cold.closing {
+                            Some(facts) => (
+                                facts.observed_at.is_none(),
+                                cold.flush_target.is_some(),
+                                false,
+                            ),
+                            None => (
+                                false,
+                                false,
+                                cold.end_wait.is_some() || cold.holds_packets(),
+                            ),
                         });
                     if unsettled {
                         self.settle_closing(generation)?;
@@ -14486,6 +14888,9 @@ impl Runtime<'_> {
                         } else {
                             self.close(generation, code)?;
                         }
+                    }
+                    if holds {
+                        self.input_end_turn(generation)?;
                     }
                     // A TLS write terminal can precede a decoded normal DISCONNECT.
                     // Defer this close until the ordered input terminal. Keep running
@@ -14540,13 +14945,11 @@ impl Runtime<'_> {
                                 peer.shrink_listed = true;
                             }
                         }
-                        self.peer_deadlines.arm(
-                            generation,
-                            peer,
-                            self.started,
-                            self.credit_progress,
-                        );
-                        if peer.needs_poll() || !drained_incoming || peer.io.has_pending() {
+                        self.peer_deadlines
+                            .arm(generation, peer, self.started, self.progress_at);
+                        if !peer.cold.as_deref().is_some_and(PeerCold::waits_in_line)
+                            && (peer.needs_poll() || !drained_incoming || peer.io.has_pending())
+                        {
                             self.pending_peers.insert(generation);
                         } else if !self.pending_peers.is_empty() {
                             self.pending_peers.remove(&generation);
@@ -14627,9 +15030,7 @@ impl Runtime<'_> {
                         .pending()
                         .any(|pending| pending.id() == effect)
                 {
-                    // The transport whose peer ended its input still writes,
-                    // but what it read is to be taken: its end among it.
-                    peer.io.terminal_reason().is_none() && !peer.io.input_ended()
+                    peer.output_awaited()
                 } else {
                     if let Some(c) = peer.cold.as_mut() {
                         c.blocked_output = None;
@@ -14649,10 +15050,13 @@ impl Runtime<'_> {
             .peers
             .get(&generation)
             .is_some_and(Peer::lookahead_blocked);
+        // After the end of the input, its turn gives up the publication that
+        // waits (`input_end_turn`).
         if blocked_prefix
             && self
                 .peers
                 .get(&generation)
+                .filter(|peer| !peer.io.input_ended())
                 .and_then(|peer| peer.receiving.as_ref())
                 .is_some_and(|window| window.all_wait_for_remote_pubrel())
         {
@@ -14718,7 +15122,7 @@ impl Runtime<'_> {
         {
             Some("connect_deadline")
         } else if capacity_wait.is_some_and(|since| {
-            now.saturating_duration_since(since.max(self.credit_progress))
+            now.saturating_duration_since(since.max(self.progress_at.credit))
                 > self.limits.settings.bounds.credit
         }) {
             Some("input_capacity")
@@ -15153,6 +15557,7 @@ impl Runtime<'_> {
                 .and_then(|c| c.deferred_publish.take())
                 .ok_or_else(|| Failure::plain("deferred_publish_missing"))?;
             peer.gc_cold();
+            self.note_end_progress(generation);
             self.queue(Input::Packet {
                 connection: generation,
                 ingress_order: deferred.ingress_order,

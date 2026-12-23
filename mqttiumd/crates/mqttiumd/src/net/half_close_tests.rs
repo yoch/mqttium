@@ -487,7 +487,7 @@ fn the_peers_end_held_behind_a_full_lane_wakes_the_core() {
 /// A header the transport refuses, in the lane towards the core, whose
 /// wake-up the core consumed without reading it; the peer's end comes in a
 /// later turn and adds no item: the refusal already ended the reading of
-/// packets. The end lifts the core's wait on a blocked output
+/// packets. The end sets a limit to what the core waits for
 /// (`Connection::input_ended`), so the end itself wakes the core.
 #[test]
 fn the_peers_end_after_a_queued_refusal_wakes_the_core() {
