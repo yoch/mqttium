@@ -60,6 +60,7 @@ impl SessionRequests {
         self.by_sequence.is_empty()
     }
 
+    #[cfg(test)]
     pub(super) fn values(&self) -> impl Iterator<Item = &PendingSession> {
         self.by_sequence.values()
     }
