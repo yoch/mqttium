@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::contract::pubsub::GrantedSubscriptionChange;
+use crate::contract::receipts::ReceiptClass;
 use crate::contract::replay_page::{self, PAGE_SIZE, ReplayPage};
 use alloc::vec::Vec;
 use core::convert::Infallible;
@@ -209,7 +210,9 @@ impl Owner {
 
     /// The most messages to ask for in the next page of a replay of `session`,
     /// if it is time to ask for it: the page before is answered, all that the
-    /// store shows is read, and few copies are left to send.
+    /// store shows is read, few copies are left to send, and there is a
+    /// receipt for it. Without one the session goes on with the rest of its
+    /// work, and a collection names it (`wake_replays`).
     pub(super) fn replay_page_due(&self, session: SessionId) -> Option<u16> {
         let replays = self.replays.sessions.get(&session)?;
         let generation = self.settled_connection(session)?;
@@ -217,6 +220,7 @@ impl Owner {
             || self.replays.pages.contains_key(&session)
             || self.pubsub.connections.discovery_unfinished(generation)
             || self.session_is_changing(session)
+            || self.receipts.free(ReceiptClass::Business) == 0
         {
             return None;
         }
