@@ -19,19 +19,23 @@
 (* - At the attach, a command still open that has the session among its    *)
 (*   stored receivers closes the lane too. The question is yes or no, and  *)
 (*   is asked again at each answer. A command without an answer is fenced  *)
-(*   and issued again: it is open until it is answered for good.           *)
+(*   and issued again, under a new key: it is open until it is answered for*)
+(*   good.                                                                 *)
 (* - No message has a key of its own, no row enters the lane, and no row   *)
 (*   waits for it. A message that finds the lane full is dropped, and the  *)
 (*   lane stays closed.                                                    *)
-(* - The reads pass the key of a command once it is answered for good.     *)
+(* - The reads do not wait for an open command: its commit makes them start*)
+(*   again from its row, whatever they have passed.                        *)
 (*                                                                         *)
-(* One known gap: a SUBSCRIBE that commits while the lane has messages is  *)
-(* younger than they are, and its copies pass them. `InOrder` states that  *)
-(* exception, and no other.                                                *)
+(* One known gap: the copies of a SUBSCRIBE are rows, and rows do not look *)
+(* at the lane. They pass a live message that had not left when the        *)
+(* SUBSCRIBE committed. `InOrder` states that exception, and no other.     *)
 (*                                                                         *)
-(* One session, one topic, a broker without shards. A key is the order of  *)
-(* reception, which is the order of the commits. While a SUBSCRIBE waits   *)
-(* for the store, the broker takes no PUBLISH and attaches no session.     *)
+(* One session, one topic, a broker without shards. Here the key of a row  *)
+(* is its place among the commits; MShardQos0Hold has the keys that the    *)
+(* commands are given, which can commit in another order. While a SUBSCRIBE*)
+(* waits for the store, the broker takes no PUBLISH and attaches no        *)
+(* session; while a message with RETAIN does, it takes no other one.       *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -62,7 +66,7 @@ Mutations == {
     "full-lane-ends-the-hold",
     "every-row-raises",
     "older-read-passes",
-    "reads-pass-an-open-command",
+    "reissue-keeps-its-key",
     "waits-for-a-removed-row",
     "refused-command-keeps-the-hold"
 }
@@ -78,7 +82,8 @@ VARIABLES
                     \* its copy or opens a stream, until the copy is a row]
     value,          \* [Items -> the message it carries: itself, or for a SUBSCRIBE
                     \* the retained one, 0 being older than the first item]
-    retained,       \* the last message with RETAIN
+    retained,       \* the last message with RETAIN that is committed
+    place,          \* [Items -> its place among the commits, or 0]
     store,          \* [Items -> "none"; "open": given to the store, no answer;
                     \* "fenced": to be issued again; "stream": an open replay
                     \* stream; "stored" or "gone"]
@@ -98,7 +103,7 @@ VARIABLES
                     \* brought the other one committed
     left            \* the connection, or the process, ended once
 
-itemVars == <<next, kind, value, retained>>
+itemVars == <<next, kind, value, retained, place>>
 holdVars == <<key, awaits>>
 laneVars == <<lane, passing>>
 readVars == <<passed, read>>
@@ -111,6 +116,7 @@ Init ==
     /\ Mutation \in Mutations
     /\ next = 1 /\ kind = [i \in Items |-> "none"]
     /\ value = [i \in Items |-> 0] /\ retained = 0
+    /\ place = [i \in Items |-> 0]
     /\ store = [i \in Items |-> "none"]
     /\ connected = TRUE /\ key = 0 /\ awaits = FALSE
     /\ lane = <<>> /\ passing = {}
@@ -130,6 +136,12 @@ Raises(k) ==
 Row0(r) == kind[r] = "row0"
 Row1(r) == kind[r] = "row1"
 
+\* The key of an item that is committed.
+Keyed == {i \in Items : place[i] # 0}
+KeyAt(i, p) == IF Mutation = "reissue-keeps-its-key" THEN i ELSE p[i]
+Key(i) == KeyAt(i, place)
+Earliest(S) == IF S = {} THEN 0 ELSE CHOOSE i \in S : \A j \in S : Key(i) <= Key(j)
+
 \* The lane is closed: a row may not be read yet, is in the table, or is being
 \* consumed; or a command that was open at the attach may still make one.
 Closed ==
@@ -137,7 +149,7 @@ Closed ==
     \/ \E r \in Items : Row0(r) /\ mem[r] \in {"read", "consumed"}
     \/ awaits
     \/ /\ Mutation = "waits-for-a-removed-row"
-       /\ \E r \in Items : Row0(r) /\ r <= key /\ store[r] = "gone" /\ mem[r] = "no"
+       /\ \E r \in Keyed : Row0(r) /\ Key(r) <= key /\ store[r] = "gone" /\ mem[r] = "no"
 
 Room == Len(lane) < LaneMax
 
@@ -166,8 +178,9 @@ ReceiveLive ==
     /\ next' = next + 1
     /\ kind' = [kind EXCEPT ![next] = "live"]
     /\ value' = [value EXCEPT ![next] = next]
+    /\ UNCHANGED place
     /\ \/ UNCHANGED retained
-       \/ connected /\ retained' = next
+       \/ connected /\ ~OpenFor(store) /\ retained' = next
     /\ IF ~connected
        THEN UNCHANGED <<lane, outVars>>
        ELSE IF lane = <<>> /\ ~Closed
@@ -183,14 +196,14 @@ ReceiveLive ==
 ReceiveStored ==
     /\ next <= N /\ ~Subscribing
     /\ next' = next + 1
-    /\ \E k \in (IF ~connected \/ Mutation = "row-for-a-connected-session"
+    /\ \E k \in (IF ~OpenFor(store) /\ (~connected \/ Mutation = "row-for-a-connected-session")
                  THEN {"row0"} ELSE {})
               \cup (IF connected THEN {"copy"} ELSE {})
               \cup (IF connected /\ AllowStream THEN {"stream"} ELSE {})
               \cup (IF AllowRow1 THEN {"row1"} ELSE {}) :
-        /\ kind' = [kind EXCEPT ![next] = k]
-        /\ value' = [value EXCEPT ![next] = IF k \in {"copy", "stream"} THEN retained ELSE next]
-        /\ retained' = IF k = "row0" THEN next ELSE retained
+        kind' = [kind EXCEPT ![next] = k]
+    /\ value' = [value EXCEPT ![next] = next]
+    /\ UNCHANGED <<retained, place>>
     /\ store' = [store EXCEPT ![next] = "open"]
     /\ UNCHANGED <<connected, holdVars, laneVars, mem, readVars, outVars, left>>
 
@@ -202,12 +215,15 @@ FirstOpen == MinOf({i \in Items : store[i] = "open"})
 Committed(i) ==
     /\ store' = [store EXCEPT ![i] = IF kind[i] = "stream" THEN "stream" ELSE "stored"]
     /\ kind' = [kind EXCEPT ![i] = IF @ = "copy" THEN "row0" ELSE @]
+    /\ place' = [place EXCEPT ![i] = 1 + MaxOf({place[j] : j \in Items})]
+    /\ value' = [value EXCEPT ![i] = IF kind[i] \in {"copy", "stream"} THEN retained ELSE @]
+    /\ retained' = IF Row0(i) THEN i ELSE retained
     /\ key' = IF Raises(kind[i]) /\ (connected \/ Mutation # "absent-raises-nothing")
-              THEN MaxOf({key, i}) ELSE key
+              THEN MaxOf({key, KeyAt(i, place')}) ELSE key
     /\ awaits' = (awaits /\ OpenFor(store'))
     /\ passing' = IF kind[i] \in {"copy", "stream"} /\ lane # <<>>
                   THEN passing \cup {i} ELSE passing
-    /\ UNCHANGED <<next, value, retained, connected, lane, mem, readVars, outVars, left>>
+    /\ UNCHANGED <<next, connected, lane, mem, readVars, outVars, left>>
 
 \* The store commits what it is given, in order.
 Commit == FirstOpen # 0 /\ Committed(FirstOpen)
@@ -220,7 +236,7 @@ Refuse ==
     /\ UNCHANGED <<itemVars, connected, key, laneVars, mem, readVars, outVars, left>>
 
 \* A command stays without an answer: it is fenced, and will not be committed. The
-\* owner issues it again under the same key, behind what it was given since.
+\* owner issues it again, behind what it was given since.
 Fence ==
     /\ AllowFence /\ FirstOpen # 0
     /\ store' = [store EXCEPT ![FirstOpen] = "fenced"]
@@ -236,11 +252,11 @@ Page ==
         /\ \/ \E k \in {"row0", "row1"} :
                 /\ kind' = [kind EXCEPT ![i] = k]
                 /\ store' = [store EXCEPT ![i] = "stored"]
-                /\ key' = IF k = "row0" THEN MaxOf({key, i}) ELSE key
+                /\ key' = IF k = "row0" THEN MaxOf({key, Key(i)}) ELSE key
            \/ /\ store' = [store EXCEPT ![i] = "gone"]
               /\ UNCHANGED <<kind, key>>
-        /\ UNCHANGED <<next, value, retained, connected, awaits, laneVars, mem, readVars,
-                       outVars, left>>
+        /\ UNCHANGED <<next, value, retained, place, connected, awaits, laneVars, mem,
+                       readVars, outVars, left>>
 
 \* A row expires, is purged, or goes with its subscription. Its copy in memory,
 \* if any, finds that out when it is to be consumed.
@@ -254,11 +270,10 @@ Remove ==
 -----------------------------------------------------------------------------
 \* The reads, in the order of the keys, one row a page
 
-\* Every key up to this one is settled: its command is answered for good, and its
-\* stream is over. Nothing beyond is read.
-Unsettled ==
-    {"stream"} \cup (IF Mutation = "reads-pass-an-open-command" THEN {} ELSE {"open", "fenced"})
-Settled == MaxOf({s \in 0..(next - 1) : \A i \in 1..s : store[i] \notin Unsettled})
+\* The last key that a read can pass now: what is committed, but nothing beyond an
+\* open stream.
+Settled == MaxOf({Key(i) : i \in {j \in Keyed :
+                     \A s \in Items : store[s] = "stream" => Key(j) < Key(s)}})
 
 \* The owner sends what it has before it reads: a row that has not left the table
 \* stops the reads, and so does a full Receive Maximum.
@@ -267,7 +282,8 @@ BeginRead ==
     /\ \A r \in Items : mem[r] # "read"
     /\ Cardinality({r \in Items : mem[r] = "sent"}) < ReceiveMax
     /\ read' = [busy |-> TRUE, to |-> Settled,
-                item |-> MinOf({r \in Items : store[r] = "stored" /\ passed < r /\ r <= Settled})]
+                item |-> Earliest({r \in Items : /\ store[r] = "stored"
+                                                 /\ passed < Key(r) /\ Key(r) <= Settled})]
     /\ UNCHANGED <<itemVars, store, connected, holdVars, laneVars, mem, passed, outVars, left>>
 
 \* A page that ends the scan passes what was settled when the read began, and
@@ -277,7 +293,7 @@ EndRead ==
     /\ read' = NoRead
     /\ IF read.item # 0
        THEN /\ mem' = [mem EXCEPT ![read.item] = "read"]
-            /\ passed' = read.item
+            /\ passed' = Key(read.item)
        ELSE /\ passed' = IF Mutation = "older-read-passes" THEN MaxOf({read.to, key}) ELSE read.to
             /\ UNCHANGED mem
     /\ UNCHANGED <<itemVars, store, connected, holdVars, laneVars, outVars, left>>
@@ -286,7 +302,7 @@ EndRead ==
 \* The rows leave
 
 \* They leave in one order, whatever their QoS.
-First == MinOf({r \in Items : mem[r] \in {"read", "consumed"}})
+First == Earliest({r \in Items : mem[r] \in {"read", "consumed"}})
 
 \* A row at QoS 0 is consumed in the store before it is sent: once, or never. The
 \* store refuses to consume a row that is gone.
@@ -356,8 +372,8 @@ Restart ==
     /\ Forget
     /\ store' = [i \in Items |-> IF store[i] \in {"open", "fenced"} THEN "gone" ELSE store[i]]
     /\ key' = IF Mutation = "recovery-forgets" THEN 0
-              ELSE MaxOf({i \in Items : \/ store[i] = "stored" /\ Row0(i)
-                                        \/ store[i] = "stream"})
+              ELSE MaxOf({Key(i) : i \in {j \in Items :
+                              (store[j] = "stored" /\ Row0(j)) \/ store[j] = "stream"}})
     /\ UNCHANGED <<itemVars, passing, outVars>>
 
 Attach ==
@@ -387,7 +403,7 @@ Spec == Init /\ [][Next]_vars
 TypeOK ==
     /\ next \in 1..(N + 1)
     /\ kind \in [Items -> {"none", "live", "row0", "row1", "copy", "stream"}]
-    /\ value \in [Items -> 0..N] /\ retained \in 0..N
+    /\ value \in [Items -> 0..N] /\ retained \in 0..N /\ place \in [Items -> 0..N]
     /\ store \in [Items -> {"none", "open", "fenced", "stream", "stored", "gone"}]
     /\ mem \in [Items -> {"no", "read", "consumed", "sent", "done"}]
     /\ key \in 0..N /\ passed \in 0..N /\ sent \subseteq Items
@@ -396,7 +412,8 @@ TypeOK ==
     /\ disorder \in {"no", "gap", "yes"}
 
 \* What is sent at QoS 0 leaves in the order of reception, but for one case: a copy
-\* passes a live message that was in the lane when its SUBSCRIBE committed.
+\* passes a live message that had not left when its SUBSCRIBE committed. Here such a
+\* message is in the lane.
 InOrder == disorder # "yes"
 
 \* The same without the exception: the known gap violates it.
@@ -404,12 +421,12 @@ InOrderWithoutException == disorder = "no"
 
 \* A row stored for a present session is in memory, or the reads will come to it.
 EveryRowIsRead ==
-    connected => \A r \in Items : store[r] = "stored" /\ mem[r] = "no" => passed < r
+    connected => \A r \in Items : store[r] = "stored" /\ mem[r] = "no" => passed < Key(r)
 
 \* The lane is closed only for a session that was given a row to be sent at QoS 0,
 \* or may still be, or a stream, which may turn out to bring none.
 HeldForARow ==
-    Closed => \/ key # 0 /\ (Row0(key) \/ AllowStream)
+    Closed => \/ \E i \in Keyed : Key(i) = key /\ (Row0(i) \/ AllowStream)
               \/ awaits
 
 -----------------------------------------------------------------------------
@@ -429,7 +446,7 @@ NoHeldByACommandWitness ==
 
 \* The lane opens though the row was removed before it was read.
 NoHoldWithoutItsRowWitness ==
-    ~(lane # <<>> /\ ~Closed /\ key # 0 /\ Row0(key) /\ mem[key] = "no")
+    ~(lane # <<>> /\ ~Closed /\ \E i \in Keyed : Key(i) = key /\ Row0(i) /\ mem[i] = "no")
 
 \* A read that began before a row was committed ends the scan after it.
 NoOlderReadWitness ==

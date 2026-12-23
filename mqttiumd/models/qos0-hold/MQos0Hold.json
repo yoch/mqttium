@@ -3,7 +3,7 @@
   "status": "specification",
   "acceptance": 2,
   "applies_to": "proposed",
-  "summary": "The order of the messages published at QoS 0 that a session gets, live or from a stored row. A connected session gets them through a bounded lane; a row is stored for an absent session, and by a SUBSCRIBE. The lane is closed until the reads have passed the key of the session and no such row up to it is left; the commit of a row raises the key, and no row waits for the lane; a command still open at the attach closes the lane until it is answered for good. Rows and messages that expire, are purged or refused, a command fenced and issued again, a full lane, a lost connection, a restart, a replay stream. A known gap: the copies of a SUBSCRIBE pass the live messages that were in the lane when it committed.",
+  "summary": "The order of the messages published at QoS 0 that a session gets, live or from a stored row. A connected session gets them through a bounded lane; a row is stored for an absent session, and by a SUBSCRIBE. The lane is closed until the reads have passed the key of the session and no such row up to it is left; the commit of a row raises the key, and no row waits for the lane; a command still open at the attach closes the lane until it is answered for good. Rows and messages that expire, are purged or refused, a command fenced and issued again under a new key, a full lane, a lost connection, a restart, a replay stream. A known gap: the copies of a SUBSCRIBE pass the live messages that had not left when it committed.",
   "issues": [
     648
   ],
@@ -186,7 +186,7 @@
       "kind": "comparison",
       "expect": "violation",
       "invariant": "InOrderWithoutException",
-      "non_product": "a known gap of the rule, stated by InOrder and in the README: the copies of a SUBSCRIBE pass the live messages that were in the lane when it committed"
+      "non_product": "a known gap of the rule, stated by InOrder and in the README: the copies of a SUBSCRIBE pass the live messages that had not left when it committed"
     },
     {
       "config": "MQos0Hold-reach-full-closed-lane.cfg",
@@ -324,7 +324,7 @@
       }
     },
     {
-      "config": "MQos0Hold-mut-reads-pass-an-open-command.cfg",
+      "config": "MQos0Hold-mut-reissue-keeps-its-key.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "EveryRowIsRead",
