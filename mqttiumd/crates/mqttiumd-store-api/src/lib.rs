@@ -187,7 +187,6 @@ pub enum ExpiryCursor {
 pub struct MessageExpirySweep {
     pub removed: BoundedVec<ExpiredDelivery>,
     pub retained_removed: u32,
-    pub quarantined: u32,
     pub more: bool,
     pub next: Option<ExpiryCursor>,
 }
@@ -199,7 +198,6 @@ impl Default for MessageExpirySweep {
             // Writers reserve the bounded result they need fallibly instead.
             removed: BoundedVec::with_capacity(0).expect("zero capacity does not allocate"),
             retained_removed: 0,
-            quarantined: 0,
             more: false,
             next: None,
         }
@@ -1209,8 +1207,6 @@ pub struct OutboundRecord {
     pub target_revision: Revision,
     pub packet_id: OutboundPacketId,
     pub claim: OperationId,
-    /// A durable positive-byte observation; an unmarked claim is uncertain.
-    pub started: bool,
 }
 
 /// One coherent live key page, in the order of `WorkCursor`, with the admitted
@@ -1718,8 +1714,8 @@ impl RecoveryRefused {
 pub trait DurableStore {
     /// Visits the publications after `after`, at most `limit` of them, and
     /// removes the copies that have expired. A claim preserves its copy,
-    /// which its client is sent again; `quarantined` counts those whose transmission is not known to have
-    /// started. `limit` is 1..=MESSAGE_EXPIRY_SWEEP_PUBLICATIONS.
+    /// which its client is sent again. `limit` is
+    /// 1..=MESSAGE_EXPIRY_SWEEP_PUBLICATIONS.
     ///
     /// The copies of a message that has not expired are not read. Of those
     /// that have, a page visits MESSAGE_EXPIRY_SWEEP_DELIVERIES copies at

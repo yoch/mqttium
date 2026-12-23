@@ -792,7 +792,7 @@ const INVENTORY: [Section; SECTIONS] = [
     Section {
         columns: "o.publication,o.idx,o.target,o.target_revision,c.packet_id,c.claim,c.target,\
                   c.target_revision,o.qos,s.revision,s.state,p.expiry_from,\
-                  p.expiry_interval,c.started,o.phase,o.cause,o.order_rev",
+                  p.expiry_interval,o.phase,o.cause,o.order_rev",
         from: "obligations o LEFT JOIN publications p ON p.id=o.publication \
                LEFT JOIN outbound c ON c.publication=o.publication AND c.idx=o.idx \
                LEFT JOIN sessions s ON s.id=o.target \
@@ -2441,9 +2441,6 @@ fn stage_command(
             &value.replay,
             Some(value.observed),
         )?,
-        Recipe::MarkDeliveryStarted(command) => {
-            pubsub::mark_started(conn, meta, caches, group_delta, command)?
-        }
         Recipe::ExpireDelivery(command) => {
             pubsub::expire(conn, meta, caches, group_delta, command)?
         }
@@ -4132,7 +4129,7 @@ impl SqliteStore {
             let qos = code_qos(row.get(8)?)?;
             let expiry = message_expiry::decode(row, 11)?;
             let await_pubcomp =
-                code_obligation_phase(row.get(14)?)? == ObligationPhase::AwaitPubcomp;
+                code_obligation_phase(row.get(13)?)? == ObligationPhase::AwaitPubcomp;
             let claim = match row.get_ref(4)? {
                 rusqlite::types::ValueRef::Null if await_pubcomp => return Err(Fault::Corrupt),
                 rusqlite::types::ValueRef::Null => None,
@@ -4147,7 +4144,6 @@ impl SqliteStore {
                     }
                     Some(mqttiumd_contract::pubsub::DeliveryClaim {
                         operation,
-                        started: message_expiry::started(row, 13)?,
                         await_pubcomp,
                         packet_id: u16::try_from(row.get::<_, i64>(4)?)
                             .ok()
@@ -4156,7 +4152,7 @@ impl SqliteStore {
                     })
                 }
             };
-            if claim.is_some_and(|claim| !claim.valid_for(qos, expiry.is_some())) {
+            if claim.is_some_and(|claim| !claim.valid_for(qos)) {
                 return Err(Fault::Corrupt);
             }
             Ok(Ok(RecoveredFact::OutboundDelivery {
@@ -4165,10 +4161,9 @@ impl SqliteStore {
                 target_revision,
                 qos,
                 expiry,
-                started: claim.is_some_and(|c| c.started),
                 claim,
-                cause: code_cause(row.get(15)?)?,
-                order_rev: Revision::new(blob_u64(reader::borrow_blob(row, 16, 8)?)?),
+                cause: code_cause(row.get(14)?)?,
+                order_rev: Revision::new(blob_u64(reader::borrow_blob(row, 15, 8)?)?),
             }))
         })?;
         section(5, scan, &mut out, &mut position, &mut |row| {
@@ -4628,7 +4623,7 @@ fn read_snapshot<P: ReadPayload>(
         let mut outbound = BTreeMap::new();
         {
             let mut statement = conn.prepare(
-                "SELECT publication,idx,target,target_revision,packet_id,claim,started \
+                "SELECT publication,idx,target,target_revision,packet_id,claim \
                  FROM outbound",
             )?;
             let mut rows = statement.query([])?;
@@ -4648,7 +4643,6 @@ fn read_snapshot<P: ReadPayload>(
                 let claim = OperationId::from_be_slice(reader::borrow_blob(row, 5, 32)?)
                     .map_err(|_| Fault::Corrupt)?;
                 let record = OutboundRecord {
-                    started: message_expiry::started(row, 6)?,
                     target,
                     target_revision,
                     packet_id,

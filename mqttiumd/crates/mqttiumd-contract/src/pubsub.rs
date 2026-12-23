@@ -159,18 +159,14 @@ impl DeliveryDiscardReason {
 pub struct DeliveryClaim {
     pub operation: OperationId,
     pub packet_id: OutboundPacketId,
-    /// A durable positive-byte observation; false after recovery is uncertain.
-    pub started: bool,
     /// Positive PUBREC committed. The next transmission is PUBREL.
     pub await_pubcomp: bool,
 }
 
 impl DeliveryClaim {
     #[must_use]
-    pub const fn valid_for(self, qos: Qos, timed: bool) -> bool {
-        !matches!(qos, Qos::AtMostOnce)
-            && (!self.await_pubcomp || matches!(qos, Qos::ExactlyOnce))
-            && (!self.started || timed)
+    pub const fn valid_for(self, qos: Qos) -> bool {
+        !matches!(qos, Qos::AtMostOnce) && (!self.await_pubcomp || matches!(qos, Qos::ExactlyOnce))
     }
 }
 

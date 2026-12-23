@@ -1666,9 +1666,8 @@ and arbitrary host scheduling are not timestamped or bounded by this preview.
 The lifetime bounds the start of an exchange, not its end. A PUBLISH that may
 have left before its connection ended, or before the broker stopped, is sent
 again to the client that comes back, with its Packet Identifier, and reports
-zero remaining once its lifetime has passed. A separate durable Started marker
-says that a byte of it left; a claim recovered without the marker may have been
-sent too, and is treated alike.
+zero remaining once its lifetime has passed. The store keeps no record of a
+first byte: after a restart, every claimed copy may have been sent.
 
 A receiptless maintenance lane scans four publications per request with a live
 key cursor and one outstanding request. It preserves unknown outcomes and
@@ -1676,9 +1675,9 @@ potentially started claims; conditional claimed-copy expiry requires an exact
 certain-never-started fact. The limits of references, retained topics,
 destinations, filters, replay candidates and receipts given under
 [Bounds and transport](#bounds-and-transport) and above remain. A connection
-has 265 frame registrations (its 256 output places and nine more); start and
-terminal frame facts have twice as many reserved runtime inputs, plus the
-effect box. Correlated lifecycle/receipt controls retain independent lanes.
+has 265 frame registrations (its 256 output places and nine more); each
+reserves one runtime input for the end of its frame, plus the effect box.
+Correlated lifecycle/receipt controls retain independent lanes.
 
 Run `tools/run_message_expiry_reception.sh /tmp/message-expiry-reception` from
 this directory. Its new tests are system evidence, not extension of historical

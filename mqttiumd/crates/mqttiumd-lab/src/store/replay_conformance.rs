@@ -14,7 +14,7 @@ use mqttiumd_contract::command::{
 };
 use mqttiumd_contract::effects::RecoveredFact;
 use mqttiumd_contract::ids::{OutboundPacketId, PayloadSeq, Revision, SessionId, StoreIncarnation};
-use mqttiumd_contract::message_expiry::{MarkDeliveryStarted, MessageTime};
+use mqttiumd_contract::message_expiry::MessageTime;
 use mqttiumd_contract::outcome::{CommitFacts, RejectReason, StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::Qos;
 use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions, WORK_PAGE_LIMIT};
@@ -745,7 +745,7 @@ enum Step {
     /// A message that is not retained.
     Live(SessionId, usize),
     /// Sends the first messages of a session, as many as said; it waits for
-    /// the acknowledgement of those above QoS 0, or leaves them started.
+    /// the acknowledgement of those above QoS 0, or leaves them claimed.
     Send(SessionId, usize, bool),
     Later,
     /// The messages that have expired are removed.
@@ -853,21 +853,10 @@ impl<S: DurableStore> Replays<S> {
             let Some(claimed) = self.state().outbound.get(&delivery).copied() else {
                 continue;
             };
-            let operation = operation_id(self.w.epoch, self.next());
-            let command = if acknowledged {
-                finish_of(operation, delivery, &claimed)
-            } else {
-                let started = Recipe::MarkDeliveryStarted(MarkDeliveryStarted {
-                    operation,
-                    delivery,
-                    target: session,
-                    target_revision,
-                    packet_id: claimed.packet_id,
-                    claim: claimed.claim,
-                });
-                frozen(started, None)
-            };
-            answers.push(self.apply(&command));
+            if acknowledged {
+                let operation = operation_id(self.w.epoch, self.next());
+                answers.push(self.apply(&finish_of(operation, delivery, &claimed)));
+            }
         }
         answers
     }

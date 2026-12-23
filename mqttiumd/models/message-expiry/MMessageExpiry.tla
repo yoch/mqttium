@@ -9,7 +9,7 @@ VARIABLES origin, stamp, state, retained, referenced, references, payload,
           cursor, wideSweeps, retainedReleases, retainedReleasedEarly,
           sawMultiSlice, sawMultiSliceFinal,
           hAdmitted, hExpired, hFinished, hPositive, hRetainedExpired,
-          hBadFirstSend, hRetriedPastTTL, hUnmarkedPastTTL, hExpiredInStop
+          hBadFirstSend, hRetriedPastTTL, hExpiredInStop
 
 vars == <<origin, stamp, state, retained, referenced, references, payload,
           claims, packets, socket, acked, ambiguous, attempts, sourceAlive,
@@ -17,7 +17,7 @@ vars == <<origin, stamp, state, retained, referenced, references, payload,
           cursor, wideSweeps, retainedReleases, retainedReleasedEarly,
           sawMultiSlice, sawMultiSliceFinal,
           hAdmitted, hExpired, hFinished, hPositive, hRetainedExpired,
-          hBadFirstSend, hRetriedPastTTL, hUnmarkedPastTTL, hExpiredInStop>>
+          hBadFirstSend, hRetriedPastTTL, hExpiredInStop>>
 
 Deliveries == IF AllowWideSweep THEN 1..3 ELSE 1..2
 SweepSliceLimit == 2
@@ -30,13 +30,12 @@ MaximumInterval == 4
 Arrival == 1
 LastInstant == Arrival + MaximumInterval
 Instants == 0..LastInstant
-DeliveryStates == {"absent", "pending", "claim", "known-started",
-                   "expired", "finished"}
+DeliveryStates == {"absent", "pending", "claim", "expired", "finished"}
 RetainedStates == {"retained-current", "expired"}
 SocketStates == {"idle", "socket-start-uncertain", "positive"}
 CursorStates == {"none", "within_1", "within_2", "within_3", "after"}
 ExpiryRecords == [logical : Instants, interval : {0, 2, MaximumInterval}]
-OwnedStates == {"pending", "claim", "known-started"}
+OwnedStates == {"pending", "claim"}
 Bit(b) == IF b THEN 1 ELSE 0
 RetainedOwns == retained = "retained-current"
 \* A message is fresh or has expired at an instant of the broker's time. One
@@ -66,7 +65,7 @@ Init ==
     /\ hAdmitted = IF AllowWideSweep THEN Deliveries ELSE {1}
     /\ hExpired = {} /\ hFinished = {} /\ hPositive = {}
     /\ hRetainedExpired = FALSE /\ hBadFirstSend = FALSE
-    /\ hRetriedPastTTL = {} /\ hUnmarkedPastTTL = {}
+    /\ hRetriedPastTTL = {}
     /\ hExpiredInStop = FALSE
 
 \* A finite sample of instants includes both sides of the ordinary boundary
@@ -85,7 +84,7 @@ Tick ==
                    retainedReleasedEarly, sawMultiSlice, sawMultiSliceFinal,
                    hAdmitted, hExpired, hFinished, hPositive,
                    hRetainedExpired, hBadFirstSend, hRetriedPastTTL,
-                   hUnmarkedPastTTL, hExpiredInStop>>
+                   hExpiredInStop>>
 
 \* Recipient 2 gets a distinct obligation to the original publication.
 \* Selection rechecks freshness even before retained maintenance has run.
@@ -104,7 +103,7 @@ SelectReplay ==
                    retainedReleasedEarly, sawMultiSlice, sawMultiSliceFinal,
                    hExpired, hFinished, hPositive,
                    hRetainedExpired, hBadFirstSend, hRetriedPastTTL,
-                   hUnmarkedPastTTL, hExpiredInStop>>
+                   hExpiredInStop>>
 
 Claim(d) ==
     /\ running /\ state[d] = "pending" /\ Fresh(stamp[d])
@@ -117,27 +116,24 @@ Claim(d) ==
                    cursor, wideSweeps, retainedReleases, retainedReleasedEarly,
                    sawMultiSlice, sawMultiSliceFinal,
                    hAdmitted, hExpired, hFinished, hPositive, hRetainedExpired,
-                   hBadFirstSend, hRetriedPastTTL, hUnmarkedPastTTL, hExpiredInStop>>
+                   hBadFirstSend, hRetriedPastTTL, hExpiredInStop>>
 
 \* This is the last authorization before the first possible socket byte.
 \* A durable claim alone is not permission to first-send stale data. The
 \* lifetime bounds the start of an exchange, not its end: one that may have
-\* started is sent again after it, marked as started or not.
+\* started is sent again after it.
 SocketStart(d) ==
     /\ running /\ socket[d] = "idle"
     /\ attempts[d] < (IF AllowWideSweep THEN 1 ELSE 2)
-    /\ (state[d] = "known-started"
-        \/ (state[d] = "claim"
-            /\ (d \in ambiguous \/ Fresh(stamp[d]) \/ Mutation = "stale-send")))
+    /\ state[d] = "claim"
+    /\ (d \in ambiguous \/ Fresh(stamp[d]) \/ Mutation = "stale-send")
     /\ socket' = [socket EXCEPT ![d] = "socket-start-uncertain"]
     /\ ambiguous' = ambiguous \cup {d}
     /\ attempts' = [attempts EXCEPT ![d] = @ + 1]
     /\ hBadFirstSend' = (hBadFirstSend
-           \/ (state[d] = "claim" /\ d \notin ambiguous /\ ReallyDue /\ ~civilWrong))
-    /\ hRetriedPastTTL' = IF state[d] = "known-started" /\ Due(origin)
+           \/ (d \notin ambiguous /\ ReallyDue /\ ~civilWrong))
+    /\ hRetriedPastTTL' = IF d \in ambiguous /\ Due(origin)
                           THEN hRetriedPastTTL \cup {d} ELSE hRetriedPastTTL
-    /\ hUnmarkedPastTTL' = IF state[d] = "claim" /\ d \in ambiguous /\ Due(origin)
-                           THEN hUnmarkedPastTTL \cup {d} ELSE hUnmarkedPastTTL
     /\ UNCHANGED <<origin, stamp, state, retained, referenced, references,
                    payload, claims, packets, acked, sourceAlive, replaySelected,
                    running, now, real, crashes, civilWrong,
@@ -157,24 +153,11 @@ PositiveSend(d) ==
                    retainedReleasedEarly, sawMultiSlice, sawMultiSliceFinal,
                    hAdmitted, hExpired, hFinished,
                    hRetainedExpired, hBadFirstSend, hRetriedPastTTL,
-                   hUnmarkedPastTTL, hExpiredInStop>>
-
-DurableStarted(d) ==
-    /\ running /\ state[d] = "claim"
-    /\ d \in claims /\ socket[d] = "positive"
-    /\ state' = [state EXCEPT ![d] = "known-started"]
-    /\ UNCHANGED <<origin, stamp, retained, referenced, references, payload,
-                   claims, packets, socket, acked, ambiguous, attempts,
-                   sourceAlive, replaySelected, running, now, real, crashes,
-                   civilWrong, cursor, wideSweeps, retainedReleases,
-                   retainedReleasedEarly, sawMultiSlice, sawMultiSliceFinal,
-                   hAdmitted, hExpired, hFinished, hPositive,
-                   hRetainedExpired, hBadFirstSend, hRetriedPastTTL,
-                   hUnmarkedPastTTL, hExpiredInStop>>
+                   hExpiredInStop>>
 
 \* A retry may be after TTL, but cannot refresh publication metadata.
 Retry(d) ==
-    /\ ~AllowWideSweep /\ running /\ state[d] = "known-started" /\ socket[d] = "positive"
+    /\ ~AllowWideSweep /\ running /\ state[d] = "claim" /\ socket[d] = "positive"
     /\ d \notin acked /\ attempts[d] < 2
     /\ socket' = [socket EXCEPT ![d] = "idle"]
     /\ stamp' = [stamp EXCEPT ![d] = IF Mutation \in {"ttl-reset", "retry-ttl-reset"}
@@ -186,9 +169,8 @@ Retry(d) ==
                    cursor, wideSweeps, retainedReleases, retainedReleasedEarly,
                    sawMultiSlice, sawMultiSliceFinal,
                    hAdmitted, hExpired, hFinished, hPositive, hRetainedExpired,
-                   hBadFirstSend, hRetriedPastTTL, hUnmarkedPastTTL, hExpiredInStop>>
+                   hBadFirstSend, hRetriedPastTTL, hExpiredInStop>>
 
-\* ACK can be observed before the positive-start fact is durably engaged.
 Ack(d) ==
     /\ running /\ socket[d] = "positive" /\ d \notin acked
     /\ acked' = acked \cup {d}
@@ -199,10 +181,10 @@ Ack(d) ==
                    retainedReleasedEarly, sawMultiSlice, sawMultiSliceFinal,
                    hAdmitted, hExpired, hFinished, hPositive,
                    hRetainedExpired, hBadFirstSend, hRetriedPastTTL,
-                   hUnmarkedPastTTL, hExpiredInStop>>
+                   hExpiredInStop>>
 
 DurableFinish(d) ==
-    /\ running /\ state[d] = "known-started" /\ d \in acked
+    /\ running /\ state[d] = "claim" /\ d \in acked
     /\ state' = [state EXCEPT ![d] = "finished"]
     /\ referenced' = referenced \ {d} /\ references' = references - 1
     /\ payload' = (references' > 0)
@@ -215,14 +197,13 @@ DurableFinish(d) ==
                    cursor, wideSweeps, retainedReleases, retainedReleasedEarly,
                    sawMultiSlice, sawMultiSliceFinal,
                    hAdmitted, hExpired, hPositive, hRetainedExpired,
-                   hBadFirstSend, hRetriedPastTTL, hUnmarkedPastTTL, hExpiredInStop>>
+                   hBadFirstSend, hRetriedPastTTL, hExpiredInStop>>
 
 ExpireDelivery(d) ==
     /\ ~AllowWideSweep /\ running /\ Due(stamp[d])
     /\ \/ state[d] = "pending"
        \/ state[d] = "claim"
-          /\ (d \notin ambiguous \/ Mutation = "free-unmarked-claim")
-       \/ state[d] = "known-started" /\ Mutation = "free-started-ref"
+          /\ (d \notin ambiguous \/ Mutation = "free-started-claim")
     /\ state' = [state EXCEPT ![d] = "expired"]
     /\ referenced' = referenced \ {d} /\ references' = references - 1
     /\ payload' = (references' > 0)
@@ -235,7 +216,7 @@ ExpireDelivery(d) ==
                    cursor, wideSweeps, retainedReleases, retainedReleasedEarly,
                    sawMultiSlice, sawMultiSliceFinal,
                    hAdmitted, hFinished, hPositive, hRetainedExpired,
-                   hBadFirstSend, hRetriedPastTTL, hUnmarkedPastTTL, hExpiredInStop>>
+                   hBadFirstSend, hRetriedPastTTL, hExpiredInStop>>
 
 ExpireRetained ==
     /\ ~AllowWideSweep /\ running /\ RetainedOwns /\ Due(origin)
@@ -247,7 +228,7 @@ ExpireRetained ==
                    cursor, wideSweeps, retainedReleases, retainedReleasedEarly,
                    sawMultiSlice, sawMultiSliceFinal,
                    hAdmitted, hExpired, hFinished, hPositive, hBadFirstSend,
-                   hRetriedPastTTL, hUnmarkedPastTTL, hExpiredInStop>>
+                   hRetriedPastTTL, hExpiredInStop>>
 
 \* Multi-slice expire_messages sweep with ExpiryCursor::WithinPublication(DeliveryId):
 \* scans at most SweepSliceLimit obligations per slice, preserves claimed rows,
@@ -278,8 +259,8 @@ SweepExpirySlice ==
                       ELSE IF lastIdx = 1 THEN "within_1"
                       ELSE IF lastIdx = 2 THEN "within_2"
                       ELSE "within_3"
-           keptClaim == \E d \in slice : state[d] \in {"claim", "known-started"}
-           anyClaim == \E d \in Deliveries : state[d] \in {"claim", "known-started"}
+           keptClaim == \E d \in slice : state[d] = "claim"
+           anyClaim == \E d \in Deliveries : state[d] = "claim"
        IN /\ state' = [d \in Deliveries |->
                          IF d \in toExpire THEN "expired" ELSE state[d]]
           /\ referenced' = referenced \ toExpire
@@ -298,7 +279,7 @@ SweepExpirySlice ==
           /\ UNCHANGED <<origin, stamp, claims, packets, socket, acked, ambiguous,
                          attempts, sourceAlive, replaySelected, running, now, real,
                          crashes, civilWrong, hAdmitted, hFinished, hPositive,
-                         hBadFirstSend, hRetriedPastTTL, hUnmarkedPastTTL, hExpiredInStop>>
+                         hBadFirstSend, hRetriedPastTTL, hExpiredInStop>>
 
 \* The source session owns neither the retained slot nor recipient work.
 SourceDeath ==
@@ -309,7 +290,7 @@ SourceDeath ==
                    cursor, wideSweeps, retainedReleases, retainedReleasedEarly,
                    sawMultiSlice, sawMultiSliceFinal,
                    hAdmitted, hExpired, hFinished, hPositive, hRetainedExpired,
-                   hBadFirstSend, hRetriedPastTTL, hUnmarkedPastTTL, hExpiredInStop>>
+                   hBadFirstSend, hRetriedPastTTL, hExpiredInStop>>
 
 Crash ==
     /\ running /\ crashes < MaxCrashes
@@ -323,7 +304,7 @@ Crash ==
                    wideSweeps, retainedReleases, retainedReleasedEarly,
                    sawMultiSlice, sawMultiSliceFinal,
                    hAdmitted, hExpired, hFinished, hPositive, hRetainedExpired,
-                   hBadFirstSend, hRetriedPastTTL, hUnmarkedPastTTL, hExpiredInStop>>
+                   hBadFirstSend, hRetriedPastTTL, hExpiredInStop>>
 
 \* What the broker's time advances by across a stop, counted from its last
 \* anchor. A monotonic clock proven to be the same one, or a civil clock that
@@ -334,8 +315,8 @@ Passed ==
     ELSE IF CivilClock = "right" /\ Mutation # "tick-across-break" THEN {real}
     ELSE Instants
 
-\* Recovery cannot distinguish a claimed-but-never-sent delivery from an
-\* unrecorded positive send: each claim may have started.
+\* Nothing on the disk tells a claim that was never sent from one that was:
+\* each claim may have started.
 Recover ==
     /\ ~running /\ running' = TRUE /\ ambiguous' = claims
     /\ now' \in Passed
@@ -348,13 +329,12 @@ Recover ==
                    cursor, wideSweeps, retainedReleases, retainedReleasedEarly,
                    sawMultiSlice, sawMultiSliceFinal,
                    hAdmitted, hExpired, hFinished, hPositive, hRetainedExpired,
-                   hBadFirstSend, hRetriedPastTTL, hUnmarkedPastTTL>>
+                   hBadFirstSend, hRetriedPastTTL>>
 
 Idle == UNCHANGED vars
 Next == Tick \/ SelectReplay \/ (\E d \in Deliveries : Claim(d))
         \/ (\E d \in Deliveries : SocketStart(d))
         \/ (\E d \in Deliveries : PositiveSend(d))
-        \/ (\E d \in Deliveries : DurableStarted(d))
         \/ (\E d \in Deliveries : Retry(d))
         \/ (\E d \in Deliveries : Ack(d))
         \/ (\E d \in Deliveries : DurableFinish(d))
@@ -382,7 +362,7 @@ TypeOK ==
     /\ hExpired \subseteq Deliveries /\ hFinished \subseteq Deliveries
     /\ hPositive \subseteq Deliveries /\ hRetainedExpired \in BOOLEAN
     /\ hBadFirstSend \in BOOLEAN /\ hRetriedPastTTL \subseteq Deliveries
-    /\ hUnmarkedPastTTL \subseteq Deliveries /\ hExpiredInStop \in BOOLEAN
+    /\ hExpiredInStop \in BOOLEAN
 
 PublicationExpiryFixed ==
     /\ origin = [logical |-> Arrival, interval |-> ExpiryInterval]
@@ -393,7 +373,7 @@ ReferencesExact ==
 PayloadLifetimeExact == payload = (references > 0)
 ClaimOwnershipExact ==
     /\ packets = claims /\ claims \subseteq referenced
-    /\ \A d \in Deliveries : state[d] \in {"claim", "known-started"} => d \in claims
+    /\ \A d \in Deliveries : state[d] = "claim" => d \in claims
 NoStaleFirstSend == ~hBadFirstSend
 StartedReferenceHeld ==
     \A d \in hPositive \ hFinished : d \in referenced /\ d \in claims /\ d \in packets
@@ -409,8 +389,8 @@ WideRetainedSingleAndFinal ==
     /\ retainedReleases <= 1
     /\ ~retainedReleasedEarly
 
-NoPastTTLFinishWitness == ~(hRetriedPastTTL \cap hFinished # {})
-NoUnmarkedFinishWitness == ~(hUnmarkedPastTTL \cap hFinished # {})
+NoPastTTLFinishWitness ==
+    ~(crashes = MaxCrashes /\ hRetriedPastTTL \cap hFinished # {})
 NoExpiryInStopWitness ==
     ~(hExpiredInStop /\ retained = "expired" /\ state[1] = "expired"
       /\ references = 0 /\ ~payload)

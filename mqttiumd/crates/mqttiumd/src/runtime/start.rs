@@ -3358,7 +3358,7 @@ pub(super) fn runtime_on_boot<'a>(
         #[cfg(test)]
         force_pubrec_capacity: None,
         #[cfg(test)]
-        hold_delivery_started: false,
+        hold_delivery_claimed: false,
         #[cfg(test)]
         hold_effects: false,
         #[cfg(test)]

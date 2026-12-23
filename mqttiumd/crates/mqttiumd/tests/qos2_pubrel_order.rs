@@ -3,10 +3,6 @@
 //! message carrying a Message Expiry Interval followed by a second QoS 2
 //! message without expiry to an MQTT 3.1.1 subscriber, verifying PUBREL order
 //! matches PUBREC order through full PUBCOMP resolution of both exchanges.
-#[cfg(feature = "test-hooks")]
-#[path = "support/journal.rs"]
-mod journal;
-
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -26,7 +22,7 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-fn spawn_broker(db: &Path, events: &Path, extra_args: &[&str]) -> (Child, SocketAddr) {
+fn spawn_broker(db: &Path, events: &Path) -> (Child, SocketAddr) {
     let mut cmd = broker_command(env!("CARGO_BIN_EXE_mqttiumd"));
     cmd.args([
         "--db",
@@ -36,7 +32,6 @@ fn spawn_broker(db: &Path, events: &Path, extra_args: &[&str]) -> (Child, Socket
         "--events",
         events.to_str().unwrap(),
     ]);
-    cmd.args(extra_args);
     let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -210,19 +205,7 @@ fn mqtt5_publisher_with_expiry_to_mqtt311_subscriber_preserves_qos2_pubrel_order
     let db = dir.join("store.sqlite");
     let events = dir.join("events.jsonl");
 
-    #[cfg(feature = "test-hooks")]
-    let (child, addr) = spawn_broker(
-        &db,
-        &events,
-        &[
-            "--test-control",
-            dir.to_str().unwrap(),
-            "--test-pause",
-            "delivery.started.prepared",
-        ],
-    );
-    #[cfg(not(feature = "test-hooks"))]
-    let (child, addr) = spawn_broker(&db, &events, &[]);
+    let (child, addr) = spawn_broker(&db, &events);
 
     // 1) Persistent MQTT 3.1.1 subscriber subscribes at QoS 2, then disconnects
     //    so both MQTT 5.0 publications queue cleanly in the store before delivery.
@@ -248,45 +231,10 @@ fn mqtt5_publisher_with_expiry_to_mqtt311_subscriber_preserves_qos2_pubrel_order
     assert_eq!(p2, b"second-plain");
     assert_ne!(pid1, pid2);
 
-    // Under test-hooks, wait until MarkDeliveryStarted for message 1 hits the
-    // barrier so message 1 is deterministically paused in Phase::StartPending.
-    #[cfg(feature = "test-hooks")]
-    {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let text = journal::journal_file_text(&events);
-            if text.contains("\"point\":\"delivery.started.prepared\"") {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "expected delivery.started.prepared barrier to fire"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
     // 4) Subscriber sends PUBREC(pid1) followed immediately by PUBREC(pid2).
     let mut both_pubrecs = frame(0x50, &pid1.to_be_bytes());
     both_pubrecs.extend_from_slice(&frame(0x50, &pid2.to_be_bytes()));
     sub.write_all(&both_pubrecs).unwrap();
-
-    // Under test-hooks, wait briefly while message 1 is STILL paused in
-    // StartPending (and message 2's PreparePubrel commits) to prove PUBREL(2)
-    // does NOT sneak out ahead of PUBREL(1), then release the barrier.
-    #[cfg(feature = "test-hooks")]
-    {
-        sub.set_read_timeout(Some(Duration::from_millis(150)))
-            .unwrap();
-        let mut probe = [0u8; 1];
-        let premature = sub.read(&mut probe);
-        assert!(
-            premature.is_err(),
-            "PUBREL(pid2) must not be emitted while PUBREC(pid1) is still in StartPending"
-        );
-        sub.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        std::fs::write(dir.join("release-delivery.started.prepared"), b"go").unwrap();
-    }
 
     // 5) Broker MUST emit PUBREL(pid1) strictly before PUBREL(pid2).
     let (r1_ty, r1_body) = read_frame(&mut sub);

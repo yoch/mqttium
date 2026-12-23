@@ -3,7 +3,7 @@
   "status": "specification",
   "acceptance": 2,
   "applies_to": "proposed",
-  "summary": "Finite original-publication Message Expiry in the broker's one time and multi-slice ExpiryCursor::WithinPublication wide sweeps: immutable instant and interval, a stop of any length counted by the civil clock, guarded first send, started QoS1 ownership through durable Finish, a recovered claim sent again whether it is marked or not, and multi-slice wide expiry that preserves claimed obligations and releases retained at most once on the final slice.",
+  "summary": "Finite original-publication Message Expiry in the broker's one time and multi-slice ExpiryCursor::WithinPublication wide sweeps: immutable instant and interval, a stop of any length counted by the civil clock, guarded first send, started QoS1 ownership through durable Finish, a recovered claim sent again, and multi-slice wide expiry that preserves claimed obligations and releases retained at most once on the final slice.",
   "issues": [
     648
   ],
@@ -102,7 +102,6 @@
         "Claim": "zero-interval publication is immediately due and never fresh",
         "SocketStart": "zero-interval publication is immediately due and never fresh",
         "PositiveSend": "zero-interval publication is immediately due and never fresh",
-        "DurableStarted": "zero-interval publication is immediately due and never fresh",
         "Retry": "zero-interval publication is immediately due and never fresh",
         "Ack": "zero-interval publication is immediately due and never fresh",
         "DurableFinish": "zero-interval publication is immediately due and never fresh",
@@ -177,7 +176,7 @@
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs",
-          "test": "message_expiry_started_claim_replays_past_ttl_and_old_facts_cannot_hit_reused_pi"
+          "test": "message_expiry_claim_replays_past_ttl_and_old_facts_cannot_hit_reused_pi"
         }
       ]
     },
@@ -198,19 +197,7 @@
       ]
     },
     {
-      "config": "MMessageExpiry-mut-free-started-ref.cfg",
-      "kind": "guard",
-      "expect": "violation",
-      "invariant": "StartedReferenceHeld",
-      "replayed_by": [
-        {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/message_expiry.rs",
-          "test": "claimed_copies_require_exact_never_started_guard"
-        }
-      ]
-    },
-    {
-      "config": "MMessageExpiry-mut-free-unmarked-claim.cfg",
+      "config": "MMessageExpiry-mut-free-started-claim.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "StartedReferenceHeld",
@@ -264,10 +251,10 @@
       "invariant": "NoPastTTLFinishWitness"
     },
     {
-      "config": "MMessageExpiry-reach-unmarked-finish.cfg",
+      "config": "MMessageExpiry-reach-past-ttl-finish-after-stop.cfg",
       "kind": "reach",
       "expect": "violation",
-      "invariant": "NoUnmarkedFinishWitness"
+      "invariant": "NoPastTTLFinishWitness"
     },
     {
       "config": "MMessageExpiry-reach-expiry-in-stop.cfg",

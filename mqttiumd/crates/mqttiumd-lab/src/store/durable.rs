@@ -37,7 +37,7 @@ use mqttiumd_contract::ids::{
     PublicationSeq, Revision, RunEpoch, SessionId, StoreIncarnation,
 };
 use mqttiumd_contract::message_expiry::{
-    ExpireDelivery, ExpiringAdmission, ExpiryState, MarkDeliveryStarted, MessageExpiry, MessageTime,
+    ExpireDelivery, ExpiringAdmission, ExpiryState, MessageExpiry, MessageTime,
 };
 use mqttiumd_contract::outcome::{
     CommitFacts, Knowledge, OpeningOutcome, RejectReason, StoreOutcome, StoreViolation,
@@ -372,7 +372,6 @@ impl FactRef<'_> {
                         .get(&delivery.publication)
                         .ok_or(ReadError::InvalidData)?
                         .expiry,
-                    started: claim.is_some_and(|c| c.started),
                     claim,
                     cause: record.cause,
                     order_rev: record.order_rev,
@@ -416,14 +415,9 @@ fn delivery_claim(
     let claim = DeliveryClaim {
         operation: claim.claim,
         packet_id: claim.packet_id,
-        started: claim.started,
         await_pubcomp: record.phase == ObligationPhase::AwaitPubcomp,
     };
-    let timed = state
-        .publications
-        .get(&delivery.publication)
-        .is_some_and(|p| p.expiry.is_some());
-    if !claim.valid_for(record.qos, timed) {
+    if !claim.valid_for(record.qos) {
         return Err(ReadError::InvalidData);
     }
     Ok(Some(claim))
@@ -703,7 +697,6 @@ trait Staging {
     ) -> Guard<CommitFacts>;
     fn stage_finish(&mut self, command: &FinishDelivery) -> Guard<CommitFacts>;
     fn stage_pubrel(&mut self, command: &FinishDelivery) -> Guard<CommitFacts>;
-    fn stage_started(&mut self, command: &MarkDeliveryStarted) -> Guard<CommitFacts>;
     fn stage_expired(&mut self, command: &ExpireDelivery) -> Guard<CommitFacts>;
     fn stage_consume(
         &mut self,
@@ -1012,7 +1005,6 @@ impl Staging for DurableState {
                 self.outbound.insert(
                     target.delivery,
                     OutboundRecord {
-                        started: false,
                         target: target.session,
                         target_revision: target.session_revision,
                         packet_id: claim.packet_id,
@@ -1197,7 +1189,6 @@ impl Staging for DurableState {
         self.outbound.insert(
             command.delivery,
             OutboundRecord {
-                started: false,
                 target: command.target,
                 target_revision: command.target_revision,
                 packet_id: command.packet_id,
@@ -1216,7 +1207,6 @@ impl Staging for DurableState {
         let failed = RejectReason::PreconditionFailed;
         self.active_session(command.target, command.target_revision)?;
         let expected = OutboundRecord {
-            started: self.outbound.get(&command.delivery).ok_or(failed)?.started,
             target: command.target,
             target_revision: command.target_revision,
             packet_id: command.packet_id,
@@ -1228,42 +1218,6 @@ impl Staging for DurableState {
         self.end_obligation(command.delivery).map_err(|_| failed)?;
         self.charge(Accounts::RECEIPT)?;
         Ok(CommitFacts::DeliveryFinished {
-            delivery: command.delivery,
-            target: command.target,
-            packet_id: command.packet_id,
-            claim: command.claim,
-        })
-    }
-
-    fn stage_started(&mut self, command: &MarkDeliveryStarted) -> Guard<CommitFacts> {
-        let failed = RejectReason::PreconditionFailed;
-        self.active_session(command.target, command.target_revision)?;
-        if self
-            .publications
-            .get(&command.delivery.publication)
-            .and_then(|publication| publication.expiry)
-            .is_none()
-        {
-            return Err(failed);
-        }
-        if self
-            .obligations
-            .get(&command.delivery)
-            .is_none_or(|record| record.phase != ObligationPhase::Pending)
-        {
-            return Err(failed);
-        }
-        let slot = self.outbound.get_mut(&command.delivery).ok_or(failed)?;
-        if slot.target != command.target
-            || slot.target_revision != command.target_revision
-            || slot.packet_id != command.packet_id
-            || slot.claim != command.claim
-        {
-            return Err(failed);
-        }
-        slot.started = true;
-        self.charge(Accounts::RECEIPT)?;
-        Ok(CommitFacts::DeliveryStarted {
             delivery: command.delivery,
             target: command.target,
             packet_id: command.packet_id,
@@ -1298,16 +1252,14 @@ impl Staging for DurableState {
 
     fn stage_expired(&mut self, command: &ExpireDelivery) -> Guard<CommitFacts> {
         let failed = RejectReason::PreconditionFailed;
-        let slot = self.outbound.get(&command.finish.delivery).ok_or(failed)?;
         let publication = self
             .publications
             .get(&command.finish.delivery.publication)
             .ok_or(failed)?;
-        if slot.started
-            || self
-                .obligations
-                .get(&command.finish.delivery)
-                .is_none_or(|record| record.phase != ObligationPhase::Pending)
+        if self
+            .obligations
+            .get(&command.finish.delivery)
+            .is_none_or(|record| record.phase != ObligationPhase::Pending)
             || publication.expiry != Some(command.expiry)
             || command.expiry.state(command.observed) != ExpiryState::Expired
         {
@@ -2095,8 +2047,7 @@ impl DurableStore for MemoryStore {
             }
             room -= visited.len();
             for &(&delivery, record) in &visited {
-                if let Some(claim) = state.outbound.get(&delivery) {
-                    result.quarantined += u32::from(!claim.started);
+                if state.outbound.contains_key(&delivery) {
                     continue;
                 }
                 let ended = ExpiredDelivery {
@@ -2470,7 +2421,6 @@ impl DurableStore for MemoryStore {
             Recipe::ReplayPage(value) => {
                 replay_memory::page(&mut staged, value, self.access.0.as_deref())
             }
-            Recipe::MarkDeliveryStarted(command) => staged.stage_started(command),
             Recipe::ExpireDelivery(command) => staged.stage_expired(command),
             Recipe::ReleaseInbound(release) => staged.stage_release(release),
             Recipe::ChangeSubscriptions(command) => staged.stage_subscriptions(command),

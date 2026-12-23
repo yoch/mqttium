@@ -108,12 +108,11 @@
       "machine": "MessageExpiry",
       "state_class": "TransmissionPending",
       "event_class": "PositiveWrite",
-      "guard": "A positive-byte observation matches the exact frame, connection and claim. The frame now completes or closes; a separately guarded writer operation records Started.",
-      "next_state_class": "StartPending",
+      "guard": "A positive-byte observation matches the exact frame, connection and claim. The frame now completes or closes, and its claim is no longer certainly unsent. Nothing of it is stored.",
+      "next_state_class": "Started",
       "required_actions": [
         "CorrelateFirstPositiveWrite",
-        "CompleteFrameOrClose",
-        "PersistStarted"
+        "CompleteFrameOrClose"
       ],
       "forbidden_actions": [
         "TruncateFrameOnExpiry",
@@ -129,7 +128,7 @@
       "machine": "MessageExpiry",
       "state_class": "Started",
       "event_class": "ExpiredLifetime",
-      "guard": "An exchange that may have started, marked or not, retains payload, Packet Identifier and exact claim through PUBACK and known Finish. Replay after expiry carries remaining zero.",
+      "guard": "An exchange that may have started retains payload, Packet Identifier and exact claim through PUBACK and known Finish. Replay after expiry carries remaining zero.",
       "next_state_class": "AwaitPuback",
       "required_actions": [
         "PreserveProtocolExchange",
@@ -211,8 +210,6 @@
     }
   ],
   "hooks": [
-    "delivery.started.prepared",
-    "delivery.started.committed",
     "message.delivery.expire.prepared",
     "message.delivery.expire.committed",
     "message.expire.prepared",

@@ -12,7 +12,7 @@ use super::retained_conformance::{admitted, commit, frozen};
 use mqttiumd_contract::capacity::{References, Resource};
 use mqttiumd_contract::command::{Command, LAST_KIND, Recipe};
 use mqttiumd_contract::ids::{DeliveryId, Revision, SessionId};
-use mqttiumd_contract::message_expiry::{ExpiringAdmission, MarkDeliveryStarted};
+use mqttiumd_contract::message_expiry::ExpiringAdmission;
 use mqttiumd_contract::outcome::{
     CommitFacts, RejectReason, StoreOutcome, StoreReply, StoreViolation,
 };
@@ -214,8 +214,8 @@ const MANY: usize = 2 * MESSAGE_EXPIRY_SWEEP_DELIVERIES + 100;
 
 /// A world that holds a message to [`MANY`] sessions, which expires after two
 /// seconds, and one to two sessions, which expires after one. Both are
-/// retained. Of the first, the copies 0 and 3 are claimed, the second of them
-/// is being sent, and so is the first copy of its second page.
+/// retained. Of the first, the copies 0 and 3 are claimed, and so is the
+/// first copy of its second page.
 pub fn world_with_a_wide_message_that_expires() -> World<MemoryStore> {
     let mut w = world();
     let mut state = snapshot(&w.store);
@@ -273,18 +273,7 @@ pub fn world_with_a_wide_message_that_expires() -> World<MemoryStore> {
     for (sequence, index) in (SEQUENCE + 4..).step_by(2).zip([0, 3, page]) {
         let copy = copy_of(&w, SEQUENCE, index);
         let target = SessionId::new(u64::from(index) + 1);
-        let claimed = claim(&mut w, sequence, copy, target, 1);
-        if index != 0 {
-            let started = Recipe::MarkDeliveryStarted(MarkDeliveryStarted {
-                operation: claimed.operation,
-                delivery: copy,
-                target,
-                target_revision: claimed.target_revision,
-                packet_id: claimed.packet_id,
-                claim: claimed.claim,
-            });
-            commit(&mut w.store, &frozen(started, None));
-        }
+        claim(&mut w, sequence, copy, target, 1);
     }
     w
 }
@@ -315,25 +304,25 @@ pub fn a_wide_message_expires_in_slices<S: DurableStore>(open: Open<'_, S>) {
         assert_eq!(snapshot(&store), after_it);
         assert_eq!(expected.more, expected.next.is_some());
         let removed = expected.removed.len();
-        let counted = (removed, expected.quarantined, expected.retained_removed);
+        let counted = (removed, expected.retained_removed);
         (after_it, counted, expected.next)
     };
     let most = MESSAGE_EXPIRY_SWEEP_DELIVERIES;
 
     // One that has not expired is passed over, however many copies it has.
     let (left, counted, next) = page(&state, at(1), None);
-    assert_eq!((counted, next), ((2, 0, 1), None));
+    assert_eq!((counted, next), ((2, 1), None));
     assert_eq!(left.obligations.len(), MANY);
 
     let (left, counted, next) = page(&state, at(2), None);
     let stop = within(SEQUENCE, most as u32 - 1);
-    assert_eq!((counted, next), ((most - 2, 1, 0), Some(stop)));
+    assert_eq!((counted, next), ((most - 2, 0), Some(stop)));
     let (left, counted, next) = page(&left, at(2), next);
     let stop = within(SEQUENCE, 2 * most as u32 - 1);
-    assert_eq!((counted, next), ((most - 1, 0, 0), Some(stop)));
+    assert_eq!((counted, next), ((most - 1, 0), Some(stop)));
     assert_eq!(left.retained.len(), 2);
     let (left, counted, next) = page(&left, at(2), next);
-    assert_eq!((counted, next), ((102, 0, 2), None));
+    assert_eq!((counted, next), ((102, 2), None));
     let claimed = [0, 3, most as u32].map(|index| copy_of(&w, SEQUENCE, index));
     assert!(left.obligations.keys().eq(&claimed));
     assert_eq!((left.publications.len(), left.retained.len()), (1, 0));
@@ -341,10 +330,10 @@ pub fn a_wide_message_expires_in_slices<S: DurableStore>(open: Open<'_, S>) {
     // What stood where a page stopped may have left since: the last copies of
     // the message, or the message.
     let (left, counted, next) = page(&state, at(2), Some(within(SEQUENCE, u32::MAX)));
-    assert_eq!((counted, next), ((2, 0, 2), None));
+    assert_eq!((counted, next), ((2, 2), None));
     assert_eq!(left.obligations.len(), MANY);
     let (_, counted, next) = page(&state, at(2), Some(within(SEQUENCE + 1, 7)));
-    assert_eq!((counted, next), ((2, 0, 1), None));
+    assert_eq!((counted, next), ((2, 1), None));
 }
 
 /// A receipt that does not say what its operation did is damage.

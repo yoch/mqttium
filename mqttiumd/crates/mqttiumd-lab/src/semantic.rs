@@ -194,7 +194,6 @@ pub fn check(workspace: &Workspace, document: &Value, report: &mut Report) {
                     | "message_expiry_clock"
                     | "message_transmission_started"
                     | "message_transmission_not_started"
-                    | "message_expiry_quarantined"
                     | "message_expiry_applied"
                     | "message_expiry_result_dropped"
             ) {
@@ -1708,7 +1707,6 @@ pub fn representative_fact(kind: &str, topic_hex: &str) -> Option<RecoveredFact>
             qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
             claim: None,
             expiry: None,
-            started: false,
             cause: mqttiumd_contract::command::DeliveryCause::LiveExact,
             order_rev: mqttiumd_contract::pubsub::NO_ORDER_REV,
         },

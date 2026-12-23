@@ -171,7 +171,6 @@ CREATE TABLE outbound (
     target_revision BLOB NOT NULL CHECK(length(target_revision)=8),
     packet_id INTEGER NOT NULL CHECK(packet_id>=1 AND packet_id<=65535),
     claim BLOB NOT NULL CHECK(length(claim)=32),
-    started INTEGER NOT NULL DEFAULT 0 CHECK(started IN (0,1)),
     PRIMARY KEY(publication,idx),
     UNIQUE(target,packet_id)
 ) STRICT, WITHOUT ROWID;

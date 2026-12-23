@@ -26,14 +26,6 @@ pub(super) fn decode(
     }))
 }
 
-pub(super) fn started(row: &rusqlite::Row<'_>, column: usize) -> Result<bool, Fault> {
-    match row.get_ref(column)? {
-        rusqlite::types::ValueRef::Integer(0) => Ok(false),
-        rusqlite::types::ValueRef::Integer(1) => Ok(true),
-        _ => Err(Fault::Corrupt),
-    }
-}
-
 pub(super) fn publication(
     conn: &Connection,
     id: PublicationId,
@@ -94,8 +86,7 @@ pub(super) fn validate(
         None => conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM outbound c \
              LEFT JOIN obligations o ON o.publication=c.publication AND o.idx=c.idx \
-             WHERE (typeof(c.started)!='integer' OR c.started NOT IN \
-             (0,1) OR o.publication IS NULL OR o.target!=c.target OR \
+             WHERE (o.publication IS NULL OR o.target!=c.target OR \
              o.target_revision!=c.target_revision OR o.qos NOT IN (1,2) OR (o.phase=2 AND o.qos!=2) \
              OR o.cause NOT IN (1,2)) LIMIT 1)",
             [],
@@ -105,8 +96,7 @@ pub(super) fn validate(
             .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM outbound c \
                  LEFT JOIN obligations o ON o.publication=c.publication AND o.idx=c.idx \
-                 WHERE c.target=?1 AND (typeof(c.started)!='integer' OR c.started NOT IN \
-                 (0,1) OR o.publication IS NULL OR o.target!=c.target OR \
+                 WHERE c.target=?1 AND (o.publication IS NULL OR o.target!=c.target OR \
                  o.target_revision!=c.target_revision OR o.qos NOT IN (1,2) OR (o.phase=2 AND o.qos!=2) \
                  OR o.cause NOT IN (1,2)) LIMIT 1)",
             )?
@@ -151,8 +141,7 @@ pub(super) fn validate_by_scan(
     let invalid: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM outbound c \
          LEFT JOIN obligations o ON o.publication=c.publication AND o.idx=c.idx \
-         WHERE (?1 IS NULL OR c.target=?1) AND (typeof(c.started)!='integer' OR c.started NOT IN \
-         (0,1) OR o.publication IS NULL OR o.target!=c.target OR \
+         WHERE (?1 IS NULL OR c.target=?1) AND (o.publication IS NULL OR o.target!=c.target OR \
          o.target_revision!=c.target_revision OR o.qos NOT IN (1,2) OR (o.phase=2 AND o.qos!=2) \
          OR o.cause NOT IN (1,2)) LIMIT 1)",
         [target.as_ref().map(|b| b.as_slice())],
@@ -253,15 +242,14 @@ struct Visited {
 /// The copies of a message after an index, each with its claim and its session.
 pub(super) const COPIES: &str = "SELECT \
      o.idx,o.target,o.target_revision,o.qos,o.cause,o.phase,o.retain,\
-     c.target,c.target_revision,c.packet_id,c.claim,c.started,s.revision,s.state \
+     c.target,c.target_revision,c.packet_id,c.claim,s.revision,s.state \
      FROM obligations o \
      LEFT JOIN outbound c ON c.publication=o.publication AND c.idx=o.idx \
      LEFT JOIN sessions s ON s.id=o.target \
      WHERE o.publication=?1 AND o.idx>?2 ORDER BY o.idx LIMIT ?3";
 
 /// Reads at most `room` copies of the expired message `id`, after the index
-/// `after`, and says in `result` which ones end and which claimed ones are not
-/// known to have started.
+/// `after`, and says in `result` which ones end.
 fn visit(
     conn: &Connection,
     meta: &Meta,
@@ -306,8 +294,8 @@ fn visit(
             || (cause == DeliveryCause::LiveExact && message.version.is_some())
             || (cause == DeliveryCause::RetainedReplay
                 && (!kept_retain || message.version.is_none_or(|version| version == id)))
-            || code_session_state(row.get(13)?)? != SessionState::Active
-            || blob_u64(reader::borrow_blob(row, 12, 8)?)? != revision
+            || code_session_state(row.get(12)?)? != SessionState::Active
+            || blob_u64(reader::borrow_blob(row, 11, 8)?)? != revision
         {
             return Err(Fault::Corrupt);
         }
@@ -326,14 +314,12 @@ fn visit(
             {
                 return Err(Fault::Corrupt);
             }
-            result.quarantined += u32::from(!started(row, 11)?);
             continue;
         }
         if await_pubcomp
             || !matches!(row.get_ref(7)?, ValueRef::Null)
             || !matches!(row.get_ref(8)?, ValueRef::Null)
             || !matches!(row.get_ref(10)?, ValueRef::Null)
-            || !matches!(row.get_ref(11)?, ValueRef::Null)
         {
             return Err(Fault::Corrupt);
         }

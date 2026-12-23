@@ -19,8 +19,8 @@ fn shared_refs_replay_and_source_end() {
     expiry::shared_refs_replay_and_source_end(&sqlite);
 }
 #[test]
-fn claimed_copies_require_exact_never_started_guard() {
-    expiry::claimed_copies_require_exact_never_started_guard(&sqlite);
+fn claimed_copies_stay_and_end_by_their_exact_claim() {
+    expiry::claimed_copies_stay_and_end_by_their_exact_claim(&sqlite);
 }
 #[test]
 fn zero_replacement_at_capacity_and_qos2_continuation() {
@@ -119,7 +119,7 @@ fn prepared_file() -> (
 }
 
 #[test]
-fn expiry_and_started_metadata_survive_reopen() {
+fn an_expiry_and_a_claim_survive_reopen() {
     use mqttiumd_store_api::DurableStore;
     let (path, store, target) = prepared_file();
     let expected = store.snapshot().unwrap();
@@ -128,7 +128,7 @@ fn expiry_and_started_metadata_survive_reopen() {
     assert_eq!(reopened.snapshot().unwrap(), expected);
     let work = reopened.read_work(target, None, 8).unwrap();
     assert_eq!(work.items.as_slice()[0].expiry.unwrap().interval, 1);
-    assert!(!work.items.as_slice()[0].claim.unwrap().started);
+    assert!(work.items.as_slice()[0].claim.is_some());
 }
 
 #[test]
@@ -138,7 +138,7 @@ fn physically_healthy_expiry_corruption_refuses_before_selection() {
         "PRAGMA ignore_check_constraints=ON; UPDATE publications SET expiry_from=zeroblob(7)",
         "PRAGMA ignore_check_constraints=ON; UPDATE publications SET expiry_interval=4294967296",
         "DELETE FROM session_clock",
-        "UPDATE outbound SET started=1; UPDATE obligations SET phase=2",
+        "UPDATE obligations SET phase=2",
     ] {
         let (path, store, target) = prepared_file();
         let raw = rusqlite::Connection::open(&path).unwrap();
@@ -295,16 +295,6 @@ fn a_message_later_than_the_observation_is_fresh() {
 #[test]
 fn maintenance_retry_skips_admissions_after_the_frozen_observation() {
     expiry::maintenance_retry_skips_admissions_after_the_frozen_observation(&sqlite);
-}
-
-#[test]
-fn started_marker_requires_message_expiry() {
-    expiry::started_marker_requires_message_expiry(&sqlite);
-}
-
-#[test]
-fn delayed_started_result_remains_admissible_after_expiry() {
-    expiry::delayed_started_result_remains_admissible_after_expiry(&sqlite);
 }
 
 /// The summary that lets the broker skip an empty sweep, and the count the

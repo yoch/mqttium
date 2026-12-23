@@ -784,7 +784,6 @@ fn a_claimed_copy_that_expires_is_still_a_copy() {
         Some(DeliveryClaim {
             operation: operation(100),
             packet_id: OutboundPacketId::new(1).unwrap(),
-            started: false,
             await_pubcomp: false,
         }),
     );
@@ -827,7 +826,6 @@ fn a_recovered_copy_is_still_a_copy() {
             OperationSeq::new(1),
         ),
         packet_id: OutboundPacketId::new(1).unwrap(),
-        started: false,
         await_pubcomp: true,
     };
     let fact = RecoveredFact::OutboundDelivery {
@@ -837,7 +835,6 @@ fn a_recovered_copy_is_still_a_copy() {
         qos: Qos::ExactlyOnce,
         claim: Some(claim),
         expiry: None,
-        started: false,
         cause: DeliveryCause::RetainedReplay,
         order_rev: Revision::new(5),
     };

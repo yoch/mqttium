@@ -213,7 +213,7 @@ fn closes_visit_the_results_of_another_connection_once() {
                     sequence: EffectSeq::new(1_000_000 + n),
                 },
                 connection,
-                progress: FrameProgress::Started,
+                progress: FrameProgress::Expired,
             });
         }
         let rows = visited(runtime, |runtime| {

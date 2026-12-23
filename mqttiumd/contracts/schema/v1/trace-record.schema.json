@@ -2060,9 +2060,6 @@
                       "packet_id": {
                         "$ref": "primitives.schema.json#/$defs/packet_id"
                       },
-                      "started": {
-                        "type": "boolean"
-                      },
                       "await_pubcomp": {
                         "const": true
                       }
@@ -2075,9 +2072,6 @@
               },
               "expiry": {
                 "$ref": "primitives.schema.json#/$defs/message_expiry"
-              },
-              "started": {
-                "type": "boolean"
               },
               "order_rev": {
                 "$ref": "primitives.schema.json#/$defs/u64",
@@ -2100,55 +2094,6 @@
                   "properties": {
                     "claim": {
                       "type": "null"
-                    }
-                  }
-                }
-              },
-              {
-                "if": {
-                  "required": [
-                    "started"
-                  ],
-                  "properties": {
-                    "started": {
-                      "const": true
-                    }
-                  }
-                },
-                "then": {
-                  "properties": {
-                    "qos": {
-                      "const": 1
-                    },
-                    "claim": {
-                      "type": "object",
-                      "required": [
-                        "started"
-                      ],
-                      "properties": {
-                        "started": {
-                          "const": true
-                        }
-                      }
-                    }
-                  }
-                },
-                "else": {
-                  "properties": {
-                    "claim": {
-                      "oneOf": [
-                        {
-                          "type": "null"
-                        },
-                        {
-                          "type": "object",
-                          "properties": {
-                            "started": {
-                              "const": false
-                            }
-                          }
-                        }
-                      ]
                     }
                   }
                 }

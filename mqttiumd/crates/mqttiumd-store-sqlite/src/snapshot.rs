@@ -666,8 +666,8 @@ fn write_snapshot_file(
 
     {
         let mut stmt = tx.prepare(
-            "INSERT INTO outbound (publication, idx, target, target_revision, packet_id, claim, started)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO outbound (publication, idx, target, target_revision, packet_id, claim)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
         state.outbound(|delivery, row| {
             stmt.execute(params![
@@ -677,7 +677,6 @@ fn write_snapshot_file(
                 u64_blob(row.target_revision.get()).as_slice(),
                 i64::from(row.packet_id.get()),
                 row.claim.to_be_bytes().as_slice(),
-                i64::from(row.started),
             ])?;
             Ok(())
         })?;

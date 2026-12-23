@@ -30,9 +30,7 @@ pub(super) enum Phase {
     /// the Maximum Packet Size of its connection. Nothing was emitted.
     DiscardPending(InFlight),
     PubrelPending(InFlight),
-    StartPending(InFlight),
     ExpirePending(InFlight),
-    StartRetry,
     ExpireRetry,
     ConsumePending(InFlight, ConnectionKey),
     Qos0Ready(alloc::boxed::Box<Finished>, ConnectionKey),
@@ -67,11 +65,8 @@ pub(super) struct Delivery {
     /// Only a fresh claim in this process, with no earlier uncertain attempt,
     /// can turn an exact first-frame Expired observation into deletion.
     pub(super) certain_never_started: bool,
-    pub(super) early_puback: bool,
-    pub(super) early_pubrec: Option<u8>,
     /// Monotone rank assigned on the first positive PUBREC observed for this
-    /// delivery, even while `StartPending` / `StartRetry` is still running
-    /// (MQTT-4.6.0-4 / MQTT-4.6.0-6).
+    /// delivery (MQTT-4.6.0-4 / MQTT-4.6.0-6).
     pub(super) pubrec_rank: Option<u64>,
     pub(super) retired: bool,
 }
@@ -107,9 +102,7 @@ impl Delivery {
             Phase::FinishPending(_)
             | Phase::DiscardPending(_)
             | Phase::PubrelPending(_)
-            | Phase::StartPending(_)
             | Phase::ExpirePending(_)
-            | Phase::StartRetry
             | Phase::ExpireRetry
             | Phase::Qos0Writing(_) => false,
             Phase::AwaitPuback => self
@@ -147,18 +140,9 @@ impl Delivery {
     pub(super) fn control_ready(&self, now: Option<MessageTime>) -> bool {
         !self.retired
             && match self.phase {
-                Phase::StartRetry => true,
-                Phase::AwaitPuback
-                    if self.early_pubrec.is_some()
-                        || (self.early_puback && self.claim.is_some_and(|claim| claim.started)) =>
-                {
-                    true
-                }
                 Phase::AwaitPuback | Phase::ExpireRetry => {
                     self.certain_never_started
                         && self.frame.is_none()
-                        && !self.early_puback
-                        && self.early_pubrec.is_none()
                         && self.expiry().is_some_and(|expiry| {
                             now.is_some_and(|now| expiry.state(now) == ExpiryState::Expired)
                         })
@@ -173,7 +157,6 @@ impl Delivery {
             | Phase::FinishPending(f)
             | Phase::DiscardPending(f)
             | Phase::PubrelPending(f)
-            | Phase::StartPending(f)
             | Phase::ExpirePending(f)
             | Phase::ConsumePending(f, _) => Some(f),
             _ => None,
@@ -186,7 +169,6 @@ impl Delivery {
             | Phase::FinishPending(f)
             | Phase::DiscardPending(f)
             | Phase::PubrelPending(f)
-            | Phase::StartPending(f)
             | Phase::ExpirePending(f)
             | Phase::ConsumePending(f, _) => Some(f),
             _ => None,
@@ -225,8 +207,6 @@ impl Delivery {
             local_write_completed: false,
             may_have_started: claim.is_some(),
             certain_never_started: claim.is_none(),
-            early_puback: false,
-            early_pubrec: None,
             pubrec_rank: None,
             retired: false,
         }
@@ -529,18 +509,15 @@ impl Deliveries {
 
     pub(super) fn is_control_candidate(d: &Delivery) -> bool {
         !d.retired
-            && (matches!(d.phase, Phase::StartRetry | Phase::ExpireRetry)
+            && (matches!(d.phase, Phase::ExpireRetry)
                 || (matches!(d.phase, Phase::AwaitPuback)
-                    && (d.early_pubrec.is_some()
-                        || d.early_puback
-                        || (d.certain_never_started && d.frame.is_none() && d.expiry.is_some()))))
+                    && d.certain_never_started
+                    && d.frame.is_none()
+                    && d.expiry.is_some()))
     }
 
     pub(super) fn is_pubrec_pending(d: &Delivery) -> bool {
-        !d.retired
-            && !d.awaits_pubcomp()
-            && (matches!(d.phase, Phase::PubrelPending(_))
-                || d.early_pubrec.is_some_and(|reason| reason < 0x80))
+        !d.retired && !d.awaits_pubcomp() && matches!(d.phase, Phase::PubrelPending(_))
     }
 
     pub(super) fn sent_gen(d: &Delivery) -> Option<(SessionId, ConnectionGeneration)> {
@@ -558,9 +535,7 @@ impl Deliveries {
                 Phase::FinishPending(_)
                     | Phase::DiscardPending(_)
                     | Phase::PubrelPending(_)
-                    | Phase::StartPending(_)
                     | Phase::ExpirePending(_)
-                    | Phase::StartRetry
                     | Phase::ExpireRetry
                     | Phase::Qos0Writing(_)
             )
@@ -1155,15 +1130,10 @@ impl Deliveries {
 
     /// Fast path for `Change::Finish`: transitions a steady-state `AwaitPuback`
     /// delivery to `FinishPending(in_flight)`, falling back to `mutate` on any
-    /// unusual state (retired, early ack, expiry, etc.).
+    /// unusual state (retired, expiry, etc.).
     pub(super) fn start_finish(&mut self, index: usize, in_flight: InFlight) {
         let d = &self.rows[index];
-        if !d.retired
-            && matches!(d.phase, Phase::AwaitPuback)
-            && !d.early_puback
-            && d.early_pubrec.is_none()
-            && d.expiry.is_none()
-        {
+        if !d.retired && matches!(d.phase, Phase::AwaitPuback) && d.expiry.is_none() {
             let target = d.target;
             let sent_gen = d.frame.map(|(_, key)| key.generation);
             let op = in_flight.operation;
@@ -1182,11 +1152,7 @@ impl Deliveries {
                 sd.busy = sd.busy.saturating_add(1);
             }
         } else {
-            self.mutate(index, |d| {
-                d.early_puback = false;
-                d.early_pubrec = None;
-                d.phase = Phase::FinishPending(in_flight);
-            });
+            self.mutate(index, |d| d.phase = Phase::FinishPending(in_flight));
         }
     }
 
@@ -1204,8 +1170,6 @@ impl Deliveries {
             && d.frame.is_none()
             && d.window.is_none()
             && d.expiry.is_none()
-            && !d.early_puback
-            && d.early_pubrec.is_none()
         {
             let target = d.target;
             let row = &mut self.rows[index];
@@ -1956,7 +1920,6 @@ mod tests {
                     OperationSeq::new(u64::from(index) + 1),
                 ),
                 packet_id: OutboundPacketId::new(packet_id).unwrap(),
-                started: false,
                 await_pubcomp: false,
             }),
             topic: None,
@@ -1968,8 +1931,6 @@ mod tests {
             local_write_completed: false,
             may_have_started: false,
             certain_never_started: false,
-            early_puback: false,
-            early_pubrec: None,
             pubrec_rank: None,
             retired: false,
         }

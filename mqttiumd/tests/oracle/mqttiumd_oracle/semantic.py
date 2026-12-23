@@ -1116,7 +1116,7 @@ def _product_event(contracts, document, out):
     if document["kind"] in {"session_changed", "session_clock_checkpoint", "session_clock_degraded",
             "message_expiry_received", "message_expiry_sweep", "message_expiry_clock",
             "message_transmission_started", "message_transmission_not_started",
-            "message_expiry_quarantined", "message_expiry_applied", "message_expiry_result_dropped"}:
+            "message_expiry_applied", "message_expiry_result_dropped"}:
         for member in ("deadline", "logical", "tick", "age_ms"):
             if member in document.get("details", {}):
                 _u64(document, f"/details/{member}", out)

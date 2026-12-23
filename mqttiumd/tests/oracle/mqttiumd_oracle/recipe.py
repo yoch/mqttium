@@ -26,7 +26,6 @@ RETAINED_QOS0 = 11
 REPLAY_SUBSCRIPTIONS = 12
 EXPIRING_PUBLICATION = 13
 TIMED_REPLAY_SUBSCRIPTIONS = 14
-MARK_DELIVERY_STARTED = 15
 EXPIRE_DELIVERY = 16
 WILL_PUBLICATION = 17
 RETAINED_WILL_PUBLICATION = 18
@@ -290,11 +289,6 @@ class TimedReplaySubscriptions:
     @property
     def operation(self) -> tuple:
         return self.replay.operation
-
-
-@dataclass(frozen=True)
-class MarkDeliveryStarted(Finish):
-    kind = "MarkDeliveryStarted"
 
 
 @dataclass(frozen=True)
@@ -878,15 +872,13 @@ def decode(data: bytes, *, _target_limit: int | None = None):
             raise RecipeError("noncanonical subscription options")
         cls = Subscriptions if kind == CHANGE_SUBSCRIPTIONS else UpdateSubscriptions
         recipe = cls(operation, session, revision, route_revision, tuple(changes))
-    elif kind in (CLAIM_DELIVERY, FINISH_DELIVERY, MARK_DELIVERY_STARTED, EXPIRE_DELIVERY, PREPARE_PUBREL):
+    elif kind in (CLAIM_DELIVERY, FINISH_DELIVERY, EXPIRE_DELIVERY, PREPARE_PUBREL):
         fields = (reader.scoped(), reader.scoped(), reader.number(4),
                   reader.number(8), reader.number(8), reader.number(2))
         if fields[-1] == 0:
             raise RecipeError("invalid outbound packet identifier")
         if kind == CLAIM_DELIVERY:
             recipe = Claim(*fields)
-        elif kind == MARK_DELIVERY_STARTED:
-            recipe = MarkDeliveryStarted(*fields, reader.scoped())
         elif kind == PREPARE_PUBREL:
             recipe = PreparePubrel(*fields, reader.scoped())
         else:

@@ -137,7 +137,6 @@
               "Expired",
               "TransmissionPending",
               "Started",
-              "StartPending",
               "Armed",
               "WillPending",
               "AdmitPending"
@@ -192,7 +191,6 @@
               "Expired",
               "TransmissionPending",
               "Started",
-              "StartPending",
               "Armed",
               "WillPending",
               "AdmitPending"

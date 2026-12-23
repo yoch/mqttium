@@ -3334,7 +3334,6 @@ fn a_detached_session_does_not_pin_the_payload_cache() {
     a_item.claim = Some(mqttiumd_contract::pubsub::DeliveryClaim {
         operation: claim.claim_operation,
         packet_id: pi,
-        started: false,
         await_pubcomp: false,
     });
     reply

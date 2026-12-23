@@ -4,7 +4,7 @@ use mqttiumd_contract::command::{
     ChangeSubscriptions, ClaimDelivery, ConsumeDelivery, FinishDelivery, UpdateSubscriptions,
 };
 use mqttiumd_contract::ids::OutboundPacketId;
-use mqttiumd_contract::message_expiry::{ExpireDelivery, MarkDeliveryStarted};
+use mqttiumd_contract::message_expiry::ExpireDelivery;
 use mqttiumd_contract::pubsub::{DeliveryClaim, SubscriptionOptions, WORK_PAGE_LIMIT, WorkItem};
 
 /// Validate discriminants before a route can be selected or copied.
@@ -411,45 +411,6 @@ pub(super) fn prepare_pubrel(
     })
 }
 
-pub(super) fn mark_started(
-    conn: &Connection,
-    meta: &mut Meta,
-    caches: &mut StoreCaches,
-    delta: &TxDelta,
-    command: &MarkDeliveryStarted,
-) -> Guard<CommitFacts> {
-    let failed = RejectReason::PreconditionFailed;
-    active_session_cached(conn, caches, delta, command.target, command.target_revision)?;
-    let changed = conn
-        .prepare_cached(
-            "UPDATE outbound SET started=1 \
-             WHERE publication=?1 AND idx=?2 AND target=?3 AND target_revision=?4 AND \
-             packet_id=?5 AND claim=?6 AND EXISTS(SELECT 1 \
-             FROM obligations o JOIN publications p ON p.id=o.publication \
-             WHERE o.publication=outbound.publication AND o.idx=outbound.idx AND \
-             o.target=outbound.target AND o.target_revision=outbound.target_revision AND o.qos IN \
-             (1,2) AND o.phase=1 AND p.expiry_interval IS NOT NULL)",
-        )?
-        .execute(params![
-            command.delivery.publication.to_be_bytes().as_slice(),
-            i64::from(command.delivery.index),
-            command.target.to_be_bytes().as_slice(),
-            command.target_revision.to_be_bytes().as_slice(),
-            i64::from(command.packet_id.get()),
-            command.claim.to_be_bytes().as_slice()
-        ])?;
-    if changed != 1 {
-        return refused(failed);
-    }
-    charge(meta, Accounts::RECEIPT)?;
-    Ok(CommitFacts::DeliveryStarted {
-        delivery: command.delivery,
-        target: command.target,
-        packet_id: command.packet_id,
-        claim: command.claim,
-    })
-}
-
 pub(super) fn expire(
     conn: &Connection,
     meta: &mut Meta,
@@ -458,21 +419,13 @@ pub(super) fn expire(
     command: &ExpireDelivery,
 ) -> Guard<CommitFacts> {
     let failed = RejectReason::PreconditionFailed;
-    let started: Option<i64> = conn
-        .prepare_cached(
-            "SELECT c.started FROM outbound c \
-             JOIN obligations o USING(publication,idx) \
-             WHERE c.publication=?1 AND c.idx=?2 AND o.phase=1",
-        )?
-        .query_row(
-            params![
-                command.finish.delivery.publication.to_be_bytes().as_slice(),
-                i64::from(command.finish.delivery.index)
-            ],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if started != Some(0) {
+    let pending = conn
+        .prepare_cached("SELECT 1 FROM obligations WHERE publication=?1 AND idx=?2 AND phase=1")?
+        .exists(params![
+            command.finish.delivery.publication.to_be_bytes().as_slice(),
+            i64::from(command.finish.delivery.index)
+        ])?;
+    if !pending {
         return refused(failed);
     }
     if message_expiry::publication(conn, command.finish.delivery.publication)?
@@ -614,12 +567,6 @@ pub(super) fn facts_blob(facts: CommitFacts) -> Option<(i64, Vec<u8>)> {
             packet_id,
             claim,
         }
-        | CommitFacts::DeliveryStarted {
-            delivery,
-            target,
-            packet_id,
-            claim,
-        }
         | CommitFacts::DeliveryPubrelReady {
             delivery,
             target,
@@ -640,7 +587,6 @@ pub(super) fn facts_blob(facts: CommitFacts) -> Option<(i64, Vec<u8>)> {
             match facts {
                 CommitFacts::DeliveryClaimed { .. } => 5,
                 CommitFacts::DeliveryFinished { .. } => 6,
-                CommitFacts::DeliveryStarted { .. } => 10,
                 CommitFacts::DeliveryExpired { .. } => 11,
                 CommitFacts::DeliveryPubrelReady { .. } => 13,
                 _ => return None,
@@ -711,7 +657,7 @@ pub(super) fn decode_facts(code: i64, bytes: &[u8]) -> Result<CommitFacts, Corru
             },
         });
     }
-    if !matches!(code, 5 | 6 | 10 | 11 | 13) || bytes.len() != 78 {
+    if !matches!(code, 5 | 6 | 11 | 13) || bytes.len() != 78 {
         return Err(Corrupt);
     }
     let delivery = DeliveryId {
@@ -733,13 +679,6 @@ pub(super) fn decode_facts(code: i64, bytes: &[u8]) -> Result<CommitFacts, Corru
         }
     } else if code == 6 {
         CommitFacts::DeliveryFinished {
-            delivery,
-            target,
-            packet_id,
-            claim,
-        }
-    } else if code == 10 {
-        CommitFacts::DeliveryStarted {
             delivery,
             target,
             packet_id,
@@ -844,7 +783,7 @@ pub(super) fn work(
         caches.work_verified.insert(session);
     }
     const SQL_FIRST: &str = "SELECT \
-                             o.publication,o.idx,o.target_revision,p.topic,y.bytes,c.packet_id,c.claim,c.target,c.target_revision,s.revision,s.state,o.qos,o.retain,p.expiry_from,p.expiry_interval,c.started,o.cause,o.phase,p.properties,o.order_rev \
+                             o.publication,o.idx,o.target_revision,p.topic,y.bytes,c.packet_id,c.claim,c.target,c.target_revision,s.revision,s.state,o.qos,o.retain,p.expiry_from,p.expiry_interval,o.cause,o.phase,p.properties,o.order_rev \
                              FROM obligations o LEFT JOIN publications p ON p.id=o.publication \
                              LEFT JOIN payloads y ON y.id=p.payload \
                              LEFT JOIN outbound c ON c.publication=o.publication AND c.idx=o.idx \
@@ -852,7 +791,7 @@ pub(super) fn work(
                              WHERE o.target=?1 ORDER BY o.order_rev,o.publication,o.idx \
                              LIMIT ?2";
     const SQL_AFTER: &str = "SELECT \
-                             o.publication,o.idx,o.target_revision,p.topic,y.bytes,c.packet_id,c.claim,c.target,c.target_revision,s.revision,s.state,o.qos,o.retain,p.expiry_from,p.expiry_interval,c.started,o.cause,o.phase,p.properties,o.order_rev \
+                             o.publication,o.idx,o.target_revision,p.topic,y.bytes,c.packet_id,c.claim,c.target,c.target_revision,s.revision,s.state,o.qos,o.retain,p.expiry_from,p.expiry_interval,o.cause,o.phase,p.properties,o.order_rev \
                              FROM obligations o LEFT JOIN publications p ON p.id=o.publication \
                              LEFT JOIN payloads y ON y.id=p.payload \
                              LEFT JOIN outbound c ON c.publication=o.publication AND c.idx=o.idx \
@@ -866,7 +805,7 @@ pub(super) fn work(
     let frontier = replay::frontier(&read, session)?;
     let mut decode_rows = |mut rows: rusqlite::Rows<'_>| -> Result<(), Fault> {
         while let Some(row) = rows.next()? {
-            let order_rev = Revision::new(blob_u64(reader::borrow_blob(row, 19, 8)?)?);
+            let order_rev = Revision::new(blob_u64(reader::borrow_blob(row, 18, 8)?)?);
             // The rows come in this order: none after it is within the frontier.
             if frontier.is_some_and(|frontier| order_rev > frontier) {
                 break;
@@ -879,7 +818,7 @@ pub(super) fn work(
             let topic = reader::topic_name(row, 3, STORED_TOPIC_BYTES)?;
             let payload = reader::borrow_blob(row, 4, STORED_PAYLOAD_BYTES)?;
             let max_props = mqttiumd_contract::properties::MAX_CANONICAL_PROPERTY_BYTES;
-            let props_raw = match row.get_ref(18)? {
+            let props_raw = match row.get_ref(17)? {
                 rusqlite::types::ValueRef::Null => None,
                 rusqlite::types::ValueRef::Blob(bytes) => {
                     if bytes.len() > max_props {
@@ -927,7 +866,7 @@ pub(super) fn work(
             let qos = code_qos(row.get(11)?)?;
             let expiry = message_expiry::decode(row, 13)?;
             let await_pubcomp =
-                code_obligation_phase(row.get(17)?)? == ObligationPhase::AwaitPubcomp;
+                code_obligation_phase(row.get(16)?)? == ObligationPhase::AwaitPubcomp;
             let claim = match row.get_ref(5)? {
                 rusqlite::types::ValueRef::Null => {
                     if await_pubcomp || !matches!(row.get_ref(6)?, rusqlite::types::ValueRef::Null)
@@ -952,12 +891,11 @@ pub(super) fn work(
                     Some(DeliveryClaim {
                         operation,
                         packet_id: packet,
-                        started: message_expiry::started(row, 15)?,
                         await_pubcomp,
                     })
                 }
             };
-            if claim.is_some_and(|claim| !claim.valid_for(qos, expiry.is_some())) {
+            if claim.is_some_and(|claim| !claim.valid_for(qos)) {
                 return Err(Fault::Corrupt);
             }
             items
@@ -967,7 +905,7 @@ pub(super) fn work(
                     target: session,
                     target_revision: revision,
                     qos,
-                    cause: crate::codec::code_cause(row.get(16)?)?,
+                    cause: crate::codec::code_cause(row.get(15)?)?,
                     expiry,
                     properties,
                     retain: match row.get::<_, i64>(12)? {

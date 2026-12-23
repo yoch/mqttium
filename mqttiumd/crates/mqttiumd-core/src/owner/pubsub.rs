@@ -5,8 +5,7 @@ pub(super) use super::deliveries::Delivery;
 use super::deliveries::{Deliveries, Phase};
 use super::*;
 use crate::contract::command::{
-    ClaimDelivery, ConsumeDelivery, ExpireDelivery, FinishDelivery, MarkDeliveryStarted,
-    UpdateSubscriptions,
+    ClaimDelivery, ConsumeDelivery, ExpireDelivery, FinishDelivery, UpdateSubscriptions,
 };
 use crate::contract::ids::{ContinuationId, OutboundPacketId};
 use crate::contract::packet::Qos2Ack;
@@ -571,12 +570,6 @@ pub(super) struct State {
 }
 
 #[derive(Debug)]
-pub(super) enum StartFollowUp {
-    Finish(InFlight),
-    PreparePubrel { in_flight: InFlight, rank: u64 },
-}
-
-#[derive(Debug)]
 pub(super) enum Change {
     RetainedSubmit {
         connection: usize,
@@ -731,23 +724,6 @@ pub(super) enum Change {
         slot: usize,
         complete: bool,
     },
-    PubackObserved {
-        slot: usize,
-    },
-    PubrecObserved {
-        slot: usize,
-        reason: u8,
-        rank: Option<u64>,
-    },
-    Start {
-        slot: usize,
-        in_flight: InFlight,
-    },
-    Started {
-        slot: usize,
-        finished: Finished,
-        follow_up: Option<alloc::boxed::Box<StartFollowUp>>,
-    },
     Expire {
         slot: usize,
         in_flight: InFlight,
@@ -759,7 +735,6 @@ pub(super) enum Change {
     RetryDeferred {
         slot: usize,
         finished: Finished,
-        expiring: bool,
     },
     /// A finish or a PUBREL readiness, fenced: kept in its phase, its
     /// command marked refused, until `deadline` issues it again.
@@ -2252,22 +2227,9 @@ impl Owner {
             return Ok(None);
         }
         let change = match progress {
-            FrameProgress::Started
-                if d.expiry.is_some()
-                    && matches!(d.phase, Phase::AwaitPuback)
-                    && !d
-                        .claim
-                        .is_some_and(|claim| claim.started || claim.await_pubcomp) =>
-            {
-                Change::Start {
-                    slot,
-                    in_flight: self.submit_start(d, draft)?,
-                }
-            }
             FrameProgress::Expired
                 if matches!(d.phase, Phase::AwaitPuback)
                     && d.certain_never_started
-                    && !d.early_puback
                     && d.expiry().is_some_and(|expiry| {
                         self.message_now
                             .is_some_and(|now| expiry.state(now) == ExpiryState::Expired)
@@ -2361,11 +2323,7 @@ impl Owner {
         packet_id: OutboundPacketId,
     ) -> Option<PubackTarget> {
         self.outgoing_ack_target(connection, packet_id, |delivery, _| {
-            delivery.qos == Qos::AtLeastOnce
-                && matches!(
-                    delivery.phase,
-                    Phase::AwaitPuback | Phase::StartPending(_) | Phase::StartRetry
-                )
+            delivery.qos == Qos::AtLeastOnce && matches!(delivery.phase, Phase::AwaitPuback)
         })
     }
 
@@ -2379,10 +2337,7 @@ impl Owner {
         self.outgoing_ack_target(connection, packet_id, |delivery, claim| {
             delivery.qos == Qos::ExactlyOnce
                 && match kind {
-                    Qos2Ack::Pubrec => matches!(
-                        delivery.phase,
-                        Phase::AwaitPuback | Phase::StartPending(_) | Phase::StartRetry
-                    ),
+                    Qos2Ack::Pubrec => matches!(delivery.phase, Phase::AwaitPuback),
                     Qos2Ack::Pubcomp => {
                         claim.await_pubcomp && matches!(delivery.phase, Phase::AwaitPuback)
                     }
@@ -2457,10 +2412,7 @@ impl Owner {
                 && claim.operation == target.claim
                 && frame == target.frame
                 && matches!(delivery.qos, Qos::AtLeastOnce | Qos::ExactlyOnce)
-                && matches!(
-                    delivery.phase,
-                    Phase::AwaitPuback | Phase::StartPending(_) | Phase::StartRetry
-                );
+                && matches!(delivery.phase, Phase::AwaitPuback);
         }
         self.puback_target(connection, packet_id) == Some(target)
             || self.qos2_ack_target(connection, packet_id, Qos2Ack::Pubrec) == Some(target)
@@ -2564,18 +2516,6 @@ impl Owner {
                 }
                 return Ok(super::Change::Nothing);
             }
-            if matches!(delivery.phase, Phase::StartPending(_) | Phase::StartRetry) {
-                return if delivery.early_pubrec.is_none() {
-                    let rank = if reason < 0x80 {
-                        Some(delivery.pubrec_rank.unwrap_or(self.pubsub.next_pubrec_rank))
-                    } else {
-                        None
-                    };
-                    Ok(changed(Change::PubrecObserved { slot, reason, rank }))
-                } else {
-                    Ok(super::Change::Nothing)
-                };
-            }
             return Ok(changed(self.after_pubrec(slot, delivery, reason, draft)?));
         }
         let operation = self.operation(draft)?;
@@ -2635,11 +2575,7 @@ impl Owner {
             return Ok(super::Change::Nothing);
         };
         let Some((slot, matched)) = self.outgoing_ack_slot(connection, packet_id, |delivery, _| {
-            delivery.qos == Qos::AtLeastOnce
-                && matches!(
-                    delivery.phase,
-                    Phase::AwaitPuback | Phase::StartPending(_) | Phase::StartRetry
-                )
+            delivery.qos == Qos::AtLeastOnce && matches!(delivery.phase, Phase::AwaitPuback)
         }) else {
             return Ok(super::Change::Nothing);
         };
@@ -2647,9 +2583,6 @@ impl Owner {
             return Ok(super::Change::Nothing);
         }
         let delivery = self.pubsub.deliveries.row(slot);
-        if delivery.expiry.is_some() && !delivery.claim.is_some_and(|claim| claim.started) {
-            return Ok(changed(Change::PubackObserved { slot }));
-        }
         let operation = self.operation(draft)?;
         let recipe = Recipe::FinishDelivery(FinishDelivery {
             operation,
@@ -2996,29 +2929,8 @@ impl Owner {
         else {
             return Ok(None);
         };
-        let change = if matches!(d.phase, Phase::StartRetry) {
-            Change::Start {
-                slot,
-                in_flight: self.submit_start(d, draft)?,
-            }
-        } else if let Some(reason) = d.early_pubrec {
-            self.after_pubrec(slot, d, reason, draft)?
-        } else if d.early_puback && d.claim.is_some_and(|claim| claim.started) {
-            let operation = self.operation(draft)?;
-            let in_flight = self.plan_submission(
-                operation,
-                Recipe::FinishDelivery(self.finish_recipe(d, operation)?),
-                None,
-                draft,
-            )?;
-            Change::Finish { slot, in_flight }
-        } else {
-            Change::Expire {
-                slot,
-                in_flight: self.submit_expiry(d, draft)?,
-            }
-        };
-        Ok(Some(changed(change)))
+        let in_flight = self.submit_expiry(d, draft)?;
+        Ok(Some(changed(Change::Expire { slot, in_flight })))
     }
 
     /// A read of stored work selected by `plan_work` is emitted only if the
@@ -3243,7 +3155,6 @@ impl Owner {
             let claim = DeliveryClaim {
                 operation,
                 packet_id,
-                started: false,
                 await_pubcomp: false,
             };
             let recipe = Recipe::ClaimDelivery(ClaimDelivery {
@@ -3340,9 +3251,7 @@ impl Owner {
             if item.target != session
                 || item.target_revision != target.revision
                 || (item.cause == DeliveryCause::RetainedReplay && !item.retain)
-                || item
-                    .claim
-                    .is_some_and(|claim| !claim.valid_for(item.qos, item.expiry.is_some()))
+                || item.claim.is_some_and(|claim| !claim.valid_for(item.qos))
                 || item
                     .properties
                     .as_ref()
@@ -3770,75 +3679,20 @@ impl Owner {
                     };
                     return Ok(Some(changed(change)));
                 }
-                if matches!(d.phase, Phase::StartPending(_) | Phase::ExpirePending(_)) {
+                if matches!(d.phase, Phase::ExpirePending(_)) {
                     let claim = d.claim.ok_or(IMPOSSIBLE)?;
-                    let expected = if matches!(d.phase, Phase::StartPending(_)) {
-                        CommitFacts::DeliveryStarted {
-                            delivery: d.id,
-                            target: d.target,
-                            packet_id: claim.packet_id,
-                            claim: claim.operation,
-                        }
-                    } else {
-                        CommitFacts::DeliveryExpired {
-                            delivery: d.id,
-                            target: d.target,
-                            packet_id: claim.packet_id,
-                            claim: claim.operation,
-                        }
+                    let expected = CommitFacts::DeliveryExpired {
+                        delivery: d.id,
+                        target: d.target,
+                        packet_id: claim.packet_id,
+                        claim: claim.operation,
                     };
                     if facts != expected {
                         return Err(Stop::Fatal(CoreFault::ContradictoryOutcome { operation }));
                     }
-                    if d.retired || matches!(d.phase, Phase::ExpirePending(_)) {
-                        return Ok(Some(changed(Change::Finished {
-                            slot,
-                            finished: done,
-                        })));
-                    }
-                    let follow_up = if d.early_puback && self.receipts.control_available() {
-                        let operation = self.operation(draft)?;
-                        Some(alloc::boxed::Box::new(StartFollowUp::Finish(
-                            self.plan_submission(
-                                operation,
-                                Recipe::FinishDelivery(self.finish_recipe(d, operation)?),
-                                None,
-                                draft,
-                            )?,
-                        )))
-                    } else if let Some(reason) = d.early_pubrec
-                        && self.receipts.control_available()
-                    {
-                        let operation = self.operation(draft)?;
-                        let guarded = self.finish_recipe(d, operation)?;
-                        if reason >= 0x80 {
-                            Some(alloc::boxed::Box::new(StartFollowUp::Finish(
-                                self.plan_submission(
-                                    operation,
-                                    Recipe::FinishDelivery(guarded),
-                                    None,
-                                    draft,
-                                )?,
-                            )))
-                        } else {
-                            let rank = d.pubrec_rank.unwrap_or(self.pubsub.next_pubrec_rank);
-                            Some(alloc::boxed::Box::new(StartFollowUp::PreparePubrel {
-                                in_flight: self.plan_submission(
-                                    operation,
-                                    Recipe::PreparePubrel(guarded),
-                                    None,
-                                    draft,
-                                )?,
-                                rank,
-                            }))
-                        }
-                    } else {
-                        None
-                    };
-                    return Ok(Some(changed(Change::Started {
+                    return Ok(Some(changed(Change::Finished {
                         slot,
                         finished: done,
-                        follow_up,
                     })));
                 }
                 if d.retired {
@@ -4037,14 +3891,13 @@ impl Owner {
                         deadline,
                     })));
                 }
-                if matches!(d.phase, Phase::StartPending(_) | Phase::ExpirePending(_)) {
+                if matches!(d.phase, Phase::ExpirePending(_)) {
                     if reason != RejectReason::Fenced {
                         return Err(IMPOSSIBLE);
                     }
                     return Ok(Some(changed(Change::RetryDeferred {
                         slot,
                         finished: done,
-                        expiring: matches!(d.phase, Phase::ExpirePending(_)),
                     })));
                 }
                 // A fenced command was certainly not applied, and says
@@ -4258,24 +4111,6 @@ impl Owner {
         })
     }
 
-    fn submit_start(&self, delivery: &Delivery, draft: &mut Draft) -> Result<InFlight, Stop> {
-        let operation = self.operation(draft)?;
-        let finish = self.finish_recipe(delivery, operation)?;
-        self.plan_submission(
-            operation,
-            Recipe::MarkDeliveryStarted(MarkDeliveryStarted {
-                operation,
-                delivery: finish.delivery,
-                target: finish.target,
-                target_revision: finish.target_revision,
-                packet_id: finish.packet_id,
-                claim: finish.claim,
-            }),
-            None,
-            draft,
-        )
-    }
-
     fn submit_expiry(&self, delivery: &Delivery, draft: &mut Draft) -> Result<InFlight, Stop> {
         let expiry = delivery.expiry().ok_or(IMPOSSIBLE)?;
         let observed = self.message_now.ok_or(IMPOSSIBLE)?;
@@ -4319,13 +4154,10 @@ impl Owner {
         delivery: DeliveryId,
         target: SessionId,
         revision: Revision,
-        kind: (Qos, Option<DeliveryClaim>, Option<MessageExpiry>, bool),
+        kind: (Qos, Option<DeliveryClaim>, Option<MessageExpiry>),
         page: &super::recovery_index::PageIndex<'_>,
     ) -> bool {
-        let (qos, claim, expiry, started) = kind;
-        if started != claim.is_some_and(|claim| claim.started) || (started && expiry.is_none()) {
-            return false;
-        }
+        let (qos, claim, expiry) = kind;
         let session_ok = self
             .session_by_id
             .get(&target)
@@ -4350,7 +4182,7 @@ impl Owner {
                         .claims
                         .meets(claim.operation, delivery.publication, target)
             });
-        claim.is_none_or(|claim| claim.valid_for(qos, expiry.is_some()))
+        claim.is_none_or(|claim| claim.valid_for(qos))
             && session_ok
             && deliveries.len() + page.deliveries < deliveries.capacity()
             && claim.is_none_or(|c| {
@@ -4365,9 +4197,9 @@ impl Owner {
         target: SessionId,
         revision: Revision,
         cause: DeliveryCause,
-        kind: (Qos, Option<DeliveryClaim>, Option<MessageExpiry>, bool),
+        kind: (Qos, Option<DeliveryClaim>, Option<MessageExpiry>),
     ) -> Result<(), CoreFault> {
-        let (qos, claim, expiry, _) = kind;
+        let (qos, claim, expiry) = kind;
         // A recovered row holds its metadata only: its session's next
         // connection reads its bytes, unless it is already expired and
         // unclaimed, or awaits its PUBCOMP, whose PUBREL needs no bytes.
@@ -4786,7 +4618,6 @@ impl Owner {
         let claim = DeliveryClaim {
             operation,
             packet_id: plan.packet_id,
-            started: false,
             await_pubcomp: false,
         };
         let delivery_id = DeliveryId {
@@ -5365,7 +5196,6 @@ impl Owner {
                 }
                 let mut advance_rank = false;
                 self.pubsub.deliveries.mutate(slot, |d| {
-                    d.early_pubrec = None;
                     if d.pubrec_rank.is_none() {
                         d.pubrec_rank = Some(rank);
                         advance_rank = true;
@@ -5479,83 +5309,6 @@ impl Owner {
                 self.replay_page_done(finished.operation, outcome)?;
                 self.remember_finished(finished)?;
             }
-            Change::PubackObserved { slot } => {
-                if self.pubsub.deliveries.get(slot).is_none() {
-                    return Err(stale);
-                }
-                self.pubsub.deliveries.mutate(slot, |d| {
-                    d.early_puback = true;
-                });
-            }
-            Change::PubrecObserved { slot, reason, rank } => {
-                if self.pubsub.deliveries.get(slot).is_none() {
-                    return Err(stale);
-                }
-                let mut advance_rank = false;
-                self.pubsub.deliveries.mutate(slot, |d| {
-                    d.early_pubrec = Some(reason);
-                    if let Some(rank) = rank
-                        && d.pubrec_rank.is_none()
-                    {
-                        d.pubrec_rank = Some(rank);
-                        advance_rank = true;
-                    }
-                });
-                if advance_rank && let Some(rank) = rank {
-                    self.pubsub.next_pubrec_rank =
-                        self.pubsub.next_pubrec_rank.max(rank.saturating_add(1));
-                }
-            }
-            Change::Start { slot, in_flight } => {
-                if self.pubsub.deliveries.get(slot).is_none() {
-                    return Err(stale);
-                }
-                self.pubsub.deliveries.mutate(slot, |d| {
-                    d.certain_never_started = false;
-                    d.phase = Phase::StartPending(in_flight);
-                });
-            }
-            Change::Started {
-                slot,
-                finished,
-                follow_up,
-            } => {
-                if self
-                    .pubsub
-                    .deliveries
-                    .get(slot)
-                    .is_none_or(|d| d.claim.is_none())
-                {
-                    return Err(stale);
-                }
-                let mut advance_rank: Option<u64> = None;
-                self.pubsub.deliveries.mutate(slot, |d| {
-                    if let Some(claim) = d.claim.as_mut() {
-                        claim.started = true;
-                    }
-                    match follow_up.map(|b| *b) {
-                        None => d.phase = Phase::AwaitPuback,
-                        Some(StartFollowUp::Finish(in_flight)) => {
-                            d.early_puback = false;
-                            d.early_pubrec = None;
-                            d.phase = Phase::FinishPending(in_flight);
-                        }
-                        Some(StartFollowUp::PreparePubrel { in_flight, rank }) => {
-                            d.early_pubrec = None;
-                            if d.pubrec_rank.is_none() {
-                                d.pubrec_rank = Some(rank);
-                                advance_rank = Some(rank);
-                            }
-                            d.phase = Phase::PubrelPending(in_flight);
-                        }
-                    }
-                });
-                if let Some(rank) = advance_rank {
-                    self.pubsub.next_pubrec_rank =
-                        self.pubsub.next_pubrec_rank.max(rank.saturating_add(1));
-                }
-                self.remember_finished(finished)?;
-            }
             Change::Expire { slot, in_flight } => {
                 if self.pubsub.deliveries.get(slot).is_none() {
                     return Err(stale);
@@ -5602,24 +5355,14 @@ impl Owner {
                     }
                 });
             }
-            Change::RetryDeferred {
-                slot,
-                finished,
-                expiring,
-            } => {
+            Change::RetryDeferred { slot, finished } => {
                 if self.pubsub.deliveries.get(slot).is_none() {
                     return Err(stale);
                 }
                 self.pubsub.deliveries.mutate(slot, |d| {
-                    d.phase = if expiring {
-                        Phase::ExpireRetry
-                    } else {
-                        Phase::StartRetry
-                    };
-                    if expiring {
-                        d.frame = None;
-                        d.window = None;
-                    }
+                    d.phase = Phase::ExpireRetry;
+                    d.frame = None;
+                    d.window = None;
                 });
                 self.remember_finished(finished)?;
             }

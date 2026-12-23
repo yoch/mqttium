@@ -792,7 +792,6 @@ pub enum CommandKind {
     Admission,
     RetainedQos0,
     Subscriptions,
-    DeliveryStarted,
     DeliveryPubrelReady,
     MessageExpire,
     Release,
@@ -830,7 +829,6 @@ impl CommandKind {
                 }
             },
             Recipe::TimedReplaySubscriptions(_) => Self::Subscriptions,
-            Recipe::MarkDeliveryStarted(_) => Self::DeliveryStarted,
             Recipe::PreparePubrel(_) => Self::DeliveryPubrelReady,
             Recipe::ExpireDelivery(_) => Self::MessageExpire,
             Recipe::RetainedPublication(_)
@@ -862,7 +860,6 @@ impl CommandKind {
             Self::Admission => "Admission",
             Self::RetainedQos0 => "RetainedQoS0",
             Self::Subscriptions => "Subscriptions",
-            Self::DeliveryStarted => "DeliveryStarted",
             Self::DeliveryPubrelReady => "DeliveryPubrelReady",
             Self::MessageExpire => "MessageExpire",
             Self::Release => "Release",
@@ -4134,7 +4131,6 @@ fn store_fault_label_plain(recipe: &Recipe) -> &'static str {
         },
         Recipe::ReplaySubscriptions(_) | Recipe::TimedReplaySubscriptions(_) => "subscribe-replay",
         Recipe::ChangeSubscriptions(_) | Recipe::UpdateSubscriptions(_) => "subscriptions",
-        Recipe::MarkDeliveryStarted(_) => "started",
         Recipe::PreparePubrel(_) => "pubrel-ready",
         Recipe::ExpireDelivery(_) => "message-expire",
         Recipe::ReleaseInbound(_) => "release",
@@ -5018,7 +5014,6 @@ fn effect_response(
                     "Subscriptions" => "subscription.prepared",
                     "Claim" => "claim.prepared",
                     "Consume" => "consume.prepared",
-                    "DeliveryStarted" => "delivery.started.prepared",
                     "MessageExpire" => "message.delivery.expire.prepared",
                     _ => "finish.prepared",
                 };
@@ -5101,7 +5096,6 @@ fn effect_response(
                     "Claim" => Some("claim.committed"),
                     "Finish" => Some("finish.committed"),
                     "Consume" => Some("consume.committed"),
-                    "DeliveryStarted" => Some("delivery.started.committed"),
                     "MessageExpire" => Some("message.delivery.expire.committed"),
                     _ => None,
                 };
@@ -5143,7 +5137,6 @@ fn effect_response(
                         | "SessionClose"
                         | "SessionDetach"
                         | "SessionExpire"
-                        | "DeliveryStarted"
                         | "MessageExpire"
                 )
                 && let Some(dir) = &hooks.directory
@@ -5155,7 +5148,6 @@ fn effect_response(
                     "SessionClose" => "drop-next-session-close-result".to_owned(),
                     "SessionDetach" => "drop-next-session-detach-result".to_owned(),
                     "SessionExpire" => "drop-next-session-expire-result".to_owned(),
-                    "DeliveryStarted" => "drop-next-delivery-started-result".to_owned(),
                     "MessageExpire" => "drop-next-message-expire-delivery-result".to_owned(),
                     _ => format!("drop-next-{}-result", kind.to_ascii_lowercase()),
                 };
@@ -5751,7 +5743,7 @@ fn control_response(
                     })).is_err() { return ControlResponse::Failed(Failure::plain("events_unavailable")); }
                 }
                 let removed = sweep.removed.len();
-                if (removed != 0 || sweep.retained_removed > 0 || sweep.quarantined > 0)
+                if (removed != 0 || sweep.retained_removed > 0)
                     && events
                         .emit(
                             "message_expiry_sweep",
@@ -5761,7 +5753,6 @@ fn control_response(
                                     "logical": now.logical.to_string(),
                                     "removed": removed,
                                     "retained_removed": sweep.retained_removed,
-                                    "quarantined": sweep.quarantined,
                                     "more": sweep.more,
                                 },
                             }),

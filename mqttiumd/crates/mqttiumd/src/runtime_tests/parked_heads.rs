@@ -95,12 +95,10 @@ fn publish_qos2(
 }
 
 /// On one connection, PUBREC A is refused for a receipt slot, then PUBREC
-/// B arrives for a delivery whose start is still being stored
-/// (`StartPending`), which records its rank without a receipt slot. When
-/// the slot is released, the PUBRELs leave in the order of the PUBRECs: A
-/// then B (MQTT-4.6.0-6 of 3.1.1, MQTT-4.6.0-5 of 5).
+/// B arrives. When the slot is released, the PUBRELs leave in the order of
+/// the PUBRECs: A then B (MQTT-4.6.0-6 of 3.1.1, MQTT-4.6.0-5 of 5).
 #[test]
-fn a_refused_pubrec_keeps_its_rank_before_a_later_early_pubrec() {
+fn a_refused_pubrec_keeps_its_rank_before_a_later_one() {
     with_settling_runtime(Limits::BOUNDED, |runtime, _| {
         let (subscriber, mut client) = connected(runtime, b"pubrec-order", SessionExpiry::Never);
         let (publisher, mut publishing) =
@@ -109,14 +107,11 @@ fn a_refused_pubrec_keeps_its_rank_before_a_later_early_pubrec() {
             .packet(subscriber, 0x82, vec![0, 1, 0, 0, 1, b't', 2])
             .unwrap();
         assert_eq!(served_frame(runtime, &mut client).0, 0x90);
-        // A has no expiry: its PUBREC prepares the PUBREL at once, which
-        // takes a receipt slot.
+        // A PUBREC prepares the PUBREL at once, which takes a receipt slot.
         publish_qos2(runtime, publisher, &mut publishing, 1, &[0]);
         let (kind, body) = served_frame(runtime, &mut client);
         let a = publish_id(kind, &body);
-        // B expires: its start is stored when its frame starts, and the
-        // result of that command is held back.
-        runtime.hold_delivery_started = true;
+        // B expires.
         publish_qos2(
             runtime,
             publisher,
@@ -126,7 +121,6 @@ fn a_refused_pubrec_keeps_its_rank_before_a_later_early_pubrec() {
         );
         let (kind, body) = served_frame(runtime, &mut client);
         let b = publish_id(kind, &body);
-        until(runtime, |r| !r.held_results.is_empty());
         runtime.force_pubrec_capacity =
             Some((subscriber, OutboundPacketId::new(a), Resource::ReceiptSlots));
         runtime
@@ -140,9 +134,6 @@ fn a_refused_pubrec_keeps_its_rank_before_a_later_early_pubrec() {
         }
         runtime.force_pubrec_capacity = None;
         runtime.release_for_test(Resource::ReceiptSlots);
-        for held in std::mem::take(&mut runtime.held_results) {
-            runtime.queue(held).unwrap();
-        }
         let mut released = Vec::new();
         while released.len() < 2 {
             let (kind, body) = served_frame(runtime, &mut client);
@@ -873,10 +864,10 @@ fn a_due_deadline_without_room_in_its_lane_waits_for_the_room() {
             .unwrap();
         assert_eq!(served_frame(runtime, &mut other_client).0, 0x90);
         // Two real results of the store, each held back as it is read: the
-        // start of a delivery whose frame starts, stored for its expiry.
+        // claim of a delivery that expires, a command of its own.
         // The first will wait parked for an exchange slot; the second's
         // command stays in flight, and its deadline is the fifth token.
-        runtime.hold_delivery_started = true;
+        runtime.hold_delivery_claimed = true;
         publish_qos2(
             runtime,
             publisher,
@@ -887,7 +878,7 @@ fn a_due_deadline_without_room_in_its_lane_waits_for_the_room() {
         until(runtime, |r| !r.held_results.is_empty());
         quiesce(runtime);
         let armed: Vec<DeadlineToken> = runtime.timers.keys().collect();
-        runtime.hold_delivery_started = true;
+        runtime.hold_delivery_claimed = true;
         runtime
             .packet(
                 publisher,

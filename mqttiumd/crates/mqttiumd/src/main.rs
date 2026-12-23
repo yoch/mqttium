@@ -377,8 +377,6 @@ fn from_arguments(
                         "consume.committed",
                         "consume.emission",
                         "publish.emission",
-                        "delivery.started.prepared",
-                        "delivery.started.committed",
                         "message.delivery.expire.prepared",
                         "message.delivery.expire.committed",
                         "message.expire.prepared",

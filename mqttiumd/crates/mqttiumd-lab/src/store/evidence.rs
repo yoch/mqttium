@@ -259,12 +259,6 @@ fn facts(facts: CommitFacts) -> Value {
             packet_id,
             claim,
         }
-        | CommitFacts::DeliveryStarted {
-            delivery,
-            target,
-            packet_id,
-            claim,
-        }
         | CommitFacts::DeliveryPubrelReady {
             delivery,
             target,
@@ -279,7 +273,6 @@ fn facts(facts: CommitFacts) -> Value {
         } => json!({
             "kind": match facts {
                 CommitFacts::DeliveryClaimed { .. } => "DeliveryClaimed",
-                CommitFacts::DeliveryStarted { .. } => "DeliveryStarted",
                 CommitFacts::DeliveryPubrelReady { .. } => "DeliveryPubrelReady",
                 CommitFacts::DeliveryExpired { .. } => "DeliveryExpired",
                 _ => "DeliveryFinished",
@@ -472,7 +465,7 @@ pub fn snapshot(state: &DurableState, context: SnapshotContext<'_>) -> Value {
         .outbound
         .iter()
         .map(|(delivery, record)| {
-            let mut row = json!({
+            json!({
                 "delivery_id": delivery_id(*delivery),
                 "target_session": session(record.target),
                 "target_revision": decimal(record.target_revision.get()),
@@ -484,11 +477,7 @@ pub fn snapshot(state: &DurableState, context: SnapshotContext<'_>) -> Value {
                     _ => "AwaitPuback",
                 },
                 "emission": "MayHaveStarted",
-            });
-            if record.started {
-                row["started"] = json!(true);
-            }
-            row
+            })
         })
         .collect();
     let limits = state.limits;
@@ -677,7 +666,6 @@ pub fn recovered_fact(fact: &RecoveredFact) -> Value {
             qos,
             claim,
             expiry,
-            started,
             cause: _,
             order_rev,
         } => {
@@ -690,16 +678,12 @@ pub fn recovered_fact(fact: &RecoveredFact) -> Value {
                 "order_rev": decimal(order_rev.get()),
                 "claim": claim.map(|claim| {
                     let mut value = json!({ "operation_id": operation_id(claim.operation), "packet_id": claim.packet_id.get() });
-                    if claim.started { value["started"] = json!(true); }
                     if claim.await_pubcomp { value["await_pubcomp"] = json!(true); }
                     value
                 }),
             });
             if let Some(expiry) = expiry {
                 row["expiry"] = json!({ "from": decimal(expiry.observed.logical), "interval": expiry.interval });
-            }
-            if *started {
-                row["started"] = json!(true);
             }
             row
         }
@@ -1012,7 +996,6 @@ impl<'a> TraceWriter<'a> {
                     | WorkKind::WillPublication
                     | WorkKind::ExpiringPublication
                     | WorkKind::TimedReplaySubscriptions
-                    | WorkKind::MarkDeliveryStarted
                     | WorkKind::ExpireDelivery
                     | WorkKind::RetainedPublication
                     | WorkKind::RetainedQos0

@@ -3142,7 +3142,6 @@ pub fn outgoing_work_is_bounded_and_independent_of_notifications<S: DurableStore
         index: 0,
     };
     let claim = DeliveryClaim {
-        started: false,
         await_pubcomp: false,
         operation: operation_id(world.epoch, 20),
         packet_id: OutboundPacketId::new(7).unwrap(),
@@ -4554,9 +4553,8 @@ pub fn lost_claim_results_preserve_packet_reservations_until_guarded_finish<S: D
 }
 
 /// What the discard of an oversized delivery relies on (ADR 0025 as
-/// amended): a claim that never started, of which no byte was ever sent
-/// and which no `MarkDeliveryStarted` followed, is ended exactly once by
-/// the finish guarded by that claim. A restart before the finish recovers
+/// amended): a claim that never started, of which no byte was ever sent,
+/// is ended exactly once by the finish guarded by that claim. A restart before the finish recovers
 /// the claim and offers its work item again; a restart after it shows
 /// neither. The obligation of the other target and the payload they share
 /// are untouched. `reopen` hands back the store as a new process finds it.
@@ -4633,7 +4631,6 @@ pub fn a_never_started_claim_is_ended_once_by_its_guarded_finish<S: DurableStore
     let claim = DeliveryClaim {
         operation: operation_id(claimed_in, 2),
         packet_id: OutboundPacketId::new(5).unwrap(),
-        started: false,
         await_pubcomp: false,
     };
     let claimed = store.apply(&Command {
@@ -4649,7 +4646,6 @@ pub fn a_never_started_claim_is_ended_once_by_its_guarded_finish<S: DurableStore
     });
     assert!(claimed.committed_now());
     let before = store.snapshot().unwrap();
-    assert!(!before.outbound[&discarded].started);
 
     // A restart between the claim and its discard.
     let mut store = reopen(store);

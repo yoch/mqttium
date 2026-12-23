@@ -571,7 +571,7 @@ impl Limits {
             connections,
             closing_inputs: 2 * connections,
             frames,
-            terminal_inputs: 2 * frames + effect_box,
+            terminal_inputs: frames + effect_box,
             // Every connection may have its announced window of
             // publications waiting for a credit at once; the lane holds
             // them all beside its ordinary share, so its control reserve
@@ -2065,10 +2065,10 @@ struct Runtime<'a> {
     /// effect slot while it is set, as a full effect box does.
     #[cfg(test)]
     force_work_capacity: Option<SessionId>,
-    /// A test holds the next `DeliveryStarted` result back from the lanes
-    /// (`held_results`), leaving its delivery in `StartPending`.
+    /// A test holds the next `DeliveryClaimed` result back from the lanes
+    /// (`held_results`), leaving its delivery in `ClaimPending`.
     #[cfg(test)]
-    hold_delivery_started: bool,
+    hold_delivery_claimed: bool,
     /// A test keeps every effect in the owner's box while it is set: no
     /// dispatch hands one on, and no step submits one inline, as a writer
     /// that takes nothing would.
@@ -7935,18 +7935,18 @@ impl Runtime<'_> {
                     break;
                 };
                 #[cfg(test)]
-                if self.hold_delivery_started
+                if self.hold_delivery_claimed
                     && matches!(
                         input,
                         Input::StoreResult {
                             reply: StoreReply::Outcome(StoreOutcome::Committed(
-                                CommitFacts::DeliveryStarted { .. }
+                                CommitFacts::DeliveryClaimed { .. }
                             )),
                             ..
                         }
                     )
                 {
-                    self.hold_delivery_started = false;
+                    self.hold_delivery_claimed = false;
                     self.held_results.push(input_slot.take().expect("selected"));
                     continue;
                 }
@@ -8878,11 +8878,8 @@ impl Runtime<'_> {
                 progress,
             } => {
                 facts.ready_work = Some((connection.session, false));
-                facts.returns_credit = !matches!(progress, FrameProgress::Started);
-                if matches!(
-                    progress,
-                    FrameProgress::Written { .. } | FrameProgress::Started
-                ) {
+                facts.returns_credit = true;
+                if matches!(progress, FrameProgress::Written { .. }) {
                     facts.fast_batch_step = true;
                     facts.zero_effect_step = !self.owner.has_held_answers();
                 } else if !self.outgoing_bindings.is_empty()
@@ -9081,20 +9078,14 @@ impl Runtime<'_> {
                                 matches!(commit, CommitFacts::DeliveryClaimed { .. });
                             facts.ready_work = Some((*target, false));
                         }
-                        CommitFacts::DeliveryStarted {
-                            target, packet_id, ..
-                        }
-                        | CommitFacts::DeliveryPubrelReady {
+                        CommitFacts::DeliveryPubrelReady {
                             target, packet_id, ..
                         }
                         | CommitFacts::DeliveryExpired {
                             target, packet_id, ..
                         } => {
-                            facts.fast_batch_step = matches!(
-                                commit,
-                                CommitFacts::DeliveryStarted { .. }
-                                    | CommitFacts::DeliveryPubrelReady { .. }
-                            );
+                            facts.fast_batch_step =
+                                matches!(commit, CommitFacts::DeliveryPubrelReady { .. });
                             facts.ready_work = Some((*target, false));
                             if has_outgoing_bindings {
                                 facts.outgoing_binding_prune =
@@ -14713,11 +14704,6 @@ impl Runtime<'_> {
                                     }),
                                 )
                                 .map_err(event_failure)?;
-                            self.queue(Input::FrameResult {
-                                effect,
-                                connection,
-                                progress: FrameProgress::Started,
-                            })?;
                         }
                     }
                     net::Written::NotStarted { correlation } => {
@@ -16161,11 +16147,11 @@ impl Runtime<'_> {
                 connection,
                 progress,
             } => {
-                // Started and Expired are not steps of MTakeoverInFlight.
+                // Expired is not a step of MTakeoverInFlight.
                 let kind = match progress {
                     FrameProgress::Written { .. } => "Complete",
                     FrameProgress::Failed => "Failed",
-                    FrameProgress::Started | FrameProgress::Expired => return None,
+                    FrameProgress::Expired => return None,
                 };
                 Some(TakeoverInput::Frame(
                     self.takeover_role(connection.generation)?,

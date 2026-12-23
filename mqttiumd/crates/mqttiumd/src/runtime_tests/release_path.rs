@@ -48,15 +48,15 @@ pub(super) fn has(frames: &[(u8, Vec<u8>)], kind: u8, id: u8) -> bool {
 
 /// Major: a deferred publication must not block the PUBREL that frees its
 /// slot. One exchange slot, and the reply room of business answers is
-/// brought to one place, which a delivery's start answer the test holds
-/// back occupies. A releaser's exchange holds the slot at PUBREC; a
+/// brought to one place, which the answer of a delivery's claim, held back
+/// by the test, occupies. A releaser's exchange holds the slot at PUBREC; a
 /// second client's QoS 2 PUBLISH waits for that slot; then the releaser's
 /// PUBREL finds no room for its answer. Only the room is released (the
 /// held answer is put back): the PUBCOMP and the waiting publication's
 /// PUBREC must arrive before either connection closes, well within the
 /// capacity wait (`CAPACITY_WAIT`) that would close the waiting publisher.
-/// Brings the reply room of business answers to one place and has a
-/// delivery's start answer, held back by the test, take it: a subscriber
+/// Brings the reply room of business answers to one place and has
+/// the answer of a delivery's claim, held back by the test, take it: a subscriber
 /// of `r` and a publisher, whose expiring publication is acknowledged.
 pub(super) fn hold_the_last_reply_place(
     runtime: &mut Runtime<'_>,
@@ -70,9 +70,9 @@ pub(super) fn hold_the_last_reply_place(
         b'r',
     );
     let (publisher, mut publisher_client) = connected(runtime, b"room-publisher");
-    // A publication that expires: its delivery's start is stored, and the
-    // answer of that command is held back.
-    runtime.hold_delivery_started = true;
+    // A publication that expires: its delivery is claimed by a command of its
+    // own, and the answer of that command is held back.
+    runtime.hold_delivery_claimed = true;
     runtime
         .packet(
             publisher,

@@ -33,7 +33,6 @@
           "from": "100",
           "interval": 2
         },
-        "started": true,
         "claim": {
           "operation_id": {
             "incarnation": "1",
@@ -41,8 +40,7 @@
             "owner": "0",
             "sequence": "1"
           },
-          "packet_id": 1,
-          "started": true
+          "packet_id": 1
         }
       }
     ]

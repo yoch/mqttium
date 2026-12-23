@@ -2870,13 +2870,7 @@ impl DeliveryShardWorker {
             Written::Started {
                 correlation: Some((effect, connection)),
             } => {
-                if self.written_frame_is_pending(route, effect, connection)? {
-                    self.push_terminal_back(Input::FrameResult {
-                        effect,
-                        connection,
-                        progress: FrameProgress::Started,
-                    });
-                }
+                self.written_frame_is_pending(route, effect, connection)?;
             }
             Written::NotStarted {
                 correlation: Some((effect, connection)),
@@ -3022,7 +3016,7 @@ impl DeliveryShardWorker {
             match self.detach_progress(key) {
                 ShardAckProgress::Waiting => {}
                 ShardAckProgress::WaitingForRoom => awaits_room = true,
-                progress => actionable.push((key, progress)),
+                ShardAckProgress::Settled => actionable.push(key),
             }
         };
         if looks.every {
@@ -3056,11 +3050,7 @@ impl DeliveryShardWorker {
         looks.sessions.clear();
         looks.every = awaits_room;
         self.detach_looks = looks;
-        for (key, progress) in actionable {
-            if progress == ShardAckProgress::WorkReady {
-                self.queue_work(key.session);
-                continue;
-            }
+        for key in actionable {
             // An earlier detach of this pass may have taken the places the
             // drops of this generation's held QoS 0 deliveries need: the
             // fence is read again against the box as it is now.
@@ -3865,7 +3855,6 @@ impl DeliveryShardWorker {
                             CommitFacts::DeliveryFinished { target, .. }
                             | CommitFacts::DeliveryClaimed { target, .. }
                             | CommitFacts::DeliveryConsumed { target, .. }
-                            | CommitFacts::DeliveryStarted { target, .. }
                             | CommitFacts::DeliveryPubrelReady { target, .. }
                             | CommitFacts::DeliveryExpired { target, .. },
                         )),
@@ -4430,7 +4419,7 @@ impl EffectSink for ShardSink<'_> {
             || self
                 .terminal_inputs
                 .len()
-                .saturating_add(2 * (self.frames.len() + 1))
+                .saturating_add(self.frames.len() + 1)
                 > self.limits.terminal_inputs)
         {
             return refused(effect, SubmitBlock::QueueFull);

@@ -33,8 +33,7 @@ use mqttiumd_contract::ids::{
     StoreIncarnation,
 };
 use mqttiumd_contract::message_expiry::{
-    ExpireDelivery, ExpiringAdmission, ExpiringPublication, MarkDeliveryStarted, MessageExpiry,
-    MessageTime,
+    ExpireDelivery, ExpiringAdmission, ExpiringPublication, MessageExpiry, MessageTime,
 };
 use mqttiumd_contract::opening::OpeningOutcome;
 use mqttiumd_contract::outcome::{
@@ -906,17 +905,6 @@ fn other_delivery_commands_on_a_live_inline_claim_are_refused_like_sqlite() {
     let commands = [
         claim_delivery(&t.vol, 3, 2, 0, b, 12),
         frozen(
-            Recipe::MarkDeliveryStarted(MarkDeliveryStarted {
-                operation: operation_id(epoch, 4),
-                delivery: d,
-                target: b,
-                target_revision: Revision::new(1),
-                packet_id: packet(11),
-                claim: operation_id(epoch, 2),
-            }),
-            None,
-        ),
-        frozen(
             Recipe::PreparePubrel(FinishDelivery {
                 operation: operation_id(epoch, 5),
                 ..fin
@@ -1259,7 +1247,7 @@ fn a_wrong_puback_on_a_live_compact_row_is_refused_like_sqlite() {
 /// own (a fresh fixture per command) and is refused as by SQLite.
 #[test]
 fn each_other_delivery_command_meets_a_compact_row_and_is_refused_like_sqlite() {
-    for index in 0..5 {
+    for index in 0..4 {
         let mut t = Trio::new("refusal-each");
         let (b, c) = (t.vol.b, t.vol.c);
         t.clock(at(0));
@@ -1271,24 +1259,13 @@ fn each_other_delivery_command_meets_a_compact_row_and_is_refused_like_sqlite() 
         let command = match index {
             0 => claim_delivery(&t.vol, 3, 2, 0, b, 12),
             1 => frozen(
-                Recipe::MarkDeliveryStarted(MarkDeliveryStarted {
-                    operation: operation_id(epoch, 4),
-                    delivery: d,
-                    target: b,
-                    target_revision: Revision::new(1),
-                    packet_id: packet(11),
-                    claim: operation_id(epoch, 2),
-                }),
-                None,
-            ),
-            2 => frozen(
                 Recipe::PreparePubrel(FinishDelivery {
                     operation: operation_id(epoch, 5),
                     ..fin
                 }),
                 None,
             ),
-            3 => frozen(
+            2 => frozen(
                 Recipe::ExpireDelivery(ExpireDelivery {
                     finish: FinishDelivery {
                         operation: operation_id(epoch, 6),

@@ -3991,15 +3991,6 @@ for suffix, pointer, edit in (
 bad("store-snapshot-message-expiry-from-overflow.json", "u64-out-of-range", "/publications/0/expiry/from",
     "Reception instants are canonical checked nanoseconds.",
     edited(message_snapshot, lambda v: v["publications"][0]["expiry"].update({"from": OVER})))
-started_snapshot = copy.deepcopy(claimed_snapshot)
-started_snapshot["publications"][0]["expiry"] = copy.deepcopy(message_expiry)
-started_snapshot["operations"][0]["recipe_hex"] = message_snapshot["operations"][0]["recipe_hex"]
-started_snapshot["meta"]["session_clock"] = copy.deepcopy(message_snapshot["meta"]["session_clock"])
-started_snapshot["outbound"][0]["started"] = True
-started_snapshot["operations"].append(product_operation(26, 15, delivery_body + scoped(21), {
-    **claim_operation["decision"]["facts"], "kind": "DeliveryStarted"}))
-started_snapshot["account"]["used"]["receipt_slots"] = "3"
-ok("store-snapshot-delivery-started.json", started_snapshot)
 expired_snapshot = copy.deepcopy(finished_snapshot)
 expired_snapshot["publications"][0]["expiry"] = copy.deepcopy(message_expiry)
 expired_snapshot["operations"][0]["recipe_hex"] = message_snapshot["operations"][0]["recipe_hex"]
@@ -4012,19 +4003,15 @@ message_recovery = copy.deepcopy(PAGE_READ)
 message_recovery["payload"]["facts"] = [{
     "kind": "OutboundDelivery", "delivery_id": OUTBOUND_SLOT["delivery_id"],
     "target_session": "2", "target_revision": "1", "qos": 1,
-    "expiry": copy.deepcopy(message_expiry), "started": True,
-    "claim": {"operation_id": OP, "packet_id": 1, "started": True},
+    "expiry": copy.deepcopy(message_expiry),
+    "claim": {"operation_id": OP, "packet_id": 1},
 }]
-ok("trace-record-message-expiry-recovered-started.json", message_recovery)
-bad("trace-record-message-expiry-start-contradiction.json", "schema-violation", "/payload/facts/0/claim/started",
-    "Recovered start facts and their exact claim cannot disagree.",
-    edited(message_recovery, lambda v: v["payload"]["facts"][0]["claim"].update(started=False)))
+ok("trace-record-message-expiry-recovered-claim.json", message_recovery)
 message_cursor = "Some(PublicationId { incarnation: StoreIncarnation(1), epoch: RunEpoch(1), owner: LogicalOwnerId(0), sequence: PublicationSeq(1) })"
 message_details = {
     "message_expiry_clock": {
         "policy": "broker-time", "time_unit": "nanoseconds", "logical": "100",
-        "scan_ms": 100, "batch": 4, "started_proof": "positive-socket-write-then-durable-marker",
-        "terminal_input_slots": 544, "socket_write_receipt_slots": 18,
+        "scan_ms": 100, "batch": 4, "terminal_input_slots": 544, "socket_write_receipt_slots": 18,
     },
     "message_expiry_sweep": {
         "source": "durable_commit", "logical": "100",
@@ -4034,7 +4021,7 @@ message_details = {
     "message_expiry_removed": {"source": "durable_commit", "publication": "1/1/0/1", "index": 0, "target": "2"},
 }
 for index, kind in enumerate(("message_expiry_received", "message_expiry_sweep", "message_expiry_clock",
-        "message_transmission_started", "message_transmission_not_started", "message_expiry_quarantined", "message_expiry_applied",
+        "message_transmission_started", "message_transmission_not_started", "message_expiry_applied",
         "message_expiry_result_dropped", "message_expiry_removed")):
     ok(f"product-{kind.replace('_', '-')}.json", env("mqttiumd.product-event", seq=str(index + 1), pid=1, kind=kind,
         details=message_details.get(kind, {"logical": "100", "code": "format_example"})))
@@ -4045,9 +4032,7 @@ ok("product-message-expiry-maintenance-barrier.json", message_barrier)
 for point in message_transitions["hooks"]:
     hook = copy.deepcopy(message_barrier)
     hook["point"] = point
-    if point.startswith("delivery.started."):
-        hook.update(command_kind="DeliveryStarted", operation=OP)
-    elif point.startswith("message.delivery.expire."):
+    if point.startswith("message.delivery.expire."):
         hook.update(command_kind="MessageExpire", operation=OP)
     elif point == "publish.emission":
         hook.pop("command_kind")
@@ -4058,9 +4043,8 @@ bad("product-message-expiry-maintenance-operation.json", "schema-violation", "",
 bad("product-message-expiry-cursor-over-budget.json", "schema-violation", "/details/after",
     "The opaque debug cursor remains bounded by the ordinary scalar diagnostic budget.",
     edited(message_barrier, lambda v: v["details"].update(after="x" * 257)))
-for index, command in enumerate(("DeliveryStarted", "MessageExpire")):
-    ok(f"product-command-{command}.json", env("mqttiumd.product-event", seq=str(index + 1), pid=1,
-        kind="command_submitted", operation=OP, command_kind=command, details={}))
+ok("product-command-MessageExpire.json", env("mqttiumd.product-event", seq="1", pid=1,
+    kind="command_submitted", operation=OP, command_kind="MessageExpire", details={}))
 for field in ("message_expiry", "message_expiry_interval", "message_expiry_scan_ms", "message_expiry_batch",
         "message_expiry_policy", "message_expiry_time_unit", "sqlite_schema_version"):
     invalid_profile = copy.deepcopy(product_profile)

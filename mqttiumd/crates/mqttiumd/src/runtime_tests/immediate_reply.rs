@@ -208,19 +208,6 @@ impl Twin<'_> {
             if matches!(write.report, net::WriteReport::None) {
                 continue;
             }
-            let publish = self.rt.frames.get(&effect).is_some_and(|f| {
-                f.connection == connection
-                    && matches!(f.kind, FrameKind::Publish | FrameKind::Publish0)
-            });
-            if publish && matches!(write.report, net::WriteReport::CompleteAndWireProgress) {
-                self.rt
-                    .queue(Input::FrameResult {
-                        effect,
-                        connection,
-                        progress: FrameProgress::Started,
-                    })
-                    .unwrap();
-            }
             let bytes =
                 write.bytes.as_slice().len() + write.payload.as_ref().map_or(0, |p| p.len());
             self.rt.written_complete(effect, connection, bytes).unwrap();

@@ -300,7 +300,6 @@ fn furnished() -> Furnished {
     store.outbound.insert(
         claimed,
         OutboundRecord {
-            started: false,
             target,
             target_revision: copy.target_revision,
             packet_id: OutboundPacketId::new(1).unwrap(),

@@ -352,7 +352,7 @@ fn the_three_reservations_at_their_limits_release_with_the_wire(mode: Mode) {
         let held = runtime.session_requests.len();
         let outstanding = (
             runtime.held_results.len(),
-            runtime.hold_delivery_started,
+            runtime.hold_delivery_claimed,
             runtime.hold_inbound_released,
             runtime.hold_receipts_collected,
             runtime.hold_will_page,

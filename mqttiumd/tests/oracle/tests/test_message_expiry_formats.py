@@ -30,12 +30,9 @@ def replay_at():
     return header(14) + be(len(nested), 4) + nested + message_time()
 
 
-def started():
-    return header(15) + scoped(22) + scoped(40) + be(0, 4) + be(2) + be(1) + be(7, 2) + scoped(21)
-
-
 def expired(*, now=2_000_000_100):
-    return header(16) + started()[7:] + lifetime() + message_time(now)
+    finish = scoped(22) + scoped(40) + be(0, 4) + be(2) + be(1) + be(7, 2) + scoped(21)
+    return header(16) + finish + lifetime() + message_time(now)
 
 
 class MessageExpiryRecipes(unittest.TestCase):
@@ -58,15 +55,11 @@ class MessageExpiryRecipes(unittest.TestCase):
                          100 + 0xFFFF_FFFF * 1_000_000_000)
         self.assertEqual(recipe.decode(expiring(logical=2**64 - 1)).expiry.deadline, 2**64 - 1)
 
-    def test_started_and_expired_keep_the_exact_finish_identity_shape(self):
-        value = recipe.decode(started())
-        self.assertEqual(value.kind, "MarkDeliveryStarted")
-        self.assertEqual((value.operation, value.publication, value.claim),
-                         ((1, 1, 0, 22), (1, 1, 0, 40), (1, 1, 0, 21)))
+    def test_expired_keeps_the_exact_finish_identity_shape(self):
         value = recipe.decode(expired())
         self.assertEqual(value.kind, "ExpireDelivery")
-        self.assertEqual(value.finish.claim, (1, 1, 0, 21))
-        self.assertEqual(value.operation, value.finish.operation)
+        self.assertEqual((value.operation, value.finish.publication, value.finish.claim),
+                         ((1, 1, 0, 22), (1, 1, 0, 40), (1, 1, 0, 21)))
         self.assertEqual(value.observed.logical, value.expiry.deadline)
 
     def test_nothing_expires_before_its_deadline(self):
@@ -75,7 +68,7 @@ class MessageExpiryRecipes(unittest.TestCase):
                 recipe.decode(data)
 
     def test_every_truncation_and_trailing_alias_is_refused(self):
-        for data in (expiring(), expiring(retained_admission()), expiring(qos0()), replay_at(), started(), expired()):
+        for data in (expiring(), expiring(retained_admission()), expiring(qos0()), replay_at(), expired()):
             for cut in range(len(data)):
                 with self.subTest(kind=data[6], cut=cut), self.assertRaises(recipe.RecipeError):
                     recipe.decode(data[:cut])
@@ -83,7 +76,7 @@ class MessageExpiryRecipes(unittest.TestCase):
                 recipe.decode(data + b"\x00")
 
     def test_extension_nesting_and_base_aliases_are_bounded(self):
-        for child in (expiring(), replay_at(), started(), expired()):
+        for child in (expiring(), replay_at(), expired()):
             with self.assertRaisesRegex(recipe.RecipeError, "nested"):
                 recipe.decode(expiring(child))
         for nested in (admission(retain=1), admission(qos=0, retain=0)):
@@ -134,21 +127,14 @@ class MessageExpiryFormatsAndScope(unittest.TestCase):
         self.assertEqual([(d.code, d.pointer) for d in self.contracts.check_value(value)],
                          [("u64-out-of-range", "/publications/0/expiry/from")])
 
-    def test_started_claim_and_outer_fact_must_agree(self):
-        value = json.loads((ROOT / "contracts/examples/v1/valid/trace-record-message-expiry-recovered-started.json").read_text())
-        self.assertEqual(self.contracts.check_value(value), [])
-        value["payload"]["facts"][0]["claim"]["started"] = False
-        self.assertTrue(self.contracts.check_value(value))
-
     def test_readable_lifetime_never_extends_historical_qualification(self):
         self.assertNotIn(results.FIXTURE_MESSAGE_EXPIRY_SCOPE, self.unmet(self.base))
         self.assertIn(results.FIXTURE_MESSAGE_EXPIRY_SCOPE, self.unmet(self.snapshot()))
-        for data in (expiring(), replay_at(), started(), expired()):
+        for data in (expiring(), replay_at(), expired()):
             value = {"outbound": [], "operations": [{"recipe_hex": data.hex(), "decision": {}}]}
             self.assertIn(results.FIXTURE_MESSAGE_EXPIRY_SCOPE, self.unmet(value))
-        for kind in ("DeliveryStarted", "DeliveryExpired"):
-            value = {"outbound": [], "operations": [{"recipe_hex": "", "decision": {"facts": {"kind": kind}}}]}
-            self.assertIn(results.FIXTURE_MESSAGE_EXPIRY_SCOPE, self.unmet(value))
+        value = {"outbound": [], "operations": [{"recipe_hex": "", "decision": {"facts": {"kind": "DeliveryExpired"}}}]}
+        self.assertIn(results.FIXTURE_MESSAGE_EXPIRY_SCOPE, self.unmet(value))
         record = SimpleNamespace(kind="CommandSubmitted", payload={"command_kind": "TimedReplaySubscriptions"})
         self.assertIn(results.FIXTURE_MESSAGE_EXPIRY_SCOPE, self.unmet(records=[record]))
 

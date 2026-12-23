@@ -53,7 +53,6 @@ pub enum RecoveredFact {
         qos: Qos,
         claim: Option<DeliveryClaim>,
         expiry: Option<MessageExpiry>,
-        started: bool,
         cause: DeliveryCause,
         /// Its place among those of its target (`WorkCursor::order_rev`).
         order_rev: Revision,
@@ -229,8 +228,6 @@ impl RecoveryOrder {
 /// peer received a complete packet.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FrameProgress {
-    /// At least one byte was accepted for this exact frame and connection.
-    Started,
     /// The message expired before the first byte of this exact frame, which
     /// certainly wrote none; generic failure says less.
     Expired,

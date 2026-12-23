@@ -169,7 +169,7 @@ FIXTURE_RECEIPT_SCOPE = "the fixture-based qualifier does not cover live receipt
 FIXTURE_SESSION_SCOPE = "the fixture-based qualifier does not cover product session lifecycle"
 FIXTURE_ROUTING_SCOPE = "the fixture-based qualifier does not cover hierarchical or No Local routing"
 FIXTURE_RETAINED_SCOPE = "the fixture-based qualifier does not cover retained storage or replay"
-FIXTURE_MESSAGE_EXPIRY_SCOPE = "the fixture-based qualifier does not cover message expiry, transmission start or temporal quarantine"
+FIXTURE_MESSAGE_EXPIRY_SCOPE = "the fixture-based qualifier does not cover message expiry"
 FIXTURE_WILL_SCOPE = "the fixture-based qualifier does not cover product Will publication"
 FIXTURE_PROPERTIES_SCOPE = "the fixture-based qualifier does not cover MQTT 5 PUBLISH application properties"
 
@@ -222,7 +222,6 @@ def _scope_unmet(contracts, scenario_path, trace_path):
         will |= bool(snapshot.get("wills", ()))
         retained |= bool(snapshot.get("retained", ()))
         message_expiry |= any(row.get("expiry") is not None for row in snapshot.get("publications", ()))
-        message_expiry |= any(row.get("started", False) for row in snapshot.get("outbound", ()))
         retained |= any(row.get("retain", False) or row.get("retained_version") is not None
                         for row in snapshot.get("publications", ()))
         retained |= any(row.get("retain", False) or row.get("cause") == "RetainedReplay"
@@ -277,7 +276,7 @@ def _scope_unmet(contracts, scenario_path, trace_path):
             qos0_delivery |= facts.get("kind") == "DeliveryConsumed"
             session_lifecycle |= facts.get("kind") == "SessionLifecycle"
             retained |= facts.get("kind") == "RetainedQos0Stored"
-            message_expiry |= facts.get("kind") in {"DeliveryStarted", "DeliveryExpired"}
+            message_expiry |= facts.get("kind") == "DeliveryExpired"
             will |= facts.get("kind") == "WillPublished"
     for record in run.trace.records:
         payload = record.payload
@@ -291,8 +290,8 @@ def _scope_unmet(contracts, scenario_path, trace_path):
         retained |= payload.get("command_kind") in {"RetainedPublication", "RetainedQos0", "ReplaySubscriptions"}
         publish_properties |= payload.get("command_kind") == "AnnotatedPublication"
         message_expiry |= payload.get("command_kind") in {
-            "ExpiringPublication", "TimedReplaySubscriptions", "MarkDeliveryStarted", "ExpireDelivery",
-            "DeliveryStarted", "MessageExpire", "MessageExpiry"}
+            "ExpiringPublication", "TimedReplaySubscriptions", "ExpireDelivery",
+            "MessageExpire", "MessageExpiry"}
         message_expiry |= payload.get("expiry") is not None or payload.get("message_expiry_interval") is not None
         if record.kind in {"PeerPacketSent", "ClientBytesReceived"}:
             message_expiry |= _wire_message_expiry(payload.get("bytes_hex", ""))
@@ -319,8 +318,7 @@ def _scope_unmet(contracts, scenario_path, trace_path):
             if fact["kind"] != "OutboundDelivery":
                 continue
             qos0_delivery |= fact.get("qos", 1) == 0
-            message_expiry |= fact.get("expiry") is not None or fact.get("started", False)
-            message_expiry |= bool(fact.get("claim") and fact["claim"].get("started", False))
+            message_expiry |= fact.get("expiry") is not None
             if fact["claim"] is not None:
                 unsupported = True
                 continue

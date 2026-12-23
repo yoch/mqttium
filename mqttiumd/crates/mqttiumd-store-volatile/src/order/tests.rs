@@ -223,7 +223,6 @@ fn drawn(random: &mut Random) -> World<VolatileStore> {
             6 => Some(expiry(NOW.logical + 1)),
             _ => None,
         };
-        let timed = publication.expiry.is_some();
         for &index in &indexes {
             if random.one_in(4) {
                 let packet_id = packet(state.outbound.len() as u64);
@@ -237,7 +236,6 @@ fn drawn(random: &mut Random) -> World<VolatileStore> {
                         target_revision: Revision::new(1),
                         packet_id,
                         claim: operation_id(id.epoch(), id.sequence().get()),
-                        started: timed && random.one_in(2),
                     },
                 );
             }
@@ -480,7 +478,7 @@ fn a_purge_page_is_the_one_its_definition_selects() {
 
 /// The page of a sweep as it is defined: of the publications after the
 /// cursor, the first `limit` in order; of those that expired, the unclaimed
-/// deliveries, the retained values, the claims not seen started.
+/// deliveries and the retained values. Third, the claimed ones, which stay.
 fn sweep_by_definition(
     store: &VolatileStore,
     after: Option<PublicationId>,
@@ -495,7 +493,7 @@ fn sweep_by_definition(
     ids.sort_unstable();
     let more = ids.len() > limit;
     ids.truncate(limit);
-    let (mut removed, mut retained, mut uncertain) = (Vec::new(), 0, 0);
+    let (mut removed, mut retained, mut claimed) = (Vec::new(), 0, 0);
     for &id in &ids {
         let expiry = store.publications.get(&id).and_then(|row| row.expiry());
         if expiry.is_none_or(|expiry| expiry.state(NOW) != ExpiryState::Expired) {
@@ -504,8 +502,8 @@ fn sweep_by_definition(
         retained += (store.retained.values())
             .filter(|value| value.publication == id)
             .count() as u32;
-        uncertain += (store.outbound.iter())
-            .filter(|(delivery, claim)| delivery.publication == id && !claim.started)
+        claimed += (store.outbound.iter())
+            .filter(|(delivery, _)| delivery.publication == id)
             .count() as u32;
         removed.extend(
             (store.obligations.iter())
@@ -517,14 +515,14 @@ fn sweep_by_definition(
     }
     removed.sort_unstable();
     let next = ids.last().copied().filter(|_| more);
-    (removed, retained, uncertain, next)
+    (removed, retained, claimed, next)
 }
 
 /// Whole passes, commands between their pages.
 #[test]
 fn a_sweep_page_is_the_one_its_definition_selects() {
     let mut random = Random(0x2545_f491_4f6c_dd1d);
-    let (mut removed, mut retained, mut uncertain) = (0, 0, 0);
+    let (mut removed, mut retained, mut claimed) = (0, 0, 0);
     for _ in 0..200 {
         let mut world = drawn(&mut random);
         assert!(world.store.validated);
@@ -537,6 +535,7 @@ fn a_sweep_page_is_the_one_its_definition_selects() {
             world.store.spill_inline_live();
             let limit = 1 + random.below(u64::from(MESSAGE_EXPIRY_SWEEP_PUBLICATIONS)) as u32;
             let expected = sweep_by_definition(&world.store, after, limit as usize);
+            claimed += expected.2;
             let page = world
                 .store
                 .expire_messages(NOW, after.map(ExpiryCursor::AfterPublication), limit)
@@ -553,11 +552,10 @@ fn a_sweep_page_is_the_one_its_definition_selects() {
                 .collect();
             removed += ended.len();
             retained += page.retained_removed;
-            uncertain += page.quarantined;
             assert_eq!(page.more, expected.3.is_some());
             assert_eq!(
-                (ended, page.retained_removed, page.quarantined, next),
-                expected
+                (ended, page.retained_removed, next),
+                (expected.0, expected.1, expected.3)
             );
             check_order(&world.store);
             after = next;
@@ -567,8 +565,8 @@ fn a_sweep_page_is_the_one_its_definition_selects() {
         }
     }
     assert!(
-        removed > 500 && retained > 100 && uncertain > 500,
-        "{removed} deliveries, {retained} retained values, {uncertain} uncertain"
+        removed > 500 && retained > 100 && claimed > 500,
+        "{removed} deliveries, {retained} retained values, {claimed} claimed"
     );
 }
 

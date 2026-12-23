@@ -522,7 +522,7 @@ fn with_runtime_at(
         #[cfg(test)]
         force_pubrec_capacity: None,
         #[cfg(test)]
-        hold_delivery_started: false,
+        hold_delivery_claimed: false,
         hold_effects: false,
         hold_inbound_released: false,
         #[cfg(test)]
@@ -2380,7 +2380,7 @@ fn expiring_received_puback_disconnect_preserves_exact_durable_finish() {
         assert_eq!(body.last(), Some(&b'v'));
         // Observe authentic writer receipts only to establish the cut. Forward
         // those same values unchanged to the unread reactor lane: no invented
-        // FrameResult or StoreReply and no owner knowledge of Started yet.
+        // FrameResult or StoreReply.
         let (held_tx, held_rx) = std::sync::mpsc::sync_channel(net::WRITTEN_SLOTS);
         let mut genuine_started = false;
         loop {
@@ -2404,7 +2404,6 @@ fn expiring_received_puback_disconnect_preserves_exact_durable_finish() {
         let before =
             mqttiumd_store_sqlite::SqliteStore::inspect(&path.join("store.sqlite")).unwrap();
         assert_eq!(before.outbound[&target.delivery].claim, target.claim);
-        assert!(!before.outbound[&target.delivery].started);
         // Valid PUBACK then ordinary MQTT DISCONNECT in stream order; the
         // runtime's decoder entry point freezes the exact registered target.
         runtime
@@ -2534,7 +2533,6 @@ fn a_publish_that_may_have_left_is_sent_again_after_its_lifetime() {
         until(runtime, quiet);
         let state = mqttiumd_store_sqlite::SqliteStore::inspect(&store).unwrap();
         assert_eq!(state.outbound[&target.delivery].claim, target.claim);
-        assert!(!state.outbound[&target.delivery].started);
 
         thread::sleep(Duration::from_millis(1_100).saturating_sub(published.elapsed()));
         let (resumed, mut receiver) = peer(runtime);
@@ -9096,8 +9094,8 @@ fn accepted_frames_reserve_their_terminal_fact_before_reactor_backpressure() {
             r.frames.is_empty() && r.inputs.is_empty() && r.work_reads.is_empty()
         });
         let mut retained = false;
-        // Drive the configured reservation to saturation, including both start
-        // and terminal facts reserved for expiring frames.
+        // Drive the configured reservation to saturation, with the fact
+        // reserved for each accepted frame.
         for _ in 0..(2 * TERMINAL_INPUTS / CONNECTIONS + 2) {
             for generation in &generations {
                 for _ in 0..3 {
@@ -9106,7 +9104,7 @@ fn accepted_frames_reserve_their_terminal_fact_before_reactor_backpressure() {
             }
             runtime.drain_inputs().unwrap();
             assert!(
-                runtime.terminal_inputs.len() + 2 * runtime.frames.len() <= TERMINAL_INPUTS,
+                runtime.terminal_inputs.len() + runtime.frames.len() <= TERMINAL_INPUTS,
                 "terminal_fact_reservation_overcommitted: facts={} accepted_frames={} reserve={}",
                 runtime.terminal_inputs.len(),
                 runtime.frames.len(),
@@ -12172,7 +12170,7 @@ fn direct_runtime<'a>(
         #[cfg(test)]
         force_pubrec_capacity: None,
         #[cfg(test)]
-        hold_delivery_started: false,
+        hold_delivery_claimed: false,
         hold_effects: false,
         hold_inbound_released: false,
         #[cfg(test)]

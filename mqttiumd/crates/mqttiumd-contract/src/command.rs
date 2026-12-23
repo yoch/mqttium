@@ -42,7 +42,7 @@
 //!   received:8 interval_seconds:u32
 //! kind 14, TimedReplaySubscriptions:
 //!   nested_len:u32 nested_legacy_recipe (kind 12) observed:8
-//! kind 15, MarkDeliveryStarted: the kind-5 fields
+//! kind 15: not used
 //! kind 16, ExpireDelivery:
 //!   the kind-5 fields, received:8 interval_seconds:u32 observed:8
 //! kinds 26 to 28, publications to more than 1,024 targets: see `wide`
@@ -59,8 +59,7 @@ use crate::ids::{
     PayloadId, PublicationId, RequestId, Revision, SessionId,
 };
 pub use crate::message_expiry::{
-    ExpireDelivery, ExpiringAdmission, ExpiringPublication, MarkDeliveryStarted,
-    TimedReplaySubscriptions,
+    ExpireDelivery, ExpiringAdmission, ExpiringPublication, TimedReplaySubscriptions,
 };
 use crate::packet::{Qos, SharedBytes};
 use crate::pubsub::{GrantedSubscriptionChange, MAX_FILTERS, SubscriptionChange};
@@ -619,7 +618,6 @@ pub enum Recipe {
     WillPublication(crate::will::WillPublication),
     ExpiringPublication(ExpiringPublication),
     TimedReplaySubscriptions(TimedReplaySubscriptions),
-    MarkDeliveryStarted(MarkDeliveryStarted),
     ExpireDelivery(ExpireDelivery),
     RetainedPublication(crate::retained::RetainedPublication),
     RetainedQos0(crate::retained::RetainedQos0),
@@ -786,7 +784,6 @@ impl Recipe {
                 ExpiringAdmission::WideQos0(value) => value.operation,
             },
             Self::TimedReplaySubscriptions(value) => value.replay.update.operation,
-            Self::MarkDeliveryStarted(value) => value.operation,
             Self::ExpireDelivery(value) => value.finish.operation,
             Self::RetainedPublication(value) => value.admission.operation,
             Self::RetainedQos0(value) => value.operation,
@@ -815,8 +812,7 @@ impl Recipe {
             Self::ClaimDelivery(_)
             | Self::FinishDelivery(_)
             | Self::PreparePubrel(_)
-            | Self::ConsumeDelivery(_)
-            | Self::MarkDeliveryStarted(_) => Ok(()),
+            | Self::ConsumeDelivery(_) => Ok(()),
             Self::AdmitPublication(admit) => admit.check_retained(),
             Self::ClaimedPublication(claimed) => claimed.check(),
             _ => self.check_other(),
@@ -832,7 +828,6 @@ impl Recipe {
             Self::WillPublication(value) => value.check(),
             Self::ExpiringPublication(value) => value.check(),
             Self::TimedReplaySubscriptions(value) => value.check(),
-            Self::MarkDeliveryStarted(_) => Ok(()),
             Self::ExpireDelivery(value) => value.check(),
             Self::RetainedPublication(_) | Self::RetainedQos0(_) | Self::ReplaySubscriptions(_) => {
                 crate::retained::check(self)
@@ -890,18 +885,6 @@ impl Recipe {
             Self::WillPublication(value) => value.encode(out),
             Self::ExpiringPublication(value) => value.encode(out)?,
             Self::TimedReplaySubscriptions(value) => value.encode(out)?,
-            Self::MarkDeliveryStarted(value) => {
-                out.push(15);
-                encode_delivery(
-                    out,
-                    value.operation,
-                    value.delivery,
-                    value.target,
-                    value.target_revision,
-                    value.packet_id,
-                );
-                out.extend_from_slice(&value.claim.to_be_bytes());
-            }
             Self::ExpireDelivery(value) => {
                 out.push(16);
                 let finish = value.finish;
@@ -1102,18 +1085,6 @@ impl Recipe {
                 max_targets,
                 max_topic_len,
             )?),
-            15 => {
-                let (operation, delivery, target, target_revision, packet_id) =
-                    reader.delivery()?;
-                Self::MarkDeliveryStarted(MarkDeliveryStarted {
-                    operation,
-                    delivery,
-                    target,
-                    target_revision,
-                    packet_id,
-                    claim: reader.operation()?,
-                })
-            }
             16 => {
                 let (operation, delivery, target, target_revision, packet_id) =
                     reader.delivery()?;

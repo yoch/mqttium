@@ -97,13 +97,9 @@ pub(crate) fn delivery_claim(
     let claim = DeliveryClaim {
         operation: claim.claim,
         packet_id: claim.packet_id,
-        started: claim.started,
         await_pubcomp: record.phase == ObligationPhase::AwaitPubcomp,
     };
-    let timed = store
-        .publication_view(&delivery.publication)
-        .is_some_and(|p| p.expiry.is_some());
-    if !claim.valid_for(record.qos, timed) {
+    if !claim.valid_for(record.qos) {
         return Err(ReadError::InvalidData);
     }
     Ok(Some(claim))
@@ -652,7 +648,6 @@ impl FactRef<'_> {
                         .publication_view(&delivery.publication)
                         .ok_or(ReadError::InvalidData)?
                         .expiry(),
-                    started: claim.is_some_and(|c| c.started),
                     claim,
                     cause: record.cause,
                     order_rev: record.order_rev,

@@ -107,20 +107,8 @@ pub struct TimedReplaySubscriptions {
     pub observed: MessageTime,
 }
 
-/// Records only a positive-byte socket observation, guarded by the exact claim.
-/// An unmarked recovered claim is uncertain, not proof that it never started.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct MarkDeliveryStarted {
-    pub operation: OperationId,
-    pub delivery: DeliveryId,
-    pub target: SessionId,
-    pub target_revision: Revision,
-    pub packet_id: OutboundPacketId,
-    pub claim: OperationId,
-}
-
 /// Cancels a claimed copy only with a correlated certain-never-started frame.
-/// The store must additionally guard the claim and refuse a started delivery.
+/// The store guards the claim.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ExpireDelivery {
     pub finish: FinishDelivery,

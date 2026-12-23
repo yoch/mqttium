@@ -40,9 +40,7 @@ use mqttiumd_contract::ids::{
     PayloadId, PayloadSeq, PublicationId, PublicationSeq, Revision, RunEpoch, SessionId,
     StoreIncarnation,
 };
-use mqttiumd_contract::message_expiry::{
-    ExpireDelivery, ExpiryState, MarkDeliveryStarted, MessageExpiry, MessageTime,
-};
+use mqttiumd_contract::message_expiry::{ExpireDelivery, ExpiryState, MessageExpiry, MessageTime};
 use mqttiumd_contract::ordered_map::OrderedMap;
 use mqttiumd_contract::outcome::{
     CommitFacts, OpeningOutcome, RejectReason, StoreOutcome, StoreViolation,
@@ -225,7 +223,6 @@ impl InlineLive {
 
     pub(crate) const fn outbound(&self) -> OutboundRecord {
         OutboundRecord {
-            started: false,
             target: self.target,
             target_revision: self.target_revision,
             packet_id: self.packet_id,
@@ -2232,7 +2229,6 @@ impl VolatileStore {
             self.outbound.insert(
                 target.delivery,
                 OutboundRecord {
-                    started: false,
                     target: target.session,
                     target_revision: target.session_revision,
                     packet_id: claim.packet_id,
@@ -2301,7 +2297,6 @@ impl VolatileStore {
             | Recipe::FinishDelivery(_)
             | Recipe::PreparePubrel(_)
             | Recipe::ConsumeDelivery(_)
-            | Recipe::MarkDeliveryStarted(_)
             | Recipe::ExpireDelivery(_)
             | Recipe::ReleaseInbound(_) => false,
             Recipe::ChangeSubscriptions(update) => update.session == session,
@@ -2569,7 +2564,6 @@ impl VolatileStore {
         self.outbound.insert(
             command.delivery,
             OutboundRecord {
-                started: false,
                 target: command.target,
                 target_revision: command.target_revision,
                 packet_id: command.packet_id,
@@ -2703,51 +2697,6 @@ impl VolatileStore {
         })
     }
 
-    fn exec_started(&mut self, command: &MarkDeliveryStarted) -> Step<CommitFacts> {
-        let failed = CommitErr::Refused(RejectReason::PreconditionFailed);
-        self.active_session(command.target, command.target_revision)
-            .map_err(CommitErr::Refused)?;
-        if self
-            .publications
-            .get(&command.delivery.publication)
-            .and_then(VPublication::expiry)
-            .is_none()
-        {
-            return Err(failed);
-        }
-        if self
-            .obligations
-            .get(&command.delivery)
-            .is_none_or(|r| r.phase != ObligationPhase::Pending)
-        {
-            return Err(failed);
-        }
-        let slot = self.outbound.get(&command.delivery).ok_or(failed)?;
-        if slot.target != command.target
-            || slot.target_revision != command.target_revision
-            || slot.packet_id != command.packet_id
-            || slot.claim != command.claim
-        {
-            return Err(failed);
-        }
-        let next_accounts = self
-            .charged(self.accounts, Accounts::RECEIPT)
-            .map_err(CommitErr::Refused)?;
-        let _next_rev = self.next_revision()?;
-
-        self.outbound
-            .get_mut(&command.delivery)
-            .expect("preflighted")
-            .started = true;
-        self.accounts = next_accounts;
-        Ok(CommitFacts::DeliveryStarted {
-            delivery: command.delivery,
-            target: command.target,
-            packet_id: command.packet_id,
-            claim: command.claim,
-        })
-    }
-
     fn exec_pubrel(&mut self, command: &FinishDelivery) -> Step<CommitFacts> {
         let failed = CommitErr::Refused(RejectReason::PreconditionFailed);
         self.active_session(command.target, command.target_revision)
@@ -2784,16 +2733,14 @@ impl VolatileStore {
 
     fn exec_expired(&mut self, command: &ExpireDelivery) -> Step<CommitFacts> {
         let failed = CommitErr::Refused(RejectReason::PreconditionFailed);
-        let slot = self.outbound.get(&command.finish.delivery).ok_or(failed)?;
         let publication = self
             .publications
             .get(&command.finish.delivery.publication)
             .ok_or(failed)?;
-        if slot.started
-            || self
-                .obligations
-                .get(&command.finish.delivery)
-                .is_none_or(|r| r.phase != ObligationPhase::Pending)
+        if self
+            .obligations
+            .get(&command.finish.delivery)
+            .is_none_or(|r| r.phase != ObligationPhase::Pending)
             || publication.expiry() != Some(command.expiry)
             || command.expiry.state(command.observed) != ExpiryState::Expired
         {
@@ -3444,7 +3391,6 @@ impl VolatileStore {
                     };
                     self.exec_page(command, ruled)
                 }
-                Recipe::MarkDeliveryStarted(cmd) => self.exec_started(cmd),
                 Recipe::ExpireDelivery(cmd) => self.exec_expired(cmd),
                 Recipe::ReleaseInbound(release) => self.exec_release(release),
                 Recipe::ChangeSubscriptions(ChangeSubscriptions {
@@ -3581,10 +3527,8 @@ impl DurableStore for VolatileStore {
                     .get(&delivery)
                     .ok_or(ReadError::InvalidData)?;
                 read::check_delivery_metadata(self, delivery, record)?;
-                if let Some(claim) = read::delivery_claim(self, delivery, record)? {
-                    // A claimed copy stays; one not seen started may have
-                    // been sent or not.
-                    result.quarantined += u32::from(!claim.started);
+                if read::delivery_claim(self, delivery, record)?.is_some() {
+                    // A claimed copy stays: it may have been sent.
                     continue;
                 }
                 let ended = ExpiredDelivery {

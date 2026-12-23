@@ -289,7 +289,7 @@ impl EffectSink for Sink<'_, '_> {
                 if self
                     .terminal_inputs
                     .len()
-                    .checked_add(2 * self.frames.len())
+                    .checked_add(self.frames.len())
                     .is_none_or(|used| used >= self.limits.terminal_inputs)
                     || self.frames.len() >= self.limits.frames
                 {
@@ -702,7 +702,7 @@ impl EffectSink for Sink<'_, '_> {
                 if self
                     .terminal_inputs
                     .len()
-                    .checked_add(2 * self.frames.len())
+                    .checked_add(self.frames.len())
                     .is_none_or(|used| used >= self.limits.terminal_inputs)
                     || self.frames.len() >= self.limits.frames
                 {
@@ -1071,7 +1071,7 @@ impl EffectSink for Sink<'_, '_> {
                 if self
                     .terminal_inputs
                     .len()
-                    .checked_add(2 * self.frames.len())
+                    .checked_add(self.frames.len())
                     .is_none_or(|used| used >= self.limits.terminal_inputs)
                     || self.frames.len() >= self.limits.frames
                 {

@@ -567,7 +567,6 @@ impl InFlight {
 enum DeliveryFactKind {
     Claimed,
     Finished,
-    Started,
     PubrelReady,
     Expired,
 }
@@ -628,12 +627,6 @@ impl CompactFacts {
                 packet_id,
                 claim,
             }
-            | CommitFacts::DeliveryStarted {
-                delivery,
-                target,
-                packet_id,
-                claim,
-            }
             | CommitFacts::DeliveryPubrelReady {
                 delivery,
                 target,
@@ -654,7 +647,6 @@ impl CompactFacts {
                 let kind = match facts {
                     CommitFacts::DeliveryClaimed { .. } => DeliveryFactKind::Claimed,
                     CommitFacts::DeliveryFinished { .. } => DeliveryFactKind::Finished,
-                    CommitFacts::DeliveryStarted { .. } => DeliveryFactKind::Started,
                     CommitFacts::DeliveryPubrelReady { .. } => DeliveryFactKind::PubrelReady,
                     CommitFacts::DeliveryExpired { .. } => DeliveryFactKind::Expired,
                     _ => panic!("matched delivery commit facts variant"),
@@ -733,18 +725,6 @@ impl CompactFacts {
                         claim,
                     } => (
                         DeliveryFactKind::Finished,
-                        delivery,
-                        target,
-                        packet_id,
-                        claim,
-                    ),
-                    CommitFacts::DeliveryStarted {
-                        delivery,
-                        target,
-                        packet_id,
-                        claim,
-                    } => (
-                        DeliveryFactKind::Started,
                         delivery,
                         target,
                         packet_id,
@@ -5372,13 +5352,12 @@ impl Owner {
                     qos,
                     claim,
                     expiry,
-                    started,
                     ..
                 } => self.valid_outbound_fact(
                     *delivery,
                     *target,
                     *target_revision,
-                    (*qos, *claim, *expiry, *started),
+                    (*qos, *claim, *expiry),
                     &page,
                 ),
                 RecoveredFact::Epoch { incarnation, epoch } => {
@@ -6253,7 +6232,6 @@ impl Owner {
                 qos,
                 claim,
                 expiry,
-                started,
                 cause,
                 order_rev,
             } => self.add_outbound_fact(
@@ -6264,7 +6242,7 @@ impl Owner {
                 *target,
                 *target_revision,
                 *cause,
-                (*qos, *claim, *expiry, *started),
+                (*qos, *claim, *expiry),
             )?,
             RecoveredFact::Epoch { .. } => self.epoch_recovered = true,
             RecoveredFact::Limits {

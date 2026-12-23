@@ -904,7 +904,7 @@ fn threaded_a_continuation_takes_no_ordinary_place() {
 }
 
 /// An answer a test holds back keeps its charge: four places, one taken
-/// by a delivery's start answer the test holds (`hold_delivery_started`),
+/// by the answer of a delivery's claim, which the test holds (`hold_delivery_claimed`),
 /// then four QoS 1 publications are offered: three places are left to
 /// them while the answer is held. Every PUBACK arrives, the held answer
 /// put back in its lane, and the dispatch check (`check_reservations`)
@@ -926,9 +926,9 @@ fn a_held_answer_keeps_its_charge(mode: Mode) {
             b'r',
         );
         let (publisher, mut publisher_client) = connected(runtime, b"held-publisher");
-        // A publication that expires: its delivery's start is stored, and
-        // the answer of that command is held back.
-        runtime.hold_delivery_started = true;
+        // A publication that expires: its delivery is claimed by a command
+        // of its own, and the answer of that command is held back.
+        runtime.hold_delivery_claimed = true;
         runtime
             .packet(
                 publisher,
@@ -944,7 +944,7 @@ fn a_held_answer_keeps_its_charge(mode: Mode) {
         assert_eq!(
             runtime.held_results.len(),
             1,
-            "{mode:?}: no start answer held"
+            "{mode:?}: no answer of a claim held"
         );
         let first = frames_of(runtime, &mut publisher_client, 0x40, 1);
         for id in 2..=ROOM as u8 + 1 {
