@@ -367,6 +367,25 @@ mod tests {
         assert!(line.is_empty() && line.may_read(a, || ON) && !line.waits_for_room());
     }
 
+    /// Of two sessions whose pages were empty, the one that began to wait first
+    /// goes first, whichever page came last.
+    #[test]
+    fn two_empty_pages_leave_their_sessions_in_order() {
+        let [a, b] = [1, 2].map(SessionId::new);
+        let mut line = ReadLine::new(8);
+        line.wait(a, ON);
+        line.wait(b, ON);
+        line.begin(a, ON, read(1));
+        line.begin(b, ON, read(2));
+        line.end(a, read(1), true);
+        line.wait(a, ON);
+        line.refused(ON, 7);
+        line.end(b, read(2), true);
+        assert!(!line.may_read(b, || ON));
+        line.wait(b, ON);
+        assert!(line.is_first(a), "{line:?}");
+    }
+
     /// The place of a session whose page was empty ends with its connection,
     /// and the page of an earlier connection does not end that of the next.
     #[test]

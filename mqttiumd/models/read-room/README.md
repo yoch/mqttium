@@ -124,7 +124,8 @@ takes its place. A content that leaves the memory, a read that ends and a
 connection that ends may each give this room. Without one of them the line can
 stop for ever:
 `mut-written-content-wakes-nobody`, `mut-page-wakes-nobody`,
-`mut-end-of-connection-wakes-nobody`.
+`mut-end-of-connection-wakes-nobody`. The code does not wait for one of the
+three: it looks after each step of the owner whether the first has room now.
 
 So nothing may appear in the meantime that only a new look would find:
 
@@ -220,29 +221,30 @@ not slow always ends.
 ## Correspondence
 
 The tests are in `owner/pubsub/tests/outgoing_bytes.rs` and `owner/tests.rs` of
-the core; in the broker those of the line are in
-`runtime_tests/page_admission.rs`, and those of the note in `runtime/room.rs`. A
-guard is pending until the test named beside it has been seen to fail with its
-defect. Where no name is given the test is still to be chosen.
+the core; in the broker those of the line are in `runtime/turns.rs`,
+`delivery_shard/fence_tests.rs` and `runtime_tests/page_admission.rs`, those of
+the note in `runtime/room.rs`, and that of the table in `tests/limits_wire.rs`.
+A guard is pending until the test named beside it has been seen to fail with its
+defect.
 
 | Model action | Rule | Code | Replay |
 | - | - | - | - |
 | `Publish` | a stored message makes its session wait | `Connections::mark_dirty_from` | none |
-| `Claim`, `ClaimWithoutRoom` | 3 | an inline claim committed with its admission (`Owner::plan_inline_claim`) | `a_claim_of_a_shard_does_not_wait_for_room` |
-| `TakeRoom` | 1, 3, 5 | `Owner::plan_page_read` | `a_read_takes_the_room_of_its_page_before_it_is_asked_for` (`mut-room-after-the-read`) |
-| `Wait` | 3, 6 | `ReadLine::wait`: the first in the line stays refused until the next event | `a_long_message_leaves_before_the_short_ones_that_come_after_it` (`mut-any-room-is-enough`) |
+| `Claim`, `ClaimWithoutRoom` | 3 | an inline claim committed with its admission (`Owner::plan_inline_claim`) | `a_claim_of_a_shard_does_not_wait_for_room`, `no_message_is_claimed_while_a_read_waits` (`mut-claim-passes-the-line`); `a_client_that_holds_enough_is_given_no_claimed_content` (`mut-a-claim-forgets-the-bound`); `what_waits_for_the_window_counts_for_a_client` (`mut-the-bound-forgets-what-waits-for-the-window`) |
+| `TakeRoom` | 1, 3, 5 | `Owner::plan_page_read` | `a_read_takes_the_room_of_its_page_before_it_is_asked_for` (`mut-room-after-the-read`, `mut-the-longest-only-alone`, `mut-any-room-is-enough`); `a_client_that_holds_enough_is_read_for_once_it_wrote` (`mut-no-bound-for-a-client`); `a_client_is_read_for_whatever_waits_behind_the_message_it_lacks` (`mut-the-bound-counts-what-cannot-be-sent`); `a_store_as_full_as_its_limit_is_delivered` (`released-rows-of-the-table`) |
+| `Wait` | 3, 6 | `ReadLine::wait`: the first in the line stays refused until the next event | `a_long_message_leaves_before_the_short_ones_that_come_after_it` |
 | `Read` | 1, 2 | `Effect::LoadWork`, whose page stops at its bound in bytes | `a_message_longer_than_a_page_is_read_alone` (`mut-same-bound-again`) |
-| `Apply` | 1, 2, 3 | `Owner::plan_work_page` | `a_message_longer_than_a_page_keeps_its_place` (`mut-empty-page-goes-behind`) |
-| `Write` | 4, 7 | the transport has taken the last byte of the PUBLISH: `Deliveries::mark_written`, or `Deliveries::written_through` for one without a report of its own | `a_written_message_gives_its_content_back` (`mut-content-leaves-at-the-acknowledgement`) |
-| `Acknowledge` | 7 | PUBACK, or the end of a QoS 2 exchange | `a_silent_client_gives_its_room_and_reads_nothing_until_it_acknowledges` (`mut-full-window-stays-in-line`, `mut-opened-window-asks-nothing`) |
-| `GiveUp` | 6 | `Owner::evict_unsendable_payloads`, then `Owner::give_back_unsendable` while the line waits | the same (`mut-waiting-content-stays`); `a_page_takes_the_content_that_waits_behind_a_message_without_it` (`mut-content-behind-a-gap-stays`); `a_stored_qos0_message_behind_a_full_window_gives_its_content_back`, `a_message_finds_room_again_whatever_waits_behind_it` (`released-qos0`) |
+| `Apply` | 1, 2, 3 | `Owner::plan_work_page` | `a_message_longer_than_a_page_keeps_its_place` (`mut-empty-page-goes-behind`); `two_empty_pages_leave_their_sessions_in_order` (`mut-empty-page-goes-first`); `a_page_that_comes_lets_the_next_session_read` (`mut-page-wakes-nobody`); `nothing_that_cannot_be_sent_stays_while_a_read_waits` (`mut-a-page-keeps-what-cannot-be-sent`) |
+| `Write` | 4, 7 | the transport has taken the last byte of the PUBLISH: `Deliveries::mark_written`, or `Deliveries::written_through` for one without a report of its own | `a_written_message_gives_its_content_back` (`mut-content-leaves-at-the-acknowledgement`); `a_read_without_room_waits_for_the_write_that_gives_it_back` (`mut-written-content-wakes-nobody`) |
+| `Acknowledge` | 7 | PUBACK, or the end of a QoS 2 exchange | `a_silent_client_gives_its_room_and_reads_nothing_until_it_acknowledges` (`mut-full-window-stays-in-line`); `an_acknowledgement_that_opens_the_window_names_its_session` (`mut-opened-window-asks-nothing`) |
+| `GiveUp` | 6 | `Owner::evict_unsendable_payloads`, then `Owner::give_back_unsendable` while the line waits | `a_silent_client_gives_its_room_and_reads_nothing_until_it_acknowledges` (`mut-waiting-content-stays`); `a_page_takes_the_content_that_waits_behind_a_message_without_it` (`mut-content-behind-a-gap-stays`); `a_stored_qos0_message_behind_a_full_window_gives_its_content_back`, `a_message_finds_room_again_whatever_waits_behind_it` (`released-qos0`) |
 | `Note` | 9 | `RoomNote::look` notes how far the transport has got for each connection that holds some room of the stored messages | `a_content_given_after_the_note_is_for_the_next_one` (`mut-only-one-note`) |
 | `Age` | 9 | the note is two seconds old, and the first read of the line still waits (`RoomWatch::due`) | `a_first_reader_that_leaves_restarts_nothing` (`mut-each-first-reader-starts-the-time-again`) |
 | `Close` | 9 | `RoomNote::close`, and `ReadLine::unserved` for the clients that are not silent | `those_that_advance_are_closed_when_nothing_else_does_it` |
 | `Receive`, `Report` | the last one | the answer to a packet of the client goes to the transport; the end of its write is reported | `the_report_of_an_answer_is_not_that_of_a_message` (`mut-a-reply-is-taken-for-a-message`) |
 | `Ask`, `Answer` | 6 | the claim or the start of a delivery leaves for the store, and its answer comes | `nothing_that_cannot_be_sent_stays_while_a_read_waits` (`mut-an-operation-keeps-what-cannot-be-sent`) |
-| `Leave`, `Return` | 4, 10 | the connection ends; the client comes back | `a_retired_session_leaves_the_line_of_the_reads` |
-| `Drop` | 1, 10 | the answer to a read of a connection that has ended (`Owner::page_gone`) | `a_page_holds_its_room_after_its_connection` (`mut-room-returns-with-the-connection`) |
+| `Leave`, `Return` | 4, 10 | the connection ends; the client comes back | `a_retired_session_leaves_the_line_of_the_reads`; `a_connection_that_ends_lets_the_next_session_read` (`mut-end-of-connection-wakes-nobody`); `nothing_that_cannot_be_sent_stays_while_a_read_waits` (`mut-an-end-keeps-what-cannot-be-sent`); `a_place_is_that_of_one_connection` (`mut-an-ended-read-keeps-its-place`) |
+| `Drop` | 1, 10 | the answer to a read of a connection that has ended (`Owner::page_gone`) | `a_page_holds_its_room_after_its_connection` (`mut-room-returns-with-the-connection`, `mut-dropped-answer-keeps-the-room`); `a_place_is_that_of_one_connection` (`mut-an-ended-read-ends-the-next-one`) |
 | `Done` | nothing waits, and everything is acknowledged | none | none |
 
 ## What is not here

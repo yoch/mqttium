@@ -840,6 +840,43 @@ fn a_client_that_holds_enough_is_given_no_claimed_content() {
     assert!(owner.has_ready_work(TARGET), "the third is read");
 }
 
+/// What waits for a place of the window counts as well: acknowledgements that
+/// come together would give it all to the connection.
+#[test]
+fn what_waits_for_the_window_counts_for_a_client() {
+    let mut owner = world();
+    owner.pubsub.connections.as_mut_slice()[0].receive_maximum = 2;
+    for index in [0, 1] {
+        assert!(given(&mut owner, TARGET, index, 1).is_some());
+    }
+    for index in [2, 3, 4] {
+        assert!(given(&mut owner, TARGET, index, 40).is_none());
+    }
+    let full = 2 * weight(1) + 2 * weight(40);
+    assert_eq!(owner.pubsub.loaded_bytes(), full, "the last is not kept");
+}
+
+/// While a read waits for room, a message is not claimed with its admission:
+/// its content would take the room before the read.
+#[test]
+fn no_message_is_claimed_while_a_read_waits() {
+    let mut owner = world();
+    owner.enable_inline_claims();
+    owner.mark_session_dirty(TARGET, true);
+    let read = run(&mut owner, Vec::new()).1.unwrap().0;
+    page(&mut owner, read, &[]);
+    for waits in [false, true] {
+        owner.set_page_reads_wait(waits);
+        let target = super::super::super::routing::Selected {
+            session: TARGET,
+            revision: Revision::new(1),
+            qos: Qos::AtLeastOnce,
+            rap: false,
+        };
+        assert_eq!(owner.plan_inline_claim(target, 1).is_none(), waits);
+    }
+}
+
 /// What waits behind a message without its content does not keep it from being
 /// read, whatever it weighs: it leaves after it.
 #[test]
@@ -1021,6 +1058,44 @@ fn a_silent_client_gives_its_room_and_reads_nothing_until_it_acknowledges() {
     assert_eq!((sent.len(), read), (1, None));
     let third = owner.pubsub.delivery(store[2].delivery).unwrap();
     assert!(owner.pubsub.deliveries.row(third).frame.is_some());
+}
+
+/// A session whose window was full waits in no line: the end of the exchange
+/// that gives it a place names it, or nobody would read what it gave back.
+#[test]
+fn an_acknowledgement_that_opens_the_window_names_its_session() {
+    let mut owner = world();
+    owner.enable_inline_claims();
+    owner.pubsub.connections.as_mut_slice()[0].receive_maximum = 1;
+    let store = [0, 1].map(|index| recovered(index, Qos::AtLeastOnce, None, b"payload").1);
+    let one = carried(&store[0]);
+    owner.mark_session_dirty(TARGET, true);
+    let (_, read) = run(&mut owner, Vec::new());
+    let loaded = page(&mut owner, read.unwrap().0, &store);
+    let (sent, _) = run(&mut owner, loaded);
+    owner.pubsub.outgoing_limit = one;
+    assert_eq!(owner.evict_unsendable_payloads(one), one);
+    let acked = apply(
+        &mut owner,
+        Input::Packet {
+            connection: CONNECTION,
+            ingress_order: 1,
+            packet: InboundPacket::Puback {
+                packet_id: sent[0],
+                reason: 0,
+            },
+        },
+    );
+    let (effect, command) = acked
+        .into_iter()
+        .find_map(|(effect, asked)| match asked {
+            Effect::Persist { command } => Some((effect, command)),
+            _ => None,
+        })
+        .expect("the end of the exchange");
+    assert!(!owner.has_ready_work(TARGET));
+    known(&mut owner, effect, &command);
+    assert!(owner.has_ready_work(TARGET) && reported_ready(&owner, TARGET));
 }
 
 /// A stored message to be sent at QoS 0 takes no place of a window, but does

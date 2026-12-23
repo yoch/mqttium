@@ -2261,6 +2261,89 @@ fn a_read_without_room_waits_for_the_write_that_gives_it_back() {
     socket.close();
 }
 
+/// With room for one page at a time, a page that comes gives back what its
+/// read took beyond its messages: the next session reads, though nothing was
+/// written.
+#[test]
+fn a_page_that_comes_lets_the_next_session_read() {
+    let Harness {
+        incarnation,
+        epoch,
+        mut worker,
+        commands,
+        events,
+        _lanes: (requests, reply, _control, _control_reply),
+    } = harness_with("page-then-read", 64 << 10);
+    std::fs::remove_file(&events).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let socket = net::spawn(listener.accept().unwrap().0).unwrap();
+    socket.hold_output(true);
+    let [a, b] = [1, 2].map(SessionId::new);
+    let reads = attach_all(&mut worker, &commands, &requests, &socket, &[a, b]);
+    assert!(reads.contains_key(&a) && !reads.contains_key(&b));
+    assert!(worker.read_line.is_first(b));
+
+    reply
+        .send(Response::Work {
+            effect: reads[&a],
+            session: a,
+            result: one_page(&work_item(incarnation, epoch, a, 1, b"a")),
+        })
+        .unwrap();
+    assert!(
+        read_of(&mut worker, &requests, b).is_some(),
+        "A's page gave its room back, and B's work was not read"
+    );
+    socket.close();
+}
+
+/// What a connection was not sent leaves with it: the session that waits for
+/// that room reads.
+#[test]
+fn a_connection_that_ends_lets_the_next_session_read() {
+    let Harness {
+        incarnation,
+        epoch,
+        mut worker,
+        commands,
+        events,
+        _lanes: (requests, reply, _control, _control_reply),
+    } = harness_with("end-then-read", 8);
+    std::fs::remove_file(&events).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let socket = net::spawn(listener.accept().unwrap().0).unwrap();
+    let [a, b] = [1, 2].map(SessionId::new);
+    attach_idle(&mut worker, &commands, &(&requests, &reply), &socket, a);
+
+    // A's message, claimed and not written, holds seven bytes of the eight.
+    socket.hold_output(true);
+    worker
+        .pending_inline
+        .push_back(claimed(incarnation, epoch, a, b"aaaaaa"));
+    worker.drain_pending_inline().unwrap();
+    let reads = attach_all(&mut worker, &commands, &requests, &socket, &[b]);
+    assert!(reads.is_empty() && worker.read_line.is_first(b));
+
+    commands
+        .send(CoordToShard::Detach {
+            connection: ConnectionKey {
+                session: a,
+                generation: ConnectionGeneration::new(11),
+            },
+            dirty_seq: 2,
+            completed: Arc::default(),
+        })
+        .unwrap();
+    assert!(
+        read_of(&mut worker, &requests, b).is_some(),
+        "A's connection gave its room back, and B's work was not read"
+    );
+    assert!(worker.owner.connection_of(a).is_none());
+    socket.close();
+}
+
 /// A claimed message that reaches the shard without room leaves its content
 /// to the store: its session reads it in its turn, and it is sent then.
 #[test]
