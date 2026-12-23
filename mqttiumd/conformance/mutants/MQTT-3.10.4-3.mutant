@@ -19,7 +19,7 @@ index 5758ff2b3..92ee17628 100644
 +            abandoned: BTreeSet::new(),
              pending_non_inline_pubs: BTreeSet::new(),
              control: None,
-             retained: None,
+             retained: RetainedList::new(max_sessions),
 @@ -2975,6 +2979,11 @@ impl Owner {
          }
          let slot = self.pubsub.delivery(target.delivery).ok_or(IMPOSSIBLE)?;

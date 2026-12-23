@@ -3,10 +3,13 @@
 //! (MQTT-4.6.0-5 of MQTT 5, MQTT-4.6.0-6 of 3.1.1). A client that keeps the
 //! last value it reads keeps the newest.
 use super::fenced_retained::{
-    deadlines_now, fence_pending_retained, refuse_pending_retained, step_retained,
+    deadlines_now, delays_end, fence_pending_retained, refuse_pending_retained, step_retained,
 };
 use super::*;
 use mqttiumd_contract::outcome::RejectReason;
+
+#[path = "retained_flow.rs"]
+mod retained_flow;
 
 pub(super) const TOPIC: u8 = b't';
 /// The later message, at QoS 0: without RETAIN, and with it.
@@ -162,17 +165,18 @@ fn a_retained_qos0_message_keeps_its_retain_bit_when_the_subscription_asks() {
 }
 
 /// `a`, with RETAIN, is fenced: the store never executed it, and it is
-/// issued again. A SUBSCRIBE received between the two waits, and brings it.
+/// issued again. A SUBSCRIBE received between the two is answered at once, and
+/// the second issue goes to its client.
 #[test]
-fn a_subscribe_waits_for_the_second_issue_of_a_fenced_retained_message() {
+fn a_subscribe_before_the_second_issue_of_a_fenced_retained_message_gets_it() {
     both_modes(|mode, runtime, _| {
         let (subscriber, mut subscribed) = client(runtime, b"subscriber", 8);
         let (publisher, _publishing) = client(runtime, b"publisher", 8);
         step_retained(runtime, publisher, &[TOPIC], b"a");
         fence_pending_retained(runtime);
         subscribe(runtime, subscriber, TOPIC, 0);
-        quiet(runtime);
-        deadlines_now(runtime);
+        assert_eq!(served_frame(runtime, &mut subscribed).0, 0x90, "{mode}");
+        delays_end(runtime);
         assert_eq!(payloads(runtime, &mut subscribed, 1, true), "a", "{mode}");
         publish(runtime, publisher, PLAIN, TOPIC, b'b');
         assert_eq!(payloads(runtime, &mut subscribed, 1, true), "b", "{mode}");

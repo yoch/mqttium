@@ -1,8 +1,10 @@
 //! The retained replay of a SUBSCRIBE that matches more messages than one
 //! page: the store serves them a page at a time, as the client reads.
+use super::fenced_retained::{delays_end, refuse_retained, step_retained, step_subscribe};
 use super::*;
 use crate::delivery_shard::ShardToCoord;
 use crate::writer::INLINE_REPLAYS;
+use mqttiumd_contract::outcome::RejectReason;
 use mqttiumd_contract::replay_page::{InlineBounds, PAGE_SIZE};
 
 /// Two full pages and a third.
@@ -110,18 +112,26 @@ fn next(runtime: &mut Runtime<'_>, socket: &mut TcpStream) -> (u8, Vec<u8>) {
 /// QoS 1 acknowledged.
 #[track_caller]
 fn read(runtime: &mut Runtime<'_>, socket: &mut TcpStream, count: usize) -> Vec<(u8, Vec<u8>)> {
-    let mut read = Vec::new();
-    while read.len() < count {
-        let (kind, body) = next_body(runtime, socket);
-        let end = 2 + usize::from(body[1]);
-        if kind & 0x06 != 0 {
-            socket
-                .write_all(&[0x40, 2, body[end], body[end + 1]])
-                .unwrap();
-        }
-        read.push((kind, body[2..end].to_vec()));
+    (0..count)
+        .map(|_| {
+            let (kind, topic, _) = next_read(runtime, socket);
+            (kind, topic)
+        })
+        .collect()
+}
+
+/// The first byte, the topic and the last byte of the next PUBLISH packet,
+/// acknowledged if it is at QoS 1.
+#[track_caller]
+fn next_read(runtime: &mut Runtime<'_>, socket: &mut TcpStream) -> (u8, Vec<u8>, u8) {
+    let (kind, body) = next_body(runtime, socket);
+    let end = 2 + usize::from(body[1]);
+    if kind & 0x06 != 0 {
+        socket
+            .write_all(&[0x40, 2, body[end], body[end + 1]])
+            .unwrap();
     }
-    read
+    (kind, body[2..end].to_vec(), *body.last().unwrap())
 }
 
 fn everything() -> Vec<Vec<u8>> {
@@ -162,6 +172,51 @@ fn a_long_replay_comes_whole_before_the_live_messages() {
                 .count();
             assert!(served > 2, "{shards} shards: the replay was not paged");
         });
+    }
+}
+
+/// The SUBSCRIBE of a long replay goes to the store behind a new value of one
+/// of its topics, which is then fenced. The value goes again while the pages
+/// are served, or once the client has read them all. The client reads it last,
+/// after the value before it or without that one.
+#[test]
+fn a_fenced_message_that_a_long_replay_crosses_is_read_last() {
+    let _pages = Pages::on();
+    for shards in [0, 2] {
+        for replay_first in [false, true] {
+            let directory = Directory::new();
+            at(&directory.0, shards, |runtime, _| {
+                let label = format!("{shards} shards, replay first {replay_first}");
+                let (publisher, _publishing) = fill(runtime, true);
+                let (reader, mut socket) = connected(runtime, b"reader");
+                // On the last page, at QoS 0 as the new value.
+                let crossed = topic(MESSAGES - 2);
+                step_retained(runtime, publisher, &crossed, b"n");
+                step_subscribe(runtime, reader, REPLAYED);
+                refuse_retained(runtime, 0, RejectReason::Fenced);
+                assert_eq!(served_frame(runtime, &mut socket).0, 0x90);
+                let mut values = Vec::new();
+                let mut note = |(kind, topic, value): (u8, Vec<u8>, u8)| {
+                    if topic == crossed {
+                        values.push((kind, char::from(value)));
+                    }
+                    topic != b"r/live"
+                };
+                if replay_first {
+                    for _ in 0..MESSAGES {
+                        note(next_read(runtime, &mut socket));
+                    }
+                }
+                delays_end(runtime);
+                publish(runtime, publisher, 0x30, b"r/live");
+                while note(next_read(runtime, &mut socket)) {}
+                assert_eq!(values.pop(), Some((0x31, 'n')), "{label}");
+                if replay_first || !values.is_empty() {
+                    assert_eq!(values.pop(), Some((0x31, 'v')), "{label}");
+                }
+                assert!(values.is_empty(), "{label}: {values:?}");
+            });
+        }
     }
 }
 

@@ -27,6 +27,9 @@ thread_local! {
     /// The room for the stored messages of the runtimes this thread builds,
     /// when a test sets one: 64 MiB otherwise.
     static OUTGOING_BYTES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// The room for the publications that are admitted, when a test sets one:
+    /// 4 MiB otherwise.
+    static PAYLOAD_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(4 << 20) };
     /// The destinations of one admission the owners this thread builds
     /// recover, when a test sets fewer than the store's.
     static ADMISSION_TARGETS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
@@ -113,10 +116,13 @@ struct TurnGate {
     /// The medium takes no write (a durable store), once the run was told
     /// to stop.
     refuses: AtomicBool,
+    /// The groups it committed.
+    commits: AtomicU64,
 }
 
 impl TurnGate {
     fn before_commit(&self, members: &[crate::writer::Member]) {
+        self.commits.fetch_add(1, Ordering::AcqRel);
         let consumes = members
             .iter()
             .filter(|member| {
@@ -387,7 +393,7 @@ fn with_runtime_at(
             session_qos2_exchanges: nz(crate::receiving::MAXIMUM as u32),
             account: AccountId::new(1),
             outgoing_bytes: OUTGOING_BYTES.with(std::cell::Cell::get).unwrap_or(1 << 26),
-            payload_bytes: PayloadBytes::new(4 * 1024 * 1024),
+            payload_bytes: PayloadBytes::new(PAYLOAD_BYTES.with(std::cell::Cell::get)),
             resolution_delay: LogicalDuration::new(10000),
             retained_operations: nz(128),
             remembered_connections: nz(8),
@@ -398,6 +404,7 @@ fn with_runtime_at(
     .unwrap();
     owner.watch_bindings();
     owner.set_open_resolution_delay(open_resolution_delay());
+    owner.set_retained_in_flight(retained_in_flight(Limits::BOUNDED.in_flight));
     if shards != 0 {
         owner.enable_inline_claims();
         owner.enable_delegated_deliveries();
@@ -11956,6 +11963,7 @@ fn direct_runtime<'a>(
     .unwrap();
     owner.watch_bindings();
     owner.set_open_resolution_delay(open_resolution_delay());
+    owner.set_retained_in_flight(retained_in_flight(limits.in_flight));
     owner.enable_inline_claims();
     let mut runtime = Runtime {
         progress: 0,

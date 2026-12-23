@@ -1066,18 +1066,18 @@ retained value or read an older one after it:
 - A session that ends its connection before a message was sent on it does not
   receive it later, with RETAIN or not.
 - A retained message is sent to the connected sessions before the store commits
-  it. These clients have read a value that the broker does not hold, and the
-  next SUBSCRIBE brings the value before it, if there was one, when the broker
-  stops or loses power between the two, or when the store gives no answer, never
-  ran the command, and the session of the publisher has ended meanwhile.
-- A SUBSCRIBE is received while a retained message waits for its commit. If that
-  command gets no answer and never ran, it is submitted again after the
-  SUBSCRIBE, whose client misses that value until the next one.
+  it. These clients have read a value that the broker does not hold yet, and a
+  SUBSCRIBE may bring the value before it, if there was one: after a stop or a
+  loss of power between the two, or while the store gives no answer. In the
+  second case the message comes after that value, with RETAIN 1 if it is not
+  empty, unless the session of its publisher has ended meanwhile.
 - The queue of a connection is full and drops a retained message. A SUBSCRIBE
   then brings its value before the older messages that still wait.
-- A client sends a SUBSCRIBE again while QoS 0 messages are on their way to it.
-  It may get the retained value, with RETAIN 1, before those that had not left
-  yet. The last value it gets is still the right one, unless its queue was full.
+- A client that is subscribed sends its SUBSCRIBE again while QoS 0 messages
+  still wait to be sent to it, just after it came back for instance. It gets the
+  stored value first, with RETAIN 1, then the messages that waited, in their
+  order: it reads the newest value, older ones, and the newest again. It ends on
+  the stored value, unless its queue was full.
 
 ## Durable obligations delivered at QoS 0
 
@@ -1744,13 +1744,26 @@ QoS1/2 retained changes, complete live fanout, reference/account updates and
 receipt are one admission transaction. QoS2 changes at admission before PUBREC;
 PUBREL only releases its inbound marker. Retained QoS0 uses its own durable
 operation without a Packet Identifier, acknowledgement, inbound slot or Receive
-Maximum credit. At most one such owner flight retains its payload and its
-target descriptors, within the payload and destination limits, while uncertain;
-further retained QoS0 inputs wait. Ordinary QoS0 remains volatile. Client QoS0 completion alone is
-not evidence of broker commit, nor is the message at a client that was already
-connected; observe the value at a client that subscribes afterwards, or after a
-restart. Unknown commands keep their exact operation and recipe; historical
-lookup precedes execution and collection preserves non-execution frontiers.
+Maximum credit. Up to 256 of its commands are held at once, within the payload
+limit of the publications, and at most half of the commands that the store is
+given at once are theirs. None waits for another, nor does a SUBSCRIBE
+wait for them, even if the outcome of one is uncertain. The values keep their
+order on each topic. One that the store refused without executing it is issued
+again, once the later ones of its topic are answered and no subscription change
+or session command is in flight. It is dropped instead once a later value or
+clear of its topic is committed, or once the session of its publisher has ended.
+A client that subscribed between the two issues gets it too: a value with
+RETAIN 1, a clear with RETAIN 0, or 1 with Retain As Published. It does not if
+it had a later message of the topic meanwhile, from the same publisher, or
+retained and still to be stored. A retained Will takes its place in the same
+order. Its receivers get it once it is stored: the retained QoS0 messages of its
+topic, and no others, wait for that.
+
+Ordinary QoS0 remains volatile. Client QoS0 completion alone is not evidence of
+broker commit, nor is the message at a client that was already connected;
+observe the value at a client that subscribes afterwards, or after a restart.
+Unknown commands keep their exact operation and recipe; historical lookup
+precedes execution and collection preserves non-execution frontiers.
 
 A subscription update transaction considers up to 8 ordered filter occurrences
 against the retained entries, at most 4,096. RH0 always requests replay; RH1 only when that literal

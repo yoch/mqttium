@@ -2377,7 +2377,7 @@ impl Owner {
     /// current `route_revision` and target session set.
     fn has_pending_route_admissions(&self) -> bool {
         self.pending_admissions > 0
-            || self.pubsub.retained.is_some()
+            || self.pubsub.retained.any_submitted()
             || self.pubsub.control_pending()
     }
 
@@ -4396,12 +4396,6 @@ impl Owner {
             } else {
                 crate::contract::retained::RetainMask::EMPTY
             };
-            // Retained mutations are stored in the order they were
-            // admitted: a retained QoS 0 command the owner holds, which a
-            // fence may make it issue again, goes first (record 0071).
-            if *retain && self.pubsub.retained.is_some() {
-                return Err(pubsub::blocked());
-            }
             let retained = crate::contract::retained::RetainedPublication {
                 admission,
                 retain_targets,
@@ -5780,6 +5774,7 @@ impl Owner {
         }
         if let Some((operation, committed)) = draft.queue_resolved {
             self.settle_queue(operation, committed);
+            self.retained_decided(operation, committed);
         }
         self.receipts.apply_issued(draft.receipt_issued)?;
         self.receipts.consume(draft.receipt_consumed)?;
@@ -5908,6 +5903,15 @@ impl Owner {
             } => {
                 // The plan checked the account and the table.
                 let lease = self.leases.reserve(cost).map_err(|_| STALE)?;
+                match input {
+                    // Committed, it ends the older ones of its topic.
+                    Some(Input::Packet {
+                        packet: InboundPacket::Publish { topic, .. },
+                        ..
+                    }) if retain => self.pubsub.retained.admitted_behind(&in_flight, topic),
+                    Some(input) => self.passes_older(input, None),
+                    None => {}
+                }
                 let op = in_flight.operation;
                 self.push_slot(|| Slot {
                     session,
