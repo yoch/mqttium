@@ -676,7 +676,10 @@ impl Owner {
                 self.wills.deferred =
                     deferred.then_some((flight.will, WillDeferredReason::StoreRefusal));
                 if !deferred {
-                    self.stored_targets_committed(flight.publication, &flight.targets);
+                    self.stored_targets_committed(
+                        flight.publication,
+                        flight.targets.iter().copied(),
+                    );
                     // A retained Will cleared or replaced a retained value.
                     if flight.retain {
                         self.will_stored_released();

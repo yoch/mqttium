@@ -7441,7 +7441,10 @@ fn a_completion_for_every_session_reaches_an_offline_session() {
             connection: CONNECTION,
         },
     );
-    owner.stored_targets_committed(store[1].delivery.publication, &[(TARGET, Revision::new(1))]);
+    owner.stored_targets_committed(
+        store[1].delivery.publication,
+        [(TARGET, Revision::new(1))].into_iter(),
+    );
     let fresh = ConnectionGeneration::new(11);
     resume(&mut owner, fresh);
     let connack = apply(&mut owner, Input::WorkAvailable { session: TARGET });
@@ -7699,13 +7702,18 @@ fn a_retained_qos0_commit_charges_its_targets_to_the_turn() {
             publication: flight.publication,
         })),
     };
-    owner.pubsub.retained.as_mut().unwrap().targets =
-        alloc::boxed::Box::new([(TARGET, Revision::new(1))]);
+    let selected = |session| routing::Selected {
+        session,
+        revision: Revision::new(1),
+        qos: Qos::AtMostOnce,
+        rap: false,
+    };
+    owner.pubsub.retained.as_mut().unwrap().targets = alloc::boxed::Box::new([selected(TARGET)]);
     let grant = TurnGrant {
         work_limit: owner.cost(&input()),
     };
     owner.pubsub.retained.as_mut().unwrap().targets = (1..=1024)
-        .map(|n| (SessionId::new(1000 + n), Revision::new(1)))
+        .map(|n| selected(SessionId::new(1000 + n)))
         .collect();
     owner.pubsub.rebuild_indices();
     match owner.step_checked(input(), grant) {

@@ -28,7 +28,7 @@ The product receives QoS 0/1/2 publications on both protocol levels, including
 durable retained values and zero-delay QoS 1 Wills with optional Retain.
 MQTT 5 supports Message Expiry. The broker delivers
 at QoS 0, 1 or 2 to persistent exact and hierarchical subscriptions. Sessions and filters
-are durable. Initially non-retained QoS 0 publications use a bounded volatile path;
+are durable. A connected session receives QoS 0 publications by a bounded volatile path;
 QoS 1/2 admissions atomically create durable recipient obligations. This is
 an experimental subset, not complete MQTT conformance or reception of all
 P1/P2 behavior; the [migration guide](migration-from-mosquitto.md) lists what differs from Mosquitto.
@@ -855,6 +855,9 @@ applicable, and one of `message_expired`, `temporal_uncertain`,
 absent, slow/saturated or undersized destination can lose its own delivery while
 independent destinations and controls progress. A local or ambiguous write
 outcome never grants a new attempt on another connection.
+
+A QoS 0 PUBLISH with RETAIN reaches the connected sessions by the same path, at
+once. Its command stores the value, and one copy for each absent session.
 
 ## Durable obligations delivered at QoS 0
 

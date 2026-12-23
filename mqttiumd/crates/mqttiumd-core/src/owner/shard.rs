@@ -119,6 +119,8 @@ pub struct DelegatedInlineBatch {
 pub struct DelegatedQos0Target {
     pub target: SessionId,
     pub connection: Option<ConnectionKey>,
+    /// The RETAIN bit of its frame.
+    pub retain: bool,
 }
 
 /// Routed volatile QoS 0 publication handed from the Coordinator to delivery
@@ -855,6 +857,7 @@ impl Owner {
                     shared: shared.clone(),
                     target: target.target,
                     connection: target.connection,
+                    retain: target.retain,
                 };
                 if let Err(fault) = self.pubsub.volatile.push_pending(item) {
                     if let Some(key) = reservation {

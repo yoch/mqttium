@@ -44,7 +44,7 @@ pub(super) struct RetainedFlight {
     /// matched: on its commit, those that still exist at that revision
     /// owe a scan, and the step names them, also when the commit is known
     /// from a resolution, which names no target.
-    targets: alloc::boxed::Box<[(SessionId, Revision)]>,
+    targets: alloc::boxed::Box<[super::routing::Selected]>,
     /// The retained PUBLISH it stores: a fenced command is issued again
     /// from it (record 0071). Its topic and payload are shared, not copied.
     packet: InboundPacket,
@@ -128,6 +128,18 @@ pub(super) struct Volatile {
     pub(super) shared: alloc::sync::Arc<QueuedMessage>,
     pub(super) target: SessionId,
     pub(super) connection: Option<ConnectionKey>,
+    /// The RETAIN bit of its frame.
+    pub(super) retain: bool,
+}
+
+/// What a message published at QoS 0 gives its connected receivers.
+#[derive(Debug)]
+pub(super) enum Live {
+    /// Their places in the queue of this owner, and the continuation that
+    /// serves them, a new one if none runs.
+    Queued(alloc::vec::Vec<Volatile>, Option<ContinuationId>),
+    /// For the delivery shards.
+    Delegated(alloc::boxed::Box<super::DelegatedQos0Batch>),
 }
 
 impl Volatile {
@@ -516,6 +528,7 @@ pub(super) enum Change {
     RetainedSubmit {
         connection: usize,
         flight: alloc::boxed::Box<RetainedFlight>,
+        live: Option<Live>,
     },
     RetainedDone {
         finished: Finished,
@@ -532,19 +545,13 @@ pub(super) enum Change {
     Qos0Admit {
         connection: usize,
         ingress_order: u64,
-        records: alloc::vec::Vec<Volatile>,
-        continuation: Option<ContinuationId>,
+        live: Option<Live>,
     },
     Qos0Direct {
         connection: usize,
         ingress_order: u64,
         effect: EffectId,
         inflight: InFlightVolatile,
-    },
-    Qos0Delegated {
-        connection: usize,
-        ingress_order: u64,
-        batch: alloc::boxed::Box<super::DelegatedQos0Batch>,
     },
     Qos0Send {
         effect: EffectId,
@@ -1177,30 +1184,69 @@ impl Owner {
                 draft,
             );
         }
-        let Some(flight) = self.retained_qos0_flight(session, origin, packet, draft)? else {
+        let source = &self.sessions.as_slice()[session];
+        let live = Qos0Origin::Volatile {
+            publication: VolatilePublicationId {
+                source: ConnectionKey {
+                    session: source.id,
+                    generation,
+                },
+                ingress_order,
+            },
+        };
+        let Some(selected) = self.select_qos0(source, topic, live, draft)? else {
             return Ok(changed(Change::Qos0Admit {
                 connection,
                 ingress_order,
-                records: alloc::vec::Vec::new(),
-                continuation: None,
+                live: None,
             }));
         };
+        // A connected receiver, that is one whose settings are installed,
+        // gets the message by its lane, at once, as any published at QoS 0:
+        // it keeps its order with them. The store keeps the value, and a
+        // copy for each of the others (record 0032).
+        let mut lanes = alloc::vec::Vec::new();
+        let mut absent = alloc::vec::Vec::new();
+        for target in selected.iter() {
+            match self.settled_connection(target.session) {
+                Some(generation) => lanes.push(super::DelegatedQos0Target {
+                    target: target.session,
+                    connection: Some(ConnectionKey {
+                        session: target.session,
+                        generation,
+                    }),
+                    retain: target.rap,
+                }),
+                None => absent.push(*target),
+            }
+        }
+        let flight = self.retained_qos0_flight(session, origin, packet, absent.into(), draft)?;
+        let message = LiveMessage {
+            origin: live,
+            topic: topic.clone(),
+            payload: payload.clone(),
+            expiry: *expiry,
+            properties: properties.clone(),
+        };
+        let count = lanes.len();
         Ok(changed(Change::RetainedSubmit {
             connection,
             flight: alloc::boxed::Box::new(flight),
+            live: self.plan_live(message, lanes.into_iter(), count, draft)?,
         }))
     }
     /// Submits the retained QoS 0 command of `packet` from the session at
-    /// `session`, routed at the current revision: the first time, and
-    /// again under a fresh operation after a resolution fenced it. `None`
-    /// once it is dropped for want of fan-out capacity.
+    /// `session`, with a copy for each of `targets`, at the current route
+    /// revision: the first time, and again under a fresh operation after a
+    /// resolution fenced it.
     fn retained_qos0_flight(
         &self,
         session: usize,
         origin: (ConnectionGeneration, u64),
         packet: &InboundPacket,
+        targets: alloc::boxed::Box<[super::routing::Selected]>,
         draft: &mut Draft,
-    ) -> Result<Option<RetainedFlight>, Stop> {
+    ) -> Result<RetainedFlight, Stop> {
         let (generation, ingress_order) = origin;
         let InboundPacket::Publish {
             topic,
@@ -1212,36 +1258,8 @@ impl Owner {
         else {
             return Err(IMPOSSIBLE);
         };
-        let limits = self.limits.ok_or(IMPOSSIBLE)?;
         let source = &self.sessions.as_slice()[session];
-        let selected = match self.route_index.select_client(
-            self.routes.as_slice(),
-            self.sessions.as_slice(),
-            &self.session_by_id,
-            Some(source.client_id.as_slice()),
-            topic.as_slice(),
-            Qos::AtMostOnce,
-            limits.max_targets,
-        ) {
-            Ok(selected) => selected,
-            Err(super::routing::Refusal::Revision) => return Err(IMPOSSIBLE),
-            Err(super::routing::Refusal::Capacity) => {
-                draft.emit(|| Effect::Qos0Dropped {
-                    origin: Qos0Origin::Volatile {
-                        publication: VolatilePublicationId {
-                            source: ConnectionKey {
-                                session: source.id,
-                                generation,
-                            },
-                            ingress_order,
-                        },
-                    },
-                    target: None,
-                    reason: Qos0DropReason::CapacityExceeded,
-                })?;
-                return Ok(None);
-            }
-        };
+        let selected = targets;
         let operation = self.operation(draft)?;
         let request = RequestId::new(
             self.incarnation,
@@ -1329,7 +1347,7 @@ impl Owner {
             recipe
         };
         let in_flight = self.plan_submission(operation, recipe, Some(payload.clone()), draft)?;
-        Ok(Some(RetainedFlight {
+        Ok(RetainedFlight {
             publication,
             origin: VolatilePublicationId {
                 source: ConnectionKey {
@@ -1340,12 +1358,9 @@ impl Owner {
             },
             in_flight,
             retired: false,
-            targets: selected
-                .iter()
-                .map(|target| (target.session, target.revision))
-                .collect(),
+            targets: selected,
             packet: packet.clone(),
-        }))
+        })
     }
     fn plan_retained_qos0_result(
         &self,
@@ -1504,97 +1519,37 @@ impl Owner {
             ingress_order,
         };
         let origin = Qos0Origin::Volatile { publication };
-        let selected = match self.route_index.select_client(
-            self.routes.as_slice(),
-            self.sessions.as_slice(),
-            &self.session_by_id,
-            Some(source.client_id.as_slice()),
-            topic.as_slice(),
-            Qos::AtMostOnce,
-            limits.max_targets,
-        ) {
-            Ok(selected) => Some(selected),
-            Err(super::routing::Refusal::Capacity) => None,
-            Err(super::routing::Refusal::Revision) => return Err(IMPOSSIBLE),
-        };
-        let count = selected.as_ref().map_or(0, super::routing::Selection::len);
-        if self.delegated_deliveries {
-            if count == 0 || selected.is_none() {
-                draft.emit(|| Effect::Qos0Dropped {
-                    origin,
-                    target: None,
-                    reason: if count == 0 && selected.is_some() {
-                        Qos0DropReason::NoSubscribers
-                    } else {
-                        Qos0DropReason::CapacityExceeded
-                    },
-                })?;
-                return Ok(changed(Change::Qos0Admit {
-                    connection,
-                    ingress_order,
-                    records: alloc::vec::Vec::new(),
-                    continuation: None,
-                }));
-            }
-            let mut targets = alloc::vec::Vec::with_capacity(count);
-            for target in selected.ok_or(IMPOSSIBLE)?.iter() {
-                let target_conn =
-                    self.connection_of(target.session)
-                        .map(|generation| ConnectionKey {
-                            session: target.session,
-                            generation,
-                        });
-                targets.push(super::DelegatedQos0Target {
-                    target: target.session,
-                    connection: target_conn,
-                });
-            }
-            return Ok(changed(Change::Qos0Delegated {
+        let admit = |live| {
+            Ok(changed(Change::Qos0Admit {
                 connection,
                 ingress_order,
-                batch: alloc::boxed::Box::new(super::DelegatedQos0Batch {
-                    message: LiveMessage {
-                        origin,
-                        topic: topic.clone(),
-                        payload: payload.clone(),
-                        expiry: *expiry,
-                        properties: properties.clone(),
-                    },
-                    targets,
-                }),
-            }));
-        }
-        let fits = selected.is_some()
-            && self.pubsub.volatile.holds(
-                count,
-                payload.len() as u64,
-                self.pubsub.payload_limit.get(),
-            );
-        if count == 0 || !fits {
+                live,
+            }))
+        };
+        let Some(selected) = self.select_qos0(source, topic, origin, draft)? else {
+            return admit(None);
+        };
+        if selected.len() == 0 {
             draft.emit(|| Effect::Qos0Dropped {
                 origin,
                 target: None,
-                reason: if count == 0 && selected.is_some() {
-                    Qos0DropReason::NoSubscribers
-                } else {
-                    Qos0DropReason::CapacityExceeded
-                },
+                reason: Qos0DropReason::NoSubscribers,
             })?;
-            return Ok(changed(Change::Qos0Admit {
-                connection,
-                ingress_order,
-                records: alloc::vec::Vec::new(),
-                continuation: None,
-            }));
+            return admit(None);
         }
         if self.inline_claim_enabled
-            && count == 1
+            && !self.delegated_deliveries
+            && selected.len() == 1
             && !self.pubsub.volatile.has_pending()
             && self.pubsub.volatile.ready.is_empty()
-            && let Some(target) = selected.as_ref().and_then(|s| s.iter().next())
+            && let Some(target) = selected.iter().next()
             && let Some(target_gen) = self.connection_of(target.session)
             && self.pubsub.volatile.parked(target_gen) == 0
             && self.pubsub.volatile.window(target_gen) < QOS0_WINDOW
+            && self
+                .pubsub
+                .volatile
+                .holds(1, payload.len() as u64, self.pubsub.payload_limit.get())
             && expiry.is_none_or(|exp| {
                 self.message_now
                     .is_some_and(|now| matches!(exp.state(now), Ok(ExpiryState::Fresh { .. })))
@@ -1623,38 +1578,104 @@ impl Owner {
                 }));
             }
         }
-        let shared = alloc::sync::Arc::new(QueuedMessage::from(LiveMessage {
+        let message = LiveMessage {
             origin,
             topic: topic.clone(),
             payload: payload.clone(),
             expiry: *expiry,
             properties: properties.clone(),
-        }));
-        let mut records = alloc::vec::Vec::with_capacity(count);
-        for target in selected.ok_or(IMPOSSIBLE)?.iter() {
-            let connection = self
+        };
+        let targets = selected.iter().map(|target| super::DelegatedQos0Target {
+            target: target.session,
+            connection: self
                 .connection_of(target.session)
                 .map(|generation| ConnectionKey {
                     session: target.session,
                     generation,
-                });
-            records.push(Volatile {
-                shared: shared.clone(),
-                target: target.session,
-                connection,
-            });
+                }),
+            retain: false,
+        });
+        admit(self.plan_live(message, targets, selected.len(), draft)?)
+    }
+
+    /// The receivers of a message `source` publishes at QoS 0 to `topic`;
+    /// `None`: more than an admission takes, and it is dropped.
+    fn select_qos0(
+        &self,
+        source: &super::Session,
+        topic: &SharedBytes,
+        origin: Qos0Origin,
+        draft: &mut Draft,
+    ) -> Result<Option<super::routing::Selection>, Stop> {
+        match self.route_index.select_client(
+            self.routes.as_slice(),
+            self.sessions.as_slice(),
+            &self.session_by_id,
+            Some(source.client_id.as_slice()),
+            topic.as_slice(),
+            Qos::AtMostOnce,
+            self.limits.ok_or(IMPOSSIBLE)?.max_targets,
+        ) {
+            Ok(selected) => Ok(Some(selected)),
+            Err(super::routing::Refusal::Revision) => Err(IMPOSSIBLE),
+            Err(super::routing::Refusal::Capacity) => {
+                draft.emit(|| Effect::Qos0Dropped {
+                    origin,
+                    target: None,
+                    reason: Qos0DropReason::CapacityExceeded,
+                })?;
+                Ok(None)
+            }
         }
+    }
+
+    /// `message`, published at QoS 0, for the lanes of its `count` receivers
+    /// `targets`, in the order it was received. It is dropped for all when
+    /// the queue has no room for it.
+    fn plan_live(
+        &self,
+        message: LiveMessage,
+        targets: impl Iterator<Item = super::DelegatedQos0Target>,
+        count: usize,
+        draft: &mut Draft,
+    ) -> Result<Option<Live>, Stop> {
+        if count == 0 {
+            return Ok(None);
+        }
+        if self.delegated_deliveries {
+            return Ok(Some(Live::Delegated(alloc::boxed::Box::new(
+                super::DelegatedQos0Batch {
+                    message,
+                    targets: targets.collect(),
+                },
+            ))));
+        }
+        if !self.pubsub.volatile.holds(
+            count,
+            message.payload.len() as u64,
+            self.pubsub.payload_limit.get(),
+        ) {
+            draft.emit(|| Effect::Qos0Dropped {
+                origin: message.origin,
+                target: None,
+                reason: Qos0DropReason::CapacityExceeded,
+            })?;
+            return Ok(None);
+        }
+        let shared = alloc::sync::Arc::new(QueuedMessage::from(message));
+        let mut items = alloc::vec::Vec::with_capacity(count);
+        items.extend(targets.map(|to| Volatile {
+            shared: shared.clone(),
+            target: to.target,
+            connection: to.connection,
+            retain: to.retain,
+        }));
         let continuation = if self.pubsub.continuation.is_none() {
             Some(self.qos0_continuation(draft)?)
         } else {
             None
         };
-        Ok(changed(Change::Qos0Admit {
-            connection,
-            ingress_order,
-            records,
-            continuation,
-        }))
+        Ok(Some(Live::Queued(items, continuation)))
     }
 
     fn qos0_fits(
@@ -1816,7 +1837,7 @@ impl Owner {
             connection,
             origin: message.origin,
             cause: DeliveryCause::LiveExact,
-            retain: false,
+            retain: v.retain,
             topic: message.topic.clone(),
             payload: message.payload.clone(),
             expiry: message.expiry.map(alloc::boxed::Box::new),
@@ -2457,6 +2478,18 @@ impl Owner {
                     draft,
                 );
             }
+            return Err(blocked());
+        }
+        // The store replays the retained values it holds: a retained QoS 0
+        // command without an answer may have to be issued again, for the
+        // receivers it has (`plan_fenced_retained_reissue`).
+        if subscribing
+            && self
+                .pubsub
+                .retained
+                .as_ref()
+                .is_some_and(|flight| flight.in_flight.phase != CommandPhase::Submitted)
+        {
             return Err(blocked());
         }
         if self.pubsub.connection(connection).is_none() {
@@ -3830,9 +3863,10 @@ impl Owner {
     }
 
     /// Issues the kept fenced retained QoS 0 command again, under a fresh
-    /// operation, routed at the current revision. Nothing retained was
-    /// submitted behind it meanwhile, so it overwrites no newer value. Its
-    /// source's session gone, it is dropped.
+    /// operation, for those of its receivers that still exist: the
+    /// connected ones had it at once. Nothing retained was submitted behind
+    /// it meanwhile, so it overwrites no newer value. Its source's session
+    /// gone, it is dropped.
     fn plan_fenced_retained_reissue(&self, draft: &mut Draft) -> Result<super::Change, Stop> {
         let kept = self.pubsub.retained.as_ref().ok_or(IMPOSSIBLE)?;
         let source = kept.origin.source;
@@ -3840,12 +3874,20 @@ impl Owner {
             .then(|| self.session_by_id.get(&source.session).copied())
             .flatten();
         let flight = match session {
-            Some(session) => self.retained_qos0_flight(
-                session,
-                (source.generation, kept.origin.ingress_order),
-                &kept.packet,
-                draft,
-            )?,
+            Some(session) => {
+                let exists = |target: &&super::routing::Selected| {
+                    self.session_by_id
+                        .get(&target.session)
+                        .is_some_and(|&i| self.sessions.as_slice()[i].revision == target.revision)
+                };
+                Some(self.retained_qos0_flight(
+                    session,
+                    (source.generation, kept.origin.ingress_order),
+                    &kept.packet,
+                    kept.targets.iter().filter(exists).copied().collect(),
+                    draft,
+                )?)
+            }
             None => {
                 draft.emit(|| Effect::Qos0Dropped {
                     origin: Qos0Origin::Volatile {
@@ -4180,6 +4222,24 @@ impl Owner {
         })
     }
 
+    /// A message published at QoS 0 enters the lanes of its receivers.
+    fn apply_live(&mut self, live: Option<Live>) -> Result<(), CoreFault> {
+        match live {
+            None => {}
+            Some(Live::Delegated(batch)) => self.last_delegated_qos0 = Some(*batch),
+            Some(Live::Queued(items, continuation)) => {
+                for item in items {
+                    self.pubsub.volatile.push_pending(item)?;
+                }
+                if continuation.is_some() {
+                    self.pubsub.continuation = continuation;
+                    self.pubsub.continuations_started = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The operation of the retained QoS 0 publication in flight, if any.
     pub(super) fn retained_qos0_operation(&self) -> Option<OperationId> {
         self.pubsub
@@ -4196,9 +4256,9 @@ impl Owner {
     pub(super) fn stored_targets_committed(
         &mut self,
         publication: PublicationId,
-        targets: &[(SessionId, Revision)],
+        targets: impl Iterator<Item = (SessionId, Revision)>,
     ) {
-        for &(session, revision) in targets {
+        for (session, revision) in targets {
             let survives = self
                 .session_by_id
                 .get(&session)
@@ -4563,16 +4623,22 @@ impl Owner {
             self.release_continuation = None;
         }
         match change {
-            Change::RetainedSubmit { connection, flight } => {
+            Change::RetainedSubmit {
+                connection,
+                flight,
+                live,
+            } => {
                 self.pubsub
                     .connections
                     .record_qos0_ingress(connection, flight.origin.ingress_order)?;
+                self.apply_live(live)?;
                 self.pubsub.retained = Some(*flight);
             }
             Change::RetainedDone { finished } => {
                 let flight = self.pubsub.retained.take().ok_or(stale)?;
                 if finished.facts.is_some() {
-                    self.stored_targets_committed(flight.publication, &flight.targets);
+                    let targets = flight.targets.iter().map(|t| (t.session, t.revision));
+                    self.stored_targets_committed(flight.publication, targets);
                 }
                 self.remember_finished(finished)?;
             }
@@ -4591,19 +4657,15 @@ impl Owner {
             Change::Qos0Admit {
                 connection,
                 ingress_order,
-                records,
-                continuation,
+                live,
             } => {
                 self.pubsub
                     .connections
                     .record_qos0_ingress(connection, ingress_order)?;
-                for record in records {
-                    self.pubsub.volatile.push_pending(record)?;
+                if matches!(live, Some(Live::Delegated(_))) {
+                    self.last_step_may_unblock_work = false;
                 }
-                if let Some(c) = continuation {
-                    self.pubsub.continuation = Some(c);
-                    self.pubsub.continuations_started = true;
-                }
+                self.apply_live(live)?;
             }
             Change::Qos0Direct {
                 connection,
@@ -4617,17 +4679,6 @@ impl Owner {
                 self.pubsub
                     .volatile
                     .push_inflight_direct(effect, inflight)?;
-                self.last_step_may_unblock_work = false;
-            }
-            Change::Qos0Delegated {
-                connection,
-                ingress_order,
-                batch,
-            } => {
-                self.pubsub
-                    .connections
-                    .record_qos0_ingress(connection, ingress_order)?;
-                self.last_delegated_qos0 = Some(*batch);
                 self.last_step_may_unblock_work = false;
             }
             Change::Qos0Send {

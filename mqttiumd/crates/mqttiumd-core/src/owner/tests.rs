@@ -5666,6 +5666,65 @@ fn a_qos0_payload_is_charged_once_whatever_its_receivers() {
     }
 }
 
+/// The transport of `connection` ends. The tables of `burst_world` are
+/// wide: a close costs more work there than the grant of the other tests.
+fn close_wide(world: &mut World, connection: u64) {
+    let grant = TurnGrant {
+        work_limit: WorkUnits::new(1 << 16),
+    };
+    let outcome = world.owner.step(transport_closed(connection), grant);
+    assert!(
+        matches!(outcome, StepOutcome::Applied { .. }),
+        "{outcome:?}"
+    );
+}
+
+/// A retained QoS 0 message for sessions 2 and 3, session 2 absent: its
+/// command and what else the step sent.
+fn retained_qos0_to_one_absent(world: &mut World) -> (EffectId, Command, Vec<(EffectId, Effect)>) {
+    world.owner.lifecycle_enabled = true;
+    close_wide(world, 11);
+    let _ = world.drain();
+    let mut packet = qos0_packet(CONN, 1, b"p1/example");
+    if let Input::Packet {
+        packet: InboundPacket::Publish { retain, .. },
+        ..
+    } = &mut packet
+    {
+        *retain = true;
+    }
+    world.applied(packet);
+    let mut sent = run_volatile(world);
+    let at = sent
+        .iter()
+        .position(|(_, effect)| matches!(effect, Effect::Persist { .. }))
+        .expect("a command");
+    let (effect, Effect::Persist { command }) = sent.remove(at) else {
+        unreachable!()
+    };
+    (effect, command, sent)
+}
+
+/// A connected session gets a retained QoS 0 message at once, by the lane
+/// of the live ones: the store gets a copy for the absent one only.
+#[test]
+fn a_retained_qos0_message_is_stored_for_the_absent_sessions_only() {
+    let mut world = burst_world();
+    let (_, command, sent) = retained_qos0_to_one_absent(&mut world);
+    let Recipe::RetainedQos0(value) = command.recipe.get() else {
+        panic!("{command:?}")
+    };
+    let stored: Vec<_> = value
+        .targets
+        .as_slice()
+        .iter()
+        .map(|target| target.session)
+        .collect();
+    assert_eq!(stored, [SessionId::new(2)]);
+    let frames = volatile_frames(&sent, 12);
+    assert_eq!(frames.len(), 1, "{sent:?}");
+}
+
 /// Record 0063: deliveries that wait for the window of a connection end
 /// with it, each with its reason, while the other connection goes on;
 /// the connection that replaces it starts with a window of its own.

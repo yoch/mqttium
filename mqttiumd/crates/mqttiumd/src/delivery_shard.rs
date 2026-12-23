@@ -3235,6 +3235,7 @@ impl DeliveryShardWorker {
                         target: DelegatedQos0Target {
                             target,
                             connection: None,
+                            retain: false,
                         },
                     });
                 }

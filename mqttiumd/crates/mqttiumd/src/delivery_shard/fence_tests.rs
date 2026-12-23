@@ -284,6 +284,7 @@ fn delegated_qos0_waiting_for_the_core_is_bounded() {
         .map(|index| DelegatedQos0Target {
             target: SessionId::new(100 + index),
             connection: None,
+            retain: false,
         })
         .collect();
     commands

@@ -12547,6 +12547,8 @@ mod connect_take_budget;
 #[path = "runtime_tests/read_deferral_wait.rs"]
 mod read_deferral_wait;
 
+#[path = "runtime_tests/qos0_order.rs"]
+mod qos0_order;
 #[path = "runtime_tests/read_record_gap.rs"]
 mod read_record_gap;
 

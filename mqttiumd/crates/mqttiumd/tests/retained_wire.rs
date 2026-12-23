@@ -1462,3 +1462,64 @@ fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command 
     }
     command
 }
+
+/// The broker is killed before the store commits a retained message at QoS
+/// 0 that a connected session has read, with RETAIN 0. That session does
+/// not read it again, the absent one misses it, as QoS 0 allows, and the
+/// value retained before it is still there.
+// Holds the command at a test barrier: built with `test-hooks`.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_kill_before_the_commit_of_a_retained_qos0_message_repeats_nothing() {
+    const POINT: &str = "retained.prepared";
+    let control = std::env::temp_dir().join(format!(
+        "mqttiumd-retained-control-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&control).expect("control dir");
+    let mut broker = Broker::start_with(&[
+        "--test-control",
+        control.to_str().unwrap(),
+        "--test-pause",
+        POINT,
+    ]);
+    let mut publisher = connected(&broker, V311, b"publisher");
+    publish(&mut publisher, V311, 1, b"r/t", 1, true, b"old");
+    let mut sessions = [&b"present"[..], b"absent"].map(|id| {
+        let (mut client, _) = persistent(&broker, V311, id);
+        subscribe(&mut client, V311, 1, b"r/t", 0, 0);
+        assert_eq!(forwarded(&mut client, V311).payload, b"old");
+        client
+    });
+    sessions[1].send(&packet(0xe0, &[]));
+    assert_eq!(sessions[1].read(), Read1::Closed);
+    publisher.send(&packet(0x31, b"\0\x03r/ta"));
+    let read = forwarded(&mut sessions[0], V311);
+    assert_eq!((read.first, &read.payload[..]), (0x30, &b"a"[..]));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while barrier_hits(&broker, POINT) == 0 {
+        assert!(Instant::now() < deadline, "never held");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    broker.remove_on_drop = false;
+    let dir = broker.dir.clone();
+    drop(broker);
+
+    let broker = Broker::start_at(dir, &[], true);
+    let mut sessions = [&b"present"[..], b"absent"].map(|id| {
+        let (client, present) = persistent(&broker, V311, id);
+        assert!(present);
+        client
+    });
+    let mut new = connected(&broker, V311, b"new");
+    subscribe(&mut new, V311, 1, b"r/t", 0, 0);
+    let read = forwarded(&mut new, V311);
+    assert_eq!((read.first, &read.payload[..]), (0x31, &b"old"[..]));
+    let mut publisher = connected(&broker, V311, b"publisher");
+    publisher.send(&packet(0x30, b"\0\x03r/tb"));
+    for client in &mut sessions {
+        assert_eq!(forwarded(client, V311).payload, b"b");
+    }
+    let _ = std::fs::remove_dir_all(&control);
+}
