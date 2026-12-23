@@ -151,6 +151,7 @@ fn a_refused_continuation_or_retry_waits_for_one_place_of_the_lane() {
             }
             runtime.message_scan_left = true;
             let _ = runtime.wake.take();
+            let _ = signals(runtime);
             assert_eq!(
                 runtime.after_pass(true, true, clock.now()),
                 PassEnd::Again(Runnable::ScanLeft)
@@ -162,11 +163,16 @@ fn a_refused_continuation_or_retry_waits_for_one_place_of_the_lane() {
                 matches!(end.wait_until(), Some(until) if until.is_none_or(|until| until > now)),
                 "retry={retry}: a sweep refused by a full lane runs again at once: {end:?}"
             );
-            assert!(!runtime.wake.is_pending(), "signalled with no place freed");
-            assert!(matches!(lane.rx.try_recv(), Ok(ControlRequest::Barrier)));
+            let (signalled, other) = signals(runtime);
             assert!(
-                runtime.wake.is_pending(),
-                "retry={retry}: the place freed did not signal the coordinator"
+                signalled.is_empty(),
+                "retry={retry}: signalled with no place freed: {signalled:?} (other threads: {other:?})"
+            );
+            assert!(matches!(lane.rx.try_recv(), Ok(ControlRequest::Barrier)));
+            let (signalled, other) = signals(runtime);
+            assert!(
+                !signalled.is_empty() && runtime.wake.is_pending(),
+                "retry={retry}: the place freed did not signal the coordinator (other threads: {other:?})"
             );
             runtime.turn_at(clock.now()).unwrap();
             assert!(

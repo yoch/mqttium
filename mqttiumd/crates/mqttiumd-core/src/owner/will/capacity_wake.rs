@@ -27,9 +27,9 @@ use crate::contract::session::SessionExpiry;
 use crate::contract::will::{WillIntent, WillSpec, WillState};
 use alloc::vec::Vec;
 
-const CONN: ConnectionGeneration = ConnectionGeneration::new(10);
+pub(super) const CONN: ConnectionGeneration = ConnectionGeneration::new(10);
 const TARGET: SessionId = SessionId::new(1);
-const WHOLE: TurnGrant = TurnGrant {
+pub(super) const WHOLE: TurnGrant = TurnGrant {
     work_limit: WorkUnits::new(u64::MAX),
 };
 
@@ -51,16 +51,21 @@ fn bound(count: u32) -> NonZeroU32 {
     NonZeroU32::new(count).expect("at least one")
 }
 
-fn bytes(content: &[u8]) -> SharedBytes {
+pub(super) fn bytes(content: &[u8]) -> SharedBytes {
     SharedBytes::copy_from(content, 64).expect("short")
 }
 
-fn applied(owner: &mut Owner, input: Input) -> Vec<(EffectId, Effect)> {
+pub(super) fn applied(owner: &mut Owner, input: Input) -> Vec<(EffectId, Effect)> {
     let outcome = owner.step_checked(input, WHOLE);
     assert!(
         matches!(outcome, StepOutcome::Applied { .. }),
         "{outcome:?}"
     );
+    taken(owner)
+}
+
+/// The effects the owner hands on.
+pub(super) fn taken(owner: &mut Owner) -> Vec<(EffectId, Effect)> {
     let mut sink = Taking(Vec::new());
     let _ = owner.dispatch(&mut sink);
     sink.0.into_iter().map(OwnedEffect::into_parts).collect()
@@ -68,7 +73,7 @@ fn applied(owner: &mut Owner, input: Input) -> Vec<(EffectId, Effect)> {
 
 /// An owner with the sessions `subscriber` (connected on `CONN`) and
 /// `other`, no route, the retained and lifecycle paths enabled.
-fn world() -> Owner {
+pub(super) fn world() -> Owner {
     let incarnation = StoreIncarnation::new(1);
     let epoch = RunEpoch::new(2);
     let mut opening = EpochOpening::new(incarnation, StartupNonce::new([7; 16]));
@@ -153,13 +158,13 @@ fn world() -> Owner {
 }
 
 /// The inventory read to its end, empty: nothing is owed.
-fn idle(owner: &mut Owner) {
+pub(super) fn idle(owner: &mut Owner) {
     assert!(read(owner, &[]).is_empty());
     assert!(!owner.will_discovery_owed());
 }
 
 /// The Pending Will `sequence` of `presence`, whose session ended.
-fn will(sequence: u64) -> WillIntent {
+pub(super) fn will(sequence: u64) -> WillIntent {
     WillIntent {
         id: OperationId::new(
             StoreIncarnation::new(1),
@@ -181,7 +186,7 @@ fn will(sequence: u64) -> WillIntent {
 }
 
 /// Reads the inventory once: `items` on the page, then nothing.
-fn read(owner: &mut Owner, items: &[WillIntent]) -> Vec<(EffectId, Effect)> {
+pub(super) fn read(owner: &mut Owner, items: &[WillIntent]) -> Vec<(EffectId, Effect)> {
     let load = applied(owner, Input::DiscoverWills);
     let [(effect, Effect::LoadWills { limit: 1, .. })] = load.as_slice() else {
         panic!("no read of the inventory: {load:?}");
@@ -197,7 +202,7 @@ fn read(owner: &mut Owner, items: &[WillIntent]) -> Vec<(EffectId, Effect)> {
 }
 
 /// The admission of the Will among `effects`: its `Persist` and operation.
-fn admission(effects: &[(EffectId, Effect)]) -> (EffectId, OperationId, CommitFacts) {
+pub(super) fn admission(effects: &[(EffectId, Effect)]) -> (EffectId, OperationId, CommitFacts) {
     let Some((effect, Effect::Persist { command })) = effects.first() else {
         panic!("the Will is not admitted: {effects:?}");
     };
@@ -427,7 +432,7 @@ fn clear_retained(owner: &mut Owner, qos: Qos, order: u64) {
 
 /// The commit of the only command among `effects`, with the facts `committed`
 /// gives of it.
-fn commit(
+pub(super) fn commit(
     owner: &mut Owner,
     effects: &[(EffectId, Effect)],
     committed: impl FnOnce(&Recipe) -> CommitFacts,

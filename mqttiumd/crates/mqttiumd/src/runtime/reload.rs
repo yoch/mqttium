@@ -447,7 +447,7 @@ impl Runtime<'_> {
             )?;
             self.close(*generation, "policy_reload")?;
         }
-        self.owner.set_will_gated(true);
+        self.hold_wills();
         let mut event = Event::new(
             generation,
             Some(parsed),
@@ -501,7 +501,7 @@ impl Runtime<'_> {
             .collect();
         let removed = Removed::from(removed);
         let sessions = self.revoked_sessions(&removed);
-        self.owner.set_will_gated(true);
+        self.hold_wills();
         let old_rules = rules.clone();
         self.reload.event = Some(Box::new(Event::new(
             self.reload.generation,
@@ -521,7 +521,7 @@ impl Runtime<'_> {
     #[cfg(test)]
     pub(super) fn reload_begin_rules(&mut self, rules: Arc<AclPolicy>) {
         let snapshots = snapshots(shared(Some(&rules)), self.auth.scopes().to_vec(), true);
-        self.owner.set_will_gated(true);
+        self.hold_wills();
         self.reload.event = Some(Box::new(Event::new(
             self.reload.generation.wrapping_add(1),
             None,
