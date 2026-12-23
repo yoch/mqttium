@@ -2308,31 +2308,20 @@ impl DurableStore for MemoryStore {
     }
 
     fn queued_counts(&self) -> Result<Vec<mqttiumd_store_api::QueuedCount>, ReadError> {
-        let state = &self.committed;
         let mut counts: BTreeMap<SessionId, mqttiumd_store_api::QueuedCount> = BTreeMap::new();
-        for (delivery, record) in &state.obligations {
+        for record in self.committed.obligations.values() {
             let entry = counts
                 .entry(record.target)
                 .or_insert(mqttiumd_store_api::QueuedCount {
                     target: record.target,
                     messages: 0,
-                    payload_bytes: 0,
                     qos0: false,
                 });
             if record.qos == Qos::AtMostOnce {
                 entry.qos0 = true;
-                continue;
+            } else {
+                entry.messages += 1;
             }
-            let publication = state
-                .publications
-                .get(&delivery.publication)
-                .ok_or(ReadError::InvalidData)?;
-            let payload = state
-                .payloads
-                .get(&publication.payload)
-                .ok_or(ReadError::InvalidData)?;
-            entry.messages += 1;
-            entry.payload_bytes += payload.bytes.len() as u64;
         }
         Ok(counts.into_values().collect())
     }

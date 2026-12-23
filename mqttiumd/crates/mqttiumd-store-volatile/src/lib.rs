@@ -4196,7 +4196,7 @@ impl DurableStore for VolatileStore {
     }
 
     fn queued_counts(&self) -> Result<Vec<mqttiumd_store_api::QueuedCount>, ReadError> {
-        self.queued_by_target()
+        Ok(self.queued_by_target())
     }
 
     fn checkpoint_session_clock(

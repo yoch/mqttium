@@ -7022,18 +7022,13 @@ mod recovery_scan_tests {
         }
     }
 
-    /// The count of the queued messages reads every delivery, in the order of
-    /// their table and not through an index.
+    /// The count of the queued messages reads the table of the deliveries
+    /// once, and not through an index.
     #[test]
-    fn the_queued_messages_are_counted_in_the_order_of_their_table() {
+    fn the_queued_messages_are_counted_from_one_read_of_their_table() {
         let (_scratch, path) = fixture("queued-plan");
         let conn = Connection::open(&path).expect("raw reader");
-        let details = plan(&conn, policy_purge::QUEUED);
-        assert_eq!(details[0], "SCAN o", "{details:?}");
-        assert!(
-            details[1..].iter().all(|d| d.starts_with("SEARCH")),
-            "{details:?}"
-        );
+        assert_eq!(plan(&conn, policy_purge::QUEUED), ["SCAN obligations"]);
     }
 
     /// The statements of the inventory and of the expiry sweep, each run with

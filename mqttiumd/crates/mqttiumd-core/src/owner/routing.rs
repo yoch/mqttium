@@ -1290,7 +1290,6 @@ mod tests {
         Session {
             owner: None,
             queued_messages: 0,
-            queued_bytes: 0,
             id: SessionId::new(id),
             client_id: bytes(alloc::string::ToString::to_string(&id).as_bytes()),
             revision: Revision::new(1),

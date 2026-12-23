@@ -351,9 +351,8 @@ struct Session {
     owner: Option<SharedBytes>,
     /// The session's durable QoS 1/2 obligations, committed and reserved
     /// (the per-session queue bound, kept only while one is set, or
-    /// reported by a shard's owner): messages, and their payload bytes.
+    /// reported by a shard's owner).
     queued_messages: u32,
-    queued_bytes: u64,
 }
 
 /// Where an exchange is listed for the close that ends it
@@ -3658,7 +3657,6 @@ impl Owner {
             session: alloc::boxed::Box::new(Session {
                 owner: None,
                 queued_messages: 0,
-                queued_bytes: 0,
                 id: session,
                 client_id: client_id.clone(),
                 revision,
@@ -6333,7 +6331,6 @@ impl Owner {
                 let session = Session {
                     owner: owner.clone(),
                     queued_messages: 0,
-                    queued_bytes: 0,
                     id: *session,
                     client_id: client_id.clone(),
                     revision: *revision,

@@ -1301,13 +1301,12 @@ impl ReplayStreamRecord {
 }
 
 /// The obligations towards one session, read at recovery: how many are at
-/// QoS 1 or 2, with their payload bytes, for the per-session queue bound,
-/// and whether some are at QoS 0, which a live message waits for.
+/// QoS 1 or 2, for the per-session queue bound, and whether some are at
+/// QoS 0, which a live message waits for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct QueuedCount {
     pub target: SessionId,
     pub messages: u64,
-    pub payload_bytes: u64,
     /// Whether it has some at QoS 0.
     pub qos0: bool,
 }

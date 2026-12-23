@@ -446,7 +446,6 @@ impl Owner {
                     super::Session {
                         owner: None,
                         queued_messages: 0,
-                        queued_bytes: 0,
                         id: session,
                         client_id,
                         revision,
@@ -473,7 +472,6 @@ impl Owner {
             self.push_session(super::Session {
                 owner: None,
                 queued_messages: 0,
-                queued_bytes: 0,
                 id: session,
                 client_id,
                 revision,

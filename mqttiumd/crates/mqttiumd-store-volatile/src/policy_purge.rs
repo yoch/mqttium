@@ -136,41 +136,27 @@ impl VolatileStore {
         page(selection)
     }
 
-    /// Per target, the durable QoS 1/2 obligations, their payload bytes and
-    /// whether some are at QoS 0.
-    pub(crate) fn queued_by_target(&self) -> Result<Vec<QueuedCount>, ReadError> {
+    /// Per target, the durable QoS 1/2 obligations and whether some are at
+    /// QoS 0.
+    pub(crate) fn queued_by_target(&self) -> Vec<QueuedCount> {
         let mut counts: BTreeMap<SessionId, QueuedCount> = BTreeMap::new();
-        let mut visit = |target: SessionId, length: Option<u64>| {
+        let mut visit = |target: SessionId, qos0: bool| {
             let entry = counts.entry(target).or_insert(QueuedCount {
                 target,
                 messages: 0,
-                payload_bytes: 0,
                 qos0: false,
             });
-            entry.messages += u64::from(length.is_some());
-            entry.payload_bytes += length.unwrap_or(0);
-            entry.qos0 |= length.is_none();
+            entry.messages += u64::from(!qos0);
+            entry.qos0 |= qos0;
         };
-        for (delivery, record) in self.obligations.iter() {
-            if record.qos == Qos::AtMostOnce {
-                visit(record.target, None);
-                continue;
-            }
-            let publication = self
-                .publications
-                .get(&delivery.publication)
-                .ok_or(ReadError::InvalidData)?;
-            let payload = self
-                .payloads
-                .get(&publication.payload)
-                .ok_or(ReadError::InvalidData)?;
-            visit(record.target, Some(payload.bytes.len() as u64));
+        for (_, record) in self.obligations.iter() {
+            visit(record.target, record.qos == Qos::AtMostOnce);
         }
         // An inline row is one claimed QoS 1 delivery to one target.
         for (_, row) in self.inline_live.iter() {
-            visit(row.target, Some(row.payload.len() as u64));
+            visit(row.target, false);
         }
-        Ok(counts.into_values().collect())
+        counts.into_values().collect()
     }
 }
 
