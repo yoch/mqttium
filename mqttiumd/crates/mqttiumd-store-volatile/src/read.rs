@@ -227,7 +227,7 @@ pub(crate) fn validate_retained(
 
 pub(crate) fn check_inventory_bound(store: &VolatileStore) -> Result<(), ReadError> {
     validate_wills(store)?;
-    for publication in store.publications.values() {
+    for publication in store.publications.iter().map(|(_, row)| row) {
         if let Some(expiry) = publication.expiry() {
             if expiry.observed.domain == [0; 32] {
                 return Err(ReadError::InvalidData);

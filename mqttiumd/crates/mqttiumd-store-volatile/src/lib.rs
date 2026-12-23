@@ -31,6 +31,7 @@ use mqttiumd_contract::command::{
     ReleaseInbound, UpdateSubscriptions,
 };
 use mqttiumd_contract::effects::InboundPhase;
+use mqttiumd_contract::flat_map::shared::ScopedSharedMap;
 use mqttiumd_contract::flat_map::{ScopedSeqMap, SegmentedMap, SegmentedSet};
 use mqttiumd_contract::ids::{
     DeliveryId, InboundPacketId, LogicalOwnerId, OperationId, OperationSeq, OutboundPacketId,
@@ -375,13 +376,13 @@ pub struct VolatileStore {
     pub(crate) hot_frontier: Option<(ReceiptOrigin, ReceiptClosure)>,
     pub(crate) retained: BTreeMap<Vec<u8>, RetainedRecord>,
     pub(crate) wills: Wills,
-    pub(crate) publications: ScopedSeqMap<PublicationId, VPublication>,
-    pub(crate) payloads: ScopedSeqMap<PayloadId, VPayload>,
-    pub(crate) obligations: ScopedSeqMap<DeliveryId, ObligationRecord>,
+    pub(crate) publications: ScopedSharedMap<PublicationId, VPublication>,
+    pub(crate) payloads: ScopedSharedMap<PayloadId, VPayload>,
+    pub(crate) obligations: ScopedSharedMap<DeliveryId, ObligationRecord>,
     pub(crate) inbound: BTreeMap<(SessionId, InboundPacketId), InboundRecord>,
-    pub(crate) outbound: ScopedSeqMap<DeliveryId, OutboundRecord>,
+    pub(crate) outbound: ScopedSharedMap<DeliveryId, OutboundRecord>,
     /// Live one-to-one QoS 1 inline claims, by publication (`InlineLive`).
-    pub(crate) inline_live: ScopedSeqMap<PublicationId, InlineLive>,
+    pub(crate) inline_live: ScopedSharedMap<PublicationId, InlineLive>,
     // Maintained secondary indices for O(1)/O(log N) operations:
     pub(crate) active_sessions: usize,
     pub(crate) active_by_client: BTreeMap<SharedBytes, SessionId>,
@@ -689,19 +690,13 @@ impl VolatileStore {
         self.payloads.insert(payload_id, payload);
     }
 
-    /// The inline rows, taken: an empty map for as many replaces them.
-    fn take_inline_live(&mut self) -> ScopedSeqMap<PublicationId, InlineLive> {
-        let emptied = ScopedSeqMap::with_limit(max_rows(self.limits));
-        core::mem::replace(&mut self.inline_live, emptied)
-    }
-
     /// Moves every inline row to the general tables. Representation only:
     /// every reader returns the same before and after.
     fn spill_inline_live(&mut self) {
         if self.inline_live.is_empty() {
             return;
         }
-        let rows = self.take_inline_live();
+        let rows = core::mem::take(&mut self.inline_live);
         for (publication, row) in rows.into_entries() {
             self.paths.spilled += 1;
             self.materialize_inline(publication, row);
@@ -711,20 +706,13 @@ impl VolatileStore {
     /// Moves the inline rows `moves` selects to the general tables and keeps
     /// the others inline. Representation only, like `spill_inline_live`.
     fn spill_inline_where(&mut self, mut moves: impl FnMut(PublicationId, &InlineLive) -> bool) {
-        if self.inline_live.is_empty() {
-            return;
+        let moved: Vec<PublicationId> = (self.inline_live.iter())
+            .filter(|(publication, row)| moves(*publication, row))
+            .map(|(publication, _)| publication)
+            .collect();
+        for publication in moved {
+            self.spill_inline_one(&publication);
         }
-        let mut rows = self.take_inline_live();
-        rows.retain(|publication, row| {
-            if moves(publication, row) {
-                self.paths.spilled += 1;
-                self.materialize_inline(publication, row.clone());
-                false
-            } else {
-                true
-            }
-        });
-        self.inline_live = rows;
     }
 
     /// Moves the inline rows a session lifecycle command can observe: those
@@ -816,12 +804,12 @@ impl VolatileStore {
             hot_frontier: None,
             retained: BTreeMap::new(),
             wills: Wills::default(),
-            publications: ScopedSeqMap::with_limit(rows),
-            payloads: ScopedSeqMap::with_limit(rows),
-            obligations: ScopedSeqMap::with_limit(rows),
+            publications: ScopedSharedMap::new(),
+            payloads: ScopedSharedMap::new(),
+            obligations: ScopedSharedMap::new(),
             inbound: BTreeMap::new(),
-            outbound: ScopedSeqMap::with_limit(rows),
-            inline_live: ScopedSeqMap::with_limit(rows),
+            outbound: ScopedSharedMap::new(),
+            inline_live: ScopedSharedMap::new(),
             active_sessions: 0,
             active_by_client: BTreeMap::new(),
             total_routes: 0,
@@ -983,7 +971,7 @@ impl VolatileStore {
                     .insert(topic.clone());
             }
         }
-        let mut publications = ScopedSeqMap::with_limit(rows);
+        let mut publications = ScopedSharedMap::new();
         let mut publication_order = PublicationOrder::default();
         let mut publications_by_payload: ScopedSeqMap<PayloadId, u32> =
             ScopedSeqMap::with_limit(rows);
@@ -1011,7 +999,7 @@ impl VolatileStore {
                 },
             );
         }
-        let mut payloads = ScopedSeqMap::with_limit(rows);
+        let mut payloads = ScopedSharedMap::new();
         for (id, row) in state.payloads {
             payloads.insert(
                 id,
@@ -1021,7 +1009,7 @@ impl VolatileStore {
                 },
             );
         }
-        let mut obligations = ScopedSeqMap::with_limit(rows);
+        let mut obligations = ScopedSharedMap::new();
         let mut obligations_by_target: SegmentedMap<SessionId, SessionObligations> =
             SegmentedMap::with_limit(state.limits.max_sessions);
         let mut obligations_by_pub: ScopedSeqMap<PublicationId, NumberSet> =
@@ -1041,7 +1029,7 @@ impl VolatileStore {
             *inbound_by_pub.get_or_insert_default(row.publication) += 1;
         }
         let mut outbound_by_target_pi = SegmentedSet::with_limit(rows);
-        let mut outbound = ScopedSeqMap::with_limit(rows);
+        let mut outbound = ScopedSharedMap::new();
         for (delivery, row) in state.outbound {
             outbound_by_target_pi.insert((row.target, row.packet_id));
             outbound.insert(delivery, row);
@@ -1130,7 +1118,7 @@ impl VolatileStore {
             obligations,
             inbound: state.inbound,
             outbound,
-            inline_live: ScopedSeqMap::with_limit(rows),
+            inline_live: ScopedSharedMap::new(),
             active_sessions,
             active_by_client,
             total_routes,
@@ -1416,7 +1404,8 @@ impl VolatileStore {
             !self.publications.is_empty()
                 && self
                     .publications
-                    .keys()
+                    .iter()
+                    .map(|(id, _)| id)
                     .any(|id| id >= incoming.first && id <= incoming.last)
         };
         if pub_used
