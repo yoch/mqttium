@@ -3,7 +3,7 @@
   "status": "specification",
   "acceptance": 2,
   "applies_to": "head",
-  "summary": "Who reads next when the memory for the stored messages is short: a read takes its bound in bytes before it leaves, the store stops before the row that would pass it and says what that row counts, and those without room wait in one line in the order in which they began to, a session with an empty page at its rank. A content leaves the memory once it is written, one that cannot be written is given up while the first in the line has no room, and a session whose window is full does not wait: so the first in the line reads in the end whoever acknowledges nothing. A client that takes its bytes too slowly keeps one bound and one message, and is closed if, while the line waits, it has not taken what a note names once this note is of age and takes nothing, or no read was under way meanwhile. The report of an answer to a client is told apart from that of a message. With and without a threshold below which no report of a write is asked for, with messages claimed with their admission, messages longer than the part, claims under way in the store, and connections that end during a read.",
+  "summary": "Who reads next when the memory for the stored messages is short: a read takes its bound in bytes before it leaves, the store stops before the row that would pass it and says what that row counts, and those without room wait in one line in the order in which they began to, a session with an empty page at its rank. A content leaves the memory once it is written, one that cannot be written is given up while the first in the line has no room, and a session whose window is full does not wait: so the first in the line reads in the end whoever acknowledges nothing. A client that takes its bytes too slowly keeps one bound and one message, and has a time of its own to take some while the line waits: it is closed after it if it took nothing, or, once each has had its time, if no read was under way meanwhile. The report of an answer to a client is told apart from that of a message. With and without a threshold below which no report of a write is asked for, with messages claimed with their admission, messages longer than the part, claims under way in the store, and connections that end during a read.",
   "issues": [
     648
   ],
@@ -41,18 +41,20 @@
       ],
       "property": "TheLineEmpties",
       "disabled_actions": {
-        "Age": "no client is slow; tested in repaired-slow-clients",
         "Answer": "tested in repaired-operations",
         "Ask": "tested in repaired-operations",
+        "Begin": "no client is slow; tested in repaired-slow-clients",
         "Claim": "tested in repaired-claims",
         "ClaimWithoutRoom": "tested in repaired-claims",
         "Close": "no client is slow; tested in repaired-slow-clients",
         "Drop": "tested in repaired-leave",
         "Leave": "tested in repaired-leave",
-        "Note": "no client is slow; tested in repaired-slow-clients",
+        "Over": "no client is slow; tested in repaired-slow-clients",
         "Receive": "tested in repaired-replies",
         "Report": "tested in repaired-replies",
-        "Return": "tested in repaired-leave"
+        "Return": "tested in repaired-leave",
+        "Take": "no client is slow; tested in repaired-slow-clients",
+        "Unserved": "no client is slow; tested in repaired-slow-clients"
       }
     },
     {
@@ -74,18 +76,20 @@
         "NothingHoldsTheLine"
       ],
       "disabled_actions": {
-        "Age": "no client is slow; tested in repaired-slow-clients",
         "Answer": "tested in repaired-operations",
         "Ask": "tested in repaired-operations",
+        "Begin": "no client is slow; tested in repaired-slow-clients",
         "Claim": "tested in repaired-claims",
         "ClaimWithoutRoom": "tested in repaired-claims",
         "Close": "no client is slow; tested in repaired-slow-clients",
         "Drop": "tested in repaired-leave",
         "Leave": "tested in repaired-leave",
-        "Note": "no client is slow; tested in repaired-slow-clients",
+        "Over": "no client is slow; tested in repaired-slow-clients",
         "Publish": "the messages are in the store from the start; tested in repaired-line",
         "Receive": "tested in repaired-replies",
-        "Report": "tested in repaired-replies"
+        "Report": "tested in repaired-replies",
+        "Take": "no client is slow; tested in repaired-slow-clients",
+        "Unserved": "no client is slow; tested in repaired-slow-clients"
       }
     },
     {
@@ -107,18 +111,20 @@
         "NothingHoldsTheLine"
       ],
       "disabled_actions": {
-        "Age": "no client is slow; tested in repaired-slow-clients",
         "Answer": "tested in repaired-operations",
         "Ask": "tested in repaired-operations",
+        "Begin": "no client is slow; tested in repaired-slow-clients",
         "Claim": "tested in repaired-claims",
         "ClaimWithoutRoom": "tested in repaired-claims",
         "Close": "no client is slow; tested in repaired-slow-clients",
         "Drop": "tested in repaired-leave",
         "Leave": "tested in repaired-leave",
-        "Note": "no client is slow; tested in repaired-slow-clients",
+        "Over": "no client is slow; tested in repaired-slow-clients",
         "Publish": "the messages are in the store from the start; tested in repaired-line",
         "Receive": "tested in repaired-replies",
-        "Report": "tested in repaired-replies"
+        "Report": "tested in repaired-replies",
+        "Take": "no client is slow; tested in repaired-slow-clients",
+        "Unserved": "no client is slow; tested in repaired-slow-clients"
       }
     },
     {
@@ -140,16 +146,18 @@
         "NothingHoldsTheLine"
       ],
       "disabled_actions": {
-        "Age": "no client is slow; tested in repaired-slow-clients",
         "Answer": "tested in repaired-operations",
         "Ask": "tested in repaired-operations",
+        "Begin": "no client is slow; tested in repaired-slow-clients",
         "Close": "no client is slow; tested in repaired-slow-clients",
         "Drop": "tested in repaired-leave",
         "Leave": "tested in repaired-leave",
-        "Note": "no client is slow; tested in repaired-slow-clients",
+        "Over": "no client is slow; tested in repaired-slow-clients",
         "Receive": "tested in repaired-replies",
         "Report": "tested in repaired-replies",
-        "Return": "tested in repaired-leave"
+        "Return": "tested in repaired-leave",
+        "Take": "no client is slow; tested in repaired-slow-clients",
+        "Unserved": "no client is slow; tested in repaired-slow-clients"
       }
     },
     {
@@ -171,17 +179,19 @@
         "NothingHoldsTheLine"
       ],
       "disabled_actions": {
-        "Age": "no client is slow; tested in repaired-slow-clients",
         "Answer": "tested in repaired-operations",
         "Ask": "tested in repaired-operations",
+        "Begin": "no client is slow; tested in repaired-slow-clients",
         "Close": "no client is slow; tested in repaired-slow-clients",
         "Drop": "tested in repaired-leave",
         "GiveUp": "too few messages behind the window; tested in repaired-window",
         "Leave": "tested in repaired-leave",
-        "Note": "no client is slow; tested in repaired-slow-clients",
+        "Over": "no client is slow; tested in repaired-slow-clients",
         "Receive": "tested in repaired-replies",
         "Report": "tested in repaired-replies",
-        "Return": "tested in repaired-leave"
+        "Return": "tested in repaired-leave",
+        "Take": "no client is slow; tested in repaired-slow-clients",
+        "Unserved": "no client is slow; tested in repaired-slow-clients"
       }
     },
     {
@@ -203,15 +213,17 @@
         "NothingHoldsTheLine"
       ],
       "disabled_actions": {
-        "Age": "no client is slow; tested in repaired-slow-clients",
         "Answer": "tested in repaired-operations",
         "Ask": "tested in repaired-operations",
+        "Begin": "no client is slow; tested in repaired-slow-clients",
         "Claim": "tested in repaired-claims",
         "ClaimWithoutRoom": "tested in repaired-claims",
         "Close": "no client is slow; tested in repaired-slow-clients",
-        "Note": "no client is slow; tested in repaired-slow-clients",
+        "Over": "no client is slow; tested in repaired-slow-clients",
         "Receive": "tested in repaired-replies",
-        "Report": "tested in repaired-replies"
+        "Report": "tested in repaired-replies",
+        "Take": "no client is slow; tested in repaired-slow-clients",
+        "Unserved": "no client is slow; tested in repaired-slow-clients"
       }
     },
     {
@@ -234,18 +246,20 @@
       ],
       "property": "TheLineEmpties",
       "disabled_actions": {
-        "Age": "no client is slow; tested in repaired-slow-clients",
         "Answer": "tested in repaired-operations",
         "Ask": "tested in repaired-operations",
+        "Begin": "no client is slow; tested in repaired-slow-clients",
         "Claim": "tested in repaired-claims",
         "ClaimWithoutRoom": "tested in repaired-claims",
         "Close": "no client is slow; tested in repaired-slow-clients",
         "Drop": "tested in repaired-leave",
         "Leave": "tested in repaired-leave",
-        "Note": "no client is slow; tested in repaired-slow-clients",
+        "Over": "no client is slow; tested in repaired-slow-clients",
         "Receive": "tested in repaired-replies",
         "Report": "tested in repaired-replies",
-        "Return": "tested in repaired-leave"
+        "Return": "tested in repaired-leave",
+        "Take": "no client is slow; tested in repaired-slow-clients",
+        "Unserved": "no client is slow; tested in repaired-slow-clients"
       }
     },
     {
@@ -267,18 +281,20 @@
         "NothingHoldsTheLine"
       ],
       "disabled_actions": {
-        "Age": "no client is slow; tested in repaired-slow-clients",
         "Answer": "tested in repaired-operations",
         "Ask": "tested in repaired-operations",
+        "Begin": "no client is slow; tested in repaired-slow-clients",
         "Claim": "tested in repaired-claims",
         "ClaimWithoutRoom": "tested in repaired-claims",
         "Close": "no client is slow; tested in repaired-slow-clients",
         "Drop": "tested in repaired-leave",
         "Leave": "tested in repaired-leave",
-        "Note": "no client is slow; tested in repaired-slow-clients",
+        "Over": "no client is slow; tested in repaired-slow-clients",
         "Publish": "the messages are in the store from the start; tested in repaired-line",
         "Receive": "tested in repaired-replies",
-        "Report": "tested in repaired-replies"
+        "Report": "tested in repaired-replies",
+        "Take": "no client is slow; tested in repaired-slow-clients",
+        "Unserved": "no client is slow; tested in repaired-slow-clients"
       }
     },
     {
@@ -300,15 +316,17 @@
         "NothingHoldsTheLine"
       ],
       "disabled_actions": {
-        "Age": "no client is slow; tested in repaired-slow-clients",
         "Answer": "tested in repaired-operations",
         "Ask": "tested in repaired-operations",
+        "Begin": "no client is slow; tested in repaired-slow-clients",
         "Claim": "tested in repaired-claims",
         "ClaimWithoutRoom": "tested in repaired-claims",
         "Close": "no client is slow; tested in repaired-slow-clients",
-        "Note": "no client is slow; tested in repaired-slow-clients",
+        "Over": "no client is slow; tested in repaired-slow-clients",
         "Receive": "tested in repaired-replies",
-        "Report": "tested in repaired-replies"
+        "Report": "tested in repaired-replies",
+        "Take": "no client is slow; tested in repaired-slow-clients",
+        "Unserved": "no client is slow; tested in repaired-slow-clients"
       }
     },
     {
@@ -327,7 +345,43 @@
         "OnlyWhoCanSendWaits",
         "NobodyIsForgotten",
         "NobodyStopsItself",
-        "NothingHoldsTheLine"
+        "NothingHoldsTheLine",
+        "NobodyIsClosedBeforeItsTime",
+        "TheSilentAreClosedFirst"
+      ],
+      "property": "WhoWaitsReads",
+      "disabled_actions": {
+        "Answer": "tested in repaired-operations",
+        "Ask": "tested in repaired-operations",
+        "Claim": "tested in repaired-claims",
+        "ClaimWithoutRoom": "tested in repaired-claims",
+        "Drop": "a client that is closed has no read under way; tested in repaired-long-messages",
+        "GiveUp": "every message is as long as the bound, so none waits behind the window; tested in repaired-long-messages",
+        "Leave": "tested in repaired-leave",
+        "Publish": "the messages are in the store from the start; tested in repaired-line",
+        "Receive": "tested in repaired-replies",
+        "Report": "tested in repaired-replies"
+      }
+    },
+    {
+      "config": "MReadRoom-repaired-long-messages.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "WithinThePart",
+        "TheSilentKeepLittle",
+        "InOrderOfArrival",
+        "OneEmptyPage",
+        "OneClientKeepsLittle",
+        "RoomIsForARead",
+        "NothingIsHeldInVain",
+        "OnlyWhoCanSendWaits",
+        "NobodyIsForgotten",
+        "NobodyStopsItself",
+        "NothingHoldsTheLine",
+        "NobodyIsClosedBeforeItsTime",
+        "TheSilentAreClosedFirst"
       ],
       "property": "WhoWaitsReads",
       "disabled_actions": {
@@ -337,6 +391,38 @@
         "ClaimWithoutRoom": "tested in repaired-claims",
         "Leave": "tested in repaired-leave",
         "Publish": "the messages are in the store from the start; tested in repaired-line",
+        "Receive": "tested in repaired-replies",
+        "Report": "tested in repaired-replies"
+      }
+    },
+    {
+      "config": "MReadRoom-repaired-endless-messages.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "WithinThePart",
+        "TheSilentKeepLittle",
+        "InOrderOfArrival",
+        "OneEmptyPage",
+        "OneClientKeepsLittle",
+        "RoomIsForARead",
+        "NothingIsHeldInVain",
+        "OnlyWhoCanSendWaits",
+        "NobodyIsForgotten",
+        "NobodyStopsItself",
+        "NothingHoldsTheLine",
+        "NobodyIsClosedBeforeItsTime",
+        "TheSilentAreClosedFirst"
+      ],
+      "property": "WhoWaitsReads",
+      "disabled_actions": {
+        "Answer": "tested in repaired-operations",
+        "Ask": "tested in repaired-operations",
+        "Done": "messages come without end",
+        "Drop": "a client that is closed has no read under way; tested in repaired-long-messages",
+        "GiveUp": "every message is as long as the bound, so none waits behind the window; tested in repaired-long-messages",
+        "Leave": "tested in repaired-leave",
         "Receive": "tested in repaired-replies",
         "Report": "tested in repaired-replies"
       }
@@ -357,7 +443,9 @@
         "OnlyWhoCanSendWaits",
         "NobodyIsForgotten",
         "NobodyStopsItself",
-        "NothingHoldsTheLine"
+        "NothingHoldsTheLine",
+        "NobodyIsClosedBeforeItsTime",
+        "TheSilentAreClosedFirst"
       ],
       "property": "SomebodyReads",
       "disabled_actions": {
@@ -402,15 +490,17 @@
         "EveryReplyLeaves"
       ],
       "disabled_actions": {
-        "Age": "no client is slow; tested in repaired-slow-clients",
         "Answer": "tested in repaired-operations",
         "Ask": "tested in repaired-operations",
+        "Begin": "no client is slow; tested in repaired-slow-clients",
         "Claim": "tested in repaired-claims",
         "ClaimWithoutRoom": "tested in repaired-claims",
         "Close": "no client is slow; tested in repaired-slow-clients",
         "GiveUp": "too few messages behind the window; tested in repaired-window",
-        "Note": "no client is slow; tested in repaired-slow-clients",
-        "Wait": "?"
+        "Over": "no client is slow; tested in repaired-slow-clients",
+        "Take": "no client is slow; tested in repaired-slow-clients",
+        "Unserved": "no client is slow; tested in repaired-slow-clients",
+        "Wait": "the only message always has room; tested in repaired-line"
       }
     },
     {
@@ -442,18 +532,20 @@
         "NothingHoldsTheLine"
       ],
       "disabled_actions": {
-        "Age": "no client is slow; tested in repaired-slow-clients",
         "Answer": "tested in repaired-operations",
         "Ask": "tested in repaired-operations",
+        "Begin": "no client is slow; tested in repaired-slow-clients",
         "Claim": "tested in repaired-claims",
         "ClaimWithoutRoom": "tested in repaired-claims",
         "Close": "no client is slow; tested in repaired-slow-clients",
         "Drop": "tested in repaired-leave",
         "Leave": "tested in repaired-leave",
-        "Note": "no client is slow; tested in repaired-slow-clients",
+        "Over": "no client is slow; tested in repaired-slow-clients",
         "Publish": "the messages are in the store from the start; tested in repaired-line",
         "Receive": "tested in repaired-replies",
-        "Report": "tested in repaired-replies"
+        "Report": "tested in repaired-replies",
+        "Take": "no client is slow; tested in repaired-slow-clients",
+        "Unserved": "no client is slow; tested in repaired-slow-clients"
       }
     },
     {
@@ -472,7 +564,9 @@
         "OnlyWhoCanSendWaits",
         "NobodyIsForgotten",
         "NobodyStopsItself",
-        "NothingHoldsTheLine"
+        "NothingHoldsTheLine",
+        "NobodyIsClosedBeforeItsTime",
+        "TheSilentAreClosedFirst"
       ],
       "disabled_actions": {
         "Answer": "tested in repaired-operations",
@@ -516,18 +610,20 @@
       ],
       "property": "TheLineEmpties",
       "disabled_actions": {
-        "Age": "no client is slow; tested in repaired-slow-clients",
         "Answer": "tested in repaired-operations",
         "Ask": "tested in repaired-operations",
+        "Begin": "no client is slow; tested in repaired-slow-clients",
         "Claim": "tested in repaired-claims",
         "ClaimWithoutRoom": "tested in repaired-claims",
         "Close": "no client is slow; tested in repaired-slow-clients",
         "Drop": "tested in repaired-leave",
         "Leave": "tested in repaired-leave",
-        "Note": "no client is slow; tested in repaired-slow-clients",
+        "Over": "no client is slow; tested in repaired-slow-clients",
         "Publish": "the messages are in the store from the start; tested in repaired-line",
         "Receive": "tested in repaired-replies",
-        "Report": "tested in repaired-replies"
+        "Report": "tested in repaired-replies",
+        "Take": "no client is slow; tested in repaired-slow-clients",
+        "Unserved": "no client is slow; tested in repaired-slow-clients"
       }
     },
     {
@@ -712,10 +808,52 @@
       }
     },
     {
-      "config": "MReadRoom-mut-only-one-note.cfg",
+      "config": "MReadRoom-mut-only-the-first-look-sees-them.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NothingHoldsTheLine",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-the-others-are-not-awaited.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "TheSilentAreClosedFirst",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-a-time-stays-for-the-next-content.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsClosedBeforeItsTime",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-a-time-starts-again-while-nobody-reads.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "WhoWaitsReads",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-new-content-while-a-read-waits.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "WhoWaitsReads",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
       "pending": {
         "date": "2026-12-23",
         "reason": "The test that the README names has not been seen to fail with this defect yet."
@@ -817,7 +955,9 @@
         "OnlyWhoCanSendWaits",
         "NobodyIsForgotten",
         "NobodyStopsItself",
-        "NothingHoldsTheLine"
+        "NothingHoldsTheLine",
+        "NobodyIsClosedBeforeItsTime",
+        "TheSilentAreClosedFirst"
       ],
       "disabled_actions": {
         "Claim": "tested in repaired-claims",
