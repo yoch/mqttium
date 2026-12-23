@@ -1040,11 +1040,6 @@ impl OutgoingHandle {
         self.core.try_send(frame, Producer::Shard)
     }
 
-    /// `Connection::is_tls`.
-    pub(crate) fn is_tls(&self) -> bool {
-        self.core.principal.is_some()
-    }
-
     /// `Connection::output_progress`.
     pub(crate) fn output_progress(&self) -> OutputProgress {
         self.core.output_progress()
