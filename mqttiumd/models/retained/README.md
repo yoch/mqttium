@@ -148,8 +148,7 @@ the stores, `a_late_page_leaves_the_replay_that_follows_it` and
 during its replay, which comes once, as the live message:
 `a_large_replay_comes_in_pages` for the stores,
 `a_replay_without_its_last_answer_refuses_claims` and
-`the_end_of_a_stream_reads_from_the_start` for the owner. They come with the
-paged replay.
+`the_end_of_a_stream_reads_from_the_start` for the owner.
 
 ## Correspondence
 
@@ -160,8 +159,8 @@ identifies implementation obligations.
 | Model action | Implementation predicate | Replay |
 | - | - | - |
 | `SubmitReplay` | Freeze one canonical subscription request and reserved causal range before persistence; uncertainty keeps that request identity. | Canonical replay recipe and operation-correlation tests. |
-| `CommitReplay` | In one store cut, evaluate ordered eligible filter occurrences against the retained inventory, delete any stale `replay_streams` row for the filter, and create distinct immutable replay publications/deliveries. | Both-store ordered RH/overlap/frozen-version tests and commit barriers; stream-clear test to be written with paged retained replay. |
-| `ServeStaleStreamPage` | A pre-existing paged `replay_streams` row may complete before an inline restart, but must not survive after inline `CommitReplay` to emit a duplicate copy. | to be written with paged retained replay |
+| `CommitReplay` | In one store cut, evaluate ordered eligible filter occurrences against the retained inventory, delete any stale `replay_streams` row for the filter, and create distinct immutable replay publications/deliveries. | Both-store ordered RH/overlap/frozen-version tests and commit barriers; `a_replay_asked_for_again_without_a_topic_ends`: a SUBSCRIBE that serves its filter whole leaves no stream. |
+| `ServeStaleStreamPage` | A pre-existing paged `replay_streams` row may complete before an inline restart, but must not survive after inline `CommitReplay` to emit a duplicate copy. | `a_replay_asked_for_again_without_a_topic_ends` |
 | `ResolveSameOperation` | Return the original committed replay result without reading the latest slot as a new selection. | Authentic held/lost subscription-result reception. |
 | `ConsumeResult` | Known correlated result is applied before confirmation/retirement. | Owner projection/SUBACK and receipt-hole tests. |
 | `CollectReceipt` | Detailed receipt collection preserves independent retained/delivery state and closes the entire reserved identity range. | Both-store collection/range non-reexecution tests; detailed frontier mechanics remain in the receipt model. |

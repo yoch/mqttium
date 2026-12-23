@@ -10,8 +10,7 @@ their first sending (MQTT-4.6.0-1).
 One kind of row is in the owner's memory before the store committed it: a
 publication admitted together with its claim (an inline claim). The owner has
 to order it before it can know its revision. `MDeliveryOrder` looks for a way
-to break the order from there. It is a specification model, applied to
-`proposed`: the order is built, the replay by pages is not.
+to break the order from there. It is a specification model.
 
 ## The rule
 

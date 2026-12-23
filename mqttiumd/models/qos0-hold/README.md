@@ -226,7 +226,7 @@ python ../tools/formal/run_tlc.py --models-dir models/qos0-hold
 | `Refuse` | The store refuses a command, or commits it without a row for this session. | `a_live_qos0_message_waits_for_the_last_answer_of_an_earlier_command` |
 | `Fence` | A command stays without an answer and is fenced (`Effect::ResolveAndFence`); in `MShardQos0Hold`, issued again in the same step. | `a_qos0_message_waits_for_the_second_issue_of_a_fenced_one` |
 | `Reissue` | The fenced command is issued again, behind what was given since. | `a_qos0_message_waits_for_the_second_issue_of_a_fenced_one` |
-| `Page` | The replay page of a stream commits its copy, or ends the stream without one. | to be written with the hold on the pages |
+| `Page` | The replay page of a stream commits its copy, or ends the stream without one. | `a_long_replay_comes_whole_before_the_live_messages`, `live_qos0_waits_for_the_copies` |
 | `Remove` | A row expires, is purged, or goes with its subscription. | `a_full_closed_lane_drops_the_newest_and_opens_in_order` |
 | `BeginRead` | A read of the rows starts, nothing being left to send and the Receive Maximum having room (`Owner::plan_work`). | `a_page_that_brings_the_row_opens_the_lane` |
 | `EndRead` | A work page is applied (`Connections::complete_page`). | `a_read_begun_before_the_row_opens_no_lane`, `a_page_that_brings_the_row_opens_the_lane` |

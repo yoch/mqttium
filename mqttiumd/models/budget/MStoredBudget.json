@@ -2,7 +2,7 @@
   "module": "MStoredBudget.tla",
   "status": "specification",
   "acceptance": 2,
-  "applies_to": "proposed",
+  "applies_to": "head",
   "summary": "Two-share stored-message budget, reference shares, and read-only limit- and constant-change opening (records 0032, 0034, 0037, 0048, 0055, and 0075): ordinary messages compare against 7/8 of stored_budget and max_stored_messages, arming a Will compares against 1/8 and against the whole, firing an armed Will compares against the whole only so a cut client whose CONNECT waits for its pending Will (record 0037) always comes back and drains while the whole is never passed across repeated cuts and returns, and an opening under the same limits accepts every store a run can make; replays of retained messages in pages, whose cursor counts by its text and is given back when it moves or its replay ends, and which pass the limits of a full store by one copy and one cursor for each session at most; plus exact counter telescoping, universal capacity rule, read-only fit_check, and crash-safe append-only log recovery.",
   "issues": [
     648

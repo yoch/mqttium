@@ -179,47 +179,46 @@ and `Owner::shard_fence_scans` with
 | `Done` | none: the run is over | none |
 | `Subscribe` | A SUBSCRIBE commits: it opens a replay stream, or commits its copies itself if its session has no stream open; the room goes to the shard for a replay that starts, if the coordinator has it; `CoordToShard::Qos0Hold` leaves in the same step, and `CoordToShard::NotifyDirty` follows the SUBACK (`MReplayRoom`). | `live_qos0_waits_for_the_copies` |
 | `AskPage` | The coordinator holds the room, waits for no removal, and asks the store for one page: a full one, or of one copy as many times after a refusal as a full page holds copies (`MReplayRoom`). | `a_full_store_refuses_few_pages` |
-| `TakePlace` | Others hold the last place that a page takes on the coordinator: the business receipts of its window (`Resource::ReceiptSlots`) (`MReplayRoom`). | to be written |
+| `TakePlace` | Others hold the last place that a page takes on the coordinator: the business receipts of its window (`Resource::ReceiptSlots`) (`MReplayRoom`). | `a_page_waits_for_a_receipt` |
 | `ReleasePlace` | A confirmed collection returns receipts (`Owner::apply_receipts`): the sessions with a page to ask are planned again, as a Will that waits is today (`MReplayRoom`). | `a_page_waits_for_a_receipt` |
 | `StorePage` | The store serves the page, refuses it when it is full, or finds the stream gone. It never refuses a page of one copy to a session that has no copy left, expired or not (`MReplayRoom`). | `a_full_store_serves_one_message_at_a_time` |
 | `ApplyAnswer` | The coordinator learns the outcome: the room goes to the shard with the news if a replay is under way, and stays with the coordinator if not; it counts the copies still to ask for one by one, and waits for a removal after the refusal of a page of one copy; the last replay that ends closes the lane again (`Owner::hold_qos0`) (`MReplayRoom`). | `a_refused_page_is_asked_again_with_one_copy`, `a_late_page_leaves_the_replay_that_follows_it` |
-| `Unsubscribe` | An UNSUBSCRIBE removes a stream in the store, before or after the page in flight (`MReplayRoom`). | to be written |
+| `Unsubscribe` | An UNSUBSCRIBE removes a stream in the store, before or after the page in flight (`MReplayRoom`). | `the_replays_follow_the_subscriptions`, `a_long_replay_that_is_ended_hides_no_message` |
 | `LearnUnsubscribe` | The coordinator learns the commit of the UNSUBSCRIBE (`MReplayRoom`). | `the_end_of_a_stream_reads_from_the_start` |
 | `Notify` | The news leave with `ShardPool::notify_dirty` once no SUBACK is waited for: a page was served or refused, or the replay is over and the shard has to read that from the store (`MReplayRoom`). | `a_live_message_does_not_pass_the_retained_one_of_a_waiting_suback` |
-| `ReceiveRoom` | The coordinator receives the notice of the shard, a new message of `ShardToCoord` (`MReplayRoom`). | to be written |
-| `Remove` | The sweep of the expired messages or a purge removes a copy never claimed: `CoordToShard::MessagesExpired` names it without the cause (`MReplayRoom`). | to be written |
+| `ReceiveRoom` | The coordinator receives the notice of the shard, `ShardToCoord::ReplayRoom` (`MReplayRoom`). | `a_page_waits_for_the_room_of_the_shard` |
+| `Remove` | The sweep of the expired messages or a purge removes a copy never claimed: `CoordToShard::MessagesExpired` names it without the cause (`MReplayRoom`). | `a_shard_gives_the_room_however_the_last_copy_leaves`, `a_page_waits_until_an_expired_copy_is_removed` |
 | `LearnRemoval` | The coordinator applies its own `Input::MessagesExpired`, in no order with the answers to its pages: the removal ends the wait, and the page in flight notes it (`MReplayRoom`). | `a_page_waits_until_an_expired_copy_is_removed` |
-| `Cut` | The connection ends (`CoordToShard::Detach`); the shard keeps the hold of the lane. The news that waited for its SUBACK wait for the next attachment (`MReplayRoom`). | to be written |
-| `Restart` | The process ends; the streams and the copies are recovered, and close the lane; nothing else is (`MReplayRoom`). | to be written |
-| `Attach` | `CoordToShard::Attach` carries the news not told yet. It opens once the shard has let the old connection go, which a flag says, not the lane of the notices (`MReplayRoom`). | to be written |
-| `BeginScan` | The core of the shard reads the store (`Owner::plan_work`), which returns its frontier with the rows (`MReplayRoom`). | to be written |
+| `Cut` | The connection ends (`CoordToShard::Detach`); the shard keeps the hold of the lane. The news that waited for its SUBACK wait for the next attachment (`MReplayRoom`). | `a_long_replay_goes_on_with_the_next_connection` |
+| `Restart` | The process ends; the streams and the copies are recovered, and close the lane; nothing else is (`MReplayRoom`). | `a_long_replay_goes_on_after_a_restart`, `a_recovery_brings_the_replays_back` |
+| `Attach` | `CoordToShard::Attach` carries the news not told yet. It opens once the shard has let the old connection go, which a flag says, not the lane of the notices (`MReplayRoom`). | `a_recovered_replay_waits_for_its_shard`, `a_long_replay_goes_on_with_the_next_connection` |
+| `BeginScan` | The core of the shard reads the store (`Owner::plan_work`), which returns its frontier with the rows (`MReplayRoom`). | `the_end_of_a_stream_reads_from_the_start` |
 | `EndScan` | The last page of the scan is applied (`Connections::complete_page`) (`MReplayRoom`). | `the_end_of_a_stream_reads_from_the_start` |
-| `SendCopy` | The shard claims a copy and sends it; the store refuses the claim of a copy it has removed (`MReplayRoom`). | to be written |
-| `Acknowledge` | The subscriber acknowledges a copy (`MReplayRoom`). | to be written |
+| `SendCopy` | The shard claims a copy and sends it; the store refuses the claim of a copy it has removed (`MReplayRoom`). | `a_shard_gives_the_room_however_the_last_copy_leaves`, `a_long_replay_comes_whole_before_the_live_messages` |
+| `Acknowledge` | The subscriber acknowledges a copy (`MReplayRoom`). | `a_shard_gives_the_room_when_few_copies_are_left` |
 | `Expire` | The shard finds that a copy has expired, by its clock or because the store refuses the claim: it lets it go, and the store has it until the sweep (`MReplayRoom`). | `a_page_waits_until_an_expired_copy_is_removed` |
 | `Turn` | A work turn of the session (`Owner::plan_work`): the lane opens, a parked live QoS 0 message leaves, the room goes back to the coordinator (`MReplayRoom`). | `a_shard_gives_the_room_when_few_copies_are_left`; `live_qos0_waits_for_the_copies` |
-| `StoreApplyPub` | Store writer applies the next queued live publication in FIFO lane order (`MShardReplayHold`). | to be written |
-| `SubscribeCommit` | Store commits a SUBSCRIBE on the ordinary lane, with the copies of its retained values or with a replay stream (`MShardReplayHold`). | to be written |
-| `ReplayCommit` | Store commits the replay page of the active stream; the coordinator asks for it once it knows the commit of the SUBSCRIBE, whether the SUBACK is queued or not (`MShardReplayHold`). | to be written |
-| `AdmitQos0` | The coordinator forwards a live QoS 0 message on the ordered lane of the shard (`MReplayRoom`). | to be written |
+| `StoreApplyPub` | Store writer applies the next queued live publication in FIFO lane order (`MShardReplayHold`). | `an_inline_claim_does_not_overtake_one_whose_outcome_is_unknown`, `a_stored_publication_committed_by_a_resolution_is_delivered` |
+| `SubscribeCommit` | Store commits a SUBSCRIBE on the ordinary lane, with the copies of its retained values or with a replay stream (`MShardReplayHold`). | `a_live_message_does_not_pass_the_retained_one_of_a_waiting_suback`, `a_long_replay_comes_whole_before_the_live_messages` |
+| `ReplayCommit` | Store commits the replay page of the active stream; the coordinator asks for it once it knows the commit of the SUBSCRIBE, whether the SUBACK is queued or not (`MShardReplayHold`). | `a_long_replay_comes_whole_before_the_live_messages` |
+| `AdmitQos0` | The coordinator forwards a live QoS 0 message on the ordered lane of the shard (`MReplayRoom`). | `a_long_replay_comes_whole_before_the_live_messages`, `live_qos0_waits_for_the_copies` |
 | `ReplyPub` | Coordinator steps the answer to a live publication (`MShardReplayHold`). | `no_claim_behind_a_stored_publication` |
 | `ResolvePub` | Coordinator resolves an unknown live publication from its receipt (`MShardReplayHold`). | `no_delegated_claim_after_an_unknown_one` |
 | `CoordApplySub` | Coordinator learns the commit of the SUBSCRIBE: in that step it takes the lease back (`InlineClaimOracle::mark_ineligible`) (`MShardReplayHold`). | `a_live_message_does_not_pass_the_retained_one_of_a_waiting_suback` |
 | `QueueSuback` | The SUBACK finds a place in the output of the connection, and only then the notification that waited for it leaves (`Runtime::pending_suback_notify`, `ShardPool::notify_dirty`) (`MShardReplayHold`). | `a_live_message_does_not_pass_the_retained_one_of_a_waiting_suback` |
 | `CoordApplyReplay` | Coordinator learns that the last page is committed, and tells the shard to read, now or with the SUBACK (`MShardReplayHold`). | `no_claim_before_the_last_copy_is_sent` |
-| `FlushBarrier` | A barrier with no claim pending leaves at any refusal by the store (`ShardPool::flush_dirty_barrier_if_pending`): the shard may be told to read before the SUBACK (`MShardReplayHold`). | to be written |
-| `BeginRead` | The core of the shard plans the read of a work page (`Owner::plan_work`) (`MShardReplayHold`). | to be written |
+| `FlushBarrier` | A barrier with no claim pending leaves at any refusal by the store (`ShardPool::flush_dirty_barrier_if_pending`): the shard may be told to read before the SUBACK (`MShardReplayHold`). | `a_lease_is_eligible_again_after_a_publication_admitted_without_claim` |
+| `BeginRead` | The core of the shard plans the read of a work page (`Owner::plan_work`) (`MShardReplayHold`). | `a_page_under_a_frontier_moves_no_cursor` |
 | `StoreRead` | Store executes `read_work`, computing the frontier of the active stream in the same read (`MShardReplayHold`). | `a_page_under_a_frontier_moves_no_cursor` |
-| `ReceivePage` | The worker receives the page and moves its scan counter (`DeliveryShardWorker::drain_store_replies`); the core has not seen it (`MShardReplayHold`). | to be written |
+| `ReceivePage` | The worker receives the page and moves its scan counter (`DeliveryShardWorker::drain_store_replies`); the core has not seen it (`MShardReplayHold`). | `pages_set_aside_keep_their_read_credit` |
 | `ApplyPage` | The core applies the page, or sets it aside (`Connections::complete_page`) (`MShardReplayHold`). | `a_page_under_a_frontier_moves_no_cursor`, `the_end_of_a_stream_reads_from_the_start` |
 
 ## MShardReplayHold: one order beside a replay
 
 The same two threads, once every delivery is ordered by `(order_rev,
 publication)` and a SUBSCRIBE may replay its retained values in pages, behind
-the answer. It is a specification model: neither is built yet. The messages
-published at QoS 0 are the subject of `MQos0Hold` and `MShardQos0Hold`, in
-`qos0-hold`.
+the answer. It is a specification model. The messages published at QoS 0 are the
+subject of `MQos0Hold` and `MShardQos0Hold`, in `qos0-hold`.
 
 At the commit of the SUBSCRIBE the coordinator takes the lease back, in the same
 step: until the SUBACK is queued the shard may not know of the copies, and a
@@ -235,6 +234,10 @@ The notification waits for the SUBACK, but the copies do not: a barrier, or the
 notification of another publication, can make the shard read and send a copy
 first (`reach-copy-before-suback`). MQTT permits a PUBLISH before the SUBACK,
 and the order of the deliveries holds.
+
+The code does less than the model lets it: while a SUBSCRIBE is open every
+publication waits (`Owner::routes_may_move`), where the model stores one without
+a claim.
 
 | Configuration | Workload | Expected |
 | - | - | - |
@@ -344,6 +347,10 @@ one only (`OneRoom`), so no page is asked twice for it and none is forgotten.
   them (`reach-live-behind-a-refused-page`). The message is not one of these
   copies: if the shard counted it as one it would keep the room, and the page and
   the message would wait for each other (`mut-parked-keeps-the-room`).
+- **A copy of the model** stands for one that is to be sent at QoS 0, whatever
+  the QoS it was published at. The code looks at those alone before it opens the
+  lane (`Owner::qos0_hold_ends`): a copy to be sent at QoS 1 or 2 does not keep
+  it closed, for the order is by topic and QoS.
 - **The connection ends.** The shard keeps the rows, the hold of the lane and the
   room it owes. A notice may be on its way when the next connection opens, so
   `Attach` asks for no other (`mut-attach-asks-again`). It says what waited for
@@ -352,6 +359,10 @@ one only (`OneRoom`), so no page is asked twice for it and none is forgotten.
 - **The process ends.** Nothing is known to the shard. A replay recovered is one
   that starts: `Attach` asks for the room. Without one the coordinator has the
   room.
+
+The news of a page are one message in the model and two in the code, one behind
+the other in the same lane: `CoordToShard::NotifyDirty`, then
+`CoordToShard::ReplayRoom`.
 
 The shard decides in a work turn of the session. Every event that can change a
 decision asks for one (`NothingStranded`), and each has its mutant
@@ -399,8 +410,8 @@ an event of another kind, which may never come.
 | `reach-live-behind-a-page-that-waits`, `reach-live-behind-a-refused-page` | A live message waits in the lane behind a page that waits for the copies before it; behind a page of one copy that waits for the last of them | reached |
 
 Tests of the paged replay replay these counterexamples in the core, with one
-owner for both roles or with each of the two owners alone. The others need the
-messages between the threads: they are to be written.
+owner for both roles or with each of the two owners alone. The sidecar marks as
+`pending` those whose test was not seen to fail with the defect yet.
 
 | Counterexample | Replayed by |
 | - | - |
