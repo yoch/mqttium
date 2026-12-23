@@ -1286,7 +1286,7 @@ fn clients_that_acknowledge_nothing_leave_the_room_to_the_others() {
                             Client::session(broker.addr, &name, false, KEEP);
                         assert!(present);
                         client.send(&PINGREQ);
-                        let mut next = |client: &mut Client| loop {
+                        let next = |client: &mut Client| loop {
                             let (first, body) = client.read();
                             if first != 0xd0 {
                                 return message(first, &body);
