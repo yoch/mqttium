@@ -4058,10 +4058,10 @@ pub(super) mod tests {
         client.write_all(&[0xc0, 0].repeat(total)).unwrap();
         client.flush().unwrap();
         within("the transport never stopped reading", || changes() == 1);
-        let mut taken = std::collections::VecDeque::new();
+        let taken = std::cell::RefCell::new(std::collections::VecDeque::new());
         within("the rest was never read", || {
-            connection.drain_incoming(&mut taken, INPUT_SLOTS);
-            taken.len() == total
+            connection.drain_incoming(&mut taken.borrow_mut(), INPUT_SLOTS);
+            taken.borrow().len() == total
         });
         within("the transport never went on", || changes() == 2);
         assert_eq!(connection.output_progress().received, 2 * total as u64);
