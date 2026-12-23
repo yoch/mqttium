@@ -10761,7 +10761,10 @@ mod tests {
             None,
             false,
             false,
-            Duration::from_secs(1),
+            Timeouts {
+                partial_packet: Duration::from_secs(1),
+                ..Timeouts::DEFAULT
+            },
         )
         .unwrap();
         let start = Instant::now();
