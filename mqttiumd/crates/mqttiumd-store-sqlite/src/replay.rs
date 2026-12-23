@@ -320,7 +320,7 @@ pub(super) fn page(
     )? {
         return refused(failed);
     }
-    let Some((cutoff, after)) = under_way(conn, session, filter)? else {
+    let Some(UnderWay { cutoff, after }) = under_way(conn, session, filter)? else {
         return refused(failed);
     };
     if cutoff != command.expected_cutoff_rev {
@@ -461,13 +461,18 @@ fn start(conn: &Connection, session: SessionId, filter: &[u8], cutoff: Revision)
     Ok(())
 }
 
-/// The cut-off of the replay of `filter` and the last topic it has visited, if
-/// one is under way.
+/// A replay under way.
+struct UnderWay {
+    cutoff: Revision,
+    /// The last topic it has visited.
+    after: Option<Vec<u8>>,
+}
+
 fn under_way(
     conn: &Connection,
     session: SessionId,
     filter: &[u8],
-) -> Result<Option<(Revision, Option<Vec<u8>>)>, Fault> {
+) -> Result<Option<UnderWay>, Fault> {
     conn.prepare_cached(
         "SELECT cutoff_rev,after_topic FROM replay_streams WHERE session=?1 AND filter=?2",
     )?
@@ -478,7 +483,10 @@ fn under_way(
         ))
     })
     .optional()?
-    .map(|(cutoff, after)| Ok((Revision::new(blob_u64(&cutoff)?), after)))
+    .map(|(cutoff, after)| {
+        let cutoff = Revision::new(blob_u64(&cutoff)?);
+        Ok(UnderWay { cutoff, after })
+    })
     .transpose()
 }
 
