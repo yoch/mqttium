@@ -670,29 +670,35 @@ impl Deliveries {
             .and_then(|d| d.claim_result.as_deref())
     }
 
-    pub(super) fn qos0_consumed_in_flight(
+    /// Whether fewer than `limit` QoS 0 rows of `session` are on their way
+    /// to `generation`: being consumed, held, or being written. A row of the
+    /// window or of an inline claim is QoS 1 or 2: the rows are visited only
+    /// when the others are as many as `limit`.
+    pub(super) fn qos0_consumed_below(
         &self,
         session: SessionId,
         generation: ConnectionGeneration,
-    ) -> usize {
+        limit: usize,
+    ) -> bool {
         let Some(sd) = self.by_session.get(&session) else {
-            return 0;
+            return true;
         };
-        sd.all
-            .iter()
-            .filter(|&index| {
-                let d = &self.rows[index];
-                match d.phase {
-                    Phase::Qos0Writing(_) => {
-                        d.frame.is_some_and(|(_, key)| key.generation == generation)
-                    }
-                    Phase::ConsumePending(_, key) | Phase::Qos0Ready(_, key) => {
-                        key.generation == generation
-                    }
-                    _ => false,
+        let consumed = |&index: &usize| {
+            let d = &self.rows[index];
+            match d.phase {
+                Phase::Qos0Writing(_) => {
+                    d.frame.is_some_and(|(_, key)| key.generation == generation)
                 }
-            })
-            .count()
+                Phase::ConsumePending(_, key) | Phase::Qos0Ready(_, key) => {
+                    key.generation == generation
+                }
+                _ => false,
+            }
+        };
+        let visited = || sd.all.iter().filter(consumed).take(limit).count() < limit;
+        let below = sd.all.len() < sd.inline_pending.len() + self.active(generation) + limit;
+        debug_assert!(!below || visited(), "a QoS 0 row in the window");
+        below || visited()
     }
 
     pub(super) fn accepts_message_time(&self, now: MessageTime) -> bool {

@@ -704,12 +704,11 @@ impl State {
         self.deliveries.active(generation)
     }
 
-    fn qos0_consumed_in_flight(
-        &self,
-        session: SessionId,
-        generation: ConnectionGeneration,
-    ) -> usize {
-        self.deliveries.qos0_consumed_in_flight(session, generation)
+    /// Whether one more QoS 0 delivery of `session` may be consumed for
+    /// `generation` (record 0063).
+    fn qos0_consume_room(&self, session: SessionId, generation: ConnectionGeneration) -> bool {
+        self.deliveries
+            .qos0_consumed_below(session, generation, QOS0_CONSUMED_WINDOW)
     }
 
     fn next_send(
@@ -978,8 +977,7 @@ impl Owner {
                 self.pubsub
                     .next_send(session, generation, self.message_now, room)
             {
-                let qos0_room =
-                    self.pubsub.qos0_consumed_in_flight(session, generation) < QOS0_CONSUMED_WINDOW;
+                let qos0_room = self.pubsub.qos0_consume_room(session, generation);
                 if matches!(delivery.phase, Phase::Queued)
                     && delivery.qos == Qos::AtMostOnce
                     && !qos0_room
@@ -2715,8 +2713,7 @@ impl Owner {
             if !has_queued && (!needs_scan || loading) {
                 return Ok(super::Change::Nothing);
             }
-            let qos0_room =
-                self.pubsub.qos0_consumed_in_flight(session, generation) < QOS0_CONSUMED_WINDOW;
+            let qos0_room = self.pubsub.qos0_consume_room(session, generation);
             // A lost (Indeterminate) claim/consume result must be reconciled
             // before later deliveries proceed. Healthy Submitted claims
             // pipeline QoS 1/2 claims within Receive Maximum; healthy
@@ -2807,7 +2804,7 @@ impl Owner {
             // are consumed (in flight or being written) than the connection
             // window allows (record 0063); the end of a write brings this
             // work back.
-            if self.pubsub.qos0_consumed_in_flight(session, generation) >= QOS0_CONSUMED_WINDOW {
+            if !self.pubsub.qos0_consume_room(session, generation) {
                 return Ok(super::Change::Nothing);
             }
             let operation = self.operation(draft)?;
