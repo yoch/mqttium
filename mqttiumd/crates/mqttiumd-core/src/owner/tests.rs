@@ -569,8 +569,7 @@ impl World {
         sink.0.into_iter().map(OwnedEffect::into_parts).collect()
     }
 
-    /// Applies an input that submits a command, and records the
-    /// command: `Persist`, then the deadline of its result.
+    /// Applies an input that submits a command, and records the command.
     fn submit(&mut self, input: Input) -> Flight {
         let outcome = self.step(input);
         assert_eq!(
@@ -580,6 +579,12 @@ impl World {
                 progress: Progress::WaitingForEffects,
             }
         );
+        self.submitted()
+    }
+
+    /// Records the command just submitted: `Persist`, then the deadline of
+    /// its result.
+    fn submitted(&mut self) -> Flight {
         let effects = self.drain();
         assert_eq!(kinds(&effects), ["Persist", "ArmDeadline"]);
         let (effect, Effect::Persist { command }) = &effects[0] else {
@@ -2164,7 +2169,8 @@ fn the_report_of_an_answer_is_not_that_of_a_message() {
         (World::await_pubrel(), release, "EmitPubcomp"),
     ] {
         two_messages_given(&mut world);
-        let flight = world.submit(packet());
+        world.applied(packet());
+        let flight = world.submitted();
         world.applied(committed(&flight));
         let last = world.drain();
         assert_eq!(kinds(&last), [answer]);
