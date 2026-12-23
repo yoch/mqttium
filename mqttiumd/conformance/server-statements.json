@@ -1756,7 +1756,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::an_empty_retained_publish_removes_the_retained_message`, SQLite store): after a retained r/c then an empty retained r/c, a new subscriber reads first the live publication sent after its SUBACK, no retained message (`cleared-no-retained`). Store diff mutant `MQTT-3.3.1-10.mutant` (shared with the 3.1.1 row): the empty PUBLISH leaves the retained message. The live zero-length delivery to existing targets stays cited below. Previous note: Store level: an empty retained publication removes the stored value and is still published live."
       },
       {
@@ -1776,7 +1776,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::an_empty_retained_publish_is_not_stored`): after a retained message and an empty retained PUBLISH on r/c, a new subscriber gets the live publication first: neither the old message nor an empty one is held. The diff keeps the old one; a store that kept the empty message would replay it the same way (`empty-retained-not-stored`). Diff mutant `MQTT-3.3.1-10.mutant` (shared). Previous note: Store level: after the empty publication the retained table is empty."
       },
       {
@@ -1872,7 +1872,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::retain_handling_2_sends_no_retained_message`, SQLite store): with a retained message on r/h (a Retain Handling 0 subscriber gets it, guard), a new subscriber with Retain Handling 2 reads first the live publication sent after its SUBACK, no retained replay (`rh2-no-retained`). Store diff mutant `MQTT-3.3.1-11.mutant` (`mqttiumd-store-sqlite/src/retained.rs`): Retain Handling 2 replays. The volatile store's copy of the rule (`mqttiumd-store-volatile`) is not exercised here. Previous note: Store level, asserted through one filter subscribed three times (Retain Handling 2, 1, 0): only the last adds replays."
       },
       {
@@ -2979,7 +2979,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Completion (`rh0-resubscribe-resends-every-match`, same test): two retained messages on `r/w/a` and `r/w/b`, an identical `r/w/+` resubscription with Retain Handling 0 at QoS 0 re-sends both before a fence; diff mutant `MQTT-3.8.4-3-first-match.mutant` (only the first match is replayed again). Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::an_identical_subscribe_with_retain_handling_0_resends_the_retained_message`): a retained message on r/s is replayed at the first subscription (QoS 1); the same filter again at QoS 0 with Retain Handling 0 replays it again (RETAIN 1, QoS 0) and a live publication sent after the SUBACK follows, nothing lost (`rh0-resubscribe-resends`). Store diff mutant `MQTT-3.8.4-3.mutant` (shared with 3.1.1 MQTT-3.8.4-3): an identical filter already held is not replayed. Previous note: A repeated filter with Retain Handling 0 is replayed (store level), and a delivery already owed survives the replacement (core level)."
       },
       {
@@ -4117,7 +4117,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Core level. Certified by the native witness `a_refused_qos2_publish_identifier_can_start_a_new_admission` (design 5): after a negative PUBREC(7) for each current refusal reason is written, a PUBLISH with identifier 7 on the same connection, DUP clear and DUP set, is a fresh admission (a new operation) whose commit is answered by a successful PUBREC; its mutant (`conformance/mutants/MQTT-4.3.3-9.mutant`, the refused exchange kept) fails at `conformance-assert: second-use-admitted`. The receive-credit test stays as complementary evidence. Previous note: After a refusing PUBREC the identifier is free and its receive credit returned."
       },
       {
@@ -6168,7 +6168,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_retained_message_keeps_its_qos_2`, level 4, SQLite store): a retained QoS 2 publication is replayed to a new subscriber granted QoS 2 as a QoS 2 PUBLISH with RETAIN 1 (`retained-qos-kept`), which a value stored at QoS 1 could not give. Store diff mutant `MQTT-3.3.1-5.mutant`: replay capped at QoS 1. Previous note: Store level: the retained message is kept with its QoS, without subscribers and after its producer is gone."
       },
       {
@@ -6277,7 +6277,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_empty_retained_publish_removes_the_retained_message`, level 4, SQLite store): after a retained r/c then an empty retained r/c, a new level-4 subscriber reads first the live publication sent after its SUBACK (`legacy-cleared-no-retained`). Store diff mutant `MQTT-3.3.1-10.mutant`. Previous note: Store level: an empty retained publication removes the stored value and is still published live."
       },
       {
@@ -6297,7 +6297,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_empty_retained_publish_is_not_stored`, level 4): after a retained message and an empty retained PUBLISH on r/c, a new subscriber gets the live publication first (`legacy-empty-retained-not-stored`). Diff mutant `MQTT-3.3.1-10.mutant` (shared). Previous note: Store level: after the empty publication the retained table is empty."
       },
       {
@@ -6606,7 +6606,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Completion (`resubscribe-replays-every-match`, same test): two retained messages on `r/w/a` and `r/w/b`, an identical `r/w/+` resubscription at QoS 0 re-sends both, at QoS 0, before a fence; diff mutant `MQTT-3.8.4-3-first-match.mutant` (only the first match is replayed again). Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_identical_subscribe_replaces_and_replays`, level 4): a subscriber holding r/s at QoS 1 (retained replay read, guard) subscribes r/s again at QoS 0 (SUBACK [0]); then a live QoS 1 publication and a fence are sent; before the fence it reads exactly the retained message re-sent at QoS 0 with RETAIN 1, then the live one once, at QoS 0 (`resubscribe-replaces`): replaced (new QoS, no second route) and replayed. Store diff mutant `MQTT-3.8.4-3.mutant`: no replay for an identical filter already held. Trap: the live publication must wait for the second SUBACK, else it may be routed under the old subscription (QoS 1), which is allowed. Previous note: One route remains after a repeated filter, its retained messages are replayed and a delivery already owed survives. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
