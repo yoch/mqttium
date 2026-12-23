@@ -300,6 +300,7 @@ impl Owner {
             .is_some_and(|flight| flight.deadline == token)
             || self.slot_by_deadline.contains_key(&token)
             || self.pubsub.deadline_is_live(token)
+            || self.replays.waiting_for(token).is_some()
             || self.wills.deadline_is_live(token)
             || self.lifecycle_deadline_is_live(token)
     }

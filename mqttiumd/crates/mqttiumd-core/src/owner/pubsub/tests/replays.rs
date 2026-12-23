@@ -2,6 +2,7 @@
 use super::order::{at, claimable, is_claimed, item, persisted, publish, scan, stored};
 use super::*;
 use crate::contract::pubsub::{FilterList, SubscriptionFilter, SubscriptionOptions};
+use crate::contract::replay_page::{PAGE_SIZE, ReplayPage};
 
 /// The answer to the read `effect` of the target's stored work: `items`, the
 /// last ones it can see behind `frontier`.
@@ -251,4 +252,283 @@ fn a_recovery_brings_the_replays_back() {
             "{result:?}"
         );
     }
+}
+
+/// The page a work turn of the target asks for, if it asks for one.
+struct Asked {
+    effect: EffectId,
+    command: Command,
+}
+
+impl Asked {
+    fn page(&self) -> &ReplayPage {
+        let Recipe::ReplayPage(page) = self.command.recipe.get() else {
+            panic!("a page: {:?}", self.command);
+        };
+        page
+    }
+
+    /// The filter and the cut-off of its replay.
+    fn replay(&self) -> (u64, SharedBytes) {
+        let page = self.page();
+        (page.expected_cutoff_rev.get(), page.filter.clone())
+    }
+
+    fn answered(&self, owner: &mut Owner, outcome: StoreOutcome) -> Vec<(EffectId, Effect)> {
+        self.answered_as(owner, self.effect, outcome)
+    }
+
+    fn answered_as(
+        &self,
+        owner: &mut Owner,
+        effect: EffectId,
+        outcome: StoreOutcome,
+    ) -> Vec<(EffectId, Effect)> {
+        let operation = self.command.recipe.operation();
+        let reply = StoreReply::Outcome(outcome);
+        apply(
+            owner,
+            Input::StoreResult {
+                effect,
+                operation,
+                reply,
+            },
+        )
+    }
+}
+
+/// A page of `served` copies at QoS 1.
+fn served(served: u32, exhausted: bool) -> StoreOutcome {
+    StoreOutcome::Committed(CommitFacts::ReplayPageServed {
+        session: TARGET,
+        served,
+        replayed: served,
+        exhausted,
+    })
+}
+
+fn refused(reason: RejectReason) -> StoreOutcome {
+    StoreOutcome::RejectedCertain(reason)
+}
+
+/// Offers the target its work, all it has stored being read behind `frontier`,
+/// until it asks for a page or has nothing left to do.
+fn asks(owner: &mut Owner, frontier: Option<u64>) -> Option<Asked> {
+    while owner.has_ready_work(TARGET) {
+        let effects = apply(owner, Input::WorkAvailable { session: TARGET });
+        let (effect, value) = effects
+            .into_iter()
+            .next()
+            .expect("ready work does something");
+        match value {
+            Effect::LoadWork { .. } => page(owner, effect, &[], frontier),
+            Effect::Persist { command } => return Some(Asked { effect, command }),
+            other => panic!("{other:?}"),
+        }
+    }
+    None
+}
+
+/// A target with the replays `cutoffs` under way, and a clock.
+fn replaying(cutoffs: &[(&[u8], u64)]) -> Owner {
+    let mut owner = world();
+    message_clock(&mut owner, 10);
+    for (filter, cutoff) in cutoffs {
+        change(&mut owner, subscribe(&[(filter, 0)]), Some(*cutoff));
+    }
+    owner
+}
+
+/// The copy that a page stores at `place`.
+fn copy(place: WorkCursor) -> WorkItem {
+    WorkItem {
+        cause: DeliveryCause::RetainedReplay,
+        retain: true,
+        ..item(place)
+    }
+}
+
+/// The pages of a replay are asked one after the other, those of the lowest
+/// cut-off first: the messages of the next one show only when it has ended.
+#[test]
+fn a_replay_is_served_after_the_ones_before_it() {
+    let mut owner = replaying(&[(b"b", 5), (b"a", 7)]);
+    let mut reserved = Vec::new();
+    for (cutoff, filter, exhausted) in [
+        (5, b"b", false),
+        (5, b"b", true),
+        (7, b"a", false),
+        (7, b"a", true),
+    ] {
+        let asked = asks(&mut owner, Some(cutoff)).expect("a page");
+        assert_eq!(asked.replay(), (cutoff, bytes(filter)));
+        assert_eq!(asked.page().limit, PAGE_SIZE);
+        reserved.push(asked.page().first_publication.sequence().get());
+        assert!(asks(&mut owner, Some(cutoff)).is_none(), "one at a time");
+        asked.answered(&mut owner, served(1, exhausted));
+        assert!(reported_ready(&owner, TARGET));
+    }
+    assert!(asks(&mut owner, None).is_none());
+    assert!(!owner.replaying(TARGET));
+    let step = u64::from(PAGE_SIZE);
+    assert!(reserved.windows(2).all(|pair| pair[1] - pair[0] == step));
+}
+
+/// The copies of a page stand at the cut-off, perhaps before what the target
+/// has read. The end of a replay shows what was committed since it started: it
+/// too is read from the first row, though its page holds nothing.
+#[test]
+fn the_end_of_a_stream_reads_from_the_start() {
+    let mut owner = replaying(&[(b"a", 5)]);
+    for (messages, exhausted, reads) in [(1, false, true), (0, false, false), (0, true, true)] {
+        let asked = asks(&mut owner, Some(5)).expect("a page");
+        asked.answered(&mut owner, served(messages, exhausted));
+        assert_eq!(owner.pubsub.connections.known_through_of(CONNECTION), None);
+        assert_eq!(settings(&owner).rescan_needed, reads);
+    }
+    assert_eq!(scan(&mut owner).1, None);
+}
+
+fn settings(owner: &Owner) -> Connection {
+    owner.pubsub.connections.as_slice()[0]
+}
+
+/// The last page has ended the replay, and its copy waits in the store, then
+/// in memory: no message passes it.
+#[test]
+fn no_claim_before_the_last_copy_is_sent() {
+    let mut owner = claimable(world());
+    message_clock(&mut owner, 10);
+    change(&mut owner, subscribe(&[(b"a", 0)]), Some(5));
+    let asked = asks(&mut owner, Some(5)).expect("a page");
+    asked.answered(&mut owner, served(1, true));
+    assert!(!is_claimed(&publish(&mut owner, 2).1), "in the store");
+
+    let (read, _) = scan(&mut owner);
+    let last = copy(at(5, stored(1)));
+    page(&mut owner, read, core::slice::from_ref(&last), None);
+    assert!(!is_claimed(&publish(&mut owner, 3).1), "in memory");
+}
+
+/// A page answered after its replay has ended, or has started again, says
+/// nothing of the one under way: only the cut-off tells them apart.
+#[test]
+fn a_late_page_leaves_the_replay_that_follows_it() {
+    for outcome in [
+        served(1, true),
+        served(1, false),
+        refused(RejectReason::PreconditionFailed),
+    ] {
+        let mut owner = replaying(&[(b"a", 5)]);
+        let late = asks(&mut owner, Some(5)).expect("a page");
+        change(&mut owner, subscribe(&[(b"a", 0)]), Some(9));
+        assert!(asks(&mut owner, Some(9)).is_none(), "one at a time");
+        late.answered(&mut owner, outcome);
+        assert_eq!(replays(&owner), [(9, bytes(b"a"))]);
+        let asked = asks(&mut owner, Some(9)).expect("the page of the new one");
+        assert_eq!(asked.replay(), (9, bytes(b"a")));
+
+        let mut owner = replaying(&[(b"a", 5)]);
+        let late = asks(&mut owner, Some(5)).expect("a page");
+        change(&mut owner, unsubscribe(b"a"), None);
+        late.answered(&mut owner, outcome);
+        assert!(!owner.replaying(TARGET));
+        assert!(asks(&mut owner, None).is_none());
+    }
+}
+
+/// The store has no such replay any more: the target asks no further, and
+/// reads what the replay hid.
+#[test]
+fn a_replay_the_store_has_ended_is_forgotten() {
+    let mut owner = replaying(&[(b"a", 5)]);
+    let asked = asks(&mut owner, Some(5)).expect("a page");
+    asked.answered(&mut owner, refused(RejectReason::PreconditionFailed));
+    assert!(!owner.replaying(TARGET));
+    assert!(settings(&owner).rescan_needed);
+}
+
+/// The store refuses a page as well when the session has changed since it was
+/// asked. The replay goes on, with the new revision.
+#[test]
+fn a_page_of_an_older_session_revision_is_asked_again() {
+    let mut owner = replaying(&[(b"a", 5)]);
+    let asked = asks(&mut owner, Some(5)).expect("a page");
+    owner.sessions.as_mut_slice()[0].revision = Revision::new(2);
+    asked.answered(&mut owner, refused(RejectReason::PreconditionFailed));
+    let again = asks(&mut owner, Some(5)).expect("the page again");
+    assert_eq!(again.replay(), asked.replay());
+    assert_eq!(again.page().session_revision, Revision::new(2));
+}
+
+/// The refusal comes before the answer that ends or changes the session: it
+/// does not tell which of the two has failed, so the replay stays.
+#[test]
+fn a_page_refused_while_the_session_changes_ends_nothing() {
+    let mut owner = replaying(&[(b"a", 5)]);
+    let asked = asks(&mut owner, Some(5)).expect("a page");
+    let _ = apply(
+        &mut owner,
+        Input::EndSession {
+            connection: ConnectionKey {
+                session: TARGET,
+                generation: CONNECTION,
+            },
+            opened_by: None,
+            reason: crate::contract::session::SessionEndReason::Disconnect,
+        },
+    );
+    assert!(owner.session_is_changing(TARGET));
+    asked.answered(&mut owner, refused(RejectReason::PreconditionFailed));
+    assert!(owner.replaying(TARGET));
+}
+
+/// A page without an answer may have been committed, and have been the last.
+/// Its outcome is asked for, across a disconnection, before another page is.
+#[test]
+fn a_page_without_an_answer_is_resolved_first() {
+    let mut owner = replaying(&[(b"a", 5)]);
+    let asked = asks(&mut owner, Some(5)).expect("a page");
+    let armed = asked.answered(&mut owner, StoreOutcome::PendingOrUnknown);
+    assert!(armed.is_empty(), "its deadline is armed already");
+    let closed = Input::ConnectionClosed {
+        connection: CONNECTION,
+    };
+    let _ = apply(&mut owner, closed);
+    resume(&mut owner, ConnectionGeneration::new(11));
+    assert!(asks(&mut owner, Some(5)).is_none());
+
+    let operation = asked.command.recipe.operation();
+    let page = owner.replays.page(operation).unwrap();
+    let token = page.in_flight.deadline().unwrap();
+    assert!(owner.deadline_is_live(token));
+    let now = crate::contract::ids::LogicalTime::new(10);
+    let effects = apply(&mut owner, Input::Deadline { token, now });
+    let (
+        resolution,
+        Effect::ResolveAndFence {
+            operation: asked_again,
+        },
+    ) = effects[0]
+    else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(asked_again, operation);
+    assert!(!owner.deadline_is_live(token));
+    asked.answered_as(&mut owner, resolution, served(1, false));
+    let next = asks(&mut owner, Some(5)).expect("the page after it");
+    assert!(next.page().first_publication > asked.page().first_publication);
+}
+
+/// The page of a session that ends stays until its outcome is known, and
+/// changes nothing then.
+#[test]
+fn a_page_outlives_its_session() {
+    let mut owner = replaying(&[(b"a", 5)]);
+    let asked = asks(&mut owner, Some(5)).expect("a page");
+    owner.retire_session(TARGET).unwrap();
+    assert_eq!(owner.session_status().retired_flights, 1);
+    asked.answered(&mut owner, served(1, true));
+    assert_eq!(owner.session_status().retired_flights, 0);
+    assert!(!owner.replaying(TARGET) && !owner.has_ready_work(TARGET));
 }
