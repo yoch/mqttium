@@ -388,13 +388,21 @@ fn a_replay_is_served_after_the_ones_before_it() {
 }
 
 /// The copies of a page stand at the cut-off, perhaps before what the target
-/// has read. The end of a replay shows what was committed since it started: it
-/// too is read from the first row, though its page holds nothing.
+/// has read. The end of a replay shows the messages that it hid, up to the
+/// cut-off of the next one: it too is read from the first row, though its page
+/// holds nothing.
 #[test]
 fn the_end_of_a_stream_reads_from_the_start() {
-    let mut owner = replaying(&[(b"a", 5)]);
-    for (messages, exhausted, reads) in [(1, false, true), (0, false, false), (0, true, true)] {
-        let asked = asks(&mut owner, Some(5)).expect("a page");
+    let mut owner = replaying(&[(b"a", 5), (b"b", 9)]);
+    for (cutoff, messages, exhausted, reads) in [
+        (5, 1, false, true),
+        (5, 0, false, false),
+        (5, 0, true, true),
+        (9, 0, false, false),
+        (9, 0, true, true),
+    ] {
+        let asked = asks(&mut owner, Some(cutoff)).expect("a page");
+        assert_eq!(asked.replay().0, cutoff);
         asked.answered(&mut owner, served(messages, exhausted));
         assert_eq!(owner.pubsub.connections.known_through_of(CONNECTION), None);
         assert_eq!(settings(&owner).rescan_needed, reads);
