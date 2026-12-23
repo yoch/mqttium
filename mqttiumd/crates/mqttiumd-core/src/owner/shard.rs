@@ -315,7 +315,7 @@ impl Owner {
     #[must_use]
     pub fn names_stored_targets_at_commit(&self, operation: OperationId) -> bool {
         self.non_inline_targets_by_op.contains_key(&operation)
-            || self.retained_qos0_operation() == Some(operation)
+            || self.pubsub.retained.get(operation).is_some()
     }
 
     /// Number of in-flight delegated inline-claimed admissions currently

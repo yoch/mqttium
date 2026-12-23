@@ -1,12 +1,12 @@
 //! A retained Will published during a constant flow of retained QoS 0
-//! messages: the owner holds one such command at a time and the Will
-//! waits for it (record 0071), for that one and not for the end of the
-//! flow. On the real writer and SQLite store.
+//! messages: the Will goes to the store behind the commands in flight when it
+//! is read (record 0071), and does not wait for the end of the flow. On the
+//! real writer and SQLite store.
 use super::*;
 
 const WILL: &[u8] = b"atelier/presence/status";
-/// The messages the publisher has sent before the Will is owed: more than
-/// the store commits, one at a time, while a Will is read and admitted.
+/// The messages of the flow that wait at any moment, while the Will is not
+/// stored: more than one turn takes.
 const SENT: usize = 200;
 
 /// The retained payload of `topic` in the store.
@@ -54,17 +54,19 @@ fn a_retained_will_is_published_before_the_end_of_a_retained_qos0_flow() {
         let (publisher, _publishing) = connected(runtime, b"retained-flow");
         runtime.close(dying, "test_close").unwrap();
         until(runtime, |r| r.owner.will_discovery_owed());
-        for _ in 0..SENT {
-            runtime
-                .packet(publisher, 0x31, vec![0, 1, b'r', 0, b'v'])
-                .unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while !stored(directory, WILL) {
+            assert!(
+                Instant::now() < deadline,
+                "the retained Will waits for the end of the flow"
+            );
+            while waiting(runtime) < SENT {
+                runtime
+                    .packet(publisher, 0x31, vec![0, 1, b'r', 0, b'v'])
+                    .unwrap();
+            }
+            pump(runtime);
         }
-        assert!(waiting(runtime) > SENT / 2);
-        until(runtime, |r| waiting(r) == 0 || stored(directory, WILL));
-        assert!(
-            waiting(runtime) != 0,
-            "the retained Will waited for the end of the flow"
-        );
         // The flow goes on after it, to its end.
         until(runtime, |r| waiting(r) == 0 && r.inflight.is_empty());
         assert!(stored(directory, b"r"));

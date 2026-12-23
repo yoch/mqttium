@@ -1,15 +1,20 @@
 //! A retained Will and the retained QoS 0 messages of other clients. The
-//! owner holds one retained QoS 0 command at a time, and the Will waits
-//! for it (record 0071). It waits for that one only: a constant flow of
-//! such messages does not keep the Will from being published.
+//! Will takes its place behind those submitted before it (record 0071) and
+//! waits for none. It is given to its receivers once it is stored: the
+//! messages of its topic, and no others, wait for that.
 
 use super::super::*;
-use super::capacity_wake::{CONN, WHOLE, admission, bytes, idle, read, taken, will, world};
-use crate::contract::will::WillIntent;
+use super::capacity_wake::{
+    CONN, WHOLE, admission, applied, bytes, read, refused, taken, will, world,
+};
+use crate::contract::ids::LogicalTime;
+use crate::contract::pubsub::{FilterList, SubscriptionFilter, SubscriptionOptions};
 use alloc::vec::Vec;
 
-/// The retained QoS 0 message `order` of `subscriber`.
-fn retained(order: u64) -> Input {
+const STATUS: &[u8] = b"atelier/presence/status";
+
+/// The retained QoS 0 message `order` of `subscriber`, on `topic`.
+fn retained(order: u64, topic: &[u8]) -> Input {
     Input::Packet {
         connection: CONN,
         ingress_order: order,
@@ -20,16 +25,16 @@ fn retained(order: u64) -> Input {
             retain: true,
             dup: false,
             packet_id: None,
-            topic: bytes(b"atelier/presence/status"),
+            topic: bytes(topic),
             payload: bytes(b"online"),
         },
     }
 }
 
-/// Offers the message `order`: its command if it is admitted, none if it
-/// waits.
-fn offered(owner: &mut Owner, order: u64) -> Option<Vec<(EffectId, Effect)>> {
-    match owner.step_checked(retained(order), WHOLE) {
+/// Offers the message `order` on `topic`: its command if it is admitted, none
+/// if it waits.
+fn offered(owner: &mut Owner, order: u64, topic: &[u8]) -> Option<Vec<(EffectId, Effect)>> {
+    match owner.step_checked(retained(order, topic), WHOLE) {
         StepOutcome::Applied { .. } => Some(taken(owner)),
         StepOutcome::NeedCapacity { need, .. } => {
             assert_eq!(need.wake, WakeCondition::ResultDelivered);
@@ -53,71 +58,164 @@ fn commit(owner: &mut Owner, effects: &[(EffectId, Effect)]) {
     });
 }
 
-/// The message 1 admitted, its command held, and `items` read meanwhile:
-/// the Will is not planned.
-fn held(items: &[WillIntent]) -> (Owner, Vec<(EffectId, Effect)>) {
-    let mut owner = world();
-    let command = offered(&mut owner, 1).expect("nothing is held");
-    assert!(read(&mut owner, items).is_empty());
-    assert!(owner.will_discovery_owed(), "the Will was forgotten");
-    (owner, command)
-}
-
-/// Another retained message is offered as soon as the store has answered
-/// one, for ever: the Will is planned after the command held when it was
-/// read, and after no other. The flow goes on after it.
-#[test]
-fn a_retained_will_waits_for_one_retained_qos0_command() {
-    let (mut owner, mut command) = held(&[will(9)]);
-    let mut passed = 0;
-    let planned = loop {
-        commit(&mut owner, &command);
-        let next = offered(&mut owner, 2);
-        let effects = read(&mut owner, &[will(9)]);
-        match next {
-            None => break effects,
-            Some(next) => command = next,
-        }
-        passed += 1;
-        assert!(
-            passed <= 1,
-            "{passed} retained QoS 0 commands went before the retained Will"
-        );
+/// The store has not executed the message whose command is among `effects`,
+/// and never will: the end of the delay after which it goes again.
+fn fenced(owner: &mut Owner, effects: &[(EffectId, Effect)]) -> Input {
+    let Some((effect, Effect::Persist { command })) = effects.first() else {
+        panic!("no command: {effects:?}");
     };
-    admission(&planned);
-    // The Will is stored first: the message offered meanwhile is newer.
-    assert!(
-        offered(&mut owner, 2).is_none(),
-        "a retained message was submitted beside the Will in flight"
+    let effects = applied(
+        owner,
+        Input::StoreResult {
+            effect: *effect,
+            operation: command.recipe.operation(),
+            reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(RejectReason::Fenced)),
+        },
     );
+    delay(&effects)
+}
+
+/// The end of the delay that `effects` start, alone.
+fn delay(effects: &[(EffectId, Effect)]) -> Input {
+    let [(_, Effect::ArmDeadline { token, .. })] = effects else {
+        panic!("it is not kept: {effects:?}");
+    };
+    Input::Deadline {
+        token: *token,
+        now: LogicalTime::new(100),
+    }
+}
+
+/// The delay of a message `ends`, and a newer value of its topic is stored: it
+/// is dropped.
+fn dropped(owner: &mut Owner, ends: Input) {
+    let effects = applied(owner, ends);
+    assert!(
+        matches!(effects.as_slice(), [(_, Effect::Qos0Dropped { .. })]),
+        "{effects:?}"
+    );
+    assert!(owner.pubsub.retained.is_empty());
+}
+
+/// Whatever retained messages are in flight, unanswered or fenced, on its
+/// topic or on another, a retained Will is planned as soon as it is read.
+#[test]
+fn a_retained_will_waits_for_no_retained_message() {
+    let mut owner = world();
+    for (order, topic) in [(1, STATUS), (2, STATUS), (3, b"atelier/flow")] {
+        let command = offered(&mut owner, order, topic).expect("the list has room");
+        if order == 1 {
+            fenced(&mut owner, &command);
+        }
+    }
+    admission(&read(&mut owner, &[will(9)]));
+}
+
+/// A retained message goes to its connected receivers at once, a Will once it
+/// is stored: a message of the topic of a retained Will in flight waits for its
+/// answer, and is stored after it. Those of the other topics go on.
+#[test]
+fn a_retained_message_waits_for_a_retained_will_of_its_topic_only() {
+    let mut owner = world();
+    let planned = read(&mut owner, &[will(9)]);
+    admission(&planned);
+    assert!(
+        offered(&mut owner, 1, STATUS).is_none(),
+        "it passed the Will"
+    );
+    let other = offered(&mut owner, 1, b"atelier/flow").expect("held by a Will elsewhere");
     commit(&mut owner, &planned);
-    assert!(offered(&mut owner, 2).is_some(), "the flow did not resume");
-}
+    commit(&mut owner, &other);
+    assert!(offered(&mut owner, 2, STATUS).is_some());
 
-/// A Will that is gone when it is read again holds nobody.
-#[test]
-fn a_retained_will_that_is_gone_lets_the_flow_resume() {
-    let (mut owner, command) = held(&[will(9)]);
-    commit(&mut owner, &command);
-    idle(&mut owner);
-    assert!(offered(&mut owner, 2).is_some());
-}
+    // Refused, the Will is read again later and holds nobody meanwhile.
+    let mut owner = world();
+    refused(&mut owner, RejectReason::Fenced);
+    assert!(offered(&mut owner, 1, STATUS).is_some());
 
-/// A Will that is not retained waits for no retained command and holds
-/// none. While the Wills are held (a policy reload, a stop), the flow is
-/// not.
-#[test]
-fn a_retained_will_holds_the_flow_only_while_it_can_be_published() {
+    // Nor does a Will that is not retained.
     let mut plain = will(9);
     plain.spec.retain = false;
     let mut owner = world();
-    let command = offered(&mut owner, 1).expect("nothing is held");
     admission(&read(&mut owner, core::slice::from_ref(&plain)));
-    commit(&mut owner, &command);
-    assert!(offered(&mut owner, 2).is_some(), "held by a plain Will");
+    assert!(offered(&mut owner, 1, STATUS).is_some());
+}
 
-    let (mut owner, command) = held(&[will(9)]);
-    owner.set_will_gated(true);
-    commit(&mut owner, &command);
-    assert!(offered(&mut owner, 2).is_some(), "held by a gated Will");
+/// The device says "online" and the store fences it; then its Will says
+/// "offline". Once the Will is stored, "online" does not come back over it. If
+/// the Will is refused, "online" is still owed, and the Will goes after it.
+#[test]
+fn a_message_kept_since_before_a_retained_will_does_not_come_back_over_it() {
+    let mut owner = world();
+    let command = offered(&mut owner, 1, STATUS).expect("the list has room");
+    let ends = fenced(&mut owner, &command);
+    let planned = read(&mut owner, &[will(9)]);
+    commit(&mut owner, &planned);
+    dropped(&mut owner, ends);
+
+    let mut owner = world();
+    let command = offered(&mut owner, 1, STATUS).expect("the list has room");
+    let ends = fenced(&mut owner, &command);
+    let token = refused(&mut owner, RejectReason::Fenced);
+    let again = applied(&mut owner, ends);
+    let now = LogicalTime::new(100);
+    applied(&mut owner, Input::Deadline { token, now });
+    admission(&read(&mut owner, &[will(9)]));
+    commit(&mut owner, &again);
+}
+
+/// The Will is in flight when the delay of the message before it ends: the
+/// message waits for the answer, which decides.
+#[test]
+fn a_message_kept_since_before_a_retained_will_waits_for_its_answer() {
+    let mut owner = world();
+    let command = offered(&mut owner, 1, STATUS).expect("the list has room");
+    let ends = fenced(&mut owner, &command);
+    let planned = read(&mut owner, &[will(9)]);
+    admission(&planned);
+    let ends = delay(&applied(&mut owner, ends));
+    commit(&mut owner, &planned);
+    dropped(&mut owner, ends);
+}
+
+/// A Will that is not retained is a later message of its client. If that
+/// client goes on with its session, the second issue of a retained message it
+/// sent before does not reach who subscribed meanwhile: it would come after
+/// the Will. The Will of another client has no order with it.
+#[test]
+fn a_will_that_is_not_retained_passes_the_older_messages_of_its_client() {
+    for (session, passed) in [(1, true), (99, false)] {
+        let mut owner = world();
+        offered(&mut owner, 1, STATUS).expect("the list has room");
+        let asked = applied(
+            &mut owner,
+            Input::Packet {
+                connection: CONN,
+                ingress_order: 2,
+                packet: InboundPacket::Subscribe {
+                    denied: 0,
+                    packet_id: InboundPacketId::new(1).expect("non-zero"),
+                    filters: FilterList::copy_from(&[SubscriptionFilter {
+                        filter: bytes(STATUS),
+                        qos: Qos::AtLeastOnce,
+                        options: SubscriptionOptions::DEFAULT,
+                    }])
+                    .expect("one"),
+                },
+            },
+        );
+        super::capacity_wake::commit(&mut owner, &asked, |_| CommitFacts::SubscriptionsChanged {
+            session: SessionId::new(1),
+            route_revision: Revision::new(2),
+            replayed: 0,
+            replayed_qos0: 0,
+            cutoff_rev: None,
+        });
+        assert!(owner.pubsub.retained.has_notes());
+        let mut plain = will(9);
+        plain.spec.retain = false;
+        plain.session = SessionId::new(session);
+        admission(&read(&mut owner, core::slice::from_ref(&plain)));
+        assert_eq!(!owner.pubsub.retained.has_notes(), passed, "{session}");
+    }
 }

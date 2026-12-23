@@ -247,7 +247,7 @@ impl Owner {
     }
 
     /// `replay_page::replays`, for the routes the owner holds.
-    fn replayed(
+    pub(super) fn replayed(
         &self,
         session: SessionId,
         changes: &[GrantedSubscriptionChange],

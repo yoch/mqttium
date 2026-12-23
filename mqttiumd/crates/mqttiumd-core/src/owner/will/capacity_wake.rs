@@ -237,7 +237,7 @@ fn settle(owner: &mut Owner) {
 
 /// Will 9 admitted, then refused by the store for `reason`: deferred with
 /// its retry deadline armed, and nothing owed until it. The deadline.
-fn refused(owner: &mut Owner, reason: RejectReason) -> DeadlineToken {
+pub(super) fn refused(owner: &mut Owner, reason: RejectReason) -> DeadlineToken {
     let (effect, operation, _) = admission(&read(owner, &[will(9)]));
     let effects = applied(
         owner,

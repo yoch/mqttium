@@ -33,8 +33,8 @@ index 3e34d917..9f401a22 100644
                          slot: index,
                          finished,
 @@ -4645,6 +4659,13 @@ impl Owner {
-                 // The plan checked the account and the table.
-                 let lease = self.leases.reserve(cost).map_err(|_| STALE)?;
+                     None => {}
+                 }
                  let op = in_flight.operation;
 +                let expiry = match input.as_ref() {
 +                    Some(Input::Packet {

@@ -1,8 +1,8 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-index cc953086b..8f0e049db 100644
+index 24e0a9af4..8d1654f56 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-@@ -845,6 +845,9 @@ pub(super) struct State {
+@@ -899,6 +899,9 @@ pub(super) struct State {
      pub(super) qos0_holds: BTreeMap<SessionId, Qos0Hold>,
      /// What a coordinator has not told its shards yet (`Owner::hold_qos0`).
      pub(super) qos0_holds_told: alloc::vec::Vec<(SessionId, bool, bool)>,
@@ -12,15 +12,15 @@ index cc953086b..8f0e049db 100644
      /// These publications (`open_stored`).
      pub(super) pending_non_inline_pubs: BTreeSet<PublicationId>,
      pub(super) control: Option<Control>,
-@@ -1107,6 +1110,7 @@ impl State {
+@@ -1174,6 +1177,7 @@ impl State {
              discovery_owed: BTreeSet::new(),
              qos0_holds: BTreeMap::new(),
              qos0_holds_told: alloc::vec::Vec::new(),
 +            abandoned: BTreeSet::new(),
              pending_non_inline_pubs: BTreeSet::new(),
              control: None,
-             retained: None,
-@@ -2893,6 +2897,11 @@ impl Owner {
+             retained: RetainedList::new(max_sessions),
+@@ -2943,6 +2947,11 @@ impl Owner {
          }
          let slot = self.pubsub.delivery(target.delivery).ok_or(IMPOSSIBLE)?;
          let delivery = self.pubsub.deliveries.row(slot);
@@ -32,7 +32,7 @@ index cc953086b..8f0e049db 100644
          if kind == Qos2Ack::Pubrec {
              if delivery.claim.is_some_and(|c| c.await_pubcomp) {
                  if reason < 0x80 && delivery.frame.is_some_and(|(_, sent)| sent == connection) {
-@@ -2967,6 +2976,11 @@ impl Owner {
+@@ -3017,6 +3026,11 @@ impl Owner {
              return Ok(super::Change::Nothing);
          }
          let delivery = self.pubsub.deliveries.row(slot);
@@ -44,7 +44,7 @@ index cc953086b..8f0e049db 100644
          let operation = self.operation(draft)?;
          let recipe = Recipe::FinishDelivery(FinishDelivery {
              operation,
-@@ -5602,7 +5616,19 @@ impl Owner {
+@@ -5831,7 +5845,19 @@ impl Owner {
                          match (held, granted) {
                              (Some(index), Some(route)) => self.replace_route(index, route),
                              (None, Some(route)) => self.push_route(route)?,
