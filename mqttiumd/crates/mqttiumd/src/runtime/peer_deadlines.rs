@@ -38,8 +38,8 @@ use std::time::{Duration, Instant};
 /// How long a TLS connection whose input ended waits for the frame facts
 /// of its exchange before it is closed anyway.
 pub(super) const TLS_TERMINAL_GRACE: Duration = Duration::from_millis(300);
-/// How long a publication waits for its window while a frame whose write
-/// is not yet reported holds it.
+/// How long a publication past the window that MQTT 5 announces waits for
+/// the report of an answer that its client says it has.
 pub(super) const WIRE_PROGRESS: Duration = Duration::from_millis(500);
 /// How long a connection stays idle before its queues are shrunk.
 pub(super) const IDLE_SHRINK: Duration = Duration::from_millis(200);
