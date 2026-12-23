@@ -157,7 +157,13 @@ fn a_refusal_decided_at_the_wire_deadline_is_sent() {
         });
         let peer = runtime.peers.get_mut(&generation).unwrap();
         peer.keep_behind((0xc0, vec![0].into(), observed)).unwrap();
+        // It cannot leave before the end of that visit.
+        peer.io.hold_output(true);
         runtime.settle_peer_deadlines(now);
+        until(runtime, |r| r.peers[&generation].closing().is_some());
+        let peer = &runtime.peers[&generation];
+        assert_eq!(peer.retire_code(), None, "its transport is closed first");
+        peer.io.hold_output(false);
         assert_eq!(served_frame(runtime, &mut socket), (0xe0, vec![reason, 0]));
         until(runtime, |r| !r.peers.contains_key(&generation));
     });
