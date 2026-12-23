@@ -213,7 +213,13 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "Excludes a CONNACK that a Reason String takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (38 and 57)."
+      "excludes": "Excludes a CONNACK that a Reason String takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (38 and 57).",
+      "reviewed": {
+        "by": "independent review, limits as settings",
+        "at": "eaa24fc0b",
+        "witness": "fb448f5288b912b78db2cd40b9ed78b7254c0e36bfb7f206cd295daaeca859e0",
+        "mutant": "2f325c40cc6892f77e7d88b309e831ed2caeb7e463917a35ecbeade724746cec"
+      }
     },
     {
       "version": "5.0",
@@ -235,7 +241,13 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "Excludes a CONNACK that a User Property takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (36 and 55)."
+      "excludes": "Excludes a CONNACK that a User Property takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (36 and 55).",
+      "reviewed": {
+        "by": "independent review, limits as settings",
+        "at": "eaa24fc0b",
+        "witness": "18822c46ade3bb30d087ce469c6ac1b7b1e8d0fcc7d58a458be3d047bd056f97",
+        "mutant": "f773331b09cc6da1029a1a8bf6267137d0d180d1c9c390a10e77cde04f47400d"
+      }
     },
     {
       "version": "5.0",
@@ -369,7 +381,13 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "Excludes a SUBACK that a Reason String takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (39 and 57)."
+      "excludes": "Excludes a SUBACK that a Reason String takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (39 and 57).",
+      "reviewed": {
+        "by": "independent review, limits as settings",
+        "at": "eaa24fc0b",
+        "witness": "6eab167c8df4d7d6ce62ea60f8b4a84f88b3126ef8f6fd40e70351b19a8fda8e",
+        "mutant": "941d37c74fe139e10b42074f4ff1407ee7d0a0a651f5ac128e05afa5eb405388"
+      }
     },
     {
       "version": "5.0",
@@ -391,7 +409,13 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "Excludes a SUBACK that a User Property takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (37 and 55)."
+      "excludes": "Excludes a SUBACK that a User Property takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (37 and 55).",
+      "reviewed": {
+        "by": "independent review, limits as settings",
+        "at": "eaa24fc0b",
+        "witness": "87f6fed0bd5ae98b81131746ebc5b1395e23f964074d3276203f4a285fedb296",
+        "mutant": "dbf78001e920bfc88d91bb96aac478ef31377345dfcbc9f1fca43b69303778b6"
+      }
     },
     {
       "version": "5.0",
@@ -413,7 +437,13 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "Excludes a DISCONNECT that a Reason String takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (37)."
+      "excludes": "Excludes a DISCONNECT that a Reason String takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (37).",
+      "reviewed": {
+        "by": "independent review, limits as settings",
+        "at": "eaa24fc0b",
+        "witness": "c812c2b51782db6731230f29e5b5192360006c8a692a652f3f390d0dfbfda537",
+        "mutant": "f4b3346fa77d565b1f57c2c914aab0b7b279e2cbe82f78030a94c35e27de8b66"
+      }
     },
     {
       "version": "5.0",
@@ -435,7 +465,13 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "Excludes a DISCONNECT that a User Property takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (35)."
+      "excludes": "Excludes a DISCONNECT that a User Property takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (35).",
+      "reviewed": {
+        "by": "independent review, limits as settings",
+        "at": "eaa24fc0b",
+        "witness": "e0c201edf7ce5c9b42ba95c85481f02d7420e561fa175d7d3c3d696dce1c4523",
+        "mutant": "10228b1fa1a306c16d3f9d96714d931801411952db8d003252214fcaa82ba052"
+      }
     },
     {
       "version": "5.0",
@@ -1525,6 +1561,12 @@
         "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes leaving the connection open after refusing a CONNECT of level 3 or of level 6, in either the MQTT 5 or the 3.1.1 layout.",
+      "reviewed": {
+        "by": "independent review, limits as settings",
+        "at": "eaa24fc0b",
+        "witness": "a756bc51ffe7b3cf5aae010764abd152b2f4b0a457ec0aaf1ee0433792a1e63a",
+        "mutant": "3b08795ac1a7cbccb356594cc222b8e78d9992110b6f731bc048b4237fe41a4a"
+      },
       "reading": "By the coordinator's arbitration: MQTT 5.0 MQTT-3.1.2-2 obliges the close (\"MAY send a CONNACK with 0x84 and then MUST close\"); the answer before it is the broker's. This broker answers a level-6 CONNECT with the 3.1.1 CONNACK of return code 0x01, what MQTT 3.1.1 MQTT-3.1.2-2 requires of a server for an unsupported level, then closes. The claim certifies the closure only: nothing, a complete MQTT 5 CONNACK 0x84 or the complete 3.1.1 CONNACK 0x01 is accepted before raw end of stream under the deadline; the mutant keeps the connection open.",
       "reference": {
         "mosquitto": "2.1.4",
