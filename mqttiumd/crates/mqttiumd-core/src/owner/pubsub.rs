@@ -998,7 +998,7 @@ impl Owner {
         }
         let generation = generation?;
         let index = self.pubsub.connection(generation)?;
-        if self.replay_page_due(session) {
+        if self.replay_page_due(session).is_some() {
             return Some(generation);
         }
         let settings = self.pubsub.connections.as_slice()[index];
@@ -4028,6 +4028,7 @@ impl Owner {
         place: WorkCursor,
         target: SessionId,
         revision: Revision,
+        cause: DeliveryCause,
         kind: (Qos, Option<DeliveryClaim>, Option<MessageExpiry>, bool),
     ) -> Result<(), CoreFault> {
         let (qos, claim, expiry, _) = kind;
@@ -4044,6 +4045,7 @@ impl Owner {
             self.pubsub.discovery_owed.insert(target);
         }
         let mut delivery = Delivery::metadata(place, target, revision, qos, claim);
+        delivery.cause = cause;
         delivery.expiry = expiry.map(alloc::boxed::Box::new);
         self.pubsub.deliveries.push(delivery)
     }
@@ -4469,7 +4471,7 @@ impl Owner {
         let settings = self.pubsub.connections.as_slice()[index];
         if settings.rescan_needed
             || self.pubsub.connections.has_after(generation)
-            || self.replay_page_due(session)
+            || self.replay_page_due(session).is_some()
         {
             return false;
         }
