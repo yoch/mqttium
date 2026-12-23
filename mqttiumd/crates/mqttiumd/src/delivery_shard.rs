@@ -2017,11 +2017,11 @@ impl Outputs for SegmentedMap<SessionId, ShardSession> {
         }
     }
 
-    fn end(&self, connection: ConnectionKey, queued: u64) {
+    fn end(&self, connection: ConnectionKey, queued: u64, taken: u64) {
         if let Some(session) = self.get(&connection.session)
             && session.generation == connection.generation
         {
-            session.outgoing.end_for_room(queued);
+            session.outgoing.end_for_room(queued, taken);
         }
     }
 }

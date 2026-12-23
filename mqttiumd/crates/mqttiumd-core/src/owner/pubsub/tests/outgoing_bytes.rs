@@ -55,10 +55,12 @@ fn check(queue: &VolatileQueue) {
         let lanes = queue.lanes.values();
         lanes.flat_map(|lane| lane.parked.iter().map(|item| &item.shared))
     };
-    let in_flight = queue.inflight.values().filter_map(|item| match &item.held {
-        Held::Shared(shared) => Some(shared),
-        Held::Alone(_) => None,
-    });
+    let in_flight = || {
+        queue.inflight.values().filter_map(|item| match &item.held {
+            Held::Shared(shared) => Some(shared),
+            Held::Alone(_) => None,
+        })
+    };
     let alone: u64 = queue
         .inflight
         .values()
@@ -67,11 +69,19 @@ fn check(queue: &VolatileQueue) {
             Held::Shared(_) => 0,
         })
         .sum();
-    let pending = queue.pending.iter().map(|item| &item.shared);
+    let pending = || queue.pending.iter().map(|item| &item.shared);
+    let stays: BTreeSet<_> = pending()
+        .chain(in_flight())
+        .map(alloc::sync::Arc::as_ptr)
+        .collect();
     assert_eq!(
         queue.bytes,
-        alone + recount(pending.chain(parked()).chain(in_flight))
+        alone + recount(pending().chain(parked()).chain(in_flight()))
     );
+    let (kept, whole): (Vec<_>, Vec<_>) =
+        parked().partition(|shared| stays.contains(&alloc::sync::Arc::as_ptr(shared)));
+    let parts: u64 = kept.iter().map(|shared| shared.part).sum();
+    assert_eq!(queue.loose, parts + recount(whole.into_iter()));
     assert_eq!(queue.parked_len, parked().count());
     for (generation, lane) in queue.lanes.iter() {
         let frames = || {
@@ -152,13 +162,15 @@ fn the_queue_counts_what_its_records_hold() {
                 let limit = queue.taken_bytes();
                 let waiting = queue.parked_len;
                 let bytes = 1 + draw(300) as u64;
+                let enough = queue.loose >= bytes;
                 queue.give_way(1, bytes, bytes, limit).unwrap();
                 let lost: usize = queue
                     .lost
                     .drain(..)
                     .map(|lost| lost.receivers as usize)
                     .sum();
-                assert!(lost > 0 && queue.parked_len + lost == waiting);
+                assert_eq!(lost > 0, enough);
+                assert_eq!(queue.parked_len + lost, waiting);
             }
             _ => continue,
         }
@@ -240,6 +252,28 @@ fn what_waits_is_lost_only_if_it_makes_room() {
     assert_eq!((places, bytes), (256, 80_000 + writing.part));
     let (_, bytes) = queue.asked(5_000, 1_000, writing.part, limit);
     assert_eq!(bytes, limit / 2);
+}
+
+/// The payload that a connection writes stays: the copies that wait for the
+/// others are not lost for a message that needs its room. They are once it has
+/// been written.
+#[test]
+fn a_payload_that_is_being_written_makes_no_room() {
+    let mut queue = VolatileQueue::new(512, 16);
+    let shared = alloc::sync::Arc::new(message(1, 0, 60_000).into());
+    queue.push_pending(place(&shared, 1)).unwrap();
+    queue.promote_front_to_inflight(effect(1)).unwrap();
+    for receiver in [2, 3] {
+        queue.push_pending(place(&shared, receiver)).unwrap();
+        queue.park_front_pending().unwrap();
+    }
+    let one = 50_000 + shared.part;
+    queue.give_way(1, one, one, 100_000).unwrap();
+    assert_eq!((queue.parked_len, queue.lost.len()), (2, 0));
+    queue.remove_inflight(effect(1)).unwrap();
+    queue.give_way(1, one, one, 100_000).unwrap();
+    assert_eq!((queue.parked_len, queue.lost[0].receivers), (0, 2));
+    check(&queue);
 }
 
 fn effect(seq: u64) -> EffectId {

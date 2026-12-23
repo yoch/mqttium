@@ -118,9 +118,6 @@ impl Progress {
     }
 }
 
-/// Why a connection ended whose room others needed (`end_for_room`).
-const ROOM_NEEDED: &str = "write_room_needed";
-
 /// How far the output of a connection has gone (`Connection::output_progress`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct OutputProgress {
@@ -1116,8 +1113,8 @@ impl OutgoingHandle {
     }
 
     /// `Connection::end_for_room`.
-    pub(crate) fn end_for_room(&self, queued: u64) {
-        self.core.end_for_room(queued);
+    pub(crate) fn end_for_room(&self, queued: u64, taken: u64) {
+        self.core.end_for_room(queued, taken);
     }
 
     /// Only the owning shard admits its correlated writes. I/O threads can
@@ -1206,9 +1203,10 @@ pub(super) struct ConnCore {
     /// yet (`reactor::Driven::input_closed`): the connection is going to
     /// close. Only the transport's task writes and reads it.
     input_closed: AtomicBool,
-    /// The connection ends for the room it holds (`end_for_room`), whoever
-    /// records its end first.
-    room_needed: AtomicBool,
+    /// The frames and the bytes of `end_for_room`: zero frames, nothing is
+    /// asked.
+    room_queued: AtomicU64,
+    room_taken: AtomicU64,
     // Slots held by the coordinator until it consumes or returns the batch.
     incoming_borrowed: AtomicU8,
     written_pending: AtomicBool,
@@ -1721,12 +1719,22 @@ impl ConnCore {
     }
 
     /// `Connection::end_for_room`.
-    fn end_for_room(&self, queued: u64) {
-        if self.published_seq.load(Ordering::SeqCst) < queued {
-            self.room_needed.store(true, Ordering::Release);
-            self.stop(ROOM_NEEDED);
-            self.link.notify();
+    fn end_for_room(&self, queued: u64, taken: u64) {
+        self.room_taken.store(taken, Ordering::Relaxed);
+        self.room_queued.store(queued, Ordering::Release);
+        self.link.notify();
+    }
+
+    /// At the end of an output turn that has left some of a write, its last
+    /// attempt being just made: ends the connection as `end_for_room` asks.
+    fn give_room(&self) -> Result<(), &'static str> {
+        let queued = self.room_queued.load(Ordering::Acquire);
+        if self.published_seq.load(Ordering::Relaxed) < queued
+            && self.taken() < self.room_taken.load(Ordering::Relaxed)
+        {
+            return Err("write_room_needed");
         }
+        Ok(())
     }
 
     /// The instant from which an attempt that leaves bytes ends the
@@ -1820,7 +1828,8 @@ impl ConnCore {
             in_pending: AtomicBool::new(false),
             input_ended: AtomicBool::new(false),
             input_closed: AtomicBool::new(false),
-            room_needed: AtomicBool::new(false),
+            room_queued: AtomicU64::new(0),
+            room_taken: AtomicU64::new(0),
             incoming_borrowed: AtomicU8::new(0),
             written_pending: AtomicBool::new(false),
             progress_pending: AtomicBool::new(false),
@@ -2000,25 +2009,14 @@ impl ConnCore {
         }
     }
 
-    /// The end that `code` tells, seen now. The task sees that it is cancelled
-    /// before the one who cancels it for its room records why.
-    fn ended(&self, code: &'static str) -> Terminal {
-        let code = if self.room_needed.load(Ordering::Acquire) {
-            ROOM_NEEDED
-        } else {
-            code
-        };
-        Terminal {
-            code,
-            observed_ns: crate::events::monotonic_ns(),
-        }
-    }
-
     /// With `model-trace`, `record_traced`.
     #[cfg(not(feature = "model-trace"))]
     fn record(&self, code: &'static str) {
         if let Ok(mut state) = self.to_core.lock() {
-            state.terminal.get_or_insert_with(|| self.ended(code));
+            state.terminal.get_or_insert_with(|| Terminal {
+                code,
+                observed_ns: crate::events::monotonic_ns(),
+            });
         }
         self.mark_active();
     }
@@ -2029,7 +2027,10 @@ impl ConnCore {
     fn record_traced(&self, code: &'static str, trace: impl FnOnce(bool, &mut u64)) {
         if let Ok(mut state) = self.to_core.lock() {
             let inserted = state.terminal.is_none();
-            state.terminal.get_or_insert_with(|| self.ended(code));
+            state.terminal.get_or_insert_with(|| Terminal {
+                code,
+                observed_ns: crate::events::monotonic_ns(),
+            });
             trace(inserted, &mut state.sections);
         }
         self.mark_active();
@@ -4718,11 +4719,12 @@ impl Connection {
         self.core.link.notify();
     }
 
-    /// Ends the connection at once (`write_room_needed`) if one of its first
-    /// `queued` frames has not left: others need the room it holds. A TLS
-    /// client gets no alert, which a frame cut short forbids.
-    pub(crate) fn end_for_room(&self, queued: u64) {
-        self.core.end_for_room(queued);
+    /// Others need the room this connection holds. Its task tries the write
+    /// that waits once more, then ends (`write_room_needed`) unless its first
+    /// `queued` frames have left or the socket has taken `taken` bytes in all.
+    /// A TLS client gets no alert, which a frame cut short forbids.
+    pub(crate) fn end_for_room(&self, queued: u64, taken: u64) {
+        self.core.end_for_room(queued, taken);
     }
 
     /// A test's schedule: a closing flush of this transport is armed only
@@ -7091,6 +7093,9 @@ impl Driven for Task {
                     .map_or(0, |active| active.batch.len().max(1));
                 let held = self.has_stalled_reports();
                 self.watermark.advance(&self.core, in_progress, held);
+                if in_progress > 0 && !held {
+                    self.core.give_room()?;
+                }
             }
             Err(code) => {
                 // A successful write or first byte can precede this failure in
@@ -9562,8 +9567,8 @@ mod tests {
 
     /// The task of a silent client sleeps until the general limit, a minute
     /// here. The core that begins its closing flush wakes it, and the client
-    /// is closed at the short limit. The core that needs its room ends it at
-    /// once.
+    /// is closed at the short limit. The core that needs its room wakes it
+    /// too, and it ends at once.
     #[test]
     fn a_sleeping_task_is_woken_by_the_core_that_closes_or_needs_the_room() {
         for (needed, code) in [(false, "write_timeout"), (true, "write_room_needed")] {
@@ -9582,8 +9587,7 @@ mod tests {
             );
             let started = Instant::now();
             if needed {
-                connection.end_for_room(1);
-                assert_eq!(connection.terminal_reason(), Some(code));
+                connection.end_for_room(1, u64::MAX);
             } else {
                 connection.arm_flush();
             }
@@ -9615,9 +9619,10 @@ mod tests {
 
     /// The progress of an output counts the frames queued, those that left
     /// and the bytes the socket took, of whole writes and of parts. A
-    /// connection is ended for its room if one of the frames named has not
-    /// left, not if only later ones wait: the socket is shut at once, and the
-    /// frame cut short is reported failed.
+    /// connection ends for its room if one of the frames named has not left,
+    /// not if only later ones wait, and the frame cut short is reported
+    /// failed. Its task judges, after an attempt: one that brings the socket
+    /// to the bytes asked spares it.
     #[test]
     fn a_connection_is_ended_for_its_room_unless_the_frames_named_have_left() {
         let (connection, mut peer) = manual_pair();
@@ -9638,15 +9643,21 @@ mod tests {
         task.turn(&mut scratch).unwrap();
         connection.try_send_outgoing(ping(3)).unwrap();
         assert_eq!(connection.output_progress(), progress(3, 1, 3));
-        connection.end_for_room(1);
+        connection.end_for_room(1, u64::MAX);
+        connection.script_writes(&[ScriptedWrite::WouldBlock]);
+        task.turn(&mut scratch).unwrap();
+        connection.end_for_room(2, 3);
+        connection.script_writes(&[ScriptedWrite::WouldBlock]);
+        task.turn(&mut scratch).unwrap();
+        connection.end_for_room(2, 4);
         assert_eq!(connection.terminal_reason(), None);
-        connection.end_for_room(2);
-        assert_eq!(connection.terminal_reason(), Some("write_room_needed"));
+        connection.script_writes(&[ScriptedWrite::WouldBlock]);
+        let code = task.turn(&mut scratch).unwrap_err();
+        assert_eq!(code, "write_room_needed");
+        Box::new(task).finish(code);
         let mut received = Vec::new();
         peer.read_to_end(&mut received).unwrap();
         assert_eq!(received, [0xd0, 0, 0xd0]);
-        let code = task.turn(&mut scratch).unwrap_err();
-        Box::new(task).finish(code);
         assert_eq!(connection.terminal_reason(), Some("write_room_needed"));
         assert_eq!(connection.output_progress(), progress(3, 1, 3));
         let mut written = Vec::new();
@@ -9661,20 +9672,24 @@ mod tests {
         );
     }
 
-    /// The task of a connection that ends for its room can see that it is
-    /// cancelled, and record its end, before the reason is written: the end
-    /// tells the reason all the same.
+    /// The socket of a client that reads takes nothing for seconds, then some
+    /// bytes at the attempt that judges it: it is spared, its frame goes on,
+    /// and it is not asked again. One without a frame that waits is not judged.
     #[test]
-    fn a_task_cancelled_for_the_room_tells_why() {
+    fn the_attempt_that_judges_spares_a_client_that_takes_bytes() {
         let (connection, _peer) = manual_pair();
         let mut task = manual_task(&connection);
-        let core = &connection.core;
-        core.room_needed.store(true, Ordering::Release);
-        core.cancelled.store(true, Ordering::Release);
-        let code = task.turn(&mut ReactorScratch::new()).unwrap_err();
-        assert_eq!(code, "cancelled");
-        Box::new(task).finish(code);
-        assert_eq!(connection.terminal_reason(), Some("write_room_needed"));
+        let mut scratch = ReactorScratch::new();
+        connection.end_for_room(1, 4);
+        task.turn(&mut scratch).unwrap();
+        connection.try_send_outgoing(tracked(1, &[0; 9])).unwrap();
+        connection.script_writes(&[ScriptedWrite::AtMost(4), ScriptedWrite::WouldBlock]);
+        task.turn(&mut scratch).unwrap();
+        connection.script_writes(&[ScriptedWrite::WouldBlock]);
+        task.turn(&mut scratch).unwrap();
+        assert_eq!(connection.output_progress().taken, 4);
+        task.turn(&mut scratch).unwrap();
+        assert_eq!(connection.output_progress().written, 1);
     }
 
     /// A client that reads nothing and ends its input is closed at the short

@@ -1399,6 +1399,10 @@ impl Task {
         if self.machine.output.is_some() || !self.state.wants_write() {
             self.machine.control_pending = None;
         }
+        // A control output that waits keeps the frames behind it.
+        if (self.machine.output.is_some() || self.machine.control_pending.is_some()) && !held {
+            self.core.give_room()?;
+        }
         self.core.read_hurried(&mut self.machine.parser);
         progress |= self.input_turn(scratch)?;
         self.core.count_arriving(&mut self.machine.parser);
@@ -3228,9 +3232,12 @@ pub(super) mod tests {
             (progress.queued, progress.written, progress.taken),
             (1, 0, 5)
         );
-        connection.end_for_room(progress.queued);
-        assert_eq!(connection.terminal_reason(), Some("write_room_needed"));
-        let code = task.turn(&mut scratch).unwrap_err();
+        for (spared_at, ends) in [(5, false), (6, true)] {
+            connection.end_for_room(progress.queued, spared_at);
+            connection.script_writes(&[super::ScriptedWrite::WouldBlock]);
+            assert_eq!(task.turn(&mut scratch).is_err(), ends);
+        }
+        let code = "write_room_needed";
         Box::new(task).finish(code);
         assert_eq!(connection.terminal_reason(), Some("write_room_needed"));
         assert_eq!(raw_to_end(&mut client).len(), 5);

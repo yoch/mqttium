@@ -236,8 +236,8 @@ client that holds some has got. If room is still missing 2 s later, or at any
 time after that, it looks at those that have not written yet what they had then.
 Where a connection has taken less than 1 KiB since, it tries to write once more.
 A tenth of a second later it closes those that still have not taken as much, the
-least advanced first, no more of them than the need asks for
-(`write_room_needed`). If a stored message has waited 2 s for room and none could
+least advanced first, no more of them than the need asks for, each after one
+last attempt (`write_room_needed`). If a stored message has waited 2 s for room and none could
 be read for anybody meanwhile, it goes on with the clients that advance, in the
 same order. A message at QoS 1 or 2 thus waits about 2 s for the slowest clients,
 and 4 s if they were given something after the note. Clients whose connection

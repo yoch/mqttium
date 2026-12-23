@@ -1649,9 +1649,9 @@ impl Outputs for PeerTable {
         }
     }
 
-    fn end(&self, connection: ConnectionKey, queued: u64) {
+    fn end(&self, connection: ConnectionKey, queued: u64, taken: u64) {
         if let Some(peer) = self.get(&connection.generation) {
-            peer.io.end_for_room(queued);
+            peer.io.end_for_room(queued, taken);
         }
     }
 }

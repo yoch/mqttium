@@ -152,8 +152,10 @@ pub(super) struct QueuedMessage {
     message: LiveMessage,
     /// What each place counts (`LiveMessage::part`).
     part: u64,
-    /// Its places in the queue. Only the owner of the queue counts them.
+    /// Its places in the queue, and those that wait in a lane. Only the owner
+    /// of the queue counts them.
     places: AtomicU32,
+    parked: AtomicU32,
 }
 
 impl From<LiveMessage> for QueuedMessage {
@@ -162,6 +164,7 @@ impl From<LiveMessage> for QueuedMessage {
             part: message.part(),
             message,
             places: AtomicU32::new(0),
+            parked: AtomicU32::new(0),
         }
     }
 }
@@ -187,6 +190,17 @@ impl QueuedMessage {
     /// What its connection holds of it.
     fn carried(&self) -> u64 {
         self.place(true) - RECEIVER_BYTES
+    }
+
+    /// What leaves the queue if all that waits in a lane does: its parts, and
+    /// the payload if no other place keeps it.
+    fn loose(&self) -> u64 {
+        let parked = self.parked.load(Relaxed);
+        if parked == 0 {
+            return 0;
+        }
+        let whole = parked == self.places.load(Relaxed);
+        self.place(whole) + self.part * u64::from(parked - 1)
     }
 
     fn enter(&self, total: &mut u64) -> Result<(), CoreFault> {
@@ -392,6 +406,9 @@ pub(super) struct VolatileQueue {
     parked_len: usize,
     /// What the deliveries of the queue count (`QueuedMessage`).
     bytes: u64,
+    /// What would leave with all those that wait in a lane
+    /// (`QueuedMessage::loose`).
+    loose: u64,
     /// What the continuation has to tell before it serves.
     lost: VecDeque<Lost>,
     expiring_count: usize,
@@ -407,6 +424,7 @@ impl VolatileQueue {
             ready: VecDeque::new(),
             parked_len: 0,
             bytes: 0,
+            loose: 0,
             lost: VecDeque::new(),
             expiring_count: 0,
         }
@@ -469,10 +487,8 @@ impl VolatileQueue {
         if self.parked_len == 0 || self.fits(places, bytes, limit) {
             return Ok(());
         }
-        let waiting = (self.lanes.values().map(|lane| lane.waiting).sum::<u64>())
-            .saturating_add(RECEIVER_BYTES.saturating_mul(self.parked_len as u64));
-        let written = self.taken_bytes().saturating_sub(waiting);
-        if written.saturating_add(one) > limit
+        let stays = self.taken_bytes().saturating_sub(self.loose);
+        if stays.saturating_add(one) > limit
             || self.len() - self.parked_len + places.min(1) > self.capacity
         {
             return Ok(());
@@ -555,7 +571,7 @@ impl VolatileQueue {
         if self.len() >= self.capacity {
             return Err(CoreFault::StalePlan);
         }
-        item.shared.enter(&mut self.bytes)?;
+        self.moves(&item.shared, QueuedMessage::enter)?;
         if item.expiry().is_some() {
             self.expiring_count += 1;
         }
@@ -643,8 +659,20 @@ impl VolatileQueue {
             .ok_or(CoreFault::StalePlan)
     }
 
+    /// A place of `shared` moves as `how` says, and what is loose with it.
+    fn moves<T>(
+        &mut self,
+        shared: &QueuedMessage,
+        how: impl FnOnce(&QueuedMessage, &mut u64) -> T,
+    ) -> T {
+        self.loose = self.loose.saturating_sub(shared.loose());
+        let moved = how(shared, &mut self.bytes);
+        self.loose = self.loose.saturating_add(shared.loose());
+        moved
+    }
+
     fn forget(&mut self, item: &Volatile) {
-        item.shared.leave(&mut self.bytes);
+        self.moves(&item.shared, QueuedMessage::leave);
         if item.expiry().is_some() {
             self.expiring_count = self.expiring_count.saturating_sub(1);
         }
@@ -652,7 +680,7 @@ impl VolatileQueue {
 
     fn forget_inflight(&mut self, item: &InFlightVolatile) {
         match &item.held {
-            Held::Shared(shared) => shared.leave(&mut self.bytes),
+            Held::Shared(shared) => self.moves(shared, QueuedMessage::leave),
             Held::Alone(bytes) => self.bytes = self.bytes.saturating_sub(*bytes),
         }
         if item.expiry.is_some() {
@@ -711,6 +739,9 @@ impl VolatileQueue {
     /// connection.
     fn park_front_pending(&mut self) -> Result<(), CoreFault> {
         let item = self.pending.pop_front().ok_or(CoreFault::StalePlan)?;
+        self.moves(&item.shared, |shared, _| {
+            shared.parked.fetch_add(1, Relaxed)
+        });
         let lane = self
             .lanes
             .get_or_insert_default(Self::generation_of(&item)?);
@@ -728,6 +759,9 @@ impl VolatileQueue {
             .ok_or(CoreFault::StalePlan)?;
         let item = lane.parked.pop_front().ok_or(CoreFault::StalePlan)?;
         lane.waiting = lane.waiting.saturating_sub(item.shared.carried());
+        self.moves(&item.shared, |shared, _| {
+            shared.parked.fetch_sub(1, Relaxed)
+        });
         self.parked_len = self.parked_len.saturating_sub(1);
         Ok(item)
     }
