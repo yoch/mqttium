@@ -405,23 +405,22 @@ fn refused_and_closed(broker: &Broker, connect: &[u8]) -> (Read1, bool) {
 #[test]
 fn an_unsupported_protocol_level_is_refused_then_closed() {
     let broker = Broker::start();
-    // A valid MQTT 5 CONNECT whose only change is the level byte (6: a
-    // client extending MQTT 5, Property Length before the ClientID), and
-    // the same level in the layout of MQTT 3.1.1 (no Property Length).
-    let v5_shaped = {
-        let mut body = connect_body(V5, 0x02, b"level-six", &[]);
-        body[6] = 6;
-        body
-    };
-    let v4_shaped = connect_body(6, 0x02, b"level-six", &[]);
+    // Two levels the broker does not support, one below and one above. Each
+    // in a valid MQTT 5 CONNECT whose only change is the level byte (a client
+    // extending MQTT 5, Property Length before the ClientID), and in the
+    // layout of MQTT 3.1.1 (no Property Length).
+    let requests = [3u8, 6].into_iter().flat_map(|level| {
+        let mut v5_shaped = connect_body(V5, 0x02, b"level-other", &[]);
+        v5_shaped[6] = level;
+        [v5_shaped, connect_body(level, 0x02, b"level-other", &[])]
+    });
     // The clause obliges the close; the answer before it is the broker's
     // choice among those this witness accepts: none, a complete MQTT 5
     // CONNACK 0x84, or the complete 3.1.1 CONNACK of return code 0x01
     // (what MQTT 3.1.1 MQTT-3.1.2-2 requires of a server for a level it
     // does not support; this broker's answer).
-    let answers: Vec<_> = [v5_shaped, v4_shaped]
-        .iter()
-        .map(|body| refused_and_closed(&broker, &packet(0x10, body)))
+    let answers: Vec<_> = requests
+        .map(|body| refused_and_closed(&broker, &packet(0x10, &body)))
         .collect();
     for (first, _) in &answers {
         assert!(

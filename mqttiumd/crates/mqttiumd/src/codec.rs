@@ -4367,7 +4367,15 @@ mod tests {
             panic!("PUBLISH with User Property must be accepted");
         };
         assert!(props.user_properties.iter().eq([(&b"k"[..], &b"v"[..])]));
-        // Other properties between them do not part them.
+        // Other properties between them neither part them nor move them.
+        let pairs: [&[u8]; 5] = [
+            b"\x26\0\x01a\0\x011",
+            b"\x26\0\x01b\0\x012",
+            b"\x26\0\x01a\0\x013",
+            b"\x26\0\x01c\0\x014",
+            b"\x26\0\x01b\0\x015",
+        ];
+        let [first, second, third, fourth, fifth] = pairs;
         let Packet::Core(InboundPacket::Publish {
             properties: Some(props),
             ..
@@ -4375,7 +4383,15 @@ mod tests {
             0x30,
             &[
                 &[0, 1, b't'][..],
-                &with(&[USER, USER, b"\x03\0\x01c", USER, b"\x01\x01", USER, USER]),
+                &with(&[
+                    first,
+                    second,
+                    b"\x03\0\x01c",
+                    third,
+                    b"\x01\x01",
+                    fourth,
+                    fifth,
+                ]),
                 b"x",
             ]
             .concat(),
@@ -4385,7 +4401,7 @@ mod tests {
         else {
             panic!("PUBLISH with User Properties must be accepted");
         };
-        assert_eq!(props.user_properties.as_block(), USER.repeat(5));
+        assert_eq!(props.user_properties.as_block(), pairs.concat());
         assert_eq!(props.content_type.as_ref().unwrap().as_slice(), b"c");
     }
 

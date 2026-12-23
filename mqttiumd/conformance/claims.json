@@ -197,51 +197,45 @@
       "version": "5.0",
       "statement": "MQTT-3.2.2-19",
       "witness": {
-        "kind": "wire",
-        "scenario": "properties/diagnostics-within-maximum-packet-size-v5",
-        "file": "mqttiumd/conformance/witnesses/properties-diagnostics-within-maximum-packet-size-v5.toml"
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+        "test": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size",
+        "package": "mqttiumd",
+        "target": "acks_wire",
+        "path": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size"
       },
       "assertion": "connack-reason-string-within-limit",
       "mutant": {
         "runtime": "connack-reason-string"
       },
-      "mutant_does": "Every CONNACK carries a 32-byte Reason String that the peer's Maximum Packet Size no longer stops",
+      "mutant_does": "Every CONNACK carries a 33-byte Reason String that the peer's Maximum Packet Size no longer stops",
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "Excludes a Reason String that pushes either the successful or the refusing CONNACK past the client\u2019s 24-byte limit.",
-      "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "5718cc1d0dc4b9d1708e302dcd4bd262b7c1d8e675e1249679d5c4d794ac6162",
-        "mutant": "edb842827c09ce024eadbca430a892ffa6c0239c971bbaabae87bc63fed79bb3"
-      }
+      "excludes": "Excludes a CONNACK that a Reason String takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (38 and 57)."
     },
     {
       "version": "5.0",
       "statement": "MQTT-3.2.2-20",
       "witness": {
-        "kind": "wire",
-        "scenario": "properties/diagnostics-within-maximum-packet-size-v5",
-        "file": "mqttiumd/conformance/witnesses/properties-diagnostics-within-maximum-packet-size-v5.toml"
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+        "test": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size",
+        "package": "mqttiumd",
+        "target": "acks_wire",
+        "path": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size"
       },
       "assertion": "connack-user-property-within-limit",
       "mutant": {
         "runtime": "connack-user-property"
       },
-      "mutant_does": "Every CONNACK carries a 32-byte User Property that the peer's Maximum Packet Size no longer stops",
+      "mutant_does": "Every CONNACK carries a 31-byte User Property that the peer's Maximum Packet Size no longer stops",
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "Excludes a User Property that pushes either the successful or the refusing CONNACK past the client\u2019s 24-byte limit.",
-      "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "c7f5428a61b76e26e36034c7eeb4f4becf84f5aad482a9d40d1fd64bf6300671",
-        "mutant": "f640fc58f1106939417d7c02981a2fbbcdf134c86395338202d06f9bdc16cd78"
-      }
+      "excludes": "Excludes a CONNACK that a User Property takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (36 and 55)."
     },
     {
       "version": "5.0",
@@ -359,101 +353,89 @@
       "version": "5.0",
       "statement": "MQTT-3.9.2-1",
       "witness": {
-        "kind": "wire",
-        "scenario": "properties/diagnostics-within-maximum-packet-size-v5",
-        "file": "mqttiumd/conformance/witnesses/properties-diagnostics-within-maximum-packet-size-v5.toml"
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+        "test": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size",
+        "package": "mqttiumd",
+        "target": "acks_wire",
+        "path": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size"
       },
       "assertion": "suback-reason-string-within-limit",
       "mutant": {
         "runtime": "suback-reason-string"
       },
-      "mutant_does": "Every SUBACK carries a 32-byte Reason String that the peer's Maximum Packet Size no longer stops",
+      "mutant_does": "Every SUBACK carries a 33-byte Reason String that the peer's Maximum Packet Size no longer stops",
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "Excludes a Reason String that exceeds the cap on the one-filter, exact-fit 19-filter, or refused-filter SUBACK.",
-      "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "011a93f0d035c3ac8031bf4cc36520e0b775af73485e66eddf70a1c35f759405",
-        "mutant": "59e9254bbb21550c884b92a90468edea1886d1be767bea893566e2e55bf6e58d"
-      }
+      "excludes": "Excludes a SUBACK that a Reason String takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (39 and 57)."
     },
     {
       "version": "5.0",
       "statement": "MQTT-3.9.2-2",
       "witness": {
-        "kind": "wire",
-        "scenario": "properties/diagnostics-within-maximum-packet-size-v5",
-        "file": "mqttiumd/conformance/witnesses/properties-diagnostics-within-maximum-packet-size-v5.toml"
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+        "test": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size",
+        "package": "mqttiumd",
+        "target": "acks_wire",
+        "path": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size"
       },
       "assertion": "suback-user-property-within-limit",
       "mutant": {
         "runtime": "suback-user-property"
       },
-      "mutant_does": "Every SUBACK carries a 32-byte User Property that the peer's Maximum Packet Size no longer stops",
+      "mutant_does": "Every SUBACK carries a 31-byte User Property that the peer's Maximum Packet Size no longer stops",
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "Excludes a User Property that exceeds the cap on the one-filter, exact-fit 19-filter, or refused-filter SUBACK.",
-      "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "dc0b02d1d38ffdbc8412c8f218f8f3802fbe1dd89daf9ab75b15b5087507382b",
-        "mutant": "2179714991046c117a266b73babb6ec6045c278f88f3447b0c9f4e658e34a953"
-      }
+      "excludes": "Excludes a SUBACK that a User Property takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (37 and 55)."
     },
     {
       "version": "5.0",
       "statement": "MQTT-3.14.2-3",
       "witness": {
-        "kind": "wire",
-        "scenario": "properties/diagnostics-within-maximum-packet-size-v5",
-        "file": "mqttiumd/conformance/witnesses/properties-diagnostics-within-maximum-packet-size-v5.toml"
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+        "test": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size",
+        "package": "mqttiumd",
+        "target": "acks_wire",
+        "path": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size"
       },
       "assertion": "disconnect-reason-string-within-limit",
       "mutant": {
         "runtime": "disconnect-reason-string"
       },
-      "mutant_does": "Every DISCONNECT carries a 32-byte Reason String that the peer's Maximum Packet Size no longer stops",
+      "mutant_does": "Every DISCONNECT carries a 33-byte Reason String that the peer's Maximum Packet Size no longer stops",
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "Excludes an oversized DISCONNECT caused by a Reason String on either the malformed PINGREQ or invalid SUBSCRIBE path.",
-      "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "ac0b839527a214fc1e1d40ec87aaa9bf2c17d12c6eb779731e418997fdd75d19",
-        "mutant": "3e61d396c059158ca7a23df70483cc86b19e0c06ef1365518e499144010e4959"
-      }
+      "excludes": "Excludes a DISCONNECT that a Reason String takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (37)."
     },
     {
       "version": "5.0",
       "statement": "MQTT-3.14.2-4",
       "witness": {
-        "kind": "wire",
-        "scenario": "properties/diagnostics-within-maximum-packet-size-v5",
-        "file": "mqttiumd/conformance/witnesses/properties-diagnostics-within-maximum-packet-size-v5.toml"
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+        "test": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size",
+        "package": "mqttiumd",
+        "target": "acks_wire",
+        "path": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size"
       },
       "assertion": "disconnect-user-property-within-limit",
       "mutant": {
         "runtime": "disconnect-user-property"
       },
-      "mutant_does": "Every DISCONNECT carries a 32-byte User Property that the peer's Maximum Packet Size no longer stops",
+      "mutant_does": "Every DISCONNECT carries a 31-byte User Property that the peer's Maximum Packet Size no longer stops",
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "Excludes an oversized DISCONNECT caused by a User Property on either the malformed PINGREQ or invalid SUBSCRIBE path.",
-      "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "d5bf20dc5f6f367090b6024a7aea23f1aedccbe2a20a2c03953774bf641d814b",
-        "mutant": "42275b389c0209cb390fd35de85084555031f5efe3da4ab4d08a70759c6287ac"
-      }
+      "excludes": "Excludes a DISCONNECT that a User Property takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (35)."
     },
     {
       "version": "5.0",
@@ -1542,13 +1524,7 @@
         "verdict": "sound",
         "source": "audit:L15-DRIFT5"
       },
-      "excludes": "Excludes leaving the connection open after refusing a level-6 CONNECT in either the MQTT 5 or the 3.1.1 layout.",
-      "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "476dee9d9b51be7ea73660dc8e3c3d49a127cc00a9677e4fc8688f4c1326c7c8",
-        "mutant": "c09d031ed51e8dfc9980631d009f24baeb215e736bc4448e67fcf70dc656d5cc"
-      },
+      "excludes": "Excludes leaving the connection open after refusing a CONNECT of level 3 or of level 6, in either the MQTT 5 or the 3.1.1 layout.",
       "reading": "By the coordinator's arbitration: MQTT 5.0 MQTT-3.1.2-2 obliges the close (\"MAY send a CONNACK with 0x84 and then MUST close\"); the answer before it is the broker's. This broker answers a level-6 CONNECT with the 3.1.1 CONNACK of return code 0x01, what MQTT 3.1.1 MQTT-3.1.2-2 requires of a server for an unsupported level, then closes. The claim certifies the closure only: nothing, a complete MQTT 5 CONNACK 0x84 or the complete 3.1.1 CONNACK 0x01 is accepted before raw end of stream under the deadline; the mutant keeps the connection open.",
       "reference": {
         "mosquitto": "2.1.4",
