@@ -484,3 +484,340 @@ fn the_writes_are_reported_above_half_of_the_room() {
         assert_eq!(owner.unreported_room(), room);
     }
 }
+
+/// A page of `items`, the last of TARGET's work, answers `read`.
+fn page(owner: &mut Owner, read: EffectId, items: &[WorkItem]) -> Vec<(EffectId, Effect)> {
+    apply(
+        owner,
+        Input::WorkPage {
+            effect: read,
+            session: TARGET,
+            items: BoundedVec::from_slice(items, items.len()).unwrap(),
+            next: None,
+        },
+    )
+}
+
+/// The frame of `effect` is written to its end.
+fn whole(
+    owner: &mut Owner,
+    effect: EffectId,
+    connection: ConnectionKey,
+) -> Vec<(EffectId, Effect)> {
+    apply(
+        owner,
+        Input::FrameResult {
+            effect,
+            connection,
+            progress: FrameProgress::Written {
+                confirmed: 20,
+                total: 20,
+            },
+        },
+    )
+}
+
+/// TARGET's turns until it has nothing to do: each claim commits, each
+/// PUBLISH is written to its end. Returns the packet identifiers sent, and
+/// the read asked for, with what it starts after.
+fn run(
+    owner: &mut Owner,
+    mut effects: Vec<(EffectId, Effect)>,
+) -> (
+    Vec<OutboundPacketId>,
+    Option<(EffectId, Option<DeliveryId>)>,
+) {
+    let mut sent = Vec::new();
+    for _ in 0..64 {
+        while !effects.is_empty() {
+            match effects.remove(0) {
+                (effect, Effect::Persist { command }) => {
+                    effects.extend(known(owner, effect, &command));
+                }
+                (
+                    effect,
+                    Effect::EmitPublish {
+                        connection,
+                        packet_id,
+                        ..
+                    },
+                ) => {
+                    sent.push(packet_id);
+                    effects.extend(whole(owner, effect, connection));
+                }
+                (effect, Effect::EmitQos0 { connection, .. }) => {
+                    effects.extend(whole(owner, effect, connection));
+                }
+                (effect, Effect::LoadWork { after, .. }) => return (sent, Some((effect, after))),
+                _ => {}
+            }
+        }
+        if !owner.has_ready_work(TARGET) {
+            return (sent, None);
+        }
+        effects = apply(owner, Input::WorkAvailable { session: TARGET });
+    }
+    panic!("the session never went idle");
+}
+
+/// A client that does not acknowledge holds no room: what its window has no
+/// place for gives its content back to a page that needs it. It causes no
+/// read while it stays silent; its first acknowledgement causes one, from
+/// the first message that lost its content, and the messages follow in
+/// order.
+#[test]
+fn a_silent_client_gives_its_room_and_reads_nothing_until_it_acknowledges() {
+    let mut owner = world();
+    owner.enable_inline_claims();
+    owner.pubsub.connections.as_mut_slice()[0].receive_maximum = 2;
+    let store: Vec<_> = (0..4)
+        .map(|index| recovered(index, Qos::AtLeastOnce, None, b"payload").1)
+        .collect();
+    let one = carried(&store[0]);
+    owner.mark_session_dirty(TARGET, true);
+    let (_, read) = run(&mut owner, Vec::new());
+    let loaded = page(&mut owner, read.unwrap().0, &store);
+    // Two messages fill the window, and the two others wait, loaded.
+    let (sent, read) = run(&mut owner, loaded);
+    assert_eq!((sent.len(), read), (2, None));
+    assert_eq!(owner.pubsub.loaded_bytes(), 2 * one);
+    owner.pubsub.outgoing_limit = 2 * one;
+    assert_eq!(owner.evict_unsendable_payloads(one), 2 * one);
+    assert_eq!(owner.pubsub.loaded_bytes(), 0);
+    // Silent: nothing to do, whatever is asked of it.
+    for _ in 0..3 {
+        assert_eq!(run(&mut owner, Vec::new()), (Vec::new(), None));
+        assert!(apply(&mut owner, Input::WorkAvailable { session: TARGET }).is_empty());
+        assert_eq!(owner.evict_unsendable_payloads(one), 0);
+    }
+    // One acknowledgement, one read, from the third message.
+    let acked = apply(
+        &mut owner,
+        Input::Packet {
+            connection: CONNECTION,
+            ingress_order: 1,
+            packet: InboundPacket::Puback {
+                packet_id: sent[0],
+                reason: 0,
+            },
+        },
+    );
+    let (sent, read) = run(&mut owner, acked);
+    assert!(sent.is_empty());
+    let (read, after) = read.expect("the acknowledgement opens a read");
+    assert_eq!(after, Some(store[1].delivery));
+    let loaded = page(&mut owner, read, &store[2..]);
+    let (sent, read) = run(&mut owner, loaded);
+    assert_eq!((sent.len(), read), (1, None));
+    let third = owner.pubsub.delivery(store[2].delivery).unwrap();
+    assert!(owner.pubsub.deliveries.row(third).frame.is_some());
+}
+
+/// A stored message to be sent at QoS 0 takes no place of a window, but does
+/// not go before what waits for one: it gives its content back with it, and is
+/// read and sent after it. A session without a connection gives all of them.
+#[test]
+fn a_stored_qos0_message_behind_a_full_window_gives_its_content_back() {
+    let stored = |index, qos| recovered(index, qos, None, b"payload").1;
+    let mut owner = world();
+    owner.enable_inline_claims();
+    owner.pubsub.connections.as_mut_slice()[0].receive_maximum = 1;
+    let store = [
+        stored(0, Qos::AtLeastOnce),
+        stored(1, Qos::AtLeastOnce),
+        stored(2, Qos::AtMostOnce),
+        stored(3, Qos::AtMostOnce),
+    ];
+    let one = carried(&store[0]);
+    owner.mark_session_dirty(TARGET, true);
+    let (_, read) = run(&mut owner, Vec::new());
+    let loaded = page(&mut owner, read.unwrap().0, &store);
+    let (sent, read) = run(&mut owner, loaded);
+    assert_eq!((sent.len(), read), (1, None));
+    owner.pubsub.outgoing_limit = 3 * one;
+    // For one byte, all that waits behind the first is given back: what is
+    // left never waits for a content that is not there.
+    assert_eq!(owner.evict_unsendable_payloads(1), 3 * one);
+    assert_eq!(owner.pubsub.loaded_bytes(), 0);
+    assert_eq!(run(&mut owner, Vec::new()), (Vec::new(), None));
+    let acked = apply(
+        &mut owner,
+        Input::Packet {
+            connection: CONNECTION,
+            ingress_order: 1,
+            packet: InboundPacket::Puback {
+                packet_id: sent[0],
+                reason: 0,
+            },
+        },
+    );
+    let (read, after) = run(&mut owner, acked).1.expect("a read");
+    assert_eq!(after, Some(store[0].delivery));
+    let loaded = page(&mut owner, read, &store[1..]);
+    // The three are sent: the second waits for its PUBACK, the others left.
+    assert_eq!(run(&mut owner, loaded).0.len(), 1);
+    assert_eq!(owner.pubsub.deliveries.len(), 1);
+
+    // First in the queue of a connection, it is sent at once and keeps its
+    // content; of a session that has none, it gives it back.
+    let mut owner = world();
+    owner.mark_session_dirty(TARGET, true);
+    let (_, read) = run(&mut owner, Vec::new());
+    page(&mut owner, read.unwrap().0, &store[2..]);
+    owner.pubsub.outgoing_limit = 2 * one;
+    assert_eq!(owner.evict_unsendable_payloads(1), 0);
+    apply(
+        &mut owner,
+        Input::ConnectionClosed {
+            connection: CONNECTION,
+        },
+    );
+    assert_eq!(owner.evict_unsendable_payloads(1), 2 * one);
+}
+
+/// TARGET's turns until it has nothing to do: `store` answers its reads, each
+/// PUBLISH is written to its end. `arrived` gets the first byte of each
+/// payload; returns the packet identifier of the last one that has one.
+fn deliver(
+    owner: &mut Owner,
+    mut effects: Vec<(EffectId, Effect)>,
+    store: &[WorkItem],
+    arrived: &mut Vec<u8>,
+) -> Option<OutboundPacketId> {
+    let mut last = None;
+    for _ in 0..64 {
+        while !effects.is_empty() {
+            let (effect, asked) = effects.remove(0);
+            effects.extend(match asked {
+                Effect::Persist { command } => known(owner, effect, &command),
+                Effect::LoadWork { after, .. } => {
+                    let rest = store
+                        .iter()
+                        .filter(|item| after.is_none_or(|after| item.delivery > after));
+                    page(owner, effect, &rest.cloned().collect::<Vec<_>>())
+                }
+                Effect::EmitPublish {
+                    connection,
+                    packet_id,
+                    payload,
+                    ..
+                } => {
+                    arrived.push(payload.as_slice()[0]);
+                    last = Some(packet_id);
+                    whole(owner, effect, connection)
+                }
+                Effect::EmitQos0 {
+                    connection,
+                    payload,
+                    ..
+                } => {
+                    arrived.push(payload.as_slice()[0]);
+                    whole(owner, effect, connection)
+                }
+                _ => Vec::new(),
+            });
+        }
+        if !owner.has_ready_work(TARGET) {
+            return last;
+        }
+        effects = apply(owner, Input::WorkAvailable { session: TARGET });
+    }
+    panic!("the session never went idle");
+}
+
+/// A message that gave its content back finds room for it again, whatever
+/// waits behind it: a QoS 0 message that fills most of the room, which is not
+/// sent before it, would keep it out for good. The client acknowledges, and
+/// all arrive in order.
+#[test]
+fn a_message_finds_room_again_whatever_waits_behind_it() {
+    let store = [
+        (Qos::AtLeastOnce, 8),
+        (Qos::AtLeastOnce, 8),
+        (Qos::AtMostOnce, 40),
+        (Qos::AtMostOnce, 2),
+    ];
+    let store: Vec<_> = (0u8..)
+        .zip(store)
+        .map(|(index, (qos, kib))| {
+            let mut item = recovered(u32::from(index), qos, None, b"").1;
+            item.payload = SharedBytes::copy_from(&vec![index; kib << 10], kib << 10).unwrap();
+            item
+        })
+        .collect();
+    let mut owner = world();
+    owner.enable_inline_claims();
+    owner.pubsub.connections.as_mut_slice()[0].receive_maximum = 1;
+    owner.pubsub.outgoing_limit = 47 << 10;
+    owner.mark_session_dirty(TARGET, true);
+    let mut arrived = Vec::new();
+    let mut last = deliver(&mut owner, Vec::new(), &store, &mut arrived);
+    assert_eq!(arrived, [0]);
+    // The read of another session finds no room.
+    assert!(owner.evict_unsendable_payloads(16 << 10) > 0);
+    while let Some(packet_id) = last {
+        let acked = apply(
+            &mut owner,
+            Input::Packet {
+                connection: CONNECTION,
+                ingress_order: 1 + arrived.len() as u64,
+                packet: InboundPacket::Puback {
+                    packet_id,
+                    reason: 0,
+                },
+            },
+        );
+        last = deliver(&mut owner, acked, &store, &mut arrived);
+    }
+    assert_eq!(arrived, [0, 1, 2, 3]);
+}
+
+/// What a window still has places for keeps its content.
+#[test]
+fn a_page_takes_no_content_that_is_to_be_sent_next() {
+    let mut owner = world();
+    owner.pubsub.connections.as_mut_slice()[0].receive_maximum = 2;
+    let store: Vec<_> = (0..4)
+        .map(|index| recovered(index, Qos::AtLeastOnce, None, b"payload").1)
+        .collect();
+    let one = carried(&store[0]);
+    owner.mark_session_dirty(TARGET, true);
+    let (_, read) = run(&mut owner, Vec::new());
+    page(&mut owner, read.unwrap().0, &store);
+    owner.pubsub.outgoing_limit = 4 * one;
+    assert_eq!(owner.evict_unsendable_payloads(one), 2 * one);
+    for (index, item) in store.iter().enumerate() {
+        let slot = owner.pubsub.delivery(item.delivery).unwrap();
+        let kept = owner.pubsub.deliveries.row(slot).payload.is_some();
+        assert_eq!(kept, index < 2, "{index}");
+    }
+}
+
+/// What follows a message without content is not sent before it: it gives way
+/// too, whatever places the window has, and both are read again.
+#[test]
+fn a_page_takes_the_content_that_waits_behind_a_message_without_it() {
+    let mut owner = world();
+    owner.enable_inline_claims();
+    owner.pubsub.connections.as_mut_slice()[0].receive_maximum = 8;
+    let store: Vec<_> = (0..4)
+        .map(|index| recovered(index, Qos::AtLeastOnce, None, b"payload").1)
+        .collect();
+    let one = carried(&store[0]);
+    owner.mark_session_dirty(TARGET, true);
+    let (_, read) = run(&mut owner, Vec::new());
+    page(&mut owner, read.unwrap().0, &store);
+    let second = owner.pubsub.delivery(store[1].delivery).unwrap();
+    owner.pubsub.deliveries.rewrite(second, |row| {
+        row.topic = None;
+        row.payload = None;
+    });
+    owner.pubsub.outgoing_limit = 3 * one;
+    assert_eq!(owner.evict_unsendable_payloads(one), 2 * one);
+    assert_eq!(owner.pubsub.loaded_bytes(), one);
+    let (sent, read) = run(&mut owner, Vec::new());
+    let (read, after) = read.expect("the others are read again");
+    assert_eq!((sent.len(), after), (1, Some(store[0].delivery)));
+    let loaded = page(&mut owner, read, &store[1..]);
+    assert_eq!(run(&mut owner, loaded).0.len(), 3);
+}

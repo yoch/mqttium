@@ -255,6 +255,24 @@ impl Connections {
         }
     }
 
+    /// The next read of `generation` starts after `before` at the latest: rows
+    /// that follow it lost their content.
+    pub(super) fn read_again(
+        &mut self,
+        generation: ConnectionGeneration,
+        before: Option<DeliveryId>,
+    ) {
+        let known = self
+            .after_of(generation)
+            .or_else(|| self.known_through_of(generation))
+            .min(before);
+        self.clear_known_through(generation);
+        if let Some(known) = known {
+            self.known_through_by_gen.insert(generation, known);
+        }
+        self.mark_dirty(generation, true);
+    }
+
     pub(super) fn clear_known_through(&mut self, generation: ConnectionGeneration) {
         // A newly visible obligation can precede either scan frontier.
         self.set_after(generation, None);

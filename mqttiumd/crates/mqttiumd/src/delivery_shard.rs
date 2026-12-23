@@ -4092,11 +4092,12 @@ impl DeliveryShardWorker {
                             if need.wake
                                 == mqttiumd_contract::capacity::WakeCondition::ResourceReleased =>
                         {
-                            // The bytes of sessions offline, durable in the
-                            // store, give way: a release the page waits for.
+                            // The bytes of messages that cannot be sent now,
+                            // durable in the store, give way: a release the
+                            // page waits for.
                             let evicted = need.resource
                                 == mqttiumd_contract::capacity::Resource::PayloadBytes
-                                && self.owner.evict_detached_payloads(page_bytes(&input)) > 0;
+                                && self.owner.evict_unsendable_payloads(page_bytes(&input)) > 0;
                             if self.parked_pages.is_empty() {
                                 self.parked_at = self.progress;
                             }

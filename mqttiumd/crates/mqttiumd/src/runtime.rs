@@ -10013,14 +10013,14 @@ impl Runtime<'_> {
                 let park = self.park(need);
                 self.inputs.park_front(result, park);
             }
-            // The bytes of sessions offline, durable in the store, give
-            // way to a page that does not fit the payload cache: no
-            // finish may ever release them. The bytes evicted are a
-            // release: the page goes back untried.
+            // The bytes of messages that cannot be sent now, durable in the
+            // store, give way to a page that does not fit the payload
+            // cache: no finish may ever release them. The bytes evicted are
+            // a release: the page goes back untried.
             page @ Input::WorkPage { .. } if need.resource == Resource::PayloadBytes => {
                 if self
                     .owner
-                    .evict_detached_payloads(crate::delivery_shard::page_bytes(&page))
+                    .evict_unsendable_payloads(crate::delivery_shard::page_bytes(&page))
                     > 0
                 {
                     // A release for every input parked for the bytes, the

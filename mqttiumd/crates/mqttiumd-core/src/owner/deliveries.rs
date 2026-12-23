@@ -1425,34 +1425,79 @@ impl Deliveries {
         drained
     }
 
-    /// Drops the content (`drop_content`) of rows whose bytes the store
-    /// holds, of the sessions `detached` names, until `need` bytes are freed:
-    /// a QoS 1 or 2 row, queued or awaiting its PUBACK or PUBREC, with no
-    /// operation in flight. Returns the bytes freed. O(rows), on a refusal
-    /// for the payload cache only.
-    pub(super) fn evict_detached_payloads(
+    /// Drops the content of the rows of `session` that cannot be sent now, and
+    /// that the store holds: queued or awaiting their PUBACK or PUBREC, with
+    /// no operation in flight. Without a `connection`, all of them; with one,
+    /// those from the first that waits: at QoS 1 or 2 without a place of its
+    /// `window`, or at any QoS without content. What follows it is not sent
+    /// before it. Returns the bytes freed, and the row known before the first
+    /// without content.
+    fn evict_session(
+        &mut self,
+        session: SessionId,
+        connection: Option<ConnectionGeneration>,
+        window: usize,
+    ) -> (u64, Option<DeliveryId>) {
+        let mut places = connection.map_or(0, |connection| {
+            window.saturating_sub(self.active(connection))
+        });
+        let mut rows: alloc::vec::Vec<usize> = match self.by_session.get(&session) {
+            Some(sd) => sd.all.iter().collect(),
+            None => return (0, None),
+        };
+        rows.sort_unstable_by_key(|&index| self.rows[index].id);
+        let mut freed = 0u64;
+        let mut before = None;
+        let mut gap = connection.is_none();
+        for index in rows {
+            let d = &self.rows[index];
+            let waits = !d.retired
+                && d.in_flight().is_none()
+                && (matches!(d.phase, Phase::Queued)
+                    || (matches!(d.phase, Phase::AwaitPuback) && !d.awaits_pubcomp()))
+                && (connection.is_none() || d.window != connection);
+            if waits {
+                let windowed = d.qos != Qos::AtMostOnce;
+                gap |= d.payload.is_none() || (windowed && places == 0);
+                places = places.saturating_sub(usize::from(windowed));
+                if gap && d.payload.is_some() {
+                    freed = freed.saturating_add(d.loaded_bytes());
+                    self.drop_content(index);
+                }
+            }
+            if !gap {
+                before = Some(self.rows[index].id);
+            }
+        }
+        (freed, before)
+    }
+
+    /// `evict_session` for each session, until `need` bytes are freed.
+    /// `binding` gives the connection of a session and its window. Each
+    /// connection that is to read again is pushed to `again`, with the row it
+    /// reads after. O(rows), on a refusal for the payload cache only.
+    pub(super) fn evict_unsendable(
         &mut self,
         need: u64,
-        detached: impl Fn(SessionId) -> bool,
+        binding: impl Fn(SessionId) -> Option<(Option<ConnectionGeneration>, usize)>,
+        again: &mut alloc::vec::Vec<(ConnectionGeneration, Option<DeliveryId>)>,
     ) -> u64 {
         let mut freed = 0u64;
-        let mut chosen = alloc::vec::Vec::new();
-        for (index, d) in self.rows.iter() {
+        let sessions: alloc::vec::Vec<SessionId> = self.by_session.keys().copied().collect();
+        for session in sessions {
             if freed >= need {
                 break;
             }
-            let durable = d.qos != Qos::AtMostOnce
-                && !d.retired
-                && d.in_flight().is_none()
-                && (matches!(d.phase, Phase::Queued)
-                    || (matches!(d.phase, Phase::AwaitPuback) && !d.awaits_pubcomp()));
-            if d.payload.is_some() && durable && detached(d.target) {
-                freed = freed.saturating_add(d.loaded_bytes());
-                chosen.push(index);
+            let Some((connection, window)) = binding(session) else {
+                continue;
+            };
+            let (bytes, before) = self.evict_session(session, connection, window);
+            freed = freed.saturating_add(bytes);
+            if let Some(connection) = connection
+                && bytes > 0
+            {
+                again.push((connection, before));
             }
-        }
-        for index in chosen {
-            self.drop_content(index);
         }
         freed
     }

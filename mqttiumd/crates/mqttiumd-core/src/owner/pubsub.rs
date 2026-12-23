@@ -4542,7 +4542,7 @@ impl Owner {
     /// bytes of the payload cache in use. A page refused for room
     /// (`Resource::PayloadBytes`) can fit only once one of them is lower,
     /// or once a session goes offline and its bytes can give way
-    /// (`Owner::evict_detached_payloads`): until then a retry is refused
+    /// (`Owner::evict_unsendable_payloads`): until then a retry is refused
     /// again. O(1).
     #[must_use]
     pub fn work_page_room(&self) -> (usize, u64) {
@@ -4556,13 +4556,14 @@ impl Owner {
         self.pubsub.volatile.bytes.saturating_add(bytes) <= self.pubsub.outgoing_limit
     }
 
-    /// A work page of `page_bytes` did not fit the payload cache: the
-    /// bytes of durable rows of sessions without a connection are dropped
-    /// until it would (`Deliveries::evict_detached_payloads`), and each
-    /// such session reads them back on its next connection, as after a
-    /// recovery. Returns the bytes freed: nonzero, a release the page may be
-    /// retried after.
-    pub fn evict_detached_payloads(&mut self, page_bytes: u64) -> u64 {
+    /// A work page of `page_bytes` did not fit the payload cache: the content
+    /// of stored messages that cannot be sent now is dropped until it would
+    /// (`Deliveries::evict_unsendable`). Those of a session without a
+    /// connection are read back on its next one, as after a recovery; those
+    /// that wait for an acknowledgement of others, once it has come: a
+    /// session whose window is full reads nothing (`plan_work`). Returns the
+    /// bytes freed: nonzero, a release the page may be retried after.
+    pub fn evict_unsendable_payloads(&mut self, page_bytes: u64) -> u64 {
         let need = self
             .pubsub
             .loaded_bytes()
@@ -4573,14 +4574,24 @@ impl Owner {
         }
         let sessions = &self.sessions;
         let session_by_id = &self.session_by_id;
-        let detached = |session| {
-            session_by_id
-                .get(&session)
-                .is_some_and(|&index| sessions.as_slice()[index].connection.is_none())
+        let connections = &self.pubsub.connections;
+        let binding = |session| {
+            let &index = session_by_id.get(&session)?;
+            let Some(generation) = sessions.as_slice()[index].connection else {
+                return Some((None, 0));
+            };
+            let settings = connections.as_slice()[connections.index_of(generation)?];
+            Some((Some(generation), usize::from(settings.receive_maximum)))
         };
-        self.pubsub
+        let mut again = alloc::vec::Vec::new();
+        let freed = self
+            .pubsub
             .deliveries
-            .evict_detached_payloads(need, detached)
+            .evict_unsendable(need, binding, &mut again);
+        for (generation, before) in again {
+            self.pubsub.connections.read_again(generation, before);
+        }
+        freed
     }
 
     /// The bytes of stored messages the adapter may write without asking for

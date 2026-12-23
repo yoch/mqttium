@@ -7760,7 +7760,7 @@ fn an_offline_session_gives_its_payload_way_and_reads_it_back() {
     let loaded = owner.pubsub.loaded_bytes();
     assert_eq!(loaded, b"topicpayload".len() as u64);
     let page = owner.pubsub.outgoing_limit - loaded + 1;
-    assert_eq!(owner.evict_detached_payloads(page), loaded);
+    assert_eq!(owner.evict_unsendable_payloads(page), loaded);
     assert_eq!(owner.pubsub.loaded_bytes(), 0);
     assert!(owner.pubsub.deliveries.lacks_content(TARGET));
     let row = owner.pubsub.delivery(store[0].delivery).unwrap();
