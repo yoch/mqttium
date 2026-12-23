@@ -118,7 +118,9 @@ fn a_message_to_more_sessions_than_a_page_visits_expires_in_two_pages() {
         "{admitted:?}"
     );
 
+    DIRECT_SESSIONS.with(|sessions| sessions.set(RECEIVERS as u32));
     let mut runtime = direct_runtime(&mut direct, boot, events, 128, 128, Limits::BOUNDED);
+    DIRECT_SESSIONS.with(|sessions| sessions.set(128));
     clock.set(SessionClockReading {
         tick: START.tick + 2_000_000_000,
         ..START
