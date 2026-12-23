@@ -152,6 +152,13 @@ is free, or taken by the store already), `stored_bytes`, the whole, and its
 shares `message_bytes`, `retained_bytes` and `will_bytes`. A limit above
 `available_bytes` draws a start-up warning.
 
+In the `log` mode, what an image of the store takes while it is written is not
+in the limit: until then the messages that end keep their memory, and the rows
+that change are copied. That is at most as much again as the stored messages
+took when it began, and about 60 bytes a message for the thread that writes it.
+With 400,000 messages of 100 bytes, which took 1,119 bytes each, 623 bytes a
+message were added once three of four had ended during the image.
+
 **A store under other limits.** The limits belong to the run, not to the store.
 Higher ones never refuse a start. An amount the store holds more of does,
 `mqttiumd_stored_messages_limit` written as a size among them: the start is
