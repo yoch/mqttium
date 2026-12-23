@@ -583,7 +583,10 @@ pub fn run(config: Config) -> Result<(), Failure> {
     let descriptors = crate::descriptors::raise();
     crate::descriptors::size_table(
         descriptors,
-        config.limits.connections,
+        config
+            .limits
+            .connections
+            .min(config.settings.capacities.capacities().sessions()),
         crate::net::polls(),
         config.listeners.len(),
     );
@@ -627,7 +630,11 @@ pub fn run(config: Config) -> Result<(), Failure> {
     for warning in &store_modes.warnings {
         crate::console::err(format_args!("mqttiumd: warning: {warning}"));
     }
-    let mut limits = config.limits.with_settings(config.settings.applied());
+    let settings = config.settings.applied();
+    let (mut limits, fewer) = config
+        .limits
+        .with_settings(settings)
+        .within_sessions(&settings.capacities);
     let journal = crate::events::Journal {
         file: config.events.clone(),
         sinks: config.sinks.clone(),
@@ -700,6 +707,12 @@ pub fn run(config: Config) -> Result<(), Failure> {
             return Err(failure);
         }
     };
+    if let Some(warning) = fewer {
+        crate::console::err(format_args!("mqttiumd: warning: {warning}"));
+        events
+            .emit("startup_warning", json!({"details": {"warning": warning}}))
+            .map_err(event_failure)?;
+    }
     // The connections of the run are those its descriptors leave room for.
     let sockets = endpoints.iter().map(|e| e.bind.addresses.len()).sum();
     let polls = crate::net::polls();

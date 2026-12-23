@@ -510,13 +510,44 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// A session is durable and the store holds this many: more transports
-    /// than sessions could never all be established.
-    pub const MAX_CONNECTIONS: usize = Capacities::DEFAULT.sessions();
+    /// The most a configuration may ask for. Each connection needs a session:
+    /// a run serves no more of them than it may hold sessions
+    /// (`Self::within_sessions`).
+    pub const MAX_CONNECTIONS: usize = Capacities::MOST_SESSIONS as usize;
     /// The profile every reception before record 0044 ran with.
     const BOUNDED_CONNECTIONS: usize = 16;
     pub const BOUNDED: Self = Self::new(Self::BOUNDED_CONNECTIONS);
-    pub const DEFAULT: Self = Self::new(Self::MAX_CONNECTIONS);
+    pub const DEFAULT: Self = Self::new(Capacities::DEFAULT.sessions());
+
+    /// These limits with no more connections than sessions, and a warning
+    /// when there were more.
+    #[must_use]
+    pub fn within_sessions(self, capacities: &Capacities) -> (Self, Option<String>) {
+        let (connections, sessions) = (self.connections, capacities.sessions());
+        if connections <= sessions {
+            return (self, None);
+        }
+        let warning = format!(
+            "each connection needs a session, and the broker holds {sessions} at most (global_max_clients): at most {sessions} connections of the {connections} of max_connections are served"
+        );
+        (
+            Self::new(sessions).with_settings(self.settings),
+            Some(warning),
+        )
+    }
+
+    /// The limits of a configuration that sets no `max_connections`: as many
+    /// connections as sessions.
+    #[must_use]
+    pub fn unset(capacities: &Capacities) -> Self {
+        // The instrumented build keeps the bounded profile its receptions
+        // state.
+        if cfg!(feature = "test-hooks") {
+            Self::new(Self::BOUNDED.connections.min(capacities.sessions()))
+        } else {
+            Self::new(capacities.sessions())
+        }
+    }
 
     /// What the run holds at most.
     #[inline]

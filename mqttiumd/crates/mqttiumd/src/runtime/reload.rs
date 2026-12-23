@@ -1310,14 +1310,13 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
         "log_dest",
     );
     check(old.event_level != new.event_level, "log_type");
-    // The broker's bound, or a listener's own.
+    // The broker's bound follows from these and from its sessions, which
+    // have their own directive.
     check(
-        old.limits != new.limits
-            || !old
-                .listeners
-                .iter()
-                .map(|l| l.max_connections)
-                .eq(new.listeners.iter().map(|l| l.max_connections)),
+        !old.listeners
+            .iter()
+            .map(|l| l.max_connections)
+            .eq(new.listeners.iter().map(|l| l.max_connections)),
         "max_connections",
     );
     check(old.io_threads != new.io_threads, "mqttiumd_io_threads");

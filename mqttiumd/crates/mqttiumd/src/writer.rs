@@ -909,14 +909,18 @@ impl Failure {
     }
 
     /// A store that holds more than a limit of this run: it is left as it
-    /// was, and opens again once the limit is high enough.
+    /// was, and opens again once the setting named leaves it room.
     fn over_limit(over: &OverLimit) -> Self {
+        let mut names = vec![
+            ("limit", over.limit.to_owned()),
+            ("held", over.held.to_string()),
+            ("allowed", over.allowed.to_string()),
+        ];
+        if let Some(directive) = crate::capacities::directive(over.limit) {
+            names.push(("setting", directive.to_owned()));
+        }
         Self {
-            names: vec![
-                ("limit", over.limit.to_owned()),
-                ("held", over.held.to_string()),
-                ("allowed", over.allowed.to_string()),
-            ],
+            names,
             ..Self::plain("store_over_limit")
         }
     }

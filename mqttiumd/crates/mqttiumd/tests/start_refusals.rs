@@ -257,6 +257,7 @@ fn a_store_over_the_limit_of_the_run_is_refused_and_opens_again() {
                 "limit": "stored_bytes",
                 "held": HELD.to_string(),
                 "allowed": "1048576",
+                "setting": "mqttiumd_stored_messages_limit",
             }),
             "{mode}"
         );
@@ -265,6 +266,55 @@ fn a_store_over_the_limit_of_the_run_is_refused_and_opens_again() {
         let mut broker = Broker::start(&limited(&db, mode, "3700K"));
         assert_eq!(broker.retained(2), [900_000, 900_000], "{mode}");
         broker.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A count of a later run below what a store holds: the refusal names the
+/// directive to raise, the store as it was opens again, and a limit it is
+/// within lets it open too.
+#[test]
+fn a_store_over_a_count_of_the_run_names_the_setting_to_raise() {
+    for mode in ["durable", "log", "volatile"] {
+        let dir = temp_dir(&format!("count-{mode}"));
+        let db = dir.join("store.sqlite");
+        let conf = dir.join("mosquitto.conf");
+        let under = |line: &str| {
+            std::fs::write(&conf, format!("allow_anonymous true\n{line}\n")).unwrap();
+            let mut args = vec!["-c".to_owned(), conf.to_str().unwrap().to_owned()];
+            args.extend(limited(&db, mode, "4M"));
+            args
+        };
+        let mut broker = Broker::start(&under(""));
+        for topic in b'a'..=b'c' {
+            broker.retain(topic, 1);
+        }
+        broker.stop();
+
+        let args = under("mqttiumd_max_retained_messages 2");
+        let (code, stderr) = start(&args.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(code, 2, "{mode}: {stderr}");
+        assert!(
+            stderr.contains("mqttiumd_max_retained_messages"),
+            "{mode}: {stderr}"
+        );
+        assert_eq!(
+            details(&db, "startup_or_runtime_refused"),
+            serde_json::json!({
+                "code": "store_over_limit",
+                "limit": "max_retained_topics",
+                "held": "3",
+                "allowed": "2",
+                "setting": "mqttiumd_max_retained_messages",
+            }),
+            "{mode}"
+        );
+
+        for line in ["mqttiumd_max_retained_messages 3", ""] {
+            let mut broker = Broker::start(&under(line));
+            assert_eq!(broker.retained(3), [1, 1, 1], "{mode}: {line}");
+            broker.stop();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
