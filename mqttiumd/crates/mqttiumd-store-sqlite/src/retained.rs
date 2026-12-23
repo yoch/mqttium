@@ -282,7 +282,10 @@ pub(super) fn receipt_bounds(
         }) => recipe
             .admission()
             .is_some_and(|a| a.publication == publication && a.source.exchange == exchange),
-        Decision::Committed(CommitFacts::RetainedQos0Stored { publication }) => recipe
+        Decision::Committed(
+            CommitFacts::RetainedQos0Stored { publication }
+            | CommitFacts::RetainedQos0Short { publication, .. },
+        ) => recipe
             .retained_qos0()
             .is_some_and(|a| a.publication == publication),
         Decision::Committed(CommitFacts::SubscriptionsChanged { session, .. }) => recipe
@@ -1171,8 +1174,14 @@ pub(super) fn subscribe(
         .iter()
         .filter(|plan| plan.pub_qos.min(plan.granted) != Qos::AtMostOnce)
         .count();
-    if let CommitFacts::SubscriptionsChanged { replayed, .. } = &mut facts {
+    if let CommitFacts::SubscriptionsChanged {
+        replayed,
+        replayed_qos0,
+        ..
+    } = &mut facts
+    {
         *replayed = u32::try_from(queued).map_err(|_| Abort::Fault)?;
+        *replayed_qos0 = Some(u32::try_from(plans.len() - queued).map_err(|_| Abort::Fault)?);
     }
     for (index, plan) in plans.into_iter().enumerate() {
         let publication = PublicationId::new(

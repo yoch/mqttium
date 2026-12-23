@@ -136,16 +136,24 @@ impl VolatileStore {
         page(selection)
     }
 
-    /// Per target, the durable QoS 1/2 obligations and their payload bytes.
+    /// Per target, the durable QoS 1/2 obligations, their payload bytes and
+    /// the last obligation at QoS 0.
     pub(crate) fn queued_by_target(&self) -> Result<Vec<QueuedCount>, ReadError> {
-        let mut counts: BTreeMap<SessionId, (u64, u64)> = BTreeMap::new();
-        let mut visit = |target: SessionId, length: u64| {
-            let entry = counts.entry(target).or_insert((0, 0));
-            entry.0 += 1;
-            entry.1 += length;
+        let mut counts: BTreeMap<SessionId, QueuedCount> = BTreeMap::new();
+        let mut visit = |target: SessionId, length: Option<u64>, qos0: Option<DeliveryId>| {
+            let entry = counts.entry(target).or_insert(QueuedCount {
+                target,
+                messages: 0,
+                payload_bytes: 0,
+                last_qos0: None,
+            });
+            entry.messages += u64::from(length.is_some());
+            entry.payload_bytes += length.unwrap_or(0);
+            entry.last_qos0 = entry.last_qos0.max(qos0);
         };
         for (delivery, record) in self.obligations.iter() {
             if record.qos == Qos::AtMostOnce {
+                visit(record.target, None, Some(delivery));
                 continue;
             }
             let publication = self
@@ -156,20 +164,13 @@ impl VolatileStore {
                 .payloads
                 .get(&publication.payload)
                 .ok_or(ReadError::InvalidData)?;
-            visit(record.target, payload.bytes.len() as u64);
+            visit(record.target, Some(payload.bytes.len() as u64), None);
         }
         // An inline row is one claimed QoS 1 delivery to one target.
         for (_, row) in self.inline_live.iter() {
-            visit(row.target, row.payload.len() as u64);
+            visit(row.target, Some(row.payload.len() as u64), None);
         }
-        Ok(counts
-            .into_iter()
-            .map(|(target, (messages, payload_bytes))| QueuedCount {
-                target,
-                messages,
-                payload_bytes,
-            })
-            .collect())
+        Ok(counts.into_values().collect())
     }
 }
 

@@ -82,8 +82,8 @@ use mqttiumd_contract::capacity::{
     BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
 };
 use mqttiumd_contract::command::{
-    AdmitPublication, Command, EpochLedger, EpochPhase, InlineClaim, LedgerOpening, OpenEpoch,
-    Recipe, RecipeError, ReleaseInbound,
+    AdmitPublication, Command, Costs, EpochLedger, EpochPhase, InlineClaim, LedgerOpening,
+    OpenEpoch, Recipe, RecipeError, ReleaseInbound,
 };
 use mqttiumd_contract::effects::{InboundPhase, RecoveredFact};
 use mqttiumd_contract::ids::{
@@ -99,7 +99,7 @@ use mqttiumd_contract::outcome::{
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_store_api::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, Durability, DurableState,
-    DurableStore, Held, InboundRecord, InventoryRows, Limits, MAX_CLIENT_ID_BYTES,
+    DurableStore, Held, InboundRecord, InventoryRows, Kept, Limits, MAX_CLIENT_ID_BYTES,
     MessageExpirySweep, ObligationPhase, ObligationRecord, OpenReceipts, OperationRecord,
     OutboundRecord, OverLimit, PayloadRecord, PayloadSize, PublicationRecord, ReadBudget,
     ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved, RetainedRecord,
@@ -387,6 +387,7 @@ struct Admission<'a> {
     payload: mqttiumd_contract::command::PayloadRef,
     costs: mqttiumd_contract::command::Costs,
     targets: &'a [mqttiumd_contract::command::Target],
+    kept: Kept,
 }
 impl<'a> From<&'a AdmitPublication> for Admission<'a> {
     fn from(a: &'a AdmitPublication) -> Self {
@@ -407,6 +408,7 @@ impl<'a> From<&'a AdmitPublication> for Admission<'a> {
             payload: a.payload,
             costs: a.costs,
             targets: a.targets.as_slice(),
+            kept: Kept::Whole,
         }
     }
 }
@@ -429,6 +431,23 @@ impl<'a> From<&'a mqttiumd_contract::retained::RetainedQos0> for Admission<'a> {
             payload: a.payload,
             costs: a.costs,
             targets: a.targets.as_slice(),
+            kept: Kept::Whole,
+        }
+    }
+}
+
+impl Admission<'_> {
+    /// The same message at QoS 0, of which `kept` is kept: no copy.
+    fn keeping(self, kept: Kept) -> Self {
+        let value = self.payload.length.get() > 0;
+        Self {
+            targets: &[],
+            costs: Costs {
+                references: References::new(u64::from(value)),
+                ..self.costs
+            },
+            kept,
+            ..self
         }
     }
 }
@@ -1161,7 +1180,7 @@ impl DecisionColumns {
                 self.reason.ok_or(Corrupt)?,
                 self.resource,
             )?)),
-            4..=13 => Ok(Decision::Committed(pubsub::decode_facts(
+            4..=14 => Ok(Decision::Committed(pubsub::decode_facts(
                 self.decision,
                 self.facts.as_deref().ok_or(Corrupt)?,
             )?)),
@@ -1656,6 +1675,8 @@ fn stage_publication_with_claim(
     } else {
         false
     };
+    // Nothing is kept either of a message there is no room for.
+    let expired = expired || admit.kept == Kept::Nothing;
     let targets = admit.targets;
     if targets.len() > meta.limits.max_targets_per_admission
         || (admit.will_source.is_none() && admit.topic.len() > meta.limits.max_topic_bytes)
@@ -1955,9 +1976,7 @@ fn stage_publication_with_claim(
             publication: admit.publication,
             exchange,
         },
-        None => CommitFacts::RetainedQos0Stored {
-            publication: admit.publication,
-        },
+        None => admit.kept.facts(admit.publication),
     })
 }
 
@@ -2414,7 +2433,12 @@ fn recognise_with_meta(
 
 /// Stages a command of an open epoch: its guards, its capacities, every
 /// row and its receipt. The caller owns the transaction or the savepoint
-/// around it and undoes all of it on a refusal.
+/// around it and undoes all of it on a refusal; it asks then for less of a
+/// retained message at QoS 0 (`Kept::less`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal SQLite staging helper carries transaction context and member delta"
+)]
 fn stage_command(
     conn: &Connection,
     meta: &mut Meta,
@@ -2423,10 +2447,29 @@ fn stage_command(
     member_delta: &mut TxDelta,
     command: &Command,
     canonical: &[u8],
+    kept: Kept,
 ) -> Guard<CommitFacts> {
     let recipe = command.recipe.get();
     let payload = command.payload.as_ref();
     let facts = match recipe {
+        _ if kept != Kept::Whole => {
+            let Some(value) = recipe.retained_qos0() else {
+                return refused(RejectReason::PreconditionFailed);
+            };
+            let mut admit = Admission::from(value).keeping(kept);
+            admit.expiry = recipe.message_expiry();
+            admit.properties = recipe.properties();
+            stage_publication(
+                conn,
+                meta,
+                caches,
+                group_delta,
+                member_delta,
+                admit,
+                Some(&value.retain_targets),
+                payload,
+            )?
+        }
         Recipe::AnnotatedPublication(annotated) => {
             let props = Some(&annotated.properties);
             match annotated.inner.as_ref() {
@@ -5143,27 +5186,38 @@ impl DurableStore for SqliteStore {
         let canonical_buf = command.recipe.to_canonical_bytes();
         let canonical = canonical_buf.as_slice();
         let empty_delta = TxDelta::default();
-        let written = self.transact_cached(|conn, meta, caches, delta| {
-            let phase =
-                match recognise_with_meta(conn, meta, command, canonical, caches, &empty_delta) {
+        let mut attempt = |kept| {
+            self.transact_cached(|conn, meta, caches, delta| {
+                let empty = &empty_delta;
+                let phase = match recognise_with_meta(conn, meta, command, canonical, caches, empty)
+                {
                     Recognised::Settled(applied) => {
                         return Err(Abort::Refused(ApplyStop::Settled(applied)));
                     }
                     Recognised::Absent(phase) => phase,
                 };
-            if phase != EpochPhase::Open {
-                return Err(Abort::Refused(ApplyStop::Refused(
-                    RejectReason::PreconditionFailed,
-                )));
-            }
-            stage_command(conn, meta, caches, &empty_delta, delta, command, canonical).map_err(
-                |abort| match abort {
-                    Abort::Refused(reason) => Abort::Refused(ApplyStop::Refused(reason)),
-                    Abort::Read(error) => Abort::Read(error),
-                    Abort::Fault => Abort::Fault,
-                },
-            )
-        });
+                if phase != EpochPhase::Open {
+                    return Err(Abort::Refused(ApplyStop::Refused(
+                        RejectReason::PreconditionFailed,
+                    )));
+                }
+                stage_command(conn, meta, caches, empty, delta, command, canonical, kept).map_err(
+                    |abort| match abort {
+                        Abort::Refused(reason) => Abort::Refused(ApplyStop::Refused(reason)),
+                        Abort::Read(error) => Abort::Read(error),
+                        Abort::Fault => Abort::Fault,
+                    },
+                )
+            })
+        };
+        let mut kept = Kept::Whole;
+        let mut written = attempt(kept);
+        while let Txn::Refused(ApplyStop::Refused(reason)) = &written
+            && let Some(less) = kept.less(recipe, *reason)
+        {
+            kept = less;
+            written = attempt(kept);
+        }
         match written {
             Txn::Committed(facts) => Applied::committed(facts),
             Txn::Refused(ApplyStop::Settled(applied)) => applied,

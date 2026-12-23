@@ -5,7 +5,10 @@
 //! [MQTT-3.3.1-7] removes it even where the new QoS 0 value is
 //! discarded). On the real writer and SQLite store, a fresh subscriber
 //! must not receive the value the clear replaced.
+use super::lifecycle_tables::{group, queue_expiries, quiet_connect, sample, settle};
+use super::qos0_order::{client, leave, payloads, publish, subscribe};
 use super::*;
+use crate::session_time::testing::FakeClock;
 use mqttiumd_contract::outcome::RejectReason;
 
 const TURN: TurnGrant = TurnGrant {
@@ -72,7 +75,12 @@ pub(super) fn step_retained(
 /// A real resolution reaches the writer before the command's `Persist`:
 /// its durable fence proves that the command never executed. Its answer
 /// is applied to the owner.
-fn fence_pending_retained(runtime: &mut Runtime<'_>) {
+pub(super) fn fence_pending_retained(runtime: &mut Runtime<'_>) {
+    refuse_pending_retained(runtime, RejectReason::Fenced);
+}
+
+/// The same, and the owner is told `reason`.
+pub(super) fn refuse_pending_retained(runtime: &mut Runtime<'_>, reason: RejectReason) {
     let (effect, operation) = pending_retained(runtime);
     runtime
         .writer
@@ -94,14 +102,14 @@ fn fence_pending_retained(runtime: &mut Runtime<'_>) {
         .queue(Input::StoreResult {
             effect,
             operation,
-            reply,
+            reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(reason)),
         })
         .unwrap();
     runtime.drain_inputs().unwrap();
 }
 
 /// Every deadline the runtime has armed, brought forward and stepped.
-fn deadlines_now(runtime: &mut Runtime<'_>) {
+pub(super) fn deadlines_now(runtime: &mut Runtime<'_>) {
     let tokens: Vec<_> = runtime.timers.keys().collect();
     for token in tokens {
         let outcome = runtime.owner.step(
@@ -174,37 +182,7 @@ fn a_fenced_retained_qos0_clear_still_removes_the_retained_value() {
             .unwrap();
         until(runtime, |_| retained_topics(directory) == [b"r".to_vec()]);
         // Retained QoS 0, empty: the clear of `r`, fenced.
-        // Stepped on the owner, so that its command waits in the box.
-        let source = runtime.peers.get_mut(&publisher).unwrap();
-        source.ingress += 1;
-        let ingress_order = source.ingress;
-        let mut input = Input::Packet {
-            connection: publisher,
-            ingress_order,
-            packet: InboundPacket::Publish {
-                expiry: None,
-                properties: None,
-                qos: mqttiumd_contract::packet::Qos::AtMostOnce,
-                retain: true,
-                dup: false,
-                packet_id: None,
-                topic: SharedBytes::copy_from(b"r", 1).unwrap(),
-                payload: SharedBytes::copy_from(b"", 0).unwrap(),
-            },
-        };
-        // It waits while the owner still holds the answer of the seed.
-        let deadline = Instant::now() + PATIENCE;
-        loop {
-            match runtime.owner.step(input, TURN) {
-                StepOutcome::Applied { .. } => break,
-                StepOutcome::NeedCapacity { input: back, .. } if Instant::now() < deadline => {
-                    input = back;
-                    pump(runtime);
-                    thread::sleep(Duration::from_millis(1));
-                }
-                outcome => panic!("{outcome:?}"),
-            }
-        }
+        step_retained(runtime, publisher, b"r", b"");
         fence_pending_retained(runtime);
         for _ in 0..3 {
             deadlines_now(runtime);
@@ -276,4 +254,218 @@ fn a_fenced_retained_message_that_is_dropped_wakes_the_next_one() {
         until(runtime, |r| r.deferred_inputs.is_empty());
         until(runtime, |_| retained_topics(directory) == [b"s".to_vec()]);
     });
+}
+
+/// Without shards and with two, on a clock the test moves.
+fn in_both_modes(test: impl Fn(&str, &mut Runtime<'_>, &Path, &FakeClock)) {
+    for shards in [None, NonZeroUsize::new(2)] {
+        let clock = Arc::new(FakeClock::new(sample(0)));
+        let writer = match shards {
+            None => TestWriter::Single(clock.clone()),
+            Some(count) => TestWriter::ShardedClock(count, clock.clone()),
+        };
+        with_runtime_layout(128, writer, Hooks::default(), |runtime, directory| {
+            test(&format!("shards {shards:?}"), runtime, directory, &clock);
+        });
+    }
+}
+
+/// `r` holds "a", and the command that stores "b" was fenced: its publisher.
+fn a_newer_value_is_fenced(
+    runtime: &mut Runtime<'_>,
+    directory: &Path,
+) -> (ConnectionGeneration, TcpStream) {
+    let (publisher, publishing) = client(runtime, b"publisher", 8);
+    publish(runtime, publisher, 0x31, b'r', b'a');
+    until(runtime, |_| retained_topics(directory) == [b"r".to_vec()]);
+    step_retained(runtime, publisher, b"r", b"b");
+    fence_pending_retained(runtime);
+    until(runtime, |r| r.inflight.is_empty());
+    (publisher, publishing)
+}
+
+/// The delay of the fenced command ends now, with a session command open:
+/// the command stays kept.
+fn its_delay_ends(runtime: &mut Runtime<'_>, label: &str) -> DeadlineToken {
+    assert_ne!(runtime.owner.lifecycle_count(), 0, "{label}: none open");
+    let token = runtime
+        .timers
+        .keys()
+        .find(|token| runtime.owner.retained_kept_until(*token))
+        .expect("a fenced retained command is kept");
+    runtime
+        .queue(Input::Deadline {
+            token,
+            now: LogicalTime::new(0),
+        })
+        .unwrap();
+    runtime.drain_inputs().unwrap();
+    assert!(runtime.owner.retained_kept_until(token), "{label}: gone");
+    token
+}
+
+/// A new subscriber reads the value the fenced command was to store.
+fn the_newer_value_is_kept(runtime: &mut Runtime<'_>, label: &str) {
+    let (late, mut reading) = client(runtime, b"late", 8);
+    subscribe(runtime, late, b'r', 0);
+    let value = payloads(runtime, &mut reading, 1, false);
+    assert_eq!(value, "b", "{label}");
+}
+
+/// The end of a session that holds a subscription moves the route revision
+/// a retained command names. A fenced one whose delay ends while that end is
+/// with the writer waits for it, then goes, ahead of the packets that wait
+/// with it: neither waits for the other, and all of them are served.
+#[test]
+fn a_fenced_retained_message_an_ending_session_and_an_unsubscribe_are_all_served() {
+    for expires in [false, true] {
+        in_both_modes(|mode, runtime, directory, clock| {
+            let label = format!("{mode}, expires {expires}");
+            let (gone, mut going) = peer(runtime);
+            let session = |clean_start| codec::Connect {
+                expiry: SessionExpiry::After(if expires { 1 } else { 600 }),
+                clean_start,
+                ..quiet_connect(b"gone")
+            };
+            runtime.connect(gone, session(false)).unwrap();
+            until(runtime, |r| r.session_requests.is_empty());
+            assert_eq!(read_frame(&mut going).0, 0x20);
+            subscribe(runtime, gone, b'x', 0);
+            assert_eq!(served_frame(runtime, &mut going).0, 0x90);
+            runtime.close(gone, "test_lost").unwrap();
+            settle(runtime);
+            let (other, mut unsubscribed) = client(runtime, b"other", 8);
+            subscribe(runtime, other, b'u', 0);
+            assert_eq!(served_frame(runtime, &mut unsubscribed).0, 0x90);
+            let (publisher, mut publishing) = a_newer_value_is_fenced(runtime, directory);
+            let submitted = || -> Vec<String> {
+                journal_records(directory)
+                    .into_iter()
+                    .filter(|row| row["kind"] == "command_submitted")
+                    .map(|row| row["command_kind"].as_str().unwrap().to_string())
+                    .collect()
+            };
+            let before = submitted().len();
+
+            runtime.hold_effects = true;
+            let (again, _opening) = peer(runtime);
+            if expires {
+                queue_expiries(runtime, clock, 1);
+            } else {
+                runtime.connect(again, session(true)).unwrap();
+            }
+            until(runtime, |r| r.owner.lifecycle_count() == 1);
+            runtime
+                .packet(other, 0xa2, vec![0, 2, 0, 0, 1, b'u'])
+                .unwrap();
+            its_delay_ends(runtime, &label);
+            runtime.hold_effects = false;
+            until(runtime, |r| {
+                r.deferred_inputs.is_empty() && r.inflight.is_empty() && r.owner.outbox_is_empty()
+            });
+            assert_eq!(
+                submitted()[before..],
+                ["SessionLifecycle", "RetainedQoS0", "Subscriptions"],
+                "{label}"
+            );
+            assert_eq!(
+                served_frame(runtime, &mut unsubscribed).0,
+                0xb0,
+                "{label}: the UNSUBSCRIBE"
+            );
+            publish(runtime, publisher, 0x32, b'v', 1);
+            assert_eq!(
+                served_frame(runtime, &mut publishing).0,
+                0x40,
+                "{label}: a PUBLISH after them"
+            );
+            the_newer_value_is_kept(runtime, &label);
+        });
+    }
+}
+
+/// Clients that connect and leave without a pause keep session commands
+/// waiting at every instant. A fenced retained command has its turn all the
+/// same: it waits at the head of what waits for an empty lifecycle.
+#[test]
+fn a_fenced_retained_message_has_its_turn_among_clients_that_come_and_go() {
+    in_both_modes(|mode, runtime, directory, _| {
+        let _publisher = a_newer_value_is_fenced(runtime, directory);
+        let mut here = VecDeque::new();
+        let mut kept = None;
+        let mut groups = 0;
+        while kept.is_none_or(|token| runtime.owner.retained_kept_until(token)) {
+            assert!(groups < 20, "{mode}: no turn in {groups} groups");
+            for n in 0..4 {
+                let (generation, socket) = peer(runtime);
+                let connect = codec::Connect {
+                    expiry: SessionExpiry::OnDisconnect,
+                    ..quiet_connect(format!("passing-{groups}-{n}").as_bytes())
+                };
+                runtime.connect(generation, connect).unwrap();
+                here.push_back((generation, socket));
+            }
+            while here.len() > 8 {
+                let (generation, _socket) = here.pop_front().unwrap();
+                runtime.close(generation, "test_lost").unwrap();
+            }
+            group(runtime);
+            if kept.is_some() {
+                groups += 1;
+            } else if runtime.owner.lifecycle_count() != 0 {
+                kept = Some(its_delay_ends(runtime, mode));
+            }
+        }
+        assert!(groups <= 2, "{mode}: its turn came after {groups} groups");
+        the_newer_value_is_kept(runtime, mode);
+    });
+}
+
+/// The receiver of a fenced retained message comes back and unsubscribes
+/// before the second issue. Its UNSUBACK sent, that filter brings it nothing
+/// more (MQTT-3.10.4-2). Another one that matches the topic still brings the
+/// message, once, with RETAIN as that one asks. A later message is received
+/// in both cases.
+#[test]
+fn a_fenced_retained_message_is_not_stored_for_a_filter_removed_since() {
+    /// The option Retain As Published.
+    const AS_PUBLISHED: u8 = 0x08;
+    let seen = std::cell::RefCell::new(Vec::new());
+    for (other, expected) in [
+        (b'u', &[(0x30, b'c')][..]),
+        (b'+', &[(0x30, b'b'), (0x30, b'c')][..]),
+    ] {
+        in_both_modes(|mode, runtime, _, _| {
+            let label = format!("{mode}, the other filter {:?}", char::from(other));
+            let (publisher, _publishing) = client(runtime, b"publisher", 8);
+            let (receiver, mut receiving) = client(runtime, b"receiver", 8);
+            for (filter, options) in [(b'r', AS_PUBLISHED), (other, 0)] {
+                subscribe(runtime, receiver, filter, options);
+                assert_eq!(served_frame(runtime, &mut receiving).0, 0x90, "{label}");
+            }
+            leave(runtime, receiver);
+            step_retained(runtime, publisher, b"r", b"b");
+            fence_pending_retained(runtime);
+            let (receiver, mut receiving) = client(runtime, b"receiver", 8);
+            runtime
+                .packet(receiver, 0xa2, vec![0, 2, 0, 0, 1, b'r'])
+                .unwrap();
+            assert_eq!(served_frame(runtime, &mut receiving).0, 0xb0, "{label}");
+            let kept = |r: &Runtime<'_>| r.timers.keys().find(|t| r.owner.retained_kept_until(*t));
+            let token = kept(runtime).expect("a fenced retained command is kept");
+            let now = LogicalTime::new(0);
+            runtime.queue(Input::Deadline { token, now }).unwrap();
+            until(runtime, |r| kept(r).is_none() && r.inflight.is_empty());
+            publish(runtime, publisher, 0x30, b'u', b'c');
+            let mut read = Vec::new();
+            while read.last().is_none_or(|(_, payload)| *payload != b'c') {
+                let (header, body) = served_frame(runtime, &mut receiving);
+                read.push((header, *body.last().unwrap()));
+            }
+            seen.borrow_mut().push((label, read, expected));
+        });
+    }
+    let mut wrong = seen.into_inner();
+    wrong.retain(|(_, read, expected)| read != expected);
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

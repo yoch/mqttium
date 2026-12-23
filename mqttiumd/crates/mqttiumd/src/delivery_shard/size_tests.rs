@@ -1,7 +1,7 @@
 //! What the end of one connection visits in the tables of its delivery
 //! shard, at two sizes of what the other connections hold. Counted in
 //! rows (`note_end_visited`), never timed.
-use super::fence_tests::{Harness, harness, harness_sized};
+use super::fence_tests::{Harness, harness, harness_sized, reader};
 use super::*;
 use crate::runtime::END_VISITED;
 use mqttiumd_contract::ids::{DeliveryId, EffectSeq, OperationSeq, PublicationId, PublicationSeq};
@@ -35,6 +35,7 @@ fn rows_visited(others: u64) -> [u64; 2] {
     commands
         .send(CoordToShard::Attach {
             session: closing.session,
+            reader: reader(),
             revision: Revision::new(1),
             generation: closing.generation,
             receive_maximum: 8,
@@ -43,6 +44,7 @@ fn rows_visited(others: u64) -> [u64; 2] {
             outgoing: socket.outgoing_handle(),
             dirty_seq: lease.mark_dirty(),
             lease,
+            awaits_qos0: false,
         })
         .unwrap();
     worker.drain_coord_messages().unwrap();
@@ -150,6 +152,7 @@ fn rows_of_a_detach(waiting: u64) -> u64 {
         commands
             .send(CoordToShard::Attach {
                 session: key(n).session,
+                reader: reader(),
                 revision: Revision::new(1),
                 generation: key(n).generation,
                 receive_maximum: 8,
@@ -158,6 +161,7 @@ fn rows_of_a_detach(waiting: u64) -> u64 {
                 outgoing: socket.outgoing_handle(),
                 dirty_seq: lease.mark_dirty(),
                 lease,
+                awaits_qos0: false,
             })
             .unwrap();
         worker.drain_coord_messages().unwrap();

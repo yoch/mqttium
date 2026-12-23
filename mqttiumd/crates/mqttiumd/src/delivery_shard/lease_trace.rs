@@ -198,15 +198,19 @@ pub(super) fn message(msg: &CoordToShard, traced: u64) -> serde_json::Value {
     let mut to: Vec<u64> = match msg {
         CoordToShard::Attach { session, .. }
         | CoordToShard::Retire { session }
+        | CoordToShard::Qos0Hold { session, .. }
         | CoordToShard::NotifyDirty { session, .. }
         | CoordToShard::DirtyBarrier { session, .. } => vec![session.get()],
         CoordToShard::Detach { connection, .. } => vec![connection.session.get()],
         CoordToShard::InlineCommitted { claims, .. } => {
             claims.iter().map(|claim| claim.target.get()).collect()
         }
-        CoordToShard::Qos0Deliver { targets, .. } => {
-            targets.iter().map(|target| target.target.get()).collect()
-        }
+        CoordToShard::Qos0Deliver(batch) => batch
+            .targets
+            .iter()
+            .map(|target| target.target.get())
+            .collect(),
+        CoordToShard::Access { .. } => Vec::new(),
         #[cfg(test)]
         CoordToShard::Test(_) => Vec::new(),
         CoordToShard::MessagesExpired { deliveries } => {
@@ -219,10 +223,12 @@ pub(super) fn message(msg: &CoordToShard, traced: u64) -> serde_json::Value {
         CoordToShard::Attach { .. } => "Attach",
         CoordToShard::Detach { .. } => "Detach",
         CoordToShard::Retire { .. } => "Retire",
+        CoordToShard::Access { .. } => "Access",
+        CoordToShard::Qos0Hold { .. } => "Qos0Hold",
         CoordToShard::NotifyDirty { .. } => "NotifyDirty",
         CoordToShard::DirtyBarrier { .. } => "DirtyBarrier",
         CoordToShard::InlineCommitted { .. } => "InlineCommitted",
-        CoordToShard::Qos0Deliver { .. } => "Qos0Deliver",
+        CoordToShard::Qos0Deliver(_) => "Qos0Deliver",
         #[cfg(test)]
         CoordToShard::Test(_) => "Test",
         CoordToShard::MessagesExpired { .. } => "MessagesExpired",

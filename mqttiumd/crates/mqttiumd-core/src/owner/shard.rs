@@ -10,14 +10,13 @@
 //! All types in this module remain `no_std + alloc` and pure deterministic:
 //! no threads, atomics, sockets, or clocks live in `mqttiumd-core`.
 
-use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::num::NonZeroUsize;
 
 use super::connections::Connection;
 use super::deliveries::{Delivery, Phase};
-use super::pubsub::{Emission, Volatile};
+use super::pubsub::{Emission, LiveMessage, QueuedMessage, Volatile};
 use super::{Draft, Owner, OwnerConfig, OwnerRefused, Stop, draw};
 use crate::contract::capacity::{CapacityNeed, PayloadBytes, Resource, WakeCondition};
 use crate::contract::effects::{Effect, EffectReservation, EffectSink, Input, Outbox};
@@ -25,10 +24,9 @@ use crate::contract::ids::{
     ConnectionGeneration, ConnectionKey, ContinuationId, DeliveryId, OperationId, OutboundPacketId,
     Revision, SessionId,
 };
-use crate::contract::message_expiry::MessageExpiry;
 use crate::contract::packet::{Qos, SharedBytes};
 use crate::contract::properties::PublishProperties;
-use crate::contract::pubsub::{DeliveryClaim, Qos0DropReason, Qos0Origin};
+use crate::contract::pubsub::{DeliveryClaim, DeliveryPlace, Qos0DropReason, Qos0Origin};
 use crate::contract::session::SessionExpiry;
 use crate::contract::step::{CoreFault, Exhaustion, StepOutcome, TurnGrant};
 
@@ -101,6 +99,10 @@ pub trait InlineClaimOracle {
     fn consume_completed(&mut self, session: SessionId, count: u32) {
         let _ = (session, count);
     }
+
+    /// `Owner::raise_qos0_hold`, for the shard of `session`: it is told
+    /// before anything that comes after.
+    fn hold_qos0(&mut self, session: SessionId, last: Option<DeliveryPlace>, awaits: bool);
 }
 
 /// One inline-claimed delivery handed from the Coordinator owner to the
@@ -127,22 +129,41 @@ pub struct DelegatedInlineBatch {
     pub claims: Vec<DelegatedClaim>,
 }
 
+/// Whose session a delivery shard serves: the client the access policy judges
+/// for a message that waited. Shared with the coordinator's session.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Reader {
+    /// The user the session belongs to; None is the shared anonymous
+    /// principal.
+    pub owner: Option<SharedBytes>,
+    pub client_id: SharedBytes,
+}
+
+/// Used by the tests only.
+#[cfg(test)]
+impl Reader {
+    pub(super) fn anonymous(client_id: &[u8]) -> Self {
+        Self {
+            owner: None,
+            client_id: SharedBytes::copy_from(client_id, 128).unwrap(),
+        }
+    }
+}
+
 /// One target selected by the Coordinator for a live volatile QoS 0 publish.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DelegatedQos0Target {
     pub target: SessionId,
     pub connection: Option<ConnectionKey>,
+    /// The RETAIN bit of its frame.
+    pub retain: bool,
 }
 
 /// Routed volatile QoS 0 publication handed from the Coordinator to delivery
 /// shards for per-connection windowing and emission.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct DelegatedQos0Batch {
-    pub origin: Qos0Origin,
-    pub topic: SharedBytes,
-    pub payload: SharedBytes,
-    pub expiry: Option<MessageExpiry>,
-    pub properties: Option<Arc<PublishProperties>>,
+    pub message: LiveMessage,
     pub targets: Vec<DelegatedQos0Target>,
 }
 
@@ -317,16 +338,51 @@ impl Owner {
         session: Option<SessionId>,
         generation: Option<ConnectionGeneration>,
     ) -> Result<(), CoreFault> {
-        match NonZeroUsize::new(self.pubsub.deliveries.qos0_ready_drops(
-            session,
-            generation,
-            &*self.work,
-        )) {
+        let drops = self
+            .pubsub
+            .deliveries
+            .qos0_ready_drops(session, generation, &*self.work);
+        let wakes = generation.is_some_and(|generation| self.close_wakes(generation));
+        match NonZeroUsize::new(drops + usize::from(wakes)) {
             Some(drops) if self.outbox.check_reserve(drops).is_err() => {
                 Err(CoreFault::ReservationOverrun)
             }
             _ => Ok(()),
         }
+    }
+
+    /// Whether the end of `generation` starts the continuation that drops
+    /// the live messages that waited in its closed lane.
+    fn close_wakes(&self, generation: ConnectionGeneration) -> bool {
+        self.pubsub.continuation.is_none() && self.pubsub.volatile.release_wakes(generation)
+    }
+
+    /// Ends `generation`; `check_shard_drop_room` made room for the effects.
+    fn close_shard_generation(
+        &mut self,
+        generation: ConnectionGeneration,
+    ) -> Result<(), CoreFault> {
+        if self.close_wakes(generation) {
+            let mut draft = self.new_draft();
+            let planned = self.plan_qos0_release(generation, &mut draft);
+            let published = draft.effects.items[0].take().and_then(|effect| {
+                let key = self.outbox.reserve(NonZeroUsize::MIN).ok()?;
+                self.outbox.publish(key, effect).ok()
+            });
+            let counters = draft.counters;
+            self.return_scratch_effects(draft.effects);
+            let (Ok(continuation), Some(_)) = (planned, published) else {
+                return Err(CoreFault::ReservationOverrun);
+            };
+            self.counters = counters;
+            self.pubsub.start_continuation(continuation);
+        }
+        let dropped = self.pubsub.close(generation, &*self.work);
+        self.finish_shard_dropped_qos0(dropped)?;
+        if !self.is_closed(generation) {
+            self.remember_closed(generation)?;
+        }
+        Ok(())
     }
 
     fn finish_shard_dropped_qos0(
@@ -378,12 +434,14 @@ impl Owner {
         Ok(())
     }
 
-    /// Installs or rebinds `session` on a `DeliveryShard` owner with its
-    /// active connection settings and marks it needing a store scan before
-    /// inline eligibility can be advertised.
+    /// Installs or rebinds `session` of `reader` on a `DeliveryShard` owner
+    /// with its active connection settings and marks it needing a store scan
+    /// before inline eligibility can be advertised. Such an owner finds no
+    /// session by its ClientID.
     pub fn shard_attach_session(
         &mut self,
         session: SessionId,
+        reader: Reader,
         revision: Revision,
         connection: ConnectionGeneration,
         receive_maximum: u16,
@@ -402,22 +460,16 @@ impl Owner {
                 if let Some(old_gen) = old_conn
                     && old_gen != connection
                 {
-                    let dropped = self.pubsub.close(old_gen, &*self.work);
-                    self.finish_shard_dropped_qos0(dropped)?;
-                    if !self.is_closed(old_gen) {
-                        self.remember_closed(old_gen)?;
-                    }
+                    self.close_shard_generation(old_gen)?;
                 }
-                let client_id = SharedBytes::copy_from(&session.get().to_be_bytes(), 8)
-                    .map_err(|_| CoreFault::AllocationFailed)?;
                 self.replace_session(
                     idx,
                     super::Session {
-                        owner: None,
+                        owner: reader.owner,
                         queued_messages: 0,
                         queued_bytes: 0,
                         id: session,
-                        client_id,
+                        client_id: reader.client_id,
                         revision,
                         connection: Some(connection),
                         expiry: SessionExpiry::Never,
@@ -432,23 +484,17 @@ impl Owner {
                     && old_gen != connection
                 {
                     self.check_shard_drop_room(None, Some(old_gen))?;
-                    let dropped = self.pubsub.close(old_gen, &*self.work);
-                    self.finish_shard_dropped_qos0(dropped)?;
-                    if !self.is_closed(old_gen) {
-                        self.remember_closed(old_gen)?;
-                    }
+                    self.close_shard_generation(old_gen)?;
                 }
                 self.set_session_connection(idx, Some(connection))?;
             }
         } else {
-            let client_id = SharedBytes::copy_from(&session.get().to_be_bytes(), 8)
-                .map_err(|_| CoreFault::AllocationFailed)?;
             self.push_session(super::Session {
-                owner: None,
+                owner: reader.owner,
                 queued_messages: 0,
                 queued_bytes: 0,
                 id: session,
-                client_id,
+                client_id: reader.client_id,
                 revision,
                 connection: Some(connection),
                 expiry: SessionExpiry::Never,
@@ -473,6 +519,7 @@ impl Owner {
         } else {
             self.pubsub.connections.push(settings)?;
         }
+        self.connect_qos0_hold(session, false);
         Ok(())
     }
 
@@ -523,9 +570,11 @@ impl Owner {
             return ShardAckProgress::Waiting;
         }
         // The detach drops each held QoS 0 delivery of the generation with
-        // a `Qos0Dropped`: it waits until the box has room for all of them
-        // (reserve before mutating), and a freed place re-drives the fence.
-        if held_qos0 != 0 && self.outbox.free_slots() < held_qos0 {
+        // a `Qos0Dropped`, and may start a continuation: it waits until the
+        // box has room for all of them (reserve before mutating), and a
+        // freed place re-drives the fence.
+        let needed = held_qos0 + usize::from(self.close_wakes(connection.generation));
+        if needed != 0 && self.outbox.free_slots() < needed {
             return ShardAckProgress::WaitingForRoom;
         }
         ShardAckProgress::Settled
@@ -562,15 +611,11 @@ impl Owner {
                     .mutate(index, |d| d.early_puback = false);
             }
         }
-        let dropped = self.pubsub.close(connection, &*self.work);
-        self.finish_shard_dropped_qos0(dropped)?;
+        self.close_shard_generation(connection)?;
         if let Some(&idx) = self.session_by_id.get(&session)
             && self.sessions.as_slice()[idx].connection == Some(connection)
         {
             self.set_session_connection(idx, None)?;
-        }
-        if !self.is_closed(connection) {
-            self.remember_closed(connection)?;
         }
         Ok(())
     }
@@ -585,15 +630,12 @@ impl Owner {
         self.check_shard_drop_room(Some(session), live)?;
         self.scan_fences.remove(&session);
         self.pubsub.discovery_owed.remove(&session);
+        self.pubsub.qos0_holds.remove(&session);
         let dropped = self.pubsub.retire_session(session);
         self.finish_shard_dropped_qos0(dropped)?;
         if let Some(&idx) = self.session_by_id.get(&session) {
             if let Some(conn) = self.sessions.as_slice()[idx].connection {
-                let dropped = self.pubsub.close(conn, &*self.work);
-                self.finish_shard_dropped_qos0(dropped)?;
-                if !self.is_closed(conn) {
-                    self.remember_closed(conn)?;
-                }
+                self.close_shard_generation(conn)?;
             }
             let _ = self.remove_session_at(idx)?;
         }
@@ -819,19 +861,10 @@ impl Owner {
 
     /// Enqueues one delegated volatile QoS 0 target into this `DeliveryShard`
     /// owner's `VolatileQueue` with full ADR 0063 windowing and drop semantics.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors the fields of one routed volatile QoS 0 delivery without extra boxing"
-    )]
     pub fn step_shard_qos0(
         &mut self,
-        origin: Qos0Origin,
-        target: SessionId,
-        connection: Option<ConnectionKey>,
-        topic: SharedBytes,
-        payload: SharedBytes,
-        expiry: Option<MessageExpiry>,
-        properties: Option<Arc<PublishProperties>>,
+        shared: &Arc<QueuedMessage>,
+        target: DelegatedQos0Target,
         sink: Option<&mut dyn EffectSink>,
     ) -> ShardStepOutcome {
         self.last_observed_puback_ignored = false;
@@ -848,16 +881,15 @@ impl Owner {
         };
         let mut draft = self.new_draft();
         let outcome = (|| {
-            let used = self.pubsub.volatile.payload_bytes();
-            let fits = self.pubsub.volatile.len() < self.pubsub.volatile.capacity()
-                && used
-                    .checked_add(payload.len() as u64)
-                    .is_some_and(|total| total <= self.pubsub.payload_limit());
+            let fits = self
+                .pubsub
+                .volatile
+                .holds(1, shared.charge(), self.pubsub.payload_limit());
             let mut schedule_continuation = None;
             if !fits {
                 if let Err(stop) = draft.emit(|| Effect::Qos0Dropped {
-                    origin,
-                    target: Some(target),
+                    origin: shared.message.origin,
+                    target: Some(target.target),
                     reason: Qos0DropReason::CapacityExceeded,
                 }) {
                     return Self::shard_stop(stop);
@@ -881,14 +913,10 @@ impl Owner {
             };
             if fits {
                 let item = Volatile {
-                    origin,
-                    target,
-                    connection,
-                    topic,
-                    payload,
-                    expiry: expiry.map(Box::new),
-                    properties,
-                    frame: None,
+                    shared: shared.clone(),
+                    target: target.target,
+                    connection: target.connection,
+                    retain: target.retain,
                 };
                 if let Err(fault) = self.pubsub.volatile.push_pending(item) {
                     if let Some(key) = reservation {
@@ -1069,6 +1097,7 @@ mod tests {
         leases: BTreeMap<SessionId, TestLease>,
         rollbacks: usize,
         ineligible_marks: usize,
+        qos0_holds: Vec<(SessionId, Option<DeliveryPlace>, bool)>,
     }
 
     impl TestOracle {
@@ -1077,6 +1106,7 @@ mod tests {
                 leases: BTreeMap::new(),
                 rollbacks: 0,
                 ineligible_marks: 0,
+                qos0_holds: Vec::new(),
             }
         }
 
@@ -1148,6 +1178,10 @@ mod tests {
         fn rollback(&mut self, session: SessionId, packet_id: OutboundPacketId) {
             self.rollbacks += 1;
             self.release_pi(session, packet_id);
+        }
+
+        fn hold_qos0(&mut self, session: SessionId, last: Option<DeliveryPlace>, awaits: bool) {
+            self.qos0_holds.push((session, last, awaits));
         }
     }
 
@@ -1294,6 +1328,7 @@ mod tests {
         shard1
             .shard_attach_session(
                 SessionId::new(2),
+                Reader::anonymous(b"sub2"),
                 Revision::new(1),
                 ConnectionGeneration::new(20),
                 2,
@@ -1303,6 +1338,7 @@ mod tests {
         shard2
             .shard_attach_session(
                 SessionId::new(3),
+                Reader::anonymous(b"sub3"),
                 Revision::new(1),
                 ConnectionGeneration::new(30),
                 2,
@@ -1921,16 +1957,7 @@ mod tests {
         let t0 = q0_batch.targets[0];
         let mut sh_q0 = Taking(Vec::new());
         assert_eq!(
-            shard1.step_shard_qos0(
-                q0_batch.origin,
-                t0.target,
-                t0.connection,
-                q0_batch.topic.clone(),
-                q0_batch.payload.clone(),
-                q0_batch.expiry,
-                q0_batch.properties.clone(),
-                Some(&mut sh_q0),
-            ),
+            shard1.step_shard_qos0(&Arc::new(q0_batch.message.into()), t0, Some(&mut sh_q0),),
             ShardStepOutcome::Applied {
                 accepted: 1,
                 emitted: false,
@@ -1967,6 +1994,7 @@ mod tests {
         shard2
             .shard_attach_session(
                 SessionId::new(3),
+                Reader::anonymous(b"sub3"),
                 Revision::new(1),
                 ConnectionGeneration::new(31),
                 2,
@@ -2019,6 +2047,97 @@ mod tests {
         coord.pubsub.assert_indices_kept();
         shard1.pubsub.assert_indices_kept();
         shard2.pubsub.assert_indices_kept();
+    }
+
+    /// A shard judges a message that waits in it by the user of its receiver,
+    /// once the coordinator gave it a policy later than the one the message
+    /// was selected under.
+    #[test]
+    fn a_shard_judges_a_waiting_qos0_message_by_the_user_of_its_receiver() {
+        struct AliceReads;
+        impl crate::contract::access::AccessCheck for AliceReads {
+            fn can_read(&self, principal: Option<&[u8]>, _: &[u8], topic: &[u8]) -> bool {
+                principal == Some(b"alice") && topic == b"t/a"
+            }
+            fn can_write(&self, _: Option<&[u8]>, _: &[u8], _: &[u8]) -> bool {
+                true
+            }
+            fn covers(&self, _: Option<&[u8]>, _: &[u8], _: &[u8]) -> bool {
+                false
+            }
+        }
+        let (mut coord, shard1, shard2) = build_cluster();
+        let mut sink = Taking(Vec::new());
+        let (out, _) = coord.step_and_dispatch_with_oracle(
+            Input::Packet {
+                connection: ConnectionGeneration::new(10),
+                ingress_order: 2,
+                packet: InboundPacket::Publish {
+                    qos: Qos::AtMostOnce,
+                    dup: false,
+                    retain: false,
+                    packet_id: None,
+                    topic: bytes(b"t/a"),
+                    payload: bytes(b"waits"),
+                    expiry: None,
+                    properties: None,
+                },
+            },
+            TURN,
+            &mut sink,
+            &mut TestOracle::new(),
+        );
+        assert!(matches!(out, StepOutcome::Applied { .. }));
+        let batch = coord.take_last_delegated_qos0().unwrap();
+        let shared = Arc::new(QueuedMessage::from(batch.message));
+        let policy = || Arc::new(AliceReads);
+        coord.set_access(policy());
+        for (mut shard, session, user, sent) in [
+            (shard1, 2, b"alice".as_slice(), true),
+            (shard2, 3, b"bob", false),
+        ] {
+            let reader = Reader {
+                owner: Some(bytes(user)),
+                ..Reader::anonymous(b"reader")
+            };
+            let session = SessionId::new(session);
+            let target = (batch.targets.iter())
+                .find(|target| target.target == session)
+                .copied()
+                .unwrap();
+            let generation = target.connection.unwrap().generation;
+            shard
+                .shard_attach_session(session, reader, Revision::new(2), generation, 2, 4096)
+                .unwrap();
+            let mut queued = Taking(Vec::new());
+            shard.step_shard_qos0(&shared, target, Some(&mut queued));
+            shard.shard_set_access(policy(), coord.access_revision());
+            let continuation = (queued.0.iter())
+                .find_map(|e| match e.effect() {
+                    Effect::Continue { continuation } => Some(*continuation),
+                    _ => None,
+                })
+                .unwrap();
+            let mut left = Taking(Vec::new());
+            let budget = WorkUnits::new(100);
+            let input = Input::Continue {
+                continuation,
+                budget,
+            };
+            let _ = shard.step_and_dispatch(input, TURN, &mut left);
+            let emitted = |e: &OwnedEffect| matches!(e.effect(), Effect::EmitQos0 { .. });
+            let revoked = |e: &OwnedEffect| {
+                matches!(
+                    e.effect(),
+                    Effect::Qos0Dropped {
+                        reason: Qos0DropReason::AccessRevoked,
+                        ..
+                    }
+                )
+            };
+            assert_eq!(left.0.iter().any(emitted), sent, "{user:?}");
+            assert_eq!(left.0.iter().any(revoked), !sent, "{user:?}");
+        }
     }
 
     /// The absorption hint describes the last step only: a QoS 0 delivery
@@ -2079,16 +2198,7 @@ mod tests {
 
         let mut enqueued = Taking(Vec::new());
         assert_eq!(
-            shard1.step_shard_qos0(
-                batch.origin,
-                target.target,
-                target.connection,
-                batch.topic.clone(),
-                batch.payload.clone(),
-                batch.expiry,
-                batch.properties.clone(),
-                Some(&mut enqueued),
-            ),
+            shard1.step_shard_qos0(&Arc::new(batch.message.into()), target, Some(&mut enqueued),),
             ShardStepOutcome::Applied {
                 accepted: 1,
                 emitted: false,

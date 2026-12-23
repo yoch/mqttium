@@ -2035,9 +2035,9 @@ struct Runtime<'a> {
     /// while a policy reload has not swapped, so that no business packet
     /// is read between its flush and its request (`reload_progress`).
     business_reserve: usize,
-    /// The PUBLISH, SUBSCRIBE and UNSUBSCRIBE packets among
-    /// `deferred_inputs`, counted where they are deferred and taken back
-    /// (`route_admission_deferred`).
+    /// The PUBLISH, SUBSCRIBE and UNSUBSCRIBE packets, and the deadline of
+    /// a fenced retained PUBLISH, among `deferred_inputs`, counted where
+    /// they are deferred and taken back (`route_admission_deferred`).
     deferred_route_packets: usize,
     /// Work pages refused for room (`Resource::PayloadBytes`) that no
     /// eviction could make fit, and the room (`Owner::work_page_room`) at
@@ -2965,7 +2965,10 @@ impl Runtime<'_> {
             if peer.closing().is_some() {
                 continue;
             }
-            let Some(revision) = self.session_revisions.get(&connection.session).copied() else {
+            let (Some(revision), Some(reader)) = (
+                self.session_revisions.get(&connection.session).copied(),
+                self.owner.session_reader(connection.session),
+            ) else {
                 self.close_decided(connection.generation, "shard_attach_without_revision")?;
                 continue;
             };
@@ -2981,6 +2984,7 @@ impl Runtime<'_> {
                 }
                 shards.attach_session(
                     connection.session,
+                    reader,
                     revision,
                     connection.generation,
                     receive_maximum,
@@ -2988,6 +2992,7 @@ impl Runtime<'_> {
                     version,
                     outgoing,
                     pending_inline,
+                    self.owner.stored_qos0_open(connection.session),
                 );
             }
         }
@@ -3332,17 +3337,20 @@ impl Runtime<'_> {
         }
     }
 
-    /// Whether `input` is a packet whose admission needs the session
-    /// lifecycle empty: a PUBLISH, SUBSCRIBE or UNSUBSCRIBE.
+    /// Whether a deferred `input` is one whose admission needs the session
+    /// lifecycle empty: a PUBLISH, SUBSCRIBE or UNSUBSCRIBE, or the deadline
+    /// at which a fenced retained PUBLISH goes again (no other is deferred,
+    /// `requeue_needing_capacity`).
     fn is_route_packet(input: &Input) -> bool {
         matches!(
             input,
-            Input::Packet {
-                packet: InboundPacket::Publish { .. }
-                    | InboundPacket::Subscribe { .. }
-                    | InboundPacket::Unsubscribe { .. },
-                ..
-            }
+            Input::Deadline { .. }
+                | Input::Packet {
+                    packet: InboundPacket::Publish { .. }
+                        | InboundPacket::Subscribe { .. }
+                        | InboundPacket::Unsubscribe { .. },
+                    ..
+                }
         )
     }
     /// Whether a deferred packet may wait for the session lifecycle to
@@ -9273,7 +9281,8 @@ impl Runtime<'_> {
                         CommitFacts::InboundReleased { .. } => {
                             facts.fast_batch_step = true;
                         }
-                        CommitFacts::RetainedQos0Stored { .. } => {}
+                        CommitFacts::RetainedQos0Stored { .. }
+                        | CommitFacts::RetainedQos0Short { .. } => {}
                         CommitFacts::SubscriptionsChanged { session, .. } => {
                             facts.ready_work = Some((*session, false));
                             if let Some(shards) = self.shards.as_mut()
@@ -10196,6 +10205,15 @@ impl Runtime<'_> {
                     #[cfg(test)]
                     self.check_page_permits("page park");
                 }
+            }
+            // A fenced retained PUBLISH goes again at this deadline, and
+            // waits where a PUBLISH waits for the same thing. At the head:
+            // the retained ones behind it wait for it.
+            reissue @ Input::Deadline { token, .. }
+                if need.wake == WakeCondition::ResultDelivered
+                    && self.owner.retained_kept_until(token) =>
+            {
+                self.defer(reissue, need, true);
             }
             // No order among these: the input waits aside for its release.
             other => {
@@ -12017,9 +12035,13 @@ impl Runtime<'_> {
     /// Replaces the coordinator's access policy: its one swap entry point.
     /// The core owner's receiver selection reads the same snapshot, and
     /// every route's coverage is computed again under it before the next
-    /// selection.
+    /// selection. The delivery shards are given it at once, before any
+    /// message selected under it.
     fn swap_access(&mut self, policy: mqttiumd_contract::access::SharedAccess) {
         self.owner.set_access(policy.clone());
+        if let Some(shards) = self.shards.as_mut() {
+            shards.set_access(&policy, self.owner.access_revision());
+        }
         self.access = policy;
     }
 
@@ -16027,6 +16049,7 @@ pub(crate) fn qos0_origin(origin: Qos0Origin) -> String {
             publication.source.generation.get(),
             publication.ingress_order
         ),
+        Qos0Origin::Will { will } => format!("will/{}", operation_text(will)),
         Qos0Origin::Consumed {
             delivery,
             operation: id,

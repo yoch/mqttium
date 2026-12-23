@@ -1964,6 +1964,7 @@ fn subscription_replay_reserves_the_whole_range_before_submission_and_confirmati
                     session: TARGET,
                     route_revision: Revision::new(1),
                     replayed: 0,
+                    replayed_qos0: Some(0),
                 },
             )),
         },
@@ -1991,6 +1992,7 @@ fn subscription_replay_reserves_the_whole_range_before_submission_and_confirmati
                         session: TARGET,
                         route_revision: Revision::new(revision),
                         replayed: 0,
+                        replayed_qos0: Some(0),
                     },
                 )),
             },
@@ -2837,6 +2839,7 @@ fn held_qos0_ready_emits_drop_and_closes_receipt_on_close_and_shard_close() {
         assert_eq!(
             owner.shard_attach_session(
                 TARGET,
+                crate::owner::Reader::anonymous(b"reader"),
                 Revision::new(1),
                 ConnectionGeneration::new(99),
                 8,
@@ -2853,6 +2856,7 @@ fn held_qos0_ready_emits_drop_and_closes_receipt_on_close_and_shard_close() {
         owner
             .shard_attach_session(
                 TARGET,
+                crate::owner::Reader::anonymous(b"reader"),
                 Revision::new(1),
                 ConnectionGeneration::new(99),
                 8,
@@ -3414,7 +3418,14 @@ fn closing_shard_with_early_puback_requires_a_reported_first_byte() {
     };
     let revision = owner.pubsub.deliveries.row(0).revision;
     owner
-        .shard_attach_session(TARGET, revision, current.generation, 8, 65536)
+        .shard_attach_session(
+            TARGET,
+            crate::owner::Reader::anonymous(b"reader"),
+            revision,
+            current.generation,
+            8,
+            65536,
+        )
         .unwrap();
     let replay = apply(&mut owner, Input::WorkAvailable { session: TARGET });
     let replay = replay
@@ -4988,6 +4999,7 @@ fn message_expiry_receipt_frontier_tracks_tag13_payload_and_tag14_complete_repla
                     session: TARGET,
                     route_revision: Revision::new(1),
                     replayed: 0,
+                    replayed_qos0: Some(0),
                 },
             )),
         },
@@ -5920,6 +5932,7 @@ fn inline_claim_commits_emits_rejects_and_handles_toolarge_and_retire() {
                     session: TARGET,
                     route_revision: Revision::new(1),
                     replayed: 0,
+                    replayed_qos0: Some(0),
                 },
             )),
         },
@@ -6254,6 +6267,7 @@ fn multi_target_inline_claim_full_partial_rollback_and_retire() {
                             session: sess,
                             route_revision: Revision::new(rev),
                             replayed: 0,
+                            replayed_qos0: Some(0),
                         },
                     )),
                 },
@@ -6476,6 +6490,7 @@ fn inline_preclaim_burst_respects_receive_maximum_and_emits_fifo() {
                     session: TARGET,
                     route_revision: Revision::new(1),
                     replayed: 0,
+                    replayed_qos0: Some(0),
                 },
             )),
         },
@@ -6740,6 +6755,7 @@ fn inline_qos0_direct_emits_within_window_and_spills_in_order() {
                     session: sub_session,
                     route_revision: Revision::new(1),
                     replayed: 0,
+                    replayed_qos0: Some(0),
                 },
             )),
         },
@@ -7446,7 +7462,10 @@ fn a_completion_for_every_session_reaches_an_offline_session() {
             connection: CONNECTION,
         },
     );
-    owner.stored_targets_committed(store[1].delivery.publication, &[(TARGET, Revision::new(1))]);
+    owner.stored_targets_committed(
+        store[1].delivery.publication,
+        [(TARGET, Revision::new(1))].into_iter(),
+    );
     let fresh = ConnectionGeneration::new(11);
     resume(&mut owner, fresh);
     let connack = apply(&mut owner, Input::WorkAvailable { session: TARGET });
@@ -7637,6 +7656,7 @@ fn a_late_commit_marks_no_retired_session() {
                     session: other,
                     route_revision: Revision::new(1),
                     replayed: 0,
+                    replayed_qos0: Some(0),
                 },
             )),
         },
@@ -7788,13 +7808,18 @@ fn a_retained_qos0_commit_charges_its_targets_to_the_turn() {
             publication: flight.publication,
         })),
     };
-    owner.pubsub.retained.as_mut().unwrap().targets =
-        alloc::boxed::Box::new([(TARGET, Revision::new(1))]);
+    let selected = |session| routing::Selected {
+        session,
+        revision: Revision::new(1),
+        qos: Qos::AtMostOnce,
+        rap: false,
+    };
+    owner.pubsub.retained.as_mut().unwrap().targets = alloc::boxed::Box::new([selected(TARGET)]);
     let grant = TurnGrant {
         work_limit: owner.cost(&input()),
     };
     owner.pubsub.retained.as_mut().unwrap().targets = (1..=1024)
-        .map(|n| (SessionId::new(1000 + n), Revision::new(1)))
+        .map(|n| selected(SessionId::new(1000 + n)))
         .collect();
     owner.pubsub.rebuild_indices();
     match owner.step_checked(input(), grant) {

@@ -53,6 +53,7 @@ impl Owner {
             effects: alloc::boxed::Box::new(Effects::empty()),
             progress: Progress::Complete,
             closed: None,
+            closed_continuation: None,
             receipt_issued: None,
             receipt_consumed: None,
             released: None,
@@ -656,9 +657,9 @@ impl World {
             | CommitFacts::DeliveryExpired { .. }
             | CommitFacts::DeliveryClaimed { .. }
             | CommitFacts::DeliveryFinished { .. } => RejectReason::PreconditionFailed,
-            CommitFacts::SessionLifecycle(_) | CommitFacts::RetainedQos0Stored { .. } => {
-                RejectReason::PreconditionFailed
-            }
+            CommitFacts::SessionLifecycle(_)
+            | CommitFacts::RetainedQos0Stored { .. }
+            | CommitFacts::RetainedQos0Short { .. } => RejectReason::PreconditionFailed,
             CommitFacts::InboundReleased { .. } => RejectReason::Fenced,
             CommitFacts::PublicationAdmitted { .. } => {
                 RejectReason::CapacityExceeded(Resource::PayloadBytes)
@@ -5088,6 +5089,11 @@ fn load_work(
 
 fn pubsub_flight(world: &mut World, input: Input) -> Flight {
     world.applied(input);
+    submitted_flight(world)
+}
+
+/// The command that the last step submitted, its deadline and its facts.
+fn submitted_flight(world: &mut World) -> Flight {
     let effects = world.drain();
     assert_eq!(kinds(&effects), ["Persist", "ArmDeadline"]);
     let (effect, Effect::Persist { command }) = &effects[0] else {
@@ -5105,6 +5111,7 @@ fn pubsub_flight(world: &mut World, input: Input) -> Flight {
             session: c.update.session,
             route_revision: c.update.route_revision.checked_next().unwrap(),
             replayed: 0,
+            replayed_qos0: Some(0),
         },
         Recipe::RetainedQos0(c) => CommitFacts::RetainedQos0Stored {
             publication: c.publication,
@@ -5117,6 +5124,7 @@ fn pubsub_flight(world: &mut World, input: Input) -> Flight {
             session: c.session,
             route_revision: c.route_revision.checked_next().unwrap(),
             replayed: 0,
+            replayed_qos0: Some(0),
         },
         Recipe::ClaimDelivery(c) => CommitFacts::DeliveryClaimed {
             delivery: c.delivery,
@@ -5134,6 +5142,7 @@ fn pubsub_flight(world: &mut World, input: Input) -> Flight {
             session: c.session,
             route_revision: c.route_revision.checked_next().unwrap(),
             replayed: 0,
+            replayed_qos0: Some(0),
         },
         _ => panic!("pubsub command"),
     };
@@ -5413,10 +5422,15 @@ fn begin_volatile(world: &mut World, order: u64) -> Vec<(EffectId, Effect)> {
 /// `p1/example` connected on 11 and 12, and room for a thousand
 /// volatile deliveries.
 fn burst_world() -> World {
+    burst_world_of(1 << 20)
+}
+
+/// `burst_world` with room for `payload_bytes` of payload.
+fn burst_world_of(payload_bytes: u64) -> World {
     let mut wide = config();
     wide.max_routes = bound(4);
     wide.max_exchanges = bound(4096);
-    wide.payload_bytes = PayloadBytes::new(1 << 20);
+    wide.payload_bytes = PayloadBytes::new(payload_bytes);
     let mut world = World::with(wide, EPOCH, CAPACITY);
     world.applied(page(&fixture(EPOCH), true));
     for (connection, client) in [(CONN, &b"p1-producer"[..]), (11, b"p1-b"), (12, b"p1-c")] {
@@ -5623,6 +5637,784 @@ fn product_qos0_past_what_a_connection_keeps_waiting_the_newest_is_dropped() {
     }
     assert_eq!(delivered, BTreeMap::from([(11, KEPT), (12, KEPT)]));
     assert!(world.owner.pubsub.volatile.is_empty());
+}
+
+/// A payload its receivers share is there once, and is charged once until
+/// the last of them has it: with room for one and a half, it reaches both
+/// subscribers, and the next waits for the slowest.
+#[test]
+fn a_qos0_payload_is_charged_once_whatever_its_receivers() {
+    use crate::contract::pubsub::Qos0DropReason;
+    let length = bytes(b"payload").len() as u64;
+    let mut world = burst_world_of(length + length / 2);
+    world.applied(qos0_packet(CONN, 1, b"p1/example"));
+    let first = run_volatile(&mut world);
+    let one = [11, 12].map(|generation| volatile_frames(&first, generation));
+    assert!(one.iter().all(|frames| frames.len() == 1), "{first:?}");
+
+    let mut refused = Vec::new();
+    for (order, frames) in (2..).zip(&one) {
+        world.applied(qos0_packet(CONN, order, b"p1/example"));
+        refused.extend(run_volatile(&mut world));
+        world.applied(frame_written(frames[0].0, frames[0].1));
+        refused.extend(run_volatile(&mut world));
+    }
+    let reasons: Vec<_> = refused
+        .iter()
+        .map(|(_, effect)| match effect {
+            Effect::Qos0Dropped { target, reason, .. } => (*target, *reason),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(reasons, [(None, Qos0DropReason::CapacityExceeded); 2]);
+
+    world.applied(qos0_packet(CONN, 4, b"p1/example"));
+    let last = run_volatile(&mut world);
+    for generation in [11, 12] {
+        assert_eq!(volatile_frames(&last, generation).len(), 1, "{last:?}");
+    }
+}
+
+/// The transport of `connection` ends. The tables of `burst_world` are
+/// wide: a close costs more work there than the grant of the other tests.
+fn close_wide(world: &mut World, connection: u64) {
+    let grant = TurnGrant {
+        work_limit: WorkUnits::new(1 << 16),
+    };
+    let outcome = world.owner.step(transport_closed(connection), grant);
+    assert!(
+        matches!(outcome, StepOutcome::Applied { .. }),
+        "{outcome:?}"
+    );
+}
+
+/// The producer's message `order` at QoS 0 to sessions 2 and 3, with RETAIN.
+fn retained_qos0_packet(order: u64) -> Input {
+    let mut packet = qos0_packet(CONN, order, b"p1/example");
+    if let Input::Packet {
+        packet: InboundPacket::Publish { retain, .. },
+        ..
+    } = &mut packet
+    {
+        *retain = true;
+    }
+    packet
+}
+
+/// A retained QoS 0 message for sessions 2 and 3, session 2 absent: its
+/// command and what else the step sent.
+fn retained_qos0_to_one_absent(world: &mut World) -> (EffectId, Command, Vec<(EffectId, Effect)>) {
+    world.owner.lifecycle_enabled = true;
+    close_wide(world, 11);
+    let _ = world.drain();
+    world.applied(retained_qos0_packet(1));
+    let mut sent = run_volatile(world);
+    let at = sent
+        .iter()
+        .position(|(_, effect)| matches!(effect, Effect::Persist { .. }))
+        .expect("a command");
+    let (effect, Effect::Persist { command }) = sent.remove(at) else {
+        unreachable!()
+    };
+    (effect, command, sent)
+}
+
+/// A connected session gets a retained QoS 0 message at once, by the lane
+/// of the live ones: the store gets a copy for the absent one only.
+#[test]
+fn a_retained_qos0_message_is_stored_for_the_absent_sessions_only() {
+    let mut world = burst_world();
+    let (_, command, sent) = retained_qos0_to_one_absent(&mut world);
+    let Recipe::RetainedQos0(value) = command.recipe.get() else {
+        panic!("{command:?}")
+    };
+    let stored: Vec<_> = value
+        .targets
+        .as_slice()
+        .iter()
+        .map(|target| target.session)
+        .collect();
+    assert_eq!(stored, [SessionId::new(2)]);
+    let frames = volatile_frames(&sent, 12);
+    assert_eq!(frames.len(), 1, "{sent:?}");
+}
+
+/// The reasons of the records without a target in `effects`.
+fn lost_for_all(effects: &[(EffectId, Effect)]) -> Vec<crate::contract::pubsub::Qos0DropReason> {
+    effects
+        .iter()
+        .filter_map(|(_, effect)| match effect {
+            Effect::Qos0Dropped {
+                target: None,
+                reason,
+                ..
+            } => Some(*reason),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A retained QoS 0 message for two receivers where an admission takes one:
+/// the drop is recorded, and the command that keeps its value is sent.
+fn retained_qos0_to_too_many() -> (World, EffectId, Command) {
+    use crate::contract::pubsub::Qos0DropReason;
+    let mut facts = fixture(EPOCH);
+    facts[1] = RecoveredFact::Limits {
+        max_targets_per_admission: 1,
+        max_topic_bytes: 16,
+        max_payload_bytes: PayloadBytes::new(8),
+    };
+    let mut world = World::cold(EPOCH, CAPACITY);
+    world.applied(page(&facts, true));
+    world.applied(connect(CONN, b"p1-producer"));
+    world.applied(product_settings(CONN, 8));
+    let _ = world.drain();
+    world.owner.lifecycle_enabled = true;
+    world.applied(retained_qos0_packet(1));
+    let sent = run_volatile(&mut world);
+    assert_eq!(lost_for_all(&sent), [Qos0DropReason::CapacityExceeded]);
+    let (effect, command) = only_command(sent);
+    (world, effect, command)
+}
+
+fn only_command(effects: Vec<(EffectId, Effect)>) -> (EffectId, Command) {
+    let mut commands = effects.into_iter().filter_map(|(id, effect)| match effect {
+        Effect::Persist { command } => Some((id, command)),
+        _ => None,
+    });
+    let only = commands.next().expect("a command");
+    assert!(commands.next().is_none(), "one command");
+    only
+}
+
+/// What the store's answer to `command` brings out.
+fn answer_to(
+    world: &mut World,
+    effect: EffectId,
+    command: &Command,
+    outcome: StoreOutcome,
+) -> Vec<(EffectId, Effect)> {
+    world.applied(Input::StoreResult {
+        effect,
+        operation: command.recipe.operation(),
+        reply: StoreReply::Outcome(outcome),
+    });
+    run_volatile(world)
+}
+
+/// The store had no room for the value of `command` either.
+fn without_its_value(command: &Command) -> StoreOutcome {
+    let Recipe::RetainedQos0(value) = command.recipe.get() else {
+        panic!("{command:?}")
+    };
+    StoreOutcome::Committed(CommitFacts::RetainedQos0Short {
+        publication: value.publication,
+        value: false,
+    })
+}
+
+/// The deadline at which a command the store fenced is issued again.
+fn kept_until(effects: &[(EffectId, Effect)]) -> DeadlineToken {
+    let armed = effects.iter().find_map(|(_, effect)| match effect {
+        Effect::ArmDeadline { token, .. } => Some(*token),
+        _ => None,
+    });
+    armed.expect("armed")
+}
+
+/// A retained QoS 0 message for more receivers than an admission takes is
+/// dropped for all of them. Its value still replaces the one of its topic; if
+/// the store has no room for that one either, the message is lost once: it
+/// has one record.
+#[test]
+fn a_retained_qos0_message_for_too_many_receivers_keeps_its_value() {
+    let (mut world, effect, command) = retained_qos0_to_too_many();
+    let Recipe::RetainedQos0(value) = command.recipe.get() else {
+        panic!("{command:?}")
+    };
+    assert!(value.targets.is_empty());
+    assert_eq!(value.costs.references, References::new(1));
+    let said = answer_to(&mut world, effect, &command, without_its_value(&command));
+    assert!(lost_for_all(&said).is_empty(), "{said:?}");
+}
+
+/// The first reason is the one recorded, whatever the store answers after it.
+#[test]
+fn a_retained_qos0_message_lost_then_refused_has_one_record() {
+    let (mut world, effect, command) = retained_qos0_to_too_many();
+    let refused = StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed);
+    let said = answer_to(&mut world, effect, &command, refused);
+    assert!(lost_for_all(&said).is_empty(), "{said:?}");
+}
+
+/// A command issued again is still that of a message whose loss is recorded,
+/// and so is one that its session leaves behind.
+#[test]
+fn a_retained_qos0_message_lost_then_fenced_has_one_record() {
+    let fenced = StoreOutcome::RejectedCertain(RejectReason::Fenced);
+    let again = |token| Input::Deadline {
+        token,
+        now: LogicalTime::new(10_000),
+    };
+    let (mut world, effect, command) = retained_qos0_to_too_many();
+    let kept = kept_until(&answer_to(&mut world, effect, &command, fenced));
+    world.applied(again(kept));
+    let (effect, command) = only_command(run_volatile(&mut world));
+    let said = answer_to(&mut world, effect, &command, without_its_value(&command));
+    assert!(lost_for_all(&said).is_empty(), "{said:?}");
+
+    let (mut world, effect, command) = retained_qos0_to_too_many();
+    let kept = kept_until(&answer_to(&mut world, effect, &command, fenced));
+    world
+        .owner
+        .retire_session(SessionId::new(1))
+        .expect("the publisher's");
+    world.applied(again(kept));
+    let said = run_volatile(&mut world);
+    assert!(world.owner.pubsub.retained.is_none());
+    assert!(lost_for_all(&said).is_empty(), "{said:?}");
+}
+
+/// The queue of the connected receivers has no room for the message, and the
+/// store has none for its value.
+#[test]
+fn a_retained_qos0_message_without_room_twice_has_one_record() {
+    use crate::contract::pubsub::Qos0DropReason;
+    let mut world = burst_world_of(1);
+    let (effect, command, sent) = retained_qos0_to_one_absent(&mut world);
+    assert_eq!(lost_for_all(&sent), [Qos0DropReason::CapacityExceeded]);
+    assert!(volatile_frames(&sent, 12).is_empty(), "{sent:?}");
+    let said = answer_to(&mut world, effect, &command, without_its_value(&command));
+    assert!(lost_for_all(&said).is_empty(), "{said:?}");
+}
+
+/// Sessions 1 and 2 connected, session 3 absent, and `payload` published
+/// with RETAIN at QoS 0 by session 1: its command.
+fn retained_qos0_submitted(payload: &[u8]) -> (World, EffectId, Command) {
+    let mut world = product_world();
+    world.owner.lifecycle_enabled = true;
+    world.applied(connect(11, b"p1-b"));
+    world.applied(product_settings(CONN, 8));
+    world.applied(product_settings(11, 8));
+    let _ = world.drain();
+    let mut message = retained_qos0_packet(1);
+    if let Input::Packet {
+        packet: InboundPacket::Publish { payload: value, .. },
+        ..
+    } = &mut message
+    {
+        *value = bytes(payload);
+    }
+    world.applied(message);
+    let (effect, command) = only_command(run_volatile(&mut world));
+    (world, effect, command)
+}
+
+/// The delay of the fenced `command` ends. It stays kept while the route
+/// revision may move, and once `answer` is applied it goes with the revision
+/// that follows it: with its own, the store would refuse the value.
+fn goes_behind(world: &mut World, command: &Command, kept: DeadlineToken, answer: Input) {
+    let due = || Input::Deadline {
+        token: kept,
+        now: LogicalTime::new(10_000),
+    };
+    let refused = world.step(due());
+    assert!(
+        matches!(
+            &refused,
+            StepOutcome::NeedCapacity { need, .. } if need.wake == WakeCondition::ResultDelivered
+        ),
+        "{refused:?}"
+    );
+    assert!(world.owner.retained_kept_until(kept));
+    gc_apply(world, answer);
+    let _ = run_volatile(world);
+    world.applied(due());
+    let (_, issued) = only_command(run_volatile(world));
+    let (Recipe::RetainedQos0(first), Recipe::RetainedQos0(again)) =
+        (command.recipe.get(), issued.recipe.get())
+    else {
+        panic!("{issued:?}")
+    };
+    let next = first.route_revision.checked_next().unwrap();
+    assert_eq!(again.route_revision, next);
+    assert_eq!(again.topic, first.topic);
+    assert_eq!(issued.payload, command.payload);
+}
+
+/// A SUBSCRIBE or an UNSUBSCRIBE open when the delay of a fenced retained
+/// message ends, whether it entered before the fence or after it: a value
+/// and an empty payload.
+#[test]
+fn a_fenced_retained_qos0_message_goes_behind_an_open_subscription_change() {
+    let fenced = StoreOutcome::RejectedCertain(RejectReason::Fenced);
+    let joins: fn() -> Input = || subscribe(11, 9, b"fresh");
+    let leaves: fn() -> Input = || unsubscribe(11, 9, b"p1/example");
+    for payload in [&b"payload"[..], b""] {
+        for (before_the_fence, change) in [(true, joins), (true, leaves), (false, leaves)] {
+            let (mut world, effect, command) = retained_qos0_submitted(payload);
+            // A SUBSCRIBE may have copies to store: a turn with room for them.
+            let submit = |world: &mut World| {
+                gc_apply(world, change());
+                submitted_flight(world)
+            };
+            let early = before_the_fence.then(|| submit(&mut world));
+            let kept = kept_until(&answer_to(&mut world, effect, &command, fenced));
+            let open = early.unwrap_or_else(|| submit(&mut world));
+            goes_behind(&mut world, &command, kept, committed(&open));
+        }
+    }
+}
+
+/// The end of a session, which takes its routes, open at that moment.
+#[test]
+fn a_fenced_retained_qos0_message_goes_behind_an_open_session_command() {
+    use crate::contract::session::{SessionCancellations, SessionChange, SessionEndReason};
+    let fenced = StoreOutcome::RejectedCertain(RejectReason::Fenced);
+    let (mut world, effect, command) = retained_qos0_submitted(b"payload");
+    let kept = kept_until(&answer_to(&mut world, effect, &command, fenced));
+    let session = SessionId::new(2);
+    gc_apply(
+        &mut world,
+        Input::EndSession {
+            connection: ConnectionKey {
+                session,
+                generation: ConnectionGeneration::new(11),
+            },
+            opened_by: None,
+            reason: SessionEndReason::Disconnect,
+        },
+    );
+    let (effect, end) = only_command(run_volatile(&mut world));
+    let ended = Input::StoreResult {
+        effect,
+        operation: end.recipe.operation(),
+        reply: StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SessionLifecycle(
+            SessionChange::Closed {
+                session,
+                route_revision: Revision::new(4),
+                cancelled: SessionCancellations {
+                    inbound: 0,
+                    deliveries: 0,
+                    routes: 1,
+                },
+            },
+        ))),
+    };
+    goes_behind(&mut world, &command, kept, ended);
+}
+
+/// One work turn of `session`: the read of the store it asks for, if any.
+fn work_turn(world: &mut World, session: SessionId) -> Option<EffectId> {
+    world.applied(Input::WorkAvailable { session });
+    let waiting = world
+        .owner
+        .pubsub
+        .connections
+        .loading_of(world.owner.connection_of(session).expect("connected"));
+    waiting.map(|read| read.effect)
+}
+
+/// The read `effect` of `session` finds nothing more.
+fn nothing_stored(world: &mut World, session: SessionId, effect: EffectId) {
+    world.applied(Input::WorkPage {
+        effect,
+        session,
+        items: BoundedVec::from_slice(&[], 8).unwrap(),
+        next: None,
+    });
+}
+
+/// One work turn of `session`: a read it asks for finds nothing more.
+fn idle_turn(world: &mut World, session: SessionId) {
+    if let Some(read) = work_turn(world, session) {
+        nothing_stored(world, session, read);
+    }
+}
+
+/// The lane of session 2 closes for a row stored at QoS 0. It keeps the
+/// oldest of the messages that wait and drops the newest, and opens once
+/// the reads have passed the row, here one that no read finds.
+#[test]
+fn a_full_closed_lane_drops_the_newest_and_opens_in_order() {
+    use crate::contract::pubsub::Qos0DropReason;
+    const KEPT: u64 = pubsub::QOS0_PARKED as u64;
+    let session = SessionId::new(2);
+    let mut world = burst_world();
+    world.owner.hold_qos0(session, Some(work_item(1).delivery));
+    world.owner.mark_session_dirty(session, true);
+    let mut sent = Vec::new();
+    for order in 1..=KEPT + 3 {
+        world.applied(qos0_packet(CONN, order, b"p1/example"));
+        sent.extend(run_volatile(&mut world));
+    }
+    assert!(volatile_frames(&sent, 11).is_empty());
+    assert_eq!(volatile_frames(&sent, 12).len(), pubsub::QOS0_WINDOW);
+    assert_eq!(
+        dropped(&sent, 2),
+        (KEPT + 1..=KEPT + 3)
+            .map(|order| (order, Qos0DropReason::OutputSaturated))
+            .collect::<Vec<_>>()
+    );
+
+    let read = work_turn(&mut world, session).expect("a read");
+    assert!(volatile_frames(&run_volatile(&mut world), 11).is_empty());
+    nothing_stored(&mut world, session, read);
+    assert!(world.owner.has_ready_work(session));
+    let _ = work_turn(&mut world, session);
+    let orders: Vec<_> = volatile_frames(&run_volatile(&mut world), 11)
+        .iter()
+        .map(|frame| frame.2)
+        .collect();
+    assert_eq!(orders, (1..=pubsub::QOS0_WINDOW as u64).collect::<Vec<_>>());
+    assert!(world.owner.pubsub.qos0_holds.is_empty());
+}
+
+/// A read that began before the last row was committed may not have found
+/// it: the lane waits for the next one.
+#[test]
+fn a_read_begun_before_the_row_opens_no_lane() {
+    let session = SessionId::new(2);
+    let mut world = burst_world();
+    for row in [1, 2] {
+        world
+            .owner
+            .hold_qos0(session, Some(work_item(row).delivery));
+        world.owner.mark_session_dirty(session, true);
+        if row == 1 {
+            let _ = work_turn(&mut world, session).expect("a read");
+        }
+    }
+    world.applied(qos0_packet(CONN, 1, b"p1/example"));
+    for last in [false, true] {
+        let read = work_turn(&mut world, session).expect("a read");
+        nothing_stored(&mut world, session, read);
+        let _ = work_turn(&mut world, session);
+        let frames = volatile_frames(&run_volatile(&mut world), 11);
+        assert_eq!(frames.len(), usize::from(last));
+    }
+}
+
+/// The row is said while a read from an earlier one is in flight, and the
+/// page of that read brings it: the next read starts from the first row,
+/// and the lane opens once it has ended.
+#[test]
+fn a_page_that_brings_the_row_opens_the_lane() {
+    let session = SessionId::new(2);
+    let mut world = burst_world();
+    let row = crate::contract::pubsub::WorkItem {
+        target: session,
+        target_revision: Revision::new(12),
+        qos: Qos::AtMostOnce,
+        ..work_item(1)
+    };
+    let earlier = DeliveryId {
+        publication: PublicationId::new(
+            StoreIncarnation::new(INCARNATION),
+            RunEpoch::new(EPOCH - 1),
+            LogicalOwnerId::new(4),
+            PublicationSeq::new(0),
+        ),
+        index: 1,
+    };
+    world
+        .owner
+        .pubsub
+        .connections
+        .advance_known_through(ConnectionGeneration::new(11), earlier);
+    world.owner.mark_session_dirty(session, true);
+    let read = work_turn(&mut world, session).expect("a read");
+    let _ = world.drain();
+    world.owner.hold_qos0(session, Some(row.delivery));
+    world
+        .owner
+        .mark_session_dirty_from(session, row.delivery.publication);
+    world.applied(qos0_packet(CONN, 1, b"p1/example"));
+    world.applied(Input::WorkPage {
+        effect: read,
+        session,
+        items: BoundedVec::from_slice(&[row], 8).unwrap(),
+        next: None,
+    });
+    assert!(volatile_frames(&run_volatile(&mut world), 11).is_empty());
+    let consume = pubsub_flight(&mut world, Input::WorkAvailable { session });
+    world.applied(committed(&consume));
+    assert_eq!(kinds(&world.drain()), ["EmitQos0"]);
+    let read = work_turn(&mut world, session).expect("a read");
+    nothing_stored(&mut world, session, read);
+    let _ = work_turn(&mut world, session);
+    assert_eq!(volatile_frames(&run_volatile(&mut world), 11).len(), 1);
+}
+
+/// The commands of a Will and of a retained message take two ways to the
+/// store: the row of the first can be committed after the one of the
+/// second, which the reads have passed. The lane waits for a new read.
+#[test]
+fn a_row_committed_after_a_later_one_keeps_the_lane_closed() {
+    let session = SessionId::new(2);
+    let mut world = burst_world();
+    for (row, awaits) in [(2, true), (1, false)] {
+        world
+            .owner
+            .raise_qos0_hold(session, Some(work_item(row).delivery), awaits);
+        world.owner.mark_session_dirty(session, true);
+        if awaits {
+            world.applied(qos0_packet(CONN, 1, b"p1/example"));
+        }
+        let read = work_turn(&mut world, session).expect("a read");
+        assert!(volatile_frames(&run_volatile(&mut world), 11).is_empty());
+        nothing_stored(&mut world, session, read);
+        idle_turn(&mut world, session);
+        let frames = volatile_frames(&run_volatile(&mut world), 11);
+        assert_eq!(frames.len(), usize::from(!awaits));
+    }
+}
+
+/// With shards, a row is said before the read that finds it is asked for.
+/// The read that goes on in between is past the row: it opens no lane.
+#[test]
+fn a_row_said_between_two_pages_keeps_the_lane_closed() {
+    let session = SessionId::new(2);
+    let mut world = burst_world();
+    let row = crate::contract::pubsub::WorkItem {
+        target: session,
+        target_revision: Revision::new(12),
+        qos: Qos::AtMostOnce,
+        ..work_item(2)
+    };
+    let said = |world: &mut World, row| {
+        let last = Some(work_item(row).delivery);
+        world.owner.raise_qos0_hold(session, last, false);
+    };
+    said(&mut world, 3);
+    world.owner.shard_notify_dirty(session, true);
+    let read = work_turn(&mut world, session).expect("a read");
+    let _ = world.drain();
+    world.applied(qos0_packet(CONN, 1, b"p1/example"));
+    assert!(volatile_frames(&run_volatile(&mut world), 11).is_empty());
+    let next = Some(row.delivery);
+    world.applied(Input::WorkPage {
+        effect: read,
+        session,
+        items: BoundedVec::from_slice(&[row], 8).unwrap(),
+        next,
+    });
+    let consume = pubsub_flight(&mut world, Input::WorkAvailable { session });
+    said(&mut world, 1);
+    world.applied(committed(&consume));
+    assert_eq!(kinds(&world.drain()), ["EmitQos0"]);
+    let read = work_turn(&mut world, session).expect("a read");
+    let generation = world.owner.connection_of(session).expect("connected");
+    let going_on = world.owner.pubsub.connections.loading_of(generation);
+    assert_eq!(going_on.expect("a read").after, next);
+    nothing_stored(&mut world, session, read);
+    let _ = work_turn(&mut world, session);
+    assert!(volatile_frames(&run_volatile(&mut world), 11).is_empty());
+    world.owner.shard_notify_dirty(session, true);
+    for _ in 0..3 {
+        idle_turn(&mut world, session);
+    }
+    assert_eq!(volatile_frames(&run_volatile(&mut world), 11).len(), 1);
+}
+
+/// A SUBSCRIBE whose answer is late is resolved from its receipt, which does
+/// not keep how many copies it brought at QoS 0. Whichever comes first, the
+/// other does not contradict it. With no count known the lane of its session
+/// is closed, and opens after the reads though there was no copy.
+#[test]
+fn a_subscribe_known_from_its_receipt_agrees_with_its_late_answer() {
+    let session = SessionId::new(2);
+    for receipt_first in [true, false] {
+        let mut world = burst_world();
+        world.applied(Input::MessageClock {
+            now: MessageTime {
+                domain: [9; 32],
+                tick: 1,
+            },
+        });
+        let route_revision = world.owner.route_revision.unwrap().checked_next().unwrap();
+        // It reserves the places of the copies it may bring.
+        let grant = TurnGrant {
+            work_limit: WorkUnits::new(512),
+        };
+        let outcome = (world.owner).step_checked(subscribe(11, 9, b"fresh"), grant);
+        assert!(
+            matches!(outcome, StepOutcome::Applied { .. }),
+            "{outcome:?}"
+        );
+        let submitted = world.drain();
+        assert_eq!(kinds(&submitted), ["Persist", "ArmDeadline"]);
+        let (command_effect, Effect::Persist { command }) = &submitted[0] else {
+            panic!("a command")
+        };
+        let Effect::ArmDeadline { token, .. } = submitted[1].1 else {
+            panic!("a deadline")
+        };
+        world.applied(deadline(token));
+        let resolution = world.drain();
+        assert_eq!(kinds(&resolution), ["ResolveAndFence", "ArmDeadline"]);
+        let answer = |effect, replayed_qos0| Input::StoreResult {
+            effect,
+            operation: command.recipe.operation(),
+            reply: StoreReply::Outcome(StoreOutcome::Committed(
+                CommitFacts::SubscriptionsChanged {
+                    session,
+                    route_revision,
+                    replayed: 0,
+                    replayed_qos0,
+                },
+            )),
+        };
+        let mut answers = [
+            answer(resolution[0].0, None),
+            answer(*command_effect, Some(0)),
+        ];
+        if !receipt_first {
+            answers.reverse();
+        }
+        let [first, late] = answers;
+        world.applied(first);
+        assert_eq!(kinds(&world.drain()), ["EmitSuback"]);
+        world.applied(late);
+        assert!(world.drain().is_empty());
+        world.applied(qos0_packet(CONN, 1, b"p1/example"));
+        let mut read = vec![volatile_frames(&run_volatile(&mut world), 11).len()];
+        for _ in 0..2 {
+            idle_turn(&mut world, session);
+        }
+        read.push(volatile_frames(&run_volatile(&mut world), 11).len());
+        assert_eq!(read, if receipt_first { [0, 1] } else { [1, 0] });
+    }
+}
+
+/// The messages that wait in a closed lane, none of them written, end with
+/// the connection. The row they waited for is still owed: the lane of the
+/// next connection is closed.
+#[test]
+fn a_connection_that_ends_drops_what_waits_in_its_closed_lane() {
+    use crate::contract::pubsub::Qos0DropReason;
+    let session = SessionId::new(2);
+    let mut world = burst_world();
+    world.owner.hold_qos0(session, Some(work_item(1).delivery));
+    world.owner.mark_session_dirty(session, true);
+    for order in 1..=3 {
+        world.applied(qos0_packet(CONN, order, b"p1/example"));
+    }
+    let other = volatile_frames(&run_volatile(&mut world), 12);
+    assert_eq!(world.owner.pubsub.volatile.len(), 3 + other.len());
+    close_wide(&mut world, 11);
+    assert_eq!(
+        dropped(&run_volatile(&mut world), 2),
+        [1, 2, 3].map(|order| (order, Qos0DropReason::ConnectionClosed))
+    );
+    assert_eq!(world.owner.pubsub.volatile.len(), other.len());
+
+    world.applied(connect(13, b"p1-b"));
+    world.applied(product_settings(13, 8));
+    let _ = world.drain();
+    world.applied(qos0_packet(CONN, 4, b"p1/example"));
+    assert!(volatile_frames(&run_volatile(&mut world), 13).is_empty());
+}
+
+/// A session comes back while a command may still store a QoS 0 message for
+/// it: a live one waits for the last answer, whatever it is, and leaves
+/// after it.
+#[test]
+fn a_live_qos0_message_waits_for_the_last_answer_of_an_earlier_command() {
+    #[derive(Debug, PartialEq, Eq)]
+    enum Last {
+        Committed,
+        WithoutItsCopies,
+        Refused,
+        FencedThenCommitted,
+    }
+    let session = SessionId::new(2);
+    for last in [
+        Last::Committed,
+        Last::WithoutItsCopies,
+        Last::Refused,
+        Last::FencedThenCommitted,
+    ] {
+        let mut world = burst_world();
+        let (mut effect, mut command, _) = retained_qos0_to_one_absent(&mut world);
+        world.applied(connect(13, b"p1-b"));
+        world.applied(product_settings(13, 8));
+        let _ = world.drain();
+        world.applied(qos0_packet(CONN, 2, b"p1/example"));
+        for _ in 0..2 {
+            idle_turn(&mut world, session);
+        }
+        assert!(volatile_frames(&run_volatile(&mut world), 13).is_empty());
+        let reject = |reason| StoreReply::Outcome(StoreOutcome::RejectedCertain(reason));
+        if last == Last::FencedThenCommitted {
+            world.applied(Input::StoreResult {
+                effect,
+                operation: command.recipe.operation(),
+                reply: reject(RejectReason::Fenced),
+            });
+            let kept = world
+                .drain()
+                .into_iter()
+                .find_map(|(_, effect)| match effect {
+                    Effect::ArmDeadline { token, .. } => Some(token),
+                    _ => None,
+                });
+            idle_turn(&mut world, session);
+            assert!(volatile_frames(&run_volatile(&mut world), 13).is_empty());
+            world.applied(Input::Deadline {
+                token: kept.expect("armed"),
+                now: LogicalTime::new(10_000),
+            });
+            let mut again = world.drain();
+            let at = again
+                .iter()
+                .position(|(_, effect)| matches!(effect, Effect::Persist { .. }))
+                .expect("issued again");
+            (effect, command) = match again.remove(at) {
+                (effect, Effect::Persist { command }) => (effect, command),
+                other => panic!("{other:?}"),
+            };
+        }
+        let Recipe::RetainedQos0(value) = command.recipe.get() else {
+            panic!("{command:?}")
+        };
+        let publication = value.publication;
+        let commit = |facts| StoreReply::Outcome(StoreOutcome::Committed(facts));
+        let reply = match last {
+            Last::Refused => reject(RejectReason::CapacityExceeded(Resource::References)),
+            Last::WithoutItsCopies => commit(CommitFacts::RetainedQos0Short {
+                publication,
+                value: true,
+            }),
+            _ => commit(CommitFacts::RetainedQos0Stored { publication }),
+        };
+        let copied = !matches!(last, Last::Refused | Last::WithoutItsCopies);
+        world.applied(Input::StoreResult {
+            effect,
+            operation: command.recipe.operation(),
+            reply,
+        });
+        let said = run_volatile(&mut world);
+        assert!(volatile_frames(&said, 13).is_empty());
+        let drops = |(_, effect): &&(EffectId, Effect)| {
+            use crate::contract::pubsub::Qos0DropReason::CapacityExceeded;
+            matches!(
+                effect,
+                Effect::Qos0Dropped { target: None, reason, .. } if *reason == CapacityExceeded
+            )
+        };
+        assert_eq!(said.iter().filter(drops).count(), usize::from(!copied));
+        if copied {
+            let read = work_turn(&mut world, session).expect("a read");
+            nothing_stored(&mut world, session, read);
+        } else {
+            // No read is owed: the end of the hold is what wakes the session.
+            assert!(world.owner.has_ready_work(session));
+        }
+        let _ = work_turn(&mut world, session);
+        let frames = volatile_frames(&run_volatile(&mut world), 13);
+        assert_eq!(frames.len(), 1, "{last:?}");
+    }
 }
 
 /// Record 0063: deliveries that wait for the window of a connection end
@@ -6947,6 +7739,7 @@ fn product_pubsub_suback_requires_commit_then_routing_projection() {
             session: SessionId::new(PRODUCER),
             route_revision: Revision::new(4),
             replayed: 0,
+            replayed_qos0: Some(0),
         })),
     });
     assert!(world.owner.routes.as_slice().iter().any(

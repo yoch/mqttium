@@ -33,6 +33,10 @@ thread_local! {
     /// The sessions a direct runtime this thread builds may hold, when a
     /// test sets more than 128.
     static DIRECT_SESSIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(128) };
+    /// The access policy that the runtimes this thread builds start with,
+    /// when a test sets one: it is in force before the shards are built.
+    static START_ACCESS: std::cell::RefCell<Option<mqttiumd_contract::access::SharedAccess>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 struct Directory(PathBuf);
@@ -661,6 +665,9 @@ fn with_runtime_at(
             }
         }
         assert!(!runtime.owner.is_recovering());
+        if let Some(policy) = START_ACCESS.with_borrow(Clone::clone) {
+            runtime.swap_access(policy);
+        }
         if shards != 0 {
             let outboxes = (1..=shards)
                 .map(|index| {
@@ -678,6 +685,7 @@ fn with_runtime_at(
                 outboxes,
                 runtime.writer.threaded_mut().take_shard_handles(),
                 runtime.owner.shard_limits().unwrap(),
+                (runtime.access.clone(), runtime.owner.access_revision()),
                 Limits::BOUNDED,
                 runtime.events.clone(),
                 runtime.clock.clone(),
@@ -12785,6 +12793,11 @@ mod connect_take_budget;
 #[path = "runtime_tests/read_deferral_wait.rs"]
 mod read_deferral_wait;
 
+#[path = "runtime_tests/qos0_access.rs"]
+mod qos0_access;
+
+#[path = "runtime_tests/qos0_order.rs"]
+mod qos0_order;
 #[path = "runtime_tests/read_record_gap.rs"]
 mod read_record_gap;
 

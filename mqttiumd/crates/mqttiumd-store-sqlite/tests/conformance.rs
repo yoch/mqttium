@@ -15,7 +15,9 @@ use mqttiumd_contract::outcome::StoreReply;
 use mqttiumd_lab::store::durable::{DurableState, DurableStore, Limits, OverLimit, RunLimits};
 use mqttiumd_lab::store::limits_conformance::{self, every_file};
 use mqttiumd_lab::store::ownership_conformance::open_command;
-use mqttiumd_lab::store::{account_conformance, bounds_conformance, conformance};
+use mqttiumd_lab::store::{
+    account_conformance, bounds_conformance, conformance, retained_conformance,
+};
 use mqttiumd_store_api::progress::Progress;
 use mqttiumd_store_sqlite::{OpenError, SqliteStore, acquire_writer_lock, save_state_atomic};
 
@@ -41,6 +43,22 @@ fn fresh_path() -> PathBuf {
 
 fn sqlite(incarnation: StoreIncarnation, limits: Limits) -> SqliteStore {
     SqliteStore::create(&fresh_path(), incarnation, limits).expect("a new store")
+}
+
+#[test]
+fn a_qos0_message_loses_its_copies_then_its_value() {
+    let path = RefCell::new(PathBuf::new());
+    retained_conformance::a_qos0_message_loses_its_copies_then_its_value(
+        &|incarnation, limits| {
+            *path.borrow_mut() = fresh_path();
+            SqliteStore::create(&path.borrow(), incarnation, limits).expect("a new store")
+        },
+        &|store| {
+            drop(store);
+            SqliteStore::open(&path.borrow()).expect("the file opens")
+        },
+        &|store, commands| store.apply_group(commands).expect("a group"),
+    );
 }
 
 /// A file closed and opened again gives back every state its limits admit.

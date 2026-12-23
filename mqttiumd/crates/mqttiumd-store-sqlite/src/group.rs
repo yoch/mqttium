@@ -26,7 +26,7 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use mqttiumd_contract::command::{Command, EpochPhase};
 use mqttiumd_contract::outcome::RejectReason;
-use mqttiumd_store_api::{Applied, Durability, DurableStore, UnknownCause};
+use mqttiumd_store_api::{Applied, Durability, DurableStore, Kept, UnknownCause};
 
 use crate::{
     Abort, Halt, Meta, Recognised, SqliteStore, StoreCaches, TxDelta, Txn, halt,
@@ -189,19 +189,30 @@ fn member(
         Recognised::Absent(phase) => phase,
     };
     let reason = if phase == EpochPhase::Open {
-        let staged = savepoint(conn, meta, |conn, member_meta| {
-            let mut member_delta = TxDelta::default();
-            let facts = stage_command(
-                conn,
-                member_meta,
-                caches,
-                group_delta,
-                &mut member_delta,
-                command,
-                canonical,
-            )?;
-            Ok((facts, member_delta))
-        })?;
+        let mut attempt = |kept| {
+            savepoint(conn, meta, |conn, member_meta| {
+                let mut member_delta = TxDelta::default();
+                let facts = stage_command(
+                    conn,
+                    member_meta,
+                    caches,
+                    group_delta,
+                    &mut member_delta,
+                    command,
+                    canonical,
+                    kept,
+                )?;
+                Ok((facts, member_delta))
+            })
+        };
+        let mut kept = Kept::Whole;
+        let mut staged = attempt(kept)?;
+        while let Txn::Refused(reason) = &staged
+            && let Some(less) = kept.less(recipe, *reason)
+        {
+            kept = less;
+            staged = attempt(kept)?;
+        }
         match staged {
             Txn::Committed((facts, member_delta)) => {
                 group_delta.extend_from(member_delta);

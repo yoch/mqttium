@@ -25,6 +25,7 @@ use crate::sync::{
     AtomicU64 as SyncAtomicU64, Ordering as SyncOrdering,
 };
 
+use mqttiumd_contract::access::SharedAccess;
 use mqttiumd_contract::capacity::{BoundedVec, PayloadBytes, WorkUnits};
 use mqttiumd_contract::command::DeliveryCause;
 use mqttiumd_contract::effects::{
@@ -35,17 +36,17 @@ use mqttiumd_contract::ids::{
     AccountId, ConnectionGeneration, ConnectionKey, DeadlineToken, EffectId, LogicalDuration,
     LogicalOwnerId, LogicalTime, OperationId, OutboundPacketId, Revision, SessionId,
 };
-use mqttiumd_contract::message_expiry::{ExpiredDelivery, MessageExpiry, MessageTime};
+use mqttiumd_contract::message_expiry::{ExpiredDelivery, MessageTime};
 use mqttiumd_contract::outcome::{CommitFacts, StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::{InboundPacket, OutboundFrame, SharedBytes};
 use mqttiumd_contract::properties::PublishProperties;
-use mqttiumd_contract::pubsub::{PubackTarget, Qos0DropReason, Qos0Origin};
+use mqttiumd_contract::pubsub::{DeliveryPlace, PubackTarget, Qos0DropReason, Qos0Origin};
 use mqttiumd_contract::step::{StepOutcome, TurnGrant};
 use mqttiumd_core::filter_hash::FilterKey;
 use mqttiumd_core::owner::{
     DelegatedClaim, DelegatedInlineBatch, DelegatedQos0Batch, DelegatedQos0Target,
-    InlineClaimOracle, Owner, OwnerConfig, ShardAckProgress, ShardLimits, ShardStepOutcome,
-    TURN_WORK,
+    InlineClaimOracle, Owner, OwnerConfig, QueuedMessage, Reader, ShardAckProgress, ShardLimits,
+    ShardStepOutcome, TURN_WORK,
 };
 use mqttiumd_store_api::ReadPhase;
 use serde_json::json;
@@ -283,6 +284,7 @@ thread_local! {
 pub(crate) enum CoordToShard {
     Attach {
         session: SessionId,
+        reader: Reader,
         revision: Revision,
         generation: ConnectionGeneration,
         receive_maximum: u16,
@@ -291,6 +293,8 @@ pub(crate) enum CoordToShard {
         outgoing: OutgoingHandle,
         lease: SyncArc<InlineClaimLease>,
         dirty_seq: u64,
+        /// `Owner::stored_qos0_open`.
+        awaits_qos0: bool,
     },
     Detach {
         connection: ConnectionKey,
@@ -299,6 +303,18 @@ pub(crate) enum CoordToShard {
     },
     Retire {
         session: SessionId,
+    },
+    /// The coordinator replaced the access policy (`Owner::shard_set_access`):
+    /// sent before any message whose receivers are chosen under it.
+    Access {
+        policy: SharedAccess,
+        revision: u64,
+    },
+    /// `Owner::raise_qos0_hold`: the session may have no connection.
+    Qos0Hold {
+        session: SessionId,
+        last: Option<DeliveryPlace>,
+        awaits: bool,
     },
     NotifyDirty {
         session: SessionId,
@@ -315,14 +331,7 @@ pub(crate) enum CoordToShard {
         properties: Option<Arc<PublishProperties>>,
         claims: Vec<DelegatedClaim>,
     },
-    Qos0Deliver {
-        origin: Qos0Origin,
-        topic: SharedBytes,
-        payload: SharedBytes,
-        expiry: Option<MessageExpiry>,
-        properties: Option<Arc<PublishProperties>>,
-        targets: Vec<DelegatedQos0Target>,
-    },
+    Qos0Deliver(DelegatedQos0Batch),
     /// What a test asks of the shard where it reads this message.
     #[cfg(test)]
     Test(ShardTest),
@@ -904,6 +913,7 @@ impl ShardPool {
         outboxes: Vec<Outbox>,
         store_handles: Vec<ShardStoreHandle>,
         shard_limits: ShardLimits,
+        access: (SharedAccess, u64),
         limits: Limits,
         events: Events,
         clock: Arc<dyn SessionClock>,
@@ -914,6 +924,7 @@ impl ShardPool {
             outboxes,
             store_handles,
             shard_limits,
+            access,
             limits,
             events,
             clock,
@@ -938,6 +949,7 @@ impl ShardPool {
         outboxes: Vec<Outbox>,
         store_handles: Vec<ShardStoreHandle>,
         shard_limits: ShardLimits,
+        access: (SharedAccess, u64),
         limits: Limits,
         events: Events,
         clock: Arc<dyn SessionClock>,
@@ -949,6 +961,7 @@ impl ShardPool {
             outboxes,
             store_handles,
             shard_limits,
+            access,
             limits,
             events,
             clock,
@@ -965,13 +978,15 @@ impl ShardPool {
         }
     }
 
-    /// Builds every shard and has `launch` start it; waits for the
-    /// registration of the shards whose readiness `launch` hands back.
+    /// Builds every shard, with the `access` policy in force and its
+    /// revision, and has `launch` start it; waits for the registration of the
+    /// shards whose readiness `launch` hands back.
     #[allow(clippy::too_many_arguments)]
     fn start(
         outboxes: Vec<Outbox>,
         store_handles: Vec<ShardStoreHandle>,
         shard_limits: ShardLimits,
+        access: (SharedAccess, u64),
         limits: Limits,
         events: Events,
         clock: Arc<dyn SessionClock>,
@@ -1058,6 +1073,7 @@ impl ShardPool {
                 else {
                     break 'start Err(Failure::plain("shard_owner_creation"));
                 };
+                owner.shard_set_access(access.0.clone(), access.1);
                 // The coordinator reads a shard's completions only under a
                 // queue bound (`Owner::plan_queue`): without one they are
                 // not kept.
@@ -1275,6 +1291,7 @@ impl ShardPool {
     pub(crate) fn attach_session(
         &mut self,
         session: SessionId,
+        reader: Reader,
         revision: Revision,
         generation: ConnectionGeneration,
         receive_maximum: u16,
@@ -1282,6 +1299,7 @@ impl ShardPool {
         version: Version,
         outgoing: OutgoingHandle,
         pending_inline_count: usize,
+        awaits_qos0: bool,
     ) {
         #[cfg(feature = "model-trace")]
         self.trace_attach_request(session, generation, &outgoing);
@@ -1300,6 +1318,7 @@ impl ShardPool {
             idx,
             CoordToShard::Attach {
                 session,
+                reader,
                 revision,
                 generation,
                 receive_maximum,
@@ -1308,6 +1327,7 @@ impl ShardPool {
                 outgoing,
                 lease,
                 dirty_seq,
+                awaits_qos0,
             },
         );
     }
@@ -1536,17 +1556,7 @@ impl ShardPool {
         if k == 1 || batch.targets.len() <= 1 {
             if let Some(first) = batch.targets.first() {
                 let idx = self.shard_index(first.target);
-                self.send_to(
-                    idx,
-                    CoordToShard::Qos0Deliver {
-                        origin: batch.origin,
-                        topic: batch.topic,
-                        payload: batch.payload,
-                        expiry: batch.expiry,
-                        properties: batch.properties,
-                        targets: batch.targets,
-                    },
-                );
+                self.send_to(idx, CoordToShard::Qos0Deliver(batch));
             }
             return;
         }
@@ -1557,18 +1567,21 @@ impl ShardPool {
         }
         for (idx, targets) in per_shard.into_iter().enumerate() {
             if !targets.is_empty() {
+                let message = batch.message.clone();
                 self.send_to(
                     idx,
-                    CoordToShard::Qos0Deliver {
-                        origin: batch.origin,
-                        topic: batch.topic.clone(),
-                        payload: batch.payload.clone(),
-                        expiry: batch.expiry,
-                        properties: batch.properties.clone(),
-                        targets,
-                    },
+                    CoordToShard::Qos0Deliver(DelegatedQos0Batch { message, targets }),
                 );
             }
+        }
+    }
+
+    /// The coordinator installed `policy` as `revision`: every shard judges
+    /// by it the messages that wait in it.
+    pub(crate) fn set_access(&mut self, policy: &SharedAccess, revision: u64) {
+        for idx in 0..self.shards.len() {
+            let policy = policy.clone();
+            self.send_to(idx, CoordToShard::Access { policy, revision });
         }
     }
 
@@ -1905,6 +1918,18 @@ impl InlineClaimOracle for ShardPool {
         reserved
     }
 
+    fn hold_qos0(&mut self, session: SessionId, last: Option<DeliveryPlace>, awaits: bool) {
+        let idx = self.shard_index(session);
+        self.send_to(
+            idx,
+            CoordToShard::Qos0Hold {
+                session,
+                last,
+                awaits,
+            },
+        );
+    }
+
     fn mark_ineligible(&mut self, session: SessionId) {
         if let Some(lease) = self.leases.get(&session) {
             let seq = lease.mark_dirty();
@@ -1993,13 +2018,8 @@ struct PendingInlineItem {
 }
 
 struct PendingQos0Item {
-    origin: Qos0Origin,
-    target: SessionId,
-    connection: Option<ConnectionKey>,
-    topic: SharedBytes,
-    payload: SharedBytes,
-    expiry: Option<MessageExpiry>,
-    properties: Option<Arc<PublishProperties>>,
+    shared: Arc<QueuedMessage>,
+    target: DelegatedQos0Target,
 }
 
 struct DeliveryShardWorker {
@@ -3192,6 +3212,7 @@ impl DeliveryShardWorker {
         match msg {
             CoordToShard::Attach {
                 session,
+                reader,
                 revision,
                 generation,
                 receive_maximum,
@@ -3200,6 +3221,7 @@ impl DeliveryShardWorker {
                 outgoing,
                 lease,
                 dirty_seq,
+                awaits_qos0,
             } => {
                 let old = self
                     .sessions
@@ -3224,12 +3246,14 @@ impl DeliveryShardWorker {
                 self.owner
                     .shard_attach_session(
                         session,
+                        reader,
                         revision,
                         generation,
                         receive_maximum,
                         maximum_packet_size,
                     )
                     .map_err(|_| Failure::plain("shard_attach_fault"))?;
+                self.owner.connect_qos0_hold(session, awaits_qos0);
                 self.sessions.insert(
                     session,
                     ShardSession {
@@ -3309,6 +3333,20 @@ impl DeliveryShardWorker {
                     .map_err(|_| Failure::plain("shard_retire_fault"))?;
                 self.inline_fenced.remove(&session);
             }
+            CoordToShard::Access { policy, revision } => {
+                self.owner.shard_set_access(policy, revision);
+            }
+            CoordToShard::Qos0Hold {
+                session,
+                last,
+                awaits,
+            } => {
+                self.owner.raise_qos0_hold(session, last, awaits);
+                // Refused, no read follows (`stored_qos0_answered`).
+                if last.is_none() {
+                    self.queue_work(session);
+                }
+            }
             CoordToShard::NotifyDirty {
                 session,
                 dirty_seq,
@@ -3350,27 +3388,16 @@ impl DeliveryShardWorker {
                     });
                 }
             }
-            CoordToShard::Qos0Deliver {
-                origin,
-                topic,
-                payload,
-                expiry,
-                properties,
-                targets,
-            } => {
+            CoordToShard::Qos0Deliver(DelegatedQos0Batch { message, targets }) => {
+                let shared = Arc::new(QueuedMessage::from(message));
                 for target in targets {
                     if self.pending_qos0.len() >= PENDING_QOS0_LIMIT {
-                        self.shed_qos0(origin, target.target)?;
+                        self.shed_qos0(shared.message.origin, target.target)?;
                         continue;
                     }
                     self.pending_qos0.push_back(PendingQos0Item {
-                        origin,
-                        target: target.target,
-                        connection: target.connection,
-                        topic: topic.clone(),
-                        payload: payload.clone(),
-                        expiry,
-                        properties: properties.clone(),
+                        shared: shared.clone(),
+                        target,
                     });
                 }
             }
@@ -3392,13 +3419,19 @@ impl DeliveryShardWorker {
                 ShardTest::ParkQos0BehindNeedCapacity { origin, target } => {
                     self.force_qos0_need_capacity = true;
                     self.pending_qos0.push_back(PendingQos0Item {
-                        origin,
-                        target,
-                        connection: None,
-                        topic: SharedBytes::copy_from(b"r5/qos0", 64).unwrap(),
-                        payload: SharedBytes::copy_from(b"parked", 64).unwrap(),
-                        expiry: None,
-                        properties: None,
+                        shared: Arc::new(QueuedMessage::from(mqttiumd_core::owner::LiveMessage {
+                            access_revision: self.owner.access_revision(),
+                            origin,
+                            topic: SharedBytes::copy_from(b"r5/qos0", 64).unwrap(),
+                            payload: SharedBytes::copy_from(b"parked", 64).unwrap(),
+                            expiry: None,
+                            properties: None,
+                        })),
+                        target: DelegatedQos0Target {
+                            target,
+                            connection: None,
+                            retain: false,
+                        },
                     });
                 }
                 ShardTest::ParkInlineBehindNeedCapacity { claim } => {
@@ -3653,25 +3686,15 @@ impl DeliveryShardWorker {
                 })
             } else {
                 self.owner.step_shard_qos0(
-                    item.origin,
+                    &item.shared,
                     item.target,
-                    item.connection,
-                    item.topic.clone(),
-                    item.payload.clone(),
-                    item.expiry,
-                    item.properties.clone(),
                     Some(&mut self.retained_output.sink(&mut sink)),
                 )
             };
             #[cfg(not(test))]
             let outcome = self.owner.step_shard_qos0(
-                item.origin,
+                &item.shared,
                 item.target,
-                item.connection,
-                item.topic.clone(),
-                item.payload.clone(),
-                item.expiry,
-                item.properties.clone(),
                 Some(&mut self.retained_output.sink(&mut sink)),
             );
             let sink_err = sink.error.take();
@@ -3690,7 +3713,7 @@ impl DeliveryShardWorker {
                         // A volatile QoS 0 delivery is never worth a stop
                         // deadline: it is shed with its journal entry, as the
                         // core sheds one its queue cannot hold (review R5).
-                        self.shed_qos0(item.origin, item.target)?;
+                        self.shed_qos0(item.shared.message.origin, item.target.target)?;
                         self.progress = self.progress.wrapping_add(1);
                     } else {
                         self.pending_qos0.push_front(item);

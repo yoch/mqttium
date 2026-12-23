@@ -50,6 +50,15 @@ fn volatile_passes_full_retained_conformance_suite() {
 }
 
 #[test]
+fn a_qos0_message_loses_its_copies_then_its_value() {
+    retained_conformance::a_qos0_message_loses_its_copies_then_its_value(
+        &VolatileStore::create,
+        &|store| VolatileStore::reopen(store.snapshot().expect("the state is read")),
+        &|store, commands| store.apply_group(commands).expect("a group"),
+    );
+}
+
+#[test]
 fn volatile_passes_full_message_expiry_conformance_suite() {
     retained_conformance::expiry::all(&VolatileStore::create);
 }

@@ -305,7 +305,7 @@ pub fn admission_in(
     });
     Command {
         recipe: FrozenRecipe::freeze(recipe).expect("well formed"),
-        payload: Some(SharedBytes::copy_from(payload, 1024).expect("fits")),
+        payload: Some(SharedBytes::copy_from(payload, 65_535).expect("fits")),
     }
 }
 
@@ -2884,15 +2884,16 @@ pub fn subscriptions_replace_and_remove_without_duplicate_or_hole<S: DurableStor
         payload: None,
     };
     let reply = world.store.apply(&command);
-    let expected =
-        StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SubscriptionsChanged {
-            session: world.b,
-            route_revision: before.route_revision.checked_next().unwrap(),
-            replayed: 0,
-        }));
+    let facts = CommitFacts::SubscriptionsChanged {
+        session: world.b,
+        route_revision: before.route_revision.checked_next().unwrap(),
+        replayed: 0,
+        replayed_qos0: Some(0),
+    };
+    let committed = |facts| StoreReply::Outcome(StoreOutcome::Committed(facts));
     assert_eq!(
         reply.reply(),
-        expected,
+        committed(facts),
         "subscription upsert must commit through the ordinary operation pipeline"
     );
     let replaced = world.store.snapshot().unwrap();
@@ -2905,7 +2906,10 @@ pub fn subscriptions_replace_and_remove_without_duplicate_or_hole<S: DurableStor
         replaced.sessions[&world.b].revision,
         before.sessions[&world.b].revision
     );
-    assert_eq!(world.store.apply(&command).reply(), expected);
+    assert_eq!(
+        world.store.apply(&command).reply(),
+        committed(facts.in_receipt())
+    );
     assert_eq!(
         world.store.snapshot().unwrap(),
         replaced,

@@ -28,9 +28,9 @@ use mqttiumd_contract::capacity::{
     BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
 };
 use mqttiumd_contract::command::{
-    AdmitPublication, ChangeSubscriptions, ClaimDelivery, Command, ConsumeDelivery, DeliveryCause,
-    EpochLedger, EpochPhase, FinishDelivery, InlineClaim, LedgerOpening, OpenEpoch, Recipe,
-    ReleaseInbound, UpdateSubscriptions,
+    AdmitPublication, ChangeSubscriptions, ClaimDelivery, Command, ConsumeDelivery, Costs,
+    DeliveryCause, EpochLedger, EpochPhase, FinishDelivery, InlineClaim, LedgerOpening, OpenEpoch,
+    Recipe, ReleaseInbound, UpdateSubscriptions,
 };
 use mqttiumd_contract::effects::InboundPhase;
 use mqttiumd_contract::flat_map::shared::ScopedSharedMap;
@@ -62,12 +62,13 @@ use mqttiumd_contract::session::{
 use mqttiumd_contract::will::{MAX_WILL_INTENTS, WillIntent, WillPublication, WillState};
 use mqttiumd_store_api::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, Durability, DurableState,
-    DurableStore, ExpiredDelivery, Held, InboundRecord, InventoryRows, Limits, MAX_CLIENT_ID_BYTES,
-    MESSAGE_EXPIRY_SWEEP_DELIVERIES, MESSAGE_EXPIRY_SWEEP_PUBLICATIONS, MessageExpirySweep,
-    ObligationPhase, ObligationRecord, OpenReceipts, OutboundRecord, PublicationRecord, ReadBudget,
-    ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved, RetainedRecord,
-    RouteTarget, RunLimits, SessionClockAnchor, SessionClockReading, SessionState, Settled,
-    UnknownCause, WillPage, WorkPage, exceeds, message_bytes, publication_bytes, will_content,
+    DurableStore, ExpiredDelivery, Held, InboundRecord, InventoryRows, Kept, Limits,
+    MAX_CLIENT_ID_BYTES, MESSAGE_EXPIRY_SWEEP_DELIVERIES, MESSAGE_EXPIRY_SWEEP_PUBLICATIONS,
+    MessageExpirySweep, ObligationPhase, ObligationRecord, OpenReceipts, OutboundRecord,
+    PublicationRecord, ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused,
+    Resolved, RetainedRecord, RouteTarget, RunLimits, SessionClockAnchor, SessionClockReading,
+    SessionState, Settled, UnknownCause, WillPage, WorkPage, exceeds, message_bytes,
+    publication_bytes, will_content,
 };
 
 pub use log::{LOG_MAX_GROUP, LogStore};
@@ -248,6 +249,7 @@ struct Admission<'a> {
     payload: mqttiumd_contract::command::PayloadRef,
     costs: mqttiumd_contract::command::Costs,
     targets: &'a [mqttiumd_contract::command::Target],
+    kept: Kept,
 }
 
 impl<'a> From<&'a AdmitPublication> for Admission<'a> {
@@ -269,6 +271,7 @@ impl<'a> From<&'a AdmitPublication> for Admission<'a> {
             payload: a.payload,
             costs: a.costs,
             targets: a.targets.as_slice(),
+            kept: Kept::Whole,
         }
     }
 }
@@ -292,6 +295,23 @@ impl<'a> From<&'a mqttiumd_contract::retained::RetainedQos0> for Admission<'a> {
             payload: a.payload,
             costs: a.costs,
             targets: a.targets.as_slice(),
+            kept: Kept::Whole,
+        }
+    }
+}
+
+impl Admission<'_> {
+    /// The same message at QoS 0, of which `kept` is kept: no copy.
+    fn keeping(self, kept: Kept) -> Self {
+        let value = self.payload.length.get() > 0;
+        Self {
+            targets: &[],
+            costs: Costs {
+                references: References::new(u64::from(value)),
+                ..self.costs
+            },
+            kept,
+            ..self
         }
     }
 }
@@ -1809,6 +1829,29 @@ impl VolatileStore {
         }
     }
 
+    /// Keeps less of a retained message at QoS 0 that `reason` refuses.
+    fn exec_less(
+        &mut self,
+        recipe: &Recipe,
+        payload: &mut Option<SharedBytes>,
+        mut reason: RejectReason,
+    ) -> Step<CommitFacts> {
+        let mut kept = Kept::Whole;
+        while let Some(less) = kept.less(recipe, reason)
+            && let Some(value) = recipe.retained_qos0()
+        {
+            kept = less;
+            let mut admit = Admission::from(value).keeping(kept);
+            admit.expiry = recipe.message_expiry();
+            admit.properties = recipe.properties();
+            match self.exec_publication(admit, Some(&value.retain_targets), payload, None) {
+                Err(CommitErr::Refused(again)) => reason = again,
+                done => return done,
+            }
+        }
+        Err(CommitErr::Refused(reason))
+    }
+
     fn exec_publication(
         &mut self,
         admit: Admission<'_>,
@@ -1863,6 +1906,8 @@ impl VolatileStore {
         } else {
             false
         };
+        // Nothing is kept either of a message there is no room for.
+        let expired = expired || admit.kept == Kept::Nothing;
         let targets = admit.targets;
         if targets.len() > self.limits.max_targets_per_admission
             || (admit.will_source.is_none() && admit.topic.len() > self.limits.max_topic_bytes)
@@ -2279,9 +2324,7 @@ impl VolatileStore {
                 publication: admit.publication,
                 exchange,
             },
-            (None, None) => CommitFacts::RetainedQos0Stored {
-                publication: admit.publication,
-            },
+            (None, None) => admit.kept.facts(admit.publication),
         })
     }
 
@@ -2331,6 +2374,7 @@ impl VolatileStore {
                 payload: value.payload,
                 costs: value.costs,
                 targets: value.targets.as_slice(),
+                kept: Kept::Whole,
             },
             value.live_retain.as_ref(),
             payload,
@@ -2664,6 +2708,7 @@ impl VolatileStore {
             .iter()
             .filter(|(_, _, qos)| *qos != Qos::AtMostOnce)
             .count() as u32;
+        let replayed_qos0 = Some(replay_ids.len() as u32 - replayed);
 
         // --- Infallible mutation phase ---
         for (topic, Changed { held, leaves, .. }) in changed {
@@ -2734,6 +2779,7 @@ impl VolatileStore {
             session,
             route_revision: self.route_revision,
             replayed,
+            replayed_qos0,
         })
     }
 
@@ -3878,6 +3924,10 @@ impl VolatileStore {
                 Recipe::ConsumeDelivery(cmd) => self.exec_consume(cmd),
                 Recipe::SessionLifecycle(cmd) => self.exec_session(cmd),
             };
+            let res = match res {
+                Err(CommitErr::Refused(reason)) => self.exec_less(recipe, &mut payload, reason),
+                res => res,
+            };
             let wb = if res.is_ok() {
                 witness::bounds(recipe).ok().flatten()
             } else {
@@ -3891,13 +3941,14 @@ impl VolatileStore {
                     facts,
                     CommitFacts::PublicationAdmitted { .. }
                         | CommitFacts::RetainedQos0Stored { .. }
+                        | CommitFacts::RetainedQos0Short { value: true, .. }
                 ) {
                     self.paths.admitted += 1;
                 }
                 self.record_operation(
                     operation,
                     VRecipe::Frozen(frozen),
-                    Decision::Committed(facts),
+                    Decision::Committed(facts.in_receipt()),
                     witness_bounds,
                 );
                 self.revision += 1;

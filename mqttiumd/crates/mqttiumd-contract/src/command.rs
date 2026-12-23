@@ -712,6 +712,14 @@ impl Recipe {
             _ => None,
         }
     }
+    /// The Message Expiry Interval of a publication, and when it was read.
+    #[must_use]
+    pub fn message_expiry(&self) -> Option<crate::message_expiry::MessageExpiry> {
+        match self.inner_publication() {
+            Self::ExpiringPublication(value) => Some(value.expiry),
+            _ => None,
+        }
+    }
     /// Unwraps an `AnnotatedPublication` envelope to its inner publication recipe.
     #[must_use]
     pub fn inner_publication(&self) -> &Self {

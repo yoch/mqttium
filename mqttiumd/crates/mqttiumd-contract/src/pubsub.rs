@@ -101,6 +101,10 @@ pub enum Qos0Origin {
     Volatile {
         publication: VolatilePublicationId,
     },
+    /// The Will the operation `will` installed.
+    Will {
+        will: OperationId,
+    },
     Consumed {
         delivery: DeliveryId,
         operation: OperationId,
@@ -116,6 +120,9 @@ pub enum Qos0DropReason {
     PacketTooLarge,
     ConnectionClosed,
     OutputSaturated,
+    /// A reload of the access rules took the right to read its topic while
+    /// it waited.
+    AccessRevoked,
     WriteFailed,
 }
 impl Qos0DropReason {
@@ -129,6 +136,7 @@ impl Qos0DropReason {
             Self::PacketTooLarge => "packet_too_large",
             Self::ConnectionClosed => "connection_closed",
             Self::OutputSaturated => "output_saturated",
+            Self::AccessRevoked => "access_revoked",
             Self::WriteFailed => "write_failed",
         }
     }
@@ -182,6 +190,10 @@ pub struct PubackTarget {
     pub claim: OperationId,
     pub frame: EffectId,
 }
+
+/// The place of a stored delivery in the order of its session: its rows are
+/// read, and sent, in this order.
+pub type DeliveryPlace = DeliveryId;
 
 /// A coherent bounded work read; payload is loaded only for online work,
 /// never repeated in the startup metadata inventory.

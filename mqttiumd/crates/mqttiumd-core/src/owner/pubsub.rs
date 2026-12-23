@@ -11,10 +11,12 @@ use crate::contract::command::{
 use crate::contract::ids::{ContinuationId, OutboundPacketId};
 use crate::contract::packet::Qos2Ack;
 use crate::contract::pubsub::{
-    DeliveryClaim, DeliveryDiscardReason, FilterResults, GrantedSubscriptionChange, MAX_FILTERS,
-    PubackTarget, Qos0DropReason, Qos0Origin, VolatilePublicationId, WORK_PAGE_LIMIT, WorkItem,
+    DeliveryClaim, DeliveryDiscardReason, DeliveryPlace, FilterResults, GrantedSubscriptionChange,
+    MAX_FILTERS, PubackTarget, Qos0DropReason, Qos0Origin, VolatilePublicationId, WORK_PAGE_LIMIT,
+    WorkItem,
 };
 use alloc::collections::{BTreeSet, VecDeque};
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 // Isolated transition mutants. Production builds retain these false values.
 const MUTANT_EARLY_PI_RELEASE: bool = false;
@@ -30,6 +32,8 @@ pub(super) struct Control {
     pub(super) packet: InboundPacket,
     pub(super) results: FilterResults,
     pub(super) changes: BoundedVec<GrantedSubscriptionChange>,
+    /// The last identity reserved for the copies of retained values.
+    pub(super) last_copy: Option<PublicationId>,
     pub(super) in_flight: InFlight,
 }
 
@@ -43,33 +47,141 @@ pub(super) struct RetainedFlight {
     /// matched: on its commit, those that still exist at that revision
     /// owe a scan, and the step names them, also when the commit is known
     /// from a resolution, which names no target.
-    targets: alloc::boxed::Box<[(SessionId, Revision)]>,
+    targets: alloc::boxed::Box<[super::routing::Selected]>,
     /// The retained PUBLISH it stores: a fenced command is issued again
     /// from it (record 0071). Its topic and payload are shared, not copied.
     packet: InboundPacket,
+    /// The message has its record without a target: it has one at most,
+    /// whatever is lost of it later.
+    loss_recorded: bool,
+}
+
+impl RetainedFlight {
+    /// Records that the store keeps nothing of the message for some of those
+    /// it owed it to, unless the message has its record.
+    fn dropped(&self, reason: Qos0DropReason, draft: &mut Draft) -> Result<(), Stop> {
+        if self.loss_recorded {
+            return Ok(());
+        }
+        draft.emit(|| Effect::Qos0Dropped {
+            origin: Qos0Origin::Volatile {
+                publication: self.origin,
+            },
+            target: None,
+            reason,
+        })?;
+        Ok(())
+    }
+}
+
+/// A message published at QoS 0, for its connected receivers.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct LiveMessage {
+    /// The revision of the access policy they were chosen under
+    /// (`Owner::access_revision`): once it is replaced, each is judged again
+    /// as the message leaves.
+    pub access_revision: u64,
+    pub origin: Qos0Origin,
+    pub topic: SharedBytes,
+    pub payload: SharedBytes,
+    pub expiry: Option<MessageExpiry>,
+    pub properties: Option<alloc::sync::Arc<crate::contract::properties::PublishProperties>>,
+}
+
+/// A live message its receivers share in the queue of one owner. Its
+/// payload is there once, whatever their number, and is charged once: with
+/// the first of its places, until the last is gone.
+#[derive(Debug)]
+pub struct QueuedMessage {
+    pub message: LiveMessage,
+    /// Its places in the queue, and those that wait for a window. Only the
+    /// owner of the queue counts them.
+    queued: AtomicU32,
+    parked: AtomicU32,
+}
+
+impl From<LiveMessage> for QueuedMessage {
+    fn from(message: LiveMessage) -> Self {
+        Self {
+            message,
+            queued: AtomicU32::new(0),
+            parked: AtomicU32::new(0),
+        }
+    }
+}
+
+impl PartialEq for QueuedMessage {
+    fn eq(&self, other: &Self) -> bool {
+        self.message == other.message
+    }
+}
+impl Eq for QueuedMessage {}
+
+impl QueuedMessage {
+    fn bytes(&self) -> u64 {
+        self.message.payload.len() as u64
+    }
+
+    /// What one more place in the queue adds to its bytes.
+    pub(super) fn charge(&self) -> u64 {
+        self.next_charge(&self.queued)
+    }
+
+    /// What one more place adds to the total its first place is charged to.
+    fn next_charge(&self, places: &AtomicU32) -> u64 {
+        if places.load(Relaxed) == 0 {
+            self.bytes()
+        } else {
+            0
+        }
+    }
+
+    fn enter(&self, places: &AtomicU32, total: &mut u64) -> Result<(), CoreFault> {
+        *total = total
+            .checked_add(self.next_charge(places))
+            .ok_or(CoreFault::StalePlan)?;
+        places.fetch_add(1, Relaxed);
+        Ok(())
+    }
+
+    fn leave(&self, places: &AtomicU32, total: &mut u64) {
+        if places.fetch_sub(1, Relaxed) == 1 {
+            *total = total.saturating_sub(self.bytes());
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) struct Volatile {
-    pub(super) origin: Qos0Origin,
+    pub(super) shared: alloc::sync::Arc<QueuedMessage>,
     pub(super) target: SessionId,
     pub(super) connection: Option<ConnectionKey>,
-    pub(super) topic: SharedBytes,
-    pub(super) payload: SharedBytes,
-    pub(super) expiry: Option<alloc::boxed::Box<MessageExpiry>>,
-    pub(super) properties: Option<alloc::sync::Arc<crate::contract::properties::PublishProperties>>,
-    pub(super) frame: Option<EffectId>,
+    /// The RETAIN bit of its frame.
+    pub(super) retain: bool,
+}
+
+/// What a message published at QoS 0 gives its connected receivers.
+#[derive(Debug)]
+pub(super) enum Live {
+    /// Their places in the queue of this owner, and the continuation that
+    /// serves them, a new one if none runs.
+    Queued(alloc::vec::Vec<Volatile>, Option<ContinuationId>),
+    /// For the delivery shards.
+    Delegated(alloc::boxed::Box<super::DelegatedQos0Batch>),
 }
 
 impl Volatile {
+    fn message(&self) -> &LiveMessage {
+        &self.shared.message
+    }
+
     fn expiry(&self) -> Option<MessageExpiry> {
-        self.expiry.as_deref().copied()
+        self.message().expiry
     }
 }
 
 /// Compact accounting record for a volatile QoS 0 frame already handed to the
-/// transport (`Effect::EmitQos0`), dropping `topic`, `payload`, and `properties`
-/// references immediately after emission.
+/// transport (`Effect::EmitQos0`).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) struct InFlightVolatile {
     pub(super) origin: Qos0Origin,
@@ -77,6 +189,9 @@ pub(super) struct InFlightVolatile {
     pub(super) connection: ConnectionKey,
     pub(super) payload_len: u64,
     pub(super) expiry: Option<alloc::boxed::Box<MessageExpiry>>,
+    /// The message, when it went through the queue: the charge of its
+    /// payload is shared (`QueuedMessage`).
+    pub(super) shared: Option<alloc::sync::Arc<QueuedMessage>>,
 }
 
 impl InFlightVolatile {
@@ -87,11 +202,12 @@ impl InFlightVolatile {
     fn from_volatile(item: Volatile) -> Result<Self, CoreFault> {
         let connection = item.connection.ok_or(CoreFault::StalePlan)?;
         Ok(Self {
-            origin: item.origin,
+            origin: item.message().origin,
             target: item.target,
             connection,
-            payload_len: item.payload.len() as u64,
-            expiry: item.expiry,
+            payload_len: item.shared.bytes(),
+            expiry: item.expiry().map(alloc::boxed::Box::new),
+            shared: Some(item.shared),
         })
     }
 }
@@ -126,6 +242,39 @@ struct Lane {
     parked: VecDeque<Volatile>,
     /// Whether the lane is in `VolatileQueue::ready`.
     ready: bool,
+    /// Whether it is closed: nothing leaves it (`Qos0Hold`).
+    held: bool,
+}
+
+/// While a session is connected, the messages published at QoS 0 reach it
+/// by the lane of its connection only. Connected means its settings are
+/// installed (`Owner::settled_connection`). The store holds one for it in
+/// two cases: a message committed while it was not connected, and a copy of
+/// a retained value that its SUBSCRIBE gave it. Both are older than every
+/// message that enters the lane afterwards, and a client keeps the last
+/// value it reads (MQTT-4.6.0-5 of MQTT 5, MQTT-4.6.0-6 of 3.1.1): the lane
+/// stays closed until the reads have passed `last` and no such row up to it
+/// is unsent. A read begun after `last` was raised has reached it. Nothing
+/// is counted: a row refused, expired or purged is one that no read finds.
+#[derive(Debug, Default)]
+pub(super) struct Qos0Hold {
+    /// The last such row.
+    last: Option<DeliveryPlace>,
+    /// `last` when the read in progress began, from the first row.
+    asked: Option<DeliveryPlace>,
+    /// The reads of this connection have passed this row.
+    read: Option<DeliveryPlace>,
+    /// A command submitted before the session came back may still store one
+    /// for it (`Owner::stored_qos0_open`).
+    awaits: bool,
+}
+
+/// The place after every row of `publication`, before those of the next.
+const fn row_of(publication: PublicationId) -> DeliveryPlace {
+    DeliveryPlace {
+        publication,
+        index: u32::MAX,
+    }
 }
 
 #[derive(Debug)]
@@ -159,10 +308,6 @@ impl VolatileQueue {
         })
     }
 
-    pub(super) fn capacity(&self) -> usize {
-        self.capacity
-    }
-
     pub(super) fn len(&self) -> usize {
         self.pending.len() + self.inflight.len() + self.parked_len
     }
@@ -171,19 +316,23 @@ impl VolatileQueue {
         self.len() == 0
     }
 
-    pub(super) fn payload_bytes(&self) -> u64 {
-        self.payload_bytes
+    /// Whether the queue holds one more message to `count` receivers, of
+    /// whose payload `bytes` are not charged yet.
+    pub(super) fn holds(&self, count: usize, bytes: u64, payload_limit: u64) -> bool {
+        count <= self.capacity - self.len()
+            && self
+                .payload_bytes
+                .checked_add(bytes)
+                .is_some_and(|total| total <= payload_limit)
     }
 
     pub(super) fn push_pending(&mut self, item: Volatile) -> Result<(), CoreFault> {
         if self.len() >= self.capacity {
             return Err(CoreFault::StalePlan);
         }
-        self.payload_bytes = self
-            .payload_bytes
-            .checked_add(item.payload.len() as u64)
-            .ok_or(CoreFault::StalePlan)?;
-        if item.expiry.is_some() {
+        item.shared
+            .enter(&item.shared.queued, &mut self.payload_bytes)?;
+        if item.expiry().is_some() {
             self.expiring_count += 1;
         }
         self.pending.push_back(item);
@@ -207,6 +356,42 @@ impl VolatileQueue {
         self.lanes.get(&generation).map_or(0, |lane| lane.window)
     }
 
+    /// Whether a message of `generation` may leave without waiting.
+    fn open(&self, generation: ConnectionGeneration) -> bool {
+        self.lanes
+            .get(&generation)
+            .is_none_or(|lane| !lane.held && lane.parked.is_empty() && lane.window < QOS0_WINDOW)
+    }
+
+    /// Closes the lane of `generation` (`Qos0Hold`).
+    fn hold(&mut self, generation: ConnectionGeneration) {
+        let lane = self.lanes.get_or_insert_default(generation);
+        lane.held = true;
+        if core::mem::take(&mut lane.ready) {
+            self.ready.retain(|ready| *ready != generation);
+        }
+    }
+
+    /// Whether the lane of `generation`, once open, has a message to serve.
+    pub(super) fn release_wakes(&self, generation: ConnectionGeneration) -> bool {
+        self.lanes
+            .get(&generation)
+            .is_some_and(|lane| lane.held && !lane.parked.is_empty() && lane.window < QOS0_WINDOW)
+    }
+
+    /// Opens the lane of `generation`.
+    fn release(&mut self, generation: ConnectionGeneration) {
+        let wakes = self.release_wakes(generation);
+        if let Some(lane) = self.lanes.get_mut(&generation) {
+            lane.held = false;
+            if wakes {
+                lane.ready = true;
+                self.ready.push_back(generation);
+            }
+        }
+        self.lane_done(generation);
+    }
+
     /// Deliveries of `generation` that wait for its window.
     fn parked(&self, generation: ConnectionGeneration) -> usize {
         self.lanes
@@ -214,16 +399,21 @@ impl VolatileQueue {
             .map_or(0, |lane| lane.parked.len())
     }
 
-    /// Whether one more delivery of `bytes` may wait for a window: within
+    /// Whether one more delivery of `item` may wait for a window: within
     /// what one connection may keep waiting, and within half of the queue
     /// and of its payload, so that connections that wait never take the
     /// place of the publications of the others.
-    fn may_park(&self, generation: ConnectionGeneration, bytes: usize, payload_limit: u64) -> bool {
+    fn may_park(
+        &self,
+        generation: ConnectionGeneration,
+        item: &QueuedMessage,
+        payload_limit: u64,
+    ) -> bool {
         self.parked(generation) < QOS0_PARKED
             && self.parked_len < self.capacity / 2
             && self
                 .parked_bytes
-                .checked_add(bytes as u64)
+                .checked_add(item.next_charge(&item.parked))
                 .is_some_and(|total| total <= payload_limit / 2)
     }
 
@@ -245,25 +435,27 @@ impl VolatileQueue {
     }
 
     fn forget(&mut self, item: &Volatile) {
-        self.payload_bytes = self.payload_bytes.saturating_sub(item.payload.len() as u64);
-        if item.expiry.is_some() {
+        item.shared
+            .leave(&item.shared.queued, &mut self.payload_bytes);
+        if item.expiry().is_some() {
             self.expiring_count = self.expiring_count.saturating_sub(1);
         }
     }
 
     fn forget_inflight(&mut self, item: &InFlightVolatile) {
-        self.payload_bytes = self.payload_bytes.saturating_sub(item.payload_len);
+        match &item.shared {
+            Some(shared) => shared.leave(&shared.queued, &mut self.payload_bytes),
+            None => self.payload_bytes = self.payload_bytes.saturating_sub(item.payload_len),
+        }
         if item.expiry.is_some() {
             self.expiring_count = self.expiring_count.saturating_sub(1);
         }
     }
 
     fn lane_done(&mut self, generation: ConnectionGeneration) {
-        if self
-            .lanes
-            .get(&generation)
-            .is_some_and(|lane| lane.window == 0 && lane.parked.is_empty() && !lane.ready)
-        {
+        if self.lanes.get(&generation).is_some_and(|lane| {
+            lane.window == 0 && lane.parked.is_empty() && !lane.ready && !lane.held
+        }) {
             self.lanes.remove(&generation);
         }
     }
@@ -310,10 +502,8 @@ impl VolatileQueue {
         let item = self.pending.pop_front().ok_or(CoreFault::StalePlan)?;
         let generation = Self::generation_of(&item)?;
         self.parked_len += 1;
-        self.parked_bytes = self
-            .parked_bytes
-            .checked_add(item.payload.len() as u64)
-            .ok_or(CoreFault::StalePlan)?;
+        item.shared
+            .enter(&item.shared.parked, &mut self.parked_bytes)?;
         self.lanes
             .get_or_insert_default(generation)
             .parked
@@ -336,7 +526,8 @@ impl VolatileQueue {
             lane.window += 1;
         }
         self.parked_len = self.parked_len.saturating_sub(1);
-        self.parked_bytes = self.parked_bytes.saturating_sub(item.payload.len() as u64);
+        item.shared
+            .leave(&item.shared.parked, &mut self.parked_bytes);
         if stays {
             self.ready.push_back(generation);
         }
@@ -362,7 +553,7 @@ impl VolatileQueue {
         self.inflight
             .get(&effect)
             .and_then(|item| self.lanes.get(&item.connection.generation))
-            .is_some_and(|lane| !lane.parked.is_empty() && !lane.ready)
+            .is_some_and(|lane| !lane.parked.is_empty() && !lane.ready && !lane.held)
     }
 
     fn remove_inflight(&mut self, effect: EffectId) -> Result<(), CoreFault> {
@@ -371,7 +562,7 @@ impl VolatileQueue {
         let generation = item.connection.generation;
         if let Some(lane) = self.lanes.get_mut(&generation) {
             lane.window = lane.window.saturating_sub(1);
-            if !lane.parked.is_empty() && !lane.ready {
+            if !lane.parked.is_empty() && !lane.ready && !lane.held {
                 lane.ready = true;
                 self.ready.push_back(generation);
             }
@@ -411,6 +602,11 @@ pub(super) struct State {
     /// ends before a clean terminal page: the debt is the session's. At
     /// most one entry per session.
     pub(super) discovery_owed: BTreeSet<SessionId>,
+    /// The sessions whose lane is closed, or will be when they come back.
+    /// With shards, the shard of a session keeps it.
+    pub(super) qos0_holds: BTreeMap<SessionId, Qos0Hold>,
+    /// What a coordinator has not told its shards yet (`Owner::hold_qos0`).
+    pub(super) qos0_holds_told: alloc::vec::Vec<(SessionId, Option<DeliveryPlace>, bool)>,
     pub(super) pending_non_inline_pubs: BTreeSet<PublicationId>,
     pub(super) control: Option<Control>,
     pub(super) retained: Option<RetainedFlight>,
@@ -432,9 +628,12 @@ pub(super) enum Change {
     RetainedSubmit {
         connection: usize,
         flight: alloc::boxed::Box<RetainedFlight>,
+        live: Option<Live>,
     },
+    /// `whole`: its copies are stored, with its value.
     RetainedDone {
         finished: Finished,
+        whole: bool,
     },
     /// A fenced retained QoS 0 command, kept for its reissue at `deadline`.
     RetainedFenceKept {
@@ -448,19 +647,13 @@ pub(super) enum Change {
     Qos0Admit {
         connection: usize,
         ingress_order: u64,
-        records: alloc::vec::Vec<Volatile>,
-        continuation: Option<ContinuationId>,
+        live: Option<Live>,
     },
     Qos0Direct {
         connection: usize,
         ingress_order: u64,
         effect: EffectId,
         inflight: InFlightVolatile,
-    },
-    Qos0Delegated {
-        connection: usize,
-        ingress_order: u64,
-        batch: alloc::boxed::Box<super::DelegatedQos0Batch>,
     },
     Qos0Send {
         effect: EffectId,
@@ -485,6 +678,12 @@ pub(super) enum Change {
         continuation: Option<ContinuationId>,
     },
     Qos0Idle,
+    /// The lane of `session`, on `generation`, opens (`Qos0Hold`).
+    Qos0HoldEnds {
+        session: SessionId,
+        generation: ConnectionGeneration,
+        continuation: Option<ContinuationId>,
+    },
     Consume {
         slot: usize,
         in_flight: InFlight,
@@ -504,6 +703,8 @@ pub(super) enum Change {
     Control(alloc::boxed::Box<Control>),
     ControlEnd {
         revision: Option<Revision>,
+        /// After the last copy at QoS 0 its SUBSCRIBE may have made.
+        last_copy: Option<DeliveryPlace>,
         finished: Finished,
     },
     Scan {
@@ -626,6 +827,8 @@ impl State {
             deliveries: Deliveries::new(config.max_deliveries, max_sessions)?,
             non_inline_by_session: SegmentedMap::with_limit(max_sessions),
             discovery_owed: BTreeSet::new(),
+            qos0_holds: BTreeMap::new(),
+            qos0_holds_told: alloc::vec::Vec::new(),
             pending_non_inline_pubs: BTreeSet::new(),
             control: None,
             retained: None,
@@ -803,7 +1006,16 @@ impl State {
         work: &dyn crate::work::WorkObserver,
     ) -> alloc::vec::Vec<(DeliveryId, SessionId, Finished)> {
         self.connections.remove_generation(generation);
+        self.volatile.release(generation);
         self.deliveries.close_generation(generation, work)
+    }
+
+    /// The continuation a step emitted, if any, now runs.
+    pub(super) fn start_continuation(&mut self, continuation: Option<ContinuationId>) {
+        if continuation.is_some() {
+            self.continuation = continuation;
+            self.continuations_started = true;
+        }
     }
 
     pub(super) fn deadline_is_live(&self, token: DeadlineToken) -> bool {
@@ -953,6 +1165,9 @@ impl Owner {
         }
         let generation = generation?;
         let index = self.pubsub.connection(generation)?;
+        if self.qos0_hold_ends(session, generation) {
+            return Some(generation);
+        }
         let settings = self.pubsub.connections.as_slice()[index];
         let room = self.pubsub.active(generation) < usize::from(settings.receive_maximum);
         let needs_scan = settings.rescan_needed || self.pubsub.connections.has_after(generation);
@@ -1033,6 +1248,137 @@ impl Owner {
             || (!self.scan_fences.is_empty() && self.scan_fences.contains(&session))
     }
 
+    /// A message published at QoS 0 is stored for `session`, at `last`:
+    /// committed while the session was not connected, or copied by its
+    /// SUBSCRIBE. `None`: a command that could store one was refused. Said
+    /// before the session is marked for the read that finds the row;
+    /// recovery says it too, and a coordinator tells it to the shard of the
+    /// session.
+    pub fn hold_qos0(&mut self, session: SessionId, last: Option<DeliveryPlace>) {
+        // Asked again when the session comes back (`connect_qos0_hold`).
+        let awaits = self.settled_connection(session).is_some() && self.stored_qos0_open(session);
+        if self.delegated_deliveries {
+            self.pubsub.qos0_holds_told.push((session, last, awaits));
+        } else {
+            self.raise_qos0_hold(session, last, awaits);
+            // A read from the start, whatever the one in flight brings.
+            if last.is_some() {
+                self.shard_notify_dirty(session, true);
+            }
+        }
+    }
+
+    /// `hold_qos0`, on the owner that keeps the lane of `session`; `awaits`
+    /// is `stored_qos0_open`.
+    pub fn raise_qos0_hold(
+        &mut self,
+        session: SessionId,
+        last: Option<DeliveryPlace>,
+        awaits: bool,
+    ) {
+        if last.is_some() {
+            self.pubsub.qos0_holds.entry(session).or_default();
+        }
+        if let Some(hold) = self.pubsub.qos0_holds.get_mut(&session) {
+            hold.last = hold.last.max(last);
+            hold.awaits = awaits;
+            if last.is_some() {
+                // Commits are not in the order of the places.
+                hold.asked = None;
+                hold.read = None;
+            }
+            if let Some(generation) = self.settled_connection(session) {
+                self.pubsub.volatile.hold(generation);
+            }
+        }
+    }
+
+    /// `session` is connected: its lane is closed if a row waits for it, or
+    /// if a command may still store one (`awaits`: `stored_qos0_open`). A
+    /// message submitted from now on reaches it by the lane.
+    pub fn connect_qos0_hold(&mut self, session: SessionId, awaits: bool) {
+        if !awaits && !self.pubsub.qos0_holds.contains_key(&session) {
+            return;
+        }
+        let Some(generation) = self.settled_connection(session) else {
+            return;
+        };
+        // With no read owed, its rows are in memory.
+        let known = !self.pubsub.connections.discovery_unfinished(generation);
+        let hold = self.pubsub.qos0_holds.entry(session).or_default();
+        hold.asked = None;
+        hold.read = hold.last.filter(|_| known);
+        hold.awaits = awaits;
+        self.pubsub.volatile.hold(generation);
+    }
+
+    /// Whether a command without its last answer, fenced or not, may store
+    /// a message published at QoS 0 for `session`.
+    #[must_use]
+    pub fn stored_qos0_open(&self, session: SessionId) -> bool {
+        self.pubsub.retained.as_ref().is_some_and(|flight| {
+            (flight.targets.iter())
+                .any(|target| target.session == session && self.survives(session, target.revision))
+        }) || self.will_qos0_open(session)
+    }
+
+    /// Whether nothing keeps the lane of `session` closed any more.
+    fn qos0_hold_ends(&self, session: SessionId, generation: ConnectionGeneration) -> bool {
+        !self.pubsub.qos0_holds.is_empty()
+            && self.pubsub.qos0_holds.get(&session).is_some_and(|hold| {
+                !hold.awaits
+                    && hold.read >= hold.last
+                    && hold.last.is_none_or(|last| {
+                        !self.pubsub.deliveries.has_unsent_qos0(
+                            session,
+                            generation,
+                            self.message_now,
+                            last,
+                        )
+                    })
+            })
+    }
+
+    /// The continuation that serves the lane of `generation` once open, if
+    /// it has something to serve and none runs.
+    pub(super) fn plan_qos0_release(
+        &self,
+        generation: ConnectionGeneration,
+        draft: &mut Draft,
+    ) -> Result<Option<ContinuationId>, Stop> {
+        if self.pubsub.continuation.is_none() && self.pubsub.volatile.release_wakes(generation) {
+            return self.qos0_continuation(draft).map(Some);
+        }
+        Ok(None)
+    }
+
+    /// What the close of `closed` ends: each consumed QoS 0 row held for it
+    /// is dropped, and its lane opens, to drop what waited.
+    pub(super) fn plan_closed_qos0(
+        &self,
+        closed: ConnectionGeneration,
+        draft: &mut Draft,
+    ) -> Result<(), Stop> {
+        if self.pubsub.deliveries.has_qos0_ready() {
+            for (delivery, target, operation) in self
+                .pubsub
+                .deliveries
+                .qos0_ready_for_generation(closed, &*self.work)
+            {
+                draft.emit(|| Effect::Qos0Dropped {
+                    origin: Qos0Origin::Consumed {
+                        delivery,
+                        operation,
+                    },
+                    target: Some(target),
+                    reason: Qos0DropReason::ConnectionClosed,
+                })?;
+            }
+        }
+        draft.closed_continuation = self.plan_qos0_release(closed, draft)?;
+        Ok(())
+    }
+
     /// Whether `token` ends the delay of a fenced retained command. It then
     /// goes again or, its session ended, is dropped: the packets that wait
     /// for it may have no other answer to wake them.
@@ -1102,30 +1448,69 @@ impl Owner {
                 draft,
             );
         }
-        let Some(flight) = self.retained_qos0_flight(session, origin, packet, draft)? else {
-            return Ok(changed(Change::Qos0Admit {
-                connection,
+        let source = &self.sessions.as_slice()[session];
+        let live = Qos0Origin::Volatile {
+            publication: VolatilePublicationId {
+                source: ConnectionKey {
+                    session: source.id,
+                    generation,
+                },
                 ingress_order,
-                records: alloc::vec::Vec::new(),
-                continuation: None,
-            }));
+            },
         };
+        // Dropped for more receivers than an admission takes, the message
+        // still gives its topic its value.
+        let selected = self.select_qos0(source, topic, live, draft)?;
+        // A connected receiver, that is one whose settings are installed,
+        // gets the message by its lane, at once, as any published at QoS 0:
+        // it keeps its order with them. The store keeps the value, and a
+        // copy for each of the others (record 0032).
+        let mut lanes = alloc::vec::Vec::new();
+        let mut absent = alloc::vec::Vec::new();
+        for target in selected.iter().flat_map(|selected| selected.iter()) {
+            match self.settled_connection(target.session) {
+                Some(generation) => lanes.push(super::DelegatedQos0Target {
+                    target: target.session,
+                    connection: Some(ConnectionKey {
+                        session: target.session,
+                        generation,
+                    }),
+                    retain: target.rap,
+                }),
+                None => absent.push(*target),
+            }
+        }
+        let mut flight =
+            self.retained_qos0_flight(session, origin, packet, absent.into(), draft)?;
+        let message = LiveMessage {
+            access_revision: self.access_revision(),
+            origin: live,
+            topic: topic.clone(),
+            payload: payload.clone(),
+            expiry: *expiry,
+            properties: properties.clone(),
+        };
+        let count = lanes.len();
+        let live = self.plan_live(message, lanes.into_iter(), count, draft)?;
+        flight.loss_recorded = selected.is_none() || (count != 0 && live.is_none());
         Ok(changed(Change::RetainedSubmit {
             connection,
             flight: alloc::boxed::Box::new(flight),
+            live,
         }))
     }
     /// Submits the retained QoS 0 command of `packet` from the session at
-    /// `session`, routed at the current revision: the first time, and
-    /// again under a fresh operation after a resolution fenced it. `None`
-    /// once it is dropped for want of fan-out capacity.
+    /// `session`, with a copy for each of `targets`, at the current route
+    /// revision: the first time, and again under a fresh operation after a
+    /// resolution fenced it.
     fn retained_qos0_flight(
         &self,
         session: usize,
         origin: (ConnectionGeneration, u64),
         packet: &InboundPacket,
+        targets: alloc::boxed::Box<[super::routing::Selected]>,
         draft: &mut Draft,
-    ) -> Result<Option<RetainedFlight>, Stop> {
+    ) -> Result<RetainedFlight, Stop> {
         let (generation, ingress_order) = origin;
         let InboundPacket::Publish {
             topic,
@@ -1137,36 +1522,8 @@ impl Owner {
         else {
             return Err(IMPOSSIBLE);
         };
-        let limits = self.limits.ok_or(IMPOSSIBLE)?;
         let source = &self.sessions.as_slice()[session];
-        let selected = match self.route_index.select_client(
-            self.routes.as_slice(),
-            self.sessions.as_slice(),
-            &self.session_by_id,
-            Some(source.client_id.as_slice()),
-            topic.as_slice(),
-            Qos::AtMostOnce,
-            limits.max_targets,
-        ) {
-            Ok(selected) => selected,
-            Err(super::routing::Refusal::Revision) => return Err(IMPOSSIBLE),
-            Err(super::routing::Refusal::Capacity) => {
-                draft.emit(|| Effect::Qos0Dropped {
-                    origin: Qos0Origin::Volatile {
-                        publication: VolatilePublicationId {
-                            source: ConnectionKey {
-                                session: source.id,
-                                generation,
-                            },
-                            ingress_order,
-                        },
-                    },
-                    target: None,
-                    reason: Qos0DropReason::CapacityExceeded,
-                })?;
-                return Ok(None);
-            }
-        };
+        let selected = targets;
         let operation = self.operation(draft)?;
         let request = RequestId::new(
             self.incarnation,
@@ -1254,7 +1611,7 @@ impl Owner {
             recipe
         };
         let in_flight = self.plan_submission(operation, recipe, Some(payload.clone()), draft)?;
-        Ok(Some(RetainedFlight {
+        Ok(RetainedFlight {
             publication,
             origin: VolatilePublicationId {
                 source: ConnectionKey {
@@ -1265,12 +1622,10 @@ impl Owner {
             },
             in_flight,
             retired: false,
-            targets: selected
-                .iter()
-                .map(|target| (target.session, target.revision))
-                .collect(),
+            targets: selected,
             packet: packet.clone(),
-        }))
+            loss_recorded: false,
+        })
     }
     fn plan_retained_qos0_result(
         &self,
@@ -1305,14 +1660,19 @@ impl Owner {
             .in_flight
             .phase
             .on(CommandEvent::StoreResult(OutcomeClass::of(&outcome)));
+        let mut dropped = |reason| flight.dropped(reason, draft);
         let (phase, facts) = match (verdict, outcome) {
             (Verdict::Transition(CommandPhase::Committed), StoreOutcome::Committed(facts)) => {
-                if facts
-                    != (CommitFacts::RetainedQos0Stored {
-                        publication: flight.publication,
-                    })
-                {
-                    return Err(Stop::Fatal(CoreFault::ContradictoryOutcome { operation }));
+                match facts {
+                    CommitFacts::RetainedQos0Stored { publication }
+                        if publication == flight.publication => {}
+                    // Dropped for the absent sessions.
+                    CommitFacts::RetainedQos0Short { publication, .. }
+                        if publication == flight.publication =>
+                    {
+                        dropped(Qos0DropReason::CapacityExceeded)?;
+                    }
+                    _ => return Err(Stop::Fatal(CoreFault::ContradictoryOutcome { operation })),
                 }
                 (CommandPhase::Consumed, Some(facts))
             }
@@ -1338,20 +1698,20 @@ impl Owner {
                     deadline,
                 })));
             }
+            // `PreconditionFailed` cannot come here while the publisher's
+            // session exists. A session keeps its revision until it ends,
+            // and the route revision moves with a subscription change or
+            // the end of a session. None is open when the command leaves
+            // (`routes_may_move`); a later change reaches the store behind
+            // it, and a later end waits for its answer.
             (
                 Verdict::Transition(CommandPhase::RejectedCertain),
                 StoreOutcome::RejectedCertain(reason),
             ) => {
-                draft.emit(|| Effect::Qos0Dropped {
-                    origin: Qos0Origin::Volatile {
-                        publication: flight.origin,
-                    },
-                    target: None,
-                    reason: if matches!(reason, RejectReason::CapacityExceeded(_)) {
-                        Qos0DropReason::CapacityExceeded
-                    } else {
-                        Qos0DropReason::WriteFailed
-                    },
+                dropped(if matches!(reason, RejectReason::CapacityExceeded(_)) {
+                    Qos0DropReason::CapacityExceeded
+                } else {
+                    Qos0DropReason::WriteFailed
                 })?;
                 (CommandPhase::RejectedCertain, None)
             }
@@ -1371,6 +1731,7 @@ impl Owner {
         };
         draft.receipt_consumed = Some(operation);
         Ok(Some(changed(Change::RetainedDone {
+            whole: matches!(facts, Some(CommitFacts::RetainedQos0Stored { .. })),
             finished: Finished::new(operation, flight.in_flight.answers.clone(), phase, facts),
         })))
     }
@@ -1429,96 +1790,36 @@ impl Owner {
             ingress_order,
         };
         let origin = Qos0Origin::Volatile { publication };
-        let selected = match self.route_index.select_client(
-            self.routes.as_slice(),
-            self.sessions.as_slice(),
-            &self.session_by_id,
-            Some(source.client_id.as_slice()),
-            topic.as_slice(),
-            Qos::AtMostOnce,
-            limits.max_targets,
-        ) {
-            Ok(selected) => Some(selected),
-            Err(super::routing::Refusal::Capacity) => None,
-            Err(super::routing::Refusal::Revision) => return Err(IMPOSSIBLE),
-        };
-        let count = selected.as_ref().map_or(0, super::routing::Selection::len);
-        if self.delegated_deliveries {
-            if count == 0 || selected.is_none() {
-                draft.emit(|| Effect::Qos0Dropped {
-                    origin,
-                    target: None,
-                    reason: if count == 0 && selected.is_some() {
-                        Qos0DropReason::NoSubscribers
-                    } else {
-                        Qos0DropReason::CapacityExceeded
-                    },
-                })?;
-                return Ok(changed(Change::Qos0Admit {
-                    connection,
-                    ingress_order,
-                    records: alloc::vec::Vec::new(),
-                    continuation: None,
-                }));
-            }
-            let mut targets = alloc::vec::Vec::with_capacity(count);
-            for target in selected.ok_or(IMPOSSIBLE)?.iter() {
-                let target_conn =
-                    self.connection_of(target.session)
-                        .map(|generation| ConnectionKey {
-                            session: target.session,
-                            generation,
-                        });
-                targets.push(super::DelegatedQos0Target {
-                    target: target.session,
-                    connection: target_conn,
-                });
-            }
-            return Ok(changed(Change::Qos0Delegated {
+        let admit = |live| {
+            Ok(changed(Change::Qos0Admit {
                 connection,
                 ingress_order,
-                batch: alloc::boxed::Box::new(super::DelegatedQos0Batch {
-                    origin,
-                    topic: topic.clone(),
-                    payload: payload.clone(),
-                    expiry: *expiry,
-                    properties: properties.clone(),
-                    targets,
-                }),
-            }));
-        }
-        let used = self.pubsub.volatile.payload_bytes();
-        let fits = selected.is_some()
-            && count <= self.pubsub.volatile.capacity() - self.pubsub.volatile.len()
-            && (payload.len() as u64)
-                .checked_mul(count as u64)
-                .and_then(|n| n.checked_add(used))
-                .is_some_and(|n| n <= self.pubsub.payload_limit.get());
-        if count == 0 || !fits {
+                live,
+            }))
+        };
+        let Some(selected) = self.select_qos0(source, topic, origin, draft)? else {
+            return admit(None);
+        };
+        if selected.len() == 0 {
             draft.emit(|| Effect::Qos0Dropped {
                 origin,
                 target: None,
-                reason: if count == 0 && selected.is_some() {
-                    Qos0DropReason::NoSubscribers
-                } else {
-                    Qos0DropReason::CapacityExceeded
-                },
+                reason: Qos0DropReason::NoSubscribers,
             })?;
-            return Ok(changed(Change::Qos0Admit {
-                connection,
-                ingress_order,
-                records: alloc::vec::Vec::new(),
-                continuation: None,
-            }));
+            return admit(None);
         }
         if self.inline_claim_enabled
-            && count == 1
+            && !self.delegated_deliveries
+            && selected.len() == 1
             && !self.pubsub.volatile.has_pending()
             && self.pubsub.volatile.ready.is_empty()
-            && let Some(target) = selected.as_ref().and_then(|s| s.iter().next())
+            && let Some(target) = selected.iter().next()
             && let Some(target_gen) = self.connection_of(target.session)
-            && self.pubsub.volatile.parked(target_gen) == 0
-            && self.pubsub.volatile.window(target_gen) < QOS0_WINDOW
+            && self.pubsub.volatile.open(target_gen)
+            && self
+                .pubsub
+                .volatile
+                .holds(1, payload.len() as u64, self.pubsub.payload_limit.get())
             && expiry.is_none_or(|exp| {
                 self.message_now
                     .is_some_and(|now| matches!(exp.state(now), Ok(ExpiryState::Fresh { .. })))
@@ -1542,40 +1843,110 @@ impl Owner {
                         connection: target_conn,
                         payload_len: payload.len() as u64,
                         expiry: expiry.map(alloc::boxed::Box::new),
+                        shared: None,
                     },
                 }));
             }
         }
-        let mut records = alloc::vec::Vec::with_capacity(count);
-        for target in selected.ok_or(IMPOSSIBLE)?.iter() {
-            let connection = self
+        let message = LiveMessage {
+            access_revision: self.access_revision(),
+            origin,
+            topic: topic.clone(),
+            payload: payload.clone(),
+            expiry: *expiry,
+            properties: properties.clone(),
+        };
+        let targets = selected.iter().map(|target| super::DelegatedQos0Target {
+            target: target.session,
+            connection: self
                 .connection_of(target.session)
                 .map(|generation| ConnectionKey {
                     session: target.session,
                     generation,
-                });
-            records.push(Volatile {
-                origin,
-                target: target.session,
-                connection,
-                topic: topic.clone(),
-                payload: payload.clone(),
-                expiry: expiry.map(alloc::boxed::Box::new),
-                properties: properties.clone(),
-                frame: None,
-            });
+                }),
+            retain: false,
+        });
+        admit(self.plan_live(message, targets, selected.len(), draft)?)
+    }
+
+    /// The receivers of a message `source` publishes at QoS 0 to `topic`;
+    /// `None`: more than an admission takes, and it is dropped.
+    fn select_qos0(
+        &self,
+        source: &super::Session,
+        topic: &SharedBytes,
+        origin: Qos0Origin,
+        draft: &mut Draft,
+    ) -> Result<Option<super::routing::Selection>, Stop> {
+        match self.route_index.select_client(
+            self.routes.as_slice(),
+            self.sessions.as_slice(),
+            &self.session_by_id,
+            Some(source.client_id.as_slice()),
+            topic.as_slice(),
+            Qos::AtMostOnce,
+            self.limits.ok_or(IMPOSSIBLE)?.max_targets,
+        ) {
+            Ok(selected) => Ok(Some(selected)),
+            Err(super::routing::Refusal::Revision) => Err(IMPOSSIBLE),
+            Err(super::routing::Refusal::Capacity) => {
+                draft.emit(|| Effect::Qos0Dropped {
+                    origin,
+                    target: None,
+                    reason: Qos0DropReason::CapacityExceeded,
+                })?;
+                Ok(None)
+            }
         }
+    }
+
+    /// `message`, published at QoS 0, for the lanes of its `count` receivers
+    /// `targets`, in the order it was received. It is dropped for all when
+    /// the queue has no room for it.
+    pub(super) fn plan_live(
+        &self,
+        message: LiveMessage,
+        targets: impl Iterator<Item = super::DelegatedQos0Target>,
+        count: usize,
+        draft: &mut Draft,
+    ) -> Result<Option<Live>, Stop> {
+        if count == 0 {
+            return Ok(None);
+        }
+        if self.delegated_deliveries {
+            return Ok(Some(Live::Delegated(alloc::boxed::Box::new(
+                super::DelegatedQos0Batch {
+                    message,
+                    targets: targets.collect(),
+                },
+            ))));
+        }
+        if !self.pubsub.volatile.holds(
+            count,
+            message.payload.len() as u64,
+            self.pubsub.payload_limit.get(),
+        ) {
+            draft.emit(|| Effect::Qos0Dropped {
+                origin: message.origin,
+                target: None,
+                reason: Qos0DropReason::CapacityExceeded,
+            })?;
+            return Ok(None);
+        }
+        let shared = alloc::sync::Arc::new(QueuedMessage::from(message));
+        let mut items = alloc::vec::Vec::with_capacity(count);
+        items.extend(targets.map(|to| Volatile {
+            shared: shared.clone(),
+            target: to.target,
+            connection: to.connection,
+            retain: to.retain,
+        }));
         let continuation = if self.pubsub.continuation.is_none() {
             Some(self.qos0_continuation(draft)?)
         } else {
             None
         };
-        Ok(changed(Change::Qos0Admit {
-            connection,
-            ingress_order,
-            records,
-            continuation,
-        }))
+        Ok(Some(Live::Queued(items, continuation)))
     }
 
     fn qos0_fits(
@@ -1623,7 +1994,7 @@ impl Owner {
             if !closed && window >= QOS0_WINDOW {
                 return Err(IMPOSSIBLE);
             }
-            let reason = self.qos0_drop_reason(v)?;
+            let reason = self.qos0_drop_reason(v, true)?;
             let window = window + usize::from(reason.is_none());
             let stays =
                 self.pubsub.volatile.parked(generation) > 1 && (closed || window < QOS0_WINDOW);
@@ -1638,7 +2009,7 @@ impl Owner {
             let effect = match reason {
                 Some(reason) => {
                     draft.emit(|| Effect::Qos0Dropped {
-                        origin: v.origin,
+                        origin: v.message().origin,
                         target: Some(v.target),
                         reason,
                     })?;
@@ -1660,30 +2031,31 @@ impl Owner {
         } else {
             None
         };
-        if let Some(reason) = self.qos0_drop_reason(v)? {
+        let leaves = v
+            .connection
+            .is_some_and(|key| self.pubsub.volatile.open(key.generation));
+        if let Some(reason) = self.qos0_drop_reason(v, leaves)? {
             draft.emit(|| Effect::Qos0Dropped {
-                origin: v.origin,
+                origin: v.message().origin,
                 target: Some(v.target),
                 reason,
             })?;
             return Ok(changed(Change::Qos0Drop { continuation: next }));
         }
         let generation = v.connection.ok_or(IMPOSSIBLE)?.generation;
-        // The window of the connection is full, or earlier deliveries wait
-        // for it: this one waits behind them, in its order. Past what a
-        // connection may keep waiting, it is dropped.
-        if self.pubsub.volatile.parked(generation) > 0
-            || self.pubsub.volatile.window(generation) >= QOS0_WINDOW
-        {
-            if self.pubsub.volatile.may_park(
-                generation,
-                v.payload.len(),
-                self.pubsub.payload_limit.get(),
-            ) {
+        // The window of the connection is full, its lane is closed, or
+        // earlier deliveries wait: this one waits behind them, in its
+        // order. Past what a connection may keep waiting, it is dropped.
+        if !leaves {
+            if self
+                .pubsub
+                .volatile
+                .may_park(generation, &v.shared, self.pubsub.payload_limit.get())
+            {
                 return Ok(changed(Change::Qos0Park { continuation: next }));
             }
             draft.emit(|| Effect::Qos0Dropped {
-                origin: v.origin,
+                origin: v.message().origin,
                 target: Some(v.target),
                 reason: Qos0DropReason::OutputSaturated,
             })?;
@@ -1696,9 +2068,12 @@ impl Owner {
         }))
     }
 
-    /// Why a volatile delivery cannot be sent now, if it cannot.
-    fn qos0_drop_reason(&self, v: &Volatile) -> Result<Option<Qos0DropReason>, Stop> {
-        let expiry = v.expiry();
+    /// Why a volatile delivery cannot be sent now, if it cannot. Its receiver
+    /// is judged again only as it `leaves`, when the access policy is no
+    /// longer the one it was chosen under: the policy then in force decides.
+    fn qos0_drop_reason(&self, v: &Volatile, leaves: bool) -> Result<Option<Qos0DropReason>, Stop> {
+        let message = v.message();
+        let expiry = message.expiry;
         let reason = if let Some(expiry) = expiry {
             match self.message_now.map(|now| expiry.state(now)) {
                 Some(Ok(ExpiryState::Fresh { .. })) => None,
@@ -1714,8 +2089,21 @@ impl Owner {
             Some(key) if self.connection_of(v.target) != Some(key.generation) => {
                 Some(Qos0DropReason::ConnectionClosed)
             }
+            Some(_)
+                if leaves
+                    && message.access_revision != self.access_revision()
+                    && !self.may_read(v.target, message.topic.as_slice()) =>
+            {
+                Some(Qos0DropReason::AccessRevoked)
+            }
             Some(key)
-                if !self.qos0_fits(key, &v.topic, &v.payload, expiry, v.properties.as_deref()) =>
+                if !self.qos0_fits(
+                    key,
+                    &message.topic,
+                    &message.payload,
+                    expiry,
+                    message.properties.as_deref(),
+                ) =>
             {
                 Some(Qos0DropReason::PacketTooLarge)
             }
@@ -1725,15 +2113,16 @@ impl Owner {
 
     fn emit_volatile(&self, v: &Volatile, draft: &mut Draft) -> Result<EffectId, Stop> {
         let connection = v.connection.ok_or(IMPOSSIBLE)?;
+        let message = v.message();
         draft.emit(|| Effect::EmitQos0 {
             connection,
-            origin: v.origin,
+            origin: message.origin,
             cause: DeliveryCause::LiveExact,
-            retain: false,
-            topic: v.topic.clone(),
-            payload: v.payload.clone(),
-            expiry: v.expiry.clone(),
-            properties: v.properties.clone(),
+            retain: v.retain,
+            topic: message.topic.clone(),
+            payload: message.payload.clone(),
+            expiry: message.expiry.map(alloc::boxed::Box::new),
+            properties: message.properties.clone(),
         })
     }
 
@@ -2372,6 +2761,18 @@ impl Owner {
             }
             return Err(blocked());
         }
+        // The store replays the retained values it holds: a retained QoS 0
+        // command without an answer may have to be issued again, for the
+        // receivers it has (`plan_fenced_retained_reissue`).
+        if subscribing
+            && self
+                .pubsub
+                .retained
+                .as_ref()
+                .is_some_and(|flight| flight.in_flight.phase != CommandPhase::Submitted)
+        {
+            return Err(blocked());
+        }
         if self.pubsub.connection(connection).is_none() {
             return Self::plan_close(
                 connection,
@@ -2430,6 +2831,7 @@ impl Owner {
             route_revision: self.route_revision.ok_or(IMPOSSIBLE)?,
             changes,
         };
+        let mut last_copy = None;
         let recipe = if (self.lifecycle_enabled || self.message_now.is_some()) && subscribing {
             let first = draft
                 .counters
@@ -2441,9 +2843,11 @@ impl Owner {
                 .checked_add(span - 1)
                 .ok_or(Stop::Exhausted(Exhaustion::IdentityCounter))?;
             draft.counters.publication = last.checked_add(1).map(PublicationSeq::new);
+            let identity = |seq| PublicationId::new(self.incarnation, self.epoch, self.id, seq);
+            last_copy = Some(identity(PublicationSeq::new(last)));
             let replay = crate::contract::retained::ReplaySubscriptions {
                 update,
-                first_publication: PublicationId::new(self.incarnation, self.epoch, self.id, first),
+                first_publication: identity(first),
             };
             if let Some(observed) = self.message_now {
                 Recipe::TimedReplaySubscriptions(
@@ -2464,6 +2868,7 @@ impl Owner {
             packet: packet.clone(),
             results,
             changes: control_changes,
+            last_copy,
             in_flight,
         }))))
     }
@@ -2668,6 +3073,13 @@ impl Owner {
         let Some(connection) = self.pubsub.connection(generation) else {
             return Ok(super::Change::Nothing);
         };
+        if self.qos0_hold_ends(session, generation) {
+            return Ok(changed(Change::Qos0HoldEnds {
+                session,
+                generation,
+                continuation: self.plan_qos0_release(generation, draft)?,
+            }));
+        }
         let settings = self.pubsub.connections.as_slice()[connection];
         let room = self.pubsub.active(generation) < usize::from(settings.receive_maximum);
         let after = self.pubsub.connections.after_of(generation);
@@ -3320,19 +3732,23 @@ impl Owner {
                         .ok_or(IMPOSSIBLE)?
                         .checked_next()
                         .map_err(|_| Stop::Exhausted(Exhaustion::IdentityCounter))?;
-                    if !matches!(
-                        facts,
+                    let copies = match facts {
                         CommitFacts::SubscriptionsChanged {
                             session,
                             route_revision,
+                            replayed_qos0,
                             ..
-                        } if session == c.session && route_revision == revision
-                    ) {
-                        return Err(Stop::Fatal(CoreFault::ContradictoryOutcome { operation }));
-                    }
+                        } if session == c.session && route_revision == revision => {
+                            replayed_qos0 != Some(0)
+                        }
+                        _ => {
+                            return Err(Stop::Fatal(CoreFault::ContradictoryOutcome { operation }));
+                        }
+                    };
                     self.control_answer(c, c.results, draft)?;
                     return Ok(Some(changed(Change::ControlEnd {
                         revision: Some(revision),
+                        last_copy: c.last_copy.filter(|_| copies).map(row_of),
                         finished: done,
                     })));
                 }
@@ -3574,6 +3990,7 @@ impl Owner {
                     self.control_answer(c, results, draft)?;
                     return Ok(Some(changed(Change::ControlEnd {
                         revision: None,
+                        last_copy: None,
                         finished: done,
                     })));
                 }
@@ -3747,9 +4164,15 @@ impl Owner {
     }
 
     /// Issues the kept fenced retained QoS 0 command again, under a fresh
-    /// operation, routed at the current revision. Nothing retained was
-    /// submitted behind it meanwhile, so it overwrites no newer value. Its
-    /// source's session gone, it is dropped.
+    /// operation, for those of its receivers that `reissue_targets` keeps:
+    /// the connected ones had it at once. Nothing retained was submitted behind
+    /// it meanwhile, so it overwrites no newer value. Its source's session
+    /// gone, it is dropped.
+    ///
+    /// It passes the gate of a PUBLISH (`routes_may_move`), and nothing it
+    /// waits for waits for it: a session command is held for the route
+    /// commands with the writer (the sink's `inflight_route_ops`), and a
+    /// fenced command is not one of them.
     fn plan_fenced_retained_reissue(&self, draft: &mut Draft) -> Result<super::Change, Stop> {
         let kept = self.pubsub.retained.as_ref().ok_or(IMPOSSIBLE)?;
         let source = kept.origin.source;
@@ -3757,26 +4180,51 @@ impl Owner {
             .then(|| self.session_by_id.get(&source.session).copied())
             .flatten();
         let flight = match session {
-            Some(session) => self.retained_qos0_flight(
-                session,
-                (source.generation, kept.origin.ingress_order),
-                &kept.packet,
-                draft,
-            )?,
+            Some(_) if self.routes_may_move() => return Err(blocked()),
+            Some(session) => {
+                let mut flight = self.retained_qos0_flight(
+                    session,
+                    (source.generation, kept.origin.ingress_order),
+                    &kept.packet,
+                    self.reissue_targets(kept),
+                    draft,
+                )?;
+                flight.loss_recorded = kept.loss_recorded;
+                Some(flight)
+            }
             None => {
-                draft.emit(|| Effect::Qos0Dropped {
-                    origin: Qos0Origin::Volatile {
-                        publication: kept.origin,
-                    },
-                    target: None,
-                    reason: Qos0DropReason::WriteFailed,
-                })?;
+                kept.dropped(Qos0DropReason::WriteFailed, draft)?;
                 None
             }
         };
         Ok(changed(Change::RetainedReissued {
             flight: flight.map(alloc::boxed::Box::new),
         }))
+    }
+
+    /// The receivers a reissue of `kept` stores a copy for, among those of the
+    /// first issue. Each still exists, still subscribes to its topic, since an
+    /// UNSUBSCRIBE already answered lets no message be added (MQTT-3.10.4-2),
+    /// and may read it under the policy in force: the purge of a reload that
+    /// ended since the first issue finds no copy stored later.
+    fn reissue_targets(
+        &self,
+        kept: &RetainedFlight,
+    ) -> alloc::boxed::Box<[super::routing::Selected]> {
+        let InboundPacket::Publish { topic, .. } = &kept.packet else {
+            return Default::default();
+        };
+        kept.targets
+            .iter()
+            .filter(|target| {
+                self.survives(target.session, target.revision)
+                    && self.may_read(target.session, topic.as_slice())
+            })
+            .filter_map(|target| {
+                let rap = self.subscribed(target.session, topic.as_slice())?;
+                Some(super::routing::Selected { rap, ..*target })
+            })
+            .collect()
     }
 
     /// Issues a kept fenced finish or PUBREL readiness again, under a fresh
@@ -4002,13 +4450,14 @@ impl Owner {
     /// what the store holds for it. O(log S); a session owed nothing
     /// costs no read.
     pub(super) fn hand_discovery_owed(&mut self, session: SessionId) {
-        if self.pubsub.discovery_owed.is_empty() {
-            return;
-        }
-        if let Some(generation) = self.settled_connection(session)
+        if !self.pubsub.discovery_owed.is_empty()
+            && let Some(generation) = self.settled_connection(session)
             && self.pubsub.discovery_owed.remove(&session)
         {
             self.pubsub.connections.mark_dirty(generation, true);
+        }
+        if !self.delegated_deliveries {
+            self.connect_qos0_hold(session, self.stored_qos0_open(session));
         }
     }
 
@@ -4097,6 +4546,21 @@ impl Owner {
         })
     }
 
+    /// A message published at QoS 0 enters the lanes of its receivers.
+    pub(super) fn apply_live(&mut self, live: Option<Live>) -> Result<(), CoreFault> {
+        match live {
+            None => {}
+            Some(Live::Delegated(batch)) => self.last_delegated_qos0 = Some(*batch),
+            Some(Live::Queued(items, continuation)) => {
+                for item in items {
+                    self.pubsub.volatile.push_pending(item)?;
+                }
+                self.pubsub.start_continuation(continuation);
+            }
+        }
+        Ok(())
+    }
+
     /// The operation of the retained QoS 0 publication in flight, if any.
     pub(super) fn retained_qos0_operation(&self) -> Option<OperationId> {
         self.pubsub
@@ -4113,19 +4577,41 @@ impl Owner {
     pub(super) fn stored_targets_committed(
         &mut self,
         publication: PublicationId,
-        targets: &[(SessionId, Revision)],
+        targets: impl Iterator<Item = (SessionId, Revision)>,
     ) {
-        for &(session, revision) in targets {
-            let survives = self
-                .session_by_id
-                .get(&session)
-                .is_some_and(|&index| self.sessions.as_slice()[index].revision == revision);
-            if survives {
+        for (session, revision) in targets {
+            if self.survives(session, revision) {
                 self.mark_session_dirty_from(session, publication);
                 self.push_inline_ready_target(session);
                 self.last_step_may_unblock_work = true;
             }
         }
+    }
+
+    /// A command that stores `publication`, published at QoS 0, for each of
+    /// `targets` has its last answer (`hold_qos0`). When none is `stored`,
+    /// no read may follow: the end of the hold is work of its own.
+    pub(super) fn stored_qos0_answered(
+        &mut self,
+        publication: PublicationId,
+        targets: impl Iterator<Item = (SessionId, Revision)>,
+        stored: bool,
+    ) {
+        for (session, revision) in targets {
+            if self.survives(session, revision) {
+                self.hold_qos0(session, stored.then(|| row_of(publication)));
+                if !stored {
+                    self.push_ready_target_once(session);
+                }
+            }
+        }
+    }
+
+    /// Whether `session` still exists at `revision`.
+    pub(super) fn survives(&self, session: SessionId, revision: Revision) -> bool {
+        self.session_by_id
+            .get(&session)
+            .is_some_and(|&index| self.sessions.as_slice()[index].revision == revision)
     }
 
     /// `generation` of `session` ends or is replaced: the discovery it
@@ -4380,7 +4866,10 @@ impl Owner {
             return true;
         };
         let settings = self.pubsub.connections.as_slice()[index];
-        if settings.rescan_needed || self.pubsub.connections.has_after(generation) {
+        if settings.rescan_needed
+            || self.pubsub.connections.has_after(generation)
+            || self.qos0_hold_ends(session, generation)
+        {
             return false;
         }
         let Some(sd) = self.pubsub.deliveries.session(session) else {
@@ -4463,6 +4952,7 @@ impl Owner {
                     | CommitFacts::DeliveryExpired { .. }
                     | CommitFacts::DeliveryConsumed { .. }
                     | CommitFacts::RetainedQos0Stored { .. }
+                    | CommitFacts::RetainedQos0Short { .. }
             ),
             Input::MessagesExpired { .. } => true,
             _ => false,
@@ -4480,16 +4970,23 @@ impl Owner {
             self.release_continuation = None;
         }
         match change {
-            Change::RetainedSubmit { connection, flight } => {
+            Change::RetainedSubmit {
+                connection,
+                flight,
+                live,
+            } => {
                 self.pubsub
                     .connections
                     .record_qos0_ingress(connection, flight.origin.ingress_order)?;
+                self.apply_live(live)?;
                 self.pubsub.retained = Some(*flight);
             }
-            Change::RetainedDone { finished } => {
+            Change::RetainedDone { finished, whole } => {
                 let flight = self.pubsub.retained.take().ok_or(stale)?;
-                if finished.facts.is_some() {
-                    self.stored_targets_committed(flight.publication, &flight.targets);
+                let targets = || flight.targets.iter().map(|t| (t.session, t.revision));
+                self.stored_qos0_answered(flight.publication, targets(), whole);
+                if whole {
+                    self.stored_targets_committed(flight.publication, targets());
                 }
                 self.remember_finished(finished)?;
             }
@@ -4500,27 +4997,33 @@ impl Owner {
                 self.remember_finished(finished)?;
             }
             Change::RetainedReissued { flight } => {
-                if self.pubsub.retained.is_none() {
-                    return Err(stale);
-                }
+                let kept = self.pubsub.retained.take().ok_or(stale)?;
                 self.pubsub.retained = flight.map(|flight| *flight);
+                // No copy comes for the receivers it no longer has, all of
+                // them when it is dropped: their lanes wait for none. The
+                // others are in the order of the first issue.
+                let mut stays = (self.pubsub.retained.iter())
+                    .flat_map(|flight| flight.targets.iter())
+                    .map(|target| target.session)
+                    .peekable();
+                let gone: alloc::vec::Vec<_> = (kept.targets.iter())
+                    .filter(|target| stays.next_if_eq(&target.session).is_none())
+                    .map(|target| (target.session, target.revision))
+                    .collect();
+                self.stored_qos0_answered(kept.publication, gone.into_iter(), false);
             }
             Change::Qos0Admit {
                 connection,
                 ingress_order,
-                records,
-                continuation,
+                live,
             } => {
                 self.pubsub
                     .connections
                     .record_qos0_ingress(connection, ingress_order)?;
-                for record in records {
-                    self.pubsub.volatile.push_pending(record)?;
+                if matches!(live, Some(Live::Delegated(_))) {
+                    self.last_step_may_unblock_work = false;
                 }
-                if let Some(c) = continuation {
-                    self.pubsub.continuation = Some(c);
-                    self.pubsub.continuations_started = true;
-                }
+                self.apply_live(live)?;
             }
             Change::Qos0Direct {
                 connection,
@@ -4534,17 +5037,6 @@ impl Owner {
                 self.pubsub
                     .volatile
                     .push_inflight_direct(effect, inflight)?;
-                self.last_step_may_unblock_work = false;
-            }
-            Change::Qos0Delegated {
-                connection,
-                ingress_order,
-                batch,
-            } => {
-                self.pubsub
-                    .connections
-                    .record_qos0_ingress(connection, ingress_order)?;
-                self.last_delegated_qos0 = Some(*batch);
                 self.last_step_may_unblock_work = false;
             }
             Change::Qos0Send {
@@ -4575,12 +5067,18 @@ impl Owner {
                 continuation,
             } => {
                 self.pubsub.volatile.remove_inflight(effect)?;
-                if let Some(c) = continuation {
-                    self.pubsub.continuation = Some(c);
-                    self.pubsub.continuations_started = true;
-                }
+                self.pubsub.start_continuation(continuation);
             }
             Change::Qos0Idle => self.pubsub.continuation = None,
+            Change::Qos0HoldEnds {
+                session,
+                generation,
+                continuation,
+            } => {
+                self.pubsub.qos0_holds.remove(&session);
+                self.pubsub.volatile.release(generation);
+                self.pubsub.start_continuation(continuation);
+            }
             Change::Consume {
                 slot,
                 in_flight,
@@ -4636,7 +5134,11 @@ impl Owner {
                 }
             }
             Change::Control(control) => self.pubsub.control = Some(*control),
-            Change::ControlEnd { revision, finished } => {
+            Change::ControlEnd {
+                revision,
+                last_copy,
+                finished,
+            } => {
                 let control = self.pubsub.control.take().ok_or(stale)?;
                 if let Some(revision) = revision {
                     let changes = control.changes.as_slice();
@@ -4678,12 +5180,22 @@ impl Owner {
                     if let Some(generation) = self.connection_of(control.session) {
                         self.pubsub.connections.clear_known_through(generation);
                     }
+                    if last_copy.is_some()
+                        && self.survives(control.session, control.session_revision)
+                    {
+                        self.hold_qos0(control.session, last_copy);
+                    }
                     self.mark_session_dirty(control.session, true);
                 }
                 self.remember_finished(finished)?;
             }
             Change::Scan { connection, read } => {
                 self.last_page_read = Some(read.effect);
+                if let Some(hold) = self.pubsub.qos0_holds.get_mut(&read.session)
+                    && read.after.is_none()
+                {
+                    hold.asked = hold.last;
+                }
                 self.pubsub.connections.begin_scan(connection, read)?;
             }
             Change::Page {
@@ -4695,6 +5207,13 @@ impl Owner {
                     Input::WorkPage { session, .. } => Some(*session),
                     _ => None,
                 };
+                if !discard
+                    && let Some(hold) =
+                        page_session.and_then(|s| self.pubsub.qos0_holds.get_mut(&s))
+                    && next.is_none_or(|cursor| Some(cursor) >= hold.asked)
+                {
+                    hold.read = hold.read.max(hold.asked);
+                }
                 let no_pending_non_inline = page_session
                     .is_some_and(|s| !self.pubsub.non_inline_by_session.contains_key(&s))
                     && self.pubsub.control.is_none()

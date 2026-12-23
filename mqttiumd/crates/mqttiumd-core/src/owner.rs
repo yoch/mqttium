@@ -73,14 +73,16 @@ mod sessions;
 mod shard;
 mod will;
 pub use deliveries::{OUTGOING_PI_BITMAP_BITS, outgoing_pi_candidate_limit};
-pub use pubsub::{MAX_OUTGOING_WINDOW, QOS0_CONSUMED_WINDOW, QOS0_WINDOW};
+pub use pubsub::{
+    LiveMessage, MAX_OUTGOING_WINDOW, QOS0_CONSUMED_WINDOW, QOS0_WINDOW, QueuedMessage,
+};
 pub use sessions::{
     LIFECYCLE_OPEN_RESERVE, LifecycleProfile, LifecycleRoom, MAX_CONCURRENT_SESSION_OPENS,
     PROMPT_OPEN_RESOLUTIONS, PersistRoom, ReplyRoom, ResolutionRoom, SessionStatus,
 };
 pub use shard::{
     DelegatedClaim, DelegatedInlineBatch, DelegatedQos0Batch, DelegatedQos0Target,
-    InlineClaimOracle, ShardAckProgress, ShardLimits, ShardStepOutcome,
+    InlineClaimOracle, Reader, ShardAckProgress, ShardLimits, ShardStepOutcome,
 };
 pub use will::{WillDeferredReason, WillStatus};
 
@@ -554,7 +556,9 @@ enum DeliveryFactKind {
 }
 
 /// Prefix-stripped compact representation of `CommitFacts` for retained
-/// terminal operations: zero heap allocations for hot QoS 1/2 facts.
+/// terminal operations: zero heap allocations for hot QoS 1/2 facts. As a
+/// receipt has them (`CommitFacts::in_receipt`): one operation may be known
+/// from its answer and from its receipt, in either order.
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum CompactFacts {
     PublicationAdmitted {
@@ -651,7 +655,7 @@ impl CompactFacts {
                     claim_seq: claim.sequence(),
                 }
             }
-            other => Self::Boxed(alloc::boxed::Box::new(other)),
+            other => Self::Boxed(alloc::boxed::Box::new(other.in_receipt())),
         }
     }
 
@@ -771,7 +775,7 @@ impl CompactFacts {
                     && claim.owner() == *claim_owner
                     && claim.sequence() == *claim_seq
             }
-            (Self::Boxed(stored), other) => **stored == other,
+            (Self::Boxed(stored), other) => **stored == other.in_receipt(),
             _ => false,
         }
     }
@@ -1173,10 +1177,11 @@ enum Change {
 }
 
 /// The effects of a plan: at most `MAX_TRANSITION_EFFECTS`, in the order of
-/// their publication.
+/// their publication, and after them the continuation a close may start
+/// (`Owner::plan_closed_qos0`).
 #[derive(Debug)]
 struct Effects {
-    items: [Option<OwnedEffect>; MAX_TRANSITION_EFFECTS],
+    items: [Option<OwnedEffect>; MAX_TRANSITION_EFFECTS + 1],
     count: usize,
     /// The release a PUBREL of a known exchange planned, if any: its slot,
     /// and whether it was planned without room for its answer (`waived`).
@@ -1196,7 +1201,7 @@ struct PubrelPlan {
 impl Effects {
     const fn empty() -> Self {
         Self {
-            items: [None, None, None],
+            items: [None, None, None, None],
             count: 0,
             pubrel: None,
         }
@@ -1219,6 +1224,8 @@ struct Draft {
     effects: alloc::boxed::Box<Effects>,
     progress: Progress,
     closed: Option<ConnectionGeneration>,
+    /// The continuation the close of `closed` starts (`plan_closed_qos0`).
+    closed_continuation: Option<ContinuationId>,
     receipt_issued: Option<receipts::Entry>,
     receipt_consumed: Option<OperationId>,
     released: Option<Released>,
@@ -1287,6 +1294,7 @@ impl Draft {
         self.counters = counters;
         self.progress = Progress::Complete;
         self.closed = None;
+        self.closed_continuation = None;
         self.receipt_issued = None;
         self.receipt_consumed = None;
         self.released = None;
@@ -2227,6 +2235,7 @@ impl Owner {
         }
         self.pubsub.drop_session_cache(removed.id);
         self.pubsub.discovery_owed.remove(&removed.id);
+        self.pubsub.qos0_holds.remove(&removed.id);
         if index != last {
             self.moved_session(index);
         }
@@ -2245,6 +2254,13 @@ impl Owner {
         if let Some(conn) = session.connection {
             self.session_by_conn.insert(conn, index);
         }
+    }
+
+    /// Whether the answer to an open subscription change or session command
+    /// may move the route revision: a publication names it, and waits, when
+    /// it is submitted and when it is issued again.
+    fn routes_may_move(&self) -> bool {
+        self.pubsub.control_pending() || !self.lifecycle.is_empty()
     }
 
     /// Whether any pending admission or subscription update depends on the
@@ -2868,6 +2884,7 @@ impl Owner {
             effects,
             progress: Progress::Complete,
             closed: None,
+            closed_continuation: None,
             receipt_issued: None,
             receipt_consumed: None,
             released: None,
@@ -3026,39 +3043,11 @@ impl Owner {
                 return (stopped(*stop), 0);
             }
         };
-        if let Some(closed_conn) = draft.closed
-            && self.pubsub.deliveries.has_qos0_ready()
+        if let Some(closed) = draft.closed
+            && let Err(stop) = self.plan_closed_qos0(closed, draft)
         {
-            for (delivery, target, operation) in self
-                .pubsub
-                .deliveries
-                .qos0_ready_for_generation(closed_conn, &*self.work)
-            {
-                if let Err(stop) = draft.emit(|| Effect::Qos0Dropped {
-                    origin: crate::contract::pubsub::Qos0Origin::Consumed {
-                        delivery,
-                        operation,
-                    },
-                    target: Some(target),
-                    reason: crate::contract::pubsub::Qos0DropReason::ConnectionClosed,
-                }) {
-                    Self::rollback_delegated_change(change, &mut oracle);
-                    return (
-                        match stop {
-                            Stop::Need(need) => StepResult::NeedCapacity {
-                                need,
-                                work_used: planned_work,
-                            },
-                            Stop::Exhausted(exhaustion) => StepResult::Exhausted {
-                                exhaustion,
-                                work_used: planned_work,
-                            },
-                            Stop::Fatal(fault) => StepResult::Fatal(fault),
-                        },
-                        0,
-                    );
-                }
-            }
+            Self::rollback_delegated_change(change, &mut oracle);
+            return (stopped(stop), 0);
         }
         let cleanup = if draft.closed.is_some() {
             capacity_of(self.slots.capacity())
@@ -3757,14 +3746,8 @@ impl Owner {
         if self.control_collision(connection, packet) {
             return protocol_error(draft);
         }
-        if matches!(packet, InboundPacket::Publish { .. })
-            && (self.pubsub.control_pending() || !self.lifecycle.is_empty())
-        {
-            return Err(Stop::Need(CapacityNeed {
-                resource: Resource::ResultSlots,
-                amount: 1,
-                wake: WakeCondition::ResultDelivered,
-            }));
+        if matches!(packet, InboundPacket::Publish { .. }) && self.routes_may_move() {
+            return Err(pubsub::blocked());
         }
         match packet {
             InboundPacket::Subscribe { .. }
@@ -5674,10 +5657,18 @@ impl Owner {
             for (_, _, done) in self.pubsub.close(connection, &*self.work) {
                 self.remember_finished(done)?;
             }
+            self.pubsub.start_continuation(draft.closed_continuation);
             if let Some(session) = self.session_of(connection) {
                 self.set_session_connection(session, None)?;
             }
             self.remember_closed(connection)?;
+        }
+        if !self.pubsub.qos0_holds_told.is_empty()
+            && let Some(oracle) = oracle.as_deref_mut()
+        {
+            for (session, last, awaits) in self.pubsub.qos0_holds_told.drain(..) {
+                oracle.hold_qos0(session, last, awaits);
+            }
         }
         self.counters = draft.counters;
         self.revision = revision;
