@@ -4,6 +4,7 @@
 //! of the runtime, and the shutdown of the writer and the shards.
 
 use super::*;
+use crate::connection_limit::ConnectionLimit;
 use crate::service_manager::ServiceManager;
 use mqttiumd_store_api::progress::Progress;
 
@@ -721,17 +722,21 @@ pub fn run(config: Config) -> Result<(), Failure> {
             .emit("startup_warning", json!({"details": {"warning": warning}}))
             .map_err(event_failure)?;
     }
-    // The connections of the run are those its descriptors leave room for.
+    // The connections of the run are those its descriptors leave room for,
+    // and its memory where the configuration gives no number.
     let sockets = endpoints.iter().map(|e| e.bind.addresses.len()).sum();
     let polls = crate::net::polls();
-    let (connections, scarce) =
-        crate::descriptors::fit(descriptors, limits.connections, polls, sockets);
-    if let Some(warning) = scarce {
+    let (files, scarce) = crate::descriptors::fit(descriptors, limits.connections, polls, sockets);
+    if let Some(warning) = scarce.filter(|_| limits.written) {
         crate::console::err(format_args!("mqttiumd: warning: {warning}"));
         events
             .emit("startup_warning", json!({"details": {"warning": warning}}))
             .map_err(event_failure)?;
-        limits = Limits::new(connections).with_settings(limits.settings);
+    }
+    let memory = crate::stored_memory::memory_bytes();
+    let served = ConnectionLimit::of(&limits, files, memory, any_tls);
+    if served.connections < limits.connections {
+        limits = Limits::new(served.connections).with_settings(limits.settings);
     }
     events
         .emit(
@@ -766,7 +771,12 @@ pub fn run(config: Config) -> Result<(), Failure> {
             .map_err(event_failure)?;
     }
     let store_limits = stored.limits(limits.capacities());
-    let mut line = config.settings.capacities.line();
+    let mut line = format!(
+        "{}, connections {} ({})",
+        config.settings.capacities.line(),
+        served.connections,
+        served.bound
+    );
     if let Some(short) = stored.short_of(limits.capacities()) {
         line = format!("{line}; {short}");
     }
@@ -2846,6 +2856,7 @@ pub(super) fn run_inner_with(
                 "epoch": epoch.get().to_string(),
                 "incarnation": incarnation.get().to_string(),
                 "max_connections": limits.connections,
+                "max_connections_bound": served.bound,
                 "max_sessions": capacities.sessions,
                 "max_packet_bytes": net::MAX_PACKET_BYTES,
                 "max_client_id_bytes": limits.settings.max_client_id_bytes,

@@ -475,6 +475,9 @@ const CLOSING_INPUTS: usize = Limits::BOUNDED.closing_inputs;
 pub struct Limits {
     /// Transports open at once, the retiring ones included.
     pub connections: usize,
+    /// Whether the configuration gives that number. Where it does not, the
+    /// start lowers it to what the memory holds (`ConnectionLimit`).
+    pub(crate) written: bool,
     closing_inputs: usize,
     /// Per transport: the queued frames, one active and eight terminal
     /// receipts.
@@ -528,7 +531,7 @@ impl Limits {
             return (self, None);
         }
         let warning = format!(
-            "each connection needs a session, and the broker holds {sessions} at most (global_max_clients): at most {sessions} connections of the {connections} of max_connections are served"
+            "each connection needs a session, and the broker holds {sessions} at most (global_max_clients): at most {sessions} connections of the {connections} configured (max_connections or global_max_connections) are served"
         );
         (
             Self::new(sessions).with_settings(self.settings),
@@ -537,16 +540,19 @@ impl Limits {
     }
 
     /// The limits of a configuration that sets no `max_connections`: as many
-    /// connections as sessions.
+    /// connections as sessions, if the start has the memory for them.
     #[must_use]
     pub fn unset(capacities: &Capacities) -> Self {
         // The instrumented build keeps the bounded profile its receptions
         // state.
-        if cfg!(feature = "test-hooks") {
-            Self::new(Self::BOUNDED.connections.min(capacities.sessions()))
+        let most = if cfg!(feature = "test-hooks") {
+            Self::BOUNDED.connections
         } else {
-            Self::new(capacities.sessions())
-        }
+            capacities.sessions()
+        };
+        let mut limits = Self::new(most.min(capacities.sessions()));
+        limits.written = false;
+        limits
     }
 
     /// What the run holds at most.
@@ -601,6 +607,7 @@ impl Limits {
         };
         Self {
             connections,
+            written: true,
             closing_inputs: 2 * connections,
             frames,
             terminal_inputs: 2 * frames + effect_box,

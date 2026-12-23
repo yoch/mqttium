@@ -5,6 +5,7 @@ pub mod auth;
 pub mod capacities;
 pub mod codec;
 pub mod config;
+mod connection_limit;
 pub mod console;
 pub mod delivery_shard;
 mod descriptors;

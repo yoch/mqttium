@@ -1248,6 +1248,16 @@ fn directive_limits(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 ),
             );
         }
+        "global_max_connections" if rest == "-1" => {
+            acc.settings.max_connections = None;
+            acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Translated,
+                "`-1` (no limit in Mosquitto): as many connections as sessions (`global_max_clients`), or as the open files and the memory allow",
+            );
+        }
         "mqttiumd_stored_messages_limit" => {
             use crate::stored_memory::SizeSetting;
             match SizeSetting::parse(rest) {
@@ -2518,14 +2528,17 @@ fn resolve_limits(acc: &mut Accumulator, tls: bool, listeners: &[ParsedListener]
         }
     }
     acc.errors.extend(acc.settings.capacities.refusals());
-    // The broker's bound: the sum of the listeners' own, when every one
-    // sets one; otherwise as many as it may hold sessions.
+    // The broker's bound: `global_max_connections`, and the sum of the
+    // listeners' own when every one sets one; otherwise as many as it may
+    // hold sessions.
     let per_listener: Option<usize> = listeners
         .iter()
         .map(|listener| listener.max_connections)
         .sum();
     let capacities = acc.settings.capacities.capacities();
-    let Some(bound) = per_listener.filter(|_| !listeners.is_empty()) else {
+    let listeners = per_listener.filter(|_| !listeners.is_empty());
+    let global = acc.settings.max_connections.map(|max| max as usize);
+    let Some(bound) = listeners.into_iter().chain(global).min() else {
         return Limits::unset(&capacities);
     };
     let (limits, fewer) = Limits::new(bound).within_sessions(&capacities);
@@ -3231,6 +3244,17 @@ log_dest file ./events.jsonl
             limits("global_max_clients 9000\nmax_connections 9000\n"),
             (9_000, 9_000, vec![])
         );
+        // The smaller of the two holds, whatever the order.
+        for (lines, connections) in [
+            ("global_max_connections 7\n", 7),
+            ("global_max_connections 7\nmax_connections 9\n", 7),
+            ("max_connections 5\nglobal_max_connections 7\n", 5),
+            ("max_connections 5\nglobal_max_connections -1\n", 5),
+            ("global_max_connections -1\n", unset),
+        ] {
+            assert_eq!(limits(lines), (default, connections, vec![]), "{lines}");
+        }
+        assert_eq!(limits("global_max_connections 5000\n").1, 4_096);
         let (report, parsed) = check(
             &dir,
             "g.conf",

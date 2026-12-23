@@ -65,6 +65,9 @@ pub struct Settings {
     /// `mqttiumd_transit_messages_limit`: what the messages in transit may
     /// take of the memory; `None`: `Transit::of` tells it.
     pub transit_messages_limit: Option<SizeSetting>,
+    /// `global_max_connections`: the connections of all the listeners; `None`:
+    /// as many as sessions, if the open files and the memory allow it.
+    pub max_connections: Option<u32>,
     /// The time bounds of the run (`mqttiumd_*_timeout`).
     pub bounds: Bounds,
     /// `mqttiumd_tls_max_handshakes`: TLS handshakes in progress at once;
@@ -128,6 +131,7 @@ impl Default for Settings {
             log_checkpoint_bytes: mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
             stored_messages_limit: None,
             transit_messages_limit: None,
+            max_connections: None,
             bounds: Bounds::DEFAULT,
             tls_max_handshakes: crate::security::MAX_UNAUTHENTICATED,
             client_chain: crate::security::ClientChain::DEFAULT,
@@ -387,6 +391,15 @@ pub const NATIVE: &[Native] = &[
         bounds: "sessions, connected or stored (the next CONNECT that needs one is refused)",
         set: |settings, value| settings.capacities.sessions = Some(count(value)),
         get: |settings| written(settings.capacities.sessions, Capacities::DEFAULT.sessions),
+    },
+    Native {
+        directive: "global_max_connections",
+        min: 1,
+        max: Capacities::MOST_SESSIONS as u64,
+        unit: "connections",
+        bounds: "connections of all the listeners, at most as many as sessions (the next one is closed)",
+        set: |settings, value| settings.max_connections = Some(count(value)),
+        get: |settings| written(settings.max_connections, Capacities::DEFAULT.sessions),
     },
     Native {
         directive: "mqttiumd_max_subscriptions",

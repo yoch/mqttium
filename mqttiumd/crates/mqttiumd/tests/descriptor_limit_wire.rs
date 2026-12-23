@@ -316,7 +316,7 @@ fn the_table_of_descriptors_has_its_size_before_the_clients() {
 fn a_low_hard_limit_bounds_the_connections_and_keeps_the_files_open() {
     let dir = temp_dir("hard");
     let body = format!(
-        "persistence true\npersistence_location {}/\nmqttiumd_storage_mode volatile\nmqttiumd_snapshot_interval 1\nmqttiumd_event_level audit\nmqttiumd_events_max_bytes 1048576\n",
+        "global_max_connections 100\npersistence true\npersistence_location {}/\nmqttiumd_storage_mode volatile\nmqttiumd_snapshot_interval 1\nmqttiumd_event_level audit\nmqttiumd_events_max_bytes 1048576\n",
         dir.display()
     );
     let mut broker = Broker::start(&dir, "ulimit -n 48", &body);
@@ -358,6 +358,20 @@ fn a_low_hard_limit_bounds_the_connections_and_keeps_the_files_open() {
     drop(clients.pop());
     clients.push(connect_when_room(broker.addr, "next"));
     clients.iter_mut().for_each(ping);
+    broker.stop();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Where nothing gives the number of the connections, that of the open files
+/// is no warning: the start says how many it serves, and why.
+#[test]
+fn a_low_hard_limit_is_no_warning_without_a_number() {
+    let dir = temp_dir("unset");
+    let mut broker = Broker::start(&dir, "ulimit -n 48", "persistence false\n");
+    let ready = &broker.wait_for("ready")["details"];
+    assert_eq!(ready["max_connections_bound"], "open files", "{ready}");
+    assert!((1..16).contains(&ready["max_connections"].as_u64().unwrap()));
+    assert!(broker.records("startup_warning").is_empty());
     broker.stop();
     std::fs::remove_dir_all(&dir).unwrap();
 }

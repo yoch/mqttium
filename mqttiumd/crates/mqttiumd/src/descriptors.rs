@@ -98,7 +98,7 @@ pub(crate) fn fit(
     let room = room(limit, reserved, connections);
     let warning = (room < connections).then(|| {
         format!(
-            "the limit of {limit} open files leaves room for {room} connections of the {connections} of max_connections: at most {room} are served; {connections} need a hard limit of {needed} (systemd: LimitNOFILE={needed})"
+            "the limit of {limit} open files leaves room for {room} connections of the {connections} configured (max_connections or global_max_connections): at most {room} are served; {connections} need a hard limit of {needed} (systemd: LimitNOFILE={needed})"
         )
     });
     (room, warning)
