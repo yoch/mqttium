@@ -6198,6 +6198,9 @@ impl Owner {
                 }
                 self.pubsub.deliveries.mutate(slot, |d| {
                     d.phase = Phase::ExpirePending(in_flight);
+                    // The transport has given it up with no byte sent: a
+                    // close says nothing more of it.
+                    d.frame = None;
                 });
             }
             Change::FenceKept {

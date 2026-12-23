@@ -3722,6 +3722,53 @@ fn message_expiry_certain_first_not_started_uses_correlated_expiry_and_unknown_r
     assert_eq!(owner.pubsub.free_packet_id(TARGET, 1).unwrap().get(), 1);
 }
 
+/// The transport says that a message expired before its first byte, and its
+/// connection closes before the store has answered. The store did not remove
+/// it: the message is removed again, and its room comes back.
+#[test]
+fn an_expiry_that_was_not_applied_goes_again_after_its_connection_closed() {
+    let mut owner = world();
+    message_clock(&mut owner, 10);
+    let (frame, key, _) = message_frame(&mut owner, 0);
+    message_clock(&mut owner, 12);
+    let expired = message_progress(&mut owner, frame, key, FrameProgress::Expired);
+    let (effect, expire) = message_command(expired);
+    assert!(matches!(expire.recipe.get(), Recipe::ExpireDelivery(_)));
+    let _ = apply(
+        &mut owner,
+        Input::ConnectionClosed {
+            connection: CONNECTION,
+        },
+    );
+    let _ = apply(
+        &mut owner,
+        Input::StoreResult {
+            effect,
+            operation: expire.recipe.operation(),
+            reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(RejectReason::Fenced)),
+        },
+    );
+    let (effect, again) = apply(&mut owner, Input::WorkAvailable { session: TARGET })
+        .into_iter()
+        .find_map(|(id, effect)| match effect {
+            Effect::Persist { command } => Some((id, command)),
+            _ => None,
+        })
+        .expect("the message is removed again");
+    let (Recipe::ExpireDelivery(first), Recipe::ExpireDelivery(second)) =
+        (expire.recipe.get(), again.recipe.get())
+    else {
+        panic!("another command: {again:?}");
+    };
+    assert_eq!(second.finish.delivery, first.finish.delivery);
+    assert_eq!(second.finish.claim, first.finish.claim);
+    assert_ne!(again.recipe.operation(), expire.recipe.operation());
+    let _ = known(&mut owner, effect, &again);
+    assert!(owner.pubsub.deliveries.is_empty());
+    assert_eq!(owner.pubsub.free_packet_id(TARGET, 1).unwrap().get(), 1);
+    assert_eq!(owner.pubsub.loaded_bytes(), 0);
+}
+
 #[test]
 fn message_expiry_complete_write_is_not_certainly_unsent() {
     let mut owner = world();
