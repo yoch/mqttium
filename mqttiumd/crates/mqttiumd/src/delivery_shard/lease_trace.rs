@@ -204,9 +204,11 @@ pub(super) fn message(msg: &CoordToShard, traced: u64) -> serde_json::Value {
         CoordToShard::InlineCommitted { claims, .. } => {
             claims.iter().map(|claim| claim.target.get()).collect()
         }
-        CoordToShard::Qos0Deliver { targets, .. } => {
-            targets.iter().map(|target| target.target.get()).collect()
-        }
+        CoordToShard::Qos0Deliver(batch) => batch
+            .targets
+            .iter()
+            .map(|target| target.target.get())
+            .collect(),
         #[cfg(test)]
         CoordToShard::Test(_) => Vec::new(),
         CoordToShard::MessagesExpired { deliveries } => {
@@ -222,7 +224,7 @@ pub(super) fn message(msg: &CoordToShard, traced: u64) -> serde_json::Value {
         CoordToShard::NotifyDirty { .. } => "NotifyDirty",
         CoordToShard::DirtyBarrier { .. } => "DirtyBarrier",
         CoordToShard::InlineCommitted { .. } => "InlineCommitted",
-        CoordToShard::Qos0Deliver { .. } => "Qos0Deliver",
+        CoordToShard::Qos0Deliver(_) => "Qos0Deliver",
         #[cfg(test)]
         CoordToShard::Test(_) => "Test",
         CoordToShard::MessagesExpired { .. } => "MessagesExpired",

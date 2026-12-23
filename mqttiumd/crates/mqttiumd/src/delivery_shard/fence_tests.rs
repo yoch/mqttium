@@ -287,19 +287,21 @@ fn delegated_qos0_waiting_for_the_core_is_bounded() {
         })
         .collect();
     commands
-        .send(CoordToShard::Qos0Deliver {
-            origin: Qos0Origin::Volatile {
-                publication: mqttiumd_contract::pubsub::VolatilePublicationId {
-                    source,
-                    ingress_order: 1,
+        .send(CoordToShard::Qos0Deliver(DelegatedQos0Batch {
+            message: mqttiumd_core::owner::LiveMessage {
+                origin: Qos0Origin::Volatile {
+                    publication: mqttiumd_contract::pubsub::VolatilePublicationId {
+                        source,
+                        ingress_order: 1,
+                    },
                 },
+                topic: SharedBytes::copy_from(b"t", 8).unwrap(),
+                payload: SharedBytes::copy_from(b"p", 8).unwrap(),
+                expiry: None,
+                properties: None,
             },
-            topic: SharedBytes::copy_from(b"t", 8).unwrap(),
-            payload: SharedBytes::copy_from(b"p", 8).unwrap(),
-            expiry: None,
-            properties: None,
             targets,
-        })
+        }))
         .unwrap();
     worker.drain_coord_messages().unwrap();
     assert!(

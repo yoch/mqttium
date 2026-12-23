@@ -73,7 +73,9 @@ mod sessions;
 mod shard;
 mod will;
 pub use deliveries::{OUTGOING_PI_BITMAP_BITS, outgoing_pi_candidate_limit};
-pub use pubsub::{MAX_OUTGOING_WINDOW, QOS0_CONSUMED_WINDOW, QOS0_WINDOW};
+pub use pubsub::{
+    LiveMessage, MAX_OUTGOING_WINDOW, QOS0_CONSUMED_WINDOW, QOS0_WINDOW, QueuedMessage,
+};
 pub use sessions::{
     LIFECYCLE_OPEN_RESERVE, LifecycleProfile, LifecycleRoom, MAX_CONCURRENT_SESSION_OPENS,
     PROMPT_OPEN_RESOLUTIONS, PersistRoom, ReplyRoom, ResolutionRoom, SessionStatus,

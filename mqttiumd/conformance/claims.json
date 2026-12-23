@@ -123,13 +123,7 @@
         "source": "audit:L17-CLAIMS",
         "note": "Re-read at the stated commit: the witness is unchanged; the owner configurations of its file name one more bound, the deliveries, and the key that places the topic filters."
       },
-      "excludes": "Excludes treating a QoS 2 PUBLISH that reuses an identifier after a negative PUBREC as a duplicate of the refused exchange, with either value of DUP.",
-      "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "febb5bca0",
-        "witness": "0875d31c03f9e7650282505229b439992374f6f7e337259ee4b1ffbf0d8907bf",
-        "mutant": "295cca0066465c2c645662b337695e2e15dceb935d0a69398fc5b266cc3850c6"
-      }
+      "excludes": "Excludes treating a QoS 2 PUBLISH that reuses an identifier after a negative PUBREC as a duplicate of the refused exchange, with either value of DUP."
     },
     {
       "version": "3.1.1",

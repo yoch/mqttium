@@ -10,14 +10,13 @@
 //! All types in this module remain `no_std + alloc` and pure deterministic:
 //! no threads, atomics, sockets, or clocks live in `mqttiumd-core`.
 
-use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::num::NonZeroUsize;
 
 use super::connections::Connection;
 use super::deliveries::{Delivery, Phase};
-use super::pubsub::{Emission, Volatile};
+use super::pubsub::{Emission, LiveMessage, QueuedMessage, Volatile};
 use super::{Draft, Owner, OwnerConfig, OwnerRefused, Stop, draw};
 use crate::contract::capacity::{CapacityNeed, PayloadBytes, Resource, WakeCondition};
 use crate::contract::effects::{Effect, EffectReservation, EffectSink, Input, Outbox};
@@ -25,7 +24,6 @@ use crate::contract::ids::{
     ConnectionGeneration, ConnectionKey, ContinuationId, DeliveryId, OperationId, OutboundPacketId,
     Revision, SessionId,
 };
-use crate::contract::message_expiry::MessageExpiry;
 use crate::contract::packet::{Qos, SharedBytes};
 use crate::contract::properties::PublishProperties;
 use crate::contract::pubsub::{DeliveryClaim, Qos0DropReason, Qos0Origin};
@@ -127,11 +125,7 @@ pub struct DelegatedQos0Target {
 /// shards for per-connection windowing and emission.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct DelegatedQos0Batch {
-    pub origin: Qos0Origin,
-    pub topic: SharedBytes,
-    pub payload: SharedBytes,
-    pub expiry: Option<MessageExpiry>,
-    pub properties: Option<Arc<PublishProperties>>,
+    pub message: LiveMessage,
     pub targets: Vec<DelegatedQos0Target>,
 }
 
@@ -806,19 +800,10 @@ impl Owner {
 
     /// Enqueues one delegated volatile QoS 0 target into this `DeliveryShard`
     /// owner's `VolatileQueue` with full ADR 0063 windowing and drop semantics.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors the fields of one routed volatile QoS 0 delivery without extra boxing"
-    )]
     pub fn step_shard_qos0(
         &mut self,
-        origin: Qos0Origin,
-        target: SessionId,
-        connection: Option<ConnectionKey>,
-        topic: SharedBytes,
-        payload: SharedBytes,
-        expiry: Option<MessageExpiry>,
-        properties: Option<Arc<PublishProperties>>,
+        shared: &Arc<QueuedMessage>,
+        target: DelegatedQos0Target,
         sink: Option<&mut dyn EffectSink>,
     ) -> ShardStepOutcome {
         self.last_observed_puback_ignored = false;
@@ -835,16 +820,15 @@ impl Owner {
         };
         let mut draft = self.new_draft();
         let outcome = (|| {
-            let used = self.pubsub.volatile.payload_bytes();
-            let fits = self.pubsub.volatile.len() < self.pubsub.volatile.capacity()
-                && used
-                    .checked_add(payload.len() as u64)
-                    .is_some_and(|total| total <= self.pubsub.payload_limit());
+            let fits = self
+                .pubsub
+                .volatile
+                .holds(1, shared.charge(), self.pubsub.payload_limit());
             let mut schedule_continuation = None;
             if !fits {
                 if let Err(stop) = draft.emit(|| Effect::Qos0Dropped {
-                    origin,
-                    target: Some(target),
+                    origin: shared.message.origin,
+                    target: Some(target.target),
                     reason: Qos0DropReason::CapacityExceeded,
                 }) {
                     return Self::shard_stop(stop);
@@ -868,14 +852,9 @@ impl Owner {
             };
             if fits {
                 let item = Volatile {
-                    origin,
-                    target,
-                    connection,
-                    topic,
-                    payload,
-                    expiry: expiry.map(Box::new),
-                    properties,
-                    frame: None,
+                    shared: shared.clone(),
+                    target: target.target,
+                    connection: target.connection,
                 };
                 if let Err(fault) = self.pubsub.volatile.push_pending(item) {
                     if let Some(key) = reservation {
@@ -1908,16 +1887,7 @@ mod tests {
         let t0 = q0_batch.targets[0];
         let mut sh_q0 = Taking(Vec::new());
         assert_eq!(
-            shard1.step_shard_qos0(
-                q0_batch.origin,
-                t0.target,
-                t0.connection,
-                q0_batch.topic.clone(),
-                q0_batch.payload.clone(),
-                q0_batch.expiry,
-                q0_batch.properties.clone(),
-                Some(&mut sh_q0),
-            ),
+            shard1.step_shard_qos0(&Arc::new(q0_batch.message.into()), t0, Some(&mut sh_q0),),
             ShardStepOutcome::Applied {
                 accepted: 1,
                 emitted: false,
@@ -2066,16 +2036,7 @@ mod tests {
 
         let mut enqueued = Taking(Vec::new());
         assert_eq!(
-            shard1.step_shard_qos0(
-                batch.origin,
-                target.target,
-                target.connection,
-                batch.topic.clone(),
-                batch.payload.clone(),
-                batch.expiry,
-                batch.properties.clone(),
-                Some(&mut enqueued),
-            ),
+            shard1.step_shard_qos0(&Arc::new(batch.message.into()), target, Some(&mut enqueued),),
             ShardStepOutcome::Applied {
                 accepted: 1,
                 emitted: false,

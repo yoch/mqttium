@@ -5413,10 +5413,15 @@ fn begin_volatile(world: &mut World, order: u64) -> Vec<(EffectId, Effect)> {
 /// `p1/example` connected on 11 and 12, and room for a thousand
 /// volatile deliveries.
 fn burst_world() -> World {
+    burst_world_of(1 << 20)
+}
+
+/// `burst_world` with room for `payload_bytes` of payload.
+fn burst_world_of(payload_bytes: u64) -> World {
     let mut wide = config();
     wide.max_routes = bound(4);
     wide.max_exchanges = bound(4096);
-    wide.payload_bytes = PayloadBytes::new(1 << 20);
+    wide.payload_bytes = PayloadBytes::new(payload_bytes);
     let mut world = World::with(wide, EPOCH, CAPACITY);
     world.applied(page(&fixture(EPOCH), true));
     for (connection, client) in [(CONN, &b"p1-producer"[..]), (11, b"p1-b"), (12, b"p1-c")] {
@@ -5623,6 +5628,42 @@ fn product_qos0_past_what_a_connection_keeps_waiting_the_newest_is_dropped() {
     }
     assert_eq!(delivered, BTreeMap::from([(11, KEPT), (12, KEPT)]));
     assert!(world.owner.pubsub.volatile.is_empty());
+}
+
+/// A payload its receivers share is there once, and is charged once until
+/// the last of them has it: with room for one and a half, it reaches both
+/// subscribers, and the next waits for the slowest.
+#[test]
+fn a_qos0_payload_is_charged_once_whatever_its_receivers() {
+    use crate::contract::pubsub::Qos0DropReason;
+    let length = bytes(b"payload").len() as u64;
+    let mut world = burst_world_of(length + length / 2);
+    world.applied(qos0_packet(CONN, 1, b"p1/example"));
+    let first = run_volatile(&mut world);
+    let one = [11, 12].map(|generation| volatile_frames(&first, generation));
+    assert!(one.iter().all(|frames| frames.len() == 1), "{first:?}");
+
+    let mut refused = Vec::new();
+    for (order, frames) in (2..).zip(&one) {
+        world.applied(qos0_packet(CONN, order, b"p1/example"));
+        refused.extend(run_volatile(&mut world));
+        world.applied(frame_written(frames[0].0, frames[0].1));
+        refused.extend(run_volatile(&mut world));
+    }
+    let reasons: Vec<_> = refused
+        .iter()
+        .map(|(_, effect)| match effect {
+            Effect::Qos0Dropped { target, reason, .. } => (*target, *reason),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(reasons, [(None, Qos0DropReason::CapacityExceeded); 2]);
+
+    world.applied(qos0_packet(CONN, 4, b"p1/example"));
+    let last = run_volatile(&mut world);
+    for generation in [11, 12] {
+        assert_eq!(volatile_frames(&last, generation).len(), 1, "{last:?}");
+    }
 }
 
 /// Record 0063: deliveries that wait for the window of a connection end

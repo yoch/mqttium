@@ -15,6 +15,7 @@ use crate::contract::pubsub::{
     PubackTarget, Qos0DropReason, Qos0Origin, VolatilePublicationId, WORK_PAGE_LIMIT, WorkItem,
 };
 use alloc::collections::{BTreeSet, VecDeque};
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 // Isolated transition mutants. Production builds retain these false values.
 const MUTANT_EARLY_PI_RELEASE: bool = false;
@@ -49,27 +50,98 @@ pub(super) struct RetainedFlight {
     packet: InboundPacket,
 }
 
+/// A message published at QoS 0, for its connected receivers.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct LiveMessage {
+    pub origin: Qos0Origin,
+    pub topic: SharedBytes,
+    pub payload: SharedBytes,
+    pub expiry: Option<MessageExpiry>,
+    pub properties: Option<alloc::sync::Arc<crate::contract::properties::PublishProperties>>,
+}
+
+/// A live message its receivers share in the queue of one owner. Its
+/// payload is there once, whatever their number, and is charged once: with
+/// the first of its places, until the last is gone.
+#[derive(Debug)]
+pub struct QueuedMessage {
+    pub message: LiveMessage,
+    /// Its places in the queue, and those that wait for a window. Only the
+    /// owner of the queue counts them.
+    queued: AtomicU32,
+    parked: AtomicU32,
+}
+
+impl From<LiveMessage> for QueuedMessage {
+    fn from(message: LiveMessage) -> Self {
+        Self {
+            message,
+            queued: AtomicU32::new(0),
+            parked: AtomicU32::new(0),
+        }
+    }
+}
+
+impl PartialEq for QueuedMessage {
+    fn eq(&self, other: &Self) -> bool {
+        self.message == other.message
+    }
+}
+impl Eq for QueuedMessage {}
+
+impl QueuedMessage {
+    fn bytes(&self) -> u64 {
+        self.message.payload.len() as u64
+    }
+
+    /// What one more place in the queue adds to its bytes.
+    pub(super) fn charge(&self) -> u64 {
+        self.next_charge(&self.queued)
+    }
+
+    /// What one more place adds to the total its first place is charged to.
+    fn next_charge(&self, places: &AtomicU32) -> u64 {
+        if places.load(Relaxed) == 0 {
+            self.bytes()
+        } else {
+            0
+        }
+    }
+
+    fn enter(&self, places: &AtomicU32, total: &mut u64) -> Result<(), CoreFault> {
+        *total = total
+            .checked_add(self.next_charge(places))
+            .ok_or(CoreFault::StalePlan)?;
+        places.fetch_add(1, Relaxed);
+        Ok(())
+    }
+
+    fn leave(&self, places: &AtomicU32, total: &mut u64) {
+        if places.fetch_sub(1, Relaxed) == 1 {
+            *total = total.saturating_sub(self.bytes());
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) struct Volatile {
-    pub(super) origin: Qos0Origin,
+    pub(super) shared: alloc::sync::Arc<QueuedMessage>,
     pub(super) target: SessionId,
     pub(super) connection: Option<ConnectionKey>,
-    pub(super) topic: SharedBytes,
-    pub(super) payload: SharedBytes,
-    pub(super) expiry: Option<alloc::boxed::Box<MessageExpiry>>,
-    pub(super) properties: Option<alloc::sync::Arc<crate::contract::properties::PublishProperties>>,
-    pub(super) frame: Option<EffectId>,
 }
 
 impl Volatile {
+    fn message(&self) -> &LiveMessage {
+        &self.shared.message
+    }
+
     fn expiry(&self) -> Option<MessageExpiry> {
-        self.expiry.as_deref().copied()
+        self.message().expiry
     }
 }
 
 /// Compact accounting record for a volatile QoS 0 frame already handed to the
-/// transport (`Effect::EmitQos0`), dropping `topic`, `payload`, and `properties`
-/// references immediately after emission.
+/// transport (`Effect::EmitQos0`).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) struct InFlightVolatile {
     pub(super) origin: Qos0Origin,
@@ -77,6 +149,9 @@ pub(super) struct InFlightVolatile {
     pub(super) connection: ConnectionKey,
     pub(super) payload_len: u64,
     pub(super) expiry: Option<alloc::boxed::Box<MessageExpiry>>,
+    /// The message, when it went through the queue: the charge of its
+    /// payload is shared (`QueuedMessage`).
+    pub(super) shared: Option<alloc::sync::Arc<QueuedMessage>>,
 }
 
 impl InFlightVolatile {
@@ -87,11 +162,12 @@ impl InFlightVolatile {
     fn from_volatile(item: Volatile) -> Result<Self, CoreFault> {
         let connection = item.connection.ok_or(CoreFault::StalePlan)?;
         Ok(Self {
-            origin: item.origin,
+            origin: item.message().origin,
             target: item.target,
             connection,
-            payload_len: item.payload.len() as u64,
-            expiry: item.expiry,
+            payload_len: item.shared.bytes(),
+            expiry: item.expiry().map(alloc::boxed::Box::new),
+            shared: Some(item.shared),
         })
     }
 }
@@ -159,10 +235,6 @@ impl VolatileQueue {
         })
     }
 
-    pub(super) fn capacity(&self) -> usize {
-        self.capacity
-    }
-
     pub(super) fn len(&self) -> usize {
         self.pending.len() + self.inflight.len() + self.parked_len
     }
@@ -171,19 +243,23 @@ impl VolatileQueue {
         self.len() == 0
     }
 
-    pub(super) fn payload_bytes(&self) -> u64 {
-        self.payload_bytes
+    /// Whether the queue holds one more message to `count` receivers, of
+    /// whose payload `bytes` are not charged yet.
+    pub(super) fn holds(&self, count: usize, bytes: u64, payload_limit: u64) -> bool {
+        count <= self.capacity - self.len()
+            && self
+                .payload_bytes
+                .checked_add(bytes)
+                .is_some_and(|total| total <= payload_limit)
     }
 
     pub(super) fn push_pending(&mut self, item: Volatile) -> Result<(), CoreFault> {
         if self.len() >= self.capacity {
             return Err(CoreFault::StalePlan);
         }
-        self.payload_bytes = self
-            .payload_bytes
-            .checked_add(item.payload.len() as u64)
-            .ok_or(CoreFault::StalePlan)?;
-        if item.expiry.is_some() {
+        item.shared
+            .enter(&item.shared.queued, &mut self.payload_bytes)?;
+        if item.expiry().is_some() {
             self.expiring_count += 1;
         }
         self.pending.push_back(item);
@@ -214,16 +290,21 @@ impl VolatileQueue {
             .map_or(0, |lane| lane.parked.len())
     }
 
-    /// Whether one more delivery of `bytes` may wait for a window: within
+    /// Whether one more delivery of `item` may wait for a window: within
     /// what one connection may keep waiting, and within half of the queue
     /// and of its payload, so that connections that wait never take the
     /// place of the publications of the others.
-    fn may_park(&self, generation: ConnectionGeneration, bytes: usize, payload_limit: u64) -> bool {
+    fn may_park(
+        &self,
+        generation: ConnectionGeneration,
+        item: &QueuedMessage,
+        payload_limit: u64,
+    ) -> bool {
         self.parked(generation) < QOS0_PARKED
             && self.parked_len < self.capacity / 2
             && self
                 .parked_bytes
-                .checked_add(bytes as u64)
+                .checked_add(item.next_charge(&item.parked))
                 .is_some_and(|total| total <= payload_limit / 2)
     }
 
@@ -245,14 +326,18 @@ impl VolatileQueue {
     }
 
     fn forget(&mut self, item: &Volatile) {
-        self.payload_bytes = self.payload_bytes.saturating_sub(item.payload.len() as u64);
-        if item.expiry.is_some() {
+        item.shared
+            .leave(&item.shared.queued, &mut self.payload_bytes);
+        if item.expiry().is_some() {
             self.expiring_count = self.expiring_count.saturating_sub(1);
         }
     }
 
     fn forget_inflight(&mut self, item: &InFlightVolatile) {
-        self.payload_bytes = self.payload_bytes.saturating_sub(item.payload_len);
+        match &item.shared {
+            Some(shared) => shared.leave(&shared.queued, &mut self.payload_bytes),
+            None => self.payload_bytes = self.payload_bytes.saturating_sub(item.payload_len),
+        }
         if item.expiry.is_some() {
             self.expiring_count = self.expiring_count.saturating_sub(1);
         }
@@ -310,10 +395,8 @@ impl VolatileQueue {
         let item = self.pending.pop_front().ok_or(CoreFault::StalePlan)?;
         let generation = Self::generation_of(&item)?;
         self.parked_len += 1;
-        self.parked_bytes = self
-            .parked_bytes
-            .checked_add(item.payload.len() as u64)
-            .ok_or(CoreFault::StalePlan)?;
+        item.shared
+            .enter(&item.shared.parked, &mut self.parked_bytes)?;
         self.lanes
             .get_or_insert_default(generation)
             .parked
@@ -336,7 +419,8 @@ impl VolatileQueue {
             lane.window += 1;
         }
         self.parked_len = self.parked_len.saturating_sub(1);
-        self.parked_bytes = self.parked_bytes.saturating_sub(item.payload.len() as u64);
+        item.shared
+            .leave(&item.shared.parked, &mut self.parked_bytes);
         if stays {
             self.ready.push_back(generation);
         }
@@ -1469,22 +1553,23 @@ impl Owner {
                 connection,
                 ingress_order,
                 batch: alloc::boxed::Box::new(super::DelegatedQos0Batch {
-                    origin,
-                    topic: topic.clone(),
-                    payload: payload.clone(),
-                    expiry: *expiry,
-                    properties: properties.clone(),
+                    message: LiveMessage {
+                        origin,
+                        topic: topic.clone(),
+                        payload: payload.clone(),
+                        expiry: *expiry,
+                        properties: properties.clone(),
+                    },
                     targets,
                 }),
             }));
         }
-        let used = self.pubsub.volatile.payload_bytes();
         let fits = selected.is_some()
-            && count <= self.pubsub.volatile.capacity() - self.pubsub.volatile.len()
-            && (payload.len() as u64)
-                .checked_mul(count as u64)
-                .and_then(|n| n.checked_add(used))
-                .is_some_and(|n| n <= self.pubsub.payload_limit.get());
+            && self.pubsub.volatile.holds(
+                count,
+                payload.len() as u64,
+                self.pubsub.payload_limit.get(),
+            );
         if count == 0 || !fits {
             draft.emit(|| Effect::Qos0Dropped {
                 origin,
@@ -1533,10 +1618,18 @@ impl Owner {
                         connection: target_conn,
                         payload_len: payload.len() as u64,
                         expiry: expiry.map(alloc::boxed::Box::new),
+                        shared: None,
                     },
                 }));
             }
         }
+        let shared = alloc::sync::Arc::new(QueuedMessage::from(LiveMessage {
+            origin,
+            topic: topic.clone(),
+            payload: payload.clone(),
+            expiry: *expiry,
+            properties: properties.clone(),
+        }));
         let mut records = alloc::vec::Vec::with_capacity(count);
         for target in selected.ok_or(IMPOSSIBLE)?.iter() {
             let connection = self
@@ -1546,14 +1639,9 @@ impl Owner {
                     generation,
                 });
             records.push(Volatile {
-                origin,
+                shared: shared.clone(),
                 target: target.session,
                 connection,
-                topic: topic.clone(),
-                payload: payload.clone(),
-                expiry: expiry.map(alloc::boxed::Box::new),
-                properties: properties.clone(),
-                frame: None,
             });
         }
         let continuation = if self.pubsub.continuation.is_none() {
@@ -1629,7 +1717,7 @@ impl Owner {
             let effect = match reason {
                 Some(reason) => {
                     draft.emit(|| Effect::Qos0Dropped {
-                        origin: v.origin,
+                        origin: v.message().origin,
                         target: Some(v.target),
                         reason,
                     })?;
@@ -1653,7 +1741,7 @@ impl Owner {
         };
         if let Some(reason) = self.qos0_drop_reason(v)? {
             draft.emit(|| Effect::Qos0Dropped {
-                origin: v.origin,
+                origin: v.message().origin,
                 target: Some(v.target),
                 reason,
             })?;
@@ -1666,15 +1754,15 @@ impl Owner {
         if self.pubsub.volatile.parked(generation) > 0
             || self.pubsub.volatile.window(generation) >= QOS0_WINDOW
         {
-            if self.pubsub.volatile.may_park(
-                generation,
-                v.payload.len(),
-                self.pubsub.payload_limit.get(),
-            ) {
+            if self
+                .pubsub
+                .volatile
+                .may_park(generation, &v.shared, self.pubsub.payload_limit.get())
+            {
                 return Ok(changed(Change::Qos0Park { continuation: next }));
             }
             draft.emit(|| Effect::Qos0Dropped {
-                origin: v.origin,
+                origin: v.message().origin,
                 target: Some(v.target),
                 reason: Qos0DropReason::OutputSaturated,
             })?;
@@ -1689,7 +1777,8 @@ impl Owner {
 
     /// Why a volatile delivery cannot be sent now, if it cannot.
     fn qos0_drop_reason(&self, v: &Volatile) -> Result<Option<Qos0DropReason>, Stop> {
-        let expiry = v.expiry();
+        let message = v.message();
+        let expiry = message.expiry;
         let reason = if let Some(expiry) = expiry {
             match self.message_now.map(|now| expiry.state(now)) {
                 Some(Ok(ExpiryState::Fresh { .. })) => None,
@@ -1706,7 +1795,13 @@ impl Owner {
                 Some(Qos0DropReason::ConnectionClosed)
             }
             Some(key)
-                if !self.qos0_fits(key, &v.topic, &v.payload, expiry, v.properties.as_deref()) =>
+                if !self.qos0_fits(
+                    key,
+                    &message.topic,
+                    &message.payload,
+                    expiry,
+                    message.properties.as_deref(),
+                ) =>
             {
                 Some(Qos0DropReason::PacketTooLarge)
             }
@@ -1716,15 +1811,16 @@ impl Owner {
 
     fn emit_volatile(&self, v: &Volatile, draft: &mut Draft) -> Result<EffectId, Stop> {
         let connection = v.connection.ok_or(IMPOSSIBLE)?;
+        let message = v.message();
         draft.emit(|| Effect::EmitQos0 {
             connection,
-            origin: v.origin,
+            origin: message.origin,
             cause: DeliveryCause::LiveExact,
             retain: false,
-            topic: v.topic.clone(),
-            payload: v.payload.clone(),
-            expiry: v.expiry.clone(),
-            properties: v.properties.clone(),
+            topic: message.topic.clone(),
+            payload: message.payload.clone(),
+            expiry: message.expiry.map(alloc::boxed::Box::new),
+            properties: message.properties.clone(),
         })
     }
 
