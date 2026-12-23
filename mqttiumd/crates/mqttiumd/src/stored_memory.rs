@@ -377,6 +377,12 @@ fn held_by(file: &Path) -> std::io::Result<u64> {
     Ok(std::fs::metadata(file)?.len().saturating_add(logged))
 }
 
+/// The memory of the machine or of its container, in bytes; `None` where the
+/// system does not tell.
+pub(crate) fn memory_bytes() -> Option<u64> {
+    memory(Path::new("/")).map(|memory| memory.total)
+}
+
 /// The memory of the machine under `root`, or that of its container when it
 /// is lower; `None` where the system does not tell.
 fn memory(root: &Path) -> Option<Medium> {

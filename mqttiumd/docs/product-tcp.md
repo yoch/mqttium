@@ -91,7 +91,7 @@ and 0066):
 | - | - | - |
 | `--io-threads N` | 0 to 32. `0` is the single-owner mode: the coordinator thread also does the network I/O, with no reactor thread; it serves plain TCP with `--delivery-shards 0` only, and is refused at start-up with TLS or delivery shards. `N >= 1` runs `N` reactor threads beside the coordinator (the threaded mode). The configuration file sets the same with `mqttiumd_io_threads N`; the command line wins | Single-owner for a plain TCP listener without delivery shards; otherwise the threaded mode, with as many reactor threads as the CPUs available, within 2 to 4 |
 | `--delivery-shards K` | 0 to 16. With `K >= 1`, deliveries to subscribers are served by `K` more threads, each the owner of the sessions it is given. **Experimental**: the readiness line says so; of the protocol between the threads only the inline-claim lease has a model (`models/inline-lease`), and the open conditions are listed in `docs/reception/open-conditions.md` | 0: one owner, the runtime of record 0044 |
-| `--max-connections N` | 1 to 1,000,000; another value is refused. Each connection needs a session: a value above `global_max_clients` serves as many connections as that, with a start-up warning | As many as `global_max_clients`, 4,096; 16 in a build with `test-hooks`, the profile of the earlier receptions |
+| `--max-connections N` | 1 to 1,000,000; another value is refused. Each connection needs a session: a value above `global_max_clients` serves as many connections as that, with a start-up warning | That of `global_max_connections` below; 16 in a build with `test-hooks`, the profile of the earlier receptions |
 | `--stored-messages-limit LIMIT` | What the stored messages may take, a percentage or a size: `mqttiumd_stored_messages_limit` below | 25% |
 | `--event-level LEVEL` | `ops` writes lifecycle, refusal and fault records and counts every per-message observation in one `counters` record per second; `audit` writes every record. A journal file that refuses its lines ends the run at `audit`, not at `ops` | `ops`; `audit` in a build with `test-hooks` |
 
@@ -120,6 +120,7 @@ in its `restart_required` record.
 | `mqttiumd_max_client_id_bytes` | Length of the ClientID of a CONNECT; a longer one is refused (0x85, or return code 2 in MQTT 3.1.1) | 1,024 bytes | 23 to 65,535 bytes | Raising serves clients with longer identifiers. No other limit counts the ClientIDs of the sessions: the broker keeps, in memory and in the store, up to this many bytes for each session `global_max_clients` allows, 4 MiB by default and 6.5 GB for 100,000 clients at 65,535 bytes. Lowering refuses the clients whose ClientID is longer: a store that holds one opens all the same, and its session waits for the setting to be raised, or expires |
 | `mqttiumd_max_topic_bytes` | Length of the topic of a message, of the topic of a Will, and of a filter of a SUBSCRIBE. A PUBLISH with a longer topic closes the connection (DISCONNECT 0x90 in MQTT 5), a CONNECT with a longer Will topic is refused (0x90, or return code 3 in MQTT 3.1.1), a longer filter is refused for itself (0x97, or 0x80 in MQTT 3.1.1) | 1,024 bytes | 1 to 65,535 bytes | Raising serves longer topics. The topics of the stored messages count in `mqttiumd_stored_messages_limit`, but no limit counts the filters: the broker keeps, in memory and in the store, up to this many bytes for each subscription `mqttiumd_max_subscriptions` allows, 21 MB by default and 33 GB for 500,000 subscriptions at 65,535 bytes. The messages on their way to a slow client, 1,248 at most at QoS 0, are counted by their payload, not by their topic. Lowering keeps what is stored with a longer topic or filter: the messages are delivered, the subscriptions served, and an UNSUBSCRIBE removes them |
 | `global_max_clients` | Sessions, connected or stored; a CONNECT that needs one more is refused (0x97, or return code 3 in MQTT 3.1.1). Mosquitto's directive; `-1`, no limit there, is the default here | 4,096 | 1 to 1,000,000 | Raising serves more clients, and reserves their places at the start: about 3.6 KB of address space each, which takes memory as the clients come. Lowering refuses the clients past it. A policy file (`mqttiumd_identities`) may hold as many principals, certificates and ClientIDs, 4,096 of each at least, with four rules for each |
+| `global_max_connections` | Connections of all the listeners; the next one is closed at once, as at `max_connections`, the limit of one listener. Mosquitto's directive; `-1`, no limit there, is the default here. `--max-connections` on the command line wins | As many as `global_max_clients`, if the open files and an eighth of the memory allow it | 1 to 1,000,000; no more than `global_max_clients` are served | Lowering keeps memory and open files for the rest. A value that is written is not lowered by the memory, only by the sessions and the open files, with a start-up warning |
 | `mqttiumd_max_subscriptions` | Subscriptions of all the clients; a SUBSCRIBE that needs one more is refused (0x97, or 0x80 in MQTT 3.1.1) | 5 for each client of `global_max_clients`, 20,480 at least | 1 to 10,000,000 | Raising reserves about 40 bytes of address space for each |
 | `mqttiumd_max_subscriptions_per_client` | Subscriptions of one client, refused in the same way; at most `mqttiumd_max_subscriptions` | 16,384 | 1 to 10,000,000 | Lowering keeps one client from taking the subscriptions of the others |
 | `mqttiumd_max_stored_messages` | Stored messages: a message counts once for each of its receivers, a retained one and a Will once. An eighth of them is for the Wills. Past it a publication is refused (0x97) | 10 for each client of `global_max_clients`, 65,536 at least | 8 to 100,000,000 | Raising keeps more messages for absent clients, and reserves about 360 bytes of address space for each |
@@ -127,21 +128,28 @@ in its `restart_required` record.
 | `mqttiumd_max_wills` | Wills, those of the connected clients included; past it a CONNECT with a Will is refused (0x80, or return code 3 in MQTT 3.1.1). At most an eighth of `mqttiumd_max_stored_messages` | 1 for each client of `global_max_clients`, 4,096 at least | 1 to 1,000,000 | Raising lets more clients have a Will |
 | `mqttiumd_max_receivers` | Receivers of one message, and subscribers of one filter. A message for more is delivered to none and its publisher is told (0x97); a SUBSCRIBE of one more client to the same filter is refused | 1,024 | 1 to 1,024 | Lowering bounds what one publication may cost |
 
-These seven, and `max_connections`, say what the broker holds at most. The
-address space they reserve is that of a broker without delivery shards; each
+These eight say what the broker holds at most. The address space they reserve is that of a broker without delivery shards; each
 shard (`--delivery-shards`) reserves half as much again.
 `global_max_clients 100000` alone is enough to serve so many clients: the
 subscriptions, the stored messages and the Wills left out follow it. A
 setting left out whose default would pass one that is written is lowered to
 it: `mqttiumd_max_stored_messages 800` leaves 100 places for the Wills. Two
 settings written that contradict each other refuse the configuration, and the
-refusal names both. The start says the seven on standard error, which are
-written and which follow the clients, and when
+refusal names both. Where nothing gives the number of the connections, an idle
+one is counted for 6 KiB, or for 16 KiB when a listener has TLS, what the
+kernel takes for it included, and all of them have an eighth of the memory of
+the machine or of its container: 4 GiB hold 32,768 of them with TLS and 87,381
+without. It is one number for all the listeners, so with one TLS listener the
+connections of the others are counted for 16 KiB too: where most clients come
+without TLS, write `global_max_connections`. The start
+says the eight on standard error, which are written, which follow the clients,
+what bounds the connections (`written`, `global_max_clients`, `open files` or
+`memory`, also in `max_connections_bound` of the `ready` event), and when
 `mqttiumd_stored_messages_limit` has no room for so many messages or Wills,
 how many it has room for:
 
 ```text
-mqttiumd: limits: global_max_clients 100000 (written), mqttiumd_max_subscriptions 500000 (5 per client), mqttiumd_max_subscriptions_per_client 16384, mqttiumd_max_stored_messages 1000000 (10 per client), mqttiumd_max_retained_messages 4096, mqttiumd_max_wills 100000 (1 per client), mqttiumd_max_receivers 1024; the 268435456 bytes of mqttiumd_stored_messages_limit 25% hold at most 203889 messages of one receiver and 29127 Wills
+mqttiumd: limits: global_max_clients 100000 (written), mqttiumd_max_subscriptions 500000 (5 per client), mqttiumd_max_subscriptions_per_client 16384, mqttiumd_max_stored_messages 1000000 (10 per client), mqttiumd_max_retained_messages 4096, mqttiumd_max_wills 100000 (1 per client), mqttiumd_max_receivers 1024, connections 8192 (memory); the 268435456 bytes of mqttiumd_stored_messages_limit 25% hold at most 203889 messages of one receiver and 29127 Wills
 ```
 
 `mqttiumd_stored_messages_limit` (`--stored-messages-limit` on the command
@@ -655,7 +663,7 @@ the product holds it back instead
 ([record 0082](decisions/0082-tls-handshake-budget-backlog.md)). The
 refusal remains only for a connection taken while the count is reached. The
 connection limit applies to the TLS listener as to the cleartext one: with
-`--max-connections` transports open (4,096 by default, each established
+as many transports open as the run serves (4,096 by default, each established
 with a session of its own), the next connection is taken and closed at once
 without a byte (`connection_refused` with `connection_limit`); when one
 ends, a new one is served. `crates/mqttiumd/tests/limits_wire.rs` drives
@@ -665,14 +673,15 @@ Each connection takes a file descriptor, and the broker keeps some for
 itself, so that the store, the journal, a reload and the stop still open
 their files with every connection taken: 32, 2 for each I/O thread (2 in all
 in the single-owner mode), and 7 for each listening socket (a listener
-without an address has two, IPv4 and IPv6). The default `max_connections` on
-one address needs 4,096 + 32 + 2 + 7 = 4,137 descriptors. A service commonly
+without an address has two, IPv4 and IPv6). The default number of connections
+on one address needs 4,096 + 32 + 2 + 7 = 4,137 descriptors. A service commonly
 starts with a soft limit of 1,024 and a hard limit of 524,288: the start
 raises the soft limit to the hard limit, and nothing has to be set. A hard
 limit below the need does not refuse the start: the broker serves the
-connections there is room for, refuses the next ones as above, and says so
-on standard error and in the journal (`startup_warning`, with both numbers;
-`max_connections` of the `ready` event is the number served). The start also
+connections there is room for and refuses the next ones as above
+(`max_connections` of the `ready` event is the number served). A number that
+the configuration gives and that has no room draws a warning on standard error
+and in the journal (`startup_warning`, with both numbers). The start also
 gives the kernel's table of the process's descriptors the size of the run, so
 that it does not grow while the clients come: 8,192 places and 66 KiB for
 4,096 connections, 131,072 places and 1 MiB for 100,000. Raise the hard
