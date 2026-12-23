@@ -1,24 +1,25 @@
-//! What the recipes of a publication have in common, for the one function that
-//! stages them.
-use std::sync::Arc;
+//! What the recipes of a publication have in common, for the one function of a
+//! store that executes them.
+use alloc::sync::Arc;
 
-use mqttiumd_contract::command::{
+use crate::command::{
     AdmitPublication, Costs, DeliveryCause, ExpiringAdmission, InlineClaim, PayloadRef, Recipe,
     Target,
 };
-use mqttiumd_contract::ids::{
+use crate::ids::{
     DeliveryId, ExchangeId, InboundPacketId, OperationId, PublicationId, RequestId, Revision,
     SessionId,
 };
-use mqttiumd_contract::message_expiry::MessageExpiry;
-use mqttiumd_contract::packet::{Qos, SharedBytes};
-use mqttiumd_contract::properties::PublishProperties;
-use mqttiumd_contract::retained::{RetainMask, RetainedQos0};
-use mqttiumd_contract::wide::{WideAdmit, WideRetainedQos0, WideTargets};
+use crate::message_expiry::MessageExpiry;
+use crate::packet::{Qos, SharedBytes};
+use crate::properties::PublishProperties;
+use crate::retained::{RetainMask, RetainedQos0};
+use crate::wide::{WideAdmit, WideRetainedQos0, WideTargets, WideWill};
+use crate::will::{WillIntent, WillPublication, WillState};
 
 /// What a publication admits, whatever the kind of its recipe.
 #[derive(Clone, Copy)]
-pub(super) struct Admission<'a> {
+pub struct Admission<'a> {
     pub expiry: Option<MessageExpiry>,
     pub properties: Option<&'a Arc<PublishProperties>>,
     pub operation: OperationId,
@@ -43,14 +44,15 @@ pub(super) struct Admission<'a> {
 
 /// The targets of an admission.
 #[derive(Clone, Copy)]
-pub(super) enum Targets<'a> {
+pub enum Targets<'a> {
     /// Each with its delivery, and the RETAIN flags of the copies.
     Listed(&'a [Target], Option<&'a RetainMask>),
     /// The index of a delivery is the place of its target.
     Packed(&'a WideTargets),
 }
 
-impl Targets<'_> {
+impl<'a> Targets<'a> {
+    #[must_use]
     pub fn len(self) -> usize {
         match self {
             Self::Listed(targets, _) => targets.len(),
@@ -58,7 +60,28 @@ impl Targets<'_> {
         }
     }
 
+    #[must_use]
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    /// Those listed one by one, the only ones that a claim may come with or
+    /// that name their delivery.
+    #[must_use]
+    pub fn listed(self) -> &'a [Target] {
+        match self {
+            Self::Listed(targets, _) => targets,
+            Self::Packed(_) => &[],
+        }
+    }
+
+    /// The targets of `publication`, each with the RETAIN flag of its copy.
+    pub fn iter(self, publication: PublicationId) -> impl Iterator<Item = (Target, bool)> + 'a {
+        (0..self.len()).filter_map(move |index| self.get(publication, index))
+    }
+
     /// The target at `index` and the RETAIN flag of its copy.
+    #[must_use]
     pub fn get(self, publication: PublicationId, index: usize) -> Option<(Target, bool)> {
         match self {
             Self::Listed(targets, mask) => {
@@ -85,7 +108,8 @@ impl Targets<'_> {
 
 impl<'a> Admission<'a> {
     /// What `recipe` admits: None if it is not a publication, or that of a
-    /// Will, whose intent says the rest.
+    /// Will, whose intent says the rest ([`WillMessage`]).
+    #[must_use]
     pub fn of(recipe: &'a Recipe) -> Option<Self> {
         Some(match recipe {
             Recipe::AnnotatedPublication(value) => Self {
@@ -213,5 +237,93 @@ impl<'a> Admission<'a> {
             targets: Targets::Packed(&value.message.targets),
             claims: &[],
         }
+    }
+}
+
+/// The message of a Will, to however many targets.
+pub struct WillMessage<'a> {
+    pub operation: OperationId,
+    pub will: OperationId,
+    pub publication: PublicationId,
+    route_revision: Revision,
+    retain: bool,
+    topic: &'a SharedBytes,
+    payload: PayloadRef,
+    costs: Costs,
+    targets: Targets<'a>,
+}
+
+impl<'a> From<&'a WillPublication> for WillMessage<'a> {
+    fn from(value: &'a WillPublication) -> Self {
+        Self {
+            operation: value.operation,
+            will: value.will,
+            publication: value.publication,
+            route_revision: value.route_revision,
+            retain: value.live_retain.is_some(),
+            topic: &value.topic,
+            payload: value.payload,
+            costs: value.costs,
+            targets: Targets::Listed(value.targets.as_slice(), value.live_retain.as_ref()),
+        }
+    }
+}
+
+impl<'a> From<&'a WideWill> for WillMessage<'a> {
+    fn from(value: &'a WideWill) -> Self {
+        Self {
+            operation: value.operation,
+            will: value.will,
+            publication: value.publication,
+            route_revision: value.route_revision,
+            retain: value.retain,
+            topic: &value.message.topic,
+            payload: value.message.payload,
+            costs: value.message.costs,
+            targets: Targets::Packed(&value.message.targets),
+        }
+    }
+}
+
+impl<'a> WillMessage<'a> {
+    /// What it admits as the message of `intent`, with `payload`: None if it
+    /// is not that message, or not due.
+    #[must_use]
+    pub fn admission(
+        &self,
+        intent: &'a WillIntent,
+        payload: Option<&SharedBytes>,
+    ) -> Option<Admission<'a>> {
+        let (spec, targets) = (&intent.spec, self.targets);
+        let is_the_message = intent.state == WillState::Pending
+            // A receiver gets the Will at most at the QoS its client asked for.
+            && targets
+                .iter(self.publication)
+                .all(|(target, _)| target.effective_qos <= spec.qos)
+            // A refused retained Will goes to nobody, and is not retained.
+            && (self.retain == spec.retain || (!self.retain && targets.is_empty()))
+            && *self.topic == spec.topic
+            && payload == Some(&spec.payload)
+            && self.payload.length.get() == spec.payload.len() as u64;
+        is_the_message.then_some(Admission {
+            expiry: None,
+            properties: None,
+            operation: self.operation,
+            request: None,
+            will_source: Some((intent.client_id.as_slice(), intent.owner.as_ref())),
+            publication: self.publication,
+            source_session: intent.session,
+            source_revision: Revision::new(0),
+            inbound: None,
+            route_revision: self.route_revision,
+            qos: spec.qos,
+            retain: self.retain,
+            retained: self.retain,
+            topic: self.topic,
+            payload: self.payload,
+            costs: self.costs,
+            targets,
+            claims: &[],
+        })
     }
 }

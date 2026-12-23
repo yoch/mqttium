@@ -49,7 +49,6 @@
 
 #![forbid(unsafe_code)]
 
-mod admission;
 mod codec;
 #[cfg(all(test, feature = "kill-points"))]
 mod commit_error_tests;
@@ -81,6 +80,7 @@ use rusqlite::{
 };
 use sha2::{Digest, Sha256};
 
+use mqttiumd_contract::admission::Admission;
 use mqttiumd_contract::capacity::{
     BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
 };
@@ -117,7 +117,6 @@ use mqttiumd_contract::receipts::{
     ReceiptCollectionReply, ReceiptOrigin,
 };
 
-use admission::{Admission, Targets};
 use codec::{
     Corrupt, attempt_blob, blob_attempt, blob_exchange, blob_u64, cause_code, code_cause,
     code_inbound_phase, code_obligation_phase, code_qos, code_session_state, codes_reason,
