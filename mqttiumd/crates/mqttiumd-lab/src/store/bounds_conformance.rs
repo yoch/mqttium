@@ -12,7 +12,7 @@ use super::ownership_conformance::{
     claim_of, lifecycle, open_as, open_command, opened, will, will_message,
 };
 use super::retained_conformance::admitted as retained_admission;
-use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots, ReceiptSlots, References, Resource};
+use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots, ReceiptSlots, Resource};
 use mqttiumd_contract::command::{
     ChangeSubscriptions, ClaimDelivery, Command, FinishDelivery, FrozenRecipe, Recipe,
 };

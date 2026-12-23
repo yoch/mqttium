@@ -1,5 +1,7 @@
 //! The same retained ownership, replay and retirement checks on both writers.
-use super::conformance::{INCARNATION, World, fixture_limits, operation_id, publication_id};
+use super::conformance::{
+    INCARNATION, World, fixture_limits, message_bytes, operation_id, publication_id,
+};
 use super::durable::*;
 use mqttiumd_contract::capacity::{
     BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References,
