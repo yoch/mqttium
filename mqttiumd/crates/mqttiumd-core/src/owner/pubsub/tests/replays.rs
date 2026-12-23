@@ -685,3 +685,26 @@ fn a_recovered_copy_is_still_a_copy() {
             .has_more_copies_than(0, TARGET, None)
     );
 }
+
+/// With no receipt left for new work the target does the rest of its work, and
+/// asks for its page once a collection has given one back: nothing of its own
+/// would tell it.
+#[test]
+fn a_page_waits_for_a_receipt() {
+    let mut owner = world();
+    message_register_receipts(&mut owner);
+    let mut owner = replaying_in(owner, &[(b"a", 5)]);
+    owner.receipts.test_fill_consumed_window();
+    let window = crate::contract::receipts::RECEIPT_WINDOW as u64;
+    owner.counters.operation = Some(OperationSeq::new(window + 1));
+    assert!(asks(&mut owner, Some(5)).is_none());
+
+    let mut collections = 0;
+    while !owner.has_ready_work(TARGET) {
+        message_register_receipts(&mut owner);
+        collections += 1;
+        assert!(collections < 8);
+    }
+    assert!(reported_ready(&owner, TARGET));
+    assert!(asks(&mut owner, Some(5)).is_some());
+}

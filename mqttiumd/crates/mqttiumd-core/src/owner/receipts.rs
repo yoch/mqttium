@@ -235,9 +235,13 @@ impl Owner {
     /// waits for them owes a read (record 0071).
     pub(super) fn apply_receipts(&mut self, change: Change) -> Result<(), CoreFault> {
         let confirmed = matches!(change, Change::Confirm { .. });
+        let was_full = self.receipts.free(ReceiptClass::Business) == 0;
         self.receipts.apply(change)?;
         if confirmed {
             self.will_receipts_released();
+            if was_full {
+                self.wake_replays();
+            }
         }
         Ok(())
     }
