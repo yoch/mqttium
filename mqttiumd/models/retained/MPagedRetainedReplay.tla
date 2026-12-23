@@ -26,7 +26,7 @@
 (* - the owner counts the copies it holds in memory. A page puts its       *)
 (*   copies in the store: until the scan that follows it has ended, the    *)
 (*   owner cannot tell that none is left, so it neither asks for the next  *)
-(*   page nor ends the hold of live QoS 0;                                 *)
+(*   page nor opens the lane of live QoS 0;                                *)
 (* - implementation-independent ghost for wire version order (no orderRev).*)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets, TLC
@@ -230,10 +230,12 @@ ChargeAllows(ret, obMap, deltaRefs) ==
     THEN TotalRefs(ret, obMap) + deltaRefs <= BudgetCap
     ELSE (deltaRefs = 0) \/ (TotalRefs(ret, obMap) + deltaRefs <= BudgetCap)
 
-\* Replay hold (record 0063): live QoS 0 is held from the commit of the
-\* SUBSCRIBE until a scan begun after the last page has ended and no sendable
-\* copy in memory is unsent. Between that commit and the end of the scan the
-\* copies are in the store, and the owner's memory shows none. Mutant
+\* The rule of MQos0Hold for the copies of a stream (record 0063). The commit of the
+\* SUBSCRIBE raises the key of the session to the cutoff of its stream, and closes
+\* the lane of live QoS 0. The reads have passed that key once no stream is active,
+\* no page is in flight, and the scan that follows the last page has ended: until
+\* then copies are in the store that the owner's memory does not show. The lane
+\* opens when, besides, no sendable copy in memory is unsent. Mutant
 \* "hold-ends-before-the-scan" forgets it, mutant "hold-counts-quarantined"
 \* counts every unfinished replay copy.
 Qos0Held ==

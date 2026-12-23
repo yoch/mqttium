@@ -137,10 +137,12 @@ The owner decides by the copies it holds in memory, and the store has those of
 a page first. Until the scan that follows a page has ended (`EndScan`) the
 owner cannot tell that none is left, so it does two things only after it: ask
 for the next page, when fewer sendable copies than the limit remain, and let
-live QoS 0 go. Live QoS 0 is therefore held from the commit of the SUBSCRIBE
-until a scan begun after the last page has ended and no sendable copy in memory
-is unsent. The rule is the same where a delivery shard holds the rows
-([`../inline-lease`](../inline-lease/README.md), `MShardReplayHold`).
+live QoS 0 go. The rule for live QoS 0 is that of
+[`../qos0-hold`](../qos0-hold/README.md): the commit of the SUBSCRIBE raises the
+key of the session to the cutoff of its stream, and the lane is closed until the
+reads have passed the key and no sendable copy in memory is unsent. The reads
+have passed it once no stream is active, no page is in flight, and the scan that
+follows the last page has ended.
 
 | Configuration | Expected result |
 | - | - |
