@@ -119,12 +119,15 @@ class WillRecipes(unittest.TestCase):
     def test_will_topic_payload_and_canonical_targets_are_bounded(self):
         for invalid in (
             open_will(topic=b""), open_will(topic=b"a/+"), open_will(topic=b"\xff"),
-            open_will(topic=b"x" * 1025), open_will(payload=b"x" * 32769),
+            open_will(payload=b"x" * 65536),
             publication(qos=2), publication(cause=2), publication(count=17),
-            publication(payload_length=32769), publication(topic=b"bad/#"),
+            publication(payload_length=65536), publication(topic=b"bad/#"),
         ):
             with self.subTest(data=invalid[:48].hex()), self.assertRaises(recipe.RecipeError):
                 recipe.decode(invalid)
+        longest = b"x" * 65535
+        will = recipe.decode(open_will(topic=longest, payload=longest)).will
+        self.assertEqual((will.topic, will.payload), (longest, longest))
 
 
 class WillFormats(unittest.TestCase):
@@ -176,8 +179,8 @@ class WillFormats(unittest.TestCase):
 
     def test_intent_states_octets_and_cardinality_remain_bounded(self):
         for change in (
-            {"state": "Published"}, {"topic_hex": "00" * 1025},
-            {"payload_hex": "00" * 32769}, {"client_id_hex": "00" * 1025},
+            {"state": "Published"}, {"topic_hex": "00" * 65536},
+            {"payload_hex": "00" * 65536}, {"client_id_hex": "00" * 65536},
             {"unexpected": 0},
         ):
             value = self.will_snapshot()

@@ -5,7 +5,7 @@
   "kind": "expiry_inventory",
   "pid": 1,
   "details": {
-    "finite_timers": 129,
+    "finite_timers": 4294967296,
     "checkpoint_inflight": false,
     "queued": 0,
     "period_ms": 30000

@@ -260,19 +260,13 @@
                 ]
               },
               "cancelled_inbound": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 128
+                "$ref": "#/$defs/count_integer"
               },
               "cancelled_deliveries": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 4096
+                "$ref": "#/$defs/count_integer"
               },
               "cancelled_routes": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 128
+                "$ref": "#/$defs/count_integer"
               }
             },
             "allOf": [
@@ -470,69 +464,43 @@
             "additionalProperties": false,
             "properties": {
               "session_cache": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 4096
+                "$ref": "#/$defs/count_integer"
               },
               "owner_sessions": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 4096
+                "$ref": "#/$defs/count_integer"
               },
               "owner_bindings": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 4096
+                "$ref": "#/$defs/count_integer"
               },
               "work_requests": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 4096
+                "$ref": "#/$defs/count_integer"
               },
               "work_ready": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 4096
+                "$ref": "#/$defs/count_integer"
               },
               "emit_registrations": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 4096
+                "$ref": "#/$defs/count_integer"
               },
               "lifecycle_requests": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 4096
+                "$ref": "#/$defs/count_integer"
               },
               "closed_generations": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 4096
+                "$ref": "#/$defs/count_integer"
               },
               "retired_flights": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 4096
+                "$ref": "#/$defs/count_integer"
               },
               "owner_inbound": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 4096
+                "$ref": "#/$defs/count_integer"
               },
               "owner_outgoing": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 4096
+                "$ref": "#/$defs/count_integer"
               },
               "frames": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 4096
+                "$ref": "#/$defs/count_integer"
               },
               "timers": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 4096
+                "$ref": "#/$defs/count_integer"
               }
             }
           }
@@ -694,9 +662,7 @@
             ],
             "properties": {
               "persistent_sessions": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 128
+                "$ref": "#/$defs/count_integer"
               },
               "owner_bindings": {
                 "const": 0
@@ -765,10 +731,7 @@
                 "maximum": 17
               },
               "closing_inputs": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 8192,
-                "description": "Two closing facts per transport and at most 4096 transports (runtime::Limits)."
+                "$ref": "#/$defs/count_integer"
               }
             }
           }
@@ -825,17 +788,13 @@
             ],
             "properties": {
               "finite_timers": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 128
+                "$ref": "#/$defs/count_integer"
               },
               "checkpoint_inflight": {
                 "type": "boolean"
               },
               "queued": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 128
+                "$ref": "#/$defs/count_integer"
               },
               "period_ms": {
                 "const": 30000
@@ -1030,12 +989,12 @@
               "topic_bytes": {
                 "type": "integer",
                 "minimum": 1,
-                "maximum": 1024
+                "maximum": 65535
               },
               "payload_bytes": {
                 "type": "integer",
                 "minimum": 0,
-                "maximum": 32768
+                "maximum": 65535
               },
               "authority": {
                 "const": "durable_open_commit"
@@ -1133,9 +1092,7 @@
                 "maxLength": 83
               },
               "targets": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 16
+                "$ref": "#/$defs/count_integer"
               },
               "retained": {
                 "type": "boolean"
@@ -1761,9 +1718,7 @@
           "$ref": "#/$defs/count_integer"
         },
         "max_connections": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 4096
+          "$ref": "#/$defs/count_integer"
         },
         "max_exchange_slots": {
           "$ref": "#/$defs/count_integer"
