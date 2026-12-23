@@ -767,6 +767,7 @@ fn a_successor_does_not_resume_a_session_expired_behind_an_unchanged_finite_deta
         SessionClockReading {
             domain: [0x4d; 32],
             tick: 100,
+            civil: 0,
         },
     ));
     let advance = clock.clone();
@@ -779,6 +780,7 @@ fn a_successor_does_not_resume_a_session_expired_behind_an_unchanged_finite_deta
                 advance.set(SessionClockReading {
                     domain: [0x4d; 32],
                     tick: 100 + 5_000_000_000,
+                    civil: 0,
                 });
             },
         );
@@ -835,6 +837,7 @@ fn a_successor_does_not_resume_a_session_expired_behind_an_unchanged_finite_deta
         SessionClockReading {
             domain: [0x4d; 32],
             tick: 100,
+            civil: 0,
         },
     ));
     let advance = clock.clone();
@@ -847,6 +850,7 @@ fn a_successor_does_not_resume_a_session_expired_behind_an_unchanged_finite_deta
                 advance.set(SessionClockReading {
                     domain: [0x4d; 32],
                     tick: 100 + 5_000_000_000,
+                    civil: 0,
                 });
             },
             true,
@@ -907,6 +911,7 @@ fn a_successor_waits_behind_a_finite_detach_refused_for_a_non_open_place() {
         SessionClockReading {
             domain: [0x4e; 32],
             tick: 100,
+            civil: 0,
         },
     ));
     let advance = clock.clone();
@@ -984,6 +989,7 @@ fn a_successor_waits_behind_a_finite_detach_refused_for_a_non_open_place() {
         advance.set(SessionClockReading {
             domain: [0x4e; 32],
             tick: 100 + 2_000_000_000,
+            civil: 0,
         });
         let (b, mut b_client) = peer(runtime);
         runtime

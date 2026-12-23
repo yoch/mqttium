@@ -164,27 +164,21 @@
     "contracts/examples/v1/valid/store-snapshot-message-expiry.json",
     "contracts/examples/v1/valid/store-snapshot-message-expiry-zero.json",
     "contracts/examples/v1/valid/store-snapshot-message-expiry-maximum.json",
-    "contracts/examples/v1/valid/store-snapshot-delivery-started.json",
     "contracts/examples/v1/valid/store-snapshot-delivery-expired.json",
-    "contracts/examples/v1/valid/trace-record-message-expiry-recovered-started.json",
+    "contracts/examples/v1/valid/trace-record-message-expiry-recovered-claim.json",
     "contracts/examples/v1/valid/product-message-expiry-received.json",
     "contracts/examples/v1/valid/product-message-expiry-sweep.json",
     "contracts/examples/v1/valid/product-message-expiry-clock.json",
-    "contracts/examples/v1/valid/product-message-transmission-started.json",
     "contracts/examples/v1/valid/product-message-transmission-not-started.json",
-    "contracts/examples/v1/valid/product-message-expiry-quarantined.json",
     "contracts/examples/v1/valid/product-message-expiry-applied.json",
     "contracts/examples/v1/valid/product-message-expiry-result-dropped.json",
     "contracts/examples/v1/valid/product-message-expiry-removed.json",
     "contracts/examples/v1/valid/product-message-expiry-maintenance-barrier.json",
-    "contracts/examples/v1/valid/product-message-hook-delivery-started-prepared.json",
-    "contracts/examples/v1/valid/product-message-hook-delivery-started-committed.json",
     "contracts/examples/v1/valid/product-message-hook-message-delivery-expire-prepared.json",
     "contracts/examples/v1/valid/product-message-hook-message-delivery-expire-committed.json",
     "contracts/examples/v1/valid/product-message-hook-message-expire-prepared.json",
     "contracts/examples/v1/valid/product-message-hook-message-expire-committed.json",
     "contracts/examples/v1/valid/product-message-hook-publish-emission.json",
-    "contracts/examples/v1/valid/product-command-DeliveryStarted.json",
     "contracts/examples/v1/valid/product-command-MessageExpire.json",
     "contracts/examples/v1/valid/product-will-transitions.json",
     "contracts/examples/v1/valid/store-snapshot-will-open.json",
@@ -2517,6 +2511,12 @@
       "why": "The one anchor preserves checked durable logical progress."
     },
     {
+      "file": "contracts/examples/v1/invalid/store-snapshot-session-clock-civil-overflow.json",
+      "code": "u64-out-of-range",
+      "pointer": "/meta/session_clock/reading/civil",
+      "why": "The one anchor preserves checked durable logical progress."
+    },
+    {
       "file": "contracts/examples/v1/invalid/store-snapshot-session-clock-invalid-domain.json",
       "code": "schema-violation",
       "pointer": "/meta/session_clock/reading/domain",
@@ -2634,43 +2634,25 @@
       "file": "contracts/examples/v1/invalid/store-snapshot-message-expiry-interval-overflow.json",
       "code": "schema-violation",
       "pointer": "/publications/0/expiry/interval",
-      "why": "Message expiry preserves a typed, bounded original domain/tick and finite u32 seconds."
+      "why": "Message expiry is an instant of the broker's time and finite u32 seconds."
     },
     {
       "file": "contracts/examples/v1/invalid/store-snapshot-message-expiry-interval-boolean.json",
       "code": "schema-violation",
       "pointer": "/publications/0/expiry/interval",
-      "why": "Message expiry preserves a typed, bounded original domain/tick and finite u32 seconds."
-    },
-    {
-      "file": "contracts/examples/v1/invalid/store-snapshot-message-expiry-invalid-domain.json",
-      "code": "schema-violation",
-      "pointer": "/publications/0/expiry/observed/domain_hex",
-      "why": "Message expiry preserves a typed, bounded original domain/tick and finite u32 seconds."
+      "why": "Message expiry is an instant of the broker's time and finite u32 seconds."
     },
     {
       "file": "contracts/examples/v1/invalid/store-snapshot-message-expiry-utc-authority.json",
       "code": "schema-violation",
       "pointer": "/publications/0/expiry",
-      "why": "Message expiry preserves a typed, bounded original domain/tick and finite u32 seconds."
+      "why": "Message expiry is an instant of the broker's time and finite u32 seconds."
     },
     {
-      "file": "contracts/examples/v1/invalid/store-snapshot-message-expiry-tick-overflow.json",
+      "file": "contracts/examples/v1/invalid/store-snapshot-message-expiry-from-overflow.json",
       "code": "u64-out-of-range",
-      "pointer": "/publications/0/expiry/observed/tick",
-      "why": "Reception ticks are canonical checked nanoseconds."
-    },
-    {
-      "file": "contracts/examples/v1/invalid/store-snapshot-message-expiry-deadline-overflow.json",
-      "code": "u64-out-of-range",
-      "pointer": "/publications/0/expiry",
-      "why": "A valid u64 reception tick cannot make a finite lifetime overflow its deadline."
-    },
-    {
-      "file": "contracts/examples/v1/invalid/trace-record-message-expiry-start-contradiction.json",
-      "code": "schema-violation",
-      "pointer": "/payload/facts/0/claim/started",
-      "why": "Recovered start facts and their exact claim cannot disagree."
+      "pointer": "/publications/0/expiry/from",
+      "why": "Reception instants are canonical checked nanoseconds."
     },
     {
       "file": "contracts/examples/v1/invalid/product-message-expiry-maintenance-operation.json",
@@ -2688,43 +2670,43 @@
       "file": "contracts/examples/v1/invalid/product-profile-wrong-message_expiry.json",
       "code": "schema-violation",
       "pointer": "/message_expiry",
-      "why": "The profile declares the actual bounded Message Expiry implementation and quarantine policy."
+      "why": "The profile declares the actual bounded Message Expiry implementation and its time."
     },
     {
       "file": "contracts/examples/v1/invalid/product-profile-wrong-message_expiry_interval.json",
       "code": "schema-violation",
       "pointer": "/message_expiry_interval",
-      "why": "The profile declares the actual bounded Message Expiry implementation and quarantine policy."
+      "why": "The profile declares the actual bounded Message Expiry implementation and its time."
     },
     {
       "file": "contracts/examples/v1/invalid/product-profile-wrong-message_expiry_scan_ms.json",
       "code": "schema-violation",
       "pointer": "/message_expiry_scan_ms",
-      "why": "The profile declares the actual bounded Message Expiry implementation and quarantine policy."
+      "why": "The profile declares the actual bounded Message Expiry implementation and its time."
     },
     {
       "file": "contracts/examples/v1/invalid/product-profile-wrong-message_expiry_batch.json",
       "code": "schema-violation",
       "pointer": "/message_expiry_batch",
-      "why": "The profile declares the actual bounded Message Expiry implementation and quarantine policy."
+      "why": "The profile declares the actual bounded Message Expiry implementation and its time."
     },
     {
       "file": "contracts/examples/v1/invalid/product-profile-wrong-message_expiry_policy.json",
       "code": "schema-violation",
       "pointer": "/message_expiry_policy",
-      "why": "The profile declares the actual bounded Message Expiry implementation and quarantine policy."
+      "why": "The profile declares the actual bounded Message Expiry implementation and its time."
     },
     {
       "file": "contracts/examples/v1/invalid/product-profile-wrong-message_expiry_time_unit.json",
       "code": "schema-violation",
       "pointer": "/message_expiry_time_unit",
-      "why": "The profile declares the actual bounded Message Expiry implementation and quarantine policy."
+      "why": "The profile declares the actual bounded Message Expiry implementation and its time."
     },
     {
       "file": "contracts/examples/v1/invalid/product-profile-wrong-sqlite_schema_version.json",
       "code": "schema-violation",
       "pointer": "/sqlite_schema_version",
-      "why": "The profile declares the actual bounded Message Expiry implementation and quarantine policy."
+      "why": "The profile declares the actual bounded Message Expiry implementation and its time."
     },
     {
       "file": "contracts/examples/v1/invalid/product-will-transitions-wrong-decision.json",

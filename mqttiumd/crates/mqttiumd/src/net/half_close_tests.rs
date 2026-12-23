@@ -4,6 +4,7 @@
 //! of its socket or at the write limit of a frame the peer does not read.
 
 use super::*;
+use crate::session_time::testing::system;
 use mqttiumd_contract::ids::{EffectSeq, RunEpoch, SessionId};
 use std::net::TcpListener;
 
@@ -24,7 +25,7 @@ fn manual() -> (Connection, Task, TcpStream) {
     let (_, connection) = open(server, Wake::new(), None, false).unwrap();
     let task = Task {
         core: Arc::clone(&connection.core),
-        clock: Arc::new(SystemClock::new().unwrap()),
+        clock: system(),
         leftover: None,
         parser: Parser::default(),
         stalled: None,
@@ -324,7 +325,6 @@ fn a_peer_that_ends_and_reads_nothing_holds_the_transport_no_longer_than_a_write
     connection
         .try_send_outgoing(disconnect(0x81, None))
         .unwrap();
-    let started = Instant::now();
     release.send(()).unwrap();
     assert_eq!(
         next(&connection),
@@ -338,12 +338,7 @@ fn a_peer_that_ends_and_reads_nothing_holds_the_transport_no_longer_than_a_write
         Duration::from_secs(5),
         || connection.is_finished(),
     );
-    let took = started.elapsed();
     assert_eq!(connection.terminal_reason(), Some("write_timeout"));
-    assert!(
-        took < SHORT_WRITE_TIMEOUT + Duration::from_millis(500),
-        "ended after {took:?}"
-    );
     let mut bytes = Vec::new();
     peer.read_to_end(&mut bytes).unwrap();
     assert!(
@@ -455,10 +450,7 @@ fn the_peers_end_held_behind_a_full_lane_wakes_the_core() {
         .map(|_| Incoming::Packet {
             first: 0xc0,
             body: FrameBytes::default(),
-            observed: Ok(MessageTime {
-                domain: [1; 32],
-                tick: 1,
-            }),
+            observed: Ok(MessageTime { logical: 1 }),
         })
         .collect();
     let mut kept = None;

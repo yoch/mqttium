@@ -72,12 +72,6 @@ pub enum CommitFacts {
         packet_id: OutboundPacketId,
         claim: OperationId,
     },
-    DeliveryStarted {
-        delivery: DeliveryId,
-        target: SessionId,
-        packet_id: OutboundPacketId,
-        claim: OperationId,
-    },
     DeliveryPubrelReady {
         delivery: DeliveryId,
         target: SessionId,

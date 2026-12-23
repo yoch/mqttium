@@ -417,7 +417,6 @@ fn rows_are_resent_in_commit_order() {
                     OperationSeq::new(u64::from(number)),
                 ),
                 packet_id: OutboundPacketId::new(number).unwrap(),
-                started: false,
                 await_pubcomp: false,
             }),
             ..item(place)
@@ -432,7 +431,6 @@ fn rows_are_resent_in_commit_order() {
             qos: item.qos,
             claim: item.claim,
             expiry: None,
-            started: false,
             cause: item.cause,
             order_rev: item.order_rev,
         })

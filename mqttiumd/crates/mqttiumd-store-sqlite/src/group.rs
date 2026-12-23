@@ -24,9 +24,10 @@
 
 use rusqlite::{Connection, TransactionBehavior};
 
+use mqttiumd_contract::admission::Kept;
 use mqttiumd_contract::command::{Command, EpochPhase};
 use mqttiumd_contract::outcome::RejectReason;
-use mqttiumd_store_api::{Applied, Durability, DurableStore, Kept, UnknownCause};
+use mqttiumd_store_api::{Applied, Durability, DurableStore, UnknownCause};
 
 use crate::{
     Abort, Halt, Meta, Recognised, SqliteStore, StoreCaches, TxDelta, Txn, halt, read_meta,

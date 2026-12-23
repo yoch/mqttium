@@ -14,13 +14,11 @@ const RECORD_OVERHEAD: usize = 22;
 // its socket: a longer frame is sealed by records, each once the socket has
 // taken the one before.
 const RECORD_BODY: usize = 16 * 1024;
-#[cfg(feature = "test-hooks")]
-const MUTANT_TLS_EARLY_STARTED: bool = false;
 
 pub(super) struct Task {
     pub core: Arc<ConnCore>,
     pub state: ServerConnection,
-    pub clock: Arc<dyn SessionClock>,
+    pub clock: Arc<BrokerClock>,
     /// The pinned-certificate policy that names the principal; None on a
     /// listener without client certificates (no principal).
     pub policy: Option<Arc<Policy>>,
@@ -890,12 +888,11 @@ impl Task {
             if let Some(expiry) = frame.expiry.as_deref().copied() {
                 match prepare_expiry(&mut frame.bytes, expiry, self.clock.as_ref()) {
                     Ok(()) => {}
-                    Err(WriteFailure::NotStarted(reason)) => {
+                    Err(WriteFailure::NotStarted) => {
                         scratch
                             .reports_batch
                             .push(Report::Written(Written::NotStarted {
                                 correlation: frame.correlation,
-                                reason,
                             }));
                         return Ok(Next::Idle(true));
                     }
@@ -920,13 +917,6 @@ impl Task {
             && self.armed("fragment-next-tls-publish");
         #[cfg(feature = "test-hooks")]
         if frame.expiry.is_some() && frame.correlation.is_some() {
-            if MUTANT_TLS_EARLY_STARTED {
-                scratch
-                    .reports_batch
-                    .push(Report::Written(Written::Started {
-                        correlation: frame.correlation,
-                    }));
-            }
             // A held barrier keeps this reactor thread: test builds only.
             if self.armed("hold-next-tls-frame") {
                 // Its records are sealed: an end here leaves it unsent,
@@ -1089,12 +1079,11 @@ impl Task {
                 Ok(())
                     if prior.is_none_or(|(range, bytes)| encoded.frame.bytes[range] == bytes) => {}
                 Ok(()) => return Err("tls_expiry_value_aged"),
-                Err(WriteFailure::NotStarted(reason)) => {
+                Err(WriteFailure::NotStarted) => {
                     scratch
                         .reports_batch
                         .push(Report::Written(Written::NotStarted {
                             correlation: encoded.frame.correlation,
-                            reason,
                         }));
                     // The frame has its terminal receipt. The sealed records
                     // advanced TLS sequence numbers: close rather than reuse
@@ -1128,13 +1117,6 @@ impl Task {
             Err(_) => return Err("tls_write_io"),
         };
         let first = !std::mem::replace(&mut encoded.started, true);
-        if first && encoded.frame.expiry.is_some() && encoded.frame.correlation.is_some() {
-            scratch
-                .reports_batch
-                .push(Report::Written(Written::Started {
-                    correlation: encoded.frame.correlation,
-                }));
-        }
         encoded.offset += count;
         #[cfg(feature = "test-hooks")]
         if first && encoded.fragment {
@@ -1218,7 +1200,7 @@ impl Task {
             self.core.reading.store(true, Ordering::SeqCst);
         }
         let mut heard_packet = false;
-        let mut cached_fixed: Option<FrameObservation> = None;
+        let mut observed: Option<FrameObservation> = None;
         let mut parse_err: Option<&'static str> = None;
         let mut iterations = 0usize;
         // A read that returned less than it asked for took what the socket
@@ -1231,7 +1213,7 @@ impl Task {
             let parsed = self.machine.parser.packet(
                 &mut Plaintext(&mut self.state),
                 self.clock.as_ref(),
-                &mut cached_fixed,
+                &mut observed,
             );
             match parsed {
                 Ok(Some(packet)) => {
@@ -1277,7 +1259,7 @@ impl Task {
                 Ok(CipherRead::Bytes { count: 0, .. }) => {}
                 Ok(CipherRead::Bytes { short: less, .. }) => {
                     short = less;
-                    cached_fixed = None;
+                    observed = None;
                     progressed = true;
                     continue;
                 }
@@ -1536,6 +1518,7 @@ impl Driven for Task {
 pub(super) mod tests {
     use super::*;
     use crate::security::{HANDSHAKE_TIMEOUT, Security, TlsFiles};
+    use crate::session_time::testing::{system, ticks_of};
     use std::net::TcpListener;
     use std::path::{Path, PathBuf};
 
@@ -1575,11 +1558,10 @@ pub(super) mod tests {
         (server, peer)
     }
 
-    /// The session clock of every transport of these tests: a frame's
-    /// expiry is read in its domain.
-    pub(in crate::net) fn shared_clock() -> Arc<SystemClock> {
-        static CLOCK: std::sync::OnceLock<Arc<SystemClock>> = std::sync::OnceLock::new();
-        Arc::clone(CLOCK.get_or_init(|| Arc::new(SystemClock::new().unwrap())))
+    /// The time of every transport of these tests.
+    pub(in crate::net) fn shared_clock() -> Arc<BrokerClock> {
+        static CLOCK: std::sync::OnceLock<Arc<BrokerClock>> = std::sync::OnceLock::new();
+        Arc::clone(CLOCK.get_or_init(system))
     }
 
     /// A TLS transport of `pool` on `server`, as `spawn_tls` makes one.
@@ -1592,7 +1574,7 @@ pub(super) mod tests {
         pool: &Reactors,
         pki: &Pki,
         server: TcpStream,
-        clock: Arc<dyn SessionClock>,
+        clock: Arc<BrokerClock>,
     ) -> Connection {
         spawn_with_handshake_budget(pool, pki, server, clock, HANDSHAKE_TIMEOUT)
     }
@@ -1612,7 +1594,7 @@ pub(super) mod tests {
         pool: &Reactors,
         pki: &Pki,
         server: TcpStream,
-        clock: Arc<dyn SessionClock>,
+        clock: Arc<BrokerClock>,
         budget: Duration,
     ) -> Connection {
         let machine = Machine {
@@ -1630,7 +1612,7 @@ pub(super) mod tests {
         pool: &Reactors,
         pki: &Pki,
         server: TcpStream,
-        clock: Arc<dyn SessionClock>,
+        clock: Arc<BrokerClock>,
         machine: Machine,
     ) -> Connection {
         let security = Security::load(&TlsFiles {
@@ -1682,7 +1664,7 @@ pub(super) mod tests {
     fn established_with_clock(
         pool: &Reactors,
         pki: &Pki,
-        clock: Arc<dyn SessionClock>,
+        clock: Arc<BrokerClock>,
     ) -> (
         Connection,
         rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
@@ -1953,7 +1935,7 @@ pub(super) mod tests {
         let pool = Reactors::new(1).unwrap();
         let (connection, _client) = established(&pool, &pki);
         fill(&connection);
-        let now = shared_clock().read().unwrap();
+        let now = shared_clock().now().unwrap();
         let encoded = crate::codec::encode_qos0_expiring(
             &SharedBytes::copy_from(b"t", 1).unwrap(),
             &SharedBytes::copy_from(b"payload", 7).unwrap(),
@@ -1971,8 +1953,7 @@ pub(super) mod tests {
                 expiry: Some(Box::new(WriteExpiry {
                     expiry: MessageExpiry {
                         observed: MessageTime {
-                            domain: now.domain,
-                            tick: now.tick - 960_000_000,
+                            logical: now.logical - 960_000_000,
                         },
                         interval: 1,
                     },
@@ -1999,9 +1980,10 @@ pub(super) mod tests {
         let start = mqttiumd_store_api::SessionClockReading {
             domain: [7; 32],
             tick: 10_000_000_000,
+            civil: 0,
         };
         let fake = Arc::new(crate::session_time::testing::FakeClock::new(start));
-        let (connection, mut client) = established_with_clock(&pool, &pki, fake.clone());
+        let (connection, mut client) = established_with_clock(&pool, &pki, ticks_of(fake.clone()));
         let encoded = crate::codec::encode_qos0_expiring(
             &SharedBytes::copy_from(b"t", 1).unwrap(),
             &SharedBytes::copy_from(b"payload", 7).unwrap(),
@@ -2024,8 +2006,7 @@ pub(super) mod tests {
                 expiry: Some(Box::new(WriteExpiry {
                     expiry: MessageExpiry {
                         observed: MessageTime {
-                            domain: start.domain,
-                            tick: start.tick - 960_000_000,
+                            logical: start.tick - 960_000_000,
                         },
                         interval: 1,
                     },
@@ -3000,7 +2981,7 @@ pub(super) mod tests {
     /// A frame with an hour of message expiry left, correlated `sequence`:
     /// sealed and boxed with the time of its write (`Next::Boxed`).
     fn timed(sequence: u64) -> Write {
-        let now = shared_clock().read().unwrap();
+        let now = shared_clock().now().unwrap();
         let encoded = crate::codec::encode_qos0_expiring(
             &SharedBytes::copy_from(b"t", 1).unwrap(),
             &SharedBytes::copy_from(b"payload", 7).unwrap(),
@@ -3015,8 +2996,7 @@ pub(super) mod tests {
             expiry: Some(Box::new(WriteExpiry {
                 expiry: MessageExpiry {
                     observed: MessageTime {
-                        domain: now.domain,
-                        tick: now.tick,
+                        logical: now.logical,
                     },
                     interval: 3600,
                 },
@@ -3033,9 +3013,6 @@ pub(super) mod tests {
         receipts(connection)
             .iter()
             .map(|receipt| match receipt {
-                Written::Started { correlation } => {
-                    format!("Started {}", correlation.unwrap().0.sequence.get())
-                }
                 Written::Complete { correlation, .. } => {
                     format!("Complete {}", correlation.unwrap().0.sequence.get())
                 }
@@ -3152,11 +3129,6 @@ pub(super) mod tests {
                 }
                 let turn = task.turn(&mut scratch);
                 assert_eq!(connection.socket_writes() - before, 1, "{what}");
-                let started = if boxed {
-                    vec!["Started 1".to_owned()]
-                } else {
-                    vec![]
-                };
                 match case {
                     "writable" | "early" => {
                         assert!(turn.is_ok(), "{what}: {turn:?}");
@@ -3170,9 +3142,7 @@ pub(super) mod tests {
                         let mut received = vec![0u8; plaintext.len()];
                         client.read_exact(&mut received).unwrap();
                         assert_eq!(received.len(), plaintext.len(), "{what}");
-                        let mut expected = started;
-                        expected.push("Complete 1".to_owned());
-                        assert_eq!(receipt_names(&connection), expected, "{what}");
+                        assert_eq!(receipt_names(&connection), ["Complete 1"], "{what}");
                         // The transport goes on: the next frame leaves.
                         connection.try_send_outgoing(pingresp()).unwrap();
                         task.turn(&mut scratch).unwrap();
@@ -3497,10 +3467,7 @@ pub(super) mod tests {
             ("cancelled", 0)
         );
         Box::new(task).finish(code);
-        assert_eq!(
-            receipt_names(&connection),
-            ["Started 1", "Failed 1 cancelled"]
-        );
+        assert_eq!(receipt_names(&connection), ["Failed 1 cancelled"]);
         assert_eq!(connection.terminal_reason(), Some("cancelled"));
         assert_eq!(raw_to_end(&mut client).len(), 5);
     }
@@ -4057,10 +4024,7 @@ pub(super) mod tests {
             .map(|_| Incoming::Packet {
                 first: 0xc0,
                 body: FrameBytes::default(),
-                observed: Ok(MessageTime {
-                    domain: [1; 32],
-                    tick: 1,
-                }),
+                observed: Ok(MessageTime { logical: 1 }),
             })
             .collect();
         let mut kept = None;
@@ -4243,7 +4207,7 @@ pub(super) mod tests {
         while client.conn.is_handshaking() {
             client.conn.complete_io(&mut client.sock).unwrap();
         }
-        let now = shared_clock().read().unwrap();
+        let now = shared_clock().now().unwrap();
         let encoded = crate::codec::encode_qos0_expiring(
             &SharedBytes::copy_from(b"t", 1).unwrap(),
             &SharedBytes::copy_from(b"payload", 7).unwrap(),
@@ -4260,8 +4224,7 @@ pub(super) mod tests {
                 expiry: Some(Box::new(WriteExpiry {
                     expiry: MessageExpiry {
                         observed: MessageTime {
-                            domain: now.domain,
-                            tick: now.tick,
+                            logical: now.logical,
                         },
                         interval: 60,
                     },

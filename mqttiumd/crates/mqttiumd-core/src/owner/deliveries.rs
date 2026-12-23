@@ -51,16 +51,6 @@ pub(super) struct Sent {
     pub(super) report: bool,
 }
 
-/// What the messages of a session gave back (`Deliveries::evict_session`).
-#[derive(Clone, Copy, Default)]
-pub(super) struct GivenBack {
-    pub(super) bytes: u64,
-    /// Some of it is to be read again, after `before`: the row known before
-    /// the first without content.
-    pub(super) again: bool,
-    pub(super) before: Option<WorkCursor>,
-}
-
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) enum Phase {
     Queued,
@@ -74,9 +64,7 @@ pub(super) enum Phase {
     /// the Maximum Packet Size of its connection. Nothing was emitted.
     DiscardPending(InFlight),
     PubrelPending(InFlight),
-    StartPending(InFlight),
     ExpirePending(InFlight),
-    StartRetry,
     ExpireRetry,
     ConsumePending(InFlight, ConnectionKey),
     Qos0Ready(alloc::boxed::Box<Finished>, ConnectionKey),
@@ -109,13 +97,10 @@ pub(super) struct Delivery {
     pub(super) local_write_completed: bool,
     pub(super) may_have_started: bool,
     /// Only a fresh claim in this process, with no earlier uncertain attempt,
-    /// can turn an exact first-frame NotStarted observation into deletion.
+    /// can turn an exact first-frame Expired observation into deletion.
     pub(super) certain_never_started: bool,
-    pub(super) early_puback: bool,
-    pub(super) early_pubrec: Option<u8>,
     /// Monotone rank assigned on the first positive PUBREC observed for this
-    /// delivery, even while `StartPending` / `StartRetry` is still running
-    /// (MQTT-4.6.0-4 / MQTT-4.6.0-6).
+    /// delivery (MQTT-4.6.0-4 / MQTT-4.6.0-6).
     pub(super) pubrec_rank: Option<u64>,
     pub(super) retired: bool,
 }
@@ -143,16 +128,10 @@ impl Delivery {
     }
 
     /// Whether a page brings it the content that `connection` is still to be
-    /// sent. A PUBLISH written there needs it no more, nor does a PUBREL, nor
-    /// a message whose age is unknown.
-    pub(super) fn wants_content(
-        &self,
-        connection: ConnectionGeneration,
-        now: Option<MessageTime>,
-    ) -> bool {
+    /// sent. A PUBLISH written there needs it no more, nor does a PUBREL.
+    pub(super) fn wants_content(&self, connection: ConnectionGeneration) -> bool {
         self.payload.is_none()
             && !self.received()
-            && !self.has_unknown_age(now)
             && self
                 .frame
                 .is_none_or(|(_, key)| key.generation != connection)
@@ -182,9 +161,7 @@ impl Delivery {
             Phase::FinishPending(_)
             | Phase::DiscardPending(_)
             | Phase::PubrelPending(_)
-            | Phase::StartPending(_)
             | Phase::ExpirePending(_)
-            | Phase::StartRetry
             | Phase::ExpireRetry
             | Phase::Qos0Writing(_) => false,
             Phase::AwaitPuback => self
@@ -210,50 +187,23 @@ impl Delivery {
         }
     }
 
+    /// The lifetime bounds the start of an exchange, not its end: one that
+    /// may have started is sent again after it, with an interval of 0.
     pub(super) fn expiry_allows_send(&self, now: Option<MessageTime>) -> bool {
-        self.claim
-            .is_some_and(|claim| claim.started || claim.await_pubcomp)
+        self.may_have_started
             || self.expiry().is_none_or(|expiry| {
-                now.is_some_and(|now| matches!(expiry.state(now), Ok(ExpiryState::Fresh { .. })))
-            })
-    }
-
-    /// Whether it leaves before its session ends: it is sent, or it expires.
-    /// One of an unknown age that is not started does neither.
-    fn will_leave(&self, now: Option<MessageTime>) -> bool {
-        let expired = |expiry: &MessageExpiry| {
-            now.is_some_and(|now| expiry.state(now) == Ok(ExpiryState::Expired))
-        };
-        self.expiry_allows_send(now) || self.expiry().as_ref().is_some_and(expired)
-    }
-
-    /// Whether nothing tells its age, as after a restart of the machine: it is
-    /// neither sent nor expired. Without a clock yet, its age may still be
-    /// known.
-    fn has_unknown_age(&self, now: Option<MessageTime>) -> bool {
-        !self.expiry_allows_send(now)
-            && self.expiry().zip(now).is_some_and(|(expiry, now)| {
-                expiry.state(now) == Ok(ExpiryState::TemporalUncertain)
+                now.is_some_and(|now| expiry.state(now) != ExpiryState::Expired)
             })
     }
 
     pub(super) fn control_ready(&self, now: Option<MessageTime>) -> bool {
         !self.retired
             && match self.phase {
-                Phase::StartRetry => true,
-                Phase::AwaitPuback
-                    if self.early_pubrec.is_some()
-                        || (self.early_puback && self.claim.is_some_and(|claim| claim.started)) =>
-                {
-                    true
-                }
                 Phase::AwaitPuback | Phase::ExpireRetry => {
                     self.certain_never_started
                         && self.frame.is_none()
-                        && !self.early_puback
-                        && self.early_pubrec.is_none()
                         && self.expiry().is_some_and(|expiry| {
-                            now.is_some_and(|now| expiry.state(now) == Ok(ExpiryState::Expired))
+                            now.is_some_and(|now| expiry.state(now) == ExpiryState::Expired)
                         })
                 }
                 _ => false,
@@ -266,7 +216,6 @@ impl Delivery {
             | Phase::FinishPending(f)
             | Phase::DiscardPending(f)
             | Phase::PubrelPending(f)
-            | Phase::StartPending(f)
             | Phase::ExpirePending(f)
             | Phase::ConsumePending(f, _) => Some(f),
             _ => None,
@@ -279,7 +228,6 @@ impl Delivery {
             | Phase::FinishPending(f)
             | Phase::DiscardPending(f)
             | Phase::PubrelPending(f)
-            | Phase::StartPending(f)
             | Phase::ExpirePending(f)
             | Phase::ConsumePending(f, _) => Some(f),
             _ => None,
@@ -318,8 +266,6 @@ impl Delivery {
             local_write_completed: false,
             may_have_started: claim.is_some(),
             certain_never_started: claim.is_none(),
-            early_puback: false,
-            early_pubrec: None,
             pubrec_rank: None,
             retired: false,
         }
@@ -663,18 +609,15 @@ impl Deliveries {
 
     pub(super) fn is_control_candidate(d: &Delivery) -> bool {
         !d.retired
-            && (matches!(d.phase, Phase::StartRetry | Phase::ExpireRetry)
+            && (matches!(d.phase, Phase::ExpireRetry)
                 || (matches!(d.phase, Phase::AwaitPuback)
-                    && (d.early_pubrec.is_some()
-                        || d.early_puback
-                        || (d.certain_never_started && d.frame.is_none() && d.expiry.is_some()))))
+                    && d.certain_never_started
+                    && d.frame.is_none()
+                    && d.expiry.is_some()))
     }
 
     pub(super) fn is_pubrec_pending(d: &Delivery) -> bool {
-        !d.retired
-            && !d.awaits_pubcomp()
-            && (matches!(d.phase, Phase::PubrelPending(_))
-                || d.early_pubrec.is_some_and(|reason| reason < 0x80))
+        !d.retired && !d.awaits_pubcomp() && matches!(d.phase, Phase::PubrelPending(_))
     }
 
     pub(super) fn sent_gen(d: &Delivery) -> Option<(SessionId, ConnectionGeneration)> {
@@ -692,9 +635,7 @@ impl Deliveries {
                 Phase::FinishPending(_)
                     | Phase::DiscardPending(_)
                     | Phase::PubrelPending(_)
-                    | Phase::StartPending(_)
                     | Phase::ExpirePending(_)
-                    | Phase::StartRetry
                     | Phase::ExpireRetry
                     | Phase::Qos0Writing(_)
             )
@@ -811,12 +752,6 @@ impl Deliveries {
         &self.control_candidates
     }
 
-    /// The sessions of the messages that expire, each once.
-    pub(super) fn expiring_sessions(&self) -> BTreeSet<SessionId> {
-        let targets = self.expiring.iter().map(|&index| self.rows[index].target);
-        targets.collect()
-    }
-
     pub(super) fn has_expiring(&self) -> bool {
         !self.expiring.is_empty()
     }
@@ -876,15 +811,6 @@ impl Deliveries {
         let below = sd.all.len() < others + limit;
         debug_assert!(!below || visited(), "a QoS 0 row in the window");
         below || visited()
-    }
-
-    pub(super) fn accepts_message_time(&self, now: MessageTime) -> bool {
-        self.expiring.is_empty()
-            || self
-                .expiring
-                .iter()
-                .filter_map(|&idx| self.rows[idx].expiry())
-                .all(|expiry| expiry.state(now).is_ok())
     }
 
     pub(super) fn has_control_work(&self, now: Option<MessageTime>) -> bool {
@@ -1385,13 +1311,12 @@ impl Deliveries {
         &self,
         session: SessionId,
         connection: ConnectionGeneration,
-        now: Option<MessageTime>,
     ) -> bool {
         self.session(session).is_some_and(|sd| {
             let rows = || sd.all.iter().map(|index| &self.rows[index]);
             sd.loaded >= CLIENT_BYTES
                 && rows()
-                    .filter(|d| !d.retired && d.wants_content(connection, now))
+                    .filter(|d| !d.retired && d.wants_content(connection))
                     .map(Delivery::cursor)
                     .min()
                     .is_none_or(|missing| {
@@ -1449,38 +1374,32 @@ impl Deliveries {
         &self,
         session: SessionId,
         connection: ConnectionGeneration,
-        now: Option<MessageTime>,
     ) -> bool {
         self.by_session.get(&session).is_some_and(|sd| {
             sd.all.iter().any(|index| {
                 let d = &self.rows[index];
-                !d.retired && d.wants_content(connection, now)
+                !d.retired && d.wants_content(connection)
             })
         })
     }
 
     /// Whether a delivery of `session` lacks the content its next connection
     /// is to be sent. O(rows of the session).
-    pub(super) fn lacks_content(&self, session: SessionId, now: Option<MessageTime>) -> bool {
+    pub(super) fn lacks_content(&self, session: SessionId) -> bool {
         self.by_session.get(&session).is_some_and(|sd| {
             sd.all.iter().any(|index| {
                 let d = &self.rows[index];
-                !d.retired && d.payload.is_none() && !d.received() && !d.has_unknown_age(now)
+                !d.retired && d.payload.is_none() && !d.received()
             })
         })
     }
 
     /// Fast path for `Change::Finish`: transitions a steady-state `AwaitPuback`
     /// delivery to `FinishPending(in_flight)`, falling back to `mutate` on any
-    /// unusual state (retired, early ack, expiry, etc.).
+    /// unusual state (retired, expiry, etc.).
     pub(super) fn start_finish(&mut self, index: usize, in_flight: InFlight) {
         let d = &self.rows[index];
-        if !d.retired
-            && matches!(d.phase, Phase::AwaitPuback)
-            && !d.early_puback
-            && d.early_pubrec.is_none()
-            && d.expiry.is_none()
-        {
+        if !d.retired && matches!(d.phase, Phase::AwaitPuback) && d.expiry.is_none() {
             let target = d.target;
             let sent_gen = d.frame.map(|(_, key)| key.generation);
             let op = in_flight.operation;
@@ -1499,11 +1418,7 @@ impl Deliveries {
                 sd.busy = sd.busy.saturating_add(1);
             }
         } else {
-            self.mutate(index, |d| {
-                d.early_puback = false;
-                d.early_pubrec = None;
-                d.phase = Phase::FinishPending(in_flight);
-            });
+            self.mutate(index, |d| d.phase = Phase::FinishPending(in_flight));
         }
     }
 
@@ -1517,8 +1432,6 @@ impl Deliveries {
             && d.frame.is_none()
             && d.window.is_none()
             && d.expiry.is_none()
-            && !d.early_puback
-            && d.early_pubrec.is_none()
         {
             let target = d.target;
             let bytes = d.loaded_bytes();
@@ -1745,24 +1658,24 @@ impl Deliveries {
     /// no operation in flight. Without a `connection`, all of them; with one,
     /// those from the first that waits: at QoS 1 or 2 without a place of its
     /// `window`, or at any QoS without content. What follows it is not sent
-    /// before it. One whose age is unknown is not sent at all, and nothing
-    /// waits for it.
+    /// before it. Returns the bytes freed, and the row known before the first
+    /// without content.
     pub(super) fn evict_session(
         &mut self,
         session: SessionId,
         connection: Option<ConnectionGeneration>,
         window: usize,
-        now: Option<MessageTime>,
-    ) -> GivenBack {
+    ) -> (u64, Option<WorkCursor>) {
         let mut places = connection.map_or(0, |connection| {
             window.saturating_sub(self.active(connection))
         });
         let mut rows: alloc::vec::Vec<usize> = match self.by_session.get(&session) {
             Some(sd) => sd.all.iter().collect(),
-            None => return GivenBack::default(),
+            None => return (0, None),
         };
         rows.sort_unstable_by_key(|&index| self.rows[index].cursor());
-        let mut back = GivenBack::default();
+        let mut freed = 0u64;
+        let mut before = None;
         let mut gap = connection.is_none();
         for index in rows {
             let d = &self.rows[index];
@@ -1771,26 +1684,20 @@ impl Deliveries {
                 && (matches!(d.phase, Phase::Queued)
                     || (matches!(d.phase, Phase::AwaitPuback) && !d.awaits_pubcomp()))
                 && (connection.is_none() || d.window != connection);
-            if waits && d.has_unknown_age(now) {
-                if d.payload.is_some() {
-                    back.bytes = back.bytes.saturating_add(d.loaded_bytes());
-                    self.drop_content(index);
-                }
-            } else if waits {
+            if waits {
                 let windowed = d.qos != Qos::AtMostOnce;
                 gap |= d.payload.is_none() || (windowed && places == 0);
                 places = places.saturating_sub(usize::from(windowed));
                 if gap && d.payload.is_some() {
-                    back.bytes = back.bytes.saturating_add(d.loaded_bytes());
-                    back.again = true;
+                    freed = freed.saturating_add(d.loaded_bytes());
                     self.drop_content(index);
                 }
             }
             if !gap {
-                back.before = Some(self.rows[index].cursor());
+                before = Some(self.rows[index].cursor());
             }
         }
-        back
+        (freed, before)
     }
 
     /// The last row of the session of `delivery` before it.
@@ -1810,7 +1717,6 @@ impl Deliveries {
     pub(super) fn evict_unsendable(
         &mut self,
         need: u64,
-        now: Option<MessageTime>,
         binding: impl Fn(SessionId) -> Option<(Option<ConnectionGeneration>, usize)>,
         again: &mut alloc::vec::Vec<(ConnectionGeneration, Option<WorkCursor>)>,
     ) -> u64 {
@@ -1823,10 +1729,10 @@ impl Deliveries {
             let Some((connection, window)) = binding(session) else {
                 continue;
             };
-            let back = self.evict_session(session, connection, window, now);
-            freed = freed.saturating_add(back.bytes);
-            if let Some(connection) = connection.filter(|_| back.again) {
-                again.push((connection, back.before));
+            let (bytes, before) = self.evict_session(session, connection, window);
+            freed = freed.saturating_add(bytes);
+            if let Some(connection) = connection.filter(|_| bytes > 0) {
+                again.push((connection, before));
             }
         }
         freed
@@ -1849,7 +1755,7 @@ impl Deliveries {
                 d.claim.is_none()
                     && matches!(d.phase, Phase::Queued)
                     && d.expiry()
-                        .is_some_and(|expiry| expiry.state(now) == Ok(ExpiryState::Expired))
+                        .is_some_and(|expiry| expiry.state(now) == ExpiryState::Expired)
             })
             .collect();
         for index in expired {
@@ -1940,17 +1846,11 @@ impl Deliveries {
     /// Whether `session` has more than `most` copies of retained messages that
     /// have not left. The store counts the same ones for a page of one copy, and
     /// those that have expired and that the owner has let go.
-    pub(super) fn has_more_copies_than(
-        &self,
-        most: usize,
-        session: SessionId,
-        now: Option<MessageTime>,
-    ) -> bool {
+    pub(super) fn has_more_copies_than(&self, most: usize, session: SessionId) -> bool {
         let rows = self.by_session.get(&session).into_iter();
         rows.flat_map(|sd| &sd.all)
             .map(|index| &self.rows[index])
             .filter(|d| d.cause == DeliveryCause::RetainedReplay && !d.retired)
-            .filter(|d| d.will_leave(now))
             .nth(most)
             .is_some()
     }
@@ -2334,7 +2234,6 @@ mod tests {
                     OperationSeq::new(u64::from(index) + 1),
                 ),
                 packet_id: OutboundPacketId::new(packet_id).unwrap(),
-                started: false,
                 await_pubcomp: false,
             }),
             topic: None,
@@ -2346,8 +2245,6 @@ mod tests {
             local_write_completed: false,
             may_have_started: false,
             certain_never_started: false,
-            early_puback: false,
-            early_pubrec: None,
             pubrec_rank: None,
             retired: false,
         }

@@ -49,7 +49,6 @@
 
 #![forbid(unsafe_code)]
 
-mod admission;
 mod codec;
 #[cfg(all(test, feature = "kill-points"))]
 mod commit_error_tests;
@@ -81,6 +80,7 @@ use rusqlite::{
 };
 use sha2::{Digest, Sha256};
 
+use mqttiumd_contract::admission::{Admission, Kept};
 use mqttiumd_contract::capacity::{
     BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
 };
@@ -103,7 +103,7 @@ use mqttiumd_contract::replay_page::InlineBounds;
 use mqttiumd_contract::will::WillIntent;
 use mqttiumd_store_api::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Budget, Decision, Durability,
-    DurableState, DurableStore, ExpiryCursor, Held, InboundRecord, InventoryRows, Kept, Limits,
+    DurableState, DurableStore, ExpiryCursor, Held, InboundRecord, InventoryRows, Limits,
     MAX_CLIENT_ID_BYTES, MessageExpirySweep, ObligationPhase, ObligationRecord, OpenReceipts,
     OperationRecord, OutboundRecord, OverLimit, PayloadRecord, PayloadSize, PublicationRecord,
     ReadBudget, ReadError, ReceiptLimit, RecoveryCursor, RecoveryPage, RecoveryRefused,
@@ -118,7 +118,6 @@ use mqttiumd_contract::receipts::{
     ReceiptCollectionReply, ReceiptOrigin,
 };
 
-use admission::{Admission, Targets};
 use codec::{
     Corrupt, attempt_blob, blob_attempt, blob_exchange, blob_u64, cause_code, code_cause,
     code_inbound_phase, code_obligation_phase, code_qos, code_session_state, codes_reason,
@@ -477,12 +476,9 @@ pub enum OpenError {
     /// The file names another format, or a durable value does not decode.
     Corrupt,
     /// The `.mlog` journal of a log store has a layout this build does not
-    /// read (a v2 log written before its footers were keyed): refused from
-    /// its header, whose version this is, before anything is replayed or cut.
+    /// read: refused from its header, whose version this is, before anything
+    /// is replayed or cut.
     UnsupportedLogFormat(u16),
-    /// The data set has retained replays under way, which a store in memory
-    /// does not finish yet: refused before anything is written.
-    UnsupportedReplays,
     /// A bounded semantic read refused the file without exposing its value.
     Read(ReadError),
     /// `PRAGMA quick_check` found the file damaged; its first lines.
@@ -795,8 +791,8 @@ const INVENTORY: [Section; SECTIONS] = [
     },
     Section {
         columns: "o.publication,o.idx,o.target,o.target_revision,c.packet_id,c.claim,c.target,\
-                  c.target_revision,o.qos,s.revision,s.state,p.expiry_domain,p.expiry_tick,\
-                  p.expiry_interval,c.started,o.phase,o.cause,o.order_rev",
+                  c.target_revision,o.qos,s.revision,s.state,p.expiry_from,\
+                  p.expiry_interval,o.phase,o.cause,o.order_rev",
         from: "obligations o LEFT JOIN publications p ON p.id=o.publication \
                LEFT JOIN outbound c ON c.publication=o.publication AND c.idx=o.idx \
                LEFT JOIN sessions s ON s.id=o.target \
@@ -1130,15 +1126,20 @@ fn charge(meta: &mut Meta, costs: Accounts) -> Guard<()> {
     Ok(())
 }
 
-/// One of those who hold a payload of `length` bytes left it; the `last` one
-/// took the payload with it. `None` when the account did not hold that much.
-fn release_reference(meta: &mut Meta, length: u64, last: bool) -> Option<()> {
-    let one = References::new(1);
+/// `references` of those who hold a payload of `length` bytes left it; the
+/// `last` ones took the payload with them. `None` when the account did not
+/// hold that much.
+fn release_references(
+    meta: &mut Meta,
+    length: u64,
+    references: References,
+    last: bool,
+) -> Option<()> {
     let left = if last {
-        Accounts::message(PayloadBytes::new(length), one)
+        Accounts::message(PayloadBytes::new(length), references)
     } else {
         Accounts {
-            references: one,
+            references,
             ..Accounts::NONE
         }
     };
@@ -1596,20 +1597,12 @@ fn stage_publication(
         return refused(failed);
     }
     let expired = if let Some(expiry) = admit.expiry {
-        message_expiry::guard_observation(conn, expiry.observed)?;
-        expiry.deadline().map_err(|_| Abort::Refused(failed))?;
-        let anchor = sessions::clock(conn)?
-            .ok_or(Abort::Refused(failed))?
-            .reading;
-        expiry.interval == 0
-            || (anchor.tick >= expiry.observed.tick
-                && matches!(
-                    expiry.state(MessageTime {
-                        domain: anchor.domain,
-                        tick: anchor.tick
-                    }),
-                    Ok(ExpiryState::Expired)
-                ))
+        // An instant is kept only beside the anchor it is counted from.
+        let anchor = sessions::clock(conn)?.ok_or(Abort::Refused(failed))?;
+        let now = MessageTime {
+            logical: anchor.logical,
+        };
+        expiry.state(now) == ExpiryState::Expired
     } else {
         false
     };
@@ -1733,8 +1726,8 @@ fn stage_publication(
     };
     if kept {
         conn.prepare_cached(
-            "INSERT INTO publications (id, operation, source, qos, retain, payload, topic, expiry_domain, expiry_tick, expiry_interval, properties)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO publications (id, operation, source, qos, retain, payload, topic, expiry_from, expiry_interval, properties)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )?
         .execute(params![
             publication.as_slice(),
@@ -1744,8 +1737,7 @@ fn stage_publication(
             i64::from(admit.retain),
             payload_id.as_slice(),
             admit.topic.as_slice(),
-            admit.expiry.map(|e| e.observed.domain.to_vec()),
-            admit.expiry.map(|e| u64_blob(e.observed.tick).to_vec()),
+            admit.expiry.map(|e| u64_blob(e.observed.logical)),
             admit.expiry.map(|e| i64::from(e.interval)),
             props_blob.as_deref(),
         ])
@@ -1996,7 +1988,6 @@ fn end_obligation_inner(
     index: i64,
     outbound_removed: bool,
 ) -> Result<(), Abort<AdminRefused>> {
-    let broken = Abort::Refused(AdminRefused::Inconsistent);
     let removed = if outbound_removed {
         1
     } else {
@@ -2012,6 +2003,17 @@ fn end_obligation_inner(
     }
     conn.prepare_cached("DELETE FROM obligations WHERE publication = ?1 AND idx = ?2")?
         .execute(params![publication, index])?;
+    release_copies(conn, meta, publication, 1)
+}
+
+/// Releases what `copies` copies of a message held, whose rows have left.
+fn release_copies(
+    conn: &Connection,
+    meta: &mut Meta,
+    publication: &[u8],
+    copies: u64,
+) -> Result<(), Abort<AdminRefused>> {
+    let broken = Abort::Refused(AdminRefused::Inconsistent);
     let (payload, qos, retain, has_expiry, own_bytes) = {
         let mut statement = conn.prepare_cached(
             "SELECT payload, qos, retain, expiry_interval IS NOT NULL, \
@@ -2043,9 +2045,10 @@ fn end_obligation_inner(
         (refs, length)
     };
     let refs = refs
-        .checked_sub(1)
+        .checked_sub(copies)
         .ok_or(Abort::Refused(AdminRefused::Inconsistent))?;
-    release_reference(meta, length, refs == 0).ok_or(Abort::Refused(AdminRefused::Inconsistent))?;
+    release_references(meta, length, References::new(copies), refs == 0)
+        .ok_or(Abort::Refused(AdminRefused::Inconsistent))?;
     if refs == 0 {
         conn.prepare_cached("DELETE FROM payloads WHERE id = ?1")?
             .execute([payload.as_slice()])?;
@@ -2446,9 +2449,6 @@ fn stage_command(
             &value.replay,
             Some(value.observed),
         )?,
-        Recipe::MarkDeliveryStarted(command) => {
-            pubsub::mark_started(conn, meta, caches, group_delta, command)?
-        }
         Recipe::ExpireDelivery(command) => {
             pubsub::expire(conn, meta, caches, group_delta, command)?
         }
@@ -4137,7 +4137,7 @@ impl SqliteStore {
             let qos = code_qos(row.get(8)?)?;
             let expiry = message_expiry::decode(row, 11)?;
             let await_pubcomp =
-                code_obligation_phase(row.get(15)?)? == ObligationPhase::AwaitPubcomp;
+                code_obligation_phase(row.get(13)?)? == ObligationPhase::AwaitPubcomp;
             let claim = match row.get_ref(4)? {
                 rusqlite::types::ValueRef::Null if await_pubcomp => return Err(Fault::Corrupt),
                 rusqlite::types::ValueRef::Null => None,
@@ -4152,7 +4152,6 @@ impl SqliteStore {
                     }
                     Some(mqttiumd_contract::pubsub::DeliveryClaim {
                         operation,
-                        started: message_expiry::started(row, 14)?,
                         await_pubcomp,
                         packet_id: u16::try_from(row.get::<_, i64>(4)?)
                             .ok()
@@ -4161,7 +4160,7 @@ impl SqliteStore {
                     })
                 }
             };
-            if claim.is_some_and(|claim| !claim.valid_for(qos, expiry.is_some())) {
+            if claim.is_some_and(|claim| !claim.valid_for(qos)) {
                 return Err(Fault::Corrupt);
             }
             Ok(Ok(RecoveredFact::OutboundDelivery {
@@ -4170,10 +4169,9 @@ impl SqliteStore {
                 target_revision,
                 qos,
                 expiry,
-                started: claim.is_some_and(|c| c.started),
                 claim,
-                cause: code_cause(row.get(16)?)?,
-                order_rev: Revision::new(blob_u64(reader::borrow_blob(row, 17, 8)?)?),
+                cause: code_cause(row.get(14)?)?,
+                order_rev: Revision::new(blob_u64(reader::borrow_blob(row, 15, 8)?)?),
             }))
         })?;
         section(5, scan, &mut out, &mut position, &mut |row| {
@@ -4520,14 +4518,14 @@ fn read_snapshot<P: ReadPayload>(
         {
             let mut statement = conn.prepare(
                 "SELECT id, operation, source, topic, qos, retain, payload, retained_version, \
-                 expiry_domain, expiry_tick, expiry_interval, properties \
+                 expiry_from, expiry_interval, properties \
                  FROM publications",
             )?;
             let mut rows = statement.query([])?;
             let max_props = mqttiumd_contract::properties::MAX_CANONICAL_PROPERTY_BYTES;
             while let Some(row) = rows.next()? {
                 let properties =
-                    match reader::optional_blob(row, 11, max_props.min(budget.max_field_bytes))? {
+                    match reader::optional_blob(row, 10, max_props.min(budget.max_field_bytes))? {
                         None => None,
                         Some(raw) => {
                             let parsed =
@@ -4633,7 +4631,7 @@ fn read_snapshot<P: ReadPayload>(
         let mut outbound = BTreeMap::new();
         {
             let mut statement = conn.prepare(
-                "SELECT publication,idx,target,target_revision,packet_id,claim,started \
+                "SELECT publication,idx,target,target_revision,packet_id,claim \
                  FROM outbound",
             )?;
             let mut rows = statement.query([])?;
@@ -4653,7 +4651,6 @@ fn read_snapshot<P: ReadPayload>(
                 let claim = OperationId::from_be_slice(reader::borrow_blob(row, 5, 32)?)
                     .map_err(|_| Fault::Corrupt)?;
                 let record = OutboundRecord {
-                    started: message_expiry::started(row, 6)?,
                     target,
                     target_revision,
                     packet_id,
@@ -4926,16 +4923,7 @@ impl DurableStore for SqliteStore {
                 return Err(Abort::Refused(current.ok_or(Corrupt)?));
             }
             let next = SessionClockAnchor::advance(current, reading)?;
-            conn.prepare_cached(
-                "INSERT INTO session_clock(one,domain,tick,logical) VALUES(1,?1,?2,?3)
-                 ON CONFLICT(one) DO UPDATE SET domain=excluded.domain,
-                   tick=excluded.tick,logical=excluded.logical",
-            )?
-            .execute(params![
-                reading.domain.as_slice(),
-                u64_blob(reading.tick).as_slice(),
-                u64_blob(next.logical).as_slice()
-            ])?;
+            sessions::write_clock(conn, next)?;
             Ok::<_, Abort<SessionClockAnchor>>(next)
         }) {
             Txn::Committed(anchor) | Txn::Refused(anchor) => Ok(anchor),
@@ -6129,6 +6117,7 @@ mod review_tests {
 
     #[test]
     fn retained_cache_invalidates_on_expire_external_write_and_failing_durability() {
+        use mqttiumd_lab::store::retained_conformance::expiry;
         let dir =
             std::env::temp_dir().join(format!("mqttiumd-ret-invalidation-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -6139,23 +6128,11 @@ mod review_tests {
             &|incarnation, limits| SqliteStore::create(&path, incarnation, limits).expect("create"),
             roomy(),
         );
-        let t0 = MessageTime {
-            domain: [1; 32],
-            tick: 1_000_000_000,
-        };
-        let t_expired = MessageTime {
-            domain: [1; 32],
-            tick: 5_000_000_000,
-        };
+        let t0 = expiry::at(0);
+        let t_expired = expiry::at(4);
         world
             .store
-            .checkpoint_session_clock(
-                None,
-                mqttiumd_store_api::SessionClockReading {
-                    domain: t0.domain,
-                    tick: t0.tick,
-                },
-            )
+            .checkpoint_session_clock(None, expiry::reading(t0))
             .expect("clock");
 
         // Install an expiring retained topic `e/1` (interval = 1s) and a durable one `e/2`.
@@ -6457,9 +6434,19 @@ mod recovery_scan_tests {
             for (name, sql, values, expected) in [
                 (
                     "expiry first",
-                    message_expiry::FIRST,
-                    vec![bound.clone()],
+                    message_expiry::AFTER,
+                    vec![Value::Blob(Vec::new()), bound.clone()],
                     publications[..limit].to_vec(),
+                ),
+                (
+                    "expiry from",
+                    message_expiry::FROM,
+                    vec![late.clone(), bound.clone()],
+                    [
+                        vec![cursor.clone()],
+                        after(&publications, &cursor, limit - 1),
+                    ]
+                    .concat(),
                 ),
                 (
                     "expiry late",
@@ -7067,11 +7054,9 @@ mod recovery_scan_tests {
             skipped.push(Value::Null);
             statements.push((section.offset_sql(), skipped));
         }
-        statements.push((message_expiry::FIRST.to_owned(), Vec::new()));
-        statements.push((
-            message_expiry::AFTER.to_owned(),
-            vec![Value::Blob(vec![0; 32])],
-        ));
+        for sql in [message_expiry::AFTER, message_expiry::FROM] {
+            statements.push((sql.to_owned(), vec![Value::Blob(vec![0; 32])]));
+        }
         let limits = [64, 3, 0, 1, 997, 64];
         let mut recompiled = 0;
         for (sql, fixed) in &statements {
@@ -7151,8 +7136,8 @@ mod recovery_scan_tests {
         for corruption in [
             "INSERT INTO outbound(publication,idx,target,target_revision,packet_id,claim) \
              VALUES (zeroblob(32), 0, zeroblob(8), zeroblob(8), 1, zeroblob(32))",
-            "UPDATE publications SET expiry_domain = zeroblob(32), expiry_tick = zeroblob(8), \
-             expiry_interval = 1",
+            "PRAGMA ignore_check_constraints = ON; \
+             UPDATE publications SET expiry_from = zeroblob(7), expiry_interval = 1",
         ] {
             let (_scratch, path) = fixture("external-corruption");
             change(&path, BULK);

@@ -11,16 +11,18 @@
 //! This order compares topics level by level. It is not the order of their
 //! bytes: `a/b` comes before `a!`, although `!` sorts before `/`.
 //!
-//! A topic costs an allocation for its name and an entry of the map: about 40
-//! bytes for each of a million names like `a/b/c/123456`, beside its value, and
-//! 65 with what a usual allocator adds.
+//! A topic costs an entry of the map, 16 bytes beside its value, and its name,
+//! which it may share with the message it is the topic of
+//! ([`RetainedTrie::insert_shared`]). A clone shares the entries
+//! ([`OrderedMap`]).
 
-use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, btree_map};
 use alloc::vec::Vec;
 use core::borrow::Borrow;
 use core::cmp::Ordering;
 use core::ops::Bound;
+
+use crate::ordered_map::{OrderedMap, Rows};
+use crate::packet::SharedBytes;
 
 fn is_separator(byte: &u8) -> bool {
     *byte == b'/'
@@ -29,14 +31,38 @@ fn is_separator(byte: &u8) -> bool {
 /// Values by topic name, in the order of the levels.
 #[derive(Clone, Debug)]
 pub struct RetainedTrie<V> {
-    topics: BTreeMap<Topic, V>,
+    topics: OrderedMap<Topic, V>,
 }
 
 impl<V> Default for RetainedTrie<V> {
     fn default() -> Self {
         Self {
-            topics: BTreeMap::new(),
+            topics: OrderedMap::default(),
         }
+    }
+}
+
+impl<V: Clone> RetainedTrie<V> {
+    /// Sets the value of `topic`, a valid topic name, and returns the one it
+    /// had.
+    pub fn insert(&mut self, topic: &[u8], value: V) -> Option<V> {
+        // Most publications replace a value: the topic is copied only when it
+        // is new.
+        if let Some(held) = self.topics.get_mut(&Place::at(topic) as &dyn Placed) {
+            return Some(core::mem::replace(held, value));
+        }
+        let topic = SharedBytes::copy_from(topic, topic.len()).expect("its own length");
+        self.insert_shared(topic, value)
+    }
+
+    /// [`insert`](Self::insert) without a copy of the topic: the tree holds
+    /// `topic` itself, in place of the one it had.
+    pub fn insert_shared(&mut self, topic: SharedBytes, value: V) -> Option<V> {
+        self.topics.insert(Topic(topic), value)
+    }
+
+    pub fn remove(&mut self, topic: &[u8]) -> Option<V> {
+        self.topics.remove(&Place::at(topic) as &dyn Placed)
     }
 }
 
@@ -57,27 +83,15 @@ impl<V> RetainedTrie<V> {
         self.topics.get(&Place::at(topic) as &dyn Placed)
     }
 
-    /// Sets the value of `topic`, a valid topic name, and returns the one it
-    /// had.
-    pub fn insert(&mut self, topic: &[u8], value: V) -> Option<V> {
-        debug_assert!(crate::topic::valid_name(topic));
-        // Most publications replace a value: the topic is copied only when it
-        // is new.
-        if let Some(held) = self.topics.get_mut(&Place::at(topic) as &dyn Placed) {
-            return Some(core::mem::replace(held, value));
-        }
-        self.topics.insert(Topic(topic.into()), value)
-    }
-
-    pub fn remove(&mut self, topic: &[u8]) -> Option<V> {
-        self.topics.remove(&Place::at(topic) as &dyn Placed)
-    }
-
     /// Every topic and its value, in the order of the levels.
     pub fn iter(&self) -> impl Iterator<Item = (&[u8], &V)> {
         self.topics
             .iter()
-            .map(|(Topic(topic), value)| (&**topic, value))
+            .map(|(Topic(topic), value)| (topic.as_slice(), value))
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &V> {
+        self.topics.values()
     }
 
     /// The nodes `filter` reaches, in the order of the levels, those strictly
@@ -104,7 +118,7 @@ impl<V> RetainedTrie<V> {
             many,
             path: None,
             next: None,
-            ahead: btree_map::Range::default(),
+            ahead: Rows::default(),
         };
         match after {
             None => walk.seek(Bound::Unbounded),
@@ -137,7 +151,7 @@ pub struct Node<'a, V> {
 /// the topics at most once for each level that it leaves, and twice more.
 #[derive(Debug)]
 pub struct Walk<'a, V> {
-    topics: &'a BTreeMap<Topic, V>,
+    topics: &'a OrderedMap<Topic, V>,
     /// The levels of the filter, without its `#`.
     levels: Vec<&'a [u8]>,
     /// Whether the filter ends with `#`.
@@ -147,7 +161,7 @@ pub struct Walk<'a, V> {
     /// The first topic after the place the walk has come to.
     next: Option<Ahead<'a, V>>,
     /// The topics after that one.
-    ahead: btree_map::Range<'a, Topic, V>,
+    ahead: Rows<'a, Topic, V>,
 }
 
 #[derive(Debug)]
@@ -187,12 +201,13 @@ impl<'a, V> Walk<'a, V> {
 
     fn seek(&mut self, from: Bound<Place<'_>>) {
         let from = from.as_ref().map(|place| place as &dyn Placed);
-        self.ahead = self.topics.range::<dyn Placed, _>((from, Bound::Unbounded));
+        self.ahead = self.topics.from(from);
         self.advance();
     }
 
     fn advance(&mut self) {
         self.next = self.ahead.next().map(|(Topic(topic), value)| {
+            let topic = topic.as_slice();
             let (depth, start) = shared_levels(self.path, topic);
             Ahead {
                 topic,
@@ -314,7 +329,7 @@ fn shared_bytes(a: &[u8], b: &[u8]) -> usize {
 
 /// A stored topic name.
 #[derive(Clone, Debug)]
-struct Topic(Box<[u8]>);
+struct Topic(SharedBytes);
 
 /// A place in the order of the levels: a path, or the place that follows all
 /// that is below it.
@@ -376,7 +391,7 @@ impl Placed for Place<'_> {
 
 impl Placed for Topic {
     fn place(&self) -> Place<'_> {
-        Place::at(&self.0)
+        Place::at(self.0.as_slice())
     }
 }
 

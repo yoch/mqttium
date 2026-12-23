@@ -220,7 +220,6 @@ impl ReceiptClass {
             Recipe::WillPublication(_)
             | Recipe::WideWill(_)
             | Recipe::ReleaseInbound(_)
-            | Recipe::MarkDeliveryStarted(_)
             | Recipe::ExpireDelivery(_)
             | Recipe::ClaimDelivery(_)
             | Recipe::FinishDelivery(_)

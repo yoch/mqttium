@@ -3733,7 +3733,7 @@ bad("product-expiry-transitions-wrong-decision.json", "schema-violation", "/deci
     {**expiry_transitions, "decision": "0029"})
 finite_open = copy.deepcopy(lifecycle_open)
 finite_operation = {**OP, "sequence": "28"}
-finite_clock = {"reading": {"domain": "ab" * 32, "tick": "100"}, "logical": "100"}
+finite_clock = {"reading": {"domain": "ab" * 32, "tick": "100", "civil": "100"}, "logical": "100"}
 finite_open["meta"]["session_clock"] = copy.deepcopy(finite_clock)
 finite_open["sessions"][3].update(expiry={"After": 7}, opened_by=finite_operation)
 finite_open["operations"][-1] = product_operation(
@@ -3777,12 +3777,12 @@ for seconds in (0, 4294967295):
 bad("store-snapshot-session-deadline-overflow.json", "u64-out-of-range", "/sessions/3/detached/deadline",
     "An offline deadline is checked logical nanoseconds, never a saturating value.",
     edited(finite_detached, lambda v: v["sessions"][3]["detached"].update(deadline=OVER)))
-for field in ("logical", "tick"):
+for field in ("logical", "tick", "civil"):
     target = finite_detached["meta"]["session_clock"]
-    pointer = "/meta/session_clock/" + ("reading/" if field == "tick" else "") + field
+    pointer = "/meta/session_clock/" + ("" if field == "logical" else "reading/") + field
     def bad_anchor(v, name=field):
         anchor = v["meta"]["session_clock"]
-        (anchor["reading"] if name == "tick" else anchor)[name] = OVER
+        (anchor if name == "logical" else anchor["reading"])[name] = OVER
     bad(f"store-snapshot-session-clock-{field}-overflow.json", "u64-out-of-range", pointer,
         "The one anchor preserves checked durable logical progress.", edited(finite_detached, bad_anchor))
 bad("store-snapshot-session-clock-invalid-domain.json", "schema-violation", "/meta/session_clock/reading/domain",
@@ -3966,17 +3966,15 @@ ok("product-message-expiry-transitions.json", message_transitions)
 bad("product-message-expiry-transitions-wrong-decision.json", "schema-violation", "/decision",
     "Message lifetime is the explicitly Proposed0033 product subset.",
     {**message_transitions, "decision": "0032"})
-message_time = {"domain_hex": "ab" * 32, "tick": "100"}
-message_expiry = {"observed": message_time, "interval": 2}
-message_time_hex = "ab" * 32 + be(100)
-message_expiry_hex = message_time_hex + be(2, 4)
+message_expiry = {"from": "100", "interval": 2}
+message_expiry_hex = be(100) + be(2, 4)
 message_snapshot = copy.deepcopy(snapshot)
 message_snapshot["publications"][0]["expiry"] = copy.deepcopy(message_expiry)
 message_snapshot["operations"][0]["recipe_hex"] = (
     b"MQDR".hex() + be(1, 2) + be(13, 1) + be(len(RECIPE_HEX) // 2, 4)
     + RECIPE_HEX + message_expiry_hex)
 message_snapshot["meta"]["session_clock"] = {
-    "reading": {"domain": "ab" * 32, "tick": "100"}, "logical": "100"}
+    "reading": {"domain": "ab" * 32, "tick": "100", "civil": "100"}, "logical": "100"}
 ok("store-snapshot-message-expiry.json", message_snapshot)
 for suffix, interval in (("zero", 0), ("maximum", 4294967295)):
     ok(f"store-snapshot-message-expiry-{suffix}.json",
@@ -3986,66 +3984,48 @@ for suffix, interval in (("zero", 0), ("maximum", 4294967295)):
 for suffix, pointer, edit in (
     ("interval-overflow", "/publications/0/expiry/interval", lambda v: v["publications"][0]["expiry"].update(interval=4294967296)),
     ("interval-boolean", "/publications/0/expiry/interval", lambda v: v["publications"][0]["expiry"].update(interval=True)),
-    ("invalid-domain", "/publications/0/expiry/observed/domain_hex", lambda v: v["publications"][0]["expiry"]["observed"].update(domain_hex="AB" * 32)),
     ("utc-authority", "/publications/0/expiry", lambda v: v["publications"][0]["expiry"].update(utc="2026-01-01")),
 ):
     bad(f"store-snapshot-message-expiry-{suffix}.json", "schema-violation", pointer,
-        "Message expiry preserves a typed, bounded original domain/tick and finite u32 seconds.",
+        "Message expiry is an instant of the broker's time and finite u32 seconds.",
         edited(message_snapshot, edit))
-bad("store-snapshot-message-expiry-tick-overflow.json", "u64-out-of-range", "/publications/0/expiry/observed/tick",
-    "Reception ticks are canonical checked nanoseconds.",
-    edited(message_snapshot, lambda v: v["publications"][0]["expiry"]["observed"].update(tick=OVER)))
-bad("store-snapshot-message-expiry-deadline-overflow.json", "u64-out-of-range", "/publications/0/expiry",
-    "A valid u64 reception tick cannot make a finite lifetime overflow its deadline.",
-    edited(message_snapshot, lambda v: v["publications"][0]["expiry"]["observed"].update(tick="18446744073709551615")))
-started_snapshot = copy.deepcopy(claimed_snapshot)
-started_snapshot["publications"][0]["expiry"] = copy.deepcopy(message_expiry)
-started_snapshot["operations"][0]["recipe_hex"] = message_snapshot["operations"][0]["recipe_hex"]
-started_snapshot["meta"]["session_clock"] = copy.deepcopy(message_snapshot["meta"]["session_clock"])
-started_snapshot["outbound"][0]["started"] = True
-started_snapshot["operations"].append(product_operation(26, 15, delivery_body + scoped(21), {
-    **claim_operation["decision"]["facts"], "kind": "DeliveryStarted"}))
-started_snapshot["account"]["used"]["receipt_slots"] = "3"
-ok("store-snapshot-delivery-started.json", started_snapshot)
+bad("store-snapshot-message-expiry-from-overflow.json", "u64-out-of-range", "/publications/0/expiry/from",
+    "Reception instants are canonical checked nanoseconds.",
+    edited(message_snapshot, lambda v: v["publications"][0]["expiry"].update({"from": OVER})))
 expired_snapshot = copy.deepcopy(finished_snapshot)
 expired_snapshot["publications"][0]["expiry"] = copy.deepcopy(message_expiry)
 expired_snapshot["operations"][0]["recipe_hex"] = message_snapshot["operations"][0]["recipe_hex"]
 expired_snapshot["meta"]["session_clock"] = copy.deepcopy(message_snapshot["meta"]["session_clock"])
 expired_snapshot["operations"][-1] = product_operation(26, 16,
-    delivery_body + scoped(21) + message_expiry_hex + "ab" * 32 + be(2_000_000_100), {
+    delivery_body + scoped(21) + message_expiry_hex + be(2_000_000_100), {
         **claim_operation["decision"]["facts"], "kind": "DeliveryExpired"})
 ok("store-snapshot-delivery-expired.json", expired_snapshot)
 message_recovery = copy.deepcopy(PAGE_READ)
 message_recovery["payload"]["facts"] = [{
     "kind": "OutboundDelivery", "delivery_id": OUTBOUND_SLOT["delivery_id"],
     "target_session": "2", "target_revision": "1", "qos": 1,
-    "expiry": copy.deepcopy(message_expiry), "started": True,
-    "claim": {"operation_id": OP, "packet_id": 1, "started": True},
+    "expiry": copy.deepcopy(message_expiry),
+    "claim": {"operation_id": OP, "packet_id": 1},
 }]
-ok("trace-record-message-expiry-recovered-started.json", message_recovery)
-bad("trace-record-message-expiry-start-contradiction.json", "schema-violation", "/payload/facts/0/claim/started",
-    "Recovered start facts and their exact claim cannot disagree.",
-    edited(message_recovery, lambda v: v["payload"]["facts"][0]["claim"].update(started=False)))
+ok("trace-record-message-expiry-recovered-claim.json", message_recovery)
 message_cursor = "Some(PublicationId { incarnation: StoreIncarnation(1), epoch: RunEpoch(1), owner: LogicalOwnerId(0), sequence: PublicationSeq(1) })"
 message_details = {
     "message_expiry_clock": {
-        "policy": "quarantine-on-unknown-origin", "time_unit": "nanoseconds",
-        "origin_status": "boottime_namespace_unavailable", "domain": "ab" * 32, "tick": "100",
-        "scan_ms": 100, "batch": 4, "started_proof": "positive-socket-write-then-durable-marker",
-        "terminal_input_slots": 544, "socket_write_receipt_slots": 18,
+        "policy": "broker-time", "time_unit": "nanoseconds", "logical": "100",
+        "scan_ms": 100, "batch": 4, "terminal_input_slots": 544, "socket_write_receipt_slots": 18,
     },
     "message_expiry_sweep": {
-        "source": "durable_commit", "domain": "ab" * 32, "tick": "100",
-        "removed": 1, "retained_removed": 1, "quarantined": 0, "more": False,
+        "source": "durable_commit", "logical": "100",
+        "removed": 1, "retained_removed": 1, "more": False,
     },
-    "message_expiry_result_dropped": {"domain": "ab" * 32, "tick": "100", "after": message_cursor},
+    "message_expiry_result_dropped": {"logical": "100", "after": message_cursor},
     "message_expiry_removed": {"source": "durable_commit", "publication": "1/1/0/1", "index": 0, "target": "2"},
 }
 for index, kind in enumerate(("message_expiry_received", "message_expiry_sweep", "message_expiry_clock",
-        "message_transmission_started", "message_transmission_not_started", "message_expiry_quarantined", "message_expiry_applied",
+        "message_transmission_not_started", "message_expiry_applied",
         "message_expiry_result_dropped", "message_expiry_removed")):
     ok(f"product-{kind.replace('_', '-')}.json", env("mqttiumd.product-event", seq=str(index + 1), pid=1, kind=kind,
-        details=message_details.get(kind, {"tick": "100", "code": "format_example"})))
+        details=message_details.get(kind, {"logical": "100", "code": "format_example"})))
 message_barrier = env("mqttiumd.product-event", seq="10", pid=1, kind="barrier_hit",
     point="message.expire.prepared", command_kind="MessageExpiry",
     details=copy.deepcopy(message_details["message_expiry_result_dropped"]))
@@ -4053,9 +4033,7 @@ ok("product-message-expiry-maintenance-barrier.json", message_barrier)
 for point in message_transitions["hooks"]:
     hook = copy.deepcopy(message_barrier)
     hook["point"] = point
-    if point.startswith("delivery.started."):
-        hook.update(command_kind="DeliveryStarted", operation=OP)
-    elif point.startswith("message.delivery.expire."):
+    if point.startswith("message.delivery.expire."):
         hook.update(command_kind="MessageExpire", operation=OP)
     elif point == "publish.emission":
         hook.pop("command_kind")
@@ -4066,15 +4044,14 @@ bad("product-message-expiry-maintenance-operation.json", "schema-violation", "",
 bad("product-message-expiry-cursor-over-budget.json", "schema-violation", "/details/after",
     "The opaque debug cursor remains bounded by the ordinary scalar diagnostic budget.",
     edited(message_barrier, lambda v: v["details"].update(after="x" * 257)))
-for index, command in enumerate(("DeliveryStarted", "MessageExpire")):
-    ok(f"product-command-{command}.json", env("mqttiumd.product-event", seq=str(index + 1), pid=1,
-        kind="command_submitted", operation=OP, command_kind=command, details={}))
+ok("product-command-MessageExpire.json", env("mqttiumd.product-event", seq="1", pid=1,
+    kind="command_submitted", operation=OP, command_kind="MessageExpire", details={}))
 for field in ("message_expiry", "message_expiry_interval", "message_expiry_scan_ms", "message_expiry_batch",
         "message_expiry_policy", "message_expiry_time_unit", "sqlite_schema_version"):
     invalid_profile = copy.deepcopy(product_profile)
     invalid_profile[field] = False if field == "message_expiry" else "unsupported"
     bad(f"product-profile-wrong-{field}.json", "schema-violation", f"/{field}",
-        "The profile declares the actual bounded Message Expiry implementation and quarantine policy.", invalid_profile)
+        "The profile declares the actual bounded Message Expiry implementation and its time.", invalid_profile)
 
 # Durable Will formats are descriptive and never extend fixture qualification.
 will_transitions = json.loads((V1 / "will.transitions.json").read_text())

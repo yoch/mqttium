@@ -321,19 +321,13 @@ class TransportCredit(unittest.TestCase):
 
         self.refused_by_model(edited(both))
 
-    def test_a_started_after_its_frames_terminal_receipt_is_refused_by_the_model(self):
-        def late_start(_, records):
-            publish = find(records, "task", "Publish")
-            publish["obs"]["published"].append([B, "Started"])
-            collect = find(records, "core", "Collect", 1)
-            extra = {**collect, "obs": {"receipt": [B, "Started"], "taken": 3}}
-            records.insert(records.index(collect) + 1, extra)
-            for row in of(records, "core"):
-                if row["action"] == "Collect":
-                    row["obs"]["taken"] = 3
-            renumbered(records)
+    def test_the_receipts_of_two_frames_exchanged_are_refused_by_the_model(self):
+        def reversed_(_, records):
+            find(records, "task", "Publish")["obs"]["published"].reverse()
+            first, second = (find(records, "core", "Collect", at)["obs"] for at in (0, 1))
+            first["receipt"], second["receipt"] = second["receipt"], first["receipt"]
 
-        self.refused_by_model(edited(late_start))
+        self.refused_by_model(edited(reversed_))
 
     def test_a_close_that_sweeps_a_published_completion_is_refused_by_the_model(self):
         # Under Preserve the core closes before it read the Complete the

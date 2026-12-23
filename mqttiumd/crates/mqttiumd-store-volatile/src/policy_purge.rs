@@ -10,6 +10,7 @@
 //! is not part of the log.
 use super::*;
 use mqttiumd_contract::access::AccessCheck;
+use mqttiumd_contract::capacity::BoundedVec;
 use mqttiumd_store_api::{POLICY_PURGE_PAGE_ROWS, PolicyPurgePage, PurgeScope, QueuedCount};
 
 /// What one page selected: the deliveries to end, and where the next page

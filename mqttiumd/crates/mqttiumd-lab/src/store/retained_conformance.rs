@@ -1324,27 +1324,32 @@ pub mod expiry {
     use mqttiumd_contract::command::{ClaimDelivery, FinishDelivery};
     use mqttiumd_contract::ids::OutboundPacketId;
     use mqttiumd_contract::message_expiry::{
-        ExpireDelivery, ExpiringAdmission, ExpiringPublication, MarkDeliveryStarted, MessageExpiry,
-        MessageTime, NANOS_PER_SECOND, TimedReplaySubscriptions,
+        ExpireDelivery, ExpiringAdmission, ExpiringPublication, MessageExpiry, MessageTime,
+        NANOS_PER_SECOND, TimedReplaySubscriptions,
     };
 
     pub fn at(seconds: u64) -> MessageTime {
         MessageTime {
-            domain: [7; 32],
-            tick: seconds * NANOS_PER_SECOND,
+            logical: seconds * NANOS_PER_SECOND,
         }
     }
-    pub(crate) fn clock<S: DurableStore>(store: &mut S, observed: MessageTime) {
+    /// The clocks at `now` of a machine that started when the store was made.
+    pub fn reading(now: MessageTime) -> SessionClockReading {
+        SessionClockReading {
+            domain: [7; 32],
+            tick: now.logical,
+            civil: now.logical,
+        }
+    }
+    pub(crate) fn clock<S: DurableStore>(store: &mut S, now: MessageTime) {
+        anchored(store, reading(now));
+    }
+    fn anchored<S: DurableStore>(store: &mut S, reading: SessionClockReading) -> MessageTime {
         let expected = store.snapshot().unwrap().session_clock;
-        store
-            .checkpoint_session_clock(
-                expected,
-                SessionClockReading {
-                    domain: observed.domain,
-                    tick: observed.tick,
-                },
-            )
-            .unwrap();
+        let anchor = store.checkpoint_session_clock(expected, reading).unwrap();
+        MessageTime {
+            logical: anchor.logical,
+        }
     }
     pub fn expiring(command: Command, expiry: MessageExpiry) -> Command {
         let mut canonical = Vec::new();
@@ -1403,7 +1408,7 @@ pub mod expiry {
             interval: seconds,
         }
     }
-    fn claim<S: DurableStore>(
+    pub(crate) fn claim<S: DurableStore>(
         w: &mut World<S>,
         seq: u64,
         delivery: DeliveryId,
@@ -1433,121 +1438,6 @@ pub mod expiry {
             packet_id,
             claim: operation,
         }
-    }
-
-    pub fn started_marker_requires_message_expiry<S: DurableStore>(
-        make: &dyn Fn(StoreIncarnation, Limits) -> S,
-    ) {
-        let mut w = World::with_limits(make, limits());
-        let target = w.b;
-        let ordinary = w.admission(1, 1, b"ordinary", &[target]);
-        commit(&mut w.store, &ordinary);
-        let delivery = DeliveryId {
-            publication: publication_id(w.epoch, 1),
-            index: 0,
-        };
-        let mut finish = claim(&mut w, 2, delivery, target, 1);
-        let before = w.store.snapshot().unwrap();
-        assert_eq!(before.publications[&delivery.publication].expiry, None);
-        assert!(!before.outbound[&delivery].started);
-        let started = frozen(
-            Recipe::MarkDeliveryStarted(MarkDeliveryStarted {
-                operation: operation_id(w.epoch, 3),
-                delivery,
-                target,
-                target_revision: finish.target_revision,
-                packet_id: finish.packet_id,
-                claim: finish.claim,
-            }),
-            None,
-        );
-        let rejected = StoreReply::Outcome(StoreOutcome::RejectedCertain(
-            RejectReason::PreconditionFailed,
-        ));
-        assert_eq!(
-            w.store.apply(&started).reply(),
-            rejected,
-            "started_without_expiry_was_committed"
-        );
-        assert_eq!(
-            w.store.apply(&started).reply(),
-            rejected,
-            "rejected_start_was_executed_on_retry"
-        );
-        let after = w.store.snapshot().unwrap();
-        assert_eq!(after.publications, before.publications);
-        assert_eq!(after.payloads, before.payloads);
-        assert_eq!(after.obligations, before.obligations);
-        assert_eq!(after.outbound, before.outbound);
-        assert_eq!(after.accounts.references, before.accounts.references);
-        assert_eq!(after.accounts.payload_bytes, before.accounts.payload_bytes);
-        assert_eq!(
-            after.accounts.exchange_slots,
-            before.accounts.exchange_slots
-        );
-        let work = w.store.read_work(target, None, 8).unwrap();
-        assert_eq!(work.items.as_slice()[0].expiry, None);
-        assert!(!work.items.as_slice()[0].claim.unwrap().started);
-        finish.operation = operation_id(w.epoch, 4);
-        commit(&mut w.store, &frozen(Recipe::FinishDelivery(finish), None));
-        assert!(w.store.snapshot().unwrap().outbound.is_empty());
-    }
-
-    pub fn delayed_started_result_remains_admissible_after_expiry<S: DurableStore>(
-        make: &dyn Fn(StoreIncarnation, Limits) -> S,
-    ) {
-        let mut w = World::with_limits(make, limits());
-        clock(&mut w.store, at(0));
-        let target = w.b;
-        let expiry = lifetime(1);
-        let publication = expiring(
-            admitted(
-                &w,
-                1,
-                b"expiry/delayed-start",
-                b"sent",
-                Qos::AtLeastOnce,
-                &[target],
-            ),
-            expiry,
-        );
-        commit(&mut w.store, &publication);
-        let delivery = DeliveryId {
-            publication: publication_id(w.epoch, 1),
-            index: 0,
-        };
-        let mut finish = claim(&mut w, 2, delivery, target, 1);
-        clock(&mut w.store, at(2));
-        commit(
-            &mut w.store,
-            &frozen(
-                Recipe::MarkDeliveryStarted(MarkDeliveryStarted {
-                    operation: operation_id(w.epoch, 3),
-                    delivery,
-                    target,
-                    target_revision: finish.target_revision,
-                    packet_id: finish.packet_id,
-                    claim: finish.claim,
-                }),
-                None,
-            ),
-        );
-        let sweep = w.store.expire_messages(at(2), None, 4).unwrap();
-        assert!(
-            sweep.removed.is_empty(),
-            "delayed_positive_write_lost_claim"
-        );
-        assert_eq!(sweep.quarantined, 0);
-        let state = w.store.snapshot().unwrap();
-        assert!(state.outbound[&delivery].started);
-        assert_eq!(
-            state.publications[&delivery.publication].expiry,
-            Some(expiry)
-        );
-        assert_eq!(state.accounts.references.get(), 1);
-        finish.operation = operation_id(w.epoch, 4);
-        commit(&mut w.store, &frozen(Recipe::FinishDelivery(finish), None));
-        assert!(w.store.snapshot().unwrap().outbound.is_empty());
     }
 
     pub fn shared_refs_replay_and_source_end<S: DurableStore>(
@@ -1614,7 +1504,7 @@ pub mod expiry {
         assert_eq!(retry.retained_removed, 0);
     }
 
-    pub fn claimed_copies_require_exact_never_started_guard<S: DurableStore>(
+    pub fn claimed_copies_stay_and_end_by_their_exact_claim<S: DurableStore>(
         make: &dyn Fn(StoreIncarnation, Limits) -> S,
     ) {
         let mut w = World::with_limits(make, limits());
@@ -1644,36 +1534,14 @@ pub mod expiry {
         };
         let b_finish = claim(&mut w, 2, b_id, b, 1);
         let mut c_finish = claim(&mut w, 4, c_id, c, 1);
-        commit(
-            &mut w.store,
-            &frozen(
-                Recipe::MarkDeliveryStarted(MarkDeliveryStarted {
-                    operation: operation_id(w.epoch, 6),
-                    delivery: c_id,
-                    target: c,
-                    target_revision: Revision::new(1),
-                    packet_id: c_finish.packet_id,
-                    claim: c_finish.claim,
-                }),
-                None,
-            ),
-        );
         let sweep = w.store.expire_messages(at(1), None, 4).unwrap();
-        assert!(sweep.removed.is_empty(), "started_claim_payload_released");
+        assert!(sweep.removed.is_empty(), "claimed_payload_released");
         assert_eq!(sweep.retained_removed, 1);
-        assert_eq!(
-            sweep.quarantined, 1,
-            "expired_unstarted_claim_not_reported_uncertain"
-        );
         let state = w.store.snapshot().unwrap();
         assert_eq!(state.accounts.references.get(), 2);
-        assert!(!state.outbound[&b_id].started);
-        assert!(state.outbound[&c_id].started);
-        assert!(
-            w.store.read_work(c, None, 8).unwrap().items.as_slice()[0]
-                .claim
-                .unwrap()
-                .started
+        assert_eq!(
+            state.outbound.keys().copied().collect::<Vec<_>>(),
+            [b_id, c_id]
         );
         let mut wrong = b_finish;
         wrong.operation = operation_id(w.epoch, 7);
@@ -1704,46 +1572,12 @@ pub mod expiry {
                 None,
             ),
         );
-        c_finish.operation = operation_id(w.epoch, 8);
-        assert!(matches!(
-            w.store
-                .apply(&frozen(
-                    Recipe::ExpireDelivery(ExpireDelivery {
-                        finish: c_finish,
-                        expiry,
-                        observed: at(1)
-                    }),
-                    None
-                ))
-                .reply(),
-            StoreReply::Outcome(StoreOutcome::RejectedCertain(
-                RejectReason::PreconditionFailed
-            ))
-        ));
         c_finish.operation = operation_id(w.epoch, 9);
         commit(
             &mut w.store,
             &frozen(Recipe::FinishDelivery(c_finish), None),
         );
         assert_eq!(w.store.snapshot().unwrap().accounts.references.get(), 0);
-        // A late positive-write observation must never recreate the removed claim.
-        let late = frozen(
-            Recipe::MarkDeliveryStarted(MarkDeliveryStarted {
-                operation: operation_id(w.epoch, 10),
-                delivery: c_id,
-                target: c,
-                target_revision: Revision::new(1),
-                packet_id: c_finish.packet_id,
-                claim: c_finish.claim,
-            }),
-            None,
-        );
-        assert!(matches!(
-            w.store.apply(&late).reply(),
-            StoreReply::Outcome(StoreOutcome::RejectedCertain(
-                RejectReason::PreconditionFailed
-            ))
-        ));
         assert!(w.store.snapshot().unwrap().outbound.is_empty());
     }
 
@@ -1782,67 +1616,60 @@ pub mod expiry {
         assert!(w.store.snapshot().unwrap().publications.is_empty());
     }
 
-    pub fn temporal_quarantine_and_observation_refusals<S: DurableStore>(
+    /// A stop counts in the age of a stored message, by the civil clock and
+    /// never backwards; a message whose lifetime passed in it goes with its
+    /// room.
+    pub fn a_stop_counts_in_the_age_of_a_message<S: DurableStore>(
         make: &dyn Fn(StoreIncarnation, Limits) -> S,
     ) {
         let mut w = World::with_limits(make, limits());
         clock(&mut w.store, at(0));
+        let expiry = MessageExpiry {
+            observed: at(3),
+            interval: 10,
+        };
         let command = expiring(
             admitted(&w, 1, b"expiry/value", b"held", Qos::AtLeastOnce, &[w.b]),
-            lifetime(1),
+            expiry,
         );
         commit(&mut w.store, &command);
-        let foreign = MessageTime {
-            domain: [9; 32],
-            tick: 50 * NANOS_PER_SECOND,
+        clock(&mut w.store, at(4));
+        // Another machine, or another start of it: only `civil` compares.
+        let started = |domain: u8, civil: u64| SessionClockReading {
+            domain: [domain; 32],
+            tick: 0,
+            civil: at(civil).logical,
         };
-        clock(&mut w.store, foreign);
+        // Zero says that its clock is not known: nothing is counted on either
+        // side of that run.
+        assert_eq!(anchored(&mut w.store, started(5, 0)), at(4));
+        assert_eq!(anchored(&mut w.store, started(6, 100)), at(4));
+        // Its clock was set back, then eight seconds pass.
+        assert_eq!(anchored(&mut w.store, started(8, 1)), at(4));
+        assert_eq!(anchored(&mut w.store, started(9, 9)), at(12));
         let before = w.store.snapshot().unwrap();
-        let sweep = w.store.expire_messages(foreign, None, 4).unwrap();
-        assert_eq!(sweep.quarantined, 1);
-        assert!(sweep.removed.is_empty());
-        assert_eq!(sweep.retained_removed, 0);
-        let after = w.store.snapshot().unwrap();
-        assert_eq!(after.accounts, before.accounts);
-        assert_eq!(after.publications, before.publications);
-        let replay = timed(
-            subscribe(&w, 2, w.c, 1000, &[(b"expiry/#", Qos::AtMostOnce, 0)]),
-            foreign,
-        );
-        commit(&mut w.store, &replay);
-        assert!(
-            w.store.read_work(w.c, None, 8).unwrap().items.is_empty(),
-            "unknown_origin_replayed_as_fresh"
-        );
-        let before = w.store.snapshot().unwrap();
-        assert_eq!(
-            w.store.expire_messages(at(100), None, 4),
-            Err(ReadError::InvalidData)
-        );
+        let sweep = w.store.expire_messages(at(12), None, 4).unwrap();
+        assert!(sweep.removed.is_empty() && sweep.retained_removed == 0);
         assert_eq!(w.store.snapshot().unwrap(), before);
-        let stale = w
-            .store
-            .expire_messages(
-                MessageTime {
-                    tick: foreign.tick - 1,
-                    ..foreign
-                },
-                None,
-                4,
-            )
-            .unwrap();
-        assert_eq!(stale.quarantined, 1);
-        // Historical tag 12 has no temporal observation and must skip expiring values.
-        let next_replay = 1000 + mqttiumd_contract::retained::MAX_REPLAYS as u64;
-        let legacy = subscribe(
-            &w,
-            3,
-            w.c,
-            next_replay,
-            &[(b"expiry/#", Qos::AtMostOnce, 0)],
-        );
-        commit(&mut w.store, &legacy);
+        let subscribed = |w: &World<S>, seq: u64, page: u64| {
+            let first = 1000 + page * mqttiumd_contract::retained::MAX_REPLAYS as u64;
+            subscribe(w, seq, w.c, first, &[(b"expiry/#", Qos::AtMostOnce, 0)])
+        };
+        // A command without an instant serves no message that can expire.
+        let untimed = subscribed(&w, 2, 0);
+        commit(&mut w.store, &untimed);
         assert!(w.store.read_work(w.c, None, 8).unwrap().items.is_empty());
+        let replay = timed(subscribed(&w, 3, 1), at(12));
+        commit(&mut w.store, &replay);
+        let work = w.store.read_work(w.c, None, 8).unwrap();
+        assert_eq!(work.items.as_slice()[0].expiry, Some(expiry));
+
+        let now = anchored(&mut w.store, started(10, 10));
+        assert_eq!(now, at(13));
+        let sweep = w.store.expire_messages(now, None, 4).unwrap();
+        assert_eq!(sweep.removed.len(), 2, "a_stop_lengthened_a_lifetime");
+        assert_eq!(sweep.retained_removed, 1);
+        assert_eq!(w.store.snapshot().unwrap().accounts.references.get(), 0);
     }
 
     pub fn thirty_two_timed_replays_keep_original_ttl<S: DurableStore>(
@@ -2085,7 +1912,6 @@ pub mod expiry {
             .expect("maintenance_retry_mistook_newer_admission_for_clock_regression");
         assert!(retry.removed.is_empty());
         assert_eq!(retry.retained_removed, 0);
-        assert_eq!(retry.quarantined, 0);
         assert_eq!(
             w.store.snapshot().unwrap(),
             before,
@@ -2101,78 +1927,50 @@ pub mod expiry {
         assert_eq!(w.store.snapshot().unwrap().accounts.references.get(), 0);
     }
 
-    pub fn timed_commands_require_the_current_boot_authority<S: DurableStore>(
+    pub fn an_instant_is_kept_only_beside_its_anchor<S: DurableStore>(
         make: &dyn Fn(StoreIncarnation, Limits) -> S,
     ) {
         let mut w = World::with_limits(make, limits());
-        clock(&mut w.store, at(0));
-        let foreign = MessageTime {
-            domain: [9; 32],
-            tick: 0,
+        let command = |w: &World<S>, seq: u64| {
+            let value = admitted(w, seq, b"expiry/value", b"v", Qos::AtLeastOnce, &[]);
+            expiring(value, lifetime(10))
         };
-        let bad = expiring(
-            admitted(&w, 1, b"expiry/foreign", b"bad", Qos::AtLeastOnce, &[]),
-            MessageExpiry {
-                observed: foreign,
-                interval: 10,
-            },
-        );
+        let early = command(&w, 1);
         assert_eq!(
-            w.store.apply(&bad).reply(),
+            w.store.apply(&early).reply(),
             StoreReply::Outcome(StoreOutcome::RejectedCertain(
                 RejectReason::PreconditionFailed
             )),
-            "foreign_admission_authority_was_not_refused"
+            "an_instant_was_stored_without_an_anchor"
         );
-        let good = admitted(&w, 2, b"expiry/value", b"current", Qos::AtLeastOnce, &[]);
-        commit(&mut w.store, &good);
-        let before = w.store.snapshot().unwrap();
-        let bad = timed(
-            subscribe(&w, 3, w.b, 1000, &[(b"expiry/#", Qos::AtMostOnce, 0)]),
-            foreign,
-        );
-        assert_eq!(
-            w.store.apply(&bad).reply(),
-            StoreReply::Outcome(StoreOutcome::RejectedCertain(
-                RejectReason::PreconditionFailed
-            )),
-            "foreign_replay_authority_was_not_refused"
-        );
-        let after = w.store.snapshot().unwrap();
-        assert_eq!(before.retained, after.retained);
-        assert_eq!(before.routes, after.routes);
-        assert_eq!(before.obligations, after.obligations);
+        clock(&mut w.store, at(0));
+        let kept = command(&w, 2);
+        commit(&mut w.store, &kept);
     }
 
-    pub fn timed_replay_cannot_observe_before_the_message_origin<S: DurableStore>(
+    /// Its age is zero: the broker's time can be behind its messages after a
+    /// stop whose length nothing tells.
+    pub fn a_message_later_than_the_observation_is_fresh<S: DurableStore>(
         make: &dyn Fn(StoreIncarnation, Limits) -> S,
     ) {
         let mut w = World::with_limits(make, limits());
         clock(&mut w.store, at(0));
+        let expiry = MessageExpiry {
+            observed: at(20),
+            interval: 1,
+        };
         let c = expiring(
             admitted(&w, 1, b"expiry/future", b"future", Qos::AtLeastOnce, &[]),
-            MessageExpiry {
-                observed: at(20),
-                interval: 1,
-            },
+            expiry,
         );
         commit(&mut w.store, &c);
-        let before = w.store.snapshot().unwrap();
         let replay = timed(
             subscribe(&w, 2, w.b, 1000, &[(b"expiry/#", Qos::AtMostOnce, 0)]),
             at(19),
         );
-        assert_eq!(
-            w.store.apply(&replay).reply(),
-            StoreReply::Outcome(StoreOutcome::RejectedCertain(
-                RejectReason::PreconditionFailed
-            )),
-            "regressive_replay_observation_was_not_refused"
-        );
-        let after = w.store.snapshot().unwrap();
-        assert_eq!(before.routes, after.routes);
-        assert_eq!(before.obligations, after.obligations);
-        assert_eq!(before.retained, after.retained);
+        commit(&mut w.store, &replay);
+        let work = w.store.read_work(w.b, None, 8).unwrap();
+        assert_eq!(work.items.as_slice()[0].expiry, Some(expiry));
     }
 
     pub fn timed_replay_rejection_reserves_the_full_identity_range<S: DurableStore>(
@@ -2322,63 +2120,36 @@ pub mod expiry {
             );
             commit(&mut w.store, &c);
         }
-        let mut state = w.store.snapshot().unwrap();
-        state
-            .publications
-            .get_mut(&publication_id(w.epoch, 5))
-            .unwrap()
-            .expiry
-            .as_mut()
-            .unwrap()
-            .observed
-            .tick = u64::MAX;
-        w.store = MemoryStore::reopen(state);
-        let result = w
-            .store
-            .expire_messages(at(1), None, 4)
-            .expect("sweep_read_past_publication_budget");
+        let result = w.store.expire_messages(at(1), None, 4).unwrap();
         assert_eq!(result.removed.len(), 4);
         assert_eq!(result.retained_removed, 4);
         assert!(result.more);
         let last = ExpiryCursor::AfterPublication(publication_id(w.epoch, 4));
         assert_eq!(result.next, Some(last));
-        assert_eq!(
-            w.store.expire_messages(at(1), result.next, 4),
-            Err(ReadError::InvalidData)
-        );
+        let result = w.store.expire_messages(at(1), result.next, 4).unwrap();
+        assert_eq!((result.removed.len(), result.retained_removed), (1, 1));
+        assert!(!result.more);
     }
 
     pub fn all<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S) {
-        started_marker_requires_message_expiry(make);
-        delayed_started_result_remains_admissible_after_expiry(make);
         maintenance_retry_skips_admissions_after_the_frozen_observation(make);
-        timed_replay_cannot_observe_before_the_message_origin(make);
-        timed_commands_require_the_current_boot_authority(make);
+        a_message_later_than_the_observation_is_fresh(make);
+        an_instant_is_kept_only_beside_its_anchor(make);
         timed_replay_rejection_reserves_the_full_identity_range(make);
         empty_retained_clear_still_creates_its_live_publication(make);
         expired_retained_values_are_skipped_without_maintenance(make);
         offline_expiry_removes_pending_copies(make);
         frozen_observations_may_precede_latest_checkpoint(make);
         shared_refs_replay_and_source_end(make);
-        claimed_copies_require_exact_never_started_guard(make);
+        claimed_copies_stay_and_end_by_their_exact_claim(make);
         zero_replacement_at_capacity_and_qos2_continuation(make);
-        temporal_quarantine_and_observation_refusals(make);
+        a_stop_counts_in_the_age_of_a_message(make);
         thirty_two_timed_replays_keep_original_ttl(make);
     }
 }
 
 #[cfg(test)]
 mod expiry_tests {
-    #[test]
-    fn delayed_started_result_remains_admissible_after_expiry() {
-        super::expiry::delayed_started_result_remains_admissible_after_expiry(
-            &super::MemoryStore::create,
-        );
-    }
-    #[test]
-    fn started_marker_requires_message_expiry() {
-        super::expiry::started_marker_requires_message_expiry(&super::MemoryStore::create);
-    }
     #[test]
     fn deterministic_message_expiry_contract() {
         super::expiry::all(&super::MemoryStore::create);

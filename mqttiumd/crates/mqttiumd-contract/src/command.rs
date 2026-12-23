@@ -39,13 +39,12 @@
 //!   kind-3 header; each action is 0(remove), 1(grant0), 2(grant1), then topic
 //! kind 13, ExpiringPublication:
 //!   nested_len:u32 nested_legacy_recipe (kind 1, 10, 11, 20, 21, 26 or 27)
-//!   received.domain:32 received.tick:8 interval_seconds:u32
+//!   received:8 interval_seconds:u32
 //! kind 14, TimedReplaySubscriptions:
-//!   nested_len:u32 nested_legacy_recipe (kind 12) observed.domain:32 observed.tick:8
-//! kind 15, MarkDeliveryStarted: the kind-5 fields
+//!   nested_len:u32 nested_legacy_recipe (kind 12) observed:8
+//! kind 15: not used
 //! kind 16, ExpireDelivery:
-//!   the kind-5 fields, received.domain:32 received.tick:8 interval_seconds:u32
-//!   observed.domain:32 observed.tick:8
+//!   the kind-5 fields, received:8 interval_seconds:u32 observed:8
 //! kinds 26 to 28, publications to more than 1,024 targets: see `wide`
 //! kind 29, ReplayPage: see `replay_page`
 //! ```
@@ -60,8 +59,7 @@ use crate::ids::{
     PayloadId, PublicationId, RequestId, Revision, SessionId,
 };
 pub use crate::message_expiry::{
-    ExpireDelivery, ExpiringAdmission, ExpiringPublication, MarkDeliveryStarted,
-    TimedReplaySubscriptions,
+    ExpireDelivery, ExpiringAdmission, ExpiringPublication, TimedReplaySubscriptions,
 };
 use crate::packet::{Qos, SharedBytes};
 use crate::pubsub::{GrantedSubscriptionChange, MAX_FILTERS, SubscriptionChange};
@@ -620,7 +618,6 @@ pub enum Recipe {
     WillPublication(crate::will::WillPublication),
     ExpiringPublication(ExpiringPublication),
     TimedReplaySubscriptions(TimedReplaySubscriptions),
-    MarkDeliveryStarted(MarkDeliveryStarted),
     ExpireDelivery(ExpireDelivery),
     RetainedPublication(crate::retained::RetainedPublication),
     RetainedQos0(crate::retained::RetainedQos0),
@@ -737,12 +734,6 @@ impl Recipe {
             other => other,
         }
     }
-    /// Whether this is a recipe of the kinds 26 to 29, or a wrapper of one,
-    /// which [`Recipe::decode_canonical`] does not read back.
-    #[must_use]
-    pub fn is_wide_or_paged(&self) -> bool {
-        self.is_wide() || matches!(self, Self::ReplayPage(_))
-    }
     /// The publication of the kinds 26 to 28 that this recipe is, or wraps.
     #[must_use]
     pub fn wide(&self) -> Option<Wide<'_>> {
@@ -793,7 +784,6 @@ impl Recipe {
                 ExpiringAdmission::WideQos0(value) => value.operation,
             },
             Self::TimedReplaySubscriptions(value) => value.replay.update.operation,
-            Self::MarkDeliveryStarted(value) => value.operation,
             Self::ExpireDelivery(value) => value.finish.operation,
             Self::RetainedPublication(value) => value.admission.operation,
             Self::RetainedQos0(value) => value.operation,
@@ -822,8 +812,7 @@ impl Recipe {
             Self::ClaimDelivery(_)
             | Self::FinishDelivery(_)
             | Self::PreparePubrel(_)
-            | Self::ConsumeDelivery(_)
-            | Self::MarkDeliveryStarted(_) => Ok(()),
+            | Self::ConsumeDelivery(_) => Ok(()),
             Self::AdmitPublication(admit) => admit.check_retained(),
             Self::ClaimedPublication(claimed) => claimed.check(),
             _ => self.check_other(),
@@ -839,7 +828,6 @@ impl Recipe {
             Self::WillPublication(value) => value.check(),
             Self::ExpiringPublication(value) => value.check(),
             Self::TimedReplaySubscriptions(value) => value.check(),
-            Self::MarkDeliveryStarted(_) => Ok(()),
             Self::ExpireDelivery(value) => value.check(),
             Self::RetainedPublication(_) | Self::RetainedQos0(_) | Self::ReplaySubscriptions(_) => {
                 crate::retained::check(self)
@@ -897,18 +885,6 @@ impl Recipe {
             Self::WillPublication(value) => value.encode(out),
             Self::ExpiringPublication(value) => value.encode(out)?,
             Self::TimedReplaySubscriptions(value) => value.encode(out)?,
-            Self::MarkDeliveryStarted(value) => {
-                out.push(15);
-                encode_delivery(
-                    out,
-                    value.operation,
-                    value.delivery,
-                    value.target,
-                    value.target_revision,
-                    value.packet_id,
-                );
-                out.extend_from_slice(&value.claim.to_be_bytes());
-            }
             Self::ExpireDelivery(value) => {
                 out.push(16);
                 let finish = value.finish;
@@ -1082,7 +1058,6 @@ impl Recipe {
             | Self::PreparePubrel(_)
             | Self::ConsumeDelivery(_)
             | Self::ReleaseInbound(_)
-            | Self::MarkDeliveryStarted(_)
             | Self::ExpireDelivery(_) => 0,
             Self::AdmitPublication(v) => to(&v.topic, v.targets.len()),
             Self::ClaimedPublication(v) => to(&v.admission.topic, v.admission.targets.len()),
@@ -1176,18 +1151,6 @@ impl Recipe {
                 max_targets,
                 max_topic_len,
             )?),
-            15 => {
-                let (operation, delivery, target, target_revision, packet_id) =
-                    reader.delivery()?;
-                Self::MarkDeliveryStarted(MarkDeliveryStarted {
-                    operation,
-                    delivery,
-                    target,
-                    target_revision,
-                    packet_id,
-                    claim: reader.operation()?,
-                })
-            }
             16 => {
                 let (operation, delivery, target, target_revision, packet_id) =
                     reader.delivery()?;
@@ -2506,10 +2469,7 @@ mod tests {
         const TARGETS: usize = 1024;
         const TOPIC: usize = 1024;
         let text = |length: usize| SharedBytes::copy_from(&vec![b'a'; length], length).unwrap();
-        let domain = crate::message_expiry::MessageTime {
-            domain: [1; 32],
-            tick: 1,
-        };
+        let observed = crate::message_expiry::MessageTime { logical: 1 };
         let list: Vec<Target> = (0..TARGETS)
             .map(|index| target(100 + index as u64, index as u32))
             .collect();
@@ -2542,7 +2502,7 @@ mod tests {
                         },
                     ),
                     expiry: crate::message_expiry::MessageExpiry {
-                        observed: domain,
+                        observed,
                         interval: 1,
                     },
                 },
@@ -2595,7 +2555,7 @@ mod tests {
                     },
                     first_publication: publication(),
                 },
-                observed: domain,
+                observed,
             });
 
         let session = Recipe::SessionLifecycle(crate::session::SessionLifecycle {

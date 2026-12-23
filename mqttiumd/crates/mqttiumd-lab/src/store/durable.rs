@@ -22,6 +22,7 @@ mod retained_memory;
 mod will_memory;
 
 use admission::{Admission, admission};
+use mqttiumd_contract::admission::Kept;
 use mqttiumd_contract::capacity::{
     BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
 };
@@ -36,7 +37,7 @@ use mqttiumd_contract::ids::{
     PublicationSeq, Revision, RunEpoch, SessionId, StoreIncarnation,
 };
 use mqttiumd_contract::message_expiry::{
-    ExpireDelivery, ExpiringAdmission, ExpiryState, MarkDeliveryStarted, MessageExpiry, MessageTime,
+    ExpireDelivery, ExpiringAdmission, ExpiryState, MessageExpiry, MessageTime,
 };
 use mqttiumd_contract::outcome::{
     CommitFacts, Knowledge, OpeningOutcome, RejectReason, StoreOutcome, StoreViolation,
@@ -371,7 +372,6 @@ impl FactRef<'_> {
                         .get(&delivery.publication)
                         .ok_or(ReadError::InvalidData)?
                         .expiry,
-                    started: claim.is_some_and(|c| c.started),
                     claim,
                     cause: record.cause,
                     order_rev: record.order_rev,
@@ -415,14 +415,9 @@ fn delivery_claim(
     let claim = DeliveryClaim {
         operation: claim.claim,
         packet_id: claim.packet_id,
-        started: claim.started,
         await_pubcomp: record.phase == ObligationPhase::AwaitPubcomp,
     };
-    let timed = state
-        .publications
-        .get(&delivery.publication)
-        .is_some_and(|p| p.expiry.is_some());
-    if !claim.valid_for(record.qos, timed) {
+    if !claim.valid_for(record.qos) {
         return Err(ReadError::InvalidData);
     }
     Ok(Some(claim))
@@ -430,13 +425,9 @@ fn delivery_claim(
 
 fn check_inventory_bound(state: &DurableState) -> Result<(), ReadError> {
     will_memory::validate(state)?;
-    for publication in state.publications.values() {
-        if let Some(expiry) = publication.expiry {
-            if expiry.observed.domain == [0; 32] {
-                return Err(ReadError::InvalidData);
-            }
-            expiry.deadline().map_err(|_| ReadError::InvalidData)?;
-        }
+    // An instant is kept only beside the anchor it is counted from.
+    if state.session_clock.is_none() && state.publications.values().any(|p| p.expiry.is_some()) {
+        return Err(ReadError::InvalidData);
     }
 
     for row in state.sessions.values() {
@@ -527,9 +518,6 @@ fn check_delivery_metadata(
         .publications
         .get(&delivery.publication)
         .ok_or(ReadError::InvalidData)?;
-    if let Some(expiry) = publication.expiry {
-        expiry.deadline().map_err(|_| ReadError::InvalidData)?;
-    }
     if (record.retain && !publication.retain)
         || (record.cause == mqttiumd_contract::command::DeliveryCause::RetainedReplay
             && (!record.retain
@@ -554,7 +542,7 @@ fn check_snapshot(state: &DurableState, budget: ReadBudget) -> Result<(), ReadEr
     meter.charge(256)?;
     if state.session_clock.is_some() {
         budget.check_field(32)?;
-        meter.charge(176)?;
+        meter.charge(184)?;
     }
     for intent in state.wills.values() {
         for field in [&intent.client_id, &intent.spec.topic, &intent.spec.payload] {
@@ -634,14 +622,11 @@ fn check_snapshot(state: &DurableState, budget: ReadBudget) -> Result<(), ReadEr
         )?;
     }
     for record in state.publications.values() {
-        if let Some(expiry) = record.expiry {
-            expiry.deadline().map_err(|_| ReadError::InvalidData)?;
-        }
         meter.field(32, 32)?;
         meter.field(record.topic.len(), STORED_TOPIC_BYTES)?;
         meter.charge(
             248usize
-                .checked_add(if record.expiry.is_some() { 44 } else { 0 })
+                .checked_add(if record.expiry.is_some() { 12 } else { 0 })
                 .and_then(|n| n.checked_add(record.topic.len()))
                 .ok_or(ReadError::LimitExceeded)?,
         )?;
@@ -712,7 +697,6 @@ trait Staging {
     ) -> Guard<CommitFacts>;
     fn stage_finish(&mut self, command: &FinishDelivery) -> Guard<CommitFacts>;
     fn stage_pubrel(&mut self, command: &FinishDelivery) -> Guard<CommitFacts>;
-    fn stage_started(&mut self, command: &MarkDeliveryStarted) -> Guard<CommitFacts>;
     fn stage_expired(&mut self, command: &ExpireDelivery) -> Guard<CommitFacts>;
     fn stage_consume(
         &mut self,
@@ -866,18 +850,11 @@ impl Staging for DurableState {
             return Err(failed);
         }
         let expired = if let Some(expiry) = admit.expiry {
-            check_message_observation(self, expiry.observed).map_err(|_| failed)?;
-            expiry.deadline().map_err(|_| failed)?;
-            let anchor = self.session_clock.ok_or(failed)?.reading;
-            expiry.interval == 0
-                || (anchor.tick >= expiry.observed.tick
-                    && matches!(
-                        expiry.state(MessageTime {
-                            domain: anchor.domain,
-                            tick: anchor.tick
-                        }),
-                        Ok(ExpiryState::Expired)
-                    ))
+            let anchor = self.session_clock.ok_or(failed)?;
+            let now = MessageTime {
+                logical: anchor.logical,
+            };
+            expiry.state(now) == ExpiryState::Expired
         } else {
             false
         };
@@ -1046,7 +1023,6 @@ impl Staging for DurableState {
                 self.outbound.insert(
                     target.delivery,
                     OutboundRecord {
-                        started: false,
                         target: target.session,
                         target_revision: target.session_revision,
                         packet_id: claim.packet_id,
@@ -1225,7 +1201,6 @@ impl Staging for DurableState {
         self.outbound.insert(
             command.delivery,
             OutboundRecord {
-                started: false,
                 target: command.target,
                 target_revision: command.target_revision,
                 packet_id: command.packet_id,
@@ -1244,7 +1219,6 @@ impl Staging for DurableState {
         let failed = RejectReason::PreconditionFailed;
         self.active_session(command.target, command.target_revision)?;
         let expected = OutboundRecord {
-            started: self.outbound.get(&command.delivery).ok_or(failed)?.started,
             target: command.target,
             target_revision: command.target_revision,
             packet_id: command.packet_id,
@@ -1256,42 +1230,6 @@ impl Staging for DurableState {
         self.end_obligation(command.delivery).map_err(|_| failed)?;
         self.charge(Accounts::RECEIPT)?;
         Ok(CommitFacts::DeliveryFinished {
-            delivery: command.delivery,
-            target: command.target,
-            packet_id: command.packet_id,
-            claim: command.claim,
-        })
-    }
-
-    fn stage_started(&mut self, command: &MarkDeliveryStarted) -> Guard<CommitFacts> {
-        let failed = RejectReason::PreconditionFailed;
-        self.active_session(command.target, command.target_revision)?;
-        if self
-            .publications
-            .get(&command.delivery.publication)
-            .and_then(|publication| publication.expiry)
-            .is_none()
-        {
-            return Err(failed);
-        }
-        if self
-            .obligations
-            .get(&command.delivery)
-            .is_none_or(|record| record.phase != ObligationPhase::Pending)
-        {
-            return Err(failed);
-        }
-        let slot = self.outbound.get_mut(&command.delivery).ok_or(failed)?;
-        if slot.target != command.target
-            || slot.target_revision != command.target_revision
-            || slot.packet_id != command.packet_id
-            || slot.claim != command.claim
-        {
-            return Err(failed);
-        }
-        slot.started = true;
-        self.charge(Accounts::RECEIPT)?;
-        Ok(CommitFacts::DeliveryStarted {
             delivery: command.delivery,
             target: command.target,
             packet_id: command.packet_id,
@@ -1326,19 +1264,16 @@ impl Staging for DurableState {
 
     fn stage_expired(&mut self, command: &ExpireDelivery) -> Guard<CommitFacts> {
         let failed = RejectReason::PreconditionFailed;
-        check_message_observation(self, command.observed).map_err(|_| failed)?;
-        let slot = self.outbound.get(&command.finish.delivery).ok_or(failed)?;
         let publication = self
             .publications
             .get(&command.finish.delivery.publication)
             .ok_or(failed)?;
-        if slot.started
-            || self
-                .obligations
-                .get(&command.finish.delivery)
-                .is_none_or(|record| record.phase != ObligationPhase::Pending)
+        if self
+            .obligations
+            .get(&command.finish.delivery)
+            .is_none_or(|record| record.phase != ObligationPhase::Pending)
             || publication.expiry != Some(command.expiry)
-            || command.expiry.state(command.observed) != Ok(ExpiryState::Expired)
+            || command.expiry.state(command.observed) != ExpiryState::Expired
         {
             return Err(failed);
         }
@@ -1816,12 +1751,8 @@ impl Staging for DurableState {
             SessionAction::Detach { observed_at, .. } => Some(observed_at),
             _ => None,
         };
-        if let (Some(now), Some(anchor)) = (observed, self.session_clock.as_mut())
-            && now > anchor.logical
-        {
-            let delta = now.checked_sub(anchor.logical).ok_or(failed)?;
-            anchor.reading.tick = anchor.reading.tick.checked_add(delta).ok_or(failed)?;
-            anchor.logical = now;
+        if let (Some(now), Some(anchor)) = (observed, self.session_clock.as_mut()) {
+            *anchor = anchor.at(now).map_err(|_| failed)?;
         }
         self.charge(Accounts::RECEIPT)?;
         Ok(CommitFacts::SessionLifecycle(change))
@@ -1999,14 +1930,14 @@ fn cancel_session(
     })
 }
 
-fn check_message_candidate(state: &DurableState, id: PublicationId) -> Result<(), ReadError> {
+/// Whether a sweep can read the message `id` and those of its copies that it
+/// visits.
+fn check_message_candidate(
+    state: &DurableState,
+    id: PublicationId,
+    visited: &[(&DeliveryId, &ObligationRecord)],
+) -> Result<(), ReadError> {
     let publication = state.publications.get(&id).ok_or(ReadError::InvalidData)?;
-    if let Some(expiry) = publication.expiry {
-        if expiry.observed.domain == [0; 32] {
-            return Err(ReadError::InvalidData);
-        }
-        expiry.deadline().map_err(|_| ReadError::InvalidData)?;
-    }
     if publication.topic.is_empty()
         || publication.topic.len() > STORED_TOPIC_BYTES
         || publication.topic.contains(&0)
@@ -2015,27 +1946,16 @@ fn check_message_candidate(state: &DurableState, id: PublicationId) -> Result<()
     {
         return Err(ReadError::InvalidData);
     }
-    let range = DeliveryId {
-        publication: id,
-        index: 0,
-    }..=DeliveryId {
-        publication: id,
-        index: u32::MAX,
-    };
-    let mut references = 0u64;
-    for (delivery, record) in state.obligations.range(range.clone()) {
-        references = references.checked_add(1).ok_or(ReadError::LimitExceeded)?;
-        if references > MESSAGE_EXPIRY_SWEEP_DELIVERIES as u64 {
-            return Err(ReadError::LimitExceeded);
-        }
-        check_delivery_metadata(state, *delivery, record)?;
-        delivery_claim(state, *delivery, record)?;
+    for (delivery, record) in visited {
+        check_delivery_metadata(state, **delivery, record)?;
+        delivery_claim(state, **delivery, record)?;
     }
-    for (delivery, _) in state.outbound.range(range) {
+    for (delivery, _) in state.outbound.range(deliveries_of(id)) {
         if !state.obligations.contains_key(delivery) {
             return Err(ReadError::InvalidData);
         }
     }
+    let mut references = visited.len() as u64;
     let mut retained = false;
     for (topic, value) in &state.retained {
         if value.publication != id {
@@ -2070,12 +1990,15 @@ fn check_message_candidate(state: &DurableState, id: PublicationId) -> Result<()
     Ok(())
 }
 
-fn check_message_observation(state: &DurableState, now: MessageTime) -> Result<(), ReadError> {
-    let anchor = state.session_clock.ok_or(ReadError::InvalidData)?;
-    if now.domain == [0; 32] || now.domain != anchor.reading.domain {
-        return Err(ReadError::InvalidData);
+/// The identities of the copies of `publication`.
+const fn deliveries_of(publication: PublicationId) -> std::ops::RangeInclusive<DeliveryId> {
+    DeliveryId {
+        publication,
+        index: 0,
+    }..=DeliveryId {
+        publication,
+        index: u32::MAX,
     }
-    Ok(())
 }
 
 impl DurableStore for MemoryStore {
@@ -2101,118 +2024,71 @@ impl DurableStore for MemoryStore {
         if limit == 0 || limit > MESSAGE_EXPIRY_SWEEP_PUBLICATIONS {
             return Err(ReadError::LimitExceeded);
         }
-        let after = after.map(ExpiryCursor::publication).transpose()?;
-        check_message_observation(&self.committed, now)?;
-        let mut result = MessageExpirySweep {
-            removed: BoundedVec::with_capacity(MESSAGE_EXPIRY_SWEEP_DELIVERIES)
-                .map_err(|_| ReadError::AllocationFailed)?,
-            ..MessageExpirySweep::default()
+        let mut result = MessageExpirySweep::default();
+        // The place where the last page stopped, whether what stood there is
+        // still stored or not.
+        let (from, stopped) = match after {
+            None => (std::ops::Bound::Unbounded, None),
+            Some(ExpiryCursor::AfterPublication(id)) => (std::ops::Bound::Excluded(id), None),
+            Some(ExpiryCursor::WithinPublication(delivery)) => (
+                std::ops::Bound::Included(delivery.publication),
+                Some(delivery),
+            ),
         };
-        let mut candidates = Vec::new();
-        candidates
-            .try_reserve_exact(limit as usize)
-            .map_err(|_| ReadError::AllocationFailed)?;
-        for (id, publication) in self
-            .committed
-            .publications
-            .range((
-                after.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded),
-                std::ops::Bound::Unbounded,
-            ))
-            .take(limit as usize)
+        let state = &self.committed;
+        let mut staged = state.clone();
+        let mut following = (state.publications).range((from, std::ops::Bound::Unbounded));
+        let mut room = MESSAGE_EXPIRY_SWEEP_DELIVERIES;
+        for (&id, publication) in following.by_ref().take(limit as usize) {
+            result.next = Some(ExpiryCursor::AfterPublication(id));
+            // The copies of a message that has not expired are not read.
+            let expired = (publication.expiry)
+                .is_some_and(|expiry| expiry.state(now) == ExpiryState::Expired);
+            let mut copies = (state.obligations.range(deliveries_of(id)))
+                .filter(|(delivery, _)| stopped.is_none_or(|stopped| **delivery > stopped));
+            let visited: Vec<_> = (copies.by_ref())
+                .take(if expired { room } else { 0 })
+                .collect();
+            check_message_candidate(state, id, &visited)?;
+            if !expired {
+                continue;
+            }
+            result.reserve()?;
+            room -= visited.len();
+            for &(&delivery, record) in &visited {
+                if state.outbound.contains_key(&delivery) {
+                    continue;
+                }
+                let ended = ExpiredDelivery {
+                    delivery,
+                    target: record.target,
+                    payload_len: 0,
+                    qos: record.qos,
+                };
+                (result.removed.try_push(ended)).map_err(|_| ReadError::LimitExceeded)?;
+                (staged.end_obligation(delivery)).map_err(|_| ReadError::InvalidData)?;
+            }
+            if copies.next().is_some() {
+                let last = visited.last().map(|(delivery, _)| **delivery);
+                result.next = last.map(ExpiryCursor::WithinPublication);
+                break;
+            }
+            // The retained value goes with the last copies.
+            if (state.retained.get(&publication.topic)).is_some_and(|r| r.publication == id) {
+                retained_memory::release(&mut staged, &publication.topic, id)
+                    .map_err(|_| ReadError::InvalidData)?;
+                result.retained_removed += 1;
+            }
+            if room == 0 {
+                break;
+            }
+        }
+        if matches!(result.next, Some(ExpiryCursor::AfterPublication(_)))
+            && following.next().is_none()
         {
-            check_message_candidate(&self.committed, *id)?;
-            candidates.push((*id, publication.expiry));
+            result.next = None;
         }
-        result.more = candidates.last().is_some_and(|(last, _)| {
-            self.committed
-                .publications
-                .range((std::ops::Bound::Excluded(*last), std::ops::Bound::Unbounded))
-                .next()
-                .is_some()
-        });
-        result.next = candidates
-            .last()
-            .filter(|_| result.more)
-            .map(|(id, _)| ExpiryCursor::AfterPublication(*id));
-        let mut staged = self.committed.clone();
-        for (id, expiry) in candidates {
-            let Some(expiry) = expiry else {
-                continue;
-            };
-            // This request may be a retry of an earlier frozen observation.
-            // Later admissions are outside its as-of range, not clock regressions.
-            if expiry.observed.domain == now.domain && expiry.observed.tick > now.tick {
-                continue;
-            }
-            match expiry.state(now).map_err(|_| ReadError::InvalidData)? {
-                ExpiryState::Fresh { .. } => (),
-                ExpiryState::TemporalUncertain => {
-                    result.quarantined += 1;
-                }
-                ExpiryState::Expired => {
-                    let uncertain = staged
-                        .outbound
-                        .range(
-                            DeliveryId {
-                                publication: id,
-                                index: 0,
-                            }..=DeliveryId {
-                                publication: id,
-                                index: u32::MAX,
-                            },
-                        )
-                        .filter(|(_, record)| !record.started)
-                        .count();
-                    result.quarantined = result
-                        .quarantined
-                        .checked_add(
-                            u32::try_from(uncertain).map_err(|_| ReadError::LimitExceeded)?,
-                        )
-                        .ok_or(ReadError::LimitExceeded)?;
-                    if let Some(topic) = staged
-                        .retained
-                        .iter()
-                        .find_map(|(topic, r)| (r.publication == id).then(|| topic.clone()))
-                    {
-                        retained_memory::release(&mut staged, &topic, id)
-                            .map_err(|_| ReadError::InvalidData)?;
-                        result.retained_removed += 1;
-                    }
-                    let mut deliveries = BoundedVec::with_capacity(MESSAGE_EXPIRY_SWEEP_DELIVERIES)
-                        .map_err(|_| ReadError::AllocationFailed)?;
-                    for (delivery, record) in staged.obligations.range(
-                        DeliveryId {
-                            publication: id,
-                            index: 0,
-                        }..=DeliveryId {
-                            publication: id,
-                            index: u32::MAX,
-                        },
-                    ) {
-                        if !staged.outbound.contains_key(delivery) {
-                            deliveries
-                                .try_push((*delivery, record.target, record.qos))
-                                .map_err(|_| ReadError::LimitExceeded)?;
-                        }
-                    }
-                    for &(delivery, target, qos) in deliveries.as_slice() {
-                        result
-                            .removed
-                            .try_push(ExpiredDelivery {
-                                delivery,
-                                target,
-                                payload_len: 0,
-                                qos,
-                            })
-                            .map_err(|_| ReadError::LimitExceeded)?;
-                        staged
-                            .end_obligation(delivery)
-                            .map_err(|_| ReadError::InvalidData)?;
-                    }
-                }
-            }
-        }
+        result.more = result.next.is_some();
         if result.removed.is_empty() && result.retained_removed == 0 {
             return Ok(result);
         }
@@ -2554,7 +2430,6 @@ impl DurableStore for MemoryStore {
             Recipe::ReplayPage(value) => {
                 replay_memory::page(&mut staged, value, self.access.0.as_deref())
             }
-            Recipe::MarkDeliveryStarted(command) => staged.stage_started(command),
             Recipe::ExpireDelivery(command) => staged.stage_expired(command),
             Recipe::ReleaseInbound(release) => staged.stage_release(release),
             Recipe::ChangeSubscriptions(command) => staged.stage_subscriptions(command),

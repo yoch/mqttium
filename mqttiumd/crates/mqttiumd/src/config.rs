@@ -1951,6 +1951,25 @@ fn directive_storage(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 "mqttiumd_existing_db expects `true` or `false`",
             ),
         },
+        "mqttiumd_clock_trusted" => match parse_bool(rest) {
+            Some(v) => {
+                acc.settings.bounds.clock.trusted = v;
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Equivalent,
+                    format!("clock_trusted = {v}"),
+                );
+            }
+            None => acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Blocking,
+                "mqttiumd_clock_trusted expects `true` or `false`",
+            ),
+        },
         "mqttiumd_storage_mode" => match rest {
             "durable" | "log" | "volatile" => {
                 acc.explicit_storage_mode = Some(rest.to_owned());

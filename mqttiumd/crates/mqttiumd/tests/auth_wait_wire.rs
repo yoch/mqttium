@@ -276,10 +276,11 @@ const LONGEST: u32 = mqttiumd::auth::passwd::MAX_ITERATIONS;
 const LONG: u32 = 50_000;
 
 /// Fifty clients behind one address connect together, by default: every one
-/// is accepted, none answered busy.
+/// is accepted, none answered busy. Their number is the subject, not the cost
+/// of a check, which has the time of its CONNECT also on a loaded machine.
 #[test]
 fn fifty_clients_of_one_address_connect_together() {
-    let broker = Broker::start(CONF, &[alice_line(20_000)]);
+    let broker = Broker::start(CONF, &[alice_line(1_000)]);
     let mut clients: Vec<_> = (0..50)
         .map(|n| broker.connect(V5, address(1), &format!("burst-{n}"), "alice"))
         .collect();

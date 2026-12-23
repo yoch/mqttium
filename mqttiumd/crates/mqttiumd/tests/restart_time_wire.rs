@@ -3,17 +3,18 @@
 //! 3.1.2.11.2 and 4.1) and the Message Expiry Interval of a stored or
 //! retained publication (3.3.2.3.3).
 //!
-//! The real executable on the clock of the machine, stopped cleanly and
-//! started again on the same store without a restart of the machine: the
-//! only place where the origin of the clock has to be recognised from one
-//! process to the next. Each scenario is played in every storage mode, the
-//! volatile one with the snapshot that a clean stop writes. Durations are
-//! measured here with `Instant`, around the broker, so a slow machine
-//! widens what is accepted instead of failing.
+//! The real executable on the clocks of the machine, stopped cleanly and
+//! started again on the same store. Each scenario is played in every storage
+//! mode, the volatile one with the snapshot that a clean stop writes, and
+//! twice: on the same boot-time clock, whose origin has to be recognised from
+//! one process to the next, and in a time namespace where that clock has
+//! another origin, as after a restart of the machine: the civil clock, which
+//! the configuration says is right, then says how long the stop lasted (record
+//! 0030). Durations are measured here with `Instant`, around the broker, so a
+//! slow machine widens what is accepted instead of failing.
 //!
-//! Without time namespaces in the kernel the broker has no evidence of the
-//! origin and promises less (a stop is then not counted, record 0030): the
-//! scenarios do not apply and return at once.
+//! Without time namespaces in the kernel no scenario is played, and without
+//! the right to make one only the first half is.
 #![cfg(target_os = "linux")]
 #[path = "support/journal.rs"]
 mod journal;
@@ -24,19 +25,42 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
+/// The clock of the second start of a scenario.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Restart {
+    Broker,
+    Machine,
+}
+
+/// `program` on a boot-time clock 1,000 s ahead of that of the machine.
+fn in_another_boot(program: &str) -> std::process::Command {
+    let mut command = std::process::Command::new("unshare");
+    command
+        .args(["--user", "--map-current-user", "--time", "--boottime"])
+        .args(["1000", program]);
+    command
+}
+
 /// Plays the scenario in the three storage modes at once, on a store of its
-/// own each.
+/// own each, for both kinds of restart.
 fn in_every_mode(name: &str, scenario: fn(&Store)) {
     if !Path::new("/proc/self/timens_offsets").exists() {
         eprintln!("no time namespaces in this kernel: {name} is not played");
         return;
     }
+    let mut restarts = vec![Restart::Broker];
+    match in_another_boot("true").output() {
+        Ok(tried) if tried.status.success() => restarts.push(Restart::Machine),
+        refused => eprintln!("no other boot-time clock for {name}: {refused:?}"),
+    }
     std::thread::scope(|scope| {
-        for mode in ["durable", "log", "volatile"] {
-            std::thread::Builder::new()
-                .name(format!("{name}, {mode}"))
-                .spawn_scoped(scope, move || scenario(&Store::new(name, mode)))
-                .unwrap();
+        for restart in restarts {
+            for mode in ["durable", "log", "volatile"] {
+                std::thread::Builder::new()
+                    .name(format!("{name}, {mode}, {restart:?}"))
+                    .spawn_scoped(scope, move || scenario(&Store::new(name, mode, restart)))
+                    .unwrap();
+            }
         }
     });
 }
@@ -44,22 +68,36 @@ fn in_every_mode(name: &str, scenario: fn(&Store)) {
 struct Store {
     dir: PathBuf,
     mode: &'static str,
+    restart: Restart,
 }
 
 impl Store {
-    fn new(name: &str, mode: &'static str) -> Self {
+    fn new(name: &str, mode: &'static str, restart: Restart) -> Self {
         let dir = std::env::temp_dir().join(format!(
-            "mqttiumd-restart-time-{name}-{mode}-{}",
+            "mqttiumd-restart-time-{name}-{mode}-{restart:?}-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
-        Self { dir, mode }
+        std::fs::write(
+            dir.join("mosquitto.conf"),
+            "listener 1883 127.0.0.1\nallow_anonymous true\nmqttiumd_clock_trusted true\n",
+        )
+        .expect("configuration");
+        Self { dir, mode, restart }
     }
 
     fn start(&self) -> Broker {
         let events = self.dir.join("events.jsonl");
-        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+        let executable = env!("CARGO_BIN_EXE_mqttiumd");
+        let again = events.exists();
+        let mut child = match self.restart {
+            Restart::Machine if again => in_another_boot(executable),
+            _ => std::process::Command::new(executable),
+        };
+        let mut child = child
+            .arg("--config")
+            .arg(self.dir.join("mosquitto.conf"))
             .arg("--db")
             .arg(self.dir.join("store.sqlite"))
             .args(["--listen", "127.0.0.1:0", "--storage-mode", self.mode])
@@ -113,14 +151,14 @@ impl Broker {
         assert!(status.success(), "clean stop: {status}");
     }
 
-    /// `details.<field>` of this run's `message_expiry_clock` event. The
+    /// `details.<field>` of this run's `session_clock_anchor` event. The
     /// journal is written anew by each run.
     fn clock(&self, field: &str) -> String {
         let journal = journal::journal_file_text(&self.events);
         let line = journal
             .lines()
-            .find(|line| line.contains("\"message_expiry_clock\""))
-            .unwrap_or_else(|| panic!("no message_expiry_clock in {journal}"));
+            .find(|line| line.contains("\"session_clock_anchor\""))
+            .unwrap_or_else(|| panic!("no session_clock_anchor in {journal}"));
         let event: serde_json::Value = serde_json::from_str(line).unwrap();
         event["details"][field].as_str().unwrap().to_owned()
     }
@@ -327,14 +365,15 @@ fn restart(store: &Store, broker: Broker, stopped: Duration) -> Broker {
 const STOPPED: Duration = Duration::from_secs(3);
 
 #[test]
-fn the_clock_has_the_same_origin_after_a_restart() {
+fn the_origin_of_the_clock_tells_a_restart_of_the_broker_from_one_of_the_machine() {
     in_every_mode("origin", |store| {
         let broker = store.start();
         let first = (broker.clock("origin_status"), broker.clock("domain"));
         let broker = restart(store, broker, Duration::ZERO);
         let second = (broker.clock("origin_status"), broker.clock("domain"));
         assert_eq!(first.0, "boottime_origin_recognized");
-        assert_eq!(first, second);
+        assert_eq!(second.0, "boottime_origin_recognized");
+        assert_eq!(first.1 == second.1, store.restart == Restart::Broker);
         broker.stop();
     });
 }

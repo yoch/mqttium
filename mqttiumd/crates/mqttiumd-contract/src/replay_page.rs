@@ -12,7 +12,7 @@
 //!   operation:32 session:8 session_revision:8
 //!   filter_len:u16 filter
 //!   expected_cutoff_rev:8 first_publication:32 limit:u16
-//!   observed.domain:32 observed.tick:8
+//!   observed:8
 //! ```
 
 use alloc::vec::Vec;
@@ -47,8 +47,8 @@ pub(crate) const KIND_REPLAY_PAGE: u8 = 29;
 /// all of them within these bounds, else none ([`inline`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct InlineBounds {
-    nodes: u32,
-    messages: usize,
+    pub nodes: u32,
+    pub messages: usize,
 }
 
 impl InlineBounds {
@@ -57,12 +57,15 @@ impl InlineBounds {
         messages: PAGE_SIZE as usize,
     };
 
-    /// Every message, however many: the core does not ask for pages yet, and
-    /// refuses the answer that promises them.
-    pub const UNTIL_THE_CORE_ASKS_FOR_PAGES: Self = Self {
+    /// Every message, however far the walk goes.
+    pub const WHOLE: Self = Self {
         nodes: u32::MAX,
         messages: MAX_REPLAYS,
     };
+
+    /// The core does not ask for pages yet, and refuses the answer that
+    /// promises them.
+    pub const UNTIL_THE_CORE_ASKS_FOR_PAGES: Self = Self::WHOLE;
 }
 
 /// The bounds of a store that is told of no others.
@@ -204,9 +207,7 @@ pub struct ReplayPage {
     /// messages of the page. Those it does not use are never used.
     pub first_publication: PublicationId,
     pub limit: u16,
-    /// The clock that says which retained messages have expired. A page
-    /// always has one: without it the replay would pass for good over every
-    /// message that can expire.
+    /// The instant that says which retained messages have expired.
     pub observed: MessageTime,
 }
 
@@ -220,9 +221,6 @@ impl ReplayPage {
         }
         if self.limit == 0 || self.limit > PAGE_SIZE {
             return Err(RecipeError::InvalidField("replay_limit"));
-        }
-        if self.observed.domain == [0; 32] {
-            return Err(RecipeError::InvalidField("replay_clock_domain"));
         }
         crate::retained::check_identity_range(
             self.operation,

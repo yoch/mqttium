@@ -45,7 +45,6 @@ enum Rest {
         retain: bool,
         expiry: Option<Box<MessageExpiry>>,
         properties: Option<Arc<PublishProperties>>,
-        started: bool,
         report: bool,
     },
 }
@@ -95,7 +94,6 @@ impl Lent {
                 retain,
                 expiry,
                 properties,
-                started,
                 report,
             } => (
                 Rest::Publish {
@@ -110,7 +108,6 @@ impl Lent {
                     retain,
                     expiry,
                     properties,
-                    started,
                     report,
                 },
                 payload,
@@ -168,7 +165,6 @@ impl Lent {
                 retain,
                 expiry,
                 properties,
-                started,
                 report,
             } => Effect::EmitPublish {
                 connection,
@@ -183,7 +179,6 @@ impl Lent {
                 retain,
                 expiry,
                 properties,
-                started,
                 report,
             },
         };
@@ -235,8 +230,8 @@ mod tests {
         )
     }
 
-    /// A QoS 2 emission whose every field differs from its default: DUP,
-    /// RETAIN and `started` set, an expiry and properties present.
+    /// A QoS 2 emission whose every field differs from its default: DUP and
+    /// RETAIN set, an expiry and properties present.
     fn publish(payload: &[u8]) -> OwnedEffect {
         let (incarnation, epoch, owner) = (
             mqttiumd_contract::ids::StoreIncarnation::new(2),
@@ -273,10 +268,7 @@ mod tests {
                 dup: true,
                 retain: true,
                 expiry: Some(Box::new(MessageExpiry {
-                    observed: mqttiumd_contract::message_expiry::MessageTime {
-                        domain: [12; 32],
-                        tick: 13,
-                    },
+                    observed: mqttiumd_contract::message_expiry::MessageTime { logical: 13 },
                     interval: 14,
                 })),
                 properties: Some(Arc::new(PublishProperties {
@@ -290,7 +282,6 @@ mod tests {
                     )])
                     .unwrap(),
                 })),
-                started: true,
                 report: true,
             },
         )

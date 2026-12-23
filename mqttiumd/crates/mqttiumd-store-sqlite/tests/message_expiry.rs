@@ -19,16 +19,16 @@ fn shared_refs_replay_and_source_end() {
     expiry::shared_refs_replay_and_source_end(&sqlite);
 }
 #[test]
-fn claimed_copies_require_exact_never_started_guard() {
-    expiry::claimed_copies_require_exact_never_started_guard(&sqlite);
+fn claimed_copies_stay_and_end_by_their_exact_claim() {
+    expiry::claimed_copies_stay_and_end_by_their_exact_claim(&sqlite);
 }
 #[test]
 fn zero_replacement_at_capacity_and_qos2_continuation() {
     expiry::zero_replacement_at_capacity_and_qos2_continuation(&sqlite);
 }
 #[test]
-fn temporal_quarantine_and_observation_refusals() {
-    expiry::temporal_quarantine_and_observation_refusals(&sqlite);
+fn a_stop_counts_in_the_age_of_a_message() {
+    expiry::a_stop_counts_in_the_age_of_a_message(&sqlite);
 }
 #[test]
 fn thirty_two_timed_replays_keep_original_ttl() {
@@ -61,7 +61,7 @@ fn prepared_file() -> (
     };
     use mqttiumd_contract::retained::RetainedPublication;
     use mqttiumd_lab::store::conformance::{World, fixture_limits, operation_id, publication_id};
-    use mqttiumd_store_api::{DurableStore, SessionClockReading};
+    use mqttiumd_store_api::DurableStore;
     let path = std::env::temp_dir().join(format!(
         "mqttiumd-message-expiry-read-{}-{}.db",
         std::process::id(),
@@ -73,13 +73,7 @@ fn prepared_file() -> (
     );
     let now = expiry::at(0);
     w.store
-        .checkpoint_session_clock(
-            None,
-            SessionClockReading {
-                domain: now.domain,
-                tick: now.tick,
-            },
-        )
+        .checkpoint_session_clock(None, expiry::reading(now))
         .unwrap();
     let old = w.admission(1, 1, b"payload", &[w.b]);
     let mut canonical = Vec::new();
@@ -125,7 +119,7 @@ fn prepared_file() -> (
 }
 
 #[test]
-fn expiry_and_started_metadata_survive_reopen() {
+fn an_expiry_and_a_claim_survive_reopen() {
     use mqttiumd_store_api::DurableStore;
     let (path, store, target) = prepared_file();
     let expected = store.snapshot().unwrap();
@@ -134,16 +128,17 @@ fn expiry_and_started_metadata_survive_reopen() {
     assert_eq!(reopened.snapshot().unwrap(), expected);
     let work = reopened.read_work(target, None, 8).unwrap();
     assert_eq!(work.items.as_slice()[0].expiry.unwrap().interval, 1);
-    assert!(!work.items.as_slice()[0].claim.unwrap().started);
+    assert!(work.items.as_slice()[0].claim.is_some());
 }
 
 #[test]
 fn physically_healthy_expiry_corruption_refuses_before_selection() {
     use mqttiumd_store_api::{DurableStore, ReadError, RecoveryRefused};
     for sql in [
-        "UPDATE publications SET expiry_tick=x'ffffffffffffffff',expiry_interval=1",
-        "UPDATE publications SET expiry_domain=zeroblob(32)",
-        "UPDATE outbound SET started=1; UPDATE obligations SET phase=2",
+        "PRAGMA ignore_check_constraints=ON; UPDATE publications SET expiry_from=zeroblob(7)",
+        "PRAGMA ignore_check_constraints=ON; UPDATE publications SET expiry_interval=4294967296",
+        "DELETE FROM session_clock",
+        "UPDATE obligations SET phase=2",
     ] {
         let (path, store, target) = prepared_file();
         let raw = rusqlite::Connection::open(&path).unwrap();
@@ -195,6 +190,19 @@ fn failed_expiry_transaction_preserves_all_shared_ownership() {
     assert_eq!(state.accounts.references.get(), 1);
 }
 
+/// It would stay in the store when its message leaves.
+#[test]
+fn a_claim_without_its_copy_stops_the_sweep() {
+    use mqttiumd_store_api::{DurableStore, ReadError};
+    let (path, mut store, _target) = prepared_file();
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch("DELETE FROM obligations").unwrap();
+    assert_eq!(
+        store.expire_messages(expiry::at(1), None, 4),
+        Err(ReadError::InvalidData)
+    );
+}
+
 #[test]
 fn maintenance_does_not_read_past_its_publication_budget() {
     use mqttiumd_contract::command::{Command, FrozenRecipe, Recipe};
@@ -203,7 +211,7 @@ fn maintenance_does_not_read_past_its_publication_budget() {
     };
     use mqttiumd_contract::retained::RetainedPublication;
     use mqttiumd_lab::store::conformance::{World, fixture_limits, publication_id};
-    use mqttiumd_store_api::{DurableStore, ExpiryCursor, ReadError, SessionClockReading, Shares};
+    use mqttiumd_store_api::{DurableStore, ExpiryCursor, ReadError, Shares};
     let path = std::env::temp_dir().join(format!(
         "mqttiumd-message-expiry-bound-{}-{}.db",
         std::process::id(),
@@ -215,13 +223,7 @@ fn maintenance_does_not_read_past_its_publication_budget() {
     let mut w = World::with_limits(&|i, l| SqliteStore::create(&path, i, l).unwrap(), l);
     let now = expiry::at(0);
     w.store
-        .checkpoint_session_clock(
-            None,
-            SessionClockReading {
-                domain: now.domain,
-                tick: now.tick,
-            },
-        )
+        .checkpoint_session_clock(None, expiry::reading(now))
         .unwrap();
     for n in 1..=5 {
         let old = w.admission(n, n as u16, b"state", &[w.b]);
@@ -248,8 +250,10 @@ fn maintenance_does_not_read_past_its_publication_budget() {
         assert!(w.store.apply(&c).committed_now());
     }
     let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch("PRAGMA ignore_check_constraints=ON")
+        .unwrap();
     raw.execute(
-        "UPDATE publications SET expiry_tick=x'ffffffffffffffff' WHERE id=?1",
+        "UPDATE publications SET expiry_from=zeroblob(7) WHERE id=?1",
         [publication_id(w.epoch, 5).to_be_bytes().as_slice()],
     )
     .unwrap();
@@ -271,8 +275,8 @@ fn maintenance_does_not_read_past_its_publication_budget() {
 }
 
 #[test]
-fn timed_commands_require_the_current_boot_authority() {
-    expiry::timed_commands_require_the_current_boot_authority(&sqlite);
+fn an_instant_is_kept_only_beside_its_anchor() {
+    expiry::an_instant_is_kept_only_beside_its_anchor(&sqlite);
 }
 #[test]
 fn timed_replay_rejection_reserves_the_full_identity_range() {
@@ -284,23 +288,13 @@ fn empty_retained_clear_still_creates_its_live_publication() {
 }
 
 #[test]
-fn timed_replay_cannot_observe_before_the_message_origin() {
-    expiry::timed_replay_cannot_observe_before_the_message_origin(&sqlite);
+fn a_message_later_than_the_observation_is_fresh() {
+    expiry::a_message_later_than_the_observation_is_fresh(&sqlite);
 }
 
 #[test]
 fn maintenance_retry_skips_admissions_after_the_frozen_observation() {
     expiry::maintenance_retry_skips_admissions_after_the_frozen_observation(&sqlite);
-}
-
-#[test]
-fn started_marker_requires_message_expiry() {
-    expiry::started_marker_requires_message_expiry(&sqlite);
-}
-
-#[test]
-fn delayed_started_result_remains_admissible_after_expiry() {
-    expiry::delayed_started_result_remains_admissible_after_expiry(&sqlite);
 }
 
 /// The summary that lets the broker skip an empty sweep, and the count the
@@ -319,20 +313,14 @@ fn summary(store: &SqliteStore) -> u64 {
 /// A fresh store at `path`, with its clock at `at(0)`.
 fn expiring_world(path: &std::path::Path) -> mqttiumd_lab::store::conformance::World<SqliteStore> {
     use mqttiumd_lab::store::conformance::{World, fixture_limits};
-    use mqttiumd_store_api::{DurableStore, SessionClockReading};
+    use mqttiumd_store_api::DurableStore;
     let mut w = World::with_limits(
         &|i, l| SqliteStore::create(path, i, l).unwrap(),
         fixture_limits(),
     );
     let now = expiry::at(0);
     w.store
-        .checkpoint_session_clock(
-            None,
-            SessionClockReading {
-                domain: now.domain,
-                tick: now.tick,
-            },
-        )
+        .checkpoint_session_clock(None, expiry::reading(now))
         .unwrap();
     w
 }

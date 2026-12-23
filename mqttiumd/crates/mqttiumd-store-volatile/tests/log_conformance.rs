@@ -629,7 +629,7 @@ fn log_compacts_automatically_and_handles_stale_wal_and_schema15_policy() {
     );
     // The writes since are checkpointed too, leaving the log header-only.
     world.store.compact().expect("the explicit checkpoint");
-    assert_eq!(world.store.wal_len(), V2_HEADER);
+    assert_eq!(world.store.wal_len(), HEADER);
     let expected = world.store.snapshot().expect("snapshot");
     let target_b = world.b;
     drop(world);
@@ -667,7 +667,7 @@ fn log_compacts_automatically_and_handles_stale_wal_and_schema15_policy() {
         true,
     )
     .expect("reopen discards stale wal");
-    assert_eq!(reopened.wal_len(), V2_HEADER);
+    assert_eq!(reopened.wal_len(), HEADER);
     assert_eq!(reopened.snapshot().unwrap(), expected);
 
     // Add a route after recovery (uncompacted) and verify crash reopen preserves it.
@@ -680,7 +680,7 @@ fn log_compacts_automatically_and_handles_stale_wal_and_schema15_policy() {
         })
         .expect("admin add route");
     let updated = reopened.snapshot().unwrap();
-    assert!(reopened.wal_len() > V2_HEADER);
+    assert!(reopened.wal_len() > HEADER);
     drop(reopened);
 
     let final_reopened = open_log(&path, StoreIncarnation::new(99), limits, Some(policy), true)
@@ -1139,9 +1139,9 @@ fn leave_residue(log: &ClosedLog, residue_at: u64, residue: &[u8]) {
 }
 
 const SECTOR: u64 = 512;
-/// The header of a v2 `.mlog`, with its footer secret and its check.
-const V2_HEADER: u64 = 44;
-/// The footer of a v2 frame: `[body_crc][body_len][tag: 12][b"MLGE"]`.
+/// The header of a `.mlog`, with its footer secret and its check.
+const HEADER: u64 = 44;
+/// The footer of a frame: `[body_crc][body_len][tag: 12][b"MLGE"]`.
 const FOOTER: u64 = 24;
 const FRAME_LIMIT: u64 = 64 * 1024 * 1024;
 
@@ -1374,7 +1374,7 @@ fn log_refuses_a_zeroed_first_sector_when_a_committed_frame_follows_within_one_f
 
         let wal_before = std::fs::read(&wal_path2b).unwrap();
         let err = open_log(&path2b, StoreIncarnation::new(9), wide_limits, None, true)
-            .expect_err("straddling v2 footer ending 19 bytes past zeroed sector must fail closed");
+            .expect_err("straddling footer ending 19 bytes past zeroed sector must fail closed");
         assert!(matches!(err, OpenError::Corrupt), "got {err:?}");
         let wal_after = std::fs::read(&wal_path2b).unwrap();
         assert_eq!(
@@ -1384,10 +1384,10 @@ fn log_refuses_a_zeroed_first_sector_when_a_committed_frame_follows_within_one_f
     }
     let _ = std::fs::remove_dir_all(&dir2b);
 
-    // Case C: A single multi-sector v2 tail frame whose first sector was lost
-    // STILL recovers cleanly even when its valid v2 footer reached disk (because
+    // Case C: A single multi-sector tail frame whose first sector was lost
+    // STILL recovers cleanly even when its valid footer reached disk (because
     // its footer's computed start equals `pos`).
-    let dir3 = temp_dir("single-v2-torn-first-sector");
+    let dir3 = temp_dir("single-torn-first-sector");
     let path3 = dir3.join("store.sqlite");
     let wal_path3 = dir3.join("store.sqlite.mlog");
     {
@@ -1403,8 +1403,8 @@ fn log_refuses_a_zeroed_first_sector_when_a_committed_frame_follows_within_one_f
         );
         let pos2 = world.store.wal_len();
         let expected = world.store.snapshot().expect("anchor state");
-        // Write a real v2 multi-sector frame at `pos2`, then zero its first
-        // sector while keeping its later sectors including its v2 footer.
+        // Write a real multi-sector frame at `pos2`, then zero its first
+        // sector while keeping its later sectors including its footer.
         assert!(
             world
                 .store
@@ -1421,38 +1421,15 @@ fn log_refuses_a_zeroed_first_sector_when_a_committed_frame_follows_within_one_f
         f.sync_all().unwrap();
 
         let recovered = open_log(&path3, StoreIncarnation::new(9), limits, None, true)
-            .expect("single torn v2 tail frame with lost first sector still recovers");
+            .expect("single torn tail frame with lost first sector still recovers");
         assert_eq!(recovered.snapshot().unwrap(), expected);
         assert_eq!(recovered.wal_len(), pos2);
     }
     let _ = std::fs::remove_dir_all(&dir3);
-
-    // Case D: Legacy v1 `.mlog` header is refused fail-closed before mutation.
-    let log_v1 = closed_log("legacy-v1-refused");
-    {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .open(&log_v1.wal_path)
-            .unwrap();
-        // Version 1, flags 0.
-        f.seek(SeekFrom::Start(4)).unwrap();
-        f.write_all(&[0, 1, 0, 0]).unwrap();
-        f.sync_all().unwrap();
-    }
-    let err = open_log(
-        &log_v1.path,
-        StoreIncarnation::new(9),
-        log_v1.limits,
-        None,
-        true,
-    )
-    .expect_err("legacy v1 .mlog must be refused fail-closed");
-    assert!(matches!(err, OpenError::Corrupt), "got {err:?}");
-    let _ = std::fs::remove_dir_all(&log_v1.dir);
 }
 
 /// A damaged non-zero `body_len` on an earlier committed frame MUST NOT bypass
-/// the v2 backward footer witness and truncate an intact subsequent committed
+/// the backward footer witness and truncate an intact subsequent committed
 /// frame.
 #[test]
 fn log_refuses_a_damaged_nonzero_length_when_a_committed_frame_follows() {
@@ -1543,100 +1520,55 @@ fn log_refuses_a_damaged_nonzero_length_when_a_committed_frame_follows() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Documented v1 -> v2 upgrade path (ADR 0068): a cleanly compacted header-only
-/// v1 `.mlog` at `base_revision == checkpoint_rev`, or a stale v1 `.mlog` with
-/// `base_revision < checkpoint_rev`, MUST reopen with exact checkpoint state
-/// and rotate to a v2 `.mlog`, while a v1 `.mlog` still holding frames stays
-/// refused fail-closed.
+/// A log of another version is refused by its version before anything is
+/// changed, whether the checkpoint already holds what it says or not: the
+/// short header of version 1, alone or before a frame, and headers of the
+/// size of this one.
 #[test]
-fn log_v2_reopens_compacted_and_stale_v1_wal_and_refuses_uncompacted_v1() {
-    let dir = temp_dir("v1-upgrade-path");
-    let path = dir.join("store.sqlite");
-    let wal_path = dir.join("store.sqlite.mlog");
-    let limits = fixture_limits();
-
-    let mut world = World::with_limits(
-        &|incarnation, lim| open_log(&path, incarnation, lim, None, false).expect("log"),
-        limits,
-    );
-    assert!(
-        world
-            .store
-            .apply(&world.admission(1, 1, b"compacted-v1-state", &[world.b]))
-            .committed_now()
-    );
-    world.store.compact().expect("compact to checkpoint");
-    assert_eq!(world.store.wal_len(), V2_HEADER);
-    let expected = world.store.snapshot().expect("checkpoint state");
-    let ckpt_rev = expected.revision;
-    assert!(ckpt_rev > 0, "checkpoint revision must be positive");
-    drop(world);
-
-    // Case 1: Actual post-compaction header-only v1 WAL (version=1, 24 bytes,
-    // base_revision == checkpoint_rev).
-    {
-        let mut hdr = std::fs::read(&wal_path).unwrap();
-        assert_eq!(hdr.len() as u64, V2_HEADER);
-        // A v1 header is the 24-byte prefix of a v2 one, with version 1 and
-        // flags 0 (only the keyed layout sets its flag).
-        hdr.truncate(24);
-        hdr[4..6].copy_from_slice(&1u16.to_be_bytes());
-        hdr[6..8].copy_from_slice(&0u16.to_be_bytes());
-        std::fs::write(&wal_path, &hdr).unwrap();
-
-        let reopened = open_log(&path, StoreIncarnation::new(9), limits, None, true)
-            .expect("header-only compacted v1 .mlog must reopen cleanly");
-        assert_eq!(reopened.snapshot().unwrap(), expected);
-        assert_eq!(reopened.wal_len(), V2_HEADER);
-        drop(reopened);
-
-        let upgraded_hdr = std::fs::read(&wal_path).unwrap();
-        assert_eq!(&upgraded_hdr[4..6], &2u16.to_be_bytes());
+fn a_log_of_another_version_is_refused_and_left_as_it_is() {
+    let log = closed_log("other-version");
+    let mut store =
+        open_log(&log.path, StoreIncarnation::new(9), log.limits, None, true).expect("log");
+    store.compact().expect("compact to checkpoint");
+    let revision = store.snapshot().expect("checkpoint state").revision;
+    drop(store);
+    let ours = std::fs::read(&log.wal_path).unwrap();
+    assert_eq!(ours.len() as u64, HEADER);
+    let checkpoint = std::fs::read(&log.path).unwrap();
+    let whole = |version: u16| {
+        let mut header = ours.clone();
+        header[4..6].copy_from_slice(&version.to_be_bytes());
+        header
+    };
+    let mut short = whole(1);
+    short.truncate(24);
+    short[6..8].copy_from_slice(&0u16.to_be_bytes());
+    let mut with_a_frame = short.clone();
+    with_a_frame.extend_from_slice(&[0, 0, 0, 12, 1, 2, 3, 4, 5, 6, 7, 8]);
+    for (version, header) in [(1, short), (1, with_a_frame), (2, whole(2)), (4, whole(4))] {
+        for base in [revision, revision - 1] {
+            let mut other = header.clone();
+            other[16..24].copy_from_slice(&base.to_be_bytes());
+            if other.len() == ours.len() {
+                let check = crc32c_bitwise(&other[..40]);
+                other[40..].copy_from_slice(&check.to_be_bytes());
+            }
+            std::fs::write(&log.wal_path, &other).unwrap();
+            let refused = open_log(&log.path, StoreIncarnation::new(9), log.limits, None, true)
+                .expect_err("another version");
+            assert!(
+                matches!(refused, OpenError::UnsupportedLogFormat(v) if v == version),
+                "{refused:?}"
+            );
+            assert_eq!(std::fs::read(&log.wal_path).unwrap(), other);
+            assert_eq!(std::fs::read(&log.path).unwrap(), checkpoint);
+        }
     }
-
-    // Case 2: Stale v1 WAL whose base_revision is one revision behind the
-    // checkpoint (even with trailing pre-checkpoint bytes).
-    {
-        let mut raw = std::fs::read(&wal_path).unwrap();
-        raw.truncate(24);
-        raw[4..6].copy_from_slice(&1u16.to_be_bytes());
-        raw[6..8].copy_from_slice(&0u16.to_be_bytes());
-        raw[16..24].copy_from_slice(&(ckpt_rev - 1).to_be_bytes());
-        raw.extend_from_slice(b"stale-v1-pre-checkpoint-frame-bytes");
-        std::fs::write(&wal_path, &raw).unwrap();
-
-        let reopened = open_log(&path, StoreIncarnation::new(9), limits, None, true)
-            .expect("stale-base v1 .mlog behind checkpoint must reopen cleanly");
-        assert_eq!(reopened.snapshot().unwrap(), expected);
-        assert_eq!(reopened.wal_len(), V2_HEADER);
-        drop(reopened);
-
-        let upgraded_hdr = std::fs::read(&wal_path).unwrap();
-        assert_eq!(&upgraded_hdr[4..6], &2u16.to_be_bytes());
-    }
-
-    // Case 3: Uncompacted v1 WAL at base_revision == checkpoint_rev holding
-    // frame bytes MUST still fail closed without modifying the file.
-    {
-        let mut raw = std::fs::read(&wal_path).unwrap();
-        raw.truncate(24);
-        raw[4..6].copy_from_slice(&1u16.to_be_bytes());
-        raw[6..8].copy_from_slice(&0u16.to_be_bytes());
-        raw[16..24].copy_from_slice(&ckpt_rev.to_be_bytes());
-        raw.extend_from_slice(&[0, 0, 0, 12, 1, 2, 3, 4, 5, 6, 7, 8]);
-        std::fs::write(&wal_path, &raw).unwrap();
-
-        let err = open_log(&path, StoreIncarnation::new(9), limits, None, true)
-            .expect_err("uncompacted v1 .mlog with frames must stay refused");
-        assert!(matches!(err, OpenError::Corrupt), "got {err:?}");
-        assert_eq!(std::fs::read(&wal_path).unwrap(), raw);
-    }
-
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&log.dir);
 }
 
 /// Review R3: if the last committed frame's leading nonzero `body_len` is
-/// damaged to `L' != L` while its own self-authenticating v2 footer for
+/// damaged to `L' != L` while its own self-authenticating footer for
 /// `(pos, L)` is intact, recovery MUST fail closed with `OpenError::Corrupt`
 /// and leave WAL bytes untouched (all three length-damage branches), while a
 /// single torn tail whose first sector is zeroed (Case C) still truncates.
@@ -2483,49 +2415,6 @@ fn log_and_its_rotations_are_owner_only_under_umask_022() {
     assert_eq!(mode(), 0o600, "the log recreated at open is not owner-only");
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Review 2, B2: a v2 log written before its footers were keyed has a
-/// 24-byte header and no marker of its own; its first frame's bytes can,
-/// by coincidence, satisfy the check of the keyed header. Only the keyed
-/// layout sets its flag: a v2 header without it is refused, typed, and
-/// the file is left as it was. The fixture is such a coincidence: a legacy
-/// header, then frame-shaped bytes whose bytes 40..44 are the CRC-32C of
-/// the 40 before them, with and without bytes after them.
-#[test]
-fn log_refuses_a_legacy_v2_whose_first_frame_satisfies_the_keyed_header_check() {
-    for trailing in [0usize, 300] {
-        let dir = temp_dir("legacy-v2-coincident");
-        let path = dir.join("store.sqlite");
-        let wal_path = dir.join("store.sqlite.mlog");
-        let limits = fixture_limits();
-        drop(open_log(&path, StoreIncarnation::new(3), limits, None, false).expect("log"));
-        let keyed = std::fs::read(&wal_path).unwrap();
-        // The legacy header: magic, version 2, flags 0, incarnation,
-        // base revision (those of the checkpoint).
-        let mut legacy = keyed[..24].to_vec();
-        legacy[6..8].copy_from_slice(&0u16.to_be_bytes());
-        // A first frame: its length, then body bytes.
-        legacy.extend_from_slice(&64u32.to_be_bytes());
-        legacy.extend((0..12).map(|i| 0xA0 + i as u8));
-        let crc = crc32c_bitwise(&legacy[..40]);
-        legacy.extend_from_slice(&crc.to_be_bytes());
-        legacy.extend((0..trailing).map(|i| (i % 251) as u8 | 1));
-        std::fs::write(&wal_path, &legacy).unwrap();
-
-        let err = open_log(&path, StoreIncarnation::new(9), limits, None, true)
-            .expect_err("a legacy v2 log is refused");
-        assert!(
-            matches!(err, OpenError::UnsupportedLogFormat(2)),
-            "{trailing} trailing bytes: {err:?}"
-        );
-        assert_eq!(
-            std::fs::read(&wal_path).unwrap(),
-            legacy,
-            "{trailing} trailing bytes: the file is left as it was"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }
 
 /// Two commands of one group that share a fresh operation identifier and

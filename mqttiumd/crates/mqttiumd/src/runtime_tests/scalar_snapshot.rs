@@ -21,6 +21,7 @@ pub(super) fn with_snapshotting_runtime(test: impl FnOnce(&mut Runtime<'_>, &Pat
             snapshot_interval: Some(Duration::from_secs(1)),
         },
         crate::writer::limits(crate::writer::STORED_BYTES).into(),
+        crate::session_time::ClockStart::DEFAULT,
     )
     .unwrap();
     let mut runtime = direct_runtime(&mut direct, boot, events, 128, 128, Limits::BOUNDED);

@@ -17,7 +17,7 @@ const RELEASED: Duration = Duration::from_secs(30);
 /// Submits a clock checkpoint as the coordinator does, and applies its
 /// answer. `true` when it advanced the anchor.
 fn clock_checkpoint(runtime: &mut Runtime<'_>) -> bool {
-    let reading = runtime.clock.read().unwrap();
+    let reading = runtime.clock.host().read().unwrap();
     runtime.clock_checkpoint = Some((reading, Instant::now()));
     runtime
         .writer

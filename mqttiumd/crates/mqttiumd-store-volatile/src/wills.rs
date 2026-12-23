@@ -4,9 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
 use mqttiumd_contract::ids::OperationId;
+use mqttiumd_contract::ordered_map::OrderedMap;
 use mqttiumd_contract::will::{WillIntent, WillState};
-
-use crate::ordered::OrderedMap;
 
 #[derive(Debug, Default)]
 pub(crate) struct Wills {

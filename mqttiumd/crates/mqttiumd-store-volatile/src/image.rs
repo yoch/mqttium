@@ -3,7 +3,7 @@
 //!
 //! The store shares it between two commands and goes on; another thread
 //! reads it. A part of a table is copied when the store first changes it
-//! meanwhile (`flat_map::shared`, `ordered`).
+//! meanwhile (`flat_map::shared`, `ordered_map`).
 
 use std::collections::BTreeMap;
 
@@ -11,7 +11,10 @@ use mqttiumd_contract::flat_map::shared::{ScopedSharedMap, View};
 use mqttiumd_contract::ids::{
     DeliveryId, InboundPacketId, OperationId, PayloadId, PublicationId, SessionId,
 };
+use mqttiumd_contract::ordered_map::OrderedMap;
+use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_contract::receipts::{ReceiptClosure, ReceiptOrigin};
+use mqttiumd_contract::retained_trie::RetainedTrie;
 use mqttiumd_contract::will::WillIntent;
 use mqttiumd_store_api::{
     InboundRecord, ObligationRecord, OpenReceipts, OperationRecord, OutboundRecord, PayloadRecord,
@@ -20,7 +23,6 @@ use mqttiumd_store_api::{
 };
 use mqttiumd_store_sqlite::{StateMeta, StateRows, Written};
 
-use crate::ordered::OrderedMap;
 use crate::read::{self, StateTables, inline_delivery};
 use crate::tables::{OperationsView, RouteTargets, SessionsView};
 use crate::{InlineLive, VOperation, VPayload, VPublication, VolatileStore};
@@ -31,10 +33,11 @@ pub(crate) struct StateView {
     sessions: SessionsView,
     wills: OrderedMap<OperationId, WillIntent>,
     routes: OrderedMap<Vec<u8>, RouteTargets>,
+    streams: OrderedMap<(SessionId, SharedBytes), ReplayStreamRecord>,
     operations: OperationsView<VOperation>,
     fences: OrderedMap<OperationId, ()>,
     receipt_frontiers: BTreeMap<ReceiptOrigin, ReceiptClosure>,
-    retained: OrderedMap<Vec<u8>, RetainedRecord>,
+    retained: RetainedTrie<RetainedRecord>,
     publications: View<ScopedSharedMap<PublicationId, VPublication>>,
     payloads: View<ScopedSharedMap<PayloadId, VPayload>>,
     obligations: View<ScopedSharedMap<DeliveryId, ObligationRecord>>,
@@ -61,6 +64,7 @@ impl VolatileStore {
             sessions: self.sessions.share(),
             wills: self.wills.rows().clone(),
             routes: self.routes.clone(),
+            streams: self.streams.rows().clone(),
             operations: self.operations.share(),
             fences: self.fences.clone(),
             receipt_frontiers: self.receipt_frontiers.clone(),
@@ -96,12 +100,14 @@ impl StateView {
         }
         read::check_state(&StateTables {
             ledger: &self.meta.ledger,
+            revision: self.meta.revision,
             next_session: self.meta.next_session,
             session_clock: self.meta.session_clock.as_ref(),
             accounts: &self.meta.accounts,
             sessions: self.sessions.rows(&self.sessions.places()),
             wills: &self.wills,
             routes: &self.routes,
+            streams: &self.streams,
             receipts: self.operations.len + self.fences.len(),
             open_receipts,
             receipt_frontiers: &self.receipt_frontiers,
@@ -187,15 +193,10 @@ impl StateRows for StateView {
     }
 
     fn retained(&self, mut write: impl FnMut(&[u8], &RetainedRecord) -> Written) -> Written {
-        (self.retained.iter()).try_for_each(|(topic, record)| write(topic, record))
-    }
-
-    /// None: the store has no place for one (`VolatileStore::import`).
-    fn replay_streams(
-        &self,
-        _: impl FnMut(SessionId, &[u8], &ReplayStreamRecord) -> Written,
-    ) -> Written {
-        Ok(())
+        // The tree has them by level, which is nearly the order of the bytes.
+        let mut rows: Vec<_> = self.retained.iter().collect();
+        rows.sort_by_key(|(topic, _)| *topic);
+        (rows.into_iter()).try_for_each(|(topic, record)| write(topic, record))
     }
 
     fn payloads(&self, mut write: impl FnMut(PayloadId, &PayloadRecord) -> Written) -> Written {
@@ -218,6 +219,14 @@ impl StateRows for StateView {
             Row::Stored(row) => write(id, row),
             Row::Inline(row) => write(id, &row.obligation()),
         })
+    }
+
+    fn replay_streams(
+        &self,
+        mut write: impl FnMut(SessionId, &[u8], &ReplayStreamRecord) -> Written,
+    ) -> Written {
+        (self.streams.iter())
+            .try_for_each(|((session, filter), stream)| write(*session, filter.as_slice(), stream))
     }
 
     fn outbound(&self, mut write: impl FnMut(DeliveryId, &OutboundRecord) -> Written) -> Written {

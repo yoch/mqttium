@@ -273,7 +273,6 @@
                             "SessionLifecycle",
                             "RetainedQos0Stored",
                             "RetainedQos0Short",
-                            "DeliveryStarted",
                             "DeliveryPubrelReady",
                             "DeliveryExpired",
                             "WillPublished",
@@ -633,7 +632,7 @@
                             ],
                             "properties": {
                               "kind": {
-                                "enum": ["DeliveryStarted", "DeliveryPubrelReady"]
+                                "const": "DeliveryPubrelReady"
                               }
                             }
                           },
@@ -649,7 +648,7 @@
                             ],
                             "properties": {
                               "kind": {
-                                "enum": ["DeliveryStarted", "DeliveryPubrelReady"]
+                                "const": "DeliveryPubrelReady"
                               },
                               "delivery_id": {
                                 "$ref": "primitives.schema.json#/$defs/delivery_id"
@@ -1082,7 +1081,7 @@
       }
     },
     "outbound": {
-      "description": "Durable outgoing QoS 1 and QoS 2 claims. AwaitPubcomp selects PUBREL after a committed PUBREC. Absent started means false and does not prove a PUBLISH was unsent.",
+      "description": "Durable outgoing QoS 1 and QoS 2 claims. AwaitPubcomp selects PUBREL after a committed PUBREC. A claim does not prove that its PUBLISH was sent.",
       "type": "array",
       "maxItems": 65536,
       "items": {
@@ -1118,9 +1117,6 @@
           },
           "emission": {
             "const": "MayHaveStarted"
-          },
-          "started": {
-            "type": "boolean"
           }
         }
       }

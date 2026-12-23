@@ -152,7 +152,6 @@ pub enum WorkKind {
     WillPublication,
     ExpiringPublication,
     TimedReplaySubscriptions,
-    MarkDeliveryStarted,
     ExpireDelivery,
     RetainedPublication,
     RetainedQos0,
@@ -181,7 +180,6 @@ impl WorkKind {
             Self::WillPublication => "WillPublication",
             Self::ExpiringPublication => "ExpiringPublication",
             Self::TimedReplaySubscriptions => "TimedReplaySubscriptions",
-            Self::MarkDeliveryStarted => "MarkDeliveryStarted",
             Self::ExpireDelivery => "ExpireDelivery",
             Self::RetainedPublication => "RetainedPublication",
             Self::RetainedQos0 => "RetainedQos0",
@@ -577,9 +575,6 @@ fn describe(work: &Work) -> (WorkKind, Option<OperationId>, Source) {
                 Some(value.replay.update.operation),
                 None,
             ),
-            Recipe::MarkDeliveryStarted(value) => {
-                (WorkKind::MarkDeliveryStarted, Some(value.operation), None)
-            }
             Recipe::ExpireDelivery(value) => {
                 (WorkKind::ExpireDelivery, Some(value.finish.operation), None)
             }

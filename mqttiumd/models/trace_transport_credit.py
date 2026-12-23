@@ -18,7 +18,7 @@ from types import ModuleType
 
 CORE, TASK = "core", "task"
 _CORE_LABELS = frozenset({"Submit", "Collect", "Ended", "FinishClose"})
-_KINDS = ("Started", "NotStarted", "Complete", "Failed")
+_KINDS = ("NotStarted", "Complete", "Failed")
 # <epoch>:<owner>:<sequence>@<session>:<generation>, canonical integers.
 _N = r"(?:0|[1-9][0-9]{0,19})"
 _FRAME = re.compile(rf"{_N}:{_N}:{_N}@{_N}:{_N}")
@@ -78,7 +78,7 @@ def register(ct: ModuleType):
                     raise Malformed(f"{here}: {value!r}")
                 for item in value:
                     ct._count(here, item)
-            elif key in ("timed", "progress", "finished", "accepting"):
+            elif key in ("progress", "finished", "accepting"):
                 ct._bool(here, value)
             elif key == "receipt":
                 receipt(family, here, value)
@@ -160,7 +160,6 @@ def register(ct: ModuleType):
             "frame": number(obs["frame"]) if "frame" in obs else 0,
             "frames": tuple(number(item) for item in obs.get("frames", [])),
             "queued": obs.get("queued", -1),
-            "timed": flag("timed"),
             "published": receipts(obs.get("published", [])),
             "progress": flag("progress"),
             "heldN": obs.get("held", -1),
@@ -209,7 +208,7 @@ def register(ct: ModuleType):
             "frames": ["1:1:1@1:1", "1:1:2@1:1"],
             "sizes": [2, 16000],
             "out_slots": 256,
-            "written_cap": 522,
+            "written_cap": 265,
             "burst": 64,
             "coalesce": 32,
             "writable": "any",
@@ -229,7 +228,7 @@ def register(ct: ModuleType):
             "Ended": label(CORE, sync=lanes),
             "FinishClose": label(CORE, "finished peer", recv="finished"),
             "Take": label(TASK, "frames queued sizes", sync=out),
-            "Start": label(TASK, "frames timed"),
+            "Start": label(TASK, "frames"),
             "Complete": label(TASK, "frames"),
             "NotStarted": label(TASK, "frames"),
             "Flush": label(TASK, "published progress held", sync=lanes),
@@ -248,7 +247,7 @@ def register(ct: ModuleType):
             "LanesFit",
             "ReportsBounded",
             "AtMostOneTerminal",
-            "StartedBeforeTerminal",
+            "ReceiptsInOrder",
             "NothingAfterFinished",
             "TerminalWhenRoom",
             "OneResultPerFrame",

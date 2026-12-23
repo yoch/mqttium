@@ -113,7 +113,6 @@ pub enum Qos0Origin {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Qos0DropReason {
     MessageExpired,
-    TemporalUncertain,
     NoSubscribers,
     DestinationAbsent,
     CapacityExceeded,
@@ -129,7 +128,6 @@ impl Qos0DropReason {
     pub const fn code(self) -> &'static str {
         match self {
             Self::MessageExpired => "message_expired",
-            Self::TemporalUncertain => "temporal_uncertain",
             Self::NoSubscribers => "no_subscribers",
             Self::DestinationAbsent => "destination_absent",
             Self::CapacityExceeded => "capacity_exceeded",
@@ -165,18 +163,14 @@ impl DeliveryDiscardReason {
 pub struct DeliveryClaim {
     pub operation: OperationId,
     pub packet_id: OutboundPacketId,
-    /// A durable positive-byte observation; false after recovery is uncertain.
-    pub started: bool,
     /// Positive PUBREC committed. The next transmission is PUBREL.
     pub await_pubcomp: bool,
 }
 
 impl DeliveryClaim {
     #[must_use]
-    pub const fn valid_for(self, qos: Qos, timed: bool) -> bool {
-        !matches!(qos, Qos::AtMostOnce)
-            && (!self.await_pubcomp || matches!(qos, Qos::ExactlyOnce))
-            && (!self.started || timed)
+    pub const fn valid_for(self, qos: Qos) -> bool {
+        !matches!(qos, Qos::AtMostOnce) && (!self.await_pubcomp || matches!(qos, Qos::ExactlyOnce))
     }
 }
 

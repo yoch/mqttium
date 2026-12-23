@@ -12,7 +12,7 @@ use mqttiumd_contract::flat_map::shared::ScopedSharedMap;
 use mqttiumd_contract::ids::{
     DeliveryId, InboundPacketId, OperationId, PayloadId, PublicationId, Revision, SessionId,
 };
-use mqttiumd_contract::message_expiry::MessageTime;
+use mqttiumd_contract::ordered_map::OrderedMap;
 use mqttiumd_contract::outcome::{CommitFacts, Knowledge, RejectReason};
 use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_contract::properties::{MAX_CANONICAL_PROPERTY_BYTES, PublishProperties};
@@ -20,6 +20,7 @@ use mqttiumd_contract::pubsub::{
     DeliveryClaim, SubscriptionOptions, WORK_PAGE_LIMIT, WorkCursor, WorkItem,
 };
 use mqttiumd_contract::receipts::{MAX_RECEIPT_ORIGINS, ReceiptClosure, ReceiptOrigin};
+use mqttiumd_contract::retained_trie::RetainedTrie;
 use mqttiumd_contract::session::{MAX_SESSION_OWNER_BYTES, SessionExpiry};
 use mqttiumd_contract::topic::valid_name;
 use mqttiumd_contract::will::{
@@ -27,14 +28,12 @@ use mqttiumd_contract::will::{
 };
 use mqttiumd_store_api::{
     Accounts, Decision, DurableState, InboundRecord, InventoryRows, MAX_CLIENT_ID_BYTES,
-    MESSAGE_EXPIRY_SWEEP_DELIVERIES, ObligationPhase, ObligationRecord, OpenReceipts,
-    OperationRecord, OutboundRecord, PayloadRecord, ReadBudget, ReadError, RecoveryCursor,
-    RecoveryPage, RecoveryRefused, RetainedRecord, RouteTarget, STORED_PAYLOAD_BYTES,
-    STORED_TOPIC_BYTES, SessionClockAnchor, SessionState, WillPage, WorkPage, publication_bytes,
-    will_content,
+    ObligationPhase, ObligationRecord, OpenReceipts, OperationRecord, OutboundRecord,
+    PayloadRecord, ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused,
+    ReplayStreamRecord, RetainedRecord, RouteTarget, STORED_PAYLOAD_BYTES, STORED_TOPIC_BYTES,
+    SessionClockAnchor, SessionState, WillPage, WorkPage, publication_bytes, will_content,
 };
 
-use crate::ordered::OrderedMap;
 use crate::tables::{RouteTargets, SessionRows, VSession};
 use crate::{InlineLive, VPayload, VPublication, VolatileStore};
 
@@ -42,17 +41,19 @@ use crate::{InlineLive, VPayload, VPublication, VolatileStore};
 /// from, as the rules that a state is held against read them.
 pub(crate) struct StateTables<'a> {
     pub(crate) ledger: &'a EpochLedger,
+    pub(crate) revision: u64,
     pub(crate) next_session: SessionId,
     pub(crate) session_clock: Option<&'a SessionClockAnchor>,
     pub(crate) accounts: &'a Accounts,
     pub(crate) sessions: SessionRows<'a>,
     pub(crate) wills: &'a OrderedMap<OperationId, WillIntent>,
     pub(crate) routes: &'a OrderedMap<Vec<u8>, RouteTargets>,
+    pub(crate) streams: &'a OrderedMap<(SessionId, SharedBytes), ReplayStreamRecord>,
     /// The receipts and the fences together.
     pub(crate) receipts: usize,
     pub(crate) open_receipts: OpenReceipts,
     pub(crate) receipt_frontiers: &'a BTreeMap<ReceiptOrigin, ReceiptClosure>,
-    pub(crate) retained: &'a OrderedMap<Vec<u8>, RetainedRecord>,
+    pub(crate) retained: &'a RetainedTrie<RetainedRecord>,
     pub(crate) publications: &'a ScopedSharedMap<PublicationId, VPublication>,
     pub(crate) payloads: &'a ScopedSharedMap<PayloadId, VPayload>,
     pub(crate) obligations: &'a ScopedSharedMap<DeliveryId, ObligationRecord>,
@@ -67,12 +68,14 @@ impl VolatileStore {
     pub(crate) fn tables(&self) -> StateTables<'_> {
         StateTables {
             ledger: &self.ledger,
+            revision: self.revision,
             next_session: self.next_session,
             session_clock: self.session_clock.as_ref(),
             accounts: &self.accounts,
             sessions: self.sessions.rows(),
             wills: self.wills.rows(),
             routes: &self.routes,
+            streams: self.streams.rows(),
             receipts: self.operations.len() + self.fences.len(),
             open_receipts: self.open_receipts,
             receipt_frontiers: &self.receipt_frontiers,
@@ -221,13 +224,9 @@ pub(crate) fn delivery_claim(
     let claim = DeliveryClaim {
         operation: claim.claim,
         packet_id: claim.packet_id,
-        started: claim.started,
         await_pubcomp: record.phase == ObligationPhase::AwaitPubcomp,
     };
-    let timed = tables
-        .publication(&delivery.publication)
-        .is_some_and(|p| p.expiry.is_some());
-    if !claim.valid_for(record.qos, timed) {
+    if !claim.valid_for(record.qos) {
         return Err(ReadError::InvalidData);
     }
     Ok(Some(claim))
@@ -241,9 +240,6 @@ pub(crate) fn check_delivery_metadata(
     let publication = tables
         .publication(&delivery.publication)
         .ok_or(ReadError::InvalidData)?;
-    if let Some(expiry) = publication.expiry() {
-        expiry.deadline().map_err(|_| ReadError::InvalidData)?;
-    }
     if (record.retain && !publication.retain)
         || (record.cause == DeliveryCause::RetainedReplay
             && (!record.retain
@@ -311,12 +307,6 @@ pub(crate) fn validate_retained(
             .publications
             .get(&record.publication)
             .ok_or(ReadError::InvalidData)?;
-        if let Some(expiry) = publication.expiry() {
-            if expiry.observed.domain == [0; 32] {
-                return Err(ReadError::InvalidData);
-            }
-            expiry.deadline().map_err(|_| ReadError::InvalidData)?;
-        }
         let payload = tables
             .payloads
             .get(&publication.payload)
@@ -328,7 +318,7 @@ pub(crate) fn validate_retained(
             || record.producer_client_id.is_empty()
             || record.producer_client_id.contains(&0)
             || std::str::from_utf8(&record.producer_client_id).is_err()
-            || publication.topic.as_slice() != topic.as_slice()
+            || publication.topic.as_slice() != topic
             || !publication.retain
             || publication.retained_version.is_some()
             || payload.bytes.is_empty()
@@ -367,13 +357,11 @@ fn check_inline(tables: &StateTables<'_>) -> Result<(), ReadError> {
 /// Every rule of an inventory but those of the claims.
 fn check_inventory(tables: &StateTables<'_>) -> Result<(), ReadError> {
     validate_wills(tables)?;
-    for publication in tables.publications.iter().map(|(_, row)| row) {
-        if let Some(expiry) = publication.expiry() {
-            if expiry.observed.domain == [0; 32] {
-                return Err(ReadError::InvalidData);
-            }
-            expiry.deadline().map_err(|_| ReadError::InvalidData)?;
-        }
+    // An instant says something only beside the broker's time.
+    if tables.session_clock.is_none()
+        && (tables.publications.iter()).any(|(_, row)| row.expiry().is_some())
+    {
+        return Err(ReadError::InvalidData);
     }
     for (id, row) in tables.sessions.iter() {
         let opened_by = tables.sessions.opened_by(id, row);
@@ -421,7 +409,7 @@ fn check_inventory(tables: &StateTables<'_>) -> Result<(), ReadError> {
             .values()
             .fold(0usize, |rows, targets| rows.saturating_add(targets.len())),
         sessions: tables.sessions.len,
-        replay_streams: 0,
+        replay_streams: tables.streams.len(),
         inbound: tables.inbound,
         obligations: tables.obligations.len().saturating_add(inline),
         receipts: tables.receipts,
@@ -441,6 +429,24 @@ fn check_inventory(tables: &StateTables<'_>) -> Result<(), ReadError> {
             || targets.iter().any(|target| {
                 SubscriptionOptions::from_bits(target.options.bits()) != Some(target.options)
             })
+        {
+            return Err(ReadError::InvalidData);
+        }
+    }
+    // The replay of each session that is served next.
+    let mut first: BTreeMap<SessionId, (Revision, &SharedBytes)> = BTreeMap::new();
+    for ((session, filter), stream) in tables.streams.iter() {
+        let place = (stream.cutoff_rev, filter);
+        let first = first.entry(*session).or_insert(place);
+        *first = place.min(*first);
+    }
+    for ((session, filter), stream) in tables.streams.iter() {
+        // It ends with its subscription, and started with a commit. The first
+        // of its session alone has served pages.
+        let targets = tables.routes.get(filter.as_slice());
+        if targets.is_none_or(|targets| targets.get(*session).is_none())
+            || stream.cutoff_rev.get() > tables.revision
+            || (stream.after_topic.is_some() && first[session] != (stream.cutoff_rev, filter))
         {
             return Err(ReadError::InvalidData);
         }
@@ -489,7 +495,9 @@ pub(crate) fn check_state(tables: &StateTables<'_>) -> Result<(), ReadError> {
     let mut held = Accounts {
         payloads: payloads as u64,
         payload_bytes: PayloadBytes::ZERO,
-        publication_bytes: 0,
+        publication_bytes: (tables.streams.values())
+            .map(ReplayStreamRecord::own_bytes)
+            .sum(),
         wills: tables.wills.len() as u64,
         will_bytes: 0,
         retained: 0,
@@ -556,31 +564,15 @@ pub(crate) fn check_state(tables: &StateTables<'_>) -> Result<(), ReadError> {
     check_inline(tables)
 }
 
-pub(crate) fn check_message_observation(
-    store: &VolatileStore,
-    now: MessageTime,
-) -> Result<(), ReadError> {
-    let anchor = store.session_clock.ok_or(ReadError::InvalidData)?;
-    if now.domain == [0; 32] || now.domain != anchor.reading.domain {
-        return Err(ReadError::InvalidData);
-    }
-    Ok(())
-}
-
-/// Called by the expiry sweep only, after it moved the inline rows to the
-/// general tables.
+/// Whether a sweep can read the message `id`, `visited` copies of which it
+/// visits. Called after the inline rows moved to the general tables.
 pub(crate) fn check_message_candidate(
     store: &VolatileStore,
     id: PublicationId,
+    visited: u64,
 ) -> Result<(), ReadError> {
     debug_assert!(store.inline_live.is_empty(), "sweep reads general rows");
     let publication = store.publications.get(&id).ok_or(ReadError::InvalidData)?;
-    if let Some(expiry) = publication.expiry() {
-        if expiry.observed.domain == [0; 32] {
-            return Err(ReadError::InvalidData);
-        }
-        expiry.deadline().map_err(|_| ReadError::InvalidData)?;
-    }
     let topic = publication.topic.as_slice();
     if topic.is_empty()
         || topic.len() > STORED_TOPIC_BYTES
@@ -590,20 +582,7 @@ pub(crate) fn check_message_candidate(
     {
         return Err(ReadError::InvalidData);
     }
-    let tables = &store.tables();
-    let mut references = 0u64;
-    for delivery in store.deliveries_of(id, 0) {
-        let record = store
-            .obligations
-            .get(&delivery)
-            .ok_or(ReadError::InvalidData)?;
-        references = references.checked_add(1).ok_or(ReadError::LimitExceeded)?;
-        if references > MESSAGE_EXPIRY_SWEEP_DELIVERIES as u64 {
-            return Err(ReadError::LimitExceeded);
-        }
-        check_delivery_metadata(tables, delivery, record)?;
-        delivery_claim(tables, delivery, record)?;
-    }
+    let mut references = visited;
     if !store.validated {
         for (delivery, _) in store.outbound.iter() {
             if delivery.publication == id && !store.obligations.contains_key(&delivery) {
@@ -613,19 +592,7 @@ pub(crate) fn check_message_candidate(
     }
     let mut retained = false;
     if store.validated {
-        if let Some(rtopic) = store.retained_by_pub.get(&id)
-            && let Some(value) = store.retained.get(rtopic)
-        {
-            if !publication.retain
-                || publication.retained_version.is_some()
-                || rtopic.as_slice() != topic
-                || value.producer_client_id.is_empty()
-                || value.producer_client_id.len() > MAX_CLIENT_ID_BYTES
-                || value.producer_client_id.contains(&0)
-                || std::str::from_utf8(&value.producer_client_id).is_err()
-            {
-                return Err(ReadError::InvalidData);
-            }
+        if store.is_retained(id) {
             retained = true;
             references = references.checked_add(1).ok_or(ReadError::LimitExceeded)?;
         }
@@ -637,7 +604,7 @@ pub(crate) fn check_message_candidate(
             if retained
                 || !publication.retain
                 || publication.retained_version.is_some()
-                || rtopic.as_slice() != topic
+                || rtopic != topic
                 || value.producer_client_id.is_empty()
                 || value.producer_client_id.len() > MAX_CLIENT_ID_BYTES
                 || value.producer_client_id.contains(&0)
@@ -739,12 +706,17 @@ pub(crate) fn work_page(
     let mut left_out = 0;
     let mut items = BoundedVec::with_capacity(limit).map_err(|_| ReadError::AllocationFailed)?;
     let mut more = false;
+    let frontier = store.streams.frontier(session);
     if let Some(set) = store.obligations_by_target.get(&session) {
         for WorkCursor {
             order_rev,
             delivery,
         } in set.iter_after(after)
         {
+            // The rows come in this order: none after it is within the frontier.
+            if frontier.is_some_and(|frontier| order_rev > frontier) {
+                break;
+            }
             if items.len() == limit {
                 more = true;
                 break;
@@ -805,7 +777,7 @@ pub(crate) fn work_page(
         items,
         next,
         left_out,
-        frontier: None,
+        frontier,
         read_rev: Revision::new(store.revision),
     })
 }
@@ -819,6 +791,7 @@ enum FactRef<'a> {
     Table,
     Route(&'a [u8], &'a RouteTarget),
     Session(SessionId, &'a VSession),
+    ReplayStream(SessionId, &'a SharedBytes, Revision),
     Inbound(InboundPacketId, &'a InboundRecord),
     Operation(OperationId, &'a crate::VOperation),
     Fence(OperationId),
@@ -835,6 +808,7 @@ impl FactRef<'_> {
         let dynamic = match self {
             Self::Route(topic, _) => topic.len(),
             Self::Session(_, record) => record.client_id.len(),
+            Self::ReplayStream(_, filter, _) => filter.len(),
             _ => 0,
         };
         meter.charge(
@@ -886,6 +860,14 @@ impl FactRef<'_> {
                     owner: record.owner.clone(),
                 }
             }
+            Self::ReplayStream(session, filter, cutoff_rev) => {
+                meter.field(filter.len(), STORED_TOPIC_BYTES)?;
+                RecoveredFact::ReplayStream {
+                    session,
+                    filter: filter.clone(),
+                    cutoff_rev,
+                }
+            }
             Self::Inbound(packet_id, marker) => {
                 meter.field(32, 32)?;
                 RecoveredFact::InboundExchange {
@@ -918,7 +900,6 @@ impl FactRef<'_> {
                         .publication(&delivery.publication)
                         .ok_or(ReadError::InvalidData)?
                         .expiry(),
-                    started: claim.is_some_and(|c| c.started),
                     claim,
                     cause: record.cause,
                     order_rev: record.order_rev,
@@ -940,6 +921,8 @@ impl FactRef<'_> {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum RowKey {
     Session(SessionId),
+    /// By its cut-off and its place among those of that cut-off.
+    ReplayStream(SessionId, Revision, usize),
     Inbound(SessionId, InboundPacketId),
     Outbound(DeliveryId),
     ReceiptFrontier(ReceiptOrigin),
@@ -951,6 +934,10 @@ impl RowKey {
     fn row(self, store: &VolatileStore) -> Option<FactRef<'_>> {
         Some(match self {
             Self::Session(id) => FactRef::Session(id, store.sessions.get(&id)?),
+            Self::ReplayStream(session, cutoff, place) => {
+                let filter = store.streams.at(session, cutoff, place)?;
+                FactRef::ReplayStream(session, filter, cutoff)
+            }
             Self::Inbound(session, packet) => {
                 FactRef::Inbound(packet, store.inbound.get(&(session, packet))?)
             }
@@ -996,6 +983,7 @@ impl RecoveryRows {
         let mut rows = Vec::new();
         rows.try_reserve_exact(
             store.sessions.len()
+                + store.streams.len()
                 + store.inbound.len()
                 + store.obligations.len()
                 + store.inline_live.len()
@@ -1010,6 +998,10 @@ impl RecoveryRows {
                 .iter()
                 .filter(|(_, record)| record.state == SessionState::Active)
                 .map(|(id, _)| RowKey::Session(*id)),
+        );
+        rows.extend(
+            (store.streams.in_order())
+                .map(|(session, cutoff, place)| RowKey::ReplayStream(session, cutoff, place)),
         );
         rows.extend(
             store
@@ -1197,7 +1189,7 @@ pub(crate) fn build_snapshot(
     meter.step(256)?;
     if store.session_clock.is_some() {
         budget.check_field(32)?;
-        meter.step(176)?;
+        meter.step(184)?;
     }
     for intent in store.wills.rows().values() {
         for field in [&intent.client_id, &intent.spec.topic, &intent.spec.payload] {
@@ -1232,6 +1224,19 @@ pub(crate) fn build_snapshot(
                     .ok_or(ReadError::LimitExceeded)?,
             )?;
         }
+    }
+    let mut replay_streams = BTreeMap::new();
+    for ((session, filter), stream) in store.streams.rows().iter() {
+        let after = stream.after_topic.as_ref().map_or(0, Vec::len);
+        meter.field(filter.len(), STORED_TOPIC_BYTES)?;
+        meter.field(after, STORED_TOPIC_BYTES)?;
+        meter.step(
+            128usize
+                .checked_add(filter.len())
+                .and_then(|n| n.checked_add(after))
+                .ok_or(ReadError::LimitExceeded)?,
+        )?;
+        replay_streams.insert((*session, filter.as_slice().to_vec()), stream.clone());
     }
     for record in store.operations.values() {
         let rlen = record.canonical_len as usize;
@@ -1280,7 +1285,7 @@ pub(crate) fn build_snapshot(
         }
         meter.step(
             248usize
-                .checked_add(if record.expiry.is_some() { 44 } else { 0 })
+                .checked_add(if record.expiry().is_some() { 12 } else { 0 })
                 .and_then(|n| n.checked_add(record.topic.len()))
                 .and_then(|n| n.checked_add(props_bytes))
                 .ok_or(ReadError::LimitExceeded)?,
@@ -1385,11 +1390,13 @@ pub(crate) fn build_snapshot(
             .iter()
             .map(|(topic, targets)| (topic.clone(), targets.iter().copied().collect()))
             .collect(),
-        replay_streams: BTreeMap::new(),
+        replay_streams,
         operations,
         fences: store.fences.keys().copied().collect(),
         receipt_frontiers: store.receipt_frontiers.clone(),
-        retained: store.retained.to_btree(),
+        retained: (store.retained.iter())
+            .map(|(topic, record)| (topic.to_vec(), record.clone()))
+            .collect(),
         wills: store.wills.rows().to_btree(),
         publications,
         payloads,

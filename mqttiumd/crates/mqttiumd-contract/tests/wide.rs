@@ -117,10 +117,7 @@ fn will() -> WideWill {
 }
 fn expiry() -> MessageExpiry {
     MessageExpiry {
-        observed: MessageTime {
-            domain: [7; 32],
-            tick: 100,
-        },
+        observed: MessageTime { logical: 100 },
         interval: 2,
     }
 }
@@ -231,7 +228,6 @@ fn each_kind_has_the_bytes_of_its_layout() {
     let mut bytes = b"MQDR\0\x01\x0d".to_vec();
     bytes.extend_from_slice(&(admit_bytes.len() as u32).to_be_bytes());
     bytes.extend_from_slice(&admit_bytes);
-    bytes.extend_from_slice(&[7; 32]);
     bytes.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 100, 0, 0, 0, 2]);
     let timed = expiring(ExpiringAdmission::WideQos12(admit()));
     assert_eq!(encode(&timed), bytes);
@@ -502,7 +498,7 @@ fn a_reader_that_does_not_know_the_kinds_refuses_them_within_a_wrapper_too() {
         (annotated(expiring(WideQos12(admit()))), 26),
         (annotated(expiring(WideQos0(qos0()))), 27),
     ] {
-        assert!(recipe.is_wide_or_paged());
+        assert!(recipe.is_wide());
         assert_eq!(
             Recipe::decode_canonical(&encode(&recipe), FORMAT_MAX_TARGETS, MAX_TOPIC),
             Err(RecipeError::UnknownKind(kind))
@@ -687,12 +683,7 @@ fn a_receipt_holds_the_recipe_without_its_targets() {
     use ExpiringAdmission::{WideQos0, WideQos12};
     let exchange = WideSource::Exchange(admit().source.exchange);
     let bare = |inner: Recipe| encode(&inner)[6..].to_vec();
-    let expiry = [
-        [7; 32].as_slice(),
-        &100u64.to_be_bytes(),
-        &2u32.to_be_bytes(),
-    ]
-    .concat();
+    let expiry = [100u64.to_be_bytes().as_slice(), &2u32.to_be_bytes()].concat();
     let mut properties = Vec::new();
     let annotation = annotated(Recipe::WideAdmit(admit()));
     let annotation = annotation.properties().unwrap();
@@ -827,10 +818,7 @@ fn a_damaged_receipt_of_a_wide_publication_is_refused() {
     }
     // A Will has neither properties nor an expiry of its own.
     let mut wrapped = will;
-    wrapped.splice(
-        6..7,
-        [[2].as_slice(), &[7; 32], &[0; 8], &[0, 0, 0, 1]].concat(),
-    );
+    wrapped.splice(6..7, [[2].as_slice(), &[0; 8], &[0, 0, 0, 1]].concat());
     assert_eq!(
         WideReceipt::decode(&wrapped, 3),
         Err(RecipeError::UnknownKind(28))

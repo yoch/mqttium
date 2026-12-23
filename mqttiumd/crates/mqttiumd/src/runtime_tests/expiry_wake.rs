@@ -19,6 +19,7 @@ fn reading(tick: u64) -> SessionClockReading {
     SessionClockReading {
         domain: DOMAIN,
         tick,
+        civil: 0,
     }
 }
 

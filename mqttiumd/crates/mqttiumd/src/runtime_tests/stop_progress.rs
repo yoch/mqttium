@@ -472,6 +472,7 @@ fn a_stop_gives_up_the_periodic_image_under_way() {
                 snapshot_interval: Some(interval),
             },
             crate::writer::limits(crate::writer::STORED_BYTES).into(),
+            crate::session_time::ClockStart::DEFAULT,
         )
         .unwrap()
         .0

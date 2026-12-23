@@ -659,7 +659,7 @@ impl<S: DurableStore> Run<'_, S> {
             .filter(|publication| {
                 publication
                     .expiry
-                    .is_none_or(|expiry| expiry.deadline().expect("a deadline") > now.tick)
+                    .is_none_or(|expiry| expiry.deadline() > now.logical)
             })
             .map(|publication| {
                 256 + publication.topic.len() as u64 + encoded(publication.properties.as_deref())
@@ -888,13 +888,7 @@ impl<S: DurableStore> Run<'_, S> {
         let expected = self.state().session_clock;
         self.w
             .store
-            .checkpoint_session_clock(
-                expected,
-                SessionClockReading {
-                    domain: now.domain,
-                    tick: now.tick,
-                },
-            )
+            .checkpoint_session_clock(expected, expiry::reading(now))
             .expect("a clock checkpoint");
     }
 

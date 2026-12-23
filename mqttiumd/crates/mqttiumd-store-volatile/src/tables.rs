@@ -11,6 +11,7 @@ use mqttiumd_contract::ids::{
     DeliveryId, LogicalOwnerId, OperationId, OperationSeq, Revision, RunEpoch, SessionId,
     StoreIncarnation,
 };
+use mqttiumd_contract::ordered_map::OrderedMap;
 use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_contract::pubsub::WorkCursor;
 use mqttiumd_contract::scoped_map::ScopedKey;
@@ -18,12 +19,12 @@ use mqttiumd_contract::session::{SessionDetachment, SessionExpiry};
 use mqttiumd_store_api::{Decision, ReadError, RouteTarget, SessionRecord, SessionState};
 
 use crate::note_end_visited;
-use crate::ordered::OrderedMap;
 use crate::witness::{self, IdentityBounds};
 
 /// Stored receipt recipe: live commits retain the immutable [`FrozenRecipe`]
-/// directly without serializing canonical bytes; reopened snapshots retain
-/// their verified raw canonical bytes.
+/// directly without serializing canonical bytes, except for a wide
+/// publication, whose targets are in its deliveries: its receipt is retained.
+/// Reopened snapshots retain the verified bytes of either.
 #[derive(Clone, Debug)]
 pub(crate) enum VRecipe {
     Frozen(FrozenRecipe),
@@ -31,6 +32,16 @@ pub(crate) enum VRecipe {
 }
 
 impl VRecipe {
+    /// What the store keeps of the command `frozen` beside its decision.
+    #[inline]
+    pub(crate) fn of(frozen: FrozenRecipe) -> Self {
+        if frozen.get().is_wide() {
+            Self::Raw(Arc::from(witness::receipt_of(&frozen)))
+        } else {
+            Self::Frozen(frozen)
+        }
+    }
+
     #[inline]
     pub(crate) fn is_open_will(&self) -> bool {
         match self {
@@ -51,7 +62,7 @@ impl VRecipe {
     pub(crate) fn matches_frozen(&self, other: &FrozenRecipe) -> bool {
         match self {
             Self::Frozen(stored) => stored == other,
-            Self::Raw(bytes) => bytes.as_ref() == other.to_canonical_bytes().as_slice(),
+            Self::Raw(bytes) => bytes.as_ref() == witness::receipt_of(other).as_slice(),
         }
     }
 

@@ -84,12 +84,7 @@ impl Reader<'_> {
         match (entry.expiry, self.observed) {
             (None, _) => Ok(true),
             (Some(_), None) => Ok(false),
-            (Some(expiry), Some(now)) => {
-                let state = expiry
-                    .state(now)
-                    .map_err(|_| Abort::Refused(RejectReason::PreconditionFailed))?;
-                Ok(matches!(state, ExpiryState::Fresh { .. }))
-            }
+            (Some(expiry), Some(now)) => Ok(expiry.state(now) != ExpiryState::Expired),
         }
     }
 }
@@ -117,9 +112,9 @@ impl Queue {
         let payload = entry.payload.to_be_bytes();
         conn.prepare_cached(
             "INSERT INTO \
-             publications(id,operation,source,qos,retain,payload,retained_version,expiry_domain,expiry_tick,expiry_interval,topic,properties) \
+             publications(id,operation,source,qos,retain,payload,retained_version,expiry_from,expiry_interval,topic,properties) \
              SELECT \
-             ?1,?2,?3,?4,1,?5,?6,expiry_domain,expiry_tick,expiry_interval,?7,properties \
+             ?1,?2,?3,?4,1,?5,?6,expiry_from,expiry_interval,?7,properties \
              FROM publications WHERE id=?6",
         )?
         .execute(params![
@@ -182,9 +177,6 @@ pub(super) fn subscribe(
     observed: Option<MessageTime>,
 ) -> Guard<CommitFacts> {
     let update = &command.update;
-    if let Some(now) = observed {
-        message_expiry::guard_observation(conn, now)?;
-    }
     active_session_cached(conn, caches, delta, update.session, update.session_revision)?;
     let first = command.first_publication;
     let identity = identities(first, MAX_REPLAYS as u64).ok_or(Abort::Fault)?;
@@ -303,7 +295,6 @@ pub(super) fn page(
 ) -> Guard<CommitFacts> {
     let failed = RejectReason::PreconditionFailed;
     let (session, filter) = (command.session, command.filter.as_slice());
-    message_expiry::guard_observation(conn, command.observed)?;
     active_session_cached(conn, caches, delta, session, command.session_revision)?;
     let count = u64::from(command.limit);
     let first = command.first_publication;
@@ -394,7 +385,7 @@ fn charge_page(
         Err(Abort::Refused(refusal)) => refusal,
         charged => return charged,
     };
-    if command.limit > 1 || has_a_copy(conn, command.session, command.observed)? {
+    if command.limit > 1 || has_a_copy(conn, command.session)? {
         return refused(refusal);
     }
     meta.accounts = meta
@@ -404,26 +395,11 @@ fn charge_page(
     Ok(())
 }
 
-/// Whether `session` has a copy of a replay, expired or not. One of an unknown
-/// age that is not started does not count: it stays as long as the session.
-fn has_a_copy(conn: &Connection, session: SessionId, now: MessageTime) -> Result<bool, Fault> {
-    let mut statement = conn.prepare_cached(
-        "SELECT p.expiry_domain,p.expiry_tick,p.expiry_interval,coalesce(c.started,0) \
-         FROM obligations o JOIN publications p ON p.id=o.publication \
-         LEFT JOIN outbound c ON c.publication=o.publication AND c.idx=o.idx \
-         WHERE o.target=?1 AND o.cause=2",
-    )?;
-    let mut rows = statement.query([session.to_be_bytes().as_slice()])?;
-    while let Some(row) = rows.next()? {
-        let started = message_expiry::started(row, 3)?;
-        let expiry = message_expiry::decode(row, 0)?;
-        let stays =
-            expiry.is_some_and(|e| matches!(e.state(now), Ok(ExpiryState::TemporalUncertain)));
-        if started || !stays {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+/// Whether `session` has a copy of a replay, expired or not.
+fn has_a_copy(conn: &Connection, session: SessionId) -> Result<bool, Fault> {
+    Ok(conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM obligations WHERE target=?1 AND cause=2)")?
+        .query_row([session.to_be_bytes().as_slice()], |row| row.get(0))?)
 }
 
 /// The subscription of `session` to `filter`.

@@ -22,7 +22,7 @@ use crate::ids::{
     ExchangeId, InboundPacketId, LogicalDuration, LogicalOwnerId, LogicalTime, OperationId,
     OutboundPacketId, OutboxSerial, PublicationId, Revision, RunEpoch, SessionId, StoreIncarnation,
 };
-use crate::message_expiry::{ExpiredDelivery, MessageExpiry, MessageExpiryBlock, MessageTime};
+use crate::message_expiry::{ExpiredDelivery, MessageExpiry, MessageTime};
 use crate::outcome::{EpochGrant, Knowledge, StoreReply};
 use crate::packet::{InboundPacket, OutboundFrame, Qos, Qos2Ack, SharedBytes};
 use crate::pubsub::{
@@ -53,7 +53,6 @@ pub enum RecoveredFact {
         qos: Qos,
         claim: Option<DeliveryClaim>,
         expiry: Option<MessageExpiry>,
-        started: bool,
         cause: DeliveryCause,
         /// Its place among those of its target (`WorkCursor::order_rev`).
         order_rev: Revision,
@@ -229,10 +228,9 @@ impl RecoveryOrder {
 /// peer received a complete packet.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FrameProgress {
-    /// At least one byte was accepted for this exact frame and connection.
-    Started,
-    /// This exact frame certainly wrote no bytes; generic failure says less.
-    NotStarted { reason: MessageExpiryBlock },
+    /// The message expired before the first byte of this exact frame, which
+    /// certainly wrote none; generic failure says less.
+    Expired,
     /// This many bytes of the frame are confirmed written, out of `total`.
     Written { confirmed: u64, total: u64 },
     /// The write failed; the connection is unusable.
@@ -268,7 +266,7 @@ pub enum Input {
         items: BoundedVec<crate::will::WillIntent>,
         next: Option<OperationId>,
     },
-    /// Current domain/tick supplied by the clock adapter, outside the pure core.
+    /// The broker's time, supplied by the clock adapter, outside the pure core.
     MessageClock {
         now: MessageTime,
     },
@@ -503,11 +501,12 @@ pub enum Effect {
         claim: OperationId,
         topic: SharedBytes,
         payload: SharedBytes,
+        /// Whether a byte of it may have left before: such a PUBLISH goes
+        /// out whatever the age of its message.
         dup: bool,
         retain: bool,
         expiry: Option<alloc::boxed::Box<MessageExpiry>>,
         properties: Option<alloc::sync::Arc<crate::properties::PublishProperties>>,
-        started: bool,
         /// Whether the end of its write is reported.
         report: bool,
     },

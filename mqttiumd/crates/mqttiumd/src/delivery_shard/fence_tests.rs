@@ -118,7 +118,7 @@ pub(super) fn harness_sized(name: &str, room: u64, max_sessions: u32, limits: Li
         ShardInbox::new(wake.clone(), 8, 8),
         Arc::new(Notices::new(wake)),
         events,
-        Arc::new(crate::session_time::SystemClock::new().unwrap()),
+        crate::session_time::testing::system(),
         limits,
         Arc::default(),
         SyncArc::new(SyncAtomicBool::new(false)),
@@ -1729,7 +1729,6 @@ fn shard_write_report_for_another_connection_is_frame_connection_mismatch() {
         } else {
             Written::NotStarted {
                 correlation: Some((effect, reported)),
-                reason: mqttiumd_contract::message_expiry::MessageExpiryBlock::Expired,
             }
         };
         let result = worker.handle_written(reported.generation, written);
@@ -1749,10 +1748,10 @@ fn shard_write_report_for_another_connection_is_frame_connection_mismatch() {
 /// before it changes anything. The frame's key, the key the report names
 /// and the generation of the route it came by must agree; otherwise the
 /// report is `frame_connection_mismatch`, the frame stays pending, and no
-/// terminal input or journal entry is made. Covered: a started write for
-/// another connection, a failed write of a retained frame for another
-/// connection, completed and not-started writes for another connection,
-/// and a correct correlation that arrives by another connection's route.
+/// terminal input or journal entry is made. Covered: a failed write of a
+/// retained frame for another connection, completed and not-started writes
+/// for another connection, and a correct correlation that arrives by another
+/// connection's route.
 #[test]
 fn shard_write_report_is_checked_before_it_changes_anything() {
     let queued = ConnectionKey {
@@ -1769,15 +1768,7 @@ fn shard_write_report_is_checked_before_it_changes_anything() {
         fn(EffectId, ConnectionKey) -> Written,
         ConnectionKey,
     );
-    let cases: [Case; 6] = [
-        (
-            "started-other-key",
-            other.generation,
-            |e, k| Written::Started {
-                correlation: Some((e, k)),
-            },
-            other,
-        ),
+    let cases: [Case; 5] = [
         (
             "failed-retained-other-key",
             other.generation,
@@ -1801,7 +1792,6 @@ fn shard_write_report_is_checked_before_it_changes_anything() {
             other.generation,
             |e, k| Written::NotStarted {
                 correlation: Some((e, k)),
-                reason: mqttiumd_contract::message_expiry::MessageExpiryBlock::Expired,
             },
             other,
         ),
@@ -2388,7 +2378,6 @@ fn a_claim_without_room_is_read_in_its_turn() {
     item.claim = Some(mqttiumd_contract::pubsub::DeliveryClaim {
         operation: claim.claim_operation,
         packet_id: claim.packet_id,
-        started: false,
         await_pubcomp: false,
     });
     reply
@@ -3220,7 +3209,6 @@ fn a_detached_session_does_not_hold_the_room_of_the_others() {
     a_item.claim = Some(mqttiumd_contract::pubsub::DeliveryClaim {
         operation: claim.claim_operation,
         packet_id: pi,
-        started: false,
         await_pubcomp: false,
     });
     reply

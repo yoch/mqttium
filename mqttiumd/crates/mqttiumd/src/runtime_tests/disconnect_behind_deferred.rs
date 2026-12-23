@@ -1210,10 +1210,7 @@ fn a_full_lookahead_ends_on_the_first_protocol_error_it_holds() {
         }
         let waiting = runtime.peers.get_mut(&source).unwrap();
         assert!(waiting.deferred_publish().is_some());
-        let observed = Ok(MessageTime {
-            domain: [1; 32],
-            tick: 0,
-        });
+        let observed = Ok(MessageTime { logical: 0 });
         waiting
             .keep_behind((0xc0, vec![0].into(), observed))
             .unwrap();
@@ -1267,10 +1264,7 @@ fn full_lookahead_holding(held: (u8, Vec<u8>)) -> (Option<String>, Option<(u8, V
         }
         let waiting = runtime.peers.get_mut(&source).unwrap();
         assert!(waiting.deferred_publish().is_some());
-        let observed = Ok(MessageTime {
-            domain: [1; 32],
-            tick: 0,
-        });
+        let observed = Ok(MessageTime { logical: 0 });
         for _ in 0..BEHIND_PACKETS {
             waiting
                 .keep_behind((0xc0, Vec::new().into(), observed))

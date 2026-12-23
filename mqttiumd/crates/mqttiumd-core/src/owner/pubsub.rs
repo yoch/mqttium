@@ -7,8 +7,7 @@ use super::deliveries::{
 };
 use super::*;
 use crate::contract::command::{
-    ClaimDelivery, ConsumeDelivery, ExpireDelivery, FinishDelivery, MarkDeliveryStarted,
-    UpdateSubscriptions,
+    ClaimDelivery, ConsumeDelivery, ExpireDelivery, FinishDelivery, UpdateSubscriptions,
 };
 use crate::contract::ids::{ContinuationId, OutboundPacketId};
 use crate::contract::packet::Qos2Ack;
@@ -267,10 +266,6 @@ impl Held {
 }
 
 impl InFlightVolatile {
-    fn expiry(&self) -> Option<MessageExpiry> {
-        self.expiry.as_deref().copied()
-    }
-
     fn from_volatile(item: Volatile) -> Result<Self, CoreFault> {
         let connection = item.connection.ok_or(CoreFault::StalePlan)?;
         Ok(Self {
@@ -826,22 +821,6 @@ impl VolatileQueue {
         self.lane_done(generation);
         Ok(())
     }
-
-    fn accepts_message_time(&self, now: MessageTime) -> bool {
-        if self.expiring_count == 0 {
-            return true;
-        }
-        self.pending
-            .iter()
-            .filter_map(Volatile::expiry)
-            .chain(self.inflight.values().filter_map(InFlightVolatile::expiry))
-            .chain(
-                self.lanes
-                    .values()
-                    .flat_map(|lane| lane.parked.iter().filter_map(Volatile::expiry)),
-            )
-            .all(|expiry| expiry.state(now).is_ok())
-    }
 }
 
 #[derive(Debug)]
@@ -875,12 +854,6 @@ pub(super) struct State {
     pub(super) continuation: Option<ContinuationId>,
     pub(super) continuations_started: bool,
     next_pubrec_rank: u64,
-}
-
-#[derive(Debug)]
-pub(super) enum StartFollowUp {
-    Finish(InFlight),
-    PreparePubrel { in_flight: InFlight, rank: u64 },
 }
 
 #[derive(Debug)]
@@ -1052,23 +1025,6 @@ pub(super) enum Change {
         effect: EffectId,
         connection: ConnectionKey,
     },
-    PubackObserved {
-        slot: usize,
-    },
-    PubrecObserved {
-        slot: usize,
-        reason: u8,
-        rank: Option<u64>,
-    },
-    Start {
-        slot: usize,
-        in_flight: InFlight,
-    },
-    Started {
-        slot: usize,
-        finished: Finished,
-        follow_up: Option<alloc::boxed::Box<StartFollowUp>>,
-    },
     Expire {
         slot: usize,
         in_flight: InFlight,
@@ -1080,7 +1036,6 @@ pub(super) enum Change {
     RetryDeferred {
         slot: usize,
         finished: Finished,
-        expiring: bool,
     },
     /// A finish or a PUBREL readiness, fenced: kept in its phase, its
     /// command marked refused, until `deadline` issues it again.
@@ -1288,10 +1243,6 @@ impl State {
     pub(super) fn free_rows(&self) -> usize {
         let taken = self.deliveries.len() + self.connections.taken_by_reads().0;
         self.deliveries.capacity().saturating_sub(taken)
-    }
-
-    pub(super) fn accepts_message_time(&self, now: MessageTime) -> bool {
-        self.deliveries.accepts_message_time(now) && self.volatile.accepts_message_time(now)
     }
 
     /// Evicts the cached copies expired at `now`, unclaimed and queued;
@@ -1594,7 +1545,7 @@ impl Owner {
         let connections = &self.pubsub.connections;
         connections.is_loading(generation)
             || connections.is_leased(generation) && !connections.needs_read(generation)
-            || (self.pubsub.deliveries).holds_enough(session, generation, self.message_now)
+            || (self.pubsub.deliveries).holds_enough(session, generation)
             || (!self.scan_fences.is_empty() && self.scan_fences.contains(&session))
     }
 
@@ -1780,7 +1731,6 @@ impl Owner {
         {
             return Err(IMPOSSIBLE);
         }
-        self.check_message_expiry(*expiry)?;
         if ingress_order <= self.pubsub.connections.as_slice()[connection].last_qos0_ingress {
             return Self::plan_close(generation, Some(session), CloseReason::ProtocolError, draft);
         }
@@ -2116,7 +2066,6 @@ impl Owner {
         {
             return Err(IMPOSSIBLE);
         }
-        self.check_message_expiry(*expiry)?;
         if ingress_order <= self.pubsub.connections.as_slice()[connection].last_qos0_ingress {
             return Self::plan_close(generation, Some(session), CloseReason::ProtocolError, draft);
         }
@@ -2176,7 +2125,7 @@ impl Owner {
                 == 1
             && expiry.is_none_or(|exp| {
                 self.message_now
-                    .is_some_and(|now| matches!(exp.state(now), Ok(ExpiryState::Fresh { .. })))
+                    .is_some_and(|now| exp.state(now) != ExpiryState::Expired)
             })
         {
             let target_conn = ConnectionKey {
@@ -2452,17 +2401,13 @@ impl Owner {
     fn qos0_drop_reason(&self, v: &Volatile, leaves: bool) -> Result<Option<Qos0DropReason>, Stop> {
         let message = v.message();
         let expiry = message.expiry;
-        let reason = if let Some(expiry) = expiry {
-            match self.message_now.map(|now| expiry.state(now)) {
-                Some(Ok(ExpiryState::Fresh { .. })) => None,
-                Some(Ok(ExpiryState::Expired)) => Some(Qos0DropReason::MessageExpired),
-                Some(Err(_)) => return Err(IMPOSSIBLE),
-                _ => Some(Qos0DropReason::TemporalUncertain),
+        if let Some(expiry) = expiry {
+            let now = self.message_now.ok_or(IMPOSSIBLE)?;
+            if expiry.state(now) == ExpiryState::Expired {
+                return Ok(Some(Qos0DropReason::MessageExpired));
             }
-        } else {
-            None
-        };
-        Ok(reason.or(match v.connection {
+        }
+        Ok(match v.connection {
             None => Some(Qos0DropReason::DestinationAbsent),
             Some(key) if self.connection_of(v.target) != Some(key.generation) => {
                 Some(Qos0DropReason::ConnectionClosed)
@@ -2486,7 +2431,7 @@ impl Owner {
                 Some(Qos0DropReason::PacketTooLarge)
             }
             _ => None,
-        }))
+        })
     }
 
     fn emit_volatile(&self, v: &Volatile, draft: &mut Draft) -> Result<EffectId, Stop> {
@@ -2584,10 +2529,7 @@ impl Owner {
         draft: &mut Draft,
     ) -> Result<Option<super::Change>, Stop> {
         let qos0_terminal = match progress {
-            FrameProgress::NotStarted { reason } => Some(Some(match reason {
-                MessageExpiryBlock::Expired => Qos0DropReason::MessageExpired,
-                MessageExpiryBlock::TemporalUncertain => Qos0DropReason::TemporalUncertain,
-            })),
+            FrameProgress::Expired => Some(Some(Qos0DropReason::MessageExpired)),
             FrameProgress::Failed => Some(Some(Qos0DropReason::WriteFailed)),
             FrameProgress::Written { confirmed, total } if total > 0 && confirmed == total => {
                 Some(None)
@@ -2666,34 +2608,20 @@ impl Owner {
             return Ok(None);
         }
         let change = match progress {
-            FrameProgress::Started
-                if d.expiry.is_some()
-                    && matches!(d.phase, Phase::AwaitPuback)
-                    && !d
-                        .claim
-                        .is_some_and(|claim| claim.started || claim.await_pubcomp) =>
-            {
-                Change::Start {
-                    slot,
-                    in_flight: self.submit_start(d, draft)?,
-                }
-            }
-            FrameProgress::NotStarted {
-                reason: MessageExpiryBlock::Expired,
-            } if matches!(d.phase, Phase::AwaitPuback)
-                && d.certain_never_started
-                && !d.early_puback
-                && d.expiry().is_some_and(|expiry| {
-                    self.message_now
-                        .is_some_and(|now| expiry.state(now) == Ok(ExpiryState::Expired))
-                }) =>
+            FrameProgress::Expired
+                if matches!(d.phase, Phase::AwaitPuback)
+                    && d.certain_never_started
+                    && d.expiry().is_some_and(|expiry| {
+                        self.message_now
+                            .is_some_and(|now| expiry.state(now) == ExpiryState::Expired)
+                    }) =>
             {
                 Change::Expire {
                     slot,
                     in_flight: self.submit_expiry(d, draft)?,
                 }
             }
-            FrameProgress::NotStarted { .. } if matches!(d.phase, Phase::AwaitPuback) => {
+            FrameProgress::Expired if matches!(d.phase, Phase::AwaitPuback) => {
                 Change::NotStarted { slot }
             }
             FrameProgress::Written { confirmed, total } if confirmed > 0 && confirmed <= total => {
@@ -2779,11 +2707,7 @@ impl Owner {
         packet_id: OutboundPacketId,
     ) -> Option<PubackTarget> {
         self.outgoing_ack_target(connection, packet_id, |delivery, _| {
-            delivery.qos == Qos::AtLeastOnce
-                && matches!(
-                    delivery.phase,
-                    Phase::AwaitPuback | Phase::StartPending(_) | Phase::StartRetry
-                )
+            delivery.qos == Qos::AtLeastOnce && matches!(delivery.phase, Phase::AwaitPuback)
         })
     }
 
@@ -2797,10 +2721,7 @@ impl Owner {
         self.outgoing_ack_target(connection, packet_id, |delivery, claim| {
             delivery.qos == Qos::ExactlyOnce
                 && match kind {
-                    Qos2Ack::Pubrec => matches!(
-                        delivery.phase,
-                        Phase::AwaitPuback | Phase::StartPending(_) | Phase::StartRetry
-                    ),
+                    Qos2Ack::Pubrec => matches!(delivery.phase, Phase::AwaitPuback),
                     Qos2Ack::Pubcomp => {
                         claim.await_pubcomp && matches!(delivery.phase, Phase::AwaitPuback)
                     }
@@ -2875,10 +2796,7 @@ impl Owner {
                 && claim.operation == target.claim
                 && frame == target.frame
                 && matches!(delivery.qos, Qos::AtLeastOnce | Qos::ExactlyOnce)
-                && matches!(
-                    delivery.phase,
-                    Phase::AwaitPuback | Phase::StartPending(_) | Phase::StartRetry
-                );
+                && matches!(delivery.phase, Phase::AwaitPuback);
         }
         self.puback_target(connection, packet_id) == Some(target)
             || self.qos2_ack_target(connection, packet_id, Qos2Ack::Pubrec) == Some(target)
@@ -2982,18 +2900,6 @@ impl Owner {
                 }
                 return Ok(super::Change::Nothing);
             }
-            if matches!(delivery.phase, Phase::StartPending(_) | Phase::StartRetry) {
-                return if delivery.early_pubrec.is_none() {
-                    let rank = if reason < 0x80 {
-                        Some(delivery.pubrec_rank.unwrap_or(self.pubsub.next_pubrec_rank))
-                    } else {
-                        None
-                    };
-                    Ok(changed(Change::PubrecObserved { slot, reason, rank }))
-                } else {
-                    Ok(super::Change::Nothing)
-                };
-            }
             return Ok(changed(self.after_pubrec(slot, delivery, reason, draft)?));
         }
         let operation = self.operation(draft)?;
@@ -3053,11 +2959,7 @@ impl Owner {
             return Ok(super::Change::Nothing);
         };
         let Some((slot, matched)) = self.outgoing_ack_slot(connection, packet_id, |delivery, _| {
-            delivery.qos == Qos::AtLeastOnce
-                && matches!(
-                    delivery.phase,
-                    Phase::AwaitPuback | Phase::StartPending(_) | Phase::StartRetry
-                )
+            delivery.qos == Qos::AtLeastOnce && matches!(delivery.phase, Phase::AwaitPuback)
         }) else {
             return Ok(super::Change::Nothing);
         };
@@ -3065,9 +2967,6 @@ impl Owner {
             return Ok(super::Change::Nothing);
         }
         let delivery = self.pubsub.deliveries.row(slot);
-        if delivery.expiry.is_some() && !delivery.claim.is_some_and(|claim| claim.started) {
-            return Ok(changed(Change::PubackObserved { slot }));
-        }
         let operation = self.operation(draft)?;
         let recipe = Recipe::FinishDelivery(FinishDelivery {
             operation,
@@ -3414,29 +3313,8 @@ impl Owner {
         else {
             return Ok(None);
         };
-        let change = if matches!(d.phase, Phase::StartRetry) {
-            Change::Start {
-                slot,
-                in_flight: self.submit_start(d, draft)?,
-            }
-        } else if let Some(reason) = d.early_pubrec {
-            self.after_pubrec(slot, d, reason, draft)?
-        } else if d.early_puback && d.claim.is_some_and(|claim| claim.started) {
-            let operation = self.operation(draft)?;
-            let in_flight = self.plan_submission(
-                operation,
-                Recipe::FinishDelivery(self.finish_recipe(d, operation)?),
-                None,
-                draft,
-            )?;
-            Change::Finish { slot, in_flight }
-        } else {
-            Change::Expire {
-                slot,
-                in_flight: self.submit_expiry(d, draft)?,
-            }
-        };
-        Ok(Some(changed(change)))
+        let in_flight = self.submit_expiry(d, draft)?;
+        Ok(Some(changed(Change::Expire { slot, in_flight })))
     }
 
     /// The read of stored work selected by `plan_work`. It is emitted only if
@@ -3678,7 +3556,6 @@ impl Owner {
             let claim = DeliveryClaim {
                 operation,
                 packet_id,
-                started: false,
                 await_pubcomp: false,
             };
             let recipe = Recipe::ClaimDelivery(ClaimDelivery {
@@ -3765,10 +3642,7 @@ impl Owner {
             if item.target != session
                 || item.target_revision != target.revision
                 || (item.cause == DeliveryCause::RetainedReplay && !item.retain)
-                || self.check_message_expiry(item.expiry).is_err()
-                || item
-                    .claim
-                    .is_some_and(|claim| !claim.valid_for(item.qos, item.expiry.is_some()))
+                || item.claim.is_some_and(|claim| !claim.valid_for(item.qos))
                 || item
                     .properties
                     .as_ref()
@@ -3863,7 +3737,7 @@ impl Owner {
         item.claim.is_none()
             && item.expiry.is_some_and(|expiry| {
                 self.message_now
-                    .is_some_and(|now| expiry.state(now) == Ok(ExpiryState::Expired))
+                    .is_some_and(|now| expiry.state(now) == ExpiryState::Expired)
             })
     }
 
@@ -3912,17 +3786,8 @@ impl Owner {
             delivery: d.id,
             operation,
         };
-        let reason = if d.expiry.is_some() && !d.expiry_allows_send(self.message_now) {
-            Some(
-                if d.expiry().is_some_and(|expiry| {
-                    self.message_now
-                        .is_some_and(|now| expiry.state(now) == Ok(ExpiryState::Expired))
-                }) {
-                    Qos0DropReason::MessageExpired
-                } else {
-                    Qos0DropReason::TemporalUncertain
-                },
-            )
+        let reason = if !d.expiry_allows_send(self.message_now) {
+            Some(Qos0DropReason::MessageExpired)
         } else if self.connection_of(d.target) != Some(connection.generation) {
             Some(Qos0DropReason::ConnectionClosed)
         } else if !self.qos0_fits(
@@ -4083,7 +3948,6 @@ impl Owner {
             retain: delivery.retain,
             expiry: delivery.expiry.clone(),
             properties: delivery.properties.clone(),
-            started: claim.started,
             report,
         })?;
         Ok(Emission::Frame(Sent {
@@ -4215,75 +4079,20 @@ impl Owner {
                     };
                     return Ok(Some(changed(change)));
                 }
-                if matches!(d.phase, Phase::StartPending(_) | Phase::ExpirePending(_)) {
+                if matches!(d.phase, Phase::ExpirePending(_)) {
                     let claim = d.claim.ok_or(IMPOSSIBLE)?;
-                    let expected = if matches!(d.phase, Phase::StartPending(_)) {
-                        CommitFacts::DeliveryStarted {
-                            delivery: d.id,
-                            target: d.target,
-                            packet_id: claim.packet_id,
-                            claim: claim.operation,
-                        }
-                    } else {
-                        CommitFacts::DeliveryExpired {
-                            delivery: d.id,
-                            target: d.target,
-                            packet_id: claim.packet_id,
-                            claim: claim.operation,
-                        }
+                    let expected = CommitFacts::DeliveryExpired {
+                        delivery: d.id,
+                        target: d.target,
+                        packet_id: claim.packet_id,
+                        claim: claim.operation,
                     };
                     if facts != expected {
                         return Err(Stop::Fatal(CoreFault::ContradictoryOutcome { operation }));
                     }
-                    if d.retired || matches!(d.phase, Phase::ExpirePending(_)) {
-                        return Ok(Some(changed(Change::Finished {
-                            slot,
-                            finished: done,
-                        })));
-                    }
-                    let follow_up = if d.early_puback && self.receipts.control_available() {
-                        let operation = self.operation(draft)?;
-                        Some(alloc::boxed::Box::new(StartFollowUp::Finish(
-                            self.plan_submission(
-                                operation,
-                                Recipe::FinishDelivery(self.finish_recipe(d, operation)?),
-                                None,
-                                draft,
-                            )?,
-                        )))
-                    } else if let Some(reason) = d.early_pubrec
-                        && self.receipts.control_available()
-                    {
-                        let operation = self.operation(draft)?;
-                        let guarded = self.finish_recipe(d, operation)?;
-                        if reason >= 0x80 {
-                            Some(alloc::boxed::Box::new(StartFollowUp::Finish(
-                                self.plan_submission(
-                                    operation,
-                                    Recipe::FinishDelivery(guarded),
-                                    None,
-                                    draft,
-                                )?,
-                            )))
-                        } else {
-                            let rank = d.pubrec_rank.unwrap_or(self.pubsub.next_pubrec_rank);
-                            Some(alloc::boxed::Box::new(StartFollowUp::PreparePubrel {
-                                in_flight: self.plan_submission(
-                                    operation,
-                                    Recipe::PreparePubrel(guarded),
-                                    None,
-                                    draft,
-                                )?,
-                                rank,
-                            }))
-                        }
-                    } else {
-                        None
-                    };
-                    return Ok(Some(changed(Change::Started {
+                    return Ok(Some(changed(Change::Finished {
                         slot,
                         finished: done,
-                        follow_up,
                     })));
                 }
                 if d.retired {
@@ -4453,7 +4262,7 @@ impl Owner {
                     )
                     && d.expiry().is_some_and(|expiry| {
                         self.message_now
-                            .is_some_and(|now| expiry.state(now) == Ok(ExpiryState::Expired))
+                            .is_some_and(|now| expiry.state(now) == ExpiryState::Expired)
                     })
                 {
                     return Ok(Some(changed(Change::Finished {
@@ -4483,14 +4292,13 @@ impl Owner {
                         deadline,
                     })));
                 }
-                if matches!(d.phase, Phase::StartPending(_) | Phase::ExpirePending(_)) {
+                if matches!(d.phase, Phase::ExpirePending(_)) {
                     if reason != RejectReason::Fenced {
                         return Err(IMPOSSIBLE);
                     }
                     return Ok(Some(changed(Change::RetryDeferred {
                         slot,
                         finished: done,
-                        expiring: matches!(d.phase, Phase::ExpirePending(_)),
                     })));
                 }
                 // A fenced command was certainly not applied, and says
@@ -4728,28 +4536,10 @@ impl Owner {
         })
     }
 
-    fn submit_start(&self, delivery: &Delivery, draft: &mut Draft) -> Result<InFlight, Stop> {
-        let operation = self.operation(draft)?;
-        let finish = self.finish_recipe(delivery, operation)?;
-        self.plan_submission(
-            operation,
-            Recipe::MarkDeliveryStarted(MarkDeliveryStarted {
-                operation,
-                delivery: finish.delivery,
-                target: finish.target,
-                target_revision: finish.target_revision,
-                packet_id: finish.packet_id,
-                claim: finish.claim,
-            }),
-            None,
-            draft,
-        )
-    }
-
     fn submit_expiry(&self, delivery: &Delivery, draft: &mut Draft) -> Result<InFlight, Stop> {
         let expiry = delivery.expiry().ok_or(IMPOSSIBLE)?;
         let observed = self.message_now.ok_or(IMPOSSIBLE)?;
-        if expiry.state(observed) != Ok(ExpiryState::Expired) || !delivery.certain_never_started {
+        if expiry.state(observed) != ExpiryState::Expired || !delivery.certain_never_started {
             return Err(IMPOSSIBLE);
         }
         let operation = self.operation(draft)?;
@@ -4789,16 +4579,10 @@ impl Owner {
         delivery: DeliveryId,
         target: SessionId,
         revision: Revision,
-        kind: (Qos, Option<DeliveryClaim>, Option<MessageExpiry>, bool),
+        qos: Qos,
+        claim: Option<DeliveryClaim>,
         page: &super::recovery_index::PageIndex<'_>,
     ) -> bool {
-        let (qos, claim, expiry, started) = kind;
-        if self.check_message_expiry(expiry).is_err()
-            || started != claim.is_some_and(|claim| claim.started)
-            || (started && expiry.is_none())
-        {
-            return false;
-        }
         let session_ok = self
             .session_by_id
             .get(&target)
@@ -4824,7 +4608,7 @@ impl Owner {
                         .claims
                         .meets(claim.operation, delivery.publication, target)
             });
-        claim.is_none_or(|claim| claim.valid_for(qos, expiry.is_some()))
+        claim.is_none_or(|claim| claim.valid_for(qos))
             && session_ok
             && read.len() + page.deliveries < deliveries.capacity()
             && claim.is_none_or(|c| {
@@ -4839,9 +4623,9 @@ impl Owner {
         target: SessionId,
         revision: Revision,
         cause: DeliveryCause,
-        kind: (Qos, Option<DeliveryClaim>, Option<MessageExpiry>, bool),
+        kind: (Qos, Option<DeliveryClaim>, Option<MessageExpiry>),
     ) -> Result<(), CoreFault> {
-        let (qos, claim, expiry, _) = kind;
+        let (qos, claim, expiry) = kind;
         // The session's next connection reads what the store holds for it:
         // a message no connection has taken, which stays there until then as
         // one committed while the session is away does, and the bytes of a
@@ -4901,10 +4685,7 @@ impl Owner {
     pub(super) fn hand_discovery_owed(&mut self, session: SessionId) {
         if let Some(generation) = self.settled_connection(session)
             && (self.pubsub.discovery_owed.remove(&session)
-                || self
-                    .pubsub
-                    .deliveries
-                    .lacks_content(session, self.message_now))
+                || self.pubsub.deliveries.lacks_content(session))
         {
             self.pubsub.connections.mark_dirty(generation, true);
         }
@@ -5007,27 +4788,12 @@ impl Owner {
             &self.pubsub.connections,
             session,
         ) {
-            let back =
-                self.pubsub
-                    .deliveries
-                    .evict_session(session, connection, window, self.message_now);
-            if let Some(connection) = connection.filter(|_| back.again) {
-                self.pubsub.connections.read_again(connection, back.before);
-            }
-        }
-    }
-
-    /// The time is known, or it is told by another clock: the messages whose
-    /// age it tells are read as the others, and those whose age it no longer
-    /// tells hold nothing.
-    pub(super) fn ages_changed(&mut self) {
-        for session in self.pubsub.deliveries.expiring_sessions() {
-            self.evict_session(session);
-            if let Some(generation) = self.settled_connection(session)
-                && (self.pubsub.deliveries).wants_content(session, generation, self.message_now)
-            {
-                self.pubsub.connections.read_again(generation, None);
-                self.push_ready_target_once(session);
+            let (bytes, before) = self
+                .pubsub
+                .deliveries
+                .evict_session(session, connection, window);
+            if let Some(connection) = connection.filter(|_| bytes > 0) {
+                self.pubsub.connections.read_again(connection, before);
             }
         }
     }
@@ -5052,7 +4818,7 @@ impl Owner {
     fn gives_back(&mut self, session: SessionId, written: impl FnOnce(&mut Deliveries)) {
         let enough = |owner: &Self| {
             owner.connection_of(session).is_some_and(|connection| {
-                (owner.pubsub.deliveries).holds_enough(session, connection, owner.message_now)
+                (owner.pubsub.deliveries).holds_enough(session, connection)
             })
         };
         let held = enough(self);
@@ -5119,10 +4885,10 @@ impl Owner {
         let connections = &self.pubsub.connections;
         let binding = |session| Self::window_of(sessions, session_by_id, connections, session);
         let mut again = alloc::vec::Vec::new();
-        let freed =
-            self.pubsub
-                .deliveries
-                .evict_unsendable(need, self.message_now, binding, &mut again);
+        let freed = self
+            .pubsub
+            .deliveries
+            .evict_unsendable(need, binding, &mut again);
         for (generation, before) in again {
             self.pubsub.connections.read_again(generation, before);
         }
@@ -5465,7 +5231,6 @@ impl Owner {
         let claim = DeliveryClaim {
             operation,
             packet_id: plan.packet_id,
-            started: false,
             await_pubcomp: false,
         };
         let delivery_id = DeliveryId {
@@ -5932,9 +5697,8 @@ impl Owner {
                     while let Some(item) = items.pop() {
                         if let Some(i) = self.pubsub.delivery(item.delivery) {
                             // As `plan_work_page` charged it: an expired,
-                            // unclaimed item stays quarantined, without bytes.
-                            if (self.pubsub.deliveries.row(i))
-                                .wants_content(generation, self.message_now)
+                            // unclaimed item stays without bytes.
+                            if self.pubsub.deliveries.row(i).wants_content(generation)
                                 && !self.expired_unclaimed_item(&item)
                             {
                                 self.pubsub.deliveries.rewrite(i, |d| {
@@ -5956,7 +5720,7 @@ impl Owner {
                             d.expiry = item.expiry.map(alloc::boxed::Box::new);
                             d.cause = item.cause;
                             d.retain = item.retain;
-                            if d.wants_content(generation, self.message_now) {
+                            if d.wants_content(generation) {
                                 d.properties = item.properties;
                                 d.topic = Some(item.topic);
                                 d.payload = Some(item.payload);
@@ -5986,12 +5750,7 @@ impl Owner {
                     }
                     if let Some(session) = page_session {
                         self.give_back_unsendable(session);
-                        if known_only
-                            && !self.pubsub.deliveries.wants_content(
-                                session,
-                                generation,
-                                self.message_now,
-                            )
+                        if known_only && !self.pubsub.deliveries.wants_content(session, generation)
                         {
                             self.pubsub.connections.leave_rest(generation);
                         }
@@ -6090,7 +5849,6 @@ impl Owner {
                 }
                 let mut advance_rank = false;
                 self.pubsub.deliveries.mutate(slot, |d| {
-                    d.early_pubrec = None;
                     if d.pubrec_rank.is_none() {
                         d.pubrec_rank = Some(rank);
                         advance_rank = true;
@@ -6206,84 +5964,6 @@ impl Owner {
                 self.replay_page_done(finished.operation, outcome)?;
                 self.remember_finished(finished)?;
             }
-            Change::PubackObserved { slot } => {
-                if self.pubsub.deliveries.get(slot).is_none() {
-                    return Err(stale);
-                }
-                self.pubsub.deliveries.mutate(slot, |d| {
-                    d.early_puback = true;
-                });
-            }
-            Change::PubrecObserved { slot, reason, rank } => {
-                if self.pubsub.deliveries.get(slot).is_none() {
-                    return Err(stale);
-                }
-                let mut advance_rank = false;
-                self.pubsub.deliveries.mutate(slot, |d| {
-                    d.early_pubrec = Some(reason);
-                    if let Some(rank) = rank
-                        && d.pubrec_rank.is_none()
-                    {
-                        d.pubrec_rank = Some(rank);
-                        advance_rank = true;
-                    }
-                });
-                if advance_rank && let Some(rank) = rank {
-                    self.pubsub.next_pubrec_rank =
-                        self.pubsub.next_pubrec_rank.max(rank.saturating_add(1));
-                }
-            }
-            Change::Start { slot, in_flight } => {
-                if self.pubsub.deliveries.get(slot).is_none() {
-                    return Err(stale);
-                }
-                self.pubsub.deliveries.mutate(slot, |d| {
-                    d.certain_never_started = false;
-                    d.phase = Phase::StartPending(in_flight);
-                });
-            }
-            Change::Started {
-                slot,
-                finished,
-                follow_up,
-            } => {
-                if self
-                    .pubsub
-                    .deliveries
-                    .get(slot)
-                    .is_none_or(|d| d.claim.is_none())
-                {
-                    return Err(stale);
-                }
-                let mut advance_rank: Option<u64> = None;
-                self.pubsub.deliveries.mutate(slot, |d| {
-                    if let Some(claim) = d.claim.as_mut() {
-                        claim.started = true;
-                    }
-                    match follow_up.map(|b| *b) {
-                        None => d.phase = Phase::AwaitPuback,
-                        Some(StartFollowUp::Finish(in_flight)) => {
-                            d.early_puback = false;
-                            d.early_pubrec = None;
-                            d.phase = Phase::FinishPending(in_flight);
-                        }
-                        Some(StartFollowUp::PreparePubrel { in_flight, rank }) => {
-                            d.early_pubrec = None;
-                            if d.pubrec_rank.is_none() {
-                                d.pubrec_rank = Some(rank);
-                                advance_rank = Some(rank);
-                            }
-                            d.phase = Phase::PubrelPending(in_flight);
-                        }
-                    }
-                });
-                if let Some(rank) = advance_rank {
-                    self.pubsub.next_pubrec_rank =
-                        self.pubsub.next_pubrec_rank.max(rank.saturating_add(1));
-                }
-                self.remember_finished(finished)?;
-                self.operation_ended(slot);
-            }
             Change::Expire { slot, in_flight } => {
                 if self.pubsub.deliveries.get(slot).is_none() {
                     return Err(stale);
@@ -6331,24 +6011,14 @@ impl Owner {
                     }
                 });
             }
-            Change::RetryDeferred {
-                slot,
-                finished,
-                expiring,
-            } => {
+            Change::RetryDeferred { slot, finished } => {
                 if self.pubsub.deliveries.get(slot).is_none() {
                     return Err(stale);
                 }
                 self.pubsub.deliveries.mutate(slot, |d| {
-                    d.phase = if expiring {
-                        Phase::ExpireRetry
-                    } else {
-                        Phase::StartRetry
-                    };
-                    if expiring {
-                        d.frame = None;
-                        d.window = None;
-                    }
+                    d.phase = Phase::ExpireRetry;
+                    d.frame = None;
+                    d.window = None;
                 });
                 self.remember_finished(finished)?;
             }

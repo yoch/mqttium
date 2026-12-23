@@ -18,7 +18,7 @@ use mqttiumd_contract::access::{AccessCheck, SharedAccess};
 use mqttiumd_contract::capacity::{
     BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
 };
-use mqttiumd_contract::command::{Command, DeliveryCause, EpochLedger, OpenEpoch, Recipe};
+use mqttiumd_contract::command::{Command, DeliveryCause, EpochLedger, OpenEpoch};
 use mqttiumd_contract::effects::{InboundPhase, RecoveredFact};
 use mqttiumd_contract::ids::{
     DeliveryId, ExchangeId, InboundPacketId, OperationId, OutboundPacketId, PayloadId,
@@ -37,7 +37,6 @@ use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, RECEIPT_CONTROL_RESERVE, ReceiptClosure,
     ReceiptCollection, ReceiptCollectionReply, ReceiptOrigin,
 };
-use mqttiumd_contract::wide::Wide;
 use mqttiumd_contract::will::{WillIntent, WillSpec};
 
 /// The longest ClientID. A session never holds a longer one, and a recovered
@@ -130,7 +129,8 @@ impl InventoryRows {
     }
 }
 
-/// A sweep visits at most four publications and returns at most 4096 deliveries.
+/// A page of a sweep visits at most four publications, and at most 4,096
+/// deliveries of those that have expired.
 pub const MESSAGE_EXPIRY_SWEEP_PUBLICATIONS: u32 = 4;
 pub const MESSAGE_EXPIRY_SWEEP_DELIVERIES: usize = 4_096;
 
@@ -180,25 +180,12 @@ pub enum ExpiryCursor {
     WithinPublication(DeliveryId),
 }
 
-impl ExpiryCursor {
-    /// The publication this is after, for a store that ends within one page
-    /// each publication it visits. A cursor within a publication is not one of
-    /// its own.
-    pub const fn publication(self) -> Result<PublicationId, ReadError> {
-        match self {
-            Self::AfterPublication(publication) => Ok(publication),
-            Self::WithinPublication(_) => Err(ReadError::InvalidData),
-        }
-    }
-}
-
 /// Absolute receiptless maintenance knowledge. A lost response can be retried
 /// with the same observation and key cursor without granting credits twice.
 #[derive(PartialEq, Eq, Debug)]
 pub struct MessageExpirySweep {
     pub removed: BoundedVec<ExpiredDelivery>,
     pub retained_removed: u32,
-    pub quarantined: u32,
     pub more: bool,
     pub next: Option<ExpiryCursor>,
 }
@@ -207,13 +194,23 @@ impl Default for MessageExpirySweep {
     fn default() -> Self {
         Self {
             // This default is an empty result and allocates no backing storage.
-            // Writers reserve the bounded result they need fallibly instead.
             removed: BoundedVec::with_capacity(0).expect("zero capacity does not allocate"),
             retained_removed: 0,
-            quarantined: 0,
             more: false,
             next: None,
         }
+    }
+}
+
+impl MessageExpirySweep {
+    /// The room for the copies of a page. A store asks for it at each message
+    /// that has expired: a page without one allocates nothing.
+    pub fn reserve(&mut self) -> Result<(), ReadError> {
+        if self.removed.capacity() == 0 {
+            self.removed = BoundedVec::with_capacity(MESSAGE_EXPIRY_SWEEP_DELIVERIES)
+                .map_err(|_| ReadError::AllocationFailed)?;
+        }
+        Ok(())
     }
 }
 
@@ -349,15 +346,41 @@ const _: () = assert!(
         <= ReadBudget::COLLECTION.max_bytes
 );
 
-/// One observation in an explicitly identified monotonic boot-clock domain.
-/// Ticks and logical progress are checked nanoseconds, never UTC or Instant.
+/// The clocks of the machine, read together, in nanoseconds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SessionClockReading {
+    /// Which monotonic clock `tick` is of: that of one start of one machine.
     pub domain: [u8; 32],
     pub tick: u64,
+    /// The civil clock, since 1970; zero, never a time that is right, says
+    /// that it is not known.
+    pub civil: u64,
 }
 
-/// The one durable anchor. Checkpoints overwrite it, never append history.
+impl SessionClockReading {
+    /// What the monotonic clock counted since `before`, if it is proven to be
+    /// the same one.
+    #[must_use]
+    pub fn ticks_since(self, before: Self) -> Option<u64> {
+        if self.domain != before.domain {
+            return None;
+        }
+        self.tick.checked_sub(before.tick)
+    }
+
+    /// The time since `before`: by the monotonic clock if it is proven to be
+    /// the same one, else by the civil clock, which counts only between two
+    /// times that are known. `None`: nothing tells it.
+    #[must_use]
+    pub fn since(self, before: Self) -> Option<u64> {
+        self.ticks_since(before).or_else(|| {
+            (self.civil != 0 && before.civil != 0).then(|| self.civil.saturating_sub(before.civil))
+        })
+    }
+}
+
+/// The one durable anchor: the broker's time `logical` at `reading`.
+/// Checkpoints overwrite it, never append history.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SessionClockAnchor {
     pub reading: SessionClockReading,
@@ -365,30 +388,43 @@ pub struct SessionClockAnchor {
 }
 
 impl SessionClockAnchor {
-    /// Only a recognized identical domain may account uncommitted elapsed time.
-    pub fn observe(self, reading: SessionClockReading) -> Result<u64, ReadError> {
-        if reading.domain != self.reading.domain {
-            return Err(ReadError::Unavailable);
-        }
-        let elapsed = reading
-            .tick
-            .checked_sub(self.reading.tick)
-            .ok_or(ReadError::InvalidData)?;
-        self.logical
-            .checked_add(elapsed)
-            .ok_or(ReadError::InvalidData)
-    }
-
+    /// The one rule of the broker's time. It follows the monotonic clock as
+    /// long as that clock is proven to be the same one. Across a break it
+    /// advances by what the civil clock did, and never goes backwards; it
+    /// stays where it was when that clock is not known at both ends: what it
+    /// holds then ends late, never early.
     pub fn advance(
         previous: Option<Self>,
         reading: SessionClockReading,
     ) -> Result<Self, ReadError> {
         let logical = match previous {
-            Some(anchor) if anchor.reading.domain == reading.domain => anchor.observe(reading)?,
-            Some(anchor) => anchor.logical,
             None => 0,
+            Some(anchor) => anchor
+                .logical
+                .checked_add(reading.since(anchor.reading).unwrap_or(0))
+                .ok_or(ReadError::InvalidData)?,
         };
         Ok(Self { reading, logical })
+    }
+
+    /// This anchor at the instant `logical` of the same run, or itself when it
+    /// is not before it: a command that decides by an instant leaves the
+    /// broker's time there. The clocks advanced as much, and a civil time
+    /// that is not known stays so.
+    pub fn at(self, logical: u64) -> Result<Self, ReadError> {
+        let passed = logical.saturating_sub(self.logical);
+        let later = |clock: u64| clock.checked_add(passed).ok_or(ReadError::InvalidData);
+        Ok(Self {
+            reading: SessionClockReading {
+                tick: later(self.reading.tick)?,
+                civil: match self.reading.civil {
+                    0 => 0,
+                    known => later(known)?,
+                },
+                ..self.reading
+            },
+            logical: later(self.logical)?,
+        })
     }
 }
 
@@ -783,52 +819,6 @@ pub fn will_content(spec: &WillSpec, client_id: &SharedBytes, owner: Option<&Sha
 #[must_use]
 pub const fn exceeds(limit: u64, before: u64, after: u64) -> bool {
     after > limit && after > before
-}
-
-/// What a store keeps of a retained message at QoS 0. Its clients may have
-/// read it already, so a lack of room refuses less and less of it, and never
-/// leaves the value before it ([MQTT-3.3.1-7] of MQTT 3.1.1, [MQTT-3.3.1-5]
-/// of MQTT 5).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Kept {
-    /// Its value and its copies.
-    Whole,
-    /// Its value.
-    Value,
-    /// Nothing: its topic has no retained value.
-    Nothing,
-}
-
-impl Kept {
-    /// What to try next when `reason` refuses to keep this of the message of
-    /// `recipe`. `None`: the refusal stands.
-    #[must_use]
-    pub fn less(self, recipe: &Recipe, reason: RejectReason) -> Option<Self> {
-        let RejectReason::CapacityExceeded(_) = reason else {
-            return None;
-        };
-        let payload = match recipe.wide() {
-            Some(Wide::RetainedQos0(value)) => value.message.payload,
-            _ => recipe.retained_qos0()?.payload,
-        };
-        match self {
-            Self::Whole if payload.length.get() > 0 => Some(Self::Value),
-            Self::Whole | Self::Value => Some(Self::Nothing),
-            Self::Nothing => None,
-        }
-    }
-
-    /// The facts of a message at QoS 0 of which this is kept.
-    #[must_use]
-    pub const fn facts(self, publication: PublicationId) -> CommitFacts {
-        match self {
-            Self::Whole => CommitFacts::RetainedQos0Stored { publication },
-            Self::Value | Self::Nothing => CommitFacts::RetainedQos0Short {
-                publication,
-                value: matches!(self, Self::Value),
-            },
-        }
-    }
 }
 
 /// The receipts of the openings that may install a Will. Each holds the Will
@@ -1262,8 +1252,6 @@ pub struct OutboundRecord {
     pub target_revision: Revision,
     pub packet_id: OutboundPacketId,
     pub claim: OperationId,
-    /// A durable positive-byte observation; an unmarked claim is uncertain.
-    pub started: bool,
 }
 
 /// The bytes of a work page with one more row beside the `taken` ones: the
@@ -1798,12 +1786,19 @@ impl RecoveryRefused {
 /// The writer of a store. Each method is one step in the single order
 /// of authority; a method either commits entirely or changes nothing.
 pub trait DurableStore {
-    /// Visit a bounded key range, removing only unclaimed expired copies.
-    /// Any outbound claim preserves its copy. Unknown message domains are
-    /// quarantined, never assigned an invented elapsed time or deleted here.
-    /// Limits are 1..=MESSAGE_EXPIRY_SWEEP_PUBLICATIONS; result identities fit
-    /// MESSAGE_EXPIRY_SWEEP_DELIVERIES. The caller advances `after` only after
-    /// receiving the absolute result; no historical cursor table is stored.
+    /// Visits the publications after `after`, at most `limit` of them, and
+    /// removes the copies that have expired. A claim preserves its copy,
+    /// which its client is sent again. `limit` is
+    /// 1..=MESSAGE_EXPIRY_SWEEP_PUBLICATIONS.
+    ///
+    /// The copies of a message that has not expired are not read. Of those
+    /// that have, a page visits MESSAGE_EXPIRY_SWEEP_DELIVERIES copies at
+    /// most, claimed ones included. It stops there: within the message, whose
+    /// retained value goes with its last copies, or after it when it has no
+    /// other. `after` is a place, whether what stood there is still stored or
+    /// not. The caller advances it only after receiving the absolute result;
+    /// no historical cursor table is stored.
+    ///
     /// `ReadError::Unavailable` says that nothing was written, for a cause that
     /// can pass by itself: the same page is sent again. After any other error
     /// it is not.
@@ -1999,6 +1994,83 @@ pub enum Durability {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SECOND: u64 = 1_000_000_000;
+
+    /// Civil time is given in seconds since 1970, the rest in nanoseconds.
+    const fn anchor(domain: u8, tick: u64, civil: u64, logical: u64) -> SessionClockAnchor {
+        SessionClockAnchor {
+            reading: reading(domain, tick, civil),
+            logical,
+        }
+    }
+
+    const fn reading(domain: u8, tick: u64, civil: u64) -> SessionClockReading {
+        SessionClockReading {
+            domain: [domain; 32],
+            tick,
+            civil: civil * SECOND,
+        }
+    }
+
+    #[test]
+    fn the_brokers_time_follows_its_clock_and_counts_a_break_by_the_civil_one() {
+        let start = SessionClockAnchor::advance(None, reading(1, 500, 1_000)).unwrap();
+        assert_eq!(start, anchor(1, 500, 1_000, 0));
+        for (now, logical) in [
+            // The same monotonic clock: the civil one says nothing.
+            (reading(1, 500, 1_000), 7),
+            (reading(1, 530, 1_000), 37),
+            (reading(1, 530, 9_999), 37),
+            (reading(1, 530, 0), 37),
+            // Another start of the machine, however its clock stands.
+            (reading(2, 0, 1_060), 7 + 60 * SECOND),
+            (reading(2, u64::MAX, 1_060), 7 + 60 * SECOND),
+            // A clock behind the anchor is not the same one either.
+            (reading(1, 499, 1_060), 7 + 60 * SECOND),
+            // A civil clock that goes back never takes time back, and one that
+            // is not known counts nothing.
+            (reading(2, 0, 1_000), 7),
+            (reading(2, 0, 999), 7),
+            (reading(2, 0, 0), 7),
+        ] {
+            assert_eq!(
+                SessionClockAnchor::advance(Some(anchor(1, 500, 1_000, 7)), now),
+                Ok(SessionClockAnchor {
+                    reading: now,
+                    logical
+                }),
+            );
+        }
+        // Nor does one that is known now and was not at the anchor: the
+        // monotonic clock alone counts.
+        let unknown = anchor(1, 500, 0, 7);
+        for (now, logical) in [(reading(1, 530, 1_060), 37), (reading(2, 530, 1_060), 7)] {
+            let next = SessionClockAnchor::advance(Some(unknown), now).unwrap();
+            assert_eq!((next.reading, next.logical), (now, logical));
+        }
+        let last = SessionClockAnchor {
+            logical: u64::MAX,
+            ..start
+        };
+        assert_eq!(
+            SessionClockAnchor::advance(Some(last), reading(1, 501, 1_000)),
+            Err(ReadError::InvalidData)
+        );
+    }
+
+    #[test]
+    fn a_command_leaves_the_anchor_at_its_instant_and_never_before_it() {
+        let held = anchor(1, 500, 1, 7);
+        assert_eq!(held.at(7), Ok(held));
+        assert_eq!(held.at(0), Ok(held));
+        let later = held.at(12).unwrap();
+        assert_eq!(later.logical, 12);
+        assert_eq!(later.reading.tick, 505);
+        assert_eq!(later.reading.civil, SECOND + 5);
+        assert_eq!(anchor(1, 500, 0, 7).at(12).unwrap().reading.civil, 0);
+        assert_eq!(held.at(u64::MAX), Err(ReadError::InvalidData));
+    }
 
     /// What a message takes does not depend on the size of the budget.
     const OURS: Budget = Budget::of(0);

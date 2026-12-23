@@ -64,7 +64,7 @@ use crate::runtime::timers::Timers;
 use crate::runtime::turns::ReadLine;
 use crate::runtime::waiting_frames::{FrameLink, waiting_frames};
 use crate::runtime::{Fewest, FrameKind, Limits, StopPhase, StopWait};
-use crate::session_time::SessionClock;
+use crate::session_time::BrokerClock;
 use crate::wake::{Signalled, Wake};
 use crate::writer::{
     ControlRequest, ControlResponse, Failure, Request, Response, ShardStoreHandle,
@@ -602,7 +602,7 @@ pub(crate) struct ShardStart {
     inbox: Arc<ShardInbox>,
     notices: Arc<Notices>,
     events: Events,
-    clock: Arc<dyn SessionClock>,
+    clock: Arc<BrokerClock>,
     limits: Limits,
     cancel: Arc<AtomicBool>,
     stop: SyncArc<SyncAtomicBool>,
@@ -926,7 +926,7 @@ impl ShardPool {
         access: (SharedAccess, u64),
         limits: Limits,
         events: Events,
-        clock: Arc<dyn SessionClock>,
+        clock: Arc<BrokerClock>,
         coord_wake: Wake,
         cancel: Arc<AtomicBool>,
     ) -> Result<Self, SpawnFailure> {
@@ -962,7 +962,7 @@ impl ShardPool {
         access: (SharedAccess, u64),
         limits: Limits,
         events: Events,
-        clock: Arc<dyn SessionClock>,
+        clock: Arc<BrokerClock>,
         coord_wake: Wake,
         cancel: Arc<AtomicBool>,
     ) -> Result<(Self, Vec<SteppedShard>), (SpawnFailure, Vec<SteppedShard>)> {
@@ -999,7 +999,7 @@ impl ShardPool {
         access: (SharedAccess, u64),
         limits: Limits,
         events: Events,
-        clock: Arc<dyn SessionClock>,
+        clock: Arc<BrokerClock>,
         coord_wake: Wake,
         cancel: Arc<AtomicBool>,
         mut launch: impl FnMut(
@@ -2071,7 +2071,7 @@ struct DeliveryShardWorker {
     io_inbox: Arc<ShardInbox>,
     notices: Arc<Notices>,
     events: Events,
-    clock: Arc<dyn SessionClock>,
+    clock: Arc<BrokerClock>,
     limits: Limits,
     cancel: Arc<AtomicBool>,
     started: Instant,
@@ -2158,7 +2158,7 @@ impl DeliveryShardWorker {
         io_inbox: Arc<ShardInbox>,
         notices: Arc<Notices>,
         events: Events,
-        clock: Arc<dyn SessionClock>,
+        clock: Arc<BrokerClock>,
         limits: Limits,
         cancel: Arc<AtomicBool>,
         stop: SyncArc<SyncAtomicBool>,
@@ -2406,18 +2406,11 @@ impl DeliveryShardWorker {
     }
 
     fn message_now(&mut self) -> Result<MessageTime, Failure> {
-        let reading = self
+        let now = self
             .clock
-            .read()
+            .now()
             .map_err(|error| Failure::plain(error.code()))?;
-        let now = MessageTime {
-            domain: reading.domain,
-            tick: reading.tick,
-        };
-        if self
-            .message_last_time
-            .is_some_and(|last| last.domain == now.domain && now.tick < last.tick)
-        {
+        if self.message_last_time.is_some_and(|last| now < last) {
             return Err(Failure::plain("message_clock_regressed"));
         }
         self.message_last_time = Some(now);
@@ -2895,14 +2888,12 @@ impl DeliveryShardWorker {
                 } => {
                     #[cfg(feature = "model-trace")]
                     let traced = match &written {
-                        Written::Started { correlation }
-                        | Written::NotStarted { correlation, .. }
+                        Written::NotStarted { correlation }
                         | Written::Complete { correlation, .. }
                         | Written::Failed { correlation, .. } => *correlation,
                     };
                     let reported = match &written {
-                        Written::Started { correlation }
-                        | Written::NotStarted { correlation, .. }
+                        Written::NotStarted { correlation }
                         | Written::Complete { correlation, .. }
                         | Written::Failed { correlation, .. } => *correlation,
                     };
@@ -2962,43 +2953,23 @@ impl DeliveryShardWorker {
         written: Written,
     ) -> Result<(), Failure> {
         match written {
-            Written::Started {
-                correlation: Some((effect, connection)),
-            } => {
-                if self.written_frame_is_pending(route, effect, connection)? {
-                    self.push_terminal_back(Input::FrameResult {
-                        effect,
-                        connection,
-                        progress: FrameProgress::Started,
-                    });
-                }
-            }
             Written::NotStarted {
                 correlation: Some((effect, connection)),
-                reason,
             } => {
                 if self.written_frame_is_pending(route, effect, connection)?
                     && let Some(frame) = self.frames.remove(&effect)
                 {
                     if frame.kind == FrameKind::Publish0 {
-                        let drop_reason = match reason {
-                            mqttiumd_contract::message_expiry::MessageExpiryBlock::Expired => {
-                                Qos0DropReason::MessageExpired
-                            }
-                            mqttiumd_contract::message_expiry::MessageExpiryBlock::TemporalUncertain => {
-                                Qos0DropReason::TemporalUncertain
-                            }
-                        };
                         self.push_terminal_back(Input::Qos0EmitRefused {
                             effect,
                             connection,
-                            reason: drop_reason,
+                            reason: Qos0DropReason::MessageExpired,
                         });
                     } else {
                         self.push_terminal_back(Input::FrameResult {
                             effect,
                             connection,
-                            progress: FrameProgress::NotStarted { reason },
+                            progress: FrameProgress::Expired,
                         });
                     }
                 }
@@ -3126,7 +3097,7 @@ impl DeliveryShardWorker {
             match self.detach_progress(key) {
                 ShardAckProgress::Waiting => {}
                 ShardAckProgress::WaitingForRoom => awaits_room = true,
-                progress => actionable.push((key, progress)),
+                ShardAckProgress::Settled => actionable.push(key),
             }
         };
         if looks.every {
@@ -3160,11 +3131,7 @@ impl DeliveryShardWorker {
         looks.sessions.clear();
         looks.every = awaits_room;
         self.detach_looks = looks;
-        for (key, progress) in actionable {
-            if progress == ShardAckProgress::WorkReady {
-                self.queue_work(key.session);
-                continue;
-            }
+        for key in actionable {
             // An earlier detach of this pass may have taken the places the
             // drops of this generation's held QoS 0 deliveries need: the
             // fence is read again against the box as it is now.
@@ -3983,7 +3950,6 @@ impl DeliveryShardWorker {
                             CommitFacts::DeliveryFinished { target, .. }
                             | CommitFacts::DeliveryClaimed { target, .. }
                             | CommitFacts::DeliveryConsumed { target, .. }
-                            | CommitFacts::DeliveryStarted { target, .. }
                             | CommitFacts::DeliveryPubrelReady { target, .. }
                             | CommitFacts::DeliveryExpired { target, .. },
                         )),
@@ -4533,7 +4499,7 @@ impl EffectSink for ShardSink<'_> {
             || self
                 .terminal_inputs
                 .len()
-                .saturating_add(2 * (self.frames.len() + 1))
+                .saturating_add(self.frames.len() + 1)
                 > self.limits.terminal_inputs)
         {
             return refused(effect, SubmitBlock::QueueFull);
@@ -4659,7 +4625,6 @@ impl EffectSink for ShardSink<'_> {
             Effect::EmitPublish {
                 expiry,
                 properties,
-                started,
                 report,
                 connection,
                 delivery,
@@ -4720,7 +4685,7 @@ impl EffectSink for ShardSink<'_> {
                     Box::new(WriteExpiry {
                         expiry,
                         value_offset: encoded.expiry_value_offset,
-                        started: *started,
+                        started: dup,
                     })
                 });
                 let binding_key = (connection, packet_id);

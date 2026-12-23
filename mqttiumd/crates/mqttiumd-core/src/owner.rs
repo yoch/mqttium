@@ -57,9 +57,7 @@ use crate::credits::{Credits, ReleaseOutcome};
 use crate::filter_hash::FilterKey;
 use crate::leases::{LeaseRefused, LeaseTable};
 
-use crate::contract::message_expiry::{
-    ExpiryState, MessageExpiry, MessageExpiryBlock, MessageTime,
-};
+use crate::contract::message_expiry::{ExpiryState, MessageExpiry, MessageTime};
 use crate::slab::{BoundedSlab, SmallIndexSet, UnorderedIndexSet};
 
 mod connections;
@@ -580,7 +578,6 @@ impl InFlight {
 enum DeliveryFactKind {
     Claimed,
     Finished,
-    Started,
     PubrelReady,
     Expired,
 }
@@ -641,12 +638,6 @@ impl CompactFacts {
                 packet_id,
                 claim,
             }
-            | CommitFacts::DeliveryStarted {
-                delivery,
-                target,
-                packet_id,
-                claim,
-            }
             | CommitFacts::DeliveryPubrelReady {
                 delivery,
                 target,
@@ -667,7 +658,6 @@ impl CompactFacts {
                 let kind = match facts {
                     CommitFacts::DeliveryClaimed { .. } => DeliveryFactKind::Claimed,
                     CommitFacts::DeliveryFinished { .. } => DeliveryFactKind::Finished,
-                    CommitFacts::DeliveryStarted { .. } => DeliveryFactKind::Started,
                     CommitFacts::DeliveryPubrelReady { .. } => DeliveryFactKind::PubrelReady,
                     CommitFacts::DeliveryExpired { .. } => DeliveryFactKind::Expired,
                     _ => panic!("matched delivery commit facts variant"),
@@ -746,18 +736,6 @@ impl CompactFacts {
                         claim,
                     } => (
                         DeliveryFactKind::Finished,
-                        delivery,
-                        target,
-                        packet_id,
-                        claim,
-                    ),
-                    CommitFacts::DeliveryStarted {
-                        delivery,
-                        target,
-                        packet_id,
-                        claim,
-                    } => (
-                        DeliveryFactKind::Started,
                         delivery,
                         target,
                         packet_id,
@@ -2309,8 +2287,7 @@ impl Owner {
         if let Some(old) = replaced {
             self.keep_discovery_of(session, old);
             // What it held goes with it: the next one reads it back.
-            let now = self.message_now;
-            self.pubsub.deliveries.evict_session(session, None, 0, now);
+            self.pubsub.deliveries.evict_session(session, None, 0);
         }
         if let Some(new) = connection {
             self.session_by_conn.insert(new, index);
@@ -3483,13 +3460,7 @@ impl Owner {
         oracle: &mut Option<&mut (dyn InlineClaimOracle + 'o)>,
     ) -> Result<Change, Stop> {
         if let Input::MessageClock { now } = input {
-            if self
-                .message_now
-                .is_some_and(|old| old.domain == now.domain && old.tick > now.tick)
-            {
-                return Err(IMPOSSIBLE);
-            }
-            if !self.pubsub.accepts_message_time(*now) {
+            if self.message_now.is_some_and(|before| before > *now) {
                 return Err(IMPOSSIBLE);
             }
             return Ok(Change::MessageClock(*now));
@@ -4171,18 +4142,6 @@ impl Owner {
 
     /// A new PUBLISH: identities, hierarchical routing from the recovered
     /// routes, a frozen recipe, `Persist`.
-    fn check_message_expiry(&self, expiry: Option<MessageExpiry>) -> Result<(), Stop> {
-        if expiry.is_some_and(|expiry| {
-            expiry.deadline().is_err()
-                || self
-                    .message_now
-                    .is_some_and(|now| expiry.state(now).is_err())
-        }) {
-            return Err(IMPOSSIBLE);
-        }
-        Ok(())
-    }
-
     fn plan_admission<'o>(
         &self,
         session: usize,
@@ -4211,7 +4170,6 @@ impl Owner {
         {
             return Err(IMPOSSIBLE);
         }
-        self.check_message_expiry(*expiry)?;
         let (qos, packet_id) = (*qos, *packet_id);
         let (connection, _) = publish_origin;
         let (Some(limits), Some(route_revision)) = (self.limits, self.route_revision) else {
@@ -5492,14 +5450,13 @@ impl Owner {
                     target_revision,
                     qos,
                     claim,
-                    expiry,
-                    started,
                     ..
                 } => self.valid_outbound_fact(
                     *delivery,
                     *target,
                     *target_revision,
-                    (*qos, *claim, *expiry, *started),
+                    *qos,
+                    *claim,
                     &page,
                 ),
                 RecoveredFact::Epoch { incarnation, epoch } => {
@@ -5846,18 +5803,12 @@ impl Owner {
                 self.last_step_absorbed = true;
             }
             Change::MessageClock(now) => {
-                let before = self.message_now.replace(now);
-                let ages_change = before.is_none_or(|before| before.domain != now.domain);
-                // In another domain a copy that expires has an unknown age: a
-                // replay does not wait for it any more.
-                if ages_change {
+                // A page is asked for at an instant, so none was before this one.
+                if self.message_now.replace(now).is_none() {
                     self.wake_replays();
                 }
                 let mut evicted = alloc::vec::Vec::new();
                 self.pubsub.evict_expired_cache(now, &mut evicted);
-                if ages_change {
-                    self.ages_changed();
-                }
                 // A copy evicted in front of a sendable one leaves its
                 // session work: it is named, as every removal names it.
                 for target in evicted {
@@ -6398,7 +6349,6 @@ impl Owner {
                 qos,
                 claim,
                 expiry,
-                started,
                 cause,
                 order_rev,
             } => self.add_outbound_fact(
@@ -6409,7 +6359,7 @@ impl Owner {
                 *target,
                 *target_revision,
                 *cause,
-                (*qos, *claim, *expiry, *started),
+                (*qos, *claim, *expiry),
             )?,
             RecoveredFact::Epoch { .. } => self.epoch_recovered = true,
             RecoveredFact::Limits {

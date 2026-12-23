@@ -102,6 +102,10 @@ fn answers_behind_a_full_box(writers: Writers) {
         );
         assert!(renewed.is_ok(), "{writers:?}: {renewed:?}");
         runtime.limits.frames = 1;
+        // No room comes back while the test holds the frame: a packet of the
+        // publishers waits as long as the test does.
+        runtime.limits.settings.bounds.credit = PATIENCE;
+        runtime.peer_deadlines.bounds.credit = PATIENCE;
         let output = runtime.peers[&pinger].io.wire_pause();
         output.hold_output(true);
         runtime.packet(pinger, 0xc0, Vec::new()).unwrap();

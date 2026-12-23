@@ -26,7 +26,6 @@ RETAINED_QOS0 = 11
 REPLAY_SUBSCRIPTIONS = 12
 EXPIRING_PUBLICATION = 13
 TIMED_REPLAY_SUBSCRIPTIONS = 14
-MARK_DELIVERY_STARTED = 15
 EXPIRE_DELIVERY = 16
 WILL_PUBLICATION = 17
 RETAINED_WILL_PUBLICATION = 18
@@ -253,8 +252,9 @@ class ReplaySubscriptions:
 
 @dataclass(frozen=True)
 class MessageTime:
-    domain: bytes
-    tick: int
+    """An instant of the broker's time, in nanoseconds."""
+
+    logical: int
 
 
 @dataclass(frozen=True)
@@ -264,7 +264,7 @@ class MessageExpiry:
 
     @property
     def deadline(self) -> int:
-        return self.observed.tick + self.interval * 1_000_000_000
+        return min(self.observed.logical + self.interval * 1_000_000_000, 0xFFFF_FFFF_FFFF_FFFF)
 
 
 @dataclass(frozen=True)
@@ -289,11 +289,6 @@ class TimedReplaySubscriptions:
     @property
     def operation(self) -> tuple:
         return self.replay.operation
-
-
-@dataclass(frozen=True)
-class MarkDeliveryStarted(Finish):
-    kind = "MarkDeliveryStarted"
 
 
 @dataclass(frozen=True)
@@ -479,13 +474,10 @@ class _Reader:
         return client
 
     def message_time(self) -> MessageTime:
-        return MessageTime(self.take(32), self.number(8))
+        return MessageTime(self.number(8))
 
     def message_expiry(self) -> MessageExpiry:
-        value = MessageExpiry(self.message_time(), self.number(4))
-        if value.deadline > 0xFFFF_FFFF_FFFF_FFFF:
-            raise RecipeError("message expiry deadline overflow")
-        return value
+        return MessageExpiry(self.message_time(), self.number(4))
 
     def will_spec(self, retain: bool) -> WillSpec:
         length = self.number(2)
@@ -872,15 +864,13 @@ def decode(data: bytes, *, _target_limit: int | None = None):
             raise RecipeError("noncanonical subscription options")
         cls = Subscriptions if kind == CHANGE_SUBSCRIPTIONS else UpdateSubscriptions
         recipe = cls(operation, session, revision, route_revision, tuple(changes))
-    elif kind in (CLAIM_DELIVERY, FINISH_DELIVERY, MARK_DELIVERY_STARTED, EXPIRE_DELIVERY, PREPARE_PUBREL):
+    elif kind in (CLAIM_DELIVERY, FINISH_DELIVERY, EXPIRE_DELIVERY, PREPARE_PUBREL):
         fields = (reader.scoped(), reader.scoped(), reader.number(4),
                   reader.number(8), reader.number(8), reader.number(2))
         if fields[-1] == 0:
             raise RecipeError("invalid outbound packet identifier")
         if kind == CLAIM_DELIVERY:
             recipe = Claim(*fields)
-        elif kind == MARK_DELIVERY_STARTED:
-            recipe = MarkDeliveryStarted(*fields, reader.scoped())
         elif kind == PREPARE_PUBREL:
             recipe = PreparePubrel(*fields, reader.scoped())
         else:
@@ -889,9 +879,7 @@ def decode(data: bytes, *, _target_limit: int | None = None):
                 recipe = finish
             else:
                 expiry, observed = reader.message_expiry(), reader.message_time()
-                if observed.domain != expiry.observed.domain:
-                    raise RecipeError("message time is uncertain")
-                if observed.tick < expiry.deadline:
+                if observed.logical < expiry.deadline:
                     raise RecipeError("message is not established expired")
                 recipe = ExpireDelivery(finish, expiry, observed)
     elif kind == CONSUME_DELIVERY:

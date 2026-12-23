@@ -299,7 +299,7 @@ def register(ct: ModuleType):
             "owner": 0,
             "generations": [1, 3],
             "out_slots": 256,
-            "written_cap": 522,
+            "written_cap": 265,
             "preserve": True,
             "deferred": False,
             "version": "3.1.1",

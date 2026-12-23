@@ -294,7 +294,7 @@ impl EffectSink for Sink<'_, '_> {
                 if self
                     .terminal_inputs
                     .len()
-                    .checked_add(2 * self.frames.len())
+                    .checked_add(self.frames.len())
                     .is_none_or(|used| used >= self.limits.terminal_inputs)
                     || self.frames.len() >= self.limits.frames
                 {
@@ -707,7 +707,7 @@ impl EffectSink for Sink<'_, '_> {
                 if self
                     .terminal_inputs
                     .len()
-                    .checked_add(2 * self.frames.len())
+                    .checked_add(self.frames.len())
                     .is_none_or(|used| used >= self.limits.terminal_inputs)
                     || self.frames.len() >= self.limits.frames
                 {
@@ -1024,7 +1024,6 @@ impl EffectSink for Sink<'_, '_> {
             Effect::EmitPublish {
                 expiry,
                 properties,
-                started,
                 report,
                 connection,
                 delivery,
@@ -1078,7 +1077,7 @@ impl EffectSink for Sink<'_, '_> {
                 if self
                     .terminal_inputs
                     .len()
-                    .checked_add(2 * self.frames.len())
+                    .checked_add(self.frames.len())
                     .is_none_or(|used| used >= self.limits.terminal_inputs)
                     || self.frames.len() >= self.limits.frames
                 {
@@ -1135,7 +1134,7 @@ impl EffectSink for Sink<'_, '_> {
                     Box::new(net::WriteExpiry {
                         expiry,
                         value_offset: encoded.expiry_value_offset,
-                        started: *started,
+                        started: dup,
                     })
                 });
                 let binding_key = (connection, packet_id);

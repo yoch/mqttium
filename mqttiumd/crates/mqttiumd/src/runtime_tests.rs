@@ -1,6 +1,7 @@
 //! Regressions of the real product reactor and its socket/writer adapters.
 use super::start::run_inner;
 use super::*;
+use crate::session_time::SessionClock;
 
 /// The ordinary lane of the bounded profile these tests run with: the
 /// share of sixteen connections and the window of each.
@@ -437,11 +438,13 @@ fn with_runtime_at(
         last_message_clock_sync: Instant::now(),
         message_clock_needed: true,
         clock: boot.clock,
+        civil: boot.civil,
         system_clock: boot.system_clock,
         clock_anchor: boot.clock_anchor,
         clock_checkpoint: None,
         clock_checkpoint_deferred: super::wait_bound::OwedInstant::NONE,
         last_clock_checkpoint: Instant::now(),
+        anchor_used: false,
         checkpoint_degraded: false,
         expiry_timers: BTreeMap::new(),
         session_deadlines: SessionDeadlines::default(),
@@ -520,7 +523,7 @@ fn with_runtime_at(
         #[cfg(test)]
         force_pubrec_capacity: None,
         #[cfg(test)]
-        hold_delivery_started: false,
+        hold_delivery_claimed: false,
         hold_effects: false,
         hold_inbound_released: false,
         #[cfg(test)]
@@ -2385,31 +2388,24 @@ fn expiring_received_puback_disconnect_preserves_exact_durable_finish() {
         assert_eq!(body.last(), Some(&b'v'));
         // Observe authentic writer receipts only to establish the cut. Forward
         // those same values unchanged to the unread reactor lane: no invented
-        // FrameResult or StoreReply and no owner knowledge of Started yet.
+        // FrameResult or StoreReply.
         let (held_tx, held_rx) = std::sync::mpsc::sync_channel(net::WRITTEN_SLOTS);
-        let mut genuine_started = false;
         loop {
             let receipt = runtime.peers[&subscriber]
                 .io
                 .written
                 .recv_timeout(PATIENCE)
                 .unwrap();
-            genuine_started |= matches!(&receipt, net::Written::Started { correlation: Some((effect, key)) } if *effect == target.frame && *key == connection);
             let complete = matches!(&receipt, net::Written::Complete { correlation: Some((effect, key)), .. } if *effect == target.frame && *key == connection);
             held_tx.send(receipt).unwrap();
             if complete {
                 break;
             }
         }
-        assert!(
-            genuine_started,
-            "actual positive socket write receipt must precede Complete"
-        );
         runtime.peers.get_mut(&subscriber).unwrap().io.written = held_rx.into();
         let before =
             mqttiumd_store_sqlite::SqliteStore::inspect(&path.join("store.sqlite")).unwrap();
         assert_eq!(before.outbound[&target.delivery].claim, target.claim);
-        assert!(!before.outbound[&target.delivery].started);
         // Valid PUBACK then ordinary MQTT DISCONNECT in stream order; the
         // runtime's decoder entry point freezes the exact registered target.
         runtime
@@ -2466,6 +2462,96 @@ fn expiring_received_puback_disconnect_preserves_exact_durable_finish() {
             after.outbound.get(&target.delivery),
             after.obligations.get(&target.delivery)
         );
+    });
+}
+
+/// The connection of a PUBLISH ends before the broker reads that it left:
+/// the store keeps a claim that does not say it was sent. Once the lifetime
+/// of its message has passed, it is sent again to the client that comes
+/// back, with its identifier and an interval of 0, and its PUBACK ends it.
+#[test]
+fn a_publish_that_may_have_left_is_sent_again_after_its_lifetime() {
+    with_runtime(128, |runtime, path| {
+        let store = path.join("store.sqlite");
+        let quiet = |r: &Runtime<'_>| {
+            r.inflight.is_empty()
+                && r.inputs.is_empty()
+                && r.session_requests.is_empty()
+                && r.lifecycle_inflight.is_empty()
+        };
+        let (subscriber, mut receiver) = peer(runtime);
+        runtime
+            .connect(subscriber, connect_packet(b"unmarked-subscriber"))
+            .unwrap();
+        until(runtime, quiet);
+        assert_eq!(read_frame(&mut receiver).0, 0x20);
+        runtime
+            .packet(subscriber, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
+            .unwrap();
+        until(runtime, quiet);
+        assert_eq!(read_frame(&mut receiver).0, 0x90);
+        let connection = ConnectionKey {
+            session: runtime.sessions[b"unmarked-subscriber".as_slice()].id,
+            generation: subscriber,
+        };
+        let (publisher, mut sender) = peer(runtime);
+        runtime
+            .connect(publisher, connect_packet(b"unmarked-publisher"))
+            .unwrap();
+        until(runtime, quiet);
+        assert_eq!(read_frame(&mut sender).0, 0x20);
+        let published = Instant::now();
+        runtime
+            .packet(
+                publisher,
+                0x32,
+                vec![0, 1, b't', 0, 1, 5, 2, 0, 0, 0, 1, b'v'],
+            )
+            .unwrap();
+        let identifier = OutboundPacketId::new(1).unwrap();
+        until_without_socket_receipts(runtime, |r| {
+            r.outgoing_bindings.contains_key(&(connection, identifier))
+        });
+        let target = runtime.outgoing_bindings[&(connection, identifier)];
+        let (header, sent) = read_frame(&mut receiver);
+        assert_eq!((header, sent.last()), (0x32, Some(&b'v')));
+
+        // The end of the connection is read first, the receipts after it.
+        let (late, receipts) = std::sync::mpsc::sync_channel(net::WRITTEN_SLOTS);
+        let written = std::mem::replace(
+            &mut runtime.peers.get_mut(&subscriber).unwrap().io.written,
+            receipts.into(),
+        );
+        runtime.packet(subscriber, 0xe0, vec![]).unwrap();
+        runtime.drain_inputs().unwrap();
+        loop {
+            let receipt = written.recv_timeout(PATIENCE).unwrap();
+            let last = matches!(&receipt, net::Written::Complete { correlation: Some((effect, _)), .. } if *effect == target.frame);
+            late.send(receipt).unwrap();
+            if last {
+                break;
+            }
+        }
+        until(runtime, quiet);
+        let state = mqttiumd_store_sqlite::SqliteStore::inspect(&store).unwrap();
+        assert_eq!(state.outbound[&target.delivery].claim, target.claim);
+
+        thread::sleep(Duration::from_millis(1_100).saturating_sub(published.elapsed()));
+        let (resumed, mut receiver) = peer(runtime);
+        runtime
+            .connect(resumed, connect_packet(b"unmarked-subscriber"))
+            .unwrap();
+        let (header, connack) = served_frame(runtime, &mut receiver);
+        assert_eq!((header, connack[0] & 1), (0x20, 1), "Session Present");
+        let (header, again) = served_frame(runtime, &mut receiver);
+        assert_eq!(header, 0x3a, "QoS 1, DUP");
+        assert_eq!(again, [0, 1, b't', 0, 1, 5, 2, 0, 0, 0, 0, b'v']);
+        runtime.packet(resumed, 0x40, vec![0, 1]).unwrap();
+        until(runtime, |r| {
+            quiet(r) && r.owner.session_status().outgoing == 0
+        });
+        let state = mqttiumd_store_sqlite::SqliteStore::inspect(&store).unwrap();
+        assert!(state.outbound.is_empty() && state.obligations.is_empty());
     });
 }
 
@@ -2560,10 +2646,7 @@ fn mqtt311_lookahead(case: LookaheadCase) {
         publish(runtime, source, window + 1);
         let waiting = runtime.peers.get_mut(&source).unwrap();
         assert!(waiting.deferred_publish().is_some());
-        let observed = Ok(MessageTime {
-            domain: [1; 32],
-            tick: 0,
-        });
+        let observed = Ok(MessageTime { logical: 0 });
         if matches!(case, LookaheadCase::ByteBound) {
             // Two ordinary QoS 0 bodies, each within the supported payload bound.
             for size in [BEHIND_BYTES / 2, BEHIND_BYTES - BEHIND_BYTES / 2] {
@@ -4935,6 +5018,7 @@ fn a_framed_publish_waiting_for_connack_keeps_its_reader_expiry_origin() {
     let sample = |tick| SessionClockReading {
         domain: [83; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(FakeClock::new(sample(100)));
     with_runtime_clock(128, clock.clone(), |runtime, directory| {
@@ -4979,7 +5063,7 @@ fn a_framed_publish_waiting_for_connack_keeps_its_reader_expiry_origin() {
             .find(|event| event["kind"] == "message_expiry_received")
             .unwrap();
         assert_eq!(
-            ingress["details"]["tick"], "100",
+            ingress["details"]["logical"], "0",
             "queued_expiry_origin_was_refreshed"
         );
         assert_eq!(ingress["details"]["authority"], "reader_frame_completion");
@@ -5000,6 +5084,7 @@ fn the_largest_client_topic_fits_the_journal_record_budget() {
     let clock = Arc::new(FakeClock::new(SessionClockReading {
         domain: [0xab; 32],
         tick: u64::MAX / 2,
+        civil: 0,
     }));
     with_runtime_clock(128, clock, |runtime, directory| {
         let (generation, mut client) = peer(runtime);
@@ -5067,6 +5152,7 @@ fn a_regressed_reader_sample_is_not_reclassified_as_message_expiration() {
     let sample = |tick| SessionClockReading {
         domain: [87; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(FakeClock::new(sample(10_000_000_000)));
     with_runtime_clock(128, clock.clone(), |runtime, directory| {
@@ -5107,69 +5193,51 @@ fn a_regressed_reader_sample_is_not_reclassified_as_message_expiration() {
 }
 
 #[test]
-fn a_frozen_reader_clock_error_or_domain_change_cannot_refresh_a_timed_publish() {
+fn a_frozen_reader_clock_error_cannot_refresh_a_timed_publish() {
     use crate::session_time::{TimeError, testing::FakeClock};
-    for reader_error in [true, false] {
-        let sample = |tick| SessionClockReading {
-            domain: [84; 32],
-            tick,
+    let sample = |tick| SessionClockReading {
+        domain: [84; 32],
+        tick,
+        civil: 0,
+    };
+    let clock = Arc::new(FakeClock::new(sample(100)));
+    with_runtime_clock(128, clock.clone(), |runtime, directory| {
+        let (generation, mut client) = peer(runtime);
+        runtime
+            .connect(generation, connect_packet(b"expiry-reader-error"))
+            .unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut client).0, 0x20);
+        clock.fail(TimeError::ClockUnavailable);
+        client
+            .write_all(&[0x31, 10, 0, 1, b't', 5, 2, 0, 0, 0, 1, b'v'])
+            .unwrap();
+        let net::Incoming::Packet {
+            first,
+            body,
+            observed,
+        } = runtime.peers[&generation]
+            .io
+            .incoming
+            .recv_timeout(PATIENCE)
+            .unwrap()
+        else {
+            panic!("actual framed PUBLISH");
         };
-        let clock = Arc::new(FakeClock::new(sample(100)));
-        with_runtime_clock(128, clock.clone(), |runtime, directory| {
-            let (generation, mut client) = peer(runtime);
-            runtime
-                .connect(generation, connect_packet(b"expiry-reader-error"))
-                .unwrap();
-            until(runtime, |r| r.session_requests.is_empty());
-            assert_eq!(read_frame(&mut client).0, 0x20);
-            if reader_error {
-                clock.fail(TimeError::ClockUnavailable);
-            }
-            client
-                .write_all(&[0x31, 10, 0, 1, b't', 5, 2, 0, 0, 0, 1, b'v'])
-                .unwrap();
-            let net::Incoming::Packet {
-                first,
-                body,
-                observed,
-            } = runtime.peers[&generation]
-                .io
-                .incoming
-                .recv_timeout(PATIENCE)
-                .unwrap()
-            else {
-                panic!("actual framed PUBLISH");
-            };
-            assert_eq!(observed.is_err(), reader_error);
-            if reader_error {
-                clock.set(sample(2_000_000_100));
-            } else {
-                clock.set(SessionClockReading {
-                    domain: [85; 32],
-                    tick: 2_000_000_100,
-                });
-            }
-            let error = runtime
-                .packet_at(generation, first, body, observed)
-                .expect_err("uncertain_reader_observation_was_refreshed");
-            assert_eq!(
-                error.code,
-                if reader_error {
-                    "session_clock_unavailable"
-                } else {
-                    "session_clock_domain_changed"
-                }
-            );
-            let state =
-                mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
-                    .unwrap();
-            assert!(
-                state.retained.is_empty(),
-                "uncertain_reader_observation_created_fresh_retained"
-            );
-            assert!(state.publications.is_empty());
-        });
-    }
+        assert!(observed.is_err());
+        clock.set(sample(2_000_000_100));
+        let error = runtime
+            .packet_at(generation, first, body, observed)
+            .expect_err("uncertain_reader_observation_was_refreshed");
+        assert_eq!(error.code, "session_clock_unavailable");
+        let state =
+            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+        assert!(
+            state.retained.is_empty(),
+            "uncertain_reader_observation_created_fresh_retained"
+        );
+        assert!(state.publications.is_empty());
+    });
 }
 
 #[test]
@@ -5178,6 +5246,7 @@ fn an_untimed_packet_does_not_acquire_a_reader_clock_dependency() {
     let sample = |tick| SessionClockReading {
         domain: [86; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(FakeClock::new(sample(100)));
     with_runtime_clock(128, clock.clone(), |runtime, _| {
@@ -6278,6 +6347,7 @@ fn the_first_refusal_stays_the_result_of_a_direct_run() {
                 snapshot_interval: None,
             },
             crate::writer::limits(crate::writer::STORED_BYTES).into(),
+            crate::session_time::ClockStart::DEFAULT,
         )
         .unwrap();
         if failing == "events_dropped" {
@@ -8076,6 +8146,7 @@ fn a_real_duplicated_message_expiry_reply_cannot_reapply_removed_deliveries() {
     let sample = |tick| SessionClockReading {
         domain: [77; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(FakeClock::new(sample(100)));
     with_runtime_clock(128, clock.clone(), |runtime, directory| {
@@ -8167,6 +8238,7 @@ fn a_stopped_clock_cannot_reuse_a_completed_message_expiry_header() {
     let sample = |tick| SessionClockReading {
         domain: [78; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(FakeClock::new(sample(100)));
     with_runtime_clock(128, clock.clone(), |runtime, directory| {
@@ -8214,6 +8286,7 @@ fn all_pages_of_a_real_message_expiry_scan_keep_the_first_observation() {
     let sample = |tick| SessionClockReading {
         domain: [81; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(FakeClock::new(sample(100)));
     with_runtime_clock(128, clock.clone(), |runtime, directory| {
@@ -8285,6 +8358,7 @@ fn the_real_writer_duplicate_expiry_hook_is_applied_once() {
     let clock = Arc::new(FakeClock::new(SessionClockReading {
         domain: [82; 32],
         tick: 100,
+        civil: 0,
     }));
     with_runtime_clock_hooks(
         128,
@@ -8327,6 +8401,7 @@ fn a_lost_real_expiry_reply_retries_its_frozen_header_and_observes_empty_success
     let sample = |tick| SessionClockReading {
         domain: [79; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(FakeClock::new(sample(100)));
     with_runtime_clock_hooks(
@@ -8372,13 +8447,13 @@ fn a_lost_real_expiry_reply_retries_its_frozen_header_and_observes_empty_success
                 .iter()
                 .find(|event| event["kind"] == "message_expiry_retry_applied")
                 .expect("empty_retry_success_not_observed");
-            for field in ["domain", "tick", "after"] {
+            for field in ["logical", "after"] {
                 assert_eq!(
                     retry["details"][field], applied["details"][field],
                     "retry_header_changed"
                 );
             }
-            assert_eq!(applied["details"]["tick"], "100");
+            assert_eq!(applied["details"]["logical"], "0");
             assert_eq!(applied["details"]["after"], "");
             assert_eq!(applied["details"]["removed"], 0);
             assert!(
@@ -8399,6 +8474,7 @@ fn repeated_real_expiry_reply_loss_stops_at_the_finite_retry_budget() {
     let clock = Arc::new(FakeClock::new(SessionClockReading {
         domain: [80; 32],
         tick: 100,
+        civil: 0,
     }));
     with_runtime_clock_hooks(
         128,
@@ -9026,8 +9102,8 @@ fn accepted_frames_reserve_their_terminal_fact_before_reactor_backpressure() {
             r.frames.is_empty() && r.inputs.is_empty() && r.work_reads.is_empty()
         });
         let mut retained = false;
-        // Drive the configured reservation to saturation, including both start
-        // and terminal facts reserved for expiring frames.
+        // Drive the configured reservation to saturation, with the fact
+        // reserved for each accepted frame.
         for _ in 0..(2 * TERMINAL_INPUTS / CONNECTIONS + 2) {
             for generation in &generations {
                 for _ in 0..3 {
@@ -9036,7 +9112,7 @@ fn accepted_frames_reserve_their_terminal_fact_before_reactor_backpressure() {
             }
             runtime.drain_inputs().unwrap();
             assert!(
-                runtime.terminal_inputs.len() + 2 * runtime.frames.len() <= TERMINAL_INPUTS,
+                runtime.terminal_inputs.len() + runtime.frames.len() <= TERMINAL_INPUTS,
                 "terminal_fact_reservation_overcommitted: facts={} accepted_frames={} reserve={}",
                 runtime.terminal_inputs.len(),
                 runtime.frames.len(),
@@ -9311,6 +9387,7 @@ fn finite_expiry_uses_exact_clock_boundary_and_never_expires_an_active_transport
     let sample = |tick| SessionClockReading {
         domain: [42; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(FakeClock::new(sample(100)));
     with_runtime_clock(128, clock.clone(), |runtime, directory| {
@@ -9358,6 +9435,7 @@ fn due_connect_cannot_resume_while_the_expiration_timer_is_deliberately_unpolled
     let sample = |tick| SessionClockReading {
         domain: [43; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(FakeClock::new(sample(0)));
     with_runtime_clock(128, clock.clone(), |runtime, _| {
@@ -9395,6 +9473,7 @@ fn expired_session_replacement_waits_for_pending_route_admission() {
     let sample = |tick| SessionClockReading {
         domain: [44; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(FakeClock::new(sample(0)));
     with_runtime_clock(128, clock.clone(), |runtime, _| {
@@ -9787,6 +9866,7 @@ fn early_finite_disconnect_keeps_observed_time_when_open_result_is_already_relay
     let sample = |tick| SessionClockReading {
         domain: [44; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(FakeClock::new(sample(0)));
     with_runtime_clock(128, clock.clone(), |runtime, directory| {
@@ -9826,6 +9906,7 @@ fn blocked_expiration_keeps_its_reserved_lane_when_ordinary_inputs_are_full() {
     let sample = |tick| SessionClockReading {
         domain: [45; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(FakeClock::new(sample(0)));
     with_runtime_clock(128, clock.clone(), |runtime, _| {
@@ -9912,6 +9993,7 @@ fn coalesced_clock_cas_reply_does_not_hide_an_uncheckpointed_interval() {
     let sample = |tick| SessionClockReading {
         domain: [46; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(FakeClock::new(sample(0)));
     with_runtime_clock(128, clock.clone(), |runtime, directory| {
@@ -9967,6 +10049,7 @@ fn simultaneous_expiration_is_batched_while_an_independent_connection_pings() {
     let sample = |tick| SessionClockReading {
         domain: [47; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(FakeClock::new(sample(0)));
     with_runtime_clock(128, clock.clone(), |runtime, directory| {
@@ -11654,7 +11737,7 @@ fn blocked_output_and_full_input_preserve_independent_work_and_reconnect_credit(
                     } if effect == old_target.frame && connection == old_connection => {
                         break bytes;
                     }
-                    net::Written::Started { .. } | net::Written::Complete { .. } => {}
+                    net::Written::Complete { .. } => {}
                     other => panic!("unexpected old write observation: {other:?}"),
                 }
             };
@@ -11992,11 +12075,13 @@ fn direct_runtime<'a>(
         last_message_clock_sync: Instant::now(),
         message_clock_needed: true,
         clock: boot.clock,
+        civil: boot.civil,
         system_clock: boot.system_clock,
         clock_anchor: boot.clock_anchor,
         clock_checkpoint: None,
         clock_checkpoint_deferred: super::wait_bound::OwedInstant::NONE,
         last_clock_checkpoint: Instant::now(),
+        anchor_used: false,
         checkpoint_degraded: false,
         expiry_timers: BTreeMap::new(),
         session_deadlines: SessionDeadlines::default(),
@@ -12075,7 +12160,7 @@ fn direct_runtime<'a>(
         #[cfg(test)]
         force_pubrec_capacity: None,
         #[cfg(test)]
-        hold_delivery_started: false,
+        hold_delivery_claimed: false,
         hold_effects: false,
         hold_inbound_released: false,
         #[cfg(test)]
@@ -12213,6 +12298,7 @@ fn direct_volatile_store_commits_inline_and_saves_snapshot() {
             snapshot_interval: Some(Duration::from_secs(60)),
         },
         crate::writer::limits(crate::writer::STORED_BYTES).into(),
+        crate::session_time::ClockStart::DEFAULT,
     )
     .unwrap();
     let mut runtime = direct_runtime(&mut direct, boot, events, 128, 128, Limits::BOUNDED);
@@ -12702,6 +12788,8 @@ mod unread_output;
 mod wait_bound_oracle;
 #[path = "runtime_tests/wait_bound_registry.rs"]
 mod wait_bound_registry;
+#[path = "runtime_tests/wide_expiry.rs"]
+mod wide_expiry;
 #[path = "runtime_tests/will_barrier_quiet.rs"]
 mod will_barrier_quiet;
 #[path = "runtime_tests/will_barrier_wake.rs"]

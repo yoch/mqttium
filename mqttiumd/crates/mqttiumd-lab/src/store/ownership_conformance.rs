@@ -325,10 +325,9 @@ pub fn expired_unswept_session_keeps_its_owner<S: DurableStore>(
     w.store
         .checkpoint_session_clock(
             None,
-            mqttiumd_store_api::SessionClockReading {
-                domain: [7; 32],
-                tick: 0,
-            },
+            super::retained_conformance::expiry::reading(super::retained_conformance::expiry::at(
+                0,
+            )),
         )
         .expect("the first clock checkpoint");
     let open_at = |w: &mut World<S>,

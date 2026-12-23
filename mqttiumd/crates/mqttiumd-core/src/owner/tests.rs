@@ -599,7 +599,6 @@ impl World {
             Recipe::AnnotatedPublication(_)
             | Recipe::ExpiringPublication(_)
             | Recipe::TimedReplaySubscriptions(_)
-            | Recipe::MarkDeliveryStarted(_)
             | Recipe::PreparePubrel(_)
             | Recipe::ExpireDelivery(_)
             | Recipe::ChangeSubscriptions(_)
@@ -664,7 +663,6 @@ impl World {
             | CommitFacts::DeliveryConsumed { .. }
             | CommitFacts::SubscriptionsChanged { .. }
             | CommitFacts::ReplayPageServed { .. }
-            | CommitFacts::DeliveryStarted { .. }
             | CommitFacts::DeliveryPubrelReady { .. }
             | CommitFacts::DeliveryExpired { .. }
             | CommitFacts::DeliveryClaimed { .. }
@@ -6580,10 +6578,7 @@ fn a_subscribe_known_from_its_receipt_agrees_with_its_late_answer() {
     for (receipt_first, copies) in [(true, 0), (true, 1), (false, 0), (false, 1)] {
         let mut world = burst_world();
         world.applied(Input::MessageClock {
-            now: MessageTime {
-                domain: [9; 32],
-                tick: 1,
-            },
+            now: MessageTime { logical: 1 },
         });
         let route_revision = world.owner.route_revision.unwrap().checked_next().unwrap();
         // It reserves the places of the copies it may bring.
@@ -7279,7 +7274,6 @@ fn product_pubsub_recovery_preserves_claim_identity_and_skips_a_new_claim() {
     let mut world = World::with(product_config, EPOCH, CAPACITY);
     let mut item = work_item(0);
     let claim = crate::contract::pubsub::DeliveryClaim {
-        started: false,
         await_pubcomp: false,
         operation: OperationId::new(
             StoreIncarnation::new(INCARNATION),
@@ -7293,7 +7287,6 @@ fn product_pubsub_recovery_preserves_claim_identity_and_skips_a_new_claim() {
     let mut inventory = fixture(EPOCH);
     inventory.push(RecoveredFact::OutboundDelivery {
         expiry: None,
-        started: false,
         delivery: item.delivery,
         target: item.target,
         target_revision: item.target_revision,
@@ -7330,7 +7323,6 @@ fn product_pubsub_recovery_metadata_does_not_enable_legacy_s0_fanout() {
     let mut inventory = fixture(EPOCH);
     inventory.push(RecoveredFact::OutboundDelivery {
         expiry: None,
-        started: false,
         delivery: item.delivery,
         target: item.target,
         target_revision: item.target_revision,
@@ -7913,7 +7905,6 @@ fn product_pubsub_late_work_page_cannot_resurrect_a_finished_obligation() {
         panic!("claim")
     };
     old_item.claim = Some(crate::contract::pubsub::DeliveryClaim {
-        started: false,
         await_pubcomp: false,
         operation: claim,
         packet_id,
@@ -8003,7 +7994,6 @@ fn product_pubsub_work_page_rejects_two_claims_using_the_same_network_identifier
     let mut a = work_item(0);
     let mut b = work_item(1);
     let claim = crate::contract::pubsub::DeliveryClaim {
-        started: false,
         await_pubcomp: false,
         operation: OperationId::new(
             StoreIncarnation::new(INCARNATION),

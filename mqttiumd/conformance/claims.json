@@ -581,10 +581,10 @@
         "source": "audit:L15-CLAIMS"
       },
       "reviewed": {
-        "by": "mqttium-reviewer (Codex)",
-        "at": "c0cc5918",
+        "by": "independent review, one time of the broker",
+        "at": "a730b6ebb5fd",
         "witness": "8f887bab531b1eb5258793291b72634484e05c7d47e752f183750ce0fb9901c8",
-        "mutant": "dcddcab773f42729b465893348c184c92529097c72d4ec36b1a15413b7fd9423"
+        "mutant": "327dfdbda7297c980b0d5fe372e3620487235ce70daa89a496e757c7989936b6"
       },
       "excludes": "Excludes abandoning a started QoS 2 delivery when its filter is removed: the broker must send same-ID PUBREL, replay it on resume before PUBCOMP, and retire the delivery after PUBCOMP."
     },
@@ -609,10 +609,10 @@
         "source": "audit:L15-CLAIMS"
       },
       "reviewed": {
-        "by": "mqttium-reviewer (Codex)",
-        "at": "c0cc5918",
+        "by": "independent review, one time of the broker",
+        "at": "a730b6ebb5fd",
         "witness": "92b7250c741cab8c0db82f54e17eed6c86df6029f1ccae03355a3e24a9fa5d4b",
-        "mutant": "6a8febec0cbfda55815d8e1f7dd66b096ed4f3fc4518cc8fd76f3040d67219bd"
+        "mutant": "b75bc387ec8948607c93290419a80ca1f468675f882c0cea808da13fceab50db"
       },
       "excludes": "Excludes ignoring PUBACK after unsubscribe or discarding the delivery on disconnect without PUBACK: the acknowledged claim retires while connected, and the unacknowledged control replays with DUP and its original identifier."
     },
@@ -721,10 +721,10 @@
         "source": "audit:L15-CLAIMS"
       },
       "reviewed": {
-        "by": "mqttium-reviewer (Codex)",
-        "at": "c0cc5918",
+        "by": "independent review, one time of the broker",
+        "at": "a730b6ebb5fd",
         "witness": "f194c0916336b9d92c5ad6b945635e2ba4ddb20302a9a1d7c660261d06a12ac5",
-        "mutant": "3d1b135dcc8cb00401c18f9dd958f2caf028e9767c1c89c42419ebd61e549dae"
+        "mutant": "3e54d724e10c66448e586f4a53c7a30dce62264e2c91a808c1a34a9351b67364"
       },
       "excludes": "Excludes losing the started QoS 2 exchange at unsubscribe or before PUBCOMP on disconnect: the resumed session must replay same-ID PUBREL and retire the delivery after PUBCOMP."
     },
@@ -749,10 +749,10 @@
         "source": "audit:L15-CLAIMS"
       },
       "reviewed": {
-        "by": "mqttium-reviewer (Codex)",
-        "at": "c0cc5918",
+        "by": "independent review, one time of the broker",
+        "at": "a730b6ebb5fd",
         "witness": "fd89cb159f8f559906b9692c18d05984861108e3600d589b1228b5ec12045493",
-        "mutant": "c4a144b3670ff2dce3a4464599827fa8fb7f2f37b1f05d9baa74fd366aceddba"
+        "mutant": "700927ecf1f92b301bdce857ea399f93ef7b40d48d081bbde89bb0d16a15de01"
       },
       "excludes": "Excludes leaving the acknowledged delivery outstanding until disconnect or losing the unacknowledged delivery that must replay with DUP and its original identifier."
     },
@@ -889,10 +889,10 @@
         "source": "audit:certify-wave10 (217423fa)"
       },
       "reviewed": {
-        "by": "independent review, wave10",
-        "at": "217423fa",
+        "by": "independent review, one time of the broker",
+        "at": "a730b6ebb5fd",
         "witness": "af0a2be3ea7a17da733e6e5335f539aee2be7f5415d0ce5bf18529e97ab7cecb",
-        "mutant": "56813e7d3a128e76752ea1202a5e39350d8e2deef15ea18df94ee78edd669d9a"
+        "mutant": "223d56ab0b4739c691ffe5bc1cac633ac4091ce569a6f8de1c5d0607fa904685"
       },
       "excludes": "Excludes retaining or replaying the QoS 1 publication refused by PUBACK 0x80 or 0x97, or retiring the other outstanding publication in its place."
     },
@@ -4740,10 +4740,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
+        "by": "independent review, one time of the broker",
+        "at": "a730b6ebb5fd",
         "witness": "5e02f65dac90ba93593c2f111ba518dda41156658f40d0cf6e73471f214ac377",
-        "mutant": "50787f9388b81b90629819d1d112a674abae5ef82793451517b67ba24fc058b8"
+        "mutant": "8dfb380f2673f0662ee78660106503295ab42734586aab5cab2cb3d166ed307b"
       },
       "excludes": "Excludes replacing or removing the seeded retained value with a RETAIN=0 publication, and creating a retained row or replay for that publication on a previously empty topic."
     },
@@ -4768,10 +4768,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
+        "by": "independent review, one time of the broker",
+        "at": "a730b6ebb5fd",
         "witness": "76277c17eb82c860c5e963ed8b8e80a5fd5dfcf87db80b0107ad8e6c23d1b8c2",
-        "mutant": "210aab6f1c04466b5854717d2a664bc44764712fa4d8c29f6c44df3484ff724f"
+        "mutant": "abcbf14d1798bbe2aa03d7e7d738b8d11d0966b94ad757bbbb291e97093831ae"
       },
       "excludes": "Excludes losing the old retained value after a RETAIN=0 publication or storing and replaying the ordinary publication on a previously empty topic."
     },
@@ -4971,10 +4971,10 @@
       },
       "excludes": "Excludes dropping an already-sent QoS 2 PUBLISH awaiting PUBREC when its Message Expiry Interval elapses before session resume.",
       "reviewed": {
-        "by": "mqttium-reviewer (Codex)",
-        "at": "c0cc5918",
+        "by": "independent review, one time of the broker",
+        "at": "a730b6ebb5fd",
         "witness": "8b674325aac05a176213fc7444647625ad09b9c6a252d3e2ff9c46e01b878b48",
-        "mutant": "a03be71694ce7f0128aace8246105c7a965da584f7914a78c2c59932ba375a0b"
+        "mutant": "f195572f51b65c48000c20320bbf43de542f5135de51e1b31a7f42168254fc46"
       },
       "reference": {
         "mosquitto": "2.1.4",
@@ -5039,10 +5039,10 @@
       },
       "excludes": "Excludes expiring the sent QoS 2 delivery awaiting PUBCOMP, replaying its PUBREL with 0x92 after resume, or dropping its durable claim before the matching PUBCOMP.",
       "reviewed": {
-        "by": "mqttium-reviewer (Codex)",
-        "at": "c0cc5918",
+        "by": "independent review, one time of the broker",
+        "at": "a730b6ebb5fd",
         "witness": "bce33479d72eaab0ddc4f0a38abf8cd8199f59504b3afc914399d0278f5d94ef",
-        "mutant": "cae2aef14a47cbaec9c1140eb14217d42cbf0ff5697891d25ab029e240948893"
+        "mutant": "52477d4817d6c565c3f37656f4300259fc7931717488590ad5842208b0d65239"
       }
     },
     {
@@ -6563,10 +6563,10 @@
       },
       "excludes": "Excludes losing, changing, or reordering payload bytes when an MQTT 3.1.1 PUBLISH body arrives across three TCP writes.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
+        "by": "independent review, one time of the broker",
+        "at": "a730b6ebb5fd",
         "witness": "c517909b19bfd687a5531199c96db1e464ca1e4b7ac47c16621c7a14ff1582c3",
-        "mutant": "5da5747c67829c1476733ca76ff6b59d45f19d92e77701419ae8809f364f34aa"
+        "mutant": "b9d20f6af4204c449c0a3e595e5bb2786b7006f0148fd1f8f395d9e63171e6eb"
       }
     },
     {
@@ -7446,10 +7446,10 @@
       },
       "excludes": "Excludes losing or reversing either of two MQTT 5 QoS 0 PUBLISH packets sent in a single TCP write.",
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
+        "by": "independent review, one time of the broker",
+        "at": "a730b6ebb5fd",
         "witness": "6dc808b47a05a800f578a41777e4872789e27656191e55b7fd9adb01bddb9b12",
-        "mutant": "c42dc9f0716e6726834d494b2633d1cc4b2c12233af4f414d2dcad473bc9e8dc"
+        "mutant": "9b02325de38e5c7a97713688134f22210a9476655f5cde1366ccbd77bae8d7b9"
       }
     },
     {
@@ -8812,10 +8812,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
+        "by": "independent review, one time of the broker",
+        "at": "a730b6ebb5fd",
         "witness": "2f7929f70f1dd30100cd30b7be555ceaf60f8b5f7470372b5a32b94e15a351fe",
-        "mutant": "4c5c72ccf66f8d684797acd1cde264cb42f5f186f7f6946e62e6a347abfaf8d0"
+        "mutant": "612b302c320eb1452d9293cc86c7c68137e436c9d82ce29a9d86c8f3c492b3a4"
       },
       "excludes": "Excludes forwarding either the 10-second or 600-second publication with an expiry outside the remaining range calculated from its own interval and measured wait."
     },

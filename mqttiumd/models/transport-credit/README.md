@@ -97,8 +97,7 @@ reads the receipt lane one receipt at a time, may close the connection at
 any time, learns that the task ended, and runs `finish_close`. The task
 takes one frame, or the first frames of the queue for one write, disposes
 of a single tracked frame with NotStarted before its first byte, or
-writes: Started at the first byte of a tracked frame that carries an
-expiry, Complete for each tracked frame at the last byte, nothing for an
+writes: Complete for each tracked frame at the last byte, nothing for an
 untracked one. Its receipts wait in `reports`; `stalledN` counts those the
 lane has refused. A turn's flush routes the receipts of the shard's frames
 to its inbox and offers the coordinator's to the lane. The task ends on
@@ -176,9 +175,9 @@ read (a poisoned lock), which is not modelled.
 - The scheduling of the task and the limits of a turn: a task step may
   happen at any time, and the model lets the task defer any offer up to
   `Burst` receipts. The code defers only the receipts of writes that left
-  whole in one call (`output_turn`), and offers at once after NotStarted,
-  after a partial write and after a write that needed several calls; the
-  TLS task offers after every write. `MReactorWake` covers the scheduling.
+  whole in one call (`output_turn`), and offers at once after NotStarted
+  and after a write that needed several calls; the TLS task offers after
+  every write. `MReactorWake` covers the scheduling.
 - Time: a deadline is a step that is enabled while its cause lasts.
 - `collect_written` takes up to `WRITTEN_SLOTS` receipts in one call;
   before a close the core calls it until the lane is empty. The model
@@ -198,7 +197,7 @@ read (a poisoned lock), which is not modelled.
   only in `mut-close-waits-for-publications-only`, the released close that
   waited for publications alone: elsewhere the close treats both kinds
   alike and the choice would only duplicate states. Only a publication
-  carries an expiry (Started, NotStarted).
+  carries an expiry (NotStarted).
 - The session clock has two instants: the flush either ends before it
   moves or after; the fallback fires once it has moved. It moves while the
   connection is closing, which includes the instants between a closing
@@ -241,7 +240,7 @@ read (a poisoned lock), which is not modelled.
 | `LanesFit` | The queue holds at most its capacity; the lane goes past its slots only with what an ending task published. |
 | `ReportsBounded` | The task holds at most `Burst - 1` receipts of a turn plus those of one more write outside the lane: `BURST - 1 + MAX_COALESCE_FRAMES`, 95, in a product build. |
 | `AtMostOneTerminal` | The task decides at most one of NotStarted, Complete, Failed for a frame. |
-| `StartedBeforeTerminal` | Started is published only before the terminal receipt of its frame. |
+| `ReceiptsInOrder` | The receipts of the lane keep the order of their frames. |
 | `NothingAfterFinished` | Nothing is published, to the lane or to the inbox, once `Link::finished` reads true. |
 | `TerminalWhenRoom` | A task that ended decided a terminal outcome for every admitted frame (the lane refuses nothing any more at the end: `NoRefusedAtEndWitness` holds). |
 | `OneResultPerFrame` | A tracked frame of the coordinator is in `Runtime::frames` until its one terminal result is queued; none is queued twice, none for a receipt that correlates with nothing. |
@@ -285,7 +284,7 @@ with another frame waiting, and one frame written while another failed.
 | `mut-no-close-sweep`, `mut-no-close-sweep-liveness` | `finish_close` removes the peer and leaves its frames in the table, with the released close: the repaired close leaves the sweep nothing to fail. | `RetiredFramesResolved`; `EveryFrameResolved` |
 | `mut-finished-first` | `Link::finished` is set before the terminal facts are published. | `NothingAfterFinished` |
 | `mut-take-while-pending` | A frame is taken while a receipt the lane refused is pending. | `ReportsBounded` |
-| `mut-flush-newest-first` | `flush_reports` offers the newest pending receipt first. | `StartedBeforeTerminal` |
+| `mut-flush-newest-first` | `flush_reports` offers the newest pending receipt first. | `ReceiptsInOrder` |
 | `mut-drop-at-finish` | `finish_task` offers each terminal fact once and drops what the lane has no room for, as it did before the receipts went past the slots. | `NoRefusedAtEndWitness` |
 | `mut-unrouted-stalled-shard` | `finish_task` puts the receipts the task held, and those `Task::finish` retired, into the coordinator's lane whatever their owner, then fails the shard's reservations left. | `NoMisroutedShardReceipt` |
 | `mut-single-chunk-before-sweep` | The released close: without a PUBLISH above QoS 0 pending it sweeps after one chunk of the lane (here at any instant), a completion past the chunk still unread. | `FactsPreserved` |
@@ -326,7 +325,7 @@ test-only feature `model-trace` and judged against MTransportCredit
 `net::tests::credit_trace::credit_records_a_trace_of_the_transport_credit_family`
 has an interleaving of its two threads, within their orders and edges,
 that is an execution of MTransportCredit with NumFrames 2, OutSlots 256,
-WrittenCap 522, Burst 64, Coalesce 32, Writable `any` and Preserve, that
+WrittenCap 265, Burst 64, Coalesce 32, Writable `any` and Preserve, that
 consumes every record, matches every observation below, keeps the model's
 ten safety invariants and ends with the task gone and the peer removed,
 witnessing a write of two frames, its first bytes, the deadline of that
@@ -383,7 +382,7 @@ list, which must be their order of submission.
 | - | - | - | - | - |
 | `Submit` | core | `ConnCore::try_send`, after the enqueue, under the output lock | `CoreSubmit` (the next frame) | the frame, the queue's length, its size (the scope's) |
 | `Take` | task | `ConnCore::pop_outgoing_batch_locked`, under the output lock | `TaskTake` | the frames taken, their sizes, the queue's length |
-| `Start` | task | `output_turn`: the first bytes of a single or coalesced write, or `write_attempt`'s `started` | `TaskStart` | the frames, whether Started was queued |
+| `Start` | task | `output_turn`: the first bytes of a single or coalesced write, or `write_attempt` | `TaskStart` | the frames |
 | `Complete` | task | `output_turn`, before the completions of a whole write | `TaskComplete` | the frames |
 | `NotStarted` | task | `output_turn`, `WriteFailure::NotStarted` | `TaskNotStarted` | the frame |
 | `Flush` | task | `ConnCore::flush_reports`, each holding of the lanes' lock | `TaskFlush` | the receipts published, wire progress, the receipts held back |
@@ -407,8 +406,8 @@ accepted; the kept `trace/credit.ndjson` and
 (`models/test_trace_transport_credit.py`): every observation deleted or
 corrupted, every record dropped, every step exchanged with its next, a
 cut trace, every scope value, the map's three bad traces (a partial write
-completing its unwritten frame, a Started after its frame's terminal
-receipt, a close under Preserve before the published completion was
+completing its unwritten frame, the receipts of two frames exchanged, a
+close under Preserve before the published completion was
 read), a missing edge, an edge to no record, a cycle, a record claimed by
 two threads, identity edits, fixtures substituted, the planted refusal
 tied to its early flag, a planted recording also wrong elsewhere not
@@ -431,7 +430,7 @@ write the socket took whole has completed before the task can end; the
 selftest of a write whose every byte left relies on it. TLS (`net/tls.rs`), delivery shards (`MShardAckRoute`),
 read-behind and the QoS 0 window (`flow-pressure`), wire progress, a
 receipt lane that refuses (`Flush` with receipts held back is recorded
-but no run exercises it), expiry and Started, cancellation by the core,
+but no run exercises it), expiry, cancellation by the core,
 the runtime's frame table and close.
 
 ## Correspondence
@@ -454,7 +453,7 @@ the runtime's frame table and close.
 | `CoreFlushFallback` | `CLOSE_FLUSH_FALLBACK` in `peer_deadline_check`, from `CloseFacts::decided` | `a_closing_flush_falls_back_two_seconds_after_its_decision` (`runtime_tests/input_end_flush.rs`), on the frozen clock of the core's thread: not at two seconds, one nanosecond after |
 | `TaskTake` | `ConnCore::pop_outgoing_batch`, behind `has_stalled_reports` in `output_turn` and behind the same test in `next_write` of the TLS task | `a_turn_offers_its_receipts_together_and_takes_no_frame_while_one_is_refused` (`net.rs`): a write of two frames, two single writes, then no frame while their receipts are refused |
 | `TaskNotStarted` | `WriteFailure::NotStarted` in `output_turn`; `next_write` and `output_turn` of the TLS task | `expired_queued_publication_is_disposed_without_closing_the_transport` (`net.rs`) |
-| `TaskStart` | The `started` callback of `write_attempt`; `output_turn` of the TLS task at its first ciphertext bytes | `a_started_receipt_and_peer_ack_precede_the_local_completion_receipt` (`net.rs`) |
+| `TaskStart` | `write_attempt`; `output_turn` of the TLS task at its first ciphertext bytes | `a_peer_ack_precedes_the_local_completion_receipt` (`net.rs`) |
 | `TaskComplete` | `Task::push_completion`, from `output_turn` of both tasks | `output_is_confirmed_only_after_all_bytes_are_written` (`net.rs`); `a_turn_offers_its_receipts_together_and_takes_no_frame_while_one_is_refused` for a write of two frames |
 | `TaskRelease` | None: only the mutant `DoubleReceipt` reaches it | No deterministic replay |
 | `TaskFlush` | `ConnCore::flush_reports`, the shard's receipts to its inbox first (`ConnCore::route_written`); the watermark at the end of the turn (`Watermark::advance`, `ConnCore::advance_published_seq`) | `fresh_reports_preserve_lane_capacity_and_retry_in_order` (`net.rs`): the refused receipts lead, in order; `a_turn_offers_its_receipts_together_and_takes_no_frame_while_one_is_refused` |

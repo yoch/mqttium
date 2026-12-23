@@ -1,6 +1,6 @@
 //! One bounded owner reactor, independent socket tasks and a single SQLite writer.
 use crate::capacities::Capacities;
-use crate::session_time::{SessionClock, logical_now};
+use crate::session_time::{BrokerClock, CivilClock, same_civil};
 use crate::{
     codec::{self, Bounds, Packet, Version},
     events::{Events, operation},
@@ -613,7 +613,7 @@ impl Limits {
             connections_bound: "written",
             closing_inputs: 2 * connections,
             frames,
-            terminal_inputs: 2 * frames + effect_box,
+            terminal_inputs: frames + effect_box,
             // Every connection may have its announced window of
             // publications waiting for a credit at once; the lane holds
             // them all beside its ordinary share, so its control reserve
@@ -1987,11 +1987,16 @@ struct Runtime<'a> {
     message_last_time: Option<MessageTime>,
     last_message_clock_sync: Instant,
     message_clock_needed: bool,
-    clock: Arc<dyn SessionClock>,
+    clock: Arc<BrokerClock>,
+    /// The civil clock, as the next anchor records it.
+    civil: CivilClock,
     system_clock: bool,
     clock_anchor: SessionClockAnchor,
     clock_checkpoint: Option<(SessionClockReading, Instant)>,
     last_clock_checkpoint: Instant,
+    /// Whether the anchor was used (`Runtime::anchor_is_used`) at the last
+    /// pass.
+    anchor_used: bool,
     /// The clock checkpoint the store deferred
     /// (`ControlResponse::ClockCheckpointDeferred`) is submitted again from
     /// this instant.
@@ -2156,10 +2161,10 @@ struct Runtime<'a> {
     /// effect slot while it is set, as a full effect box does.
     #[cfg(test)]
     force_work_capacity: Option<SessionId>,
-    /// A test holds the next `DeliveryStarted` result back from the lanes
-    /// (`held_results`), leaving its delivery in `StartPending`.
+    /// A test holds the next `DeliveryClaimed` result back from the lanes
+    /// (`held_results`), leaving its delivery in `ClaimPending`.
     #[cfg(test)]
-    hold_delivery_started: bool,
+    hold_delivery_claimed: bool,
     /// A test keeps every effect in the owner's box while it is set: no
     /// dispatch hands one on, and no step submits one inline, as a writer
     /// that takes nothing would.
@@ -2348,18 +2353,11 @@ impl Runtime<'_> {
     }
 
     fn message_now(&mut self) -> Result<MessageTime, Failure> {
-        let reading = self
+        let now = self
             .clock
-            .read()
+            .now()
             .map_err(|error| Failure::plain(error.code()))?;
-        let now = MessageTime {
-            domain: reading.domain,
-            tick: reading.tick,
-        };
-        if self
-            .message_last_time
-            .is_some_and(|last| last.domain == now.domain && now.tick < last.tick)
-        {
+        if self.message_last_time.is_some_and(|last| now < last) {
             return Err(Failure::plain("message_clock_regressed"));
         }
         self.message_last_time = Some(now);
@@ -2455,7 +2453,6 @@ impl Runtime<'_> {
                 return Ok(());
             }
             if skips_empty_message_expiry_sweeps()
-                && now.domain == self.clock_anchor.reading.domain
                 && !self.owner.has_expiring_messages()
                 && self.writer.skip_empty_message_expiry_sweep()
             {
@@ -2494,27 +2491,24 @@ impl Runtime<'_> {
         Ok(())
     }
     fn emit_session_clock_anchor(&self) -> Result<(), Failure> {
-        let domain: String = self
-            .clock_anchor
-            .reading
-            .domain
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let reading = self.clock_anchor.reading;
         self.events
             .emit(
                 "session_clock_anchor",
                 json!({"details":{
-                    "domain":domain,"tick":self.clock_anchor.reading.tick.to_string(),
+                    "domain":hex_domain(reading.domain),"tick":reading.tick.to_string(),
+                    "civil":reading.civil.to_string(),
                     "logical":self.clock_anchor.logical.to_string(),
-                    "origin_status":self.clock.origin_status()
+                    "origin_status":self.clock.host().origin_status()
                 }}),
             )
             .map_err(event_failure)
     }
     fn session_now(&self) -> Result<u64, Failure> {
-        let reading = self.clock.read().map_err(|e| Failure::plain(e.code()))?;
-        logical_now(self.clock_anchor, reading).map_err(|e| Failure::plain(e.code()))
+        self.clock
+            .now()
+            .map(|now| now.logical)
+            .map_err(|e| Failure::plain(e.code()))
     }
 
     fn closure_input(
@@ -2659,7 +2653,16 @@ impl Runtime<'_> {
                 budget -= 1;
             }
         }
-        if !self.expiry_timers.is_empty()
+        let used = self.anchor_is_used();
+        if used
+            && !self.anchor_used
+            && let Some(due) = self.clock_now().checked_sub(CHECKPOINT_PERIOD)
+        {
+            // An anchor that nothing used is not late: it is due now.
+            self.last_clock_checkpoint = self.last_clock_checkpoint.max(due);
+        }
+        self.anchor_used = used;
+        if used
             && self
                 .clock_now()
                 .saturating_duration_since(self.last_clock_checkpoint)
@@ -2671,24 +2674,8 @@ impl Runtime<'_> {
                     .get()
                     .is_none_or(|at| self.clock_now() >= at)
             {
-                let reading = self.clock.read().map_err(|e| Failure::plain(e.code()))?;
-                match self
-                    .writer
-                    .try_send_control(ControlRequest::ClockCheckpoint {
-                        expected: self.clock_anchor,
-                        reading,
-                    }) {
-                    Ok(()) => {
-                        self.progress = self.progress.wrapping_add(1);
-                        self.clock_checkpoint = Some((reading, self.clock_now()));
-                    }
-                    // The submission waits for the lane's space signal; the
-                    // degradation below keeps its instant.
-                    Err(TrySendError::Full(_)) => self.session_deadlines.checkpoint_refused = true,
-                    Err(TrySendError::Disconnected(_)) => {
-                        return Err(Failure::plain("writer_control_disconnected"));
-                    }
-                }
+                let reading = self.read_clocks()?;
+                self.submit_checkpoint(reading)?;
             }
             if self
                 .clock_now()
@@ -2861,9 +2848,8 @@ impl Runtime<'_> {
         #[cfg(test)]
         self.assert_closing_abandoned();
         if !self.session_deadlines.at_rest() {
-            self.session_deadlines
-                .settle(&*self.clock, self.clock_anchor, &self.wake);
-            if let Some(fallback) = self.session_deadlines.fallback_changed(&*self.clock) {
+            self.session_deadlines.settle(&self.clock, &self.wake);
+            if let Some(fallback) = self.session_deadlines.fallback_changed(&self.clock) {
                 self.report_timer_fallback(fallback)?;
             }
         }
@@ -4670,12 +4656,7 @@ impl Runtime<'_> {
     /// instant is never later than the one the session clock gives.
     fn expiry_instant(&self, due: u64, now: Instant) -> Option<Instant> {
         let at = crate::mono::now();
-        let Ok(logical) = self
-            .clock
-            .read()
-            .map_err(|_| ())
-            .and_then(|reading| logical_now(self.clock_anchor, reading).map_err(|_| ()))
-        else {
+        let Ok(logical) = self.session_now() else {
             return Some(now);
         };
         if due <= logical {
@@ -4684,14 +4665,66 @@ impl Runtime<'_> {
         at.checked_add(Duration::from_nanos(due - logical))
     }
 
-    /// The instant of the clock checkpoint's next threshold while a
-    /// finite session deadline is held: its submission at 30 s, unless it
+    /// The clocks of the host now, as the next anchor records them.
+    fn read_clocks(&mut self) -> Result<SessionClockReading, Failure> {
+        self.civil
+            .record(self.clock.host())
+            .map_err(|e| Failure::plain(e.code()))
+    }
+
+    /// Asks the store for an anchor at `reading`. Without room in the lane,
+    /// the next submission waits for its space signal.
+    fn submit_checkpoint(&mut self, reading: SessionClockReading) -> Result<(), Failure> {
+        match self
+            .writer
+            .try_send_control(ControlRequest::ClockCheckpoint {
+                expected: self.clock_anchor,
+                reading,
+            }) {
+            Ok(()) => {
+                self.progress = self.progress.wrapping_add(1);
+                self.clock_checkpoint = Some((reading, self.clock_now()));
+            }
+            Err(TrySendError::Full(_)) => self.session_deadlines.checkpoint_refused = true,
+            Err(TrySendError::Disconnected(_)) => {
+                return Err(Failure::plain("writer_control_disconnected"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The last anchor of a stop whose sessions have all ended, if the civil
+    /// clock no longer says what the one before it does: set since then, it
+    /// would else not count this stop, or count its own correction. `false`:
+    /// there is none to write, or the store deferred it, which is not tried
+    /// again.
+    fn anchor_the_stop(&mut self) -> Result<bool, Failure> {
+        if self.clock_checkpoint_deferred.get().is_some() {
+            return Ok(false);
+        }
+        let reading = self.read_clocks()?;
+        let moved = !same_civil(self.clock_anchor.reading, reading);
+        if moved {
+            self.submit_checkpoint(reading)?;
+        }
+        Ok(moved)
+    }
+
+    /// Whether the store holds an instant that a later run judges: the
+    /// deadline of a detached session, or a message that can expire. The
+    /// anchor is then written every 30 s.
+    fn anchor_is_used(&self) -> bool {
+        !self.expiry_timers.is_empty() || !self.writer.skip_empty_message_expiry_sweep()
+    }
+
+    /// The instant of the clock checkpoint's next threshold while the
+    /// anchor is used (`anchor_is_used`): its submission at 30 s, unless it
     /// is in flight or waits for room in the writer's control lane (whose
     /// release signals), and its degradation one nanosecond after 31 s
     /// until that is recorded. A reply that advances the checkpoint moves
     /// both.
     fn checkpoint_due(&self) -> Option<Instant> {
-        if self.expiry_timers.is_empty() {
+        if !self.anchor_is_used() {
             return None;
         }
         let submit = (self.clock_checkpoint.is_none()
@@ -4734,7 +4767,7 @@ impl Runtime<'_> {
             return now.checked_add(IDLE_TICK);
         }
         self.session_deadlines
-            .fallback(&*self.clock)
+            .fallback(&self.clock)
             .and_then(|_| now.checked_add(TIMER_FALLBACK_RECHECK))
     }
 
@@ -4779,7 +4812,7 @@ impl Runtime<'_> {
         let mut live = Vec::new();
         // A session deadline owed on a clock that a suspend advances, with no
         // boot-time timer armed for it.
-        if self.session_deadlines.needs_tick(&*self.clock) {
+        if self.session_deadlines.needs_tick(&self.clock) {
             live.push(("session_expiry", tick));
         }
         live
@@ -4805,7 +4838,12 @@ impl Runtime<'_> {
         let Ok(asked) = self.session_now() else {
             return;
         };
+        let used = self.anchor_is_used();
         let until = self.session_wait_until(now);
+        if self.anchor_is_used() != used {
+            // The writer just removed the last message that could expire.
+            return;
+        }
         let Ok(logical) = self.session_now() else {
             return;
         };
@@ -4828,7 +4866,7 @@ impl Runtime<'_> {
                 owed.push((format!("session {}", session.get()), instant));
             }
         }
-        if !self.expiry_timers.is_empty() {
+        if used {
             let age = now.saturating_duration_since(self.last_clock_checkpoint);
             if self.clock_checkpoint.is_none() && !self.session_deadlines.checkpoint_refused {
                 let at = self.last_clock_checkpoint + Duration::from_secs(30);
@@ -4885,8 +4923,7 @@ impl Runtime<'_> {
             "the index's earliest deadline {first:?} is not the scan's {earliest:?}"
         );
         self.session_deadlines.check_owed(&self.expiry_timers);
-        self.session_deadlines
-            .check_boot_arm(&*self.clock, self.clock_anchor);
+        self.session_deadlines.check_boot_arm(&self.clock);
     }
 
     /// The oracle of the connections' deadline index, at a point where the
@@ -7330,6 +7367,7 @@ impl Runtime<'_> {
         wait.enter(StopPhase::Clients);
         let mut fewest = Fewest::new();
         self.stopping = true;
+        self.clock_checkpoint_deferred.set(None);
         self.leave_waiting_ends();
         // The next start publishes the Wills, armed and pending: a page
         // already asked for is the last one read.
@@ -7432,6 +7470,7 @@ impl Runtime<'_> {
                     Some((_, true)) if answered => barrier_holds = true,
                     Some(_) if answered => barrier = None,
                     Some(_) => {}
+                    None if self.anchor_the_stop()? => {}
                     None => match self.writer.try_send_control(ControlRequest::Barrier) {
                         Ok(()) => {
                             barriers_sent += 1;
@@ -8135,18 +8174,18 @@ impl Runtime<'_> {
                     break;
                 };
                 #[cfg(test)]
-                if self.hold_delivery_started
+                if self.hold_delivery_claimed
                     && matches!(
                         input,
                         Input::StoreResult {
                             reply: StoreReply::Outcome(StoreOutcome::Committed(
-                                CommitFacts::DeliveryStarted { .. }
+                                CommitFacts::DeliveryClaimed { .. }
                             )),
                             ..
                         }
                     )
                 {
-                    self.hold_delivery_started = false;
+                    self.hold_delivery_claimed = false;
                     self.held_results.push(input_slot.take().expect("selected"));
                     continue;
                 }
@@ -9101,11 +9140,8 @@ impl Runtime<'_> {
                 progress,
             } => {
                 facts.ready_work = Some((connection.session, false));
-                facts.returns_credit = !matches!(progress, FrameProgress::Started);
-                if matches!(
-                    progress,
-                    FrameProgress::Written { .. } | FrameProgress::Started
-                ) {
+                facts.returns_credit = true;
+                if matches!(progress, FrameProgress::Written { .. }) {
                     facts.fast_batch_step = true;
                     facts.zero_effect_step = !self.owner.has_held_answers();
                 } else if !self.outgoing_bindings.is_empty()
@@ -9313,20 +9349,14 @@ impl Runtime<'_> {
                                 matches!(commit, CommitFacts::DeliveryClaimed { .. });
                             facts.ready_work = Some((*target, false));
                         }
-                        CommitFacts::DeliveryStarted {
-                            target, packet_id, ..
-                        }
-                        | CommitFacts::DeliveryPubrelReady {
+                        CommitFacts::DeliveryPubrelReady {
                             target, packet_id, ..
                         }
                         | CommitFacts::DeliveryExpired {
                             target, packet_id, ..
                         } => {
-                            facts.fast_batch_step = matches!(
-                                commit,
-                                CommitFacts::DeliveryStarted { .. }
-                                    | CommitFacts::DeliveryPubrelReady { .. }
-                            );
+                            facts.fast_batch_step =
+                                matches!(commit, CommitFacts::DeliveryPubrelReady { .. });
                             facts.ready_work = Some((*target, false));
                             if has_outgoing_bindings {
                                 facts.outgoing_binding_prune =
@@ -10806,9 +10836,10 @@ impl Runtime<'_> {
                 self.clock_anchor = result?;
                 self.clock_checkpoint = None;
                 self.clock_checkpoint_deferred.set(None);
-                if self.clock_anchor.reading.domain == reading.domain
-                    && self.clock_anchor.reading.tick >= reading.tick
-                {
+                // A command may have moved the anchor past this reading, with
+                // the civil time of the anchor before: asked again then.
+                let written = self.clock_anchor.reading;
+                if written.ticks_since(reading).is_some() && same_civil(written, reading) {
                     self.last_clock_checkpoint = self.clock_now();
                     self.checkpoint_degraded = false;
                 }
@@ -12970,10 +13001,7 @@ impl Runtime<'_> {
         first: u8,
         body: impl Into<net::FrameBytes>,
     ) -> Result<(), Failure> {
-        let observed = self.clock.read().map(|reading| MessageTime {
-            domain: reading.domain,
-            tick: reading.tick,
-        });
+        let observed = self.clock.now();
         self.packet_at(generation, first, body.into(), observed)
     }
 
@@ -13391,14 +13419,7 @@ impl Runtime<'_> {
                 // This may be older than the reactor's latest clock reading:
                 // channel and pending-CONNECT waits consume message lifetime.
                 let observed = observed.map_err(|error| Failure::plain(error.code()))?;
-                if observed.domain != self.clock_anchor.reading.domain {
-                    return Err(Failure::plain("session_clock_domain_changed"));
-                }
-                let _ = self.session_now()?;
                 let expiry = MessageExpiry { observed, interval };
-                expiry
-                    .deadline()
-                    .map_err(|_| Failure::plain("message_expiry_overflow"))?;
                 let InboundPacket::Publish {
                     expiry: saved,
                     topic,
@@ -13419,8 +13440,7 @@ impl Runtime<'_> {
                             "retain": retain,
                             "interval": interval,
                             "authority": "reader_frame_completion",
-                            "domain": hex_domain(observed.domain),
-                            "tick": observed.tick.to_string(),
+                            "logical": observed.logical.to_string(),
                         });
                         crate::events::insert_text(&mut details, "topic", topic);
                         json!({
@@ -14862,39 +14882,7 @@ impl Runtime<'_> {
             for written in batch.drain(..) {
                 self.progress = self.progress.wrapping_add(1);
                 match written {
-                    net::Written::Started { correlation } => {
-                        if let Some((effect, connection)) = correlation
-                            && self.frames.get(&effect).is_some_and(|frame| {
-                                frame.connection == connection
-                                    && matches!(
-                                        frame.kind,
-                                        FrameKind::Publish | FrameKind::Publish0
-                                    )
-                            })
-                        {
-                            self.events
-                                .emit(
-                                    "message_transmission_started",
-                                    json!({
-                                        "connection": connection.generation.get().to_string(),
-                                        "details": {
-                                            "effect": effect_text(effect),
-                                            "authority": "positive_socket_write",
-                                        },
-                                    }),
-                                )
-                                .map_err(event_failure)?;
-                            self.queue(Input::FrameResult {
-                                effect,
-                                connection,
-                                progress: FrameProgress::Started,
-                            })?;
-                        }
-                    }
-                    net::Written::NotStarted {
-                        correlation,
-                        reason,
-                    } => {
+                    net::Written::NotStarted { correlation } => {
                         if let Some((effect, connection)) = correlation
                             && let Some(pending) = self.frames.remove(&effect)
                         {
@@ -14909,27 +14897,23 @@ impl Runtime<'_> {
                                         "connection": connection.generation.get().to_string(),
                                         "details": {
                                             "effect": effect_text(effect),
-                                            "reason": format!("{reason:?}"),
+                                            "reason": "Expired",
                                             "authority": "zero_socket_bytes",
                                         },
                                     }),
                                 )
                                 .map_err(event_failure)?;
                             if pending.kind == FrameKind::Publish0 {
-                                let reason = match reason {
-                                    mqttiumd_contract::message_expiry::MessageExpiryBlock::Expired => Qos0DropReason::MessageExpired,
-                                    mqttiumd_contract::message_expiry::MessageExpiryBlock::TemporalUncertain => Qos0DropReason::TemporalUncertain,
-                                };
                                 self.queue(Input::Qos0EmitRefused {
                                     effect,
                                     connection,
-                                    reason,
+                                    reason: Qos0DropReason::MessageExpired,
                                 })?;
                             } else {
                                 self.queue(Input::FrameResult {
                                     effect,
                                     connection,
-                                    progress: FrameProgress::NotStarted { reason },
+                                    progress: FrameProgress::Expired,
                                 })?;
                             }
                         }
@@ -15914,8 +15898,7 @@ fn recipe_details(recipe: &Recipe) -> serde_json::Value {
         };
         let mut details = json!({
             "publication": format!("{:?}",publication),
-            "message_expiry_domain": hex_domain(value.expiry.observed.domain),
-            "message_expiry_tick": value.expiry.observed.tick.to_string(),
+            "message_expiry_from": value.expiry.observed.logical.to_string(),
             "message_expiry_interval": value.expiry.interval,
         });
         let topic = String::from_utf8_lossy(topic.as_slice());
@@ -16341,11 +16324,11 @@ impl Runtime<'_> {
                 connection,
                 progress,
             } => {
-                // Started and NotStarted are not steps of MTakeoverInFlight.
+                // Expired is not a step of MTakeoverInFlight.
                 let kind = match progress {
                     FrameProgress::Written { .. } => "Complete",
                     FrameProgress::Failed => "Failed",
-                    FrameProgress::Started | FrameProgress::NotStarted { .. } => return None,
+                    FrameProgress::Expired => return None,
                 };
                 Some(TakeoverInput::Frame(
                     self.takeover_role(connection.generation)?,

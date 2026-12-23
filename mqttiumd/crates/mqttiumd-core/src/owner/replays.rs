@@ -310,10 +310,10 @@ impl Owner {
     /// Whether `session` is connected, all that the store shows of it is read,
     /// and at most `most_left` copies of retained messages are left to send.
     fn few_copies_left(&self, session: SessionId, most_left: usize) -> bool {
-        let (pubsub, now) = (&self.pubsub, self.message_now);
+        let pubsub = &self.pubsub;
         self.settled_connection(session)
             .is_some_and(|generation| !pubsub.connections.discovery_unfinished(generation))
-            && !(pubsub.deliveries).has_more_copies_than(most_left, session, now)
+            && !(pubsub.deliveries).has_more_copies_than(most_left, session)
     }
 
     /// On a shard: whether the room of `session` is to be given back now.

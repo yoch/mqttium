@@ -165,6 +165,8 @@ const OPS_KINDS: &[&str] = &[
     "session_clock_anchor",
     "session_clock_checkpoint",
     "session_clock_degraded",
+    "session_clock_stop_not_counted",
+    "session_clock_wait",
     "session_established",
     "session_queue_dropped",
     "session_refused",

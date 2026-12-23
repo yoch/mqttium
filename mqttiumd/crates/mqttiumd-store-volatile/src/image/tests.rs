@@ -63,8 +63,8 @@ fn state(view: &StateView) -> DurableState {
         wills: BTreeMap::new(),
         publications: BTreeMap::new(),
         payloads: BTreeMap::new(),
-        replay_streams: BTreeMap::new(),
         obligations: BTreeMap::new(),
+        replay_streams: BTreeMap::new(),
         inbound: BTreeMap::new(),
         outbound: BTreeMap::new(),
     };
@@ -84,6 +84,7 @@ fn state(view: &StateView) -> DurableState {
         view.publications(|id, row| note(&mut s.publications, id, row.clone())),
         view.retained(|topic, row| note(&mut s.retained, topic.to_vec(), row.clone())),
         view.payloads(|id, row| note(&mut s.payloads, id, row.clone())),
+        view.obligations(|id, row| note(&mut s.obligations, id, *row)),
         view.replay_streams(|session, filter, row| {
             note(
                 &mut s.replay_streams,
@@ -91,7 +92,6 @@ fn state(view: &StateView) -> DurableState {
                 row.clone(),
             )
         }),
-        view.obligations(|id, row| note(&mut s.obligations, id, *row)),
         view.outbound(|id, row| note(&mut s.outbound, id, *row)),
         view.inbound(|session, packet, row| note(&mut s.inbound, (session, packet), *row)),
     ];
@@ -313,7 +313,6 @@ fn furnished() -> Furnished {
     let revision = store.sessions.get(&target).unwrap().revision;
     let will = conformance::operation_id(epoch, 9);
     let outbound = OutboundRecord {
-        started: false,
         target,
         target_revision: revision,
         packet_id: OutboundPacketId::new(1).unwrap(),
@@ -346,7 +345,7 @@ fn furnished() -> Furnished {
     }
     store.publications.get_mut(&retained).unwrap().retain = true;
     store.retained.insert(
-        conformance::TOPIC.to_vec(),
+        conformance::TOPIC,
         RetainedRecord {
             publication: retained,
             stored_rev: Revision::new(store.revision),
@@ -354,6 +353,11 @@ fn furnished() -> Furnished {
             producer_owner: None,
         },
     );
+    let replay = ReplayStreamRecord {
+        cutoff_rev: Revision::new(store.revision),
+        after_topic: Some(conformance::TOPIC.to_vec()),
+    };
+    (store.streams).insert(target, bytes(conformance::TOPIC), replay);
     store.sessions.set_opened_by(owner, Some(will));
     store.wills.insert(WillIntent {
         id: will,
@@ -403,8 +407,10 @@ impl Furnished {
         self.store.sessions.get_mut(&id).unwrap()
     }
 
-    fn kept(&mut self) -> &mut RetainedRecord {
-        self.store.retained.get_mut(conformance::TOPIC).unwrap()
+    fn change_kept(&mut self, change: impl FnOnce(&mut RetainedRecord)) {
+        let mut kept = self.store.retained.remove(conformance::TOPIC).unwrap();
+        change(&mut kept);
+        self.store.retained.insert(conformance::TOPIC, kept);
     }
 
     fn change_will(&mut self, change: impl FnOnce(&mut WillIntent)) {
@@ -420,8 +426,9 @@ impl Furnished {
         let bytes = held.payloads.values().map(|row| row.bytes.len() as u64);
         accounts.payloads = held.payloads.len() as u64;
         accounts.payload_bytes = PayloadBytes::new(bytes.sum());
-        let messages = held.publications.values();
-        accounts.publication_bytes = messages.map(PublicationRecord::own_bytes).sum();
+        let messages = held.publications.values().map(PublicationRecord::own_bytes);
+        let replays = (held.replay_streams.values()).map(ReplayStreamRecord::own_bytes);
+        accounts.publication_bytes = messages.chain(replays).sum();
         accounts.wills = held.wills.len() as u64;
         accounts.will_bytes = (held.wills.values())
             .map(|will| will_content(&will.spec, &will.client_id, will.owner.as_ref()))
@@ -447,14 +454,15 @@ impl Furnished {
             reading: SessionClockReading {
                 domain: [1; 32],
                 tick: 1,
+                civil: 1,
             },
             logical: 1,
         });
     }
 
-    fn set_expiry(&mut self, domain: [u8; 32], tick: u64) {
+    fn set_expiry(&mut self) {
         self.message(self.claimed.publication).expiry = Some(Box::new(MessageExpiry {
-            observed: MessageTime { domain, tick },
+            observed: MessageTime { logical: 1 },
             interval: 1,
         }));
     }
@@ -527,9 +535,6 @@ const REFUSED: &[(&str, Damage)] = &[
         let other = StoreIncarnation::new(77);
         f.claim().claim = OperationId::new(other, epoch, owner, f.will.sequence());
     }),
-    ("a claim begun of a message without expiry", |f| {
-        f.claim().started = true;
-    }),
     ("an inline claim of a session since taken over", |f| {
         let inline = f.store.inline_live.get_mut(&f.inline).unwrap();
         inline.target_revision = Revision::new(7);
@@ -583,11 +588,25 @@ const REFUSED: &[(&str, Damage)] = &[
     ("a message with properties, but none", |f| {
         f.message(f.claimed.publication).properties = Some(Arc::default());
     }),
-    ("a message that expires on no clock", |f| {
-        f.set_expiry([0; 32], 1);
+    ("a message that expires, without a clock", |f| {
+        f.set_expiry();
     }),
-    ("a message that expires past the end of its clock", |f| {
-        f.set_expiry([1; 32], u64::MAX);
+    ("a replay that outlives its subscription", |f| {
+        f.store.routes.remove(conformance::TOPIC);
+    }),
+    ("a replay that started after this state", |f| {
+        let to_come = Revision::new(f.store.revision + 1);
+        (f.store.streams).start(f.target, &bytes(conformance::TOPIC), to_come);
+    }),
+    ("a replay that has gone on before an older one ended", |f| {
+        let targets = f.store.routes.get(conformance::TOPIC).unwrap().clone();
+        f.store.routes.insert(b"later/#".to_vec(), targets);
+        f.store.revision += 1;
+        let replay = ReplayStreamRecord {
+            cutoff_rev: Revision::new(f.store.revision),
+            after_topic: Some(b"later/1".to_vec()),
+        };
+        (f.store.streams).insert(f.target, bytes(b"later/#"), replay);
     }),
     ("a retained message that is not stored", |f| {
         f.store.publications.remove(&f.retained);
@@ -612,10 +631,10 @@ const REFUSED: &[(&str, Damage)] = &[
         f.message(f.retained).retained_version = Some(f.claimed.publication);
     }),
     ("a retained message of no client", |f| {
-        f.kept().producer_client_id.clear();
+        f.change_kept(|kept| kept.producer_client_id.clear());
     }),
     ("a retained message of an owner that is no name", |f| {
-        f.kept().producer_owner = Some(vec![0xff]);
+        f.change_kept(|kept| kept.producer_owner = Some(vec![0xff]));
     }),
     ("an armed Will of a session that ended", |f| {
         f.store.sessions.remove(&f.owner);
@@ -686,6 +705,10 @@ const REFUSED: &[(&str, Damage)] = &[
 /// What is wrong, and an opening takes.
 const ACCEPTED: &[(&str, Damage)] = &[
     ("nothing", |_| {}),
+    ("a message that expires", |f| {
+        f.set_clock();
+        f.set_expiry();
+    }),
     ("a message that nothing holds", |f| {
         f.store.retained.remove(conformance::TOPIC);
     }),

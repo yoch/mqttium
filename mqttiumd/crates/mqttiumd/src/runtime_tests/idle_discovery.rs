@@ -143,6 +143,7 @@ fn the_first_expiring_publication_after_an_idle_interval_is_swept_at_its_time() 
     let sample = |tick| SessionClockReading {
         domain: [83; 32],
         tick,
+        civil: 0,
     };
     let session_clock = Arc::new(FakeClock::new(sample(100)));
     // The message clock moves with the virtual one while the broker idles:

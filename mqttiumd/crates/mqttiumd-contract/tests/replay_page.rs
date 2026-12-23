@@ -25,10 +25,7 @@ fn page() -> ReplayPage {
         expected_cutoff_rev: Revision::new(10),
         first_publication: PublicationId::new(incarnation, epoch, owner, PublicationSeq::new(5)),
         limit: 64,
-        observed: MessageTime {
-            domain: [7; 32],
-            tick: 11,
-        },
+        observed: MessageTime { logical: 11 },
     }
 }
 fn encode(page: ReplayPage) -> Vec<u8> {
@@ -46,7 +43,6 @@ const FILTER: usize = 7 + 48;
 const CUTOFF: usize = FILTER + 2 + 3;
 const FIRST: usize = CUTOFF + 8;
 const LIMIT: usize = FIRST + 32;
-const OBSERVED: usize = LIMIT + 2;
 
 #[test]
 fn a_page_has_the_bytes_of_its_layout() {
@@ -59,7 +55,6 @@ fn a_page_has_the_bytes_of_its_layout() {
         bytes.extend_from_slice(&number.to_be_bytes());
     }
     bytes.extend_from_slice(&[0, 64]);
-    bytes.extend_from_slice(&[7; 32]);
     bytes.extend_from_slice(&11u64.to_be_bytes());
     assert_eq!(encode(page()), bytes);
     let recipe = Recipe::ReplayPage(page());
@@ -69,7 +64,6 @@ fn a_page_has_the_bytes_of_its_layout() {
 
 #[test]
 fn a_reader_that_does_not_know_the_kind_refuses_it() {
-    assert!(Recipe::ReplayPage(page()).is_wide_or_paged());
     assert_eq!(
         Recipe::decode_canonical(&encode(page()), 0, 65_535),
         Err(RecipeError::UnknownKind(29))
@@ -108,10 +102,7 @@ fn generated_pages_round_trip() {
                 PublicationSeq::new(1 + next()),
             ),
             limit: 1 + (next() % 64) as u16,
-            observed: MessageTime {
-                domain: [1 + (next() % 255) as u8; 32],
-                tick: next(),
-            },
+            observed: MessageTime { logical: next() },
             ..page()
         };
         let recipe = Recipe::ReplayPage(value);
@@ -136,7 +127,6 @@ fn a_page_is_refused_outside_its_domain() {
         (LIMIT, &[0, 0], field("replay_limit")),
         (LIMIT, &[0, 65], field("replay_limit")),
         (LIMIT, &[1, 0], field("replay_limit")),
-        (OBSERVED, &[0; 32], field("replay_clock_domain")),
         // Another incarnation, another epoch, another owner, no sequence.
         (FIRST + 7, &[9], field("replay_identity_range")),
         (FIRST + 15, &[9], field("replay_identity_range")),

@@ -14,6 +14,7 @@ fn a_quiet_will_barrier_is_signalled_when_a_later_takeover_fails() {
     let sample = |tick| SessionClockReading {
         domain: [87; 32],
         tick,
+        civil: 0,
     };
     let clock = Arc::new(FakeClock::new(sample(100)));
     with_runtime_clock(128, clock.clone(), |runtime, _| {

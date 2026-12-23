@@ -46,10 +46,9 @@ pub enum ShardAckProgress {
     Settled,
     /// For the result of a delivery of its session.
     Waiting,
-    /// For a place all the sessions share: a control receipt, or room in
-    /// the effect box. Its return names no session.
+    /// For room in the effect box, which all the sessions share. Its return
+    /// names no session.
     WaitingForRoom,
-    WorkReady,
 }
 
 impl ShardAckProgress {
@@ -527,9 +526,6 @@ impl Owner {
     }
 
     /// Called only after the stopped transport's observations have been applied.
-    /// An expiring delivery can complete an early PUBACK only if its first
-    /// byte was reported. An unresolved start already has a store command or
-    /// a retry, while no later first-byte report can arrive for this generation.
     pub fn shard_ack_progress(&self, connection: ConnectionKey) -> ShardAckProgress {
         if self
             .connection_of(connection.session)
@@ -541,33 +537,19 @@ impl Owner {
             return ShardAckProgress::Settled;
         };
         let mut waiting = false;
-        let mut no_receipt = false;
         let mut held_qos0 = 0usize;
         for index in session.all.iter() {
             let d = self.pubsub.deliveries.row(index);
             if d.retired {
                 continue;
             }
-            let early = d.early_puback || d.early_pubrec.is_some();
             match d.phase {
                 Phase::Qos0Ready(_, key) if key.generation == connection.generation => {
                     held_qos0 += 1;
                 }
                 Phase::FinishPending(_) | Phase::PubrelPending(_) => waiting = true,
-                Phase::StartPending(_) if early => waiting = true,
-                Phase::StartRetry | Phase::AwaitPuback
-                    if early && d.control_ready(self.message_now) =>
-                {
-                    if self.receipts.control_available() {
-                        return ShardAckProgress::WorkReady;
-                    }
-                    no_receipt = true;
-                }
                 _ => {}
             }
-        }
-        if no_receipt {
-            return ShardAckProgress::WaitingForRoom;
         }
         if waiting {
             return ShardAckProgress::Waiting;
@@ -591,29 +573,6 @@ impl Owner {
         connection: ConnectionGeneration,
     ) -> Result<(), CoreFault> {
         self.check_shard_drop_room(None, Some(connection))?;
-        if self
-            .connection_of(session)
-            .is_none_or(|live| live == connection)
-            && let Some(rows) = self.pubsub.deliveries.session(session)
-        {
-            // Without a first byte on the old transport, an early PUBACK
-            // cannot be paired with the first byte of a later retransmission.
-            let stale: Vec<_> = rows
-                .all
-                .iter()
-                .filter(|&index| {
-                    let d = self.pubsub.deliveries.row(index);
-                    d.early_puback
-                        && matches!(d.phase, Phase::AwaitPuback)
-                        && d.claim.is_some_and(|claim| !claim.started)
-                })
-                .collect();
-            for index in stale {
-                self.pubsub
-                    .deliveries
-                    .mutate(index, |d| d.early_puback = false);
-            }
-        }
         self.close_shard_generation(connection)?;
         if let Some(&idx) = self.session_by_id.get(&session)
             && self.sessions.as_slice()[idx].connection == Some(connection)
@@ -792,7 +751,7 @@ impl Owner {
             if room
                 && self.connection_of(claim.target).is_some_and(|connection| {
                     let row = self.pubsub.deliveries.row(existing_slot);
-                    row.wants_content(connection, self.message_now)
+                    row.wants_content(connection)
                 })
             {
                 self.pubsub.deliveries.rewrite(existing_slot, |d| {
@@ -817,7 +776,6 @@ impl Owner {
         let delivery_claim = DeliveryClaim {
             operation: claim.claim_operation,
             packet_id: claim.packet_id,
-            started: false,
             await_pubcomp: false,
         };
         let mut delivery = Delivery::metadata(

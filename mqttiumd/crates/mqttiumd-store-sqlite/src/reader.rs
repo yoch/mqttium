@@ -246,8 +246,8 @@ pub(super) fn snapshot<P: super::ReadPayload>(
             ],
         ),
         (
-            "SELECT domain,tick,logical FROM session_clock",
-            &[(0, 32), (1, 8), (2, 8)],
+            "SELECT domain,tick,civil,logical FROM session_clock",
+            &[(0, 32), (1, 8), (2, 8), (3, 8)],
         ),
         (
             "SELECT topic, session, qos, options FROM routes",
@@ -272,7 +272,7 @@ pub(super) fn snapshot<P: super::ReadPayload>(
         ),
         (
             "SELECT id, operation, source, topic, qos, retain, payload, \
-             retained_version,expiry_domain,expiry_tick,expiry_interval,properties \
+             retained_version,expiry_from,expiry_interval,properties \
              FROM publications",
             &[
                 (0, 32),
@@ -281,10 +281,9 @@ pub(super) fn snapshot<P: super::ReadPayload>(
                 (3, STORED_TOPIC_BYTES),
                 (6, 32),
                 (7, 32),
-                (8, 32),
-                (9, 8),
+                (8, 8),
                 (
-                    11,
+                    10,
                     mqttiumd_contract::properties::MAX_CANONICAL_PROPERTY_BYTES,
                 ),
             ],

@@ -66,7 +66,7 @@
 //! no actor, runs no step and moves no time. The transport facts it names are read in what the
 //! transport queued for the coordinator, without taking it: a packet of a
 //! given kind, or the receipt of a completed write of a given size (a
-//! closed transport publishes neither, and a started write is not a
+//! closed transport publishes neither, and an expired write is not a
 //! completed one). A fact that does not come fails the replay; one that
 //! can no longer come (the transport ended its publications) fails it at
 //! once. What was queued and the end are read under one hold of the
@@ -98,6 +98,7 @@
 use super::start::CollectionStep;
 use super::*;
 use crate::delivery_shard::{Registration, ShardPass, SteppedShard};
+use crate::session_time::SessionClock;
 use crate::wake::Wake;
 use crate::writer::{WriterLoop, WriterStart, WriterTurn};
 use std::cell::RefCell;
@@ -378,8 +379,6 @@ pub(super) fn no_actions() -> Actions {
 /// The actors of one replay, their states and the record of its schedule.
 pub(super) struct World {
     header: String,
-    /// The store's database, for oracles that read it at rest.
-    pub(super) store_path: PathBuf,
     pub(super) k: usize,
     /// The runtime's limits.
     limits: Limits,
@@ -556,7 +555,6 @@ pub(super) fn world_on(dir: &Path, schedule: &str, limits: Limits) -> Shared {
     let boot_deadline = crate::mono::now() + limits.settings.bounds.startup;
     Rc::new(RefCell::new(World {
         header,
-        store_path: dir.join("store.sqlite"),
         k,
         limits,
         events,

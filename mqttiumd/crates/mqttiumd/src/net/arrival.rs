@@ -10,7 +10,7 @@
 use super::reactor::{Driven, Turn};
 use super::{ConnCore, ReactorScratch, retryable, tls};
 use crate::security::Policy;
-use crate::session_time::SessionClock;
+use crate::session_time::BrokerClock;
 use crate::sync::{AtomicU32, Mutex, MutexGuard, Ordering};
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
@@ -266,7 +266,7 @@ pub(crate) struct Listener {
     pub places: Arc<Places>,
     pub handshake_timeout: Duration,
     pub limits: super::TransportLimits,
-    pub clock: Arc<dyn SessionClock>,
+    pub clock: Arc<BrokerClock>,
     #[cfg(feature = "test-hooks")]
     pub trace: (crate::writer::Hooks, crate::events::Events),
 }

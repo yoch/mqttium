@@ -294,7 +294,6 @@ fn a_recovery_reads_as_many_deliveries_as_the_table_has_rows_and_holds_none() {
         qos: Qos::AtLeastOnce,
         claim: None,
         expiry: None,
-        started: false,
         cause: DeliveryCause::LiveExact,
         order_rev: NO_ORDER_REV,
     };
@@ -431,7 +430,6 @@ fn outgoing_pi_fallback_finds_the_lowest_gap_above_the_bitmap() {
                 OperationSeq::new(u64::from(id)),
             ),
             packet_id: OutboundPacketId::new(id).unwrap(),
-            started: false,
             await_pubcomp: false,
         };
         table
@@ -477,12 +475,6 @@ fn known(owner: &mut Owner, effect: EffectId, command: &Command) -> Vec<(EffectI
             claim: c.operation,
         },
         Recipe::FinishDelivery(c) => CommitFacts::DeliveryFinished {
-            delivery: c.delivery,
-            target: c.target,
-            packet_id: c.packet_id,
-            claim: c.claim,
-        },
-        Recipe::MarkDeliveryStarted(c) => CommitFacts::DeliveryStarted {
             delivery: c.delivery,
             target: c.target,
             packet_id: c.packet_id,
@@ -604,7 +596,6 @@ fn recovered_qos2_phase_selects_pubrel_even_with_publish_bytes_available() {
     let claim = DeliveryClaim {
         operation: prior,
         packet_id,
-        started: false,
         await_pubcomp: true,
     };
     owner
@@ -613,7 +604,7 @@ fn recovered_qos2_phase_selects_pubrel_even_with_publish_bytes_available() {
             TARGET,
             Revision::new(1),
             DeliveryCause::LiveExact,
-            (Qos::ExactlyOnce, Some(claim), None, false),
+            (Qos::ExactlyOnce, Some(claim), None),
         )
         .unwrap();
     let item = owner.pubsub.deliveries.row_mut(0);
@@ -653,7 +644,6 @@ fn resumed_qos2_pubrel_is_independent_of_the_reduced_publish_window() {
             let claim = DeliveryClaim {
                 operation,
                 packet_id,
-                started: false,
                 await_pubcomp: index == pubrel_index,
             };
             owner
@@ -662,7 +652,7 @@ fn resumed_qos2_pubrel_is_independent_of_the_reduced_publish_window() {
                     TARGET,
                     Revision::new(1),
                     DeliveryCause::LiveExact,
-                    (Qos::ExactlyOnce, Some(claim), None, false),
+                    (Qos::ExactlyOnce, Some(claim), None),
                 )
                 .unwrap();
             if index != pubrel_index {
@@ -941,7 +931,6 @@ fn the_complete_small_domain_counts_unknown_finish_and_unloaded_recovered_claims
     let mut owner = world();
     for raw in 1..=4 {
         let claim = DeliveryClaim {
-            started: false,
             await_pubcomp: false,
             operation: operation(u64::from(raw)),
             packet_id: OutboundPacketId::new(raw).unwrap(),
@@ -3337,8 +3326,7 @@ fn a_later_work_page_cannot_rewrite_an_already_loaded_retain_flag() {
 
 fn message_time(seconds: u64) -> MessageTime {
     MessageTime {
-        domain: [9; 32],
-        tick: seconds * crate::contract::message_expiry::NANOS_PER_SECOND,
+        logical: seconds * crate::contract::message_expiry::NANOS_PER_SECOND,
     }
 }
 fn message_expiry() -> MessageExpiry {
@@ -3379,11 +3367,11 @@ fn message_frame(owner: &mut Owner, index: u32) -> (EffectId, ConnectionKey, Out
                 connection,
                 packet_id,
                 expiry,
-                started,
+                dup,
                 ..
             } => {
                 assert_eq!(expiry.as_deref().copied(), Some(message_expiry()));
-                assert!(!started);
+                assert!(!dup);
                 Some((id, connection, packet_id))
             }
             _ => None,
@@ -3424,42 +3412,24 @@ fn message_puback(
 }
 
 #[test]
-fn message_expiry_queued_and_unknown_domain_work_never_claims_consumes_or_emits() {
+fn message_expiry_queued_work_never_claims_consumes_or_emits() {
     for qos in [Qos::AtMostOnce, Qos::AtLeastOnce] {
-        for unknown in [false, true] {
-            let mut owner = world();
-            queued(&mut owner, 0);
-            let d = owner.pubsub.deliveries.row_mut(0);
-            d.expiry = Some(Box::new(message_expiry()));
-            d.qos = qos;
-            let mut now = message_time(12);
-            if unknown {
-                now.domain = [7; 32];
-            }
-            apply(&mut owner, Input::MessageClock { now });
-            assert!(!owner.has_ready_work(TARGET), "quarantined_work_busy_loop");
-            let effects = apply(&mut owner, Input::WorkAvailable { session: TARGET });
-            assert!(
-                !effects.iter().any(|(_, e)| matches!(
-                    e,
-                    Effect::Persist { .. } | Effect::EmitPublish { .. } | Effect::EmitQos0 { .. }
-                )),
-                "expired_queued_emitted"
-            );
-            assert_eq!(
-                owner.pubsub.deliveries.len(),
-                usize::from(unknown),
-                "uncertain_cache_was_freed_or_expired_cache_pinned"
-            );
-            assert!(
-                owner
-                    .pubsub
-                    .deliveries
-                    .iter()
-                    .map(|(_, d)| d)
-                    .all(|d| d.claim.is_none())
-            );
-        }
+        let mut owner = world();
+        queued(&mut owner, 0);
+        let d = owner.pubsub.deliveries.row_mut(0);
+        d.expiry = Some(Box::new(message_expiry()));
+        d.qos = qos;
+        message_clock(&mut owner, 12);
+        assert!(!owner.has_ready_work(TARGET), "expired_work_busy_loop");
+        let effects = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+        assert!(
+            !effects.iter().any(|(_, e)| matches!(
+                e,
+                Effect::Persist { .. } | Effect::EmitPublish { .. } | Effect::EmitQos0 { .. }
+            )),
+            "expired_queued_emitted"
+        );
+        assert!(owner.pubsub.deliveries.is_empty(), "expired_cache_pinned");
     }
 }
 
@@ -3517,74 +3487,17 @@ fn message_expiry_every_clocked_product_subscription_freezes_the_observation_and
     );
 }
 
-#[test]
-fn closing_shard_with_early_puback_requires_a_reported_first_byte() {
-    use crate::owner::ShardAckProgress;
-
-    let mut owner = world();
-    message_clock(&mut owner, 10);
-    let (frame, key, pi) = message_frame(&mut owner, 0);
-    let store = owner.pubsub.stored();
-    assert!(message_puback(&mut owner, key, pi).is_empty());
-    assert!(message_progress(&mut owner, frame, key, FrameProgress::Failed).is_empty());
-    assert_eq!(owner.shard_ack_progress(key), ShardAckProgress::Settled);
-    owner
-        .shard_detach_session(key.session, key.generation)
-        .unwrap();
-    let current = ConnectionKey {
-        session: TARGET,
-        generation: ConnectionGeneration::new(11),
-    };
-    let revision = owner.pubsub.deliveries.row(0).revision;
-    owner
-        .shard_attach_session(
-            TARGET,
-            crate::owner::Reader::anonymous(b"reader"),
-            revision,
-            current.generation,
-            8,
-            65536,
-        )
-        .unwrap();
-    let replay = read_back(&mut owner, &store);
-    let replay = replay
-        .into_iter()
-        .find_map(|(id, e)| {
-            matches!(e, Effect::EmitPublish { packet_id, .. } if packet_id == pi).then_some(id)
-        })
-        .expect("same packet identifier on the resumed session");
-    let (id, started) = message_command(message_progress(
-        &mut owner,
-        replay,
-        current,
-        FrameProgress::Started,
-    ));
-    assert!(
-        known(&mut owner, id, &started).is_empty(),
-        "the new transmission requires its own PUBACK"
-    );
-    let (id, finish) = message_command(message_puback(&mut owner, current, pi));
-    assert!(known(&mut owner, id, &finish).is_empty());
-}
-
-/// A fenced early finish is kept and issued again: the closing shard
+/// A fenced finish is kept and issued again: the closing shard
 /// waits for it, closes no client, and settles once it is known.
 #[test]
-fn closing_shard_waits_for_a_fenced_early_finish_issued_again() {
+fn closing_shard_waits_for_a_fenced_finish_issued_again() {
     use crate::contract::ids::LogicalTime;
     use crate::owner::ShardAckProgress;
 
     let mut owner = world();
     message_clock(&mut owner, 10);
-    let (frame, key, pi) = message_frame(&mut owner, 0);
-    assert!(message_puback(&mut owner, key, pi).is_empty());
-    let (start_id, start) = message_command(message_progress(
-        &mut owner,
-        frame,
-        key,
-        FrameProgress::Started,
-    ));
-    let (id, finish) = message_command(known(&mut owner, start_id, &start));
+    let (_, key, pi) = message_frame(&mut owner, 0);
+    let (id, finish) = message_command(message_puback(&mut owner, key, pi));
     assert_eq!(owner.shard_ack_progress(key), ShardAckProgress::Waiting);
     let effects = apply(
         &mut owner,
@@ -3618,50 +3531,25 @@ fn closing_shard_waits_for_a_fenced_early_finish_issued_again() {
     assert_eq!(owner.shard_ack_progress(key), ShardAckProgress::Settled);
 }
 
+/// The acknowledgement ends the exchange at once, whatever was reported of
+/// its frame, and past the lifetime of its message.
 #[test]
-fn message_expiry_puback_before_started_is_held_through_unknown_marker_and_expiration() {
+fn a_puback_ends_an_exchange_whose_message_can_expire_like_any_other() {
     let mut owner = world();
     message_clock(&mut owner, 10);
     let (frame, key, pi) = message_frame(&mut owner, 0);
     let target = owner.puback_target(key, pi).unwrap();
-    assert!(message_puback(&mut owner, key, pi).is_empty());
-    assert!(owner.pubsub.deliveries.row(0).early_puback);
-    assert!(
-        message_progress(
-            &mut owner,
-            frame,
-            key,
-            FrameProgress::Written {
-                confirmed: 18,
-                total: 18
-            }
-        )
-        .is_empty()
-    );
-    assert!(
-        !owner.pubsub.deliveries.row(0).claim.unwrap().started,
-        "complete_callback_invented_durable_started"
-    );
     message_clock(&mut owner, 12);
-    let (started_effect, started) = message_command(message_progress(
-        &mut owner,
-        frame,
-        key,
-        FrameProgress::Started,
-    ));
+    let (effect, finish) = message_command(message_puback(&mut owner, key, pi));
     assert!(
-        matches!(started.recipe.get(), Recipe::MarkDeliveryStarted(mark) if mark.claim == target.claim && mark.delivery == target.delivery)
+        matches!(finish.recipe.get(), Recipe::FinishDelivery(end) if end.claim == target.claim && end.delivery == target.delivery)
     );
-    assert_eq!(
-        owner.shard_ack_progress(key),
-        crate::owner::ShardAckProgress::Waiting
-    );
-    let operation = started.recipe.operation();
+    let operation = finish.recipe.operation();
     assert!(
         apply(
             &mut owner,
             Input::StoreResult {
-                effect: started_effect,
+                effect,
                 operation,
                 reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown)
             }
@@ -3669,7 +3557,16 @@ fn message_expiry_puback_before_started_is_held_through_unknown_marker_and_expir
         .is_empty()
     );
     assert!(message_puback(&mut owner, key, pi).is_empty());
-    assert!(message_progress(&mut owner, frame, key, FrameProgress::Started).is_empty());
+    let written = FrameProgress::Written {
+        confirmed: 18,
+        total: 18,
+    };
+    assert!(message_progress(&mut owner, frame, key, written).is_empty());
+    assert_eq!(owner.pubsub.free_packet_id(TARGET, 1), None);
+    assert_eq!(
+        owner.shard_ack_progress(key),
+        crate::owner::ShardAckProgress::Waiting
+    );
     let deadline = owner
         .pubsub
         .deliveries
@@ -3692,40 +3589,17 @@ fn message_expiry_puback_before_started_is_held_through_unknown_marker_and_expir
                 .then_some(*id)
         })
         .unwrap();
-    let finish = known(&mut owner, resolve, &started);
-    let (finish_effect, finish) = message_command(finish);
-    assert!(
-        matches!(finish.recipe.get(), Recipe::FinishDelivery(end) if end.claim == target.claim)
-    );
-    assert!(owner.pubsub.deliveries.row(0).claim.unwrap().started);
-    assert_eq!(
-        owner.pubsub.free_packet_id(TARGET, 1),
-        None,
-        "marker_result_freed_pi"
-    );
-    assert_eq!(
-        owner.shard_ack_progress(key),
-        crate::owner::ShardAckProgress::Waiting
-    );
-    assert!(known(&mut owner, finish_effect, &finish).is_empty());
+    assert!(known(&mut owner, resolve, &finish).is_empty());
     assert!(owner.pubsub.deliveries.is_empty());
-    assert!(message_progress(&mut owner, frame, key, FrameProgress::Started).is_empty());
-    assert!(known(&mut owner, started_effect, &started).is_empty());
+    assert!(known(&mut owner, effect, &finish).is_empty());
 }
 
 #[test]
-fn message_expiry_started_claim_replays_past_ttl_and_old_facts_cannot_hit_reused_pi() {
+fn message_expiry_claim_replays_past_ttl_and_old_facts_cannot_hit_reused_pi() {
     let mut owner = world();
     message_clock(&mut owner, 10);
     let (frame, key, pi) = message_frame(&mut owner, 0);
     let original = owner.puback_target(key, pi).unwrap();
-    let (start_effect, start) = message_command(message_progress(
-        &mut owner,
-        frame,
-        key,
-        FrameProgress::Started,
-    ));
-    assert!(known(&mut owner, start_effect, &start).is_empty());
     let store = owner.pubsub.stored();
     message_clock(&mut owner, 13);
     apply(
@@ -3753,7 +3627,7 @@ fn message_expiry_started_claim_replays_past_ttl_and_old_facts_cannot_hit_reused
         },
     );
     let replay = read_back(&mut owner, &store);
-    assert!(replay.iter().any(|(_, e)| matches!(e, Effect::EmitPublish { started: true, expiry: Some(expiry), packet_id, claim, dup: true, .. } if **expiry == message_expiry() && *packet_id == pi && *claim == original.claim)), "known_started_not_replayed_past_ttl");
+    assert!(replay.iter().any(|(_, e)| matches!(e, Effect::EmitPublish { expiry: Some(expiry), packet_id, claim, dup: true, .. } if **expiry == message_expiry() && *packet_id == pi && *claim == original.claim)), "claim_not_replayed_past_ttl");
     let current = ConnectionKey {
         session: TARGET,
         generation: ConnectionGeneration::new(11),
@@ -3768,10 +3642,7 @@ fn message_expiry_started_claim_replays_past_ttl_and_old_facts_cannot_hit_reused
     let newer = owner.puback_target(current, pi).unwrap();
     let held = owner.pubsub.deliveries.row(0).clone();
     for progress in [
-        FrameProgress::Started,
-        FrameProgress::NotStarted {
-            reason: MessageExpiryBlock::Expired,
-        },
+        FrameProgress::Expired,
         FrameProgress::Written {
             confirmed: 18,
             total: 18,
@@ -3779,7 +3650,6 @@ fn message_expiry_started_claim_replays_past_ttl_and_old_facts_cannot_hit_reused
     ] {
         assert!(message_progress(&mut owner, frame, key, progress).is_empty());
     }
-    assert!(known(&mut owner, start_effect, &start).is_empty());
     assert!(known(&mut owner, end_effect, &end).is_empty());
     assert_eq!(owner.puback_target(current, pi), Some(newer));
     assert_eq!(
@@ -3799,9 +3669,7 @@ fn message_expiry_certain_first_not_started_uses_correlated_expiry_and_unknown_r
         &mut owner,
         frame,
         key,
-        FrameProgress::NotStarted {
-            reason: MessageExpiryBlock::Expired,
-        },
+        FrameProgress::Expired,
     ));
     let Recipe::ExpireDelivery(expiry) = expire.recipe.get() else {
         panic!("certain_unsent_not_expired");
@@ -3818,7 +3686,6 @@ fn message_expiry_certain_first_not_started_uses_correlated_expiry_and_unknown_r
         },
     );
     assert_eq!(owner.pubsub.free_packet_id(TARGET, 1), None);
-    assert!(message_progress(&mut owner, frame, key, FrameProgress::Started).is_empty());
     let deadline = owner
         .pubsub
         .deliveries
@@ -3848,7 +3715,7 @@ fn message_expiry_certain_first_not_started_uses_correlated_expiry_and_unknown_r
 }
 
 #[test]
-fn message_expiry_complete_write_without_started_callback_is_not_certainly_unsent() {
+fn message_expiry_complete_write_is_not_certainly_unsent() {
     let mut owner = world();
     message_clock(&mut owner, 10);
     let (frame, key, _) = message_frame(&mut owner, 0);
@@ -3862,14 +3729,7 @@ fn message_expiry_complete_write_without_started_callback_is_not_certainly_unsen
         },
     );
     message_clock(&mut owner, 12);
-    let effects = message_progress(
-        &mut owner,
-        frame,
-        key,
-        FrameProgress::NotStarted {
-            reason: MessageExpiryBlock::Expired,
-        },
-    );
+    let effects = message_progress(&mut owner, frame, key, FrameProgress::Expired);
     assert!(
         effects.is_empty(),
         "written_frame_treated_as_certainly_unsent"
@@ -3879,52 +3739,37 @@ fn message_expiry_complete_write_without_started_callback_is_not_certainly_unsen
 
 #[test]
 fn message_expiry_recovered_or_previously_uncertain_claim_never_becomes_certainly_unsent() {
-    for unknown in [false, true] {
-        let mut owner = world();
-        message_clock(&mut owner, 10);
-        queued(&mut owner, 0);
-        let d = owner.pubsub.deliveries.row_mut(0);
-        d.expiry = Some(Box::new(message_expiry()));
-        d.claim = Some(DeliveryClaim {
-            operation: operation(100),
-            packet_id: OutboundPacketId::new(1).unwrap(),
-            started: false,
-            await_pubcomp: false,
-        });
-        d.phase = Phase::AwaitPuback;
-        d.certain_never_started = false;
-        d.may_have_started = true;
-        let emitted = apply(&mut owner, Input::WorkAvailable { session: TARGET });
-        let (frame, key) = emitted
-            .into_iter()
-            .find_map(|(id, e)| match e {
-                Effect::EmitPublish { connection, .. } => Some((id, connection)),
-                _ => None,
-            })
-            .unwrap();
-        let mut now = message_time(12);
-        if unknown {
-            now.domain = [8; 32];
-        }
-        apply(&mut owner, Input::MessageClock { now });
-        let reason = if unknown {
-            MessageExpiryBlock::TemporalUncertain
-        } else {
-            MessageExpiryBlock::Expired
-        };
-        assert!(
-            message_progress(&mut owner, frame, key, FrameProgress::NotStarted { reason })
-                .is_empty()
-        );
-        let effects = apply(&mut owner, Input::WorkAvailable { session: TARGET });
-        assert!(
-            !effects
-                .iter()
-                .any(|(_, e)| matches!(e, Effect::Persist { .. } | Effect::EmitPublish { .. }))
-        );
-        assert_eq!(owner.pubsub.free_packet_id(TARGET, 1), None);
-        assert_eq!(owner.pubsub.deliveries.len(), 1);
-    }
+    let mut owner = world();
+    message_clock(&mut owner, 10);
+    queued(&mut owner, 0);
+    let d = owner.pubsub.deliveries.row_mut(0);
+    d.expiry = Some(Box::new(message_expiry()));
+    d.claim = Some(DeliveryClaim {
+        operation: operation(100),
+        packet_id: OutboundPacketId::new(1).unwrap(),
+        await_pubcomp: false,
+    });
+    d.phase = Phase::AwaitPuback;
+    d.certain_never_started = false;
+    d.may_have_started = true;
+    let emitted = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+    let (frame, key) = emitted
+        .into_iter()
+        .find_map(|(id, e)| match e {
+            Effect::EmitPublish { connection, .. } => Some((id, connection)),
+            _ => None,
+        })
+        .unwrap();
+    message_clock(&mut owner, 12);
+    assert!(message_progress(&mut owner, frame, key, FrameProgress::Expired).is_empty());
+    // Not removed: it may have left before. It goes again, as itself.
+    let effects = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+    assert!(matches!(
+        effects.as_slice(),
+        [(_, Effect::EmitPublish { packet_id, dup: true, .. })] if packet_id.get() == 1
+    ));
+    assert_eq!(owner.pubsub.free_packet_id(TARGET, 1), None);
+    assert_eq!(owner.pubsub.deliveries.len(), 1);
 }
 
 #[test]
@@ -4051,50 +3896,6 @@ fn message_expiry_sweep_retires_exact_unclaimed_metadata_and_unknown_claim_recei
     assert_eq!(owner.pubsub.deliveries.row(0), &newer);
 }
 
-#[test]
-fn message_expiry_invalid_volatile_deadline_is_refused_before_admission() {
-    let mut owner = world();
-    message_clock(&mut owner, 10);
-    owner
-        .push_route(Route {
-            fully_covered: true,
-            topic: bytes(b"topic"),
-            target: TARGET,
-            target_revision: Revision::new(1),
-            max_qos: Qos::AtMostOnce,
-            options: crate::contract::pubsub::SubscriptionOptions::DEFAULT,
-        })
-        .unwrap();
-    let input = Input::Packet {
-        connection: CONNECTION,
-        ingress_order: 1,
-        packet: InboundPacket::Publish {
-            topic: bytes(b"topic"),
-            qos: Qos::AtMostOnce,
-            retain: false,
-            dup: false,
-            packet_id: None,
-            properties: None,
-            payload: bytes(b"payload"),
-            expiry: Some(MessageExpiry {
-                observed: MessageTime {
-                    domain: [9; 32],
-                    tick: u64::MAX,
-                },
-                interval: 1,
-            }),
-        },
-    };
-    assert!(
-        matches!(
-            owner.step_checked(input, TURN),
-            StepOutcome::Fatal(CoreFault::ImpossibleInput)
-        ),
-        "invalid_qos0_expiry_was_admitted"
-    );
-    assert!(owner.pubsub.volatile.is_empty());
-}
-
 fn message_register_receipts(owner: &mut Owner) {
     let effects = apply(owner, Input::MaintainReceipts);
     let (effect, collection) = effects
@@ -4117,74 +3918,6 @@ fn message_register_receipts(owner: &mut Owner) {
             },
         },
     );
-}
-
-#[test]
-fn message_expiry_full_receipt_window_consumes_started_before_preparing_early_ack_finish() {
-    let mut owner = world();
-    message_register_receipts(&mut owner);
-    message_clock(&mut owner, 10);
-    let (frame, key, pi) = message_frame(&mut owner, 0);
-    message_puback(&mut owner, key, pi);
-    let (start_effect, start) = message_command(message_progress(
-        &mut owner,
-        frame,
-        key,
-        FrameProgress::Started,
-    ));
-    owner.receipts.test_fill_consumed_window();
-    owner.counters.operation = Some(OperationSeq::new(
-        crate::contract::receipts::RECEIPT_WINDOW as u64 + 1,
-    ));
-    let effects = known(&mut owner, start_effect, &start);
-    assert!(
-        effects.is_empty(),
-        "full_window_submitted_unreserved_finish"
-    );
-    assert_eq!(
-        owner.receipt_status().unwrap().2,
-        0,
-        "full_window_did_not_consume_started"
-    );
-    let effects = apply(&mut owner, Input::MaintainReceipts);
-    let (effect, collection) = effects
-        .iter()
-        .find_map(|(id, e)| match e {
-            Effect::CollectReceipts { collection } => Some((*id, *collection)),
-            _ => None,
-        })
-        .expect("collection makes control room");
-    apply(
-        &mut owner,
-        Input::ReceiptsCollected {
-            effect,
-            collection,
-            reply: crate::contract::receipts::ReceiptCollectionReply::Applied {
-                closure: collection.closure,
-                removed: collection.limit,
-                retained: 0,
-                more: false,
-            },
-        },
-    );
-    let effects = apply(&mut owner, Input::MaintainReceipts);
-    let continuation = effects
-        .iter()
-        .find_map(|(_, e)| match e {
-            Effect::Continue { continuation } => Some(*continuation),
-            _ => None,
-        })
-        .expect("one bounded finish wake");
-    let (finish_effect, finish) = message_command(apply(
-        &mut owner,
-        Input::Continue {
-            continuation,
-            budget: WorkUnits::new(100_000),
-        },
-    ));
-    assert!(matches!(finish.recipe.get(), Recipe::FinishDelivery(_)));
-    known(&mut owner, finish_effect, &finish);
-    assert!(owner.pubsub.deliveries.is_empty());
 }
 
 #[test]
@@ -4515,64 +4248,18 @@ fn message_expiry_partial_positive_progress_never_proves_a_claim_unsent() {
         .is_empty()
     );
     assert!(!owner.pubsub.deliveries.row(0).local_write_completed);
-    assert!(
-        !owner.pubsub.deliveries.row(0).claim.unwrap().started,
-        "partial_callback_invented_started_marker"
-    );
     message_clock(&mut owner, 12);
     assert!(
-        message_progress(
-            &mut owner,
-            frame,
-            key,
-            FrameProgress::NotStarted {
-                reason: MessageExpiryBlock::Expired
-            }
-        )
-        .is_empty(),
+        message_progress(&mut owner, frame, key, FrameProgress::Expired).is_empty(),
         "partial_positive_write_treated_as_unsent"
     );
     assert_eq!(owner.pubsub.deliveries.len(), 1);
 }
 
+/// The broker's time can be behind its messages after a stop whose length
+/// nothing tells.
 #[test]
-fn message_expiry_puback_while_started_marker_is_deferred_keeps_its_exact_target() {
-    let mut owner = world();
-    message_clock(&mut owner, 10);
-    let (frame, key, pi) = message_frame(&mut owner, 0);
-    let target = owner.puback_target(key, pi).unwrap();
-    let (effect, command) = message_command(message_progress(
-        &mut owner,
-        frame,
-        key,
-        FrameProgress::Started,
-    ));
-    apply(
-        &mut owner,
-        Input::StoreResult {
-            effect,
-            operation: command.recipe.operation(),
-            reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(RejectReason::Fenced)),
-        },
-    );
-    assert_eq!(
-        owner.puback_target(key, pi),
-        Some(target),
-        "fenced_marker_lost_puback_association"
-    );
-    assert!(message_puback(&mut owner, key, pi).is_empty());
-    let (effect, retry) =
-        message_command(apply(&mut owner, Input::WorkAvailable { session: TARGET }));
-    assert!(
-        matches!(retry.recipe.get(), Recipe::MarkDeliveryStarted(mark) if mark.claim == target.claim)
-    );
-    let (effect, finish) = message_command(known(&mut owner, effect, &retry));
-    known(&mut owner, effect, &finish);
-    assert!(owner.pubsub.deliveries.is_empty());
-}
-
-#[test]
-fn message_expiry_regressive_loaded_origin_refuses_the_page_before_mutation() {
+fn a_loaded_message_later_than_the_clock_has_age_zero() {
     let mut owner = world();
     message_clock(&mut owner, 10);
     let effects = apply(&mut owner, Input::WorkAvailable { session: TARGET });
@@ -4597,7 +4284,8 @@ fn message_expiry_regressive_loaded_origin_refuses_the_page_before_mutation() {
         claim: None,
         order_rev: NO_ORDER_REV,
     };
-    let result = owner.step_checked(
+    apply(
+        &mut owner,
         Input::WorkPage {
             effect,
             session: TARGET,
@@ -4607,13 +4295,9 @@ fn message_expiry_regressive_loaded_origin_refuses_the_page_before_mutation() {
             frontier: None,
             read_rev: Revision::new(99),
         },
-        TURN,
     );
-    assert!(
-        matches!(result, StepOutcome::Fatal(CoreFault::ImpossibleInput)),
-        "regressive_message_time_silently_quarantined"
-    );
-    assert!(owner.pubsub.deliveries.is_empty());
+    assert_eq!(owner.pubsub.deliveries.len(), 1);
+    assert!(owner.has_ready_work(TARGET));
 }
 
 #[test]
@@ -4949,142 +4633,121 @@ fn message_expiry_retained_qos0_unknown_result_survives_source_retirement_and_re
 }
 
 #[test]
-fn message_expiry_start_and_exact_expiry_reserve_effects_before_mutating_claim_or_counters() {
-    for start in [false, true] {
-        let mut owner = world();
-        message_clock(&mut owner, 10);
-        let (effect, connection, _) = message_frame(&mut owner, 0);
-        if !start {
-            message_clock(&mut owner, 12);
-        }
-        let progress = if start {
-            FrameProgress::Started
-        } else {
-            FrameProgress::NotStarted {
-                reason: MessageExpiryBlock::Expired,
-            }
-        };
-        let counters = owner.counters;
-        let delivery = owner.pubsub.deliveries.row(0).clone();
-        let held = owner
-            .outbox
-            .reserve(NonZeroUsize::new(owner.outbox.free_slots() - 1).unwrap())
-            .unwrap();
-        let result = owner.step_checked(
-            Input::FrameResult {
-                effect,
-                connection,
-                progress,
-            },
-            TURN,
-        );
-        assert!(
-            matches!(
-                result,
-                StepOutcome::NeedCapacity {
-                    need: CapacityNeed {
-                        resource: Resource::EffectSlots,
-                        ..
-                    },
+fn message_expiry_exact_expiry_reserves_effects_before_mutating_claim_or_counters() {
+    let mut owner = world();
+    message_clock(&mut owner, 10);
+    let (effect, connection, _) = message_frame(&mut owner, 0);
+    message_clock(&mut owner, 12);
+    let progress = FrameProgress::Expired;
+    let counters = owner.counters;
+    let delivery = owner.pubsub.deliveries.row(0).clone();
+    let held = owner
+        .outbox
+        .reserve(NonZeroUsize::new(owner.outbox.free_slots() - 1).unwrap())
+        .unwrap();
+    let result = owner.step_checked(
+        Input::FrameResult {
+            effect,
+            connection,
+            progress,
+        },
+        TURN,
+    );
+    assert!(
+        matches!(
+            result,
+            StepOutcome::NeedCapacity {
+                need: CapacityNeed {
+                    resource: Resource::EffectSlots,
                     ..
-                }
-            ),
-            "expiry_transition_did_not_reserve_whole_operation"
-        );
-        assert_eq!(owner.counters, counters);
-        assert_eq!(owner.pubsub.deliveries.row(0), &delivery);
-        owner.outbox.release(held).unwrap();
-        let (_, command) =
-            message_command(message_progress(&mut owner, effect, connection, progress));
-        assert_eq!(
-            command.recipe.operation().sequence(),
-            counters.operation.unwrap()
-        );
-    }
+                },
+                ..
+            }
+        ),
+        "expiry_transition_did_not_reserve_whole_operation"
+    );
+    assert_eq!(owner.counters, counters);
+    assert_eq!(owner.pubsub.deliveries.row(0), &delivery);
+    owner.outbox.release(held).unwrap();
+    let (_, command) = message_command(message_progress(&mut owner, effect, connection, progress));
+    assert_eq!(
+        command.recipe.operation().sequence(),
+        counters.operation.unwrap()
+    );
 }
 
 #[test]
-fn message_expiry_recovery_inventory_keeps_unmarked_claims_quarantined_and_replays_started() {
-    for started in [false, true] {
-        for unknown in [false, true] {
-            let mut owner = world();
-            let mut now = message_time(12);
-            if unknown {
-                now.domain = [8; 32];
-            }
-            apply(&mut owner, Input::MessageClock { now });
-            owner.recovery = Some(RecoveryOrder::new());
-            let claim = DeliveryClaim {
-                operation: OperationId::new(
-                    StoreIncarnation::new(1),
-                    RunEpoch::new(1),
-                    LogicalOwnerId::new(4),
-                    OperationSeq::new(100),
-                ),
-                packet_id: OutboundPacketId::new(1).unwrap(),
-                started,
-                await_pubcomp: false,
-            };
-            let fact = RecoveredFact::OutboundDelivery {
-                delivery: delivery(0),
-                target: TARGET,
-                target_revision: Revision::new(1),
-                qos: Qos::AtLeastOnce,
-                claim: Some(claim),
-                expiry: Some(message_expiry()),
-                started,
-                cause: DeliveryCause::LiveExact,
-                order_rev: NO_ORDER_REV,
-            };
-            apply(
-                &mut owner,
-                Input::Recovery {
-                    facts: BoundedVec::from_slice(&[fact], 1).unwrap(),
-                    last: true,
-                },
-            );
-            let effects = apply(&mut owner, Input::WorkAvailable { session: TARGET });
-            let read = effects
-                .iter()
-                .find_map(|(id, e)| matches!(e, Effect::LoadWork { .. }).then_some(*id))
-                .unwrap();
-            let item = WorkItem {
-                cause: DeliveryCause::LiveExact,
-                delivery: delivery(0),
-                target: TARGET,
-                target_revision: Revision::new(1),
-                qos: Qos::AtLeastOnce,
-                retain: true,
-                expiry: Some(message_expiry()),
-                properties: None,
-                topic: bytes(b"topic"),
-                payload: bytes(b"payload"),
-                claim: Some(claim),
-                order_rev: NO_ORDER_REV,
-            };
-            apply(
-                &mut owner,
-                Input::WorkPage {
-                    effect: read,
-                    session: TARGET,
-                    items: BoundedVec::from_slice(&[item], 1).unwrap(),
-                    next: None,
-                    left_out: 0,
-                    frontier: None,
-                    read_rev: Revision::new(99),
-                },
-            );
-            let effects = apply(&mut owner, Input::WorkAvailable { session: TARGET });
-            assert_eq!(effects.iter().any(|(_, e)| matches!(e, Effect::EmitPublish { started: true, packet_id, expiry: Some(expiry), .. } if *packet_id == claim.packet_id && **expiry == message_expiry())), started, "recovery_invented_unsent_or_started_authority");
-            assert!(
-                !effects
-                    .iter()
-                    .any(|(_, e)| matches!(e, Effect::Persist { .. }))
-            );
-            assert_eq!(owner.pubsub.free_packet_id(TARGET, 1), None);
-            assert!(!owner.pubsub.deliveries.row(0).certain_never_started);
-        }
-    }
+fn message_expiry_recovered_claim_is_sent_again_past_its_lifetime() {
+    let mut owner = world();
+    message_clock(&mut owner, 12);
+    owner.recovery = Some(RecoveryOrder::new());
+    let claim = DeliveryClaim {
+        operation: OperationId::new(
+            StoreIncarnation::new(1),
+            RunEpoch::new(1),
+            LogicalOwnerId::new(4),
+            OperationSeq::new(100),
+        ),
+        packet_id: OutboundPacketId::new(1).unwrap(),
+        await_pubcomp: false,
+    };
+    let fact = RecoveredFact::OutboundDelivery {
+        delivery: delivery(0),
+        target: TARGET,
+        target_revision: Revision::new(1),
+        qos: Qos::AtLeastOnce,
+        claim: Some(claim),
+        expiry: Some(message_expiry()),
+        cause: DeliveryCause::LiveExact,
+        order_rev: NO_ORDER_REV,
+    };
+    apply(
+        &mut owner,
+        Input::Recovery {
+            facts: BoundedVec::from_slice(&[fact], 1).unwrap(),
+            last: true,
+        },
+    );
+    let effects = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+    let read = effects
+        .iter()
+        .find_map(|(id, e)| matches!(e, Effect::LoadWork { .. }).then_some(*id))
+        .unwrap();
+    let item = WorkItem {
+        cause: DeliveryCause::LiveExact,
+        delivery: delivery(0),
+        target: TARGET,
+        target_revision: Revision::new(1),
+        qos: Qos::AtLeastOnce,
+        retain: true,
+        expiry: Some(message_expiry()),
+        properties: None,
+        topic: bytes(b"topic"),
+        payload: bytes(b"payload"),
+        claim: Some(claim),
+        order_rev: NO_ORDER_REV,
+    };
+    apply(
+        &mut owner,
+        Input::WorkPage {
+            effect: read,
+            session: TARGET,
+            items: BoundedVec::from_slice(&[item], 1).unwrap(),
+            next: None,
+            left_out: 0,
+            read_rev: Revision::new(99),
+            frontier: None,
+        },
+    );
+    let effects = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+    assert!(effects.iter().any(|(_, e)| matches!(e, Effect::EmitPublish { dup: true, packet_id, expiry: Some(expiry), .. } if *packet_id == claim.packet_id && **expiry == message_expiry())), "the exchange cannot end");
+    assert!(
+        !effects
+            .iter()
+            .any(|(_, e)| matches!(e, Effect::Persist { .. }))
+    );
+    assert_eq!(owner.pubsub.free_packet_id(TARGET, 1), None);
+    assert!(!owner.pubsub.deliveries.row(0).certain_never_started);
 }
 
 #[test]
@@ -5161,40 +4824,30 @@ fn message_expiry_receipt_frontier_tracks_tag13_payload_and_tag14_complete_repla
 }
 
 #[test]
-fn message_expiry_target_retirement_consumes_started_and_expired_results_without_receipt_holes() {
-    for start in [false, true] {
-        let mut owner = world();
-        message_register_receipts(&mut owner);
-        message_clock(&mut owner, 10);
-        let (frame, key, _) = message_frame(&mut owner, 0);
-        if !start {
-            message_clock(&mut owner, 12);
-        }
-        let progress = if start {
-            FrameProgress::Started
-        } else {
-            FrameProgress::NotStarted {
-                reason: MessageExpiryBlock::Expired,
-            }
-        };
-        let (effect, command) = message_command(message_progress(&mut owner, frame, key, progress));
-        owner.pubsub.retire_session(TARGET);
-        apply(
-            &mut owner,
-            Input::ConnectionClosed {
-                connection: CONNECTION,
-            },
-        );
-        assert_eq!(owner.receipt_status().unwrap().2, 1);
-        assert!(known(&mut owner, effect, &command).is_empty());
-        assert!(owner.pubsub.deliveries.is_empty());
-        assert_eq!(
-            owner.receipt_status().unwrap().2,
-            0,
-            "retired_expiry_control_left_receipt_hole"
-        );
-        assert!(known(&mut owner, effect, &command).is_empty());
-    }
+fn message_expiry_target_retirement_consumes_an_expired_result_without_a_receipt_hole() {
+    let mut owner = world();
+    message_register_receipts(&mut owner);
+    message_clock(&mut owner, 10);
+    let (frame, key, _) = message_frame(&mut owner, 0);
+    message_clock(&mut owner, 12);
+    let progress = FrameProgress::Expired;
+    let (effect, command) = message_command(message_progress(&mut owner, frame, key, progress));
+    owner.pubsub.retire_session(TARGET);
+    apply(
+        &mut owner,
+        Input::ConnectionClosed {
+            connection: CONNECTION,
+        },
+    );
+    assert_eq!(owner.receipt_status().unwrap().2, 1);
+    assert!(known(&mut owner, effect, &command).is_empty());
+    assert!(owner.pubsub.deliveries.is_empty());
+    assert_eq!(
+        owner.receipt_status().unwrap().2,
+        0,
+        "retired_expiry_control_left_receipt_hole"
+    );
+    assert!(known(&mut owner, effect, &command).is_empty());
 }
 
 // Maximum Packet Size of the receiving client (MQTT-3.1.2-25, ADR 0025
@@ -5481,7 +5134,6 @@ fn recovered_claim(owner: &mut Owner) -> DeliveryClaim {
             OperationSeq::new(100),
         ),
         packet_id: OutboundPacketId::new(3).unwrap(),
-        started: false,
         await_pubcomp: false,
     };
     owner
@@ -5490,7 +5142,7 @@ fn recovered_claim(owner: &mut Owner) -> DeliveryClaim {
             TARGET,
             Revision::new(1),
             DeliveryCause::LiveExact,
-            (Qos::AtLeastOnce, Some(claim), None, false),
+            (Qos::AtLeastOnce, Some(claim), None),
         )
         .unwrap();
     let item = owner.pubsub.deliveries.row_mut(0);
@@ -5828,196 +5480,6 @@ fn pubrel_leaves_in_the_order_of_the_pubrecs_whatever_the_order_of_the_results()
         )));
     }
     assert_eq!(seen, [pids[0].get(), pids[1].get()]);
-}
-
-/// Regression witness for MQTT-4.6.0-4 / MQTT-4.6.0-6:
-/// Delivery 0 carries a Message Expiry Interval (so `FrameProgress::Started`
-/// places it in `Phase::StartPending` while persisting `MarkDeliveryStarted`).
-/// Delivery 1 has no expiry. When `PUBREC(0)` arrives while delivery 0 is
-/// still `StartPending` and `PUBREC(1)` arrives right after (committing its
-/// `PreparePubrel` before delivery 0's `MarkDeliveryStarted` even commits),
-/// delivery 0 MUST keep its earlier rank from the very first PUBREC, holding
-/// `PUBREL(1)` until `PUBREL(0)` leaves first.
-#[test]
-fn early_pubrec_during_start_pending_preserves_pubrel_order_against_later_pubrec() {
-    let mut owner = world();
-    let now = MessageTime {
-        domain: [1u8; 32],
-        tick: 1_000_000_000,
-    };
-    let _ = apply(&mut owner, Input::MessageClock { now });
-    let key = ConnectionKey {
-        session: TARGET,
-        generation: CONNECTION,
-    };
-
-    // Delivery 0: QoS 2 WITH Message Expiry Interval.
-    queued(&mut owner, 0);
-    {
-        let d0 = owner.pubsub.deliveries.row_mut(0);
-        d0.qos = Qos::ExactlyOnce;
-        d0.expiry = Some(Box::new(MessageExpiry {
-            observed: now,
-            interval: 60,
-        }));
-    }
-    let claim0 = apply(&mut owner, Input::WorkAvailable { session: TARGET });
-    let (id0, Effect::Persist { command: cmd0 }) = &claim0[0] else {
-        panic!("claim0")
-    };
-    let pub0 = known(&mut owner, *id0, cmd0);
-    let (
-        frame0,
-        Effect::EmitPublish {
-            packet_id: pid0, ..
-        },
-    ) = pub0[0]
-    else {
-        panic!("publish0")
-    };
-
-    // Delivery 1: QoS 2 WITHOUT Message Expiry Interval.
-    queued(&mut owner, 1);
-    owner.pubsub.deliveries.row_mut(1).qos = Qos::ExactlyOnce;
-    let claim1 = apply(&mut owner, Input::WorkAvailable { session: TARGET });
-    let (id1, Effect::Persist { command: cmd1 }) = &claim1[0] else {
-        panic!("claim1")
-    };
-    let pub1 = known(&mut owner, *id1, cmd1);
-    let Effect::EmitPublish {
-        packet_id: pid1, ..
-    } = pub1[0].1
-    else {
-        panic!("publish1")
-    };
-
-    // Frame 0 begins writing -> triggers MarkDeliveryStarted (Phase::StartPending).
-    let start_effects = apply(
-        &mut owner,
-        Input::FrameResult {
-            effect: frame0,
-            connection: key,
-            progress: FrameProgress::Started,
-        },
-    );
-    let (start_id, Effect::Persist { command: start_cmd }) = &start_effects[0] else {
-        panic!("MarkDeliveryStarted expected")
-    };
-    assert!(matches!(
-        start_cmd.recipe.get(),
-        Recipe::MarkDeliveryStarted(_)
-    ));
-
-    // 1) PUBREC(pid0) arrives FIRST while delivery 0 is still StartPending.
-    let target0 = owner.qos2_ack_target(key, pid0, Qos2Ack::Pubrec);
-    assert!(target0.is_some());
-    let ack0 = apply(
-        &mut owner,
-        Input::ObservedQos2Ack {
-            connection: key,
-            kind: Qos2Ack::Pubrec,
-            packet_id: pid0,
-            reason: 0,
-            target: target0,
-        },
-    );
-    assert!(
-        ack0.is_empty(),
-        "early PUBREC waits for MarkDeliveryStarted"
-    );
-
-    // 2) PUBREC(pid1) arrives SECOND and immediately submits PreparePubrel(1).
-    let target1 = owner.qos2_ack_target(key, pid1, Qos2Ack::Pubrec);
-    assert!(target1.is_some());
-    let prep1_effects = apply(
-        &mut owner,
-        Input::ObservedQos2Ack {
-            connection: key,
-            kind: Qos2Ack::Pubrec,
-            packet_id: pid1,
-            reason: 0,
-            target: target1,
-        },
-    );
-    let (prep1_id, Effect::Persist { command: prep1_cmd }) = &prep1_effects[0] else {
-        panic!("PreparePubrel(1) expected")
-    };
-    assert!(matches!(prep1_cmd.recipe.get(), Recipe::PreparePubrel(_)));
-
-    let pubrels = |effects: &[(EffectId, Effect)]| -> Vec<u16> {
-        effects
-            .iter()
-            .filter_map(|(_, effect)| match effect {
-                Effect::EmitFrame {
-                    frame: OutboundFrame::Pubrel { packet_id },
-                    ..
-                } => Some(packet_id.get()),
-                _ => None,
-            })
-            .collect()
-    };
-
-    // 3) PreparePubrel(1) commits BEFORE MarkDeliveryStarted(0)!
-    //    PUBREL(1) MUST stay held behind delivery 0's earlier PUBREC rank.
-    let mut seen = pubrels(&known(&mut owner, *prep1_id, prep1_cmd));
-    seen.extend(pubrels(&apply(
-        &mut owner,
-        Input::WorkAvailable { session: TARGET },
-    )));
-    assert_eq!(
-        seen,
-        Vec::<u16>::new(),
-        "PUBREL(1) must not overtake delivery 0 whose PUBREC arrived earlier during StartPending"
-    );
-
-    // 4) MarkDeliveryStarted(0) commits -> immediately submits PreparePubrel(0)
-    //    preserving delivery 0's rank (1 < 2).
-    let started_effects = known(&mut owner, *start_id, start_cmd);
-    let (prep0_id, Effect::Persist { command: prep0_cmd }) = &started_effects[0] else {
-        panic!("PreparePubrel(0) expected immediately after DeliveryStarted")
-    };
-    assert!(matches!(prep0_cmd.recipe.get(), Recipe::PreparePubrel(_)));
-    // Still waiting for PreparePubrel(0) to commit -> PUBREL(1) must STILL be held.
-    seen.extend(pubrels(&apply(
-        &mut owner,
-        Input::WorkAvailable { session: TARGET },
-    )));
-    assert_eq!(
-        seen,
-        Vec::<u16>::new(),
-        "PUBREL(1) must remain held while PreparePubrel(0) is in flight"
-    );
-
-    // 5) PreparePubrel(0) commits -> PUBREL(0) leaves strictly before PUBREL(1).
-    seen.extend(pubrels(&known(&mut owner, *prep0_id, prep0_cmd)));
-    for _ in 0..3 {
-        seen.extend(pubrels(&apply(
-            &mut owner,
-            Input::WorkAvailable { session: TARGET },
-        )));
-    }
-    assert_eq!(seen, [pid0.get(), pid1.get()]);
-
-    // 6) Both PUBCOMPs resolve both deliveries cleanly.
-    for pid in [pid0, pid1] {
-        let target = owner.qos2_ack_target(key, pid, Qos2Ack::Pubcomp);
-        assert!(target.is_some());
-        let fin = apply(
-            &mut owner,
-            Input::ObservedQos2Ack {
-                connection: key,
-                kind: Qos2Ack::Pubcomp,
-                packet_id: pid,
-                reason: 0,
-                target,
-            },
-        );
-        let (fin_id, Effect::Persist { command: fin_cmd }) = &fin[0] else {
-            panic!("FinishDelivery expected")
-        };
-        let _ = known(&mut owner, *fin_id, fin_cmd);
-    }
-    assert!(owner.pubsub.deliveries.is_empty());
 }
 
 #[test]
@@ -7103,7 +6565,6 @@ fn recovered(
             qos,
             claim,
             expiry: None,
-            started: claim.is_some_and(|claim| claim.started),
             cause: DeliveryCause::LiveExact,
             order_rev: NO_ORDER_REV,
         },
@@ -7144,13 +6605,11 @@ fn a_recovered_pubrel_does_not_strand_the_next_delivery(second: Qos, second_sent
     let pubrel = DeliveryClaim {
         operation: operation(100),
         packet_id: first_id,
-        started: false,
         await_pubcomp: true,
     };
     let sent = second_sent.then(|| DeliveryClaim {
         operation: operation(101),
         packet_id: OutboundPacketId::new(2).unwrap(),
-        started: false,
         await_pubcomp: false,
     });
     let (fact0, item0) = recovered(0, Qos::ExactlyOnce, Some(pubrel), b"m0");
@@ -7339,7 +6798,6 @@ fn an_expired_recovered_row_acquires_no_bytes_from_a_page() {
         qos: Qos::AtLeastOnce,
         claim: None,
         expiry: Some(message_expiry()),
-        started: false,
         cause: DeliveryCause::LiveExact,
         order_rev: NO_ORDER_REV,
     };
@@ -7432,7 +6890,6 @@ fn a_delivery_committed_offline_after_a_reopen_is_sent_on_resume() {
             OperationSeq::new(100),
         ),
         packet_id: OutboundPacketId::new(1).unwrap(),
-        started: false,
         await_pubcomp: true,
     };
     let (fact0, item0) = recovered(0, Qos::ExactlyOnce, Some(claim), b"m0");
@@ -7470,7 +6927,6 @@ fn a_delivery_committed_offline_is_sent_on_resume_behind_a_redelivery() {
     let row = DeliveryClaim {
         operation: claimed.operation,
         packet_id: claimed.packet_id,
-        started: false,
         await_pubcomp: false,
     };
     let (_, mut item0) = recovered(0, Qos::AtLeastOnce, Some(row), b"payload");
@@ -7508,7 +6964,6 @@ fn sent_and_next(owner: &mut Owner) -> (OutboundPacketId, [WorkItem; 2]) {
     let row = DeliveryClaim {
         operation: claimed.operation,
         packet_id: claimed.packet_id,
-        started: false,
         await_pubcomp: false,
     };
     let (_, mut item0) = recovered(0, Qos::AtLeastOnce, Some(row), b"payload");
@@ -7752,7 +7207,6 @@ fn a_pubrel_only_recovery_reads_no_page() {
             OperationSeq::new(100),
         ),
         packet_id: OutboundPacketId::new(1).unwrap(),
-        started: false,
         await_pubcomp: true,
     };
     let (fact, item) = recovered(0, Qos::ExactlyOnce, Some(claim), b"m0");

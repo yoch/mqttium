@@ -573,7 +573,6 @@ fn a_page_loads_no_content_that_is_not_to_be_sent() {
                 OperationSeq::new(77),
             ),
             packet_id: OutboundPacketId::new(77).unwrap(),
-            started: false,
             await_pubcomp: true,
         }),
         ..recovered(2, Qos::ExactlyOnce, None, b"released").1
@@ -751,9 +750,7 @@ fn a_frame_that_is_not_written_covers_the_writes_before_it() {
         Input::FrameResult {
             effect,
             connection,
-            progress: FrameProgress::NotStarted {
-                reason: MessageExpiryBlock::Expired,
-            },
+            progress: FrameProgress::Expired,
         },
     );
     assert_eq!(owner.pubsub.loaded_bytes(), weight(6), "its own content");
@@ -1318,7 +1315,6 @@ fn claimed(index: u8) -> WorkItem {
             OperationSeq::new(70 + u64::from(index)),
         ),
         packet_id: OutboundPacketId::new(1 + u16::from(index)).unwrap(),
-        started: false,
         await_pubcomp: false,
     };
     recovered(u32::from(index), Qos::AtLeastOnce, Some(claim), &[index]).1
@@ -1425,93 +1421,6 @@ fn a_read_asked_for_under_a_lease_stays_one_when_the_lease_ends() {
         deliver(&mut owner, effects, &[], &mut arrived);
     }
     assert_eq!(arrived, [0, 1]);
-}
-
-/// A message stored before the machine restarted, whose age nothing tells: at
-/// `message_time` it is neither sent nor expired.
-fn of_another_clock(index: u32) -> WorkItem {
-    let mut observed = message_time(10);
-    observed.domain = [7; 32];
-    WorkItem {
-        expiry: Some(MessageExpiry {
-            observed,
-            interval: 60,
-        }),
-        ..recovered(index, Qos::AtLeastOnce, None, &[index as u8]).1
-    }
-}
-
-/// A message whose age is unknown holds no room, and nothing waits for it. Its
-/// content is not read; if it was before the time was known, it goes with the
-/// first time that does not tell its age, and that causes no read.
-#[test]
-fn a_message_of_unknown_age_holds_no_room() {
-    let store = [
-        of_another_clock(0),
-        recovered(1, Qos::AtLeastOnce, None, &[1]).1,
-        of_another_clock(2),
-    ];
-    for read_first in [false, true] {
-        let mut owner = world();
-        if !read_first {
-            message_clock(&mut owner, 10);
-        }
-        owner.mark_session_dirty(TARGET, true);
-        let mut arrived = Vec::new();
-        deliver(&mut owner, Vec::new(), &store, &mut arrived);
-        assert_eq!(arrived, [1]);
-        if read_first {
-            assert!(owner.pubsub.loaded_bytes() > 0);
-            message_clock(&mut owner, 10);
-        }
-        assert_eq!(owner.pubsub.loaded_bytes(), 0, "read first: {read_first}");
-        assert!(!owner.has_ready_work(TARGET), "read first: {read_first}");
-
-        // While a read waits for room, a page brings none of it either.
-        owner.mark_session_dirty(TARGET, true);
-        let read = run(&mut owner, Vec::new()).1.expect("a rescan").0;
-        owner.set_page_reads_wait(true);
-        let releases = owner.page_room_releases();
-        page(&mut owner, read, &[store[0].clone(), store[2].clone()]);
-        assert_eq!(owner.pubsub.loaded_bytes(), 0, "read first: {read_first}");
-        assert_eq!(owner.page_room_releases(), releases, "nothing came back");
-    }
-}
-
-/// Once the time tells its age, such a message is read and sent as the others,
-/// and it is reported: nothing else wakes its session.
-#[test]
-fn a_message_whose_age_is_known_at_last_is_read_and_sent() {
-    let store = [of_another_clock(0), of_another_clock(1)];
-    let mut owner = world();
-    message_clock(&mut owner, 10);
-    owner.mark_session_dirty(TARGET, true);
-    let mut arrived = Vec::new();
-    deliver(&mut owner, Vec::new(), &store, &mut arrived);
-    assert!(arrived.is_empty());
-    let now = store[0].expiry.unwrap().observed;
-    let effects = apply(&mut owner, Input::MessageClock { now });
-    assert!(reported_ready(&owner, TARGET));
-    deliver(&mut owner, effects, &store, &mut arrived);
-    assert_eq!(arrived, [0, 1]);
-}
-
-/// The clock is another one, and tells the age of no message any more: the
-/// content that waits for the window goes, whether a read waits or not.
-#[test]
-fn a_content_whose_age_is_no_longer_known_goes() {
-    let store = [of_another_clock(0), of_another_clock(1)];
-    let mut owner = world();
-    let now = store[0].expiry.unwrap().observed;
-    apply(&mut owner, Input::MessageClock { now });
-    owner.pubsub.connections.as_mut_slice()[0].receive_maximum = 1;
-    owner.mark_session_dirty(TARGET, true);
-    let mut arrived = Vec::new();
-    deliver(&mut owner, Vec::new(), &store, &mut arrived);
-    assert_eq!(arrived, [0]);
-    assert!(owner.pubsub.loaded_bytes() > 0, "the second one waits");
-    message_clock(&mut owner, 10);
-    assert_eq!(owner.pubsub.loaded_bytes(), 0);
 }
 
 /// TARGET's turns until it has nothing to do: `store` answers its reads, each

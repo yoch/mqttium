@@ -141,7 +141,6 @@ Step(r) ==
       [] r.label = "Start" ->
              /\ active = r.frames
              /\ TaskStart
-             /\ Len(reports') - Len(reports) = r.timed
              /\ r.held = {}
       [] r.label = "Complete" ->
              /\ active = r.frames

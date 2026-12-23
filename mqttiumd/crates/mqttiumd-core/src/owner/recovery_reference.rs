@@ -73,13 +73,12 @@ impl Owner {
                     qos,
                     claim,
                     expiry,
-                    started,
                     ..
                 } => self.valid_outbound_fact_linear(
                     *delivery,
                     *target,
                     *target_revision,
-                    (*qos, *claim, *expiry, *started),
+                    (*qos, *claim, *expiry),
                     same,
                     run(facts, &starts, FactRank::Session, position),
                 ),
@@ -204,17 +203,11 @@ impl Owner {
         delivery: DeliveryId,
         target: SessionId,
         revision: Revision,
-        kind: (Qos, Option<DeliveryClaim>, Option<MessageExpiry>, bool),
+        kind: (Qos, Option<DeliveryClaim>, Option<MessageExpiry>),
         same: &[RecoveredFact],
         sessions: &[RecoveredFact],
     ) -> bool {
-        let (qos, claim, expiry, started) = kind;
-        if self.check_message_expiry(expiry).is_err()
-            || started != claim.is_some_and(|claim| claim.started)
-            || (started && expiry.is_none())
-        {
-            return false;
-        }
+        let (qos, claim, _) = kind;
         let session_ok = self
             .sessions
             .as_slice()
@@ -235,7 +228,7 @@ impl Owner {
                             && (to == target || id.publication != delivery.publication)
                     }))
         };
-        claim.is_none_or(|claim| claim.valid_for(qos, expiry.is_some()))
+        claim.is_none_or(|claim| claim.valid_for(qos))
             && session_ok
             && self.recovered.deliveries.len() + same.len() < self.pubsub.deliveries.capacity()
             && claim.is_none_or(|c| {
@@ -422,23 +415,14 @@ fn fact(rank: FactRank, choice: &mut Choice) -> RecoveredFact {
             } else {
                 Qos::ExactlyOnce
             };
-            let claim = (!choice.one_in(3)).then(|| {
-                let started = choice.one_in(12);
-                DeliveryClaim {
-                    operation: operation(
-                        if choice.one_in(15) { EPOCH } else { EPOCH - 1 },
-                        1 + choice.next(4),
-                    ),
-                    packet_id: OutboundPacketId::new(1 + choice.next(4) as u16).expect("non-zero"),
-                    started,
-                    await_pubcomp: qos == Qos::ExactlyOnce && choice.one_in(4),
-                }
+            let claim = (!choice.one_in(3)).then(|| DeliveryClaim {
+                operation: operation(
+                    if choice.one_in(15) { EPOCH } else { EPOCH - 1 },
+                    1 + choice.next(4),
+                ),
+                packet_id: OutboundPacketId::new(1 + choice.next(4) as u16).expect("non-zero"),
+                await_pubcomp: qos == Qos::ExactlyOnce && choice.one_in(4),
             });
-            let started = if choice.one_in(20) {
-                !claim.is_some_and(|c| c.started)
-            } else {
-                claim.is_some_and(|c| c.started)
-            };
             RecoveredFact::OutboundDelivery {
                 delivery: DeliveryId {
                     publication: publication(1 + choice.next(3)),
@@ -453,7 +437,6 @@ fn fact(rank: FactRank, choice: &mut Choice) -> RecoveredFact {
                 qos,
                 claim,
                 expiry: None,
-                started,
                 cause: DeliveryCause::LiveExact,
                 order_rev: NO_ORDER_REV,
             }
@@ -662,11 +645,9 @@ fn a_refused_page_leaves_no_key_and_an_applied_one_is_met_by_the_next() {
             claim: claim.map(|(op, packet)| DeliveryClaim {
                 operation: operation(EPOCH - 1, op),
                 packet_id: OutboundPacketId::new(packet).expect("non-zero"),
-                started: false,
                 await_pubcomp: false,
             }),
             expiry: None,
-            started: false,
             cause: DeliveryCause::LiveExact,
             order_rev: NO_ORDER_REV,
         }

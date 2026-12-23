@@ -1,7 +1,7 @@
 {
   "module": "MSessionExpiry.tla",
   "status": "specification",
-  "summary": "Finite session expiry: frozen detachment deadlines, monotone boot-domain progress, conservative reanchor and conditional expiry versus reconnect.",
+  "summary": "Finite session expiry in the broker's one time: frozen detachment deadlines, the monotonic clock while it is the same one, a stop counted or not across a restart of the machine, and conditional expiry versus reconnect.",
   "issues": [
     648
   ],
@@ -15,8 +15,9 @@
         "FixedDetachDeadline",
         "NoStaleTimer",
         "NoExpiredResume",
-        "ContinuousDomainProgress",
-        "ActiveSessionPreserved"
+        "NeverBackwards",
+        "ActiveSessionPreserved",
+        "RealTime"
       ]
     },
     {
@@ -27,20 +28,23 @@
         "FixedDetachDeadline",
         "NoStaleTimer",
         "NoExpiredResume",
-        "ContinuousDomainProgress",
-        "ActiveSessionPreserved"
+        "NeverBackwards",
+        "ActiveSessionPreserved",
+        "RealTime"
       ]
     },
     {
-      "config": "MSessionExpiry-domain-change.cfg",
+      "config": "MSessionExpiry-machine-restart.cfg",
       "expect": "pass",
       "invariants": [
         "TypeOK",
         "FixedDetachDeadline",
         "NoStaleTimer",
         "NoExpiredResume",
-        "ContinuousDomainProgress",
-        "ActiveSessionPreserved"
+        "NeverBackwards",
+        "ActiveSessionPreserved",
+        "NeverAhead",
+        "NoEarlyExpiry"
       ]
     },
     {
@@ -61,7 +65,7 @@
     {
       "config": "MSessionExpiry-mut-lose-progress.cfg",
       "expect": "violation",
-      "invariant": "ContinuousDomainProgress"
+      "invariant": "NeverBackwards"
     },
     {
       "config": "MSessionExpiry-reach-boundary.cfg",

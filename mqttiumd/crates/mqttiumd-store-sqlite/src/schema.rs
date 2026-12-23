@@ -66,8 +66,6 @@ CREATE TABLE sessions (
     client_id BLOB NOT NULL
 ) STRICT, WITHOUT ROWID;
 
-CREATE INDEX sessions_by_client ON sessions (client_id);
-
 CREATE TABLE wills (
     id BLOB PRIMARY KEY CHECK (length(id)=32),
     session BLOB NOT NULL CHECK (length(session)=8),
@@ -80,14 +78,11 @@ CREATE TABLE wills (
     payload BLOB NOT NULL
 ) STRICT, WITHOUT ROWID;
 
-CREATE INDEX wills_by_client ON wills (client_id);
-CREATE INDEX wills_by_session ON wills (session);
-CREATE INDEX wills_pending ON wills (id) WHERE state = 2;
-
 CREATE TABLE session_clock (
     one INTEGER PRIMARY KEY CHECK (one = 1),
     domain BLOB NOT NULL CHECK (length(domain) = 32),
     tick BLOB NOT NULL CHECK (length(tick) = 8),
+    civil BLOB NOT NULL CHECK (length(civil) = 8),
     logical BLOB NOT NULL CHECK (length(logical) = 8)
 ) STRICT;
 
@@ -99,8 +94,6 @@ CREATE TABLE routes (
     options INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (topic, position)
 ) STRICT, WITHOUT ROWID;
-
-CREATE INDEX routes_by_session ON routes (session);
 
 CREATE TABLE operations (
     id BLOB PRIMARY KEY CHECK (length(id) = 32),
@@ -134,14 +127,12 @@ CREATE TABLE publications (
     retain INTEGER NOT NULL CHECK (retain IN (0, 1)),
     payload BLOB NOT NULL CHECK (length(payload) = 32),
     retained_version BLOB CHECK (retained_version IS NULL OR length(retained_version) = 32),
-    expiry_domain BLOB,
-    expiry_tick BLOB,
+    expiry_from BLOB,
     expiry_interval INTEGER,
     topic BLOB NOT NULL,
     properties BLOB CHECK (properties IS NULL OR length(properties) > 0),
-    CHECK ((expiry_domain IS NULL AND expiry_tick IS NULL AND expiry_interval IS NULL) OR
-           (typeof(expiry_domain) = 'blob' AND length(expiry_domain) = 32 AND
-            typeof(expiry_tick) = 'blob' AND length(expiry_tick) = 8 AND
+    CHECK ((expiry_from IS NULL AND expiry_interval IS NULL) OR
+           (typeof(expiry_from) = 'blob' AND length(expiry_from) = 8 AND
             typeof(expiry_interval) = 'integer' AND expiry_interval >= 0 AND expiry_interval <= 4294967295))
 ) STRICT, WITHOUT ROWID;
 
@@ -180,7 +171,6 @@ CREATE TABLE outbound (
     target_revision BLOB NOT NULL CHECK(length(target_revision)=8),
     packet_id INTEGER NOT NULL CHECK(packet_id>=1 AND packet_id<=65535),
     claim BLOB NOT NULL CHECK(length(claim)=32),
-    started INTEGER NOT NULL DEFAULT 0 CHECK(started IN (0,1)),
     PRIMARY KEY(publication,idx),
     UNIQUE(target,packet_id)
 ) STRICT, WITHOUT ROWID;
@@ -205,6 +195,11 @@ CREATE TABLE replay_streams (
 
 /// The secondary indexes. An image creates them after its rows.
 pub const INDEXES: &str = "
+CREATE INDEX sessions_by_client ON sessions (client_id);
+CREATE INDEX wills_by_client ON wills (client_id);
+CREATE INDEX wills_by_session ON wills (session);
+CREATE INDEX wills_pending ON wills (id) WHERE state = 2;
+CREATE INDEX routes_by_session ON routes (session);
 CREATE INDEX publications_by_payload ON publications (payload);
 CREATE INDEX obligations_by_target_order ON obligations (target, order_rev, publication, idx);
 CREATE INDEX replay_streams_by_cutoff ON replay_streams (session, cutoff_rev);

@@ -1179,6 +1179,7 @@ fn a_purge_batch_refused_while_a_sweeps_answer_is_outstanding_is_taken_before_it
     let reading = |tick| SessionClockReading {
         domain: [0x5f; 32],
         tick,
+        civil: 0,
     };
     const START: u64 = 1_000_000_000_000;
     let expiring = |packet_id: u16| {

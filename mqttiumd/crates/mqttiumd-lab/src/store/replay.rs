@@ -94,10 +94,7 @@ fn serves(
     match (publication.expiry, observed) {
         (None, _) => Ok(true),
         (Some(_), None) => Ok(false),
-        (Some(expiry), Some(now)) => {
-            let state = expiry.state(now).map_err(|_| FAILED)?;
-            Ok(matches!(state, ExpiryState::Fresh { .. }))
-        }
+        (Some(expiry), Some(now)) => Ok(expiry.state(now) != ExpiryState::Expired),
     }
 }
 
@@ -172,9 +169,6 @@ pub(super) fn subscribe(
     let update = &command.update;
     let session = update.session;
     let before = state.accounts;
-    if let Some(now) = observed {
-        check_message_observation(state, now).map_err(|_| FAILED)?;
-    }
     state.active_session(session, update.session_revision)?;
     retained_memory::validate(state, ReadBudget::complete()).map_err(|_| FAILED)?;
     let changes = update.changes.as_slice();
@@ -268,7 +262,6 @@ pub(super) fn page(
 ) -> Guard<CommitFacts> {
     let session = command.session;
     let filter = command.filter.as_slice();
-    check_message_observation(state, command.observed).map_err(|_| FAILED)?;
     state.active_session(session, command.session_revision)?;
     retained_memory::validate(state, ReadBudget::complete()).map_err(|_| FAILED)?;
     if first(state, session) != Some((command.expected_cutoff_rev, filter)) {
@@ -318,7 +311,7 @@ pub(super) fn page(
         // The room that this session waits for may be held by what waits for
         // the end of its replay: one message goes above the limits, unless a
         // copy it has gives its place back when it leaves.
-        if command.limit > 1 || has_a_copy(state, session, command.observed)? {
+        if command.limit > 1 || has_a_copy(state, session) {
             return Err(full);
         }
         let held = &mut state.accounts;
@@ -347,22 +340,10 @@ pub(super) fn page(
     })
 }
 
-/// Whether `session` has a copy of a replay, expired or not. One of an unknown
-/// age that is not started does not count: it stays as long as the session.
-fn has_a_copy(state: &DurableState, session: SessionId, now: MessageTime) -> Guard<bool> {
-    for (delivery, record) in &state.obligations {
-        if record.target != session || record.cause != DeliveryCause::RetainedReplay {
-            continue;
-        }
-        let publication = state.publications.get(&delivery.publication);
-        let expiry = publication.ok_or(FAILED)?.expiry;
-        let stays =
-            expiry.is_some_and(|e| matches!(e.state(now), Ok(ExpiryState::TemporalUncertain)));
-        if !stays || state.outbound.get(delivery).is_some_and(|c| c.started) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+/// Whether `session` has a copy of a replay, expired or not.
+fn has_a_copy(state: &DurableState, session: SessionId) -> bool {
+    let mut copies = state.obligations.values();
+    copies.any(|copy| copy.target == session && copy.cause == DeliveryCause::RetainedReplay)
 }
 
 fn subscription<'a>(

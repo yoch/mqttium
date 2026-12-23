@@ -1,8 +1,8 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-index 5758ff2b3..92ee17628 100644
+index cc953086b..8f0e049db 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-@@ -866,6 +866,9 @@ pub(super) struct State {
+@@ -845,6 +845,9 @@ pub(super) struct State {
      pub(super) qos0_holds: BTreeMap<SessionId, Qos0Hold>,
      /// What a coordinator has not told its shards yet (`Owner::hold_qos0`).
      pub(super) qos0_holds_told: alloc::vec::Vec<(SessionId, bool, bool)>,
@@ -12,7 +12,7 @@ index 5758ff2b3..92ee17628 100644
      /// These publications (`open_stored`).
      pub(super) pending_non_inline_pubs: BTreeSet<PublicationId>,
      pub(super) control: Option<Control>,
-@@ -1152,6 +1155,7 @@ impl State {
+@@ -1107,6 +1110,7 @@ impl State {
              discovery_owed: BTreeSet::new(),
              qos0_holds: BTreeMap::new(),
              qos0_holds_told: alloc::vec::Vec::new(),
@@ -20,7 +20,7 @@ index 5758ff2b3..92ee17628 100644
              pending_non_inline_pubs: BTreeSet::new(),
              control: None,
              retained: None,
-@@ -2975,6 +2979,11 @@ impl Owner {
+@@ -2893,6 +2897,11 @@ impl Owner {
          }
          let slot = self.pubsub.delivery(target.delivery).ok_or(IMPOSSIBLE)?;
          let delivery = self.pubsub.deliveries.row(slot);
@@ -32,7 +32,7 @@ index 5758ff2b3..92ee17628 100644
          if kind == Qos2Ack::Pubrec {
              if delivery.claim.is_some_and(|c| c.await_pubcomp) {
                  if reason < 0x80 && delivery.frame.is_some_and(|(_, sent)| sent == connection) {
-@@ -3065,6 +3074,11 @@ impl Owner {
+@@ -2967,6 +2976,11 @@ impl Owner {
              return Ok(super::Change::Nothing);
          }
          let delivery = self.pubsub.deliveries.row(slot);
@@ -41,10 +41,10 @@ index 5758ff2b3..92ee17628 100644
 +        if self.pubsub.abandoned.contains(&delivery.id) {
 +            return Ok(super::Change::Nothing);
 +        }
-         if delivery.expiry.is_some() && !delivery.claim.is_some_and(|claim| claim.started) {
-             return Ok(changed(Change::PubackObserved { slot }));
-         }
-@@ -5837,7 +5851,19 @@ impl Owner {
+         let operation = self.operation(draft)?;
+         let recipe = Recipe::FinishDelivery(FinishDelivery {
+             operation,
+@@ -5602,7 +5616,19 @@ impl Owner {
                          match (held, granted) {
                              (Some(index), Some(route)) => self.replace_route(index, route),
                              (None, Some(route)) => self.push_route(route)?,

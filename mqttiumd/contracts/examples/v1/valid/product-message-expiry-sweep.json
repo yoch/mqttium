@@ -6,11 +6,9 @@
   "kind": "message_expiry_sweep",
   "details": {
     "source": "durable_commit",
-    "domain": "abababababababababababababababababababababababababababababababab",
-    "tick": "100",
+    "logical": "100",
     "removed": 1,
     "retained_removed": 1,
-    "quarantined": 0,
     "more": false
   }
 }

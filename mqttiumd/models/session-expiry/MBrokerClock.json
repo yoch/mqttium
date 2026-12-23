@@ -1,0 +1,264 @@
+{
+  "module": "MBrokerClock.tla",
+  "status": "specification",
+  "acceptance": 2,
+  "applies_to": "head",
+  "summary": "The broker's one time across its stops: a stop is counted by the same monotonic clock or between two civil times that are both known, and nothing expires early.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-store-api/src/lib.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/session_deadlines.rs",
+    "mqttiumd/crates/mqttiumd/src/session_time.rs"
+  ],
+  "mutant_actions": {},
+  "witnesses": {},
+  "configs": [
+    {
+      "config": "MBrokerClock-repaired-right.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NothingExpiresEarly",
+        "LateAsTheTableSays",
+        "NeverBackwards",
+        "NeverAhead",
+        "NothingKnownIsLost",
+        "KnownIsRight"
+      ],
+      "disabled_actions": {
+        "Pause": "tested in repaired-wrong-with-a-pause"
+      }
+    },
+    {
+      "config": "MBrokerClock-repaired-trusted.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NothingExpiresEarly",
+        "LateAsTheTableSays",
+        "NeverBackwards",
+        "NeverAhead",
+        "NothingKnownIsLost",
+        "KnownIsRight"
+      ],
+      "disabled_actions": {
+        "Pause": "tested in repaired-wrong-with-a-pause",
+        "SetClock": "the clock is right already",
+        "NotCounted": "the clock is known at each start"
+      }
+    },
+    {
+      "config": "MBrokerClock-repaired-wrong-three-stops.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "EarlyByTheErrors",
+        "NeverBackwards",
+        "NothingKnownIsLost"
+      ],
+      "disabled_actions": {
+        "Pause": "tested in repaired-wrong-with-a-pause",
+        "SetClock": "these machines start with a clock said to be known; tested in repaired-wrong-with-a-pause"
+      }
+    },
+    {
+      "config": "MBrokerClock-repaired-wrong-with-a-pause.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "EarlyByTheErrors",
+        "NeverBackwards",
+        "NothingKnownIsLost"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MBrokerClock-released-restart-of-the-broker.cfg",
+      "kind": "released",
+      "expect": "violation",
+      "invariant": "NeverAhead",
+      "fixed_by": "71b662aee",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/session_time.rs",
+          "test": "a_stop_is_counted_between_two_civil_times_that_are_known"
+        }
+      ]
+    },
+    {
+      "config": "MBrokerClock-released-clock-never-set.cfg",
+      "kind": "released",
+      "expect": "violation",
+      "invariant": "NothingExpiresEarly",
+      "fixed_by": "71b662aee",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/session_time.rs",
+          "test": "a_run_whose_clock_was_not_set_counts_no_stop_on_either_side"
+        }
+      ]
+    },
+    {
+      "config": "MBrokerClock-mut-unknown-is-recorded.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingExpiresEarly",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/session_time.rs",
+          "test": "a_run_records_its_civil_clock_once_it_is_set"
+        }
+      ]
+    },
+    {
+      "config": "MBrokerClock-mut-unknown-is-counted.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingExpiresEarly",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/session_time.rs",
+          "test": "a_stop_is_counted_between_two_civil_times_that_are_known"
+        }
+      ]
+    },
+    {
+      "config": "MBrokerClock-mut-not-counted-keeps-the-time.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingExpiresEarly",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/session_time.rs",
+          "test": "a_stop_is_counted_between_two_civil_times_that_are_known"
+        }
+      ]
+    },
+    {
+      "config": "MBrokerClock-mut-a-clock-of-1970-is-known.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingExpiresEarly",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/session_time.rs",
+          "test": "a_stop_is_counted_between_two_civil_times_that_are_known"
+        }
+      ]
+    },
+    {
+      "config": "MBrokerClock-mut-a-command-advances-an-unknown-time.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingExpiresEarly",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-api/src/lib.rs",
+          "test": "a_command_leaves_the_anchor_at_its_instant_and_never_before_it"
+        }
+      ]
+    },
+    {
+      "config": "MBrokerClock-mut-same-clock-by-the-civil-one.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "LateAsTheTableSays",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/session_time.rs",
+          "test": "a_stop_is_counted_between_two_civil_times_that_are_known"
+        }
+      ]
+    },
+    {
+      "config": "MBrokerClock-mut-a-stop-can-be-negative.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NeverBackwards",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-api/src/lib.rs",
+          "test": "the_brokers_time_follows_its_clock_and_counts_a_break_by_the_civil_one"
+        }
+      ]
+    },
+    {
+      "config": "MBrokerClock-mut-known-is-forgotten.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingKnownIsLost",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/session_time.rs",
+          "test": "a_stop_is_counted_between_two_civil_times_that_are_known"
+        }
+      ]
+    },
+    {
+      "config": "MBrokerClock-mut-a-clean-stop-writes-nothing.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingKnownIsLost",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/session_deadlines.rs",
+          "test": "a_clean_stop_anchors_a_clock_that_was_set"
+        }
+      ]
+    },
+    {
+      "config": "MBrokerClock-mut-the-hardware-clock-counts-after-an-unknown-run.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingExpiresEarly",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/session_time.rs",
+          "test": "a_stop_is_counted_between_two_civil_times_that_are_known"
+        }
+      ]
+    },
+    {
+      "config": "MBrokerClock-reach-written-back-before-a-new-store.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoEarlyExpiryWitness"
+    },
+    {
+      "config": "MBrokerClock-reach-written-back-without-an-anchor.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoEarlyExpiryWitness"
+    },
+    {
+      "config": "MBrokerClock-reach-errors-add-up.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoSumOfErrorsWitness"
+    },
+    {
+      "config": "MBrokerClock-reach-pause.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoEarlyExpiryWitness"
+    },
+    {
+      "config": "MBrokerClock-reach-unknown-again.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoUnknownAgainWitness"
+    },
+    {
+      "config": "MBrokerClock-reach-a-wait-that-helps.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoWaitThatHelpsWitness"
+    }
+  ]
+}

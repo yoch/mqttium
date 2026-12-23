@@ -364,7 +364,7 @@
       "const": 4
     },
     "message_expiry_policy": {
-      "const": "quarantine-on-unknown-origin"
+      "const": "broker-time"
     },
     "message_expiry_time_unit": {
       "const": "nanoseconds"

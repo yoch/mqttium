@@ -5,7 +5,7 @@
   "decision": "0029",
   "scope": "product-system-tests",
   "partition_complete": false,
-  "description": "Partial Proposed0030 finite-session expiry contract: exact closure observations, durable offline occurrences, BOOTTIME-domain anchors, conditional timer/Open ordering and bounded checkpoint/timer work. This describes implementation/system reception, not fixture-oracle qualification or general MQTT conformance.",
+  "description": "Partial Proposed0030 finite-session expiry contract: exact closure observations, durable offline occurrences, anchors of the broker's one time, conditional timer/Open ordering and bounded checkpoint/timer work. This describes implementation/system reception, not fixture-oracle qualification or general MQTT conformance.",
   "rules": [
     {
       "id": "expiry.active.retains",
@@ -189,13 +189,13 @@
       "machine": "SessionExpiry",
       "state_class": "ClockAnchorPending",
       "event_class": "ClockOriginChanged",
-      "guard": "No continuity proved: preserve committed logical progress, ignore unknown downtime, and commit the new domain/tick anchor before durable decisions. Existing logical deadlines do not reset.",
+      "guard": "No continuity proved: advance the committed logical progress by what the civil clock did since the anchor if both civil times are known, never backwards, and commit the new anchor before durable decisions. Existing logical deadlines do not reset.",
       "next_state_class": "ClockReady",
       "required_actions": [
-        "CommitConservativeAnchor"
+        "CommitAnchor"
       ],
       "forbidden_actions": [
-        "AuthorizeExpiryFromUtc",
+        "MoveTimeBackwards",
         "RearmExistingDeadline"
       ],
       "reception_groups": [
@@ -227,7 +227,7 @@
       "machine": "SessionExpiry",
       "state_class": "ClockReady",
       "event_class": "CheckpointRequested",
-      "guard": "Only while finite offline sessions exist: one coalesced CAS checkpoint in flight, overwrite the single anchor, no operation receipt/history. Period30s; observation after31s reports actual delayed commitment instead of promising a false bound.",
+      "guard": "Only while a finite offline session or a stored message that can expire exists: one coalesced CAS checkpoint in flight, overwrite the single anchor, no operation receipt/history. Period30s; observation after31s reports actual delayed commitment instead of promising a false bound.",
       "next_state_class": "ClockReady",
       "required_actions": [
         "PersistBoundedCheckpoint",

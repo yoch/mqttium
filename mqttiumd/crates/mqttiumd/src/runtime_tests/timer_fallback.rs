@@ -40,10 +40,6 @@ impl SessionClock for SuspendClock {
         })
     }
 
-    fn fixed_domain(&self) -> Option<[u8; 32]> {
-        self.host.fixed_domain()
-    }
-
     fn reads_boottime(&self) -> bool {
         true
     }
@@ -211,9 +207,6 @@ enum State {
     TaskEnded,
     /// Its arm fails.
     ArmFails,
-    /// The reading that converts the deadline fails: it is not armed at
-    /// the earliest deadline.
-    NotArmed,
 }
 
 /// In `state`, a session due in 600 s, the coordinator waiting, the host
@@ -236,7 +229,6 @@ fn a_suspend_in_the_fallback_is_served_in(state: State, expected: Fallback, owne
         let _untick = Untick::on(match state {
             State::NotCreated => Planted::OpenFails,
             State::ArmFails => Planted::ArmFails,
-            State::NotArmed => Planted::Unconverted,
             State::TaskEnded => Planted::None,
         });
         let mode = if owner {
@@ -254,7 +246,7 @@ fn a_suspend_in_the_fallback_is_served_in(state: State, expected: Fallback, owne
         let session = detached(runtime, b"fallback", 600);
         runtime.turn_at(Instant::now()).unwrap();
         if let State::TaskEnded = state {
-            assert_eq!(runtime.session_deadlines.fallback(&*clock), None);
+            assert_eq!(runtime.session_deadlines.fallback(&runtime.clock), None);
             runtime.session_deadlines.end_boot_timer_task();
             // The task's end signals the coordinator: its next pass gives
             // the timer up and journals the fallback.
@@ -264,7 +256,7 @@ fn a_suspend_in_the_fallback_is_served_in(state: State, expected: Fallback, owne
             assert!(entered.is_some(), "the task's end was not seen");
         }
         assert_eq!(
-            runtime.session_deadlines.fallback(&*clock),
+            runtime.session_deadlines.fallback(&runtime.clock),
             Some(expected),
             "{state:?}"
         );
@@ -315,6 +307,13 @@ fn a_suspend_in_the_fallback_is_served_in(state: State, expected: Fallback, owne
                     .is_some_and(|bound| bound <= TIMER_FALLBACK_RECHECK)),
             "{state:?}, owner {owner}: a wait not bounded by the re-check: {waits:?}"
         );
+        // Nothing is owed any more: the pass that queued the expiry said
+        // that the fallback was left.
+        assert_eq!(
+            fallback_records(directory).last(),
+            Some(&("left".to_owned(), String::new())),
+            "{state:?}"
+        );
         runtime.lifecycle.cancel_all_expiries();
     });
 }
@@ -334,16 +333,9 @@ fn a_timer_whose_arm_failed_falls_back_and_serves_the_expiry() {
     a_suspend_in_the_fallback_is_served(State::ArmFails, Fallback::ArmFailed);
 }
 
-#[test]
-fn a_timer_not_armed_at_the_earliest_falls_back_and_serves_the_expiry() {
-    a_suspend_in_the_fallback_is_served(State::NotArmed, Fallback::Unarmed);
-}
-
 /// With a live boot-time timer armed at the earliest deadline, the same
 /// coordinator makes no bounded wait for it: its waits end at a signal or
-/// at the session's projected expiry, not at a re-check. Once the timer
-/// is armed again after a reading that did not convert, the fallback is
-/// left and journalled so.
+/// at the session's projected expiry, not at a re-check.
 #[test]
 fn a_healthy_timer_makes_no_bounded_wait() {
     let clock = Arc::new(SuspendClock::new());
@@ -351,7 +343,7 @@ fn a_healthy_timer_makes_no_bounded_wait() {
         let untick = Untick::on(Planted::None);
         detached(runtime, b"healthy", 600);
         runtime.turn_at(Instant::now()).unwrap();
-        assert_eq!(runtime.session_deadlines.fallback(&*clock), None);
+        assert_eq!(runtime.session_deadlines.fallback(&runtime.clock), None);
         let (_, waits) = serve(runtime, &Mode::Threaded, Duration::from_millis(300), |_| {
             false
         });
@@ -369,23 +361,6 @@ fn a_healthy_timer_makes_no_bounded_wait() {
             "a short wait with a live timer armed: {waits:?}"
         );
         assert!(fallback_records(directory).is_empty());
-        PLANTED.with(|planted| planted.set(Planted::Unconverted));
-        detached(runtime, b"healthy-earlier", 300);
-        runtime.turn_at(Instant::now()).unwrap();
-        assert_eq!(
-            runtime.session_deadlines.fallback(&*clock),
-            Some(Fallback::Unarmed)
-        );
-        PLANTED.with(|planted| planted.set(Planted::None));
-        runtime.turn_at(Instant::now()).unwrap();
-        assert_eq!(runtime.session_deadlines.fallback(&*clock), None);
-        assert_eq!(
-            fallback_records(directory),
-            vec![
-                ("entered".to_owned(), "not_armed".to_owned()),
-                ("left".to_owned(), String::new()),
-            ]
-        );
         drop(untick);
     });
 }
@@ -413,7 +388,7 @@ fn a_nearer_instant_shortens_the_re_check() {
             thread::sleep(Duration::from_millis(1));
         };
         assert_eq!(
-            runtime.session_deadlines.fallback(&*clock),
+            runtime.session_deadlines.fallback(&runtime.clock),
             Some(Fallback::Unavailable)
         );
         runtime
@@ -466,7 +441,7 @@ fn a_healthy_timer_fires_and_wakes_the_coordinator() {
                 break (now, until);
             }
         };
-        assert_eq!(runtime.session_deadlines.fallback(&*runtime.clock), None);
+        assert_eq!(runtime.session_deadlines.fallback(&runtime.clock), None);
         assert!(
             runtime.tick_obligations(now).is_empty(),
             "the wait is a re-check: {:?}",
@@ -498,7 +473,7 @@ fn a_healthy_timer_fires_and_wakes_the_coordinator() {
             queued(runtime, session),
             "the pass after the fire left the expiry"
         );
-        assert_eq!(runtime.session_deadlines.fallback(&*runtime.clock), None);
+        assert_eq!(runtime.session_deadlines.fallback(&runtime.clock), None);
         runtime.lifecycle.cancel_all_expiries();
     });
 }

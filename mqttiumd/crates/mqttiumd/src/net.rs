@@ -19,14 +19,12 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use mqttiumd_contract::ids::{ConnectionGeneration, ConnectionKey, EffectId, LogicalOwnerId};
-use mqttiumd_contract::message_expiry::{
-    ExpiryState, MessageExpiry, MessageExpiryBlock, MessageTime,
-};
+use mqttiumd_contract::message_expiry::{ExpiryState, MessageExpiry, MessageTime};
 use mqttiumd_contract::packet::SharedBytes;
 
 use crate::codec::{self, ErrorKind};
 use crate::security::{Policy, Principal};
-use crate::session_time::{SessionClock, SystemClock, TimeError};
+use crate::session_time::{BrokerClock, SystemClock, TimeError};
 use crate::wake::Wake;
 
 #[cfg(all(loom, test))]
@@ -55,9 +53,10 @@ pub const MAX_PACKET_BYTES: usize = 1_048_576 + 65_536 + 1_024;
 const _: () = assert!(crate::writer::MAX_PAYLOAD + crate::writer::MAX_TOPIC < MAX_PACKET_BYTES);
 // The properties of a PUBLISH have no bound but that of their packet.
 const _: () = assert!(MAX_PACKET_BYTES <= mqttiumd_contract::properties::MAX_PROPERTY_BYTES);
-// A correlated frame can publish Started and one terminal result. This is a
-// receipt bound; it grants no additional outgoing-frame admission capacity.
-pub const WRITTEN_SLOTS: usize = 2 * (OUTPUT_SLOTS + 1) + 8;
+// A correlated frame publishes one receipt, its end: queued writes, one active
+// write and eight more. This is a receipt bound; it grants no additional
+// outgoing-frame admission capacity.
+pub const WRITTEN_SLOTS: usize = OUTPUT_SLOTS + 1 + 8;
 // Queued writes, one active write and eight terminal receipts. Wire
 // progress is an independent bounded lane, not the core's receipt lane.
 const WIRE_PROGRESS_SLOTS: usize = OUTPUT_SLOTS + 1 + 8;
@@ -486,12 +485,9 @@ pub struct WriteExpiry {
 
 #[derive(Debug)]
 pub enum Written {
-    Started {
-        correlation: Option<(EffectId, ConnectionKey)>,
-    },
+    /// The message expired before the first byte of its frame left.
     NotStarted {
         correlation: Option<(EffectId, ConnectionKey)>,
-        reason: MessageExpiryBlock,
     },
     Complete {
         correlation: Option<(EffectId, ConnectionKey)>,
@@ -574,8 +570,7 @@ fn frame_id(correlation: Option<(EffectId, ConnectionKey)>) -> String {
 #[cfg(feature = "model-trace")]
 fn receipt_entry(written: &Written) -> serde_json::Value {
     let (correlation, kind) = match written {
-        Written::Started { correlation } => (*correlation, "Started"),
-        Written::NotStarted { correlation, .. } => (*correlation, "NotStarted"),
+        Written::NotStarted { correlation } => (*correlation, "NotStarted"),
         Written::Complete { correlation, .. } => (*correlation, "Complete"),
         Written::Failed { correlation, .. } => (*correlation, "Failed"),
     };
@@ -826,8 +821,7 @@ impl Drop for WriteSlot {
 #[derive(Debug)]
 pub struct ShardWrittenCredit {
     queued: Arc<AtomicUsize>,
-    // One slot covers a possible Started and the subsequent terminal Written.
-    _terminal_slot: Option<WriteSlot>,
+    _slot: WriteSlot,
 }
 impl Drop for ShardWrittenCredit {
     fn drop(&mut self) {
@@ -952,22 +946,16 @@ impl ShardIoRoute {
 
     fn written_event(&self, written: Written) -> Option<ShardIoEvent> {
         let id = written_effect(&written)?;
-        let mut writes = self.writes.lock().expect("shard writes");
-        let terminal_slot = if matches!(written, Written::Started { .. }) {
-            writes.get(&id)?;
-            None
-        } else {
-            Some(writes.remove(&id)?)
-        };
-        Some(self.count_written(written, terminal_slot))
+        let slot = self.writes.lock().expect("shard writes").remove(&id)?;
+        Some(self.count_written(written, slot))
     }
 
-    fn count_written(&self, written: Written, terminal_slot: Option<WriteSlot>) -> ShardIoEvent {
+    fn count_written(&self, written: Written, slot: WriteSlot) -> ShardIoEvent {
         self.written_pending.fetch_add(1, Ordering::Release);
         ShardIoEvent::Written {
             _credit: ShardWrittenCredit {
                 queued: Arc::clone(&self.written_pending),
-                _terminal_slot: terminal_slot,
+                _slot: slot,
             },
             generation: self.connection.generation,
             written,
@@ -3576,7 +3564,7 @@ impl ConnCore {
                         correlation: Some((effect, route.connection)),
                         code,
                     },
-                    Some(slot),
+                    slot,
                 ));
             }
             drop(remaining);
@@ -4158,15 +4146,15 @@ pub(crate) fn hold_wakes() -> Option<reactor::Held<'static>> {
 /// confirming `EAGAIN` `recv`.
 const SHORT_RESTS_SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "android"));
 
-/// Spawns a plain-TCP connection on the shared reactor pool using the system
-/// clock.
+/// Spawns a plain-TCP connection on the shared reactor pool, whose time is
+/// the system's monotonic clock.
 ///
 /// Precondition: `stream` must keep the OS default 1-byte `SO_RCVLOWAT`
 /// receive low-water mark; raising `SO_RCVLOWAT` can suppress edge-triggered
 /// readiness for arrivals smaller than the watermark.
 pub fn spawn(stream: TcpStream) -> io::Result<Connection> {
     let clock = SystemClock::new().map_err(io::Error::other)?;
-    spawn_with_clock(stream, Arc::new(clock))
+    spawn_with_clock(stream, Arc::new(BrokerClock::from_ticks(Arc::new(clock))))
 }
 
 /// Spawns a plain-TCP connection on the shared reactor pool with a custom
@@ -4174,7 +4162,7 @@ pub fn spawn(stream: TcpStream) -> io::Result<Connection> {
 ///
 /// Precondition: `stream` must keep the OS default 1-byte `SO_RCVLOWAT`
 /// receive low-water mark.
-pub fn spawn_with_clock(stream: TcpStream, clock: Arc<dyn SessionClock>) -> io::Result<Connection> {
+pub fn spawn_with_clock(stream: TcpStream, clock: Arc<BrokerClock>) -> io::Result<Connection> {
     spawn_with_wake(stream, clock, Wake::new())
 }
 
@@ -4263,7 +4251,7 @@ fn open_with(
 /// holding (`may_hold_wakes: false`) because `clock` may be caller-supplied.
 pub fn spawn_with_wake(
     stream: TcpStream,
-    clock: Arc<dyn SessionClock>,
+    clock: Arc<BrokerClock>,
     wake: Wake,
 ) -> io::Result<Connection> {
     spawn_with_wake_on(Reactors::shared()?, stream, clock, wake)
@@ -4272,7 +4260,7 @@ pub fn spawn_with_wake(
 fn spawn_with_wake_on(
     pool: &Reactors,
     stream: TcpStream,
-    clock: Arc<dyn SessionClock>,
+    clock: Arc<BrokerClock>,
     wake: Wake,
 ) -> io::Result<Connection> {
     spawn_plain_on_pool(
@@ -4292,7 +4280,7 @@ fn spawn_with_wake_on(
 /// host `SystemClock` (never a caller-supplied `SessionClock`).
 pub(crate) fn spawn_with_ready(
     stream: TcpStream,
-    clock: Arc<dyn SessionClock>,
+    clock: Arc<BrokerClock>,
     wake: Wake,
     ready: (Arc<ReadyQueue>, u64),
     system_clock: bool,
@@ -4317,7 +4305,7 @@ pub(crate) fn spawn_with_ready(
 pub(crate) fn spawn_with_ready_on(
     pool: &Reactors,
     stream: TcpStream,
-    clock: Arc<dyn SessionClock>,
+    clock: Arc<BrokerClock>,
     wake: Wake,
     ready: (Arc<ReadyQueue>, u64),
     system_clock: bool,
@@ -4338,7 +4326,7 @@ pub(crate) fn spawn_with_ready_on(
 fn spawn_plain_on_pool(
     pool: &Reactors,
     stream: TcpStream,
-    clock: Arc<dyn SessionClock>,
+    clock: Arc<BrokerClock>,
     wake: Wake,
     ready: Option<(Arc<ReadyQueue>, u64)>,
     short_rests: bool,
@@ -5122,8 +5110,7 @@ impl Connection {
 #[inline]
 fn written_effect(written: &Written) -> Option<EffectId> {
     let corr = match written {
-        Written::Started { correlation }
-        | Written::NotStarted { correlation, .. }
+        Written::NotStarted { correlation }
         | Written::Complete { correlation, .. }
         | Written::Failed { correlation, .. } => *correlation,
     };
@@ -5680,7 +5667,6 @@ impl PacketTime {
 }
 
 struct ParserCold {
-    previous: Option<MessageTime>,
     refused: Option<&'static str>,
     /// The peer ended its input: the transport reads no more.
     ended: bool,
@@ -5705,9 +5691,7 @@ fn input_end(code: &'static str) -> bool {
 struct Parser {
     partial: Option<Box<PartialParse>>,
     cold: Option<Box<ParserCold>>,
-    previous_tick: u64,
     consumed: usize,
-    has_previous_tick: bool,
     time: PacketTime,
     /// A packet in progress began since the last count.
     begun: bool,
@@ -5720,9 +5704,7 @@ impl Default for Parser {
         Self {
             partial: None,
             cold: None,
-            previous_tick: 0,
             consumed: 0,
-            has_previous_tick: false,
             time: PacketTime {
                 timeout_ms: PARTIAL_PACKET_TIMEOUT.as_millis() as u32,
                 hurried: false,
@@ -5770,7 +5752,6 @@ impl Parser {
         self.cold
             .get_or_insert_with(|| {
                 Box::new(ParserCold {
-                    previous: None,
                     refused: None,
                     ended: false,
                 })
@@ -5786,7 +5767,6 @@ impl Parser {
         self.partial = None;
         let cold = self.cold.get_or_insert_with(|| {
             Box::new(ParserCold {
-                previous: None,
                 refused: None,
                 ended: false,
             })
@@ -5804,42 +5784,6 @@ impl Parser {
     }
 
     #[inline]
-    fn observe(
-        &mut self,
-        clock: &dyn SessionClock,
-        cached_fixed: &mut Option<FrameObservation>,
-    ) -> FrameObservation {
-        if let Some(domain) = clock.fixed_domain() {
-            if let Some(obs) = *cached_fixed {
-                return obs;
-            }
-            let reading = clock.read()?;
-            if reading.domain != domain {
-                return Err(TimeError::DomainChanged);
-            }
-            if self.has_previous_tick && reading.tick < self.previous_tick {
-                return Err(TimeError::ClockRegressed);
-            }
-            self.previous_tick = reading.tick;
-            self.has_previous_tick = true;
-            let obs = Ok(MessageTime {
-                domain,
-                tick: reading.tick,
-            });
-            *cached_fixed = Some(obs);
-            return obs;
-        }
-        let cold = self.cold.get_or_insert_with(|| {
-            Box::new(ParserCold {
-                previous: None,
-                refused: None,
-                ended: false,
-            })
-        });
-        frame_observation(clock, &mut cold.previous)
-    }
-
-    #[inline]
     fn is_idle(&self) -> bool {
         self.partial.is_none()
             && self
@@ -5854,8 +5798,8 @@ impl Parser {
     fn packet_from_scratch(
         &mut self,
         source: &mut ScratchSource<'_>,
-        clock: &dyn SessionClock,
-        cached_fixed: &mut Option<FrameObservation>,
+        clock: &BrokerClock,
+        observed: &mut Option<FrameObservation>,
     ) -> Result<Option<Incoming>, &'static str> {
         if self.partial.is_none()
             && self.cold.as_ref().is_none_or(|c| c.refused.is_none())
@@ -5866,7 +5810,7 @@ impl Parser {
                     return Ok(None);
                 }
                 // A fresh socket read invalidates any previous batch timestamp.
-                *cached_fixed = None;
+                *observed = None;
             }
             let avail = source.scratch_slice();
             match codec::header(&avail[..avail.len().min(5)], MAX_PACKET_BYTES) {
@@ -5886,7 +5830,7 @@ impl Parser {
                                 self.consumed = self.consumed.wrapping_add(rest);
                             }
                         }
-                        let observed = self.observe(clock, cached_fixed);
+                        let observed = *observed.get_or_insert_with(|| clock.now());
                         return Ok(Some(Incoming::Packet {
                             first: header.first,
                             body,
@@ -5909,14 +5853,14 @@ impl Parser {
                 }
             }
         }
-        self.packet(source, clock, cached_fixed)
+        self.packet(source, clock, observed)
     }
 
     fn packet(
         &mut self,
         source: &mut impl Source,
-        clock: &dyn SessionClock,
-        cached_fixed: &mut Option<FrameObservation>,
+        clock: &BrokerClock,
+        observed: &mut Option<FrameObservation>,
     ) -> Result<Option<Incoming>, &'static str> {
         if let Some(code) = self.cold.as_ref().and_then(|c| c.refused) {
             let mut dropped = [0u8; 512];
@@ -6002,7 +5946,7 @@ impl Parser {
             state.offset += count;
         }
         let finished = self.partial.take().expect("partial finished");
-        let observed = self.observe(clock, cached_fixed);
+        let observed = *observed.get_or_insert_with(|| clock.now());
         Ok(Some(Incoming::Packet {
             first: header.first,
             body: finished.body,
@@ -6034,37 +5978,17 @@ fn starved(
     if now >= end { Err(code) } else { Ok(None) }
 }
 
-fn frame_observation(
-    clock: &dyn SessionClock,
-    previous: &mut Option<MessageTime>,
-) -> FrameObservation {
-    let reading = clock.read()?;
-    let observed = MessageTime {
-        domain: reading.domain,
-        tick: reading.tick,
-    };
-    if let Some(last) = *previous {
-        if last.domain != observed.domain {
-            return Err(TimeError::DomainChanged);
-        }
-        if observed.tick < last.tick {
-            return Err(TimeError::ClockRegressed);
-        }
-    }
-    *previous = Some(observed);
-    Ok(observed)
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum WriteFailure {
-    NotStarted(MessageExpiryBlock),
+    /// The message expired, and no byte of it left.
+    NotStarted,
     Failed(&'static str),
 }
 
 fn prepare_expiry(
     bytes: &mut [u8],
     expiry: WriteExpiry,
-    clock: &dyn SessionClock,
+    clock: &BrokerClock,
 ) -> Result<(), WriteFailure> {
     let field = expiry
         .value_offset
@@ -6077,30 +6001,13 @@ fn prepare_expiry(
                 .ok_or(WriteFailure::Failed("output_expiry_offset"))
         })
         .transpose()?;
-    let state = clock
-        .read()
-        .ok()
-        .and_then(|now| {
-            expiry
-                .expiry
-                .state(MessageTime {
-                    domain: now.domain,
-                    tick: now.tick,
-                })
-                .ok()
-        })
-        .unwrap_or(ExpiryState::TemporalUncertain);
-    let remaining = match state {
+    let now = clock
+        .now()
+        .map_err(|error| WriteFailure::Failed(error.code()))?;
+    let remaining = match expiry.expiry.state(now) {
         ExpiryState::Fresh { remaining } => remaining,
-        _ if expiry.started => 0,
-        ExpiryState::Expired => {
-            return Err(WriteFailure::NotStarted(MessageExpiryBlock::Expired));
-        }
-        ExpiryState::TemporalUncertain => {
-            return Err(WriteFailure::NotStarted(
-                MessageExpiryBlock::TemporalUncertain,
-            ));
-        }
+        ExpiryState::Expired if expiry.started => 0,
+        ExpiryState::Expired => return Err(WriteFailure::NotStarted),
     };
     #[cfg(feature = "mutants")]
     let remaining = if field.is_some()
@@ -6118,23 +6025,20 @@ fn prepare_expiry(
 
 /// The instant at which a frame no byte of which has left must be
 /// checked again for its message expiry (`prepare_expiry`): its expiry
-/// instant, at once when the clock cannot place it, and never for a frame
-/// of an exchange already started, which goes out after its lifetime. The
-/// message clock's interval is read against this thread's monotonic clock
+/// instant, and never for a frame of an exchange already started, which goes
+/// out after its lifetime. The message clock's interval is read against this thread's monotonic clock
 /// now; the check at that instant reads the message clock again.
-fn first_byte_expiry(expiry: WriteExpiry, clock: &dyn SessionClock) -> Option<Instant> {
+fn first_byte_expiry(expiry: WriteExpiry, clock: &BrokerClock) -> Option<Instant> {
     if expiry.started {
         return None;
     }
     let now = Instant::now();
-    let left = clock.read().ok().and_then(|reading| {
-        let deadline = expiry.expiry.deadline().ok()?;
-        (reading.domain == expiry.expiry.observed.domain)
-            .then(|| Duration::from_nanos(deadline.saturating_sub(reading.tick)))
-    });
-    match left {
-        Some(left) => now.checked_add(left),
-        None => Some(now),
+    match clock.now() {
+        Ok(at) => now.checked_add(Duration::from_nanos(
+            expiry.expiry.deadline().saturating_sub(at.logical),
+        )),
+        // The check at that instant reports the clock.
+        Err(_) => Some(now),
     }
 }
 
@@ -6181,9 +6085,8 @@ impl Active {
     /// Moves into `reports`, in order, the receipts of the frames of this
     /// write whose every byte left: they were written, whatever happens to
     /// the rest (SO3). For a coalesced batch the frames left are the
-    /// unwritten ones; a single frame is retired when its last byte left
-    /// (and the report of its first byte found no room). Returns whether a
-    /// frame of the write is left unwritten.
+    /// unwritten ones; a single frame is retired when its last byte left.
+    /// Returns whether a frame of the write is left unwritten.
     fn retire_written(&mut self, reports: &mut Vec<Report>) -> bool {
         if self.batch.is_empty() {
             let total = self.frame.total_len();
@@ -6233,16 +6136,14 @@ impl Active {
 /// write is judged (`limit`) only immediately after an attempt that leaves
 /// bytes outstanding, never before an attempt and never once every byte left:
 /// an overdue write gets at most this one attempt, and a write the transport
-/// takes whole is complete whatever the clock reads. `started` runs once, on
-/// the first accepted byte.
+/// takes whole is complete whatever the clock reads.
 fn write_attempt(
     active: &mut Active,
     cancelled: &AtomicBool,
-    clock: &dyn SessionClock,
+    clock: &BrokerClock,
     now: &impl Fn() -> Instant,
     limit: &impl Fn(Instant) -> Instant,
     write: &mut impl FnMut(&[u8], &[u8]) -> io::Result<usize>,
-    started: &mut impl FnMut() -> bool,
 ) -> Result<Attempt, WriteFailure> {
     let total = active.frame.total_len();
     if total > MAX_PACKET_BYTES {
@@ -6283,11 +6184,7 @@ fn write_attempt(
                 if count > total - active.offset {
                     return Err(WriteFailure::Failed("invalid_write_progress"));
                 }
-                let first = active.offset == 0;
                 active.offset += count;
-                if first && !started() {
-                    return Err(WriteFailure::Failed("write_result_queue_full"));
-                }
                 if active.offset == total {
                     return Ok(Attempt::Done);
                 }
@@ -6317,9 +6214,8 @@ fn write_attempts(
     bytes: &mut [u8],
     expiry: Option<WriteExpiry>,
     cancelled: &AtomicBool,
-    clock: &dyn SessionClock,
+    clock: &BrokerClock,
     mut write: impl FnMut(&[u8], Duration) -> io::Result<usize>,
-    mut started: impl FnMut() -> bool,
 ) -> Result<(), WriteFailure> {
     let mut active = Active::new(Write {
         correlation: None,
@@ -6341,7 +6237,6 @@ fn write_attempts(
             &Instant::now,
             &limit,
             &mut bounded,
-            &mut started,
         ) {
             Ok(Attempt::Done) => break Ok(()),
             Ok(_) => {}
@@ -6355,7 +6250,7 @@ fn write_attempts(
 /// One plain TCP connection task (~80 bytes when idle, zero heap buffers).
 struct Task {
     core: Arc<ConnCore>,
-    clock: Arc<dyn SessionClock>,
+    clock: Arc<BrokerClock>,
     leftover: Option<Box<Leftover>>,
     parser: Parser,
     stalled: Option<Box<StalledState>>,
@@ -6553,7 +6448,6 @@ impl Task {
                                     "Start",
                                     serde_json::json!({
                                         "frames": [frame_id(frame.correlation)],
-                                        "timed": false,
                                     }),
                                 )
                             });
@@ -6680,10 +6574,7 @@ impl Task {
                             .map(|frame| frame_id(frame.correlation))
                             .collect();
                         self.core.trace("task", || {
-                            credit_record(
-                                "Start",
-                                serde_json::json!({ "frames": frames, "timed": false }),
-                            )
+                            credit_record("Start", serde_json::json!({ "frames": frames }))
                         });
                         if *count == total {
                             self.core.trace("task", || {
@@ -6766,13 +6657,9 @@ impl Task {
             let active = self.active.as_mut().expect("frame taken above");
             if !active.written {
                 let correlation = active.frame.correlation;
-                let reports_start = active.frame.expiry.is_some() && correlation.is_some();
                 let sender = &self.core;
                 #[cfg(feature = "model-trace")]
-                let core = &self.core;
-                #[cfg(feature = "model-trace")]
-                let frames = active.frames();
-                let reports_out = &mut scratch.reports_batch;
+                let unstarted = active.offset == 0;
                 let attempt = write_attempt(
                     active,
                     &self.core.cancelled,
@@ -6786,28 +6673,17 @@ impl Task {
                         }
                         written
                     },
-                    &mut || {
-                        if reports_start {
-                            reports_out.push(Report::Written(Written::Started { correlation }));
-                        }
-                        #[cfg(feature = "model-trace")]
-                        core.trace("task", || {
-                            credit_record(
-                                "Start",
-                                serde_json::json!({ "frames": frames, "timed": reports_start }),
-                            )
-                        });
-                        true
-                    },
                 );
+                #[cfg(feature = "model-trace")]
+                if unstarted && active.offset > 0 {
+                    self.core.trace("task", || {
+                        credit_record("Start", serde_json::json!({ "frames": active.frames() }))
+                    });
+                }
                 match attempt {
                     Ok(Attempt::Done) => active.written = true,
                     Ok(Attempt::Advanced) => {
                         progressed = true;
-                        if !scratch.reports_batch.is_empty() {
-                            self.core
-                                .flush_reports(&mut scratch.reports_batch, &mut self.stalled)?;
-                        }
                         continue;
                     }
                     Ok(Attempt::Blocked) => break,
@@ -6820,7 +6696,7 @@ impl Task {
                         progressed = true;
                         continue;
                     }
-                    Err(WriteFailure::NotStarted(reason)) => {
+                    Err(WriteFailure::NotStarted) => {
                         #[cfg(feature = "model-trace")]
                         self.core.trace("task", || {
                             credit_record(
@@ -6830,10 +6706,7 @@ impl Task {
                         });
                         scratch
                             .reports_batch
-                            .push(Report::Written(Written::NotStarted {
-                                correlation,
-                                reason,
-                            }));
+                            .push(Report::Written(Written::NotStarted { correlation }));
                         self.active = None;
                         progressed = true;
                         self.core
@@ -6947,7 +6820,8 @@ impl Task {
             self.core.reading.store(true, Ordering::SeqCst);
         }
         let mut heard_packet = false;
-        let mut cached_fixed: Option<FrameObservation> = None;
+        // The packets of one read were received together.
+        let mut observed: Option<FrameObservation> = None;
         let mut source = ScratchSource {
             core: &self.core,
             leftover: &mut self.leftover,
@@ -6962,11 +6836,9 @@ impl Task {
         let mut parse_err: Option<&'static str> = None;
         for _ in 0..limit {
             let before = self.parser.consumed;
-            let parsed = self.parser.packet_from_scratch(
-                &mut source,
-                self.clock.as_ref(),
-                &mut cached_fixed,
-            );
+            let parsed =
+                self.parser
+                    .packet_from_scratch(&mut source, self.clock.as_ref(), &mut observed);
             match parsed {
                 Ok(Some(packet)) => {
                     if matches!(packet, Incoming::Packet { .. }) {
@@ -7098,8 +6970,8 @@ impl Driven for Task {
                 }
             }
             Err(code) => {
-                // A successful write or first byte can precede this failure in
-                // the same turn. Publish its evidence before finish_task emits
+                // A successful write can precede this failure in the same
+                // turn. Publish its evidence before finish_task emits
                 // failures for the remaining correlated writes.
                 if !scratch.reports_batch.is_empty() {
                     let _ = self
@@ -7378,7 +7250,8 @@ fn trace_queue_record(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session_time::{TimeError, testing::FakeClock};
+    use crate::session_time::testing::{FakeClock, system, ticks_of};
+    use crate::session_time::{SessionClock, TimeError};
     use mqttiumd_contract::ids::{
         ConnectionGeneration, EffectSeq, LogicalOwnerId, RunEpoch, SessionId,
     };
@@ -7390,7 +7263,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn pair() -> (Connection, TcpStream) {
-        pair_with_clock(Arc::new(SystemClock::new().unwrap()))
+        pair_with_clock(system())
     }
 
     fn socket_pair() -> (TcpStream, TcpStream) {
@@ -7400,7 +7273,7 @@ mod tests {
         (server, peer)
     }
 
-    fn pair_with_clock(clock: Arc<dyn SessionClock>) -> (Connection, TcpStream) {
+    fn pair_with_clock(clock: Arc<BrokerClock>) -> (Connection, TcpStream) {
         let (server, peer) = socket_pair();
         (spawn_with_clock(server, clock).unwrap(), peer)
     }
@@ -7447,10 +7320,7 @@ mod tests {
         let packet = |id: u8| Incoming::Packet {
             first: 0x30,
             body: FrameBytes::from_slice(&[id]),
-            observed: Ok(MessageTime {
-                domain: [1; 32],
-                tick: 1,
-            }),
+            observed: Ok(MessageTime { logical: 1 }),
         };
         let core = &connection.core;
         let mut fresh: Vec<_> = (0..INPUT_SLOTS as u8).map(packet).collect();
@@ -7651,10 +7521,7 @@ mod tests {
         let packet = |first, body: &[u8]| Incoming::Packet {
             first,
             body: FrameBytes::from_slice(body),
-            observed: Ok(MessageTime {
-                domain: [1; 32],
-                tick: 1,
-            }),
+            observed: Ok(MessageTime { logical: 1 }),
         };
         let mut fresh = vec![
             packet(0x34, &[0, 1, b't', 0, 1, b'x']),
@@ -7766,10 +7633,7 @@ mod tests {
         let packet = |first, index| Incoming::Packet {
             first,
             body: FrameBytes::from(vec![0, index]),
-            observed: Ok(MessageTime {
-                domain: [1; 32],
-                tick: 1,
-            }),
+            observed: Ok(MessageTime { logical: 1 }),
         };
         let mut unread = vec![
             packet(0x40, 1),
@@ -7934,7 +7798,7 @@ mod tests {
         let (connection, _peer) = manual_pair();
         let mut task = Task {
             core: Arc::clone(&connection.core),
-            clock: Arc::new(FakeClock::new(reading(100))),
+            clock: ticks_of(Arc::new(FakeClock::new(reading(100)))),
             leftover: None,
             parser: Parser::default(),
             stalled: None,
@@ -8124,7 +7988,7 @@ mod tests {
     fn manual_task(connection: &Connection) -> Task {
         Task {
             core: Arc::clone(&connection.core),
-            clock: Arc::new(FakeClock::new(reading(100))),
+            clock: ticks_of(Arc::new(FakeClock::new(reading(100)))),
             leftover: None,
             parser: Parser::default(),
             stalled: None,
@@ -8463,6 +8327,7 @@ mod tests {
         SessionClockReading {
             domain: [1; 32],
             tick,
+            civil: tick,
         }
     }
 
@@ -8478,10 +8343,7 @@ mod tests {
             encoded.bytes,
             WriteExpiry {
                 expiry: MessageExpiry {
-                    observed: MessageTime {
-                        domain: [1; 32],
-                        tick: 100,
-                    },
+                    observed: MessageTime { logical: 100 },
                     interval: 2,
                 },
                 value_offset: encoded.expiry_value_offset,
@@ -8502,40 +8364,6 @@ mod tests {
                 generation: ConnectionGeneration::new(1),
             },
         ))
-    }
-
-    #[test]
-    fn failed_frame_observations_never_replace_the_last_valid_reader_time() {
-        let clock = FakeClock::new(reading(10));
-        let mut previous = None;
-        assert_eq!(frame_observation(&clock, &mut previous).unwrap().tick, 10);
-        for tick in [5, 8] {
-            clock.set(reading(tick));
-            assert_eq!(
-                frame_observation(&clock, &mut previous),
-                Err(TimeError::ClockRegressed)
-            );
-        }
-        clock.fail(TimeError::ClockUnavailable);
-        assert_eq!(
-            frame_observation(&clock, &mut previous),
-            Err(TimeError::ClockUnavailable)
-        );
-        clock.set(SessionClockReading {
-            domain: [2; 32],
-            tick: 100,
-        });
-        assert_eq!(
-            frame_observation(&clock, &mut previous),
-            Err(TimeError::DomainChanged)
-        );
-        clock.set(reading(9));
-        assert_eq!(
-            frame_observation(&clock, &mut previous),
-            Err(TimeError::ClockRegressed)
-        );
-        clock.set(reading(12));
-        assert_eq!(frame_observation(&clock, &mut previous).unwrap().tick, 12);
     }
 
     fn incoming(connection: &Connection) -> Incoming {
@@ -8579,26 +8407,22 @@ mod tests {
     #[test]
     fn every_zero_progress_retry_rechecks_expiry_before_any_byte_can_leave() {
         for error_kind in [io::ErrorKind::WouldBlock, io::ErrorKind::Interrupted] {
-            let clock = FakeClock::new(reading(100));
+            let clock = Arc::new(FakeClock::new(reading(100)));
             let (mut bytes, expiry) = timed_frame();
             let attempts = Cell::new(0);
             let result = write_attempts(
                 &mut bytes,
                 Some(expiry),
                 &control(),
-                &clock,
+                &ticks_of(clock.clone()),
                 |_, _| {
                     attempts.set(attempts.get() + 1);
                     assert_eq!(attempts.get(), 1, "expired zero-progress retry reached I/O");
-                    clock.set(reading(expiry.expiry.deadline().unwrap()));
+                    clock.set(reading(expiry.expiry.deadline()));
                     Err(io::Error::from(error_kind))
                 },
-                || panic!("no byte was accepted"),
             );
-            assert_eq!(
-                result,
-                Err(WriteFailure::NotStarted(MessageExpiryBlock::Expired))
-            );
+            assert_eq!(result, Err(WriteFailure::NotStarted));
             assert_eq!(attempts.get(), 1);
         }
     }
@@ -8619,53 +8443,47 @@ mod tests {
             value_offset: encoded.expiry_value_offset,
             ..expiry
         };
-        let clock = FakeClock::new(reading(expiry.expiry.deadline().unwrap()));
+        let clock = Arc::new(FakeClock::new(reading(expiry.expiry.deadline())));
         let result = write_attempts(
             &mut bytes,
             Some(expiry),
             &control(),
-            &clock,
+            &ticks_of(clock.clone()),
             |_, _| panic!("expired_retained_reached_socket"),
-            || panic!("expired_retained_reported_started"),
         );
         assert_eq!(
             result,
-            Err(WriteFailure::NotStarted(MessageExpiryBlock::Expired)),
+            Err(WriteFailure::NotStarted),
             "expired_retained_missing_certain_disposal"
         );
     }
 
     #[test]
     fn first_positive_progress_freezes_the_value_and_finishes_after_expiry() {
-        let clock = FakeClock::new(reading(1_000_000_100));
+        let clock = Arc::new(FakeClock::new(reading(1_000_000_100)));
         let (mut bytes, expiry) = timed_frame();
         let original = bytes.clone();
         let attempts = Cell::new(0);
-        let starts = Cell::new(0);
         let mut observed = Vec::new();
         let result = write_attempts(
             &mut bytes,
             Some(expiry),
             &control(),
-            &clock,
+            &ticks_of(clock.clone()),
             |part, _| {
                 attempts.set(attempts.get() + 1);
                 let count = if attempts.get() == 1 { 1 } else { part.len() };
                 observed.extend_from_slice(&part[..count]);
                 // The blocking first attempt was authorized while fresh. Its
-                // positive result can arrive after the deadline.
-                clock.set(reading(expiry.expiry.deadline().unwrap()));
-                Ok(count)
-            },
-            || {
-                starts.set(starts.get() + 1);
+                // positive result can arrive after the deadline, and nothing
+                // reads the clock after it.
+                clock.set(reading(expiry.expiry.deadline()));
                 clock.fail(TimeError::ClockUnavailable);
-                true
+                Ok(count)
             },
         );
         assert_eq!(result, Ok(()));
         assert_eq!(attempts.get(), 2);
-        assert_eq!(starts.get(), 1);
         assert_eq!(observed, bytes);
         assert_eq!(
             &bytes[expiry.value_offset.unwrap()..expiry.value_offset.unwrap() + 4],
@@ -8682,82 +8500,67 @@ mod tests {
     }
 
     #[test]
-    fn uncertain_clock_readings_block_fresh_transmission_with_no_bytes() {
-        for case in 0..4 {
-            let clock = FakeClock::new(reading(100));
+    fn a_clock_that_cannot_be_read_sends_nothing_and_expires_nothing() {
+        for started in [false, true] {
+            let clock = Arc::new(FakeClock::new(reading(100)));
+            clock.fail(TimeError::ClockUnavailable);
             let (mut bytes, mut expiry) = timed_frame();
-            match case {
-                0 => clock.fail(TimeError::ClockUnavailable),
-                1 => clock.set(SessionClockReading {
-                    domain: [2; 32],
-                    tick: 100,
-                }),
-                2 => clock.set(reading(99)),
-                _ => expiry.expiry.observed.tick = u64::MAX,
-            }
+            expiry.started = started;
             assert_eq!(
                 write_attempts(
                     &mut bytes,
                     Some(expiry),
                     &control(),
-                    &clock,
-                    |_, _| panic!("uncertain time granted a write"),
-                    || panic!("uncertain time cannot start a frame"),
+                    &ticks_of(clock),
+                    |_, _| panic!("a write without a time"),
                 ),
-                Err(WriteFailure::NotStarted(
-                    MessageExpiryBlock::TemporalUncertain
-                ))
+                Err(WriteFailure::Failed("session_clock_unavailable"))
             );
         }
     }
 
     #[test]
-    fn a_known_started_exchange_replays_with_zero_after_expiry_or_clock_uncertainty() {
-        for uncertain in [false, true] {
-            let (mut bytes, mut expiry) = timed_frame();
-            expiry.started = true;
-            let clock = FakeClock::new(reading(expiry.expiry.deadline().unwrap()));
-            if uncertain {
-                clock.fail(TimeError::ClockUnavailable);
-            }
-            let starts = Cell::new(0);
-            assert_eq!(
-                write_attempts(
-                    &mut bytes,
-                    Some(expiry),
-                    &control(),
-                    &clock,
-                    |part, _| {
-                        assert_eq!(
-                            &part[expiry.value_offset.unwrap()..expiry.value_offset.unwrap() + 4],
-                            &[0; 4]
-                        );
-                        Ok(part.len())
-                    },
-                    || {
-                        starts.set(starts.get() + 1);
-                        true
-                    },
-                ),
-                Ok(())
-            );
-            assert_eq!(starts.get(), 1);
-        }
+    fn a_known_started_exchange_replays_with_zero_after_its_expiry() {
+        let (mut bytes, mut expiry) = timed_frame();
+        expiry.started = true;
+        let clock = Arc::new(FakeClock::new(reading(expiry.expiry.deadline())));
+        let attempts = Cell::new(0);
+        assert_eq!(
+            write_attempts(
+                &mut bytes,
+                Some(expiry),
+                &control(),
+                &ticks_of(clock),
+                |part, _| {
+                    attempts.set(attempts.get() + 1);
+                    assert_eq!(
+                        &part[expiry.value_offset.unwrap()..expiry.value_offset.unwrap() + 4],
+                        &[0; 4]
+                    );
+                    Ok(part.len())
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!(attempts.get(), 1);
     }
 
     #[test]
     fn expiry_without_a_property_still_gates_a_legacy_write() {
         let (_, mut expiry) = timed_frame();
         expiry.value_offset = None;
-        let clock = FakeClock::new(reading(100));
+        let clock = Arc::new(FakeClock::new(reading(100)));
         let frame = b"\x30\x05\x00\x01t\0\xff";
         let mut bytes = frame.to_vec();
-        assert_eq!(prepare_expiry(&mut bytes, expiry, &clock), Ok(()));
-        assert_eq!(bytes, frame);
-        clock.set(reading(expiry.expiry.deadline().unwrap()));
         assert_eq!(
-            prepare_expiry(&mut bytes, expiry, &clock),
-            Err(WriteFailure::NotStarted(MessageExpiryBlock::Expired)),
+            prepare_expiry(&mut bytes, expiry, &ticks_of(clock.clone())),
+            Ok(())
+        );
+        assert_eq!(bytes, frame);
+        clock.set(reading(expiry.expiry.deadline()));
+        assert_eq!(
+            prepare_expiry(&mut bytes, expiry, &ticks_of(clock.clone())),
+            Err(WriteFailure::NotStarted),
         );
         assert_eq!(bytes, frame);
     }
@@ -8771,9 +8574,8 @@ mod tests {
                 &mut bytes,
                 Some(expiry),
                 &control(),
-                &FakeClock::new(reading(100)),
+                &ticks_of(Arc::new(FakeClock::new(reading(100)))),
                 |_, _| panic!("bad patch granted I/O"),
-                || panic!("bad patch cannot start"),
             ),
             Err(WriteFailure::Failed("output_expiry_offset"))
         );
@@ -8782,7 +8584,7 @@ mod tests {
     #[test]
     fn expired_queued_publication_is_disposed_without_closing_the_transport() {
         let clock = Arc::new(FakeClock::new(reading(100)));
-        let (mut connection, mut peer) = pair_with_clock(clock.clone());
+        let (mut connection, mut peer) = pair_with_clock(ticks_of(clock.clone()));
         connection.pause_wire_progress(true);
         connection
             .outgoing
@@ -8823,13 +8625,13 @@ mod tests {
                 report: WriteReport::CompleteAndWireProgress,
             })
             .unwrap();
-        clock.set(reading(expiry.expiry.deadline().unwrap()));
+        clock.set(reading(expiry.expiry.deadline()));
         connection.pause_wire_progress(false);
         assert!(
             matches!(connection.written.recv_timeout(Duration::from_millis(600)).unwrap(), Written::Complete { correlation: value, .. } if value==correlation(1))
         );
         assert!(
-            matches!(connection.written.recv_timeout(Duration::from_millis(600)).unwrap(), Written::NotStarted { correlation: value, reason: MessageExpiryBlock::Expired } if value==correlation(2))
+            matches!(connection.written.recv_timeout(Duration::from_millis(600)).unwrap(), Written::NotStarted { correlation: value } if value==correlation(2))
         );
         assert!(matches!(
             connection
@@ -8875,15 +8677,14 @@ mod tests {
         }
     }
 
-    /// A frame of `clock`'s domain with `left` of its lifetime left.
-    fn frame_expiring_in(clock: &dyn SessionClock, left: Duration) -> (Vec<u8>, WriteExpiry) {
+    /// A frame with `left` of its lifetime left on `clock`.
+    fn frame_expiring_in(clock: &BrokerClock, left: Duration) -> (Vec<u8>, WriteExpiry) {
         let (bytes, mut expiry) = timed_frame();
-        let now = clock.read().unwrap();
+        let now = clock.now().unwrap();
         let lived = Duration::from_secs(1).saturating_sub(left);
         expiry.expiry = MessageExpiry {
             observed: MessageTime {
-                domain: now.domain,
-                tick: now.tick - u64::try_from(lived.as_nanos()).unwrap(),
+                logical: now.logical - u64::try_from(lived.as_nanos()).unwrap(),
             },
             interval: 1,
         };
@@ -8896,7 +8697,7 @@ mod tests {
     /// sweep used to observe, and the connection survives.
     #[test]
     fn an_unstarted_frame_that_expires_within_its_write_budget_is_not_started() {
-        let clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+        let clock = system();
         let (server, _peer) = socket_pair();
         fill_socket(&server);
         let mut connection = spawn_with_clock(server, clock.clone()).unwrap();
@@ -8914,7 +8715,7 @@ mod tests {
             .unwrap();
         let receipt = connection.written.recv_timeout(Duration::from_secs(1));
         assert!(
-            matches!(&receipt, Ok(Written::NotStarted { correlation: value, reason: MessageExpiryBlock::Expired }) if *value == correlation(1)),
+            matches!(&receipt, Ok(Written::NotStarted { correlation: value }) if *value == correlation(1)),
             "{receipt:?} after {:?}",
             started.elapsed()
         );
@@ -8940,7 +8741,7 @@ mod tests {
     /// batch).
     #[test]
     fn an_interrupted_write_is_retried_without_another_edge() {
-        let clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+        let clock = system();
         let frame = |sequence: u64, payload: Option<&[u8]>| Write {
             correlation: correlation(sequence),
             bytes: FrameBytes::from_slice(&[0xd0, 0]),
@@ -8975,11 +8776,7 @@ mod tests {
             let started = Instant::now();
             connection.hold_output(false);
             for _ in 0..count {
-                let mut receipt = connection.written.recv_timeout(Duration::from_secs(1));
-                // A frame with an expiry reports its first byte first.
-                if matches!(receipt, Ok(Written::Started { .. })) {
-                    receipt = connection.written.recv_timeout(Duration::from_secs(1));
-                }
+                let receipt = connection.written.recv_timeout(Duration::from_secs(1));
                 assert!(
                     matches!(receipt, Ok(Written::Complete { .. })),
                     "{shape}: {receipt:?} after {:?}",
@@ -9004,7 +8801,7 @@ mod tests {
     fn an_interrupted_first_write_that_outlives_its_message_sends_nothing() {
         let start = reading(10_000_000_000);
         let fake = Arc::new(FakeClock::new(start));
-        let clock: Arc<dyn SessionClock> = fake.clone();
+        let clock = ticks_of(fake.clone());
         let (mut connection, mut peer) = pair_with_clock(clock.clone());
         // The socket's first writable edge is taken before the test.
         thread::sleep(Duration::from_millis(20));
@@ -9031,7 +8828,7 @@ mod tests {
         let mut sent = [0u8; 64];
         let read = peer.read(&mut sent);
         assert!(
-            matches!(&receipt, Ok(Written::NotStarted { correlation: value, reason: MessageExpiryBlock::Expired }) if *value == correlation(1)),
+            matches!(&receipt, Ok(Written::NotStarted { correlation: value }) if *value == correlation(1)),
             "{receipt:?}, the peer read {read:?}"
         );
         assert!(
@@ -9044,11 +8841,7 @@ mod tests {
 
     /// A plain transport task of `pool` on `stream`, as `spawn_plain`
     /// makes one on the shared reactors.
-    fn spawn_plain_on(
-        pool: &Reactors,
-        stream: TcpStream,
-        clock: Arc<dyn SessionClock>,
-    ) -> Connection {
+    fn spawn_plain_on(pool: &Reactors, stream: TcpStream, clock: Arc<BrokerClock>) -> Connection {
         spawn_plain_on_pool(
             pool,
             stream,
@@ -9072,7 +8865,7 @@ mod tests {
     #[test]
     fn repeated_interruptions_keep_one_write_budget_and_let_a_ready_peer_run() {
         let pool = Reactors::new(1).unwrap();
-        let clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+        let clock = system();
         let (server, _interrupted_peer) = socket_pair();
         let (other_server, mut other_peer) = socket_pair();
         let interrupted = spawn_plain_on(&pool, server, clock.clone());
@@ -9118,9 +8911,9 @@ mod tests {
     }
 
     #[test]
-    fn a_started_receipt_and_peer_ack_precede_the_local_completion_receipt() {
+    fn a_peer_ack_precedes_the_local_completion_receipt() {
         let clock = Arc::new(FakeClock::new(reading(100)));
-        let (mut connection, mut peer) = pair_with_clock(clock);
+        let (mut connection, mut peer) = pair_with_clock(ticks_of(clock));
         connection.pause_wire_progress(true);
         let (_, mut expiry) = timed_frame();
         let encoded = codec::encode_publish_expiring(
@@ -9145,9 +8938,6 @@ mod tests {
                 report: WriteReport::CompleteAndWireProgress,
             })
             .unwrap();
-        assert!(
-            matches!(connection.written.recv_timeout(Duration::from_millis(600)).unwrap(), Written::Started {correlation:value} if value==correlation(1))
-        );
         let mut actual = vec![0; expected.len()];
         peer.set_read_timeout(Some(Duration::from_millis(600)))
             .unwrap();
@@ -9297,7 +9087,7 @@ mod tests {
     /// while the broker did not run and the peer drained its window.
     #[test]
     fn a_write_the_socket_takes_whole_completes_whatever_the_clock_reads() {
-        let session = FakeClock::new(reading(100));
+        let session = ticks_of(Arc::new(FakeClock::new(reading(100))));
         let cancelled = control();
         let deadline = Instant::now() + TEST_WRITE_TIMEOUT;
         // The clock's reading before the attempt, and after it.
@@ -9325,7 +9115,6 @@ mod tests {
                     &|| clock.get(),
                     &general,
                     &mut write,
-                    &mut || true,
                 );
                 let case = (before.duration_since(deadline - NS), after);
                 assert_eq!(
@@ -9431,11 +9220,10 @@ mod tests {
     /// An attempt that takes no byte at or past the deadline ends the write
     /// at once, refused (EAGAIN) or interrupted, and buys no other attempt.
     /// One nanosecond before it none does. A byte taken starts the time
-    /// again, even past the deadline, and the first one is reported started
-    /// once.
+    /// again, even past the deadline.
     #[test]
     fn an_attempt_without_a_byte_at_or_past_the_deadline_cannot_buy_a_retry() {
-        let session = FakeClock::new(reading(100));
+        let session = ticks_of(Arc::new(FakeClock::new(reading(100))));
         let cancelled = control();
         let deadline = Instant::now() + TEST_WRITE_TIMEOUT;
         for kind in [
@@ -9452,7 +9240,7 @@ mod tests {
                 let mut active = active_write(late_frames(false), 0, deadline);
                 let began = active.advanced;
                 let clock = Cell::new(deadline - NS - NS);
-                let (writes, starts) = (Cell::new(0), Cell::new(0));
+                let writes = Cell::new(0);
                 let mut write = |_: &[u8], _: &[u8]| {
                     writes.set(writes.get() + 1);
                     clock.set(after);
@@ -9469,10 +9257,6 @@ mod tests {
                     &|| clock.get(),
                     &general,
                     &mut write,
-                    &mut || {
-                        starts.set(starts.get() + 1);
-                        true
-                    },
                 );
                 let expected = match kind {
                     io::ErrorKind::Other => Ok(Attempt::Advanced),
@@ -9482,7 +9266,7 @@ mod tests {
                 };
                 assert_eq!((result, writes.get()), (expected, 1), "{case}");
                 let short = usize::from(kind == io::ErrorKind::Other);
-                assert_eq!((active.offset, starts.get()), (short, short), "{case}");
+                assert_eq!(active.offset, short, "{case}");
                 let advanced = if short == 1 { after } else { began };
                 assert_eq!(active.advanced, advanced, "{case}");
             }
@@ -9574,8 +9358,7 @@ mod tests {
         for (needed, code) in [(false, "write_timeout"), (true, "write_room_needed")] {
             let (server, _peer) = socket_pair();
             fill_socket(&server);
-            let connection =
-                spawn_with_clock(server, Arc::new(SystemClock::new().unwrap())).unwrap();
+            let connection = spawn_with_clock(server, system()).unwrap();
             connection
                 .try_send_outgoing(tracked(1, &[0xd0, 0]))
                 .unwrap();
@@ -9604,7 +9387,7 @@ mod tests {
     #[test]
     fn a_write_that_waits_is_tried_again_when_asked() {
         let (server, mut peer) = socket_pair();
-        let connection = spawn_with_clock(server, Arc::new(SystemClock::new().unwrap())).unwrap();
+        let connection = spawn_with_clock(server, system()).unwrap();
         // The socket's first writable edge is taken before the test.
         thread::sleep(Duration::from_millis(50));
         connection.script_writes(&[ScriptedWrite::WouldBlock]);
@@ -9699,7 +9482,7 @@ mod tests {
     fn an_input_that_ends_unread_shortens_the_write() {
         let (server, mut peer) = socket_pair();
         fill_socket(&server);
-        let connection = spawn_with_clock(server, Arc::new(SystemClock::new().unwrap())).unwrap();
+        let connection = spawn_with_clock(server, system()).unwrap();
         connection.hold_input_for_test(true);
         connection
             .try_send_outgoing(tracked(1, &[0xd0, 0]))
@@ -9729,7 +9512,7 @@ mod tests {
         let deadline = Instant::now();
         let overdue = || deadline + NS;
         let (bytes, expiry) = timed_frame();
-        let session = FakeClock::new(reading(expiry.expiry.deadline().unwrap()));
+        let session = ticks_of(Arc::new(FakeClock::new(reading(expiry.expiry.deadline()))));
         let mut active = active_write(
             vec![Write {
                 bytes: FrameBytes::from(bytes),
@@ -9750,9 +9533,8 @@ mod tests {
                 &overdue,
                 &general,
                 &mut write,
-                &mut || true
             ),
-            Err(WriteFailure::NotStarted(MessageExpiryBlock::Expired))
+            Err(WriteFailure::NotStarted)
         );
         let mut active = active_write(late_frames(true), 1, deadline);
         let cancelled = control();
@@ -9764,11 +9546,10 @@ mod tests {
             write_attempt(
                 &mut active,
                 &cancelled,
-                &FakeClock::new(reading(100)),
+                &ticks_of(Arc::new(FakeClock::new(reading(100)))),
                 &overdue,
                 &general,
                 &mut write,
-                &mut || true
             ),
             Err(WriteFailure::Failed("cancelled"))
         );
@@ -9777,7 +9558,7 @@ mod tests {
     /// The receipts of a write that its limit ends, at the task, after an
     /// attempt that took a part of it: a coalesced write reports the frames
     /// that left whole complete and the rest failed, each once; a timed frame
-    /// whose first bytes left is reported started, then failed, once.
+    /// whose first bytes left is reported failed, once.
     #[test]
     fn an_overdue_incomplete_write_reports_its_prefix_and_its_remainder_once() {
         // Three coalesced frames of two bytes; the attempt takes three.
@@ -9829,9 +9610,8 @@ mod tests {
         connection.drain_written(&mut written, 8);
         assert!(
             matches!(written.as_slice(), [
-                Written::Started { correlation: started },
                 Written::Failed { correlation: failed, code: "write_timeout" },
-            ] if *started == correlation(1) && *failed == correlation(1)),
+            ] if *failed == correlation(1)),
             "{written:?}"
         );
     }
@@ -10228,7 +10008,7 @@ mod tests {
     fn nonreading_peer_is_closed_at_its_write_timeout() {
         let pool = Reactors::new(1).unwrap();
         let (server, peer) = socket_pair();
-        let mut connection = spawn_plain_on(&pool, server, Arc::new(SystemClock::new().unwrap()));
+        let mut connection = spawn_plain_on(&pool, server, system());
         socket2::SockRef::from(&peer)
             .set_recv_buffer_size(4096)
             .unwrap();
@@ -10573,7 +10353,7 @@ mod tests {
     #[test]
     fn threaded_plain_task_short_read_rests_without_proving_eagain() {
         let pool = Reactors::new(1).unwrap();
-        let clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+        let clock = system();
         let (server, mut peer) = socket_pair();
         let mut connection = spawn_plain_on(&pool, server, clock);
         let wait_rest = |connection: &Connection, what: &str| {
@@ -10626,7 +10406,7 @@ mod tests {
     #[test]
     fn threaded_plain_task_final_packet_and_eof_behind_one_edge_ends_cleanly() {
         let pool = Reactors::new(1).unwrap();
-        let clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+        let clock = system();
 
         // Case 1: final packet + FIN after initial rest.
         {
@@ -10820,7 +10600,7 @@ mod tests {
     /// nothing more to read, the same packet times out.
     #[test]
     fn a_partial_packet_read_late_completes_and_times_out_only_when_starved() {
-        let clock = SystemClock::new().unwrap();
+        let clock = system();
         let publish = [
             0x32, 0x0c, 0, 1, b't', 0, 7, 0, b'p', b'a', b'y', b'l', b'o', b'a',
         ];
@@ -10863,7 +10643,7 @@ mod tests {
     #[test]
     fn each_byte_of_a_packet_starts_its_time_again_unless_its_room_is_needed() {
         const NEARLY: Duration = Duration::from_millis(100);
-        let clock = SystemClock::new().unwrap();
+        let clock = system();
         let next = |parser: &mut Parser, bytes: &[u8]| {
             parser.packet(
                 &mut Held(bytes.iter().copied().collect()),
@@ -10920,7 +10700,7 @@ mod tests {
         let mut connection = spawn_plain_on_pool(
             Reactors::shared().unwrap(),
             server,
-            Arc::new(SystemClock::new().unwrap()),
+            system(),
             Wake::new(),
             None,
             false,
@@ -10950,7 +10730,7 @@ mod tests {
         finish(&mut connection);
         // Raised: the deadline the reactor waits for is 70 s after the
         // packet first starved, and it has not timed out at 60 s.
-        let clock = SystemClock::new().unwrap();
+        let clock = system();
         let mut parser = Parser::with_partial_timeout(Duration::from_secs(70));
         let mut source = Held([0x34, 127].into_iter().collect());
         let first = Instant::now();
@@ -10958,7 +10738,7 @@ mod tests {
             parser.packet(&mut source, &clock, &mut None),
             Ok(None)
         ));
-        let deadline = parser.deadline().unwrap();
+        let deadline = parser.deadline().expect("a starved packet has a deadline");
         assert!(
             deadline >= first + Duration::from_secs(70)
                 && deadline < Instant::now() + Duration::from_secs(70),
@@ -11197,7 +10977,7 @@ mod tests {
         let (limits, arriving) = shared_count(50_000);
         let send = |sent: usize| {
             let (server, mut peer) = socket_pair();
-            let clock = Arc::new(SystemClock::new().unwrap());
+            let clock = system();
             let connection = spawn_plain_on_pool(
                 &pool,
                 server,
@@ -11343,7 +11123,7 @@ mod tests {
                 open_on(self.pool(), server, Wake::new(), None, false).unwrap();
             let task = Task {
                 core: Arc::clone(&core),
-                clock: Arc::new(SystemClock::new().unwrap()),
+                clock: system(),
                 leftover: None,
                 parser,
                 stalled: None,
@@ -11551,7 +11331,7 @@ mod tests {
     fn spawn_plain_ready_on(
         pool: &Reactors,
         stream: TcpStream,
-        clock: Arc<dyn SessionClock>,
+        clock: Arc<BrokerClock>,
         wake: Wake,
         ready: (Arc<ReadyQueue>, u64),
     ) -> Connection {
@@ -11584,7 +11364,7 @@ mod tests {
     #[test]
     fn core_wake_end_of_pass_coalesces_two_connections_into_one_wake() {
         let pool = Reactors::new(1).unwrap();
-        let clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+        let clock = system();
         let ready = ReadyQueue::new();
         let wake = Wake::new();
         let gate = Arc::new(reactor::StepGate::default());
@@ -11662,7 +11442,7 @@ mod tests {
     #[test]
     fn core_wake_single_owner_pass_coalesces_two_connections_into_one_lock_and_wake() {
         let owner = Reactors::inline_for_test();
-        let clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+        let clock = system();
         let ready = ReadyQueue::new();
         let wake = Wake::new();
         let (s1, mut peer1) = socket_pair();
@@ -11955,7 +11735,7 @@ mod tests {
     #[test]
     fn core_wake_flushes_before_wait_with_enters_unbounded_sleep() {
         let pool = Reactors::new(1).unwrap();
-        let clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+        let clock = system();
         let ready = ReadyQueue::new();
         let wake = Wake::new();
         let gate = Arc::new(reactor::StepGate::default());
@@ -12034,7 +11814,7 @@ mod tests {
         // Subtest A: mid-pass EOF error on task 2 behind task 1.
         {
             let pool = Reactors::new(1).unwrap();
-            let clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+            let clock = system();
             let ready = ReadyQueue::new();
             let wake = Wake::new();
             let gate = Arc::new(reactor::StepGate::default());
@@ -12139,7 +11919,7 @@ mod tests {
             }
 
             let pool = Reactors::new(1).unwrap();
-            let clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+            let clock = system();
             let ready = ReadyQueue::new();
             let wake = Wake::new();
             let gate = Arc::new(reactor::StepGate::default());
@@ -12223,7 +12003,7 @@ mod tests {
     /// publish into `ReadyQueue` and wake the coordinator.
     #[test]
     fn core_wake_reactor_stop_and_fail_never_strand_wakes() {
-        let clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+        let clock = system();
 
         // Stop path (pool drop).
         {
@@ -12418,7 +12198,7 @@ mod tests {
             }
 
             let pool = Reactors::new(1).unwrap();
-            let clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+            let clock = system();
             let ready = ReadyQueue::new();
             let wake = Wake::new();
             let (server, mut peer) = socket_pair();
@@ -12687,7 +12467,7 @@ mod tests {
         }
 
         let pool = Reactors::new(1).unwrap();
-        let clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+        let clock = system();
         let ready = ReadyQueue::new();
         let wake = Wake::new();
         let gate = Arc::new(reactor::StepGate::default());
@@ -12804,7 +12584,7 @@ mod tests {
         // Subtest B: reactor-level check with task 1 publishing before task 2 retries.
         {
             let pool = Reactors::new(1).unwrap();
-            let clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+            let clock = system();
             let ready = ReadyQueue::new();
             let wake = Wake::new();
             let gate = Arc::new(reactor::StepGate::default());
@@ -12877,7 +12657,7 @@ mod tests {
         // Subtest A: threaded Reactors::new(1).
         {
             let pool = Reactors::new(1).unwrap();
-            let clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+            let clock = system();
             let ready = ReadyQueue::new();
             let wake = Wake::new();
             let (server, peer) = socket_pair();
@@ -12936,7 +12716,7 @@ mod tests {
     #[test]
     fn core_wake_test_visible_rest_follows_batch_flush() {
         let pool = Reactors::new(1).unwrap();
-        let clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+        let clock = system();
         let ready = ReadyQueue::new();
         let wake = Wake::new();
         let gate = Arc::new(reactor::StepGate::default());
@@ -13088,18 +12868,18 @@ mod tests {
 
         for via_public_entry in [false, true] {
             let pool = Reactors::new(1).unwrap();
-            let sys_clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+            let sys_clock = system();
             let ready = ReadyQueue::new();
             let wake = Wake::new();
             let armed = Arc::new(AtomicBool::new(false));
             let saw_earlier_wake = Arc::new(AtomicBool::new(false));
-            let custom_clock: Arc<dyn SessionClock> = Arc::new(WakeWaitingClock {
+            let custom_clock = ticks_of(Arc::new(WakeWaitingClock {
                 inner: SystemClock::new().unwrap(),
                 armed: Arc::clone(&armed),
                 ready: Arc::clone(&ready),
                 wake: wake.clone(),
                 saw_earlier_wake: Arc::clone(&saw_earlier_wake),
-            });
+            }));
 
             let gate = Arc::new(reactor::StepGate::default());
             reactor::gate_new_links_for_test(Arc::clone(&gate));
@@ -13427,7 +13207,7 @@ mod tests {
             let connection = spawn_plain_on_pool(
                 Reactors::shared().unwrap(),
                 server,
-                Arc::new(SystemClock::new().unwrap()),
+                system(),
                 wake.clone(),
                 None,
                 false,
@@ -13555,7 +13335,6 @@ mod tests {
                 .map(|receipt| match receipt {
                     Written::Complete { .. } => "Complete",
                     Written::Failed { .. } => "Failed",
-                    Written::Started { .. } => "Started",
                     Written::NotStarted { .. } => "NotStarted",
                 })
                 .collect()
@@ -13692,7 +13471,7 @@ mod tests {
         #[test]
         fn credit_hands_two_runs_of_one_reactor_over_apart() {
             let wake = Wake::new();
-            let clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+            let clock = system();
             let mut opened: Vec<(Connection, TcpStream)> = Vec::new();
             let (first, second) = loop {
                 let (server, peer) = socket_pair();
