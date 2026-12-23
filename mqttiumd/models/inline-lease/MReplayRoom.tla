@@ -33,12 +33,19 @@
 (* copy committed inline beyond it could not be sent before that stream    *)
 (* ends, and counts among the copies that the stream waits for.            *)
 (*                                                                         *)
-(* A session that leaves and comes back: the shard keeps the rows, the     *)
-(* hold of live QoS 0 and the room it owes, so its new connection asks for *)
-(* nothing that was said already. `Attach` says only what the coordinator  *)
-(* had not said yet, because it waited for the SUBACK of the connection    *)
-(* that ended, and raises the hold, never lowers it. After a restart       *)
-(* nothing was said, and `Attach` says everything.                         *)
+(* Live messages published at QoS 0 wait behind the copies, by the rule of *)
+(* MQos0Hold and MShardQos0Hold. The commit of a SUBSCRIBE tells the shard *)
+(* a key, the cutoff of its stream or the revision of its copies, and closes*)
+(* the lane. The shard opens it again once a scan begun after that has     *)
+(* passed the key, no copy being left to send. A scan passes no stream that*)
+(* is still open, and the store says so with what it answers: the shard is *)
+(* not told that the replay is over, only asked for one more read then.    *)
+(*                                                                         *)
+(* A session that leaves and comes back: the shard keeps the rows, the key *)
+(* and the room it owes, so its new connection asks for nothing that was   *)
+(* said already. `Attach` says only what the coordinator had not said yet, *)
+(* because it waited for the SUBACK of the connection that ended. After a  *)
+(* restart nothing was said: recovery tells the key, and `Attach` the rest.*)
 (*                                                                         *)
 (* The shard decides in a work turn of the session. Every event that can   *)
 (* change a decision must ask for one: a copy sent, acknowledged, expired  *)
@@ -77,11 +84,13 @@ Mutations == {
     "room-before-the-scan",
     "room-counts-quarantined",
     "fenced-loses-the-room",
-    "removed-keeps-the-hold",
+    "removed-asks-no-read",
     "news-wait-for-a-dead-suback",
     "attach-asks-again",
-    "attach-without-hold",
-    "attach-lowers-the-hold",
+    "recovery-tells-no-key",
+    "detach-forgets-the-key",
+    "scan-ignores-the-stream",
+    "older-scan-counts",
     "sent-asks-no-turn",
     "acknowledged-asks-no-turn",
     "expired-asks-no-turn",
@@ -93,6 +102,7 @@ Mutations == {
 Streams == 1..Subs
 Copies == 1..(Subs * MaxLeft)
 
+MaxOf(S) == IF S = {} THEN 0 ELSE CHOOSE x \in S : \A y \in S : y <= x
 MinOf(S) == CHOOSE x \in S : \A y \in S : x <= y
 Least(a, b) == IF a <= b THEN a ELSE b
 One(b) == IF b THEN 1 ELSE 0
@@ -122,14 +132,17 @@ VARIABLES
     plan,           \* the coordinator will look whether a page can be asked
     busy,           \* others hold the last place a page needs
     turns,          \* times that they took it
-    holding,        \* it told the shard to hold, and not that the replay is over
+    holding,        \* it told a key, and did not ask for a read since the replay
+                    \* is over
     chan,           \* messages to the shard, first in, first out
     \* The shard
     attached,
     mem,            \* [Copies -> "absent", "held", "sent", "quarantined" or "done"]
     scan,           \* "no", "owed" or "reading"
     snap,           \* the copies the store answered with
-    hold,           \* "none", "active" or "clearing"
+    hold,           \* the key that closes the lane: a SUBSCRIBE, or 0
+    scanKey,        \* the key that the scan in flight will pass
+    passed,         \* the key that the scans have passed
     owes,           \* the room it owes: "no", or the threshold, "low" or "zero"
     turn,           \* a work turn of the session is asked for
     rooms,          \* ReplayRoom notices on their way to the coordinator
@@ -140,7 +153,8 @@ storeVars == <<open, left, removed, store, rev, inline>>
 coordVars == <<subs, known, connected, subackDue, room, asked, answer, small,
                news, holding>>
 planVars == <<plan, busy, turns>>
-shardVars == <<attached, mem, scan, snap, hold, owes, turn>>
+holdVars == <<hold, scanKey, passed>>
+shardVars == <<attached, mem, scan, snap, holdVars, owes, turn>>
 vars == <<storeVars, coordVars, planVars, chan, shardVars, rooms, qos0, leftOnce>>
 
 Msg(t, want, h, c) == [t |-> t, want |-> want, h |-> h, c |-> c]
@@ -157,7 +171,8 @@ Init ==
     /\ plan = FALSE /\ busy = FALSE /\ turns = 0
     /\ chan = <<>>
     /\ attached = TRUE /\ mem = [c \in Copies |-> "absent"]
-    /\ scan = "no" /\ snap = {} /\ hold = "none" /\ owes = "no" /\ turn = FALSE
+    /\ scan = "no" /\ snap = {} /\ owes = "no" /\ turn = FALSE
+    /\ hold = 0 /\ scanKey = 0 /\ passed = 0
     /\ rooms = 0 /\ qos0 = "none" /\ leftOnce = FALSE
 
 \* Copies the store counts: neither finished nor quarantined.
@@ -183,7 +198,7 @@ Commit(n, s) ==
 PlanAgain(mutant) == plan' = (plan \/ Mutation # mutant)
 
 \* A SUBSCRIBE commits. It opens a stream, or commits its copies itself if no
-\* stream is open; without any copy it may do nothing. The hold leaves in the same
+\* stream is open; without any copy it may do nothing. Its key leaves in the same
 \* step.
 MayInline(n) ==
     \/ open = {} \/ n = 0
@@ -204,7 +219,7 @@ Subscribe ==
     /\ holding' = TRUE
     /\ subackDue' = TRUE
     /\ PlanAgain("subscribe-plans-nothing")
-    /\ Send(Msg("SetReplayHold", "no", "active", 0))
+    /\ Send(Msg("Qos0Hold", "no", subs + 1, 0))
     /\ UNCHANGED <<busy, turns, removed, connected, room, asked, answer, small, news, shardVars,
                    rooms, qos0, leftOnce>>
 
@@ -297,7 +312,8 @@ Unsubscribe ==
     /\ \E s \in open :
         /\ open' = open \ {s}
         /\ removed' = s
-    /\ UNCHANGED <<planVars, left, store, rev, inline, coordVars, chan, shardVars, rooms, qos0, leftOnce>>
+    /\ UNCHANGED <<planVars, left, store, rev, inline, coordVars, chan, shardVars, rooms,
+                   qos0, leftOnce>>
 
 LearnUnsubscribe ==
     /\ removed \in known
@@ -305,16 +321,17 @@ LearnUnsubscribe ==
     /\ UNCHANGED <<planVars, storeVars, subs, connected, subackDue, room, asked, answer, small,
                    news, holding, chan, shardVars, rooms, qos0, leftOnce>>
 
-\* The replay is over: no stream, no page in flight, and the shard still holds.
+\* The replay is over: no stream, no page in flight. The shard needs one more read
+\* to learn it from the store.
 Over == holding /\ known = {} /\ asked = NoPage
 Due ==
     \/ news # "no"
-    \/ Over /\ (Mutation = "removed-keeps-the-hold" => removed = 0)
+    \/ Over /\ (Mutation = "removed-asks-no-read" => removed = 0)
 
 \* What the shard must know waits for the SUBACK.
 Notify ==
     /\ connected /\ ~subackDue /\ Due
-    /\ Send(Msg("NotifyDirty", news, IF Over THEN "clearing" ELSE "none", 0))
+    /\ Send(Msg("NotifyDirty", news, 0, 0))
     /\ news' = "no"
     /\ holding' = (holding /\ ~Over)
     /\ UNCHANGED <<planVars, storeVars, subs, known, connected, subackDue, room, asked, answer,
@@ -331,7 +348,7 @@ ReceiveRoom ==
 AdmitQos0 ==
     /\ AllowQos0 /\ connected /\ qos0 = "none"
     /\ qos0' = "coming"
-    /\ Send(Msg("Qos0Deliver", "no", "none", 0))
+    /\ Send(Msg("Qos0Deliver", "no", 0, 0))
     /\ UNCHANGED <<planVars, storeVars, coordVars, shardVars, rooms, leftOnce>>
 
 \* A copy never claimed expires or is purged: the store removes it, and the
@@ -342,7 +359,7 @@ Remove ==
         /\ store[c] = "stored" /\ mem[c] # "quarantined"
         /\ store' = [store EXCEPT ![c] = "gone"]
         /\ rev' = [rev EXCEPT ![c] = 0]
-        /\ Send(Msg("MessagesExpired", "no", "none", c))
+        /\ Send(Msg("MessagesExpired", "no", 0, c))
     /\ UNCHANGED <<planVars, open, left, removed, inline, coordVars, shardVars, rooms, qos0,
                    leftOnce>>
 
@@ -352,7 +369,7 @@ Cut ==
     /\ leftOnce' = TRUE
     /\ connected' = FALSE
     /\ subackDue' = (subackDue /\ Mutation = "news-wait-for-a-dead-suback")
-    /\ Send(Msg("Detach", "no", "none", 0))
+    /\ Send(Msg("Detach", "no", 0, 0))
     /\ UNCHANGED <<planVars, storeVars, subs, known, room, asked, answer, small, news, holding,
                    shardVars, rooms, qos0>>
 
@@ -365,11 +382,15 @@ Restart ==
     /\ known' = open /\ holding' = (open # {})
     /\ room' = FALSE /\ asked' = NoPage /\ answer' = "none" /\ small' = FALSE
     /\ news' = "low" /\ plan' = FALSE /\ busy' = FALSE
-    /\ chan' = <<>> /\ rooms' = 0
+    /\ LET key == MaxOf(open \cup {rev[c] : c \in Stored})
+       IN chan' = IF key = 0 \/ Mutation = "recovery-tells-no-key" THEN <<>>
+                  ELSE <<Msg("Qos0Hold", "no", key, 0)>>
+    /\ rooms' = 0
     /\ attached' = FALSE
     /\ mem' = [c \in Copies |->
                   IF c \in Readable /\ mem[c] # "quarantined" THEN "held" ELSE mem[c]]
-    /\ scan' = "no" /\ snap' = {} /\ hold' = "none" /\ owes' = "no" /\ turn' = FALSE
+    /\ scan' = "no" /\ snap' = {} /\ owes' = "no" /\ turn' = FALSE
+    /\ hold' = 0 /\ scanKey' = 0 /\ passed' = 0
     /\ qos0' = IF qos0 = "none" THEN "none" ELSE "out"
     /\ UNCHANGED <<turns, storeVars, subs>>
 
@@ -380,13 +401,11 @@ Attach ==
     /\ ~connected /\ ~attached
     /\ connected' = TRUE
     /\ PlanAgain("attach-plans-nothing")
-    /\ LET h == IF Mutation = "attach-without-hold" \/ ~holding THEN "none"
-                ELSE IF Over THEN "clearing" ELSE "active"
-           told == ~subackDue
+    /\ LET told == ~subackDue
            want == IF Mutation = "attach-asks-again" /\ known # {} /\ ~room /\ asked = NoPage
                    THEN "low"
                    ELSE IF told THEN news ELSE "no"
-       IN /\ Send(Msg("Attach", want, h, 0))
+       IN /\ Send(Msg("Attach", want, 0, 0))
           /\ news' = IF told THEN "no" ELSE news
           /\ holding' = (holding /\ ~Over)
     /\ UNCHANGED <<busy, turns, storeVars, subs, known, subackDue, room, asked, answer, small,
@@ -396,7 +415,7 @@ Attach ==
 \* The shard
 
 UnsentCopy(m) == \E c \in Copies : m[c] = "held"
-Held == hold # "none" \/ UnsentCopy(mem)
+Held == hold # 0
 
 \* An event asks for a work turn, unless the mutant forgets this one.
 AskTurn(mutant) == turn' = (turn \/ Mutation # mutant)
@@ -405,48 +424,55 @@ Recv ==
     /\ chan # <<>>
     /\ chan' = Tail(chan)
     /\ LET m == Head(chan)
-       IN CASE m.t = "SetReplayHold" ->
-                 /\ hold' = "active"
+       IN CASE m.t = "Qos0Hold" ->
+                 /\ hold' = MaxOf({hold, m.h})
+                 /\ passed' = 0
+                 /\ scanKey' = IF Mutation = "older-scan-counts" THEN m.h ELSE 0
                  /\ UNCHANGED <<attached, mem, scan, snap, owes, turn, qos0>>
             [] m.t \in {"NotifyDirty", "Attach"} ->
                  /\ attached' = TRUE
-                 /\ scan' = "owed" /\ snap' = {}
+                 /\ scan' = "owed" /\ snap' = {} /\ scanKey' = 0
                  /\ owes' = IF m.want = "no" THEN owes ELSE m.want
-                 /\ hold' = IF m.t = "Attach" /\ Mutation = "attach-lowers-the-hold"
-                            THEN m.h
-                            ELSE IF m.h = "none" THEN hold ELSE m.h
                  /\ turn' = TRUE
-                 /\ UNCHANGED <<mem, qos0>>
+                 /\ UNCHANGED <<mem, hold, passed, qos0>>
             [] m.t = "Detach" ->
                  /\ attached' = FALSE
                  /\ mem' = [c \in Copies |-> IF mem[c] = "sent" THEN "held" ELSE mem[c]]
                  /\ scan' = "no" /\ snap' = {} /\ turn' = FALSE
+                 /\ scanKey' = 0 /\ passed' = 0
+                 /\ hold' = IF Mutation = "detach-forgets-the-key" THEN 0 ELSE hold
                  /\ qos0' = IF qos0 = "parked" THEN "out" ELSE qos0
-                 /\ UNCHANGED <<hold, owes>>
+                 /\ UNCHANGED owes
             [] m.t = "MessagesExpired" ->
                  /\ IF mem[m.c] = "held"
                     THEN /\ mem' = [mem EXCEPT ![m.c] = "done"]
                          /\ AskTurn("expired-asks-no-turn")
                     ELSE UNCHANGED <<mem, turn>>
-                 /\ UNCHANGED <<attached, scan, snap, hold, owes, qos0>>
+                 /\ UNCHANGED <<attached, scan, snap, holdVars, owes, qos0>>
             [] m.t = "Qos0Deliver" ->
                  /\ qos0' = IF attached /\ Held THEN "parked" ELSE "out"
                  /\ UNCHANGED shardVars
     /\ UNCHANGED <<planVars, storeVars, coordVars, rooms, leftOnce>>
 
+\* The store answers with the copies and with its frontier: the scan passes the key
+\* if no stream up to it is open.
 BeginScan ==
     /\ attached /\ scan = "owed"
     /\ scan' = "reading"
     /\ snap' = Readable
-    /\ UNCHANGED <<planVars, storeVars, coordVars, chan, attached, mem, hold, owes, turn, rooms,
-                   qos0, leftOnce>>
+    /\ scanKey' = IF Mutation = "scan-ignores-the-stream" \/ \A s \in open : s > hold
+                  THEN hold ELSE 0
+    /\ UNCHANGED <<planVars, storeVars, coordVars, chan, attached, mem, hold, passed, owes,
+                   turn, rooms, qos0, leftOnce>>
 
 EndScan ==
     /\ scan = "reading"
     /\ scan' = "no" /\ snap' = {}
     /\ mem' = [c \in Copies |-> IF c \in snap /\ mem[c] = "absent" THEN "held" ELSE mem[c]]
+    /\ passed' = MaxOf({passed, scanKey}) /\ scanKey' = 0
     /\ AskTurn("scan-asks-no-turn")
-    /\ UNCHANGED <<planVars, storeVars, coordVars, chan, attached, hold, owes, rooms, qos0, leftOnce>>
+    /\ UNCHANGED <<planVars, storeVars, coordVars, chan, attached, hold, owes, rooms, qos0,
+                   leftOnce>>
 
 \* The shard claims its first copy and sends it. The store refuses the claim of
 \* a copy that it has removed: the row leaves the memory.
@@ -460,8 +486,8 @@ SendCopy ==
           ELSE /\ mem' = [mem EXCEPT ![c] = "sent"]
                /\ store' = [store EXCEPT ![c] = "claimed"]
                /\ AskTurn("sent-asks-no-turn")
-    /\ UNCHANGED <<planVars, open, left, removed, rev, inline, coordVars, chan, attached, scan, snap,
-                   hold, owes, rooms, qos0, leftOnce>>
+    /\ UNCHANGED <<planVars, open, left, removed, rev, inline, coordVars, chan, attached,
+                   scan, snap, holdVars, owes, rooms, qos0, leftOnce>>
 
 Acknowledge ==
     /\ attached
@@ -471,8 +497,8 @@ Acknowledge ==
         /\ store' = [store EXCEPT ![c] = "gone"]
         /\ rev' = [rev EXCEPT ![c] = 0]
     /\ AskTurn("acknowledged-asks-no-turn")
-    /\ UNCHANGED <<planVars, open, left, removed, inline, coordVars, chan, attached, scan, snap, hold,
-                   owes, rooms, qos0, leftOnce>>
+    /\ UNCHANGED <<planVars, open, left, removed, inline, coordVars, chan, attached, scan, snap,
+                   holdVars, owes, rooms, qos0, leftOnce>>
 
 \* The shard finds that it cannot tell the age of a copy: it stays, unsent, until
 \* the session ends.
@@ -482,17 +508,17 @@ Quarantine ==
         /\ mem[c] = "held" /\ store[c] # "gone"
         /\ mem' = [mem EXCEPT ![c] = "quarantined"]
     /\ AskTurn("quarantined-asks-no-turn")
-    /\ UNCHANGED <<planVars, storeVars, coordVars, chan, attached, scan, snap, hold, owes,
+    /\ UNCHANGED <<planVars, storeVars, coordVars, chan, attached, scan, snap, holdVars, owes,
                    rooms, qos0, leftOnce>>
 
-\* The work turn: the hold ends, the QoS 0 message leaves, the room goes back. The
+\* The work turn: the lane opens, the QoS 0 message leaves, the room goes back. The
 \* count is of the copies in memory; one moved by every commit also has those that
 \* no read has answered with.
 Waiting ==
     {c \in Copies : \/ mem[c] \in {"held", "sent"}
                     \/ mem[c] = "quarantined" /\ Mutation = "room-counts-quarantined"
                     \/ c \in Sendable /\ Mutation = "inline-under-a-stream-counted"}
-HoldEnds == hold = "clearing" /\ scan = "no"
+HoldEnds == hold # 0 /\ passed >= hold /\ ~UnsentCopy(mem)
 GivesRoom ==
     /\ owes # "no"
     /\ scan = "no" \/ Mutation = "room-before-the-scan"
@@ -500,19 +526,21 @@ GivesRoom ==
 Turn ==
     /\ attached /\ turn
     /\ turn' = FALSE
-    /\ LET h == IF HoldEnds THEN "none" ELSE hold
+    /\ LET h == IF HoldEnds THEN 0 ELSE hold
        IN /\ hold' = h
-          /\ qos0' = IF qos0 = "parked" /\ h = "none" /\ ~UnsentCopy(mem) THEN "out" ELSE qos0
+          /\ passed' = IF h = 0 THEN 0 ELSE passed
+          /\ qos0' = IF qos0 = "parked" /\ h = 0 THEN "out" ELSE qos0
     /\ owes' = IF GivesRoom THEN "no" ELSE owes
     /\ rooms' = rooms + One(GivesRoom)
-    /\ UNCHANGED <<planVars, storeVars, coordVars, chan, attached, mem, scan, snap, leftOnce>>
+    /\ UNCHANGED <<planVars, storeVars, coordVars, chan, attached, mem, scan, snap, scanKey,
+                   leftOnce>>
 
 Terminal ==
     /\ connected /\ attached /\ subs = Subs
     /\ open = {} /\ known = {} /\ asked = NoPage /\ news = "no"
     /\ ~subackDue /\ ~holding /\ ~plan
     /\ chan = <<>> /\ rooms = 0 /\ room
-    /\ scan = "no" /\ ~turn /\ hold = "none" /\ owes = "no"
+    /\ scan = "no" /\ ~turn /\ hold = 0 /\ owes = "no"
     /\ Sendable = {}
     /\ qos0 \in {"none", "out"}
 
@@ -539,7 +567,8 @@ TypeOK ==
     /\ mem \in [Copies -> {"absent", "held", "sent", "quarantined", "done"}]
     /\ answer \in {"none", "served", "refused", "fenced"}
     /\ news \in {"no", "low", "zero"} /\ owes \in {"no", "low", "zero"}
-    /\ hold \in {"none", "active", "clearing"} /\ scan \in {"no", "owed", "reading"}
+    /\ hold \in 0..Subs /\ scanKey \in 0..Subs /\ passed \in 0..Subs
+    /\ scan \in {"no", "owed", "reading"}
     /\ rooms \in 0..2
     /\ qos0 \in {"none", "coming", "parked", "out"}
 
@@ -567,9 +596,9 @@ InChan(t) == \E i \in 1..Len(chan) : chan[i].t = t
 
 \* A live QoS 0 message that the shard would let go now, and that was admitted
 \* after the SUBSCRIBE, has every copy sent before it. The lane keeps it behind
-\* the hold and behind the attachment.
+\* the key and behind the attachment.
 HoldCoversTheCopies ==
-    (attached /\ ~Held /\ ~InChan("SetReplayHold") /\ ~InChan("Attach") /\ ~InChan("Detach"))
+    (attached /\ ~Held /\ ~InChan("Qos0Hold") /\ ~InChan("Attach") /\ ~InChan("Detach"))
     => /\ open = {}
        /\ \A c \in Sendable : store[c] = "claimed"
 
@@ -623,9 +652,10 @@ NoNoticeAcrossAttachWitness ==
 NoNewsInAttachWitness ==
     ~(\E i \in 1..Len(chan) : chan[i].t = "Attach" /\ chan[i].want # "no")
 
-\* The shard comes back in the middle of the scan that ends the hold.
+\* The shard comes back in the middle of the scan that opens the lane.
 NoHoldAcrossAttachWitness ==
-    ~(attached /\ leftOnce /\ hold = "clearing" /\ scan = "owed" /\ ~InChan("NotifyDirty")
+    ~(attached /\ leftOnce /\ hold # 0 /\ open = {} /\ scan = "owed"
+      /\ ~InChan("NotifyDirty")
       /\ \E c \in Copies : store[c] = "stored" /\ mem[c] = "absent")
 
 \* A page finds its stream gone, another stream being open.

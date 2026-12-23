@@ -3,7 +3,7 @@
   "status": "specification",
   "acceptance": 2,
   "applies_to": "proposed",
-  "summary": "The exchange between the coordinator, which asks the store for the pages of a retained replay, and the delivery shard, which holds the copies (records 0063, 0066 and 0079): one permission to ask passes between them, given back by the shard once a scan begun after the news of a page has ended and fewer sendable copies than the limit are in memory; a page refused by a full store, asked again for one copy at no copy left, which the store never refuses; a page without a place of the coordinator, held by others, planned again at its release; copies that expire, are purged, quarantined, or whose claim the store refuses; a SUBSCRIBE that commits its copies itself only if no stream is open; two streams, an UNSUBSCRIBE that crosses a page; the hold of live QoS 0 and the room across a lost connection, a SUBACK never queued, and a restart.",
+  "summary": "The exchange between the coordinator, which asks the store for the pages of a retained replay, and the delivery shard, which holds the copies (records 0063, 0066 and 0079): one permission to ask passes between them, given back by the shard once a scan begun after the news of a page has ended and fewer sendable copies than the limit are in memory; a page refused by a full store, asked again for one copy at no copy left, which the store never refuses; a page without a place of the coordinator, held by others, planned again at its release; copies that expire, are purged, quarantined, or whose claim the store refuses; a SUBSCRIBE that commits its copies itself only if no stream is open; two streams, an UNSUBSCRIBE that crosses a page; the key that live QoS 0 messages wait for, passed by the scans of the shard, and the room across a lost connection, a SUBACK never queued, and a restart.",
   "issues": [
     648
   ],
@@ -313,7 +313,7 @@
       }
     },
     {
-      "config": "MReplayRoom-mut-removed-keeps-the-hold.cfg",
+      "config": "MReplayRoom-mut-removed-asks-no-read.cfg",
       "kind": "guard",
       "expect": "deadlock",
       "pending": {
@@ -341,7 +341,7 @@
       }
     },
     {
-      "config": "MReplayRoom-mut-attach-without-hold.cfg",
+      "config": "MReplayRoom-mut-recovery-tells-no-key.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "HoldCoversTheCopies",
@@ -351,7 +351,27 @@
       }
     },
     {
-      "config": "MReplayRoom-mut-attach-lowers-the-hold.cfg",
+      "config": "MReplayRoom-mut-detach-forgets-the-key.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "HoldCoversTheCopies",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The exchange between coordinator and shard is not yet built; the README names the tests to be written with it."
+      }
+    },
+    {
+      "config": "MReplayRoom-mut-scan-ignores-the-stream.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "HoldCoversTheCopies",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The exchange between coordinator and shard is not yet built; the README names the tests to be written with it."
+      }
+    },
+    {
+      "config": "MReplayRoom-mut-older-scan-counts.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "HoldCoversTheCopies",
