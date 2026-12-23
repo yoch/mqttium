@@ -21,7 +21,7 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 /// The two serving modes: reactor threads, and the single owner.
 const MODES: [&[&str]; 2] = [&["--io-threads", "2"], &["--io-threads", "0"]];
 
-/// Longer than the partial-packet bound (5 s).
+/// Longer than the time of a packet in progress, 5 s in these tests.
 const STALL: Duration = Duration::from_secs(6);
 
 struct Broker {
@@ -38,8 +38,13 @@ impl Broker {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
+        let conf = dir.join("mosquitto.conf");
+        let settings = "allow_anonymous true\nmqttiumd_partial_packet_timeout 5\n";
+        std::fs::write(&conf, settings).expect("configuration");
         let mut command = broker_command(env!("CARGO_BIN_EXE_mqttiumd"));
         command.args(mode).args([
+            "-c",
+            conf.to_str().unwrap(),
             "--storage-mode",
             "volatile",
             "--listen",

@@ -3339,6 +3339,7 @@ pub(super) fn runtime_on_boot<'a>(
         peers: PeerTable::new(sessions),
         topic_cache: codec::TopicCache::new(),
         ready_peers: net::ReadyQueue::new(),
+        arriving: Arc::new(net::Arriving::new(limits.settings.arriving_bytes)),
         ready_raw: Vec::new(),
         pending_peers: PendingPeers::new(sessions),
         capacity_waiters: 0,

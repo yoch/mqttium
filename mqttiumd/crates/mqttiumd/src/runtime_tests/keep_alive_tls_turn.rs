@@ -220,7 +220,7 @@ fn records_without_application_bytes_defer_keep_alive_for_a_bounded_grace() {
             + Duration::from_nanos(1);
         let clock = Frozen::at(due.max(Instant::now()));
         let first = clock.now();
-        let give_up = first + net::PARTIAL_PACKET_TIMEOUT + Duration::from_secs(2);
+        let give_up = first + READ_DEFER_GRACE + Duration::from_secs(2);
         while !closed(runtime, generation) && clock.now() < give_up {
             runtime
                 .peer_deadline_check(generation, clock.now(), false, false)
@@ -242,7 +242,7 @@ fn records_without_application_bytes_defer_keep_alive_for_a_bounded_grace() {
         );
         assert_eq!(code, Some("keep_alive"));
         assert!(
-            after >= net::PARTIAL_PACKET_TIMEOUT,
+            after >= READ_DEFER_GRACE,
             "closed {after:?} after the first deferral, before the grace"
         );
     });

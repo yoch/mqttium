@@ -108,7 +108,7 @@ fn a_connect_framed_before_a_coordinator_stall_is_answered_after_it() {
 }
 
 /// The deferral is bounded: a CONNECT recorded heard and never taken holds
-/// the deadline for the partial-packet timeout from the first deferral,
+/// the deadline for the grace of a deferral, from the first one,
 /// and not one nanosecond longer.
 #[test]
 fn a_connect_never_taken_defers_the_connect_deadline_for_a_bounded_grace() {
@@ -122,11 +122,8 @@ fn a_connect_never_taken_defers_the_connect_deadline_for_a_bounded_grace() {
         let first = accepted + CONNECT_DEADLINE + Duration::from_nanos(1);
         for (at, closes) in [
             (first, false),
-            (first + net::PARTIAL_PACKET_TIMEOUT, false),
-            (
-                first + net::PARTIAL_PACKET_TIMEOUT + Duration::from_nanos(1),
-                true,
-            ),
+            (first + READ_DEFER_GRACE, false),
+            (first + READ_DEFER_GRACE + Duration::from_nanos(1), true),
         ] {
             runtime
                 .peer_deadline_check(generation, at, false, false)

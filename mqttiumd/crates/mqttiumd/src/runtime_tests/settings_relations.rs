@@ -323,12 +323,12 @@ fn until_heard(runtime: &Runtime<'_>, generation: ConnectionGeneration) {
 
 /// The deferral of a deadline charged to the peer, while the transport
 /// reads what the peer sent, lasts a fixed 5 s from its first deferral,
-/// whatever `mqttiumd_partial_packet_timeout` is (1 to 120 s): a peer
+/// whatever `mqttiumd_partial_packet_timeout` is (up to an hour): a peer
 /// cannot hold an unauthenticated connection for the partial-packet
 /// timeout past its CONNECT deadline.
 #[test]
 fn the_read_deferral_lasts_five_seconds_whatever_the_partial_packet_timeout() {
-    for partial in [Duration::from_secs(1), Duration::from_secs(120)] {
+    for partial in [Duration::from_secs(1), Duration::from_secs(3_600)] {
         with_runtime(128, |runtime, _| {
             let bounds = crate::settings::Bounds {
                 partial_packet: partial,

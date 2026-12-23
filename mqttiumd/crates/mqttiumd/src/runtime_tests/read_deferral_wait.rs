@@ -373,7 +373,7 @@ fn a_packet_recorded_before_the_grace_ends_keeps_the_rate_bounded() {
         let release = held_after_read(runtime, generation, &mut client, &[0xC0, 0]);
         let clock = frozen_at(keep_alive_due(runtime, generation));
         let first = clock.now();
-        let heard = first + net::PARTIAL_PACKET_TIMEOUT - Duration::from_millis(10);
+        let heard = first + READ_DEFER_GRACE - Duration::from_millis(10);
         let end = heard + Duration::from_millis(keep_alive_ms(KEEP_ALIVE)) + Duration::from_secs(3);
         let mut renewed = false;
         let mut armed_later = ArmedLater::new(generation, PeerDeadline::KeepAlive);

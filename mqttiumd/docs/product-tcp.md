@@ -110,7 +110,7 @@ in its `restart_required` record.
 | `mqttiumd_stop_timeout` | Time a phase of the stop may take without completing a step (a connection closed, a command committed, 16 MiB of the last image synced) before it is given up and the stop reported incomplete (`shutdown_incomplete`): the clients, then their transports, the delivery shards and the store | 60 s | 5 to 600 s | Many clients or a large final image do not need it raised: the stop advances. Raising tolerates a disk that stops answering for longer; it also delays the exit of a broker whose store does not answer |
 | `mqttiumd_connect_timeout` | Time from a connection's acceptance to the reception of its CONNECT, and then, from the instant the broker takes that CONNECT, the budget of what the broker does for it until its CONNACK enters the connection's output, judged at the start of the broker's first turn past it; a connection still pending past either is closed (`connect_deadline`, or `server_busy` after a busy CONNACK). The session open's prompt resolution waits a third of it, and at most the fixed 10 s resolution delay (from a CONNECT timeout of 30 s up it is that delay), and a CONNECT past it is never advanced: with no takeover begun for it (no live connection of its ClientID selected for closure), one whose password check or its verdict, reload hold, Will lookup or session open not yet with the owner still waits is answered Server busy at it; one whose takeover began, or whose open was planned or may still commit in the store, is closed without a CONNACK | 3 s | 1 to 60 s | Raising lets a burst of reconnections on a slow disk complete, at the cost of holding unauthenticated connections longer; lowering closes slow or silent clients sooner. A CONNECT for which a takeover began has that budget extended once by a fixed 2 s (the close-flush fallback of the connection it replaces), the total measured from the take, with no part of it reserved for the store |
 | `mqttiumd_credit_timeout` | Silence of the broker (no credit returned, no store answer applied) a publication waiting for a credit tolerates before its connection is closed (`input_capacity`) | 5 s | 1 to 60 s | Raising keeps a publisher waiting through a longer store stall; lowering closes it sooner, its session kept |
-| `mqttiumd_partial_packet_timeout` | Time a peer may take to finish a packet it started, counted from the first moment no more of its bytes are there to read; past it the connection ends (`partial_packet_timeout`) | 5 s | 1 to 120 s | Raising serves peers on slow or lossy links that send large packets in pieces, at the cost of holding a started packet's memory (up to the packet bound) longer for a peer that never finishes; lowering frees it sooner. It does not change the fixed 5 s for which a deadline charged to the peer waits while what the peer sent is read (see [Bounds and transport](#bounds-and-transport)) |
+| `mqttiumd_partial_packet_timeout` | Time a packet a client has started may wait without a byte of it arriving: past it the connection ends (`partial_packet_timeout`). Each byte starts the time again, so a client on a slow link sends a long packet whole; on TLS, each record. When unfinished packets hold more than their third of `mqttiumd_transit_messages_limit`, the largest have 5 s in all, counted from the first moment no more of their bytes were there to read (`packet_room_needed`). A CONNECT must also be whole within `mqttiumd_connect_timeout` of the accept, however it advances | 60 s | 1 to 3,600 s | Raising serves clients whose link stops for longer in the middle of a packet; lowering frees sooner what a client that disappeared had begun to send. It does not change the fixed 5 s for which a deadline charged to the peer waits while what the peer sent is read (see [Bounds and transport](#bounds-and-transport)) |
 | `mqttiumd_write_timeout` | Time a client may take no byte of what the broker writes to it: past it the connection ends (`write_timeout`, `tls_write_timeout`). Each byte its socket takes starts the time again, so a client on a slow link receives a long message whole. It is 2 s at most once the broker has decided to close the connection, or the client has ended its input. It can be closed sooner when others need the memory it holds (`write_room_needed`, see `mqttiumd_transit_messages_limit`) | 60 s | 1 to 3,600 s | Raising keeps a client whose link is cut for longer; lowering closes a client that no longer reads sooner, and with it one whose link was only silent |
 | `mqttiumd_tls_handshake_timeout` | Time a TLS handshake may take from the accept, on every TLS listener, before `tls_handshake_deadline` closes it | 2 s | 1 to 30 s | Raising serves clients on slow links or with slow certificate checks, at the cost of holding a handshake place longer for a client that never finishes; lowering frees places sooner. With a TLS listener it must stay shorter than `mqttiumd_connect_timeout`, which counts from the accept, the handshake included: otherwise the start and `check-config` refuse the configuration |
 | `mqttiumd_tls_max_handshakes` | TLS handshakes in progress at once on each TLS listener, counted apart so that one listener's stalled handshakes never hold another; the next connections of that listener wait in its backlog | 64 | 8 to 1,024 | Raising accepts a reconnection storm faster, at the cost of the CPU and memory of more concurrent unauthenticated handshakes; lowering bounds them more tightly and lengthens the wait in the backlog. A TLS listener's `max_connections` bounds its handshakes too: a value written above it draws a start-up warning, the smaller bound holding |
@@ -206,6 +206,14 @@ machine, or of its container, or a size, written as above. Where it is not
 written, it is 9%, and never less than 12 MiB, for each delivery shard if there
 are any; it is 192 MiB where the system does not tell its memory. With delivery
 shards, each has an equal share of the two first parts.
+
+A packet that is not whole yet counts for the room it was given, from 4 KiB:
+at most twice what has arrived of it. When these packets pass their part, the
+largest, as few as it takes, have 5 seconds in all, from the first moment when
+no more of their bytes were there to read. One that is not whole by then ends
+its connection (`packet_room_needed`). The others keep their time
+(`mqttiumd_partial_packet_timeout`), and one always does: a packet larger than
+the part can still arrive.
 
 The messages being accepted, from the end of their packet to the answer of the
 store, do not count in it. They have 3% of the memory, 4 MiB at least and
@@ -803,8 +811,12 @@ nothing, connected or not. Socket
 send buffers keep the size the system gives them; the effective value is
 recorded. Separate
 reader/writer tasks serve each connection. SQLite runs on its exclusive worker,
-never in the owner reactor. Partial packets have a 5-second deadline
-(`mqttiumd_partial_packet_timeout`), CONNECT 3 seconds
+never in the owner reactor. A packet that has begun to arrive has 60 seconds
+without a byte of it (`mqttiumd_partial_packet_timeout`), again after each
+byte, or 5 seconds in all when it is among the largest and unfinished packets
+hold more than their third of `mqttiumd_transit_messages_limit`
+(`packet_room_needed`); a packet counts there from 4 KiB of room. No socket is
+left unread to make room. CONNECT has 3 seconds from the accept
 (`mqttiumd_connect_timeout`), and each active write (a frame, a coalesced
 batch, or a TLS control output) 60 seconds without a byte taken
 (`mqttiumd_write_timeout`): the time counts from its activation, and starts

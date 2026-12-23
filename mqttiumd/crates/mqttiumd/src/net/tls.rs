@@ -1247,13 +1247,11 @@ impl Task {
         // next turn reads again.
         let mut short = false;
         while scratch.incoming_batch.len() < limit {
-            let starved_before = self.machine.parser.starved_partial();
             let parsed = self.machine.parser.packet(
                 &mut Plaintext(&mut self.state),
                 self.clock.as_ref(),
                 &mut cached_fixed,
             );
-            self.machine.parser.rebase_starved(starved_before);
             match parsed {
                 Ok(Some(packet)) => {
                     if matches!(packet, Incoming::Packet { .. }) {
@@ -1420,7 +1418,9 @@ impl Task {
         if self.machine.output.is_some() || !self.state.wants_write() {
             self.machine.control_pending = None;
         }
+        self.core.read_hurried(&mut self.machine.parser);
         progress |= self.input_turn(scratch)?;
+        self.core.count_arriving(&mut self.machine.parser);
         // Nothing a follow-up turn could act on without an event: the read
         // debt is paid (EAGAIN or a short rest), the TLS state holds no
         // plaintext (`wants_read`, checked whatever ended the turn), no frame or control record is pending, no lane is
@@ -1535,6 +1535,7 @@ impl Driven for Task {
         task.hold_finish();
         task.close_notify(code);
         task.core.stop(code);
+        task.core.move_arriving(&mut task.machine.parser, 0);
         let active = task
             .machine
             .output
@@ -2984,7 +2985,7 @@ mod tests {
     /// TLS too (`a_packet_announced_long_holds_what_has_arrived`).
     #[test]
     fn an_encrypted_packet_announced_long_holds_what_has_arrived() {
-        use crate::net::tests::{arrived, in_pieces, whole};
+        use crate::net::tests::{arrived, counted, in_pieces, whole};
         const TOTAL: usize = 1 << 20;
         let pki = pki();
         let (mut task, connection, mut client, mut scratch) = direct(&pki);
@@ -3003,10 +3004,12 @@ mod tests {
                     assert!(Instant::now() < end, "{sent} bytes sent, not read");
                     task.readable(false);
                     task.turn(&mut scratch).unwrap();
+                    counted(&task.core, &task.machine.parser);
                 }
             });
         }
         whole(&connection, &bytes[header..]);
+        assert_eq!(task.core.arriving.as_ref().unwrap().held(), (0, 0));
     }
 
     /// A frame with an hour of message expiry left, correlated `sequence`:

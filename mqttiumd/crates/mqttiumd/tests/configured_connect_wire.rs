@@ -3,7 +3,8 @@
 //! empty ClientID of an MQTT 3.1.1 Clean Session 0 client on a listener
 //! that serves empty ClientIDs (MQTT 3.1.1 MQTT-3.1.3-8), and the Server
 //! Keep Alive of `max_keepalive` (MQTT-3.1.2-22, MQTT-3.2.2-22). Every
-//! closure is observed passively: nothing is written after the CONNECT.
+//! closure is observed passively: nothing is written after the CONNECT. Last,
+//! the time of a packet that arrives slowly.
 #![cfg(target_os = "linux")]
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -309,4 +310,57 @@ fn a_keep_alive_other_than_the_clients_is_announced() {
             "conformance-assert: other-keep-alive-announced ({id}: Server Keep Alive {announced:?})"
         );
     }
+}
+
+/// A packet that arrives slowly is received whole: each byte starts
+/// `mqttiumd_partial_packet_timeout` again, and only its silence closes the
+/// connection. A client that has not connected has no such right: its CONNECT,
+/// however it advances, must be there `mqttiumd_connect_timeout` after the
+/// connection was accepted.
+#[test]
+fn a_packet_may_arrive_slowly_but_a_connect_has_its_time_in_all() {
+    const PAUSE: Duration = Duration::from_millis(300);
+    let broker = Broker::start(
+        "slow-packets",
+        "mqttiumd_partial_packet_timeout 1\nmqttiumd_connect_timeout 1\n",
+    );
+    let (mut client, _) = connect(broker.addr, 4, b"slow", true, 60);
+    // PUBLISH, QoS 1, topic "t", identifier 7.
+    let publish = [0x32, 14, 0, 1, b't', 0, 7, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    let start = Instant::now();
+    for part in publish.chunks(2) {
+        std::thread::sleep(PAUSE);
+        client.write_all(part).unwrap();
+    }
+    assert!(start.elapsed() > Duration::from_secs(2));
+    assert_eq!(read_packet(&mut client).unwrap(), (0x40, vec![0, 7]));
+    client.write_all(&publish[..9]).unwrap();
+    let (closed, read) = closure(&mut client, Duration::from_secs(5));
+    let closed = closed.expect("a silent packet is closed");
+    assert!(
+        closed >= Duration::from_millis(900) && closed < Duration::from_secs(3),
+        "{closed:?}"
+    );
+    assert_eq!(read, [0u8; 0]);
+
+    let mut stranger = TcpStream::connect(broker.addr).unwrap();
+    let mut writer = stranger.try_clone().unwrap();
+    let writer = std::thread::spawn(move || {
+        let mut connect = vec![0x10, 72, 0, 4, b'M', b'Q', b'T', b'T', 4, 2, 0, 60, 0, 60];
+        connect.resize(74, b'a');
+        for byte in connect {
+            if writer.write_all(&[byte]).is_err() {
+                break;
+            }
+            std::thread::sleep(PAUSE / 3);
+        }
+    });
+    let (closed, read) = closure(&mut stranger, Duration::from_secs(5));
+    let closed = closed.expect("a CONNECT that does not end is closed");
+    assert!(
+        closed >= Duration::from_millis(900) && closed < Duration::from_secs(3),
+        "{closed:?}"
+    );
+    assert_eq!(read, [0u8; 0]);
+    writer.join().unwrap();
 }
