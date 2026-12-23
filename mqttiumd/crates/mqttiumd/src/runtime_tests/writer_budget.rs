@@ -133,8 +133,15 @@ fn answers_behind_a_full_box(writers: Writers) {
             let queued = observe(r);
             r.frames.len() == 1 && (queued > 0 || !r.deferred_inputs.is_empty())
         };
-        // The refusal reached, then the wait it leaves measured.
-        let (reached, end) = super::page_admission::served(runtime, PATIENCE, |r| standing(r));
+        // The refusal reached, with nothing more to come from the writer and
+        // a pass that changes nothing, then the wait it leaves measured.
+        let mut progress = runtime.progress;
+        let (reached, end) = super::page_admission::served(runtime, PATIENCE, |r| {
+            let idle = std::mem::replace(&mut progress, r.progress) == r.progress;
+            let answered =
+                r.inflight.is_empty() && r.work_reads.is_empty() && r.will_reads.is_none();
+            standing(r) && idle && answered
+        });
         assert!(
             reached,
             "{what}: no business answer queued behind the full box, {end:?}; {}",
