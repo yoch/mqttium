@@ -169,6 +169,26 @@ impl SessionAction {
             | Self::EndWill { .. } => false,
         }
     }
+
+    /// The bytes of its fields without a fixed length.
+    pub(crate) fn varying(&self) -> usize {
+        match self {
+            Self::OpenWillAt {
+                client_id,
+                will,
+                owner,
+                ..
+            } => {
+                let will = will.as_ref().map_or(0, |w| w.topic.len() + w.payload.len());
+                client_id.len() + will + owner.as_ref().map_or(0, SharedBytes::len)
+            }
+            Self::Open { client_id, .. } | Self::OpenAt { client_id, .. } => client_id.len(),
+            Self::Close { .. }
+            | Self::Detach { .. }
+            | Self::Expire { .. }
+            | Self::EndWill { .. } => 0,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

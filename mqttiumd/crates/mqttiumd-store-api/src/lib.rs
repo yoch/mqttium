@@ -299,9 +299,9 @@ impl ReadBudget {
         max_field_bytes: 2 * 1024 * 1024,
     };
 
-    /// A closure can validate MAX_COLLECTION_ROWS canonical subscription
-    /// recipes or wide-fanout admissions. Keep a separate finite budget rather
-    /// than widening every page reader.
+    /// A closure reads the receipts of one run, which its owner keeps within
+    /// `RECEIPT_WINDOW_MOST`: a page is never above it. Keep a separate
+    /// finite budget rather than widening every page reader.
     pub const COLLECTION: Self = Self {
         max_rows: mqttiumd_contract::receipts::MAX_COLLECTION_ROWS as usize,
         max_bytes: 24 * 1024 * 1024,
@@ -342,6 +342,12 @@ impl ReadBudget {
         }
     }
 }
+
+// Each row of a page counts 128 bytes beside its recipe.
+const _: () = assert!(
+    mqttiumd_contract::receipts::RECEIPT_WINDOW_MOST + 128 * ReadBudget::COLLECTION.max_rows
+        <= ReadBudget::COLLECTION.max_bytes
+);
 
 /// One observation in an explicitly identified monotonic boot-clock domain.
 /// Ticks and logical progress are checked nanoseconds, never UTC or Instant.
@@ -756,8 +762,10 @@ pub const fn exceeds(limit: u64, before: u64, after: u64) -> bool {
 
 /// The receipts of the openings that may install a Will. Each holds the Will
 /// it installed, so they are bounded apart from the other receipts, by number
-/// and by the bytes of their recipes. Every store admits one with
-/// [`has_room`](Self::has_room) and reads its own back with
+/// and by the bytes of their recipes. The owner keeps those of its run lower,
+/// and a start sweeps what earlier runs left when it takes more than
+/// [`LEFT_BYTES`](Self::LEFT_BYTES): no open meets this bound. Every store
+/// admits one with [`has_room`](Self::has_room) and reads its own back with
 /// [`within`](Self::within): what one admits, none refuses to read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct OpenReceipts {
@@ -767,7 +775,10 @@ pub struct OpenReceipts {
 
 impl OpenReceipts {
     pub const MAX_ROWS: usize = 8_192;
-    pub const MAX_BYTES: u64 = 8 * 1024 * 1024;
+    pub const MAX_BYTES: u64 = 16 * 1024 * 1024;
+    /// The most that earlier runs may leave beside the receipts of a run.
+    pub const LEFT_BYTES: u64 =
+        Self::MAX_BYTES - mqttiumd_contract::receipts::RECEIPT_OPEN_MOST as u64;
 
     /// With one more receipt, whose recipe takes `bytes`.
     #[must_use]

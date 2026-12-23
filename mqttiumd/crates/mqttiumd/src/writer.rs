@@ -22,8 +22,8 @@ use mqttiumd_contract::will::WillIntent;
 use mqttiumd_store_api::progress::Progress;
 use mqttiumd_store_api::{
     AdminCommand, AdminDone, Budget, DurableState, DurableStore, ExpiryCursor, Held, Limits,
-    OverLimit, POLICY_PURGE_PAGE_ROWS, PolicyPurgePage, PurgeScope, ReadBudget, ReadError,
-    ReadPhase, ReceiptLimit, RecoveryCursor, RecoveryPage, RecoveryRefused, RunLimits,
+    OpenReceipts, OverLimit, POLICY_PURGE_PAGE_ROWS, PolicyPurgePage, PurgeScope, ReadBudget,
+    ReadError, ReadPhase, ReceiptLimit, RecoveryCursor, RecoveryPage, RecoveryRefused, RunLimits,
     SessionClockAnchor, SessionClockReading, SessionState, Shares, WillPage, WorkPage,
 };
 use mqttiumd_store_sqlite::SqliteStore;
@@ -6433,8 +6433,10 @@ impl Opened {
                 },
             );
         }
-        let collect_closed =
-            state.receipt_frontiers.len() >= 32 || state.accounts.receipt_slots.get() >= 4096;
+        let left = state.operations.values().map(|r| r.recipe.len() as u64);
+        let collect_closed = state.receipt_frontiers.len() >= 32
+            || state.accounts.receipt_slots.get() >= 4096
+            || left.sum::<u64>() > OpenReceipts::LEFT_BYTES;
         Ok(Self {
             sessions,
             collect_closed,

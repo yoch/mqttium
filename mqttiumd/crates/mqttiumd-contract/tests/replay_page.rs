@@ -117,6 +117,7 @@ fn generated_pages_round_trip() {
         let bytes = frozen.to_canonical_bytes();
         assert_eq!(decode(&bytes).as_ref(), Ok(frozen.get()));
         assert!(bytes.len() <= Recipe::max_canonical_len(0, filter.len()));
+        assert!(bytes.len() <= frozen.get().receipt_most());
     }
 }
 

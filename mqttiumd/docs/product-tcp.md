@@ -1160,7 +1160,12 @@ business stops at span 3,584, leaving 512 positions for inbound, outgoing and
 session-termination continuations. Of the 3,584, 64 are for session opens
 alone and 512 for the other new work alone: neither the other kind nor the
 continuations take what a kind has not taken of its own, so a client connects,
-publishes and subscribes while deliveries and other clients fill the rest. Ordinary
+publishes and subscribes while deliveries and other clients fill the rest. The
+receipts not yet collected are counted in bytes too, each kind apart: a session
+open waits for the next collection once those of the opens hold 8 MiB, the other
+new work once its own do, and the publication of a Will once those of the
+continuations hold 4 MiB. The other continuations are short and wait for no
+bytes, so a collection is always possible. Ordinary
 business cannot spend the final 512 of the 65,536 physical receipt
 slots. Resolution uses its original operation identity. Maintenance itself
 creates neither an OperationId nor another receipt. Its reserved paths can
@@ -1169,7 +1174,8 @@ progress when ordinary result/input queues or network output are blocked.
 The owner closes only a contiguous consumed prefix, with the PublicationSeq
 and PayloadSeq issuance boundaries at that exact position. Each pass advances at most 512 new
 positions and collects at most 512 physical receipt or fence rows. Prefix
-validation allows 24 MiB of fields per read and 2 MiB per field. The
+validation allows 24 MiB of fields per read and 2 MiB per field: it reads the
+receipts of the present run only, which the bytes above keep under 24 MiB. The
 separate ordinary work and recovery page budget allows 10 MiB per read
 and 2 MiB per field. The startup `receipt_policy` event reports the
 collection row, byte and field limits. A known absolute closure
@@ -1187,8 +1193,9 @@ payload identities after the business rows and original receipt have vanished.
 Live business rows keep their own identities/guards and are not deleted by GC.
 
 There are at most 64 compact origin rows. On startup, after complete validated
-recovery, 32 retained origins or 4096 receipts trigger bounded sweeping of closed
-epochs before readiness. This does not rotate an active owner's epoch. Initial
+recovery, 32 retained origins, 4096 receipts, or receipts of more than 7.9 MiB
+in all, trigger bounded sweeping of closed epochs before readiness and before the
+first command. A start that finds less sweeps nothing and writes nothing. This does not rotate an active owner's epoch. Initial
 opt-in compatibility uses the existing snapshot read budget; normal product
 origins register empty before accepting business. Legacy epoch-zero fixtures
 remain outside this live-origin protocol. No incompatible database is reset.
@@ -1672,10 +1679,10 @@ Existing receipt retirement protects kind17 publication/payload identities.
 There are at most 4,096 intentions by default (`mqttiumd_max_wills`), of 32,768 payload bytes and 1,024 topic
 bytes each. They and the messages they become have the last eighth of
 `mqttiumd_stored_messages_limit`, and of the number of stored messages, that no
-other message takes. Large canonical Open receipts have a separate 8 MiB ceiling;
-pressure returns Unknown without writes, so reserved Resolve/fence capacity can
-establish nonexecution. The session, message reference and receipt limits
-remain unchanged. Full intention storage refuses a new Will CONNECT.
+other message takes. The receipts of the CONNECTs with a Will are bounded in the
+stores too, at 16 MiB, which the waits of the owner and the sweep of a start keep
+out of reach: a CONNECT waits for a collection, it is not refused. The session,
+message reference and receipt limits remain unchanged. Full intention storage refuses a new Will CONNECT.
 Fanout or message-capacity pressure retains Pending state and emits a bounded
 `will_deferred` cause; it never truncates the target set. The inventory is read
 one row at a time, only while a read is owed: a deferred Will is read again one

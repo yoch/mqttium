@@ -4167,6 +4167,37 @@ pub fn collection_at_full_quota_preserves_business_and_startup_collapses_origins
     assert!(world.store.apply(&world.release(515, 7, 1)).committed_now());
     world.epoch = open(&mut world.store);
     let before = world.store.snapshot().unwrap();
+    // A page of the present run reads and removes nothing an earlier run
+    // left: the bytes it reads are those of one run.
+    let present = ReceiptOrigin::of(operation_id(world.epoch, 1));
+    assert!(
+        world
+            .store
+            .resolve_and_fence(operation_id(world.epoch, 1))
+            .fenced_now
+    );
+    for (through, removed) in [(0, 0), (1, 1)] {
+        let closure = ReceiptClosure {
+            through: OperationSeq::new(through),
+            ..ReceiptClosure::empty(present)
+        };
+        assert_eq!(
+            world.store.collect_receipts(ReceiptCollection {
+                closure,
+                limit: 128
+            }),
+            Ok(ReceiptCollectionReply::Applied {
+                closure,
+                removed,
+                retained: before.accounts.receipt_slots.get() + 1 - u64::from(removed),
+                more: false
+            })
+        );
+    }
+    assert_eq!(
+        world.store.snapshot().unwrap().operations,
+        before.operations
+    );
     let mut passes = 0;
     loop {
         passes += 1;
@@ -4199,14 +4230,14 @@ pub fn collection_at_full_quota_preserves_business_and_startup_collapses_origins
         assert!(passes < 40, "bounded physical progress");
     }
     let collected = world.store.snapshot().unwrap();
-    assert!(collected.receipt_frontiers.is_empty());
+    assert!(collected.receipt_frontiers.keys().eq([&present]));
     assert_eq!(collected.accounts.receipt_slots.get(), 0);
     assert_eq!(collected.collected_through, old_epoch);
     assert_eq!(
         world.store.established(operation_id(old_epoch, 514)),
         Ok(Some(StoreOutcome::RetiredOutcomeUnavailable))
     );
-    assert!(world.store.apply(&world.release(1, 8, 2)).committed_now());
+    assert!(world.store.apply(&world.release(2, 8, 2)).committed_now());
 }
 
 /// The largest legal product subscription recipes still fit a full 128-step

@@ -363,7 +363,7 @@ impl Owner {
                 retry,
             }))
         };
-        if !self.receipts.control_available() {
+        if !self.receipts.will_available() {
             return defer(WillDeferredReason::ReceiptCapacity);
         }
         // A Will its owner may not write now is consumed and published to

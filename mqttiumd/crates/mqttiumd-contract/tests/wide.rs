@@ -651,5 +651,8 @@ fn the_longest_recipe_is_within_the_canonical_length() {
             ..PublishProperties::default()
         }),
     });
-    assert!(encode(&recipe).len() <= Recipe::max_canonical_len(1_025, MAX_TOPIC));
+    let length = encode(&recipe).len();
+    assert!(length <= Recipe::max_canonical_len(1_025, MAX_TOPIC));
+    // Its receipt lists none of the receivers, of 17 bytes each.
+    assert!(length - 1_025 * 17 <= recipe.receipt_most());
 }
