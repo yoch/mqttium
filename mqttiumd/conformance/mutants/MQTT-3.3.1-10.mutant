@@ -1,16 +1,16 @@
 diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
-index b2c3ec5ee..b51d8aa74 100644
+index 92e812e53..806257e56 100644
 --- a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
 +++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
-@@ -841,7 +841,10 @@ pub(super) fn prepare_mutation(
-     if let Some(new) = new {
-         charge(meta, Accounts::retained(new))?;
-     }
--    if let Some(old) = old {
+@@ -829,7 +829,10 @@ pub(super) fn prepare_mutation(
+     new: Option<u64>,
+ ) -> Guard<()> {
+     let base = ensure_loaded(conn, caches)?;
+-    let old = current_entry(base, group_delta, member_delta, topic).cloned();
 +    // MUTANT MQTT-3.3.1-10: an empty retained PUBLISH leaves the retained message.
-+    if new.is_some()
-+        && let Some(old) = old
-+    {
-         // The overlay records only a row the statement removed.
-         if conn
-             .prepare_cached("DELETE FROM retained WHERE topic=?1")?
++    let old = current_entry(base, group_delta, member_delta, topic)
++        .cloned()
++        .filter(|_| new.is_some());
+     if let Some(old) = &old {
+         release_content(meta, old.content())?;
+     }
