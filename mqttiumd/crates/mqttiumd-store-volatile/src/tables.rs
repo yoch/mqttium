@@ -1,21 +1,23 @@
 //! O(1) deterministic internal tables for `VolatileStore`.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::ops::Bound;
 use std::sync::Arc;
 
 use mqttiumd_contract::command::{FrozenRecipe, Recipe};
-use mqttiumd_contract::flat_map::{FlatMap, SegmentedMap};
+use mqttiumd_contract::flat_map::SegmentedMap;
+use mqttiumd_contract::flat_map::shared::{SharedPlaces, View};
 use mqttiumd_contract::ids::{
     DeliveryId, LogicalOwnerId, OperationId, OperationSeq, Revision, RunEpoch, SessionId,
     StoreIncarnation,
 };
 use mqttiumd_contract::packet::SharedBytes;
-use mqttiumd_contract::scoped_map::{ScopedKey, ScopedMap};
+use mqttiumd_contract::scoped_map::ScopedKey;
 use mqttiumd_contract::session::{SessionDetachment, SessionExpiry};
 use mqttiumd_store_api::{Decision, ReadError, RouteTarget, SessionRecord, SessionState};
 
 use crate::note_end_visited;
+use crate::ordered::OrderedMap;
 use crate::witness::{self, IdentityBounds};
 
 /// Stored receipt recipe: live commits retain the immutable [`FrozenRecipe`]
@@ -127,49 +129,17 @@ impl VSession {
     }
 }
 
-/// Dense session storage indexed by a compact `SegmentedMap<SessionId, u32>` so
-/// empty hash slots cost 16 B instead of `size_of::<VSession>()`.
-#[derive(Debug)]
-pub(crate) struct SessionTable {
-    entries: Vec<Option<(SessionId, VSession)>>,
-    free: Vec<u32>,
-    index: SegmentedMap<SessionId, u32>,
-    len: usize,
+/// The operation that opened each session.
+#[derive(Clone, Debug, Default)]
+struct OpenedBy {
+    /// The run and owner of most: a row then keeps the sequence only.
     hot_scope: Option<(StoreIncarnation, RunEpoch, LogicalOwnerId)>,
-    foreign_opened_by: BTreeMap<SessionId, OperationId>,
+    foreign: OrderedMap<SessionId, OperationId>,
 }
 
-impl SessionTable {
-    pub(crate) fn new(max_sessions: usize) -> Self {
-        Self {
-            entries: Vec::new(),
-            free: Vec::new(),
-            index: SegmentedMap::with_limit(max_sessions),
-            len: 0,
-            hot_scope: None,
-            foreign_opened_by: BTreeMap::new(),
-        }
-    }
-
+impl OpenedBy {
     #[inline]
-    pub(crate) fn len(&self) -> usize {
-        self.len
-    }
-
-    #[inline]
-    pub(crate) fn get(&self, id: &SessionId) -> Option<&VSession> {
-        let &slot = self.index.get(id)?;
-        self.entries[slot as usize].as_ref().map(|(_, v)| v)
-    }
-
-    #[inline]
-    pub(crate) fn get_mut(&mut self, id: &SessionId) -> Option<&mut VSession> {
-        let &slot = self.index.get(id)?;
-        self.entries[slot as usize].as_mut().map(|(_, v)| v)
-    }
-
-    #[inline]
-    pub(crate) fn opened_by(&self, id: SessionId, row: &VSession) -> Option<OperationId> {
+    fn get(&self, id: SessionId, row: &VSession) -> Option<OperationId> {
         match row.opened_by_kind {
             OPENED_NONE => None,
             OPENED_HOT => {
@@ -181,32 +151,81 @@ impl SessionTable {
                     OperationSeq::new(row.opened_by_seq),
                 ))
             }
-            _ => self.foreign_opened_by.get(&id).copied(),
+            _ => self.foreign.get(&id).copied(),
+        }
+    }
+
+    fn record(&self, id: SessionId, row: &VSession) -> SessionRecord {
+        SessionRecord {
+            client_id: row.client_id.as_slice().to_vec(),
+            revision: row.revision,
+            state: row.state,
+            expiry: row.expiry,
+            opened_by: self.get(id, row),
+            detached: row.detached(),
+            owner: row.owner.as_ref().map(|owner| owner.as_slice().to_vec()),
+        }
+    }
+}
+
+/// Dense session storage indexed by a compact `SegmentedMap<SessionId, u32>` so
+/// empty hash slots cost 16 B instead of `size_of::<VSession>()`.
+#[derive(Debug)]
+pub(crate) struct SessionTable {
+    entries: SharedPlaces<(SessionId, VSession)>,
+    free: Vec<u32>,
+    index: SegmentedMap<SessionId, u32>,
+    len: usize,
+    opened_by: OpenedBy,
+}
+
+impl SessionTable {
+    pub(crate) fn new(max_sessions: usize) -> Self {
+        Self {
+            entries: SharedPlaces::new(),
+            free: Vec::new(),
+            index: SegmentedMap::with_limit(max_sessions),
+            len: 0,
+            opened_by: OpenedBy::default(),
         }
     }
 
     #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, id: &SessionId) -> Option<&VSession> {
+        let &slot = self.index.get(id)?;
+        self.entries.get(slot as usize).map(|(_, v)| v)
+    }
+
+    #[inline]
+    pub(crate) fn get_mut(&mut self, id: &SessionId) -> Option<&mut VSession> {
+        let &slot = self.index.get(id)?;
+        self.entries.get_mut(slot as usize).map(|(_, v)| v)
+    }
+
+    #[inline]
+    pub(crate) fn opened_by(&self, id: SessionId, row: &VSession) -> Option<OperationId> {
+        self.opened_by.get(id, row)
+    }
+
+    #[inline]
     fn encode_opened_by(&mut self, id: SessionId, op: Option<OperationId>) -> (u8, u64) {
-        match op {
-            None => {
-                if !self.foreign_opened_by.is_empty() {
-                    self.foreign_opened_by.remove(&id);
-                }
-                (OPENED_NONE, 0)
-            }
-            Some(op) => {
-                let scope = op.scope();
-                let hot = *self.hot_scope.get_or_insert(scope);
-                if scope == hot {
-                    if !self.foreign_opened_by.is_empty() {
-                        self.foreign_opened_by.remove(&id);
-                    }
-                    (OPENED_HOT, op.sequence().get())
-                } else {
-                    self.foreign_opened_by.insert(id, op);
-                    (OPENED_FOREIGN, 0)
-                }
-            }
+        let opened = &mut self.opened_by;
+        let Some(op) = op else {
+            opened.foreign.remove(&id);
+            return (OPENED_NONE, 0);
+        };
+        let scope = op.scope();
+        if scope == *opened.hot_scope.get_or_insert(scope) {
+            opened.foreign.remove(&id);
+            (OPENED_HOT, op.sequence().get())
+        } else {
+            opened.foreign.insert(id, op);
+            (OPENED_FOREIGN, 0)
         }
     }
 
@@ -229,11 +248,11 @@ impl SessionTable {
         row.opened_by_kind = kind;
         row.opened_by_seq = seq;
         if let Some(&slot) = self.index.get(&id) {
-            self.entries[slot as usize] = Some((id, row));
+            self.entries.put(slot as usize, (id, row));
             return;
         }
         let slot = if let Some(free) = self.free.pop() {
-            self.entries[free as usize] = Some((id, row));
+            self.entries.put(free as usize, (id, row));
             free
         } else {
             let slot = self.entries.len() as u32;
@@ -262,26 +281,18 @@ impl SessionTable {
     }
 
     pub(crate) fn to_record(&self, id: SessionId, row: &VSession) -> SessionRecord {
-        SessionRecord {
-            client_id: row.client_id.as_slice().to_vec(),
-            revision: row.revision,
-            state: row.state,
-            expiry: row.expiry,
-            opened_by: self.opened_by(id, row),
-            detached: row.detached(),
-            owner: row.owner.as_ref().map(|owner| owner.as_slice().to_vec()),
-        }
+        self.opened_by.record(id, row)
     }
 
     pub(crate) fn remove(&mut self, id: &SessionId) -> Option<VSession> {
         let slot = self.index.remove(id)?;
-        let (_, removed) = self.entries[slot as usize].take()?;
+        let (_, removed) = self.entries.take(slot as usize)?;
         if removed.opened_by_kind == OPENED_FOREIGN {
-            self.foreign_opened_by.remove(id);
+            self.opened_by.foreign.remove(id);
         }
         self.len -= 1;
         if self.len == 0 {
-            self.entries.clear();
+            self.entries.trim();
             self.free.clear();
         } else {
             self.free.push(slot);
@@ -291,16 +302,96 @@ impl SessionTable {
 
     #[inline]
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&SessionId, &VSession)> + '_ {
-        self.entries
-            .iter()
-            .filter_map(|slot| slot.as_ref().map(|(id, row)| (id, row)))
+        self.entries.iter().map(|(_, (id, row))| (id, row))
     }
 
     #[inline]
     pub(crate) fn values(&self) -> impl Iterator<Item = &VSession> + '_ {
-        self.entries
-            .iter()
-            .filter_map(|slot| slot.as_ref().map(|(_, row)| row))
+        self.iter().map(|(_, row)| row)
+    }
+
+    /// The sessions, to read.
+    #[inline]
+    pub(crate) fn rows(&self) -> SessionRows<'_> {
+        SessionRows {
+            entries: &self.entries,
+            places: &self.index,
+            opened_by: &self.opened_by,
+            len: self.len,
+        }
+    }
+
+    /// The same sessions, for the image.
+    pub(crate) fn share(&mut self) -> SessionsView {
+        SessionsView {
+            entries: self.entries.share(),
+            len: self.len,
+            opened_by: self.opened_by.clone(),
+        }
+    }
+}
+
+/// Sessions to read: those of a [`SessionTable`], or of a [`SessionsView`]
+/// and the places found for it.
+pub(crate) struct SessionRows<'a> {
+    entries: &'a SharedPlaces<(SessionId, VSession)>,
+    places: &'a SegmentedMap<SessionId, u32>,
+    opened_by: &'a OpenedBy,
+    pub(crate) len: usize,
+}
+
+impl<'a> SessionRows<'a> {
+    #[inline]
+    pub(crate) fn get(&self, id: &SessionId) -> Option<&'a VSession> {
+        let &slot = self.places.get(id)?;
+        self.entries.get(slot as usize).map(|(_, row)| row)
+    }
+
+    /// In no order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (SessionId, &'a VSession)> + use<'a> {
+        self.entries.iter().map(|(_, (id, row))| (*id, row))
+    }
+
+    #[inline]
+    pub(crate) fn opened_by(&self, id: SessionId, row: &VSession) -> Option<OperationId> {
+        self.opened_by.get(id, row)
+    }
+}
+
+/// The sessions a [`SessionTable`] had when it was shared.
+pub(crate) struct SessionsView {
+    entries: View<SharedPlaces<(SessionId, VSession)>>,
+    len: usize,
+    opened_by: OpenedBy,
+}
+
+impl SessionsView {
+    /// The place of each session, for [`rows`](Self::rows): the index of the
+    /// table is not shared.
+    pub(crate) fn places(&self) -> SegmentedMap<SessionId, u32> {
+        let mut places = SegmentedMap::with_limit(self.len);
+        for (place, (id, _)) in self.entries.iter() {
+            places.insert(*id, place as u32);
+        }
+        places
+    }
+
+    pub(crate) fn rows<'a>(&'a self, places: &'a SegmentedMap<SessionId, u32>) -> SessionRows<'a> {
+        SessionRows {
+            entries: &self.entries,
+            places,
+            opened_by: &self.opened_by,
+            len: self.len,
+        }
+    }
+
+    /// In no order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (SessionId, &VSession)> + '_ {
+        self.entries.iter().map(|(_, (id, row))| (*id, row))
+    }
+
+    pub(crate) fn record(&self, id: SessionId, row: &VSession) -> SessionRecord {
+        self.opened_by.record(id, row)
     }
 }
 
@@ -317,8 +408,8 @@ pub(crate) enum RouteTargets {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PlacedTargets {
     /// The subscribers, by the place each took.
-    order: BTreeMap<u64, RouteTarget>,
-    places: FlatMap<SessionId, u64>,
+    order: OrderedMap<u64, RouteTarget>,
+    places: OrderedMap<SessionId, u64>,
     next: u64,
 }
 
@@ -544,87 +635,80 @@ impl Iterator for SessionObligationIter<'_> {
     }
 }
 
+/// What comes before the sequence of an operation.
+type Scope = (StoreIncarnation, RunEpoch, LogicalOwnerId);
+
+/// The entries of `ring`, whose first place is `base`, from the sequence
+/// `first` to `last`.
+fn entries<V>(
+    (incarnation, epoch, owner): Scope,
+    base: u64,
+    ring: &SharedPlaces<V>,
+    (first, last): (u64, u64),
+) -> impl Iterator<Item = (OperationId, &V)> {
+    let last = last.min(base.saturating_add(ring.len() as u64));
+    (first.max(base)..=last).filter_map(move |seq| {
+        let id = OperationId::new(incarnation, epoch, owner, OperationSeq::new(seq));
+        Some((id, ring.get((seq - base) as usize)?))
+    })
+}
+
 /// One active owner's direct-indexed ring slice inside [`OriginOpTable`].
+/// The first place, if there is one, has an entry.
 #[derive(Debug)]
 struct OwnerRing<V> {
-    scope: (StoreIncarnation, RunEpoch, LogicalOwnerId),
+    scope: Scope,
     base: u64,
-    ring: VecDeque<Option<V>>,
-    len: usize,
+    ring: SharedPlaces<V>,
 }
 
 impl<V> OwnerRing<V> {
+    /// The place of `seq`, if it is one of the ring.
     #[inline]
-    fn new(scope: (StoreIncarnation, RunEpoch, LogicalOwnerId), seq: u64, value: V) -> Self {
-        let mut ring = VecDeque::new();
-        ring.push_back(Some(value));
-        Self {
-            scope,
-            base: seq,
-            ring,
-            len: 1,
-        }
+    fn place(&self, seq: u64) -> Option<usize> {
+        // Compared in u64 before it is narrowed: on a 32-bit target a
+        // sequence 2^32 past an entry must not reach that entry.
+        let place = seq.checked_sub(self.base)?;
+        (place < self.ring.len() as u64).then_some(place as usize)
     }
 
     #[inline]
     fn get(&self, seq: u64) -> Option<&V> {
-        if seq >= self.base {
-            let offset = seq - self.base;
-            if offset < self.ring.len() as u64 {
-                return self.ring[offset as usize].as_ref();
-            }
-        }
-        None
+        self.ring.get(self.place(seq)?)
+    }
+
+    /// The sequence after the last place.
+    #[inline]
+    fn end(&self) -> u64 {
+        self.base.saturating_add(self.ring.len() as u64)
     }
 
     /// Removes the entry of `seq`, read by `f` where it is and dropped there
     /// rather than moved out; `false` when there is none.
     #[inline]
     fn discard_with(&mut self, seq: u64, f: impl FnOnce(&V)) -> bool {
-        if seq < self.base {
-            return false;
-        }
-        // The offset is checked in u64 before it is narrowed: on a 32-bit
-        // target a sequence 2^32 past an entry must not reach that entry.
-        let offset = seq - self.base;
-        if offset >= self.ring.len() as u64 {
-            return false;
-        }
-        let Some(place) = self.ring.get_mut(offset as usize) else {
+        let Some(place) = self.place(seq) else {
             return false;
         };
-        let Some(value) = place.as_ref() else {
+        let Some(value) = self.ring.get(place) else {
             return false;
         };
         f(value);
-        *place = None;
-        self.len -= 1;
-        while self.ring.front().is_some_and(Option::is_none) {
-            self.ring.pop_front();
-            self.base = self.base.saturating_add(1);
-        }
-        if self.ring.is_empty() {
-            self.ring.clear();
-        }
+        self.ring.clear(place);
+        self.base = self.base.saturating_add(self.ring.trim() as u64);
         true
     }
 }
 
 /// Active-origin direct-indexed ring table for `VolatileStore::operations`
 /// supporting multiple concurrent `LogicalOwnerId` producers (e.g. coordinator
-/// and sharded delivery owners) with a `ScopedMap` fallback for historical or
+/// and sharded delivery owners) with an ordered map for historical or
 /// non-contiguous sequences.
 #[derive(Debug)]
 pub(crate) struct OriginOpTable<V> {
     hot: Vec<OwnerRing<V>>,
     hot_len: usize,
-    cold: ScopedMap<OperationId, V>,
-}
-
-impl<V> Default for OriginOpTable<V> {
-    fn default() -> Self {
-        Self::new()
-    }
+    cold: OrderedMap<OperationId, V>,
 }
 
 impl<V> OriginOpTable<V> {
@@ -635,12 +719,12 @@ impl<V> OriginOpTable<V> {
         Self {
             hot: Vec::new(),
             hot_len: 0,
-            cold: ScopedMap::new(),
+            cold: OrderedMap::default(),
         }
     }
 
     #[inline]
-    fn find_hot(&self, scope: (StoreIncarnation, RunEpoch, LogicalOwnerId)) -> Option<usize> {
+    fn find_hot(&self, scope: Scope) -> Option<usize> {
         // Common case: a few owners, scanned linearly.
         self.hot.iter().position(|r| r.scope == scope)
     }
@@ -652,14 +736,10 @@ impl<V> OriginOpTable<V> {
 
     #[inline]
     pub(crate) fn get(&self, key: &OperationId) -> Option<&V> {
-        let scope = key.scope();
-        if let Some(idx) = self.find_hot(scope) {
-            if let Some(val) = self.hot[idx].get(key.sequence().get()) {
-                return Some(val);
-            }
-            if self.cold.is_empty() {
-                return None;
-            }
+        if let Some(idx) = self.find_hot(key.scope())
+            && let Some(value) = self.hot[idx].get(key.sequence().get())
+        {
+            return Some(value);
         }
         if self.cold.is_empty() {
             None
@@ -679,21 +759,76 @@ impl<V> OriginOpTable<V> {
         self.get(key).is_some()
     }
 
+    pub(crate) fn for_each_in_scope_range<E>(
+        &self,
+        scope: Scope,
+        start: OperationSeq,
+        end: OperationSeq,
+        mut f: impl FnMut(OperationId, &V) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if start > end {
+            return Ok(());
+        }
+        let owner = self.find_hot(scope).map(|idx| &self.hot[idx]);
+        let mut hot = owner.into_iter().flat_map(|owner| {
+            let span = (start.get(), end.get());
+            entries(owner.scope, owner.base, &owner.ring, span)
+        });
+        if self.cold.is_empty() {
+            return hot.try_for_each(|(id, value)| f(id, value));
+        }
+        let (incarnation, epoch, logical) = scope;
+        let at = |seq| OperationId::new(incarnation, epoch, logical, seq);
+        let cold = self.cold.between(at(start), at(end));
+        let mut items: Vec<_> = hot.chain(cold).collect();
+        items.sort_unstable_by_key(|(id, _)| *id);
+        items.into_iter().try_for_each(|(id, value)| f(id, value))
+    }
+
+    pub(crate) fn keys(&self) -> Vec<OperationId> {
+        self.iter_ordered().into_iter().map(|(id, _)| id).collect()
+    }
+
+    pub(crate) fn values(&self) -> impl Iterator<Item = &V> + '_ {
+        let hot = self.hot.iter().flat_map(|owner| owner.ring.iter());
+        hot.map(|(_, value)| value).chain(self.cold.values())
+    }
+
+    pub(crate) fn iter_ordered(&self) -> Vec<(OperationId, &V)> {
+        let hot = self.hot.iter().map(|r| (r.scope, r.base, &r.ring));
+        ordered(self.len(), hot, &self.cold)
+    }
+}
+
+/// Every operation, in order.
+fn ordered<'a, V: 'a>(
+    len: usize,
+    hot: impl Iterator<Item = (Scope, u64, &'a SharedPlaces<V>)>,
+    cold: &'a OrderedMap<OperationId, V>,
+) -> Vec<(OperationId, &'a V)> {
+    let mut out = Vec::with_capacity(len);
+    for (scope, base, ring) in hot {
+        out.extend(entries(scope, base, ring, (0, u64::MAX)));
+    }
+    out.extend(cold.iter().map(|(id, value)| (*id, value)));
+    if !out.is_sorted_by_key(|(id, _)| *id) {
+        out.sort_unstable_by_key(|(id, _)| *id);
+    }
+    out
+}
+
+impl<V: Clone> OriginOpTable<V> {
     /// The common insertion appends the next sequence of a hot owner while
     /// nothing is cold; every other case is `insert_slow`.
     #[inline]
     pub(crate) fn insert(&mut self, key: OperationId, value: V) -> Option<V> {
         if self.cold.is_empty()
             && let Some(idx) = self.find_hot(key.scope())
+            && self.hot[idx].end() == key.sequence().get()
         {
-            let owner_ring = &mut self.hot[idx];
-            let end = owner_ring.base.saturating_add(owner_ring.ring.len() as u64);
-            if !owner_ring.ring.is_empty() && key.sequence().get() == end {
-                owner_ring.ring.push_back(Some(value));
-                owner_ring.len += 1;
-                self.hot_len += 1;
-                return None;
-            }
+            self.hot[idx].ring.push(Some(value));
+            self.hot_len += 1;
+            return None;
         }
         self.insert_slow(key, value)
     }
@@ -703,84 +838,43 @@ impl<V> OriginOpTable<V> {
     fn insert_slow(&mut self, key: OperationId, value: V) -> Option<V> {
         let scope = key.scope();
         let seq = key.sequence().get();
-        let idx = if let Some(idx) = self.find_hot(scope) {
-            idx
-        } else if self.hot.len() < Self::MAX_HOT_OWNERS {
-            let prev = if self.cold.is_empty() {
-                None
-            } else {
-                self.cold.remove(&key)
-            };
-            self.hot.push(OwnerRing::new(scope, seq, value));
-            self.hot_len += 1;
-            return prev;
-        } else {
-            return self.cold.insert(key, value);
+        let idx = match self.find_hot(scope) {
+            Some(idx) => idx,
+            None if self.hot.len() < Self::MAX_HOT_OWNERS => {
+                self.hot.push(OwnerRing {
+                    scope,
+                    base: seq,
+                    ring: SharedPlaces::new(),
+                });
+                self.hot.len() - 1
+            }
+            None => return self.cold.insert(key, value),
         };
-        let owner_ring = &mut self.hot[idx];
-        if owner_ring.ring.is_empty() {
-            let prev = if self.cold.is_empty() {
-                None
-            } else {
-                self.cold.remove(&key)
-            };
-            owner_ring.base = seq;
-            owner_ring.ring.push_back(Some(value));
-            owner_ring.len = 1;
-            self.hot_len += 1;
-            return prev;
+        let owner = &mut self.hot[idx];
+        if owner.ring.is_empty() {
+            owner.base = seq;
         }
-        let end = owner_ring.base.saturating_add(owner_ring.ring.len() as u64);
-        if seq == end {
-            let prev = if self.cold.is_empty() {
-                None
-            } else {
-                self.cold.remove(&key)
-            };
-            owner_ring.ring.push_back(Some(value));
-            owner_ring.len += 1;
-            self.hot_len += 1;
-            return prev;
-        }
-        if seq >= owner_ring.base && seq < end {
-            let slot = &mut owner_ring.ring[(seq - owner_ring.base) as usize];
-            let prev = slot.replace(value);
+        if let Some(place) = owner.place(seq) {
+            let prev = owner.ring.put(place, value);
             if prev.is_some() {
                 return prev;
             }
-            owner_ring.len += 1;
             self.hot_len += 1;
-            return if self.cold.is_empty() {
-                None
-            } else {
-                self.cold.remove(&key)
-            };
+            return self.cold.remove(&key);
         }
-        if seq > end && seq - end <= Self::MAX_GAP_PAD {
-            for gap_seq in end..seq {
-                if !self.cold.is_empty() {
-                    let gap_id =
-                        OperationId::new(scope.0, scope.1, scope.2, OperationSeq::new(gap_seq));
-                    if let Some(promoted) = self.cold.remove(&gap_id) {
-                        owner_ring.ring.push_back(Some(promoted));
-                        owner_ring.len += 1;
-                        self.hot_len += 1;
-                        continue;
-                    }
-                }
-                owner_ring.ring.push_back(None);
-            }
-            let prev = if self.cold.is_empty() {
-                None
-            } else {
-                self.cold.remove(&key)
-            };
-            owner_ring.ring.push_back(Some(value));
-            owner_ring.len += 1;
-            self.hot_len += 1;
-            return prev;
+        let end = owner.end();
+        if seq < end || seq - end > Self::MAX_GAP_PAD {
+            return self.cold.insert(key, value);
         }
-        self.cold.insert(key, value)
+        for gap in end..seq {
+            let gap = OperationId::new(scope.0, scope.1, scope.2, OperationSeq::new(gap));
+            let promoted = self.cold.remove(&gap);
+            self.hot_len += usize::from(promoted.is_some());
+            owner.ring.push(promoted);
+        }
+        owner.ring.push(Some(value));
+        self.hot_len += 1;
+        self.cold.remove(&key)
     }
 
     /// Removes the entry of `key`, read by `f` first: a hot entry is read
@@ -788,145 +882,55 @@ impl<V> OriginOpTable<V> {
     /// none.
     #[inline]
     pub(crate) fn discard_with(&mut self, key: &OperationId, f: impl FnOnce(&V)) -> bool {
-        let scope = key.scope();
         let mut f = Some(f);
-        if let Some(idx) = self.find_hot(scope) {
-            if self.hot[idx].discard_with(key.sequence().get(), |value| {
-                if let Some(f) = f.take() {
-                    f(value);
-                }
-            }) {
-                self.hot_len -= 1;
-                return true;
+        let mut read = |value: &V| {
+            if let Some(f) = f.take() {
+                f(value);
             }
-            if self.cold.is_empty() {
-                return false;
-            }
+        };
+        if let Some(idx) = self.find_hot(key.scope())
+            && self.hot[idx].discard_with(key.sequence().get(), &mut read)
+        {
+            self.hot_len -= 1;
+            return true;
         }
         if self.cold.is_empty() {
             return false;
         }
-        match self.cold.remove(key) {
-            Some(value) => {
-                if let Some(f) = f.take() {
-                    f(&value);
-                }
-                true
-            }
-            None => false,
-        }
+        let removed = self.cold.remove(key);
+        removed.as_ref().map(read).is_some()
     }
 
-    pub(crate) fn for_each_in_scope_range<E>(
-        &self,
-        scope: (StoreIncarnation, RunEpoch, LogicalOwnerId),
-        start: OperationSeq,
-        end: OperationSeq,
-        mut f: impl FnMut(OperationId, &V) -> Result<(), E>,
-    ) -> Result<(), E> {
-        let s = start.get();
-        let e = end.get();
-        if s > e {
-            return Ok(());
+    /// The same operations, for the image.
+    pub(crate) fn share(&mut self) -> OperationsView<V> {
+        let share = |owner: &mut OwnerRing<V>| (owner.scope, owner.base, owner.ring.share());
+        OperationsView {
+            hot: self.hot.iter_mut().map(share).collect(),
+            cold: self.cold.clone(),
+            len: self.len(),
         }
-        let Some(idx) = self.find_hot(scope) else {
-            return self.cold.for_each_in_scope_range(scope, start, end, f);
-        };
-        let owner_ring = &self.hot[idx];
-        if owner_ring.len == 0 {
-            return self.cold.for_each_in_scope_range(scope, start, end, f);
-        }
-        if self.cold.is_empty() {
-            let ring_end = owner_ring.base.saturating_add(owner_ring.ring.len() as u64);
-            let lo = s.max(owner_ring.base);
-            let hi = e.min(ring_end.saturating_sub(1));
-            if lo <= hi && !owner_ring.ring.is_empty() {
-                for seq in lo..=hi {
-                    if let Some(val) = owner_ring.ring[(seq - owner_ring.base) as usize].as_ref() {
-                        let id =
-                            OperationId::new(scope.0, scope.1, scope.2, OperationSeq::new(seq));
-                        f(id, val)?;
-                    }
-                }
-            }
-            return Ok(());
-        }
-        // General case: merge ring and cold entries in ascending sequence order.
-        let mut items: Vec<(OperationId, &V)> = Vec::new();
-        let ring_end = owner_ring.base.saturating_add(owner_ring.ring.len() as u64);
-        let lo = s.max(owner_ring.base);
-        let hi = e.min(ring_end.saturating_sub(1));
-        if lo <= hi && !owner_ring.ring.is_empty() {
-            for seq in lo..=hi {
-                if let Some(val) = owner_ring.ring[(seq - owner_ring.base) as usize].as_ref() {
-                    items.push((
-                        OperationId::new(scope.0, scope.1, scope.2, OperationSeq::new(seq)),
-                        val,
-                    ));
-                }
-            }
-        }
-        for (id, val) in self.cold.iter_ordered() {
-            if id.scope() == scope && id.sequence() >= start && id.sequence() <= end {
-                items.push((id, val));
-            }
-        }
-        items.sort_unstable_by_key(|(id, _)| *id);
-        for (id, val) in items {
-            f(id, val)?;
-        }
-        Ok(())
     }
+}
 
-    pub(crate) fn keys(&self) -> Vec<OperationId> {
-        let mut out = Vec::with_capacity(self.len());
-        for owner_ring in &self.hot {
-            let scope = owner_ring.scope;
-            for (i, slot) in owner_ring.ring.iter().enumerate() {
-                if slot.is_some() {
-                    out.push(OperationId::new(
-                        scope.0,
-                        scope.1,
-                        scope.2,
-                        OperationSeq::new(owner_ring.base + i as u64),
-                    ));
-                }
-            }
-        }
-        out.extend(self.cold.keys());
-        out
-    }
+/// The operations an [`OriginOpTable`] had when it was shared.
+pub(crate) struct OperationsView<V> {
+    hot: Vec<(Scope, u64, View<SharedPlaces<V>>)>,
+    cold: OrderedMap<OperationId, V>,
+    pub(crate) len: usize,
+}
 
+impl<V> OperationsView<V> {
     pub(crate) fn values(&self) -> impl Iterator<Item = &V> + '_ {
-        self.hot
-            .iter()
-            .flat_map(|r| r.ring.iter().filter_map(Option::as_ref))
-            .chain(self.cold.values())
+        let hot = self.hot.iter().flat_map(|(_, _, ring)| ring.iter());
+        hot.map(|(_, value)| value).chain(self.cold.values())
     }
 
     pub(crate) fn iter_ordered(&self) -> Vec<(OperationId, &V)> {
-        let mut out = Vec::with_capacity(self.len());
-        for owner_ring in &self.hot {
-            let scope = owner_ring.scope;
-            for (i, slot) in owner_ring.ring.iter().enumerate() {
-                if let Some(val) = slot.as_ref() {
-                    out.push((
-                        OperationId::new(
-                            scope.0,
-                            scope.1,
-                            scope.2,
-                            OperationSeq::new(owner_ring.base + i as u64),
-                        ),
-                        val,
-                    ));
-                }
-            }
-        }
-        out.extend(self.cold.iter_ordered());
-        if self.hot.len() > 1 || !self.cold.is_empty() {
-            out.sort_unstable_by_key(|(id, _)| *id);
-        }
-        out
+        let hot = self
+            .hot
+            .iter()
+            .map(|(scope, base, ring)| (*scope, *base, &**ring));
+        ordered(self.len, hot, &self.cold)
     }
 }
 
@@ -938,6 +942,8 @@ pub(crate) fn is_open_will(recipe: &Recipe) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use mqttiumd_contract::packet::Qos;
     use mqttiumd_contract::pubsub::SubscriptionOptions;
 

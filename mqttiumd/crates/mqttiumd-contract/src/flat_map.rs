@@ -14,7 +14,7 @@
 //!   degrade or allocate after warm-up.
 //! - Its iteration order is that of the table, not of the keys: a reader
 //!   whose output depends on order sorts what it reads, and a table that
-//!   needs range queries stays in `BTreeMap` / `ScopedMap`.
+//!   needs range queries stays in `BTreeMap`.
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;

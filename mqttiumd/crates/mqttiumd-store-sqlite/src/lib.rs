@@ -361,8 +361,8 @@ pub use policy_transition::{
 pub use schema::{FORMAT, SCHEMA_VERSION};
 pub use security::{SECURE_SCHEMA_VERSION, StoragePolicy};
 pub use snapshot::{
-    PreparedImage, prepare_state_image, prepare_state_image_in, remove_state_sidecars,
-    save_state_atomic, sync_parent_dir,
+    PreparedImage, StateMeta, StateRows, Written, prepare_state_image, prepare_state_image_in,
+    remove_state_sidecars, save_state_atomic, sync_parent_dir,
 };
 
 #[derive(Clone, Copy)]
@@ -3428,7 +3428,8 @@ impl SqliteStore {
             routes_staged: 0,
         };
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(schema::CREATE)?;
+        tx.execute_batch(schema::TABLES)?;
+        tx.execute_batch(schema::INDEXES)?;
         tx.execute(
             "INSERT INTO meta (one, format, incarnation, last_opened, collected_through, revision,
                  next_session, route_revision, limit_payload_bytes, limit_references,
