@@ -1,15 +1,15 @@
-//! Loom harnesses of the parts two maps share (ADR 0072): the writer shares
-//! its tables, a worker reads the second map to write the image of the
-//! state while the writer goes on changing the first, and the second map is
-//! then freed off the writer, by a thread it is given to. In every
-//! interleaving the worker reads what the tables held when they were
-//! shared, the writer finds its own changes and loses nothing, and never
-//! frees the second map, which holds the state of a whole broker.
+//! Loom harnesses of a part two maps share (`flat_map::shared`, ADR 0072).
+//! A thread reads the second map while the first map changes; the last share
+//! may go on either thread. In every interleaving the reader finds what the
+//! parts held when they were shared, and the first map finds its own changes.
 //!
-//! The part is the source of `mqttiumd-contract`, compiled here with Loom's
-//! `Arc`: that crate takes no dependency (ADR 0007). Bounds: two tables of
-//! one entry, one change of each, at most three threads beside each other;
-//! each property has its demonstrated mutant.
+//! They are of `Part` only, the source of `mqttiumd-contract` compiled here
+//! with Loom's `Arc`: that crate takes no dependency (ADR 0007). Who shares
+//! the tables, starts the worker and drops the view last is written here, in
+//! `rotation`, and stands for a rotation of the log that is not written yet:
+//! its own hand-over takes that place with it. Bounds: two parts of one row,
+//! one change of each, at most three threads beside each other; each property
+//! has its demonstrated mutant.
 
 use std::sync::Mutex;
 
@@ -18,7 +18,7 @@ use loom::thread::{self, ThreadId};
 use crate::delivery_shard::loom_tests::model;
 use crate::sync::Arc;
 
-#[path = "../../mqttiumd-contract/src/flat_map/part.rs"]
+#[path = "../../mqttiumd-contract/src/flat_map/shared/part.rs"]
 mod part;
 use part::Part;
 
