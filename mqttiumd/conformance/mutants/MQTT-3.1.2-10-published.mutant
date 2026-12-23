@@ -1,15 +1,15 @@
 diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/will.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/will.rs
-index ee2f7bb99..afcf576fa 100644
+index 18b50de0b..4d92cb0d1 100644
 --- a/mqttiumd/crates/mqttiumd-store-sqlite/src/will.rs
 +++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/will.rs
-@@ -461,12 +461,12 @@ pub(super) fn publish(
+@@ -421,12 +421,12 @@ pub(super) fn publish(
      drop(rows);
      drop(statement);
      // The message takes the place its Will held.
 -    if remove(
 -        conn,
 -        meta,
--        "DELETE FROM wills WHERE id=?1 AND state=2 RETURNING length(payload)+length(topic)",
+-        removal!("WHERE id=?1 AND state=2"),
 -        [value.will.to_be_bytes().as_slice()],
 -    )? != 1
 +    // MUTANT MQTT-3.1.2-10 (published): the published Will stays in the stored state.
