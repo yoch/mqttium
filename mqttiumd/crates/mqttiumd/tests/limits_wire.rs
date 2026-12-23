@@ -2484,12 +2484,16 @@ fn the_tls_connection_limit() {
                             } else {
                                 &pki.config
                             };
-                            // A CONNECT closed at its deadline is made
-                            // again on a new connection (`Setup`).
+                            // A CONNECT closed or answered busy at its
+                            // deadline is made again on a new connection
+                            // (`Setup`).
                             loop {
                                 let mut client =
                                     tls::TlsClient::open_as(addr, config).expect("handshake");
                                 match client.try_connect(&ids[index]) {
+                                    Some(0x89) => {
+                                        setup.busy.fetch_add(1, Ordering::Relaxed);
+                                    }
                                     Some(code) => {
                                         assert_eq!(code, 0, "{}", ids[index]);
                                         break (index, client);
