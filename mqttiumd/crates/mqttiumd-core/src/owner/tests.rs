@@ -62,6 +62,7 @@ impl Owner {
             non_inline_resolved: None,
             queue_resolved: None,
             queue_planned: None,
+            page_refused: false,
         };
         let mut no_oracle: Option<&mut dyn InlineClaimOracle> = None;
         let change = match if self.revision.checked_next().is_ok() {
