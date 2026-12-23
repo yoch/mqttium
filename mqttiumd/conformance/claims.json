@@ -575,7 +575,7 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.10.4-3.mutant"
       },
-      "mutant_does": "The acknowledgement of a delivery whose topic no longer matches a filter of its session is ignored, so a delivery started before an UNSUBSCRIBE is abandoned",
+      "mutant_does": "An UNSUBSCRIBE that removes a filter abandons the deliveries that its session has started: their acknowledgements are ignored",
       "review": {
         "verdict": "sound",
         "source": "audit:L15-CLAIMS"
@@ -603,7 +603,7 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.10.4-3.mutant"
       },
-      "mutant_does": "The acknowledgement of a delivery whose topic no longer matches a filter of its session is ignored, so a delivery started before an UNSUBSCRIBE is abandoned",
+      "mutant_does": "An UNSUBSCRIBE that removes a filter abandons the deliveries that its session has started: their acknowledgements are ignored",
       "review": {
         "verdict": "sound",
         "source": "audit:L15-CLAIMS"
@@ -715,7 +715,7 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.10.4-3.mutant"
       },
-      "mutant_does": "The acknowledgement of a delivery whose topic no longer matches a filter of its session is ignored, so a delivery started before an UNSUBSCRIBE is abandoned",
+      "mutant_does": "An UNSUBSCRIBE that removes a filter abandons the deliveries that its session has started: their acknowledgements are ignored",
       "review": {
         "verdict": "sound",
         "source": "audit:L15-CLAIMS"
@@ -743,7 +743,7 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.10.4-3.mutant"
       },
-      "mutant_does": "The acknowledgement of a delivery whose topic no longer matches a filter of its session is ignored, so a delivery started before an UNSUBSCRIBE is abandoned",
+      "mutant_does": "An UNSUBSCRIBE that removes a filter abandons the deliveries that its session has started: their acknowledgements are ignored",
       "review": {
         "verdict": "sound",
         "source": "audit:L15-CLAIMS"
