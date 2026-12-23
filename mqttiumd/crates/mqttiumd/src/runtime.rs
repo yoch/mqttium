@@ -7487,6 +7487,7 @@ impl Runtime<'_> {
                             return Err(Failure::plain("transport_session_rebound"));
                         }
                         peer.session = Some(session);
+                        self.owner.set_sealed(session, peer.io.is_tls());
                         peer.set_opened_by(changed_by, origin);
                         peer.connected = true;
                         // The ordered CONNACK, not cache installation, releases
@@ -8190,7 +8191,6 @@ impl Runtime<'_> {
                             peers: &mut self.peers,
                             sessions: &self.sessions,
                             events: self.events.counted(&self.local_tallies),
-                            unreported: self.owner.unreported_room(),
                             inflight: &mut self.inflight,
                             inflight_route_ops: &mut self.inflight_route_ops,
                             lifecycle_inflight: &mut self.lifecycle_inflight,
@@ -8616,6 +8616,7 @@ impl Runtime<'_> {
                 self.drop_ended_timers();
             }
             self.dispatch()?;
+            self.hurry_connections();
             self.drain_pending_work();
             if !direct_writer || self.progress == progress_before_pass {
                 break;
@@ -8733,6 +8734,7 @@ impl Runtime<'_> {
                     self.queue_work_front(session);
                 } else {
                     self.read_line.refused(connection, need.amount);
+                    self.owner.need_room(need.amount);
                 }
                 self.owner
                     .set_page_reads_wait(self.read_line.waits_for_room());
@@ -10214,7 +10216,6 @@ impl Runtime<'_> {
             peers: &mut self.peers,
             sessions: &self.sessions,
             events: self.events.counted(&self.local_tallies),
-            unreported: self.owner.unreported_room(),
             inflight: &mut self.inflight,
             inflight_route_ops: &mut self.inflight_route_ops,
             lifecycle_inflight: &mut self.lifecycle_inflight,
@@ -11062,6 +11063,20 @@ impl Runtime<'_> {
         }
         #[cfg(test)]
         self.check_page_permits("page disposition");
+    }
+
+    /// Tells the connections whose room is needed to write what they hold,
+    /// once the transport has all of it.
+    #[inline]
+    fn hurry_connections(&mut self) {
+        let later = !self.owner.outbox_is_empty();
+        let peers = &self.peers;
+        self.owner.connections_to_hurry().retain(|connection| {
+            peers.get(&connection.generation).is_some_and(|peer| {
+                peer.io.room_needed();
+                later || peer.blocked_output().is_some()
+            })
+        });
     }
 
     /// Offers its work again to the session that waits first to read, if a
@@ -15472,8 +15487,6 @@ struct Sink<'a, 'b> {
     peers: &'a mut PeerTable,
     sessions: &'a Sessions,
     events: crate::events::Counted<'a>,
-    /// `Owner::unreported_room`, less what this sink wrote so.
-    unreported: u64,
     inflight: &'a mut ScopedSeqMap<EffectId, OperationId>,
     inflight_route_ops: &'a mut ScopedSeqMap<EffectId, ()>,
     lifecycle_inflight: &'a mut BTreeMap<EffectId, OperationId>,

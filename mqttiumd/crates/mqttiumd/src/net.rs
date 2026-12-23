@@ -1074,6 +1074,16 @@ impl OutgoingHandle {
         self.core.try_send(frame, Producer::Shard)
     }
 
+    /// `Connection::is_tls`.
+    pub(crate) fn is_tls(&self) -> bool {
+        self.core.principal.is_some()
+    }
+
+    /// `Connection::room_needed`.
+    pub(crate) fn room_needed(&self) {
+        self.core.room_needed();
+    }
+
     /// Only the owning shard admits its correlated writes. I/O threads can
     /// return credit between this check and admission but cannot consume it.
     pub(crate) fn has_write_receipt_credit(&self) -> bool {

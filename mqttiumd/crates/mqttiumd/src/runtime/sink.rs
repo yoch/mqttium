@@ -1025,6 +1025,7 @@ impl EffectSink for Sink<'_, '_> {
                 expiry,
                 properties,
                 started,
+                report,
                 connection,
                 delivery,
                 cause,
@@ -1153,14 +1154,10 @@ impl EffectSink for Sink<'_, '_> {
                 // Register before the network task can observe this frame.
                 // A rejected queue submission rolls this precise entry back.
                 self.outgoing_bindings.insert(binding_key, binding);
-                let bytes = encoded.total_len as u64;
-                let track_written = write_expiry.is_some()
-                    || bytes > self.unreported
+                let track_written = *report
+                    || write_expiry.is_some()
                     || peer.blocked_output() == Some(id)
                     || self.events.records("frame_written");
-                if !track_written {
-                    self.unreported -= bytes;
-                }
                 let mut sent = Ok(());
                 // The payload moves from the emission into its frame; a
                 // refused frame gives it back (`Lent`).

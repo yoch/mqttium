@@ -253,6 +253,7 @@ enum Flush {
 /// What a connection seals ahead of its socket, at most: a longer frame is
 /// sealed by steps, each once the socket has taken the one before.
 pub(crate) const SEALED_STEP: usize = 4 * RECORD_BODY;
+const _: () = assert!(SEALED_STEP as u64 == mqttiumd_core::owner::SEALED_BYTES);
 
 /// A frame, or a coalesced batch, whose records leave.
 struct Encoded {

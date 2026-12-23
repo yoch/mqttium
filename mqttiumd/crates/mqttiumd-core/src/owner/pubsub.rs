@@ -2,7 +2,7 @@
 pub(super) use super::connections::Connection;
 use super::connections::{Connections, Read};
 pub(super) use super::deliveries::Delivery;
-use super::deliveries::{Deliveries, Phase};
+use super::deliveries::{CLIENT_BYTES, Deliveries, Phase, REPORT_BYTES, Sent, SessionDeliveries};
 use super::*;
 use crate::contract::command::{
     ClaimDelivery, ConsumeDelivery, ExpireDelivery, FinishDelivery, MarkDeliveryStarted,
@@ -791,12 +791,11 @@ pub(super) enum Change {
     Claimed {
         slot: usize,
         finished: Finished,
-        emission: Option<(EffectId, ConnectionKey)>,
+        emission: Option<Sent>,
     },
     Emit {
         slot: usize,
-        effect: EffectId,
-        connection: ConnectionKey,
+        sent: Sent,
     },
     Finish {
         slot: usize,
@@ -832,9 +831,13 @@ pub(super) enum Change {
         /// one, armed because its answer left the outcome unknown.
         armed: Option<DeadlineToken>,
     },
+    /// `connection` wrote its frame `effect`; `slot`: its message, if it is
+    /// still held.
     Written {
-        slot: usize,
+        slot: Option<usize>,
         complete: bool,
+        effect: EffectId,
+        connection: ConnectionKey,
     },
     PubackObserved {
         slot: usize,
@@ -950,7 +953,7 @@ impl State {
     /// Whether a message loaded from the store that counts `bytes` has room
     /// beside `taken`. Beside half of the limit it always has: no release
     /// might ever make room for one longer than what is left
-    /// (`Owner::unreported_room`).
+    /// (`Deliveries::give`).
     pub(super) fn has_room(&self, taken: u64, bytes: u64) -> bool {
         bytes == 0
             || taken <= self.outgoing_limit / 2
@@ -1167,7 +1170,7 @@ impl State {
 /// What the owner may do now with a claimed delivery.
 pub(super) enum Emission {
     /// The frame was published in the draft.
-    Frame(EffectId, ConnectionKey),
+    Frame(Sent),
     /// A gate holds the delivery; nothing was decided about it.
     Held,
     /// Its PUBLISH exceeds the Maximum Packet Size of its connection.
@@ -1371,6 +1374,7 @@ impl Owner {
     }
 
     /// Whether no read of `session`'s work may start now: one is in flight,
+    /// its connection has enough to write (`Deliveries::holds_enough`),
     /// its lease is published (`Owner::shard_lease_published`) and no message
     /// of it lost its content, or the delivery shard that owns the session
     /// fences it (`Owner::shard_fence_scans`). A held session waits as during
@@ -1379,6 +1383,7 @@ impl Owner {
         let connections = &self.pubsub.connections;
         connections.is_loading(generation)
             || connections.is_leased(generation) && !connections.needs_read(generation)
+            || (self.pubsub.deliveries).holds_enough(session, generation, self.message_now)
             || (!self.scan_fences.is_empty() && self.scan_fences.contains(&session))
     }
 
@@ -2407,7 +2412,19 @@ impl Owner {
                 })
         };
         let Some((slot, d)) = found else {
-            return Ok(None);
+            // Its message was acknowledged before the report came; those
+            // before it may not be.
+            return Ok((matches!(qos0_terminal, Some(None))
+                && self.connection_of(connection.session) == Some(connection.generation)
+                && self.pubsub.deliveries.is_covered(connection.session))
+            .then(|| {
+                changed(Change::Written {
+                    slot: None,
+                    complete: true,
+                    effect,
+                    connection,
+                })
+            }));
         };
         if let Some(reason) = qos0_terminal
             && let Phase::Qos0Writing(finished) = &d.phase
@@ -2469,8 +2486,10 @@ impl Owner {
             }
             FrameProgress::Written { confirmed, total } if confirmed > 0 && confirmed <= total => {
                 Change::Written {
-                    slot,
+                    slot: Some(slot),
                     complete: confirmed == total,
+                    effect,
+                    connection,
                 }
             }
             _ => return Ok(None),
@@ -3374,12 +3393,8 @@ impl Owner {
             && d.ready_to_send(generation, room)
         {
             match self.plan_delivery_emit(d, true, draft)? {
-                Emission::Frame(effect, connection) => {
-                    return Ok(changed(Change::Emit {
-                        slot,
-                        effect,
-                        connection,
-                    }));
+                Emission::Frame(sent) => {
+                    return Ok(changed(Change::Emit { slot, sent }));
                 }
                 Emission::TooLarge => {
                     // MQTT-3.1.2-25: the PUBLISH is not sent and the delivery
@@ -3774,14 +3789,19 @@ impl Owner {
                 publish_order: None,
                 pubrel: Some((delivery.id, claim.operation)),
             })?;
-            return Ok(Emission::Frame(effect, connection));
+            return Ok(Emission::Frame(Sent {
+                effect,
+                connection,
+                report: false,
+            }));
         }
         if delivery.window != Some(generation)
             && self.pubsub.active(generation) >= usize::from(settings.receive_maximum)
         {
             return Ok(Emission::Held);
         }
-        if let Some(sd) = self.pubsub.deliveries.session(delivery.target)
+        let held = self.pubsub.deliveries.session(delivery.target);
+        if let Some(sd) = held
             && !sd.all.is_empty()
         {
             let sent = sd.sent_on(generation, self.pubsub.deliveries.slab());
@@ -3828,6 +3848,15 @@ impl Owner {
         if size > settings.maximum_packet_size as usize {
             return Ok(Emission::TooLarge);
         }
+        // Without the report, the content goes with the acknowledgement. The
+        // clients that never send one keep half of the room at most so, which
+        // `State::has_room` allows for.
+        let report = delivery.expiry.is_some()
+            || self.pubsub.taken_bytes() > self.pubsub.outgoing_limit / 2
+            || held
+                .map_or(0, SessionDeliveries::untold_bytes)
+                .saturating_add(delivery.loaded_bytes())
+                > REPORT_BYTES;
         let effect = draft.emit(|| Effect::EmitPublish {
             connection,
             delivery: delivery.id,
@@ -3842,8 +3871,13 @@ impl Owner {
             expiry: delivery.expiry.clone(),
             properties: delivery.properties.clone(),
             started: claim.started,
+            report,
         })?;
-        Ok(Emission::Frame(effect, connection))
+        Ok(Emission::Frame(Sent {
+            effect,
+            connection,
+            report,
+        }))
     }
 
     pub(super) fn plan_pubsub_result(
@@ -4126,7 +4160,7 @@ impl Owner {
                     // keeps its claim and its window, and the work turn
                     // that follows this commit submits its discard.
                     let emission = match self.plan_delivery_emit(d, true, draft)? {
-                        Emission::Frame(effect, connection) => Some((effect, connection)),
+                        Emission::Frame(sent) => Some(sent),
                         Emission::Held | Emission::TooLarge => None,
                     };
                     Ok(Some(changed(Change::Claimed {
@@ -4740,13 +4774,13 @@ impl Owner {
         Some((Some(generation), usize::from(settings.receive_maximum)))
     }
 
-    /// While the first read of the line waits for room, no session holds the
-    /// content of a message that it cannot send: those of then gave it back
-    /// (`Self::evict_unsendable_payloads`), and `session` does when it may
-    /// have some: a page came, its connection ended, or an operation on one of
-    /// its messages did.
+    /// A session without a connection holds no content. While the first read of
+    /// the line waits for room, none holds that of a message that it cannot
+    /// send: those of then gave it back (`Self::evict_unsendable_payloads`),
+    /// and `session` does when it may have some: a page came, its connection
+    /// ended, or an operation on one of its messages did.
     pub(super) fn give_back_unsendable(&mut self, session: SessionId) {
-        if self.page_reads_wait
+        if (self.page_reads_wait || self.connection_of(session).is_none())
             && let Some((connection, window)) = Self::window_of(
                 &self.sessions,
                 &self.session_by_id,
@@ -4781,8 +4815,7 @@ impl Owner {
     /// An operation on the row at `slot` ended, and the row stays:
     /// `Self::give_back_unsendable`, unless it is being sent.
     fn operation_ended(&mut self, slot: usize) {
-        if self.page_reads_wait
-            && let Some(d) = self.pubsub.deliveries.get(slot)
+        if let Some(d) = self.pubsub.deliveries.get(slot)
             && d.payload.is_some()
             && (d.window.is_none() || d.window != self.connection_of(d.target))
         {
@@ -4829,15 +4862,59 @@ impl Owner {
         freed
     }
 
-    /// The bytes of stored messages the adapter may write without asking for
-    /// the report of their end, which gives their content back: that of the
-    /// others goes with the acknowledgement. The report costs a step of the
-    /// owner for each PUBLISH, so it is asked for once the messages loaded
-    /// fill half of their room; clients that never acknowledge keep that
-    /// half at most, which `State::has_room` allows for.
-    #[must_use]
-    pub fn unreported_room(&self) -> u64 {
-        (self.pubsub.outgoing_limit / 2).saturating_sub(self.pubsub.loaded_bytes())
+    /// A read that takes `bytes` found no room, and nothing that waits gives
+    /// it (`Self::evict_unsendable_payloads`): it comes back from what is
+    /// being written. The connections that hold the most are to be told so
+    /// (`Self::connections_to_hurry`), until their sum makes the room. If all
+    /// of them do not, those that are given a content from now on are too.
+    pub fn need_room(&mut self, bytes: u64) {
+        let taken = self.pubsub.taken_bytes();
+        let limit = self.pubsub.outgoing_limit;
+        let over_half = taken.saturating_sub(limit / 2);
+        let mut missing = over_half.min(taken.saturating_add(bytes).saturating_sub(limit));
+        let deliveries = &self.pubsub.deliveries;
+        let writing = deliveries.being_written(|session| self.connection_of(session));
+        for (bytes, connection) in writing {
+            if missing == 0 {
+                break;
+            }
+            missing = missing.saturating_sub(bytes);
+            self.to_hurry.push(connection);
+        }
+        self.missing_room = missing;
+    }
+
+    /// Whether the connection that `session` takes is a TLS one: what it
+    /// encrypts ahead takes room too. Said for each connection, before its
+    /// session has work.
+    pub fn set_sealed(&mut self, session: SessionId, sealed: bool) {
+        self.pubsub.deliveries.set_sealed(session, sealed);
+    }
+
+    /// The connections whose room is needed. The adapter takes one out once it
+    /// was told so with all that the core gave it.
+    pub fn connections_to_hurry(&mut self) -> &mut alloc::vec::Vec<ConnectionKey> {
+        &mut self.to_hurry
+    }
+
+    /// The message at `slot` was given to its connection.
+    fn content_given(&mut self, slot: usize, sent: Sent) {
+        self.pubsub.deliveries.give(slot, sent);
+        self.count_for_room(slot, sent.connection);
+    }
+
+    /// While the first read of the line lacks more room than it may expect, what
+    /// a connection is given is to come back soon too.
+    fn count_for_room(&mut self, slot: usize, connection: ConnectionKey) {
+        if self.missing_room > 0
+            && let Some(d) = self.pubsub.deliveries.get(slot)
+            && d.payload.is_some()
+        {
+            self.missing_room = self.missing_room.saturating_sub(d.loaded_bytes());
+            if self.to_hurry.last() != Some(&connection) {
+                self.to_hurry.push(connection);
+            }
+        }
     }
 
     /// Whether `operation` is that of the SUBSCRIBE in flight: its commit
@@ -4985,6 +5062,7 @@ impl Owner {
             || self.pubsub.connections.has_after(generation)
             || settings.rescan_needed
             || session_deliveries >= preclaim_cap
+            || (self.pubsub.deliveries).session_bytes(selected.session) >= CLIENT_BYTES
         {
             return None;
         }
@@ -5057,7 +5135,7 @@ impl Owner {
             }
             let emission = if draft.effects.count + 1 < super::MAX_TRANSITION_EFFECTS {
                 match self.plan_delivery_emit(d, true, draft)? {
-                    Emission::Frame(effect, connection) => Some((effect, connection)),
+                    Emission::Frame(sent) => Some(sent),
                     Emission::Held | Emission::TooLarge => None,
                 }
             } else {
@@ -5079,7 +5157,7 @@ impl Owner {
             }
             let emission = if draft.effects.count + 1 < super::MAX_TRANSITION_EFFECTS {
                 match self.plan_delivery_emit(d, true, draft)? {
-                    Emission::Frame(effect, connection) => Some((effect, connection)),
+                    Emission::Frame(sent) => Some(sent),
                     Emission::Held | Emission::TooLarge => None,
                 }
             } else {
@@ -5210,8 +5288,9 @@ impl Owner {
                         .pubsub
                         .deliveries
                         .commit_inline_emitted(slot, emission);
-                    if emission.is_none() {
-                        owner.give_back_unsendable(target);
+                    match emission {
+                        Some(sent) => owner.count_for_room(slot, sent.connection),
+                        None => owner.give_back_unsendable(target),
                     }
                     if emission.is_none() || !owner.session_provably_idle_work(target) {
                         *all_idle = false;
@@ -5416,6 +5495,9 @@ impl Owner {
                         d.claim_result = Some(alloc::boxed::Box::new(finished));
                         d.frame = emission;
                     });
+                    if let Some((_, connection)) = emission {
+                        self.count_for_room(slot, connection);
+                    }
                 }
                 self.pubsub.connections.invalidate_reads_for(target, place);
             }
@@ -5661,37 +5743,37 @@ impl Owner {
                 self.pubsub.deliveries.mutate(slot, |d| {
                     d.claim_result = Some(alloc::boxed::Box::new(finished));
                     d.phase = Phase::AwaitPuback;
-                    if let Some((effect, connection)) = emission {
-                        d.window = Some(connection.generation);
+                    if let Some(sent) = emission {
+                        d.window = Some(sent.connection.generation);
                         if d.frame.is_some() {
                             d.certain_never_started = false;
                         }
-                        d.frame = Some((effect, connection));
+                        d.frame = Some((sent.effect, sent.connection));
                         d.may_have_started = true;
                         d.local_write_completed = false;
                     }
                 });
-                self.operation_ended(slot);
+                match emission {
+                    Some(sent) => self.content_given(slot, sent),
+                    None => self.operation_ended(slot),
+                }
             }
-            Change::Emit {
-                slot,
-                effect,
-                connection,
-            } => {
+            Change::Emit { slot, sent } => {
                 if self.pubsub.deliveries.get(slot).is_none() {
                     return Err(stale);
                 }
                 self.pubsub.deliveries.mutate(slot, |d| {
                     if !d.awaits_pubcomp() {
-                        d.window = Some(connection.generation);
+                        d.window = Some(sent.connection.generation);
                     }
                     if d.frame.is_some() {
                         d.certain_never_started = false;
                     }
-                    d.frame = Some((effect, connection));
+                    d.frame = Some((sent.effect, sent.connection));
                     d.may_have_started = true;
                     d.local_write_completed = false;
                 });
+                self.content_given(slot, sent);
             }
             Change::Finish { slot, in_flight } => {
                 if self.pubsub.deliveries.get(slot).is_none() {
@@ -6029,12 +6111,31 @@ impl Owner {
                     }
                 }
             }
-            Change::Written { slot, complete } => {
-                if self.pubsub.deliveries.get(slot).is_none() {
-                    return Err(stale);
+            Change::Written {
+                slot,
+                complete,
+                effect,
+                connection,
+            } => {
+                let session = connection.session;
+                let enough = |owner: &Self| {
+                    let deliveries = &owner.pubsub.deliveries;
+                    deliveries.holds_enough(session, connection.generation, owner.message_now)
+                };
+                let held = enough(self);
+                if let Some(slot) = slot {
+                    if self.pubsub.deliveries.get(slot).is_none() {
+                        return Err(stale);
+                    }
+                    self.pubsub.deliveries.mark_written(slot, complete);
                 }
-                self.pubsub.deliveries.mark_written(slot, complete);
+                if complete {
+                    self.pubsub.deliveries.written_through(connection, effect);
+                }
                 self.last_step_may_unblock_work = false;
+                if held && !enough(self) {
+                    self.push_ready_target_once(session);
+                }
             }
         }
         Ok(())

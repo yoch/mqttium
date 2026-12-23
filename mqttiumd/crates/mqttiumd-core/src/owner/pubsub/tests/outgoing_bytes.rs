@@ -513,22 +513,316 @@ fn a_received_message_holds_no_content() {
         }
         let row = owner.pubsub.deliveries.row(0);
         assert!(!row.wants_content(ConnectionGeneration::new(11), owner.message_now));
-        assert!(!owner.pubsub.deliveries.lacks_content(TARGET, owner.message_now));
+        assert!(
+            !owner
+                .pubsub
+                .deliveries
+                .lacks_content(TARGET, owner.message_now)
+        );
         known(&mut owner, *effect, command);
         assert_eq!(owner.pubsub.loaded_bytes(), 0);
     }
 }
 
-/// The writes that need no report fill half of the room at most.
-#[test]
-fn the_writes_are_reported_above_half_of_the_room() {
-    let mut owner = world();
-    let _ = sent_and_next(&mut owner);
-    let loaded = owner.pubsub.loaded_bytes();
-    for (limit, room) in [(2 * loaded + 6, 3), (2 * loaded, 0), (loaded, 0)] {
-        owner.pubsub.outgoing_limit = limit;
-        assert_eq!(owner.unreported_room(), room);
+/// The connection that OTHER opens (`other_resumes`).
+const OTHER_CONNECTION: ConnectionGeneration = ConnectionGeneration::new(12);
+
+fn other_resumes(owner: &mut Owner) {
+    let connection = OTHER_CONNECTION;
+    let client_id = bytes(b"other");
+    for input in [
+        Input::Packet {
+            connection,
+            ingress_order: 0,
+            packet: InboundPacket::ConnectResume { client_id },
+        },
+        Input::ConnectionSettings {
+            connection,
+            receive_maximum: 8,
+            maximum_packet_size: 65536,
+        },
+    ] {
+        apply(owner, input);
     }
+}
+
+/// A payload of `kib` KiB.
+fn payload(kib: usize) -> SharedBytes {
+    SharedBytes::copy_from(&vec![b'p'; kib << 10], kib << 10).unwrap()
+}
+
+/// What a message of `kib` KiB counts.
+fn weight(kib: usize) -> u64 {
+    carried_bytes(&bytes(b"topic"), &payload(kib), None)
+}
+
+/// A shard learns the message `index` of `kib` KiB, claimed for `session`, and
+/// gives it to its connection: its frame, and whether its end is reported.
+/// None if it is kept, with its content or not.
+fn given(
+    owner: &mut Owner,
+    session: SessionId,
+    index: u8,
+    kib: usize,
+) -> Option<(EffectId, ConnectionKey, bool)> {
+    let claim = super::super::super::shard::DelegatedClaim {
+        delivery: delivery(u32::from(index)),
+        target: session,
+        target_revision: Revision::new(1),
+        qos: Qos::AtLeastOnce,
+        claim_operation: claimed(index).claim.unwrap().operation,
+        packet_id: claimed(index).claim.unwrap().packet_id,
+        generation: owner.connection_of(session).unwrap(),
+    };
+    let outcome =
+        owner.step_shard_inline_committed(&claim, bytes(b"topic"), payload(kib), None, None);
+    assert!(matches!(outcome, ShardStepOutcome::Applied { .. }));
+    match drain(owner).pop() {
+        Some((
+            effect,
+            Effect::EmitPublish {
+                connection, report, ..
+            },
+        )) => Some((effect, connection, report)),
+        None => None,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Below half of the room, one write in 16 KiB is reported, and its report is
+/// that of those before it, even if its own message was acknowledged first.
+#[test]
+fn one_report_covers_the_writes_before_it() {
+    for early in [false, true] {
+        let mut owner = world();
+        let frames: Vec<_> = (0..4)
+            .map(|index| given(&mut owner, TARGET, index, 6).unwrap())
+            .collect();
+        let reported: Vec<_> = frames.iter().map(|frame| frame.2).collect();
+        assert_eq!(reported, [false, false, true, false]);
+        if early {
+            let finish = acknowledged(&mut owner, 1, &claimed(2));
+            let [(effect, Effect::Persist { command })] = finish.as_slice() else {
+                panic!("a finish: {finish:?}");
+            };
+            known(&mut owner, *effect, command);
+            assert_eq!(owner.pubsub.deliveries.len(), 3);
+        }
+        whole(&mut owner, frames[2].0, frames[2].1);
+        assert_eq!(owner.pubsub.loaded_bytes(), weight(6), "the last one");
+    }
+}
+
+/// Above half of the room, each write is reported: what no report tells fills
+/// half of it at most.
+#[test]
+fn every_write_is_reported_above_half_of_the_room() {
+    let mut owner = world();
+    owner.pubsub.outgoing_limit = 4 * weight(1);
+    let reported: Vec<_> = (0..4)
+        .map(|index| given(&mut owner, TARGET, index, 1).unwrap().2)
+        .collect();
+    assert_eq!(reported, [false, false, false, true]);
+}
+
+/// TARGET's turns until it has nothing to do, its store holding `store`: each
+/// claim commits, a page holds what the read asked for, and nothing is
+/// written. Returns the frames it was given.
+fn unwritten(owner: &mut Owner, store: &[WorkItem]) -> Vec<(EffectId, ConnectionKey)> {
+    let mut frames = Vec::new();
+    let mut effects = Vec::new();
+    for _ in 0..64 {
+        while !effects.is_empty() {
+            let (effect, asked) = effects.remove(0);
+            effects.extend(match asked {
+                Effect::Persist { command } => known(owner, effect, &command),
+                Effect::LoadWork { after, bytes, .. } => {
+                    let mut room = bytes;
+                    let rest: Vec<_> = (store.iter())
+                        .filter(|item| after.is_none_or(|after| item.cursor() > after))
+                        .cloned()
+                        .collect();
+                    let fit = (rest.iter())
+                        .take_while(|item| {
+                            let left = room.checked_sub(carried(item));
+                            room = left.unwrap_or(0);
+                            left.is_some()
+                        })
+                        .count();
+                    let next = (fit < rest.len()).then(|| rest[fit - 1].cursor());
+                    apply(
+                        owner,
+                        Input::WorkPage {
+                            effect,
+                            session: TARGET,
+                            items: BoundedVec::from_slice(&rest[..fit], fit).unwrap(),
+                            next,
+                            left_out: 0,
+                            frontier: None,
+                            read_rev: Revision::new(99),
+                        },
+                    )
+                }
+                Effect::EmitPublish { connection, .. } => {
+                    frames.push((effect, connection));
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            });
+        }
+        if !owner.has_ready_work(TARGET) {
+            return frames;
+        }
+        effects = apply(owner, Input::WorkAvailable { session: TARGET });
+    }
+    panic!("the session never went idle");
+}
+
+/// Nothing is read for a client that holds 64 KiB, and no message is claimed
+/// for it with its content: it goes on once it wrote enough of them.
+#[test]
+fn a_client_that_holds_enough_is_read_for_once_it_wrote() {
+    let store: Vec<_> = (0..8)
+        .map(|index| WorkItem {
+            payload: payload(30),
+            ..recovered(index, Qos::AtLeastOnce, None, b"").1
+        })
+        .collect();
+    let mut owner = world();
+    owner.enable_inline_claims();
+    owner.mark_session_dirty(TARGET, true);
+    // Two pages of two messages: the first leaves it below its share.
+    let frames = unwritten(&mut owner, &store);
+    assert_eq!(frames.len(), 4);
+    whole(&mut owner, frames[0].0, frames[0].1);
+    assert!(!owner.has_ready_work(TARGET), "it holds 90 KiB");
+    whole(&mut owner, frames[1].0, frames[1].1);
+    assert!(owner.has_ready_work(TARGET));
+    assert_eq!(owner.last_inline_ready_target(), Some(TARGET));
+    assert_eq!(unwritten(&mut owner, &store).len(), 2);
+}
+
+#[test]
+fn a_client_that_holds_enough_is_given_no_claimed_content() {
+    let mut owner = world();
+    owner.enable_inline_claims();
+    owner.mark_session_dirty(TARGET, true);
+    let read = run(&mut owner, Vec::new()).1.unwrap().0;
+    page(&mut owner, read, &[]);
+    let claimed = |owner: &Owner| {
+        let target = super::super::super::routing::Selected {
+            session: TARGET,
+            revision: Revision::new(1),
+            qos: Qos::AtLeastOnce,
+            rap: false,
+        };
+        owner.plan_inline_claim_target(target).is_some()
+    };
+    let first = given(&mut owner, TARGET, 0, 40).unwrap();
+    assert!(claimed(&owner));
+    assert!(given(&mut owner, TARGET, 1, 40).is_some());
+    assert!(!claimed(&owner));
+    // A shard that learns such a claim keeps it without its content.
+    assert!(given(&mut owner, TARGET, 2, 1).is_none());
+    assert_eq!(owner.pubsub.loaded_bytes(), 2 * weight(40));
+    assert!(!owner.has_ready_work(TARGET));
+    whole(&mut owner, first.0, first.1);
+    assert!(owner.has_ready_work(TARGET), "the third is read");
+}
+
+/// What waits behind a message without its content does not keep it from being
+/// read, whatever it weighs: it leaves after it.
+#[test]
+fn a_client_is_read_for_whatever_waits_behind_the_message_it_lacks() {
+    let mut owner = world();
+    owner.set_page_reads_wait(true);
+    assert!(given(&mut owner, TARGET, 0, 1).is_none());
+    owner.set_page_reads_wait(false);
+    for index in [1, 2] {
+        assert!(given(&mut owner, TARGET, index, 40).is_none());
+    }
+    assert_eq!(owner.pubsub.loaded_bytes(), 2 * weight(40));
+    assert!(owner.has_ready_work(TARGET));
+}
+
+/// For a read that lacks room, the connections that hold the most are told so,
+/// no more of them than it takes; those that wrote what they were given are
+/// not.
+#[test]
+fn the_connections_that_hold_the_most_make_the_room() {
+    let (small, large) = (weight(20), weight(40));
+    for (limit, both) in [(small + large, false), (0, true)] {
+        let mut owner = world();
+        other_resumes(&mut owner);
+        let (_, target, _) = given(&mut owner, TARGET, 0, 20).unwrap();
+        let (effect, other, _) = given(&mut owner, OTHER, 1, 40).unwrap();
+        owner.pubsub.outgoing_limit = limit;
+        owner.set_page_reads_wait(true);
+        owner.need_room(large);
+        let told = core::mem::take(owner.connections_to_hurry());
+        let most = [other, target];
+        assert_eq!(told, most[..1 + usize::from(both)]);
+        whole(&mut owner, effect, other);
+        owner.pubsub.outgoing_limit = 0;
+        owner.need_room(large);
+        assert_eq!(owner.connections_to_hurry().as_slice(), [target]);
+    }
+}
+
+/// A content that was on its way when the read found no room, and that its
+/// connection is given later, is to come back soon too: the read of its page
+/// was under way, or its claim. Once the read waits no more, nothing is.
+#[test]
+fn a_connection_given_a_content_while_a_read_lacks_room_makes_room_too() {
+    let item = recovered(0, Qos::AtLeastOnce, None, b"payload").1;
+    for (page_under_way, waits) in [(true, true), (false, true), (false, false)] {
+        let mut owner = world();
+        owner.enable_inline_claims();
+        owner.mark_session_dirty(TARGET, true);
+        let read = run(&mut owner, Vec::new()).1.unwrap().0;
+        let refused = |owner: &mut Owner| {
+            owner.pubsub.outgoing_limit = 1;
+            owner.set_page_reads_wait(true);
+            owner.need_room(PAGE_BYTES);
+            assert!(owner.connections_to_hurry().is_empty());
+        };
+        if page_under_way {
+            refused(&mut owner);
+        }
+        let mut effects = page(&mut owner, read, core::slice::from_ref(&item));
+        if effects.is_empty() {
+            effects = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+        }
+        let [(effect, Effect::Persist { command })] = effects.as_slice() else {
+            panic!("a claim: {effects:?}");
+        };
+        if !page_under_way {
+            refused(&mut owner);
+        }
+        owner.set_page_reads_wait(waits);
+        let sent = known(&mut owner, *effect, command);
+        let [(_, Effect::EmitPublish { connection, .. })] = sent.as_slice() else {
+            panic!("the message: {sent:?}");
+        };
+        let told: &[_] = if waits { &[*connection] } else { &[] };
+        assert_eq!(owner.connections_to_hurry().as_slice(), told);
+    }
+}
+
+/// A TLS connection holds an encrypted copy of what it writes, 64 KiB at most.
+#[test]
+fn what_a_tls_connection_writes_counts_twice() {
+    let mut owner = world();
+    owner.set_sealed(TARGET, true);
+    let (effect, connection, _) = given(&mut owner, TARGET, 0, 40).unwrap();
+    assert_eq!(owner.pubsub.loaded_bytes(), 2 * weight(40));
+    given(&mut owner, TARGET, 1, 40).unwrap();
+    assert_eq!(owner.pubsub.loaded_bytes(), 2 * weight(40) + SEALED_BYTES);
+    whole(&mut owner, effect, connection);
+    assert_eq!(owner.pubsub.loaded_bytes(), 2 * weight(40));
+    // The next connection of the session is a plain one.
+    owner.set_sealed(TARGET, false);
+    assert_eq!(owner.pubsub.loaded_bytes(), weight(40));
 }
 
 /// A page of `items`, the last of TARGET's work, answers `read`.
@@ -721,47 +1015,55 @@ fn a_stored_qos0_message_behind_a_full_window_gives_its_content_back() {
             connection: CONNECTION,
         },
     );
-    assert_eq!(owner.evict_unsendable_payloads(1), 2 * one);
+    assert_eq!(owner.pubsub.loaded_bytes(), 0);
 }
 
 /// While the first read waits for room, a session gives back at once what it
-/// cannot send, without another refusal: when a page brings it, when its
-/// connection ends, and when a claim ends after its connection.
+/// cannot send, without another refusal: when a page brings it. When its
+/// connection ends, and when a claim ends after its connection, it does so
+/// whether a read waits or not.
 #[test]
 fn nothing_that_cannot_be_sent_stays_while_a_read_waits() {
     let store: Vec<_> = (0..4)
         .map(|index| recovered(index, Qos::AtLeastOnce, None, b"payload").1)
         .collect();
     let one = carried(&store[0]);
-    let mut owner = world();
-    owner.enable_inline_claims();
-    owner.pubsub.connections.as_mut_slice()[0].receive_maximum = 2;
-    owner.mark_session_dirty(TARGET, true);
-    let read = run(&mut owner, Vec::new()).1.unwrap().0;
-    owner.set_page_reads_wait(true);
-    let mut effects = page(&mut owner, read, &store);
-    assert_eq!(owner.pubsub.loaded_bytes(), 2 * one, "the window has two");
+    for waits in [true, false] {
+        let mut owner = world();
+        owner.enable_inline_claims();
+        owner.pubsub.connections.as_mut_slice()[0].receive_maximum = 2;
+        owner.mark_session_dirty(TARGET, true);
+        let read = run(&mut owner, Vec::new()).1.unwrap().0;
+        owner.set_page_reads_wait(waits);
+        let mut effects = page(&mut owner, read, &store);
+        let kept = if waits { 2 } else { 4 };
+        assert_eq!(
+            owner.pubsub.loaded_bytes(),
+            kept * one,
+            "the window has two"
+        );
 
-    // A claim is under way when the connection ends.
-    if effects.is_empty() {
-        effects = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+        // A claim is under way when the connection ends.
+        if effects.is_empty() {
+            effects = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+        }
+        let (effect, command) = effects
+            .into_iter()
+            .find_map(|(effect, asked)| match asked {
+                Effect::Persist { command } => Some((effect, command)),
+                _ => None,
+            })
+            .expect("a claim");
+        apply(
+            &mut owner,
+            Input::ConnectionClosed {
+                connection: CONNECTION,
+            },
+        );
+        assert_eq!(owner.pubsub.loaded_bytes(), one, "that of the claim");
+        known(&mut owner, effect, &command);
+        assert_eq!(owner.pubsub.loaded_bytes(), 0);
     }
-    let (effect, command) = effects
-        .into_iter()
-        .find_map(|(effect, asked)| match asked {
-            Effect::Persist { command } => Some((effect, command)),
-            _ => None,
-        })
-        .expect("a claim");
-    apply(
-        &mut owner,
-        Input::ConnectionClosed {
-            connection: CONNECTION,
-        },
-    );
-    assert_eq!(owner.pubsub.loaded_bytes(), one, "that of the claim");
-    known(&mut owner, effect, &command);
-    assert_eq!(owner.pubsub.loaded_bytes(), 0);
 }
 
 /// The claims that reach a shard do not wait for the room that silent clients
@@ -770,6 +1072,7 @@ fn nothing_that_cannot_be_sent_stays_while_a_read_waits() {
 #[test]
 fn a_claim_of_a_shard_does_not_wait_for_room() {
     let mut owner = world();
+    other_resumes(&mut owner);
     owner.pubsub.connections.as_mut_slice()[0].receive_maximum = 1;
     queued(&mut owner, 0);
     queued(&mut owner, 1);
@@ -786,7 +1089,7 @@ fn a_claim_of_a_shard_does_not_wait_for_room() {
             OperationSeq::new(77),
         ),
         packet_id: OutboundPacketId::new(1).unwrap(),
-        generation: ConnectionGeneration::new(12),
+        generation: OTHER_CONNECTION,
     };
     let outcome =
         owner.step_shard_inline_committed(&claim, bytes(b"topic"), bytes(b"payload"), None, None);

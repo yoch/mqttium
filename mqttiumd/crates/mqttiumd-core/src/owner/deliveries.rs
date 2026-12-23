@@ -17,6 +17,26 @@ pub fn outgoing_pi_candidate_limit(occupied: usize, maximum: u16) -> usize {
     occupied.saturating_add(1).min(usize::from(maximum))
 }
 
+/// What a connection holds before nothing more is read for it: one longer
+/// message still leaves, alone.
+pub(super) const CLIENT_BYTES: u64 = 64 * 1024;
+
+/// What a TLS connection encrypts ahead of its socket, at most.
+pub const SEALED_BYTES: u64 = 64 * 1024;
+
+/// What a connection is given at most before it reports a write. The report
+/// costs a step of the owner, so one covers all that was given before it.
+pub(super) const REPORT_BYTES: u64 = 16 * 1024;
+
+/// A PUBLISH or a PUBREL given to its connection.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Sent {
+    pub(super) effect: EffectId,
+    pub(super) connection: ConnectionKey,
+    /// Whether its connection reports the end of its write.
+    pub(super) report: bool,
+}
+
 /// What the messages of a session gave back (`Deliveries::evict_session`).
 #[derive(Clone, Copy, Default)]
 pub(super) struct GivenBack {
@@ -99,7 +119,7 @@ impl Delivery {
     }
 
     /// What it counts while its message is loaded (`carried_bytes`).
-    fn loaded_bytes(&self) -> u64 {
+    pub(super) fn loaded_bytes(&self) -> u64 {
         match (&self.topic, &self.payload) {
             (Some(topic), Some(payload)) => {
                 carried_bytes(topic, payload, self.properties.as_deref())
@@ -314,6 +334,16 @@ pub(super) struct SessionDeliveries {
     /// The greatest `order_rev` of a row held for the session. Never
     /// lowered: the value a finished row leaves serves as well.
     max_order_rev: Revision,
+    /// The bytes of the contents loaded for the session, and whether they
+    /// count twice while they are written (`Deliveries::set_sealed`).
+    loaded: u64,
+    sealed: bool,
+    /// Those given to its connection since the last report asked for.
+    untold: u64,
+    /// The last frame whose report was asked for, and the last of them that
+    /// follows some without a report of their own.
+    asked: u64,
+    covers: u64,
 }
 
 impl Default for SessionDeliveries {
@@ -330,6 +360,11 @@ impl Default for SessionDeliveries {
             used_pi_mask: [0; PI_BITMAP_WORDS],
             pi_collisions: 0,
             max_order_rev: NO_ORDER_REV,
+            loaded: 0,
+            sealed: false,
+            untold: 0,
+            asked: 0,
+            covers: 0,
         }
     }
 }
@@ -348,6 +383,41 @@ impl SessionDeliveries {
 
     pub(super) fn used_pi_mask(&self) -> [u64; PI_BITMAP_WORDS] {
         self.used_pi_mask
+    }
+
+    /// What the encrypted copy of its contents takes.
+    fn sealed_bytes(&self) -> u64 {
+        if self.sealed {
+            self.loaded.min(SEALED_BYTES)
+        } else {
+            0
+        }
+    }
+
+    /// `loaded` bytes come and `gone` ones go; `sealed` is the total of the
+    /// encrypted copies.
+    fn count(&mut self, loaded: u64, gone: u64, sealed: &mut u64) {
+        *sealed = sealed.saturating_sub(self.sealed_bytes());
+        self.loaded = self.loaded.saturating_add(loaded).saturating_sub(gone);
+        *sealed = sealed.saturating_add(self.sealed_bytes());
+    }
+
+    /// The bytes given to the connection since the last report asked for.
+    pub(super) fn untold_bytes(&self) -> u64 {
+        self.untold
+    }
+
+    /// A content of `bytes` was given to the connection.
+    fn give(&mut self, bytes: u64, sent: Sent) {
+        if sent.report {
+            self.asked = sent.effect.sequence.get();
+            if self.untold > 0 {
+                self.covers = self.asked;
+            }
+            self.untold = 0;
+        } else {
+            self.untold = self.untold.saturating_add(bytes);
+        }
     }
 
     fn add_sent(&mut self, generation: ConnectionGeneration) {
@@ -561,6 +631,10 @@ pub(super) struct Deliveries {
     /// finds its own without reading the others. No empty set is kept.
     qos0_ready: BTreeMap<ConnectionGeneration, BTreeMap<WorkCursor, usize>>,
     loaded_bytes: u64,
+    /// The sessions of the TLS connections, and the total of what they encrypt
+    /// ahead (`SessionDeliveries::sealed_bytes`).
+    sealed: SegmentedSet<SessionId>,
+    sealed_bytes: u64,
     /// How many rows, or contents of one, left (`Owner::page_room_releases`).
     released: u64,
 }
@@ -588,6 +662,8 @@ impl Deliveries {
             pubrec_pending_count: 0,
             qos0_ready: BTreeMap::new(),
             loaded_bytes: 0,
+            sealed: SegmentedSet::with_limit(max_sessions),
+            sealed_bytes: 0,
             released: 0,
         })
     }
@@ -752,8 +828,9 @@ impl Deliveries {
         !self.expiring.is_empty()
     }
 
+    /// The bytes of the contents loaded, with what is encrypted of them.
     pub(super) fn loaded_bytes(&self) -> u64 {
-        self.loaded_bytes
+        self.loaded_bytes.saturating_add(self.sealed_bytes)
     }
 
     pub(super) fn active(&self, generation: ConnectionGeneration) -> usize {
@@ -857,7 +934,11 @@ impl Deliveries {
         }
         {
             let sd = self.by_session.get_or_insert_default(d.target);
+            if sd.all.is_empty() {
+                sd.sealed = !self.sealed.is_empty() && self.sealed.contains(&d.target);
+            }
             sd.all.insert(index);
+            sd.count(d.loaded_bytes(), 0, &mut self.sealed_bytes);
             sd.max_order_rev = sd.max_order_rev.max(d.order_rev);
             if let Some(claim) = d.claim {
                 sd.add_pi(claim.packet_id);
@@ -944,6 +1025,7 @@ impl Deliveries {
         let was_qos0_ready = Self::qos0_ready_key(d);
         if let Some(sd) = self.by_session.get_mut(&target) {
             sd.all.remove(&index);
+            sd.count(0, loaded, &mut self.sealed_bytes);
             if let Some(pi) = removed_pi {
                 let _ = sd.sub_pi(pi, &self.rows);
             }
@@ -1238,11 +1320,140 @@ impl Deliveries {
     /// one does. No index depends on them.
     pub(super) fn drop_content(&mut self, index: usize) {
         let d = &mut self.rows[index];
-        self.loaded_bytes = self.loaded_bytes.saturating_sub(d.loaded_bytes());
+        let bytes = d.loaded_bytes();
+        self.loaded_bytes = self.loaded_bytes.saturating_sub(bytes);
+        if bytes > 0
+            && let Some(sd) = self.by_session.get_mut(&d.target)
+        {
+            sd.count(0, bytes, &mut self.sealed_bytes);
+        }
         d.topic = None;
         d.payload = None;
         d.properties = None;
         self.released += 1;
+    }
+
+    /// The content of the row at `index` was given to its connection.
+    pub(super) fn give(&mut self, index: usize, sent: Sent) {
+        let d = &self.rows[index];
+        if let Some(sd) = self.by_session.get_mut(&d.target) {
+            sd.give(d.loaded_bytes(), sent);
+        }
+    }
+
+    /// Whether the connection of `session` is a TLS one: the contents given to
+    /// it count a second time, `SEALED_BYTES` of them at most.
+    pub(super) fn set_sealed(&mut self, session: SessionId, sealed: bool) {
+        if sealed {
+            self.sealed.insert(session);
+        } else if self.sealed.is_empty() || !self.sealed.remove(&session) {
+            return;
+        }
+        if let Some(sd) = self.by_session.get_mut(&session) {
+            let copy = sd.sealed_bytes();
+            sd.sealed = sealed;
+            self.sealed_bytes = (self.sealed_bytes.saturating_sub(copy)) + sd.sealed_bytes();
+        }
+    }
+
+    /// The bytes of the contents loaded for `session`.
+    pub(super) fn session_bytes(&self, session: SessionId) -> u64 {
+        self.session(session).map_or(0, |sd| sd.loaded)
+    }
+
+    /// Whether a report to come covers messages of `session` that have none of
+    /// their own.
+    pub(super) fn is_covered(&self, session: SessionId) -> bool {
+        self.session(session).is_some_and(|sd| sd.covers > 0)
+    }
+
+    /// `connection` wrote its frame `through`, and with it those before: the
+    /// content of those that have no report of their own goes.
+    pub(super) fn written_through(&mut self, connection: ConnectionKey, through: EffectId) {
+        let through = through.sequence.get();
+        let Some(sd) = self.by_session.get_mut(&connection.session) else {
+            return;
+        };
+        if sd.covers == 0 {
+            return;
+        }
+        if through >= sd.covers {
+            sd.covers = 0;
+        }
+        let written = |d: &Delivery| {
+            d.payload.is_some()
+                && d.frame.is_some_and(|(effect, key)| {
+                    key == connection && effect.sequence.get() < through
+                })
+        };
+        let rows: alloc::vec::Vec<usize> = sd
+            .all
+            .iter()
+            .filter(|&index| written(&self.rows[index]))
+            .collect();
+        for index in rows {
+            self.drop_content(index);
+        }
+    }
+
+    /// Whether `connection` holds enough of the messages of `session`
+    /// (`CLIENT_BYTES`): the next read waits for its writes. What follows a
+    /// message without its content is not counted: it leaves after that read.
+    pub(super) fn holds_enough(
+        &self,
+        session: SessionId,
+        connection: ConnectionGeneration,
+        now: Option<MessageTime>,
+    ) -> bool {
+        self.session(session).is_some_and(|sd| {
+            let rows = || sd.all.iter().map(|index| &self.rows[index]);
+            sd.loaded >= CLIENT_BYTES
+                && rows()
+                    .filter(|d| !d.retired && d.wants_content(connection, now))
+                    .map(Delivery::cursor)
+                    .min()
+                    .is_none_or(|missing| {
+                        rows()
+                            .filter(|d| d.cursor() < missing)
+                            .map(Delivery::loaded_bytes)
+                            .sum::<u64>()
+                            >= CLIENT_BYTES
+                    })
+        })
+    }
+
+    /// What each connection was given and reports once it is written, the
+    /// most first. O(rows), on a refusal for the payload cache only.
+    pub(super) fn being_written(
+        &self,
+        connection_of: impl Fn(SessionId) -> Option<ConnectionGeneration>,
+    ) -> alloc::vec::Vec<(u64, ConnectionKey)> {
+        let mut writing = alloc::vec::Vec::new();
+        for (&session, sd) in self.by_session.iter().filter(|(_, sd)| sd.loaded > 0) {
+            let Some(generation) = connection_of(session) else {
+                continue;
+            };
+            let connection = ConnectionKey {
+                session,
+                generation,
+            };
+            let bytes = (sd.all.iter())
+                .map(|index| &self.rows[index])
+                .filter(|d| {
+                    d.frame.is_some_and(|(effect, key)| {
+                        let told = effect.sequence.get() <= sd.asked
+                            || matches!(d.phase, Phase::Qos0Writing(_));
+                        key == connection && told
+                    })
+                })
+                .map(Delivery::loaded_bytes)
+                .sum::<u64>();
+            if bytes > 0 {
+                writing.push((bytes + sd.sealed_bytes(), connection));
+            }
+        }
+        writing.sort_unstable_by(|a, b| b.cmp(a));
+        writing
     }
 
     /// How many rows, or contents of one, left.
@@ -1317,11 +1528,7 @@ impl Deliveries {
     /// Fast path for `InlineSlotOutcome::Committed`: transitions a steady-state
     /// `InlineClaimPending` delivery to `AwaitPuback` and records its frame and
     /// window when emitted immediately.
-    pub(super) fn commit_inline_emitted(
-        &mut self,
-        index: usize,
-        emission: Option<(EffectId, ConnectionKey)>,
-    ) {
+    pub(super) fn commit_inline_emitted(&mut self, index: usize, emission: Option<Sent>) {
         let d = &self.rows[index];
         if !d.retired
             && matches!(d.phase, Phase::InlineClaimPending(_))
@@ -1332,14 +1539,16 @@ impl Deliveries {
             && d.early_pubrec.is_none()
         {
             let target = d.target;
+            let bytes = d.loaded_bytes();
             let row = &mut self.rows[index];
             row.phase = Phase::AwaitPuback;
-            if let Some((effect, connection)) = emission {
+            if let Some(sent) = emission {
+                let connection = sent.connection;
                 row.window = Some(connection.generation);
-                row.frame = Some((effect, connection));
+                row.frame = Some((sent.effect, connection));
                 row.may_have_started = true;
                 row.local_write_completed = false;
-                self.by_frame.insert(effect, index);
+                self.by_frame.insert(sent.effect, index);
                 self.by_window
                     .get_or_insert_default(connection.generation)
                     .insert(index);
@@ -1347,6 +1556,7 @@ impl Deliveries {
                     sd.inline_pending.remove(&index);
                     sd.unsent.remove(&index);
                     sd.add_sent(connection.generation);
+                    sd.give(bytes, sent);
                 }
             } else if let Some(sd) = self.by_session.get_mut(&target) {
                 sd.inline_pending.remove(&index);
@@ -1354,20 +1564,24 @@ impl Deliveries {
         } else {
             self.mutate(index, |d| {
                 d.phase = Phase::AwaitPuback;
-                if let Some((effect, connection)) = emission {
-                    d.window = Some(connection.generation);
+                if let Some(sent) = emission {
+                    d.window = Some(sent.connection.generation);
                     if d.frame.is_some() {
                         d.certain_never_started = false;
                     }
-                    d.frame = Some((effect, connection));
+                    d.frame = Some((sent.effect, sent.connection));
                     d.may_have_started = true;
                     d.local_write_completed = false;
                 }
             });
+            if let Some(sent) = emission {
+                self.give(index, sent);
+            }
         }
     }
 
     pub(super) fn drop_session_cache(&mut self, session: SessionId) {
+        self.set_sealed(session, false);
         if self
             .by_session
             .get(&session)
@@ -1944,10 +2158,13 @@ mod tests {
             self.by_claim_result_op.clear();
             self.by_target_pi.clear();
             // A row that left may have raised it: kept, not found again.
-            let greatest: alloc::vec::Vec<(SessionId, Revision)> = self
+            let kept: alloc::vec::Vec<(SessionId, Revision, (u64, u64, u64))> = self
                 .by_session
                 .iter()
-                .map(|(&session, sd)| (session, sd.max_order_rev))
+                .map(|(&session, sd)| {
+                    let reports = (sd.untold, sd.asked, sd.covers);
+                    (session, sd.max_order_rev, reports)
+                })
                 .collect();
             self.by_session.clear();
             self.by_window.clear();
@@ -1957,17 +2174,19 @@ mod tests {
             self.pubrec_pending_count = 0;
             self.qos0_ready.clear();
             self.loaded_bytes = 0;
+            self.sealed_bytes = 0;
             let live: alloc::vec::Vec<usize> = self.rows.iter().map(|(idx, _)| idx).collect();
             for index in live {
                 self.index(index);
             }
-            for (session, order_rev) in greatest {
+            for (session, order_rev, reports) in kept {
                 let sd = self.by_session.get_or_insert_default(session);
                 assert!(
                     sd.max_order_rev <= order_rev,
                     "a row was not counted in the greatest order of {session:?}"
                 );
                 sd.max_order_rev = order_rev;
+                (sd.untold, sd.asked, sd.covers) = reports;
             }
         }
     }
@@ -1986,6 +2205,7 @@ mod tests {
         [u64; PI_BITMAP_WORDS],
         u16,
         Vec<(ConnectionGeneration, usize)>,
+        u64,
     );
 
     impl SessionDeliveries {
@@ -1999,6 +2219,7 @@ mod tests {
                 && self.sent_mixed == 0
                 && self.used_pi_mask == [0u64; PI_BITMAP_WORDS]
                 && self.pi_collisions == 0
+                && self.loaded == 0
         }
 
         fn snapshot_parts(&self, deliveries: &BoundedSlab<Delivery>) -> SessionDeliveriesSnapshot {
@@ -2027,6 +2248,7 @@ mod tests {
                 self.used_pi_mask,
                 self.pi_collisions,
                 sent,
+                self.loaded,
             )
         }
     }
@@ -2092,7 +2314,7 @@ mod tests {
                 one(&self.retired),
                 one(self.pubrec_pending_count),
                 one(&self.qos0_ready),
-                one(self.loaded_bytes),
+                one((self.loaded_bytes, self.sealed_bytes)),
             ]
         }
 

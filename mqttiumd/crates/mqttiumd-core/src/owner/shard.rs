@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 use core::num::{NonZeroU32, NonZeroUsize};
 
 use super::connections::Connection;
-use super::deliveries::{Delivery, Phase};
+use super::deliveries::{CLIENT_BYTES, Delivery, Phase};
 use super::pubsub::{Emission, LiveMessage, carried_bytes};
 use super::{Draft, Owner, OwnerConfig, OwnerRefused, Stop};
 use crate::contract::capacity::{CapacityNeed, PayloadBytes, Resource, WakeCondition};
@@ -784,7 +784,10 @@ impl Owner {
         // Without room for its content, the claim is a row without it, as an
         // evicted one: its session reads it when its turn comes.
         let bytes = carried_bytes(&topic, &payload, properties.as_deref());
-        let room = !self.page_reads_wait && self.pubsub.has_room(self.pubsub.taken_bytes(), bytes);
+        let room = !self.page_reads_wait
+            && self.pubsub.has_room(self.pubsub.taken_bytes(), bytes)
+            && self.connection_of(claim.target).is_some()
+            && self.pubsub.deliveries.session_bytes(claim.target) < CLIENT_BYTES;
         if let Some(existing_slot) = self.pubsub.delivery(claim.delivery) {
             if room
                 && self.connection_of(claim.target).is_some_and(|connection| {
@@ -838,7 +841,7 @@ impl Owner {
         let mut draft = self.new_draft();
         let outcome = (|| {
             let emission = match self.plan_delivery_emit(&delivery, false, &mut draft) {
-                Ok(Emission::Frame(effect, connection)) => Some((effect, connection)),
+                Ok(Emission::Frame(sent)) => Some(sent),
                 Ok(Emission::Held | Emission::TooLarge) => None,
                 Err(Stop::Need(need)) => return ShardStepOutcome::NeedCapacity(need),
                 Err(Stop::Exhausted(ex)) => return ShardStepOutcome::Exhausted(ex),
@@ -848,9 +851,9 @@ impl Owner {
                 Ok(place) => place,
                 Err(outcome) => return outcome,
             };
-            if let Some((effect, connection)) = emission {
-                delivery.window = Some(connection.generation);
-                delivery.frame = Some((effect, connection));
+            if let Some(sent) = emission {
+                delivery.window = Some(sent.connection.generation);
+                delivery.frame = Some((sent.effect, sent.connection));
                 delivery.may_have_started = true;
                 delivery.local_write_completed = false;
             }
@@ -860,6 +863,11 @@ impl Owner {
                     let _ = self.outbox.release(key);
                 }
                 return ShardStepOutcome::Fatal(fault);
+            }
+            if let Some(sent) = emission
+                && let Some(slot) = self.pubsub.delivery(claim.delivery)
+            {
+                self.content_given(slot, sent);
             }
             if let Some(before) = before
                 && let Some(generation) = self.connection_of(claim.target)

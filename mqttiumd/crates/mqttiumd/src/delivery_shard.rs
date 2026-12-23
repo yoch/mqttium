@@ -2293,6 +2293,7 @@ impl DeliveryShardWorker {
             self.due_deadlines(now)?;
             self.drain_inputs()?;
             self.dispatch()?;
+            self.hurry_connections();
             self.schedule_maintenance();
             self.report_completions();
         }
@@ -2428,6 +2429,22 @@ impl DeliveryShardWorker {
         admitted
     }
 
+    /// `Runtime::hurry_connections` for the sessions of this shard.
+    #[inline]
+    fn hurry_connections(&mut self) {
+        let later = !self.owner.outbox_is_empty();
+        let sessions = &self.sessions;
+        self.owner.connections_to_hurry().retain(|connection| {
+            sessions
+                .get(&connection.session)
+                .filter(|session| session.generation == connection.generation)
+                .is_some_and(|session| {
+                    session.outgoing.room_needed();
+                    later || session.blocked_output.is_some()
+                })
+        });
+    }
+
     /// `Runtime::offer_first_reader` for the sessions of this shard.
     fn offer_first_reader(&mut self) {
         if !self.read_line.is_empty()
@@ -2468,6 +2485,7 @@ impl DeliveryShardWorker {
                 self.queue_work_front(session);
             } else {
                 self.read_line.refused(connection, bytes);
+                self.owner.need_room(bytes);
             }
             self.owner
                 .set_page_reads_wait(self.read_line.waits_for_room());
@@ -3320,6 +3338,7 @@ impl DeliveryShardWorker {
                     )
                     .map_err(|_| Failure::plain("shard_attach_fault"))?;
                 self.owner.connect_qos0_hold(session, awaits_qos0);
+                self.owner.set_sealed(session, outgoing.is_tls());
                 self.sessions.insert(
                     session,
                     ShardSession {
@@ -3619,7 +3638,6 @@ impl DeliveryShardWorker {
                 terminal_inputs: &mut self.terminal_inputs,
                 terminal_by_conn: &mut self.terminal_by_conn,
                 events: &self.events,
-                unreported: self.owner.unreported_room(),
                 limits: &self.limits,
                 close_notices: &mut close_notices,
                 error: None,
@@ -3747,7 +3765,6 @@ impl DeliveryShardWorker {
                 terminal_inputs: &mut self.terminal_inputs,
                 terminal_by_conn: &mut self.terminal_by_conn,
                 events: &self.events,
-                unreported: self.owner.unreported_room(),
                 limits: &self.limits,
                 close_notices: &mut close_notices,
                 error: None,
@@ -4042,7 +4059,6 @@ impl DeliveryShardWorker {
                 terminal_inputs: &mut self.terminal_inputs,
                 terminal_by_conn: &mut self.terminal_by_conn,
                 events: &self.events,
-                unreported: self.owner.unreported_room(),
                 limits: &self.limits,
                 close_notices: &mut close_notices,
                 error: None,
@@ -4268,7 +4284,6 @@ impl DeliveryShardWorker {
             terminal_inputs: &mut self.terminal_inputs,
             terminal_by_conn: &mut self.terminal_by_conn,
             events: &self.events,
-            unreported: self.owner.unreported_room(),
             limits: &self.limits,
             close_notices: &mut close_notices,
             error: None,
@@ -4420,8 +4435,6 @@ struct ShardSink<'a> {
     terminal_inputs: &'a mut VecDeque<Input>,
     terminal_by_conn: &'a mut SegmentedMap<ConnectionKey, usize>,
     events: &'a Events,
-    /// `Owner::unreported_room`, less what this sink wrote so.
-    unreported: u64,
     limits: &'a Limits,
     close_notices: &'a mut Vec<ShardToCoord>,
     error: Option<Failure>,
@@ -4627,6 +4640,7 @@ impl EffectSink for ShardSink<'_> {
                 expiry,
                 properties,
                 started,
+                report,
                 connection,
                 delivery,
                 cause,
@@ -4703,14 +4717,10 @@ impl EffectSink for ShardSink<'_> {
                     return refused(effect, SubmitBlock::InFlightLimit);
                 }
                 self.outgoing_bindings.insert(binding_key, binding);
-                let bytes = encoded.total_len as u64;
-                let track_written = write_expiry.is_some()
-                    || bytes > self.unreported
+                let track_written = *report
+                    || write_expiry.is_some()
                     || sess.blocked_output == Some(id)
                     || self.events.records("frame_written");
-                if !track_written {
-                    self.unreported -= bytes;
-                }
                 let (lent, payload) = match Lent::take(effect) {
                     Ok(taken) => taken,
                     Err(_) => unreachable!("matched Effect::EmitPublish"),

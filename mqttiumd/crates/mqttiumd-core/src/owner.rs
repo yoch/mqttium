@@ -73,7 +73,7 @@ mod routing;
 mod sessions;
 mod shard;
 mod will;
-pub use deliveries::{OUTGOING_PI_BITMAP_BITS, outgoing_pi_candidate_limit};
+pub use deliveries::{OUTGOING_PI_BITMAP_BITS, SEALED_BYTES, outgoing_pi_candidate_limit};
 pub use pubsub::{
     LiveMessage, MAX_OUTGOING_WINDOW, QOS0_CONSUMED_WINDOW, QOS0_WINDOW, RECEIVER_BYTES,
     carried_bytes,
@@ -1075,7 +1075,7 @@ impl InlineClaimPlans {
 enum InlineSlotOutcome {
     Committed {
         slot: usize,
-        emission: Option<(EffectId, ConnectionKey)>,
+        emission: Option<deliveries::Sent>,
     },
     Remove(usize),
 }
@@ -1576,6 +1576,11 @@ pub struct Owner {
     page_reads_admitted: bool,
     /// See `Owner::set_page_reads_wait`.
     page_reads_wait: bool,
+    /// What the first read that waits still lacks once the connections told
+    /// so have written (`Owner::need_room`).
+    missing_room: u64,
+    /// See `Owner::connections_to_hurry`.
+    to_hurry: alloc::vec::Vec<ConnectionKey>,
     /// See `Owner::last_step_page_refused`.
     last_step_page_refused: bool,
     /// See `Owner::last_page_read`.
@@ -1893,6 +1898,8 @@ impl Owner {
             reply_room: ReplyRoom::UNBOUNDED,
             page_reads_admitted: true,
             page_reads_wait: false,
+            missing_room: 0,
+            to_hurry: alloc::vec::Vec::new(),
             last_step_page_refused: false,
             last_page_read: None,
             pubsub,
@@ -2302,11 +2309,9 @@ impl Owner {
         }
         if let Some(old) = replaced {
             self.keep_discovery_of(session, old);
-            // The next one, if it is there already, reads them back.
-            if self.page_reads_wait {
-                let now = self.message_now;
-                self.pubsub.deliveries.evict_session(session, None, 0, now);
-            }
+            // What it held goes with it: the next one reads it back.
+            let now = self.message_now;
+            self.pubsub.deliveries.evict_session(session, None, 0, now);
         }
         if let Some(new) = connection {
             self.session_by_conn.insert(new, index);
@@ -2967,6 +2972,9 @@ impl Owner {
     /// wait for. It is stored, and its session reads it after them.
     pub fn set_page_reads_wait(&mut self, wait: bool) {
         self.page_reads_wait = wait;
+        if !wait {
+            self.missing_room = 0;
+        }
     }
 
     /// Whether the last step handed its input back because the read of

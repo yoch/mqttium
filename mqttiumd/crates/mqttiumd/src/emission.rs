@@ -46,6 +46,7 @@ enum Rest {
         expiry: Option<Box<MessageExpiry>>,
         properties: Option<Arc<PublishProperties>>,
         started: bool,
+        report: bool,
     },
 }
 
@@ -95,6 +96,7 @@ impl Lent {
                 expiry,
                 properties,
                 started,
+                report,
             } => (
                 Rest::Publish {
                     connection,
@@ -109,6 +111,7 @@ impl Lent {
                     expiry,
                     properties,
                     started,
+                    report,
                 },
                 payload,
             ),
@@ -166,6 +169,7 @@ impl Lent {
                 expiry,
                 properties,
                 started,
+                report,
             } => Effect::EmitPublish {
                 connection,
                 delivery,
@@ -180,6 +184,7 @@ impl Lent {
                 expiry,
                 properties,
                 started,
+                report,
             },
         };
         OwnedEffect::new(self.id, effect)
@@ -286,6 +291,7 @@ mod tests {
                     .unwrap(),
                 })),
                 started: true,
+                report: true,
             },
         )
     }

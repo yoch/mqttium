@@ -508,6 +508,8 @@ pub enum Effect {
         expiry: Option<alloc::boxed::Box<MessageExpiry>>,
         properties: Option<alloc::sync::Arc<crate::properties::PublishProperties>>,
         started: bool,
+        /// Whether the end of its write is reported.
+        report: bool,
     },
     /// Emit one precise frame on one connection generation.
     EmitFrame {
