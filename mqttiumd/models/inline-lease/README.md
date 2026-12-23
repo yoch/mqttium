@@ -434,7 +434,10 @@ two.
 | `mut-sent-asks-no-turn`, `mut-expired-asks-no-turn`, `mut-clock-asks-no-turn`, `mut-refused-claim-asks-no-turn` | `a_shard_gives_the_room_however_the_last_copy_leaves` |
 | `mut-room-plans-nothing`, `mut-scan-asks-no-turn` | `a_long_replay_comes_whole_before_the_live_messages`, of the runtime |
 | `mut-attach-plans-nothing` | `a_page_due_while_the_client_is_away_is_asked_when_it_returns`, of the runtime |
-| `mut-news-wait-for-a-dead-suback` | `a_long_replay_begins_without_the_suback_of_a_lost_connection`, `a_long_replay_goes_on_after_a_restart`, of the runtime |
+| `mut-news-wait-for-a-dead-suback` | `a_long_replay_begins_without_the_suback_of_a_lost_connection`, of the runtime |
+
+`a_long_replay_goes_on_after_a_restart`, of the runtime, catches a wider defect
+than the last one: every new connection loses the news.
 
 Two answers of the store are not here: a page of one copy refused for want of a
 receipt in the store, and a page that stores no copy without ending its stream.
