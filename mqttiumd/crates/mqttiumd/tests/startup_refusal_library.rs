@@ -35,6 +35,7 @@ fn config(dir: &Path, name: &str, storage_mode: StorageMode) -> Config {
         auth: Vec::new(),
         access: None,
         reload: None,
+        service_manager: Default::default(),
     }
 }
 

@@ -4,9 +4,10 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use mqttiumd_contract::capacity::References;
 use mqttiumd_contract::ids::StoreIncarnation;
 use mqttiumd_contract::outcome::RejectReason;
-use mqttiumd_lab::store::conformance::World;
+use mqttiumd_lab::store::conformance::{World, budget_for};
 use mqttiumd_lab::store::ownership_conformance::{self, DenyTopic, limits, purge_all, will_rows};
 use mqttiumd_store_api::{Applied, DurableStore, Limits, PurgeScope, UnknownCause};
 use mqttiumd_store_volatile::{LogStore, VolatileHandle, VolatileStore};
@@ -248,14 +249,15 @@ fn the_log_replays_the_retained_replays_a_policy_narrowed() {
     let mut bounded = limits();
     let mut world = World::with_limits(&VolatileStore::create, limits());
     world.store.set_access_policy(hiding_policy());
-    bounded.references = commands
+    let most = commands
         .iter()
         .map(|command| {
             assert!(world.store.apply(command).committed_now());
-            world.store.snapshot().unwrap().accounts.references
+            world.store.snapshot().unwrap().accounts.references.get()
         })
         .max()
         .unwrap();
+    bounded.references = References::new(budget_for(most));
     let mut world = World::with_limits(&VolatileStore::create, bounded);
     narrowed_replays(&mut world);
     let expected = world.store.snapshot().unwrap();

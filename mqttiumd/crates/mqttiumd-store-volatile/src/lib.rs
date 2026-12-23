@@ -4498,6 +4498,8 @@ impl DurableStore for VolatileStore {
             // Preflight all session cancellations before mutating.
             let mut cancel_plans = Vec::with_capacity(expired.len());
             for session in expired {
+                // Counted only: a stop is heard at the step that follows.
+                let _ = mqttiumd_store_api::progress::advance();
                 let plan = self
                     .preflight_cancel_session(session)
                     .map_err(|_| ReadError::InvalidData)?;
@@ -4524,6 +4526,7 @@ impl DurableStore for VolatileStore {
                     }
                 }
                 for (session, plan) in cancel_plans {
+                    let _ = mqttiumd_store_api::progress::advance();
                     self.cancel_session_in_place(session, plan);
                 }
                 self.revision = next_rev;

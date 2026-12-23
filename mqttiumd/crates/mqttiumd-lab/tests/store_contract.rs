@@ -26,8 +26,10 @@ fn a_full_store_takes_the_client_that_empties_it() {
 }
 
 #[test]
-fn wills_never_pass_the_budget() {
-    account_conformance::wills_never_pass_the_budget(&memory);
+fn wills_never_pass_a_limit() {
+    let same = |store: Option<MemoryStore>, _| Ok(store.expect("still open"));
+    account_conformance::wills_never_pass_the_budget(&memory, &same);
+    account_conformance::wills_never_pass_the_recipients(&memory, &same);
 }
 
 #[test]

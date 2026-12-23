@@ -254,9 +254,9 @@ fn a_store_over_the_limit_of_the_run_is_refused_and_opens_again() {
             details(&db, "startup_or_runtime_refused"),
             serde_json::json!({
                 "code": "store_over_limit",
-                "limit": "message_bytes",
+                "limit": "stored_bytes",
                 "held": HELD.to_string(),
-                "allowed": "917504",
+                "allowed": "1048576",
             }),
             "{mode}"
         );

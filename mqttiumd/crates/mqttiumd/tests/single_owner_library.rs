@@ -43,6 +43,7 @@ fn config(dir: &std::path::Path, name: &str) -> Config {
         auth: Vec::new(),
         access: None,
         reload: None,
+        service_manager: Default::default(),
     }
 }
 

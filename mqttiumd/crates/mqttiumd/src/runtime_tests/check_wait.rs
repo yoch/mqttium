@@ -581,7 +581,7 @@ fn a_stop_offers_nothing_to_the_connects_that_wait() {
             .map(|n| taken(runtime, A, &format!("c{n}"), codec::Version::V5))
             .collect();
         assert_eq!(runtime.auth.deferred_of(A), 3);
-        runtime.shutdown_sessions(Duration::from_secs(5)).unwrap();
+        runtime.shutdown_within(Duration::from_secs(5)).unwrap();
         assert!(!runtime.auth.has_waiting());
         assert_eq!(runtime.auth.counters().deferred_promoted, 0);
         assert_eq!(runtime.auth.pool_counts().0, 0);

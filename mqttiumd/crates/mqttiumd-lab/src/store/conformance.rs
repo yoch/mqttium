@@ -56,11 +56,11 @@ pub fn fixture_limits() -> Limits {
     }
 }
 
-/// The least budget whose messages may take `bytes`: the Wills have an eighth
-/// of it.
+/// The limit, of the memory or of the recipients, whose messages may take
+/// `messages` and no more: the Wills have an eighth of it.
 #[must_use]
-pub const fn budget_for(bytes: u64) -> u64 {
-    bytes + bytes / 7
+pub const fn budget_for(messages: u64) -> u64 {
+    messages + messages / 7
 }
 
 /// A store prepared like the fixture, through commands only: three

@@ -635,10 +635,13 @@ progress while preventing later application packets from consuming the ordinary
 owner queue. This is separate from the bounded reader channel and socket bytes
 that the reactor has not yet collected.
 
-Orderly shutdown gives accepted work and zero-policy session ends at most
-`session_shutdown_timeout_ms = 2000` before writer release. The bounded
-`session_shutdown_completed` inventory reports at most 128 persistent sessions
-and zero owner bindings. `shutdown_incomplete` with `code=pending_or_unknown`
+Orderly shutdown waits for accepted work and for the ends it commits before
+writer release, as long as they advance: it gives them up after
+`mqttiumd_stop_timeout` (60 s by default) without a step, and says where it is
+in `shutdown_progress` records. A zero-policy session with no Will to publish
+is not ended by the stop: the next epoch opening erases it. The
+`session_shutdown_completed` inventory reports the persistent sessions, those
+that outlive the stop, and zero owner bindings. `shutdown_incomplete` with `code=pending_or_unknown`
 retains phase Shutdown, the lifecycle-pending flag, bounded retired/in-flight/
 closing counts and the original operation when a lifecycle is pending. It does
 not claim certain rejection or complete cleanup. The older writer-deadline

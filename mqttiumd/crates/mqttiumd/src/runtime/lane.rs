@@ -23,11 +23,11 @@
 //! one of them, so an untried input is never hidden by the removal of a
 //! refused one, and an input removed is never counted again.
 
-use super::{Failure, Input, closing_generation};
+use super::{Failure, Input, closing_generation, note_end_visited};
 use mqttiumd_contract::capacity::CapacityNeed;
 use mqttiumd_contract::flat_map::SegmentedSet;
 use mqttiumd_contract::ids::ConnectionGeneration;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Deref;
 
 #[derive(Default)]
@@ -240,6 +240,129 @@ impl Deref for Closes {
 }
 
 impl std::fmt::Debug for Closes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.lane.fmt(f)
+    }
+}
+
+/// The lane of the frames' results, which says whether one of a connection
+/// waits. An answer reads the results queued since the previous one, those
+/// it has not read yet: many connections that close among the results of
+/// the others read each of them once between them all.
+#[derive(Default)]
+pub(super) struct Results {
+    lane: Lane,
+    /// The results that left the lane, ever: that at index `i` is the
+    /// `popped + i + 1`th queued.
+    popped: u64,
+    /// The rank of the last result read.
+    read: u64,
+    /// The rank of the last result read of each connection: one of them
+    /// waits while it is past `popped`.
+    last: BTreeMap<ConnectionGeneration, u64>,
+}
+
+impl Results {
+    /// Whether a result of `generation` waits.
+    pub(super) fn holds(&mut self, generation: ConnectionGeneration) -> bool {
+        self.read_new();
+        let held = self
+            .last
+            .get(&generation)
+            .is_some_and(|rank| *rank > self.popped);
+        #[cfg(test)]
+        assert_eq!(
+            held,
+            self.lane
+                .iter()
+                .any(|input| result_of(input) == Some(generation)),
+            "the results kept of {generation:?} are those that wait"
+        );
+        held
+    }
+
+    fn read_new(&mut self) {
+        if self.lane.is_empty() {
+            self.forget_read();
+            return;
+        }
+        let first = self.read.max(self.popped);
+        let unread = usize::try_from(first - self.popped).unwrap_or(usize::MAX);
+        for input in self.lane.iter().skip(unread) {
+            note_end_visited(1);
+            self.read = self.read.max(self.popped) + 1;
+            if let Some(generation) = result_of(input) {
+                self.last.insert(generation, self.read);
+            }
+        }
+        // The connections whose results all left go once they are more than
+        // half of those kept: the readings that kept them pay for it.
+        if self.last.len() > 2 * self.lane.len() {
+            note_end_visited(self.last.len());
+            let popped = self.popped;
+            self.last.retain(|_, rank| *rank > popped);
+        }
+    }
+
+    /// Nothing the lane holds has been read.
+    fn forget_read(&mut self) {
+        self.last.clear();
+        self.read = self.popped;
+    }
+
+    /// `Lane::push_back`.
+    #[inline]
+    pub(super) fn push_back(&mut self, input: Input) {
+        self.lane.push_back(input);
+    }
+
+    /// `Lane::refuse_back`.
+    #[inline]
+    pub(super) fn refuse_back(&mut self, input: Input) {
+        self.lane.refuse_back(input);
+    }
+
+    /// `Lane::pop_front`.
+    #[inline]
+    pub(super) fn pop_front(&mut self) -> Option<Input> {
+        let input = self.lane.pop_front()?;
+        self.popped += 1;
+        Some(input)
+    }
+
+    /// `Lane::forget_refusals`.
+    #[inline]
+    pub(super) fn forget_refusals(&mut self) {
+        self.lane.forget_refusals();
+    }
+
+    /// `Lane::clear`.
+    pub(super) fn clear(&mut self) {
+        self.lane.clear();
+        self.forget_read();
+    }
+}
+
+/// The connection whose frame `input` gives the result of.
+fn result_of(input: &Input) -> Option<ConnectionGeneration> {
+    match input {
+        Input::FrameResult { connection, .. } | Input::Qos0EmitRefused { connection, .. } => {
+            Some(connection.generation)
+        }
+        _ => None,
+    }
+}
+
+impl Deref for Results {
+    type Target = Lane;
+
+    #[inline]
+    fn deref(&self) -> &Lane {
+        &self.lane
+    }
+}
+
+impl std::fmt::Debug for Results {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.lane.fmt(f)
     }

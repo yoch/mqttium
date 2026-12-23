@@ -95,15 +95,16 @@ const MANY_RECEIPTS: Shape = Shape {
     logged: 8,
     payload_bytes: 8,
 };
-/// Every reference, every session (the producer is one), every subscription
-/// but for four, and every receipt but for those a run keeps for itself.
+/// Every reference the messages may hold, seven eighths of them, every session
+/// (the producer is one), every subscription but for four, and every receipt
+/// but for those a run keeps for itself.
 const EVERY_ROW: Shape = Shape {
-    receipts: 65_536 - 1_024 - RECEIPT_CONTROL_RESERVE,
+    receipts: 65_536 - 896 - RECEIPT_CONTROL_RESERVE,
     queued: 64,
     idle: 4_095 - 64,
     filters: 4,
-    publications: 1_024,
-    logged: 1_024,
+    publications: 896,
+    logged: 896,
     payload_bytes: 8,
 };
 /// The whole payload account, for one absent session.

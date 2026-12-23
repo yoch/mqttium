@@ -625,6 +625,23 @@ impl LifecycleQueue {
         }
     }
 
+    /// The closes `left` names go without their step: nothing waits behind
+    /// them any more, and what they parked goes back to its key. A planned
+    /// one, or the one being stepped, stays.
+    pub(in crate::runtime) fn withdraw_closes(&mut self, left: impl Fn(&Waiting) -> bool) {
+        for settled in [true, false] {
+            let (closes, place): (_, fn(Key) -> Place) = if settled {
+                (&mut self.closes, Place::Close)
+            } else {
+                (&mut self.unsettled, Place::Unsettled)
+            };
+            let gone: Vec<_> = closes.extract_if(.., |_, w| left(w)).collect();
+            for (key, w) in gone {
+                self.depart(place(key), &w.identity());
+            }
+        }
+    }
+
     /// The open of `connection`, closed while it waited, or withdrawn at
     /// its CONNECT deadline, goes; whether one waited. A planned one, or
     /// the one being stepped, stays.

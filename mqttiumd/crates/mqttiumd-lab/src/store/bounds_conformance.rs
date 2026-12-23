@@ -416,7 +416,7 @@ pub fn a_store_over_a_limit_only_goes_down<S: DurableStore>(from: &dyn Fn(&Durab
         let limits = &mut state.limits;
         limits.max_route_targets = 1;
         match over {
-            Saturated::PayloadBytes => limits.stored_bytes = budget_for(held.message_share() - 1),
+            Saturated::PayloadBytes => limits.stored_bytes = held.stored_bytes() - 1,
             Saturated::References => {
                 limits.references = References::new(held.references.get() - 1);
             }
@@ -524,14 +524,14 @@ pub fn a_store_over_a_limit_only_goes_down<S: DurableStore>(from: &dyn Fn(&Durab
             &|w, n| claim_of(w, n, first(1), c, 1),
             &[Saturated::ExchangeSlots],
         );
-        // A Will leaves its share for that of the messages.
+        // The message of a Will takes its place.
         step(
             &mut pair,
             &|w, n| {
                 let will = operation_id(epoch, 4);
                 will_message(epoch, w.route_revision, n, will, b"p1/last", None, Some(b))
             },
-            &[Saturated::PayloadBytes, Saturated::References],
+            &[],
         );
         step(&mut pair, &subscription(b, true), &[]);
         step(&mut pair, &subscription(c, false), &[]);

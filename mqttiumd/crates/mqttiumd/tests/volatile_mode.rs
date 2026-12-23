@@ -299,11 +299,12 @@ fn failed_final_volatile_snapshot_exits_nonzero_and_preserves_prior_snapshot() {
     };
     std::fs::set_permissions(&db_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    assert!(
-        !status.success(),
-        "failed final volatile snapshot must yield a non-zero exit code"
-    );
+    assert_eq!(status.code(), Some(2), "a failed final volatile snapshot");
     let events_text = std::fs::read_to_string(&ev2).expect("read events-2");
+    assert!(
+        !events_text.contains("\"stopped\""),
+        "a stop that lost its last image is not a clean one: {events_text}"
+    );
     assert!(
         events_text.contains("\"volatile_snapshot_failed\""),
         "expected volatile_snapshot_failed event: {events_text}"
