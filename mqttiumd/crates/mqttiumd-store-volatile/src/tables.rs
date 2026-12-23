@@ -11,6 +11,7 @@ use mqttiumd_contract::ids::{
     DeliveryId, LogicalOwnerId, OperationId, OperationSeq, Revision, RunEpoch, SessionId,
     StoreIncarnation,
 };
+use mqttiumd_contract::ordered_map::OrderedMap;
 use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_contract::pubsub::WorkCursor;
 use mqttiumd_contract::scoped_map::ScopedKey;
@@ -18,7 +19,6 @@ use mqttiumd_contract::session::{SessionDetachment, SessionExpiry};
 use mqttiumd_store_api::{Decision, ReadError, RouteTarget, SessionRecord, SessionState};
 
 use crate::note_end_visited;
-use crate::ordered::OrderedMap;
 use crate::witness::{self, IdentityBounds};
 
 /// Stored receipt recipe: live commits retain the immutable [`FrozenRecipe`]

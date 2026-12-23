@@ -315,8 +315,10 @@ fn furnished() -> Furnished {
             index,
         });
     }
+    let message = store.publications.get_mut(&retained).unwrap();
+    message.retain = true;
     store.retained.insert(
-        conformance::TOPIC.to_vec(),
+        conformance::TOPIC,
         RetainedRecord {
             publication: retained,
             stored_rev: Revision::new(1),

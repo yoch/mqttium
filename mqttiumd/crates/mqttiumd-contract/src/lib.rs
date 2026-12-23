@@ -39,6 +39,7 @@ pub mod will;
 pub mod topic;
 
 pub mod flat_map;
+pub mod ordered_map;
 pub mod retained;
 pub mod retained_trie;
 pub mod scoped_map;

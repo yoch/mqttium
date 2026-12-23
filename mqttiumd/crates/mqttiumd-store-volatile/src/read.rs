@@ -204,7 +204,7 @@ pub(crate) fn validate_retained(
             || record.producer_client_id.is_empty()
             || record.producer_client_id.contains(&0)
             || std::str::from_utf8(&record.producer_client_id).is_err()
-            || publication.topic.as_slice() != topic.as_slice()
+            || publication.topic.as_slice() != topic
             || !publication.retain
             || publication.retained_version.is_some()
             || payload.bytes.is_empty()
@@ -372,19 +372,7 @@ pub(crate) fn check_message_candidate(
     }
     let mut retained = false;
     if store.validated {
-        if let Some(rtopic) = store.retained_by_pub.get(&id)
-            && let Some(value) = store.retained.get(rtopic)
-        {
-            if !publication.retain
-                || publication.retained_version.is_some()
-                || rtopic.as_slice() != topic
-                || value.producer_client_id.is_empty()
-                || value.producer_client_id.len() > MAX_CLIENT_ID_BYTES
-                || value.producer_client_id.contains(&0)
-                || std::str::from_utf8(&value.producer_client_id).is_err()
-            {
-                return Err(ReadError::InvalidData);
-            }
+        if store.is_retained(id) {
             retained = true;
             references = references.checked_add(1).ok_or(ReadError::LimitExceeded)?;
         }
@@ -396,7 +384,7 @@ pub(crate) fn check_message_candidate(
             if retained
                 || !publication.retain
                 || publication.retained_version.is_some()
-                || rtopic.as_slice() != topic
+                || rtopic != topic
                 || value.producer_client_id.is_empty()
                 || value.producer_client_id.len() > MAX_CLIENT_ID_BYTES
                 || value.producer_client_id.contains(&0)
@@ -1180,7 +1168,9 @@ pub(crate) fn build_snapshot(
         operations,
         fences: store.fences.keys().copied().collect(),
         receipt_frontiers: store.receipt_frontiers.clone(),
-        retained: store.retained.to_btree(),
+        retained: (store.retained.iter())
+            .map(|(topic, record)| (topic.to_vec(), record.clone()))
+            .collect(),
         wills: store.wills.rows().to_btree(),
         publications,
         payloads,

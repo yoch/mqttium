@@ -12,7 +12,6 @@
 mod image;
 pub mod log;
 mod order;
-mod ordered;
 mod policy_purge;
 mod read;
 #[cfg(test)]
@@ -43,6 +42,7 @@ use mqttiumd_contract::ids::{
 use mqttiumd_contract::message_expiry::{
     ExpireDelivery, ExpiringAdmission, ExpiryState, MarkDeliveryStarted, MessageExpiry, MessageTime,
 };
+use mqttiumd_contract::ordered_map::OrderedMap;
 use mqttiumd_contract::outcome::{
     CommitFacts, OpeningOutcome, RejectReason, StoreOutcome, StoreViolation,
 };
@@ -55,6 +55,7 @@ use mqttiumd_contract::receipts::{
 };
 use mqttiumd_contract::replay_page;
 use mqttiumd_contract::retained::RetainMask;
+use mqttiumd_contract::retained_trie::RetainedTrie;
 use mqttiumd_contract::scoped_map::ScopedKey;
 use mqttiumd_contract::session::{
     SessionAction, SessionCancellations, SessionChange, SessionDetachment, SessionEndReason,
@@ -77,7 +78,6 @@ pub use mqttiumd_store_sqlite::{GroupRefused, MAX_GROUP, OpenError, StoragePolic
 pub use snapshot::VolatileHandle;
 
 use order::{NumberSet, PublicationOrder};
-use ordered::OrderedMap;
 use tables::{OriginOpTable, RouteTargets, SessionObligations, SessionTable, VRecipe, VSession};
 use wills::Wills;
 use witness::{CachedBounds, IdentityBounds, OriginWitness};
@@ -395,7 +395,8 @@ pub struct VolatileStore {
     pub(crate) fences: OrderedMap<OperationId, ()>,
     pub(crate) receipt_frontiers: BTreeMap<ReceiptOrigin, ReceiptClosure>,
     pub(crate) hot_frontier: Option<(ReceiptOrigin, ReceiptClosure)>,
-    pub(crate) retained: OrderedMap<Vec<u8>, RetainedRecord>,
+    /// By topic; each shares its text with the message it names.
+    pub(crate) retained: RetainedTrie<RetainedRecord>,
     pub(crate) wills: Wills,
     pub(crate) publications: ScopedSharedMap<PublicationId, VPublication>,
     pub(crate) payloads: ScopedSharedMap<PayloadId, VPayload>,
@@ -417,7 +418,6 @@ pub struct VolatileStore {
     pub(crate) inbound_by_pub: ScopedSeqMap<PublicationId, u32>,
     pub(crate) outbound_by_target_pi: SegmentedSet<(SessionId, OutboundPacketId)>,
     pub(crate) publications_by_payload: ScopedSeqMap<PayloadId, u32>,
-    pub(crate) retained_by_pub: ScopedSeqMap<PublicationId, Vec<u8>>,
     pub(crate) hot_witness: Option<(ReceiptOrigin, OriginWitness)>,
     pub(crate) witnesses: BTreeMap<ReceiptOrigin, OriginWitness>,
     pub(crate) open_receipts: OpenReceipts,
@@ -810,7 +810,7 @@ impl VolatileStore {
             fences: OrderedMap::default(),
             receipt_frontiers: BTreeMap::new(),
             hot_frontier: None,
-            retained: OrderedMap::default(),
+            retained: RetainedTrie::default(),
             wills: Wills::default(),
             publications: ScopedSharedMap::new(),
             payloads: ScopedSharedMap::new(),
@@ -828,7 +828,6 @@ impl VolatileStore {
             inbound_by_pub: ScopedSeqMap::with_limit(rows),
             outbound_by_target_pi: SegmentedSet::with_limit(rows),
             publications_by_payload: ScopedSeqMap::with_limit(rows),
-            retained_by_pub: ScopedSeqMap::with_limit(limits.max_retained_topics),
             hot_witness: None,
             witnesses: BTreeMap::new(),
             open_receipts: OpenReceipts::default(),
@@ -1054,14 +1053,16 @@ impl VolatileStore {
             outbound_by_target_pi.insert((row.target, row.packet_id));
             outbound.insert(delivery, row);
         }
-        let mut retained_by_pub = ScopedSeqMap::with_limit(state.limits.max_retained_topics);
-        let mut dup_retained_pub = false;
-        for (topic, row) in &state.retained {
-            if retained_by_pub
-                .insert(row.publication, topic.clone())
-                .is_some()
-            {
-                dup_retained_pub = true;
+        let mut retained = RetainedTrie::default();
+        for (topic, row) in state.retained {
+            let of = publications.get(&row.publication);
+            match of.map(|of: &VPublication| &of.topic) {
+                Some(shared) if shared.as_slice() == topic => {
+                    retained.insert_shared(shared.clone(), row);
+                }
+                _ => {
+                    retained.insert(&topic, row);
+                }
             }
         }
         let mut witnesses: BTreeMap<ReceiptOrigin, OriginWitness> = BTreeMap::new();
@@ -1124,7 +1125,7 @@ impl VolatileStore {
             fences: state.fences.into_iter().map(|id| (id, ())).collect(),
             receipt_frontiers: state.receipt_frontiers,
             hot_frontier,
-            retained: state.retained.into_iter().collect(),
+            retained,
             wills: Wills::new(state.wills),
             publications,
             payloads,
@@ -1142,7 +1143,6 @@ impl VolatileStore {
             inbound_by_pub,
             outbound_by_target_pi,
             publications_by_payload,
-            retained_by_pub,
             hot_witness: None,
             witnesses,
             open_receipts,
@@ -1160,7 +1160,6 @@ impl VolatileStore {
             recovery_read: core::cell::Cell::new(0),
         };
         if !dup_active_client
-            && !dup_retained_pub
             && all_receipts_valid
             && read::check_inventory_bound(&store).is_ok()
             && read::validate_retained(&store, ReadBudget::complete()).is_ok()
@@ -1560,8 +1559,7 @@ impl VolatileStore {
         let has_obligation = !no_more_obligations
             && !self.obligations_by_pub.is_empty()
             && self.obligations_by_pub.contains_key(&publication);
-        let has_retained =
-            !self.retained_by_pub.is_empty() && self.retained_by_pub.contains_key(&publication);
+        let has_retained = !self.retained.is_empty() && self.is_retained(publication);
         if !has_inbound
             && !has_obligation
             && !has_retained
@@ -1574,6 +1572,14 @@ impl VolatileStore {
                 *count -= 1;
             }
         }
+    }
+
+    /// Whether the stored message `id` is the retained one of its topic.
+    pub(crate) fn is_retained(&self, id: PublicationId) -> bool {
+        let message = self.publications.get(&id).filter(|message| message.retain);
+        message
+            .and_then(|message| self.retained.get(message.topic.as_slice()))
+            .is_some_and(|retained| retained.publication == id)
     }
 
     fn discard_completed_publication(&mut self, publication: PublicationId) {
@@ -1605,7 +1611,6 @@ impl VolatileStore {
 
     fn release_retained_in_place(&mut self, topic: &[u8]) {
         if let Some(old) = self.retained.remove(topic) {
-            self.retained_by_pub.remove(&old.publication);
             let publication = self
                 .publications
                 .get(&old.publication)
@@ -1785,10 +1790,7 @@ impl VolatileStore {
         for (id, (markers, deliveries)) in left {
             let exchanges = self.inbound_by_pub.get(&id).copied().unwrap_or(0);
             let obligations = self.obligations_by_pub.get(&id).map_or(0, NumberSet::len);
-            if markers == exchanges
-                && deliveries == obligations
-                && !self.retained_by_pub.contains_key(&id)
-            {
+            if markers == exchanges && deliveries == obligations && !self.is_retained(id) {
                 own_sub += self.publications.get(&id).ok_or(broken)?.own_bytes();
             }
         }
@@ -2321,9 +2323,8 @@ impl VolatileStore {
         }
         self.accounts = final_accounts;
         if let Some((producer_client_id, producer_owner)) = retained_producer {
-            let topic_vec = admit.topic.as_slice().to_vec();
-            self.retained.insert(
-                topic_vec.clone(),
+            self.retained.insert_shared(
+                admit.topic.clone(),
                 RetainedRecord {
                     publication: admit.publication,
                     stored_rev: self.commit_revision(),
@@ -2331,7 +2332,6 @@ impl VolatileStore {
                     producer_owner,
                 },
             );
-            self.retained_by_pub.insert(admit.publication, topic_vec);
         }
         Ok(match (remove_will, admit.inbound) {
             (Some(will), _) => CommitFacts::WillPublished {
@@ -2420,7 +2420,7 @@ impl VolatileStore {
     }
 
     /// The retained values `changes` replay to `session`, filter by filter
-    /// and in topic order, among those the filters match and `serves`
+    /// and in the order of the levels, among those the filters match and `serves`
     /// accepts.
     fn choose_replays(
         &self,
@@ -2440,10 +2440,10 @@ impl VolatileStore {
         for (change, granted) in changes.iter().zip(replays) {
             let (topic, options) = (&change.topic, change.options);
             if let Some(granted) = granted {
-                for (rtopic, value) in self.retained.iter() {
-                    if mqttiumd_contract::topic::matches(topic.as_slice(), rtopic)
-                        && !(options.no_local() && value.producer_client_id.as_slice() == client)
-                        && serves(subscriber, rtopic, value)
+                for node in self.retained.walk(topic.as_slice(), None) {
+                    let Some(value) = node.value else { continue };
+                    if !(options.no_local() && value.producer_client_id.as_slice() == client)
+                        && serves(subscriber, node.path, value)
                     {
                         let expiry = self
                             .publications
@@ -4047,7 +4047,7 @@ impl DurableStore for VolatileStore {
             .map(|(id, _)| ExpiryCursor::AfterPublication(*id));
 
         // Preflight all mutations before touching `self`.
-        let mut retained_topics_to_release: Vec<Vec<u8>> = Vec::new();
+        let mut retained_topics_to_release: Vec<SharedBytes> = Vec::new();
         for (id, expiry) in candidates {
             let Some(expiry) = expiry else {
                 continue;
@@ -4061,8 +4061,10 @@ impl DurableStore for VolatileStore {
                     result.quarantined += 1;
                 }
                 ExpiryState::Expired => {
-                    if let Some(topic) = self.retained_by_pub.get(&id).cloned() {
-                        retained_topics_to_release.push(topic);
+                    if self.is_retained(id) {
+                        let message = self.publications.get(&id);
+                        retained_topics_to_release
+                            .push(message.ok_or(ReadError::InvalidData)?.topic.clone());
                         result.retained_removed += 1;
                     }
                     for delivery in self.deliveries_of(id, 0) {
@@ -4094,7 +4096,7 @@ impl DurableStore for VolatileStore {
         }
         let next_rev = self.next_revision().map_err(|_| ReadError::Unavailable)?;
         for topic in retained_topics_to_release {
-            self.release_retained_in_place(&topic);
+            self.release_retained_in_place(topic.as_slice());
         }
         for ended in result.removed.as_slice() {
             self.end_obligation_in_place(ended.delivery);

@@ -3,7 +3,7 @@
 //!
 //! The store shares it between two commands and goes on; another thread
 //! reads it. A part of a table is copied when the store first changes it
-//! meanwhile (`flat_map::shared`, `ordered`).
+//! meanwhile (`flat_map::shared`, `ordered_map`).
 
 use std::collections::BTreeMap;
 
@@ -12,7 +12,9 @@ use mqttiumd_contract::flat_map::shared::{ScopedSharedMap, View};
 use mqttiumd_contract::ids::{
     DeliveryId, InboundPacketId, OperationId, PayloadId, PublicationId, Revision, SessionId,
 };
+use mqttiumd_contract::ordered_map::OrderedMap;
 use mqttiumd_contract::receipts::{ReceiptClosure, ReceiptOrigin};
+use mqttiumd_contract::retained_trie::RetainedTrie;
 use mqttiumd_contract::will::{WillIntent, WillState};
 use mqttiumd_store_api::{
     InboundRecord, InventoryRows, ObligationRecord, OperationRecord, OutboundRecord, PayloadRecord,
@@ -21,7 +23,6 @@ use mqttiumd_store_api::{
 };
 use mqttiumd_store_sqlite::{StateMeta, StateRows, Written};
 
-use crate::ordered::OrderedMap;
 use crate::tables::{OperationsView, RouteTargets, SessionsView, VSession};
 use crate::{InlineLive, VOperation, VPayload, VPublication, VolatileStore};
 
@@ -34,7 +35,7 @@ pub(crate) struct StateView {
     operations: OperationsView<VOperation>,
     fences: OrderedMap<OperationId, ()>,
     receipt_frontiers: BTreeMap<ReceiptOrigin, ReceiptClosure>,
-    retained: OrderedMap<Vec<u8>, RetainedRecord>,
+    retained: RetainedTrie<RetainedRecord>,
     publications: View<ScopedSharedMap<PublicationId, VPublication>>,
     payloads: View<ScopedSharedMap<PayloadId, VPayload>>,
     obligations: View<ScopedSharedMap<DeliveryId, ObligationRecord>>,
@@ -221,7 +222,10 @@ impl StateRows for StateView {
     }
 
     fn retained(&self, mut write: impl FnMut(&[u8], &RetainedRecord) -> Written) -> Written {
-        (self.retained.iter()).try_for_each(|(topic, record)| write(topic, record))
+        // The tree has them by level, which is nearly the order of the bytes.
+        let mut rows: Vec<_> = self.retained.iter().collect();
+        rows.sort_by_key(|(topic, _)| *topic);
+        (rows.into_iter()).try_for_each(|(topic, record)| write(topic, record))
     }
 
     fn payloads(&self, mut write: impl FnMut(PayloadId, &PayloadRecord) -> Written) -> Written {

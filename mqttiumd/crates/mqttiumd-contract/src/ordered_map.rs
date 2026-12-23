@@ -1,20 +1,23 @@
 //! An ordered map whose clone shares its rows.
 //!
-//! For the tables of the image that no ordinary message changes: a clone
-//! costs one count for each chunk, and a change copies the chunk it falls in,
-//! once, while a clone still holds it.
+//! For the tables that no ordinary message changes: a clone costs one count
+//! for each chunk, and a change copies the chunk it falls in, once, while a
+//! clone still holds it.
 
-use std::borrow::Borrow;
-use std::collections::BTreeMap;
-use std::ops::Bound;
-use std::sync::Arc;
+use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::borrow::Borrow;
+use core::ops::Bound;
+use core::slice;
 
 /// The most rows of a chunk.
 const CHUNK: usize = 128;
 
 /// Rows in the order of their keys.
 #[derive(Clone, Debug)]
-pub(crate) struct OrderedMap<K, V> {
+pub struct OrderedMap<K, V> {
     /// None is empty.
     chunks: Vec<Arc<Vec<(K, V)>>>,
     len: usize,
@@ -30,11 +33,13 @@ impl<K, V> Default for OrderedMap<K, V> {
 }
 
 impl<K: Ord, V> OrderedMap<K, V> {
-    pub(crate) fn len(&self) -> usize {
+    #[must_use]
+    pub fn len(&self) -> usize {
         self.len
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
@@ -61,14 +66,16 @@ impl<K: Ord, V> OrderedMap<K, V> {
         }
     }
 
-    pub(crate) fn contains_key<Q: Ord + ?Sized>(&self, key: &Q) -> bool
+    #[must_use]
+    pub fn contains_key<Q: Ord + ?Sized>(&self, key: &Q) -> bool
     where
         K: Borrow<Q>,
     {
         self.find(key).is_ok()
     }
 
-    pub(crate) fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&V>
+    #[must_use]
+    pub fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
     {
@@ -76,24 +83,21 @@ impl<K: Ord, V> OrderedMap<K, V> {
         Some(&self.chunks[chunk][at].1)
     }
 
-    pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = (&K, &V)> + '_ {
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&K, &V)> + '_ {
         let rows = self.chunks.iter().flat_map(|chunk| chunk.iter());
         rows.map(|(key, value)| (key, value))
     }
 
-    pub(crate) fn keys(&self) -> impl DoubleEndedIterator<Item = &K> + '_ {
+    pub fn keys(&self) -> impl DoubleEndedIterator<Item = &K> + '_ {
         self.iter().map(|(key, _)| key)
     }
 
-    pub(crate) fn values(&self) -> impl DoubleEndedIterator<Item = &V> + '_ {
+    pub fn values(&self) -> impl DoubleEndedIterator<Item = &V> + '_ {
         self.iter().map(|(_, value)| value)
     }
 
     /// The rows from `from` on, in order.
-    pub(crate) fn from<'a, Q: Ord + ?Sized>(
-        &'a self,
-        from: Bound<&Q>,
-    ) -> impl Iterator<Item = (&'a K, &'a V)> + use<'a, K, V, Q>
+    pub fn from<Q: Ord + ?Sized>(&self, from: Bound<&Q>) -> Rows<'_, K, V>
     where
         K: Borrow<Q>,
     {
@@ -105,14 +109,48 @@ impl<K: Ord, V> OrderedMap<K, V> {
                 Err(place) => place,
             },
         };
-        let rows = self.chunks[chunk..].iter().flat_map(|chunk| chunk.iter());
-        rows.skip(at).map(|(key, value)| (key, value))
+        let mut chunks = self.chunks[chunk..].iter();
+        let rows = chunks.next().map_or([].as_slice(), |rows| &rows[at..]);
+        Rows {
+            rows: rows.iter(),
+            chunks,
+        }
+    }
+}
+
+/// The rows of an [`OrderedMap`] from a place on ([`OrderedMap::from`]).
+#[derive(Debug)]
+pub struct Rows<'a, K, V> {
+    /// What is left of the chunk under way, then the chunks after it.
+    rows: slice::Iter<'a, (K, V)>,
+    chunks: slice::Iter<'a, Arc<Vec<(K, V)>>>,
+}
+
+impl<K, V> Default for Rows<'_, K, V> {
+    fn default() -> Self {
+        Self {
+            rows: [].iter(),
+            chunks: [].iter(),
+        }
+    }
+}
+
+impl<'a, K, V> Iterator for Rows<'a, K, V> {
+    type Item = (&'a K, &'a V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some((key, value)) = self.rows.next() {
+                return Some((key, value));
+            }
+            self.rows = self.chunks.next()?.iter();
+        }
     }
 }
 
 impl<K: Ord + Copy, V> OrderedMap<K, V> {
     /// The rows from `first` to `last`, both included.
-    pub(crate) fn between(&self, first: K, last: K) -> impl Iterator<Item = (K, &V)> + '_ {
+    pub fn between(&self, first: K, last: K) -> impl Iterator<Item = (K, &V)> + '_ {
         let rows = self.from(Bound::Included(&first));
         rows.map(|(key, value)| (*key, value))
             .take_while(move |(key, _)| *key <= last)
@@ -120,13 +158,14 @@ impl<K: Ord + Copy, V> OrderedMap<K, V> {
 }
 
 impl<K: Ord + Clone, V: Clone> OrderedMap<K, V> {
-    pub(crate) fn to_btree(&self) -> BTreeMap<K, V> {
+    #[must_use]
+    pub fn to_btree(&self) -> BTreeMap<K, V> {
         let rows = self.iter();
         rows.map(|(key, value)| (key.clone(), value.clone()))
             .collect()
     }
 
-    pub(crate) fn get_or_insert_default(&mut self, key: K) -> &mut V
+    pub fn get_or_insert_default(&mut self, key: K) -> &mut V
     where
         V: Default,
     {
@@ -136,7 +175,7 @@ impl<K: Ord + Clone, V: Clone> OrderedMap<K, V> {
         self.get_mut(&key).expect("inserted above")
     }
 
-    pub(crate) fn get_mut<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<&mut V>
+    pub fn get_mut<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<&mut V>
     where
         K: Borrow<Q>,
     {
@@ -144,11 +183,14 @@ impl<K: Ord + Clone, V: Clone> OrderedMap<K, V> {
         Some(&mut Arc::make_mut(&mut self.chunks[chunk])[at].1)
     }
 
-    pub(crate) fn insert(&mut self, key: K, value: V) -> Option<V> {
+    /// Sets the value of `key` and returns the one it had. The map holds `key`
+    /// itself, in place of the equal one it had.
+    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         let (chunk, at) = match self.find(&key) {
             Ok((chunk, at)) => {
                 let row = &mut Arc::make_mut(&mut self.chunks[chunk])[at];
-                return Some(std::mem::replace(&mut row.1, value));
+                row.0 = key;
+                return Some(core::mem::replace(&mut row.1, value));
             }
             Err(place) => place,
         };
@@ -172,7 +214,7 @@ impl<K: Ord + Clone, V: Clone> OrderedMap<K, V> {
         None
     }
 
-    pub(crate) fn remove<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<V>
+    pub fn remove<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
     {
