@@ -136,7 +136,7 @@ pub(crate) fn validate_wills(store: &VolatileStore) -> Result<(), ReadError> {
     if store.wills.len() > MAX_WILL_INTENTS {
         return Err(ReadError::LimitExceeded);
     }
-    for (id, intent) in &store.wills {
+    for (id, intent) in store.wills.rows() {
         if intent.client_id.len() > mqttiumd_contract::session::MAX_SESSION_CLIENT_BYTES
             || intent.spec.topic.len() > MAX_WILL_TOPIC_BYTES
             || intent.spec.payload.len() > MAX_WILL_PAYLOAD_BYTES
@@ -445,14 +445,7 @@ pub(crate) fn will_page(
     let mut items = BoundedVec::with_capacity(limit).map_err(|_| ReadError::AllocationFailed)?;
     let mut meter = ReadMeter::new(budget);
     let mut more = false;
-    let range = (
-        after.map_or(Bound::Unbounded, Bound::Excluded),
-        Bound::Unbounded,
-    );
-    for (_, intent) in store.wills.range(range) {
-        if intent.state != WillState::Pending {
-            continue;
-        }
+    for intent in store.wills.pending_after(after) {
         if items.len() == limit {
             more = true;
             break;
@@ -948,7 +941,7 @@ pub(crate) fn build_snapshot(
         budget.check_field(32)?;
         meter.step(176)?;
     }
-    for intent in store.wills.values() {
+    for intent in store.wills.rows().values() {
         for field in [&intent.client_id, &intent.spec.topic, &intent.spec.payload] {
             budget.check_field(field.len())?;
         }
@@ -1199,7 +1192,7 @@ pub(crate) fn build_snapshot(
         fences: store.fences.clone(),
         receipt_frontiers: store.receipt_frontiers.clone(),
         retained: store.retained.clone(),
-        wills: store.wills.clone(),
+        wills: store.wills.rows().clone(),
         publications,
         payloads,
         obligations,

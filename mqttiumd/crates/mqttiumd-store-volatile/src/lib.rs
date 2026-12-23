@@ -17,6 +17,7 @@ mod read;
 mod session_end_size;
 mod snapshot;
 mod tables;
+mod wills;
 mod witness;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -72,6 +73,7 @@ pub use snapshot::VolatileHandle;
 
 use order::{NumberSet, PublicationOrder};
 use tables::{OriginOpTable, RouteTargets, SessionObligations, SessionTable, VRecipe, VSession};
+use wills::Wills;
 use witness::{CachedBounds, IdentityBounds, OriginWitness};
 
 #[derive(Clone, Debug)]
@@ -372,7 +374,7 @@ pub struct VolatileStore {
     pub(crate) receipt_frontiers: BTreeMap<ReceiptOrigin, ReceiptClosure>,
     pub(crate) hot_frontier: Option<(ReceiptOrigin, ReceiptClosure)>,
     pub(crate) retained: BTreeMap<Vec<u8>, RetainedRecord>,
-    pub(crate) wills: BTreeMap<OperationId, WillIntent>,
+    pub(crate) wills: Wills,
     pub(crate) publications: ScopedSeqMap<PublicationId, VPublication>,
     pub(crate) payloads: ScopedSeqMap<PayloadId, VPayload>,
     pub(crate) obligations: ScopedSeqMap<DeliveryId, ObligationRecord>,
@@ -395,7 +397,6 @@ pub struct VolatileStore {
     pub(crate) publications_by_payload: ScopedSeqMap<PayloadId, u32>,
     pub(crate) retained_bytes: u64,
     pub(crate) retained_by_pub: ScopedSeqMap<PublicationId, Vec<u8>>,
-    pub(crate) wills_by_client: BTreeMap<Vec<u8>, usize>,
     pub(crate) hot_witness: Option<(ReceiptOrigin, OriginWitness)>,
     pub(crate) witnesses: BTreeMap<ReceiptOrigin, OriginWitness>,
     pub(crate) open_receipts: OpenReceipts,
@@ -814,7 +815,7 @@ impl VolatileStore {
             receipt_frontiers: BTreeMap::new(),
             hot_frontier: None,
             retained: BTreeMap::new(),
-            wills: BTreeMap::new(),
+            wills: Wills::default(),
             publications: ScopedSeqMap::with_limit(rows),
             payloads: ScopedSeqMap::with_limit(rows),
             obligations: ScopedSeqMap::with_limit(rows),
@@ -833,7 +834,6 @@ impl VolatileStore {
             publications_by_payload: ScopedSeqMap::with_limit(rows),
             retained_bytes: 0,
             retained_by_pub: ScopedSeqMap::with_limit(MAX_RETAINED_TOPICS),
-            wills_by_client: BTreeMap::new(),
             hot_witness: None,
             witnesses: BTreeMap::new(),
             open_receipts: OpenReceipts::default(),
@@ -1063,12 +1063,6 @@ impl VolatileStore {
                     retained_bytes.saturating_add(payload.bytes.len() as u64 + p.own_bytes());
             }
         }
-        let mut wills_by_client: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
-        for intent in state.wills.values() {
-            *wills_by_client
-                .entry(intent.client_id.as_slice().to_vec())
-                .or_insert(0) += 1;
-        }
         let mut witnesses: BTreeMap<ReceiptOrigin, OriginWitness> = BTreeMap::new();
         let mut open_receipts = OpenReceipts::default();
         let mut all_receipts_valid = true;
@@ -1130,7 +1124,7 @@ impl VolatileStore {
             receipt_frontiers: state.receipt_frontiers,
             hot_frontier,
             retained: state.retained,
-            wills: state.wills,
+            wills: Wills::new(state.wills),
             publications,
             payloads,
             obligations,
@@ -1149,7 +1143,6 @@ impl VolatileStore {
             publications_by_payload,
             retained_bytes,
             retained_by_pub,
-            wills_by_client,
             hot_witness: None,
             witnesses,
             open_receipts,
@@ -1227,12 +1220,12 @@ impl VolatileStore {
         Ok(true)
     }
 
-    /// Bounded attachment barrier, O(log N) via `wills_by_client`.
+    /// Bounded attachment barrier, O(log N).
     pub fn has_will_for_client(&self, client: &[u8]) -> Result<bool, ReadError> {
         if !self.validated {
             read::validate_wills(self)?;
         }
-        Ok(self.wills_by_client.get(client).copied().unwrap_or(0) > 0)
+        Ok(self.wills.has_client(client))
     }
 
     /// Applies up to `MAX_GROUP` commands in order with exact parity to
@@ -1824,17 +1817,9 @@ impl VolatileStore {
             routes: routes_count,
             holds: _,
         } = cancellation;
-        // The Will of a session still armed, one at most, is that of the
-        // operation that opened it (`read::validate_wills`).
-        let opened_by = self
-            .sessions
-            .get(&session)
-            .and_then(|row| self.sessions.opened_by(session, row));
-        if let Some(intent) = opened_by.and_then(|id| self.wills.get_mut(&id))
-            && intent.session == session
-        {
+        if let Some(will) = self.armed_will(session) {
             note_end_visited(1);
-            intent.state = WillState::Pending;
+            self.wills.set_pending(will);
         }
         let markers = marker_keys.len() as u32;
         let deliveries = delivery_keys.len() as u32;
@@ -2001,7 +1986,7 @@ impl VolatileStore {
         // whose place the message takes, and the retained value of its topic.
         let mut accounts_after_release = self.accounts;
         if let Some(will) = remove_will {
-            let will = self.wills.get(&will).ok_or(failed)?;
+            let will = self.wills.get(will).ok_or(failed)?;
             accounts_after_release = accounts_after_release
                 .released(Accounts::will(will_content(&will.spec)))
                 .ok_or(failed)?;
@@ -2358,7 +2343,7 @@ impl VolatileStore {
         payload: &mut Option<SharedBytes>,
     ) -> Step<CommitFacts> {
         let failed = CommitErr::Refused(RejectReason::PreconditionFailed);
-        let intent = self.wills.get(&value.will).ok_or(failed)?;
+        let intent = self.wills.get(value.will).ok_or(failed)?;
         // A receiver gets the Will at most at the QoS its client asked for.
         if intent.state != WillState::Pending
             || value
@@ -3278,13 +3263,7 @@ impl VolatileStore {
                 {
                     return Err(CommitErr::Refused(RejectReason::OwnerMismatch));
                 }
-                if self
-                    .wills_by_client
-                    .get(client_id.as_slice())
-                    .copied()
-                    .unwrap_or(0)
-                    > 0
-                {
+                if self.wills.has_client(client_id.as_slice()) {
                     return Err(failed);
                 }
                 if let Some(spec) = will
@@ -3417,21 +3396,14 @@ impl VolatileStore {
                 if let Some(spec) = will {
                     self.accounts.wills += 1;
                     self.accounts.will_bytes += will_content(spec);
-                    *self
-                        .wills_by_client
-                        .entry(client_id.as_slice().to_vec())
-                        .or_insert(0) += 1;
-                    self.wills.insert(
-                        command.operation,
-                        WillIntent {
-                            id: command.operation,
-                            session,
-                            client_id: client_id.clone(),
-                            owner: owner.cloned(),
-                            spec: spec.clone(),
-                            state: WillState::Armed,
-                        },
-                    );
+                    self.wills.insert(WillIntent {
+                        id: command.operation,
+                        session,
+                        client_id: client_id.clone(),
+                        owner: owner.cloned(),
+                        spec: spec.clone(),
+                        state: WillState::Armed,
+                    });
                 }
                 self.session_clock = next_clock;
                 self.accounts.receipt_slots =
@@ -3475,7 +3447,7 @@ impl VolatileStore {
                 }
                 if will_publish.is_some() {
                     let will_id = guard.opened_by.ok_or(failed)?;
-                    if let Some(intent) = self.wills.get(&will_id)
+                    if let Some(intent) = self.wills.get(will_id)
                         && (intent.session != guard.session || intent.state != WillState::Armed)
                     {
                         return Err(failed);
@@ -3497,8 +3469,8 @@ impl VolatileStore {
                     let will_id = guard.opened_by.expect("checked");
                     if !publish {
                         self.remove_will(will_id);
-                    } else if let Some(will) = self.wills.get_mut(&will_id) {
-                        will.state = WillState::Pending;
+                    } else {
+                        self.wills.set_pending(will_id);
                     }
                 }
                 let change = if let Some(plan) = cancel_plan {
@@ -3585,11 +3557,13 @@ impl VolatileStore {
                 // one goes before the cancel would make it Pending, and the
                 // user's Pending ones with it.
                 if let Some(owner) = revoked_owner {
-                    let session = guard.session;
-                    self.remove_wills(|intent| {
-                        (intent.session == session && intent.state == WillState::Armed)
-                            || (intent.state == WillState::Pending && intent.owner == owner)
-                    });
+                    let pending = (self.wills.pending_after(None))
+                        .filter(|intent| intent.owner == owner)
+                        .map(|intent| intent.id);
+                    let armed = self.armed_will(guard.session);
+                    for will in pending.chain(armed).collect::<Vec<_>>() {
+                        self.remove_will(will);
+                    }
                 }
 
                 let cancelled = self.cancel_session_in_place(guard.session, plan);
@@ -3605,30 +3579,20 @@ impl VolatileStore {
         }
     }
 
-    /// Removes every Will `drop` selects, with its accounting.
-    fn remove_wills(&mut self, mut drop: impl FnMut(&WillIntent) -> bool) {
-        let doomed: Vec<OperationId> = self
-            .wills
-            .iter()
-            .filter(|(_, intent)| drop(intent))
-            .map(|(id, _)| *id)
-            .collect();
-        for id in doomed {
-            self.remove_will(id);
-        }
+    /// The Will of `session` that is still armed. There is one at most, that
+    /// of the operation that opened it (`read::validate_wills`).
+    fn armed_will(&self, session: SessionId) -> Option<OperationId> {
+        let row = self.sessions.get(&session)?;
+        let will = self.sessions.opened_by(session, row)?;
+        let intent = self.wills.get(will)?;
+        (intent.session == session && intent.state == WillState::Armed).then_some(will)
     }
 
     /// Removes the Will `id`, if there is one, with its accounting.
     fn remove_will(&mut self, id: OperationId) {
-        if let Some(removed) = self.wills.remove(&id) {
+        if let Some(removed) = self.wills.remove(id) {
             self.accounts.wills -= 1;
             self.accounts.will_bytes -= will_content(&removed.spec);
-            if let Some(count) = self.wills_by_client.get_mut(removed.client_id.as_slice()) {
-                *count -= 1;
-                if *count == 0 {
-                    self.wills_by_client.remove(removed.client_id.as_slice());
-                }
-            }
         }
     }
 
@@ -4522,9 +4486,7 @@ impl DurableStore for VolatileStore {
                 self.hot_scope = None;
                 self.hot_max_pub_seq = 0;
                 self.hot_max_payload_seq = 0;
-                for intent in self.wills.values_mut() {
-                    intent.state = WillState::Pending;
-                }
+                self.wills.set_all_pending();
                 for (id, detach) in to_detach {
                     if let Some(row) = self.sessions.get_mut(&id) {
                         row.detached = Some(Box::new(detach));
