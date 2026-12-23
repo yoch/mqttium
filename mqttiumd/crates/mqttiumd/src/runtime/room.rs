@@ -158,8 +158,8 @@ struct Seen {
     late: Vec<Late>,
     /// Whether each of the others has had its time.
     settled: bool,
-    /// Whether one is at its last try: it was asked for it, now or before, and
-    /// is neither spared nor gone.
+    /// Whether one is at a try: it was asked to try again now, or to end before
+    /// and is neither spared nor gone.
     trying: bool,
 }
 
@@ -250,7 +250,7 @@ impl RoomNote {
             let noted = self.held.get(&holder.connection.generation);
             noted.map(|noted| noted.since)
         };
-        (seen.late).sort_by_key(|(advanced, holder)| (*advanced, since(holder)));
+        (seen.late).sort_by_cached_key(|(advanced, holder)| (*advanced, since(holder)));
         seen
     }
 
