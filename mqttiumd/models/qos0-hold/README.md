@@ -109,9 +109,10 @@ queue only adds delays to what it does.
 
 ## What waits for the replay in pages
 
-The code has no replay stream, and no configuration here opens one
-(`AllowStream`). A stream will have to raise the key at its commit, to its
-cutoff, since the QoS of its copies is not known.
+The code has no replay stream. The model of the owner has one, for the design of
+the replay in pages: only `repaired-stream` and `repaired-restart` open it
+(`AllowStream`), and they say nothing of the code. A stream will have to raise
+the key at its commit, to its cutoff, since the QoS of its copies is not known.
 
 ## Configurations
 
@@ -123,9 +124,10 @@ cutoff, since the QoS of its copies is not known.
 | `repaired-rows` | Five messages, some stored at QoS 1, a lane of two, a Receive Maximum of one | the same |
 | `repaired-removals` | Four messages; rows expire or are purged, commands are refused, and nothing that waits in the lane expires | the same |
 | `repaired-expiry` | Five messages; those that wait in the lane expire | the same |
+| `repaired-stream` | Four messages and SUBSCRIBEs, some of which open a replay stream that brings one copy, at QoS 0 or 1, or none | the same |
 | `repaired-cut` | Four messages, some stored at QoS 1, one connection lost and a return | the same |
 | `repaired-fenced` | The same without QoS 1; commands refused, or fenced and issued again | the same |
-| `repaired-restart` | Four messages and SUBSCRIBEs, one restart | the same |
+| `repaired-restart` | Four messages and SUBSCRIBEs, replay streams, one restart | the same |
 | `comparison-subscribe-passes-the-lane` | Four messages, and the order without its exception | `InOrderWithoutException` violated: the known gap |
 | `mut-row-waits-for-the-lane` | A row at QoS 0 waits while the lane has messages | deadlock |
 | `mut-open-at-the-attach-holds-nothing` | A command open at the attach does not close the lane | `InOrder` violated |
@@ -206,7 +208,7 @@ python ../tools/formal/run_tlc.py --models-dir models/qos0-hold
 | `Refuse` | The store refuses a command, or commits it without a row for this session. | `a_live_qos0_message_waits_for_the_last_answer_of_an_earlier_command` |
 | `Fence` | A command stays without an answer and is fenced (`Effect::ResolveAndFence`); in `MShardQos0Hold`, issued again in the same step. | `a_qos0_message_waits_for_the_second_issue_of_a_fenced_one` |
 | `Reissue` | The fenced command is issued again, under a new key. | `a_qos0_message_waits_for_the_second_issue_of_a_fenced_one` |
-| `Page` | The replay page of a stream commits its copy, or ends the stream without one. | no configuration: the code has no replay stream |
+| `Page` | The replay page of a stream commits its copy, or ends the stream without one. | none: the code has no replay stream |
 | `Remove` | A row expires, is purged, or goes with its subscription. | `a_full_closed_lane_drops_the_newest_and_opens_in_order` |
 | `BeginRead` | A read of the rows starts, nothing being left to send and the Receive Maximum having room (`Owner::plan_work`). | `a_page_that_brings_the_row_opens_the_lane` |
 | `EndRead` | A work page is applied (`Connections::complete_page`). | `a_read_begun_before_the_row_opens_no_lane`, `a_page_that_brings_the_row_opens_the_lane` |

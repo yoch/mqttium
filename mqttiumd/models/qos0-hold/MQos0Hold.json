@@ -79,7 +79,7 @@
         "Refuse": "tested in repaired-removals",
         "Fence": "tested in repaired-fenced",
         "Reissue": "tested in repaired-fenced",
-        "Page": "no replay stream here: AllowStream",
+        "Page": "tested in repaired-stream",
         "Cut": "tested in repaired-cut",
         "Restart": "tested in repaired-restart",
         "Attach": "tested in repaired-cut and repaired-restart"
@@ -101,7 +101,7 @@
         "Refuse": "tested in repaired-removals",
         "Fence": "tested in repaired-fenced",
         "Reissue": "tested in repaired-fenced",
-        "Page": "no replay stream here: AllowStream",
+        "Page": "tested in repaired-stream",
         "Cut": "tested in repaired-cut",
         "Restart": "tested in repaired-restart",
         "Attach": "tested in repaired-cut and repaired-restart"
@@ -123,7 +123,7 @@
         "ExpireInLane": "tested in repaired-expiry",
         "Fence": "tested in repaired-fenced",
         "Reissue": "tested in repaired-fenced",
-        "Page": "no replay stream here: AllowStream",
+        "Page": "tested in repaired-stream",
         "Cut": "tested in repaired-cut",
         "Restart": "tested in repaired-restart",
         "Attach": "tested in repaired-cut and repaired-restart"
@@ -146,7 +146,7 @@
         "Refuse": "tested in repaired-removals",
         "Fence": "tested in repaired-fenced",
         "Reissue": "tested in repaired-fenced",
-        "Page": "no replay stream here: AllowStream",
+        "Page": "tested in repaired-stream",
         "Cut": "tested in repaired-cut",
         "Restart": "tested in repaired-restart",
         "Attach": "tested in repaired-cut and repaired-restart"
@@ -168,7 +168,7 @@
         "Refuse": "tested in repaired-removals",
         "Fence": "tested in repaired-fenced",
         "Reissue": "tested in repaired-fenced",
-        "Page": "no replay stream here: AllowStream",
+        "Page": "tested in repaired-stream",
         "Restart": "tested in repaired-restart"
       }
     },
@@ -187,8 +187,29 @@
         "Acknowledge": "tested in repaired-rows",
         "Remove": "tested in repaired-removals",
         "ExpireInLane": "tested in repaired-expiry",
-        "Page": "no replay stream here: AllowStream",
+        "Page": "tested in repaired-stream",
         "Restart": "tested in repaired-restart"
+      }
+    },
+    {
+      "config": "MQos0Hold-repaired-stream.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "EveryRowIsRead",
+        "HeldForARow"
+      ],
+      "disabled_actions": {
+        "Remove": "tested in repaired-removals",
+        "ExpireInLane": "tested in repaired-expiry",
+        "Refuse": "tested in repaired-removals",
+        "Fence": "tested in repaired-fenced",
+        "Reissue": "tested in repaired-fenced",
+        "Cut": "tested in repaired-cut",
+        "Restart": "tested in repaired-restart",
+        "Attach": "tested in repaired-cut and repaired-restart"
       }
     },
     {
@@ -207,8 +228,7 @@
         "Refuse": "tested in repaired-removals",
         "Fence": "tested in repaired-fenced",
         "Reissue": "tested in repaired-fenced",
-        "Cut": "tested in repaired-cut",
-        "Page": "no replay stream here: AllowStream"
+        "Cut": "tested in repaired-cut"
       }
     },
     {
