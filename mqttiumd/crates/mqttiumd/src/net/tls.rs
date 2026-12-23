@@ -3094,11 +3094,10 @@ pub(super) mod tests {
     /// judged only after an attempt that leaves ciphertext outstanding. Overdue,
     /// the socket taking it whole, it completes and the transport goes on.
     /// At the deadline, a refused or interrupted first write ends the
-    /// transport after that one write; so does a short one when the room of
-    /// the connection is needed, and no alert follows incomplete ciphertext.
-    /// Otherwise the byte it took starts the time again. One nanosecond
-    /// before the deadline, the refused frame waits and the next attempt
-    /// writes it.
+    /// transport after that one write. A short one starts the time again: a
+    /// write refused at that later deadline ends the transport, and no alert
+    /// follows the record cut short. One nanosecond before the deadline, the
+    /// refused frame waits and the next attempt writes it.
     #[test]
     fn an_encrypted_write_is_judged_after_its_attempt() {
         let pki = pki();
@@ -3120,7 +3119,8 @@ pub(super) mod tests {
                 let (script, after) = match case {
                     "writable" => (None, deadline + NS),
                     "blocked" => (Some(super::ScriptedWrite::WouldBlock), deadline),
-                    "short" => (Some(super::ScriptedWrite::AtMost(5)), deadline),
+                    // Its writes are scripted below.
+                    "short" => (None, deadline),
                     "interrupted" => (Some(super::ScriptedWrite::Interrupted), deadline),
                     _ => (Some(super::ScriptedWrite::WouldBlock), deadline - NS),
                 };
@@ -3130,7 +3130,7 @@ pub(super) mod tests {
                 connection.try_send_outgoing(frame).unwrap();
                 let before = connection.socket_writes();
                 if case == "short" {
-                    // The byte taken starts the time again, and the socket
+                    // The bytes taken start the time again, and the socket
                     // refuses the attempt that follows.
                     connection.script_writes(&[
                         super::ScriptedWrite::AtMost(5),

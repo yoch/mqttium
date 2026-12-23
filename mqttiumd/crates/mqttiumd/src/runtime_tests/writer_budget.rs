@@ -56,13 +56,13 @@ fn budget_holds(runtime: &Runtime<'_>, what: &str) -> (usize, usize) {
 
 /// The publications of each publisher of the case: within the
 /// broker's Receive Maximum, unacknowledged.
-const PUBLICATIONS: u8 = 8;
+const PUBLICATIONS: u8 = 6;
 
 /// Two subscribers of `b` (the stored messages have eight bytes, so their
-/// deliveries are read as pages of stored work) and two publishers; a pinger
+/// deliveries are read as pages of stored work) and three publishers; a pinger
 /// whose output the test holds takes the only frame the coordinator may
 /// have in flight, and the effect box is lowered to sixteen places.
-/// Eight QoS 1 publications of each publisher are then received: their PUBACKs and
+/// Six QoS 1 publications of each publisher are then received: their PUBACKs and
 /// deliveries wait in the box for a frame, the box fills, and the
 /// business answers of the writer behind it are refused and stay queued
 /// as inputs, or the packets behind them wait for the box. The coordinator must then wait quietly (no wait for an
@@ -70,7 +70,8 @@ const PUBLICATIONS: u8 = 8;
 /// of the writer consumed); the transport's completion, once the pinger's
 /// output is released, must wake it, and every PUBACK and delivery must
 /// arrive. The accounting holds after every pass; in the course of the
-/// run business answers are seen queued and pages charged.
+/// run business answers are seen queued, and pages charged on the threaded
+/// writer: the direct store answers a read in the pass that asks for it.
 fn answers_behind_a_full_box(writers: Writers) {
     with_writers(writers, 8, 4, |runtime| {
         let mut subscribers: Vec<_> = [&b"budget-s1"[..], b"budget-s2"]
@@ -80,13 +81,17 @@ fn answers_behind_a_full_box(writers: Writers) {
                 (generation, client, Vec::new())
             })
             .collect();
-        let mut publishers: Vec<_> = [&b"budget-publisher-1"[..], b"budget-publisher-2"]
-            .into_iter()
-            .map(|id| {
-                let (generation, client) = subscriber(runtime, id, 8, SessionExpiry::Never, b'p');
-                (generation, client, Vec::new())
-            })
-            .collect();
+        let mut publishers: Vec<_> = [
+            &b"budget-publisher-1"[..],
+            b"budget-publisher-2",
+            b"budget-publisher-3",
+        ]
+        .into_iter()
+        .map(|id| {
+            let (generation, client) = subscriber(runtime, id, 8, SessionExpiry::Never, b'p');
+            (generation, client, Vec::new())
+        })
+        .collect();
         let (pinger, mut pinger_client) =
             subscriber(runtime, b"budget-pinger", 8, SessionExpiry::Never, b'q');
         until(runtime, |r| r.frames.is_empty());
@@ -128,8 +133,15 @@ fn answers_behind_a_full_box(writers: Writers) {
             let queued = observe(r);
             r.frames.len() == 1 && (queued > 0 || !r.deferred_inputs.is_empty())
         };
-        // The refusal reached, then the wait it leaves measured.
-        let (reached, end) = super::page_admission::served(runtime, PATIENCE, |r| standing(r));
+        // The refusal reached, with nothing more to come from the writer and
+        // a pass that changes nothing, then the wait it leaves measured.
+        let mut progress = runtime.progress;
+        let (reached, end) = super::page_admission::served(runtime, PATIENCE, |r| {
+            let idle = std::mem::replace(&mut progress, r.progress) == r.progress;
+            let answered =
+                r.inflight.is_empty() && r.work_reads.is_empty() && r.will_reads.is_none();
+            standing(r) && idle && answered
+        });
         assert!(
             reached,
             "{what}: no business answer queued behind the full box, {end:?}; {}",
@@ -167,7 +179,7 @@ fn answers_behind_a_full_box(writers: Writers) {
                     frames.iter().filter(|(kind, _)| *kind == 0x40).count()
                         == usize::from(PUBLICATIONS)
                 }) && subscribers.iter().all(|(_, _, frames)| {
-                    publications(frames, b'9') == 2 * usize::from(PUBLICATIONS)
+                    publications(frames, b'9') == publishers.len() * usize::from(PUBLICATIONS)
                 })
             },
         );
@@ -175,8 +187,9 @@ fn answers_behind_a_full_box(writers: Writers) {
             !received(&mut pinger_client).is_empty(),
             "{what}: no PINGRESP"
         );
+        let pages_seen = seen.get().0 > 0 || matches!(writers, Writers::Direct);
         assert!(
-            seen.get().0 > 0 && seen.get().1 > 0,
+            pages_seen && seen.get().1 > 0,
             "{what}: no page was charged or no business answer queued: {:?}",
             seen.get()
         );

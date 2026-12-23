@@ -20,7 +20,7 @@ fn a_message_waits_for_the_room_of_those_being_accepted() {
         }
         let (mut waited, mut acknowledged) = (false, Vec::new());
         let (all, end) = served(runtime, PATIENCE, |runtime| {
-            waited |= runtime.parked_report().contains("PayloadBytes");
+            waited |= runtime.capacity_waiters > 0;
             for (kind, body) in received(&mut client) {
                 assert_eq!(kind, 0x40, "PUBACK");
                 acknowledged.push(body[1]);

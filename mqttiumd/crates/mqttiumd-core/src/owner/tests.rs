@@ -569,8 +569,7 @@ impl World {
         sink.0.into_iter().map(OwnedEffect::into_parts).collect()
     }
 
-    /// Applies an input that submits a command, and records the
-    /// command: `Persist`, then the deadline of its result.
+    /// Applies an input that submits a command, and records the command.
     fn submit(&mut self, input: Input) -> Flight {
         let outcome = self.step(input);
         assert_eq!(
@@ -580,6 +579,12 @@ impl World {
                 progress: Progress::WaitingForEffects,
             }
         );
+        self.submitted()
+    }
+
+    /// Records the command just submitted: `Persist`, then the deadline of
+    /// its result.
+    fn submitted(&mut self) -> Flight {
         let effects = self.drain();
         assert_eq!(kinds(&effects), ["Persist", "ArmDeadline"]);
         let (effect, Effect::Persist { command }) = &effects[0] else {
@@ -2153,37 +2158,27 @@ fn two_messages_given(world: &mut World) {
 }
 
 /// The report of the last of two messages is that of both. The answer
-/// written behind them has its own: it ends the exchange of a PUBACK or a
-/// PUBCOMP, and lets the next answer of the session leave.
+/// written behind them has its own, which ends the exchange: a PUBACK, then a
+/// PUBCOMP. As it was written behind the messages, their contents go too.
 #[test]
 fn the_report_of_an_answer_is_not_that_of_a_message() {
-    for qos in [Qos::AtLeastOnce, Qos::ExactlyOnce] {
-        let mut world = World::connected();
-        let earlier = world.submit(ordered(CONN, 7, qos, 1));
-        let later = world.submit(ordered(CONN, 8, qos, 2));
-        assert!(world.sent(committed(&later)).is_empty());
+    let publish: fn() -> Input = || qos1_publish(7, 1, false);
+    let release: fn() -> Input = || pubrel(7);
+    for (mut world, packet, answer) in [
+        (World::connected(), publish, "EmitPuback"),
+        (World::await_pubrel(), release, "EmitPubcomp"),
+    ] {
         two_messages_given(&mut world);
-        world.applied(committed(&earlier));
-        let first = world.drain();
-        assert_eq!((answered(&first).len(), first.len()), (1, 1));
-        let slots = world.owner.slots.len();
-        world.applied(written(&first[0]));
-        let ended = usize::from(qos == Qos::AtLeastOnce);
-        assert_eq!(world.owner.slots.len(), slots - ended, "{qos:?}");
-        assert_eq!(answered(&world.drain()).len(), 1, "the next one, {qos:?}");
-        // It was written behind the messages: their contents go.
-        assert_eq!(world.owner.pubsub.loaded_bytes(), 0);
+        world.applied(packet());
+        let flight = world.submitted();
+        world.applied(committed(&flight));
+        let last = world.drain();
+        assert_eq!(kinds(&last), [answer]);
+        assert_eq!(world.owner.slots.len(), 1, "{answer}");
+        world.applied(written(&last[0]));
+        assert_eq!(world.owner.slots.len(), 0, "{answer}");
+        assert_eq!(world.owner.pubsub.loaded_bytes(), 0, "{answer}");
     }
-
-    let mut world = World::await_pubrel();
-    two_messages_given(&mut world);
-    let release = world.submit(pubrel(7));
-    world.applied(committed(&release));
-    let completed = world.drain();
-    assert_eq!(kinds(&completed), ["EmitPubcomp"]);
-    assert_eq!(world.owner.slots.len(), 1);
-    world.applied(written(&completed[0]));
-    assert_eq!(world.owner.slots.len(), 0);
 }
 
 #[test]

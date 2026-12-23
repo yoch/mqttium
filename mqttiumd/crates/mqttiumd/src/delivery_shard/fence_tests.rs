@@ -288,8 +288,8 @@ fn a_write_fits_in_what_a_receiver_counts() {
 
 /// What the coordinator delegates to a shard whose core cannot take it yet
 /// waits in `pending_qos0`. That line and the queue of the core have one
-/// bound in bytes: beyond it a QoS 0 message is shed, as the core sheds one
-/// its queue cannot hold, and the drop is journaled.
+/// bound in bytes: beyond it the oldest of the line are shed, and the drops are
+/// journaled.
 #[test]
 fn delegated_qos0_waiting_for_the_core_is_bounded() {
     const LENGTH: usize = 1 << 20;
@@ -347,6 +347,11 @@ fn delegated_qos0_waiting_for_the_core_is_bounded() {
         .filter(|line| line.contains("\"qos0_dropped\"") && line.contains("capacity_exceeded"))
         .count();
     assert_eq!(drops as u64, SENT - waiting as u64);
+    let newest = worker.pending_qos0.back().map(|batch| batch.message.origin);
+    assert!(
+        matches!(newest, Some(Qos0Origin::Volatile { publication }) if publication.ingress_order == SENT),
+        "{newest:?}"
+    );
     std::fs::remove_file(&events).unwrap();
 }
 
@@ -2232,10 +2237,8 @@ fn a_read_without_room_waits_for_the_write_that_gives_it_back() {
         _lanes: (requests, reply, _control, _control_reply),
     } = harness_with("read-without-room", 8);
     std::fs::remove_file(&events).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let socket = net::spawn(listener.accept().unwrap().0).unwrap();
     let [a, b] = [1, 2].map(SessionId::new);
+    let (_client, socket) = connected(&worker, a);
     attach_idle(&mut worker, &commands, &(&requests, &reply), &socket, a);
 
     // A's message, claimed and not written, holds seven bytes of the eight.
@@ -2357,21 +2360,19 @@ fn a_claim_without_room_is_read_in_its_turn() {
         _lanes: (requests, reply, _control, _control_reply),
     } = harness_with("claim-without-room", 8);
     std::fs::remove_file(&events).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let socket = net::spawn(listener.accept().unwrap().0).unwrap();
     let [a, b] = [1, 2].map(SessionId::new);
-    for session in [a, b] {
+    let mut clients = [a, b].map(|session| connected(&worker, session));
+    for (session, (_, socket)) in [a, b].into_iter().zip(&clients) {
         attach_idle(
             &mut worker,
             &commands,
             &(&requests, &reply),
-            &socket,
+            socket,
             session,
         );
     }
 
-    socket.hold_output(true);
+    clients[0].1.hold_output(true);
     for (session, payload) in [(a, b"aaaaaa"), (b, b"bbbbbb")] {
         worker
             .pending_inline
@@ -2380,7 +2381,7 @@ fn a_claim_without_room_is_read_in_its_turn() {
     worker.drain_pending_inline().unwrap();
     assert!(worker.pending_inline.is_empty(), "B's claim waits apart");
 
-    socket.hold_output(false);
+    clients[0].1.hold_output(false);
     let read = read_of(&mut worker, &requests, b).expect("B's work is read once A's is written");
     let mut item = work_item(incarnation, epoch, b, 2, b"bbbbbb");
     let claim = claimed(incarnation, epoch, b, b"bbbbbb").claim;
@@ -2401,10 +2402,26 @@ fn a_claim_without_room_is_read_in_its_turn() {
         let _ = worker.pass().unwrap();
         thread::sleep(Duration::from_millis(1));
     }
-    let sent = frames_read(&mut client, Duration::from_millis(300));
-    let ends = |end: &[u8]| sent.iter().filter(|(_, body)| body.ends_with(end)).count();
-    assert_eq!((ends(b"aaaaaa"), ends(b"bbbbbb")), (1, 1), "{sent:x?}");
-    socket.close();
+    for ((client, socket), payload) in clients.iter_mut().zip([b"aaaaaa", b"bbbbbb"]) {
+        let sent = frames_read(client, Duration::from_millis(300));
+        let alone = matches!(&sent[..], [(_, body)] if body.ends_with(payload));
+        assert!(alone, "{sent:x?}");
+        socket.close();
+    }
+}
+
+/// A connection of `session`, whose shard learns what it has written.
+fn connected(worker: &DeliveryShardWorker, session: SessionId) -> (TcpStream, net::Connection) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let socket = net::spawn(listener.accept().unwrap().0).unwrap();
+    let connection = ConnectionKey {
+        session,
+        generation: ConnectionGeneration::new(10 + session.get()),
+    };
+    let route = ShardIoRoute::new(worker.owner.id(), connection, worker.io_inbox.clone());
+    assert!(socket.install_shard_route(route));
+    (client, socket)
 }
 
 /// Attaches `session`, which has no stored work.

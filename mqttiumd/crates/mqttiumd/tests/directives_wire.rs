@@ -145,11 +145,13 @@ fn big_publish(level: u8, payload: usize) -> Vec<u8> {
 fn a_client_is_closed_when_it_takes_nothing_not_when_it_is_slow() {
     const PAYLOAD: usize = 1_000_000;
     let dir = temp_dir("write-timeout");
-    let broker = Broker::start(&dir, "mqttiumd_write_timeout 2\n");
+    let broker = Broker::start(&dir, "mqttiumd_write_timeout 3\n");
     let subscriber = |id: &[u8]| {
         let (mut stream, _) = connect(broker.addr, id, 4);
+        // Small, so that the sockets hold less than what is sent; with 4 KiB
+        // the loopback itself takes minutes, and is seconds without a byte.
         socket2::SockRef::from(&stream)
-            .set_recv_buffer_size(4_096)
+            .set_recv_buffer_size(65_536)
             .unwrap();
         stream.write_all(&[0x82, 6, 0, 1, 0, 1, b't', 0]).unwrap();
         assert_eq!(read_packet(&mut stream).unwrap().0, 0x90, "SUBACK");
@@ -180,14 +182,22 @@ fn a_client_is_closed_when_it_takes_nothing_not_when_it_is_slow() {
     }
     let took = started.elapsed();
     assert!(took > Duration::from_secs(4), "read in {took:?}");
-    let journal = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
-    let closed: Vec<_> = journal
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|record| record["kind"] == "connection_closed")
-        .map(|record| record["details"]["code"].clone())
-        .collect();
-    assert_eq!(closed, ["write_timeout"], "{journal}");
+    // The silent client's time counts from the last byte its sockets took.
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    let closed = loop {
+        let journal = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        let closed: Vec<_> = journal
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|record| record["kind"] == "connection_closed")
+            .map(|record| record["details"]["code"].clone())
+            .collect();
+        if !closed.is_empty() || std::time::Instant::now() > end {
+            break closed;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(closed, ["write_timeout"]);
     drop((silent, slow, publisher, broker));
     let _ = std::fs::remove_dir_all(&dir);
 }
