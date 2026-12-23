@@ -518,7 +518,7 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "Excludes sending the 129-byte or 312-byte PUBLISH under a 128-byte cap, with an exact-fit delivery before them and a fitting QoS 1 delivery afterward.",
+      "excludes": "Excludes sending a PUBLISH one byte over a cap of 128 or 300 bytes, or one of three times the cap, with an exact-fit delivery before them and a fitting QoS 1 delivery afterward.",
       "reviewed": {
         "by": "independent review, assembled repairs",
         "at": "9f9e46e1f",
@@ -2176,7 +2176,7 @@
         "witness": "e5fe4894fe6ecf6e7cccfa5ad49c105250747808edb20fef754f5fdf2c08a165",
         "mutant": "b9232c1cceb644b29bff064a20c13baf541c357a878086f16ab6d797e361a92d"
       },
-      "excludes": "Excludes accepting the malformed UTF-8 or identifier-first QoS 1 PUBLISH and forwarding either tested ASCII or multibyte Topic Name anywhere other than the first length-prefixed field."
+      "excludes": "Excludes accepting the malformed UTF-8 (0xFF, or a surrogate) or identifier-first QoS 1 PUBLISH and forwarding either tested ASCII or multibyte Topic Name anywhere other than the first length-prefixed field."
     },
     {
       "version": "3.1.1",
@@ -3131,7 +3131,7 @@
         "verdict": "sound",
         "source": "audit:L15-DRIFT5"
       },
-      "excludes": "Excludes accepting the protocol name MQIsdp as MQTT 5 or leaving the connection open after refusing it.",
+      "excludes": "Excludes accepting the protocol name MQIsdp, mqtt or MQTTx as MQTT 5, or leaving the connection open after refusing it.",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
@@ -3799,7 +3799,7 @@
         "witness": "994d6f2bf8d6f31902a31a5d31aa00773d2124145b666cdfc939a02a6372de86",
         "mutant": "10673afbbd19830e08263b427ecac589d57461eb3d5fc9e20d2aaa3b93d4a890"
       },
-      "excludes": "Excludes answering SUBSCRIBE with SUBACK when the filter containing 0xFF is the sole filter or follows a valid first filter."
+      "excludes": "Excludes answering SUBSCRIBE with SUBACK when the filter containing 0xFF is the sole filter or follows a valid first filter, or when the sole filter contains a surrogate."
     },
     {
       "version": "5.0",
@@ -3827,7 +3827,7 @@
         "witness": "350b8ef0fef1dc241f19a3e8a25be2d830a40f545a06b7687fa6c4e800872e6e",
         "mutant": "370d2fa3f22b81324fd45ef0e53ab53b61929bffd51ac22e3d37b12446c78e37"
       },
-      "excludes": "Excludes answering UNSUBSCRIBE with UNSUBACK when the filter containing 0xFF is the sole filter or follows a valid first filter."
+      "excludes": "Excludes answering UNSUBSCRIBE with UNSUBACK when the filter containing 0xFF is the sole filter or follows a valid first filter, or when the sole filter contains a surrogate."
     },
     {
       "version": "3.1.1",
@@ -3855,7 +3855,7 @@
         "witness": "01e23b48778c5b21cae9de82353ed9e1188c8cd432cac097583ba791bd409b86",
         "mutant": "f7aa2d6b9e9d59de56ba8edc80d800d2907c229cb2735faf62aa5743559b5224"
       },
-      "excludes": "Excludes keeping the connection open or returning a complete SUBACK when the filter containing 0xFF is the sole filter or follows a valid first filter."
+      "excludes": "Excludes keeping the connection open or returning a complete SUBACK when the filter containing 0xFF is the sole filter or follows a valid first filter, or when the sole filter contains a surrogate."
     },
     {
       "version": "3.1.1",
@@ -3883,7 +3883,7 @@
         "witness": "c667e307561b19a7466459dd71dfa6489fe51cd53fc6700b45a891d6e2470a0a",
         "mutant": "bb2ca15b809709122ba4a131ee7c03a96a9752cbe9c074acc4d9d640ab802898"
       },
-      "excludes": "Excludes acknowledging an UNSUBSCRIBE with malformed UTF-8 in its sole or second filter, or with a padding byte between two valid filters, while accepting the contiguous control."
+      "excludes": "Excludes acknowledging an UNSUBSCRIBE with malformed UTF-8 (0xFF in its sole or second filter, or a surrogate in its sole one), or with a padding byte between two valid filters, while accepting the contiguous control."
     },
     {
       "version": "5.0",
@@ -5714,7 +5714,7 @@
         "verdict": "sound",
         "source": "audit:L15-DRIFT5"
       },
-      "excludes": "Excludes setting Session Present in a refusal CONNACK for a ClientId independently shown to have a resumable session.",
+      "excludes": "Excludes setting Session Present in a refusal CONNACK of return code 4 or 3 for a ClientId independently shown to have a resumable session.",
       "reviewed": {
         "by": "independent review, l17-r4",
         "at": "3de758400",
@@ -6379,7 +6379,7 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "Excludes discarding the subscription on connection close and thereby losing a matching offline publication before the positive Session Expiry Interval elapses.",
+      "excludes": "Excludes discarding the subscription on connection close and thereby losing a matching offline publication before a Session Expiry Interval of 2 or 300 seconds elapses, or under the one that never does (0xFFFFFFFF).",
       "reviewed": {
         "by": "independent review, assembled repairs",
         "at": "9f9e46e1f",
@@ -8605,7 +8605,7 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "A broker that accepts a PINGREQ whose zero Remaining Length uses two bytes and answers it with PINGRESP would fail this.",
+      "excludes": "A broker that accepts and answers a PINGREQ whose zero Remaining Length uses two bytes, or a QoS 1 PUBLISH whose Remaining Length 127 uses two bytes or 128 three, would fail this.",
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",
@@ -8633,7 +8633,7 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "A broker that accepts and acknowledges the QoS 1 PUBLISH whose zero Property Length uses two bytes would fail this.",
+      "excludes": "A broker that accepts and acknowledges a QoS 1 PUBLISH whose Property Length 0 or 127 uses two bytes, or 128 three, would fail this.",
       "reviewed": {
         "by": "independent review, wave22-drift",
         "at": "cb04a51e",

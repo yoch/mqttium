@@ -18,16 +18,14 @@ use core::borrow::Borrow;
 use crate::command::{Reader, RecipeError};
 use crate::packet::SharedBytes;
 
-/// Maximum number of ordered User Property pairs carried by one PUBLISH.
-pub const MAX_USER_PROPERTIES: usize = 64;
+/// The most bytes these properties take in a PUBLISH: those of the longest
+/// packet a broker receives, which is their only bound, and that of the number
+/// of User Properties.
+pub const MAX_PROPERTY_BYTES: usize = 1_115_136;
 
-/// Maximum aggregate logical byte size of PUBLISH application properties
-/// (sum of string/binary value lengths plus Payload Format Indicator byte).
-pub const MAX_PROPERTY_BYTES: usize = 16_384;
-
-/// The most bytes the canonical form of these properties takes: their logical
-/// bytes, and the flags, the counts and the lengths beside them.
-pub const MAX_CANONICAL_PROPERTY_BYTES: usize = MAX_PROPERTY_BYTES + 1024;
+/// The most bytes the canonical form of these properties takes: the flags and
+/// the length of the User Properties beside those of the packet.
+pub const MAX_CANONICAL_PROPERTY_BYTES: usize = MAX_PROPERTY_BYTES + 5;
 
 const FLAG_PAYLOAD_FORMAT: u8 = 0x01;
 const FLAG_CONTENT_TYPE: u8 = 0x02;
@@ -179,27 +177,8 @@ impl PublishProperties {
             && self.user_properties.is_empty()
     }
 
-    /// Aggregate logical byte size bounded by [`MAX_PROPERTY_BYTES`].
-    #[must_use]
-    pub fn logical_bytes(&self) -> usize {
-        let mut total = usize::from(self.payload_format_indicator.is_some());
-        if let Some(value) = &self.content_type {
-            total = total.saturating_add(value.len());
-        }
-        if let Some(value) = &self.response_topic {
-            total = total.saturating_add(value.len());
-        }
-        if let Some(value) = &self.correlation_data {
-            total = total.saturating_add(value.len());
-        }
-        for (name, value) in self.user_properties.iter() {
-            total = total.saturating_add(name.len()).saturating_add(value.len());
-        }
-        total
-    }
-
     /// Exact MQTT 5 wire length of these properties inside the PUBLISH
-    /// Properties section (excluding the Property Length varint and excluding
+    /// Properties section, [`MAX_PROPERTY_BYTES`] at most (excluding the Property Length varint and excluding
     /// Message Expiry Interval `0x02`).
     #[must_use]
     pub fn wire_len(&self) -> usize {
@@ -254,15 +233,12 @@ impl PublishProperties {
         {
             return Err(RecipeError::InvalidField("correlation_data"));
         }
-        if self.user_properties.len() > MAX_USER_PROPERTIES {
-            return Err(RecipeError::InvalidField("user_properties_count"));
-        }
         for (name, value) in self.user_properties.iter() {
             if !valid_mqtt_utf8(name) || !valid_mqtt_utf8(value) {
                 return Err(RecipeError::InvalidField("user_property"));
             }
         }
-        if self.logical_bytes() > MAX_PROPERTY_BYTES {
+        if self.wire_len() > MAX_PROPERTY_BYTES {
             return Err(RecipeError::InvalidField("publish_properties_size"));
         }
         Ok(())
@@ -339,9 +315,6 @@ impl PublishProperties {
         };
         let content_type = if flags & FLAG_CONTENT_TYPE != 0 {
             let len = usize::from(reader.u16()?);
-            if len > MAX_PROPERTY_BYTES {
-                return Err(RecipeError::InvalidField("publish_properties_size"));
-            }
             let slice = reader.take(len)?;
             Some(
                 SharedBytes::copy_from(slice, MAX_PROPERTY_BYTES)
@@ -352,9 +325,6 @@ impl PublishProperties {
         };
         let response_topic = if flags & FLAG_RESPONSE_TOPIC != 0 {
             let len = usize::from(reader.u16()?);
-            if len > MAX_PROPERTY_BYTES {
-                return Err(RecipeError::InvalidField("publish_properties_size"));
-            }
             let slice = reader.take(len)?;
             Some(
                 SharedBytes::copy_from(slice, MAX_PROPERTY_BYTES)
@@ -365,9 +335,6 @@ impl PublishProperties {
         };
         let correlation_data = if flags & FLAG_CORRELATION_DATA != 0 {
             let len = usize::from(reader.u16()?);
-            if len > MAX_PROPERTY_BYTES {
-                return Err(RecipeError::InvalidField("publish_properties_size"));
-            }
             let slice = reader.take(len)?;
             Some(
                 SharedBytes::copy_from(slice, MAX_PROPERTY_BYTES)
@@ -378,7 +345,7 @@ impl PublishProperties {
         };
         let user_properties = if flags & FLAG_USER_PROPERTIES != 0 {
             let len = reader.u32()? as usize;
-            if len == 0 || len > MAX_CANONICAL_PROPERTY_BYTES {
+            if len == 0 || len > MAX_PROPERTY_BYTES {
                 return Err(RecipeError::InvalidField("publish_properties_size"));
             }
             UserProperties::from_block(reader.take(len)?)?
@@ -471,6 +438,30 @@ mod tests {
             };
             assert!(wrong.check().is_err());
         }
+    }
+
+    /// Nothing but the bytes of a packet bounds the pairs: as many as it has
+    /// room for pass, one more does not.
+    #[test]
+    fn the_pairs_are_bounded_by_the_bytes_of_a_packet_alone() {
+        let of = |pairs: usize| PublishProperties {
+            user_properties: UserProperties::from_pairs(vec![(&b""[..], &b""[..]); pairs]).unwrap(),
+            ..PublishProperties::default()
+        };
+        let most = MAX_PROPERTY_BYTES / 5;
+        let mut encoded = Vec::new();
+        of(most).encode_canonical(&mut encoded).unwrap();
+        assert!(encoded.len() <= MAX_CANONICAL_PROPERTY_BYTES);
+        let decoded = PublishProperties::decode_canonical(&encoded).unwrap();
+        assert_eq!(decoded.user_properties.len(), most);
+        let too_long = Err(RecipeError::InvalidField("publish_properties_size"));
+        assert_eq!(of(most + 1).check(), too_long);
+        encoded[1..5].copy_from_slice(&(5 * (most as u32 + 1)).to_be_bytes());
+        encoded.extend_from_slice(b"\x26\0\0\0\0");
+        assert_eq!(
+            PublishProperties::decode_canonical(&encoded).map(|_| ()),
+            too_long
+        );
     }
 
     #[test]

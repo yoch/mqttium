@@ -74,8 +74,6 @@ use crate::writer::{
 pub const MAX_DELIVERY_SHARDS: usize = 16;
 
 pub(crate) const COORD_CHANNEL_CAP: usize = 4_096;
-/// What the messages on their way to the clients of one core may take.
-pub(crate) const OUTGOING_BYTES: u64 = 64 * 1024 * 1024;
 const IDLE_TICK: Duration = Duration::from_millis(20);
 const BACKPRESSURE_TICK: Duration = Duration::from_millis(1);
 const BOUNDS: Bounds = Bounds {
@@ -1037,7 +1035,7 @@ impl ShardPool {
             max_deliveries: NonZeroU32::new(capacities.stored_messages).expect("nonzero"),
             session_qos2_exchanges: NonZeroU32::new(1).expect("nonzero"),
             account: AccountId::new(1),
-            outgoing_bytes: OUTGOING_BYTES,
+            outgoing_bytes: limits.settings.outgoing_bytes,
             payload_bytes: PayloadBytes::new(64 * 1024 * 1024),
             resolution_delay: LogicalDuration::new(10_000),
             retained_operations: NonZeroU32::new(128).expect("nonzero"),

@@ -469,6 +469,65 @@ fn retained_publish_properties_survive_volatile_snapshot_and_durable_restart() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A retained message with a thousand User Properties, of nearly 1 MiB in all:
+/// a subscriber receives them all in their order, at once and after a restart.
+#[test]
+fn thousands_of_user_properties_are_kept_and_sent_in_their_order() {
+    for mode in ["durable", "log", "volatile"] {
+        let dir = temp_dir(&format!("many-{mode}"));
+        let db = dir.join("broker.sqlite");
+        let mut args = vec!["--storage-mode", mode];
+        if mode == "volatile" {
+            args.extend(["--snapshot-interval", "60"]);
+        }
+        let pairs: Vec<(Vec<u8>, Vec<u8>)> = (0..5_000)
+            .map(|i| {
+                (
+                    format!("n{}", i % 7).into_bytes(),
+                    i.to_string().into_bytes(),
+                )
+            })
+            .chain((0..16).map(|i| (vec![], vec![b'a' + i; 60_000])))
+            .collect();
+        let mut props = Vec::new();
+        for (name, value) in &pairs {
+            props.push(0x26);
+            mqtt_str(name, &mut props);
+            mqtt_str(value, &mut props);
+        }
+        let received = |stream: &mut TcpStream| {
+            let (first, body) = read_frame(stream);
+            let Ok(Packet::Core(InboundPacket::Publish {
+                properties: Some(props),
+                ..
+            })) = codec::decode(first, &body, BOUNDS)
+            else {
+                panic!("{mode}: {first:#x}, no PUBLISH with properties");
+            };
+            let sent = pairs.iter().map(|(n, v)| (n.as_slice(), v.as_slice()));
+            assert!(props.user_properties.iter().eq(sent), "{mode}");
+        };
+
+        let (broker, addr) = spawn_broker(&db, &dir.join("events1.jsonl"), &args);
+        let mut live = connect_v5(addr, "many-live", None);
+        subscribe_v5(&mut live, 1, "state/#", 1);
+        let mut publisher = connect_v5(addr, "many-pub", None);
+        publish_v5(&mut publisher, "state/a", 1, true, Some(1), &props, b"x");
+        received(&mut live);
+        assert_eq!(read_frame(&mut publisher).0, 0x40, "{mode}");
+        drop((live, publisher));
+        stop_broker(broker);
+
+        let (broker, addr) = spawn_broker(&db, &dir.join("events2.jsonl"), &args);
+        let mut later = connect_v5(addr, "many-later", None);
+        subscribe_v5(&mut later, 1, "state/#", 1);
+        received(&mut later);
+        drop(later);
+        stop_broker(broker);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[test]
 fn subscriber_maximum_packet_size_accounts_for_publish_properties() {
     let dir = temp_dir("max-packet-props");

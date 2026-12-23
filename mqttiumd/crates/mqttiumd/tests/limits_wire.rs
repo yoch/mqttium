@@ -1172,6 +1172,189 @@ fn the_longest_topics_are_served() {
     }
 }
 
+/// `mqttiumd_outgoing_messages_limit` 8M, 2 MiB for the QoS 0 messages of each
+/// of two shards: one of 1 MiB reaches its eight receivers, since its payload
+/// is counted once.
+#[test]
+fn a_message_to_many_counts_its_payload_once() {
+    small("mqttiumd_outgoing_messages_limit 8M\n", |broker| {
+        let mut receivers: Vec<Client> = (0..8)
+            .map(|n| {
+                let (mut client, _) = Client::session(broker.addr, &format!("r{n}"), true, 0);
+                assert_eq!(client.subscribe(1, &[("big", 0)]), [0]);
+                client
+            })
+            .collect();
+        let (mut source, _) = Client::session(broker.addr, "source", true, 0);
+        let payload = vec![b'p'; 1 << 20];
+        source.send(&publish("big", 0, false, 0, None, &payload));
+        for receiver in &mut receivers {
+            assert!(receiver.next_message().payload == payload);
+        }
+    });
+}
+
+/// 1 MiB for the stored messages on their way out, in each shard if there are
+/// some, on the durable store: `silent` sessions subscribed to `big`, away,
+/// have `messages` each when `check` starts.
+fn with_a_backlog(
+    silent: usize,
+    shards: usize,
+    messages: &[Vec<u8>],
+    check: impl Fn(&Broker, &mut Client),
+) {
+    eprintln!("{silent} sessions, {shards} shards");
+    let lines = format!(
+        "mqttiumd_outgoing_messages_limit {}M\nmax_inflight_messages 4\n",
+        2 * shards.max(1)
+    );
+    let count = shards.to_string();
+    let mut extra = vec!["--storage-mode", "durable"];
+    if shards > 0 {
+        extra.extend(["--delivery-shards", &count]);
+    }
+    let broker = Broker::configured(&lines, &extra);
+    for n in 0..silent {
+        let (mut client, _) = Client::session(broker.addr, &format!("away{n}"), true, KEEP);
+        assert_eq!(client.subscribe(1, &[("big", 1)]), [1]);
+        client.disconnect();
+    }
+    let (mut source, _) = Client::session(broker.addr, "source", true, 0);
+    for (id, payload) in (1..).zip(messages) {
+        source.send(&publish("big", 1, false, id, None, payload));
+        assert_eq!(accepted(ack_reason(&source.expect(0x40))), 0);
+    }
+    check(&broker, &mut source);
+}
+
+/// Waits until `count` is `value`.
+fn reaches(count: &AtomicU64, value: u64) {
+    let end = Instant::now() + Duration::from_secs(60);
+    while count.load(Ordering::Relaxed) < value {
+        assert!(Instant::now() < end, "{count:?} of {value} after 60 s");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Clients that read and acknowledge nothing do not keep the others from their
+/// messages, however many they are: a message holds no room once it is
+/// written, nor while its client has no place for it. The messages have
+/// different lengths, one above half of the room. Each client that
+/// acknowledges at last has them all, in their order.
+#[test]
+fn clients_that_acknowledge_nothing_leave_the_room_to_the_others() {
+    let messages: Vec<Vec<u8>> = (0..12u8)
+        .map(|n| vec![n; [700 << 10, 100 << 10, 10, 300 << 10][usize::from(n) % 4]])
+        .collect();
+    for (silent, shards) in [(5, 0), (5, 2), (50, 0), (50, 2)] {
+        with_a_backlog(silent, shards, &messages, |broker, source| {
+            let (mut other, _) = Client::session(broker.addr, "other", true, 0);
+            assert_eq!(other.subscribe(1, &[("small", 1)]), [1]);
+            let (full, answered) = (AtomicU64::new(0), AtomicU64::new(0));
+            std::thread::scope(|scope| {
+                for n in 0..silent {
+                    let (messages, full, answered) = (&messages, &full, &answered);
+                    scope.spawn(move || {
+                        let name = format!("away{n}");
+                        let (mut client, present) =
+                            Client::session(broker.addr, &name, false, KEEP);
+                        assert!(present);
+                        client.send(&PINGREQ);
+                        let mut next = |client: &mut Client| loop {
+                            let (first, body) = client.read();
+                            if first != 0xd0 {
+                                return message(first, &body);
+                            }
+                        };
+                        let mut unacknowledged: Vec<Message> =
+                            (0..4).map(|_| next(&mut client)).collect();
+                        full.fetch_add(1, Ordering::Relaxed);
+                        reaches(answered, 1);
+                        for (place, payload) in messages.iter().enumerate() {
+                            let got = unacknowledged.remove(0);
+                            assert!(got.payload == *payload, "{name}: message {place}");
+                            client.send(&packet(0x40, &got.id.to_be_bytes()));
+                            if place + 4 < messages.len() {
+                                unacknowledged.push(next(&mut client));
+                            }
+                        }
+                    });
+                }
+                // The silent clients have what their window takes.
+                reaches(&full, silent as u64);
+                for n in 0..3u8 {
+                    source.send(&publish("small", 1, false, 100, None, &[n]));
+                    assert_eq!(accepted(ack_reason(&source.expect(0x40))), 0);
+                    assert_eq!(other.next_message().payload, [n]);
+                }
+                answered.store(1, Ordering::Relaxed);
+            });
+        });
+    }
+}
+
+/// How much the memory of `broker` grows, in MiB, while `readers` clients run
+/// `read` at once.
+fn growth(broker: &Broker, readers: usize, read: impl Fn(usize) + Sync) -> u64 {
+    let anonymous = || {
+        let path = format!("/proc/{}/status", broker.child.id());
+        let status = std::fs::read_to_string(path).expect("the status of the broker");
+        let line = status.lines().find_map(|l| l.strip_prefix("RssAnon:"));
+        let kib = line.and_then(|l| l.split_whitespace().next());
+        kib.and_then(|k| k.parse::<u64>().ok()).expect("RssAnon") >> 10
+    };
+    let before = anonymous();
+    let mut peak = before;
+    std::thread::scope(|scope| {
+        let read = &read;
+        let all: Vec<_> = (0..readers).map(|n| scope.spawn(move || read(n))).collect();
+        while !all.iter().all(std::thread::ScopedJoinHandle::is_finished) {
+            peak = peak.max(anonymous());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    eprintln!("RssAnon: {before} MiB, then {peak} MiB at most");
+    peak - before
+}
+
+/// The stored messages of many sessions that come back at once are read as
+/// far as the limit has room for them, and so are the retained messages of
+/// many new subscribers: 64 clients with 2 MiB each take a quarter of these
+/// 128 MiB at most, the buffers of their connections included.
+#[test]
+fn many_clients_read_their_messages_within_the_limit() {
+    const CLIENTS: usize = 64;
+    let messages = vec![vec![b'm'; 256 << 10]; 8];
+    for shards in [0, 2] {
+        with_a_backlog(CLIENTS, shards, &messages, |broker, source| {
+            let took = growth(broker, CLIENTS, |n| {
+                let name = format!("away{n}");
+                let (mut client, present) = Client::session(broker.addr, &name, false, KEEP);
+                assert!(present);
+                for payload in &messages {
+                    assert!(client.next_message().payload == *payload, "{name}");
+                }
+            });
+            assert!(took <= 32, "sessions that come back: {took} MiB");
+
+            for (id, payload) in (100..).zip(&messages) {
+                let topic = format!("kept/{id}");
+                source.send(&publish(&topic, 1, true, id, None, payload));
+                assert_eq!(accepted(ack_reason(&source.expect(0x40))), 0);
+            }
+            let took = growth(broker, CLIENTS, |n| {
+                let name = format!("new{n}");
+                let (mut client, _) = Client::session(broker.addr, &name, true, 0);
+                assert_eq!(client.subscribe(1, &[("kept/+", 1)]), [1]);
+                for payload in &messages {
+                    assert!(client.next_message().payload == *payload, "{name}");
+                }
+            });
+            assert!(took <= 32, "new subscribers: {took} MiB");
+        });
+    }
+}
+
 /// `mqttiumd_max_receivers` 2: a third subscriber of one filter is refused; a
 /// message that three subscribers would have through two filters goes to none,
 /// and to two once one gives up.

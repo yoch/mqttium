@@ -140,7 +140,7 @@ written and which follow the clients, and when
 how many it has room for:
 
 ```text
-mqttiumd: limits: global_max_clients 100000 (written), mqttiumd_max_subscriptions 500000 (5 per client), mqttiumd_max_subscriptions_per_client 16384, mqttiumd_max_stored_messages 1000000 (10 per client), mqttiumd_max_retained_messages 4096, mqttiumd_max_wills 100000 (1 per client), mqttiumd_max_receivers 1024; the 268435456 bytes of mqttiumd_stored_messages_limit 25% hold at most 229376 messages of one receiver and 32768 Wills
+mqttiumd: limits: global_max_clients 100000 (written), mqttiumd_max_subscriptions 500000 (5 per client), mqttiumd_max_subscriptions_per_client 16384, mqttiumd_max_stored_messages 1000000 (10 per client), mqttiumd_max_retained_messages 4096, mqttiumd_max_wills 100000 (1 per client), mqttiumd_max_receivers 1024; the 268435456 bytes of mqttiumd_stored_messages_limit 25% hold at most 203889 messages of one receiver and 29127 Wills
 ```
 
 `mqttiumd_stored_messages_limit` (`--stored-messages-limit` on the command
@@ -162,29 +162,55 @@ its properties again, not its payload; a QoS 2 message that waits for its
 PUBREL once every receiver has it, its topic and its properties; a Will, its
 payload, its topic, the ClientID and the user of its client, and 1,024 bytes.
 
-The messages may take seven eighths of the limit, the retained ones, which are
-among them, half of it: a new message past that is refused, those accepted are
+The messages may take seven ninths of the limit, the retained ones, which are
+among them, four ninths: a new message past that is refused, those accepted are
 kept. A retained message at QoS 0 is not refused, since its clients may have
 read it already: without room for all of it, its value is kept and the absent
 sessions miss it; without room for its value, the topic has no retained value
-any more. Either is one `qos0_dropped` record, with `capacity_exceeded`. The
-last eighth is for the Wills of the clients that are connected or left without
-a DISCONNECT, and for the messages they become: that of a Will takes the place
-its Will had. So the client whose queue fills the store and whose connection
-is cut has its Will published at once, comes back, and empties its queue. The
-whole limit is never passed: as long as the store stays full, the messages of
-the Wills that no receiver has acknowledged take from the last eighth. Once
-they fill it, a CONNECT with a Will is refused (0x80, or return code 3 in MQTT
-3.1.1), and a Will for several absent receivers may have to wait, each of them
-after the first counting 256 bytes more. The number of the stored messages is
-limited in the same way (`mqttiumd_max_stored_messages`): of 65,536, a message
-counting for one with each of its receivers and a Will for one, seven eighths
-(57,344) are for the messages.
-The journal's `stored_messages_limit` record gives what the run obtained:
-`setting`, `of` (what it is a part of), `total_bytes`, `available_bytes`
-(`durable` only: what is free, or taken by the store already), `stored_bytes`,
-the whole, and its shares `message_bytes`, `retained_bytes` and `will_bytes`.
-A limit above `available_bytes` draws a start-up warning.
+any more. Either is one `qos0_dropped` record, with `capacity_exceeded`.
+Another ninth is for the Wills of the clients that are connected or left
+without a DISCONNECT, and for the messages they become: that of a Will takes
+the place its Will had. So the client whose queue fills the store and whose
+connection is cut has its Will published at once, comes back, and empties its
+queue. The limit is never passed: as long as the store stays full, the messages
+of the Wills that no receiver has acknowledged take from the ninth of the
+Wills. The last ninth is set apart for the retained messages that are replaced
+while a new subscriber has yet to receive them; nothing takes it in this
+version. Once the Wills fill theirs, a CONNECT with a Will is refused (0x80, or
+return code 3 in MQTT 3.1.1), and a Will for several absent receivers may have
+to wait, each of them after the first counting 256 bytes more. The number of
+the stored messages is limited too (`mqttiumd_max_stored_messages`): of
+65,536, a message counting for one with each of its receivers and a Will for
+one, seven eighths (57,344) are for the messages, the last for the Wills. The
+journal's `stored_messages_limit` record gives what the run obtained: `setting`, `of`
+(what it is a part of), `total_bytes`, `available_bytes` (`durable` only: what
+is free, or taken by the store already), `limit_bytes`, the whole,
+`stored_bytes`, the eight ninths of the messages and the Wills, and its shares
+`message_bytes`, `retained_bytes` and `will_bytes`. A limit above
+`available_bytes` draws a start-up warning.
+
+`mqttiumd_outgoing_messages_limit` is the limit of the outgoing messages, those
+on their way to the clients: half of it for those at QoS 0 that wait for the
+turn of their client, half for those at QoS 1 and 2 loaded from the store to be
+sent. It is a percentage of the memory of the machine, or of its container, or
+a size, written as above. Where it is not written, it is 6%, and never less
+than 128 MiB. With delivery shards, each has an equal part. The incoming
+messages, being accepted, do not count in it: they have 64 MiB of their own.
+
+A QoS 0 message counts its payload once, and its topic, its properties and 320
+bytes for each receiver; one at QoS 1 or 2 counts its payload, its topic and
+its properties for each. A QoS 0 message that has no room for all its receivers
+reaches those it has room for and is lost for the others: the journal's
+`qos0_dropped` record gives their number (`receivers`), with the reason
+`capacity_exceeded`. One at QoS 1 or 2 waits in the store. It leaves the count
+once it is written or acknowledged, so that a client that acknowledges nothing
+does not keep the others from their messages. No limit is too small to work:
+each part can be passed by one message, 1,115,136 bytes at most, the largest
+packet. At QoS 1 or 2 it is loaded beside half of the part at most, and at QoS 0
+it is sent when no other waits. The journal's
+`outgoing_messages_limit` record gives what the run obtained: `setting`, `of`
+and `total_bytes` as above, `outgoing_bytes`, the whole, `parts`, and what each
+part may take of each kind, `qos0_bytes` and `loaded_bytes`.
 
 In the `log` mode, what an image of the store takes while it is written is not
 in the limit: until then the messages that end keep their memory, and the rows
@@ -202,7 +228,9 @@ refused with `store_over_limit`, whose record names the `limit`
 `max_route_targets`, `max_retained_topics`, `max_wills`, `references`,
 `exchange_slots`, `receipt_slots`, `stored_bytes`, `retained_bytes` or
 `will_bytes`), what the store holds (`held`), what is `allowed` and the
-`setting` to raise, where one sizes it. That is decided before the run
+`setting` to raise, where one sizes it. Of `mqttiumd_stored_messages_limit`,
+`allowed` is the part above: eight ninths for `stored_bytes`, four for
+`retained_bytes`, one for `will_bytes`. That is decided before the run
 writes anything: a refused start changes nothing of what the store holds, a log
 whose end is torn or a checkpoint in progress included, and it opens again
 under limits that have room. Only a change of the file that a power cut
@@ -513,9 +541,9 @@ An MQTT 5 publication carries its application properties end to end
 Indicator, Content Type, Response Topic, Correlation Data and its User
 Properties, in their order. They are stored with the publication, sent
 unaltered to MQTT 5 subscribers, live and in retained replay, and left out
-of the PUBLISH an MQTT 3.1.1 subscriber receives. A publication may carry up
-to 64 User Properties and 16,384 bytes of these properties in all; one more
-property, or one byte more, is refused with 0x95. A Payload Format
+of the PUBLISH an MQTT 3.1.1 subscriber receives. Only the length of the
+packet, 1,115,136 bytes, bounds them and the number of User Properties; a
+longer packet is refused with 0x95. A Payload Format
 Indicator of 1 over a payload that is not UTF-8 is refused with 0x99. A
 Will that carries any property other than a zero Will Delay Interval, a
 User Property included, is refused at CONNECT.
@@ -721,15 +749,8 @@ each binding names a distinct live delivery row. They are not the PUBLISH
 window: PUBRELs a resumed session is sent again take no place of the new
 connection's window, so one connection may hold more bindings than its window.
 QoS 0 messages have
-a volatile queue of 32,768 entries, one for each receiver. The messages on
-their way to the clients may take 64 MiB for those at QoS 0, and 64 MiB for
-those at QoS 1 and 2 that are loaded from the store. A QoS 0 message counts its
-payload once, and its topic, its properties and 320 bytes for each receiver;
-one at QoS 1 or 2 counts its payload, its topic and its properties for each. A
-QoS 0 message that has no room for all its receivers reaches those it has room
-for and is lost for the others: one `qos0_dropped` record gives their number
-(`receivers`), with `capacity_exceeded`. One at QoS 1 or 2 waits in the store.
-With delivery shards, each has these limits. The frozen profile had 128 entries and 4 MiB for each. The durable
+a volatile queue of 32,768 entries. The memory of both is that of
+`mqttiumd_outgoing_messages_limit`. The frozen profile had 128 entries and 4 MiB for each. The durable
 account has 65,536 references and 32,768 exchange slots, and the memory
 `mqttiumd_stored_messages_limit` gives the stored messages, shared by incoming QoS 2 and claimed outgoing QoS 1 and 2. Seven eighths of the references are for the messages, the whole for those the Wills become. For outgoing QoS 1 and 2 the broker caps the active PUBLISH window at
 256 per connection and honors a smaller Receive Maximum from the peer. The
@@ -919,9 +940,9 @@ applicable, and one of `message_expired`, `temporal_uncertain`,
 `no_subscribers`, `destination_absent`, `capacity_exceeded`,
 `packet_too_large`, `connection_closed`, `output_saturated`,
 `access_revoked` or `write_failed`, and with the number of receivers that lose
-the message. Each loses it on its own: one the queue has no room for, and one
-that is closed, absent, slow/saturated or undersized, while independent
-destinations and controls progress. A local or ambiguous write
+the message. Each loses it on its own: one the memory or the queue has no room
+for, or a closed, absent, slow/saturated or undersized one, while the others and
+the controls progress. A local or ambiguous write
 outcome never grants a new attempt on another connection.
 
 A QoS 0 PUBLISH with RETAIN reaches the connected sessions by the same path, at
@@ -1617,7 +1638,7 @@ Will variants outside the received profile and general migration remain separate
 ## Durable retained values (record 0032)
 
 The normal preview stores up to 4,096 exact retained topics
-(`mqttiumd_max_retained_messages`), which may take half of
+(`mqttiumd_max_retained_messages`), which may take four ninths of
 `mqttiumd_stored_messages_limit` (32 topics and 1 MiB in the frozen profile).
 Each topic owns one reference independently of subscribers
 and producer session lifetime. It records the original producer ClientID for
@@ -1752,8 +1773,8 @@ targets. Offline recipients remain responsible references after source expiry.
 Existing receipt retirement protects kind17 publication/payload identities.
 
 There are at most 4,096 intentions by default (`mqttiumd_max_wills`), of 65,535 payload bytes and
-`mqttiumd_max_topic_bytes` topic bytes each. They and the messages they become have the last eighth of
-`mqttiumd_stored_messages_limit`, and of the number of stored messages, that no
+`mqttiumd_max_topic_bytes` topic bytes each. They and the messages they become have a ninth of
+`mqttiumd_stored_messages_limit`, and an eighth of the number of stored messages, that no
 other message takes. The receipts of the CONNECTs with a Will are bounded in the
 stores too, at 16 MiB, which the waits of the owner and the sweep of a start keep
 out of reach: a CONNECT waits for a collection, it is not refused. The session,

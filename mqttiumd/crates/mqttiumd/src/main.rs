@@ -4,7 +4,7 @@ use mqttiumd::{
     config,
     runtime::{Config, Limits, run},
     security::{Security, TlsFiles},
-    stored_memory::StoredMessagesLimit,
+    stored_memory::SizeSetting,
     writer::{self, Hooks, StorageMode},
 };
 use std::path::{Path, PathBuf};
@@ -316,11 +316,8 @@ fn from_arguments(
                     .map_err(|_| "invalid queued message limit".to_owned())?;
             }
             "--stored-messages-limit" => {
-                let limit = StoredMessagesLimit::parse(&value).ok_or_else(|| {
-                    format!(
-                        "--stored-messages-limit expects {}",
-                        StoredMessagesLimit::EXPECTED
-                    )
+                let limit = SizeSetting::parse(&value).ok_or_else(|| {
+                    format!("--stored-messages-limit expects {}", SizeSetting::EXPECTED)
                 })?;
                 settings.stored_messages_limit = Some(limit);
             }

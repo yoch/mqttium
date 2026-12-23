@@ -243,7 +243,7 @@ fn a_store_over_the_limit_of_the_run_is_refused_and_opens_again() {
         broker.stop();
         assert_eq!(
             details(&db, "stored_messages_limit")["stored_bytes"],
-            "4194304"
+            "3728271"
         );
 
         let args = limited(&db, mode, "1M");
@@ -257,14 +257,14 @@ fn a_store_over_the_limit_of_the_run_is_refused_and_opens_again() {
                 "code": "store_over_limit",
                 "limit": "stored_bytes",
                 "held": HELD.to_string(),
-                "allowed": "1048576",
+                "allowed": "932068",
                 "setting": "mqttiumd_stored_messages_limit",
             }),
             "{mode}"
         );
 
         // Another limit, that has room for it.
-        let mut broker = Broker::start(&limited(&db, mode, "3700K"));
+        let mut broker = Broker::start(&limited(&db, mode, "4000K"));
         assert_eq!(broker.retained(2), [900_000, 900_000], "{mode}");
         broker.stop();
         let _ = std::fs::remove_dir_all(&dir);
@@ -318,6 +318,34 @@ fn a_store_over_a_count_of_the_run_names_the_setting_to_raise() {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// `mqttiumd_outgoing_messages_limit` is recorded at each start: half for the
+/// messages at QoS 0, half for those loaded from the store, in equal parts for
+/// the delivery shards. The smallest size starts with the most shards.
+#[test]
+fn a_start_records_what_the_outgoing_messages_may_take() {
+    let dir = temp_dir("outgoing");
+    let db = dir.join("store.sqlite");
+    let conf = dir.join("mosquitto.conf");
+    std::fs::write(
+        &conf,
+        "allow_anonymous true\nmqttiumd_outgoing_messages_limit 1M\n",
+    )
+    .unwrap();
+    for (shards, parts, half) in [("0", 1, "524288"), ("16", 16, "32768")] {
+        let mut args = vec!["-c".to_owned(), conf.to_str().unwrap().to_owned()];
+        args.extend(limited(&db, "durable", "4M"));
+        args.extend(["--delivery-shards".to_owned(), shards.to_owned()]);
+        Broker::start(&args).stop();
+        let limit = details(&db, "outgoing_messages_limit");
+        assert_eq!(limit["setting"], "1048576", "{limit}");
+        assert_eq!(limit["outgoing_bytes"], "1048576", "{limit}");
+        assert_eq!(limit["parts"], parts, "{limit}");
+        assert_eq!(limit["qos0_bytes"], half, "{limit}");
+        assert_eq!(limit["loaded_bytes"], half, "{limit}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Places the system does not give refuse the start: the record names the
@@ -437,7 +465,9 @@ fn a_start_records_what_the_stored_messages_may_take() {
         assert_eq!(share["setting"], "10%", "{share}");
         assert!(share["of"].as_str().unwrap().starts_with(of), "{share}");
         let bytes = |name: &str| share[name].as_str().unwrap().parse::<u64>().unwrap();
-        assert_eq!(bytes("stored_bytes"), bytes("total_bytes") / 10, "{share}");
+        let limit = bytes("limit_bytes");
+        assert_eq!(limit, bytes("total_bytes") / 10, "{share}");
+        assert_eq!(bytes("stored_bytes"), limit - limit / 9, "{share}");
         assert_eq!(bytes("retained_bytes"), bytes("stored_bytes") / 2);
         assert_eq!(bytes("will_bytes"), bytes("stored_bytes") / 8);
         assert_eq!(

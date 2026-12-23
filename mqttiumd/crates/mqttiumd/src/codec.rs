@@ -8,7 +8,7 @@ use mqttiumd_contract::packet::{
     AckReason, InboundPacket, OutboundFrame, PubackReason, Qos, Qos2Ack, SharedBytes,
 };
 use mqttiumd_contract::properties::{
-    MAX_PROPERTY_BYTES, MAX_USER_PROPERTIES, PublishProperties, UserProperties, varint_len,
+    MAX_PROPERTY_BYTES, PublishProperties, UserProperties, varint_len,
 };
 use mqttiumd_contract::pubsub::{FilterList, MAX_FILTERS, SubscriptionFilter, SubscriptionOptions};
 use mqttiumd_contract::session::SessionExpiry;
@@ -596,7 +596,6 @@ struct Properties<'a> {
     /// Encoded as in the packet, where they are nearly always side by side:
     /// a part of it.
     user_properties: Cow<'a, [u8]>,
-    user_property_count: usize,
     unsupported: bool,
     /// An Authentication Method was given: no method is supported.
     authentication: bool,
@@ -677,10 +676,6 @@ fn properties<'a>(input: &mut Cursor<'a>, context: Context) -> Result<Properties
             (Context::Publish, 0x08, Property::Text(s)) => result.response_topic = Some(s),
             (Context::Publish, 0x09, Property::Binary(b)) => result.correlation_data = Some(b),
             (Context::Publish, 0x26, _) => {
-                if result.user_property_count >= MAX_USER_PROPERTIES {
-                    return Err(oversized("TooManyUserProperties"));
-                }
-                result.user_property_count += 1;
                 match &mut result.user_properties {
                     Cow::Borrowed(block) if block.is_empty() || user_end == start => {
                         *block = &cursor.bytes[start - block.len()..cursor.at];
@@ -1225,17 +1220,6 @@ fn valid_publish(
         || props.response_topic.is_some()
         || props.correlation_data.is_some()
         || !props.user_properties.is_empty();
-    if has_props {
-        let logical_bytes = usize::from(props.payload_format_indicator.is_some())
-            .saturating_add(props.content_type.map_or(0, <[u8]>::len))
-            .saturating_add(props.response_topic.map_or(0, <[u8]>::len))
-            .saturating_add(props.correlation_data.map_or(0, <[u8]>::len))
-            // The identifier and two lengths beside the text of each pair.
-            .saturating_add(props.user_properties.len() - 5 * props.user_property_count);
-        if logical_bytes > MAX_PROPERTY_BYTES {
-            return Err(oversized("PublishPropertiesTooLarge"));
-        }
-    }
     // Check every field before making any application-owned copy.
     if topic_bytes.len() > bounds.max_topic {
         return Err(topic_refused("TopicTooLarge"));
