@@ -556,7 +556,9 @@ enum DeliveryFactKind {
 }
 
 /// Prefix-stripped compact representation of `CommitFacts` for retained
-/// terminal operations: zero heap allocations for hot QoS 1/2 facts.
+/// terminal operations: zero heap allocations for hot QoS 1/2 facts. As a
+/// receipt has them (`CommitFacts::in_receipt`): one operation may be known
+/// from its answer and from its receipt, in either order.
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum CompactFacts {
     PublicationAdmitted {
@@ -653,7 +655,7 @@ impl CompactFacts {
                     claim_seq: claim.sequence(),
                 }
             }
-            other => Self::Boxed(alloc::boxed::Box::new(other)),
+            other => Self::Boxed(alloc::boxed::Box::new(other.in_receipt())),
         }
     }
 
@@ -773,7 +775,7 @@ impl CompactFacts {
                     && claim.owner() == *claim_owner
                     && claim.sequence() == *claim_seq
             }
-            (Self::Boxed(stored), other) => **stored == other,
+            (Self::Boxed(stored), other) => **stored == other.in_receipt(),
             _ => false,
         }
     }

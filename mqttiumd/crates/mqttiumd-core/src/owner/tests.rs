@@ -5108,6 +5108,12 @@ fn pubsub_flight(world: &mut World, input: Input) -> Flight {
             replayed: 0,
             replayed_qos0: Some(0),
         },
+        Recipe::TimedReplaySubscriptions(c) => CommitFacts::SubscriptionsChanged {
+            session: c.replay.update.session,
+            route_revision: c.replay.update.route_revision.checked_next().unwrap(),
+            replayed: 0,
+            replayed_qos0: Some(0),
+        },
         Recipe::RetainedQos0(c) => CommitFacts::RetainedQos0Stored {
             publication: c.publication,
         },
@@ -5921,6 +5927,48 @@ fn a_row_said_between_two_pages_keeps_the_lane_closed() {
         idle_turn(&mut world, session);
     }
     assert_eq!(volatile_frames(&run_volatile(&mut world), 11).len(), 1);
+}
+
+/// A SUBSCRIBE whose answer is late is resolved from its receipt, which does
+/// not keep how many copies it brought at QoS 0. Whichever comes first, the
+/// other does not contradict it. With no count known the lane of its session
+/// is closed, and opens after the reads though there was no copy.
+#[test]
+fn a_subscribe_known_from_its_receipt_agrees_with_its_late_answer() {
+    let session = SessionId::new(2);
+    for receipt_first in [true, false] {
+        let mut world = burst_world();
+        world.applied(Input::MessageClock {
+            now: MessageTime {
+                domain: [9; 32],
+                tick: 1,
+            },
+        });
+        let flight = pubsub_flight(&mut world, subscribe(11, 9, b"fresh"));
+        world.applied(deadline(flight.deadline));
+        let resolution = world.drain();
+        assert_eq!(kinds(&resolution), ["ResolveAndFence", "ArmDeadline"]);
+        let from_receipt = Input::StoreResult {
+            effect: resolution[0].0,
+            operation: flight.operation,
+            reply: StoreReply::Outcome(StoreOutcome::Committed(flight.facts.in_receipt())),
+        };
+        let (first, late) = if receipt_first {
+            (from_receipt, committed(&flight))
+        } else {
+            (committed(&flight), from_receipt)
+        };
+        world.applied(first);
+        assert_eq!(kinds(&world.drain()), ["EmitSuback"]);
+        absorbed(&mut world, late);
+        world.applied(qos0_packet(CONN, 1, b"p1/example"));
+        let mut read = vec![volatile_frames(&run_volatile(&mut world), 11).len()];
+        for _ in 0..2 {
+            idle_turn(&mut world, session);
+        }
+        read.push(volatile_frames(&run_volatile(&mut world), 11).len());
+        assert_eq!(read, if receipt_first { [0, 1] } else { [1, 0] });
+    }
 }
 
 /// The messages that wait in a closed lane, none of them written, end with

@@ -101,7 +101,9 @@ pub enum RejectReason {
 }
 
 impl CommitFacts {
-    /// These facts as read back from a receipt.
+    /// These facts as read back from a receipt. `replayed_qos0` is the only
+    /// one an answer has and a receipt has not: another must be left out
+    /// here too, or an answer would seem to contradict its own receipt.
     #[must_use]
     pub fn in_receipt(mut self) -> Self {
         if let Self::SubscriptionsChanged { replayed_qos0, .. } = &mut self {
