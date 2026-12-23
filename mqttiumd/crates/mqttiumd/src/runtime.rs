@@ -1,4 +1,5 @@
 //! One bounded owner reactor, independent socket tasks and a single SQLite writer.
+use crate::capacities::Capacities;
 use crate::session_time::{SessionClock, logical_now};
 use crate::{
     codec::{self, Bounds, Packet, Version},
@@ -40,7 +41,7 @@ use mqttiumd_contract::session::{
 };
 use mqttiumd_contract::step::{StepOutcome, TurnGrant};
 use mqttiumd_core::filter_hash::FilterKey;
-use mqttiumd_core::owner::{InlineClaimOracle as _, Owner, OwnerConfig, TURN_WORK};
+use mqttiumd_core::owner::{InlineClaimOracle as _, Owner, OwnerConfig};
 use mqttiumd_store_api::{
     ExpiryCursor, ReadError, ReadPhase, SessionClockAnchor, SessionClockReading,
 };
@@ -116,14 +117,6 @@ const fn reply_storage_taken() -> usize {
     0
 }
 const ORDINARY_INPUTS: usize = 92;
-/// The exchange slots of the owner: every session's window of exchanges
-/// (record 0061).
-pub(crate) const OWNER_EXCHANGE_SLOTS: usize = crate::writer::SESSIONS * crate::receiving::MAXIMUM;
-/// The rows of an owner's delivery table (`start.rs`, `delivery_shard.rs`):
-/// every reference the store admits, since a recovery hands the owner every
-/// stored delivery, those of absent sessions included. It is also the bound
-/// of the outgoing bindings (`Limits::outgoing_bindings`).
-pub(crate) const OWNER_DELIVERY_ROWS: usize = crate::writer::MAX_REFERENCES;
 /// Maximum concurrent distinct non-destructive session openings in flight on
 /// the reserved control lane (ADR 0048 amended for reserve R4 / MSessionOpenBatch).
 const LIFECYCLE_IN_FLIGHT: usize = 16;
@@ -355,7 +348,7 @@ pub(super) enum Reserved {
     /// An outgoing packet identifier bound to its delivery: not reserved,
     /// bounded. Each binding, and each PUBLISH or PUBREL frame waiting in
     /// the box, names a distinct live delivery row of the owner, whose
-    /// table has `OWNER_DELIVERY_ROWS` rows at most.
+    /// table has `Capacities::delivery_rows` rows at most.
     Bindings,
     /// A continuation of the core: not reserved, bounded. It takes no
     /// ordinary place (`ordinary_room`); the core runs one QoS 0
@@ -496,7 +489,7 @@ pub struct Limits {
     /// Effects the core may hold between two dispatches.
     effect_box: usize,
     /// Outgoing packet identifiers in flight: the rows of an owner's
-    /// delivery table (`OWNER_DELIVERY_ROWS`). Each binding, and each PUBLISH
+    /// delivery table (`Capacities::delivery_rows`). Each binding, and each PUBLISH
     /// or PUBREL waiting in the box, names a distinct live delivery row of
     /// the owner that emitted it: a connection's window does not bound
     /// them, since the PUBRELs sent again on a resumed session take no
@@ -510,6 +503,8 @@ pub struct Limits {
     pass_facts: usize,
     /// Maximum step transitions applied by one pass over the inputs.
     pub(crate) drain_steps: usize,
+    /// The work the core may do for one input (`Capacities::turn_work`).
+    pub(crate) turn_work: WorkUnits,
     /// The operator settings applied on the data path (`settings.rs`).
     pub(crate) settings: crate::settings::Applied,
 }
@@ -517,11 +512,17 @@ pub struct Limits {
 impl Limits {
     /// A session is durable and the store holds this many: more transports
     /// than sessions could never all be established.
-    pub const MAX_CONNECTIONS: usize = crate::writer::SESSIONS;
+    pub const MAX_CONNECTIONS: usize = Capacities::DEFAULT.sessions();
     /// The profile every reception before record 0044 ran with.
     const BOUNDED_CONNECTIONS: usize = 16;
     pub const BOUNDED: Self = Self::new(Self::BOUNDED_CONNECTIONS);
     pub const DEFAULT: Self = Self::new(Self::MAX_CONNECTIONS);
+
+    /// What the run holds at most.
+    #[inline]
+    pub(crate) const fn capacities(&self) -> &Capacities {
+        &self.settings.capacities
+    }
 
     /// The places of the ordinary lane that business packets leave free:
     /// an eighth of it. Acknowledgements, PINGREQ and DISCONNECT are read
@@ -578,11 +579,12 @@ impl Limits {
             // is never what keeps a window-respecting client waiting.
             ordinary_inputs: ORDINARY_INPUTS * scale + connections * crate::receiving::MAXIMUM,
             effect_box,
-            outgoing_bindings: OWNER_DELIVERY_ROWS,
+            outgoing_bindings: Capacities::DEFAULT.delivery_rows(),
             timers: TIMERS * scale,
             in_flight,
             pass_facts,
             drain_steps,
+            turn_work: Capacities::DEFAULT.turn_work(),
             settings: crate::settings::Applied::DEFAULT,
         }
     }
@@ -590,6 +592,8 @@ impl Limits {
     /// These limits, applying the operator `settings`.
     #[must_use]
     pub const fn with_settings(mut self, settings: crate::settings::Applied) -> Self {
+        self.outgoing_bindings = settings.capacities.delivery_rows();
+        self.turn_work = settings.capacities.turn_work();
         self.settings = settings;
         self
     }
@@ -671,17 +675,15 @@ pub(crate) struct QueueDroppedJournal {
     due: wait_bound::OwedInstant<{ wait_bound::DeadlineSource::QueueDropped as u8 }>,
 }
 
-impl Default for QueueDroppedJournal {
-    fn default() -> Self {
+impl QueueDroppedJournal {
+    fn new(sessions: usize) -> Self {
         Self {
             taken: Vec::new(),
-            pending: SegmentedMap::with_limit(crate::writer::SESSIONS),
+            pending: SegmentedMap::with_limit(sessions),
             due: wait_bound::OwedInstant::NONE,
         }
     }
-}
 
-impl QueueDroppedJournal {
     /// The earliest instant a pending count may be written: the end of
     /// the interval of its session's last record.
     fn due_recomputed(&self) -> Option<Instant> {
@@ -1579,11 +1581,11 @@ struct PeerTable {
 }
 
 impl PeerTable {
-    fn new() -> Self {
+    fn new(connections: usize) -> Self {
         Self {
             entries: Vec::new(),
             free: Vec::new(),
-            index: SegmentedMap::with_limit(crate::writer::SESSIONS),
+            index: SegmentedMap::with_limit(connections),
             len: 0,
         }
     }
@@ -1722,10 +1724,10 @@ struct PendingPeers {
 }
 
 impl PendingPeers {
-    fn new() -> Self {
+    fn new(connections: usize) -> Self {
         Self {
             listed: Vec::new(),
-            places: SegmentedMap::with_limit(crate::writer::SESSIONS),
+            places: SegmentedMap::with_limit(connections),
         }
     }
 
@@ -2564,7 +2566,7 @@ impl Runtime<'_> {
                     self.session_scan_left = true;
                     break;
                 }
-                if self.lifecycle.expiries_waiting() >= crate::writer::SESSIONS {
+                if self.lifecycle.expiries_waiting() >= self.limits.capacities().sessions() {
                     return Err(Failure::plain("expiry_input_budget"));
                 }
                 self.session_deadlines.taken();
@@ -5276,7 +5278,7 @@ impl Runtime<'_> {
                 // and none is left stale behind it. The expiry timer stays
                 // marked queued: the session's end retires it.
                 self.lifecycle.cancel_expiries(guard.session);
-                if self.lifecycle.expiries_waiting() >= crate::writer::SESSIONS {
+                if self.lifecycle.expiries_waiting() >= self.limits.capacities().sessions() {
                     return Err(Failure::plain("expiry_input_budget"));
                 }
                 if let Some(timer) = self.expiry_timers.get_mut(&guard.session) {
@@ -5289,7 +5291,7 @@ impl Runtime<'_> {
         }
         if matches!(input, Input::ExpireSession { .. }) {
             if !self.lifecycle.holds(&input) {
-                if self.lifecycle.expiries_waiting() >= crate::writer::SESSIONS {
+                if self.lifecycle.expiries_waiting() >= self.limits.capacities().sessions() {
                     return Err(Failure::plain("expiry_input_budget"));
                 }
                 self.queue_expiry(input);
@@ -7401,7 +7403,7 @@ impl Runtime<'_> {
                 if let Some(old) = retired {
                     self.retire_session(old, &client_id)?;
                 }
-                if self.sessions.len() >= crate::writer::SESSIONS
+                if self.sessions.len() >= self.limits.capacities().sessions()
                     && !self.sessions.contains_key(client_id.as_slice())
                 {
                     return Err(Failure::plain("session_cache_budget"));
@@ -7757,7 +7759,7 @@ impl Runtime<'_> {
                 self.owner.step(
                     Input::MessageClock { now },
                     TurnGrant {
-                        work_limit: TURN_WORK,
+                        work_limit: self.limits.turn_work,
                     }
                 ),
                 StepOutcome::Applied { .. }
@@ -8042,7 +8044,7 @@ impl Runtime<'_> {
                 let work_limit = if facts.unbounded_work {
                     WorkUnits::new(u64::MAX)
                 } else {
-                    TURN_WORK
+                    self.limits.turn_work
                 };
                 let inputs_before_dispatch = self.inputs.len();
                 let mut dispatched_inline = false;
@@ -10936,7 +10938,7 @@ impl Runtime<'_> {
                         }
                         #[cfg(feature = "test-hooks")]
                         for item in page.items.as_slice() {
-                            if self.work_cache.len() >= OWNER_DELIVERY_ROWS
+                            if self.work_cache.len() >= self.limits.capacities().delivery_rows()
                                 && !self.work_cache.contains_key(&item.delivery)
                             {
                                 return Err(Failure::plain("work_cache_budget"));
@@ -11085,7 +11087,7 @@ impl Runtime<'_> {
             if self.queued_work_sessions.insert(session) {
                 self.inputs.push_front(Input::WorkAvailable { session });
             }
-        } else if self.pending_work.len() < crate::writer::SESSIONS {
+        } else if self.pending_work.len() < self.limits.capacities().sessions() {
             self.pending_work.push_back(session);
         }
     }
@@ -11101,7 +11103,7 @@ impl Runtime<'_> {
             if self.queued_work_sessions.insert(session) {
                 self.inputs.push_back(Input::WorkAvailable { session });
             }
-        } else if self.pending_work.len() < crate::writer::SESSIONS {
+        } else if self.pending_work.len() < self.limits.capacities().sessions() {
             self.pending_work.push_back(session);
         }
     }
@@ -15236,7 +15238,7 @@ impl Runtime<'_> {
                     continue;
                 }
                 for item in page.items.as_slice() {
-                    if self.work_cache.len() >= OWNER_DELIVERY_ROWS
+                    if self.work_cache.len() >= self.limits.capacities().delivery_rows()
                         && !self.work_cache.contains_key(&item.delivery)
                     {
                         return Err(Failure::plain("work_cache_budget"));

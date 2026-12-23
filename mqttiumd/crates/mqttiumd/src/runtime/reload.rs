@@ -696,7 +696,7 @@ impl Runtime<'_> {
         !self.lifecycle.holds(&Input::RevokeSession { guard })
             && !self.lifecycle.closes_session(guard.session)
             && !self.owner.session_operation_in_flight(guard)
-            && self.lifecycle.expiries_waiting() < crate::writer::SESSIONS
+            && self.lifecycle.expiries_waiting() < self.limits.capacities().sessions()
     }
 
     /// Whether `event` is done, but for a session its last walk may still

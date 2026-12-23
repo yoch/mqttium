@@ -862,7 +862,7 @@ fn trace_header(scenario: &str, fault: &str, planted: &str) -> String {
             "clients": ["r1-a", "r1-b"],
             // The owner of the coordinator's lifecycle operations.
             "owner": 0,
-            "capacity": crate::writer::SESSIONS,
+            "capacity": Capacities::DEFAULT.sessions(),
             // The owner's MAX_CONCURRENT_SESSION_OPENS.
             "max_concurrent": 16,
             "store": "sqlite",

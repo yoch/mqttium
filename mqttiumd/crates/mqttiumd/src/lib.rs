@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+pub mod capacities;
 pub mod codec;
 pub mod config;
 pub mod console;

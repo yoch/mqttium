@@ -8,6 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use mqttiumd_store_api::{OverLimit, ReadError, ReadPhase, RunLimits};
 use serde_json::json;
 
+use crate::capacities::Capacities;
 use crate::writer::{Failure, StorageMode, io_cause};
 
 /// `mqttiumd_stored_messages_limit`: a percentage of what the machine has,
@@ -133,11 +134,11 @@ impl Sizing {
         })
     }
 
-    /// The limits of the run.
+    /// The limits of a run of these `capacities`.
     #[must_use]
-    pub const fn limits(&self) -> RunLimits {
+    pub const fn limits(&self, capacities: &Capacities) -> RunLimits {
         RunLimits {
-            limits: crate::writer::limits(self.bytes),
+            limits: crate::writer::run_limits(self.bytes, capacities),
             calculated: self.calculated,
         }
     }
@@ -145,7 +146,7 @@ impl Sizing {
     /// The journal's record of the size. The bytes are texts: they pass the
     /// 32-bit integers of the journal.
     pub fn details(&self) -> serde_json::Value {
-        let limits = self.limits().limits;
+        let limits = crate::writer::limits(self.bytes);
         let mut details = json!({
             "setting": self.limit.to_string(),
             "stored_bytes": limits.stored_bytes.to_string(),
@@ -361,7 +362,9 @@ mod tests {
             (None, told, 1_024_000, true),
             (None, not_told, 256 << 20, true),
         ] {
-            let run = Sizing::of(setting, medium).unwrap().limits();
+            let run = Sizing::of(setting, medium)
+                .unwrap()
+                .limits(&Capacities::DEFAULT);
             assert_eq!(run.limits.stored_bytes, bytes, "{setting:?}");
             assert_eq!(run.calculated, calculated, "{setting:?}");
         }

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use mqttiumd_contract::session::SessionExpiry;
 
+use crate::capacities::Capacities;
 use crate::stored_memory::StoredMessagesLimit;
 
 /// Mosquitto's default `max_queued_messages`.
@@ -327,6 +328,7 @@ impl Settings {
     #[must_use]
     pub fn applied(&self) -> Applied {
         Applied {
+            capacities: Capacities::DEFAULT,
             inflight_311: self.inflight_311,
             max_queued_messages: self.max_queued_messages,
             message_size_limit: self.message_size_limit,
@@ -465,6 +467,8 @@ pub enum KeepAlive {
 /// `Limits`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Applied {
+    /// What the run holds at most.
+    pub capacities: Capacities,
     pub inflight_311: u16,
     pub max_queued_messages: u32,
     pub message_size_limit: Option<u32>,
@@ -483,6 +487,7 @@ pub struct Applied {
 impl Applied {
     /// Mosquitto's defaults.
     pub const DEFAULT: Self = Self {
+        capacities: Capacities::DEFAULT,
         inflight_311: DEFAULT_INFLIGHT_311,
         max_queued_messages: DEFAULT_MAX_QUEUED_MESSAGES,
         message_size_limit: None,
