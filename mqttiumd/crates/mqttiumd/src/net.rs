@@ -11,7 +11,7 @@ use std::net::{Shutdown, TcpStream};
 use std::os::fd::{AsRawFd, RawFd};
 #[cfg(test)]
 use std::sync::Condvar;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::TrySendError;
 #[cfg(test)]
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SendError, SyncSender, TryRecvError};
@@ -118,7 +118,8 @@ impl Progress {
     }
 }
 
-/// How far the output of a connection has gone (`Connection::output_progress`).
+/// How far the output of a connection has gone, and its input
+/// (`Connection::output_progress`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct OutputProgress {
     /// The frames queued so far, counted in their order of admission.
@@ -127,6 +128,12 @@ pub(crate) struct OutputProgress {
     pub written: u64,
     /// The bytes of frames that the peer took so far (`ConnCore::taken`).
     pub taken: u64,
+    /// The bytes that the peer sent so far, as the transport read them.
+    pub received: u64,
+    /// How many times its input has stopped or gone on: odd while the
+    /// transport leaves it unread, for want of room towards the core
+    /// (`ConnCore::note_input`).
+    pub input_changes: u32,
 }
 
 /// Bytes one reactor thread scratch read buffer holds per turn.
@@ -1207,6 +1214,9 @@ pub(super) struct ConnCore {
     /// asked.
     room_queued: AtomicU64,
     room_taken: AtomicU64,
+    /// Those of `OutputProgress`. Only the transport's task writes them.
+    received: AtomicU64,
+    input_changes: AtomicU32,
     // Slots held by the coordinator until it consumes or returns the batch.
     incoming_borrowed: AtomicU8,
     written_pending: AtomicBool,
@@ -1715,7 +1725,22 @@ impl ConnCore {
             queued,
             written,
             taken: self.taken(),
+            received: self.received.load(Ordering::Relaxed),
+            input_changes: self.input_changes.load(Ordering::Relaxed),
         }
+    }
+
+    /// At the end of a turn: tells the core what `parser` has read, and when
+    /// the input stops or goes on. Returns whether the next turn reads the
+    /// socket, as `StalledState::input_open` says.
+    fn note_input(&self, parser: &Parser, stalled: Option<&StalledState>) -> bool {
+        (self.received).store(parser.consumed as u64, Ordering::Relaxed);
+        let open = stalled.is_none_or(StalledState::input_open);
+        let changes = self.input_changes.load(Ordering::Relaxed);
+        if open != changes.is_multiple_of(2) {
+            (self.input_changes).store(changes.wrapping_add(1), Ordering::Relaxed);
+        }
+        open
     }
 
     /// `Connection::end_for_room`.
@@ -1830,6 +1855,8 @@ impl ConnCore {
             input_closed: AtomicBool::new(false),
             room_queued: AtomicU64::new(0),
             room_taken: AtomicU64::new(0),
+            received: AtomicU64::new(0),
+            input_changes: AtomicU32::new(0),
             incoming_borrowed: AtomicU8::new(0),
             written_pending: AtomicBool::new(false),
             progress_pending: AtomicBool::new(false),
@@ -6444,7 +6471,7 @@ impl Task {
     /// its message expiry (`write_attempt`), the wait of refused
     /// receipts (`ConnCore::flush_reports`) and, while the input turn
     /// reaches the parser, the partial packet's (`Parser::packet`).
-    fn deadline(&self, input_held: bool) -> Option<Instant> {
+    fn deadline(&self, input_open: bool) -> Option<Instant> {
         let unfinished = self.active.as_ref().filter(|active| !active.written);
         let write = unfinished.map(|active| {
             let limit = self.core.write_limit(active.advanced);
@@ -6463,11 +6490,10 @@ impl Task {
                 .and(self.paused)
                 .map(|paused| paused + Duration::from_secs(2) + Duration::from_millis(1))
         });
-        let open = !input_held && self.stalled.as_ref().is_none_or(|s| s.input_open());
         earliest([
             write,
             self.stalled.as_ref().and_then(|s| s.reports_deadline()),
-            open.then(|| self.parser.deadline()).flatten(),
+            input_open.then(|| self.parser.deadline()).flatten(),
         ])
     }
 
@@ -7125,9 +7151,10 @@ impl Driven for Task {
             && self.stalled.is_none()
             && self.parser.is_idle()
             && !self.core.outgoing_pending.load(Ordering::Acquire);
+        let input_open = self.core.note_input(&self.parser, self.stalled.as_deref()) && !input_held;
         Ok(Turn {
             progress,
-            deadline: self.deadline(input_held),
+            deadline: self.deadline(input_open),
             settled,
         })
     }
@@ -9548,7 +9575,7 @@ mod tests {
         refused_at(&connection, &mut task, &mut scratch, Instant::now()).unwrap();
         let began = task.active.as_ref().unwrap().advanced;
         connection.arm_flush();
-        assert_eq!(task.deadline(false), Some(began + SHORT_WRITE_TIMEOUT));
+        assert_eq!(task.deadline(true), Some(began + SHORT_WRITE_TIMEOUT));
         let now = began + SHORT_WRITE_TIMEOUT;
         connection.script_writes(&[ScriptedWrite::AtMost(1), ScriptedWrite::WouldBlock]);
         connection.set_write_clock(&[now]);
@@ -9632,6 +9659,8 @@ mod tests {
             queued,
             written,
             taken,
+            received: 0,
+            input_changes: 0,
         };
         assert_eq!(connection.output_progress(), progress(0, 0, 0));
         let ping = |sequence| tracked(sequence, &[0xd0, 0]);
@@ -10389,19 +10418,22 @@ mod tests {
 
     /// The input lane fills while bytes remain unread. When the core takes
     /// from the lane the task runs again with no new readiness, and still
-    /// reads the rest: a read stopped by credit is still owed.
+    /// reads the rest: a read stopped by credit is still owed. The core knows
+    /// that the input stopped, and that it went on.
     #[test]
     fn a_read_stopped_by_a_full_lane_is_resumed_without_a_new_edge() {
         let (connection, mut peer) = manual_pair();
         let mut task = manual_task(&connection);
         let mut scratch = ReactorScratch::new();
         rest_and_count(&mut task, &mut scratch, &connection);
+        assert_eq!(connection.output_progress().input_changes, 0);
         let total = INPUT_SLOTS + 4;
         let burst: Vec<u8> = (0..total).flat_map(|_| [0xc0u8, 0]).collect();
         peer.write_all(&burst).unwrap();
         thread::sleep(Duration::from_millis(20));
         task.readable(false);
         turn_until_rest(&mut task, &mut scratch);
+        assert_eq!(connection.output_progress().input_changes, 1);
         let mut incoming = VecDeque::new();
         let deadline = Instant::now() + Duration::from_secs(2);
         while incoming.len() < total && Instant::now() < deadline {
@@ -10410,6 +10442,11 @@ mod tests {
             turn_until_rest(&mut task, &mut scratch);
         }
         assert_eq!(incoming.len(), total, "the rest of the burst was not read");
+        let progress = connection.output_progress();
+        assert_eq!(
+            (progress.input_changes, progress.received),
+            (2, 2 * total as u64)
+        );
         assert_eq!(rest_and_count(&mut task, &mut scratch, &connection), 0);
     }
 

@@ -1434,9 +1434,10 @@ impl Task {
                 .map_err(|_| "tls_control_encode")?;
             settled = !self.state.wants_write();
         }
+        let input_open = (self.core).note_input(&self.machine.parser, self.stalled.as_deref());
         Ok(Turn {
             progress,
-            deadline: self.deadline(),
+            deadline: self.deadline(input_open),
             settled,
         })
     }
@@ -1447,8 +1448,7 @@ impl Task {
     /// output's (`active_turn`), the wait of refused receipts
     /// (`ConnCore::flush_reports`) and, while the input turn reaches the
     /// parser, the partial packet's (`Parser::packet`).
-    fn deadline(&self) -> Option<Instant> {
-        let open = self.stalled.as_ref().is_none_or(|s| s.input_open());
+    fn deadline(&self, input_open: bool) -> Option<Instant> {
         let output = self.machine.output.as_ref().map(|encoded| {
             let limit = self.core.write_limit(encoded.advanced);
             let expiry = (!encoded.started)
@@ -1463,7 +1463,7 @@ impl Task {
                 .control_pending
                 .map(|advanced| self.core.write_limit(advanced)),
             self.stalled.as_ref().and_then(|s| s.reports_deadline()),
-            open.then(|| self.machine.parser.deadline()).flatten(),
+            input_open.then(|| self.machine.parser.deadline()).flatten(),
         ])
     }
 }
@@ -4043,6 +4043,28 @@ pub(super) mod tests {
         let (reason, took, _) = ended(&pool, &connection, started, 0);
         assert_eq!(reason, Some("tls_read_io"));
         assert!(took < Duration::from_secs(1), "ended after {took:?}");
+    }
+
+    /// The core knows when a transport leaves its input unread, the lane
+    /// towards it being full, and when it goes on.
+    #[test]
+    fn an_input_left_unread_is_told_to_the_core() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (connection, mut client) = quiet(&pool, &pki);
+        let changes = || connection.output_progress().input_changes;
+        assert_eq!(changes(), 0);
+        let total = INPUT_SLOTS + 4;
+        client.write_all(&[0xc0, 0].repeat(total)).unwrap();
+        client.flush().unwrap();
+        within("the transport never stopped reading", || changes() == 1);
+        let taken = std::cell::RefCell::new(std::collections::VecDeque::new());
+        within("the rest was never read", || {
+            connection.drain_incoming(&mut taken.borrow_mut(), INPUT_SLOTS);
+            taken.borrow().len() == total
+        });
+        within("the transport never went on", || changes() == 2);
+        assert_eq!(connection.output_progress().received, 2 * total as u64);
     }
 
     /// The lane towards the core is full: the peer's end waits in the task

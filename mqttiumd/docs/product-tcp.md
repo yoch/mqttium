@@ -234,21 +234,25 @@ is read for a client once less than 64 KiB is being written to it.
 When messages lack room, the broker looks at the clients that hold some: each
 has 2 s to take 1 KiB, counted from the first look that sees something to write
 for it. One that takes as much, or all that was to be written for it, has 2 s
-again. For one that does not, the connection tries to write once more, and a
-tenth of a second later it is closed after one last attempt
-(`write_room_needed`): the least advanced first, no more of them than the need
-asks for. If a stored message has waited 2 s for room and none could be read for
-anybody meanwhile, the broker goes on with the clients that advance, in the same
-order, once each has had its 2 s. A message at QoS 1 or 2 thus waits a little
+again. So has one that may read only once its own write is over: what it sends
+counts like what it takes, and so does any stop of the broker in reading it,
+because its packets wait. For the others, the
+connection tries to write once more, and a tenth of a second later it is closed
+after one last attempt (`write_room_needed`): the least advanced first, no more
+of them than the need asks for. If a stored message has waited 2 s for room and
+none could be read for anybody meanwhile, the broker goes on with the clients
+that advance or that it does not read, in the same order, once each has had its
+2 s. A message at QoS 1 or 2 thus waits a little
 over 2 s for clients that take nothing, as many times as they fill the share,
 and 4 s at most for those that advance. Known limit: if tens of thousands of
 clients hold messages at that moment, it can be twice as long, and the broker
 may stop for some tenths of a second when it looks for room. At QoS 0 nothing
 waits, and the broker looks at the clients only when a message is lost for want
-of room: one that takes nothing is closed at the second loss that comes once its
-2 s are over. Clients whose connection takes 1 KiB or more every 2 s, but
-slowly, are never closed for a QoS 0 message: they can make others lose some,
-and the journal counts them.
+of room: one that takes and sends nothing is closed at the second loss that
+comes once its 2 s are over. Clients whose connection takes or sends 1 KiB or
+more every 2 s, but slowly, and those that the broker does not read are never
+closed for a QoS 0 message: they can make others lose some, and the journal
+counts them.
 
 A message leaves the count once it is written or acknowledged, so that a client
 that acknowledges nothing does not keep the others from their messages. No
@@ -1141,7 +1145,7 @@ for at most 500 ms while a matching accepted terminal ACK is pending. Submission
 alone returns no credit. A genuine ninth unfinished exchange remains refused.
 
 MQTT 3.1.1 announces no window: a ninth exchange is pressure, and its PUBLISH
-waits for a slot. The broker goes on reading behind it
+waits for a slot, as long as the answers before it take to leave. The broker goes on reading behind it
 ([ADR 0060](decisions/0060-reading-behind-a-waiting-publication.md)): the
 PUBREL of another exchange goes ahead and frees a slot, every other packet
 waits behind in order, up to 32 packets and the bytes of one largest packet.
