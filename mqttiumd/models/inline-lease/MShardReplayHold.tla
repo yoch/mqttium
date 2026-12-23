@@ -1,7 +1,8 @@
 ------------------------- MODULE MShardReplayHold -------------------------
 (***************************************************************************)
 (* One subscriber session on a delivery shard, with one order for its      *)
-(* deliveries, and the replay hold (records 0032, 0063, 0066 and 0079).    *)
+(* deliveries (records 0032, 0063, 0066 and 0079), beside a SUBSCRIBE that *)
+(* replays its retained values.                                            *)
 (*                                                                         *)
 (* Every delivery is ordered by (order_rev, pub), with no flag, no mark on *)
 (* a row and no revision carried by the coordinator:                       *)
@@ -14,23 +15,16 @@
 (* - the store computes the frontier F of the active replay stream in the  *)
 (*   read itself, hides the rows above it, and returns it with the page.   *)
 (*                                                                         *)
-(* The hold is no order: it keeps the live QoS 0 messages of after a       *)
-(* SUBSCRIBE behind the copies of its replay.                              *)
-(* - It begins with a message of its own, SetReplayHold, sent in the step  *)
-(*   that learns the commit of the SUBSCRIBE, before any QoS 0 message     *)
-(*   that follows it on the same lane.                                     *)
-(* - The end of the replay travels in NotifyDirty, which waits for the     *)
-(*   SUBACK to be in the output of the connection (`QueueSuback`), however *)
-(*   long that takes and however soon the page is served.                  *)
-(* - The core of the shard, which holds the rows, decides the end: a read  *)
-(*   begun after that message was applied to its last page, and no copy in *)
-(*   memory waits to be sent. The worker around the core has a counter of  *)
-(*   its own (`scanned`), moved when a page is received, before the core   *)
-(*   applies it or sets it aside: it serves the lease, never the hold.     *)
+(* The worker around the core of the shard has a counter (`scanned`), moved*)
+(* when a page is received, before the core applies it or sets it aside: it*)
+(* serves the lease.                                                       *)
 (*                                                                         *)
 (* The commit of a SUBSCRIBE takes the lease back in the same step, not    *)
-(* with the notification: until the SUBACK is queued the shard may not     *)
-(* know of the copies.                                                     *)
+(* with the notification: until the SUBACK is queued the shard may not know*)
+(* of the copies.                                                          *)
+(*                                                                         *)
+(* The messages published at QoS 0 that a session gets are the subject of  *)
+(* MQos0Hold and MShardQos0Hold.                                           *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -42,7 +36,6 @@ CONSTANTS
     Replay,         \* "none"; "with-subscribe": the copy is committed with the
                     \* SUBSCRIBE; "paged": by a page of a replay stream
     Unknown,        \* BOOLEAN: store answers for live publications may be unknown
-    AllowQos0,      \* BOOLEAN: admit one post-subscribe live QoS 0 message
     PageRows,       \* most rows of one work page
     SplitRead,      \* BOOLEAN: the store answers a read some time after it is asked,
                     \* and the core applies a page some time after it is received
@@ -54,12 +47,6 @@ Mutations == {
     "publish-under-frontier",
     "claims-while-subscribe-open",
     "mark-behind-suback",
-    "qos0-without-hold",
-    "hold-behind-suback",
-    "hold-ends-without-scan",
-    "hold-ends-at-reception",
-    "hold-counts-older-read",
-    "hold-ignores-unsent-copy",
     "finish-by-key"
 }
 
@@ -83,12 +70,10 @@ RowLtByRev(r1, r2, revMap, pMap) ==
 MinRow(S, revMap, pMap) ==
     CHOOSE x \in S : \A y \in S : x = y \/ RowLtByRev(x, y, revMap, pMap)
 
-Msg(t, s, p, h) == [t |-> t, s |-> s, p |-> p, h |-> h]
-MsgDirty(s, clear) == Msg("NotifyDirty", s, 0, clear)
-MsgBarrier(s) == Msg("DirtyBarrier", s, 0, FALSE)
-MsgInline(p) == Msg("InlineCommitted", 0, p, FALSE)
-MsgSetHold == Msg("SetReplayHold", 0, 0, FALSE)
-MsgQos0 == Msg("Qos0Deliver", 0, 0, FALSE)
+Msg(t, s, p) == [t |-> t, s |-> s, p |-> p]
+MsgDirty(s) == Msg("NotifyDirty", s, 0)
+MsgBarrier(s) == Msg("DirtyBarrier", s, 0)
+MsgInline(p) == Msg("InlineCommitted", 0, p)
 
 VARIABLES
     \* Store and writer lane
@@ -110,7 +95,6 @@ VARIABLES
     sub,                \* SUBSCRIBE: "none", "committed" (answer on its way), "applied"
     page,               \* its replay page: the same
     suback,             \* the SUBACK is in the output of the connection
-    qos0Admitted,       \* post-subscribe live QoS 0 admitted
     dirty, acked, elig, inflight, used,
     count, nonInline, barrier, held, chan,
 
@@ -118,14 +102,9 @@ VARIABLES
     seen, scanned, published, fenced, coreDirty, pendingInl,
     shardAfter,         \* WorkCursor of the next page of a scan
     shardFrontier,      \* frontier of the last work page applied (0 = none)
-    hold,               \* "none"; "active"; "clearing": the replay is over, the
-                        \* read that brings its last copies is owed or in flight
-    qos0State,          \* "none", "parked", "delivered"
-    qos0Violated,       \* safety latch: the QoS 0 message left before the copy
     read,               \* "none", "asked", "answered" by the store, "received" by
                         \* the worker and not applied by the core yet
     readSeen, readAfter, readItems, readNext, readFrontier, readInvalidated,
-    readCounts,         \* the read began after the end of the replay was known
     rows, rowPi, rowRev, sent,
     lastEmittedCur,     \* highest durable (commitRev, pubId) emitted so far
     orderViolated,      \* safety latch: out-of-commit-order wire emission
@@ -133,18 +112,17 @@ VARIABLES
 
 storeVars == << rev, storeQueue, store, commitRev, streamActive, streamCutoff >>
 coordVars == <<
-    next, nextPub, pubId, kind, pid, adm, replies, sub, page, suback, qos0Admitted,
+    next, nextPub, pubId, kind, pid, adm, replies, sub, page, suback,
     dirty, acked, elig, inflight, used, count, nonInline, barrier, held, chan
 >>
-qos0Vars == << qos0State, qos0Violated >>
 readVars == <<
-    read, readSeen, readAfter, readItems, readNext, readFrontier, readInvalidated, readCounts
+    read, readSeen, readAfter, readItems, readNext, readFrontier, readInvalidated
 >>
 wireVars == << sent, lastEmittedCur, orderViolated, dupViolated >>
 rowVars == << rows, rowPi, rowRev >>
 shardVars == <<
     seen, scanned, published, fenced, coreDirty, pendingInl,
-    shardAfter, shardFrontier, hold, qos0Vars, readVars, rowVars, wireVars
+    shardAfter, shardFrontier, readVars, rowVars, wireVars
 >>
 vars == << storeVars, coordVars, shardVars >>
 
@@ -167,7 +145,6 @@ Init ==
     /\ sub = "none"
     /\ page = "none"
     /\ suback = FALSE
-    /\ qos0Admitted = FALSE
     \* Start right after initial Attach(1) was received by the shard: coreDirty = TRUE, seen = 1.
     /\ dirty = 1 /\ acked = 0 /\ elig = FALSE /\ inflight = 0 /\ used = {}
     /\ count = 0 /\ nonInline = 0 /\ barrier = 0 /\ held = << >>
@@ -175,11 +152,10 @@ Init ==
     /\ seen = 1 /\ scanned = 0 /\ published = FALSE /\ fenced = FALSE
     /\ coreDirty = TRUE /\ pendingInl = << >>
     /\ shardAfter = NoneCursor
-    /\ shardFrontier = 0 /\ hold = "none"
-    /\ qos0State = "none" /\ qos0Violated = FALSE
+    /\ shardFrontier = 0
     /\ read = "none" /\ readSeen = 0
     /\ readAfter = NoneCursor /\ readItems = {} /\ readNext = NoneCursor
-    /\ readFrontier = 0 /\ readInvalidated = FALSE /\ readCounts = FALSE
+    /\ readFrontier = 0 /\ readInvalidated = FALSE
     /\ rows = {} /\ rowPi = [r \in Rows |-> 0] /\ rowRev = [r \in Rows |-> 0]
     /\ sent = {} /\ lastEmittedCur = NoneCursor
     /\ orderViolated = FALSE /\ dupViolated = FALSE
@@ -197,15 +173,12 @@ SetC(c) ==
 
 Mark(c) == [c EXCEPT !.dirty = c.dirty + 1, !.elig = FALSE]
 
-\* The work of the session changed; `clear`: its replay is over, and every copy
-\* is committed.
-NotifyClear(c, clear) ==
+\* The work of the session changed.
+Notify(c) ==
     LET m == Mark(c)
     IN IF m.count = 0
-       THEN [m EXCEPT !.barrier = 0, !.chan = Append(m.chan, MsgDirty(m.dirty, clear))]
-       ELSE [m EXCEPT !.barrier = m.dirty, !.chan = Append(m.chan, MsgDirty(0, clear))]
-
-Notify(c) == NotifyClear(c, FALSE)
+       THEN [m EXCEPT !.barrier = 0, !.chan = Append(m.chan, MsgDirty(m.dirty))]
+       ELSE [m EXCEPT !.barrier = m.dirty, !.chan = Append(m.chan, MsgDirty(0))]
 
 MarkIneligible(c) == LET m == Mark(c) IN [m EXCEPT !.barrier = m.dirty]
 
@@ -266,10 +239,6 @@ CoordAllowsInline ==
 \* A copy in the shard's memory waits to be sent.
 UnsentCopy == ReplayRow \in (rows \ sent)
 
-Qos0Held ==
-    \/ hold # "none"
-    \/ UnsentCopy /\ Mutation # "hold-ignores-unsent-copy"
-
 ComputePage(afterCur) ==
     LET F == IF Mutation = "read-ignores-store-frontier"
              THEN shardFrontier
@@ -329,7 +298,7 @@ Admit ==
        /\ adm' = [adm EXCEPT ![p] = "submitted"]
        /\ next' = next + 1
     /\ UNCHANGED << rev, store, commitRev, streamActive, streamCutoff,
-                    replies, sub, page, suback, qos0Admitted,
+                    replies, sub, page, suback,
                     acked, held, chan, shardVars >>
 
 \* Store commits next queued live publication in FIFO lane order.
@@ -346,7 +315,7 @@ StoreApplyPub ==
                  ELSE UNCHANGED << rev, commitRev >>
               /\ replies' = Append(replies, [p |-> p, known |-> known])
     /\ UNCHANGED << streamActive, streamCutoff,
-                    next, nextPub, pubId, kind, pid, adm, sub, page, suback, qos0Admitted,
+                    next, nextPub, pubId, kind, pid, adm, sub, page, suback,
                     dirty, acked, elig, inflight, used, count, nonInline, barrier, held, chan,
                     shardVars >>
 
@@ -365,7 +334,7 @@ SubscribeCommit ==
             /\ pubId' = [pubId EXCEPT ![ReplayRow] = nextPub]
             /\ nextPub' = nextPub + 1
             /\ UNCHANGED << streamActive, streamCutoff >>
-    /\ UNCHANGED << storeQueue, next, kind, pid, adm, replies, page, suback, qos0Admitted,
+    /\ UNCHANGED << storeQueue, next, kind, pid, adm, replies, page, suback,
                     dirty, acked, elig, inflight, used, count, nonInline, barrier, held, chan,
                     shardVars >>
 
@@ -381,17 +350,8 @@ ReplayCommit ==
     /\ streamActive' = FALSE
     /\ streamCutoff' = 0
     /\ page' = "committed"
-    /\ UNCHANGED << storeQueue, next, kind, pid, adm, replies, sub, suback, qos0Admitted,
+    /\ UNCHANGED << storeQueue, next, kind, pid, adm, replies, sub, suback,
                     dirty, acked, elig, inflight, used, count, nonInline, barrier, held, chan,
-                    shardVars >>
-
-\* Coordinator admits one post-subscribe live QoS 0 onto the shard's ordered lane.
-AdmitQos0 ==
-    /\ AllowQos0 /\ sub = "applied" /\ ~qos0Admitted
-    /\ qos0Admitted' = TRUE
-    /\ chan' = Append(chan, MsgQos0)
-    /\ UNCHANGED << storeVars, next, nextPub, pubId, kind, pid, adm, replies, sub, page, suback,
-                    dirty, acked, elig, inflight, used, count, nonInline, barrier, held,
                     shardVars >>
 
 \* Coordinator steps a live publication store reply.
@@ -403,7 +363,7 @@ ReplyPub ==
        IN SetC(c1)
     /\ replies' = Tail(replies)
     /\ UNCHANGED << storeVars, next, nextPub, pubId, kind, pid, sub, page, suback,
-                    qos0Admitted, acked, shardVars >>
+                    acked, shardVars >>
 
 \* Coordinator resolves an unknown live publication from its receipt.
 ResolvePub ==
@@ -411,43 +371,34 @@ ResolvePub ==
         /\ adm[p] = "unknown"
         /\ SetC(LearnPub(C, p, store[p]))
     /\ UNCHANGED << storeVars, next, nextPub, pubId, kind, pid, replies, sub, page, suback,
-                    qos0Admitted, acked, shardVars >>
+                    acked, shardVars >>
 
-\* Coordinator learns the commit of the SUBSCRIBE. In this step it takes the
-\* lease back, and, for a replay in pages, sends the hold; it only matters to a
-\* live QoS 0 message, and is left out without one. Nothing else: the shard is
-\* told to read once the SUBACK is queued.
-SendsHold ==
-    /\ AllowQos0 /\ Replay = "paged"
-    /\ Mutation \notin {"qos0-without-hold", "hold-behind-suback"}
-ReplayOver == AllowQos0 /\ page = "applied"
+\* Coordinator learns the commit of the SUBSCRIBE, and takes the lease back in this
+\* step. Nothing else: the shard is told to read once the SUBACK is queued.
 CoordApplySub ==
     /\ sub = "committed"
     /\ sub' = "applied"
-    /\ LET c1 == IF Mutation = "mark-behind-suback" THEN C ELSE MarkIneligible(C)
-       IN SetC(IF SendsHold THEN [c1 EXCEPT !.chan = Append(c1.chan, MsgSetHold)] ELSE c1)
+    /\ SetC(IF Mutation = "mark-behind-suback" THEN C ELSE MarkIneligible(C))
     /\ UNCHANGED << storeVars, next, nextPub, pubId, kind, pid, replies, page, suback,
-                    qos0Admitted, acked, shardVars >>
+                    acked, shardVars >>
 
 \* The SUBACK finds a place in the output of the connection: the notification
-\* that waited for it leaves, with the end of the replay if it is known.
+\* that waited for it leaves.
 QueueSuback ==
     /\ sub = "applied" /\ ~suback
     /\ suback' = TRUE
-    /\ LET c1 == IF Mutation = "hold-behind-suback"
-                 THEN [C EXCEPT !.chan = Append(chan, MsgSetHold)] ELSE C
-       IN SetC(NotifyClear(c1, ReplayOver))
+    /\ SetC(Notify(C))
     /\ UNCHANGED << storeVars, next, nextPub, pubId, kind, pid, replies, sub, page,
-                    qos0Admitted, acked, shardVars >>
+                    acked, shardVars >>
 
-\* Coordinator learns that the page was served and that the stream is exhausted:
-\* the end of the replay leaves now, or with the SUBACK if it is not queued.
+\* Coordinator learns that the page was served and that the stream is exhausted: it
+\* tells the shard now, or with the SUBACK if it is not queued.
 CoordApplyReplay ==
     /\ page = "committed"
     /\ page' = "applied"
-    /\ SetC(IF suback THEN NotifyClear(C, AllowQos0) ELSE C)
+    /\ SetC(IF suback THEN Notify(C) ELSE C)
     /\ UNCHANGED << storeVars, next, nextPub, pubId, kind, pid, replies, sub, suback,
-                    qos0Admitted, acked, shardVars >>
+                    acked, shardVars >>
 
 \* A barrier with no claim pending leaves at any refusal by the store, of
 \* whichever operation: the shard may be told to read before the SUBACK.
@@ -455,7 +406,7 @@ FlushBarrier ==
     /\ barrier # 0 /\ count = 0
     /\ SetC(FlushIfIdle(C))
     /\ UNCHANGED << storeVars, next, nextPub, pubId, kind, pid, replies, sub, page, suback,
-                    qos0Admitted, acked, shardVars >>
+                    acked, shardVars >>
 
 -----------------------------------------------------------------------------
 \* The delivery shard: its worker, and the core that holds the rows
@@ -465,43 +416,24 @@ Recv ==
     /\ chan # << >>
     /\ LET m == Head(chan) IN
        /\ chan' = Tail(chan)
-       /\ CASE m.t = "SetReplayHold" ->
-                /\ hold' = "active"
-                /\ UNCHANGED << published, seen, fenced, coreDirty, shardAfter,
-                                pendingInl, readCounts, qos0Vars >>
-            [] m.t = "NotifyDirty" ->
+       /\ CASE m.t = "NotifyDirty" ->
                 /\ published' = FALSE
                 /\ seen' = IF m.s > 0 THEN Max2(seen, m.s) ELSE 0
                 /\ fenced' = (m.s = 0)
                 /\ coreDirty' = TRUE
                 /\ shardAfter' = NoneCursor
-                /\ hold' = IF ~m.h \/ hold = "none" THEN hold
-                           ELSE IF Mutation = "hold-ends-without-scan" THEN "none"
-                           ELSE "clearing"
-                /\ readCounts' = IF m.h /\ Mutation = "hold-counts-older-read"
-                                 THEN read # "none" ELSE readCounts
-                /\ UNCHANGED << pendingInl, qos0Vars >>
+                /\ UNCHANGED pendingInl
             [] m.t = "DirtyBarrier" ->
                 /\ published' = FALSE
                 /\ seen' = Max2(seen, m.s)
                 /\ fenced' = FALSE
                 /\ coreDirty' = TRUE
-                /\ UNCHANGED << shardAfter, pendingInl, hold, readCounts, qos0Vars >>
+                /\ UNCHANGED << shardAfter, pendingInl >>
             [] m.t = "InlineCommitted" ->
                 /\ pendingInl' = Append(pendingInl, m.p)
-                /\ UNCHANGED << published, seen, fenced, coreDirty, shardAfter,
-                                hold, readCounts, qos0Vars >>
-            [] m.t = "Qos0Deliver" ->
-                /\ IF Qos0Held THEN
-                       /\ qos0State' = "parked"
-                       /\ UNCHANGED qos0Violated
-                   ELSE
-                       /\ qos0State' = "delivered"
-                       /\ qos0Violated' = (qos0Violated \/ (ReplayRow \notin sent))
-                /\ UNCHANGED << published, seen, fenced, coreDirty, shardAfter, pendingInl,
-                                hold, readCounts >>
+                /\ UNCHANGED << published, seen, fenced, coreDirty, shardAfter >>
     /\ UNCHANGED << storeVars, next, nextPub, pubId, kind, pid, adm, replies, sub, page, suback,
-                    qos0Admitted, dirty, acked, elig, inflight, used, count, nonInline,
+                    dirty, acked, elig, inflight, used, count, nonInline,
                     barrier, held, scanned, shardFrontier,
                     read, readSeen, readAfter, readItems, readNext, readFrontier,
                     readInvalidated, rowVars, wireVars >>
@@ -520,7 +452,7 @@ ApplyInline ==
                   /\ rowRev' = [rowRev EXCEPT ![p] = maxRev]
                   /\ sent' = sent \ {p}
     /\ UNCHANGED << storeVars, coordVars, seen, scanned, published, fenced, coreDirty,
-                    shardAfter, shardFrontier, hold, qos0Vars, readVars,
+                    shardAfter, shardFrontier, readVars,
                     lastEmittedCur, orderViolated, dupViolated >>
 
 Answer(after) ==
@@ -539,10 +471,9 @@ BeginRead ==
             /\ Answer(shardAfter)
     /\ readSeen' = seen
     /\ readAfter' = shardAfter
-    /\ readCounts' = (hold = "clearing")
     /\ coreDirty' = FALSE
     /\ UNCHANGED << storeVars, coordVars, seen, scanned, published, fenced, pendingInl,
-                    shardAfter, shardFrontier, hold, qos0Vars,
+                    shardAfter, shardFrontier,
                     readInvalidated, rowVars, wireVars >>
 
 StoreRead ==
@@ -550,40 +481,36 @@ StoreRead ==
     /\ read' = "answered"
     /\ Answer(readAfter)
     /\ UNCHANGED << storeVars, coordVars, seen, scanned, published, fenced, coreDirty, pendingInl,
-                    shardAfter, shardFrontier, hold, qos0Vars,
-                    readSeen, readAfter, readInvalidated, readCounts, rowVars, wireVars >>
+                    shardAfter, shardFrontier,
+                    readSeen, readAfter, readInvalidated, rowVars, wireVars >>
 
 \* The worker receives the page and moves its counter if it is the last of the
 \* scan. The core has not seen it: it may wait there behind other inputs, and be
-\* set aside. Mutant "hold-ends-at-reception" ends the hold with that counter.
+\* set aside.
 Counted == IF IsNone(readNext) THEN Max2(scanned, readSeen) ELSE scanned
 ReceivePage ==
     /\ SplitRead /\ read = "answered"
     /\ read' = "received"
     /\ scanned' = Counted
-    /\ hold' = IF Mutation = "hold-ends-at-reception" /\ hold = "clearing"
-                  /\ readCounts /\ IsNone(readNext)
-               THEN "none" ELSE hold
     /\ UNCHANGED << storeVars, coordVars, seen, published, fenced, coreDirty, pendingInl,
-                    shardAfter, shardFrontier, qos0Vars,
+                    shardAfter, shardFrontier,
                     readSeen, readAfter, readItems, readNext, readFrontier,
-                    readInvalidated, readCounts, rowVars, wireVars >>
+                    readInvalidated, rowVars, wireVars >>
 
 \* The core applies the page, or sets it aside if a delivery finished meanwhile
 \* that the page may hold. A notification received since the read began sends the
-\* scan back to its start. The hold ends with the last page of a scan begun after
-\* the end of the replay was known: its copies are then in memory.
+\* scan back to its start.
 ApplyPage ==
     /\ read = (IF SplitRead THEN "received" ELSE "answered")
     /\ read' = "none"
     /\ scanned' = (IF SplitRead THEN scanned ELSE Counted)
     /\ readSeen' = 0 /\ readAfter' = NoneCursor /\ readItems' = {}
     /\ readNext' = NoneCursor /\ readFrontier' = 0
-    /\ readInvalidated' = FALSE /\ readCounts' = FALSE
+    /\ readInvalidated' = FALSE
     /\ IF readInvalidated THEN
            /\ shardAfter' = NoneCursor
            /\ coreDirty' = TRUE
-           /\ UNCHANGED << shardFrontier, hold, rowVars >>
+           /\ UNCHANGED << shardFrontier, rowVars >>
        ELSE
            LET st == LoadRows([rows |-> rows, pi |-> rowPi, rev |-> rowRev,
                                caught |-> TRUE], readItems)
@@ -593,10 +520,8 @@ ApplyPage ==
               /\ rowPi' = st.pi
               /\ rowRev' = st.rev
               /\ coreDirty' = (coreDirty \/ ~st.caught)
-              /\ hold' = IF hold = "clearing" /\ readCounts /\ st.caught /\ IsNone(readNext)
-                         THEN "none" ELSE hold
     /\ UNCHANGED << storeVars, coordVars, seen, published, fenced, pendingInl,
-                    qos0Vars, wireVars >>
+                    wireVars >>
 
 \* The core emits its next unsent delivery, always in (rowRev, pubId) order,
 \* within Receive Maximum.
@@ -612,15 +537,7 @@ Emit ==
           /\ orderViolated' = (orderViolated \/ badOrd)
           /\ dupViolated' = (dupViolated \/ badDup)
     /\ UNCHANGED << storeVars, coordVars, seen, scanned, published, fenced, coreDirty, pendingInl,
-                    shardAfter, shardFrontier, hold, qos0Vars, readVars, rowVars >>
-
-\* The parked QoS 0 message leaves once nothing holds it.
-DrainQos0 ==
-    /\ AllowQos0 /\ qos0State = "parked" /\ ~Qos0Held
-    /\ qos0State' = "delivered"
-    /\ qos0Violated' = (qos0Violated \/ (ReplayRow \notin sent))
-    /\ UNCHANGED << storeVars, coordVars, seen, scanned, published, fenced, coreDirty, pendingInl,
-                    shardAfter, shardFrontier, hold, readVars, rowVars, wireVars >>
+                    shardAfter, shardFrontier, readVars, rowVars >>
 
 \* Subscriber acknowledges delivery: finishes row and invalidates any in-flight read
 \* under the uniform rule (no per-row mark): a finish spares the read ONLY if both
@@ -646,10 +563,10 @@ Ack ==
            ELSE UNCHANGED << used, inflight >>
     /\ UNCHANGED << rev, storeQueue, commitRev, streamActive, streamCutoff,
                     next, nextPub, pubId, kind, pid, adm, replies, sub, page, suback,
-                    qos0Admitted, dirty, acked, elig, count, nonInline, barrier, held, chan,
+                    dirty, acked, elig, count, nonInline, barrier, held, chan,
                     seen, scanned, published, fenced, coreDirty, pendingInl,
-                    shardFrontier, hold, qos0Vars,
-                    read, readSeen, readAfter, readItems, readNext, readFrontier, readCounts,
+                    shardFrontier,
+                    read, readSeen, readAfter, readItems, readNext, readFrontier,
                     lastEmittedCur, orderViolated, dupViolated >>
 
 \* The worker publishes the lease: caught up, unfenced, no claim waiting, no read
@@ -665,9 +582,9 @@ TryPublish ==
     /\ acked' = seen
     /\ published' = TRUE
     /\ UNCHANGED << storeVars, next, nextPub, pubId, kind, pid, adm, replies, sub, page, suback,
-                    qos0Admitted, dirty, count, nonInline, barrier, held, chan,
+                    dirty, count, nonInline, barrier, held, chan,
                     seen, scanned, fenced, coreDirty, pendingInl,
-                    shardAfter, shardFrontier, hold, qos0Vars, readVars, rowVars, wireVars >>
+                    shardAfter, shardFrontier, readVars, rowVars, wireVars >>
 
 Terminal ==
     /\ next > N
@@ -676,25 +593,23 @@ Terminal ==
     /\ ~\E p \in Pubs : adm[p] = "unknown"
     /\ Replay = "none" \/ (sub = "applied" /\ suback)
     /\ Replay = "paged" => page = "applied"
-    /\ AllowQos0 => qos0State = "delivered"
     /\ chan = << >>
     /\ pendingInl = << >>
     /\ read = "none"
     /\ ~coreDirty
     /\ IsNone(shardAfter)
     /\ ~fenced
-    /\ hold = "none"
     /\ rows = {}
     /\ published /\ scanned >= seen
 
 Done == Terminal /\ UNCHANGED vars
 
 Next ==
-    \/ Admit \/ StoreApplyPub \/ SubscribeCommit \/ ReplayCommit \/ AdmitQos0
+    \/ Admit \/ StoreApplyPub \/ SubscribeCommit \/ ReplayCommit
     \/ ReplyPub \/ ResolvePub \/ CoordApplySub \/ QueueSuback \/ CoordApplyReplay
     \/ FlushBarrier
     \/ Recv \/ ApplyInline \/ BeginRead \/ StoreRead \/ ReceivePage \/ ApplyPage
-    \/ Emit \/ DrainQos0 \/ Ack \/ TryPublish \/ Done
+    \/ Emit \/ Ack \/ TryPublish \/ Done
 
 Spec == Init /\ [][Next]_vars
 
@@ -717,10 +632,7 @@ TypeOK ==
     /\ sub \in {"none", "committed", "applied"} /\ page \in {"none", "committed", "applied"}
     /\ used \subseteq Ids /\ rows \subseteq Rows /\ sent \subseteq Rows
     /\ count \in Nat /\ nonInline \in Nat /\ inflight \in Nat
-    /\ hold \in {"none", "active", "clearing"}
     /\ read \in {"none", "asked", "answered", "received"}
-    /\ qos0State \in {"none", "parked", "delivered"}
-    /\ qos0Violated \in BOOLEAN
     /\ orderViolated \in BOOLEAN /\ dupViolated \in BOOLEAN
 
 UniqueIds ==
@@ -732,13 +644,8 @@ NoDuplicate ==
     /\ ~dupViolated
     /\ \A r \in rows : store[r] # "finished"
 
-\* No live QoS 0 message of after the SUBSCRIBE leaves before the copy.
-Qos0AfterReplay == ~qos0Violated
-
 TerminalDelivered ==
-    Terminal =>
-        /\ \A r \in Rows : store[r] # "committed"
-        /\ (~AllowQos0 \/ qos0State = "delivered")
+    Terminal => \A r \in Rows : store[r] # "committed"
 
 TerminalEligible ==
     Terminal => (acked = dirty /\ elig /\ shardFrontier = 0)
@@ -747,32 +654,15 @@ TerminalEligible ==
 \* Reach witnesses
 -----------------------------------------------------------------------------
 
-InChan(t) == \E i \in DOMAIN chan : chan[i].t = t
-
-\* A read brings the copy while the hold is still on its way to the shard.
-NoReadBeforeHoldWitness ==
-    ~(read = "answered" /\ ReplayRow \in readItems /\ InChan("SetReplayHold"))
-
-\* A committed inline claim waits on the shard, behind an unsent row, when the
-\* hold begins.
-NoPendingInlineAcrossHoldWitness ==
-    ~(hold = "active" /\ pendingInl # << >> /\ rows \ sent # {})
-
-\* The worker received the last page of the scan that ends the hold, and counted
-\* it; the core has not applied it, and holds no copy; a QoS 0 message waits.
-NoPageNotAppliedWitness ==
-    ~(/\ read = "received" /\ readCounts /\ IsNone(readNext) /\ ReplayRow \in readItems
-      /\ scanned >= seen /\ ~UnsentCopy /\ qos0State = "parked")
-
-\* The same page will be set aside: the copy needs another scan.
+\* The worker received the last page of a scan, and counted it; the core will set it
+\* aside, and the copy needs another scan.
 NoPageSetAsideWitness ==
-    ~(/\ read = "received" /\ readCounts /\ IsNone(readNext) /\ ReplayRow \in readItems
-      /\ readInvalidated /\ qos0State = "parked")
+    ~(/\ read = "received" /\ IsNone(readNext) /\ ReplayRow \in readItems
+      /\ scanned >= seen /\ readInvalidated)
 
-\* The replay is over, its page known, a QoS 0 message waits, and the SUBACK is
-\* not queued: nothing told the shard yet.
-NoReplayOverBeforeSubackWitness ==
-    ~(page = "applied" /\ ~suback /\ qos0State = "parked")
+\* The replay is over, its page known, and the SUBACK is not queued: nothing told the
+\* shard yet.
+NoReplayOverBeforeSubackWitness == ~(page = "applied" /\ ~suback)
 
 \* The copy is sent before the SUBACK is queued: a barrier or the notification of
 \* another publication made the shard read. MQTT permits it, no rule here

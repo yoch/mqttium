@@ -200,44 +200,35 @@ and `Owner::shard_fence_scans` with
 | `StoreApplyPub` | Store writer applies the next queued live publication in FIFO lane order (`MShardReplayHold`). | to be written with sharded replay hold |
 | `SubscribeCommit` | Store commits a SUBSCRIBE on the ordinary lane, with the copies of its retained values or with a replay stream (`MShardReplayHold`). | to be written with sharded replay hold |
 | `ReplayCommit` | Store commits the replay page of the active stream; the coordinator asks for it once it knows the commit of the SUBSCRIBE, whether the SUBACK is queued or not (`MShardReplayHold`). | to be written with sharded replay hold |
-| `AdmitQos0` | Coordinator forwards a live QoS 0 message of after the SUBSCRIBE on the ordered lane of the shard (`MShardReplayHold`). | to be written with sharded replay hold |
+| `AdmitQos0` | The coordinator forwards a live QoS 0 message on the ordered lane of the shard (`MReplayRoom`). | to be written with sharded replay hold |
 | `ReplyPub` | Coordinator steps the answer to a live publication (`MShardReplayHold`). | `no_claim_behind_a_stored_publication`, to be written with sharded replay hold |
 | `ResolvePub` | Coordinator resolves an unknown live publication from its receipt (`MShardReplayHold`). | `no_delegated_claim_after_an_unknown_one`, to be written with sharded replay hold |
-| `CoordApplySub` | Coordinator learns the commit of the SUBSCRIBE: in one step it takes the lease back (`InlineClaimOracle::mark_ineligible`) and, for a replay in pages, sends the hold in a message of its own (`MShardReplayHold`). | `no_claim_between_a_subscribe_commit_and_its_suback`, `live_qos0_waits_for_the_copies`, to be written with sharded replay hold |
-| `QueueSuback` | The SUBACK finds a place in the output of the connection, and only then the notification that waited for it leaves (`Runtime::pending_suback_notify`, `ShardPool::notify_dirty`), with the end of the replay if it is known (`MShardReplayHold`). | `no_claim_between_a_subscribe_commit_and_its_suback`, to be written with sharded replay hold |
-| `CoordApplyReplay` | Coordinator learns that the last page is committed: the end of the replay travels in the notification, now or with the SUBACK (`MShardReplayHold`). | `no_claim_before_the_last_copy_is_sent`, to be written with sharded replay hold |
+| `CoordApplySub` | Coordinator learns the commit of the SUBSCRIBE: in that step it takes the lease back (`InlineClaimOracle::mark_ineligible`) (`MShardReplayHold`). | `no_claim_between_a_subscribe_commit_and_its_suback`, to be written with sharded replay hold |
+| `QueueSuback` | The SUBACK finds a place in the output of the connection, and only then the notification that waited for it leaves (`Runtime::pending_suback_notify`, `ShardPool::notify_dirty`) (`MShardReplayHold`). | `no_claim_between_a_subscribe_commit_and_its_suback`, to be written with sharded replay hold |
+| `CoordApplyReplay` | Coordinator learns that the last page is committed, and tells the shard to read, now or with the SUBACK (`MShardReplayHold`). | `no_claim_before_the_last_copy_is_sent`, to be written with sharded replay hold |
 | `FlushBarrier` | A barrier with no claim pending leaves at any refusal by the store (`ShardPool::flush_dirty_barrier_if_pending`): the shard may be told to read before the SUBACK (`MShardReplayHold`). | to be written with sharded replay hold |
-| `BeginRead` | The core of the shard plans the read of a work page (`Owner::plan_work`), and notes whether the end of the replay is known (`MShardReplayHold`). | to be written with sharded replay hold |
+| `BeginRead` | The core of the shard plans the read of a work page (`Owner::plan_work`) (`MShardReplayHold`). | to be written with sharded replay hold |
 | `StoreRead` | Store executes `read_work`, computing the frontier of the active stream in the same read (`MShardReplayHold`). | `a_page_under_a_frontier_moves_no_cursor`, to be written with sharded replay hold |
-| `ReceivePage` | The worker receives the page and moves its scan counter (`DeliveryShardWorker::drain_store_replies`); the core has not seen it (`MShardReplayHold`). | `live_qos0_waits_for_the_copies`, to be written with sharded replay hold |
-| `ApplyPage` | The core applies the page, or sets it aside (`Connections::complete_page`); the last page of a scan begun after the end of the replay ends the hold (`MShardReplayHold`). | `a_page_under_a_frontier_moves_no_cursor`, `the_end_of_a_stream_reads_from_the_start`, to be written with sharded replay hold |
-| `DrainQos0` | The core lets the parked live QoS 0 message go once nothing holds it (`MShardReplayHold`). | `live_qos0_waits_for_the_copies`, `a_quarantined_copy_does_not_hold_qos0`, to be written with sharded replay hold |
+| `ReceivePage` | The worker receives the page and moves its scan counter (`DeliveryShardWorker::drain_store_replies`); the core has not seen it (`MShardReplayHold`). | to be written with sharded replay hold |
+| `ApplyPage` | The core applies the page, or sets it aside (`Connections::complete_page`) (`MShardReplayHold`). | `a_page_under_a_frontier_moves_no_cursor`, `the_end_of_a_stream_reads_from_the_start`, to be written with sharded replay hold |
 
-## MShardReplayHold: one order, and the replay hold
+## MShardReplayHold: one order beside a replay
 
 The same two threads, once every delivery is ordered by `(order_rev,
 publication)` and a SUBSCRIBE may replay its retained values in pages, behind
-the answer. It is a specification model: neither is built yet.
+the answer. It is a specification model: neither is built yet. The messages
+published at QoS 0 are the subject of `MQos0Hold` and `MShardQos0Hold`, in
+`qos0-hold`.
 
-What a SUBSCRIBE sends to the shard, and when:
+At the commit of the SUBSCRIBE the coordinator takes the lease back, in the same
+step: until the SUBACK is queued the shard may not know of the copies, and a
+claim made meanwhile would pass them (`mut-mark-behind-suback`). Once the SUBACK
+is in the output of the connection, `NotifyDirty` makes the shard read, and so
+it does when the last page is served.
 
-1. at its commit, `SetReplayHold`, before any live QoS 0 message that follows
-   on the same lane. Holding sends nothing, so it needs no SUBACK. In the same
-   step the coordinator takes the lease back: until the SUBACK is queued the
-   shard may not know of the copies, and a claim made meanwhile would pass them
-   (`mut-mark-behind-suback`);
-2. once the SUBACK is in the output of the connection, `NotifyDirty`, which
-   makes the shard read, and carries the end of the replay when the last page
-   is served.
-
-The core of the shard, which holds the rows, ends the hold: a read begun after
-that end has been applied to its last page, and no copy in memory waits to be
-sent. A notification that arrives during that read asks for another one but
-does not prolong the hold: what it announces is not a copy of the replay, and
-under steady traffic the hold would never end. The counter of the worker
-(`scanned`) is moved when a page is received; the core may still set that page
-aside, because a delivery finished meanwhile (`reach-page-set-aside`), so the
-counter serves the lease and not the hold (`mut-hold-ends-at-reception`).
+The counter of the worker (`scanned`) is moved when a page is received; the core
+may still set that page aside, because a delivery finished meanwhile
+(`reach-page-set-aside`). The counter serves the lease only.
 
 The notification waits for the SUBACK, but the copies do not: a barrier, or the
 notification of another publication, can make the shard read and send a copy
@@ -248,41 +239,26 @@ and the order of the deliveries holds.
 | - | - | - |
 | `repaired-paged-replay` | One publication, claimed or stored, around a SUBSCRIBE and its replay page, a window of one | every invariant and no deadlock |
 | `repaired-with-subscribe` | The same, the copy committed with the SUBSCRIBE | the same |
-| `repaired-qos0` | One publication, a replay page and a live QoS 0 message, each work page answered as it is asked and applied as it is received | the same |
-| `repaired-qos0-scan` | A replay page and a live QoS 0 message, work pages of one row, each read in four steps | the same |
 | `repaired-unknown` | Two publications whose answers may be lost, a window of one | the same |
 | `repaired-paged-finish` | Three publications admitted in a row, work pages of one row, deliveries that finish during a read, each work page answered as it is asked and applied as it is received | the same |
 | `mut-read-ignores-store-frontier` | The read takes the frontier the shard knew instead of the store's | `InOrder` violated |
 | `mut-publish-under-frontier` | The shard gives the lease back after a read under a frontier | `InOrder` violated |
 | `mut-claims-while-subscribe-open` | A claim is made between the SUBSCRIBE and the answer of its commit | `InOrder` violated |
 | `mut-mark-behind-suback` | The lease is taken back with the notification, behind the SUBACK | `InOrder` violated |
-| `mut-qos0-without-hold` | No hold | `Qos0AfterReplay` violated |
-| `mut-hold-behind-suback` | The hold leaves with the notification, behind the SUBACK | `Qos0AfterReplay` violated |
-| `mut-hold-ends-without-scan` | The end of the replay ends the hold | `Qos0AfterReplay` violated |
-| `mut-hold-ends-at-reception` | The worker's counter ends the hold when it receives the page | `Qos0AfterReplay` violated |
-| `mut-hold-counts-older-read` | A read in flight when the end of the replay arrives counts | `Qos0AfterReplay` violated |
-| `mut-hold-ignores-unsent-copy` | The scan ends the hold, though its copy waits to be sent | `Qos0AfterReplay` violated |
 | `mut-finish-by-key` | A finish spares a read by its key alone | `NoDuplicate` violated |
-| `reach-read-before-hold`, `reach-pending-inline-across-hold` | A read brings the copy before the hold arrives; a committed claim waits on the shard when the hold begins | reached |
-| `reach-page-not-applied`, `reach-page-set-aside` | The worker has counted the last page and the core has not applied it, or will set it aside, while a QoS 0 message waits | reached |
+| `reach-page-set-aside` | The worker has counted the last page, and the core will set it aside | reached |
 | `reach-replay-over-before-suback`, `reach-copy-before-suback` | The last page is served, or its copy sent, before the SUBACK is queued | reached |
 
 One session and one connection, one SUBSCRIBE, one copy, one page of the
-replay, one live QoS 0 message.
+replay.
 
 The repaired configurations are cut to run in minutes, and leave out:
 
 - two publications around a SUBSCRIBE, one claimed before it and one after:
   the repaired rules, and the mutants of the order, are run with one. Only
-  `reach-pending-inline-across-hold`, `reach-read-before-hold` and
-  `reach-copy-before-suback` have two;
+  `reach-copy-before-suback` has two;
 - publications admitted between the deliveries of others: those of
-  `repaired-paged-finish` are admitted in a row, whenever that is;
-- a publication and a live QoS 0 message together while a work page waits
-  between the store, the worker and the core: `repaired-qos0` has the
-  publication, `repaired-qos0-scan` the wait;
-- a live QoS 0 message beside a copy committed with the SUBSCRIBE: here only a
-  replay in pages sends the hold.
+  `repaired-paged-finish` are admitted in a row, whenever that is.
 
 ## MReplayRoom: who asks for the next page
 
