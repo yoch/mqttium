@@ -9,6 +9,9 @@ Amended 22 December 2026, by the project owner (maintenance refused for want
 of room, in the `log` and `durable` modes; a rotation that fails to start is
 reported).
 
+Amended 23 December 2026, by the project owner (the stop's wait for the image
+is bounded by its progress).
+
 ## Context
 
 In `--storage-mode log` the store appends each committed group to
@@ -227,13 +230,13 @@ frame is never undone by a failed checkpoint.
   installation is removed at the next open, under the lease.
 - A worker whose image write hangs (a medium that does not answer) holds
   `compact` and `Drop` for as long as it hangs, and with them the stop of
-  the broker's writer; never a request. The broker's stop stays bounded by
-  the coordinator's existing budget for its writer (`finish_threaded`),
-  five seconds by default and settable from 5 to 600 seconds by
-  `mqttiumd_stop_timeout`: it is reported incomplete (`shutdown_incomplete`,
-  `writer_deadline`, outcome unknown), the worker still holding the lease
-  until it ends or the process exits; the next open recovers the pair
-  (`C = R0`).
+  the broker's writer; never a request. The broker's stop waits for its writer
+  (`finish_threaded`) as long as the image advances, and gives it up once it
+  completed no step for `mqttiumd_stop_timeout`, 60 seconds by default and
+  settable from 5 to 600 seconds: it is reported incomplete
+  (`shutdown_incomplete`, `writer_deadline`, outcome unknown), the worker
+  still holding the lease until it ends or the process exits; the next open
+  recovers the pair (`C = R0`).
 
 ### Backpressure and failure policy
 
