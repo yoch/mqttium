@@ -3,7 +3,7 @@ pub(super) use super::connections::Connection;
 use super::connections::{Connections, Read};
 pub(super) use super::deliveries::Delivery;
 use super::deliveries::{
-    CLIENT_BYTES, Deliveries, Phase, REPORT_BYTES, SEALED_BYTES, Sent, SessionDeliveries,
+    CLIENT_BYTES, Deliveries, Holder, Phase, REPORT_BYTES, Room, Sent, SessionDeliveries,
 };
 use super::*;
 use crate::contract::command::{
@@ -314,13 +314,8 @@ pub const QOS0_CONSUMED_WINDOW: usize = 16;
 #[derive(Debug, Default)]
 struct Lane {
     window: usize,
-    /// The bytes in flight, and whether they count twice while they are
-    /// written (`Owner::set_sealed`).
+    /// The bytes in flight.
     writing: u64,
-    sealed: bool,
-    /// The last frame in flight when the connection was told that others wait
-    /// for its room (`VolatileQueue::hurry`).
-    hurried: Option<EffectId>,
     parked: VecDeque<Volatile>,
     /// The bytes that wait.
     waiting: u64,
@@ -344,15 +339,6 @@ impl Lane {
     /// Whether it does once a frame of `bytes` ends.
     fn has_window_without(&self, bytes: u64) -> bool {
         self.window <= QOS0_WINDOW && self.writing.saturating_sub(bytes) < QOS0_BYTES
-    }
-
-    /// What the encrypted copy of its frames takes.
-    fn sealed_bytes(&self) -> u64 {
-        if self.sealed {
-            self.writing.min(SEALED_BYTES)
-        } else {
-            0
-        }
     }
 }
 
@@ -404,12 +390,8 @@ pub(super) struct VolatileQueue {
     /// the order they became so: each is served one delivery in its turn.
     ready: VecDeque<ConnectionGeneration>,
     parked_len: usize,
-    /// What the deliveries of the queue count (`QueuedMessage`), and what is
-    /// encrypted of them (`Lane::sealed_bytes`).
+    /// What the deliveries of the queue count (`QueuedMessage`).
     bytes: u64,
-    sealed_bytes: u64,
-    /// The lanes told that others wait for their room.
-    hurried: usize,
     /// What the continuation has to tell before it serves.
     lost: VecDeque<Lost>,
     expiring_count: usize,
@@ -425,8 +407,6 @@ impl VolatileQueue {
             ready: VecDeque::new(),
             parked_len: 0,
             bytes: 0,
-            sealed_bytes: 0,
-            hurried: 0,
             lost: VecDeque::new(),
             expiring_count: 0,
         }
@@ -453,7 +433,7 @@ impl VolatileQueue {
     }
 
     fn taken_bytes(&self) -> u64 {
-        self.bytes.saturating_add(self.sealed_bytes)
+        self.bytes
     }
 
     /// Whether `places` more deliveries of `bytes` have room.
@@ -462,21 +442,39 @@ impl VolatileQueue {
             && self.taken_bytes().saturating_add(bytes) <= limit
     }
 
-    /// What a message that arrives may ask the others to leave: half of the
-    /// queue, whatever the number of its receivers.
-    fn asked(&self, places: usize, bytes: u64, limit: u64) -> (usize, u64) {
-        (places.min(self.capacity / 2), bytes.min(limit / 2))
+    /// What a message of `payload`, with a part of `part` for each of `count`
+    /// receivers, may ask the others to leave: half of the queue, or its place
+    /// for one receiver if that is more.
+    fn asked(&self, count: usize, payload: u64, part: u64, limit: u64) -> (usize, u64) {
+        let one = payload.saturating_add(part);
+        let all = payload.saturating_add(part.saturating_mul(count as u64));
+        let bytes = all.min((limit / 2).max(one)).min(limit);
+        (count.min((self.capacity / 2).max(1)), bytes)
     }
 
     /// `places` more deliveries of `bytes` have no room: what waits at the
     /// connections that hold the most leaves, the oldest of each first, until
     /// they have some. The payload of a message leaves with its last place. Up
     /// to a sixteenth of the queue goes with it, so that the next message does
-    /// not ask again. A copy of a retained message that a SUBSCRIBE is owed is
-    /// not here: it is a stored one.
-    fn give_way(&mut self, places: usize, bytes: u64, limit: u64) -> Result<(), CoreFault> {
-        let (places, bytes) = self.asked(places, bytes, limit);
+    /// not ask again. Nothing leaves if all that waits would not make the room
+    /// of one receiver, `one`. A copy of a retained message that a SUBSCRIBE is
+    /// owed is not here: it is a stored one.
+    fn give_way(
+        &mut self,
+        places: usize,
+        bytes: u64,
+        one: u64,
+        limit: u64,
+    ) -> Result<(), CoreFault> {
         if self.parked_len == 0 || self.fits(places, bytes, limit) {
+            return Ok(());
+        }
+        let waiting = (self.lanes.values().map(|lane| lane.waiting).sum::<u64>())
+            .saturating_add(RECEIVER_BYTES.saturating_mul(self.parked_len as u64));
+        let written = self.taken_bytes().saturating_sub(waiting);
+        if written.saturating_add(one) > limit
+            || self.len() - self.parked_len + places.min(1) > self.capacity
+        {
             return Ok(());
         }
         let (more_places, more_bytes) = (self.capacity / 16, limit / 16);
@@ -521,62 +519,36 @@ impl VolatileQueue {
         }
     }
 
-    /// What is being written leaves no room for `places` more deliveries of
-    /// `bytes`: the connections that hold the most of it, until their sum
-    /// makes it. They are told so once: the next ones wait until these have
-    /// written what they had. Nobody is while deliveries are pending: these
-    /// have not reached their lanes, where they may leave or give way.
+    /// What `places` more deliveries of `bytes` lack, with a sixteenth more so
+    /// that the next message does not ask again.
+    fn lack(&self, places: usize, bytes: u64, limit: u64) -> Room {
+        let more = |over, part| if over > 0 { over + part / 16 } else { 0 };
+        let places = (self.len().saturating_add(places)).saturating_sub(self.capacity);
+        let bytes = (self.taken_bytes().saturating_add(bytes)).saturating_sub(limit);
+        Room {
+            bytes: more(bytes, limit),
+            places: more(places as u64, self.capacity as u64) as usize,
+        }
+    }
+
+    /// The connections that have deliveries in flight, and all that they hold.
     /// O(frames in flight).
-    fn hurry(&mut self, places: usize, bytes: u64, limit: u64) -> alloc::vec::Vec<ConnectionKey> {
-        let (places, bytes) = self.asked(places, bytes, limit);
-        let mut told = alloc::vec::Vec::new();
-        if self.hurried > 0 || self.has_pending() || self.fits(places, bytes, limit) {
-            return told;
-        }
-        let mut over = (self.taken_bytes().saturating_add(bytes)).saturating_sub(limit);
-        let mut short = (self.len().saturating_add(places)).saturating_sub(self.capacity);
-        let mut frames: BTreeMap<_, alloc::vec::Vec<_>> = BTreeMap::new();
-        for (effect, item) in self.inflight.iter() {
-            let connection = item.connection;
-            let lane = frames.entry(connection.generation).or_default();
-            lane.push((effect, connection, &item.held));
-        }
-        let mut most: alloc::vec::Vec<_> = (self.lanes.iter())
-            .filter(|(_, lane)| lane.window > 0)
-            .map(|(generation, lane)| (lane.writing, *generation))
+    fn holders(&self) -> alloc::vec::Vec<Holder> {
+        let writing: BTreeMap<_, _> = (self.inflight.iter())
+            .map(|(_, item)| (item.connection.generation, item.connection))
             .collect();
-        most.sort_unstable_by(|a, b| b.cmp(a));
-        let mut left: BTreeMap<*const QueuedMessage, u32> = BTreeMap::new();
-        for (_, generation) in most {
-            if over == 0 && short == 0 {
-                break;
-            }
-            let (Some(lane), Some(frames)) =
-                (self.lanes.get_mut(&generation), frames.get(&generation))
-            else {
-                continue;
-            };
-            over = over.saturating_sub(lane.sealed_bytes());
-            short = short.saturating_sub(frames.len());
-            for (_, _, held) in frames {
-                over = over.saturating_sub(match held {
-                    Held::Alone(bytes) => *bytes,
-                    Held::Shared(shared) => {
-                        let left = left
-                            .entry(alloc::sync::Arc::as_ptr(shared))
-                            .or_insert_with(|| shared.places.load(Relaxed));
-                        *left = left.saturating_sub(1);
-                        shared.place(*left == 0)
-                    }
-                });
-            }
-            lane.hurried = (frames.iter())
-                .map(|(effect, ..)| *effect)
-                .max_by_key(|effect| effect.sequence);
-            self.hurried += 1;
-            told.extend(frames.first().map(|(_, connection, _)| *connection));
-        }
-        told
+        (writing.into_iter())
+            .filter_map(|(generation, connection)| {
+                let lane = self.lanes.get(&generation)?;
+                Some(Holder {
+                    connection,
+                    room: Room {
+                        bytes: lane.writing.saturating_add(lane.waiting),
+                        places: lane.window + lane.parked.len(),
+                    },
+                })
+            })
+            .collect()
     }
 
     pub(super) fn push_pending(&mut self, item: Volatile) -> Result<(), CoreFault> {
@@ -696,15 +668,11 @@ impl VolatileQueue {
         }
     }
 
-    /// `item` is given to its connection, a TLS one if `sealed`, as the frame
-    /// `effect`.
-    fn give(&mut self, effect: EffectId, item: InFlightVolatile, sealed: bool) {
+    /// `item` is given to its connection as the frame `effect`.
+    fn give(&mut self, effect: EffectId, item: InFlightVolatile) {
         let lane = self.lanes.get_or_insert_default(item.connection.generation);
         lane.window += 1;
-        let copy = lane.sealed_bytes();
-        lane.sealed = sealed;
         lane.writing = lane.writing.saturating_add(item.held.carried());
-        self.sealed_bytes = (self.sealed_bytes + lane.sealed_bytes()).saturating_sub(copy);
         self.inflight.insert(effect, item);
     }
 
@@ -712,7 +680,6 @@ impl VolatileQueue {
         &mut self,
         effect: EffectId,
         item: InFlightVolatile,
-        sealed: bool,
     ) -> Result<(), CoreFault> {
         if self.len() >= self.capacity {
             return Err(CoreFault::StalePlan);
@@ -724,17 +691,13 @@ impl VolatileQueue {
         if item.expiry.is_some() {
             self.expiring_count += 1;
         }
-        self.give(effect, item, sealed);
+        self.give(effect, item);
         Ok(())
     }
 
-    fn promote_front_to_inflight(
-        &mut self,
-        effect: EffectId,
-        sealed: bool,
-    ) -> Result<(), CoreFault> {
+    fn promote_front_to_inflight(&mut self, effect: EffectId) -> Result<(), CoreFault> {
         let item = self.pending.pop_front().ok_or(CoreFault::StalePlan)?;
-        self.give(effect, InFlightVolatile::from_volatile(item)?, sealed);
+        self.give(effect, InFlightVolatile::from_volatile(item)?);
         Ok(())
     }
 
@@ -786,12 +749,7 @@ impl VolatileQueue {
     /// The oldest waiting delivery of the lane served next leaves it: with
     /// `effect` it is in flight, without it it was dropped. `stays` keeps
     /// the lane among those to serve.
-    fn serve_ready(
-        &mut self,
-        effect: Option<EffectId>,
-        stays: bool,
-        sealed: bool,
-    ) -> Result<(), CoreFault> {
+    fn serve_ready(&mut self, effect: Option<EffectId>, stays: bool) -> Result<(), CoreFault> {
         let generation = self.ready.pop_front().ok_or(CoreFault::StalePlan)?;
         let item = self.pop_waiting(generation)?;
         if let Some(lane) = self.lanes.get_mut(&generation) {
@@ -801,7 +759,7 @@ impl VolatileQueue {
             self.ready.push_back(generation);
         }
         match effect {
-            Some(effect) => self.give(effect, InFlightVolatile::from_volatile(item)?, sealed),
+            Some(effect) => self.give(effect, InFlightVolatile::from_volatile(item)?),
             None => self.forget(&item),
         }
         self.lane_done(generation);
@@ -833,13 +791,7 @@ impl VolatileQueue {
         let generation = item.connection.generation;
         if let Some(lane) = self.lanes.get_mut(&generation) {
             lane.window = lane.window.saturating_sub(1);
-            let copy = lane.sealed_bytes();
             lane.writing = lane.writing.saturating_sub(item.held.carried());
-            self.sealed_bytes = (self.sealed_bytes + lane.sealed_bytes()).saturating_sub(copy);
-            if lane.hurried == Some(effect) {
-                lane.hurried = None;
-                self.hurried = self.hurried.saturating_sub(1);
-            }
             if !lane.parked.is_empty() && !lane.ready && !lane.held && lane.has_window() {
                 lane.ready = true;
                 self.ready.push_back(generation);
@@ -1066,10 +1018,10 @@ pub(super) enum Change {
         /// one, armed because its answer left the outcome unknown.
         armed: Option<DeadlineToken>,
     },
-    /// `connection` wrote its frame `effect`; `slot`: its message, if it is
-    /// still held.
+    /// `connection` wrote its frame `effect`, that of the message at `slot`,
+    /// whole if `complete`.
     Written {
-        slot: Option<usize>,
+        slot: usize,
         complete: bool,
         effect: EffectId,
         connection: ConnectionKey,
@@ -2660,19 +2612,7 @@ impl Owner {
                 })
         };
         let Some((slot, d)) = found else {
-            // Its message was acknowledged before the report came; those
-            // before it may not be.
-            return Ok((matches!(qos0_terminal, Some(None))
-                && self.connection_of(connection.session) == Some(connection.generation)
-                && self.pubsub.deliveries.is_covered(connection.session))
-            .then(|| {
-                changed(Change::Written {
-                    slot: None,
-                    complete: true,
-                    effect,
-                    connection,
-                })
-            }));
+            return Ok(None);
         };
         if let Some(reason) = qos0_terminal
             && let Phase::Qos0Writing(finished) = &d.phase
@@ -2734,7 +2674,7 @@ impl Owner {
             }
             FrameProgress::Written { confirmed, total } if confirmed > 0 && confirmed <= total => {
                 Change::Written {
-                    slot: Some(slot),
+                    slot,
                     complete: confirmed == total,
                     effect,
                     connection,
@@ -5028,14 +4968,20 @@ impl Owner {
     /// and `session` does when it may have some: a page came, its connection
     /// ended, or an operation on one of its messages did.
     pub(super) fn give_back_unsendable(&mut self, session: SessionId) {
-        if (self.page_reads_wait || self.connection_of(session).is_none())
-            && let Some((connection, window)) = Self::window_of(
-                &self.sessions,
-                &self.session_by_id,
-                &self.pubsub.connections,
-                session,
-            )
-        {
+        if self.page_reads_wait || self.connection_of(session).is_none() {
+            self.evict_session(session);
+        }
+    }
+
+    /// Takes back the content of the messages of `session` that it cannot send
+    /// now.
+    fn evict_session(&mut self, session: SessionId) {
+        if let Some((connection, window)) = Self::window_of(
+            &self.sessions,
+            &self.session_by_id,
+            &self.pubsub.connections,
+            session,
+        ) {
             let back =
                 self.pubsub
                     .deliveries
@@ -5047,16 +4993,47 @@ impl Owner {
     }
 
     /// The time is known, or it is told by another clock: the messages whose
-    /// age it tells are read as the others.
+    /// age it tells are read as the others, and those whose age it no longer
+    /// tells hold nothing.
     pub(super) fn ages_changed(&mut self) {
         for session in self.pubsub.deliveries.expiring_sessions() {
-            self.give_back_unsendable(session);
+            self.evict_session(session);
             if let Some(generation) = self.settled_connection(session)
                 && (self.pubsub.deliveries).wants_content(session, generation, self.message_now)
             {
                 self.pubsub.connections.read_again(generation, None);
                 self.push_ready_target_once(session);
             }
+        }
+    }
+
+    /// The transport of `connection` says something of its frame `effect`,
+    /// whatever became of it: it passed those before. The content of those that
+    /// have no report of their own goes, as when it wrote it
+    /// (`Change::Written`).
+    pub(super) fn frames_passed(&mut self, connection: ConnectionKey, effect: EffectId) {
+        let session = connection.session;
+        if self.pubsub.deliveries.is_covered(session)
+            && self.connection_of(session) == Some(connection.generation)
+        {
+            self.last_step_absorbed = false;
+            self.gives_back(session, |deliveries| {
+                deliveries.written_through(connection, effect);
+            });
+        }
+    }
+
+    /// `written` drops contents of `session`, which may be read for again.
+    fn gives_back(&mut self, session: SessionId, written: impl FnOnce(&mut Deliveries)) {
+        let enough = |owner: &Self| {
+            owner.connection_of(session).is_some_and(|connection| {
+                (owner.pubsub.deliveries).holds_enough(session, connection, owner.message_now)
+            })
+        };
+        let held = enough(self);
+        written(&mut self.pubsub.deliveries);
+        if held && !enough(self) {
+            self.push_ready_target_once(session);
         }
     }
 
@@ -5074,19 +5051,24 @@ impl Owner {
     /// Whether `bytes` more of live QoS 0 messages have room in the queue, once
     /// what waits at the connections that hold the most has given way.
     pub fn make_live_room(&mut self, bytes: u64) -> Result<bool, CoreFault> {
-        self.free_live(0, bytes)?;
         let limit = self.pubsub.outgoing_limit;
+        self.free_live(0, bytes.min(limit / 2), bytes)?;
         Ok(self.pubsub.volatile.fits(0, bytes, limit))
     }
 
-    /// Room for `places` more deliveries of `bytes`: from what waits
-    /// (`VolatileQueue::give_way`), or if that is not enough, soon, from what
-    /// is being written (`VolatileQueue::hurry`).
-    fn free_live(&mut self, places: usize, bytes: u64) -> Result<(), CoreFault> {
+    /// Room for `places` more deliveries of `bytes`, `one` for the first of
+    /// them, from what waits (`VolatileQueue::give_way`). What is still lacking
+    /// is being written (`Self::take_qos0_lack`), unless deliveries are
+    /// pending: these have not reached their lanes, where they may leave or
+    /// give way. A steady flow always leaves some moment without any: the
+    /// continuation that gives them goes before the next message.
+    fn free_live(&mut self, places: usize, bytes: u64, one: u64) -> Result<(), CoreFault> {
         let limit = self.pubsub.outgoing_limit;
         let volatile = &mut self.pubsub.volatile;
-        volatile.give_way(places, bytes, limit)?;
-        self.to_hurry.extend(volatile.hurry(places, bytes, limit));
+        volatile.give_way(places, bytes, one, limit)?;
+        if !volatile.has_pending() && !volatile.fits(places, bytes, limit) {
+            self.qos0_lack = Some(volatile.lack(places, bytes, limit));
+        }
         Ok(())
     }
 
@@ -5122,59 +5104,38 @@ impl Owner {
         freed
     }
 
-    /// A read that takes `bytes` found no room, and nothing that waits gives
-    /// it (`Self::evict_unsendable_payloads`): it comes back from what is
-    /// being written. The connections that hold the most are to be told so
-    /// (`Self::connections_to_hurry`), until their sum makes the room. If all
-    /// of them do not, those that are given a content from now on are too.
-    pub fn need_room(&mut self, bytes: u64) {
+    /// What a read that takes `bytes` lacks, with a sixteenth more so that the
+    /// next one does not wait too. It comes back from what is being written
+    /// (`Self::page_holders`): nothing that waits gives it
+    /// (`Self::evict_unsendable_payloads`). None if it has room.
+    #[must_use]
+    pub fn page_lack(&self, bytes: u64) -> Option<Room> {
         let taken = self.pubsub.taken_bytes();
         let limit = self.pubsub.outgoing_limit;
-        let over_half = taken.saturating_sub(limit / 2);
-        let mut missing = over_half.min(taken.saturating_add(bytes).saturating_sub(limit));
-        let deliveries = &self.pubsub.deliveries;
-        let writing = deliveries.being_written(|session| self.connection_of(session));
-        for (bytes, connection) in writing {
-            if missing == 0 {
-                break;
-            }
-            missing = missing.saturating_sub(bytes);
-            self.to_hurry.push(connection);
-        }
-        self.missing_room = missing;
+        (!self.pubsub.has_room(taken, bytes)).then(|| Room {
+            bytes: (taken - limit / 2).min(taken.saturating_add(bytes) - limit) + limit / 16,
+            places: 0,
+        })
     }
 
-    /// Whether the connection that `session` takes is a TLS one: what it
-    /// encrypts ahead takes room too. Said for each connection, before its
-    /// session has work.
-    pub fn set_sealed(&mut self, session: SessionId, sealed: bool) {
-        self.pubsub.deliveries.set_sealed(session, sealed);
+    /// The connections that hold room of the stored messages and have
+    /// something to write. O(rows).
+    #[must_use]
+    pub fn page_holders(&self) -> alloc::vec::Vec<Holder> {
+        (self.pubsub.deliveries).holders(|session| self.connection_of(session))
     }
 
-    /// The connections whose room is needed. The adapter takes one out once it
-    /// was told so with all that the core gave it.
-    pub fn connections_to_hurry(&mut self) -> &mut alloc::vec::Vec<ConnectionKey> {
-        &mut self.to_hurry
+    /// What a message published at QoS 0 lacked since this was last asked. It
+    /// is lost.
+    pub fn take_qos0_lack(&mut self) -> Option<Room> {
+        self.qos0_lack.take()
     }
 
-    /// The message at `slot` was given to its connection.
-    pub(super) fn content_given(&mut self, slot: usize, sent: Sent) {
-        self.pubsub.deliveries.give(slot, sent);
-        self.count_for_room(slot, sent.connection);
-    }
-
-    /// While the first read of the line lacks more room than it may expect, what
-    /// a connection is given is to come back soon too.
-    fn count_for_room(&mut self, slot: usize, connection: ConnectionKey) {
-        if self.missing_room > 0
-            && let Some(d) = self.pubsub.deliveries.get(slot)
-            && d.payload.is_some()
-        {
-            self.missing_room = self.missing_room.saturating_sub(d.loaded_bytes());
-            if self.to_hurry.last() != Some(&connection) {
-                self.to_hurry.push(connection);
-            }
-        }
+    /// The connections that hold room of the QoS 0 messages and have some to
+    /// write. O(frames in flight).
+    #[must_use]
+    pub fn qos0_holders(&self) -> alloc::vec::Vec<Holder> {
+        self.pubsub.volatile.holders()
     }
 
     /// Whether `operation` is that of the SUBSCRIBE in flight: its commit
@@ -5204,10 +5165,12 @@ impl Owner {
                 if short && let Some(first) = items.first() {
                     let shared = first.shared.clone();
                     let message = &shared.message;
-                    self.free_live(count, message.bytes(count))?;
                     let limit = self.pubsub.outgoing_limit;
-                    let volatile = &mut self.pubsub.volatile;
                     let payload = message.payload.len() as u64;
+                    let (places, bytes) =
+                        (self.pubsub.volatile).asked(count, payload, shared.part, limit);
+                    self.free_live(places, bytes, message.bytes(1))?;
+                    let volatile = &mut self.pubsub.volatile;
                     let served = volatile.room(count, payload, shared.part, limit);
                     if served < count {
                         volatile.lose(Lost {
@@ -5699,24 +5662,16 @@ impl Owner {
                 self.pubsub
                     .connections
                     .record_qos0_ingress(connection, ingress_order)?;
-                let sealed = self.pubsub.deliveries.is_sealed(inflight.target);
                 self.pubsub
                     .volatile
-                    .push_inflight_direct(effect, inflight, sealed)?;
+                    .push_inflight_direct(effect, inflight)?;
                 self.last_step_may_unblock_work = false;
             }
             Change::Qos0Send {
                 effect,
                 continuation,
             } => {
-                let State {
-                    volatile,
-                    deliveries,
-                    ..
-                } = &mut self.pubsub;
-                let target = volatile.front_pending().map(|item| item.target);
-                let sealed = target.is_some_and(|target| deliveries.is_sealed(target));
-                volatile.promote_front_to_inflight(effect, sealed)?;
+                self.pubsub.volatile.promote_front_to_inflight(effect)?;
                 self.pubsub.continuation = continuation;
             }
             Change::Qos0Drop { continuation } => {
@@ -5743,14 +5698,7 @@ impl Owner {
                 stays,
                 continuation,
             } => {
-                let State {
-                    volatile,
-                    deliveries,
-                    ..
-                } = &mut self.pubsub;
-                let target = volatile.front_ready().map(|(_, item)| item.target);
-                let sealed = target.is_some_and(|target| deliveries.is_sealed(target));
-                volatile.serve_ready(effect, stays, sealed)?;
+                self.pubsub.volatile.serve_ready(effect, stays)?;
                 self.pubsub.continuation = continuation;
             }
             Change::Qos0Done {
@@ -6067,7 +6015,7 @@ impl Owner {
                     }
                 });
                 match emission {
-                    Some(sent) => self.content_given(slot, sent),
+                    Some(sent) => self.pubsub.deliveries.give(slot, sent),
                     None => self.operation_ended(slot),
                 }
             }
@@ -6086,7 +6034,7 @@ impl Owner {
                     d.may_have_started = true;
                     d.local_write_completed = false;
                 });
-                self.content_given(slot, sent);
+                self.pubsub.deliveries.give(slot, sent);
             }
             Change::Finish { slot, in_flight } => {
                 if self.pubsub.deliveries.get(slot).is_none() {
@@ -6430,25 +6378,14 @@ impl Owner {
                 effect,
                 connection,
             } => {
-                let session = connection.session;
-                let enough = |owner: &Self| {
-                    let deliveries = &owner.pubsub.deliveries;
-                    deliveries.holds_enough(session, connection.generation, owner.message_now)
-                };
-                let held = enough(self);
-                if let Some(slot) = slot {
-                    if self.pubsub.deliveries.get(slot).is_none() {
-                        return Err(stale);
-                    }
-                    self.pubsub.deliveries.mark_written(slot, complete);
-                }
-                if complete {
-                    self.pubsub.deliveries.written_through(connection, effect);
+                if self.pubsub.deliveries.get(slot).is_none() {
+                    return Err(stale);
                 }
                 self.last_step_may_unblock_work = false;
-                if held && !enough(self) {
-                    self.push_ready_target_once(session);
-                }
+                self.gives_back(connection.session, |deliveries| {
+                    deliveries.mark_written(slot, complete);
+                    deliveries.written_through(connection, effect);
+                });
             }
         }
         Ok(())

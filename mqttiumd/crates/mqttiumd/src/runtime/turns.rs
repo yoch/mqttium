@@ -6,6 +6,7 @@ use super::SessionId;
 use mqttiumd_contract::flat_map::SegmentedMap;
 use mqttiumd_contract::ids::{ConnectionGeneration, EffectId};
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 pub(crate) struct Turns {
     /// The sessions that wait, by the place each took.
@@ -94,6 +95,8 @@ pub(crate) struct ReadLine {
     reading: BTreeMap<SessionId, Reading>,
     /// The bytes that the first did not find, on its connection of then.
     refused: Option<(Option<ConnectionGeneration>, u64)>,
+    /// Since when some wait and none of their reads was asked for.
+    unserved: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -109,6 +112,7 @@ impl ReadLine {
             waiting: Turns::new(sessions),
             reading: BTreeMap::new(),
             refused: None,
+            unserved: None,
         }
     }
 
@@ -185,6 +189,7 @@ impl ReadLine {
         if self.is_first(session) {
             self.refused = None;
         }
+        self.unserved.get_or_insert_with(crate::mono::now);
     }
 
     /// The first, on its `connection`, found no room for `bytes`.
@@ -195,6 +200,18 @@ impl ReadLine {
     /// Whether the first waits for room.
     pub(crate) fn waits_for_room(&self) -> bool {
         self.refused.is_some()
+    }
+
+    /// The bytes that the first waits for, if it waits for room.
+    #[inline]
+    pub(crate) fn lacks_room(&self) -> Option<u64> {
+        self.refused.map(|(_, bytes)| bytes)
+    }
+
+    /// Since when some wait and none of their reads was asked for: one that
+    /// leaves changes nothing for those behind it.
+    pub(crate) fn unserved(&self) -> Option<Instant> {
+        self.unserved
     }
 
     /// The `read` of `session` is asked for on its `connection`.
@@ -210,6 +227,7 @@ impl ReadLine {
             .or_else(|| self.kept(session, connection))
             .unwrap_or_else(|| self.waiting.take_place());
         self.refused = None;
+        self.unserved = (!self.waiting.is_empty()).then(crate::mono::now);
         self.reading.insert(
             session,
             Reading {
@@ -240,6 +258,9 @@ impl ReadLine {
         }
         self.waiting.remove(&session);
         self.reading.remove(&session);
+        if self.waiting.is_empty() {
+            self.unserved = None;
+        }
     }
 }
 

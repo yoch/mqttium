@@ -136,7 +136,8 @@ impl Runtime<'_> {
             | DeadlineSource::CountersSummary
             | DeadlineSource::QueueDropped
             | DeadlineSource::SessionExpiry
-            | DeadlineSource::Tick => None,
+            | DeadlineSource::Tick
+            | DeadlineSource::PageRoom => None,
             DeadlineSource::Maintenance => self.last_maintenance_flush.checked_add(IDLE_TICK),
             DeadlineSource::WillDiscovery if self.will_read_prompt() => Some(self.last_will_scan),
             DeadlineSource::WillDiscovery => {

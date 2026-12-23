@@ -2110,6 +2110,80 @@ fn qos1_refusal_uses_a_puback_reason_and_retains_its_credit_until_terminal() {
     }
 }
 
+/// Two messages are given to the client CONN, one after the other: the end of
+/// the last one is reported, for both.
+fn two_messages_given(world: &mut World) {
+    let session = SessionId::new(1);
+    let mut reported = Vec::new();
+    for (index, length) in [(0, 6 << 10), (1, 12 << 10)] {
+        let publication = PublicationId::new(
+            StoreIncarnation::new(INCARNATION),
+            RunEpoch::new(EPOCH),
+            LogicalOwnerId::new(4),
+            PublicationSeq::new(1),
+        );
+        let claim = DelegatedClaim {
+            delivery: DeliveryId { publication, index },
+            target: session,
+            target_revision: Revision::new(11),
+            qos: Qos::AtLeastOnce,
+            claim_operation: OperationId::new(
+                StoreIncarnation::new(INCARNATION),
+                RunEpoch::new(EPOCH),
+                LogicalOwnerId::new(4),
+                OperationSeq::new(1_000 + u64::from(index)),
+            ),
+            packet_id: OutboundPacketId::new(1 + u16::try_from(index).unwrap()).unwrap(),
+            generation: ConnectionGeneration::new(CONN),
+        };
+        let payload = SharedBytes::copy_from(&vec![0; length], length).unwrap();
+        let topic = bytes(b"p1/example");
+        let outcome = (world.owner).step_shard_inline_committed(&claim, topic, payload, None, None);
+        assert!(matches!(outcome, ShardStepOutcome::Applied { .. }));
+        for (_, effect) in world.drain() {
+            let Effect::EmitPublish { report, .. } = effect else {
+                panic!("a message: {effect:?}");
+            };
+            reported.push(report);
+        }
+    }
+    assert_eq!(reported, [false, true]);
+}
+
+/// The report of the last of two messages is that of both. The answer
+/// written behind them has its own: it ends the exchange of a PUBACK or a
+/// PUBCOMP, and lets the next answer of the session leave.
+#[test]
+fn the_report_of_an_answer_is_not_that_of_a_message() {
+    for qos in [Qos::AtLeastOnce, Qos::ExactlyOnce] {
+        let mut world = World::connected();
+        let earlier = world.submit(ordered(CONN, 7, qos, 1));
+        let later = world.submit(ordered(CONN, 8, qos, 2));
+        assert!(world.sent(committed(&later)).is_empty());
+        two_messages_given(&mut world);
+        world.applied(committed(&earlier));
+        let first = world.drain();
+        assert_eq!((answered(&first).len(), first.len()), (1, 1));
+        let slots = world.owner.slots.len();
+        world.applied(written(&first[0]));
+        let ended = usize::from(qos == Qos::AtLeastOnce);
+        assert_eq!(world.owner.slots.len(), slots - ended, "{qos:?}");
+        assert_eq!(answered(&world.drain()).len(), 1, "the next one, {qos:?}");
+        // It was written behind the messages: their contents go.
+        assert_eq!(world.owner.pubsub.loaded_bytes(), 0);
+    }
+
+    let mut world = World::await_pubrel();
+    two_messages_given(&mut world);
+    let release = world.submit(pubrel(7));
+    world.applied(committed(&release));
+    let completed = world.drain();
+    assert_eq!(kinds(&completed), ["EmitPubcomp"]);
+    assert_eq!(world.owner.slots.len(), 1);
+    world.applied(written(&completed[0]));
+    assert_eq!(world.owner.slots.len(), 0);
+}
+
 #[test]
 fn qos1_ack_slots_are_bounded_and_a_matching_receipt_reclaims_exactly_one() {
     let mut world = World::connected();
@@ -5822,7 +5896,7 @@ fn a_client_that_does_not_read_makes_the_room_of_the_qos0_messages() {
         assert!(world.owner.pubsub.volatile.counted() <= 1 << 20);
     }
     assert_eq!(read, (1..=COUNT).collect::<Vec<_>>());
-    assert!(world.owner.connections_to_hurry().is_empty());
+    assert_eq!(world.owner.take_qos0_lack(), None);
     // A sixteenth of the room is six of these messages.
     assert!(
         told > 0 && lost / told >= 5,
@@ -5865,37 +5939,37 @@ fn a_burst_of_long_messages_leaves_the_room_full() {
 }
 
 /// What is being written fills the room by itself: nothing that waits can make
-/// it, the message is lost, and the connections that hold the most are told
-/// so, once until they have written what they had.
+/// it, and the message is lost. It says how much it lacks, with a sixteenth
+/// more, and who holds the room.
 #[test]
-fn the_connections_that_fill_the_room_of_the_qos0_messages_are_told_so() {
+fn a_qos0_message_that_lacks_room_knows_who_holds_it() {
     use crate::contract::pubsub::Qos0DropReason;
     let none = vec![(None, 2, Qos0DropReason::CapacityExceeded)];
     let mut world = burst_world_of(1 << 20);
-    let hurry = |world: &mut World| core::mem::take(world.owner.connections_to_hurry());
     world.applied(qos0_of(1, 1 << 20));
     let first = run_volatile(&mut world);
-    assert!(losses(&first).is_empty() && hurry(&mut world).is_empty());
+    assert!(losses(&first).is_empty());
+    assert_eq!(world.owner.take_qos0_lack(), None);
 
-    // The payload leaves with the last of its two frames: both are told.
     world.applied(qos0_of(2, 1 << 10));
     assert_eq!(losses(&run_volatile(&mut world)), none);
+    let missing = world.owner.take_qos0_lack().expect("it had no room");
+    let over = world.owner.pubsub.volatile.counted() + (1 << 10) - (1 << 20);
+    assert!((over..over + (1 << 16) + 1024).contains(&missing.bytes));
+    assert_eq!((missing.places, world.owner.take_qos0_lack()), (0, None));
     let (one, other) = (volatile_frames(&first, 12), volatile_frames(&first, 11));
-    assert_eq!(hurry(&mut world), [one[0].1, other[0].1]);
-    world.applied(qos0_of(3, 1 << 10));
-    assert_eq!(losses(&run_volatile(&mut world)), none);
-    assert!(hurry(&mut world).is_empty(), "told once");
+    let mut holders: Vec<_> = (world.owner.qos0_holders().iter())
+        .map(|holder| (holder.connection, holder.room.places))
+        .collect();
+    holders.sort_by_key(|(connection, _)| connection.generation);
+    assert_eq!(holders, [(other[0].1, 1), (one[0].1, 1)]);
 
-    world.applied(frame_written(one[0].0, one[0].1));
-    world.applied(qos0_of(4, 1 << 10));
-    assert_eq!(losses(&run_volatile(&mut world)), none);
-    assert!(hurry(&mut world).is_empty(), "the other has not written");
-    world.applied(frame_written(other[0].0, other[0].1));
-    world.applied(qos0_of(5, 1 << 20));
+    for (effect, connection, _) in one.iter().chain(&other) {
+        world.applied(frame_written(*effect, *connection));
+    }
+    assert!(world.owner.qos0_holders().is_empty());
+    world.applied(qos0_of(3, 1 << 20));
     assert!(losses(&run_volatile(&mut world)).is_empty());
-    world.applied(qos0_of(6, 1 << 10));
-    assert_eq!(losses(&run_volatile(&mut world)), none);
-    assert_eq!(hurry(&mut world).len(), 2, "a new round");
 }
 
 /// The transport of `connection` ends. The tables of `burst_world` are

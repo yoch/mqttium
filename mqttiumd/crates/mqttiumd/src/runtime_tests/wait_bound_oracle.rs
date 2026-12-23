@@ -435,6 +435,25 @@ fn a_deferred_reload_page_read_stale_is_caught() {
     });
 }
 
+#[test]
+fn a_look_for_room_read_stale_is_caught() {
+    with_runtime(128, |runtime, _| {
+        let _uncapped = Uncapped::on();
+        let _skips = SkipsEmptySweeps::on();
+        let clock = crate::mono::Frozen::at(Instant::now());
+        caught(
+            runtime,
+            &clock,
+            Planted::Stale(DeadlineSource::PageRoom),
+            |r, now| {
+                r.read_line.wait(SessionId::new(1), None);
+                r.read_line.refused(None, 1);
+                r.room.look_at(now + Duration::from_millis(5));
+            },
+        );
+    });
+}
+
 /// The witness, for `source`, that the oracle of the bound catches a
 /// stale reading of it: every source has one (no wildcard).
 pub(super) fn stale_witness(source: DeadlineSource) -> fn() {
@@ -445,6 +464,7 @@ pub(super) fn stale_witness(source: DeadlineSource) -> fn() {
         DeadlineSource::QueueDropped => a_dropped_copies_record_read_stale_is_caught,
         DeadlineSource::SessionExpiry => a_session_deadline_read_stale_is_caught,
         DeadlineSource::Tick => the_tick_read_stale_is_caught,
+        DeadlineSource::PageRoom => a_look_for_room_read_stale_is_caught,
         DeadlineSource::Maintenance => a_maintenance_read_stale_is_caught,
         DeadlineSource::WillDiscovery => a_will_discovery_read_stale_is_caught,
         DeadlineSource::WillBarrier => a_will_barrier_read_stale_is_caught,

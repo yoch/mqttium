@@ -111,7 +111,7 @@ in its `restart_required` record.
 | `mqttiumd_connect_timeout` | Time from a connection's acceptance to the reception of its CONNECT, and then, from the instant the broker takes that CONNECT, the budget of what the broker does for it until its CONNACK enters the connection's output, judged at the start of the broker's first turn past it; a connection still pending past either is closed (`connect_deadline`, or `server_busy` after a busy CONNACK). The session open's prompt resolution waits a third of it, and at most the fixed 10 s resolution delay (from a CONNECT timeout of 30 s up it is that delay), and a CONNECT past it is never advanced: with no takeover begun for it (no live connection of its ClientID selected for closure), one whose password check or its verdict, reload hold, Will lookup or session open not yet with the owner still waits is answered Server busy at it; one whose takeover began, or whose open was planned or may still commit in the store, is closed without a CONNACK | 3 s | 1 to 60 s | Raising lets a burst of reconnections on a slow disk complete, at the cost of holding unauthenticated connections longer; lowering closes slow or silent clients sooner. A CONNECT for which a takeover began has that budget extended once by a fixed 2 s (the close-flush fallback of the connection it replaces), the total measured from the take, with no part of it reserved for the store |
 | `mqttiumd_credit_timeout` | Silence of the broker (no credit returned, no store answer applied) a publication waiting for a credit tolerates before its connection is closed (`input_capacity`) | 5 s | 1 to 60 s | Raising keeps a publisher waiting through a longer store stall; lowering closes it sooner, its session kept |
 | `mqttiumd_partial_packet_timeout` | Time a peer may take to finish a packet it started, counted from the first moment no more of its bytes are there to read; past it the connection ends (`partial_packet_timeout`) | 5 s | 1 to 120 s | Raising serves peers on slow or lossy links that send large packets in pieces, at the cost of holding a started packet's memory (up to the packet bound) longer for a peer that never finishes; lowering frees it sooner. It does not change the fixed 5 s for which a deadline charged to the peer waits while what the peer sent is read (see [Bounds and transport](#bounds-and-transport)) |
-| `mqttiumd_write_timeout` | Time a client may take no byte of what the broker writes to it: past it the connection ends (`write_timeout`, `tls_write_timeout`). Each byte its socket takes starts the time again, so a client on a slow link receives a long message whole. It is 250 ms once the broker has decided to close the connection, or the client has ended its input; and 250 ms in all for each write already queued, whatever leaves, when others need the memory it holds (`write_room_needed`) | 60 s | 1 to 3,600 s | Raising keeps a client whose link is cut for longer; lowering closes a client that no longer reads sooner, and with it one whose link was only silent |
+| `mqttiumd_write_timeout` | Time a client may take no byte of what the broker writes to it: past it the connection ends (`write_timeout`, `tls_write_timeout`). Each byte its socket takes starts the time again, so a client on a slow link receives a long message whole. It is 250 ms once the broker has decided to close the connection, or the client has ended its input. A client that takes less than 1 KiB in 2 s can be closed sooner when others need the memory it holds (`write_room_needed`) | 60 s | 1 to 3,600 s | Raising keeps a client whose link is cut for longer; lowering closes a client that no longer reads sooner, and with it one whose link was only silent |
 | `mqttiumd_tls_handshake_timeout` | Time a TLS handshake may take from the accept, on every TLS listener, before `tls_handshake_deadline` closes it | 2 s | 1 to 30 s | Raising serves clients on slow links or with slow certificate checks, at the cost of holding a handshake place longer for a client that never finishes; lowering frees places sooner. With a TLS listener it must stay shorter than `mqttiumd_connect_timeout`, which counts from the accept, the handshake included: otherwise the start and `check-config` refuse the configuration |
 | `mqttiumd_tls_max_handshakes` | TLS handshakes in progress at once on each TLS listener, counted apart so that one listener's stalled handshakes never hold another; the next connections of that listener wait in its backlog | 64 | 8 to 1,024 | Raising accepts a reconnection storm faster, at the cost of the CPU and memory of more concurrent unauthenticated handshakes; lowering bounds them more tightly and lengthens the wait in the backlog. A TLS listener's `max_connections` bounds its handshakes too: a value written above it draws a start-up warning, the smaller bound holding |
 | `mqttiumd_tls_chain_certificates` | Certificates of a client's chain, its leaf included, on a listener that requires client certificates; the chain stays within 32,768 bytes in all | 4 | 4 to 10 | Raising admits deeper client PKIs (more intermediates), at the cost of more signature checks per handshake |
@@ -220,12 +220,23 @@ that does not read costs the others nothing. The journal's `qos0_dropped`
 record gives the number of deliveries lost at a time (`receivers`), with the
 reason `output_saturated`. If what is being written fills the share by itself,
 the message reaches the receivers it has room for and is lost for the others,
-with the reason `capacity_exceeded`, and the connections that hold the most
-have 250 ms to take it (`write_room_needed`). One at QoS 1 or 2 waits in the
-store, and is read for a client once less than 64 KiB is being written to it.
-It leaves the count
-once it is written or acknowledged, so that a client that acknowledges nothing
-does not keep the others from their messages. No limit is too small to work:
+with the reason `capacity_exceeded`. One at QoS 1 or 2 waits in the store, and
+is read for a client once less than 64 KiB is being written to it.
+
+When a message lacks room, the broker notes how far each client that holds some
+has got. If room is still missing 2 s later, or at any time after that, it
+closes those that have not written yet what they had then and have taken less
+than 1 KiB since, the least advanced first, no more of them than the need asks
+for (`write_room_needed`). If no stored message could be read for anybody for
+2 s, it goes on with the clients that advance, in the same order. A message at
+QoS 1 or 2 thus waits 2 s for the slowest clients, 4 s if they were given
+something after the note. Clients that take 1 KiB or more every 2 s, but slowly,
+are never closed for a QoS 0 message: they can make others lose some, and the
+journal counts them.
+
+A message leaves the count once it is written or acknowledged, so that a client
+that acknowledges nothing does not keep the others from their messages. No
+limit is too small to work:
 each share can be passed by one message, 1,115,136 bytes at most, the largest
 packet. At QoS 1 or 2 it is loaded beside half of the share at most, and at
 QoS 0 it is sent when no other waits. The journal's `transit_messages_limit`
@@ -793,10 +804,9 @@ batch, or a TLS control output) 60 seconds without a byte taken
 (`mqttiumd_write_timeout`): the time counts from its activation, and starts
 again at each byte the socket takes. It is 250 ms once the broker has
 decided to close the connection, or the client has ended its input, even if
-the broker has not read the bytes before that end. When others need the memory a connection
-holds, each write already queued on it has 250 ms in all from its
-activation, whatever leaves meanwhile (`write_room_needed`); a frame queued
-later has the general time again. That time is judged only
+the broker has not read the bytes before that end. A connection whose memory
+others need can end before that time (`write_room_needed`,
+`mqttiumd_transit_messages_limit`). That time is judged only
 immediately after a non-blocking write attempt that leaves bytes
 outstanding: a write whose every byte the
 socket accepted is complete whatever the clock reads, and an overdue write

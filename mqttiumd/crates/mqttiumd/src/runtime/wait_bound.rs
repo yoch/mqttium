@@ -104,6 +104,9 @@ deadline_sources! {
     SessionExpiry => "session",
     /// The tick and the boot-time timer's fallback (`Runtime::tick_bound`).
     Tick => "tick",
+    /// The next look for the room that a read of stored work waits for
+    /// (`RoomWatch::due`).
+    PageRoom => "page-room",
     /// Receipt maintenance (`Runtime::maintenance_due`).
     Maintenance => "maintenance",
     /// The Will discovery (`Runtime::will_discovery_due`).
@@ -129,7 +132,8 @@ impl DeadlineSource {
             | Self::CountersSummary
             | Self::QueueDropped
             | Self::SessionExpiry
-            | Self::Tick => false,
+            | Self::Tick
+            | Self::PageRoom => false,
             Self::Maintenance
             | Self::WillDiscovery
             | Self::WillBarrier
@@ -282,6 +286,7 @@ pub(super) struct HotBound {
     queue_dropped: Option<Instant>,
     session_expiry: Option<Instant>,
     tick: Option<Instant>,
+    page_room: Option<Instant>,
     scalars: HotScalars,
 }
 
@@ -327,6 +332,7 @@ impl HotBound {
             queue_dropped,
             session_expiry,
             tick,
+            page_room,
             scalars,
         } = self;
         earliest(
@@ -337,7 +343,7 @@ impl HotBound {
                 ),
                 earliest(session_expiry, scalars.earliest()),
             ),
-            tick,
+            earliest(tick, page_room),
         )
     }
 
@@ -353,6 +359,7 @@ impl HotBound {
             DeadlineSource::QueueDropped => self.queue_dropped,
             DeadlineSource::SessionExpiry => self.session_expiry,
             DeadlineSource::Tick => self.tick,
+            DeadlineSource::PageRoom => self.page_room,
             DeadlineSource::Maintenance => scalars.maintenance,
             DeadlineSource::WillDiscovery => scalars.will_discovery,
             DeadlineSource::WillBarrier => scalars.kept,
@@ -421,6 +428,7 @@ impl Runtime<'_> {
             queue_dropped: read_source(DeadlineSource::QueueDropped, self.queue_dropped.due.get()),
             session_expiry: read_source(DeadlineSource::SessionExpiry, sessions),
             tick: read_source(DeadlineSource::Tick, tick),
+            page_room: read_source(DeadlineSource::PageRoom, self.room.due(&self.read_line)),
             scalars,
         };
         let bound = hot.earliest();
@@ -451,6 +459,7 @@ impl Runtime<'_> {
             DeadlineSource::QueueDropped => self.queue_dropped.due_recomputed(),
             DeadlineSource::SessionExpiry => self.session_wait_until(now),
             DeadlineSource::Tick => self.tick_bound(now),
+            DeadlineSource::PageRoom => self.room.due(&self.read_line),
             DeadlineSource::Maintenance => self.maintenance_due(now),
             DeadlineSource::WillDiscovery => self.will_discovery_due(),
             DeadlineSource::WillBarrier => self.will_barrier_due(now),

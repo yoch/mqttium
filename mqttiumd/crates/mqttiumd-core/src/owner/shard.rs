@@ -867,7 +867,7 @@ impl Owner {
             if let Some(sent) = emission
                 && let Some(slot) = self.pubsub.delivery(claim.delivery)
             {
-                self.content_given(slot, sent);
+                self.pubsub.deliveries.give(slot, sent);
             }
             if let Some(before) = before
                 && let Some(generation) = self.connection_of(claim.target)

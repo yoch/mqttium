@@ -2,7 +2,7 @@
 //! one that reads, over loopback TCP against the real executable, with a
 //! minimal MQTT 3.1.1 client written here. The messages on their way out have
 //! a small room (`mqttiumd_transit_messages_limit`): a client that takes
-//! nothing keeps it for 60 s, unless the message of another needs it.
+//! nothing keeps it for 60 s, or for 2 s once the message of another needs it.
 #![cfg(target_os = "linux")]
 #[path = "support/journal.rs"]
 mod journal;
@@ -215,7 +215,7 @@ impl Client {
 }
 
 /// Clients that take a byte per second, each with messages of 1 MiB, hold more
-/// than the room: one that reads still gets each of its messages at once.
+/// than the room: one that reads waits for it once, and not for each message.
 #[test]
 fn a_client_that_reads_is_served_beside_those_that_do_not() {
     for run in RUNS {
@@ -243,16 +243,64 @@ fn a_client_that_reads_is_served_beside_those_that_do_not() {
         for id in 1..=8 {
             publisher.publish(id, "slow", &long);
         }
-        for id in 9..=20 {
-            let sent = Instant::now();
+        let sent = Instant::now();
+        for id in 9..=60 {
             publisher.publish(id, "fast", &id.to_be_bytes());
             assert_eq!(reader.next_message("fast"), id.to_be_bytes());
-            // The write limit alone would take 60 s.
-            let took = sent.elapsed();
-            assert!(took < Duration::from_secs(2), "{run:?}, {id}: {took:?}");
         }
+        // The write limit alone would take 60 s, 2 s for each more than that.
+        let took = sent.elapsed();
+        assert!(took < Duration::from_secs(8), "{run:?}: {took:?}");
         assert!(broker.closed("write_room_needed") > 0, "{run:?}");
         assert_eq!(broker.closed("write_timeout"), 0, "{run:?}");
+    }
+}
+
+/// Beside clients that take a byte per second and hold more than the room, one
+/// that reads 1 Mbit/s without a stop is not closed: it gets the messages of
+/// 64 KiB that wait for it, one after the other.
+#[test]
+fn a_client_that_reads_slowly_is_not_closed_for_those_that_do_not() {
+    for run in RUNS {
+        let broker = Broker::start(run);
+        let mut steady = Client::narrow(&broker, "steady");
+        steady.subscribe("steady");
+        let mut slow: Vec<_> = (0..24)
+            .map(|index| Client::connect(&broker, &format!("slow-{index}")))
+            .collect();
+        for client in &mut slow {
+            client.subscribe("slow");
+            let brief = Some(Duration::from_millis(1));
+            client.0.set_read_timeout(brief).unwrap();
+        }
+        std::thread::spawn(move || {
+            loop {
+                for client in &mut slow {
+                    let _ = client.0.read(&mut [0]);
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        });
+        let mut publisher = Client::connect(&broker, "publisher");
+        // Its reader takes 12 s for them, and the system keeps some.
+        for id in 1..=24 {
+            publisher.publish(id, "steady", &numbered(id.into(), 64 << 10));
+        }
+        let reading = std::thread::spawn(move || {
+            let mut left = 24 * ((64 << 10) + 2 + "steady".len() + 2 + 4);
+            while left > 0 {
+                let mut part = vec![0; left.min(16 << 10)];
+                steady.0.read_exact(&mut part).expect("it is not closed");
+                left -= part.len();
+                std::thread::sleep(Duration::from_millis(125));
+            }
+        });
+        let long = vec![b's'; LONG];
+        for id in 25..=32 {
+            publisher.publish(id, "slow", &long);
+        }
+        reading.join().unwrap();
+        assert!(broker.closed("write_room_needed") > 0, "{run:?}");
     }
 }
 
@@ -336,25 +384,36 @@ fn a_client_that_takes_nothing_costs_nothing_to_a_hundred_that_read() {
     }
 }
 
-/// Clients that take nothing have more being written at QoS 0 than the room:
-/// some are closed, and the messages of one that reads have it again.
+/// Clients that take a byte per second have more being written at QoS 0 than
+/// the room: some are closed, and the messages of one that reads have it again.
 #[test]
 fn what_is_written_to_clients_that_take_nothing_gives_the_room_of_qos0_back() {
     for run in QOS0_RUNS {
         let broker = Broker::start(run);
-        let slow: Vec<_> = (0..24)
+        let mut slow: Vec<_> = (0..24)
             .map(|index| {
                 let mut client = Client::narrow(&broker, &format!("slow-{index}"));
                 client.subscribe_at(&format!("slow/{index}"), 0);
+                let brief = Some(Duration::from_millis(1));
+                client.0.set_read_timeout(brief).unwrap();
                 client
             })
             .collect();
+        let count = slow.len();
+        std::thread::spawn(move || {
+            loop {
+                for client in &mut slow {
+                    let _ = client.0.read(&mut [0]);
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        });
         let mut reader = Client::connect(&broker, "reader");
         reader.subscribe_at("fast", 0);
         let mut publisher = Client::connect(&broker, "publisher");
         // The system takes the first ones for each.
         for _ in 0..12 {
-            for index in 0..slow.len() {
+            for index in 0..count {
                 publisher.publish_qos0(&format!("slow/{index}"), &numbered(0, LONG));
             }
         }
@@ -370,7 +429,7 @@ fn what_is_written_to_clients_that_take_nothing_gives_the_room_of_qos0_back() {
             }
             number += 1;
             // The write limit alone would take 60 s.
-            assert!(begun.elapsed() < Duration::from_secs(5), "{run:?}");
+            assert!(begun.elapsed() < Duration::from_secs(8), "{run:?}");
         }
         let long = Some(Duration::from_secs(10));
         reader.0.set_read_timeout(long).unwrap();
@@ -380,7 +439,6 @@ fn what_is_written_to_clients_that_take_nothing_gives_the_room_of_qos0_back() {
         }
         assert!(broker.closed("write_room_needed") > 0, "{run:?}");
         assert_eq!(broker.closed("write_timeout"), 0, "{run:?}");
-        drop(slow);
     }
 }
 

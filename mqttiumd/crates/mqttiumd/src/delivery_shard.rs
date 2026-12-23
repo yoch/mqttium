@@ -60,6 +60,7 @@ use crate::net::{
     self, OutgoingHandle, ShardInbox, ShardIoEvent, ShardIoRoute, Write, WriteExpiry, WriteReport,
     Written,
 };
+use crate::runtime::room::{Outputs, RoomWatch};
 use crate::runtime::timers::Timers;
 use crate::runtime::turns::ReadLine;
 use crate::runtime::waiting_frames::{FrameLink, waiting_frames};
@@ -2003,6 +2004,21 @@ struct DetachLooks {
     every: bool,
 }
 
+impl Outputs for SegmentedMap<SessionId, ShardSession> {
+    fn progress(&self, connection: ConnectionKey) -> Option<net::OutputProgress> {
+        let session = self.get(&connection.session)?;
+        (session.generation == connection.generation).then(|| session.outgoing.output_progress())
+    }
+
+    fn end(&self, connection: ConnectionKey, queued: u64) {
+        if let Some(session) = self.get(&connection.session)
+            && session.generation == connection.generation
+        {
+            session.outgoing.end_for_room(queued);
+        }
+    }
+}
+
 struct ShardSession {
     generation: ConnectionGeneration,
     version: Version,
@@ -2088,6 +2104,7 @@ struct DeliveryShardWorker {
     /// The sessions whose read of stored work must wait for others, a credit
     /// or room (`DeliveryShardWorker::offer_first_reader`).
     read_line: ReadLine,
+    room: RoomWatch,
     ack_inputs: VecDeque<(Input, net::ShardAckCredit)>,
     control_inputs: VecDeque<Input>,
     terminal_inputs: VecDeque<Input>,
@@ -2173,6 +2190,7 @@ impl DeliveryShardWorker {
             pages_held: 0,
             planned_reads: 0,
             read_line: ReadLine::new(sessions),
+            room: RoomWatch::default(),
             ack_inputs: VecDeque::new(),
             control_inputs: VecDeque::new(),
             terminal_inputs: VecDeque::new(),
@@ -2293,7 +2311,7 @@ impl DeliveryShardWorker {
             self.due_deadlines(now)?;
             self.drain_inputs()?;
             self.dispatch()?;
-            self.hurry_connections();
+            self.look_for_room();
             self.schedule_maintenance();
             self.report_completions();
         }
@@ -2429,20 +2447,10 @@ impl DeliveryShardWorker {
         admitted
     }
 
-    /// `Runtime::hurry_connections` for the sessions of this shard.
+    /// `Runtime::look_for_room` for the sessions of this shard.
     #[inline]
-    fn hurry_connections(&mut self) {
-        let later = !self.owner.outbox_is_empty();
-        let sessions = &self.sessions;
-        self.owner.connections_to_hurry().retain(|connection| {
-            sessions
-                .get(&connection.session)
-                .filter(|session| session.generation == connection.generation)
-                .is_some_and(|session| {
-                    session.outgoing.room_needed();
-                    later || session.blocked_output.is_some()
-                })
-        });
+    fn look_for_room(&mut self) {
+        (self.room).look(&mut self.owner, &self.read_line, &self.sessions);
     }
 
     /// `Runtime::offer_first_reader` for the sessions of this shard.
@@ -2485,7 +2493,7 @@ impl DeliveryShardWorker {
                 self.queue_work_front(session);
             } else {
                 self.read_line.refused(connection, bytes);
-                self.owner.need_room(bytes);
+                self.room.read_refused();
             }
             self.owner
                 .set_page_reads_wait(self.read_line.waits_for_room());
@@ -3338,7 +3346,6 @@ impl DeliveryShardWorker {
                     )
                     .map_err(|_| Failure::plain("shard_attach_fault"))?;
                 self.owner.connect_qos0_hold(session, awaits_qos0);
-                self.owner.set_sealed(session, outgoing.is_tls());
                 self.sessions.insert(
                     session,
                     ShardSession {

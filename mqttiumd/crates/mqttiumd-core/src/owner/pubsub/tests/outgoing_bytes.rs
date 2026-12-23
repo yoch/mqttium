@@ -84,15 +84,11 @@ fn check(queue: &VolatileQueue) {
         assert_eq!((lane.writing, lane.waiting), (writing, waiting));
         assert!(!lane.ready || !lane.parked.is_empty());
     }
-    let copies: u64 = queue.lanes.values().map(Lane::sealed_bytes).sum();
-    assert_eq!(queue.sealed_bytes, copies);
-    let hurried = queue.lanes.values().filter(|lane| lane.hurried.is_some());
-    assert_eq!(queue.hurried, hurried.count());
 }
 
 /// Whatever the places of the queue do, its totals and those of its lanes are
 /// what a recount of its records gives, and nothing is left when they are all
-/// gone. The connections with an odd number are TLS ones.
+/// gone.
 #[test]
 fn the_queue_counts_what_its_records_hold() {
     let mut queue = VolatileQueue::new(512, 16);
@@ -109,10 +105,9 @@ fn the_queue_counts_what_its_records_hold() {
         last += 1;
         effect(last)
     };
-    let mut seen = [0usize; 9];
-    let sealed = |receiver: SessionId| receiver.get() % 2 == 1;
+    let mut seen = [0usize; 8];
     for order in 0..20_000 {
-        let what = draw(9);
+        let what = draw(8);
         match what {
             0 if queue.len() < 400 => {
                 let shared = alloc::sync::Arc::new(message(order, draw(40), draw(300)).into());
@@ -122,10 +117,7 @@ fn the_queue_counts_what_its_records_hold() {
             }
             1 if !queue.pending.is_empty() => {
                 let effect = frame();
-                let receiver = queue.front_pending().unwrap().target;
-                queue
-                    .promote_front_to_inflight(effect, sealed(receiver))
-                    .unwrap();
+                queue.promote_front_to_inflight(effect).unwrap();
                 frames.push(effect);
             }
             2 if !queue.pending.is_empty() => queue.drop_front_pending().unwrap(),
@@ -135,11 +127,10 @@ fn the_queue_counts_what_its_records_hold() {
                 queue.remove_inflight(effect).unwrap();
             }
             5 if queue.front_ready().is_some() => {
-                let (generation, item) = queue.front_ready().unwrap();
-                let receiver = item.target;
+                let (generation, _) = queue.front_ready().unwrap();
                 let effect = (draw(3) > 0).then(&mut frame);
                 let stays = queue.parked(generation) > 1;
-                queue.serve_ready(effect, stays, sealed(receiver)).unwrap();
+                queue.serve_ready(effect, stays).unwrap();
                 frames.extend(effect);
             }
             6 if queue.len() < 400 => {
@@ -154,24 +145,20 @@ fn the_queue_counts_what_its_records_hold() {
                     expiry: None,
                     held: Held::Alone(message.bytes(1)),
                 };
-                let sealed = sealed(item.target);
-                queue.push_inflight_direct(effect, item, sealed).unwrap();
+                queue.push_inflight_direct(effect, item).unwrap();
                 frames.push(effect);
             }
             7 if queue.parked_len > 0 => {
                 let limit = queue.taken_bytes();
                 let waiting = queue.parked_len;
-                queue.give_way(1, 1 + draw(300) as u64, limit).unwrap();
+                let bytes = 1 + draw(300) as u64;
+                queue.give_way(1, bytes, bytes, limit).unwrap();
                 let lost: usize = queue
                     .lost
                     .drain(..)
                     .map(|lost| lost.receivers as usize)
                     .sum();
                 assert!(lost > 0 && queue.parked_len + lost == waiting);
-            }
-            8 if queue.hurried == 0 && !frames.is_empty() => {
-                let limit = queue.taken_bytes();
-                assert!(!queue.hurry(1, 1 + draw(300) as u64, limit).is_empty());
             }
             _ => continue,
         }
@@ -187,11 +174,10 @@ fn the_queue_counts_what_its_records_hold() {
     }
     while let Some((generation, _)) = queue.front_ready() {
         let stays = queue.parked(generation) > 1;
-        queue.serve_ready(None, stays, false).unwrap();
+        queue.serve_ready(None, stays).unwrap();
         check(&queue);
     }
-    let left = (queue.len(), queue.taken_bytes(), queue.hurried);
-    assert_eq!(left, (0, 0, 0));
+    assert_eq!((queue.len(), queue.taken_bytes()), (0, 0));
 }
 
 /// The connections that hold the most give their room first, each its oldest
@@ -215,7 +201,7 @@ fn what_waits_at_the_connections_that_hold_the_most_leaves_first() {
         [1, 2, 3].map(|receiver| queue.parked(ConnectionGeneration::new(receiver)))
     };
     let mut give = |bytes| {
-        queue.give_way(1, bytes, limit).unwrap();
+        queue.give_way(1, bytes, bytes, limit).unwrap();
         check(&queue);
         waiting(&queue)
     };
@@ -225,6 +211,35 @@ fn what_waits_at_the_connections_that_hold_the_most_leaves_first() {
     assert_eq!(give(20_000), [1, 0, 1]);
     assert_eq!(queue.lost.len(), 1);
     assert_eq!((queue.lost[0].receivers, queue.lost[0].target), (3, None));
+}
+
+/// Nothing that waits is lost for a message that would have no room all the
+/// same, and one longer than half of the queue asks for its own length.
+#[test]
+fn what_waits_is_lost_only_if_it_makes_room() {
+    let mut queue = VolatileQueue::new(512, 16);
+    let message = |order, payload| alloc::sync::Arc::new(message(order, 0, payload).into());
+    let writing = message(1, 60_000);
+    queue.push_pending(place(&writing, 1)).unwrap();
+    queue.promote_front_to_inflight(effect(1)).unwrap();
+    queue.push_pending(place(&message(2, 10_000), 2)).unwrap();
+    queue.park_front_pending().unwrap();
+    let limit = 100_000;
+    let mut give = |payload| {
+        let (places, bytes) = queue.asked(1, payload, writing.part, limit);
+        let one = payload + writing.part;
+        queue.give_way(places, bytes, one, limit).unwrap();
+        check(&queue);
+        queue.parked_len
+    };
+    assert_eq!(give(20_000), 1, "it has room");
+    assert_eq!(give(60_000), 1, "what waits is not enough for it");
+    assert_eq!(give(39_000), 0);
+
+    let (places, bytes) = queue.asked(5_000, 80_000, writing.part, limit);
+    assert_eq!((places, bytes), (256, 80_000 + writing.part));
+    let (_, bytes) = queue.asked(5_000, 1_000, writing.part, limit);
+    assert_eq!(bytes, limit / 2);
 }
 
 fn effect(seq: u64) -> EffectId {
@@ -684,6 +699,30 @@ fn one_report_covers_the_writes_before_it() {
     }
 }
 
+/// So is any other word of the transport on that frame, which has passed those
+/// before it: here that the frame itself is not to be written.
+#[test]
+fn a_frame_that_is_not_written_covers_the_writes_before_it() {
+    let mut owner = world();
+    let frames: Vec<_> = (0..3)
+        .map(|index| given(&mut owner, TARGET, index, 6).unwrap())
+        .collect();
+    let (effect, connection, true) = frames[2] else {
+        panic!("a report: {frames:?}");
+    };
+    apply(
+        &mut owner,
+        Input::FrameResult {
+            effect,
+            connection,
+            progress: FrameProgress::NotStarted {
+                reason: MessageExpiryBlock::Expired,
+            },
+        },
+    );
+    assert_eq!(owner.pubsub.loaded_bytes(), weight(6), "its own content");
+}
+
 /// Above half of the room, each write is reported: what no report tells fills
 /// half of it at most.
 #[test]
@@ -816,84 +855,39 @@ fn a_client_is_read_for_whatever_waits_behind_the_message_it_lacks() {
     assert!(owner.has_ready_work(TARGET));
 }
 
-/// For a read that lacks room, the connections that hold the most are told so,
-/// no more of them than it takes; those that wrote what they were given are
-/// not.
+/// A read that finds no room is told how much it lacks, with a sixteenth more,
+/// and who holds it: the connections that have something to write, with all
+/// that their sessions hold. One that wrote what it was given is not there.
 #[test]
-fn the_connections_that_hold_the_most_make_the_room() {
-    let (small, large) = (weight(20), weight(40));
-    for (limit, both) in [(small + large, false), (0, true)] {
-        let mut owner = world();
-        other_resumes(&mut owner);
-        let (_, target, _) = given(&mut owner, TARGET, 0, 20).unwrap();
-        let (effect, other, _) = given(&mut owner, OTHER, 1, 40).unwrap();
-        owner.pubsub.outgoing_limit = limit;
-        owner.set_page_reads_wait(true);
-        owner.need_room(large);
-        let told = core::mem::take(owner.connections_to_hurry());
-        let most = [other, target];
-        assert_eq!(told, most[..1 + usize::from(both)]);
-        whole(&mut owner, effect, other);
-        owner.pubsub.outgoing_limit = 0;
-        owner.need_room(large);
-        assert_eq!(owner.connections_to_hurry().as_slice(), [target]);
-    }
-}
-
-/// A content that was on its way when the read found no room, and that its
-/// connection is given later, is to come back soon too: the read of its page
-/// was under way, or its claim. Once the read waits no more, nothing is.
-#[test]
-fn a_connection_given_a_content_while_a_read_lacks_room_makes_room_too() {
-    let item = recovered(0, Qos::AtLeastOnce, None, b"payload").1;
-    for (page_under_way, waits) in [(true, true), (false, true), (false, false)] {
-        let mut owner = world();
-        owner.enable_inline_claims();
-        owner.mark_session_dirty(TARGET, true);
-        let read = run(&mut owner, Vec::new()).1.unwrap().0;
-        let refused = |owner: &mut Owner| {
-            owner.pubsub.outgoing_limit = 1;
-            owner.set_page_reads_wait(true);
-            owner.need_room(PAGE_BYTES);
-            assert!(owner.connections_to_hurry().is_empty());
-        };
-        if page_under_way {
-            refused(&mut owner);
-        }
-        let mut effects = page(&mut owner, read, core::slice::from_ref(&item));
-        if effects.is_empty() {
-            effects = apply(&mut owner, Input::WorkAvailable { session: TARGET });
-        }
-        let [(effect, Effect::Persist { command })] = effects.as_slice() else {
-            panic!("a claim: {effects:?}");
-        };
-        if !page_under_way {
-            refused(&mut owner);
-        }
-        owner.set_page_reads_wait(waits);
-        let sent = known(&mut owner, *effect, command);
-        let [(_, Effect::EmitPublish { connection, .. })] = sent.as_slice() else {
-            panic!("the message: {sent:?}");
-        };
-        let told: &[_] = if waits { &[*connection] } else { &[] };
-        assert_eq!(owner.connections_to_hurry().as_slice(), told);
-    }
-}
-
-/// A TLS connection holds an encrypted copy of what it writes, 64 KiB at most.
-#[test]
-fn what_a_tls_connection_writes_counts_twice() {
+fn a_read_that_lacks_room_knows_who_holds_it() {
     let mut owner = world();
-    owner.set_sealed(TARGET, true);
-    let (effect, connection, _) = given(&mut owner, TARGET, 0, 40).unwrap();
-    assert_eq!(owner.pubsub.loaded_bytes(), 2 * weight(40));
-    given(&mut owner, TARGET, 1, 40).unwrap();
-    assert_eq!(owner.pubsub.loaded_bytes(), 2 * weight(40) + SEALED_BYTES);
-    whole(&mut owner, effect, connection);
-    assert_eq!(owner.pubsub.loaded_bytes(), 2 * weight(40));
-    // The next connection of the session is a plain one.
-    owner.set_sealed(TARGET, false);
-    assert_eq!(owner.pubsub.loaded_bytes(), weight(40));
+    other_resumes(&mut owner);
+    let (effect, target, _) = given(&mut owner, TARGET, 0, 20).unwrap();
+    let (_, other, _) = given(&mut owner, OTHER, 1, 40).unwrap();
+    // Its end is not reported: another, whose end is, tells it.
+    given(&mut owner, OTHER, 2, 1).unwrap();
+    let holder = |connection, bytes| Holder {
+        connection,
+        room: Room { bytes, places: 0 },
+    };
+    let both = [
+        holder(target, weight(20)),
+        holder(other, weight(40) + weight(1)),
+    ];
+    assert_eq!(owner.page_holders(), both);
+
+    let taken = weight(20) + weight(40) + weight(1);
+    owner.pubsub.outgoing_limit = taken + PAGE_BYTES;
+    assert_eq!(owner.page_lack(PAGE_BYTES), None);
+    owner.pubsub.outgoing_limit = taken;
+    let missing = |bytes| Some(Room { bytes, places: 0 });
+    assert_eq!(owner.page_lack(100), missing(100 + taken / 16));
+    // Below half of its part a read has room, whatever it takes.
+    let over_half = taken - taken / 2;
+    assert_eq!(owner.page_lack(1 << 20), missing(over_half + taken / 16));
+
+    whole(&mut owner, effect, target);
+    assert_eq!(owner.page_holders(), both[1..]);
 }
 
 /// A page of `items`, the last of TARGET's work, answers `read`.

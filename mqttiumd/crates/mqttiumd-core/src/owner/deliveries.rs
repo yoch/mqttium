@@ -21,12 +21,25 @@ pub fn outgoing_pi_candidate_limit(occupied: usize, maximum: u16) -> usize {
 /// message still leaves, alone.
 pub(super) const CLIENT_BYTES: u64 = 64 * 1024;
 
-/// What a TLS connection encrypts ahead of its socket, at most.
-pub const SEALED_BYTES: u64 = 64 * 1024;
-
 /// What a connection is given at most before it reports a write. The report
 /// costs a step of the owner, so one covers all that was given before it.
 pub(super) const REPORT_BYTES: u64 = 16 * 1024;
+
+/// Room of a part of the outgoing messages: what is missing of it, or what a
+/// connection holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Room {
+    pub bytes: u64,
+    pub places: usize,
+}
+
+/// A connection that has something to write, and the room that its end gives
+/// back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Holder {
+    pub connection: ConnectionKey,
+    pub room: Room,
+}
 
 /// A PUBLISH or a PUBREL given to its connection.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -334,10 +347,8 @@ pub(super) struct SessionDeliveries {
     /// The greatest `order_rev` of a row held for the session. Never
     /// lowered: the value a finished row leaves serves as well.
     max_order_rev: Revision,
-    /// The bytes of the contents loaded for the session, and whether they
-    /// count twice while they are written (`Deliveries::set_sealed`).
+    /// The bytes of the contents loaded for the session.
     loaded: u64,
-    sealed: bool,
     /// Those given to its connection since the last report asked for.
     untold: u64,
     /// The last frame whose report was asked for, and the last of them that
@@ -361,7 +372,6 @@ impl Default for SessionDeliveries {
             pi_collisions: 0,
             max_order_rev: NO_ORDER_REV,
             loaded: 0,
-            sealed: false,
             untold: 0,
             asked: 0,
             covers: 0,
@@ -385,21 +395,9 @@ impl SessionDeliveries {
         self.used_pi_mask
     }
 
-    /// What the encrypted copy of its contents takes.
-    fn sealed_bytes(&self) -> u64 {
-        if self.sealed {
-            self.loaded.min(SEALED_BYTES)
-        } else {
-            0
-        }
-    }
-
-    /// `loaded` bytes come and `gone` ones go; `sealed` is the total of the
-    /// encrypted copies.
-    fn count(&mut self, loaded: u64, gone: u64, sealed: &mut u64) {
-        *sealed = sealed.saturating_sub(self.sealed_bytes());
+    /// `loaded` bytes come and `gone` ones go.
+    fn count(&mut self, loaded: u64, gone: u64) {
         self.loaded = self.loaded.saturating_add(loaded).saturating_sub(gone);
-        *sealed = sealed.saturating_add(self.sealed_bytes());
     }
 
     /// The bytes given to the connection since the last report asked for.
@@ -631,10 +629,6 @@ pub(super) struct Deliveries {
     /// finds its own without reading the others. No empty set is kept.
     qos0_ready: BTreeMap<ConnectionGeneration, BTreeMap<WorkCursor, usize>>,
     loaded_bytes: u64,
-    /// The sessions of the TLS connections, and the total of what they encrypt
-    /// ahead (`SessionDeliveries::sealed_bytes`).
-    sealed: SegmentedSet<SessionId>,
-    sealed_bytes: u64,
     /// How many rows, or contents of one, left (`Owner::page_room_releases`).
     released: u64,
 }
@@ -662,8 +656,6 @@ impl Deliveries {
             pubrec_pending_count: 0,
             qos0_ready: BTreeMap::new(),
             loaded_bytes: 0,
-            sealed: SegmentedSet::with_limit(max_sessions),
-            sealed_bytes: 0,
             released: 0,
         })
     }
@@ -828,9 +820,9 @@ impl Deliveries {
         !self.expiring.is_empty()
     }
 
-    /// The bytes of the contents loaded, with what is encrypted of them.
+    /// The bytes of the contents loaded.
     pub(super) fn loaded_bytes(&self) -> u64 {
-        self.loaded_bytes.saturating_add(self.sealed_bytes)
+        self.loaded_bytes
     }
 
     pub(super) fn active(&self, generation: ConnectionGeneration) -> usize {
@@ -934,11 +926,8 @@ impl Deliveries {
         }
         {
             let sd = self.by_session.get_or_insert_default(d.target);
-            if sd.all.is_empty() {
-                sd.sealed = !self.sealed.is_empty() && self.sealed.contains(&d.target);
-            }
             sd.all.insert(index);
-            sd.count(d.loaded_bytes(), 0, &mut self.sealed_bytes);
+            sd.count(d.loaded_bytes(), 0);
             sd.max_order_rev = sd.max_order_rev.max(d.order_rev);
             if let Some(claim) = d.claim {
                 sd.add_pi(claim.packet_id);
@@ -1025,7 +1014,7 @@ impl Deliveries {
         let was_qos0_ready = Self::qos0_ready_key(d);
         if let Some(sd) = self.by_session.get_mut(&target) {
             sd.all.remove(&index);
-            sd.count(0, loaded, &mut self.sealed_bytes);
+            sd.count(0, loaded);
             if let Some(pi) = removed_pi {
                 let _ = sd.sub_pi(pi, &self.rows);
             }
@@ -1325,7 +1314,7 @@ impl Deliveries {
         if bytes > 0
             && let Some(sd) = self.by_session.get_mut(&d.target)
         {
-            sd.count(0, bytes, &mut self.sealed_bytes);
+            sd.count(0, bytes);
         }
         d.topic = None;
         d.payload = None;
@@ -1339,26 +1328,6 @@ impl Deliveries {
         if let Some(sd) = self.by_session.get_mut(&d.target) {
             sd.give(d.loaded_bytes(), sent);
         }
-    }
-
-    /// Whether the connection of `session` is a TLS one: the contents given to
-    /// it count a second time, `SEALED_BYTES` of them at most.
-    pub(super) fn set_sealed(&mut self, session: SessionId, sealed: bool) {
-        if sealed {
-            self.sealed.insert(session);
-        } else if self.sealed.is_empty() || !self.sealed.remove(&session) {
-            return;
-        }
-        if let Some(sd) = self.by_session.get_mut(&session) {
-            let copy = sd.sealed_bytes();
-            sd.sealed = sealed;
-            self.sealed_bytes = (self.sealed_bytes.saturating_sub(copy)) + sd.sealed_bytes();
-        }
-    }
-
-    /// Whether the connection of `session` is a TLS one.
-    pub(super) fn is_sealed(&self, session: SessionId) -> bool {
-        !self.sealed.is_empty() && self.sealed.contains(&session)
     }
 
     /// The bytes of the contents loaded for `session`.
@@ -1427,38 +1396,38 @@ impl Deliveries {
         })
     }
 
-    /// What each connection was given and reports once it is written, the
-    /// most first. O(rows), on a refusal for the payload cache only.
-    pub(super) fn being_written(
+    /// The connections that have a content to write whose end they report, and
+    /// all that their sessions hold: it goes with them. O(rows).
+    pub(super) fn holders(
         &self,
         connection_of: impl Fn(SessionId) -> Option<ConnectionGeneration>,
-    ) -> alloc::vec::Vec<(u64, ConnectionKey)> {
-        let mut writing = alloc::vec::Vec::new();
-        for (&session, sd) in self.by_session.iter().filter(|(_, sd)| sd.loaded > 0) {
-            let Some(generation) = connection_of(session) else {
-                continue;
-            };
-            let connection = ConnectionKey {
-                session,
-                generation,
-            };
-            let bytes = (sd.all.iter())
-                .map(|index| &self.rows[index])
-                .filter(|d| {
-                    d.frame.is_some_and(|(effect, key)| {
-                        let told = effect.sequence.get() <= sd.asked
-                            || matches!(d.phase, Phase::Qos0Writing(_));
-                        key == connection && told
+    ) -> alloc::vec::Vec<Holder> {
+        (self.by_session.iter())
+            .filter(|(_, sd)| sd.loaded > 0)
+            .filter_map(|(&session, sd)| {
+                let connection = ConnectionKey {
+                    session,
+                    generation: connection_of(session)?,
+                };
+                (sd.all.iter())
+                    .map(|index| &self.rows[index])
+                    .any(|d| {
+                        d.loaded_bytes() > 0
+                            && d.frame.is_some_and(|(effect, key)| {
+                                let told = effect.sequence.get() <= sd.asked
+                                    || matches!(d.phase, Phase::Qos0Writing(_));
+                                key == connection && told
+                            })
                     })
-                })
-                .map(Delivery::loaded_bytes)
-                .sum::<u64>();
-            if bytes > 0 {
-                writing.push((bytes + sd.sealed_bytes(), connection));
-            }
-        }
-        writing.sort_unstable_by(|a, b| b.cmp(a));
-        writing
+                    .then_some(Holder {
+                        connection,
+                        room: Room {
+                            bytes: sd.loaded,
+                            places: 0,
+                        },
+                    })
+            })
+            .collect()
     }
 
     /// How many rows, or contents of one, left.
@@ -1586,7 +1555,6 @@ impl Deliveries {
     }
 
     pub(super) fn drop_session_cache(&mut self, session: SessionId) {
-        self.set_sealed(session, false);
         if self
             .by_session
             .get(&session)
@@ -2179,7 +2147,6 @@ mod tests {
             self.pubrec_pending_count = 0;
             self.qos0_ready.clear();
             self.loaded_bytes = 0;
-            self.sealed_bytes = 0;
             let live: alloc::vec::Vec<usize> = self.rows.iter().map(|(idx, _)| idx).collect();
             for index in live {
                 self.index(index);
@@ -2319,7 +2286,7 @@ mod tests {
                 one(&self.retired),
                 one(self.pubrec_pending_count),
                 one(&self.qos0_ready),
-                one((self.loaded_bytes, self.sealed_bytes)),
+                one(self.loaded_bytes),
             ]
         }
 

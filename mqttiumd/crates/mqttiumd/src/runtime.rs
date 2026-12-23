@@ -1618,6 +1618,19 @@ struct PeerTable {
     len: usize,
 }
 
+impl Outputs for PeerTable {
+    fn progress(&self, connection: ConnectionKey) -> Option<net::OutputProgress> {
+        let peer = self.get(&connection.generation)?;
+        Some(peer.io.output_progress())
+    }
+
+    fn end(&self, connection: ConnectionKey, queued: u64) {
+        if let Some(peer) = self.get(&connection.generation) {
+            peer.io.end_for_room(queued);
+        }
+    }
+}
+
 impl PeerTable {
     fn new(connections: usize) -> Self {
         Self {
@@ -2202,6 +2215,8 @@ struct Runtime<'a> {
     /// waited, or without a page permit or room for the page: the first is
     /// offered its work again once it may read (`Runtime::offer_first_reader`).
     read_line: ReadLine,
+    /// Who holds the room that a read or a message lacks.
+    room: RoomWatch,
     /// The sessions whose work turn found no place in the ordinary lane,
     /// oldest first.
     pending_work: Turns,
@@ -7487,7 +7502,6 @@ impl Runtime<'_> {
                             return Err(Failure::plain("transport_session_rebound"));
                         }
                         peer.session = Some(session);
-                        self.owner.set_sealed(session, peer.io.is_tls());
                         peer.set_opened_by(changed_by, origin);
                         peer.connected = true;
                         // The ordered CONNACK, not cache installation, releases
@@ -8616,7 +8630,7 @@ impl Runtime<'_> {
                 self.drop_ended_timers();
             }
             self.dispatch()?;
-            self.hurry_connections();
+            self.look_for_room();
             self.drain_pending_work();
             if !direct_writer || self.progress == progress_before_pass {
                 break;
@@ -8734,7 +8748,7 @@ impl Runtime<'_> {
                     self.queue_work_front(session);
                 } else {
                     self.read_line.refused(connection, need.amount);
-                    self.owner.need_room(need.amount);
+                    self.room.read_refused();
                 }
                 self.owner
                     .set_page_reads_wait(self.read_line.waits_for_room());
@@ -11065,18 +11079,11 @@ impl Runtime<'_> {
         self.check_page_permits("page disposition");
     }
 
-    /// Tells the connections whose room is needed to write what they hold,
-    /// once the transport has all of it.
+    /// Closes the connections that keep the room that a read of stored work or
+    /// a QoS 0 message lacks, and hardly advance.
     #[inline]
-    fn hurry_connections(&mut self) {
-        let later = !self.owner.outbox_is_empty();
-        let peers = &self.peers;
-        self.owner.connections_to_hurry().retain(|connection| {
-            peers.get(&connection.generation).is_some_and(|peer| {
-                peer.io.room_needed();
-                later || peer.blocked_output().is_some()
-            })
-        });
+    fn look_for_room(&mut self) {
+        (self.room).look(&mut self.owner, &self.read_line, &self.peers);
     }
 
     /// Offers its work again to the session that waits first to read, if a
@@ -15911,6 +15918,7 @@ mod listener_load;
 mod peer_deadlines;
 pub mod reload;
 mod retiring;
+pub(crate) mod room;
 mod scalar_deadlines;
 mod session_deadlines;
 mod session_requests;
@@ -15926,6 +15934,7 @@ use lane::{Closes, Lane, Ordered, Park, Releases, Results};
 use listener_load::ListenerLoad;
 use peer_deadlines::{PeerDeadline, PeerDeadlines};
 use retiring::Retiring;
+use room::{Outputs, RoomWatch};
 use session_deadlines::{CHECKPOINT_LATE, CHECKPOINT_PERIOD, SessionDeadlines};
 use session_requests::SessionRequests;
 use sessions::Sessions;

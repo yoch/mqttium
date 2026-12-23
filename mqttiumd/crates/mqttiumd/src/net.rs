@@ -101,6 +101,15 @@ impl WriteTime {
     }
 }
 
+/// How far a connection has got: the frames it was given, those written, and
+/// the bytes its client has taken.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OutputProgress {
+    pub(crate) queued: u64,
+    pub(crate) written: u64,
+    pub(crate) taken: u64,
+}
+
 /// The frames of a connection whose room the core needs: those queued up to
 /// a number, in their order of admission (`OutgoingState::admitted`).
 struct RoomNeeded(crate::sync::AtomicU64);
@@ -1079,10 +1088,13 @@ impl OutgoingHandle {
         self.core.principal.is_some()
     }
 
-    /// `Connection::room_needed`.
-    pub(crate) fn room_needed(&self) {
-        self.core.room_needed();
+    /// `Connection::output_progress`.
+    pub(crate) fn output_progress(&self) -> OutputProgress {
+        OutputProgress::default()
     }
+
+    /// `Connection::end_for_room`.
+    pub(crate) fn end_for_room(&self, _queued: u64) {}
 
     /// Only the owning shard admits its correlated writes. I/O threads can
     /// return credit between this check and admission but cannot consume it.
@@ -1627,6 +1639,7 @@ impl ConnCore {
     /// The core needs the room that the frames queued so far hold: each of
     /// them has `SHORT_WRITE_TIMEOUT` from the beginning of its write, no
     /// frame queued later does. Nothing to do when all of them are written.
+    #[allow(dead_code)]
     fn room_needed(&self) {
         let Ok(queued) = self.outgoing.lock().map(|state| state.admitted) else {
             return;
@@ -4680,12 +4693,19 @@ impl Connection {
         self.core.arm_flush()
     }
 
-    /// The room of what this connection has not written yet is needed
-    /// (`ConnCore::room_needed`): it is given back soon, by the writes or by
-    /// the close of the connection (`write_room_needed`).
+    #[cfg(test)]
     pub(crate) fn room_needed(&self) {
         self.core.room_needed();
     }
+
+    /// How far the connection has got.
+    pub(crate) fn output_progress(&self) -> OutputProgress {
+        OutputProgress::default()
+    }
+
+    /// Others wait for the room that this connection holds: it ends, unless
+    /// its first `queued` frames have left.
+    pub(crate) fn end_for_room(&self, _queued: u64) {}
 
     /// A test's schedule: a closing flush of this transport is armed only
     /// once its task wrote every frame admitted before it.

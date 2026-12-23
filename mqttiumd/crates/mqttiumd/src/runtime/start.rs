@@ -3458,6 +3458,7 @@ pub(super) fn runtime_on_boot<'a>(
             super::WRITER_INPUTS,
         ),
         read_line: ReadLine::new(sessions),
+        room: RoomWatch::default(),
         pending_work: Turns::new(sessions),
         queued_work_sessions: SegmentedSet::with_limit(sessions),
         cached_bindings: SegmentedMap::with_limit(sessions),

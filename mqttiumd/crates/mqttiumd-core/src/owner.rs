@@ -73,7 +73,7 @@ mod routing;
 mod sessions;
 mod shard;
 mod will;
-pub use deliveries::{OUTGOING_PI_BITMAP_BITS, SEALED_BYTES, outgoing_pi_candidate_limit};
+pub use deliveries::{Holder, OUTGOING_PI_BITMAP_BITS, Room, outgoing_pi_candidate_limit};
 pub use pubsub::{
     LiveMessage, MAX_OUTGOING_WINDOW, QOS0_CONSUMED_WINDOW, QOS0_WINDOW, RECEIVER_BYTES,
     carried_bytes,
@@ -1576,11 +1576,8 @@ pub struct Owner {
     page_reads_admitted: bool,
     /// See `Owner::set_page_reads_wait`.
     page_reads_wait: bool,
-    /// What the first read that waits still lacks once the connections told
-    /// so have written (`Owner::need_room`).
-    missing_room: u64,
-    /// See `Owner::connections_to_hurry`.
-    to_hurry: alloc::vec::Vec<ConnectionKey>,
+    /// See `Owner::take_qos0_lack`.
+    qos0_lack: Option<Room>,
     /// See `Owner::last_step_page_refused`.
     last_step_page_refused: bool,
     /// See `Owner::last_page_read`.
@@ -1898,8 +1895,7 @@ impl Owner {
             reply_room: ReplyRoom::UNBOUNDED,
             page_reads_admitted: true,
             page_reads_wait: false,
-            missing_room: 0,
-            to_hurry: alloc::vec::Vec::new(),
+            qos0_lack: None,
             last_step_page_refused: false,
             last_page_read: None,
             pubsub,
@@ -2972,9 +2968,6 @@ impl Owner {
     /// wait for. It is stored, and its session reads it after them.
     pub fn set_page_reads_wait(&mut self, wait: bool) {
         self.page_reads_wait = wait;
-        if !wait {
-            self.missing_room = 0;
-        }
     }
 
     /// Whether the last step handed its input back because the read of
@@ -5685,7 +5678,25 @@ impl Owner {
         if let Some((persist, false)) = admitted {
             Self::lend_admitted_payload(draft, persist, input, false)?;
         }
+        // Those two know their connection, on the usual path.
+        let known = matches!(
+            change,
+            Change::Pubsub(pubsub::Change::Written { .. } | pubsub::Change::Qos0Done { .. })
+        );
+        let passed = match input.as_ref() {
+            Some(&Input::FrameResult {
+                effect,
+                connection,
+                progress,
+            }) if !known && !matches!(progress, FrameProgress::Failed) => {
+                Some((connection, effect))
+            }
+            _ => None,
+        };
         self.apply_change(change, input, oracle)?;
+        if let Some((connection, effect)) = passed {
+            self.frames_passed(connection, effect);
+        }
         if let Some((operation, queue)) = draft.queue_planned.take() {
             self.apply_queue(operation, *queue, oracle);
         }
