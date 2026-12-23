@@ -1,0 +1,625 @@
+{
+  "module": "MRetainedOrder.tla",
+  "status": "refinement",
+  "acceptance": 2,
+  "applies_to": "head",
+  "summary": "The retained QoS 0 messages in flight between the owner and the store as one ordered list (RetainedList, Owner::plan_retained_qos0; record 0071 section 4). Messages of two topics enter without waiting for one another, up to three at a time, under a flow that never ends; the writer commits them in groups of two; a group fails, or commits and says so to nobody, or a command times out. Nothing closes the list: an unknown or a fenced command holds nobody. The order is that of each topic: a fenced command is issued again before the later ones of its topic, once those have their answer, or dropped when one of them is committed. A retained Will takes its place in the list and waits for nothing there; the messages of its topic, and no others, wait for its answer. A command names the revision of the routes that the owner knows, and the store refuses it for good if they have changed: other clients change them without a pause, by an UNSUBSCRIBE, which goes behind the commands in flight, or by the end of a session, sent once none is left there; a second issue whose delay ends meanwhile waits, and goes before any further change. One client reads one of the topics: connected, by the lane of its connection, at once; away, by a row that the command stores; it returns, and its lane waits until a count kept beside the list says that no command may store it another row; or it subscribes under the flow, behind commands that are then fenced, stays, or goes and comes back; a message of the topic that is not retained, from the same publisher, may reach it before the second issue. Checked: with room in the list nobody waits but for a change of the routes or the Will of the topic; the store ends on the last value admitted on each topic, the client reads that value last and never one after a later one, the count is exact, no command is refused; the Will is published, the SUBSCRIBE answered, a failure decided and the lane opened, whatever the flow does. Not modelled: retained QoS 1 and 2 admissions (same order, no second issue by the broker), a refusal by the store for another reason, a message without room (a commit like another, of the value or of none), the bounds of the list and of the lane, the delay before a second issue, a message of another publisher that is not retained, the end of the session of a publisher or of a reader, an UNSUBSCRIBE of the reader and the access rules, the delivery shards, a crash.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/will/behind_retained.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/retained_flow.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/fenced_retained.rs"
+  ],
+  "replays": [
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+      "test": "a_fenced_value_never_comes_back_over_a_newer_one"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+      "test": "whatever_the_faults_the_last_retained_value_is_stored"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+      "test": "a_second_issue_waits_for_the_other_answers_and_keeps_the_order"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+      "test": "a_second_issue_does_not_wait_for_another_topic"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+      "test": "a_command_without_a_certain_answer_holds_nobody"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/behind_retained.rs",
+      "test": "a_retained_will_waits_for_no_retained_message"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/behind_retained.rs",
+      "test": "a_retained_message_waits_for_a_retained_will_of_its_topic_only"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/behind_retained.rs",
+      "test": "a_message_kept_since_before_a_retained_will_does_not_come_back_over_it"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/behind_retained.rs",
+      "test": "a_message_kept_since_before_a_retained_will_waits_for_its_answer"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+      "test": "a_subscribe_waits_for_no_retained_command_in_flight"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+      "test": "a_second_issue_reaches_the_client_that_subscribed_meanwhile"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+      "test": "a_second_issue_never_passes_a_later_message_of_its_topic"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+      "test": "whatever_the_faults_a_subscriber_ends_with_the_stored_value"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+      "test": "a_second_issue_waits_for_a_subscribe_in_flight"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+      "test": "a_second_issue_waits_for_a_change_of_the_routes"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+      "test": "a_lane_opens_once_every_command_that_owes_a_copy_is_decided"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/retained_flow.rs",
+      "test": "a_flow_of_retained_messages_shares_its_commits"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/retained_flow.rs",
+      "test": "a_fence_in_the_middle_of_a_flow_keeps_the_last_values"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/retained_flow.rs",
+      "test": "a_session_that_returns_in_a_flow_reads_it_in_order"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/retained_flow.rs",
+      "test": "a_subscribe_that_crosses_a_fenced_message_ends_with_its_value"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/fenced_retained.rs",
+      "test": "a_fenced_retained_message_holds_nobody"
+    }
+  ],
+  "witnesses": {
+    "WillIsPublished": [
+      "MRetainedOrder-reach-will-passes-fenced.cfg"
+    ],
+    "SubscribeIsAnswered": [
+      "MRetainedOrder-reach-subscribe-after-failure.cfg"
+    ],
+    "FailureIsDecided": [
+      "MRetainedOrder-reach-dropped.cfg"
+    ],
+    "LaneOpens": [
+      "MRetainedOrder-reach-return-before-second-issue.cfg"
+    ]
+  },
+  "mutant_actions": {},
+  "configs": [
+    {
+      "config": "MRetainedOrder-repaired-safety-subscribes.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "LastValueStored",
+        "ClientHasStoredValue",
+        "CountExact",
+        "NoneRefused",
+        "NobodyWaits",
+        "NeverBack"
+      ],
+      "disabled_actions": {
+        "GoAway": "the client stays connected once it is there",
+        "Return": "the client stays connected",
+        "WaitAny": "no other client changes the routes",
+        "Unsubscribe": "no other client changes the routes",
+        "EndSession": "no other client changes the routes",
+        "SendEnd": "no other client changes the routes",
+        "ServeEnd": "no other client changes the routes",
+        "DeliverChange": "no other client changes the routes",
+        "ResolveChange": "no other client changes the routes"
+      }
+    },
+    {
+      "config": "MRetainedOrder-repaired-safety-returns.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "LastValueStored",
+        "ClientHasStoredValue",
+        "CountExact",
+        "NoneRefused",
+        "NobodyWaits",
+        "NeverBack"
+      ],
+      "disabled_actions": {
+        "Subscribe": "the client is subscribed from the start",
+        "DeliverSubscribe": "the client is subscribed from the start",
+        "ResolveSubscribe": "the client is subscribed from the start",
+        "Plain": "the client is subscribed from the start: no command is noted for it",
+        "GoAway": "the client stays connected once it is there",
+        "WaitAny": "no other client changes the routes",
+        "Unsubscribe": "no other client changes the routes",
+        "EndSession": "no other client changes the routes",
+        "SendEnd": "no other client changes the routes",
+        "ServeEnd": "no other client changes the routes",
+        "DeliverChange": "no other client changes the routes",
+        "ResolveChange": "no other client changes the routes"
+      }
+    },
+    {
+      "config": "MRetainedOrder-repaired-safety-wanders.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "LastValueStored",
+        "ClientHasStoredValue",
+        "CountExact",
+        "NoneRefused",
+        "NobodyWaits",
+        "NeverBack"
+      ],
+      "disabled_actions": {
+        "WaitAny": "no other client changes the routes",
+        "Unsubscribe": "no other client changes the routes",
+        "EndSession": "no other client changes the routes",
+        "SendEnd": "no other client changes the routes",
+        "ServeEnd": "no other client changes the routes",
+        "DeliverChange": "no other client changes the routes",
+        "ResolveChange": "no other client changes the routes"
+      }
+    },
+    {
+      "config": "MRetainedOrder-repaired-safety-routes.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "LastValueStored",
+        "ClientHasStoredValue",
+        "CountExact",
+        "NoneRefused",
+        "NobodyWaits",
+        "NeverBack"
+      ],
+      "disabled_actions": {
+        "Subscribe": "the client is subscribed from the start",
+        "DeliverSubscribe": "the client is subscribed from the start",
+        "ResolveSubscribe": "the client is subscribed from the start",
+        "Plain": "the client is subscribed from the start: no command is noted for it",
+        "GoAway": "the client stays connected once it is there",
+        "Return": "the client stays connected",
+        "WillReady": "no Will: its publication changes no route",
+        "WillSend": "no Will: its publication changes no route",
+        "WillAgain": "no Will: its publication changes no route",
+        "ReadRows": "nothing is stored for a client that stays connected"
+      }
+    },
+    {
+      "config": "MRetainedOrder-repaired-safety-routes-two-faults.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "LastValueStored",
+        "ClientHasStoredValue",
+        "CountExact",
+        "NoneRefused",
+        "NobodyWaits",
+        "NeverBack"
+      ],
+      "disabled_actions": {
+        "Subscribe": "the client is subscribed from the start",
+        "DeliverSubscribe": "the client is subscribed from the start",
+        "ResolveSubscribe": "the client is subscribed from the start",
+        "Plain": "the client is subscribed from the start: no command is noted for it",
+        "GoAway": "the client stays connected once it is there",
+        "Return": "the client stays connected",
+        "WillReady": "no Will: its publication changes no route",
+        "WillSend": "no Will: its publication changes no route",
+        "WillAgain": "no Will: its publication changes no route",
+        "ReadRows": "nothing is stored for a client that stays connected"
+      }
+    },
+    {
+      "config": "MRetainedOrder-repaired-liveness-will.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "property": "WillIsPublished",
+      "disabled_actions": {
+        "GoAway": "the client stays connected once it is there",
+        "Return": "the client stays connected",
+        "WaitAny": "no other client changes the routes",
+        "Unsubscribe": "no other client changes the routes",
+        "EndSession": "no other client changes the routes",
+        "SendEnd": "no other client changes the routes",
+        "ServeEnd": "no other client changes the routes",
+        "DeliverChange": "no other client changes the routes",
+        "ResolveChange": "no other client changes the routes"
+      }
+    },
+    {
+      "config": "MRetainedOrder-repaired-liveness-subscribe.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "property": "SubscribeIsAnswered",
+      "disabled_actions": {
+        "GoAway": "the client stays connected once it is there",
+        "Return": "the client stays connected",
+        "WaitAny": "no other client changes the routes",
+        "Unsubscribe": "no other client changes the routes",
+        "EndSession": "no other client changes the routes",
+        "SendEnd": "no other client changes the routes",
+        "ServeEnd": "no other client changes the routes",
+        "DeliverChange": "no other client changes the routes",
+        "ResolveChange": "no other client changes the routes"
+      }
+    },
+    {
+      "config": "MRetainedOrder-repaired-liveness-failure.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "property": "FailureIsDecided",
+      "disabled_actions": {
+        "GoAway": "the client stays connected once it is there",
+        "Return": "the client stays connected",
+        "WaitAny": "no other client changes the routes",
+        "Unsubscribe": "no other client changes the routes",
+        "EndSession": "no other client changes the routes",
+        "SendEnd": "no other client changes the routes",
+        "ServeEnd": "no other client changes the routes",
+        "DeliverChange": "no other client changes the routes",
+        "ResolveChange": "no other client changes the routes"
+      }
+    },
+    {
+      "config": "MRetainedOrder-repaired-liveness-lane.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "property": "LaneOpens",
+      "disabled_actions": {
+        "Subscribe": "the client is subscribed from the start",
+        "DeliverSubscribe": "the client is subscribed from the start",
+        "ResolveSubscribe": "the client is subscribed from the start",
+        "Plain": "the client is subscribed from the start: no command is noted for it",
+        "GoAway": "the client stays connected once it is there",
+        "WaitAny": "no other client changes the routes",
+        "Unsubscribe": "no other client changes the routes",
+        "EndSession": "no other client changes the routes",
+        "SendEnd": "no other client changes the routes",
+        "ServeEnd": "no other client changes the routes",
+        "DeliverChange": "no other client changes the routes",
+        "ResolveChange": "no other client changes the routes"
+      }
+    },
+    {
+      "config": "MRetainedOrder-repaired-liveness-routes.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "property": "FailureIsDecided",
+      "disabled_actions": {
+        "Subscribe": "the client is subscribed from the start",
+        "DeliverSubscribe": "the client is subscribed from the start",
+        "ResolveSubscribe": "the client is subscribed from the start",
+        "Plain": "the client is subscribed from the start: no command is noted for it",
+        "GoAway": "the client stays connected once it is there",
+        "Return": "the client stays connected",
+        "WillReady": "no Will: its publication changes no route",
+        "WillSend": "no Will: its publication changes no route",
+        "WillAgain": "no Will: its publication changes no route",
+        "ReadRows": "nothing is stored for a client that stays connected"
+      }
+    },
+    {
+      "config": "MRetainedOrder-mut-ignore-newer.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "LastValueStored",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "a_fenced_value_never_comes_back_over_a_newer_one"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "whatever_the_faults_the_last_retained_value_is_stored"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedOrder-mut-reissue-at-once.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "LastValueStored",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "a_second_issue_waits_for_the_other_answers_and_keeps_the_order"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedOrder-mut-closes.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyWaits",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "a_command_without_a_certain_answer_holds_nobody"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/fenced_retained.rs",
+          "test": "a_fenced_retained_message_holds_nobody"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedOrder-mut-will-waits.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "WillIsPublished",
+      "allow_deadlock": "the flow may stop for good; the temporal violation is the verdict",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/behind_retained.rs",
+          "test": "a_retained_will_waits_for_no_retained_message"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedOrder-mut-ignore-will.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "LastValueStored",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/behind_retained.rs",
+          "test": "a_message_kept_since_before_a_retained_will_does_not_come_back_over_it"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedOrder-mut-pass-will.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ClientHasStoredValue",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/behind_retained.rs",
+          "test": "a_retained_message_waits_for_a_retained_will_of_its_topic_only"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedOrder-mut-subscribe-waits-for-all.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "SubscribeIsAnswered",
+      "allow_deadlock": "the flow may stop for good; the temporal violation is the verdict",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "a_subscribe_waits_for_no_retained_command_in_flight"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedOrder-mut-forget-subscriber.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ClientHasStoredValue",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "a_second_issue_reaches_the_client_that_subscribed_meanwhile"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "whatever_the_faults_a_subscriber_ends_with_the_stored_value"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedOrder-mut-pass-newer.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ClientHasStoredValue",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "a_second_issue_never_passes_a_later_message_of_its_topic"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedOrder-mut-pass-again.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NeverBack",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "a_second_issue_passes_the_older_messages_that_are_still_unknown"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedOrder-mut-pass-copy.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NeverBack",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "a_second_issue_never_passes_a_later_message_of_its_topic"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "whatever_the_faults_a_subscriber_ends_with_the_stored_value"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedOrder-mut-pass-plain.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NeverBack",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "a_second_issue_never_passes_a_later_message_of_its_topic"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedOrder-mut-pass-subscribe.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ClientHasStoredValue",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "a_second_issue_waits_for_a_subscribe_in_flight"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedOrder-mut-pass-unsubscribe.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "LastValueStored",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "a_second_issue_waits_for_a_change_of_the_routes"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedOrder-mut-pass-session.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "LastValueStored",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "a_second_issue_waits_for_a_change_of_the_routes"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedOrder-mut-changes-first.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "FailureIsDecided",
+      "allow_deadlock": "the temporal violation is the verdict",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/fenced_retained.rs",
+          "test": "a_fenced_retained_message_has_its_turn_among_clients_that_come_and_go"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedOrder-mut-forget-fenced.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "CountExact",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "a_lane_opens_once_every_command_that_owes_a_copy_is_decided"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedOrder-mut-forget-fenced-order.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ClientHasStoredValue",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "a_lane_opens_once_every_command_that_owes_a_copy_is_decided"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedOrder-reach-will-passes-fenced.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoWillPassesFencedWitness"
+    },
+    {
+      "config": "MRetainedOrder-reach-message-passes-fenced.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoMessagePassesFencedWitness"
+    },
+    {
+      "config": "MRetainedOrder-reach-subscribe-after-failure.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoSubscribeAfterFailureWitness"
+    },
+    {
+      "config": "MRetainedOrder-reach-subscribe-in-flow.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoSubscribeInFlowWitness"
+    },
+    {
+      "config": "MRetainedOrder-reach-dropped.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoDroppedWitness"
+    },
+    {
+      "config": "MRetainedOrder-reach-two-second-issues.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoTwoSecondIssuesWitness"
+    },
+    {
+      "config": "MRetainedOrder-reach-second-issue-to-subscriber.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoSecondIssueToSubscriberWitness"
+    },
+    {
+      "config": "MRetainedOrder-reach-return-before-second-issue.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoReturnBeforeSecondIssueWitness"
+    },
+    {
+      "config": "MRetainedOrder-reach-turn-awaited.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoTurnAwaitedWitness"
+    }
+  ]
+}
