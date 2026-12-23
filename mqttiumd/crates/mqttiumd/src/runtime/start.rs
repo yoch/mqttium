@@ -2859,7 +2859,7 @@ pub(super) fn run_inner_with(
                 "receipt_slots": crate::writer::MAX_RECEIPTS,
                 "partial_packet_ms": limits.settings.bounds.partial_packet.as_millis() as u64,
                 "connect_ms": limits.settings.bounds.connect.as_millis() as u64,
-                "write_ms": 250,
+                "write_ms": limits.settings.bounds.write.as_millis() as u64,
                 "remembered_connections": 8,
                 "max_subscriptions": capacities.subscriptions,
                 "max_targets": capacities.receivers,

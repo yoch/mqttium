@@ -111,6 +111,7 @@ in its `restart_required` record.
 | `mqttiumd_connect_timeout` | Time from a connection's acceptance to the reception of its CONNECT, and then, from the instant the broker takes that CONNECT, the budget of what the broker does for it until its CONNACK enters the connection's output, judged at the start of the broker's first turn past it; a connection still pending past either is closed (`connect_deadline`, or `server_busy` after a busy CONNACK). The session open's prompt resolution waits a third of it, and at most the fixed 10 s resolution delay (from a CONNECT timeout of 30 s up it is that delay), and a CONNECT past it is never advanced: with no takeover begun for it (no live connection of its ClientID selected for closure), one whose password check or its verdict, reload hold, Will lookup or session open not yet with the owner still waits is answered Server busy at it; one whose takeover began, or whose open was planned or may still commit in the store, is closed without a CONNACK | 3 s | 1 to 60 s | Raising lets a burst of reconnections on a slow disk complete, at the cost of holding unauthenticated connections longer; lowering closes slow or silent clients sooner. A CONNECT for which a takeover began has that budget extended once by a fixed 2 s (the close-flush fallback of the connection it replaces), the total measured from the take, with no part of it reserved for the store |
 | `mqttiumd_credit_timeout` | Silence of the broker (no credit returned, no store answer applied) a publication waiting for a credit tolerates before its connection is closed (`input_capacity`) | 5 s | 1 to 60 s | Raising keeps a publisher waiting through a longer store stall; lowering closes it sooner, its session kept |
 | `mqttiumd_partial_packet_timeout` | Time a peer may take to finish a packet it started, counted from the first moment no more of its bytes are there to read; past it the connection ends (`partial_packet_timeout`) | 5 s | 1 to 120 s | Raising serves peers on slow or lossy links that send large packets in pieces, at the cost of holding a started packet's memory (up to the packet bound) longer for a peer that never finishes; lowering frees it sooner. It does not change the fixed 5 s for which a deadline charged to the peer waits while what the peer sent is read (see [Bounds and transport](#bounds-and-transport)) |
+| `mqttiumd_write_timeout` | Time a client may take no byte of what the broker writes to it: past it the connection ends (`write_timeout`, `tls_write_timeout`). Each byte its socket takes starts the time again, so a client on a slow link receives a long message whole. It is 250 ms once the broker has decided to close the connection; and 250 ms in all for each write already queued, whatever leaves, when others need the memory it holds (`write_room_needed`) | 60 s | 1 to 3,600 s | Raising keeps a client whose link is cut for longer; lowering closes a client that no longer reads sooner, and with it one whose link was only silent |
 | `mqttiumd_tls_handshake_timeout` | Time a TLS handshake may take from the accept, on every TLS listener, before `tls_handshake_deadline` closes it | 2 s | 1 to 30 s | Raising serves clients on slow links or with slow certificate checks, at the cost of holding a handshake place longer for a client that never finishes; lowering frees places sooner. With a TLS listener it must stay shorter than `mqttiumd_connect_timeout`, which counts from the accept, the handshake included: otherwise the start and `check-config` refuse the configuration |
 | `mqttiumd_tls_max_handshakes` | TLS handshakes in progress at once on each TLS listener, counted apart so that one listener's stalled handshakes never hold another; the next connections of that listener wait in its backlog | 64 | 8 to 1,024 | Raising accepts a reconnection storm faster, at the cost of the CPU and memory of more concurrent unauthenticated handshakes; lowering bounds them more tightly and lengthens the wait in the backlog. A TLS listener's `max_connections` bounds its handshakes too: a value written above it draws a start-up warning, the smaller bound holding |
 | `mqttiumd_tls_chain_certificates` | Certificates of a client's chain, its leaf included, on a listener that requires client certificates; the chain stays within 32,768 bytes in all | 4 | 4 to 10 | Raising admits deeper client PKIs (more intermediates), at the cost of more signature checks per handshake |
@@ -450,7 +451,7 @@ frame admitted to the connection before that decision is written, at once
 when nothing is owed. A reply queued meanwhile, a DISCONNECT that answers a
 refusal for instance, reaches the client before the end of the stream. The
 flush is bounded by the 2-second closing fallback, and a frame the client
-does not read fails sooner at the 250 ms write budget. On TLS the close
+does not read fails sooner, 250 ms after the last byte it took. On TLS the close
 sends close_notify when the session is healthy and no frame is left
 partly or never written; otherwise the client reads a truncated stream.
 
@@ -763,16 +764,22 @@ reader/writer tasks serve each connection. SQLite runs on its exclusive worker,
 never in the owner reactor. Partial packets have a 5-second deadline
 (`mqttiumd_partial_packet_timeout`), CONNECT 3 seconds
 (`mqttiumd_connect_timeout`), and each active write (a frame, a coalesced
-batch, or a TLS control output) one absolute 250 ms budget from its
-activation, never renewed by partial progress. That budget is judged only
+batch, or a TLS control output) 60 seconds without a byte taken
+(`mqttiumd_write_timeout`): the time counts from its activation, and starts
+again at each byte the socket takes. It is 250 ms once the broker has
+decided to close the connection. When others need the memory a connection
+holds, each write already queued on it has 250 ms in all from its
+activation, whatever leaves meanwhile (`write_room_needed`); a frame queued
+later has the general time again. That time is judged only
 immediately after a non-blocking write attempt that leaves bytes
-outstanding (refused, interrupted, or short): a write whose every byte the
+outstanding: a write whose every byte the
 socket accepted is complete whatever the clock reads, and an overdue write
 gets at most one more attempt, so a broker that stalled past the deadline
 while the peer drained its window sends the write instead of closing the
-connection. A plain write is activated when an immediate write leaves bytes
+connection. On TLS a frame is encrypted by steps of 64 KiB, each once the
+socket has taken the one before: one step at most is held twice. A plain write is activated when an immediate write leaves bytes
 outstanding, or before the first attempt of a frame with message expiry (an
-immediate write that completes has no budget); an encrypted frame before it
+immediate write that completes has no limit); an encrypted frame before it
 is sealed; a TLS control output at its first attempt. Cancellation, and a
 frame's message expiry before its first byte, are still checked before each
 attempt. A deadline charged to the peer (partial packet, Keep
@@ -1720,7 +1727,7 @@ and retry delay, and patches the remaining property before first-byte admission.
 Once positive bytes are written, the frame completes or its transport closes.
 Temporary socket-queue pressure retains a durable QoS1 PUBLISH effect for
 retry with its original identity and lifetime. The provisional ACK binding is
-removed until actual acceptance. The socket has 256 output slots and a 250 ms write deadline; disconnection and a blocked socket's deadline still close the transport.
+removed until actual acceptance. The socket has 256 output slots and the write timeout (`mqttiumd_write_timeout`); disconnection and a write past it still close the transport.
 The exact pre-attempt reading is the local decision boundary; physical departure
 and arbitrary host scheduling are not timestamped or bounded by this preview.
 A separate durable Started marker allows the same QoS1 claim to complete after

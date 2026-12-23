@@ -167,6 +167,9 @@ pub struct Bounds {
     /// The time a peer may take to finish a packet it started, once no
     /// more of its bytes are there to read.
     pub partial_packet: Duration,
+    /// How long what the broker writes to a client may wait without the
+    /// client taking a byte.
+    pub write: Duration,
 }
 
 impl Bounds {
@@ -177,7 +180,16 @@ impl Bounds {
         credit: crate::runtime::CAPACITY_WAIT,
         tls_handshake: crate::security::HANDSHAKE_TIMEOUT,
         partial_packet: crate::net::PARTIAL_PACKET_TIMEOUT,
+        write: crate::net::WRITE_TIMEOUT,
     };
+
+    /// The bounds that the transport of a connection keeps itself.
+    pub(crate) fn transport(&self) -> crate::net::Timeouts {
+        crate::net::Timeouts {
+            partial_packet: self.partial_packet,
+            write: self.write,
+        }
+    }
 }
 
 impl Default for Bounds {
@@ -282,6 +294,15 @@ pub const NATIVE: &[Native] = &[
         bounds: "time a peer may take to finish a packet it started before `partial_packet_timeout` closes its connection",
         set: |settings, value| settings.bounds.partial_packet = Duration::from_secs(value),
         get: |settings| settings.bounds.partial_packet.as_secs(),
+    },
+    Native {
+        directive: "mqttiumd_write_timeout",
+        min: 1,
+        max: 3_600,
+        unit: "seconds",
+        bounds: "wait of what the broker writes to a client that takes no byte of it, before `write_timeout` (`tls_write_timeout` with TLS) closes its connection",
+        set: |settings, value| settings.bounds.write = Duration::from_secs(value),
+        get: |settings| settings.bounds.write.as_secs(),
     },
     Native {
         directive: "mqttiumd_tls_handshake_timeout",

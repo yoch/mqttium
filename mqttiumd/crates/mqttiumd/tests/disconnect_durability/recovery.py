@@ -265,8 +265,8 @@ def main():
                 for drain in (True, False):
                     play(f"takeover-k{shards}-{drain}", takeover, pki, shards, drain,
                          suite=suite, transport="mtls", shards=shards, drain=drain)
-            # Regression for R7: holding the test barrier longer than WRITE_TIMEOUT
-            # (250 ms) before the takeover opens must still drain cleanly on release.
+            # Regression for R7: holding the test barrier longer than the 250 ms a write
+            # of a closing connection may wait must still drain cleanly on release.
             play("takeover-k0-delayed-drain", lambda *a: takeover(*a, barrier_delay=0.30),
                  pki, 0, True, suite=suite, transport="mtls", shards=0, drain=True)
             return

@@ -5208,7 +5208,7 @@ impl Runtime<'_> {
                     .map(|security| security.policy.clone()),
                 on.min_tls_version,
                 self.limits.settings.bounds.tls_handshake,
-                self.limits.settings.bounds.partial_packet,
+                self.limits.settings.bounds.transport(),
                 self.clock.clone(),
                 self.wake.clone(),
                 Some(ready),
@@ -5221,7 +5221,7 @@ impl Runtime<'_> {
                 self.wake.clone(),
                 ready,
                 self.system_clock,
-                self.limits.settings.bounds.partial_packet,
+                self.limits.settings.bounds.transport(),
             ),
         }
         .map_err(|_| Failure::plain("socket_spawn"))?;

@@ -1,7 +1,7 @@
 //! The end of the peer's input on a plain TCP transport: the transport
 //! reads no more, reports the end behind the packets it read, keeps
 //! writing until the core closes it, and still ends at once on a failure
-//! of its socket or at the write budget of a frame the peer does not read.
+//! of its socket or at the write limit of a frame the peer does not read.
 
 use super::*;
 use mqttiumd_contract::ids::{EffectSeq, RunEpoch, SessionId};
@@ -311,8 +311,9 @@ fn a_shard_frame_queued_as_the_turn_meets_the_peers_end_is_completed_once() {
     assert_eq!(rest, [0x30, 3, 0, 1, b't']);
 }
 
-/// A peer that ends its stream and reads nothing, a reply owed to it: the
-/// transport keeps it no longer than the reply's write budget.
+/// A peer that ends its stream and reads nothing, a reply owed to it: once
+/// the core began its closing flush, the transport keeps the peer no longer
+/// than the short write timeout, though the general one is a minute.
 #[test]
 fn a_peer_that_ends_and_reads_nothing_holds_the_transport_no_longer_than_a_write_budget() {
     let (connection, mut peer) = pair();
@@ -330,15 +331,17 @@ fn a_peer_that_ends_and_reads_nothing_holds_the_transport_no_longer_than_a_write
         r#"InputEnded { code: "eof" }"#,
         "the transport retired on the peer's end"
     );
+    let (target, written) = connection.arm_flush();
+    assert!(written < target, "set-up: the reply left");
     within(
-        "the transport outlived the write budget",
+        "the transport outlived the short write timeout",
         Duration::from_secs(5),
         || connection.is_finished(),
     );
     let took = started.elapsed();
     assert_eq!(connection.terminal_reason(), Some("write_timeout"));
     assert!(
-        took < WRITE_TIMEOUT + Duration::from_millis(500),
+        took < SHORT_WRITE_TIMEOUT + Duration::from_millis(500),
         "ended after {took:?}"
     );
     let mut bytes = Vec::new();

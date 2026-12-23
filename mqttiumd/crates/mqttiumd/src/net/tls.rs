@@ -37,7 +37,7 @@ pub(super) struct Machine {
     phase: Phase,
     parser: Parser,
     output: Option<Box<Encoded>>,
-    control_pending: Option<Instant>,
+    control_pending: Option<WriteTime>,
     /// Frame correlations taken from the lane that could not be sealed.
     unsealed: Vec<Option<(EffectId, ConnectionKey)>>,
     /// The frames taken from the output lane and the watermark published
@@ -250,12 +250,23 @@ enum Flush {
     Interrupted,
 }
 
+/// What a connection seals ahead of its socket, at most: a longer frame is
+/// sealed by steps, each once the socket has taken the one before.
+pub(crate) const SEALED_STEP: usize = 4 * RECORD_BODY;
+
+/// A frame, or a coalesced batch, whose records leave.
 struct Encoded {
     frame: Write,
     batch: Vec<CoalescedEntry>,
+    /// The records of the step in progress.
     ciphertext: Vec<u8>,
+    /// What the socket has taken of them.
     offset: usize,
-    deadline: Instant,
+    /// The bytes of `frame` sealed so far, this step included.
+    sealed: usize,
+    /// The socket has taken a byte of the frame.
+    started: bool,
+    time: WriteTime,
     #[cfg(feature = "test-hooks")]
     fragment: bool,
 }
@@ -268,29 +279,32 @@ impl Encoded {
             self.batch.into_iter().map(|(c, _, _)| c).collect()
         }
     }
+
+    fn frame_count(&self) -> usize {
+        self.batch.len().max(1)
+    }
 }
 
-/// Seals one frame into `ciphertext`, which it clears first.
 /// What `Task::next_write` made of the output lane.
 enum Next {
     /// No frame; whether the attempt advanced anything all the same.
     Idle(bool),
-    /// A frame with message expiry or beyond one record, sealed and boxed
-    /// with its write budget.
+    /// A frame with message expiry or beyond one record, its first step
+    /// sealed, boxed with the time of its write.
     Boxed(Box<Encoded>),
     /// One record in `ReactorScratch::ciphertext` sealing the frames left
     /// in `ReactorScratch::write_batch`: one frame without message expiry,
-    /// or a coalesced batch, and its write deadline, read before sealing as
-    /// for a boxed frame. Boxed only if its first write does not take it
+    /// or a coalesced batch, and the time of its write, read before sealing
+    /// as for a boxed frame. Boxed only if its first write does not take it
     /// whole (`Task::write_sealed`).
-    Sealed(Instant),
+    Sealed(WriteTime),
 }
 
 /// The frames of a record sealed into the scratch that its first write did
-/// not take whole, boxed with what remains and their write deadline.
+/// not take whole, boxed with what remains and the time of their write.
 #[cold]
 #[inline(never)]
-fn spill(scratch: &mut ReactorScratch, offset: usize, deadline: Instant) -> Box<Encoded> {
+fn spill(scratch: &mut ReactorScratch, offset: usize, time: WriteTime) -> Box<Encoded> {
     let (frame, batch) = if scratch.write_batch.len() == 1 {
         (scratch.write_batch.pop().expect("len == 1"), Vec::new())
     } else {
@@ -309,11 +323,13 @@ fn spill(scratch: &mut ReactorScratch, offset: usize, deadline: Instant) -> Box<
         (frame, batch)
     };
     Box::new(Encoded {
+        sealed: frame.total_len(),
+        started: offset > 0,
         frame,
         batch,
         ciphertext: std::mem::take(&mut scratch.ciphertext),
         offset,
-        deadline,
+        time,
         #[cfg(feature = "test-hooks")]
         fragment: false,
     })
@@ -345,6 +361,37 @@ fn record_overhead(tls: &ServerConnection) -> Result<usize, &'static str> {
     }
 }
 
+/// Seals into `ciphertext` the step of `frame` that follows its first
+/// `sealed` bytes: `SEALED_STEP` bytes, or what is left. Returns the bytes
+/// of the frame sealed with it.
+fn seal_step(
+    tls: &mut ServerConnection,
+    frame: &Write,
+    sealed: usize,
+    ciphertext: &mut Vec<u8>,
+) -> Result<usize, &'static str> {
+    let total = frame.total_len();
+    if total > MAX_PACKET_BYTES {
+        return Err("tls_application_boundary");
+    }
+    let end = total.min(sealed + SEALED_STEP);
+    let head = frame.bytes.as_slice();
+    let payload = frame
+        .payload
+        .as_ref()
+        .map_or(&[][..], SharedBytes::as_slice);
+    let of_head = &head[sealed.min(head.len())..end.min(head.len())];
+    let of_payload = &payload[sealed.saturating_sub(head.len())..end.saturating_sub(head.len())];
+    if of_head.is_empty() {
+        frame_ciphertext(tls, of_payload, None, ciphertext)?;
+    } else {
+        frame_ciphertext(tls, of_head, Some(of_payload), ciphertext)?;
+    }
+    Ok(end)
+}
+
+/// Seals `header` then `payload`, one frame or a part of one that starts
+/// and ends with a record, into `ciphertext`, which it clears first.
 fn frame_ciphertext(
     tls: &mut ServerConnection,
     header: &[u8],
@@ -364,10 +411,10 @@ fn frame_ciphertext(
     ciphertext
         .try_reserve_exact(expected)
         .map_err(|_| "allocation_failed")?;
-    // Control output was drained. Seal exactly one MQTT frame and verify
-    // its ciphertext extent before letting any record near the transport.
+    // Control output was drained. Seal exactly these bytes and verify their
+    // ciphertext extent before letting any record near the transport.
     // An unexpected key-update/alert insertion fails closed at this boundary.
-    // Pass the frame as one contiguous plaintext slice so rustls emits
+    // Pass them as one contiguous plaintext slice so rustls emits
     // ceil(total / RECORD_BODY) records rather than splitting header and payload
     // into separate AEAD records.
     if payload.is_empty() {
@@ -548,39 +595,53 @@ impl Task {
         }
     }
 
-    /// One attempt at the queued control records. Once active, the attempts
-    /// of one control output share one write budget, counted from the first
-    /// (`Machine::control_pending`) and judged only after an attempt that
-    /// leaves some outstanding; drained, the output's budget ends with it.
-    /// The handshake's deadline bounds its own (`handshake_turn`).
+    /// One attempt at the queued control records.
+    fn send_control(&mut self) -> Result<Flush, &'static str> {
+        let mut writer = CiphertextOut { core: &self.core };
+        match self.state.write_tls(&mut writer) {
+            Ok(0) => Err("tls_write_zero"),
+            Ok(count) => Ok(Flush::Sent(count)),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(Flush::Interrupted),
+            Err(error) if retryable(&error) => Ok(Flush::Sent(0)),
+            Err(_) => Err("tls_write_io"),
+        }
+    }
+
+    /// `send_control`, between two frames. Once active, a control output has
+    /// the limit of a write (`Machine::control_pending`, from its first
+    /// attempt), judged only after an attempt that leaves some of it. The
+    /// handshake's deadline bounds its own (`handshake_turn`).
     fn flush_control(&mut self) -> Result<Flush, &'static str> {
         if !self.state.wants_write() {
             return Ok(Flush::Sent(0));
         }
-        let active = matches!(self.machine.phase, Phase::Active);
-        if active && self.machine.control_pending.is_none() {
-            self.machine.control_pending = Some(self.core.write_now());
+        if !matches!(self.machine.phase, Phase::Active) {
+            return self.send_control();
         }
-        let mut writer = CiphertextOut { core: &self.core };
-        let flushed = match self.state.write_tls(&mut writer) {
-            Ok(0) => return Err("tls_write_zero"),
-            Ok(count) => Flush::Sent(count),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => Flush::Interrupted,
-            Err(error) if retryable(&error) => Flush::Sent(0),
-            Err(_) => return Err("tls_write_io"),
+        let mut time = match self.machine.control_pending {
+            Some(time) => time,
+            None => WriteTime::from(self.core.write_now()),
         };
-        if active {
-            if !self.state.wants_write() {
-                self.machine.control_pending = None;
-            } else if self
-                .machine
-                .control_pending
-                .is_some_and(|first| self.core.write_now() >= first + WRITE_TIMEOUT)
-            {
-                return Err("tls_control_write_timeout");
-            }
+        self.machine.control_pending = Some(time);
+        let flushed = self.send_control()?;
+        if !self.state.wants_write() {
+            self.machine.control_pending = None;
+            return Ok(flushed);
         }
+        let now = self.core.write_now();
+        if matches!(flushed, Flush::Sent(count) if count > 0) {
+            time.advanced = now;
+        }
+        if now >= self.control_limit(time) {
+            return Err("tls_control_write_timeout");
+        }
+        self.machine.control_pending = Some(time);
         Ok(flushed)
+    }
+
+    /// The limit of a control output: it holds no room of the core.
+    fn control_limit(&self, time: WriteTime) -> Instant {
+        self.core.write_limit(time, u64::MAX).at
     }
 
     /// RFC 8446 §6.1: close_notify precedes the end of the write side unless
@@ -592,15 +653,14 @@ impl Task {
     /// closes it. No alert on a TLS state that met a fatal error, a sealed
     /// frame that did not leave whole or was never written (the alert would
     /// not decrypt), a frame left in the lane (unknown when the lane is
-    /// poisoned), or a control record past its write budget: the peer then
-    /// sees a truncated stream. The attempts never wait, and each first
-    /// checks the control budget: a peer that does not read gets the end of
-    /// the transport alone.
+    /// poisoned), or a control record past its limit: the peer then sees a
+    /// truncated stream. The attempts never wait, and each first checks that
+    /// limit: a peer that does not read gets the end of the transport alone.
     fn close_notify(&mut self, code: &'static str) {
         let control_expired = |machine: &Machine| {
             machine
                 .control_pending
-                .is_some_and(|first| first.elapsed() >= WRITE_TIMEOUT)
+                .is_some_and(|time| time.advanced.elapsed() >= SHORT_WRITE_TIMEOUT)
         };
         if !matches!(self.machine.phase, Phase::Active)
             || code != "cancelled"
@@ -780,13 +840,13 @@ impl Task {
         self.machine.watermark.took(scratch.write_batch.len());
         // A coalesced batch, or one frame without expiry within one record:
         // sealed into the scratch, with no box unless its first write leaves
-        // some of it (`write_sealed`). Its write budget starts here, before
-        // sealing, as a boxed frame's does.
+        // some of it (`write_sealed`). The time of its write starts here,
+        // before sealing, as a boxed frame's does.
         if scratch.write_batch.len() > 1
             || (scratch.write_batch[0].expiry.is_none()
                 && scratch.write_batch[0].total_len() <= RECORD_BODY)
         {
-            let deadline = self.core.write_now() + WRITE_TIMEOUT;
+            let time = WriteTime::from(self.core.write_now());
             let sealed = if let [frame] = scratch.write_batch.as_slice() {
                 frame_ciphertext(
                     &mut self.state,
@@ -812,13 +872,13 @@ impl Task {
                     .extend(scratch.write_batch.drain(..).map(|f| f.correlation));
                 return Err(code);
             }
-            return Ok(Next::Sealed(deadline));
+            return Ok(Next::Sealed(time));
         }
         #[cfg(feature = "test-hooks")]
-        let mut deadline = self.core.write_now() + WRITE_TIMEOUT;
+        let mut time = WriteTime::from(self.core.write_now());
         #[cfg(not(feature = "test-hooks"))]
-        let deadline = self.core.write_now() + WRITE_TIMEOUT;
-        let (frame, ciphertext) = {
+        let time = WriteTime::from(self.core.write_now());
+        let (frame, ciphertext, sealed) = {
             let mut frame = scratch.write_batch.pop().expect("len == 1");
             if let Some(expiry) = frame.expiry.as_deref().copied() {
                 match prepare_expiry(&mut frame.bytes, expiry, self.clock.as_ref()) {
@@ -839,16 +899,13 @@ impl Task {
                 }
             }
             let mut ciphertext = Vec::new();
-            if let Err(code) = frame_ciphertext(
-                &mut self.state,
-                &frame.bytes,
-                frame.payload.as_ref().map(SharedBytes::as_slice),
-                &mut ciphertext,
-            ) {
-                self.machine.unsealed.push(frame.correlation);
-                return Err(code);
+            match seal_step(&mut self.state, &frame, 0, &mut ciphertext) {
+                Ok(sealed) => (frame, ciphertext, sealed),
+                Err(code) => {
+                    self.machine.unsealed.push(frame.correlation);
+                    return Err(code);
+                }
             }
-            (frame, ciphertext)
         };
         #[cfg(feature = "test-hooks")]
         let fragment = frame.expiry.is_some()
@@ -880,7 +937,7 @@ impl Task {
                     self.machine.unsealed.push(frame.correlation);
                     return Err(code);
                 }
-                deadline = self.core.write_now() + WRITE_TIMEOUT;
+                time = WriteTime::from(self.core.write_now());
             }
         }
         Ok(Next::Boxed(Box::new(Encoded {
@@ -888,7 +945,9 @@ impl Task {
             batch: Vec::new(),
             ciphertext,
             offset: 0,
-            deadline,
+            sealed,
+            started: false,
+            time,
             #[cfg(feature = "test-hooks")]
             fragment,
         })))
@@ -897,13 +956,13 @@ impl Task {
     /// The first write of a record sealed into the scratch (`Next::Sealed`).
     /// Taken whole, it completes its frames and nothing was boxed, whatever
     /// the clock reads. Otherwise its frames are boxed with what remains and
-    /// the same deadline (`spill`), judged after this attempt as a boxed
-    /// frame's are (`unfinished`).
+    /// the same time (`spill`), judged after this attempt as a boxed frame's
+    /// is (`unfinished`).
     fn write_sealed(
         &mut self,
         output: &mut Option<Box<Encoded>>,
         scratch: &mut ReactorScratch,
-        deadline: Instant,
+        time: WriteTime,
     ) -> Result<bool, &'static str> {
         let (count, progress) = match self.core.send_bytes(&scratch.ciphertext, &[]) {
             Ok(count) if count == scratch.ciphertext.len() => {
@@ -918,30 +977,71 @@ impl Task {
                 return Ok(true);
             }
             Ok(0) => {
-                *output = Some(spill(scratch, 0, deadline));
+                *output = Some(spill(scratch, 0, time));
                 return Err("tls_write_zero");
             }
             Ok(count) => (count, true),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => (0, true),
             Err(error) if retryable(&error) => (0, false),
             Err(_) => {
-                *output = Some(spill(scratch, 0, deadline));
+                *output = Some(spill(scratch, 0, time));
                 return Err("tls_write_io");
             }
         };
-        *output = Some(spill(scratch, count, deadline));
-        self.unfinished(deadline, progress)
+        self.unfinished(output.insert(spill(scratch, count, time)), count > 0)?;
+        Ok(progress)
     }
 
-    /// The outcome of an attempt that left ciphertext outstanding, whether
-    /// it advanced (`progress`): the write budget is judged here only, never
-    /// before an attempt nor once every byte left, so an overdue write gets
-    /// at most one attempt.
-    fn unfinished(&self, deadline: Instant, progress: bool) -> Result<bool, &'static str> {
-        if self.core.write_now() >= deadline {
-            return Err("tls_write_timeout");
+    /// After an attempt that left ciphertext outstanding, whether the socket
+    /// took a byte (`advanced`): the time of the write is judged here only,
+    /// never before an attempt nor once every byte left, so an overdue write
+    /// gets at most one attempt.
+    fn unfinished(&self, encoded: &mut Encoded, advanced: bool) -> Result<(), &'static str> {
+        let now = self.core.write_now();
+        if advanced {
+            encoded.time.advanced = now;
         }
-        Ok(progress)
+        let limit = self.output_limit(encoded);
+        if now < limit.at {
+            return Ok(());
+        }
+        Err(if limit.room_needed {
+            "write_room_needed"
+        } else {
+            "tls_write_timeout"
+        })
+    }
+
+    fn output_limit(&self, encoded: &Encoded) -> WriteLimit {
+        let before = self.machine.watermark.finished(encoded.frame_count());
+        self.core.write_limit(encoded.time, before)
+    }
+
+    /// Seals the next step of a frame whose last one has left, behind the
+    /// answer to a key update the peer asked for meanwhile. `None`: the step
+    /// is sealed; otherwise that answer has not left whole, and whether the
+    /// attempt advanced.
+    fn next_step(&mut self, encoded: &mut Encoded) -> Result<Option<bool>, &'static str> {
+        let _ = self
+            .state
+            .writer()
+            .write(&[])
+            .map_err(|_| "tls_control_encode")?;
+        if self.state.wants_write() {
+            let flushed = self.send_control()?;
+            if self.state.wants_write() {
+                self.unfinished(encoded, matches!(flushed, Flush::Sent(count) if count > 0))?;
+                return Ok(Some(flushed != Flush::Sent(0)));
+            }
+        }
+        encoded.sealed = seal_step(
+            &mut self.state,
+            &encoded.frame,
+            encoded.sealed,
+            &mut encoded.ciphertext,
+        )?;
+        encoded.offset = 0;
+        Ok(None)
     }
 
     /// One attempt at the output: the control records, or the next
@@ -960,13 +1060,18 @@ impl Task {
             match self.next_write(scratch)? {
                 Next::Idle(advanced) => return Ok(advanced),
                 Next::Boxed(next) => *output = Some(next),
-                Next::Sealed(deadline) => return self.write_sealed(output, scratch, deadline),
+                Next::Sealed(time) => return self.write_sealed(output, scratch, time),
             }
         }
         let Some(encoded) = output.as_mut() else {
             return Ok(false);
         };
-        if encoded.offset == 0
+        if encoded.offset == encoded.ciphertext.len()
+            && let Some(advanced) = self.next_step(encoded)?
+        {
+            return Ok(advanced);
+        }
+        if !encoded.started
             && let Some(expiry) = encoded.frame.expiry.as_deref().copied()
         {
             let prior = expiry
@@ -1005,7 +1110,7 @@ impl Task {
         }
         let ciphertext = &encoded.ciphertext[encoded.offset..];
         #[cfg(feature = "test-hooks")]
-        let ciphertext = if encoded.offset == 0 && encoded.fragment {
+        let ciphertext = if !encoded.started && encoded.fragment {
             &ciphertext[..3]
         } else {
             ciphertext
@@ -1013,15 +1118,19 @@ impl Task {
         let count = match self.core.send_bytes(ciphertext, &[]) {
             Ok(0) => return Err("tls_write_zero"),
             Ok(count) => count,
-            // Nothing left: within the budget, the next attempt, at once,
+            // Nothing left: within the limit, the next attempt, at once,
             // checks the expiry of an unstarted frame first.
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                return self.unfinished(encoded.deadline, true);
+                self.unfinished(encoded, false)?;
+                return Ok(true);
             }
-            Err(error) if retryable(&error) => return self.unfinished(encoded.deadline, false),
+            Err(error) if retryable(&error) => {
+                self.unfinished(encoded, false)?;
+                return Ok(false);
+            }
             Err(_) => return Err("tls_write_io"),
         };
-        let first = encoded.offset == 0;
+        let first = !std::mem::replace(&mut encoded.started, true);
         if first && encoded.frame.expiry.is_some() && encoded.frame.correlation.is_some() {
             scratch
                 .reports_batch
@@ -1036,10 +1145,11 @@ impl Task {
             if self.core.is_cancelled() {
                 return Err("cancelled");
             }
-            encoded.deadline = self.core.write_now() + WRITE_TIMEOUT;
+            encoded.time = WriteTime::from(self.core.write_now());
         }
-        if encoded.offset < encoded.ciphertext.len() {
-            return self.unfinished(encoded.deadline, true);
+        if encoded.offset < encoded.ciphertext.len() || encoded.sealed < encoded.frame.total_len() {
+            self.unfinished(encoded, true)?;
+            return Ok(true);
         }
         if encoded.batch.is_empty() {
             super::Task::push_completion(
@@ -1282,12 +1392,12 @@ impl Task {
             .machine
             .output
             .as_ref()
-            .map_or(0, |encoded| encoded.batch.len().max(1));
+            .map_or(0, |encoded| encoded.frame_count());
         let held = self.stalled.as_ref().is_some_and(|s| !s.reports.is_empty());
         self.machine
             .watermark
             .advance(&self.core, in_progress, held);
-        // A control output's budget starts at its first attempt and is
+        // The time of a control output starts at its first attempt and is
         // judged after each (`flush_control`), not at the end of a burst:
         // an answer still queued is attempted by the next turn, which its
         // timer (`deadline`) or an unsettled turn brings.
@@ -1331,7 +1441,7 @@ impl Task {
     }
 
     /// The earliest instant at which an active turn fires a timer of the
-    /// task: the write budget of the sealed frame and, while none of its
+    /// task: the limit of the sealed frame and, while none of its
     /// ciphertext has left, its message expiry (`output_turn`), the control
     /// output's (`active_turn`), the wait of refused receipts
     /// (`ConnCore::flush_reports`) and, while the input turn reaches the
@@ -1339,17 +1449,18 @@ impl Task {
     fn deadline(&self) -> Option<Instant> {
         let open = self.stalled.as_ref().is_none_or(|s| s.input_open());
         let output = self.machine.output.as_ref().map(|encoded| {
-            let expiry = (encoded.offset == 0)
+            let limit = self.output_limit(encoded).at;
+            let expiry = (!encoded.started)
                 .then(|| encoded.frame.expiry.as_deref().copied())
                 .flatten()
                 .and_then(|expiry| super::first_byte_expiry(expiry, self.clock.as_ref()));
-            expiry.map_or(encoded.deadline, |expiry| expiry.min(encoded.deadline))
+            expiry.map_or(limit, |expiry| expiry.min(limit))
         });
         earliest([
             output,
             self.machine
                 .control_pending
-                .map(|pending| pending + WRITE_TIMEOUT),
+                .map(|time| self.control_limit(time)),
             self.stalled.as_ref().and_then(|s| s.reports_deadline()),
             open.then(|| self.machine.parser.deadline()).flatten(),
         ])
@@ -1664,7 +1775,7 @@ mod tests {
                 // The transport's budget began at or before its first
                 // attempt, so before `first`: held here until a budget
                 // after `first`, every later attempt is past it.
-                std::thread::sleep((first + WRITE_TIMEOUT).saturating_duration_since(now));
+                std::thread::sleep((first + TEST_WRITE_TIMEOUT).saturating_duration_since(now));
                 self.expired.store(true, Ordering::SeqCst);
             }
         }
@@ -1817,7 +1928,7 @@ mod tests {
         let (reason, took, timed) = ended(&pool, &connection, started, before);
         assert_eq!(reason, Some("tls_control_write_timeout"));
         assert!(
-            took >= WRITE_TIMEOUT && took < Duration::from_secs(1),
+            took >= TEST_WRITE_TIMEOUT && took < Duration::from_secs(1),
             "closed after {took:?}"
         );
         assert!(
@@ -1867,7 +1978,7 @@ mod tests {
             .unwrap();
         let (reason, took, _) = ended(&pool, &connection, started, before);
         assert_eq!(reason, Some("tls_expired_before_ciphertext"));
-        assert!(took < WRITE_TIMEOUT, "closed after {took:?}");
+        assert!(took < TEST_WRITE_TIMEOUT, "closed after {took:?}");
     }
 
     /// A sealed frame with 40 ms of life whose first write a signal
@@ -2018,7 +2129,7 @@ mod tests {
         let (reason, took, timed) = ended(&pool, &connection, started, before);
         assert_eq!(reason, Some("tls_write_timeout"));
         assert!(
-            took >= WRITE_TIMEOUT && took < Duration::from_secs(1),
+            took >= TEST_WRITE_TIMEOUT && took < Duration::from_secs(1),
             "closed after {took:?}"
         );
         assert!(timed <= 2, "{timed} timed wake-ups for one write deadline");
@@ -2742,8 +2853,9 @@ mod tests {
         let pool = Reactors::new(1).unwrap();
         let (connection, mut client) = quiet(&pool, &pki);
         connection.interrupt_writes(1);
-        connection
-            .on_interrupted_write(|| std::thread::sleep(WRITE_TIMEOUT + Duration::from_millis(50)));
+        connection.on_interrupted_write(|| {
+            std::thread::sleep(TEST_WRITE_TIMEOUT + Duration::from_millis(50))
+        });
         connection.try_send_outgoing(pingresp()).unwrap();
         let (reason, _, _) = ended(&pool, &connection, Instant::now(), 0);
         assert_eq!(reason, Some("tls_write_timeout"));
@@ -2760,7 +2872,7 @@ mod tests {
         );
     }
 
-    /// One nanosecond of the write budgets' monotonic clock.
+    /// One nanosecond of the writes' monotonic clock.
     const NS: Duration = Duration::from_nanos(1);
 
     /// A TLS transport whose turns this thread runs, as the single-owner
@@ -2849,7 +2961,7 @@ mod tests {
     }
 
     /// A frame with an hour of message expiry left, correlated `sequence`:
-    /// sealed and boxed with its write budget (`Next::Boxed`).
+    /// sealed and boxed with the time of its write (`Next::Boxed`).
     fn timed(sequence: u64) -> Write {
         let now = shared_clock().read().unwrap();
         let encoded = crate::codec::encode_qos0_expiring(
@@ -2940,19 +3052,28 @@ mod tests {
         assert!(task.machine.control_pending.is_none());
     }
 
-    /// An encrypted frame's write budget, read before sealing for a record
-    /// sealed in the scratch and before sealing for a boxed one, is judged
-    /// only after an attempt that leaves ciphertext outstanding. Overdue,
+    /// The time of an encrypted frame's write, read before sealing for a
+    /// record sealed in the scratch and before sealing for a boxed one, is
+    /// judged only after an attempt that leaves ciphertext outstanding. Overdue,
     /// the socket taking it whole, it completes and the transport goes on.
-    /// At the deadline, a refused, short or interrupted first write ends
-    /// the transport after that one write, and no alert follows incomplete
-    /// ciphertext. One nanosecond before it, the refused frame waits and
-    /// the next attempt writes it.
+    /// At the deadline, a refused or interrupted first write ends the
+    /// transport after that one write; so does a short one when the room of
+    /// the connection is needed, and no alert follows incomplete ciphertext.
+    /// Otherwise the byte it took starts the time again. One nanosecond
+    /// before the deadline, the refused frame waits and the next attempt
+    /// writes it.
     #[test]
     fn an_encrypted_write_is_judged_after_its_attempt() {
         let pki = pki();
         for boxed in [false, true] {
-            for case in ["writable", "blocked", "short", "interrupted", "early"] {
+            for case in [
+                "writable",
+                "blocked",
+                "short",
+                "short, room needed",
+                "interrupted",
+                "early",
+            ] {
                 let what = format!("boxed {boxed}, {case}");
                 let (mut task, connection, mut client, mut scratch) = direct(&pki);
                 let frame = if boxed {
@@ -2965,11 +3086,13 @@ mod tests {
                 };
                 let plaintext = frame.bytes.to_vec();
                 let start = Instant::now();
-                let deadline = start + WRITE_TIMEOUT;
+                let deadline = start + TEST_WRITE_TIMEOUT;
                 let (script, after) = match case {
                     "writable" => (None, deadline + NS),
                     "blocked" => (Some(super::ScriptedWrite::WouldBlock), deadline),
-                    "short" => (Some(super::ScriptedWrite::AtMost(5)), deadline),
+                    "short" | "short, room needed" => {
+                        (Some(super::ScriptedWrite::AtMost(5)), deadline)
+                    }
                     "interrupted" => (Some(super::ScriptedWrite::Interrupted), deadline),
                     _ => (Some(super::ScriptedWrite::WouldBlock), deadline - NS),
                 };
@@ -2977,7 +3100,24 @@ mod tests {
                 // The budget's origin, then every later reading.
                 connection.set_write_clock(&[start, after]);
                 connection.try_send_outgoing(frame).unwrap();
+                if case == "short, room needed" {
+                    connection.room_needed();
+                }
                 let before = connection.socket_writes();
+                if case == "short" {
+                    // The byte taken starts the time again, and the socket
+                    // refuses the attempt that follows.
+                    connection.script_writes(&[
+                        super::ScriptedWrite::AtMost(5),
+                        super::ScriptedWrite::WouldBlock,
+                    ]);
+                    let turn = task.turn(&mut scratch).unwrap();
+                    assert_eq!(turn.deadline, Some(deadline + TEST_WRITE_TIMEOUT), "{what}");
+                    connection.set_write_clock(&[deadline + TEST_WRITE_TIMEOUT]);
+                    connection.script_writes(&[super::ScriptedWrite::WouldBlock]);
+                    assert_eq!(task.turn(&mut scratch), Err("tls_write_timeout"), "{what}");
+                    continue;
+                }
                 let turn = task.turn(&mut scratch);
                 assert_eq!(connection.socket_writes() - before, 1, "{what}");
                 let started = if boxed {
@@ -3009,13 +3149,19 @@ mod tests {
                         assert_eq!(next, [0xd0, 0], "{what}");
                     }
                     _ => {
+                        let needed = case == "short, room needed";
                         let code = turn.expect_err(&what);
-                        assert_eq!(code, "tls_write_timeout", "{what}");
+                        let expected_code = if needed {
+                            "write_room_needed"
+                        } else {
+                            "tls_write_timeout"
+                        };
+                        assert_eq!(code, expected_code, "{what}");
                         Box::new(task).finish(code);
-                        let mut expected = if case == "short" { started } else { vec![] };
-                        expected.push("Failed 1 tls_write_timeout".to_owned());
+                        let mut expected = if needed { started } else { vec![] };
+                        expected.push(format!("Failed 1 {code}"));
                         assert_eq!(receipt_names(&connection), expected, "{what}");
-                        let sent = if case == "short" { 5 } else { 0 };
+                        let sent = if needed { 5 } else { 0 };
                         assert_eq!(raw_to_end(&mut client).len(), sent, "{what}");
                     }
                 }
@@ -3023,29 +3169,161 @@ mod tests {
         }
     }
 
-    /// The answer to a key update has one write budget, from its first
-    /// attempt, judged only after an attempt that leaves it outstanding.
-    /// Refused at once, it keeps the transport's timer at that budget with
+    /// A PUBLISH of `payload` bytes, each its position, correlated 1.
+    fn long(payload: usize) -> (Write, Vec<u8>) {
+        let body: Vec<u8> = (0..payload).map(|at| (at % 251) as u8).collect();
+        let header = vec![0x30; 7];
+        let whole = [header.as_slice(), &body].concat();
+        let frame = Write {
+            correlation: correlation(1),
+            bytes: FrameBytes::from(header),
+            payload: Some(SharedBytes::copy_from(&body, payload).unwrap()),
+            expiry: None,
+            report: WriteReport::Complete,
+        };
+        (frame, whole)
+    }
+
+    /// What a step of `SEALED_STEP` bytes takes once sealed.
+    const SEALED: usize = SEALED_STEP + SEALED_STEP.div_ceil(RECORD_BODY) * RECORD_OVERHEAD;
+
+    /// A long frame is sealed by steps, each once the socket has taken the
+    /// one before: whatever its length, no more than one step is kept
+    /// encrypted. The client reads the frame whole, and it is reported
+    /// once. Lengths on each side of a record and of a step among them.
+    #[test]
+    fn a_long_frame_keeps_one_step_encrypted_at_most() {
+        let pki = pki();
+        for payload in [
+            RECORD_BODY - 7,
+            RECORD_BODY - 6,
+            SEALED_STEP - 8,
+            SEALED_STEP - 7,
+            SEALED_STEP - 6,
+            3 * SEALED_STEP + 5,
+            1 << 20,
+        ] {
+            let (mut task, connection, mut client, mut scratch) = direct(&pki);
+            let (frame, whole) = long(payload);
+            connection.try_send_outgoing(frame).unwrap();
+            let mut received = Vec::new();
+            let end = Instant::now() + SET_UP;
+            while received.len() < whole.len() {
+                assert!(Instant::now() < end, "{payload}: {} bytes", received.len());
+                // The socket takes a part of a step at each attempt.
+                connection.script_writes(&[super::ScriptedWrite::AtMost(50_000); 3]);
+                task.turn(&mut scratch).unwrap();
+                if let Some(encoded) = &task.machine.output {
+                    assert!(
+                        encoded.ciphertext.capacity() <= SEALED,
+                        "{payload}: {} bytes kept encrypted",
+                        encoded.ciphertext.capacity()
+                    );
+                }
+                let mut part = vec![0u8; 1 << 20];
+                match client.read(&mut part) {
+                    Ok(count) => received.extend_from_slice(&part[..count]),
+                    Err(error) if retryable(&error) => {}
+                    Err(error) => panic!("{payload}: {error}"),
+                }
+            }
+            assert!(
+                received == whole,
+                "{payload}: the client read another frame"
+            );
+            task.turn(&mut scratch).unwrap();
+            assert!(task.machine.output.is_none(), "{payload}");
+            assert_eq!(receipt_names(&connection), ["Complete 1"], "{payload}");
+        }
+    }
+
+    /// A key update the client asks for while a long frame leaves is
+    /// answered before the next step, which is sealed under the new keys:
+    /// the client reads the frame whole. An answer the socket does not take
+    /// counts in the time of the frame's write.
+    #[test]
+    fn a_key_update_asked_for_in_the_middle_of_a_long_frame_is_answered_between_two_steps() {
+        let pki = pki();
+        for refused in [false, true] {
+            let (mut task, connection, mut client, mut scratch) = direct(&pki);
+            let (frame, whole) = long(3 * SEALED_STEP);
+            connection.try_send_outgoing(frame).unwrap();
+            // The first step leaves but for its last byte.
+            connection.script_writes(&[
+                super::ScriptedWrite::AtMost(SEALED - 1),
+                super::ScriptedWrite::WouldBlock,
+            ]);
+            task.turn(&mut scratch).unwrap();
+            client.conn.refresh_traffic_keys().unwrap();
+            while client.conn.wants_write() {
+                client.conn.write_tls(&mut client.sock).unwrap();
+            }
+            // The request is read while the frame is in progress.
+            for _ in 0..3 {
+                std::thread::sleep(Duration::from_millis(2));
+                task.machine.read_owed = true;
+                connection.script_writes(&[super::ScriptedWrite::WouldBlock]);
+                task.turn(&mut scratch).unwrap();
+            }
+            assert_eq!(task.machine.output.as_ref().unwrap().sealed, SEALED_STEP);
+            if refused {
+                // The step's last byte leaves; the answer does not.
+                let now = Instant::now();
+                connection.script_writes(&[
+                    super::ScriptedWrite::AtMost(1),
+                    super::ScriptedWrite::WouldBlock,
+                ]);
+                connection.set_write_clock(&[now]);
+                let turn = task.turn(&mut scratch).unwrap();
+                assert!(task.state.wants_write(), "no answer waits");
+                assert_eq!(task.machine.output.as_ref().unwrap().sealed, SEALED_STEP);
+                assert_eq!(turn.deadline, Some(now + TEST_WRITE_TIMEOUT));
+                connection.script_writes(&[super::ScriptedWrite::WouldBlock]);
+                connection.set_write_clock(&[now + TEST_WRITE_TIMEOUT]);
+                assert_eq!(task.turn(&mut scratch), Err("tls_write_timeout"));
+                continue;
+            }
+            let mut received = Vec::new();
+            let end = Instant::now() + SET_UP;
+            while received.len() < whole.len() {
+                assert!(Instant::now() < end, "{} bytes", received.len());
+                task.turn(&mut scratch).unwrap();
+                let mut part = vec![0u8; 1 << 20];
+                match client.read(&mut part) {
+                    Ok(count) => received.extend_from_slice(&part[..count]),
+                    Err(error) if retryable(&error) => {}
+                    Err(error) => panic!("{error}"),
+                }
+            }
+            assert!(received == whole, "the client read another frame");
+            assert_eq!(receipt_names(&connection), ["Complete 1"]);
+        }
+    }
+
+    /// The answer to a key update has the limit of a write, from its first
+    /// attempt and again from each byte taken, judged only after an attempt
+    /// that leaves it outstanding.
+    /// Refused at once, it keeps the transport's timer at that limit with
     /// no readiness to come. Drained by an attempt past its deadline, it
     /// completes: the transport goes on and its pending state is cleared,
-    /// so a second answer has a budget of its own. Still outstanding after
-    /// an attempt at its deadline (refused, short, interrupted), it ends
-    /// the transport after that attempt. An answer whose last attempt of a
+    /// so a second answer has a time of its own. Still outstanding after an
+    /// attempt at its deadline that took no byte (refused, interrupted), it
+    /// ends the transport after that attempt. An answer whose last attempt of a
     /// burst was judged in time is not failed at the end of the burst.
     #[test]
-    fn a_key_update_answer_has_one_budget_judged_after_its_attempts() {
+    fn a_key_update_answer_has_the_limit_of_a_write_judged_after_its_attempts() {
         use super::ScriptedWrite::{AtMost, Interrupted, WouldBlock};
         let pki = pki();
         // Refused, then drained past its deadline.
         let (mut task, connection, mut client, mut scratch) = direct(&pki);
         queue_key_update_answer(&mut task, &mut client, &mut scratch);
         let start = Instant::now();
-        let deadline = start + WRITE_TIMEOUT;
+        let deadline = start + TEST_WRITE_TIMEOUT;
         connection.script_writes(&[WouldBlock]);
         // The origin and the attempt's judgment, then past the deadline.
         connection.set_write_clock(&[start, start, deadline + NS]);
         let turn = task.turn(&mut scratch).unwrap();
-        assert_eq!(task.machine.control_pending, Some(start));
+        assert_eq!(task.machine.control_pending, Some(WriteTime::from(start)));
         assert!(!turn.settled && turn.deadline == Some(deadline), "{turn:?}");
         let before = connection.socket_writes();
         task.turn(&mut scratch).unwrap();
@@ -3058,18 +3336,18 @@ mod tests {
         let mut frame = [0u8; 2];
         client.read_exact(&mut frame).unwrap();
         assert_eq!(frame, [0xd0, 0]);
-        // A second answer, ten budgets later, has its own budget.
+        // A second answer, much later, has its own time.
         queue_key_update_answer(&mut task, &mut client, &mut scratch);
-        let later = start + 10 * WRITE_TIMEOUT;
+        let later = start + 10 * TEST_WRITE_TIMEOUT;
         connection.script_writes(&[WouldBlock]);
         connection.set_write_clock(&[later]);
         task.turn(&mut scratch).unwrap();
-        assert_eq!(task.machine.control_pending, Some(later));
+        assert_eq!(task.machine.control_pending, Some(WriteTime::from(later)));
         // Still outstanding after an attempt at its deadline.
         for (kind, after, ends) in [
             (WouldBlock, deadline - NS, false),
             (WouldBlock, deadline, true),
-            (AtMost(1), deadline, true),
+            (AtMost(1), deadline, false),
             (Interrupted, deadline, true),
             (Interrupted, deadline + NS, true),
         ] {
@@ -3077,16 +3355,26 @@ mod tests {
             let (mut task, connection, mut client, mut scratch) = direct(&pki);
             queue_key_update_answer(&mut task, &mut client, &mut scratch);
             connection.script_writes(&[WouldBlock, kind]);
+            let short = matches!(kind, AtMost(_));
+            if short {
+                // The attempt that follows a byte taken is refused.
+                connection.script_writes(&[WouldBlock, kind, WouldBlock]);
+            }
             connection.set_write_clock(&[start, start, after]);
             task.turn(&mut scratch).unwrap();
             let before = connection.socket_writes();
             let turn = task.turn(&mut scratch);
-            assert_eq!(connection.socket_writes() - before, 1, "{what}");
+            let attempts = 1 + usize::from(short);
+            assert_eq!(connection.socket_writes() - before, attempts, "{what}");
             if ends {
                 assert_eq!(turn.unwrap_err(), "tls_control_write_timeout", "{what}");
             } else {
                 assert!(turn.is_ok(), "{what}: {turn:?}");
-                assert_eq!(task.machine.control_pending, Some(start), "{what}");
+                let time = WriteTime {
+                    began: start,
+                    advanced: if short { after } else { start },
+                };
+                assert_eq!(task.machine.control_pending, Some(time), "{what}");
             }
         }
         // A burst whose attempts were each judged in time: one refused, then
@@ -3102,7 +3390,8 @@ mod tests {
         let turn = task.turn(&mut scratch);
         assert_eq!(connection.socket_writes() - before, 2);
         assert!(turn.is_ok(), "{turn:?}");
-        assert!(task.state.wants_write() && task.machine.control_pending == Some(start));
+        assert!(task.state.wants_write());
+        assert_eq!(task.machine.control_pending, Some(WriteTime::from(start)));
         task.turn(&mut scratch).unwrap();
         assert!(!task.state.wants_write());
         assert_eq!(task.machine.control_pending, None);
@@ -3128,7 +3417,7 @@ mod tests {
             task.machine.output.as_ref().map(|encoded| encoded.offset),
             Some(5)
         );
-        connection.set_write_clock(&[start + WRITE_TIMEOUT + NS]);
+        connection.set_write_clock(&[start + TEST_WRITE_TIMEOUT + NS]);
         connection.close();
         let before = connection.socket_writes();
         let code = task.turn(&mut scratch).unwrap_err();
@@ -3560,7 +3849,7 @@ mod tests {
         let (reason, took, _) = ended(&pool, &connection, started, 0);
         assert_eq!(reason, Some("tls_write_timeout"));
         assert!(
-            took < WRITE_TIMEOUT + Duration::from_millis(500),
+            took < TEST_WRITE_TIMEOUT + Duration::from_millis(500),
             "ended after {took:?}"
         );
         let mut bytes = Vec::new();
@@ -3592,7 +3881,7 @@ mod tests {
         connection.close();
         let (reason, took, _) = ended(&pool, &connection, started, 0);
         assert_eq!(reason, Some("cancelled"));
-        assert!(took < WRITE_TIMEOUT, "closed after {took:?}");
+        assert!(took < TEST_WRITE_TIMEOUT, "closed after {took:?}");
         let mut bytes = Vec::new();
         client.sock.read_to_end(&mut bytes).unwrap();
         assert!(
@@ -3841,7 +4130,7 @@ mod tests {
         // full socket does not take.
         std::thread::sleep(Duration::from_millis(50));
         let (release, _other) = hold_reactor(&pool);
-        std::thread::sleep(WRITE_TIMEOUT + Duration::from_millis(50));
+        std::thread::sleep(TEST_WRITE_TIMEOUT + Duration::from_millis(50));
         let mut filler = vec![0u8; filled];
         client.sock.read_exact(&mut filler).unwrap();
         connection.close();

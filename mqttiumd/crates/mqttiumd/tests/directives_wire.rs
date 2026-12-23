@@ -238,7 +238,7 @@ fn the_ready_record_states_the_configured_budgets() {
     let dir = temp_dir("ready-budgets");
     let broker = Broker::start(
         &dir,
-        "mqttiumd_connect_timeout 7\nmqttiumd_partial_packet_timeout 9\n",
+        "mqttiumd_connect_timeout 7\nmqttiumd_partial_packet_timeout 9\nmqttiumd_write_timeout 11\n",
     );
     let journal = dir.join("events.jsonl");
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -260,6 +260,7 @@ fn the_ready_record_states_the_configured_budgets() {
     };
     assert_eq!(ready["details"]["connect_ms"], 7000, "{ready}");
     assert_eq!(ready["details"]["partial_packet_ms"], 9000, "{ready}");
+    assert_eq!(ready["details"]["write_ms"], 11_000, "{ready}");
     drop(broker);
     let _ = std::fs::remove_dir_all(&dir);
 }

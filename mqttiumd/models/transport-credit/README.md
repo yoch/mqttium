@@ -56,14 +56,16 @@ counter, and the model has none:
   expiry (`ConnCore::pop_outgoing_batch`): they complete together; when
   the plain task ends during the write, the frames whose every byte left
   are reported Complete and the rest Failed (`Active::retire_written`,
-  the model's `FinishRetire`). The write's budget (`WRITE_TIMEOUT`) is
+  the model's `FinishRetire`). The write's budget (`ConnCore::write_limit`:
+  the write timeout without a byte taken, shorter once the connection
+  closes or its room is needed) is
   judged only after an attempt that leaves bytes outstanding: a write the
   socket takes whole is complete whatever the clock reads, and the
   connection goes on. The released rule judged it after the last byte
   too, ended the task then and retired every frame of the write
   (`mut-deadline-after-last-byte`);
-- a receipt refused for `RESULT_WAIT`, like a write that exceeds
-  `WRITE_TIMEOUT`, ends the task.
+- a receipt refused for `RESULT_WAIT`, like a write past its limit, ends
+  the task.
 
 ## Running
 
@@ -351,7 +353,7 @@ the peer then reads, to the end the task's shutdown left, every byte the
 socket took. One deadline bounds the whole run: past it the test fails
 with the receipts and the terminal state it saw. The
 socket takes the write in part (every byte of the first frame, part of the
-second); the write's budget (`WRITE_TIMEOUT`) ends the task; `Task::finish`
+second); the write's budget (`ConnCore::write_limit`) ends the task; `Task::finish`
 retires the first frame Complete and `finish_task` fails the second. The
 core's frame table is the test's, not `Runtime::frames`: `CoreCollect` and
 `CoreFinishClose` are recorded where the core reads the lane and where it
@@ -457,14 +459,14 @@ the runtime's frame table and close.
 | `TaskRelease` | None: only the mutant `DoubleReceipt` reaches it | No deterministic replay |
 | `TaskFlush` | `ConnCore::flush_reports`, the shard's receipts to its inbox first (`ConnCore::route_written`); the watermark at the end of the turn (`Watermark::advance`, `ConnCore::advance_published_seq`) | `fresh_reports_preserve_lane_capacity_and_retry_in_order` (`net.rs`): the refused receipts lead, in order; `a_turn_offers_its_receipts_together_and_takes_no_frame_while_one_is_refused` |
 | `TaskCancelled` | `is_cancelled()` at the start of `turn` of both tasks, and before a write of the plain task (`output_turn`, `write_attempt`) | `a_closed_plain_connection_is_shut_when_its_reason_reads_and_writes_nothing_more`, `cancellation_reports_every_accepted_output_frame` (`net.rs`) |
-| `TaskDeadline` | `Active::deadline` in `write_attempt`, judged after an attempt that leaves bytes outstanding, and `Encoded::deadline` in the TLS task; `StalledState::stalled_since` against `RESULT_WAIT` in `flush_reports` | `nonreading_peer_expires_one_absolute_write_budget` (`net.rs`) for the write; `a_receipt_refused_for_the_whole_wait_ends_the_task_and_its_facts_go_past_the_full_lane` (`net.rs`) for the receipt, with the start of the wait set by the test |
+| `TaskDeadline` | `ConnCore::write_limit` in `write_attempt`, judged after an attempt that leaves bytes outstanding, and in `Task::unfinished` of the TLS task; `StalledState::stalled_since` against `RESULT_WAIT` in `flush_reports` | `nonreading_peer_is_closed_at_its_write_timeout` (`net.rs`) for the write; `a_receipt_refused_for_the_whole_wait_ends_the_task_and_its_facts_go_past_the_full_lane` (`net.rs`) for the receipt, with the start of the wait set by the test |
 | `TaskTransportError` | Any other `Err` of `turn` | `eof_in_body_is_distinct_from_clean_eof` (`net.rs`) |
 | `TaskDeadlineAfterLastByte` | None on the code: the released `write_attempt` checked the budget after the socket took the last byte of a write too (`write_timeout`); only `DeadlineAfterLastByte` and `SingleFrameFailedAtDeadline` take it | `a_write_the_socket_takes_whole_completes_whatever_the_clock_reads`, `a_late_complete_write_keeps_the_connection_and_reports_each_frame_once` (`net.rs`) fail on the released rule |
 | `TaskSealFails` | `WriteFailure::Failed` of `prepare_expiry` in `write_attempt`, the frame staying in `Task::active`; `next_write` in `net/tls.rs`, which keeps the frames in `Machine::unsealed` when `prepare_expiry` or `frame_ciphertext` fails | `a_frame_that_cannot_start_fails_once_and_the_frame_before_it_keeps_its_completion` (`net.rs`) for the plain task; no test makes a TLS frame fail to seal |
 | `FinishRetire` | `Task::finish`, `Active::retire_written`: the whole frames of a write the socket took in part (on the released rule of the budget, every frame of a write the socket took whole), before `finish_task`; the TLS task retires none (it reports a record's frames at the attempt that wrote its last byte) | `a_failed_write_after_a_partial_batch_reports_its_whole_frames_written` (`net.rs`); the trace check (`trace/`) |
 | `FinishSeal`, `FinishPublish` | `ConnCore::finish_task`, called by `Driven::finish` of both tasks | `a_finished_task_seals_its_queue_and_fails_each_admitted_frame_once`, `cancellation_reports_every_accepted_output_frame`; `a_receipt_refused_for_the_whole_wait_ends_the_task_and_its_facts_go_past_the_full_lane` for a lane with no room (`mut-drop-at-finish`); `a_retired_shard_frame_reaches_its_shard_complete_and_the_rest_fails_once` for the routing of a shard's receipts |
 | `FinishFlag` | `retire` in `net/reactor.rs`: `finished.store(true)` after `task.finish(code)` | `a_link_does_not_read_finished_while_its_task_publishes_its_terminal_facts` (`net/reactor.rs`) |
-| `SocketChanges` | The peer reads or does not | `nonreading_peer_expires_one_absolute_write_budget` |
+| `SocketChanges` | The peer reads or does not | `nonreading_peer_is_closed_at_its_write_timeout` |
 | `Quiescent` | The end of a run of the model | Not an action of the code |
 
 The sidecar lists under `replays` the tests that drive the code through
