@@ -1717,8 +1717,8 @@ impl RecoveryRefused {
 /// of authority; a method either commits entirely or changes nothing.
 pub trait DurableStore {
     /// Visits the publications after `after`, at most `limit` of them, and
-    /// removes the copies that have expired. A claim preserves its copy;
-    /// `quarantined` counts those whose transmission is not known to have
+    /// removes the copies that have expired. A claim preserves its copy,
+    /// which its client is sent again; `quarantined` counts those whose transmission is not known to have
     /// started. `limit` is 1..=MESSAGE_EXPIRY_SWEEP_PUBLICATIONS.
     ///
     /// The copies of a message that has not expired are not read. Of those

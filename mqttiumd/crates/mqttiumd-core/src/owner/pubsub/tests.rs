@@ -3304,11 +3304,11 @@ fn message_frame(owner: &mut Owner, index: u32) -> (EffectId, ConnectionKey, Out
                 connection,
                 packet_id,
                 expiry,
-                started,
+                dup,
                 ..
             } => {
                 assert_eq!(expiry.as_deref().copied(), Some(message_expiry()));
-                assert!(!started);
+                assert!(!dup);
                 Some((id, connection, packet_id))
             }
             _ => None,
@@ -3651,7 +3651,7 @@ fn message_expiry_started_claim_replays_past_ttl_and_old_facts_cannot_hit_reused
         },
     );
     let replay = apply(&mut owner, Input::WorkAvailable { session: TARGET });
-    assert!(replay.iter().any(|(_, e)| matches!(e, Effect::EmitPublish { started: true, expiry: Some(expiry), packet_id, claim, dup: true, .. } if **expiry == message_expiry() && *packet_id == pi && *claim == original.claim)), "known_started_not_replayed_past_ttl");
+    assert!(replay.iter().any(|(_, e)| matches!(e, Effect::EmitPublish { expiry: Some(expiry), packet_id, claim, dup: true, .. } if **expiry == message_expiry() && *packet_id == pi && *claim == original.claim)), "known_started_not_replayed_past_ttl");
     let current = ConnectionKey {
         session: TARGET,
         generation: ConnectionGeneration::new(11),
@@ -4820,7 +4820,7 @@ fn message_expiry_start_and_exact_expiry_reserve_effects_before_mutating_claim_o
 }
 
 #[test]
-fn message_expiry_recovery_inventory_withholds_unmarked_claims_and_replays_started() {
+fn message_expiry_recovered_claims_are_sent_again_past_their_lifetime_marked_or_not() {
     for started in [false, true] {
         let mut owner = world();
         message_clock(&mut owner, 12);
@@ -4884,7 +4884,7 @@ fn message_expiry_recovery_inventory_withholds_unmarked_claims_and_replays_start
             },
         );
         let effects = apply(&mut owner, Input::WorkAvailable { session: TARGET });
-        assert_eq!(effects.iter().any(|(_, e)| matches!(e, Effect::EmitPublish { started: true, packet_id, expiry: Some(expiry), .. } if *packet_id == claim.packet_id && **expiry == message_expiry())), started, "recovery_invented_unsent_or_started_authority");
+        assert!(effects.iter().any(|(_, e)| matches!(e, Effect::EmitPublish { dup: true, packet_id, expiry: Some(expiry), .. } if *packet_id == claim.packet_id && **expiry == message_expiry())), "started = {started}: the exchange cannot end");
         assert!(
             !effects
                 .iter()

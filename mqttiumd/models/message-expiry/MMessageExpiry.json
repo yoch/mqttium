@@ -3,7 +3,7 @@
   "status": "specification",
   "acceptance": 2,
   "applies_to": "proposed",
-  "summary": "Finite original-publication Message Expiry in the broker's one time and multi-slice ExpiryCursor::WithinPublication wide sweeps: immutable instant and interval, a stop of any length counted by the civil clock, guarded first send, started QoS1 ownership through durable Finish, ambiguous-claim recovery, and multi-slice wide expiry that preserves claimed obligations and releases retained at most once on the final slice.",
+  "summary": "Finite original-publication Message Expiry in the broker's one time and multi-slice ExpiryCursor::WithinPublication wide sweeps: immutable instant and interval, a stop of any length counted by the civil clock, guarded first send, started QoS1 ownership through durable Finish, a recovered claim sent again whether it is marked or not, and multi-slice wide expiry that preserves claimed obligations and releases retained at most once on the final slice.",
   "issues": [
     648
   ],
@@ -210,6 +210,18 @@
       ]
     },
     {
+      "config": "MMessageExpiry-mut-free-unmarked-claim.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "StartedReferenceHeld",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs",
+          "test": "message_expiry_recovered_or_previously_uncertain_claim_never_becomes_certainly_unsent"
+        }
+      ]
+    },
+    {
       "config": "MMessageExpiry-mut-stop-not-counted.cfg",
       "kind": "guard",
       "expect": "violation",
@@ -252,10 +264,10 @@
       "invariant": "NoPastTTLFinishWitness"
     },
     {
-      "config": "MMessageExpiry-reach-ambiguous-expiry.cfg",
+      "config": "MMessageExpiry-reach-unmarked-finish.cfg",
       "kind": "reach",
       "expect": "violation",
-      "invariant": "NoAmbiguousExpiryWitness"
+      "invariant": "NoUnmarkedFinishWitness"
     },
     {
       "config": "MMessageExpiry-reach-expiry-in-stop.cfg",

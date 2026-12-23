@@ -65,8 +65,8 @@ the same one is a separate obligation of the provider.
 
 ## Send boundaries, ambiguity and ownership
 
-The durable delivery states include `pending`, `claim`, `known-started`,
-`expired` and `ambiguous-claim`. `retained` separately records
+The durable delivery states include `pending`, `claim`, `known-started` and
+`expired`. `retained` separately records
 `retained-current` or expiry. `referenced` is the explicit
 set of recipient owners; a socket attempt separately enters
 `socket-start-uncertain`. These are different dimensions of one responsibility,
@@ -93,18 +93,19 @@ resolution remain separate packet-identifier and implementation obligations.
 
 Expiry returns only the expiring retained reference or an unambiguously
 unstarted delivery's own reference and identifier. Other recipient references
-keep the payload alive. A claim that may have been sent becomes an
-`ambiguous-claim` instead and remains charged. If a still-correlated positive outcome arrives in that
-live process, `DurableStarted` can record it and the ordinary ACK/Finish path
-remains available.
+keep the payload alive. A claim that may have been sent (`ambiguous`) is not
+ended by its lifetime: it remains charged until its ACK and Finish. Freeing it
+could give its identifier to another message that the client, at QoS 2, would
+take for the first (`mut-free-unmarked-claim`).
 
 `Crash` loses socket outcomes, volatile ACK knowledge and volatile ambiguity.
 It preserves committed business state. `Recover` reconstructs every unresolved
-durable claim conservatively as possibly started. If such a claim has expired,
-recovery withholds it with its reference and identifier; it never treats the absence of a durable Started record as proof that no socket
-byte escaped. Fresh recovered claims remain eligible under the same freshness
-check. Known-started claims stay known-started and can complete beyond TTL. There is no automatic release or first-send
-path out of a recovered expired ambiguous claim in this model.
+durable claim as possibly started; it never treats the absence of a durable
+Started record as proof that no socket byte escaped. Such a claim is sent again
+like a known-started one, beyond TTL too, and ends the same way. Its first byte
+may then leave after TTL, if it had not left before the crash: nothing can tell
+the two apart, and `NoStaleFirstSend` judges the claims that certainly never
+started.
 
 `references` is independently updated by each ownership delta.
 `ReferencesExact` recomputes owners from delivery and retained state;
@@ -128,10 +129,11 @@ create those terminal histories.
 | `mut-retry-ttl-reset` | The same invariant independently fails when only retry refreshes the stamp; replay cannot mask this defect. |
 | `mut-stale-send` | `NoStaleFirstSend` fails when an expired delayed claim can start its first socket attempt. |
 | `mut-free-started-ref` | `StartedReferenceHeld` fails when TTL frees a known-started claim before ACK and durable Finish. |
+| `mut-free-unmarked-claim` | The same invariant fails when TTL frees a recovered claim that carries no Started record, although it was sent. |
 | `mut-stop-not-counted` | `NoStaleFirstSend` fails when the broker's time does not count a stop: a claim that expired meanwhile still looks fresh and is sent. |
 | `mut-tick-across-break` | `NoEarlyExpiry` fails when the ticks of another monotonic clock are taken for elapsed time. |
 | `reach-past-ttl-finish` | `NoPastTTLFinishWitness` is intentionally violated after the same started delivery retries past TTL and durably finishes. |
-| `reach-ambiguous-expiry` | `NoAmbiguousExpiryWitness` is intentionally violated after an observed positive send, a crash before durable Started, expiry and recovery with the ambiguous claim still charged. |
+| `reach-unmarked-finish` | `NoUnmarkedFinishWitness` is intentionally violated when a claim whose start no record tells is recovered, sent again past TTL and durably finished. |
 | `reach-expiry-in-stop` | `NoExpiryInStopWitness` is intentionally violated when a retained value and a pending copy expire while the broker is stopped, and both give back their place after it. |
 | `reach-later-than-now` | `NoLaterThanNowWitness` is intentionally violated when a wrong civil clock leaves the broker's time behind the arrival of a publication, a copy of which is still sent. |
 | `reach-zero`, `reach-maximum` | `NoFiniteBoundaryWitness` is intentionally violated when retained and pending owners independently expire at the exact finite interval, returning the final reference and payload. |
@@ -148,8 +150,7 @@ Atomic durable transitions and the survival of committed records through a
 process loss are assumptions. There is one original publication, one replay,
 at most two attempts per delivery, six sampled instants and at most one crash. `h` variables record verifier history only; ordinary product
 guards do not consult them. `Idle` permits no progress. There is no fairness,
-universal liveness, real-time scheduling bound, garbage-collection guarantee
-for withheld claims, or proof about SQLite, fsync or power loss. Concrete stores,
+universal liveness, real-time scheduling bound, or proof about SQLite, fsync or power loss. Concrete stores,
 the final send check, durable Started/Finish engagement and crash barriers need
 their own tests and independent evidence.
 
@@ -162,16 +163,16 @@ The table states implementation obligations, not completed Rust trace replays.
 | `Tick` | The broker's time follows its monotonic clock while it runs; real time also goes on while it is stopped. | Deterministic provider/restart tests; `recovery`, `maximum` and exact-boundary witnesses. |
 | `SelectReplay` | Check retained eligibility and inherit the original instant and interval when creating a distinct recipient obligation. | Both-store frozen replay/expiry tests; `mut-ttl-reset`. |
 | `Claim` | Fresh pending work acquires its own durable claim and packet identifier. | Store claim/expiry ordering tests and final-send tests. |
-| `SocketStart` | Recheck freshness at the last authorization before a possible first byte; only durable known-started work can retry beyond TTL. | Controlled delayed writer and positive-send boundaries; `mut-stale-send`, `reach-past-ttl-finish`. |
-| `PositiveSend` | A correlated positive transport result supplies start evidence without returning the reference or identifier. | Writer result/expiry race tests and `reach-ambiguous-expiry`. |
+| `SocketStart` | Recheck freshness at the last authorization before a possible first byte; only work that may have started is sent beyond TTL. | Controlled delayed writer and positive-send boundaries; `mut-stale-send`, `reach-past-ttl-finish`, `reach-unmarked-finish`. |
+| `PositiveSend` | A correlated positive transport result supplies start evidence without returning the reference or identifier. | Writer result/expiry race tests. |
 | `DurableStarted` | Persist positive start knowledge before allowing expiry-independent QoS1 continuation; a live correlated result can resolve uncertainty. | Both-store Started engagement and lost/delayed-result tests. |
 | `Retry` | Preserve the original publication expiry metadata on another known-started attempt. | Reconnect/retry stamp tests; `mut-ttl-reset`. |
 | `Ack` | An ACK alone does not release the claim, payload reference or packet identifier. | ACK-before-Started and ACK-before-Finish barriers. |
 | `DurableFinish` | A correlated durable QoS1 Finish returns exactly its own resources, including after TTL. | Both-store Finish and reference-accounting tests; `reach-past-ttl-finish`. |
-| `ExpireDelivery` | Expire only proven unstarted work; withhold ambiguous claims and preserve started claims until Finish. | Pending/claim/positive-start expiry ordering and recovery tests; `mut-free-started-ref`, `reach-ambiguous-expiry`. |
+| `ExpireDelivery` | Expire only proven unstarted work; an exchange that may have started ends by its Finish. | Pending/claim/positive-start expiry ordering and recovery tests; `mut-free-started-ref`, `mut-free-unmarked-claim`. |
 | `ExpireRetained` | Remove only the retained reference; recipient owners remain independently charged. | Retained/pending shared-payload expiry tests; finite-boundary witnesses. |
 | `SweepExpirySlice` | Multi-slice `expire_messages` advancing an `ExpiryCursor` within a wide publication, preserving claimed obligations, and releasing `retained` only on the final slice. | `a_wide_message_expires_in_slices`, for the stores; `mut-release-retained-on-first-slice`. |
 | `SourceDeath` | Ending the producing session cannot erase retained or other recipients' obligations. | Source-session destruction with retained, pending and inflight recipient work. |
 | `Crash` | Lose volatile observations while preserving committed claims, ownership, expiry stamps and durable Started records. | Separate same-file process-cut tests before/after Started and Finish. |
-| `Recover` | Count the stop once, from the last anchor (`SessionClockAnchor::advance`); rebuild known-started claims and withhold expired ambiguous ones. | `the_brokers_time_follows_its_clock_and_counts_a_break_by_the_civil_one` and the typed recovery tests of the stores; `mut-stop-not-counted`, `mut-tick-across-break`, `reach-expiry-in-stop`, `reach-later-than-now`. |
+| `Recover` | Count the stop once, from the last anchor (`SessionClockAnchor::advance`); every recovered claim may have started. | `the_brokers_time_follows_its_clock_and_counts_a_break_by_the_civil_one` and the typed recovery tests of the stores; `mut-stop-not-counted`, `mut-tick-across-break`, `reach-expiry-in-stop`, `reach-later-than-now`. |
 | `Idle` | Safety does not assume a fair scheduler or a bounded maintenance delay. | Every configuration; no liveness result is declared. |

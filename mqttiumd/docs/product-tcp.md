@@ -1663,11 +1663,12 @@ retry with its original identity and lifetime. The provisional ACK binding is
 removed until actual acceptance. The socket has 256 output slots and a 250 ms write deadline; disconnection and a blocked socket's deadline still close the transport.
 The exact pre-attempt reading is the local decision boundary; physical departure
 and arbitrary host scheduling are not timestamped or bounded by this preview.
-A separate durable Started marker allows the same QoS1 claim to complete after
-expiry, reporting zero remaining on an overdue retry. The crash window before
-that marker is conservative: a recovered claim without it whose lifetime has
-passed keeps its Packet Identifier and its reference, not treated as certainly
-unsent or fresh.
+The lifetime bounds the start of an exchange, not its end. A PUBLISH that may
+have left before its connection ended, or before the broker stopped, is sent
+again to the client that comes back, with its Packet Identifier, and reports
+zero remaining once its lifetime has passed. A separate durable Started marker
+says that a byte of it left; a claim recovered without the marker may have been
+sent too, and is treated alike.
 
 A receiptless maintenance lane scans four publications per request with a live
 key cursor and one outstanding request. It preserves unknown outcomes and

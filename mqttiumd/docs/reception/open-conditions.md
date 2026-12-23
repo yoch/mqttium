@@ -169,9 +169,9 @@ including offline responsibilities and outgoingQoS0/1. Its system reception is
 separate from fixture qualification. Across a restart of the machine the stop is
 what the civil clock advanced: a clock that is behind makes messages expire late,
 one that is ahead early, and what is received in a run whose clock is never set
-can expire early by the length of the stop before it. An unmarked
-recovered claim can be transmission-uncertain; expiry does not free a possibly
-started QoS1 PI or payload. A known Started claim can finish after its lifetime.
+can expire early by the length of the stop before it. Expiry does not free a
+possibly started QoS1 PI or payload: such an exchange is sent again and can
+finish after its lifetime.
 Physical wire-departure timestamps, arbitrary host scheduling bounds, universal
 MQTT conformance and power-loss guarantees remain outside the local preview.
 The sweep has bounded work and one outstanding request; no expiry timer or row

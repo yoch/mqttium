@@ -135,9 +135,10 @@ impl Delivery {
         }
     }
 
+    /// The lifetime bounds the start of an exchange, not its end: one that
+    /// may have started is sent again after it, with an interval of 0.
     pub(super) fn expiry_allows_send(&self, now: Option<MessageTime>) -> bool {
-        self.claim
-            .is_some_and(|claim| claim.started || claim.await_pubcomp)
+        self.may_have_started
             || self.expiry().is_none_or(|expiry| {
                 now.is_some_and(|now| expiry.state(now) != ExpiryState::Expired)
             })

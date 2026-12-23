@@ -496,11 +496,12 @@ pub enum Effect {
         claim: OperationId,
         topic: SharedBytes,
         payload: SharedBytes,
+        /// Whether a byte of it may have left before: such a PUBLISH goes
+        /// out whatever the age of its message.
         dup: bool,
         retain: bool,
         expiry: Option<alloc::boxed::Box<MessageExpiry>>,
         properties: Option<alloc::sync::Arc<crate::properties::PublishProperties>>,
-        started: bool,
     },
     /// Emit one precise frame on one connection generation.
     EmitFrame {

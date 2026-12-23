@@ -2464,6 +2464,97 @@ fn expiring_received_puback_disconnect_preserves_exact_durable_finish() {
     });
 }
 
+/// The connection of a PUBLISH ends before the broker reads that it left:
+/// the store keeps a claim that does not say it was sent. Once the lifetime
+/// of its message has passed, it is sent again to the client that comes
+/// back, with its identifier and an interval of 0, and its PUBACK ends it.
+#[test]
+fn a_publish_that_may_have_left_is_sent_again_after_its_lifetime() {
+    with_runtime(128, |runtime, path| {
+        let store = path.join("store.sqlite");
+        let quiet = |r: &Runtime<'_>| {
+            r.inflight.is_empty()
+                && r.inputs.is_empty()
+                && r.session_requests.is_empty()
+                && r.lifecycle_inflight.is_empty()
+        };
+        let (subscriber, mut receiver) = peer(runtime);
+        runtime
+            .connect(subscriber, connect_packet(b"unmarked-subscriber"))
+            .unwrap();
+        until(runtime, quiet);
+        assert_eq!(read_frame(&mut receiver).0, 0x20);
+        runtime
+            .packet(subscriber, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
+            .unwrap();
+        until(runtime, quiet);
+        assert_eq!(read_frame(&mut receiver).0, 0x90);
+        let connection = ConnectionKey {
+            session: runtime.sessions[b"unmarked-subscriber".as_slice()].id,
+            generation: subscriber,
+        };
+        let (publisher, mut sender) = peer(runtime);
+        runtime
+            .connect(publisher, connect_packet(b"unmarked-publisher"))
+            .unwrap();
+        until(runtime, quiet);
+        assert_eq!(read_frame(&mut sender).0, 0x20);
+        let published = Instant::now();
+        runtime
+            .packet(
+                publisher,
+                0x32,
+                vec![0, 1, b't', 0, 1, 5, 2, 0, 0, 0, 1, b'v'],
+            )
+            .unwrap();
+        let identifier = OutboundPacketId::new(1).unwrap();
+        until_without_socket_receipts(runtime, |r| {
+            r.outgoing_bindings.contains_key(&(connection, identifier))
+        });
+        let target = runtime.outgoing_bindings[&(connection, identifier)];
+        let (header, sent) = read_frame(&mut receiver);
+        assert_eq!((header, sent.last()), (0x32, Some(&b'v')));
+
+        // The end of the connection is read first, the receipts after it.
+        let (late, receipts) = std::sync::mpsc::sync_channel(net::WRITTEN_SLOTS);
+        let written = std::mem::replace(
+            &mut runtime.peers.get_mut(&subscriber).unwrap().io.written,
+            receipts.into(),
+        );
+        runtime.packet(subscriber, 0xe0, vec![]).unwrap();
+        runtime.drain_inputs().unwrap();
+        loop {
+            let receipt = written.recv_timeout(PATIENCE).unwrap();
+            let last = matches!(&receipt, net::Written::Complete { correlation: Some((effect, _)), .. } if *effect == target.frame);
+            late.send(receipt).unwrap();
+            if last {
+                break;
+            }
+        }
+        until(runtime, quiet);
+        let state = mqttiumd_store_sqlite::SqliteStore::inspect(&store).unwrap();
+        assert_eq!(state.outbound[&target.delivery].claim, target.claim);
+        assert!(!state.outbound[&target.delivery].started);
+
+        thread::sleep(Duration::from_millis(1_100).saturating_sub(published.elapsed()));
+        let (resumed, mut receiver) = peer(runtime);
+        runtime
+            .connect(resumed, connect_packet(b"unmarked-subscriber"))
+            .unwrap();
+        let (header, connack) = served_frame(runtime, &mut receiver);
+        assert_eq!((header, connack[0] & 1), (0x20, 1), "Session Present");
+        let (header, again) = served_frame(runtime, &mut receiver);
+        assert_eq!(header, 0x3a, "QoS 1, DUP");
+        assert_eq!(again, [0, 1, b't', 0, 1, 5, 2, 0, 0, 0, 0, b'v']);
+        runtime.packet(resumed, 0x40, vec![0, 1]).unwrap();
+        until(runtime, |r| {
+            quiet(r) && r.owner.session_status().outgoing == 0
+        });
+        let state = mqttiumd_store_sqlite::SqliteStore::inspect(&store).unwrap();
+        assert!(state.outbound.is_empty() && state.obligations.is_empty());
+    });
+}
+
 #[test]
 fn a_deferred_subscription_cannot_be_overtaken_by_its_later_unsubscribe() {
     with_runtime(128, |runtime, directory| {

@@ -1320,11 +1320,10 @@ fn a_routed_puback_before_a_disconnect_ends_the_delivery() {
 
 /// Expiry family, undecided answers, K = 2, seeds 2020 (with faults) and
 /// 2080: the reopen resumes a session whose recovered claim of an expired
-/// message is quarantined as transmission-uncertain (ADR 0033,
-/// "Transmission boundary"). Its identifier stays held by the delivery and
-/// counted on the lease; it is no inline claim in flight.
+/// message does not say that it was sent. It may have been: it is sent again
+/// (ADR 0033, "Transmission boundary"), and leaves nothing on the lease.
 #[test]
-fn a_quarantined_claim_is_no_claim_in_flight() {
+fn a_recovered_claim_of_an_expired_message_ends() {
     for (seed, faults) in [(2020, true), (2080, false)] {
         let spec = Spec {
             undecided: true,

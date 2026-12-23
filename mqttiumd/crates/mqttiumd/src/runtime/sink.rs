@@ -1019,7 +1019,6 @@ impl EffectSink for Sink<'_, '_> {
             Effect::EmitPublish {
                 expiry,
                 properties,
-                started,
                 connection,
                 delivery,
                 cause,
@@ -1129,7 +1128,7 @@ impl EffectSink for Sink<'_, '_> {
                     Box::new(net::WriteExpiry {
                         expiry,
                         value_offset: encoded.expiry_value_offset,
-                        started: *started,
+                        started: dup,
                     })
                 });
                 let binding_key = (connection, packet_id);

@@ -45,7 +45,6 @@ enum Rest {
         retain: bool,
         expiry: Option<Box<MessageExpiry>>,
         properties: Option<Arc<PublishProperties>>,
-        started: bool,
     },
 }
 
@@ -94,7 +93,6 @@ impl Lent {
                 retain,
                 expiry,
                 properties,
-                started,
             } => (
                 Rest::Publish {
                     connection,
@@ -108,7 +106,6 @@ impl Lent {
                     retain,
                     expiry,
                     properties,
-                    started,
                 },
                 payload,
             ),
@@ -165,7 +162,6 @@ impl Lent {
                 retain,
                 expiry,
                 properties,
-                started,
             } => Effect::EmitPublish {
                 connection,
                 delivery,
@@ -179,7 +175,6 @@ impl Lent {
                 retain,
                 expiry,
                 properties,
-                started,
             },
         };
         OwnedEffect::new(self.id, effect)
@@ -230,8 +225,8 @@ mod tests {
         )
     }
 
-    /// A QoS 2 emission whose every field differs from its default: DUP,
-    /// RETAIN and `started` set, an expiry and properties present.
+    /// A QoS 2 emission whose every field differs from its default: DUP and
+    /// RETAIN set, an expiry and properties present.
     fn publish(payload: &[u8]) -> OwnedEffect {
         let (incarnation, epoch, owner) = (
             mqttiumd_contract::ids::StoreIncarnation::new(2),
@@ -278,7 +273,6 @@ mod tests {
                     correlation_data: Some(bytes(b"c")),
                     user_properties: Arc::from([(bytes(b"k"), bytes(b"v"))]),
                 })),
-                started: true,
             },
         )
     }

@@ -3644,7 +3644,6 @@ impl Owner {
             retain: delivery.retain,
             expiry: delivery.expiry.clone(),
             properties: delivery.properties.clone(),
-            started: claim.started,
         })?;
         Ok(Emission::Frame(effect, connection))
     }
