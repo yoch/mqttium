@@ -232,6 +232,8 @@ fn a_close_refused_for_a_held_release_stays_refused_past_a_productive_pass() {
         no_reply_room(runtime, Mode::Direct);
         runtime.packet(a, 0x62, vec![0, 7]).unwrap();
         runtime.close(a, "transport_error").unwrap();
+        // The end lets the PUBREL be taken first, then waits for its transport.
+        until_gone(runtime, a, "the transport closed");
         let held = |runtime: &Runtime<'_>| {
             !(runtime.closing_facts() == 0)
                 && runtime.closing_generations.contains_key(&a)

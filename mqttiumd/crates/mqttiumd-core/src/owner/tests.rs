@@ -6111,7 +6111,7 @@ fn a_message_is_judged_as_it_leaves_and_not_as_its_wait_begins() {
     }
     let session = SessionId::new(2);
     let mut world = burst_world();
-    world.owner.hold_qos0(session, Some(work_item(1).delivery));
+    world.owner.hold_qos0(session, true);
     world.owner.mark_session_dirty(session, true);
     world.applied(qos0_packet(CONN, 1, b"p1/example"));
     world.owner.set_access(alloc::sync::Arc::new(Nobody));

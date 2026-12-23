@@ -110,14 +110,6 @@ pub(super) fn at_pubrec(
         has(&frames[0], 0x50, 7)
     });
     assert!(has(&frames[0], 0x50, 7), "{mode:?}: no PUBREC");
-    // The client can read it before its write is reported, and until then a
-    // close waits.
-    let deadline = Instant::now() + PATIENCE;
-    while runtime.frames_of(releaser) {
-        assert!(Instant::now() < deadline, "{mode:?}: the PUBREC's report");
-        round(runtime, Instant::now());
-        thread::sleep(Duration::from_millis(1));
-    }
     (releaser, releaser_client, session)
 }
 

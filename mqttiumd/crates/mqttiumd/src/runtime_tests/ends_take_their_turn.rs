@@ -610,26 +610,30 @@ fn an_end_with_nothing_before_it_does_not_wait_for_a_blocked_output() {
 }
 
 /// What came before the end waits for the output as if the client had
-/// stayed, up to the limit; the DISCONNECT behind it is read then, and
-/// removes the Will.
+/// stayed, up to the limit. What asks for no new work, a PINGREQ or a PUBREL,
+/// is taken then and does not wait for the output either; the DISCONNECT
+/// behind it is read, and removes the Will.
 #[test]
 fn a_blocked_output_holds_the_end_up_to_its_limit() {
-    with_runtimes(|runtime, directory| {
-        let reader = reads_all(runtime);
-        let (generation, sender, _output) = reads_nothing(runtime);
-        let mut sent = wire(Qos::AtLeastOnce, 1, b'a');
-        sent.extend(wire(Qos::AtMostOnce, 0, b'b'));
-        sent.extend([DISCONNECT, 0]);
-        ends_with(runtime, generation, &sender, &sent);
-        until(runtime, |r| end_wait(r, generation).is_some());
-        assert!(runtime.peers[&generation].closing().is_none());
-        at_its_limit(runtime, generation);
-        let details = closed(runtime, directory, generation);
-        assert_eq!(details["code"], "client_disconnect");
-        assert_eq!(details["not_taken"], not_taken(1, 1, 0));
-        settle(runtime);
-        quiet(runtime);
-        reader.set_nonblocking(true).unwrap();
-        assert!(reader.peek(&mut [0]).is_err(), "no message and no Will");
-    });
+    for rest in [&[0xc0, 0][..], &[0x62, 2, 0, 9]] {
+        with_runtimes(|runtime, directory| {
+            let reader = reads_all(runtime);
+            let (generation, sender, _output) = reads_nothing(runtime);
+            let mut sent = wire(Qos::AtLeastOnce, 1, b'a');
+            sent.extend(wire(Qos::AtMostOnce, 0, b'b'));
+            sent.extend(rest);
+            sent.extend([DISCONNECT, 0]);
+            ends_with(runtime, generation, &sender, &sent);
+            until(runtime, |r| end_wait(r, generation).is_some());
+            assert!(runtime.peers[&generation].closing().is_none());
+            at_its_limit(runtime, generation);
+            let details = closed(runtime, directory, generation);
+            assert_eq!(details["code"], "client_disconnect");
+            assert_eq!(details["not_taken"], not_taken(1, 1, 0));
+            settle(runtime);
+            quiet(runtime);
+            reader.set_nonblocking(true).unwrap();
+            assert!(reader.peek(&mut [0]).is_err(), "no message and no Will");
+        });
+    }
 }
