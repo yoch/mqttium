@@ -494,8 +494,9 @@ fn late_connections_lose_their_room_on_a_full_broker_only() {
         }
         assert!(!taken_at_once(runtime, clients, 1), "a seventh was taken");
         until_taken(runtime, 0);
-        // It has a room as one of the six is late, and the next as two are.
-        until(runtime, |r| r.listeners[1].places.late() >= 2);
+        // It has a room once one of the six is late. With the six late, the
+        // next has one at once, and those that lose theirs below are known.
+        until(runtime, |r| r.listeners[1].places.late() >= 6);
         assert!(taken_at_once(runtime, clients, 1));
         let numbers = |held: std::ops::Range<u64>| held.map(|n| first + n).collect::<Vec<_>>();
         assert_eq!(held(runtime), numbers(0..12), "one was closed");
@@ -572,7 +573,9 @@ fn a_room_goes_to_the_newcomer_it_was_taken_for() {
 }
 
 /// The same beside two such listeners, with the last two rooms: at most one of
-/// each comes before it.
+/// each comes before it. A bound, which already held when a client that took a
+/// room went to the end of those that wait: that shut it out only when a single
+/// other one waited, as in the test above.
 #[test]
 fn two_floods_do_not_keep_the_last_rooms_for_themselves() {
     let before = taken_before_a_plain_client(&[0, 1]);
