@@ -11,8 +11,8 @@ use crate::contract::command::{
 use crate::contract::ids::{ContinuationId, OutboundPacketId};
 use crate::contract::packet::Qos2Ack;
 use crate::contract::pubsub::{
-    DeliveryClaim, DeliveryDiscardReason, DeliveryPlace, FilterResults, GrantedSubscriptionChange,
-    MAX_FILTERS, PubackTarget, Qos0DropReason, Qos0Origin, VolatilePublicationId, WORK_PAGE_LIMIT,
+    DeliveryClaim, DeliveryDiscardReason, FilterResults, GrantedSubscriptionChange, MAX_FILTERS,
+    PubackTarget, Qos0DropReason, Qos0Origin, VolatilePublicationId, WORK_PAGE_LIMIT, WorkCursor,
     WorkItem,
 };
 use alloc::collections::{BTreeSet, VecDeque};
@@ -32,8 +32,6 @@ pub(super) struct Control {
     pub(super) packet: InboundPacket,
     pub(super) results: FilterResults,
     pub(super) changes: BoundedVec<GrantedSubscriptionChange>,
-    /// The last identity reserved for the copies of retained values.
-    pub(super) last_copy: Option<PublicationId>,
     pub(super) in_flight: InFlight,
 }
 
@@ -253,28 +251,24 @@ struct Lane {
 /// a retained value that its SUBSCRIBE gave it. Both are older than every
 /// message that enters the lane afterwards, and a client keeps the last
 /// value it reads (MQTT-4.6.0-5 of MQTT 5, MQTT-4.6.0-6 of 3.1.1): the lane
-/// stays closed until the reads have passed `last` and no such row up to it
-/// is unsent. A read begun after `last` was raised has reached it. Nothing
-/// is counted: a row refused, expired or purged is one that no read finds.
+/// stays closed until the reads have passed these rows and no message to be
+/// sent at QoS 0 waits among those read. The revision of their commit is not
+/// known: they are the rows up to that of the store when a read begun after
+/// them brings its first page. Nothing is counted: a row refused, expired or
+/// purged is one that no read finds.
 #[derive(Debug, Default)]
 pub(super) struct Qos0Hold {
-    /// The last such row.
-    last: Option<DeliveryPlace>,
-    /// `last` when the read in progress began, from the first row.
-    asked: Option<DeliveryPlace>,
-    /// The reads of this connection have passed this row.
-    read: Option<DeliveryPlace>,
-    /// A command submitted before the session came back may still store one
-    /// for it (`Owner::stored_qos0_open`).
+    /// Whether there may be such rows.
+    stored: bool,
+    /// A read from the first row has begun since the last one was said.
+    asked: bool,
+    /// Its bound: the revision of the store at its first page.
+    up_to: Option<Revision>,
+    /// The reads of this connection have passed the bound.
+    passed: bool,
+    /// A command submitted before the session came back, or a retained replay
+    /// under way, may still store one for it (`Owner::stored_qos0_open`).
     awaits: bool,
-}
-
-/// The place after every row of `publication`, before those of the next.
-const fn row_of(publication: PublicationId) -> DeliveryPlace {
-    DeliveryPlace {
-        publication,
-        index: u32::MAX,
-    }
 }
 
 #[derive(Debug)]
@@ -293,9 +287,8 @@ pub(super) struct VolatileQueue {
 }
 
 impl VolatileQueue {
-    fn new(bound: NonZeroU32, max_sessions: usize) -> Result<Self, AllocationFailed> {
-        let capacity = usize::try_from(bound.get()).map_err(|_| AllocationFailed)?;
-        Ok(Self {
+    fn new(capacity: usize, max_sessions: usize) -> Self {
+        Self {
             capacity,
             pending: VecDeque::new(),
             inflight: ScopedSeqMap::with_limit(capacity),
@@ -305,7 +298,7 @@ impl VolatileQueue {
             parked_bytes: 0,
             payload_bytes: 0,
             expiring_count: 0,
-        })
+        }
     }
 
     pub(super) fn len(&self) -> usize {
@@ -592,6 +585,9 @@ impl VolatileQueue {
 pub(super) struct State {
     pub(super) connections: Connections,
     pub(super) deliveries: Deliveries,
+    /// The sessions a publication submitted without a claim for them stores
+    /// a delivery for (`open_stored`), with their number of such
+    /// publications: none is claimed for them meanwhile.
     pub(super) non_inline_by_session: SegmentedMap<SessionId, u32>,
     /// Sessions owed a scan of their stored work that no connection's
     /// settings hold: an obligation committed or recovered for them while
@@ -606,7 +602,8 @@ pub(super) struct State {
     /// With shards, the shard of a session keeps it.
     pub(super) qos0_holds: BTreeMap<SessionId, Qos0Hold>,
     /// What a coordinator has not told its shards yet (`Owner::hold_qos0`).
-    pub(super) qos0_holds_told: alloc::vec::Vec<(SessionId, Option<DeliveryPlace>, bool)>,
+    pub(super) qos0_holds_told: alloc::vec::Vec<(SessionId, bool, bool)>,
+    /// These publications (`open_stored`).
     pub(super) pending_non_inline_pubs: BTreeSet<PublicationId>,
     pub(super) control: Option<Control>,
     pub(super) retained: Option<RetainedFlight>,
@@ -703,8 +700,16 @@ pub(super) enum Change {
     Control(alloc::boxed::Box<Control>),
     ControlEnd {
         revision: Option<Revision>,
-        /// After the last copy at QoS 0 its SUBSCRIBE may have made.
-        last_copy: Option<DeliveryPlace>,
+        /// Where its replays that come in pages start.
+        cutoff: Option<Revision>,
+        /// Whether its SUBSCRIBE copied messages published at QoS 0.
+        copies: bool,
+        finished: Finished,
+    },
+    ReplayPage(alloc::boxed::Box<super::replays::Page>),
+    /// The outcome of a page is known.
+    ReplayPageDone {
+        outcome: super::replays::PageOutcome,
         finished: Finished,
     },
     Scan {
@@ -714,7 +719,7 @@ pub(super) enum Change {
     Page {
         connection: usize,
         discard: bool,
-        next: Option<DeliveryId>,
+        next: Option<WorkCursor>,
     },
     Claim {
         slot: usize,
@@ -820,11 +825,52 @@ pub(super) enum Change {
 }
 
 impl State {
-    pub(super) fn new(config: OwnerConfig) -> Result<Self, AllocationFailed> {
+    /// The publication `publication`, a Will's included, is submitted: it
+    /// stores a delivery without a claim for each of `targets`. Until
+    /// `close_stored`, no publication is claimed for them.
+    pub(super) fn open_stored(
+        &mut self,
+        publication: PublicationId,
+        targets: impl IntoIterator<Item = SessionId>,
+    ) {
+        for target in targets {
+            *self.non_inline_by_session.get_or_insert_default(target) += 1;
+        }
+        self.pending_non_inline_pubs.insert(publication);
+    }
+
+    /// The outcome of a publication `open_stored` counted is known.
+    pub(super) fn close_stored(
+        &mut self,
+        publication: PublicationId,
+        targets: impl IntoIterator<Item = SessionId>,
+    ) {
+        self.pending_non_inline_pubs.remove(&publication);
+        for target in targets {
+            if let Some(count) = self.non_inline_by_session.get_mut(&target) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.non_inline_by_session.remove(&target);
+                }
+            }
+        }
+    }
+
+    pub(super) fn new(config: OwnerConfig) -> Result<Self, super::OwnerRefusal> {
         let max_sessions = super::entries(config.max_sessions);
         Ok(Self {
-            connections: Connections::new(config.max_sessions)?,
-            deliveries: Deliveries::new(config.max_deliveries, max_sessions)?,
+            connections: super::reserved(
+                "max_sessions",
+                config.max_sessions,
+                Connections::ROW,
+                Connections::new(config.max_sessions),
+            )?,
+            deliveries: super::reserved(
+                "max_deliveries",
+                config.max_deliveries,
+                Deliveries::ROW,
+                Deliveries::new(config.max_deliveries, max_sessions),
+            )?,
             non_inline_by_session: SegmentedMap::with_limit(max_sessions),
             discovery_owed: BTreeSet::new(),
             qos0_holds: BTreeMap::new(),
@@ -833,7 +879,7 @@ impl State {
             control: None,
             retained: None,
             payload_limit: config.payload_bytes,
-            volatile: VolatileQueue::new(config.max_exchanges, max_sessions)?,
+            volatile: VolatileQueue::new(super::entries(config.max_exchanges), max_sessions),
             continuation: None,
             continuations_started: false,
             next_pubrec_rank: 1,
@@ -1165,8 +1211,12 @@ impl Owner {
         }
         let generation = generation?;
         let index = self.pubsub.connection(generation)?;
-        if self.qos0_hold_ends(session, generation) {
+        if self.replay_page_due(session).is_some() || self.qos0_hold_ends(session, generation) {
             return Some(generation);
+        }
+        if self.delegated_deliveries {
+            // The rest is the work of its shard.
+            return None;
         }
         let settings = self.pubsub.connections.as_slice()[index];
         let room = self.pubsub.active(generation) < usize::from(settings.receive_maximum);
@@ -1240,29 +1290,31 @@ impl Owner {
     }
 
     /// Whether no read of `session`'s work may start now: one is in flight,
-    /// or the delivery shard that owns the session fences it
+    /// its lease is published (`Owner::shard_lease_published`), or the
+    /// delivery shard that owns the session fences it
     /// (`Owner::shard_fence_scans`). A held session waits as during a read,
     /// and is not ready work.
     fn read_held(&self, session: SessionId, generation: ConnectionGeneration) -> bool {
         self.pubsub.connections.is_loading(generation)
+            || self.pubsub.connections.is_leased(generation)
             || (!self.scan_fences.is_empty() && self.scan_fences.contains(&session))
     }
 
-    /// A message published at QoS 0 is stored for `session`, at `last`:
-    /// committed while the session was not connected, or copied by its
-    /// SUBSCRIBE. `None`: a command that could store one was refused. Said
-    /// before the session is marked for the read that finds the row;
-    /// recovery says it too, and a coordinator tells it to the shard of the
-    /// session.
-    pub fn hold_qos0(&mut self, session: SessionId, last: Option<DeliveryPlace>) {
+    /// A message published at QoS 0 is `stored` for `session`: committed while
+    /// the session was not connected, or copied by its SUBSCRIBE. False: a
+    /// command that could store one was refused. Said before the session is
+    /// marked for the read that finds the row; recovery says it too, and a
+    /// coordinator tells it to the shard of the session. A replay in pages
+    /// says it when it starts, as its copies come later, and when it ends.
+    pub fn hold_qos0(&mut self, session: SessionId, stored: bool) {
         // Asked again when the session comes back (`connect_qos0_hold`).
         let awaits = self.settled_connection(session).is_some() && self.stored_qos0_open(session);
         if self.delegated_deliveries {
-            self.pubsub.qos0_holds_told.push((session, last, awaits));
+            self.pubsub.qos0_holds_told.push((session, stored, awaits));
         } else {
-            self.raise_qos0_hold(session, last, awaits);
+            self.raise_qos0_hold(session, stored, awaits);
             // A read from the start, whatever the one in flight brings.
-            if last.is_some() {
+            if stored {
                 self.shard_notify_dirty(session, true);
             }
         }
@@ -1270,22 +1322,18 @@ impl Owner {
 
     /// `hold_qos0`, on the owner that keeps the lane of `session`; `awaits`
     /// is `stored_qos0_open`.
-    pub fn raise_qos0_hold(
-        &mut self,
-        session: SessionId,
-        last: Option<DeliveryPlace>,
-        awaits: bool,
-    ) {
-        if last.is_some() {
+    pub fn raise_qos0_hold(&mut self, session: SessionId, stored: bool, awaits: bool) {
+        if stored {
             self.pubsub.qos0_holds.entry(session).or_default();
         }
         if let Some(hold) = self.pubsub.qos0_holds.get_mut(&session) {
-            hold.last = hold.last.max(last);
             hold.awaits = awaits;
-            if last.is_some() {
-                // Commits are not in the order of the places.
-                hold.asked = None;
-                hold.read = None;
+            if stored {
+                *hold = Qos0Hold {
+                    stored,
+                    awaits,
+                    ..Qos0Hold::default()
+                };
             }
             if let Some(generation) = self.settled_connection(session) {
                 self.pubsub.volatile.hold(generation);
@@ -1304,22 +1352,27 @@ impl Owner {
             return;
         };
         // With no read owed, its rows are in memory.
-        let known = !self.pubsub.connections.discovery_unfinished(generation);
+        let passed = !self.pubsub.connections.discovery_unfinished(generation);
         let hold = self.pubsub.qos0_holds.entry(session).or_default();
-        hold.asked = None;
-        hold.read = hold.last.filter(|_| known);
-        hold.awaits = awaits;
+        *hold = Qos0Hold {
+            stored: hold.stored,
+            asked: false,
+            up_to: None,
+            passed,
+            awaits,
+        };
         self.pubsub.volatile.hold(generation);
     }
 
-    /// Whether a command without its last answer, fenced or not, may store
-    /// a message published at QoS 0 for `session`.
+    /// Whether a command without its last answer, fenced or not, or a retained
+    /// replay under way, may store a message published at QoS 0 for `session`.
     #[must_use]
     pub fn stored_qos0_open(&self, session: SessionId) -> bool {
         self.pubsub.retained.as_ref().is_some_and(|flight| {
             (flight.targets.iter())
                 .any(|target| target.session == session && self.survives(session, target.revision))
         }) || self.will_qos0_open(session)
+            || self.replaying(session)
     }
 
     /// Whether nothing keeps the lane of `session` closed any more.
@@ -1327,15 +1380,13 @@ impl Owner {
         !self.pubsub.qos0_holds.is_empty()
             && self.pubsub.qos0_holds.get(&session).is_some_and(|hold| {
                 !hold.awaits
-                    && hold.read >= hold.last
-                    && hold.last.is_none_or(|last| {
-                        !self.pubsub.deliveries.has_unsent_qos0(
-                            session,
-                            generation,
-                            self.message_now,
-                            last,
-                        )
-                    })
+                    && (!hold.stored
+                        || hold.passed
+                            && !self.pubsub.deliveries.has_unsent_qos0(
+                                session,
+                                generation,
+                                self.message_now,
+                            ))
             })
     }
 
@@ -2363,6 +2414,7 @@ impl Owner {
             rescan_needed: false,
             caught_up: false,
             dirty_during_load: false,
+            leased: false,
         };
         if let Some(index) = index {
             let current = self.pubsub.connections.as_slice()[index];
@@ -2843,23 +2895,11 @@ impl Owner {
             route_revision: self.route_revision.ok_or(IMPOSSIBLE)?,
             changes,
         };
-        let mut last_copy = None;
         let recipe = if (self.lifecycle_enabled || self.message_now.is_some()) && subscribing {
-            let first = draft
-                .counters
-                .publication
-                .ok_or(Stop::Exhausted(Exhaustion::IdentityCounter))?;
             let span = crate::contract::retained::MAX_REPLAYS as u64;
-            let last = first
-                .get()
-                .checked_add(span - 1)
-                .ok_or(Stop::Exhausted(Exhaustion::IdentityCounter))?;
-            draft.counters.publication = last.checked_add(1).map(PublicationSeq::new);
-            let identity = |seq| PublicationId::new(self.incarnation, self.epoch, self.id, seq);
-            last_copy = Some(identity(PublicationSeq::new(last)));
             let replay = crate::contract::retained::ReplaySubscriptions {
                 update,
-                first_publication: identity(first),
+                first_publication: self.reserve_publications(span, draft)?,
             };
             if let Some(observed) = self.message_now {
                 Recipe::TimedReplaySubscriptions(
@@ -2880,9 +2920,27 @@ impl Owner {
             packet: packet.clone(),
             results,
             changes: control_changes,
-            last_copy,
             in_flight,
         }))))
+    }
+
+    /// The first of `count` consecutive identities, which no other
+    /// publication takes.
+    pub(super) fn reserve_publications(
+        &self,
+        count: u64,
+        draft: &mut Draft,
+    ) -> Result<PublicationId, Stop> {
+        let exhausted = Stop::Exhausted(Exhaustion::IdentityCounter);
+        let first = draft.counters.publication.ok_or(exhausted)?;
+        let last = first.get().checked_add(count - 1).ok_or(exhausted)?;
+        draft.counters.publication = last.checked_add(1).map(PublicationSeq::new);
+        Ok(PublicationId::new(
+            self.incarnation,
+            self.epoch,
+            self.id,
+            first,
+        ))
     }
 
     fn subscription_changes(
@@ -3085,12 +3143,18 @@ impl Owner {
         let Some(connection) = self.pubsub.connection(generation) else {
             return Ok(super::Change::Nothing);
         };
+        if let Some(page) = self.plan_replay_page(session, draft)? {
+            return Ok(changed(Change::ReplayPage(alloc::boxed::Box::new(page))));
+        }
         if self.qos0_hold_ends(session, generation) {
             return Ok(changed(Change::Qos0HoldEnds {
                 session,
                 generation,
                 continuation: self.plan_qos0_release(generation, draft)?,
             }));
+        }
+        if self.delegated_deliveries {
+            return Ok(super::Change::Nothing);
         }
         let settings = self.pubsub.connections.as_slice()[connection];
         let room = self.pubsub.active(generation) < usize::from(settings.receive_maximum);
@@ -3330,7 +3394,8 @@ impl Owner {
         effect: EffectId,
         session: SessionId,
         items: &[WorkItem],
-        next: Option<DeliveryId>,
+        next: Option<WorkCursor>,
+        frontier: Option<Revision>,
     ) -> Result<super::Change, Stop> {
         let Some(connection) = self.pubsub.connections.reading(effect, session) else {
             return Ok(super::Change::Nothing);
@@ -3348,12 +3413,15 @@ impl Owner {
                 next: None,
             }));
         }
+        // Nothing committed after the start of a replay under way is shown.
         if items.len() > WORK_PAGE_LIMIT as usize
-            || items.windows(2).any(|w| w[0].delivery >= w[1].delivery)
+            || frontier
+                .is_some_and(|frontier| items.last().is_some_and(|last| last.order_rev > frontier))
+            || items.windows(2).any(|w| w[0].cursor() >= w[1].cursor())
             || read
                 .after
-                .is_some_and(|after| items.first().is_some_and(|first| first.delivery <= after))
-            || next.is_some_and(|id| items.last().is_none_or(|last| last.delivery != id))
+                .is_some_and(|after| items.first().is_some_and(|first| first.cursor() <= after))
+            || next.is_some_and(|next| items.last().is_none_or(|last| last.cursor() != next))
         {
             return Err(IMPOSSIBLE);
         }
@@ -3499,12 +3567,14 @@ impl Owner {
         if sent + busy + inline_len == sd.all.len() {
             sd.inline_pending.iter().any(|idx| {
                 let earlier = self.pubsub.deliveries.row(idx);
-                earlier.id < delivery.id && earlier.waiting_to_send(generation, self.message_now)
+                earlier.cursor() < delivery.cursor()
+                    && earlier.waiting_to_send(generation, self.message_now)
             })
         } else {
             sd.waiting_candidates(generation).iter().any(|idx| {
                 let earlier = self.pubsub.deliveries.row(idx);
-                earlier.id < delivery.id && earlier.waiting_to_send(generation, self.message_now)
+                earlier.cursor() < delivery.cursor()
+                    && earlier.waiting_to_send(generation, self.message_now)
             })
         }
     }
@@ -3634,14 +3704,14 @@ impl Owner {
                 if sent + busy + inline_len == sd.all.len() {
                     if sd.inline_pending.iter().any(|idx| {
                         let earlier = self.pubsub.deliveries.row(idx);
-                        earlier.id < delivery.id
+                        earlier.cursor() < delivery.cursor()
                             && earlier.waiting_to_send(generation, self.message_now)
                     }) {
                         return Ok(Emission::Held);
                     }
                 } else if sd.waiting_candidates(generation).iter().any(|idx| {
                     let earlier = self.pubsub.deliveries.row(idx);
-                    earlier.id < delivery.id
+                    earlier.cursor() < delivery.cursor()
                         && earlier.waiting_to_send(generation, self.message_now)
                 }) {
                     // This also protects a claim result delivered after takeover:
@@ -3707,8 +3777,11 @@ impl Owner {
             .deliveries
             .slot_by_op(operation)
             .map(|slot| (slot, self.pubsub.deliveries.row(slot)));
+        let page = self.replays.page(operation);
         let in_flight = if let Some(c) = control {
             &c.in_flight
+        } else if let Some(page) = page {
+            &page.in_flight
         } else if let Some((_, d)) = delivery {
             let in_flight = d.in_flight().ok_or(IMPOSSIBLE)?;
             // A fenced command kept for its reissue is finished: a late
@@ -3744,14 +3817,19 @@ impl Owner {
                         .ok_or(IMPOSSIBLE)?
                         .checked_next()
                         .map_err(|_| Stop::Exhausted(Exhaustion::IdentityCounter))?;
-                    let copies = match facts {
+                    let (cutoff, copies) = match facts {
                         CommitFacts::SubscriptionsChanged {
                             session,
                             route_revision,
                             replayed_qos0,
+                            cutoff_rev,
                             ..
-                        } if session == c.session && route_revision == revision => {
-                            replayed_qos0 != Some(0)
+                        } if session == c.session
+                            && route_revision == revision
+                            && (cutoff_rev.is_none()
+                                || self.owes_replay(session, c.changes.as_slice())) =>
+                        {
+                            (cutoff_rev, replayed_qos0 != 0)
                         }
                         _ => {
                             return Err(Stop::Fatal(CoreFault::ContradictoryOutcome { operation }));
@@ -3760,7 +3838,16 @@ impl Owner {
                     self.control_answer(c, c.results, draft)?;
                     return Ok(Some(changed(Change::ControlEnd {
                         revision: Some(revision),
-                        last_copy: c.last_copy.filter(|_| copies).map(row_of),
+                        cutoff,
+                        copies,
+                        finished: done,
+                    })));
+                }
+                if let Some(page) = page {
+                    return Ok(Some(changed(Change::ReplayPageDone {
+                        outcome: page
+                            .served(facts)
+                            .ok_or(Stop::Fatal(CoreFault::ContradictoryOutcome { operation }))?,
                         finished: done,
                     })));
                 }
@@ -4002,7 +4089,14 @@ impl Owner {
                     self.control_answer(c, results, draft)?;
                     return Ok(Some(changed(Change::ControlEnd {
                         revision: None,
-                        last_copy: None,
+                        cutoff: None,
+                        copies: false,
+                        finished: done,
+                    })));
+                }
+                if let Some(page) = page {
+                    return Ok(Some(changed(Change::ReplayPageDone {
+                        outcome: self.replay_page_refused(page, reason)?,
                         finished: done,
                     })));
                 }
@@ -4142,6 +4236,7 @@ impl Owner {
                             .slot_by_deadline(token)
                             .and_then(|idx| self.pubsub.deliveries.row(idx).in_flight())
                     })
+                    .or_else(|| Some(&self.replays.waiting_for(token)?.in_flight))
             });
         let Some(in_flight) = waiting else {
             return Ok(None);
@@ -4401,9 +4496,10 @@ impl Owner {
 
     pub(super) fn add_outbound_fact(
         &mut self,
-        id: DeliveryId,
+        place: WorkCursor,
         target: SessionId,
         revision: Revision,
+        cause: DeliveryCause,
         kind: (Qos, Option<DeliveryClaim>, Option<MessageExpiry>, bool),
     ) -> Result<(), CoreFault> {
         let (qos, claim, expiry, _) = kind;
@@ -4418,7 +4514,8 @@ impl Owner {
         if claim.is_none() {
             return Ok(());
         }
-        let mut delivery = Delivery::metadata(id, target, revision, qos, claim);
+        let mut delivery = Delivery::metadata(place, target, revision, qos, claim);
+        delivery.cause = cause;
         delivery.expiry = expiry.map(alloc::boxed::Box::new);
         self.pubsub.deliveries.push(delivery)
     }
@@ -4478,6 +4575,15 @@ impl Owner {
             Some(generation) => self.pubsub.connections.mark_dirty(generation, rescan),
             None => self.owe_discovery(session),
         }
+    }
+
+    /// Rows of `session` may have become visible anywhere: its next read
+    /// begins at the first one.
+    pub(super) fn read_from_the_start(&mut self, session: SessionId) {
+        if let Some(generation) = self.connection_of(session) {
+            self.pubsub.connections.clear_known_through(generation);
+        }
+        self.mark_session_dirty(session, true);
     }
 
     /// `session`, with no settled connection, owes a scan, if it still
@@ -4600,18 +4706,17 @@ impl Owner {
         }
     }
 
-    /// A command that stores `publication`, published at QoS 0, for each of
-    /// `targets` has its last answer (`hold_qos0`). When none is `stored`,
-    /// no read may follow: the end of the hold is work of its own.
+    /// A command that stores a message published at QoS 0 for each of
+    /// `targets` has its last answer (`hold_qos0`). When none is `stored`, no
+    /// read may follow: the end of the hold is work of its own.
     pub(super) fn stored_qos0_answered(
         &mut self,
-        publication: PublicationId,
         targets: impl Iterator<Item = (SessionId, Revision)>,
         stored: bool,
     ) {
         for (session, revision) in targets {
             if self.survives(session, revision) {
-                self.hold_qos0(session, stored.then(|| row_of(publication)));
+                self.hold_qos0(session, stored);
                 if !stored {
                     self.push_ready_target_once(session);
                 }
@@ -4639,10 +4744,19 @@ impl Owner {
     }
 
     pub(super) fn inline_claims_globally_allowed(&self) -> bool {
-        self.inline_claim_enabled
-            && self.pubsub.control.is_none()
-            && self.pubsub.retained.is_none()
-            && !self.will_status().admission_pending
+        self.inline_claim_enabled && self.pubsub.control.is_none() && self.pubsub.retained.is_none()
+    }
+
+    /// Whether no other publication of `session` forbids to claim one with
+    /// its admission. One stored without a claim is open: it is read from
+    /// the store after its commit, and the claim would pass it. An earlier
+    /// claim has an unknown outcome: it may still commit, and a claim that
+    /// commits after it is sent only once it is known. A replay still has
+    /// copies to store, which go before it.
+    pub(super) fn session_claimable(&self, session: SessionId) -> bool {
+        !self.pubsub.non_inline_by_session.contains_key(&session)
+            && !self.replaying(session)
+            && !self.delegated_inline_unknown(session)
     }
 
     pub(super) fn plan_inline_claim(
@@ -4668,12 +4782,7 @@ impl Owner {
         &self,
         selected: routing::Selected,
     ) -> Option<(ConnectionGeneration, OutboundPacketId)> {
-        if selected.qos == Qos::AtMostOnce
-            || self
-                .pubsub
-                .non_inline_by_session
-                .contains_key(&selected.session)
-        {
+        if selected.qos == Qos::AtMostOnce || !self.session_claimable(selected.session) {
             return None;
         }
         let generation = self.connection_of(selected.session)?;
@@ -4820,7 +4929,7 @@ impl Owner {
             index: u32::from(plan.target_index),
         };
         let mut d = Delivery::metadata(
-            delivery_id,
+            self.pubsub.deliveries.claim_place(plan.target, delivery_id),
             plan.target,
             plan.target_revision,
             plan.qos,
@@ -4850,18 +4959,7 @@ impl Owner {
         d.topic = Some(topic);
         d.payload = Some(payload);
         d.properties = properties;
-        self.pubsub.deliveries.push(d)?;
-        if self.inline_claim_enabled
-            && self
-                .pubsub
-                .connection(plan.generation)
-                .is_some_and(|i| self.pubsub.connections.as_slice()[i].caught_up)
-        {
-            self.pubsub
-                .connections
-                .advance_known_through(plan.generation, delivery_id);
-        }
-        Ok(())
+        self.pubsub.deliveries.push(d)
     }
 
     /// Fast O(1) check whether `session` definitely has no ready outbound work
@@ -4880,6 +4978,7 @@ impl Owner {
         let settings = self.pubsub.connections.as_slice()[index];
         if settings.rescan_needed
             || self.pubsub.connections.has_after(generation)
+            || self.replay_step_due(session)
             || self.qos0_hold_ends(session, generation)
         {
             return false;
@@ -4996,7 +5095,7 @@ impl Owner {
             Change::RetainedDone { finished, whole } => {
                 let flight = self.pubsub.retained.take().ok_or(stale)?;
                 let targets = || flight.targets.iter().map(|t| (t.session, t.revision));
-                self.stored_qos0_answered(flight.publication, targets(), whole);
+                self.stored_qos0_answered(targets(), whole);
                 if whole {
                     self.stored_targets_committed(flight.publication, targets());
                 }
@@ -5022,7 +5121,7 @@ impl Owner {
                     .filter(|target| stays.next_if_eq(&target.session).is_none())
                     .map(|target| (target.session, target.revision))
                     .collect();
-                self.stored_qos0_answered(kept.publication, gone.into_iter(), false);
+                self.stored_qos0_answered(gone.into_iter(), false);
             }
             Change::Qos0Admit {
                 connection,
@@ -5109,9 +5208,9 @@ impl Owner {
                 emission,
                 held_for,
             } => {
-                let (target, delivery_id) = {
+                let (target, place) = {
                     let d = self.pubsub.deliveries.get(slot).ok_or(stale)?;
-                    (d.target, d.id)
+                    (d.target, d.cursor())
                 };
                 if let Some(connection) = held_for {
                     self.pubsub.deliveries.mutate(slot, |d| {
@@ -5130,9 +5229,7 @@ impl Owner {
                         d.frame = emission;
                     });
                 }
-                self.pubsub
-                    .connections
-                    .invalidate_reads_for(target, delivery_id);
+                self.pubsub.connections.invalidate_reads_for(target, place);
             }
             Change::Settings { index, value } => {
                 match index {
@@ -5148,12 +5245,15 @@ impl Owner {
             Change::Control(control) => self.pubsub.control = Some(*control),
             Change::ControlEnd {
                 revision,
-                last_copy,
+                cutoff,
+                copies,
                 finished,
             } => {
                 let control = self.pubsub.control.take().ok_or(stale)?;
                 if let Some(revision) = revision {
                     let changes = control.changes.as_slice();
+                    let replaying = self.replaying(control.session);
+                    self.replays_changed(control.session, changes, cutoff);
                     let mut replaces = false;
                     for (i, change) in changes.iter().enumerate() {
                         // The last change of a filter is the one that holds.
@@ -5189,15 +5289,15 @@ impl Owner {
                     if replaces {
                         self.will_routes_removed();
                     }
-                    if let Some(generation) = self.connection_of(control.session) {
-                        self.pubsub.connections.clear_known_through(generation);
+                    if copies && self.survives(control.session, control.session_revision) {
+                        self.hold_qos0(control.session, true);
                     }
-                    if last_copy.is_some()
-                        && self.survives(control.session, control.session_revision)
-                    {
-                        self.hold_qos0(control.session, last_copy);
+                    self.read_from_the_start(control.session);
+                    // The messages that an ended replay hid are to be read. A
+                    // shard reads after a SUBSCRIBE once the SUBACK is sent.
+                    if replaying && matches!(control.packet, InboundPacket::Unsubscribe { .. }) {
+                        self.push_ready_target_once(control.session);
                     }
-                    self.mark_session_dirty(control.session, true);
                 }
                 self.remember_finished(finished)?;
             }
@@ -5206,7 +5306,7 @@ impl Owner {
                 if let Some(hold) = self.pubsub.qos0_holds.get_mut(&read.session)
                     && read.after.is_none()
                 {
-                    hold.asked = hold.last;
+                    hold.asked = true;
                 }
                 self.pubsub.connections.begin_scan(connection, read)?;
             }
@@ -5220,33 +5320,47 @@ impl Owner {
                     _ => None,
                 };
                 if !discard
-                    && let Some(hold) =
-                        page_session.and_then(|s| self.pubsub.qos0_holds.get_mut(&s))
-                    && next.is_none_or(|cursor| Some(cursor) >= hold.asked)
+                    && let Input::WorkPage {
+                        session,
+                        frontier,
+                        read_rev,
+                        ..
+                    } = &*input
+                    && let Some(hold) = self.pubsub.qos0_holds.get_mut(session)
+                    && hold.asked
+                    && !hold.passed
                 {
-                    hold.read = hold.read.max(hold.asked);
+                    // A page held back at a frontier passes nothing.
+                    let up_to = *hold.up_to.get_or_insert(*read_rev);
+                    hold.passed =
+                        frontier.is_none() && next.is_none_or(|next| next.order_rev > up_to);
                 }
                 let no_pending_non_inline = page_session
                     .is_some_and(|s| !self.pubsub.non_inline_by_session.contains_key(&s))
                     && self.pubsub.control.is_none()
-                    && self.pubsub.retained.is_none()
-                    && !self.will_status().admission_pending;
-                let page_items = match input {
-                    Input::WorkPage { items, .. } => items.as_slice(),
-                    _ => &[],
+                    && self.pubsub.retained.is_none();
+                let (page_items, frontier) = match input {
+                    Input::WorkPage {
+                        items, frontier, ..
+                    } => (items.as_slice(), *frontier),
+                    _ => (&[][..], None),
                 };
+                // The copies of a replay under way will stand at or before
+                // the frontier, and more rows may wait behind it: such a
+                // page has not read to the end, nor passed any row for good.
+                let whole = frontier.is_none();
                 let (generation, allow_advance) = self.pubsub.connections.complete_page(
                     connection,
                     discard,
                     next,
                     page_items,
-                    no_pending_non_inline,
+                    whole && no_pending_non_inline,
                 )?;
                 if !discard {
                     let Input::WorkPage { items, .. } = input else {
                         return Err(stale);
                     };
-                    let last = items.as_slice().last().map(|item| item.delivery);
+                    let last = items.as_slice().last().map(WorkItem::cursor);
                     // The page is consumed, in its order: its bytes move
                     // into the delivery rows.
                     items.as_mut_slice().reverse();
@@ -5267,7 +5381,7 @@ impl Owner {
                             }
                         } else if !self.expired_unclaimed_item(&item) {
                             let mut d = Delivery::metadata(
-                                item.delivery,
+                                item.cursor(),
                                 item.target,
                                 item.target_revision,
                                 item.qos,
@@ -5286,16 +5400,16 @@ impl Owner {
                     // advance whenever no dirty notification at or below `high`
                     // was missed and no lower non-inline admission is pending.
                     if allow_advance
+                        && whole
                         && self.inline_claim_enabled
                         && self.pubsub.control.is_none()
                         && self.pubsub.retained.is_none()
-                        && !self.will_status().admission_pending
                         && let Some(high) = next.or(last)
                         && self
                             .pubsub
                             .pending_non_inline_pubs
                             .first()
-                            .is_none_or(|&min_p| min_p > high.publication)
+                            .is_none_or(|&min_p| min_p > high.delivery.publication)
                     {
                         self.pubsub
                             .connections
@@ -5429,9 +5543,9 @@ impl Owner {
                 if self.pubsub.deliveries.get(slot).is_none() {
                     return Err(stale);
                 }
-                let (target, delivery_id, finished_pi) = {
+                let (target, place, finished_pi) = {
                     let row = self.pubsub.deliveries.row(slot);
-                    (row.target, row.id, row.claim.map(|c| c.packet_id))
+                    (row.target, row.cursor(), row.claim.map(|c| c.packet_id))
                 };
                 let claim_result = self.pubsub.deliveries.row(slot).claim_result.clone();
                 if let Some(known) = claim_result
@@ -5442,9 +5556,7 @@ impl Owner {
                 self.remember_finished(finished)?;
                 self.pubsub.deliveries.remove(slot);
                 self.last_finished_delivery = Some((target, finished_pi));
-                self.pubsub
-                    .connections
-                    .invalidate_reads_for(target, delivery_id);
+                self.pubsub.connections.invalidate_reads_for(target, place);
                 if self.session_provably_idle_work(target) {
                     self.last_step_may_unblock_work = false;
                 } else {
@@ -5482,60 +5594,33 @@ impl Owner {
                 resolution,
                 armed,
             } => {
-                if let Some(control) = self
-                    .pubsub
-                    .control
-                    .as_mut()
-                    .filter(|c| c.in_flight.operation == operation)
+                let control = self.pubsub.control.as_mut().map(|c| &mut c.in_flight);
+                let retained = self.pubsub.retained.as_mut().map(|f| &mut f.in_flight);
+                if let Some(in_flight) = control
+                    .into_iter()
+                    .chain(retained)
+                    .find(|in_flight| in_flight.operation == operation)
                 {
-                    control.in_flight.phase = phase;
-                    if let Some((deadline, effect)) = resolution {
-                        control.in_flight.deadline = deadline;
-                        let prev = core::mem::replace(
-                            &mut control.in_flight.answers,
-                            Answers::new(effect),
-                        );
-                        control.in_flight.answers = prev.with(effect);
-                    }
-                    if let Some(deadline) = armed {
-                        control.in_flight.deadline = deadline;
-                    }
-                } else if let Some(flight) = self
-                    .pubsub
-                    .retained
-                    .as_mut()
-                    .filter(|f| f.in_flight.operation == operation)
-                {
-                    flight.in_flight.phase = phase;
-                    if let Some((deadline, effect)) = resolution {
-                        flight.in_flight.deadline = deadline;
-                        let prev =
-                            core::mem::replace(&mut flight.in_flight.answers, Answers::new(effect));
-                        flight.in_flight.answers = prev.with(effect);
-                    }
-                    if let Some(deadline) = armed {
-                        flight.in_flight.deadline = deadline;
-                    }
+                    in_flight.still_unknown(phase, resolution, armed);
+                } else if let Some(mut page) = self.replays.take_page(operation) {
+                    page.in_flight.still_unknown(phase, resolution, armed);
+                    self.replays.put_page(page);
                 } else {
                     let slot = self.pubsub.deliveries.slot_by_op(operation).ok_or(stale)?;
                     if self.pubsub.deliveries.row(slot).in_flight().is_none() {
                         return Err(stale);
                     }
                     self.pubsub.deliveries.mutate(slot, |d| {
-                        if let Some(held) = d.in_flight_mut() {
-                            held.phase = phase;
-                            if let Some((deadline, effect)) = resolution {
-                                held.deadline = deadline;
-                                let prev =
-                                    core::mem::replace(&mut held.answers, Answers::new(effect));
-                                held.answers = prev.with(effect);
-                            }
-                            if let Some(deadline) = armed {
-                                held.deadline = deadline;
-                            }
+                        if let Some(in_flight) = d.in_flight_mut() {
+                            in_flight.still_unknown(phase, resolution, armed);
                         }
                     });
                 }
+            }
+            Change::ReplayPage(page) => self.replays.put_page(*page),
+            Change::ReplayPageDone { outcome, finished } => {
+                self.replay_page_done(finished.operation, outcome)?;
+                self.remember_finished(finished)?;
             }
             Change::PubackObserved { slot } => {
                 if self.pubsub.deliveries.get(slot).is_none() {
@@ -5698,6 +5783,7 @@ impl Owner {
                     return Err(stale);
                 };
                 for expired in deliveries.as_slice() {
+                    self.expired_removed(expired.target);
                     let Some(slot) = self.pubsub.delivery(expired.delivery) else {
                         continue;
                     };

@@ -262,3 +262,32 @@ fn a_fenced_will_publication_is_published_once_before_any_restart() {
         },
     );
 }
+
+/// A Will goes to the store by a lane of its own, which may be served
+/// before the lane of the publications: it is submitted only once every
+/// publication submitted before it has its answer, so it commits after
+/// them.
+#[test]
+fn a_will_waits_for_the_answers_of_the_publications_before_it() {
+    with_runtime(128, |runtime, _| {
+        let (publisher, _publishing) =
+            super::settled_wait::connected(runtime, b"publisher", SessionExpiry::OnDisconnect);
+        let (page, _will_client) = super::reply_permits::held_will_page(runtime);
+        runtime.held_results.push(page);
+        // The answer of this one is not read.
+        runtime.packet(publisher, 0x32, publish_body(1)).unwrap();
+        runtime.drain_inputs().unwrap();
+        assert_eq!(runtime.inflight_route_ops.len(), 1);
+        let page = runtime.held_results.pop().expect("the page");
+        runtime.queue(page).unwrap();
+        runtime.drain_inputs().unwrap();
+        runtime.dispatch().unwrap();
+        assert!(
+            pending_will(runtime).is_some(),
+            "the Will was submitted before a publication had its answer"
+        );
+        until(runtime, |r| {
+            r.inflight.is_empty() && super::reply_permits::will_decided(r)
+        });
+    });
+}

@@ -683,6 +683,7 @@ pub fn insert_property(mutants: &[Mutant], frame: &mut Vec<u8>, properties: usiz
 
 use crate::codec::{EncodedSegments, Version};
 use mqttiumd_contract::packet::{OutboundFrame, SharedBytes};
+use mqttiumd_contract::properties::UserProperties;
 
 /// The CONNACK the selected mutant writes instead of the product's, for
 /// [`crate::codec::encode_frame_bytes`]: Response Information, which needs
@@ -935,6 +936,24 @@ pub fn qos0_first_bits(version: Version) -> u8 {
     } else {
         0
     }
+}
+
+/// The User Properties of an outgoing PUBLISH: in the reverse order, or each
+/// value with its last byte replaced, under their mutants.
+pub fn outgoing_user_properties(given: &UserProperties) -> UserProperties {
+    let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = given
+        .iter()
+        .map(|(name, value)| (name.to_vec(), value.to_vec()))
+        .collect();
+    if active(Mutant::UserPropertiesReversed) {
+        pairs.reverse();
+    }
+    if active(Mutant::UserPropertyValueAltered) {
+        for last in pairs.iter_mut().filter_map(|(_, value)| value.last_mut()) {
+            *last = b'_';
+        }
+    }
+    UserProperties::from_pairs(pairs).expect("as long as the given ones")
 }
 
 /// Replaces the last byte written with '_' under `mutant`.

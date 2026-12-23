@@ -171,8 +171,8 @@ def normal_refusals(binary, case, root, pki, old, new):
         write_json(invalid_policy, value)
         case.expect("plan", label, "invalid_new_policy", new=invalid_policy)
     too_many = deepcopy(new)
-    # One more client id than MAX_CLIENT_IDS (4096 since commit 09632cd0).
-    too_many["principals"][0]["client_ids"].extend(f"extra-{i}" for i in range(4097))
+    # One more client id than a run may have sessions (`global_max_clients`).
+    too_many["principals"][0]["client_ids"].extend(f"extra-{i}" for i in range(1_000_001))
     write_json(pki / "oversized.json", too_many)
     case.expect("plan", "over-capacity", "capacity_exceeded", new=pki / "oversized.json")
 
@@ -191,7 +191,7 @@ def normal_refusals(binary, case, root, pki, old, new):
         before = hashlib.sha256(clear.db.read_bytes()).hexdigest()
         bad_schema = Case(binary, root / "legacy", clear.db, case.old, case.new)
         wrong = bad_schema.expect("plan", "legacy", "wrong_schema")
-        require(wrong["schema_found"] == 14 and hashlib.sha256(clear.db.read_bytes()).hexdigest() == before,
+        require(wrong["schema_found"] == 18 and hashlib.sha256(clear.db.read_bytes()).hexdigest() == before,
                 "wrong_schema_touched_file")
         result["legacy"] = bad_schema.calls
     finally:

@@ -1749,12 +1749,9 @@ fn a_connack_refusal_closes_the_connection() {
         packet(0x10, &body)
     }
 
-    /// A broker whose connection limit admits the Will table's bound of
-    /// connections and more (1,100), whatever the build's default, and
-    /// whose CONNECT budget is the setting's maximum (60 s): filling the
-    /// table opens 1,024 durable sessions, each behind a commit, and a
-    /// stall of the disk under the default budget (3 s) would refuse the
-    /// set-up's CONNECTs busy before the table is full.
+    const WILLS: usize = 8;
+
+    /// A broker that holds at most `WILLS` Wills.
     fn broker_for_wills() -> Broker {
         let dir = std::env::temp_dir().join(format!(
             "mqttiumd-pending-wire-wills-{}-{}",
@@ -1762,8 +1759,8 @@ fn a_connack_refusal_closes_the_connection() {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let budget = dir.join("budget.conf");
-        std::fs::write(&budget, "mqttiumd_connect_timeout 60\n").expect("budget.conf");
+        let conf = dir.join("broker.conf");
+        std::fs::write(&conf, format!("mqttiumd_max_wills {WILLS}\n")).expect("broker.conf");
         let mut command = broker_command(env!("CARGO_BIN_EXE_mqttiumd"));
         command.args([
             "--db",
@@ -1772,10 +1769,8 @@ fn a_connack_refusal_closes_the_connection() {
             "127.0.0.1:0",
             "--events",
             dir.join("events.jsonl").to_str().unwrap(),
-            "--max-connections",
-            "1100",
             "-c",
-            budget.to_str().unwrap(),
+            conf.to_str().unwrap(),
         ]);
         let mut child = command
             .stdout(Stdio::piped())
@@ -1797,39 +1792,24 @@ fn a_connack_refusal_closes_the_connection() {
         Broker { child, addr, dir }
     }
 
-    /// Fills the broker's table of Will intents to its bound (1,024) with
-    /// sessions that each connect with a Will and stay connected (returned,
-    /// to be held): the next CONNECT with a Will cannot open its session, a
-    /// store rejection for capacity that is not the session quota (0x97),
-    /// answered with the Reason Code 0x80.
+    /// Fills the broker's table of Will intents to its bound with sessions
+    /// that each connect with a Will and stay connected (returned, to be
+    /// held): the next CONNECT with a Will cannot open its session, a store
+    /// rejection for capacity that is not the session quota (0x97), answered
+    /// with the Reason Code 0x80.
     fn will_table_full(broker: &Broker) -> Vec<Client> {
-        const WILLS: usize = 1_024;
-        const MAKERS: usize = 8;
-        std::thread::scope(|scope| {
-            let makers: Vec<_> = (0..MAKERS)
-                .map(|maker| {
-                    scope.spawn(move || {
-                        (maker..WILLS)
-                            .step_by(MAKERS)
-                            .map(|index| {
-                                let mut client = Client::open(broker);
-                                client.send(&will_connect(format!("will-{index}").as_bytes(), &[]));
-                                let read = client.read();
-                                assert!(
-                                    is_success(&read),
-                                    "conformance-guard: will-stored ({index}: {read:02x?})"
-                                );
-                                client
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            makers
-                .into_iter()
-                .flat_map(|maker| maker.join().unwrap())
-                .collect()
-        })
+        (0..WILLS)
+            .map(|index| {
+                let mut client = Client::open(broker);
+                client.send(&will_connect(format!("will-{index}").as_bytes(), &[]));
+                let read = client.read();
+                assert!(
+                    is_success(&read),
+                    "conformance-guard: will-stored ({index}: {read:02x?})"
+                );
+                client
+            })
+            .collect()
     }
 
     // A Will QoS 2 is accepted, as Will QoS 0 and 2 are; a Will Delay
@@ -2361,16 +2341,16 @@ fn deliveries_within_markers(
 }
 
 /// One SUBSCRIBE requests each QoS, and a filter the broker cannot store:
-/// 513 levels of `+`, 1025 bytes, one over the profile's topic bound, which
-/// the topic of 512 slashes, within the bound, would match. Each SUBACK code
+/// 201 levels of `+` then `#`, one more than the broker serves, which the
+/// topic of 200 slashes would match. Each SUBACK code
 /// is compared with what a QoS 2 publication on its topic then gives: a
 /// delivery at the QoS granted, or none for a failed subscription.
 #[test]
 fn a_suback_code_is_the_qos_granted() {
     let broker = Broker::start();
     let mut subscriber = connected(&broker, V5, b"granted");
-    let unstorable = vec![&b"+"[..]; 513].join(&b'/');
-    let unstorable_topic = vec![b'/'; 512];
+    let unstorable = [&b"+/".repeat(201)[..], b"#"].concat();
+    let unstorable_topic = vec![b'/'; 200];
     let requests: [(&[u8], u8, &[u8]); 4] = [
         (b"gq/2", 2, b"gq/2"),
         (b"gq/1", 1, b"gq/1"),

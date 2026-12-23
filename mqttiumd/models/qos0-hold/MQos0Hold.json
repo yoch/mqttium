@@ -11,6 +11,7 @@
     "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
     "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
     "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_beside_commands.rs"
   ],
   "replays": [
@@ -311,6 +312,18 @@
         {
           "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
           "test": "a_qos0_message_does_not_pass_the_retained_one_of_a_subscribe"
+        }
+      ]
+    },
+    {
+      "config": "MQos0Hold-mut-stream-raises-nothing.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "live_qos0_waits_for_the_copies"
         }
       ]
     },

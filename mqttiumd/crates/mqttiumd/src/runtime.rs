@@ -1,4 +1,5 @@
 //! One bounded owner reactor, independent socket tasks and a single SQLite writer.
+use crate::capacities::Capacities;
 use crate::session_time::{SessionClock, logical_now};
 use crate::{
     codec::{self, Bounds, Packet, Version},
@@ -22,8 +23,8 @@ use mqttiumd_contract::flat_map::{ScopedSeqMap, SegmentedMap, SegmentedSet};
 use mqttiumd_contract::ids::DeadlineToken;
 use mqttiumd_contract::ids::{
     AccountId, ConnectionGeneration, ConnectionKey, DeliveryId, EffectId, LogicalDuration,
-    LogicalOwnerId, LogicalTime, OperationId, OperationSeq, OutboundPacketId, PublicationId,
-    Revision, RunEpoch, SessionId, StoreIncarnation,
+    LogicalOwnerId, LogicalTime, OperationId, OperationSeq, OutboundPacketId, Revision, RunEpoch,
+    SessionId, StoreIncarnation,
 };
 use mqttiumd_contract::message_expiry::{MessageExpiry, MessageTime};
 use mqttiumd_contract::outcome::{CommitFacts, StoreOutcome, StoreReply};
@@ -40,8 +41,10 @@ use mqttiumd_contract::session::{
 };
 use mqttiumd_contract::step::{StepOutcome, TurnGrant};
 use mqttiumd_core::filter_hash::FilterKey;
-use mqttiumd_core::owner::{InlineClaimOracle as _, Owner, OwnerConfig, TURN_WORK};
-use mqttiumd_store_api::{ReadError, ReadPhase, SessionClockAnchor, SessionClockReading};
+use mqttiumd_core::owner::{InlineClaimOracle as _, Owner, OwnerConfig};
+use mqttiumd_store_api::{
+    ExpiryCursor, ReadError, ReadPhase, SessionClockAnchor, SessionClockReading,
+};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{SocketAddr, TcpListener};
@@ -114,14 +117,6 @@ const fn reply_storage_taken() -> usize {
     0
 }
 const ORDINARY_INPUTS: usize = 92;
-/// The exchange slots of the owner: every session's window of exchanges
-/// (record 0061).
-pub(crate) const OWNER_EXCHANGE_SLOTS: usize = crate::writer::SESSIONS * crate::receiving::MAXIMUM;
-/// The rows of an owner's delivery table (`start.rs`, `delivery_shard.rs`):
-/// every reference the store admits, since a recovery reads every stored
-/// delivery, those of absent sessions included. It is also the bound
-/// of the outgoing bindings (`Limits::outgoing_bindings`).
-pub(crate) const OWNER_DELIVERY_ROWS: usize = crate::writer::MAX_REFERENCES;
 /// Maximum concurrent distinct non-destructive session openings in flight on
 /// the reserved control lane (ADR 0048 amended for reserve R4 / MSessionOpenBatch).
 const LIFECYCLE_IN_FLIGHT: usize = 16;
@@ -353,7 +348,7 @@ pub(super) enum Reserved {
     /// An outgoing packet identifier bound to its delivery: not reserved,
     /// bounded. Each binding, and each PUBLISH or PUBREL frame waiting in
     /// the box, names a distinct live delivery row of the owner, whose
-    /// table has `OWNER_DELIVERY_ROWS` rows at most.
+    /// table has `Capacities::delivery_rows` rows at most.
     Bindings,
     /// A continuation of the core: not reserved, bounded. It takes no
     /// ordinary place (`ordinary_room`); the core runs one QoS 0
@@ -494,7 +489,7 @@ pub struct Limits {
     /// Effects the core may hold between two dispatches.
     effect_box: usize,
     /// Outgoing packet identifiers in flight: the rows of an owner's
-    /// delivery table (`OWNER_DELIVERY_ROWS`). Each binding, and each PUBLISH
+    /// delivery table (`Capacities::delivery_rows`). Each binding, and each PUBLISH
     /// or PUBREL waiting in the box, names a distinct live delivery row of
     /// the owner that emitted it: a connection's window does not bound
     /// them, since the PUBRELs sent again on a resumed session take no
@@ -508,18 +503,57 @@ pub struct Limits {
     pass_facts: usize,
     /// Maximum step transitions applied by one pass over the inputs.
     pub(crate) drain_steps: usize,
+    /// The work the core may do for one input (`Capacities::turn_work`).
+    pub(crate) turn_work: WorkUnits,
     /// The operator settings applied on the data path (`settings.rs`).
     pub(crate) settings: crate::settings::Applied,
 }
 
 impl Limits {
-    /// A session is durable and the store holds this many: more transports
-    /// than sessions could never all be established.
-    pub const MAX_CONNECTIONS: usize = crate::writer::SESSIONS;
+    /// The most a configuration may ask for. Each connection needs a session:
+    /// a run serves no more of them than it may hold sessions
+    /// (`Self::within_sessions`).
+    pub const MAX_CONNECTIONS: usize = Capacities::MOST_SESSIONS as usize;
     /// The profile every reception before record 0044 ran with.
     const BOUNDED_CONNECTIONS: usize = 16;
     pub const BOUNDED: Self = Self::new(Self::BOUNDED_CONNECTIONS);
-    pub const DEFAULT: Self = Self::new(Self::MAX_CONNECTIONS);
+    pub const DEFAULT: Self = Self::new(Capacities::DEFAULT.sessions());
+
+    /// These limits with no more connections than sessions, and a warning
+    /// when there were more.
+    #[must_use]
+    pub fn within_sessions(self, capacities: &Capacities) -> (Self, Option<String>) {
+        let (connections, sessions) = (self.connections, capacities.sessions());
+        if connections <= sessions {
+            return (self, None);
+        }
+        let warning = format!(
+            "each connection needs a session, and the broker holds {sessions} at most (global_max_clients): at most {sessions} connections of the {connections} of max_connections are served"
+        );
+        (
+            Self::new(sessions).with_settings(self.settings),
+            Some(warning),
+        )
+    }
+
+    /// The limits of a configuration that sets no `max_connections`: as many
+    /// connections as sessions.
+    #[must_use]
+    pub fn unset(capacities: &Capacities) -> Self {
+        // The instrumented build keeps the bounded profile its receptions
+        // state.
+        if cfg!(feature = "test-hooks") {
+            Self::new(Self::BOUNDED.connections.min(capacities.sessions()))
+        } else {
+            Self::new(capacities.sessions())
+        }
+    }
+
+    /// What the run holds at most.
+    #[inline]
+    pub(crate) const fn capacities(&self) -> &Capacities {
+        &self.settings.capacities
+    }
 
     /// The places of the ordinary lane that business packets leave free:
     /// an eighth of it. Acknowledgements, PINGREQ and DISCONNECT are read
@@ -576,11 +610,12 @@ impl Limits {
             // is never what keeps a window-respecting client waiting.
             ordinary_inputs: ORDINARY_INPUTS * scale + connections * crate::receiving::MAXIMUM,
             effect_box,
-            outgoing_bindings: OWNER_DELIVERY_ROWS,
+            outgoing_bindings: Capacities::DEFAULT.delivery_rows(),
             timers: TIMERS * scale,
             in_flight,
             pass_facts,
             drain_steps,
+            turn_work: Capacities::DEFAULT.turn_work(),
             settings: crate::settings::Applied::DEFAULT,
         }
     }
@@ -588,6 +623,8 @@ impl Limits {
     /// These limits, applying the operator `settings`.
     #[must_use]
     pub const fn with_settings(mut self, settings: crate::settings::Applied) -> Self {
+        self.outgoing_bindings = settings.capacities.delivery_rows();
+        self.turn_work = settings.capacities.turn_work();
         self.settings = settings;
         self
     }
@@ -669,17 +706,15 @@ pub(crate) struct QueueDroppedJournal {
     due: wait_bound::OwedInstant<{ wait_bound::DeadlineSource::QueueDropped as u8 }>,
 }
 
-impl Default for QueueDroppedJournal {
-    fn default() -> Self {
+impl QueueDroppedJournal {
+    fn new(sessions: usize) -> Self {
         Self {
             taken: Vec::new(),
-            pending: SegmentedMap::with_limit(crate::writer::SESSIONS),
+            pending: SegmentedMap::with_limit(sessions),
             due: wait_bound::OwedInstant::NONE,
         }
     }
-}
 
-impl QueueDroppedJournal {
     /// The earliest instant a pending count may be written: the end of
     /// the interval of its session's last record.
     fn due_recomputed(&self) -> Option<Instant> {
@@ -1762,11 +1797,11 @@ struct PeerTable {
 }
 
 impl PeerTable {
-    fn new() -> Self {
+    fn new(connections: usize) -> Self {
         Self {
             entries: Vec::new(),
             free: Vec::new(),
-            index: SegmentedMap::with_limit(crate::writer::SESSIONS),
+            index: SegmentedMap::with_limit(connections),
             len: 0,
         }
     }
@@ -1905,10 +1940,10 @@ struct PendingPeers {
 }
 
 impl PendingPeers {
-    fn new() -> Self {
+    fn new(connections: usize) -> Self {
         Self {
             listed: Vec::new(),
-            places: SegmentedMap::with_limit(crate::writer::SESSIONS),
+            places: SegmentedMap::with_limit(connections),
         }
     }
 
@@ -2039,7 +2074,7 @@ struct Runtime<'a> {
     auth: crate::auth::gate::AuthState,
     /// The reload of the configuration asked for by SIGHUP.
     reload: reload::Reload,
-    message_expiry_request: Option<(MessageTime, Option<PublicationId>)>,
+    message_expiry_request: Option<(MessageTime, Option<ExpiryCursor>)>,
     message_expiry_retry: bool,
     message_expiry_retry_attempts: u8,
     /// The page the store deferred (`ControlResponse::MessageExpiryDeferred`)
@@ -2047,7 +2082,7 @@ struct Runtime<'a> {
     message_expiry_deferred:
         wait_bound::OwedInstant<{ wait_bound::DeadlineSource::MessageExpiry as u8 }>,
     message_expiry_observation: Option<MessageTime>,
-    message_expiry_after: Option<PublicationId>,
+    message_expiry_after: Option<ExpiryCursor>,
     message_expiry_scan: Instant,
     message_expiry_input: Option<Input>,
     /// The kept part of a wait's bound (`wait_bound::WaitBound`),
@@ -2759,7 +2794,7 @@ impl Runtime<'_> {
                     self.session_scan_left = true;
                     break;
                 }
-                if self.lifecycle.expiries_waiting() >= crate::writer::SESSIONS {
+                if self.lifecycle.expiries_waiting() >= self.limits.capacities().sessions() {
                     return Err(Failure::plain("expiry_input_budget"));
                 }
                 self.session_deadlines.taken();
@@ -3110,6 +3145,10 @@ impl Runtime<'_> {
                     } => {
                         self.shard_close(generation, code, disconnect_reason, transport_ended)?;
                     }
+                    crate::delivery_shard::ShardToCoord::ReplayRoom { session } => {
+                        self.owner.replay_room_given(session);
+                        self.ask_replay_page(session);
+                    }
                     crate::delivery_shard::ShardToCoord::Fatal(err) => return Err(err),
                 }
             }
@@ -3165,7 +3204,11 @@ impl Runtime<'_> {
                     pending_inline,
                     self.owner.stored_qos0_open(connection.session),
                 );
+                if let Some(most_left) = self.owner.take_replay_room_request(connection.session) {
+                    shards.request_replay_room(connection.session, most_left);
+                }
             }
+            self.ask_replay_page(connection.session);
         }
         Ok(())
     }
@@ -5623,7 +5666,7 @@ impl Runtime<'_> {
                 // and none is left stale behind it. The expiry timer stays
                 // marked queued: the session's end retires it.
                 self.lifecycle.cancel_expiries(guard.session);
-                if self.lifecycle.expiries_waiting() >= crate::writer::SESSIONS {
+                if self.lifecycle.expiries_waiting() >= self.limits.capacities().sessions() {
                     return Err(Failure::plain("expiry_input_budget"));
                 }
                 if let Some(timer) = self.expiry_timers.get_mut(&guard.session) {
@@ -5636,7 +5679,7 @@ impl Runtime<'_> {
         }
         if matches!(input, Input::ExpireSession { .. }) {
             if !self.lifecycle.holds(&input) {
-                if self.lifecycle.expiries_waiting() >= crate::writer::SESSIONS {
+                if self.lifecycle.expiries_waiting() >= self.limits.capacities().sessions() {
                     return Err(Failure::plain("expiry_input_budget"));
                 }
                 self.queue_expiry(input);
@@ -6816,6 +6859,7 @@ impl Runtime<'_> {
             .security
             .as_ref()
             .map(|security| (&security.policy, peer.io.principal()));
+        let bounds = self.bounds();
         for (index, (first, body)) in packets.into_iter().enumerate() {
             let refused = |code| Some((index, PrefixDecision::Refused(code)));
             if first >> 4 == 1 {
@@ -6831,12 +6875,12 @@ impl Runtime<'_> {
             // A PUBLISH is decoded only when the policy needs its packet:
             // its payload is not copied otherwise.
             let decoded = if first >> 4 == 3 && policy.is_none() {
-                if !codec::well_formed(version, first, body, BOUNDS) {
+                if !codec::well_formed(version, first, body, bounds) {
                     return refused("packet_refused");
                 }
                 None
             } else {
-                match codec::decode_for(version, first, body, BOUNDS) {
+                match codec::decode_for(version, first, body, bounds) {
                     Err(_) => return refused("packet_refused"),
                     Ok(codec::Packet::Disconnect {
                         expiry,
@@ -7937,7 +7981,7 @@ impl Runtime<'_> {
                 if let Some(old) = retired {
                     self.retire_session(old, &client_id)?;
                 }
-                if self.sessions.len() >= crate::writer::SESSIONS
+                if self.sessions.len() >= self.limits.capacities().sessions()
                     && !self.sessions.contains_key(client_id.as_slice())
                 {
                     return Err(Failure::plain("session_cache_budget"));
@@ -8293,7 +8337,7 @@ impl Runtime<'_> {
                 self.owner.step(
                     Input::MessageClock { now },
                     TurnGrant {
-                        work_limit: TURN_WORK,
+                        work_limit: self.limits.turn_work,
                     }
                 ),
                 StepOutcome::Applied { .. }
@@ -8578,7 +8622,7 @@ impl Runtime<'_> {
                 let work_limit = if facts.unbounded_work {
                     WorkUnits::new(u64::MAX)
                 } else {
-                    TURN_WORK
+                    self.limits.turn_work
                 };
                 let inputs_before_dispatch = self.inputs.len();
                 let mut dispatched_inline = false;
@@ -9654,7 +9698,8 @@ impl Runtime<'_> {
                             facts.fast_batch_step = true;
                         }
                         CommitFacts::RetainedQos0Stored { .. }
-                        | CommitFacts::RetainedQos0Short { .. } => {}
+                        | CommitFacts::RetainedQos0Short { .. }
+                        | CommitFacts::ReplayPageServed { .. } => {}
                         CommitFacts::SubscriptionsChanged { session, .. } => {
                             facts.ready_work = Some((*session, false));
                             if let Some(shards) = self.shards.as_mut()
@@ -11270,7 +11315,7 @@ impl Runtime<'_> {
     fn ignore_message_expiry_result(
         &self,
         now: MessageTime,
-        after: Option<PublicationId>,
+        after: Option<ExpiryCursor>,
         code: &'static str,
     ) -> Result<(), Failure> {
         let mut details = crate::writer::message_expiry_details(now, after);
@@ -11485,7 +11530,7 @@ impl Runtime<'_> {
                         }
                         #[cfg(feature = "test-hooks")]
                         for item in page.items.as_slice() {
-                            if self.work_cache.len() >= OWNER_DELIVERY_ROWS
+                            if self.work_cache.len() >= self.limits.capacities().delivery_rows()
                                 && !self.work_cache.contains_key(&item.delivery)
                             {
                                 return Err(Failure::plain("work_cache_budget"));
@@ -11497,6 +11542,8 @@ impl Runtime<'_> {
                             session,
                             items: page.items,
                             next: page.next,
+                            frontier: page.frontier,
+                            read_rev: page.read_rev,
                         })?;
                     }
                     Response::Session { .. } => {
@@ -11567,8 +11614,9 @@ impl Runtime<'_> {
     /// connected session whose work is ready has a work turn queued or a
     /// wake pending (a turn deferred for room, a read of its work in
     /// flight, a page waiting). The first session that breaks it, with its
-    /// connection and its first queued row. With delivery shards the
-    /// shards own the work turns (`DeliveryShard::stranded_work`). Tests.
+    /// connection and its first queued row. With delivery shards, the only
+    /// ready work is a page of a retained replay to ask for: the shards have
+    /// the rest (`DeliveryShard::stranded_work`). Tests.
     ///
     /// A turn is read where it waits (a lane, `pending_work`), never from
     /// the once-only flag `queued_work_sessions`: a flag left set with no
@@ -11576,9 +11624,6 @@ impl Runtime<'_> {
     /// `TurnForReadyWork`).
     #[cfg(test)]
     pub(crate) fn stranded_work(&self) -> Option<String> {
-        if self.shards.is_some() {
-            return None;
-        }
         for session in self.sessions.values().map(|s| s.id) {
             let Some(generation) = self.owner.connection_of(session) else {
                 continue;
@@ -11622,34 +11667,42 @@ impl Runtime<'_> {
     }
 
     fn queue_work_front(&mut self, session: SessionId) {
-        if self.shards.is_some() {
-            let pending = self.owner.pending_delegated_inline_count(session);
-            if let Some(shards) = self.shards.as_mut() {
-                shards.notify_dirty(session, true, pending);
-            }
-            return;
-        }
         if self.ordinary_room() != 0 {
             if self.queued_work_sessions.insert(session) {
                 self.inputs.push_front(Input::WorkAvailable { session });
             }
-        } else if self.pending_work.len() < crate::writer::SESSIONS {
+        } else if self.pending_work.len() < self.limits.capacities().sessions() {
             self.pending_work.push_back(session);
         }
     }
     fn queue_work(&mut self, session: SessionId) {
-        if self.shards.is_some() {
+        if let Some(shards) = self.shards.as_mut() {
             let pending = self.owner.pending_delegated_inline_count(session);
-            if let Some(shards) = self.shards.as_mut() {
-                shards.notify_dirty(session, true, pending);
+            shards.notify_dirty(session, true, pending);
+            if let Some(most_left) = self.owner.take_replay_room_request(session) {
+                shards.request_replay_room(session, most_left);
             }
-            return;
+            self.ask_replay_page(session);
+        } else {
+            self.queue_work_turn(session);
         }
+    }
+
+    /// With delivery shards, all that the coordinator does itself of the work
+    /// of `session`: it asks for the next page of its retained replay, if it
+    /// is time.
+    fn ask_replay_page(&mut self, session: SessionId) {
+        if self.owner.has_ready_work(session) {
+            self.queue_work_turn(session);
+        }
+    }
+
+    fn queue_work_turn(&mut self, session: SessionId) {
         if self.ordinary_room() != 0 {
             if self.queued_work_sessions.insert(session) {
                 self.inputs.push_back(Input::WorkAvailable { session });
             }
-        } else if self.pending_work.len() < crate::writer::SESSIONS {
+        } else if self.pending_work.len() < self.limits.capacities().sessions() {
             self.pending_work.push_back(session);
         }
     }
@@ -12021,6 +12074,17 @@ impl Runtime<'_> {
             }
         }
         self.promote_checks_owed()
+    }
+
+    /// What a packet may carry when it is received: the settings, within what
+    /// a store keeps.
+    fn bounds(&self) -> Bounds {
+        let settings = &self.limits.settings;
+        Bounds {
+            max_client_id: settings.max_client_id_bytes.into(),
+            max_topic: settings.max_topic_bytes.into(),
+            ..BOUNDS
+        }
     }
 
     /// Whether the listener of `generation` offers credentials
@@ -13612,7 +13676,7 @@ impl Runtime<'_> {
             version.unwrap_or_default(),
             first,
             &mut body,
-            BOUNDS,
+            self.bounds(),
             Some(&mut self.topic_cache),
         ) {
             Ok(v) => v,
@@ -15819,7 +15883,7 @@ impl Runtime<'_> {
                     continue;
                 }
                 for item in page.items.as_slice() {
-                    if self.work_cache.len() >= OWNER_DELIVERY_ROWS
+                    if self.work_cache.len() >= self.limits.capacities().delivery_rows()
                         && !self.work_cache.contains_key(&item.delivery)
                     {
                         return Err(Failure::plain("work_cache_budget"));
@@ -15831,6 +15895,8 @@ impl Runtime<'_> {
                     session,
                     items: page.items,
                     next: page.next,
+                    frontier: page.frontier,
+                    read_rev: page.read_rev,
                 })?;
             }
         }
@@ -16328,6 +16394,12 @@ fn recipe_details(recipe: &Recipe) -> serde_json::Value {
             }
             mqttiumd_contract::message_expiry::ExpiringAdmission::Qos0(v) => {
                 (v.publication, &v.topic)
+            }
+            mqttiumd_contract::message_expiry::ExpiringAdmission::WideQos12(v) => {
+                (v.publication, &v.message.topic)
+            }
+            mqttiumd_contract::message_expiry::ExpiringAdmission::WideQos0(v) => {
+                (v.publication, &v.message.topic)
             }
         };
         let mut details = json!({

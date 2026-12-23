@@ -22,7 +22,10 @@ use mqttiumd_lab::store::conformance::{
     World, accounts_match_what_is_held, fixture_limits, open, operation_id, publication_id,
 };
 use mqttiumd_lab::store::durable::MemoryStore;
-use mqttiumd_store_api::{AdminCommand, AdminDone, DurableStore, ReadBudget, ReadError};
+use mqttiumd_store_api::{
+    AdminCommand, AdminDone, Budget, DurableStore, OpenReceipts, ReadBudget, ReadError,
+    ReceiptLimit,
+};
 use mqttiumd_store_sqlite::SqliteStore;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -455,7 +458,7 @@ fn sqlite_and_memory_will_survive_source_deletion_and_lost_result() {
     let d = Directory::new();
     let db = d.db();
     let mut limits = fixture_limits();
-    limits.receipt_slots = ReceiptSlots::new(8192);
+    limits.receipt_slots = ReceiptLimit::of(8192);
     lifecycle_and_independent_responsibilities(World::with_limits(
         &|i, l| SqliteStore::create(&db, i, l).unwrap(),
         limits,
@@ -516,7 +519,7 @@ fn both_stores_publish_after_restart_and_cancel_normal_disconnect() {
     startup_and_normal_cancel(World::new(&MemoryStore::create));
 }
 #[test]
-fn invalid_will_state_is_typed_before_pending_selection() {
+fn an_invalid_will_state_is_refused_by_every_whole_read() {
     let d = Directory::new();
     let db = d.db();
     let mut world = World::new(&|i, l| SqliteStore::create(&db, i, l).unwrap());
@@ -529,12 +532,9 @@ fn invalid_will_state_is_typed_before_pending_selection() {
         "ok"
     );
     assert_eq!(world.store.snapshot(), Err(ReadError::InvalidData));
+    assert_eq!(SqliteStore::inspect(&db), Err(ReadError::InvalidData));
     assert_eq!(
-        world.store.read_wills(None, 4, ReadBudget::PAGE),
-        Err(ReadError::InvalidData)
-    );
-    assert_eq!(
-        world.store.has_will_for_client(b"will-source"),
+        world.store.read_will_of(b"will-source"),
         Err(ReadError::InvalidData)
     );
 }
@@ -559,12 +559,9 @@ fn invalid_will_retain_is_typed_even_when_only_armed() {
         "ok"
     );
     assert_eq!(world.store.snapshot(), Err(ReadError::InvalidData));
+    assert_eq!(SqliteStore::inspect(&db), Err(ReadError::InvalidData));
     assert_eq!(
-        world.store.read_wills(None, 4, ReadBudget::PAGE),
-        Err(ReadError::InvalidData)
-    );
-    assert_eq!(
-        world.store.has_will_for_client(b"another"),
+        world.store.read_will_of(b"will-source"),
         Err(ReadError::InvalidData)
     );
 }
@@ -599,10 +596,10 @@ fn will_page_checks_byte_budget_before_copy() {
 fn canonical_pressure(mut store: impl DurableStore) {
     let epoch = open(&mut store);
     let payload = bytes(&vec![b'x'; 32768]);
-    let mut expected_bytes = 0usize;
+    let mut expected_bytes = 0u64;
     let mut accepted = 0u64;
     let mut blocked = None;
-    for n in 0..300u64 {
+    for n in 0..600u64 {
         let op = operation_id(epoch, 2 * n + 1);
         let request = command(
             op,
@@ -627,11 +624,11 @@ fn canonical_pressure(mut store: impl DurableStore) {
             .get()
             .encode_canonical(&mut canonical)
             .unwrap();
-        let size = canonical.len();
+        let size = canonical.len() as u64;
         let result = store.apply(&request);
         if expected_bytes
             .checked_add(size)
-            .is_none_or(|n| n > 8 * 1024 * 1024)
+            .is_none_or(|n| n > OpenReceipts::MAX_BYTES)
         {
             assert_eq!(
                 result.reply(),
@@ -672,7 +669,7 @@ fn canonical_pressure(mut store: impl DurableStore) {
         );
     }
     let blocked = blocked.expect("real large recipe ceiling reached");
-    assert!((200..300).contains(&accepted));
+    assert!((500..512).contains(&accepted));
     assert!(
         matches!(
             store.resolve_and_fence(blocked).outcome,
@@ -691,9 +688,9 @@ fn canonical_pressure(mut store: impl DurableStore) {
 #[test]
 fn both_stores_reserve_small_fence_progress_when_large_open_receipts_are_full() {
     let mut limits = fixture_limits();
-    limits.stored_bytes = 64 << 20;
+    limits.budget = Budget::of(64 << 20);
     limits.max_payload_bytes = 32768;
-    limits.receipt_slots = ReceiptSlots::new(8192);
+    limits.receipt_slots = ReceiptLimit::of(8192);
     limits.max_sessions = 128;
     canonical_pressure(MemoryStore::create(StoreIncarnation::new(1), limits));
     let d = Directory::new();
@@ -766,13 +763,11 @@ fn both_stores_refuse_zero_identity_and_armed_attachment_corruption_before_selec
             "ok"
         );
         assert_eq!(sqlite.snapshot(), Err(ReadError::InvalidData));
-        assert_eq!(
-            sqlite.read_wills(None, 4, ReadBudget::PAGE),
-            Err(ReadError::InvalidData)
-        );
-        assert_eq!(
-            sqlite.has_will_for_client(b"will-source"),
-            Err(ReadError::InvalidData)
-        );
+        let client: &[u8] = if mutation == 1 {
+            b"other-client"
+        } else {
+            b"will-source"
+        };
+        assert_eq!(sqlite.read_will_of(client), Err(ReadError::InvalidData));
     }
 }

@@ -15,7 +15,8 @@ use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_lab::store::retained_conformance;
 use mqttiumd_lab::store::{account_conformance, bounds_conformance, limits_conformance};
 use mqttiumd_store_api::{
-    AdminCommand, Durability, DurableState, DurableStore, Limits, ReadError, RunLimits,
+    AdminCommand, Durability, DurableState, DurableStore, Limits, ReadError, ReceiptLimit,
+    ReplayStreamRecord, RunLimits,
 };
 use mqttiumd_store_sqlite::{
     OpenError, SqliteStore, StoragePolicy, acquire_writer_lock, save_state_atomic,
@@ -61,6 +62,62 @@ fn a_qos0_message_loses_its_copies_then_its_value() {
 #[test]
 fn volatile_passes_full_message_expiry_conformance_suite() {
     retained_conformance::expiry::all(&VolatileStore::create);
+}
+
+#[test]
+fn an_image_with_a_wide_or_paged_receipt_is_damaged() {
+    let dir = temp_dir("kinds");
+    let open = |state: &DurableState| {
+        let next = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("{next}.sqlite"));
+        let lease = acquire_writer_lock(&path).expect("the only writer");
+        save_state_atomic(&path, state, None, &lease).expect("the image is saved");
+        drop(lease);
+        let (incarnation, limits) = (state.ledger.incarnation(), state.limits);
+        VolatileHandle::open_or_create(&path, incarnation, limits, None, true)
+            .expect("the image opens")
+    };
+    conformance::a_receipt_of_an_unknown_kind_is_damage(&open, conformance::wide_and_paged);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wide_and_paged_commands_leave_no_trace() {
+    conformance::unknown_kinds_leave_no_trace(&VolatileStore::create, conformance::wide_and_paged);
+}
+
+/// A file with a retained replay under way is refused as such, and left as it
+/// was: neither store in memory opens it without the replay.
+#[test]
+fn a_file_with_a_replay_under_way_is_refused() {
+    let dir = temp_dir("replays");
+    let path = dir.join("store.sqlite");
+    let world = World::new(&VolatileStore::create);
+    let mut state = world.store.snapshot().expect("the state is read");
+    let topic = b"atelier/#".to_vec();
+    state.replay_streams.insert(
+        (world.b, topic),
+        ReplayStreamRecord {
+            cutoff_rev: Revision::new(1),
+            after_topic: None,
+        },
+    );
+    let lease = acquire_writer_lock(&path).expect("the only writer");
+    save_state_atomic(&path, &state, None, &lease).expect("the image is saved");
+    drop(lease);
+    let image = std::fs::read(&path).expect("the image");
+    let (incarnation, limits) = (state.ledger.incarnation(), state.limits);
+    assert!(matches!(
+        VolatileHandle::open_or_create(&path, incarnation, limits, None, true),
+        Err(OpenError::UnsupportedReplays)
+    ));
+    assert!(matches!(
+        LogStore::open_or_create(&path, incarnation, limits, None, true),
+        Err(OpenError::UnsupportedReplays)
+    ));
+    assert_eq!(std::fs::read(&path).expect("the image"), image);
+    assert_eq!(SqliteStore::inspect(&path), Ok(state));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -120,6 +177,11 @@ fn wills_never_pass_a_limit() {
 }
 
 #[test]
+fn the_client_of_a_will_and_of_a_retained_message_counts() {
+    under_other_limits(account_conformance::the_client_of_a_will_and_of_a_retained_message_counts);
+}
+
+#[test]
 fn an_image_over_a_limit_is_refused_by_its_name() {
     under_other_limits(limits_conformance::a_limit_below_what_is_held_is_refused_by_name);
 }
@@ -127,6 +189,11 @@ fn an_image_over_a_limit_is_refused_by_its_name() {
 #[test]
 fn an_image_over_a_calculated_budget_opens() {
     under_other_limits(limits_conformance::a_calculated_budget_refuses_no_start);
+}
+
+#[test]
+fn an_image_whose_budget_was_counted_otherwise_opens_when_it_fits() {
+    under_other_limits(limits_conformance::a_budget_counted_otherwise_is_read);
 }
 
 #[test]
@@ -142,6 +209,11 @@ fn a_refused_subscription_stays_refused_in_the_next_run() {
 #[test]
 fn a_refused_message_stays_refused_in_the_next_run() {
     under_other_limits(limits_conformance::a_refused_message_stays_refused);
+}
+
+#[test]
+fn a_message_refused_under_other_shares_stays_refused_in_the_next_run() {
+    under_other_limits(limits_conformance::a_refused_message_shared_otherwise_stays_refused);
 }
 
 #[test]
@@ -487,6 +559,49 @@ fn volatile_handle_preserves_schema15_security_policy_in_snapshots() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A secured store has as many owners and sessions as the limits of the run
+/// let it: more than 4,096 here, saved, then opened by each store.
+#[test]
+fn a_secured_store_holds_more_than_4096_sessions() {
+    const OWNERS: usize = 4_200;
+    let dir = temp_dir("many-owners");
+    let path = dir.join("secured.sqlite");
+    let mut limits = fixture_limits();
+    limits.max_sessions = OWNERS;
+    let id = |index: usize| format!("client-{index}").into_bytes();
+    let policy = StoragePolicy {
+        fingerprint: [0x5a; 32],
+        owners: (0..OWNERS)
+            .map(|index| (id(index), "alice".to_owned()))
+            .collect(),
+    };
+    let incarnation = StoreIncarnation::new(1);
+    let secured = || Some(policy.clone());
+    let mut store =
+        VolatileHandle::open_or_create(&path, incarnation, limits, secured(), false).unwrap();
+    for index in 0..OWNERS {
+        store
+            .admin(AdminCommand::CreateSession {
+                client_id: id(index),
+            })
+            .expect("a session of an owner");
+    }
+    store.save_snapshot().expect("the image is saved");
+    drop(store);
+    let sessions = |state: DurableState| state.sessions.len();
+    let sqlite = SqliteStore::open_secured(&path, &policy).expect("SQLite opens it");
+    assert_eq!(sessions(sqlite.snapshot().unwrap()), OWNERS);
+    drop(sqlite);
+    let store = VolatileHandle::open_or_create(&path, incarnation, limits, secured(), true)
+        .expect("the volatile store opens it");
+    assert_eq!(sessions(store.snapshot().unwrap()), OWNERS);
+    drop(store);
+    let log = dir.join("log.sqlite");
+    LogStore::open_or_create(&log, incarnation, limits, secured(), false)
+        .expect("a log is created for as many");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A live receipt collection with more receipts in scope than its limit
 /// removes exactly `limit` of them, lowest first, fences included, says
 /// `more` until the last page, and answers as the reference store and
@@ -495,7 +610,7 @@ fn volatile_handle_preserves_schema15_security_policy_in_snapshots() {
 /// collection merges the two.
 #[test]
 fn volatile_receipt_collection_pages_in_ascending_order_like_sqlite_and_memory() {
-    use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots};
+    use mqttiumd_contract::capacity::ExchangeSlots;
     use mqttiumd_contract::ids::{OperationSeq, PayloadSeq, PublicationSeq};
     use mqttiumd_contract::receipts::{
         ReceiptClosure, ReceiptCollection, ReceiptCollectionReply, ReceiptOrigin,
@@ -503,7 +618,7 @@ fn volatile_receipt_collection_pages_in_ascending_order_like_sqlite_and_memory()
     let dir = temp_dir("receipt-pages");
     let path = dir.join("store.sqlite");
     let mut limits = fixture_limits();
-    limits.receipt_slots = ReceiptSlots::new(2048);
+    limits.receipt_slots = ReceiptLimit::of(2048);
     let mut vol = World::with_limits(&VolatileStore::create, limits);
     let mut mem = World::with_limits(&MemoryStore::create, limits);
     let mut sql = World::with_limits(

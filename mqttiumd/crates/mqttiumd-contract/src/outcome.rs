@@ -41,10 +41,24 @@ pub enum CommitFacts {
         /// `session` (the per-session queue bound counts them); 0 without
         /// a replay.
         replayed: u32,
-        /// Those it queued at QoS 0: the live messages of `session` wait
-        /// for them. `None` when the facts are read back from a receipt,
-        /// which does not keep it.
-        replayed_qos0: Option<u32>,
+        /// The copies of messages published at QoS 0, which the live messages
+        /// of QoS 0 wait for. A copy that only its subscription brings down
+        /// to QoS 0 is in neither count.
+        replayed_qos0: u32,
+        /// The revision of this commit when its retained messages come in
+        /// pages (`ReplayPage`): the cut-off of the replay of each filter it
+        /// replays. None when they are all in this commit.
+        cutoff_rev: Option<Revision>,
+    },
+    /// A page of the retained replay of one filter.
+    ReplayPageServed {
+        session: SessionId,
+        /// The messages of the page, of any QoS.
+        served: u32,
+        /// Those of QoS 1 and 2, which the per-session queue bound counts.
+        replayed: u32,
+        /// Nothing is left of this replay.
+        exhausted: bool,
     },
     DeliveryClaimed {
         delivery: DeliveryId,
@@ -105,19 +119,6 @@ pub enum RejectReason {
     /// The session of this ClientID belongs to another user; nothing changed
     /// (CONNACK 0x87 Not authorized, MQTT 3.1.1 return code 5).
     OwnerMismatch,
-}
-
-impl CommitFacts {
-    /// These facts as read back from a receipt. `replayed_qos0` is the only
-    /// one an answer has and a receipt has not: another must be left out
-    /// here too, or an answer would seem to contradict its own receipt.
-    #[must_use]
-    pub fn in_receipt(mut self) -> Self {
-        if let Self::SubscriptionsChanged { replayed_qos0, .. } = &mut self {
-            *replayed_qos0 = None;
-        }
-        self
-    }
 }
 
 /// What the store reports about one `OperationId`.

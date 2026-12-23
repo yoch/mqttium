@@ -10,6 +10,7 @@ use super::*;
 use crate::contract::command::StartupNonce;
 use crate::contract::effects::{EffectSink, OwnerAuthority, SubmitResult};
 use crate::contract::outcome::{EpochOpened, EpochOpening, OpeningOutcome, OpeningReply};
+use crate::contract::pubsub::WorkCursor;
 use crate::work::Work;
 use alloc::vec::Vec;
 
@@ -89,7 +90,7 @@ fn operation(n: u32) -> OperationId {
 /// `session`, as a later one waits behind an earlier one still in flight.
 fn hold(owner: &mut Owner, n: u32, session: u64, generation: u64) {
     let mut held = Delivery::metadata(
-        delivery_id(n),
+        WorkCursor::unordered(delivery_id(n)),
         SessionId::new(session),
         Revision::new(1),
         Qos::AtMostOnce,
@@ -376,7 +377,7 @@ fn the_held_qos0_deliveries_found_are_those_of_a_whole_scan() {
             let generation = 40 + u64::from(next() % 4);
             if next() % 4 == 0 {
                 let queued = Delivery::metadata(
-                    delivery_id(n),
+                    WorkCursor::unordered(delivery_id(n)),
                     SessionId::new(session),
                     Revision::new(1),
                     Qos::AtMostOnce,

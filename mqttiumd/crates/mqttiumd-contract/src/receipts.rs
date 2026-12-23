@@ -20,6 +20,26 @@ pub const RECEIPT_OPEN_PART: usize = 64;
 /// that publishes or subscribes does not wait for clients to stop coming.
 pub const RECEIPT_BUSINESS_PART: usize = 512;
 pub const RECEIPT_CONTROL_RESERVE: u64 = 512;
+/// The bytes, as `Recipe::receipt_most` counts them, that the receipts of
+/// the session opens may hold; those of the other new work, the same. The
+/// next command of the kind waits for a collection.
+pub const RECEIPT_NEW_WORK_BYTES: usize = 8 * 1024 * 1024;
+/// The bytes the receipts of the continuations may hold before the
+/// publication of a Will waits for a collection. The others are short, and
+/// wait for no bytes.
+pub const RECEIPT_WILL_BYTES: usize = 4 * 1024 * 1024;
+/// The most bytes the receipts of the session opens hold: a command is
+/// admitted on what the others hold, and may be the longest of its kind.
+pub const RECEIPT_OPEN_MOST: usize = RECEIPT_NEW_WORK_BYTES + Recipe::MAX_SESSION_LEN;
+/// The most bytes of one window, whose receipts are of a single run. A
+/// receipt lists at most 1,024 receivers: that of a wide publication, to a
+/// million, holds a digest of them.
+pub const RECEIPT_WINDOW_MOST: usize = RECEIPT_OPEN_MOST
+    + RECEIPT_NEW_WORK_BYTES
+    + Recipe::max_canonical_len(crate::retained::MAX_RETAIN_MASK_TARGETS, u16::MAX as usize)
+    + RECEIPT_WILL_BYTES
+    + Recipe::max_will_len(crate::retained::MAX_RETAIN_MASK_TARGETS)
+    + RECEIPT_WINDOW * Recipe::FIXED;
 pub const MAX_RECEIPT_ORIGINS: usize = 64;
 pub const MAX_COLLECTION_ROWS: u16 = 512;
 pub const RECEIPT_COLLECTION_TRIGGER: usize = 64;
@@ -167,6 +187,18 @@ impl ReceiptClass {
         if free < room { free } else { room }
     }
 
+    /// Of `free` receipts, those that commands of this class can still take
+    /// when its receipts hold `bytes`, however long the opens are.
+    #[must_use]
+    pub fn within(self, free: usize, bytes: usize) -> usize {
+        let room = RECEIPT_NEW_WORK_BYTES.saturating_sub(bytes);
+        match self {
+            Self::Open => free.min(room.div_ceil(Recipe::MAX_SESSION_LEN)),
+            Self::Business if room == 0 => 0,
+            Self::Business | Self::Control => free,
+        }
+    }
+
     #[must_use]
     pub const fn of(recipe: &Recipe) -> Self {
         match recipe {
@@ -181,8 +213,12 @@ impl ReceiptClass {
             | Recipe::ClaimedPublication(_)
             | Recipe::MultiClaimedPublication(_)
             | Recipe::ChangeSubscriptions(_)
-            | Recipe::UpdateSubscriptions(_) => Self::Business,
+            | Recipe::UpdateSubscriptions(_)
+            | Recipe::WideAdmit(_)
+            | Recipe::WideRetainedQos0(_)
+            | Recipe::ReplayPage(_) => Self::Business,
             Recipe::WillPublication(_)
+            | Recipe::WideWill(_)
             | Recipe::ReleaseInbound(_)
             | Recipe::MarkDeliveryStarted(_)
             | Recipe::ExpireDelivery(_)

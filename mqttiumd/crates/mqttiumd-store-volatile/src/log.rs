@@ -1,6 +1,6 @@
 //! Log-first durable store (`LogStore`): CRC-32C-framed append-only decision
 //! journal (`.mlog`) paired with an indexed in-memory [`VolatileStore`] and
-//! atomic Schema-16 / Schema-17 SQLite checkpoints.
+//! atomic Schema-18 / Schema-19 SQLite checkpoints.
 //!
 //! # Architecture
 //! Every durable mutation in `mqttiumd` is already a deterministic, canonical
@@ -16,7 +16,7 @@
 //!    only after `sync_data()` succeeds. On any write/sync failure (or
 //!    `Durability::Failing`), `.mlog` is truncated back to its prior offset
 //!    and RAM remains untouched.
-//! 4. Periodically compacts `.mlog` into an atomic Schema-16 / Schema-17 SQLite
+//! 4. Periodically compacts `.mlog` into an atomic Schema-18 / Schema-19 SQLite
 //!    checkpoint at `<path>`, rotating `<path>.mlog` with `base_revision = R`
 //!    and `fsync`ing the parent directory.
 //!
@@ -46,16 +46,18 @@ use mqttiumd_contract::ids::{
 use mqttiumd_contract::message_expiry::MessageTime;
 use mqttiumd_contract::outcome::{OpeningOutcome, StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::{Qos, SharedBytes};
+use mqttiumd_contract::pubsub::WorkCursor;
 use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, ReceiptClosure, ReceiptCollection,
     ReceiptCollectionReply, ReceiptOrigin,
 };
 use mqttiumd_contract::retained::MAX_REPLAYS;
+use mqttiumd_contract::will::WillIntent;
 use mqttiumd_store_api::progress::Progress;
 use mqttiumd_store_api::{
-    AdminCommand, AdminDone, AdminRefused, Applied, Durability, DurableState, DurableStore, Limits,
-    MessageExpirySweep, ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused,
-    Resolved, RunLimits, STORED_PAYLOAD_BYTES, STORED_TARGETS, STORED_TOPIC_BYTES,
+    AdminCommand, AdminDone, AdminRefused, Applied, Durability, DurableState, DurableStore,
+    ExpiryCursor, Limits, MessageExpirySweep, ReadBudget, ReadError, RecoveryCursor, RecoveryPage,
+    RecoveryRefused, Resolved, RunLimits, STORED_PAYLOAD_BYTES, STORED_TARGETS, STORED_TOPIC_BYTES,
     SessionClockAnchor, SessionClockReading, UnknownCause, WillPage, WorkPage,
 };
 use mqttiumd_store_sqlite::{
@@ -1029,7 +1031,7 @@ fn decode_wal_header(header: &[u8; 24]) -> Result<(u16, bool, StoreIncarnation, 
     let sealed = flags == WAL_FLAG_KEYED_FOOTERS | WAL_FLAG_SEALED;
     if version == WAL_VERSION {
         if flags != WAL_FLAG_KEYED_FOOTERS && !sealed {
-            return Err(OpenError::UnsupportedLogFormat);
+            return Err(OpenError::UnsupportedLogFormat(version));
         }
     } else if version != WAL_VERSION_V1 || flags != 0 {
         return Err(OpenError::Corrupt);
@@ -1058,10 +1060,11 @@ fn unknown_flags(
     file: &mut File,
     file_len: u64,
     prefix: &[u8; WAL_HEADER_V1_LEN as usize],
+    version: u16,
 ) -> OpenError {
     let mut rest = [0u8; (WAL_HEADER_LEN - WAL_HEADER_V1_LEN) as usize];
     if file_len < WAL_HEADER_LEN || file.read_exact(&mut rest).is_err() {
-        return OpenError::UnsupportedLogFormat;
+        return OpenError::UnsupportedLogFormat(version);
     }
     let stored = u32::from_be_bytes([rest[16], rest[17], rest[18], rest[19]]);
     let mut covered = [0u8; 40];
@@ -1076,7 +1079,7 @@ fn unknown_flags(
             return OpenError::Corrupt;
         }
     }
-    OpenError::UnsupportedLogFormat
+    OpenError::UnsupportedLogFormat(version)
 }
 
 /// The prefix of the header of `file` decoded, a v2 header with unknown
@@ -1087,7 +1090,9 @@ fn decode_header_of(
     prefix: &[u8; WAL_HEADER_V1_LEN as usize],
 ) -> Result<(u16, bool, StoreIncarnation, u64), OpenError> {
     match decode_wal_header(prefix) {
-        Err(OpenError::UnsupportedLogFormat) => Err(unknown_flags(file, file_len, prefix)),
+        Err(OpenError::UnsupportedLogFormat(version)) => {
+            Err(unknown_flags(file, file_len, prefix, version))
+        }
         decoded => decoded,
     }
 }
@@ -1506,10 +1511,8 @@ impl LogStore {
                 return Err(OpenError::Read(ReadError::Unavailable));
             }
             let _ = points.pass(StorePoint::Creating);
-            if let Some(p) = policy.as_ref()
-                && (p.owners.is_empty() || p.owners.len() > 4_096)
-            {
-                return Err(OpenError::SecurityPolicyMismatch);
+            if let Some(policy) = &policy {
+                policy.validate()?;
             }
             let lease = acquire_writer_lock(path)?;
             // Decided again under the lease: another process may have
@@ -1603,7 +1606,7 @@ impl LogStore {
         let (state, checkpoint) = StoredState::read(path, policy.as_ref())?;
         let checkpoint_rev = state.revision;
         let incarnation = state.ledger.incarnation();
-        let mut store = VolatileStore::reopen(state);
+        let mut store = VolatileStore::import(state)?;
         let paths = LogPaths {
             path,
             wal_path: &wal_path,
@@ -2018,7 +2021,7 @@ impl LogStore {
         &self.store
     }
 
-    /// Checkpoints the full state into the Schema-16 / Schema-17 SQLite
+    /// Checkpoints the full state into the Schema-18 / Schema-19 SQLite
     /// database at `<path>` and leaves `<path>.mlog` an empty log rooted at
     /// its revision: completes a rotation in progress, then rotates again if
     /// anything was committed since its base.
@@ -3247,10 +3250,14 @@ impl DurableStore for LogStore {
         self.store.read_wills(after, limit, budget)
     }
 
+    fn read_will_of(&self, client: &[u8]) -> Result<Option<WillIntent>, ReadError> {
+        self.store.read_will_of(client)
+    }
+
     fn expire_messages(
         &mut self,
         now: MessageTime,
-        after: Option<PublicationId>,
+        after: Option<ExpiryCursor>,
         limit: u32,
     ) -> Result<MessageExpirySweep, ReadError> {
         // Dry-run with Failing durability executes all validation and returns
@@ -3266,8 +3273,9 @@ impl DurableStore for LogStore {
         if self.durability == Durability::Failing {
             return Err(ReadError::Unavailable);
         }
+        let publication = after.map(ExpiryCursor::publication).transpose()?;
         self.prepare_frame(1, |buf| {
-            encode_expire_messages_record(buf, now, after, limit);
+            encode_expire_messages_record(buf, now, publication, limit);
         });
         let prev_len = self.flush_prepared_frame()?;
         let rev_before = self.store.revision;
@@ -3506,7 +3514,7 @@ impl DurableStore for LogStore {
     fn read_work_with_budget(
         &self,
         session: SessionId,
-        after: Option<DeliveryId>,
+        after: Option<WorkCursor>,
         limit: usize,
         budget: ReadBudget,
     ) -> Result<WorkPage, ReadError> {
@@ -4476,10 +4484,10 @@ fn replay_frame_body(body: &[u8], store: &mut VolatileStore) -> Result<(), OpenE
                 let has_after = cur.take_u8()?;
                 let after = match has_after {
                     0 => None,
-                    1 => Some(
+                    1 => Some(ExpiryCursor::AfterPublication(
                         PublicationId::from_be_slice(cur.take(32)?)
                             .map_err(|_| OpenError::Corrupt)?,
-                    ),
+                    )),
                     _ => return Err(OpenError::Corrupt),
                 };
                 let limit = cur.take_u32()?;
@@ -4561,17 +4569,24 @@ mod tests {
     use std::fs::OpenOptions;
 
     use mqttiumd_contract::access::AllowAll;
-    use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
-    use mqttiumd_contract::ids::StoreIncarnation;
-    use mqttiumd_lab::store::conformance::{World, fixture_limits};
+    use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots, PayloadBytes};
+    use mqttiumd_contract::command::UpdateSubscriptions;
+    use mqttiumd_contract::ids::{Revision, StoreIncarnation};
+    use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions};
+    use mqttiumd_contract::retained::ReplaySubscriptions;
+    use mqttiumd_lab::store::conformance::{
+        World, fixture_limits, operation_id, publication_id, wide_and_paged,
+    };
     use mqttiumd_lab::store::retained_conformance::{hiding_policy, limits, narrowed_replays};
+    use mqttiumd_store_api::{Budget, ReceiptLimit, Shares};
     use mqttiumd_store_sqlite::OpenError;
 
     use super::{
-        Arc, AtomicU64, CHECKPOINT_RETRY_AFTER, Command, DurableStore, Duration, FRAME_FOOTER_LEN,
-        FRAME_HEADER_LEN, FooterKey, Limits, LogPaths, LogRead, LogStore, Ordering, Points,
-        ReadError, StoredState, TAG_COMMAND, TAG_SERVED_REPLAY, VolatileStore, WAL_VERSION,
-        complete_rotation, crc32c, decode_wal_header, decode_wal_header_v2, encode_wal_header,
+        AdminCommand, AdminDone, Arc, AtomicU64, CHECKPOINT_RETRY_AFTER, Command, DurableStore,
+        Duration, FRAME_FOOTER_LEN, FRAME_HEADER_LEN, FooterKey, FrozenRecipe, Limits, LogPaths,
+        LogRead, LogStore, Ordering, Points, Qos, ReadError, Recipe, SharedBytes, StoredState,
+        TAG_COMMAND, TAG_SERVED_REPLAY, VolatileStore, WAL_VERSION, complete_rotation, crc32c,
+        decode_wal_header, decode_wal_header_v2, encode_command_record, encode_wal_header,
         own_temp_dir, read_log, replay_frame_body, seal_segment, tags_equal,
     };
 
@@ -4621,6 +4636,90 @@ mod tests {
         assert!(whole.iter().all(|body| body[2] == TAG_COMMAND));
     }
 
+    /// Clients that come back together and subscribe share one frame, hence one
+    /// sync, even with a policy that rules on what each is served: only a
+    /// command of the same session, or one that changes a retained message,
+    /// comes between two replays.
+    #[test]
+    fn the_replays_of_a_mass_of_sessions_share_one_frame() {
+        let mut world = World::with_limits(&VolatileStore::create, limits());
+        let retained = narrowed_replays(&mut world);
+        let limits = Limits {
+            max_targets_per_admission: 64,
+            max_route_targets: 64,
+            ..limits()
+        };
+        let directory = std::env::temp_dir().join(format!("mqttiumd-mass-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("store.db");
+        let mut world = World::with_limits(
+            &|incarnation, limits| {
+                LogStore::open_or_create(&path, incarnation, limits, None, false).unwrap()
+            },
+            limits,
+        );
+        world.store.set_access_policy(hiding_policy());
+        for command in &retained[..3] {
+            assert!(world.store.apply(command).committed_now());
+        }
+        let commands: Vec<_> = (0..64)
+            .map(|rank| subscription_of_a_new_session(&mut world, 1_000 + rank, rank))
+            .collect();
+        let start = world.store.wal_len;
+        let replies = world
+            .store
+            .apply_group(&commands.iter().collect::<Vec<_>>())
+            .unwrap();
+        assert!(replies.iter().all(|reply| reply.committed_now()));
+        let log = std::fs::read(&world.store.wal_path).unwrap();
+        let frame = &log[start as usize..world.store.wal_len as usize];
+        let length = u32::from_be_bytes(frame[..4].try_into().unwrap());
+        assert_eq!(
+            u64::from(length) + FRAME_HEADER_LEN + FRAME_FOOTER_LEN,
+            frame.len() as u64,
+            "one frame"
+        );
+        assert_eq!(frame[4..6], 64u16.to_be_bytes(), "of every command");
+        let state = world.store.snapshot().unwrap();
+        assert_eq!(state.obligations.len(), 64, "`r/1` for each");
+        drop(world);
+        let again =
+            LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true).unwrap();
+        assert_eq!(again.snapshot().unwrap(), state);
+        drop(again);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// The SUBSCRIBE of a client that has just connected, the one after `rank`
+    /// others, to the messages `hiding_policy` hides and to one it does not.
+    fn subscription_of_a_new_session(world: &mut World<LogStore>, seq: u64, rank: u64) -> Command {
+        let created = world.store.admin(AdminCommand::CreateSession {
+            client_id: format!("mass-{rank}").into_bytes(),
+        });
+        let Ok(AdminDone::SessionCreated { session, revision }) = created else {
+            panic!("not created: {created:?}");
+        };
+        let change = |topic: &[u8]| GrantedSubscriptionChange {
+            topic: SharedBytes::copy_from(topic, 16).unwrap(),
+            granted: Some(Qos::AtLeastOnce),
+            options: SubscriptionOptions::DEFAULT,
+        };
+        let recipe = Recipe::ReplaySubscriptions(ReplaySubscriptions {
+            update: UpdateSubscriptions {
+                operation: operation_id(world.epoch, seq),
+                session,
+                session_revision: revision,
+                route_revision: Revision::new(world.route_revision.get() + rank),
+                changes: BoundedVec::from_slice(&[change(b"a/#"), change(b"r/1")], 2).unwrap(),
+            },
+            first_publication: publication_id(world.epoch, seq * 1_000_000),
+        });
+        Command {
+            recipe: FrozenRecipe::freeze(recipe).unwrap(),
+            payload: None,
+        }
+    }
+
     /// Recovery serves the publications the record names, in their order,
     /// and refuses a record that names another.
     #[test]
@@ -4648,6 +4747,24 @@ mod tests {
         assert!(matches!(recovered(&body[..last]), Err(OpenError::Corrupt)));
     }
 
+    /// A record of a kind the format of the log does not have is damage, not a
+    /// command the store refuses.
+    #[test]
+    fn a_record_of_a_wide_or_paged_kind_is_damage() {
+        let mut world = World::with_limits(&VolatileStore::create, limits());
+        let commands = wide_and_paged(&world, 1);
+        let served = world.admission(1, 7, b"payload", &[]);
+        let mut recovered = |command: &Command| {
+            let mut body = 1u16.to_be_bytes().to_vec();
+            encode_command_record(&mut body, command);
+            replay_frame_body(&body, &mut world.store)
+        };
+        for command in &commands {
+            assert!(matches!(recovered(command), Err(OpenError::Corrupt)));
+        }
+        assert!(recovered(&served).is_ok());
+    }
+
     /// A state that a defect of the store damaged, so that no opening would
     /// accept it, never replaces the checkpoint before it. Every attempt is
     /// refused as the first, whatever the store does since; writes are
@@ -4666,10 +4783,10 @@ mod tests {
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("store.sqlite");
         let limits = Limits {
-            stored_bytes: 1024 * 1024,
-            references: References::new(256),
+            budget: Budget::of(1024 * 1024),
+            references: Shares::of(256),
             exchange_slots: ExchangeSlots::new(128),
-            receipt_slots: ReceiptSlots::new(256),
+            receipt_slots: ReceiptLimit::of(256),
             ..fixture_limits()
         };
         let mut world = World::with_limits(
@@ -4816,7 +4933,7 @@ mod tests {
         let flags = u16::from_be_bytes([header[6], header[7]]);
         if version == 2 {
             if flags != 0x0001 {
-                return Err(OpenError::UnsupportedLogFormat);
+                return Err(OpenError::UnsupportedLogFormat(version));
             }
         } else if version != 1 || flags != 0 {
             return Err(OpenError::Corrupt);
@@ -4879,7 +4996,7 @@ mod tests {
             }
             match older_binary_reads(&mix) {
                 Ok(()) => assert_eq!(mix, unsealed),
-                Err(OpenError::UnsupportedLogFormat) => assert!(sealed_flag, "{mix:02x?}"),
+                Err(OpenError::UnsupportedLogFormat(2)) => assert!(sealed_flag, "{mix:02x?}"),
                 Err(OpenError::Corrupt) => assert!(!sealed_flag && mix != unsealed),
                 Err(error) => panic!("{error:?}"),
             }
@@ -4933,7 +5050,7 @@ mod tests {
         assert!(reads(&header).expect("sealed header"));
         assert!(matches!(
             older_binary_reads(&header),
-            Err(OpenError::UnsupportedLogFormat)
+            Err(OpenError::UnsupportedLogFormat(2))
         ));
         // Sealing again changes nothing.
         seal_segment(&file).expect("seal again");

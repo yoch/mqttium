@@ -161,21 +161,15 @@ pub(super) fn purge(
     })
 }
 
-/// One grouped read: per target, its durable QoS 1/2 obligations, the
-/// payload bytes they hold and its last obligation at QoS 0. A stored
-/// session has at most one entry.
+pub(super) const QUEUED: &str = "SELECT target,qos FROM obligations LIMIT ?1";
+
+/// Per target, in order, its durable QoS 1/2 obligations and whether it has
+/// obligations at QoS 0, from one read of the table. A stored session has at
+/// most one entry.
 pub(super) fn queued_counts(conn: &Connection) -> Result<Vec<QueuedCount>, Fault> {
     let deliveries = InventoryRows::FORMAT.obligations;
-    let mut out: Vec<QueuedCount> = Vec::new();
-    // The payload length is an 8-byte big-endian BLOB, which SQL cannot
-    // sum: one scan in the order of the index `obligations_by_target` is
-    // grouped here instead.
-    let mut statement = conn.prepare_cached(
-        "SELECT o.target,y.length,o.qos,o.publication,o.idx FROM obligations o \
-         JOIN publications p ON p.id=o.publication \
-         JOIN payloads y ON y.id=p.payload \
-         ORDER BY o.target,o.qos,o.publication,o.idx LIMIT ?1",
-    )?;
+    let mut counts = BTreeMap::new();
+    let mut statement = conn.prepare_cached(QUEUED)?;
     let mut rows = statement.query([past(deliveries)])?;
     let mut seen = 0usize;
     while let Some(row) = rows.next()? {
@@ -185,28 +179,16 @@ pub(super) fn queued_counts(conn: &Connection) -> Result<Vec<QueuedCount>, Fault
         }
         let target =
             SessionId::from_be_slice(reader::borrow_blob(row, 0, 8)?).map_err(|_| Corrupt)?;
-        if out.last().is_none_or(|last| last.target != target) {
-            out.try_reserve(1)
-                .map_err(|_| ReadError::AllocationFailed)?;
-            out.push(QueuedCount {
-                target,
-                messages: 0,
-                payload_bytes: 0,
-                last_qos0: None,
-            });
-        }
-        let count = out.last_mut().ok_or(Corrupt)?;
-        if row.get::<_, i64>(2)? == 0 {
-            count.last_qos0 = Some(DeliveryId {
-                publication: PublicationId::from_be_slice(reader::borrow_blob(row, 3, 32)?)
-                    .map_err(|_| Corrupt)?,
-                index: u32::try_from(row.get::<_, i64>(4)?).map_err(|_| Corrupt)?,
-            });
+        let count = counts.entry(target).or_insert(QueuedCount {
+            target,
+            messages: 0,
+            qos0: false,
+        });
+        if row.get::<_, i64>(1)? == 0 {
+            count.qos0 = true;
         } else {
-            let length = blob_u64(reader::borrow_blob(row, 1, 8)?)?;
             count.messages += 1;
-            count.payload_bytes = count.payload_bytes.checked_add(length).ok_or(Corrupt)?;
         }
     }
-    Ok(out)
+    Ok(counts.into_values().collect())
 }

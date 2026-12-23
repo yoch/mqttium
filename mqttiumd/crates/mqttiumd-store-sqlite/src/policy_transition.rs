@@ -16,8 +16,6 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const DATABASE_BYTES: i64 = 128 * 1024 * 1024;
-
 #[derive(Debug, PartialEq, Eq)]
 pub struct PolicyInventory {
     pub sha256: [u8; 32],
@@ -120,17 +118,6 @@ fn check_schema(conn: &Connection) -> Result<(), PolicyMaintenanceError> {
     if version != SECURE_SCHEMA_VERSION {
         return Err(PolicyMaintenanceError::WrongSchema(version));
     }
-    let pages: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
-    let size: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))?;
-    if pages < 1 || size < 1 {
-        return Err(PolicyMaintenanceError::Read(ReadError::InvalidData));
-    }
-    if pages
-        .checked_mul(size)
-        .is_none_or(|bytes| bytes > DATABASE_BYTES)
-    {
-        return Err(PolicyMaintenanceError::Read(ReadError::LimitExceeded));
-    }
     let mut table = conn.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
     )?;
@@ -149,7 +136,7 @@ fn check_schema(conn: &Connection) -> Result<(), PolicyMaintenanceError> {
 // Fixed queries for the secure schema. Include the semantic schema and owner rows that
 // must stay fixed. Exclude only the two authority tables that can change. Do
 // not depend on page layout, checkpoints, query planner or row insertion order.
-const BUSINESS_ROWS: [(&str, &str); 16] = [
+const BUSINESS_ROWS: [(&str, &str); 17] = [
     (
         "sqlite_schema",
         "SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name",
@@ -181,6 +168,10 @@ const BUSINESS_ROWS: [(&str, &str); 16] = [
         "SELECT * FROM inbound ORDER BY session,packet_id",
     ),
     (
+        "replay_streams",
+        "SELECT * FROM replay_streams ORDER BY session,filter",
+    ),
+    (
         "security_session_owners",
         "SELECT * FROM security_session_owners ORDER BY session",
     ),
@@ -189,7 +180,7 @@ const BUSINESS_ROWS: [(&str, &str); 16] = [
 fn business_sha256(conn: &Connection) -> Result<[u8; 32], PolicyMaintenanceError> {
     let mut meter = reader::Meter::new(ReadBudget::complete());
     let mut hash = Sha256::new();
-    hash.update(b"mqttiumd/policy-business-state/schema15/v1\0");
+    hash.update(b"mqttiumd/policy-business-state/schema19/v1\0");
     for (name, sql) in BUSINESS_ROWS {
         hash.update(name.as_bytes());
         hash.update([0]);
@@ -242,6 +233,12 @@ fn check_references(
             !state
                 .sessions
                 .get(&target.session)
+                .is_some_and(|session| session.state == SessionState::Active)
+        })
+        || state.replay_streams.keys().any(|(session, _)| {
+            !state
+                .sessions
+                .get(session)
                 .is_some_and(|session| session.state == SessionState::Active)
         })
         || state.inbound.iter().any(|((source, _), exchange)| {

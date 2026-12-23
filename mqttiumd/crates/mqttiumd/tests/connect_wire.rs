@@ -405,23 +405,22 @@ fn refused_and_closed(broker: &Broker, connect: &[u8]) -> (Read1, bool) {
 #[test]
 fn an_unsupported_protocol_level_is_refused_then_closed() {
     let broker = Broker::start();
-    // A valid MQTT 5 CONNECT whose only change is the level byte (6: a
-    // client extending MQTT 5, Property Length before the ClientID), and
-    // the same level in the layout of MQTT 3.1.1 (no Property Length).
-    let v5_shaped = {
-        let mut body = connect_body(V5, 0x02, b"level-six", &[]);
-        body[6] = 6;
-        body
-    };
-    let v4_shaped = connect_body(6, 0x02, b"level-six", &[]);
+    // Two levels the broker does not support, one below and one above. Each
+    // in a valid MQTT 5 CONNECT whose only change is the level byte (a client
+    // extending MQTT 5, Property Length before the ClientID), and in the
+    // layout of MQTT 3.1.1 (no Property Length).
+    let requests = [3u8, 6].into_iter().flat_map(|level| {
+        let mut v5_shaped = connect_body(V5, 0x02, b"level-other", &[]);
+        v5_shaped[6] = level;
+        [v5_shaped, connect_body(level, 0x02, b"level-other", &[])]
+    });
     // The clause obliges the close; the answer before it is the broker's
     // choice among those this witness accepts: none, a complete MQTT 5
     // CONNACK 0x84, or the complete 3.1.1 CONNACK of return code 0x01
     // (what MQTT 3.1.1 MQTT-3.1.2-2 requires of a server for a level it
     // does not support; this broker's answer).
-    let answers: Vec<_> = [v5_shaped, v4_shaped]
-        .iter()
-        .map(|body| refused_and_closed(&broker, &packet(0x10, body)))
+    let answers: Vec<_> = requests
+        .map(|body| refused_and_closed(&broker, &packet(0x10, &body)))
         .collect();
     for (first, _) in &answers {
         assert!(
@@ -797,61 +796,51 @@ fn client_ids_of_1_to_23_allowed_characters_are_accepted() {
 /// gets a refusing CONNACK (reason >= 0x80) and the connection is closed.
 #[test]
 fn a_refusing_connack_is_followed_by_the_close() {
-    /// A broker whose connection limit admits the Will table's bound of
-    /// connections and more (1,100), whatever the build's default, under
-    /// the longest CONNECT budget (`Broker::start_patient`): filling the
-    /// table opens 1,024 durable sessions.
+    const WILLS: usize = 8;
+
+    /// A broker that holds at most `WILLS` Wills.
     fn broker_for_wills() -> Broker {
-        Broker::start_patient(&["--max-connections", "1100"])
+        let conf = std::env::temp_dir().join(format!(
+            "mqttiumd-connect-wire-wills-{}-{}.conf",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&conf, format!("mqttiumd_max_wills {WILLS}\n")).expect("conf");
+        let broker = Broker::start_with(false, &["-c", conf.to_str().unwrap()]);
+        std::fs::remove_file(&conf).expect("conf");
+        broker
     }
 
-    /// Fills the broker's table of Will intents to its bound (1,024) with
-    /// level-5 sessions that each connect with a Will and stay connected
+    /// Fills the broker's table of Will intents to its bound with level-5
+    /// sessions that each connect with a Will and stay connected
     /// (returned, to be held): the next CONNECT with a Will cannot open its
     /// session, a store rejection for capacity that is not the session
     /// quota (0x97), answered with the Reason Code 0x80. Returns the held
     /// connections and that CONNECT.
     fn will_table_full(broker: &Broker) -> (Vec<Client>, Vec<u8>) {
-        const WILLS: usize = 1_024;
-        const MAKERS: usize = 8;
         let mut will = vec![0];
         bytes_field(b"will/t", &mut will);
         bytes_field(b"gone", &mut will);
-        let addr = broker.addr;
-        let will = &will;
-        let held = std::thread::scope(|scope| {
-            let makers: Vec<_> = (0..MAKERS)
-                .map(|maker| {
-                    scope.spawn(move || {
-                        (maker..WILLS)
-                            .step_by(MAKERS)
-                            .map(|index| {
-                                let mut client = Client::open_at(addr);
-                                client.send(&lasting_connect(
-                                    V5,
-                                    0x02 | 0x04 | 0x08,
-                                    format!("will-{index}").as_bytes(),
-                                    will,
-                                ));
-                                let read = client.read();
-                                assert!(
-                                    is_success(&read),
-                                    "conformance-guard: will-stored ({index}: {read:02x?})"
-                                );
-                                client
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            makers
-                .into_iter()
-                .flat_map(|maker| maker.join().unwrap())
-                .collect()
-        });
+        let held = (0..WILLS)
+            .map(|index| {
+                let mut client = Client::open(broker);
+                client.send(&lasting_connect(
+                    V5,
+                    0x02 | 0x04 | 0x08,
+                    format!("will-{index}").as_bytes(),
+                    &will,
+                ));
+                let read = client.read();
+                assert!(
+                    is_success(&read),
+                    "conformance-guard: will-stored ({index}: {read:02x?})"
+                );
+                client
+            })
+            .collect();
         (
             held,
-            lasting_connect(V5, 0x02 | 0x04 | 0x08, b"one-will-too-many", will),
+            lasting_connect(V5, 0x02 | 0x04 | 0x08, b"one-will-too-many", &will),
         )
     }
 
@@ -1812,61 +1801,51 @@ fn a_refusal_connack_has_session_present_0() {
         }
         refused.read()
     };
-    /// A broker whose connection limit admits the Will table's bound of
-    /// connections and more (1,100), whatever the build's default, under
-    /// the longest CONNECT budget (`Broker::start_patient`): filling the
-    /// table opens 1,024 durable sessions.
+    const WILLS: usize = 8;
+
+    /// A broker that holds at most `WILLS` Wills.
     fn broker_for_wills() -> Broker {
-        Broker::start_patient(&["--max-connections", "1100"])
+        let conf = std::env::temp_dir().join(format!(
+            "mqttiumd-connect-wire-wills-{}-{}.conf",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&conf, format!("mqttiumd_max_wills {WILLS}\n")).expect("conf");
+        let broker = Broker::start_with(false, &["-c", conf.to_str().unwrap()]);
+        std::fs::remove_file(&conf).expect("conf");
+        broker
     }
 
-    /// Fills the broker's table of Will intents to its bound (1,024) with
-    /// level-5 sessions that each connect with a Will and stay connected
+    /// Fills the broker's table of Will intents to its bound with level-5
+    /// sessions that each connect with a Will and stay connected
     /// (returned, to be held): the next CONNECT with a Will cannot open its
     /// session, a store rejection for capacity that is not the session
     /// quota (0x97), answered with the Reason Code 0x80. Returns the held
     /// connections and that CONNECT.
     fn will_table_full(broker: &Broker) -> (Vec<Client>, Vec<u8>) {
-        const WILLS: usize = 1_024;
-        const MAKERS: usize = 8;
         let mut will = vec![0];
         bytes_field(b"will/t", &mut will);
         bytes_field(b"gone", &mut will);
-        let addr = broker.addr;
-        let will = &will;
-        let held = std::thread::scope(|scope| {
-            let makers: Vec<_> = (0..MAKERS)
-                .map(|maker| {
-                    scope.spawn(move || {
-                        (maker..WILLS)
-                            .step_by(MAKERS)
-                            .map(|index| {
-                                let mut client = Client::open_at(addr);
-                                client.send(&lasting_connect(
-                                    V5,
-                                    0x02 | 0x04 | 0x08,
-                                    format!("will-{index}").as_bytes(),
-                                    will,
-                                ));
-                                let read = client.read();
-                                assert!(
-                                    is_success(&read),
-                                    "conformance-guard: will-stored ({index}: {read:02x?})"
-                                );
-                                client
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            makers
-                .into_iter()
-                .flat_map(|maker| maker.join().unwrap())
-                .collect()
-        });
+        let held = (0..WILLS)
+            .map(|index| {
+                let mut client = Client::open(broker);
+                client.send(&lasting_connect(
+                    V5,
+                    0x02 | 0x04 | 0x08,
+                    format!("will-{index}").as_bytes(),
+                    &will,
+                ));
+                let read = client.read();
+                assert!(
+                    is_success(&read),
+                    "conformance-guard: will-stored ({index}: {read:02x?})"
+                );
+                client
+            })
+            .collect();
         (
             held,
-            lasting_connect(V5, 0x02 | 0x04 | 0x08, b"one-will-too-many", will),
+            lasting_connect(V5, 0x02 | 0x04 | 0x08, b"one-will-too-many", &will),
         )
     }
 

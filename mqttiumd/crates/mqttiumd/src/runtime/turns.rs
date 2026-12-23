@@ -14,17 +14,15 @@ pub(crate) struct Turns {
     next: u64,
 }
 
-impl Default for Turns {
-    fn default() -> Self {
+impl Turns {
+    pub(crate) fn new(sessions: usize) -> Self {
         Self {
             order: BTreeMap::new(),
-            places: SegmentedMap::with_limit(crate::writer::SESSIONS),
+            places: SegmentedMap::with_limit(sessions),
             next: 0,
         }
     }
-}
 
-impl Turns {
     #[inline]
     pub(crate) fn len(&self) -> usize {
         self.order.len()
@@ -88,7 +86,7 @@ mod tests {
     /// comes back.
     #[test]
     fn the_turns_are_those_of_a_plain_list() {
-        let mut turns = Turns::default();
+        let mut turns = Turns::new(16);
         let mut list: Vec<SessionId> = Vec::new();
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
         for _ in 0..20_000 {

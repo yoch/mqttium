@@ -2343,6 +2343,12 @@
       "why": "Uncertain session shutdown retains its phase and configured resource bounds."
     },
     {
+      "file": "contracts/examples/v1/invalid/product-session-shutdown-invalid-peers.json",
+      "code": "schema-violation",
+      "pointer": "/details/peers",
+      "why": "Uncertain session shutdown retains its phase and configured resource bounds."
+    },
+    {
       "file": "contracts/examples/v1/invalid/product-session-shutdown-missing-original-operation.json",
       "code": "schema-violation",
       "pointer": "",
@@ -2532,7 +2538,7 @@
       "file": "contracts/examples/v1/invalid/product-expiry-timer-budget-exceeded.json",
       "code": "schema-violation",
       "pointer": "/details/finite_timers",
-      "why": "A session has at most one keyed wakeup within the unchanged128-session budget."
+      "why": "The wakeups are counted on 32 bits, one for each session at most."
     },
     {
       "file": "contracts/examples/v1/invalid/trace-record-route-options-qos-bits.json",

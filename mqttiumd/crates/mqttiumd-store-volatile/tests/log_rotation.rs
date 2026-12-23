@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots, References};
+use mqttiumd_contract::capacity::ExchangeSlots;
 use mqttiumd_contract::command::{
     ClaimedPublication, Command, FinishDelivery, FrozenRecipe, InlineClaim, Recipe,
 };
@@ -29,7 +29,9 @@ use mqttiumd_lab::store::child_spawns::{settle, spawning};
 use mqttiumd_lab::store::conformance::{World, fixture_limits, operation_id, publication_id};
 use mqttiumd_lab::store::limits_conformance::every_file;
 use mqttiumd_store_api::progress::{Progress, advance};
-use mqttiumd_store_api::{AdminCommand, DurableState, DurableStore, Limits};
+use mqttiumd_store_api::{
+    AdminCommand, Budget, DurableState, DurableStore, Limits, ReceiptLimit, Shares,
+};
 use mqttiumd_store_sqlite::{OpenError, SqliteStore, StoragePolicy};
 use mqttiumd_store_volatile::LogStore;
 use mqttiumd_store_volatile::log::{CAP_WORKER_WAIT, ImageGate, StoreHook, StorePoint};
@@ -111,10 +113,10 @@ fn open_log_hooked(
 
 fn limits() -> Limits {
     Limits {
-        stored_bytes: 1024 * 1024,
-        references: References::new(256),
+        budget: Budget::of(1024 * 1024),
+        references: Shares::of(256),
         exchange_slots: ExchangeSlots::new(128),
-        receipt_slots: ReceiptSlots::new(256),
+        receipt_slots: ReceiptLimit::of(256),
         // Every seventh step creates a session: room for the longest run.
         max_sessions: 1024,
         ..fixture_limits()
@@ -1599,7 +1601,7 @@ fn older_binary_reads(path: &Path) -> Result<(), OpenError> {
     let flags = u16::from_be_bytes([header[6], header[7]]);
     if version == 2 {
         if flags != 0x0001 {
-            return Err(OpenError::UnsupportedLogFormat);
+            return Err(OpenError::UnsupportedLogFormat(version));
         }
     } else if version != 1 || flags != 0 {
         return Err(OpenError::Corrupt);
@@ -1638,7 +1640,7 @@ fn an_older_binary_refuses_every_directory_in_rotation() {
             if state.next().exists() {
                 in_rotation += 1;
                 assert!(
-                    matches!(read, Err(OpenError::UnsupportedLogFormat)),
+                    matches!(read, Err(OpenError::UnsupportedLogFormat(2))),
                     "{point:?}: {read:?}"
                 );
             }
@@ -1648,7 +1650,7 @@ fn an_older_binary_refuses_every_directory_in_rotation() {
             // was named), until the next rotation.
             match older_binary_reads(&state.wal()) {
                 Ok(()) => {}
-                Err(OpenError::UnsupportedLogFormat) => {
+                Err(OpenError::UnsupportedLogFormat(2)) => {
                     sealed_alone += 1;
                     assert_eq!(header_of(&state.wal()).0, FLAGS_SEALED);
                 }
@@ -2247,10 +2249,10 @@ fn an_image_is_the_state_at_its_rotation_whatever_comes_and_goes_since() {
     let dir = temp_dir("in-and-out");
     let path = dir.join("store.sqlite");
     let limits = Limits {
-        stored_bytes: 64 * 1024 * 1024,
-        references: References::new(16_384),
+        budget: Budget::of(64 * 1024 * 1024),
+        references: Shares::of(16_384),
         exchange_slots: ExchangeSlots::new(1_024),
-        receipt_slots: ReceiptSlots::new(65_536),
+        receipt_slots: ReceiptLimit::of(65_536),
         ..limits()
     };
     let create = |incarnation, limits| {
@@ -3765,7 +3767,7 @@ fn a_flipped_bit_of_the_flags_is_damage_and_unknown_flags_are_a_format() {
             open_log(&path, StoreIncarnation::new(9), limits(), None, true).expect_err(case);
         if case == "unknown flags" {
             assert!(
-                matches!(error, OpenError::UnsupportedLogFormat),
+                matches!(error, OpenError::UnsupportedLogFormat(2)),
                 "{case}: {error:?}"
             );
         } else {
@@ -3929,7 +3931,10 @@ fn a_single_bit_change_of_the_seal_never_lets_the_older_binary_omit_the_suffix()
         match copy.open() {
             Ok(store) => assert_eq!(store.snapshot().unwrap(), copy.expected, "bit {bit}"),
             Err(error) => assert!(
-                matches!(error, OpenError::Corrupt | OpenError::UnsupportedLogFormat),
+                matches!(
+                    error,
+                    OpenError::Corrupt | OpenError::UnsupportedLogFormat(2)
+                ),
                 "bit {bit}: {error:?}"
             ),
         }

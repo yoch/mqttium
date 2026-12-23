@@ -114,22 +114,36 @@ fn an_invalid_route_never_panics_or_claims_an_allocation_failure() {
     );
 }
 
-/// The bytes the file counted are what the opening of a store holds against its
-/// budget: payloads that are not those are a damage, not a size.
+/// What the file counted is what the opening of a store holds against its
+/// limits: rows that are not those are a damage, not a size.
 #[test]
-fn payloads_that_the_counter_does_not_match_are_a_damage() {
-    let path = fixture("payload-counter");
-    change(
-        &path,
-        "UPDATE meta SET used_payload_bytes = x'0000000000000001'",
-    );
-    let store = SqliteStore::open(&path).expect("physical opening succeeds");
-    assert_eq!(store.try_snapshot(), Err(ReadError::InvalidData));
-    assert_eq!(SqliteStore::inspect(&path), Err(ReadError::InvalidData));
-    assert_eq!(
-        store.recover(None, 64),
-        Err(RecoveryRefused::Read(ReadError::InvalidData))
-    );
+fn what_the_metadata_does_not_match_is_a_damage() {
+    for column in [
+        "used_payloads",
+        "used_payload_bytes",
+        "used_publication_bytes",
+        "used_wills",
+        "used_will_bytes",
+        "used_retained",
+        "used_retained_bytes",
+    ] {
+        let path = fixture(column);
+        change(
+            &path,
+            &format!("UPDATE meta SET {column} = x'0000000000000001'"),
+        );
+        assert_eq!(
+            SqliteStore::inspect(&path),
+            Err(ReadError::InvalidData),
+            "{column}"
+        );
+        let store = SqliteStore::open(&path).expect("physical opening succeeds");
+        assert_eq!(store.try_snapshot(), Err(ReadError::InvalidData));
+        assert_eq!(
+            store.recover(None, 64),
+            Err(RecoveryRefused::Read(ReadError::InvalidData))
+        );
+    }
 }
 
 #[test]

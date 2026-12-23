@@ -259,11 +259,7 @@ fn assert_all_props(packet: Packet, expected_qos: Qos, expected_payload: &[u8]) 
         props.correlation_data.as_ref().map(|b| b.as_slice()),
         Some(&[0x00, 0xde, 0xad, 0xbe, 0xef, 0xff][..])
     );
-    let user: Vec<(&[u8], &[u8])> = props
-        .user_properties
-        .iter()
-        .map(|(k, v)| (k.as_slice(), v.as_slice()))
-        .collect();
+    let user: Vec<(&[u8], &[u8])> = props.user_properties.iter().collect();
     assert_eq!(
         user,
         vec![

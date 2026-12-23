@@ -120,22 +120,47 @@ providing a product history table.
 | `mut-reexecute-retired` | `NoReexecution` fails when replay of a collected operation materializes its previously unused reserved identities. |
 | `mut-producer-ownership` | `RetainedIndependentOfProducer` fails when destroying the producer clears the retained reference. |
 | `reach-ownership` | `NoOwnershipWitness` is intentionally violated after receipt collection, replacement and producer destruction while B and both admitted V1 replays still own V1, and the topic independently retains V2. |
+| `repaired-inline-clears-stream` | Starting with a stale paged `replay_streams` row and one crash, inline `RH=0` replay clears the stale stream atomically while keeping `CountersMatchTables` (`used_retained`, `used_retained_bytes`, `used_publication_bytes`) exact. |
+| `mut-stale-paged-on-inline-restart` | `NoStaleStreamDuplicate` fails when inline `RH=0` replay leaves an existing `replay_streams` row behind, allowing duplicate replay. |
 
 Each negative configuration must fail its exact declared invariant. Parsing,
 compilation, timeouts, other invariants and incomplete exploration are not
 successful detections. These are specification mutations, separate from
 compiled product mutations and system-client reception.
 
+## Paged replay
+
+A SUBSCRIBE that matches many retained values is served in pages. Each of their
+rules is in the model of the mechanism it belongs to:
+
+| Rule | Model |
+| - | - |
+| A SUBSCRIBE that serves the same filter whole, in its commit, ends the replay in pages | `MRetainedOwnership`, `mut-stale-paged-on-inline-restart` |
+| When a page is asked, on a store with room or full, and what a restart, a disconnection or an UNSUBSCRIBE leaves | `MReplayRoom` in [`../inline-lease`](../inline-lease/README.md) |
+| The copies take their place at the cutoff of their SUBSCRIBE, among the live messages and the claims made inline, with two replays too | [`../delivery-order`](../delivery-order/README.md) |
+| What a page and the place of a replay add to the totals, and an opening under the same limits | `MStoredBudget` in [`../budget`](../budget/README.md) |
+| Live QoS 0 waits for the copies | [`../qos0-hold`](../qos0-hold/README.md) and `MReplayRoom` |
+
+Two situations have tests and no model. A replay started again in pages by a
+SUBSCRIBE of the same filter: `a_page_serves_the_replay_it_was_asked_for` for
+the stores, `a_late_page_leaves_the_replay_that_follows_it` and
+`the_replays_follow_the_subscriptions` for the owner. A retained value replaced
+during its replay, which comes once, as the live message:
+`a_large_replay_comes_in_pages` for the stores,
+`a_replay_without_its_last_answer_refuses_claims` and
+`the_end_of_a_stream_reads_from_the_start` for the owner.
+
 ## Correspondence
 
-The sidecar stays `specification` and `tests: []`; no exact TLC-to-Rust trace
-refinement is registered. The following replay column identifies implementation
-obligations rather than claiming this model-only lot executed them.
+The sidecar stays `specification`: the tests it names play the mutations, and no
+exact TLC-to-Rust trace refinement is registered. The following replay column
+identifies implementation obligations.
 
 | Model action | Implementation predicate | Replay |
 | - | - | - |
 | `SubmitReplay` | Freeze one canonical subscription request and reserved causal range before persistence; uncertainty keeps that request identity. | Canonical replay recipe and operation-correlation tests. |
-| `CommitReplay` | In one store cut, evaluate ordered eligible filter occurrences against the retained inventory and create distinct immutable replay publications/deliveries. | Both-store ordered RH/overlap/frozen-version tests and commit barriers. |
+| `CommitReplay` | In one store cut, evaluate ordered eligible filter occurrences against the retained inventory, delete any stale `replay_streams` row for the filter, and create distinct immutable replay publications/deliveries. | Both-store ordered RH/overlap/frozen-version tests and commit barriers; `a_replay_asked_for_again_without_a_topic_ends`: a SUBSCRIBE that serves its filter whole leaves no stream. |
+| `ServeStaleStreamPage` | A pre-existing paged `replay_streams` row may complete before an inline restart, but must not survive after inline `CommitReplay` to emit a duplicate copy. | `a_replay_asked_for_again_without_a_topic_ends` |
 | `ResolveSameOperation` | Return the original committed replay result without reading the latest slot as a new selection. | Authentic held/lost subscription-result reception. |
 | `ConsumeResult` | Known correlated result is applied before confirmation/retirement. | Owner projection/SUBACK and receipt-hole tests. |
 | `CollectReceipt` | Detailed receipt collection preserves independent retained/delivery state and closes the entire reserved identity range. | Both-store collection/range non-reexecution tests; detailed frontier mechanics remain in the receipt model. |

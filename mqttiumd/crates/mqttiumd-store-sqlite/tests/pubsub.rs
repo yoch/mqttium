@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots, ReceiptSlots, Resource};
+use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots, Resource};
 use mqttiumd_contract::command::{
     ChangeSubscriptions, ClaimDelivery, Command, ConsumeDelivery, FinishDelivery, FrozenRecipe,
     Recipe,
@@ -12,14 +12,14 @@ use mqttiumd_contract::effects::RecoveredFact;
 use mqttiumd_contract::ids::{DeliveryId, OutboundPacketId, Revision};
 use mqttiumd_contract::outcome::{CommitFacts, RejectReason, StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::{Qos, SharedBytes};
-use mqttiumd_contract::pubsub::SubscriptionChange;
+use mqttiumd_contract::pubsub::{SubscriptionChange, WorkCursor};
 use mqttiumd_lab::store::conformance::{
     TOPIC, World, accounts_match_what_is_held, altered, fixture_limits, open, operation_id,
     publication_id,
 };
 use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_store_api::{
-    Durability, DurableStore, Limits, ReadError, RecoveryRefused, UnknownCause,
+    Durability, DurableStore, Limits, ReadError, ReceiptLimit, RecoveryRefused, UnknownCause,
 };
 use mqttiumd_store_sqlite::{OpenError, SqliteStore};
 
@@ -120,6 +120,7 @@ fn subscriptions_claims_and_last_reference_survive_reopen_without_resurrection()
     assert_eq!(open(&mut memory.store), epoch);
     let inventory = reopened.recover(None, 64).unwrap();
     assert_eq!(inventory, memory.store.recover(None, 64).unwrap());
+    let queued = memory.store.snapshot().unwrap();
     assert!(
         inventory
             .facts
@@ -131,7 +132,9 @@ fn subscriptions_claims_and_last_reference_survive_reopen_without_resurrection()
                 target: memory.c,
                 target_revision: Revision::new(1),
                 qos: Qos::AtLeastOnce,
-                claim: Some(recovered_claim)
+                claim: Some(recovered_claim),
+                cause: mqttiumd_contract::command::DeliveryCause::LiveExact,
+                order_rev: queued.obligations[&delivery(1)].order_rev,
             })
     );
     let terminal = finish(epoch, 7, memory.c, 1, 4);
@@ -232,7 +235,7 @@ fn new_commands_preserve_unknown_outcomes_and_reconcile_the_same_operation() {
         };
         assert_eq!(
             sqlite.store.established(operation),
-            Ok(Some(StoreOutcome::Committed(facts.in_receipt())))
+            Ok(Some(StoreOutcome::Committed(facts)))
         );
         assert_eq!(
             sqlite.store.snapshot().unwrap(),
@@ -288,7 +291,9 @@ fn work_validates_unclaimed_discriminants_before_selecting_qos_or_cursor() {
             "{mutation}"
         );
         assert_eq!(
-            world.store.read_work(world.b, Some(delivery), 8),
+            world
+                .store
+                .read_work(world.b, Some(WorkCursor::unordered(delivery)), 8),
             Err(ReadError::InvalidData),
             "a cursor must not hide {mutation}"
         );
@@ -780,7 +785,7 @@ fn claim_delivery_at_exchange_slot_limit_preserves_refusal_priority_without_trip
     let path = fresh_path("claim-capacity-priority");
     let limits = Limits {
         exchange_slots: ExchangeSlots::new(1),
-        receipt_slots: ReceiptSlots::new(64),
+        receipt_slots: ReceiptLimit::of(64),
         ..fixture_limits()
     };
     let mut world = World::with_limits(

@@ -9,7 +9,7 @@
 //! one at QoS 0 is not refused then: it loses its copies, or its value too.
 use super::conformance::{
     INCARNATION, TOPIC, World, accounts_match_what_is_held, admission_in, altered, budget_for,
-    fixture_limits, open, operation_id, publication_id,
+    fixture_limits, message_bytes, open, operation_id, publication_id,
 };
 use super::durable::*;
 use super::ownership_conformance::{DenyTopic, claim_of, open_command, opened, purge_all};
@@ -28,7 +28,7 @@ use mqttiumd_contract::ids::{
 use mqttiumd_contract::message_expiry::MessageExpiry;
 use mqttiumd_contract::outcome::{CommitFacts, RejectReason, StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::{Qos, SharedBytes};
-use mqttiumd_contract::properties::PublishProperties;
+use mqttiumd_contract::properties::{PublishProperties, UserProperties};
 use mqttiumd_contract::session::{
     SessionAction, SessionEndReason, SessionExpiry, SessionGuard, SessionLifecycle,
 };
@@ -39,10 +39,10 @@ use mqttiumd_contract::will::{WillPublication, WillSpec, WillState};
 #[must_use]
 pub fn limits() -> Limits {
     let mut limits = fixture_limits();
-    limits.stored_bytes = 20 * 1024;
-    limits.references = References::new(RECIPIENTS);
+    limits.budget = Budget::of(20 * 1024);
+    limits.references = Shares::of(RECIPIENTS);
     limits.exchange_slots = ExchangeSlots::new(4_096);
-    limits.receipt_slots = ReceiptSlots::new(65_536);
+    limits.receipt_slots = ReceiptLimit::of(65_536);
     limits.max_targets_per_admission = 16;
     limits.max_sessions = 16;
     limits
@@ -85,31 +85,45 @@ pub fn taken(state: &DurableState, gone: &dyn Fn(Holder<'_>) -> bool) -> Taken {
         }
     }
     let mut retained = 0;
+    let mut producers = 0;
     for (topic, record) in &state.retained {
         if !gone(Holder::Retained(topic)) {
             let payload = state.publications[&record.publication].payload;
             *holders.entry(payload).or_default() += 1;
             publications.insert(record.publication);
-            retained += length(&payload) + described(&record.publication) + 1_024;
+            let producer = named(&record.producer_client_id, record.producer_owner.as_deref());
+            retained += length(&payload) + described(&record.publication) + producer + 1_024;
+            producers += producer;
         }
     }
     let wills = state
         .wills
         .iter()
         .filter(|(id, _)| !gone(Holder::Will(**id)))
-        .map(|(_, will)| (will.spec.payload.len() + will.spec.topic.len()) as u64 + 1_024);
+        .map(|(_, will)| {
+            let owner = will.owner.as_ref().map(SharedBytes::as_slice);
+            (will.spec.payload.len() + will.spec.topic.len()) as u64
+                + named(will.client_id.as_slice(), owner)
+                + 1_024
+        });
     let messages: u64 = holders
         .iter()
         .map(|(id, count)| length(id) + 1_024 + 256 * (count - 1))
         .sum();
     let described: u64 = publications.iter().map(described).sum();
     Taken {
-        messages: messages + described,
+        messages: messages + described + producers,
         recipients: holders.values().sum(),
         retained,
         wills: wills.clone().count() as u64,
         will_bytes: wills.sum(),
     }
+}
+
+/// The length of a ClientID and of a user: a Will keeps those of its client,
+/// a retained message those of the client that sent it.
+fn named(client: &[u8], user: Option<&[u8]>) -> u64 {
+    (client.len() + user.map_or(0, <[u8]>::len)) as u64
 }
 
 /// The length of properties as a store writes them.
@@ -147,7 +161,7 @@ impl Taken {
     }
 }
 
-struct Random(u64);
+pub(super) struct Random(pub(super) u64);
 
 impl Random {
     /// SplitMix64.
@@ -158,10 +172,10 @@ impl Random {
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^ (z >> 31)
     }
-    fn below(&mut self, bound: usize) -> usize {
+    pub(super) fn below(&mut self, bound: usize) -> usize {
         (self.next() % bound as u64) as usize
     }
-    fn one_of<T: Copy>(&mut self, items: &[T]) -> Option<T> {
+    pub(super) fn one_of<T: Copy>(&mut self, items: &[T]) -> Option<T> {
         (!items.is_empty()).then(|| items[self.below(items.len())])
     }
 }
@@ -208,6 +222,13 @@ fn message(length: usize, described: u64, holders: u64, exchange: bool) -> u64 {
     }
 }
 
+/// A client that may have a Will, and its user: each has its own length.
+fn client(number: usize) -> (Vec<u8>, Option<Vec<u8>>) {
+    let name = format!("will-{number}{}", "/device".repeat(9 * number));
+    let user = (!number.is_multiple_of(3)).then(|| b"alice".repeat(8 * number));
+    (name.into_bytes(), user)
+}
+
 /// The sessions that may receive a message.
 fn active(state: &DurableState) -> Vec<SessionId> {
     let sessions = state.sessions.iter();
@@ -217,14 +238,16 @@ fn active(state: &DurableState) -> Vec<SessionId> {
         .collect()
 }
 
-/// What a retained message takes with its copies for `targets` sessions.
-fn kept(length: usize, described: u64, targets: usize, qos: Qos) -> Taken {
+/// What a retained message takes with its copies for `targets` sessions, and
+/// the names of its `producer` (`named`).
+fn kept(length: usize, described: u64, producer: u64, targets: usize, qos: Qos) -> Taken {
     let value = u64::from(length > 0);
+    let producer = value * producer;
     let holders = value + targets as u64;
     Taken {
-        messages: message(length, described, holders, qos == Qos::ExactlyOnce),
+        messages: message(length, described, holders, qos == Qos::ExactlyOnce) + producer,
         recipients: holders,
-        retained: message(length, described, value, false),
+        retained: message(length, described, value, false) + producer,
         ..Taken::default()
     }
 }
@@ -361,7 +384,8 @@ impl<S: DurableStore> Run<'_, S> {
         let properties = PublishProperties {
             payload_format_indicator: Some(1),
             correlation_data: (kept == 0).then(|| pairs[0].1.clone()),
-            user_properties: std::sync::Arc::from(&pairs[..kept]),
+            user_properties: UserProperties::from_pairs(pairs[..kept].iter().cloned())
+                .expect("short"),
             ..PublishProperties::default()
         };
         let mut canonical = Vec::new();
@@ -413,16 +437,16 @@ impl<S: DurableStore> Run<'_, S> {
         let judged = |adds: &Taken| {
             let after = left.and(*adds);
             let [messages, wills, first] = shared(
-                limits.stored_bytes,
+                limits.budget.stored,
                 (held.messages, held.will_bytes),
                 (after.messages, after.will_bytes),
             );
             let [recipients, count, second] = shared(
-                limits.references.get(),
+                limits.references.whole,
                 (held.recipients, held.wills),
                 (after.recipients, after.wills),
             );
-            let retained = over(held.retained, after.retained, limits.stored_bytes / 2);
+            let retained = over(held.retained, after.retained, limits.budget.stored / 2);
             let short = if messages || wills || retained {
                 Some(Resource::PayloadBytes)
             } else {
@@ -581,8 +605,15 @@ impl<S: DurableStore> Run<'_, S> {
         }
         let (command, properties) = self.annotated(command);
         let described = topic.len() as u64 + properties;
-        let adds = kept(payload.len(), described, targets.len(), qos);
+        let producer = self.producer(before);
+        let adds = kept(payload.len(), described, producer, targets.len(), qos);
         self.replace(before, topic, &command, &adds);
+    }
+
+    /// The names that a retained message of the producer keeps.
+    fn producer(&self, before: &DurableState) -> u64 {
+        let session = &before.sessions[&self.w.producer];
+        named(&session.client_id, session.owner.as_deref())
     }
 
     /// Applies a retained message, which takes the place of the one before it
@@ -705,8 +736,8 @@ impl<S: DurableStore> Run<'_, S> {
         clean: bool,
         will: Option<WillSpec>,
     ) {
-        let client = format!("will-{number}");
-        let client = client.as_bytes();
+        let (client, user) = client(number);
+        let (client, user) = (client.as_slice(), user.as_deref());
         // One Will of a client at a time: the broker waits for the last one.
         if before
             .wills
@@ -718,14 +749,15 @@ impl<S: DurableStore> Run<'_, S> {
         let found = Self::session(before, client);
         let adds = will.as_ref().map_or(Taken::default(), |will| Taken {
             wills: 1,
-            will_bytes: message(will.payload.len(), will.topic.len() as u64, 1, false),
+            will_bytes: message(will.payload.len(), will.topic.len() as u64, 1, false)
+                + named(client, user),
             ..Taken::default()
         });
         let command = open_command(
             self.w.epoch,
             self.sequence,
             client,
-            Some(b"alice"),
+            user,
             found.map(|(_, guard, _)| guard),
             clean,
             will,
@@ -747,8 +779,8 @@ impl<S: DurableStore> Run<'_, S> {
     /// A client leaves: its Will is to be published, or dropped; its
     /// session stays, or ends; or its user loses every right.
     fn disconnect(&mut self, before: &DurableState) {
-        let client = format!("will-{}", self.random.below(CLIENTS));
-        let client = client.as_bytes();
+        let (client, _) = client(self.random.below(CLIENTS));
+        let client = client.as_slice();
         let Some((session, guard, attached)) = Self::session(before, client) else {
             return;
         };
@@ -806,16 +838,19 @@ impl<S: DurableStore> Run<'_, S> {
 
     /// The Will `id`, which waits, becomes a message for `targets`.
     fn publish_will_to(&mut self, before: &DurableState, id: OperationId, targets: &[SessionId]) {
-        let spec = &before.wills[&id].spec;
+        let will = &before.wills[&id];
+        let spec = &will.spec;
         let kept = u64::from(spec.retain && !spec.payload.is_empty());
         let holders = kept + targets.len() as u64;
+        let owner = will.owner.as_ref().map(SharedBytes::as_slice);
+        let producer = kept * named(will.client_id.as_slice(), owner);
         let command = will_message(before, self.w.epoch, self.sequence, id, targets);
         let topic = spec.retain.then_some(spec.topic.as_slice());
         let described = spec.topic.len() as u64;
         let adds = Taken {
-            messages: message(spec.payload.len(), described, holders, false),
+            messages: message(spec.payload.len(), described, holders, false) + producer,
             recipients: holders,
-            retained: message(spec.payload.len(), described, kept, false),
+            retained: message(spec.payload.len(), described, kept, false) + producer,
             ..Taken::default()
         };
         self.apply(
@@ -910,13 +945,19 @@ impl<S: DurableStore> Run<'_, S> {
         let after = self.state();
         assert_eq!(accounts_match_what_is_held(&after), Ok(()));
         let held = taken(&after, NOBODY);
-        assert_eq!(after.accounts.message_share(), held.messages);
-        assert_eq!(after.accounts.will_share(), held.will_bytes);
+        assert_eq!(
+            after.accounts.message_share(&after.limits.budget),
+            held.messages
+        );
+        assert_eq!(
+            after.accounts.will_share(&after.limits.budget),
+            held.will_bytes
+        );
         assert_eq!(after.accounts.references.get(), held.recipients);
         assert_eq!(after.accounts.wills, held.wills);
-        assert!(held.messages + held.will_bytes <= self.limits.stored_bytes);
-        assert!(held.recipients + held.wills <= self.limits.references.get());
-        assert!(held.retained <= self.limits.stored_bytes / 2);
+        assert!(held.messages + held.will_bytes <= self.limits.budget.stored);
+        assert!(held.recipients + held.wills <= self.limits.references.whole);
+        assert!(held.retained <= self.limits.budget.stored / 2);
     }
 
     /// The state before the next command, those before it checked.
@@ -933,8 +974,9 @@ impl<S: DurableStore> Run<'_, S> {
     fn fill(mut self) -> Self {
         const KEPT: &[u8] = b"r/kept";
         const LONGEST: usize = 700;
-        let share = self.limits.stored_bytes;
-        let value = |length| kept(length, KEPT.len() as u64, 0, Qos::AtMostOnce).messages;
+        let share = self.limits.budget.stored;
+        let producer = self.producer(&self.state());
+        let value = |length| kept(length, KEPT.len() as u64, producer, 0, Qos::AtMostOnce).messages;
         // Two Wills fit once the messages keep to their share; the clients
         // after those are refused.
         self.make_room(1, 1);
@@ -1034,14 +1076,15 @@ impl<S: DurableStore> Run<'_, S> {
     ) -> bool {
         let payload = vec![7; length];
         let command = admitted(&self.w, self.sequence, topic, &payload, qos, targets);
-        let adds = kept(length, topic.len() as u64, targets.len(), qos);
+        let producer = self.producer(before);
+        let adds = kept(length, topic.len() as u64, producer, targets.len(), qos);
         self.replace(before, topic, &command, &adds)
     }
 
     /// The bytes and the recipients that messages may still take.
     fn room(&self, before: &DurableState) -> (u64, u64) {
         let held = taken(before, NOBODY);
-        let bytes = self.limits.stored_bytes;
+        let bytes = self.limits.budget.stored;
         (
             (bytes - bytes / 8).saturating_sub(held.messages),
             (RECIPIENTS - RECIPIENTS / 8).saturating_sub(held.recipients),
@@ -1175,7 +1218,7 @@ pub fn another_budget<S: DurableStore>(
     const PAYLOAD: [u8; 100] = [7; 100];
     let each = message_bytes(1, (PAYLOAD.len() + TOPIC.len()) as u64);
     let budget = |messages: u64| Limits {
-        stored_bytes: budget_for(messages * each),
+        budget: Budget::of(budget_for(messages * each)),
         ..limits()
     };
     let full = StoreReply::Outcome(StoreOutcome::RejectedCertain(
@@ -1217,7 +1260,7 @@ pub fn another_budget<S: DurableStore>(
 
     // One byte less than what it holds.
     let less = Limits {
-        stored_bytes: 4 * each - 1,
+        budget: Budget::of(4 * each - 1),
         ..limits()
     };
     let refused = reopen(Some(store), less.into()).err();
@@ -1238,7 +1281,7 @@ pub fn another_budget<S: DurableStore>(
         .admin(AdminCommand::DeleteSession { session: b })
         .unwrap();
     let least = Limits {
-        stored_bytes: budget_for(each + 4 * TOPIC.len() as u64),
+        budget: Budget::of(budget_for(each + 4 * TOPIC.len() as u64)),
         ..limits()
     };
     let mut store = reopen(Some(store), least.into()).expect("it holds no message");
@@ -1247,7 +1290,10 @@ pub fn another_budget<S: DurableStore>(
     assert_eq!(admit(&mut store, third, 8, c).reply(), full);
     let store = reopen(Some(store), least.into()).expect("it holds one message");
     let state = store.snapshot().unwrap();
-    assert_eq!(state.accounts.message_share(), least.message_bytes());
+    assert_eq!(
+        state.accounts.message_share(&least.budget),
+        least.budget.messages()
+    );
     assert_eq!(accounts_match_what_is_held(&state), Ok(()));
 }
 
@@ -1264,7 +1310,7 @@ fn is_full(applied: &Applied) -> bool {
 /// The limits of a store that its bytes fill first.
 fn few_bytes() -> Limits {
     Limits {
-        references: References::new(4_096),
+        references: Shares::of(4_096),
         ..limits()
     }
 }
@@ -1272,7 +1318,7 @@ fn few_bytes() -> Limits {
 /// The limits of a store that its recipients fill first.
 fn few_recipients() -> Limits {
     Limits {
-        stored_bytes: 1 << 20,
+        budget: Budget::of(1 << 20),
         ..limits()
     }
 }
@@ -1398,6 +1444,9 @@ fn wills_never_pass<S: DurableStore>(
         let end = end_will(operation, guard, SessionExpiry::OnDisconnect, true);
         assert!(w.store.apply(&end).committed_now());
         let state = w.store.snapshot().unwrap();
+        let held = state.accounts;
+        assert!(held.stored_bytes(&limits.budget) <= limits.budget.stored);
+        assert!(held.references.get() + held.wills <= limits.references.whole);
         let will = *state.wills.keys().next().expect("the Will waits");
         let message = will_message(&state, w.epoch, sequence + 2, will, &[w.c]);
         assert!(w.store.apply(&message).committed_now());
@@ -1411,8 +1460,8 @@ fn wills_never_pass<S: DurableStore>(
     let held = before.accounts;
     let recipients = held.references.get();
     assert!(
-        held.message_share() > limits.message_bytes()
-            || recipients > limits.references.get() * 7 / 8
+        held.message_share(&limits.budget) > limits.budget.messages()
+            || recipients > limits.references.whole * 7 / 8
     );
 
     w.store = reopen(Some(w.store), limits.into()).expect("its own limits");
@@ -1459,4 +1508,161 @@ pub fn wills_never_pass_the_recipients<S: DurableStore>(
     reopen: Reopen<'_, S>,
 ) {
     wills_never_pass(make, reopen, few_recipients());
+}
+
+/// The ClientID and the user of a client count with what keeps them: its Will,
+/// and the retained messages it sent. One byte more of either finds no room,
+/// and whatever ends the message, the account is what it was before.
+pub fn the_client_of_a_will_and_of_a_retained_message_counts<S: DurableStore>(
+    make: &dyn Fn(StoreIncarnation, Limits) -> S,
+    reopen: Reopen<'_, S>,
+) {
+    const PAYLOAD: [u8; 100] = [7; 100];
+    const CLIENT: [u8; 1_001] = [b'c'; 1_001];
+    const USER: [u8; 901] = [b'u'; 901];
+    let (client, user) = (&CLIENT[1..], &USER[1..]);
+    let described = (PAYLOAD.len() + TOPIC.len()) as u64;
+    let each = message_bytes(1, described + named(client, Some(user)));
+    // An eighth for one Will, and a half for four retained messages.
+    let budget = Budget::of(8 * each);
+    let limits = Limits { budget, ..limits() };
+    let full = StoreReply::Outcome(StoreOutcome::RejectedCertain(
+        RejectReason::CapacityExceeded(Resource::PayloadBytes),
+    ));
+    let held = |w: &World<S>| {
+        let state = w.store.snapshot().unwrap();
+        assert_eq!(accounts_match_what_is_held(&state), Ok(()));
+        Accounts {
+            receipt_slots: ReceiptSlots::ZERO,
+            ..state.accounts
+        }
+    };
+    let again = |w: World<S>| {
+        let before = held(&w);
+        let store = reopen(Some(w.store), limits.into()).expect("its own limits");
+        let mut w = World { store, ..w };
+        assert_eq!(held(&w), before);
+        w.epoch = open(&mut w.store);
+        w
+    };
+    let mut w = World::with_limits(make, limits);
+    let empty = held(&w);
+    let will = Some(WillSpec {
+        retain: true,
+        ..a_will()
+    });
+
+    // The Will.
+    let connect = |w: &World<S>, n, client: &[u8], user: &[u8], back, will| {
+        open_command(w.epoch, n, client, Some(user), back, false, will)
+    };
+    for (n, client, user) in [(1, &CLIENT[..], user), (2, client, &USER[..])] {
+        let more = connect(&w, n, client, user, None, will.clone());
+        assert_eq!(w.store.apply(&more).reply(), full);
+    }
+    let open = connect(&w, 3, client, user, None, will.clone());
+    let guard = opened(w.store.apply(&open).reply(), w.epoch, 3);
+    assert_eq!(held(&w).will_share(&budget), each);
+    let never = SessionExpiry::Never;
+    let dropped = end_will(operation_id(w.epoch, 4), guard, never, false);
+    assert!(w.store.apply(&dropped).committed_now());
+    assert_eq!(held(&w), empty);
+
+    // Its message, retained for nobody else yet, takes what it took.
+    let open = connect(&w, 5, client, user, Some(guard), will);
+    let guard = opened(w.store.apply(&open).reply(), w.epoch, 5);
+    let ended = end_will(operation_id(w.epoch, 6), guard, never, true);
+    assert!(w.store.apply(&ended).committed_now());
+    let mut w = again(w);
+    let armed = held(&w);
+    let state = w.store.snapshot().unwrap();
+    let id = *state.wills.keys().next().expect("the Will waits");
+    let message = will_message(&state, w.epoch, 1, id, &[]);
+    assert!(w.store.apply(&message).committed_now());
+    let retained = held(&w);
+    assert_eq!((armed.wills, retained.wills), (1, 0));
+    assert_eq!(retained.retained_share(&budget), each);
+    assert_eq!(retained.stored_bytes(&budget), armed.stored_bytes(&budget));
+    let mut w = again(w);
+    let cleared = admitted(&w, 1, TOPIC, b"", Qos::AtLeastOnce, &[]);
+    assert!(w.store.apply(&cleared).committed_now());
+    assert_eq!(held(&w), empty);
+
+    // The retained messages: four of this client, none of one a byte longer.
+    let (short, by) = (w.producer, guard.session);
+    let mut longer = Vec::new();
+    // A session belongs to one user: the longer one has another ClientID.
+    let other = [&b"d"[..], &client[1..]].concat();
+    for (n, client, user) in [(2, &CLIENT[..], user), (3, &other[..], &USER[..])] {
+        let open = connect(&w, n, client, user, None, None);
+        longer.push(opened(w.store.apply(&open).reply(), w.epoch, n).session);
+    }
+    let topic = |n: u8| [&TOPIC[1..], &[b'0' + n][..]].concat();
+    let retain = |w: &mut World<S>, n, from, topic: &[u8], payload: &[u8], to: &[SessionId]| {
+        w.producer = from;
+        let command = admitted(w, n, topic, payload, Qos::AtLeastOnce, to);
+        w.store.apply(&command)
+    };
+    for n in 0..3 {
+        let sent = retain(&mut w, 4 + u64::from(n), by, &topic(n), &PAYLOAD, &[]);
+        assert!(sent.committed_now(), "{sent:?}");
+    }
+    let three = held(&w);
+    for (n, from) in (7..).zip(&longer) {
+        let more = retain(&mut w, n, *from, &topic(3), &PAYLOAD, &[]);
+        assert_eq!(more.reply(), full);
+        assert_eq!(held(&w), three);
+    }
+    assert!(retain(&mut w, 9, by, &topic(3), &PAYLOAD, &[]).committed_now());
+    let four = held(&w);
+    assert_eq!(four.retained_share(&budget), 4 * each);
+
+    // Replaced, by the same client, a longer one, and a shorter one.
+    assert!(retain(&mut w, 10, by, &topic(3), &PAYLOAD, &[]).committed_now());
+    assert_eq!(held(&w), four);
+    for (n, from) in (11..).zip(&longer) {
+        let more = retain(&mut w, n, *from, &topic(3), &PAYLOAD, &[]);
+        assert_eq!(more.reply(), full);
+        assert_eq!(held(&w), four);
+    }
+    assert!(retain(&mut w, 13, short, &topic(3), &PAYLOAD, &[]).committed_now());
+    let less = named(client, Some(user)) - named(&state.sessions[&short].client_id, None);
+    assert_eq!(held(&w).retained_share(&budget), 4 * each - less);
+    assert_eq!(held(&w).message_share(&budget), 4 * each - less);
+
+    // One that a receiver still waits for keeps its topic, not its client.
+    let b = w.b;
+    assert!(retain(&mut w, 14, by, &topic(3), &PAYLOAD, &[b]).committed_now());
+    assert_eq!(held(&w).message_share(&budget), 4 * each + 256);
+    assert!(retain(&mut w, 15, by, &topic(3), b"", &[]).committed_now());
+    assert_eq!(held(&w).retained_share(&budget), 3 * each);
+    let left = 3 * each + message_bytes(1, described);
+    assert_eq!(held(&w).message_share(&budget), left);
+    let delivery = DeliveryId {
+        publication: publication_id(w.epoch, 14),
+        index: 0,
+    };
+    let claim = claim_of(&w, 16, delivery, b, 1);
+    assert!(w.store.apply(&claim).committed_now());
+    let claimed = w.store.snapshot().unwrap().outbound[&delivery];
+    let finish = finish_of(operation_id(w.epoch, 17), delivery, &claimed);
+    assert!(w.store.apply(&finish).committed_now());
+    assert_eq!(held(&w), three);
+
+    // Expired, then cleared.
+    let mut w = again(w);
+    w.producer = by;
+    expiry::clock(&mut w.store, expiry::at(0));
+    let expiring = expiry::retained_value(&w, 1, &topic(3), 1);
+    assert!(w.store.apply(&expiring).committed_now());
+    assert!(held(&w).retained_bytes > three.retained_bytes);
+    expiry::clock(&mut w.store, expiry::at(2));
+    let swept = w.store.expire_messages(expiry::at(2), None, 4).unwrap();
+    assert_eq!(swept.retained_removed, 1);
+    assert_eq!(held(&w), three);
+    for n in 0..3 {
+        let cleared = retain(&mut w, 2 + u64::from(n), short, &topic(n), b"", &[]);
+        assert!(cleared.committed_now(), "{cleared:?}");
+    }
+    assert_eq!(held(&w), empty);
 }

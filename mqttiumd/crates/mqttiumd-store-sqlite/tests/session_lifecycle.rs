@@ -3,7 +3,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mqttiumd_contract::capacity::ReceiptSlots;
 use mqttiumd_contract::command::{ClaimDelivery, Command, FinishDelivery, FrozenRecipe, Recipe};
 use mqttiumd_contract::ids::{
     DeliveryId, OperationId, OperationSeq, OutboundPacketId, Revision, SessionId, StoreIncarnation,
@@ -26,7 +25,7 @@ use mqttiumd_lab::store::conformance::{
 use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_store_api::{
     AdminCommand, AdminDone, Applied, Durability, DurableState, DurableStore, ReadBudget,
-    ReadError, RecoveryRefused, SessionState,
+    ReadError, ReceiptLimit, RecoveryRefused, SessionState,
 };
 use mqttiumd_store_sqlite::{OpenError, SqliteStore};
 
@@ -142,7 +141,7 @@ fn opening(
     lifecycle(
         operation,
         SessionAction::Open {
-            client_id: SharedBytes::copy_from(name, 1024).unwrap(),
+            client_id: SharedBytes::copy_from(name, name.len()).unwrap(),
             expected,
             clean_start,
             expiry,
@@ -166,7 +165,7 @@ impl Pair {
         let path = directory.database();
         let mut limits = fixture_limits();
         limits.max_sessions = 128;
-        limits.receipt_slots = ReceiptSlots::new(8192);
+        limits.receipt_slots = ReceiptLimit::of(8192);
         let sql = World::with_limits(&|i, l| SqliteStore::create(&path, i, l).unwrap(), limits);
         let mem = World::with_limits(&MemoryStore::create, limits);
         Self {
@@ -1541,7 +1540,9 @@ fn a_secured_open_of_an_unowned_client_id_is_rejected_with_certainty() {
     limits.max_sessions = 8;
     let policy = mqttiumd_store_sqlite::StoragePolicy {
         fingerprint: [7; 32],
-        owners: [(b"owned".to_vec(), "sensor".to_owned())].into(),
+        owners: [&b"owned"[..], &[b'c'; 65_535]]
+            .map(|id| (id.to_vec(), "sensor".to_owned()))
+            .into(),
     };
     let mut store = SqliteStore::create_secured(
         &directory.database(),
@@ -1566,12 +1567,14 @@ fn a_secured_open_of_an_unowned_client_id_is_rejected_with_certainty() {
         )),
         "the rejection is durable: a replay gets the same answer"
     );
-    let (_, present) = expect_open(store.apply(&opening(
-        operation_id(epoch, 2),
-        b"owned",
-        None,
-        true,
-        SessionExpiry::OnDisconnect,
-    )));
-    assert!(!present, "the owned ClientID still opens");
+    for (sequence, owned) in (2..).zip(policy.owners.keys()) {
+        let (_, present) = expect_open(store.apply(&opening(
+            operation_id(epoch, sequence),
+            owned,
+            None,
+            true,
+            SessionExpiry::OnDisconnect,
+        )));
+        assert!(!present, "an owned ClientID, the longest too, still opens");
+    }
 }

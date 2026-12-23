@@ -176,6 +176,21 @@ fn an_incomplete_clean_stop_leaves_the_ends_it_did_not_submit_to_the_next_start(
             assert_eq!(details["code"], "pending_or_unknown");
             assert_eq!(details["closing_inputs"], waiting + 4, "{details}");
             assert_eq!(details["in_flight"], in_flight + 1, "{details}");
+            // The event schema names each of these details, and no other.
+            let schema = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../contracts/schema/v1/product-event.schema.json");
+            let schema: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(schema).unwrap()).unwrap();
+            let rules = schema["allOf"].as_array().unwrap();
+            let named = rules
+                .iter()
+                .find(|r| r["if"]["properties"]["kind"]["const"] == "shutdown_incomplete")
+                .map(|r| &r["then"]["properties"]["details"]["properties"])
+                .unwrap();
+            let names = |v: &serde_json::Value| -> Vec<String> {
+                v.as_object().unwrap().keys().cloned().collect()
+            };
+            assert_eq!(names(details), names(named));
             cases = Some(Cases {
                 queued,
                 detached,

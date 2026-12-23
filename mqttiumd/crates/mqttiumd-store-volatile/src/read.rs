@@ -10,26 +10,28 @@ use mqttiumd_contract::command::{DeliveryCause, EpochLedger};
 use mqttiumd_contract::effects::RecoveredFact;
 use mqttiumd_contract::flat_map::shared::ScopedSharedMap;
 use mqttiumd_contract::ids::{
-    DeliveryId, InboundPacketId, OperationId, PayloadId, PublicationId, SessionId,
+    DeliveryId, InboundPacketId, OperationId, PayloadId, PublicationId, Revision, SessionId,
 };
 use mqttiumd_contract::message_expiry::MessageTime;
 use mqttiumd_contract::outcome::{CommitFacts, Knowledge, RejectReason};
 use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_contract::properties::{MAX_CANONICAL_PROPERTY_BYTES, PublishProperties};
-use mqttiumd_contract::pubsub::{DeliveryClaim, SubscriptionOptions, WORK_PAGE_LIMIT, WorkItem};
+use mqttiumd_contract::pubsub::{
+    DeliveryClaim, SubscriptionOptions, WORK_PAGE_LIMIT, WorkCursor, WorkItem,
+};
 use mqttiumd_contract::receipts::{MAX_RECEIPT_ORIGINS, ReceiptClosure, ReceiptOrigin};
-use mqttiumd_contract::retained::MAX_RETAINED_TOPICS;
 use mqttiumd_contract::session::{MAX_SESSION_OWNER_BYTES, SessionExpiry};
 use mqttiumd_contract::topic::valid_name;
 use mqttiumd_contract::will::{
-    MAX_WILL_INTENTS, MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillIntent, WillState,
+    MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillIntent, WillState,
 };
 use mqttiumd_store_api::{
-    Decision, DurableState, InboundRecord, InventoryRows, MAX_CLIENT_ID_BYTES,
+    Accounts, Decision, DurableState, InboundRecord, InventoryRows, MAX_CLIENT_ID_BYTES,
     MESSAGE_EXPIRY_SWEEP_DELIVERIES, ObligationPhase, ObligationRecord, OpenReceipts,
     OperationRecord, OutboundRecord, PayloadRecord, ReadBudget, ReadError, RecoveryCursor,
     RecoveryPage, RecoveryRefused, RetainedRecord, RouteTarget, STORED_PAYLOAD_BYTES,
-    STORED_TOPIC_BYTES, SessionClockAnchor, SessionState, WillPage, WorkPage,
+    STORED_TOPIC_BYTES, SessionClockAnchor, SessionState, WillPage, WorkPage, publication_bytes,
+    will_content,
 };
 
 use crate::ordered::OrderedMap;
@@ -42,8 +44,7 @@ pub(crate) struct StateTables<'a> {
     pub(crate) ledger: &'a EpochLedger,
     pub(crate) next_session: SessionId,
     pub(crate) session_clock: Option<&'a SessionClockAnchor>,
-    /// What the account of the payloads says.
-    pub(crate) payload_bytes: PayloadBytes,
+    pub(crate) accounts: &'a Accounts,
     pub(crate) sessions: SessionRows<'a>,
     pub(crate) wills: &'a OrderedMap<OperationId, WillIntent>,
     pub(crate) routes: &'a OrderedMap<Vec<u8>, RouteTargets>,
@@ -68,7 +69,7 @@ impl VolatileStore {
             ledger: &self.ledger,
             next_session: self.next_session,
             session_clock: self.session_clock.as_ref(),
-            payload_bytes: self.accounts.payload_bytes,
+            accounts: &self.accounts,
             sessions: self.sessions.rows(),
             wills: self.wills.rows(),
             routes: &self.routes,
@@ -257,9 +258,6 @@ pub(crate) fn check_delivery_metadata(
 
 pub(crate) fn validate_wills(tables: &StateTables<'_>) -> Result<(), ReadError> {
     tables.open_receipts.within()?;
-    if tables.wills.len() > MAX_WILL_INTENTS {
-        return Err(ReadError::LimitExceeded);
-    }
     for (id, intent) in tables.wills.iter() {
         if intent.client_id.len() > mqttiumd_contract::session::MAX_SESSION_CLIENT_BYTES
             || intent.spec.topic.len() > MAX_WILL_TOPIC_BYTES
@@ -298,9 +296,6 @@ pub(crate) fn validate_retained(
     tables: &StateTables<'_>,
     budget: ReadBudget,
 ) -> Result<(), ReadError> {
-    if tables.retained.len() > MAX_RETAINED_TOPICS {
-        return Err(ReadError::LimitExceeded);
-    }
     let mut meter = ReadMeter::new(budget);
     for (topic, record) in tables.retained.iter() {
         meter.field(topic.len(), STORED_TOPIC_BYTES)?;
@@ -426,12 +421,14 @@ fn check_inventory(tables: &StateTables<'_>) -> Result<(), ReadError> {
             .values()
             .fold(0usize, |rows, targets| rows.saturating_add(targets.len())),
         sessions: tables.sessions.len,
+        replay_streams: 0,
         inbound: tables.inbound,
         obligations: tables.obligations.len().saturating_add(inline),
         receipts: tables.receipts,
         receipt_origins: tables.receipt_frontiers.len(),
         claims: tables.outbound.len().saturating_add(inline),
         retained: tables.retained.len(),
+        wills: tables.wills.len(),
     };
     if !held.within_format() {
         return Err(ReadError::LimitExceeded);
@@ -468,13 +465,17 @@ fn check_owner(owner: Option<&[u8]>) -> Result<(), ReadError> {
 /// the file refuses (`mqttiumd_store_sqlite::StoredState::read`), then what
 /// the pages of the recovery do. The receipts of the openings are counted
 /// by the caller (`StateTables::open_receipts`).
+///
+/// What the file holds is counted as its reading does (`check_row_counts` of
+/// the SQLite store): the messages, the Wills and the retained messages.
 pub(crate) fn check_state(tables: &StateTables<'_>) -> Result<(), ReadError> {
     check_inventory(tables)?;
     validate_retained(tables, ReadBudget::complete())?;
     let inline = tables.inline_live.len();
+    let payloads = tables.payloads.len().saturating_add(inline);
     let most = InventoryRows::FORMAT;
     if tables.publications.len().saturating_add(inline) > most.publications()
-        || tables.payloads.len().saturating_add(inline) > most.obligations
+        || payloads > most.obligations
     {
         return Err(ReadError::LimitExceeded);
     }
@@ -485,11 +486,29 @@ pub(crate) fn check_state(tables: &StateTables<'_>) -> Result<(), ReadError> {
         }
         check_owner(session.owner.as_ref().map(SharedBytes::as_slice))?;
     }
+    let mut held = Accounts {
+        payloads: payloads as u64,
+        payload_bytes: PayloadBytes::ZERO,
+        publication_bytes: 0,
+        wills: tables.wills.len() as u64,
+        will_bytes: 0,
+        retained: 0,
+        retained_bytes: 0,
+        ..*tables.accounts
+    };
     for intent in tables.wills.values() {
         check_owner(intent.owner.as_ref().map(SharedBytes::as_slice))?;
+        held.will_bytes += will_content(&intent.spec, &intent.client_id, intent.owner.as_ref());
     }
     for record in tables.retained.values() {
         check_owner(record.producer_owner.as_deref())?;
+        let publication = tables.publications.get(&record.publication);
+        let publication = publication.ok_or(ReadError::InvalidData)?;
+        let payload = tables.payloads.get(&publication.payload);
+        let payload = payload.ok_or(ReadError::InvalidData)?;
+        let message = payload.bytes.len() as u64 + publication.own_bytes();
+        let more = held.with(record.accounts(message));
+        held = more.map_err(|_| ReadError::InvalidData)?;
     }
     for target in tables.routes.values().flat_map(RouteTargets::iter) {
         if tables.active(&target.session).is_none() {
@@ -508,6 +527,7 @@ pub(crate) fn check_state(tables: &StateTables<'_>) -> Result<(), ReadError> {
         if !valid_name(topic.as_slice()) || properties.is_some_and(PublishProperties::is_empty) {
             return Err(ReadError::InvalidData);
         }
+        held.publication_bytes += publication_bytes(topic.as_slice(), properties);
     }
     let inline = tables.inline_live.iter().map(|(_, row)| &row.payload);
     let general = tables.payloads.iter().map(|(_, row)| &row.bytes);
@@ -517,9 +537,10 @@ pub(crate) fn check_state(tables: &StateTables<'_>) -> Result<(), ReadError> {
         if payload.len() > STORED_PAYLOAD_BYTES {
             return Err(ReadError::LimitExceeded);
         }
-        payload_bytes = payload_bytes.saturating_add(payload.len() as u64);
+        payload_bytes += payload.len() as u64;
     }
-    if payload_bytes != tables.payload_bytes.get() {
+    held.payload_bytes = PayloadBytes::new(payload_bytes);
+    if held != *tables.accounts {
         return Err(ReadError::InvalidData);
     }
     // Each claim is read with its copy: one that no copy has is left over.
@@ -590,9 +611,6 @@ pub(crate) fn check_message_candidate(
             }
         }
     }
-    if store.retained.len() > MAX_RETAINED_TOPICS {
-        return Err(ReadError::LimitExceeded);
-    }
     let mut retained = false;
     if store.validated {
         if let Some(rtopic) = store.retained_by_pub.get(&id)
@@ -655,7 +673,7 @@ pub(crate) fn will_page(
     if !store.validated {
         validate_wills(&store.tables())?;
     }
-    if limit == 0 || limit > MAX_WILL_INTENTS || limit > budget.max_rows {
+    if limit == 0 || limit > budget.max_rows {
         return Err(ReadError::LimitExceeded);
     }
     let mut items = BoundedVec::with_capacity(limit).map_err(|_| ReadError::AllocationFailed)?;
@@ -685,10 +703,21 @@ pub(crate) fn will_page(
     Ok(WillPage { items, next })
 }
 
+pub(crate) fn will_of(
+    store: &VolatileStore,
+    client: &[u8],
+) -> Result<Option<WillIntent>, ReadError> {
+    if !store.has_will_for_client(client)? {
+        return Ok(None);
+    }
+    let mut wills = store.wills.rows().values();
+    Ok(wills.find(|w| w.client_id.as_slice() == client).cloned())
+}
+
 pub(crate) fn work_page(
     store: &VolatileStore,
     session: SessionId,
-    after: Option<DeliveryId>,
+    after: Option<WorkCursor>,
     limit: usize,
     budget: ReadBudget,
 ) -> Result<WorkPage, ReadError> {
@@ -710,7 +739,11 @@ pub(crate) fn work_page(
     let mut items = BoundedVec::with_capacity(limit).map_err(|_| ReadError::AllocationFailed)?;
     let mut more = false;
     if let Some(set) = store.obligations_by_target.get(&session) {
-        for delivery in set.iter_after(after) {
+        for WorkCursor {
+            order_rev,
+            delivery,
+        } in set.iter_after(after)
+        {
             if items.len() == limit {
                 more = true;
                 break;
@@ -742,6 +775,7 @@ pub(crate) fn work_page(
             let claim = delivery_claim(tables, delivery, record)?;
             items
                 .try_push(WorkItem {
+                    order_rev,
                     delivery,
                     target: record.target,
                     target_revision: record.target_revision,
@@ -759,11 +793,16 @@ pub(crate) fn work_page(
         }
     }
     let next = if more {
-        items.as_slice().last().map(|item| item.delivery)
+        items.as_slice().last().map(WorkItem::cursor)
     } else {
         None
     };
-    Ok(WorkPage { items, next })
+    Ok(WorkPage {
+        items,
+        next,
+        frontier: None,
+        read_rev: Revision::new(store.revision),
+    })
 }
 
 enum FactRef<'a> {
@@ -876,6 +915,8 @@ impl FactRef<'_> {
                         .expiry(),
                     started: claim.is_some_and(|c| c.started),
                     claim,
+                    cause: record.cause,
+                    order_rev: record.order_rev,
                 }
             }
             Self::Fence(operation) => {
@@ -1339,6 +1380,7 @@ pub(crate) fn build_snapshot(
             .iter()
             .map(|(topic, targets)| (topic.clone(), targets.iter().copied().collect()))
             .collect(),
+        replay_streams: BTreeMap::new(),
         operations,
         fences: store.fences.keys().copied().collect(),
         receipt_frontiers: store.receipt_frontiers.clone(),

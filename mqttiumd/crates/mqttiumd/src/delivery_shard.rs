@@ -40,13 +40,13 @@ use mqttiumd_contract::message_expiry::{ExpiredDelivery, MessageTime};
 use mqttiumd_contract::outcome::{CommitFacts, StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::{InboundPacket, OutboundFrame, SharedBytes};
 use mqttiumd_contract::properties::PublishProperties;
-use mqttiumd_contract::pubsub::{DeliveryPlace, PubackTarget, Qos0DropReason, Qos0Origin};
+use mqttiumd_contract::pubsub::{PubackTarget, Qos0DropReason, Qos0Origin};
 use mqttiumd_contract::step::{StepOutcome, TurnGrant};
 use mqttiumd_core::filter_hash::FilterKey;
 use mqttiumd_core::owner::{
     DelegatedClaim, DelegatedInlineBatch, DelegatedQos0Batch, DelegatedQos0Target,
     InlineClaimOracle, Owner, OwnerConfig, QueuedMessage, Reader, ShardAckProgress, ShardLimits,
-    ShardStepOutcome, TURN_WORK,
+    ShardStepOutcome,
 };
 use mqttiumd_store_api::ReadPhase;
 use serde_json::json;
@@ -313,13 +313,20 @@ pub(crate) enum CoordToShard {
     /// `Owner::raise_qos0_hold`: the session may have no connection.
     Qos0Hold {
         session: SessionId,
-        last: Option<DeliveryPlace>,
+        stored: bool,
         awaits: bool,
     },
     NotifyDirty {
         session: SessionId,
         dirty_seq: u64,
         clear_known_through: bool,
+    },
+    /// `Owner::shard_request_replay_room`. The copies of the last page are
+    /// read first: it comes after the `NotifyDirty` or the `Attach` that has
+    /// the session read from the start.
+    ReplayRoom {
+        session: SessionId,
+        most_left: usize,
     },
     DirtyBarrier {
         session: SessionId,
@@ -541,6 +548,10 @@ pub(crate) enum ShardToCoord {
         /// transport, closed after what the transport decoded
         /// (`Runtime::close_at_transport_end`).
         transport_ended: bool,
+    },
+    /// `Owner::replay_room_given`: the answer to `CoordToShard::ReplayRoom`.
+    ReplayRoom {
+        session: SessionId,
     },
     Fatal(Failure),
 }
@@ -1016,13 +1027,13 @@ impl ShardPool {
         let mut shards = Vec::with_capacity(outboxes.len());
         let mut ready_rxs = Vec::with_capacity(outboxes.len());
 
-        let max_exchanges = crate::runtime::OWNER_EXCHANGE_SLOTS;
-        let max_deliveries = crate::runtime::OWNER_DELIVERY_ROWS;
+        let capacities = *limits.capacities();
+        let sessions = capacities.sessions();
         let shard_owner_config = OwnerConfig {
-            max_sessions: NonZeroU32::new(crate::writer::SESSIONS as u32).expect("nonzero"),
+            max_sessions: NonZeroU32::new(capacities.sessions).expect("nonzero"),
             max_routes: NonZeroU32::new(1).expect("nonzero"),
-            max_exchanges: NonZeroU32::new(max_exchanges as u32).expect("nonzero"),
-            max_deliveries: NonZeroU32::new(max_deliveries as u32).expect("nonzero"),
+            max_exchanges: NonZeroU32::new(capacities.exchange_slots()).expect("nonzero"),
+            max_deliveries: NonZeroU32::new(capacities.stored_messages).expect("nonzero"),
             session_qos2_exchanges: NonZeroU32::new(1).expect("nonzero"),
             account: AccountId::new(1),
             payload_bytes: PayloadBytes::new(64 * 1024 * 1024),
@@ -1068,13 +1079,19 @@ impl ShardPool {
                 #[cfg(test)]
                 let exit: SteppedExit = Arc::default();
 
-                let Ok(mut owner) = Owner::new_delivery_shard(
+                let mut owner = match Owner::new_delivery_shard(
                     shard_owner_config,
                     outbox,
                     shard_limits,
                     access.clone(),
-                ) else {
-                    break 'start Err(Failure::plain("shard_owner_creation"));
+                ) {
+                    Ok(owner) => owner,
+                    Err(refused) => {
+                        break 'start Err(Failure::unmade_owner(
+                            "shard_owner_creation",
+                            &refused.reason,
+                        ));
+                    }
                 };
                 // The coordinator reads a shard's completions only under a
                 // queue bound (`Owner::plan_queue`): without one they are
@@ -1147,9 +1164,9 @@ impl ShardPool {
         let pool = Self {
             shards,
             notices,
-            leases: SegmentedMap::with_limit(crate::writer::SESSIONS),
-            pending_dirty_barriers: SegmentedMap::with_limit(crate::writer::SESSIONS),
-            held_claims: SegmentedMap::with_limit(crate::writer::SESSIONS),
+            leases: SegmentedMap::with_limit(sessions),
+            pending_dirty_barriers: SegmentedMap::with_limit(sessions),
+            held_claims: SegmentedMap::with_limit(sessions),
             last_fatal: None,
             #[cfg(feature = "model-trace")]
             lease_trace,
@@ -1418,6 +1435,14 @@ impl ShardPool {
                 clear_known_through,
             },
         );
+    }
+
+    /// Asks the shard of `session` to say when at most `most_left` copies of
+    /// retained messages are left to send, once it has read those stored
+    /// before its last `notify_dirty` or `attach_session`.
+    pub(crate) fn request_replay_room(&mut self, session: SessionId, most_left: usize) {
+        let idx = self.shard_index(session);
+        self.send_to(idx, CoordToShard::ReplayRoom { session, most_left });
     }
 
     pub(crate) fn flush_dirty_barrier_if_pending(&mut self, session: SessionId) {
@@ -1920,13 +1945,13 @@ impl InlineClaimOracle for ShardPool {
         reserved
     }
 
-    fn hold_qos0(&mut self, session: SessionId, last: Option<DeliveryPlace>, awaits: bool) {
+    fn hold_qos0(&mut self, session: SessionId, stored: bool, awaits: bool) {
         let idx = self.shard_index(session);
         self.send_to(
             idx,
             CoordToShard::Qos0Hold {
                 session,
-                last,
+                stored,
                 awaits,
             },
         );
@@ -2131,6 +2156,8 @@ impl DeliveryShardWorker {
         stop: SyncArc<SyncAtomicBool>,
     ) -> Self {
         let now = crate::mono::now();
+        let sessions = limits.capacities().sessions();
+        let rows = limits.capacities().delivery_rows();
         Self {
             stop,
             #[cfg(test)]
@@ -2148,12 +2175,12 @@ impl DeliveryShardWorker {
             progress: 0,
             stopping: false,
             fewest_at_stop: usize::MAX,
-            sessions: SegmentedMap::with_limit(crate::writer::SESSIONS),
+            sessions: SegmentedMap::with_limit(sessions),
             pending_detaches: BTreeMap::new(),
             detach_looks: DetachLooks::default(),
-            outgoing_bindings: SegmentedMap::with_limit(crate::runtime::OWNER_DELIVERY_ROWS),
+            outgoing_bindings: SegmentedMap::with_limit(rows),
             retained_output: Default::default(),
-            frames: ScopedFlatMap::with_limit(crate::runtime::OWNER_DELIVERY_ROWS),
+            frames: ScopedFlatMap::with_limit(rows),
             inflight: ScopedFlatMap::new(),
             work_reads: ScopedFlatMap::new(),
             timers: Timers::default(),
@@ -2163,13 +2190,13 @@ impl DeliveryShardWorker {
             parked_at: 0,
             pages_held: 0,
             planned_reads: 0,
-            page_waiters: Turns::default(),
+            page_waiters: Turns::new(sessions),
             ack_inputs: VecDeque::new(),
             control_inputs: VecDeque::new(),
             terminal_inputs: VecDeque::new(),
-            terminal_by_conn: SegmentedMap::with_limit(crate::writer::SESSIONS),
-            queued_work_sessions: SegmentedSet::with_limit(crate::writer::SESSIONS),
-            inline_fenced: SegmentedSet::with_limit(crate::writer::SESSIONS),
+            terminal_by_conn: SegmentedMap::with_limit(sessions),
+            queued_work_sessions: SegmentedSet::with_limit(sessions),
+            inline_fenced: SegmentedSet::with_limit(sessions),
             pending_inline: VecDeque::new(),
             pending_qos0: VecDeque::new(),
             io_scratch: VecDeque::new(),
@@ -2432,9 +2459,10 @@ impl DeliveryShardWorker {
     }
 
     /// `Runtime::stranded_work` for the sessions of this shard: a
-    /// connected session with ready work has a work turn queued or a wake
-    /// pending (a read of its work in flight, a page waiting). The turn is
-    /// read in the lanes, never from the once-only flag. Tests.
+    /// connected session with ready work, or with room to give back for its
+    /// next page, has a work turn queued or a wake pending (a read of its work
+    /// in flight, a page waiting). The turn is read in the lanes, never from
+    /// the once-only flag. Tests.
     #[cfg(test)]
     pub(crate) fn stranded_work(&self) -> Option<String> {
         for (session, _) in self.sessions.iter() {
@@ -2442,7 +2470,7 @@ impl DeliveryShardWorker {
             let Some(generation) = self.owner.connection_of(session) else {
                 continue;
             };
-            if !self.owner.has_ready_work(session) {
+            if !self.owner.has_ready_work(session) && !self.owner.replay_room_due(session) {
                 continue;
             }
             let woken = self.work_reads.values().any(|s| *s == session)
@@ -2478,17 +2506,32 @@ impl DeliveryShardWorker {
         let Some(first) = self.owner.last_inline_ready_target() else {
             return;
         };
-        if Some(first) != except && self.owner.has_ready_work(first) {
-            self.queue_work_front(first);
+        if Some(first) != except {
+            self.reported_ready(first);
         }
         if self.owner.last_inline_ready_extra().is_empty() {
             return;
         }
         let extra = self.owner.last_inline_ready_extra().to_vec();
         for session in extra {
-            if Some(session) != except && self.owner.has_ready_work(session) {
-                self.queue_work_front(session);
+            if Some(session) != except {
+                self.reported_ready(session);
             }
+        }
+    }
+
+    fn reported_ready(&mut self, session: SessionId) {
+        if self.owner.has_ready_work(session) {
+            self.queue_work_front(session);
+        }
+        self.give_replay_room(session);
+    }
+
+    /// Tells the coordinator that `session` has room for the next page of its
+    /// retained replay, if it asked and it is time.
+    fn give_replay_room(&mut self, session: SessionId) {
+        if self.owner.shard_take_replay_room(session) {
+            self.notify_coord(ShardToCoord::ReplayRoom { session });
         }
     }
 
@@ -2598,6 +2641,7 @@ impl DeliveryShardWorker {
             });
             sess.published_dirty_seq = sess.seen_dirty_seq;
             sess.lease_published = true;
+            self.owner.shard_lease_published(session);
         }
     }
 
@@ -2680,6 +2724,8 @@ impl DeliveryShardWorker {
                         session,
                         items: page.items,
                         next: page.next,
+                        frontier: page.frontier,
+                        read_rev: page.read_rev,
                     });
                 }
                 Ok(Response::Stopped) => {
@@ -3340,12 +3386,12 @@ impl DeliveryShardWorker {
             }
             CoordToShard::Qos0Hold {
                 session,
-                last,
+                stored,
                 awaits,
             } => {
-                self.owner.raise_qos0_hold(session, last, awaits);
+                self.owner.raise_qos0_hold(session, stored, awaits);
                 // Refused, no read follows (`stored_qos0_answered`).
-                if last.is_none() {
+                if !stored {
                     self.queue_work(session);
                 }
             }
@@ -3364,6 +3410,10 @@ impl DeliveryShardWorker {
                 }
                 self.owner.shard_notify_dirty(session, clear_known_through);
                 self.fence_after_message(session, dirty_seq);
+                self.queue_work(session);
+            }
+            CoordToShard::ReplayRoom { session, most_left } => {
+                self.owner.shard_request_replay_room(session, most_left);
                 self.queue_work(session);
             }
             CoordToShard::DirtyBarrier { session, dirty_seq } => {
@@ -3786,7 +3836,7 @@ impl DeliveryShardWorker {
                     self.owner.step(
                         Input::MessageClock { now },
                         TurnGrant {
-                            work_limit: TURN_WORK,
+                            work_limit: self.limits.turn_work,
                         }
                     ),
                     StepOutcome::Applied { .. }
@@ -3981,7 +4031,7 @@ impl DeliveryShardWorker {
             let work_limit = if matches!(input, Input::MessagesExpired { .. }) {
                 WorkUnits::new(u64::MAX)
             } else {
-                TURN_WORK
+                self.limits.turn_work
             };
             let (outcome, _accepted) = self.owner.step_and_dispatch(
                 input,
@@ -4086,6 +4136,7 @@ impl DeliveryShardWorker {
                         // Every other session the step names, not the
                         // first only: one step can free several windows.
                         self.queue_reported_ready(Some(session));
+                        self.give_replay_room(session);
                         self.try_publish_lease(session);
                     }
                     // A page disposed of returns its credit.
@@ -4548,7 +4599,7 @@ impl EffectSink for ShardSink<'_> {
             Effect::Continue { continuation } => {
                 self.inputs.push_front(Input::Continue {
                     continuation: *continuation,
-                    budget: TURN_WORK,
+                    budget: self.limits.turn_work,
                 });
                 let _ = effect.into_parts();
                 SubmitResult::Accepted

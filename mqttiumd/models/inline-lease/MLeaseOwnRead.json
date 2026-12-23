@@ -1,0 +1,80 @@
+{
+  "module": "MLeaseOwnRead.tla",
+  "status": "refinement",
+  "acceptance": 2,
+  "applies_to": "head",
+  "summary": "MInlineLease with a read that no message of the coordinator asked for: a session that found all the reads of its shard in use keeps its place in the line when a message has it read before its turn, and the place gives it one more read. Made under a published lease, that read finds rows whose committed claim is on its way to the shard: it delivers one that the claim delivers again after its acknowledgement, or names an identifier given to another delivery since. The repair starts no read of a session whose lease is published. One kept place a run; the read and its page are two steps.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd/src/delivery_shard/fence_tests.rs"
+  ],
+  "replays": [
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/delivery_shard/fence_tests.rs",
+      "test": "a_kept_place_reads_no_session_whose_lease_is_published"
+    }
+  ],
+  "mutant_actions": {},
+  "configs": [
+    {
+      "config": "MLeaseOwnRead-repaired-unknown.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "UniqueIds",
+        "InOrder",
+        "NoDuplicate",
+        "TerminalDelivered",
+        "TerminalEligible"
+      ],
+      "disabled_actions": {
+        "ReplayCommit": "no replay here; tested in repaired-replay"
+      }
+    },
+    {
+      "config": "MLeaseOwnRead-repaired-replay.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "UniqueIds",
+        "InOrder",
+        "NoDuplicate",
+        "TerminalDelivered",
+        "TerminalEligible"
+      ],
+      "disabled_actions": {
+        "Resolve": "no answer is unknown here; tested in repaired-unknown"
+      }
+    },
+    {
+      "config": "MLeaseOwnRead-released-duplicate.cfg",
+      "kind": "released",
+      "expect": "violation",
+      "invariant": "NoDuplicate",
+      "fixed_by": "4fb4a167dc3806e56de39e4b5c796d10a85f918c",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/delivery_shard/fence_tests.rs",
+          "test": "a_kept_place_reads_no_session_whose_lease_is_published"
+        }
+      ]
+    },
+    {
+      "config": "MLeaseOwnRead-released-ids.cfg",
+      "kind": "released",
+      "expect": "violation",
+      "invariant": "UniqueIds",
+      "fixed_by": "4fb4a167dc3806e56de39e4b5c796d10a85f918c",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/delivery_shard/fence_tests.rs",
+          "test": "a_kept_place_reads_no_session_whose_lease_is_published"
+        }
+      ]
+    }
+  ]
+}

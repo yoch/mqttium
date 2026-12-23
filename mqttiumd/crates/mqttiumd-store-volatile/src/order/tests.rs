@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use mqttiumd_contract::access::AccessCheck;
-use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
+use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, References};
 use mqttiumd_contract::command::{
     ClaimDelivery, ClaimedPublication, Command, DeliveryCause, FinishDelivery, FrozenRecipe,
     InlineClaim, Recipe,
@@ -14,11 +14,13 @@ use mqttiumd_contract::ids::{
 };
 use mqttiumd_contract::message_expiry::{ExpiryState, MessageExpiry, MessageTime};
 use mqttiumd_contract::packet::{Qos, SharedBytes};
+use mqttiumd_contract::pubsub::NO_ORDER_REV;
 use mqttiumd_lab::store::conformance::{World, altered, operation_id};
 use mqttiumd_store_api::{
-    DurableState, DurableStore, Limits, MESSAGE_EXPIRY_SWEEP_PUBLICATIONS, ObligationPhase,
-    ObligationRecord, OutboundRecord, POLICY_PURGE_PAGE_ROWS, PayloadRecord, PublicationRecord,
-    PurgeScope, RetainedRecord, SessionClockAnchor, SessionClockReading,
+    Budget, DurableState, DurableStore, ExpiryCursor, Limits, MESSAGE_EXPIRY_SWEEP_PUBLICATIONS,
+    ObligationPhase, ObligationRecord, OutboundRecord, POLICY_PURGE_PAGE_ROWS, PayloadRecord,
+    PublicationRecord, PurgeScope, ReceiptLimit, RetainedRecord, SessionClockAnchor,
+    SessionClockReading, Shares,
 };
 
 use super::*;
@@ -89,15 +91,19 @@ impl AccessCheck for Hides {
 
 fn limits() -> Limits {
     Limits {
-        stored_bytes: 1 << 40,
-        references: References::new(1 << 30),
+        budget: Budget::of(1 << 40),
+        references: Shares::of(1 << 30),
         exchange_slots: ExchangeSlots::new(1 << 30),
-        receipt_slots: ReceiptSlots::new(1 << 30),
+        receipt_slots: ReceiptLimit::of(1 << 30),
         max_targets_per_admission: 1024,
         max_topic_bytes: 256,
         max_payload_bytes: 1024,
         max_sessions: 1 << 20,
+        max_subscriptions: 16_384,
+        max_subscriptions_per_session: 16_384,
         max_route_targets: 1 << 20,
+        max_retained_topics: 4_096,
+        max_wills: 1_024,
     }
 }
 
@@ -162,6 +168,7 @@ fn hold(state: &mut DurableState, id: PublicationId, indexes: &[u32], target: Se
                 qos: Qos::AtLeastOnce,
                 cause: DeliveryCause::LiveExact,
                 phase: ObligationPhase::Pending,
+                order_rev: NO_ORDER_REV,
             },
         );
     }
@@ -256,14 +263,15 @@ fn drawn(random: &mut Random) -> World<VolatileStore> {
                 });
             row.references += 1;
             state.accounts.references = References::new(state.accounts.references.get() + 1);
-            state.retained.insert(
-                publication.topic.clone(),
-                RetainedRecord {
-                    publication: id,
-                    producer_client_id: b"p1-producer".to_vec(),
-                    producer_owner: None,
-                },
-            );
+            let retained = RetainedRecord {
+                publication: id,
+                producer_client_id: b"p1-producer".to_vec(),
+                producer_owner: None,
+                stored_rev: NO_ORDER_REV,
+            };
+            let message = row.bytes.len() as u64 + publication.own_bytes();
+            state.accounts = state.accounts.with(retained.accounts(message)).unwrap();
+            state.retained.insert(publication.topic.clone(), retained);
         }
     }
     state.accounts.exchange_slots = ExchangeSlots::new(state.outbound.len() as u64);
@@ -544,7 +552,11 @@ fn a_sweep_page_is_the_one_its_definition_selects() {
             world.store.spill_inline_live();
             let limit = 1 + random.below(u64::from(MESSAGE_EXPIRY_SWEEP_PUBLICATIONS)) as u32;
             let expected = sweep_by_definition(&world.store, after, limit as usize);
-            let page = world.store.expire_messages(NOW, after, limit).unwrap();
+            let page = world
+                .store
+                .expire_messages(NOW, after.map(ExpiryCursor::AfterPublication), limit)
+                .unwrap();
+            let next = page.next.map(|next| next.publication().unwrap());
             let ended: Vec<_> = page
                 .removed
                 .as_slice()
@@ -556,11 +568,11 @@ fn a_sweep_page_is_the_one_its_definition_selects() {
             uncertain += page.quarantined;
             assert_eq!(page.more, expected.3.is_some());
             assert_eq!(
-                (ended, page.retained_removed, page.quarantined, page.next),
+                (ended, page.retained_removed, page.quarantined, next),
                 expected
             );
             check_order(&world.store);
-            after = page.next;
+            after = next;
             if !page.more {
                 break;
             }
@@ -624,7 +636,8 @@ fn a_sweep_page_of_a_large_state_walks_its_own_publications() {
     let mut store = large(200_000);
     for sequence in (0..50_000).step_by(997) {
         let after = mqttiumd_lab::store::conformance::publication_id(RunEpoch::new(1), sequence);
-        let (walked, page) = steps(|| store.expire_messages(NOW, Some(after), 4).unwrap());
+        let after = Some(ExpiryCursor::AfterPublication(after));
+        let (walked, page) = steps(|| store.expire_messages(NOW, after, 4).unwrap());
         assert_eq!((page.removed.len(), page.more), (16, true));
         assert!(
             (16..=64).contains(&walked),

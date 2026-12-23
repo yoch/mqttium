@@ -41,9 +41,9 @@ use mqttiumd_store_api::{POLICY_PURGE_PAGE_ROWS, PurgeScope, ReadError};
 #[must_use]
 pub fn limits() -> Limits {
     let mut limits = fixture_limits();
-    limits.receipt_slots = mqttiumd_contract::capacity::ReceiptSlots::new(256);
+    limits.receipt_slots = ReceiptLimit::of(256);
     limits.exchange_slots = mqttiumd_contract::capacity::ExchangeSlots::new(16);
-    limits.references = mqttiumd_contract::capacity::References::new(64);
+    limits.references = Shares::of(64);
     limits.max_sessions = 16;
     limits
 }
@@ -511,6 +511,18 @@ pub fn policy_revoked_erases_detached_without_will<S: DurableStore>(
     let live = open(&mut w, 102, b"a2", b"alice");
     let bob = open(&mut w, 103, b"b1", b"bob");
     end(&mut w, 104, bob);
+    // The Will of one client is the one the store holds for it, or none.
+    let held = w.store.snapshot().expect("snapshot").wills;
+    for (client, state) in [
+        (&b"a1"[..], WillState::Pending),
+        (b"a2", WillState::Armed),
+        (b"b1", WillState::Pending),
+    ] {
+        let read = w.store.read_will_of(client).expect("read").expect("a Will");
+        assert_eq!((read.client_id.as_slice(), read.state), (client, state));
+        assert_eq!(held.get(&read.id), Some(&read));
+    }
+    assert_eq!(w.store.read_will_of(b"a"), Ok(None));
     assert!(matches!(
         w.store.admin(AdminCommand::AddRoute {
             topic: super::conformance::TOPIC.to_vec(),
@@ -546,6 +558,7 @@ pub fn policy_revoked_erases_detached_without_will<S: DurableStore>(
     }
     let state = w.store.snapshot().expect("snapshot");
     assert_eq!(state.wills.len(), 1, "bob's Pending Will is not alice's");
+    assert_eq!(w.store.read_will_of(b"a1"), Ok(None));
     let kept = state.wills.values().next().expect("one");
     assert_eq!(
         (kept.session, kept.state),
@@ -840,9 +853,9 @@ pub fn reconcile_purge_skips_started_and_is_idempotent<S: DurableStore>(
     assert_eq!(
         counts
             .iter()
-            .map(|c| (c.target, c.messages, c.payload_bytes))
+            .map(|c| (c.target, c.messages))
             .collect::<Vec<_>>(),
-        [(w.b, 3, 13), (w.c, 3, 13)]
+        [(w.b, 3), (w.c, 3)]
     );
     let before = w.store.snapshot().expect("snapshot");
     // Nothing to do: allowed, or out of scope.
@@ -890,9 +903,9 @@ pub fn reconcile_purge_skips_started_and_is_idempotent<S: DurableStore>(
             .queued_counts()
             .expect("counts")
             .iter()
-            .map(|c| (c.target, c.messages, c.payload_bytes))
+            .map(|c| (c.target, c.messages))
             .collect::<Vec<_>>(),
-        [(w.b, 1, 5)]
+        [(w.b, 1)]
     );
     // Idempotent: the same pass again ends nothing and writes nothing.
     assert!(purge_all(&mut w.store, &spare, &PurgeScope::All, 2).is_empty());

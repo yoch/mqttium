@@ -600,12 +600,16 @@ impl World {
             | Recipe::ConsumeDelivery(_)
             | Recipe::ClaimDelivery(_)
             | Recipe::FinishDelivery(_) => panic!("pubsub command needs its own facts"),
+            Recipe::WideAdmit(_) | Recipe::WideRetainedQos0(_) | Recipe::WideWill(_) => {
+                panic!("the owner does not produce this command")
+            }
             Recipe::SessionLifecycle(_) | Recipe::WillPublication(_) => {
                 panic!("lifecycle command needs its own facts")
             }
             Recipe::RetainedPublication(_)
             | Recipe::RetainedQos0(_)
-            | Recipe::ReplaySubscriptions(_) => panic!("retained command needs its own facts"),
+            | Recipe::ReplaySubscriptions(_)
+            | Recipe::ReplayPage(_) => panic!("retained command needs its own facts"),
             Recipe::AdmitPublication(admit) => {
                 assert!(command.payload.is_some());
                 CommitFacts::PublicationAdmitted {
@@ -652,6 +656,7 @@ impl World {
             CommitFacts::WillPublished { .. }
             | CommitFacts::DeliveryConsumed { .. }
             | CommitFacts::SubscriptionsChanged { .. }
+            | CommitFacts::ReplayPageServed { .. }
             | CommitFacts::DeliveryStarted { .. }
             | CommitFacts::DeliveryPubrelReady { .. }
             | CommitFacts::DeliveryExpired { .. }
@@ -4430,7 +4435,7 @@ fn a_route_read_twice_across_pages_is_a_fault() {
 fn the_facts_of_one_kind_are_the_run_they_form_on_a_page() {
     let mut facts = fixture(EPOCH);
     facts.push(exchange_fact(1, 7, 1));
-    let mut starts = [None; 9];
+    let mut starts = [None; 10];
     for (position, fact) in facts.iter().enumerate() {
         let start = &mut starts[fact.rank() as usize];
         if start.is_none() {
@@ -4967,6 +4972,7 @@ fn work_item(index: u32) -> crate::contract::pubsub::WorkItem {
         topic: bytes(b"fresh"),
         payload: bytes(b"payload"),
         claim: None,
+        order_rev: crate::contract::pubsub::NO_ORDER_REV,
     }
 }
 
@@ -4991,7 +4997,7 @@ fn ready_work_reports_only_useful_loaded_or_cursor_progress() {
     load_work(
         &mut world,
         core::slice::from_ref(&first),
-        Some(first.delivery),
+        Some(first.cursor()),
     );
     assert!(
         world.owner.has_ready_work(session),
@@ -5041,7 +5047,7 @@ fn an_invalidated_page_requests_one_rescan_without_periodic_polling() {
     load_work(
         &mut world,
         core::slice::from_ref(&first),
-        Some(first.delivery),
+        Some(first.cursor()),
     );
     let claim = pubsub_flight(&mut world, work_available());
     world.applied(committed(&claim));
@@ -5057,6 +5063,8 @@ fn an_invalidated_page_requests_one_rescan_without_periodic_polling() {
         session,
         items: BoundedVec::from_slice(&[work_item(1)], 8).unwrap(),
         next: None,
+        frontier: None,
+        read_rev: Revision::new(99),
     });
     assert!(world.drain().is_empty());
     assert!(
@@ -5073,7 +5081,7 @@ fn an_invalidated_page_requests_one_rescan_without_periodic_polling() {
 fn load_work(
     world: &mut World,
     items: &[crate::contract::pubsub::WorkItem],
-    next: Option<DeliveryId>,
+    next: Option<crate::contract::pubsub::WorkCursor>,
 ) {
     world.applied(work_available());
     let effects = world.drain();
@@ -5083,6 +5091,8 @@ fn load_work(
         session: SessionId::new(PRODUCER),
         items: BoundedVec::from_slice(items, 8).unwrap(),
         next,
+        frontier: None,
+        read_rev: Revision::new(99),
     });
     assert!(world.drain().is_empty(), "a page alone grants no emission");
 }
@@ -5094,8 +5104,12 @@ fn pubsub_flight(world: &mut World, input: Input) -> Flight {
 
 /// The command that the last step submitted, its deadline and its facts.
 fn submitted_flight(world: &mut World) -> Flight {
-    let effects = world.drain();
-    assert_eq!(kinds(&effects), ["Persist", "ArmDeadline"]);
+    flight_of(&world.drain())
+}
+
+/// `submitted_flight`, of the `effects` of the command.
+fn flight_of(effects: &[(EffectId, Effect)]) -> Flight {
+    assert_eq!(kinds(effects), ["Persist", "ArmDeadline"]);
     let (effect, Effect::Persist { command }) = &effects[0] else {
         panic!("command")
     };
@@ -5111,7 +5125,8 @@ fn submitted_flight(world: &mut World) -> Flight {
             session: c.update.session,
             route_revision: c.update.route_revision.checked_next().unwrap(),
             replayed: 0,
-            replayed_qos0: Some(0),
+            replayed_qos0: 0,
+            cutoff_rev: None,
         },
         Recipe::RetainedQos0(c) => CommitFacts::RetainedQos0Stored {
             publication: c.publication,
@@ -5124,7 +5139,8 @@ fn submitted_flight(world: &mut World) -> Flight {
             session: c.session,
             route_revision: c.route_revision.checked_next().unwrap(),
             replayed: 0,
-            replayed_qos0: Some(0),
+            replayed_qos0: 0,
+            cutoff_rev: None,
         },
         Recipe::ClaimDelivery(c) => CommitFacts::DeliveryClaimed {
             delivery: c.delivery,
@@ -5142,7 +5158,8 @@ fn submitted_flight(world: &mut World) -> Flight {
             session: c.session,
             route_revision: c.route_revision.checked_next().unwrap(),
             replayed: 0,
-            replayed_qos0: Some(0),
+            replayed_qos0: 0,
+            cutoff_rev: None,
         },
         _ => panic!("pubsub command"),
     };
@@ -6022,6 +6039,8 @@ fn nothing_stored(world: &mut World, session: SessionId, effect: EffectId) {
         session,
         items: BoundedVec::from_slice(&[], 8).unwrap(),
         next: None,
+        frontier: None,
+        read_rev: Revision::new(99),
     });
 }
 
@@ -6041,7 +6060,7 @@ fn a_full_closed_lane_drops_the_newest_and_opens_in_order() {
     const KEPT: u64 = pubsub::QOS0_PARKED as u64;
     let session = SessionId::new(2);
     let mut world = burst_world();
-    world.owner.hold_qos0(session, Some(work_item(1).delivery));
+    world.owner.hold_qos0(session, true);
     world.owner.mark_session_dirty(session, true);
     let mut sent = Vec::new();
     for order in 1..=KEPT + 3 {
@@ -6118,9 +6137,7 @@ fn a_read_begun_before_the_row_opens_no_lane() {
     let session = SessionId::new(2);
     let mut world = burst_world();
     for row in [1, 2] {
-        world
-            .owner
-            .hold_qos0(session, Some(work_item(row).delivery));
+        world.owner.hold_qos0(session, true);
         world.owner.mark_session_dirty(session, true);
         if row == 1 {
             let _ = work_turn(&mut world, session).expect("a read");
@@ -6149,15 +6166,13 @@ fn a_page_that_brings_the_row_opens_the_lane() {
         qos: Qos::AtMostOnce,
         ..work_item(1)
     };
-    let earlier = DeliveryId {
-        publication: PublicationId::new(
-            StoreIncarnation::new(INCARNATION),
-            RunEpoch::new(EPOCH - 1),
-            LogicalOwnerId::new(4),
-            PublicationSeq::new(0),
-        ),
-        index: 1,
-    };
+    let mut earlier = row.cursor();
+    earlier.delivery.publication = PublicationId::new(
+        StoreIncarnation::new(INCARNATION),
+        RunEpoch::new(EPOCH - 1),
+        LogicalOwnerId::new(4),
+        PublicationSeq::new(0),
+    );
     world
         .owner
         .pubsub
@@ -6166,7 +6181,7 @@ fn a_page_that_brings_the_row_opens_the_lane() {
     world.owner.mark_session_dirty(session, true);
     let read = work_turn(&mut world, session).expect("a read");
     let _ = world.drain();
-    world.owner.hold_qos0(session, Some(row.delivery));
+    world.owner.hold_qos0(session, true);
     world
         .owner
         .mark_session_dirty_from(session, row.delivery.publication);
@@ -6176,6 +6191,8 @@ fn a_page_that_brings_the_row_opens_the_lane() {
         session,
         items: BoundedVec::from_slice(&[row], 8).unwrap(),
         next: None,
+        frontier: None,
+        read_rev: Revision::new(99),
     });
     assert!(volatile_frames(&run_volatile(&mut world), 11).is_empty());
     let consume = pubsub_flight(&mut world, Input::WorkAvailable { session });
@@ -6187,17 +6204,14 @@ fn a_page_that_brings_the_row_opens_the_lane() {
     assert_eq!(volatile_frames(&run_volatile(&mut world), 11).len(), 1);
 }
 
-/// The commands of a Will and of a retained message take two ways to the
-/// store: the row of the first can be committed after the one of the
-/// second, which the reads have passed. The lane waits for a new read.
+/// A second row is said when the reads have passed the first: the lane waits
+/// for a new read.
 #[test]
-fn a_row_committed_after_a_later_one_keeps_the_lane_closed() {
+fn a_row_said_after_the_reads_keeps_the_lane_closed() {
     let session = SessionId::new(2);
     let mut world = burst_world();
-    for (row, awaits) in [(2, true), (1, false)] {
-        world
-            .owner
-            .raise_qos0_hold(session, Some(work_item(row).delivery), awaits);
+    for awaits in [true, false] {
+        world.owner.raise_qos0_hold(session, true, awaits);
         world.owner.mark_session_dirty(session, true);
         if awaits {
             world.applied(qos0_packet(CONN, 1, b"p1/example"));
@@ -6223,25 +6237,24 @@ fn a_row_said_between_two_pages_keeps_the_lane_closed() {
         qos: Qos::AtMostOnce,
         ..work_item(2)
     };
-    let said = |world: &mut World, row| {
-        let last = Some(work_item(row).delivery);
-        world.owner.raise_qos0_hold(session, last, false);
-    };
-    said(&mut world, 3);
+    let said = |world: &mut World| world.owner.raise_qos0_hold(session, true, false);
+    said(&mut world);
     world.owner.shard_notify_dirty(session, true);
     let read = work_turn(&mut world, session).expect("a read");
     let _ = world.drain();
     world.applied(qos0_packet(CONN, 1, b"p1/example"));
     assert!(volatile_frames(&run_volatile(&mut world), 11).is_empty());
-    let next = Some(row.delivery);
+    let next = Some(row.cursor());
     world.applied(Input::WorkPage {
         effect: read,
         session,
         items: BoundedVec::from_slice(&[row], 8).unwrap(),
         next,
+        frontier: None,
+        read_rev: Revision::new(99),
     });
     let consume = pubsub_flight(&mut world, Input::WorkAvailable { session });
-    said(&mut world, 1);
+    said(&mut world);
     world.applied(committed(&consume));
     assert_eq!(kinds(&world.drain()), ["EmitQos0"]);
     let read = work_turn(&mut world, session).expect("a read");
@@ -6258,14 +6271,54 @@ fn a_row_said_between_two_pages_keeps_the_lane_closed() {
     assert_eq!(volatile_frames(&run_volatile(&mut world), 11).len(), 1);
 }
 
-/// A SUBSCRIBE whose answer is late is resolved from its receipt, which does
-/// not keep how many copies it brought at QoS 0. Whichever comes first, the
-/// other does not contradict it. With no count known the lane of its session
-/// is closed, and opens after the reads though there was no copy.
+/// The rows a live message waits for are those the store held when the first
+/// page was read. A page that ends at that revision may be followed by more
+/// of them; one that ends at a later revision has passed them, and the rest
+/// of the queue does not keep the lane closed.
+#[test]
+fn a_lane_waits_for_the_rows_up_to_the_first_page() {
+    let session = SessionId::new(2);
+    let mut world = burst_world();
+    let row = |index, order_rev, qos| crate::contract::pubsub::WorkItem {
+        target: session,
+        target_revision: Revision::new(12),
+        order_rev: Revision::new(order_rev),
+        qos,
+        ..work_item(index)
+    };
+    let page = |world: &mut World, item: crate::contract::pubsub::WorkItem, read_rev| {
+        let effect = work_turn(world, session).expect("a read");
+        let next = Some(item.cursor());
+        world.applied(Input::WorkPage {
+            effect,
+            session,
+            items: BoundedVec::from_slice(&[item], 8).unwrap(),
+            next,
+            frontier: None,
+            read_rev: Revision::new(read_rev),
+        });
+    };
+    world.owner.hold_qos0(session, true);
+    world.applied(qos0_packet(CONN, 1, b"p1/example"));
+    assert!(volatile_frames(&run_volatile(&mut world), 11).is_empty());
+    page(&mut world, row(1, 5, Qos::AtMostOnce), 5);
+    world.applied(Input::WorkAvailable { session });
+    let turn = world.drain();
+    assert_eq!(kinds(&turn), ["LoadWork", "Persist", "ArmDeadline"]);
+    world.applied(committed(&flight_of(&turn[1..])));
+    assert_eq!(kinds(&world.drain()), ["EmitQos0"]);
+    page(&mut world, row(2, 6, Qos::AtLeastOnce), 9);
+    let _ = work_turn(&mut world, session);
+    assert_eq!(volatile_frames(&run_volatile(&mut world), 11).len(), 1);
+}
+
+/// A SUBSCRIBE whose answer is late is resolved from its receipt. Whichever
+/// comes first closes the lane of its session if the commit has stored copies
+/// at QoS 0, until the reads have passed them, and the other changes nothing.
 #[test]
 fn a_subscribe_known_from_its_receipt_agrees_with_its_late_answer() {
     let session = SessionId::new(2);
-    for receipt_first in [true, false] {
+    for (receipt_first, copies) in [(true, 0), (true, 1), (false, 0), (false, 1)] {
         let mut world = burst_world();
         world.applied(Input::MessageClock {
             now: MessageTime {
@@ -6294,7 +6347,7 @@ fn a_subscribe_known_from_its_receipt_agrees_with_its_late_answer() {
         world.applied(deadline(token));
         let resolution = world.drain();
         assert_eq!(kinds(&resolution), ["ResolveAndFence", "ArmDeadline"]);
-        let answer = |effect, replayed_qos0| Input::StoreResult {
+        let answer = |effect| Input::StoreResult {
             effect,
             operation: command.recipe.operation(),
             reply: StoreReply::Outcome(StoreOutcome::Committed(
@@ -6302,14 +6355,12 @@ fn a_subscribe_known_from_its_receipt_agrees_with_its_late_answer() {
                     session,
                     route_revision,
                     replayed: 0,
-                    replayed_qos0,
+                    replayed_qos0: copies,
+                    cutoff_rev: None,
                 },
             )),
         };
-        let mut answers = [
-            answer(resolution[0].0, None),
-            answer(*command_effect, Some(0)),
-        ];
+        let mut answers = [answer(resolution[0].0), answer(*command_effect)];
         if !receipt_first {
             answers.reverse();
         }
@@ -6324,7 +6375,7 @@ fn a_subscribe_known_from_its_receipt_agrees_with_its_late_answer() {
             idle_turn(&mut world, session);
         }
         read.push(volatile_frames(&run_volatile(&mut world), 11).len());
-        assert_eq!(read, if receipt_first { [0, 1] } else { [1, 0] });
+        assert_eq!(read, if copies == 0 { [1, 0] } else { [0, 1] });
     }
 }
 
@@ -6336,7 +6387,7 @@ fn a_connection_that_ends_drops_what_waits_in_its_closed_lane() {
     use crate::contract::pubsub::Qos0DropReason;
     let session = SessionId::new(2);
     let mut world = burst_world();
-    world.owner.hold_qos0(session, Some(work_item(1).delivery));
+    world.owner.hold_qos0(session, true);
     world.owner.mark_session_dirty(session, true);
     for order in 1..=3 {
         world.applied(qos0_packet(CONN, order, b"p1/example"));
@@ -6709,6 +6760,8 @@ fn product_qos0_old_page_and_old_consumption_result_never_resurrect_work() {
         session: SessionId::new(PRODUCER),
         items: BoundedVec::from_slice(&[old], 8).unwrap(),
         next: None,
+        frontier: None,
+        read_rev: Revision::new(99),
     });
     assert!(world.drain().is_empty());
     assert!(world.owner.pubsub.deliveries.is_empty());
@@ -6986,6 +7039,8 @@ fn product_pubsub_recovery_preserves_claim_identity_and_skips_a_new_claim() {
         target_revision: item.target_revision,
         qos: item.qos,
         claim: item.claim,
+        cause: DeliveryCause::LiveExact,
+        order_rev: crate::contract::pubsub::NO_ORDER_REV,
     });
     world.applied(page(&inventory, true));
     world.applied(product_settings(CONN, 1));
@@ -7021,6 +7076,8 @@ fn product_pubsub_recovery_metadata_does_not_enable_legacy_s0_fanout() {
         target_revision: item.target_revision,
         qos: item.qos,
         claim: None,
+        cause: DeliveryCause::LiveExact,
+        order_rev: crate::contract::pubsub::NO_ORDER_REV,
     });
     world.applied(page(&inventory, true));
     assert_eq!(world.sent(connect(CONN, b"p1-producer")), ["EmitConnack"]);
@@ -7602,6 +7659,8 @@ fn product_pubsub_late_work_page_cannot_resurrect_a_finished_obligation() {
         session: SessionId::new(PRODUCER),
         items: BoundedVec::from_slice(&[old_item], 8).unwrap(),
         next: None,
+        frontier: None,
+        read_rev: Revision::new(99),
     });
     assert!(world.drain().is_empty());
     assert_eq!(
@@ -7703,7 +7762,9 @@ fn product_pubsub_work_page_rejects_two_claims_using_the_same_network_identifier
                 effect: load[0].0,
                 session: SessionId::new(PRODUCER),
                 items: BoundedVec::from_slice(&[a, b], 8).unwrap(),
-                next: None
+                next: None,
+                frontier: None,
+                read_rev: Revision::new(99),
             }),
             StepOutcome::Fatal(CoreFault::ImpossibleInput)
         ),
@@ -7715,7 +7776,7 @@ fn product_pubsub_work_page_rejects_two_claims_using_the_same_network_identifier
 fn product_pubsub_work_page_must_advance_the_requested_delivery_cursor() {
     let mut world = product_world();
     world.applied(product_settings(CONN, 1));
-    load_work(&mut world, &[work_item(0)], Some(work_item(0).delivery));
+    load_work(&mut world, &[work_item(0)], Some(work_item(0).cursor()));
     let claim = pubsub_flight(&mut world, work_available());
     world.applied(committed(&claim));
     world.drain();
@@ -7725,14 +7786,18 @@ fn product_pubsub_work_page_must_advance_the_requested_delivery_cursor() {
     // successful pagination cursor when no read is in flight.
     world.applied(work_available());
     let load = world.drain();
-    assert!(matches!(&load[0].1,Effect::LoadWork{after:Some(id),..}if *id==work_item(0).delivery));
+    assert!(
+        matches!(&load[0].1,Effect::LoadWork{after:Some(after),..}if *after==work_item(0).cursor())
+    );
     assert!(
         matches!(
             world.step(Input::WorkPage {
                 effect: load[0].0,
                 session: SessionId::new(PRODUCER),
                 items: BoundedVec::from_slice(&[work_item(0)], 8).unwrap(),
-                next: Some(work_item(0).delivery)
+                next: Some(work_item(0).cursor()),
+                frontier: None,
+                read_rev: Revision::new(99),
             }),
             StepOutcome::Fatal(CoreFault::ImpossibleInput)
         ),
@@ -7780,7 +7845,8 @@ fn product_pubsub_suback_requires_commit_then_routing_projection() {
             session: SessionId::new(PRODUCER),
             route_revision: Revision::new(4),
             replayed: 0,
-            replayed_qos0: Some(0),
+            replayed_qos0: 0,
+            cutoff_rev: None,
         })),
     });
     assert!(world.owner.routes.as_slice().iter().any(

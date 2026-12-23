@@ -1,5 +1,6 @@
 //! Bounded MQTT framing and validation for the documented product profiles.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use mqttiumd_contract::ids::{InboundPacketId, OutboundPacketId};
@@ -7,10 +8,11 @@ use mqttiumd_contract::packet::{
     AckReason, InboundPacket, OutboundFrame, PubackReason, Qos, Qos2Ack, SharedBytes,
 };
 use mqttiumd_contract::properties::{
-    MAX_PROPERTY_BYTES, MAX_USER_PROPERTIES, PublishProperties, varint_len,
+    MAX_PROPERTY_BYTES, MAX_USER_PROPERTIES, PublishProperties, UserProperties, varint_len,
 };
 use mqttiumd_contract::pubsub::{FilterList, MAX_FILTERS, SubscriptionFilter, SubscriptionOptions};
 use mqttiumd_contract::session::SessionExpiry;
+use mqttiumd_contract::topic::{MAX_SEPARATORS, MAX_TOPIC_BYTES};
 use mqttiumd_contract::will::{MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillSpec};
 
 use crate::net::FrameBytes;
@@ -43,6 +45,7 @@ pub fn connect_response_version(body: &[u8]) -> Option<Version> {
 pub struct Bounds {
     pub max_packet: usize,
     pub max_client_id: usize,
+    /// Of a topic name, and of a filter of a SUBSCRIBE.
     pub max_topic: usize,
     pub max_payload: usize,
 }
@@ -393,20 +396,37 @@ pub(crate) fn utf8(bytes: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-pub(crate) fn topic(bytes: &[u8]) -> Result<(), Error> {
-    if bytes.is_empty() || bytes.iter().any(|b| matches!(b, b'+' | b'#')) {
+/// Validates a topic name and counts its `/`.
+pub(crate) fn topic(bytes: &[u8]) -> Result<usize, Error> {
+    let mut separators = 0;
+    let mut wildcard = false;
+    for b in bytes {
+        separators += usize::from(*b == b'/');
+        wildcard |= matches!(b, b'+' | b'#');
+    }
+    if bytes.is_empty() || wildcard {
         return Err(Error {
             reason: 0x90,
             ..protocol("InvalidTopicName")
         });
     }
-    Ok(())
+    Ok(separators)
 }
 
-/// Validates a topic filter and says whether it is a shared subscription.
+/// A topic name longer than the bound or with more than `MAX_SEPARATORS`
+/// (MQTT 5 0x90).
+fn topic_refused(code: &'static str) -> Error {
+    Error {
+        reason: 0x90,
+        ..oversized(code)
+    }
+}
+
+/// Validates a topic filter, says whether it is a shared subscription and
+/// counts its `/`.
 /// The `$share/` form belongs to MQTT 5: in 3.1.1 such a filter is an
 /// ordinary one.
-fn filter(version: Version, bytes: &[u8]) -> Result<bool, Error> {
+fn filter(version: Version, bytes: &[u8]) -> Result<(bool, usize), Error> {
     #[cfg(feature = "mutants")]
     let empty_accepted = bytes.is_empty() && crate::mutant::empty_filter_accepted(version);
     #[cfg(not(feature = "mutants"))]
@@ -437,7 +457,9 @@ fn filter(version: Version, bytes: &[u8]) -> Result<bool, Error> {
     } else {
         (false, bytes)
     };
+    let mut separators = 0;
     for (index, b) in bytes.iter().enumerate() {
+        separators += usize::from(*b == b'/');
         let boundary = index == 0 || bytes[index - 1] == b'/';
         let hash_misplaced = *b == b'#' && (!boundary || index + 1 != bytes.len());
         let plus_misplaced =
@@ -449,7 +471,7 @@ fn filter(version: Version, bytes: &[u8]) -> Result<bool, Error> {
             return Err(protocol("InvalidTopicFilter"));
         }
     }
-    Ok(shared)
+    Ok((shared, separators))
 }
 
 #[derive(Clone, Copy)]
@@ -488,7 +510,6 @@ enum Property<'a> {
     Four(u32),
     Text(&'a [u8]),
     Binary(&'a [u8]),
-    Pair(&'a [u8], &'a [u8]),
     Other,
 }
 
@@ -531,7 +552,9 @@ fn property<'a>(id: u32, input: &mut Cursor<'a>) -> Result<Property<'a>, Error> 
         0x09 | 0x16 => Property::Binary(input.binary()?),
         #[cfg(feature = "mutants")]
         0x26 if crate::mutant::active(crate::mutant::Mutant::UserPropertyUtf8Unchecked) => {
-            Property::Pair(input.binary()?, input.binary()?)
+            input.binary()?;
+            input.binary()?;
+            Property::Other
         }
         #[cfg(feature = "mutants")]
         0x26 if crate::mutant::active(crate::mutant::Mutant::UserPropertyNulAccepted) => {
@@ -540,9 +563,13 @@ fn property<'a>(id: u32, input: &mut Cursor<'a>) -> Result<Property<'a>, Error> 
                 let without: Vec<u8> = text.iter().copied().filter(|b| *b != 0).collect();
                 utf8(&without)?;
             }
-            Property::Pair(name, value)
+            Property::Other
         }
-        0x26 => Property::Pair(input.string()?, input.string()?),
+        0x26 => {
+            input.string()?;
+            input.string()?;
+            Property::Other
+        }
         _ => return Err(malformed("UnknownProperty")),
     };
     if id == 0x08
@@ -566,7 +593,10 @@ struct Properties<'a> {
     content_type: Option<&'a [u8]>,
     response_topic: Option<&'a [u8]>,
     correlation_data: Option<&'a [u8]>,
-    user_properties: Vec<(&'a [u8], &'a [u8])>,
+    /// Encoded as in the packet, where they are nearly always side by side:
+    /// a part of it.
+    user_properties: Cow<'a, [u8]>,
+    user_property_count: usize,
     unsupported: bool,
     /// An Authentication Method was given: no method is supported.
     authentication: bool,
@@ -577,10 +607,15 @@ fn properties<'a>(input: &mut Cursor<'a>, context: Context) -> Result<Properties
         usize::try_from(input.variable()?).map_err(|_| oversized("PropertyLengthTooLarge"))?;
     let mut cursor = Cursor::new(input.take(length)?);
     let mut seen = 0u64;
-    let mut result = Properties::default();
+    let mut result = Properties {
+        user_properties: Cow::Borrowed(&[]),
+        ..Properties::default()
+    };
     let mut auth_method = false;
     let mut auth_data = false;
+    let mut user_end = 0;
     while !cursor.is_empty() {
+        let start = cursor.at;
         let id = cursor.variable()?;
         let value = property(id, &mut cursor)?;
         if !context.allows(id) {
@@ -641,11 +676,20 @@ fn properties<'a>(input: &mut Cursor<'a>, context: Context) -> Result<Properties
             (Context::Publish, 0x03, Property::Text(s)) => result.content_type = Some(s),
             (Context::Publish, 0x08, Property::Text(s)) => result.response_topic = Some(s),
             (Context::Publish, 0x09, Property::Binary(b)) => result.correlation_data = Some(b),
-            (Context::Publish, 0x26, Property::Pair(k, v)) => {
-                if result.user_properties.len() >= MAX_USER_PROPERTIES {
+            (Context::Publish, 0x26, _) => {
+                if result.user_property_count >= MAX_USER_PROPERTIES {
                     return Err(oversized("TooManyUserProperties"));
                 }
-                result.user_properties.push((k, v));
+                result.user_property_count += 1;
+                match &mut result.user_properties {
+                    Cow::Borrowed(block) if block.is_empty() || user_end == start => {
+                        *block = &cursor.bytes[start - block.len()..cursor.at];
+                    }
+                    block => block
+                        .to_mut()
+                        .extend_from_slice(&cursor.bytes[start..cursor.at]),
+                }
+                user_end = cursor.at;
             }
             (Context::Will, 0x18, Property::Four(n)) => result.will_delay = Some(n),
             (Context::Publish, 0x23, _) => {
@@ -780,10 +824,11 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
     let keep_alive = input.u16()?;
     let props = versioned_properties(version, &mut input, Context::Connect)?;
     let client_id = input.string()?;
+    let mut will_separators = 0;
     let will_fields = if will {
         let will_properties = versioned_properties(version, &mut input, Context::Will)?;
         let will_topic = input.string()?;
-        topic(will_topic)?;
+        will_separators = topic(will_topic)?;
         #[cfg(feature = "mutants")]
         let will_payload = if input.is_empty() && crate::mutant::will_payload_optional(version) {
             &[][..]
@@ -890,7 +935,13 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
     {
         return Err(Error {
             peer_maximum,
-            ..oversized("WillTopicTooLarge")
+            ..topic_refused("WillTopicTooLarge")
+        });
+    }
+    if will_separators > MAX_SEPARATORS {
+        return Err(Error {
+            peer_maximum,
+            ..topic_refused("WillTopicTooDeep")
         });
     }
     if will_fields.as_ref().is_some_and(|(_, payload, _)| {
@@ -907,18 +958,16 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
     let max_client_id = crate::mutant::client_id_limit(version, client_id, bounds.max_client_id);
     #[cfg(not(feature = "mutants"))]
     let max_client_id = bounds.max_client_id;
-    let client_id = SharedBytes::copy_from(client_id, max_client_id).map_err(|_| Error {
-        peer_maximum,
-        reason: if version == Version::V311 {
-            #[cfg(feature = "mutants")]
-            let reason = crate::mutant::client_id_reason(version, false, 0x85);
-            #[cfg(not(feature = "mutants"))]
-            let reason = 0x85;
-            reason
-        } else {
-            0x95
-        },
-        ..oversized("ClientIdTooLarge")
+    let client_id = SharedBytes::copy_from(client_id, max_client_id).map_err(|_| {
+        #[cfg(feature = "mutants")]
+        let reason = crate::mutant::client_id_reason(version, false, 0x85);
+        #[cfg(not(feature = "mutants"))]
+        let reason = 0x85;
+        Error {
+            peer_maximum,
+            reason,
+            ..oversized("ClientIdTooLarge")
+        }
     })?;
     let will = will_fields
         .map(|(topic, payload, _)| {
@@ -932,7 +981,7 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
                 topic: SharedBytes::copy_from(topic, bounds.max_topic.min(MAX_WILL_TOPIC_BYTES))
                     .map_err(|_| Error {
                         peer_maximum,
-                        ..oversized("WillTopicTooLarge")
+                        ..topic_refused("WillTopicTooLarge")
                     })?,
                 payload: SharedBytes::copy_from(
                     payload,
@@ -1053,7 +1102,8 @@ impl TopicCache {
         {
             return Ok(cached.clone());
         }
-        let fresh = SharedBytes::copy_from(bytes, max).map_err(|_| oversized("TopicTooLarge"))?;
+        let fresh =
+            SharedBytes::copy_from(bytes, max).map_err(|_| topic_refused("TopicTooLarge"))?;
         self.slots[idx] = Some(fresh.clone());
         Ok(fresh)
     }
@@ -1066,7 +1116,10 @@ fn publish_topic(version: Version, bytes: &[u8]) -> Result<(), Error> {
         return Ok(());
     }
     let _ = version;
-    topic(bytes)
+    if topic(bytes)? > MAX_SEPARATORS {
+        return Err(topic_refused("TopicTooDeep"));
+    }
+    Ok(())
 }
 
 fn valid_publish(
@@ -1126,7 +1179,7 @@ fn valid_publish(
         publish_topic(version, topic_bytes)?;
         let payload = &body[input.at..];
         if topic_bytes.len() > bounds.max_topic {
-            return Err(oversized("TopicTooLarge"));
+            return Err(topic_refused("TopicTooLarge"));
         }
         if payload.len() > bounds.max_payload {
             return Err(oversized("PayloadTooLarge"));
@@ -1134,7 +1187,7 @@ fn valid_publish(
         let topic = match topic_cache.as_deref_mut() {
             Some(cache) => cache.intern(topic_bytes, bounds.max_topic)?,
             None => SharedBytes::copy_from(topic_bytes, bounds.max_topic)
-                .map_err(|_| oversized("TopicTooLarge"))?,
+                .map_err(|_| topic_refused("TopicTooLarge"))?,
         };
         return Ok(ValidPublish {
             topic,
@@ -1177,20 +1230,15 @@ fn valid_publish(
             .saturating_add(props.content_type.map_or(0, <[u8]>::len))
             .saturating_add(props.response_topic.map_or(0, <[u8]>::len))
             .saturating_add(props.correlation_data.map_or(0, <[u8]>::len))
-            .saturating_add(
-                props
-                    .user_properties
-                    .iter()
-                    .map(|(k, v)| k.len().saturating_add(v.len()))
-                    .sum::<usize>(),
-            );
+            // The identifier and two lengths beside the text of each pair.
+            .saturating_add(props.user_properties.len() - 5 * props.user_property_count);
         if logical_bytes > MAX_PROPERTY_BYTES {
             return Err(oversized("PublishPropertiesTooLarge"));
         }
     }
     // Check every field before making any application-owned copy.
     if topic_bytes.len() > bounds.max_topic {
-        return Err(oversized("TopicTooLarge"));
+        return Err(topic_refused("TopicTooLarge"));
     }
     if payload.len() > bounds.max_payload {
         return Err(oversized("PayloadTooLarge"));
@@ -1211,20 +1259,13 @@ fn valid_publish(
             .map(|b| SharedBytes::copy_from(b, MAX_PROPERTY_BYTES))
             .transpose()
             .map_err(|_| oversized("PublishPropertiesTooLarge"))?;
-        let mut pairs = Vec::with_capacity(props.user_properties.len());
-        for (k, v) in props.user_properties {
-            let key = SharedBytes::copy_from(k, MAX_PROPERTY_BYTES)
-                .map_err(|_| oversized("PublishPropertiesTooLarge"))?;
-            let val = SharedBytes::copy_from(v, MAX_PROPERTY_BYTES)
-                .map_err(|_| oversized("PublishPropertiesTooLarge"))?;
-            pairs.push((key, val));
-        }
         Some(Arc::new(PublishProperties {
             payload_format_indicator: props.payload_format_indicator,
             content_type,
             response_topic,
             correlation_data,
-            user_properties: Arc::from(pairs),
+            user_properties: UserProperties::from_block(&props.user_properties)
+                .map_err(|_| malformed("InvalidUserProperty"))?,
         }))
     } else {
         None
@@ -1232,7 +1273,7 @@ fn valid_publish(
     let topic = match topic_cache {
         Some(cache) => cache.intern(topic_bytes, bounds.max_topic)?,
         None => SharedBytes::copy_from(topic_bytes, bounds.max_topic)
-            .map_err(|_| oversized("TopicTooLarge"))?,
+            .map_err(|_| topic_refused("TopicTooLarge"))?,
     };
     Ok(ValidPublish {
         topic,
@@ -1721,12 +1762,20 @@ fn subscribe(
     }
     let mut parsed = Vec::with_capacity(MAX_FILTERS);
     let outside = props.unsupported;
-    // What a filter longer than the profile stores is answered: it holds
-    // no subscription and can hold none.
+    // What a filter of more levels than a store keeps is answered, which holds
+    // no subscription and can hold none, and one longer than a SUBSCRIBE may
+    // carry: a limit of the broker for every client (0x97), not a filter that
+    // this one may not use (0x8F). An UNSUBSCRIBE may name a longer one,
+    // stored under a larger bound.
     let unstorable = match (unsubscribe, version) {
         (false, Version::V5) => 0x97,
         (false, Version::V311) => 0x80,
         (true, _) => 0x11,
+    };
+    let longest = if unsubscribe {
+        MAX_TOPIC_BYTES
+    } else {
+        bounds.max_topic
     };
     let mut count = 0usize;
     let mut answers = Vec::with_capacity(MAX_FILTERS);
@@ -1739,7 +1788,7 @@ fn subscribe(
         };
         #[cfg(not(feature = "mutants"))]
         let text = input.string()?;
-        let shared = filter(version, text)?;
+        let (shared, separators) = filter(version, text)?;
         let mut qos = Qos::AtLeastOnce;
         let mut subscription_options = SubscriptionOptions::DEFAULT;
         if !unsubscribe {
@@ -1793,8 +1842,9 @@ fn subscribe(
                 .ok_or_else(|| protocol("InvalidSubscriptionOptions"))?;
         }
         count += 1;
+        let storable = text.len() <= longest && separators <= MAX_SEPARATORS;
         #[cfg(feature = "mutants")]
-        if text.len() > bounds.max_topic
+        if !storable
             && !unsubscribe
             && version == Version::V311
             && crate::mutant::active(crate::mutant::Mutant::SubackV311UnstorableCode)
@@ -1802,11 +1852,11 @@ fn subscribe(
             answers.push(Some(0x97));
             continue;
         }
-        if text.len() > bounds.max_topic {
-            answers.push(Some(unstorable));
-        } else {
+        if storable {
             answers.push(None);
             parsed.push((text, qos, subscription_options));
+        } else {
+            answers.push(Some(unstorable));
         }
     }
     if outside {
@@ -1823,7 +1873,7 @@ fn subscribe(
                 #[cfg(feature = "mutants")]
                 let text = &generalized.as_deref().unwrap_or(text);
                 filters.push(
-                    SharedBytes::copy_from(text, bounds.max_topic)
+                    SharedBytes::copy_from(text, longest)
                         .map_err(|_| oversized("FilterTooLarge"))?,
                 );
             }
@@ -1836,7 +1886,7 @@ fn subscribe(
             let mut filters = Vec::with_capacity(unit.len());
             for (text, qos, options) in unit {
                 filters.push(SubscriptionFilter {
-                    filter: SharedBytes::copy_from(text, bounds.max_topic)
+                    filter: SharedBytes::copy_from(text, longest)
                         .map_err(|_| oversized("FilterTooLarge"))?,
                     qos: *qos,
                     options: *options,
@@ -2991,28 +3041,13 @@ fn encode_publication_segments(
                 );
             }
             #[cfg(feature = "mutants")]
-            let reversed = p.user_properties.len() > 1
-                && crate::mutant::active(crate::mutant::Mutant::UserPropertiesReversed);
+            let changed = crate::mutant::outgoing_user_properties(&p.user_properties);
             #[cfg(feature = "mutants")]
-            let pairs: Vec<_> = if reversed {
-                p.user_properties.iter().rev().collect()
-            } else {
-                p.user_properties.iter().collect()
+            let p = &PublishProperties {
+                user_properties: changed,
+                ..PublishProperties::default()
             };
-            #[cfg(not(feature = "mutants"))]
-            let pairs = p.user_properties.iter();
-            for (k, v) in pairs {
-                header.push(0x26);
-                header.extend_from_slice(&(k.len() as u16).to_be_bytes());
-                header.extend_from_slice(k.as_slice());
-                header.extend_from_slice(&(v.len() as u16).to_be_bytes());
-                header.extend_from_slice(v.as_slice());
-                #[cfg(feature = "mutants")]
-                crate::mutant::alter_last(
-                    &mut header,
-                    crate::mutant::Mutant::UserPropertyValueAltered,
-                );
-            }
+            header.extend_from_slice(p.user_properties.as_block());
         }
         offset
     } else {
@@ -3390,8 +3425,9 @@ mod tests {
             assert_eq!(super::filter_ack_codes(version, &part), [1, 0x80]);
         }
         assert!(super::filter_ack_codes(Version::V311, &[0xb0, 2, 0, 1]).is_empty());
-        // A filter longer than the profile stores is answered for itself;
-        // its neighbours are served.
+        // A filter longer than a SUBSCRIBE may carry is answered for itself;
+        // its neighbours are served. An UNSUBSCRIBE of it is served: it may be
+        // stored since a larger bound.
         let long = [
             &[0u8, 1, 0][..],
             &2_000u16.to_be_bytes(),
@@ -3409,10 +3445,26 @@ mod tests {
             (false, vec![1], vec![Some(0x97), None])
         );
         let gone = [&[0u8, 1, 0][..], &2_000u16.to_be_bytes(), &[b'f'; 2_000]].concat();
-        assert_eq!(
-            split(super::decode(0xa2, &gone, BOUNDS).unwrap()),
-            (true, vec![], vec![Some(0x11)])
-        );
+        assert!(matches!(
+            super::decode(0xa2, &gone, BOUNDS),
+            Ok(Packet::Core(InboundPacket::Unsubscribe { filters, .. }))
+                if filters.as_slice()[0].as_slice() == [b'f'; 2_000]
+        ));
+        // One of more levels than the broker serves is answered the same.
+        for (first, options, code) in [(0x82, &[1u8][..], 0x97), (0xa2, &[], 0x11)] {
+            let request = |separators: usize| {
+                let size = u16::try_from(separators).unwrap().to_be_bytes();
+                let filter = vec![b'/'; separators];
+                let body = [&[0u8, 1, 0][..], &size, &filter, options].concat();
+                super::decode(first, &body, BOUNDS).unwrap()
+            };
+            let whole = request(MAX_SEPARATORS);
+            assert!(!matches!(whole, Packet::Requests { .. }), "{whole:?}");
+            assert_eq!(
+                split(request(MAX_SEPARATORS + 1)),
+                (first == 0xa2, vec![], vec![Some(code)])
+            );
+        }
         // The size of the packet is the only bound: sixty-five filters are
         // nine unit requests.
         let many = [&[0u8, 1, 0][..], &[0, 1, b't', 1].repeat(65)].concat();
@@ -3734,20 +3786,46 @@ mod tests {
             )
             .is_ok()
         );
-        for (name, body) in [
+        for (name, reason, body) in [
             (
                 "WillTopicTooLarge",
+                0x90,
                 will_connect(EXPIRY, &[], 0x0c, &vec![b't'; BOUNDS.max_topic + 1], b"p"),
             ),
             (
                 "WillPayloadTooLarge",
+                0x95,
                 will_connect(EXPIRY, &[], 0x0c, b"t", &vec![b'p'; BOUNDS.max_payload + 1]),
             ),
         ] {
             let error = decode(0x10, &body, BOUNDS).unwrap_err();
-            assert_eq!(error.code(), name);
+            assert_eq!((error.code(), error.reason_code()), (name, reason));
             assert_eq!(error.kind(), ErrorKind::Oversized);
         }
+    }
+
+    /// A topic has a most of levels, in a PUBLISH with properties or without
+    /// and in a Will: one more is answered Topic Name invalid.
+    #[test]
+    fn a_topic_of_too_many_levels_is_refused() {
+        let most = vec![b'/'; MAX_SEPARATORS];
+        let more = vec![b'/'; MAX_SEPARATORS + 1];
+        let publish = |topic: &[u8], properties: &[u8]| {
+            let size = u16::try_from(topic.len()).unwrap().to_be_bytes();
+            [&size[..], topic, properties, b"p"].concat()
+        };
+        for properties in [&b"\0"[..], b"\x02\x01\0"] {
+            assert!(decode(0x30, &publish(&most, properties), BOUNDS).is_ok());
+            let error = decode(0x30, &publish(&more, properties), BOUNDS).unwrap_err();
+            assert_eq!((error.code(), error.reason_code()), ("TopicTooDeep", 0x90));
+        }
+        let will = |topic: &[u8]| will_connect(EXPIRY, &[], 0x0c, topic, b"p");
+        assert!(decode(0x10, &will(&most), BOUNDS).is_ok());
+        let error = decode(0x10, &will(&more), BOUNDS).unwrap_err();
+        assert_eq!(
+            (error.code(), error.reason_code()),
+            ("WillTopicTooDeep", 0x90)
+        );
     }
 
     #[test]
@@ -4288,9 +4366,43 @@ mod tests {
         else {
             panic!("PUBLISH with User Property must be accepted");
         };
-        assert_eq!(props.user_properties.len(), 1);
-        assert_eq!(props.user_properties[0].0.as_slice(), b"k");
-        assert_eq!(props.user_properties[0].1.as_slice(), b"v");
+        assert!(props.user_properties.iter().eq([(&b"k"[..], &b"v"[..])]));
+        // Other properties between them neither part them nor move them.
+        let pairs: [&[u8]; 5] = [
+            b"\x26\0\x01a\0\x011",
+            b"\x26\0\x01b\0\x012",
+            b"\x26\0\x01a\0\x013",
+            b"\x26\0\x01c\0\x014",
+            b"\x26\0\x01b\0\x015",
+        ];
+        let [first, second, third, fourth, fifth] = pairs;
+        let Packet::Core(InboundPacket::Publish {
+            properties: Some(props),
+            ..
+        }) = decode(
+            0x30,
+            &[
+                &[0, 1, b't'][..],
+                &with(&[
+                    first,
+                    second,
+                    b"\x03\0\x01c",
+                    third,
+                    b"\x01\x01",
+                    fourth,
+                    fifth,
+                ]),
+                b"x",
+            ]
+            .concat(),
+            BOUNDS,
+        )
+        .unwrap()
+        else {
+            panic!("PUBLISH with User Properties must be accepted");
+        };
+        assert_eq!(props.user_properties.as_block(), pairs.concat());
+        assert_eq!(props.content_type.as_ref().unwrap().as_slice(), b"c");
     }
 
     #[test]

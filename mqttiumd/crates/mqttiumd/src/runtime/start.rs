@@ -352,6 +352,7 @@ fn prepare_listeners(
     auth: &[crate::auth::gate::ListenerAuth],
     access: bool,
     client_chain: security::ClientChain,
+    room: security::PolicyRoom,
 ) -> Result<(Vec<Endpoint>, Option<Security>), Failure> {
     use crate::config::{BindTo, ListenerTransport, TlsFloor};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
@@ -414,7 +415,13 @@ fn prepare_listeners(
                 (SecurityMode::Open, Some(config), min)
             }
             ListenerTransport::Pinned(files) => {
-                let loaded = Security::load_with(files, client_chain).map_err(Failure::plain)?;
+                let loaded = Security::load_with(files, client_chain, room).map_err(|cause| {
+                    let mut failure = Failure::plain(cause);
+                    if cause == "policy_capacity_exceeded" {
+                        failure.names = vec![("setting", "global_max_clients".to_owned())];
+                    }
+                    failure
+                })?;
                 let config = loaded.tls.clone();
                 pinned = Some(loaded);
                 (
@@ -587,7 +594,10 @@ pub fn run(config: Config) -> Result<(), Failure> {
     let descriptors = crate::descriptors::raise();
     crate::descriptors::size_table(
         descriptors,
-        config.limits.connections,
+        config
+            .limits
+            .connections
+            .min(config.settings.capacities.capacities().sessions()),
         crate::net::polls(),
         config.listeners.len(),
     );
@@ -631,7 +641,11 @@ pub fn run(config: Config) -> Result<(), Failure> {
     for warning in &store_modes.warnings {
         crate::console::err(format_args!("mqttiumd: warning: {warning}"));
     }
-    let mut limits = config.limits.with_settings(config.settings.applied());
+    let settings = config.settings.applied();
+    let (mut limits, fewer) = config
+        .limits
+        .with_settings(settings)
+        .within_sessions(&settings.capacities);
     let journal = crate::events::Journal {
         file: config.events.clone(),
         sinks: config.sinks.clone(),
@@ -697,6 +711,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
         &config.auth,
         config.access.is_some(),
         config.settings.client_chain,
+        security::PolicyRoom::of(config.settings.capacities.capacities().sessions),
     ) {
         Ok(prepared) => prepared,
         Err(failure) => {
@@ -704,6 +719,12 @@ pub fn run(config: Config) -> Result<(), Failure> {
             return Err(failure);
         }
     };
+    if let Some(warning) = fewer {
+        crate::console::err(format_args!("mqttiumd: warning: {warning}"));
+        events
+            .emit("startup_warning", json!({"details": {"warning": warning}}))
+            .map_err(event_failure)?;
+    }
     // The connections of the run are those its descriptors leave room for.
     let sockets = endpoints.iter().map(|e| e.bind.addresses.len()).sum();
     let polls = crate::net::polls();
@@ -748,7 +769,12 @@ pub fn run(config: Config) -> Result<(), Failure> {
             .emit("startup_warning", json!({"details": {"warning": warning}}))
             .map_err(event_failure)?;
     }
-    let store_limits = stored.limits();
+    let store_limits = stored.limits(limits.capacities());
+    let mut line = config.settings.capacities.line();
+    if let Some(short) = stored.short_of(limits.capacities()) {
+        line = format!("{line}; {short}");
+    }
+    crate::console::err(format_args!("mqttiumd: limits: {line}"));
     let delivery_shards = config
         .delivery_shards
         .min(crate::delivery_shard::MAX_DELIVERY_SHARDS);
@@ -2566,10 +2592,7 @@ pub(super) fn run_inner_with(
     let collect_closed = boot.collect_closed;
     let sqlite = boot.sqlite.clone();
     let storage_mode = boot.storage_mode;
-    // Every session can hold a window of exchanges only its client ends:
-    // the table is sized for the sessions, not for the connections (record
-    // 0061).
-    let max_exchanges = super::OWNER_EXCHANGE_SLOTS;
+    let capacities = *limits.capacities();
     let mut runtime = runtime_on_boot(
         writer,
         boot,
@@ -2656,8 +2679,8 @@ pub(super) fn run_inner_with(
                 .seed_queued_counts(counts.iter().map(|c| (c.target, c.messages)))
                 .map_err(|_| Failure::plain("queued_counts_unknown_session"))?;
         }
-        for (session, last) in counts.iter().filter_map(|c| Some((c.target, c.last_qos0?))) {
-            runtime.owner.hold_qos0(session, Some(last));
+        for count in counts.iter().filter(|count| count.qos0) {
+            runtime.owner.hold_qos0(count.target, true);
         }
         if collect_closed {
             let mut collector = ClosedCollector::new(
@@ -2811,7 +2834,7 @@ pub(super) fn run_inner_with(
             "tcp-will-pubsub-v1"
         };
         let pi_candidate_limit =
-            mqttiumd_core::owner::outgoing_pi_candidate_limit(super::OWNER_DELIVERY_ROWS, u16::MAX);
+            mqttiumd_core::owner::outgoing_pi_candidate_limit(capacities.delivery_rows(), u16::MAX);
         let pi_bitmap_bits = mqttiumd_core::owner::OUTGOING_PI_BITMAP_BITS;
         let mut readiness = json!({
             "details": {
@@ -2819,13 +2842,13 @@ pub(super) fn run_inner_with(
                 "epoch": epoch.get().to_string(),
                 "incarnation": incarnation.get().to_string(),
                 "max_connections": limits.connections,
-                "max_sessions": crate::writer::SESSIONS,
+                "max_sessions": capacities.sessions,
                 "max_packet_bytes": net::MAX_PACKET_BYTES,
-                "max_client_id_bytes": crate::writer::MAX_CLIENT,
-                "max_topic_bytes": crate::writer::MAX_TOPIC,
+                "max_client_id_bytes": limits.settings.max_client_id_bytes,
+                "max_topic_bytes": limits.settings.max_topic_bytes,
                 "max_payload_bytes": crate::writer::MAX_PAYLOAD,
                 "receive_maximum": crate::receiving::MAXIMUM,
-                "max_exchange_slots": max_exchanges,
+                "max_exchange_slots": capacities.exchange_slots(),
                 "input_slots": net::INPUT_SLOTS,
                 "output_slots": net::OUTPUT_SLOTS,
                 "writer_slots": crate::writer::QUEUE,
@@ -2836,8 +2859,8 @@ pub(super) fn run_inner_with(
                 "connect_ms": limits.settings.bounds.connect.as_millis() as u64,
                 "write_ms": 250,
                 "remembered_connections": 8,
-                "max_subscriptions": mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS,
-                "max_targets": mqttiumd_contract::retained::MAX_RETAIN_MASK_TARGETS,
+                "max_subscriptions": capacities.subscriptions,
+                "max_targets": capacities.receivers,
                 "outgoing_per_connection": mqttiumd_core::owner::MAX_OUTGOING_WINDOW,
                 "outgoing_metadata": limits.outgoing_bindings,
                 "outgoing_packet_identifier_max": u16::MAX,
@@ -2851,7 +2874,7 @@ pub(super) fn run_inner_with(
                 "subscription_identifiers": false,
                 "sqlite_schema": sqlite_schema,
                 "retained_available": true,
-                "retained_topics": mqttiumd_contract::retained::MAX_RETAINED_TOPICS,
+                "retained_topics": capacities.retained_messages,
                 "max_replay_candidates": mqttiumd_contract::retained::MAX_REPLAYS,
                 "profile": profile,
             },
@@ -2902,7 +2925,7 @@ pub(super) fn run_inner_with(
             );
             details.insert(
                 "session_expiry_timer_slots".into(),
-                json!(crate::writer::SESSIONS),
+                json!(capacities.sessions),
             );
             details.insert(
                 "session_expiry_per_turn".into(),
@@ -2943,7 +2966,7 @@ pub(super) fn run_inner_with(
                         "will_retain": true,
                         "will_delay_interval": 0,
                         "will_message_expiry": false,
-                        "max_will_intents": mqttiumd_contract::will::MAX_WILL_INTENTS,
+                        "max_will_intents": capacities.wills,
                         "max_will_receipt_bytes": 8388608,
                     },
                 }),
@@ -3172,18 +3195,16 @@ pub(super) fn runtime_on_boot<'a>(
             nz(64),
         )
         .map_err(|_| Failure::plain("outbox_creation"))?;
-    // Every session can hold a window of exchanges only its client ends:
-    // the table is sized for the sessions, not for the connections (record
-    // 0061).
-    let max_exchanges = super::OWNER_EXCHANGE_SLOTS;
+    let capacities = *limits.capacities();
+    let sessions = capacities.sessions();
     let mut filter_key = [0; 16];
     getrandom::fill(&mut filter_key).map_err(|_| Failure::plain("random_unavailable"))?;
     let mut owner = Owner::new(
         OwnerConfig {
-            max_sessions: nz(crate::writer::SESSIONS as u32),
-            max_routes: nz(mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS as u32),
-            max_exchanges: nz(max_exchanges as u32),
-            max_deliveries: nz(super::OWNER_DELIVERY_ROWS as u32),
+            max_sessions: nz(capacities.sessions),
+            max_routes: nz(capacities.subscriptions),
+            max_exchanges: nz(capacities.exchange_slots()),
+            max_deliveries: nz(capacities.stored_messages),
             session_qos2_exchanges: nz(crate::receiving::MAXIMUM as u32),
             account: AccountId::new(1),
             payload_bytes: PayloadBytes::new(64 * 1024 * 1024),
@@ -3194,7 +3215,7 @@ pub(super) fn runtime_on_boot<'a>(
         },
         outbox,
     )
-    .map_err(|_| Failure::plain("owner_creation"))?;
+    .map_err(|refused| Failure::unmade_owner("owner_creation", &refused.reason))?;
     owner.watch_bindings();
     owner.set_open_resolution_delay(super::open_resolution_delay_for(
         limits.settings.bounds.connect,
@@ -3217,7 +3238,7 @@ pub(super) fn runtime_on_boot<'a>(
     if delivery_shards > 0 {
         owner.enable_delegated_deliveries();
     }
-    let mut session_revisions = SegmentedMap::with_limit(crate::writer::SESSIONS);
+    let mut session_revisions = SegmentedMap::with_limit(sessions);
     for s in boot.sessions.values() {
         session_revisions.insert(s.id, s.revision);
     }
@@ -3296,16 +3317,16 @@ pub(super) fn runtime_on_boot<'a>(
         _authority: authority,
         shards: None,
         shard_notices: Vec::new(),
-        pending_suback_notify: SegmentedSet::with_limit(crate::writer::SESSIONS),
+        pending_suback_notify: SegmentedSet::with_limit(sessions),
         incarnation,
         epoch,
         writer,
         events: events.clone(),
-        peers: PeerTable::new(),
+        peers: PeerTable::new(sessions),
         topic_cache: codec::TopicCache::new(),
         ready_peers: net::ReadyQueue::new(),
         ready_raw: Vec::new(),
-        pending_peers: PendingPeers::new(),
+        pending_peers: PendingPeers::new(sessions),
         capacity_waiters: 0,
         retiring: Retiring::default(),
         stopping: false,
@@ -3316,7 +3337,7 @@ pub(super) fn runtime_on_boot<'a>(
         will_connects: BTreeMap::new(),
         will_pending_connects: BTreeSet::new(),
         closing_generations: BTreeMap::new(),
-        incumbents: SegmentedMap::with_limit(crate::writer::SESSIONS),
+        incumbents: SegmentedMap::with_limit(sessions),
         will_reads: None,
         // No request in flight yet, and no delivery shards before
         // `set_shards`: the pages' share is reserved whole.
@@ -3330,7 +3351,7 @@ pub(super) fn runtime_on_boot<'a>(
         scratch_written: Vec::new(),
         scratch_progress: Vec::new(),
         scratch_responses: Vec::new(),
-        queue_dropped: super::QueueDroppedJournal::default(),
+        queue_dropped: super::QueueDroppedJournal::new(sessions),
         sink_close: Vec::new(),
         sink_output_ended: Vec::new(),
         sink_mark_pending: Vec::new(),
@@ -3342,18 +3363,18 @@ pub(super) fn runtime_on_boot<'a>(
         ack_streak: 0,
         releases: Releases::default(),
         control_inputs: Lane::default(),
-        closing_inputs: Closes::default(),
+        closing_inputs: Closes::new(sessions),
         terminal_inputs: Results::default(),
         terminal_effects: ScopedSeqMap::with_scope(
             (epoch, LogicalOwnerId::new(0)),
-            super::OWNER_DELIVERY_ROWS,
+            capacities.delivery_rows(),
         ),
         deferred_inputs: VecDeque::new(),
         parked_pages: Vec::new(),
         parked_room: (0, 0),
         parked_page_due: super::wait_bound::OwedInstant::NONE,
         owner_message_time: None,
-        deferred_by_conn: SegmentedMap::with_limit(crate::writer::SESSIONS),
+        deferred_by_conn: SegmentedMap::with_limit(sessions),
         business_reserve: limits.control_reserve(),
         deferred_route_packets: 0,
         effects_awaited: false,
@@ -3430,10 +3451,10 @@ pub(super) fn runtime_on_boot<'a>(
             (epoch, LogicalOwnerId::new(0)),
             super::WRITER_INPUTS,
         ),
-        page_waiters: Turns::default(),
-        pending_work: Turns::default(),
-        queued_work_sessions: SegmentedSet::with_limit(crate::writer::SESSIONS),
-        cached_bindings: SegmentedMap::with_limit(crate::writer::SESSIONS),
+        page_waiters: Turns::new(sessions),
+        pending_work: Turns::new(sessions),
+        queued_work_sessions: SegmentedSet::with_limit(sessions),
+        cached_bindings: SegmentedMap::with_limit(sessions),
         bindings_dirty: true,
         rebound: Vec::new(),
         scratch_rebound: Vec::new(),
@@ -3465,9 +3486,9 @@ pub(super) fn runtime_on_boot<'a>(
         retained_output: Default::default(),
         frames: ScopedSeqMap::with_scope(
             (epoch, LogicalOwnerId::new(0)),
-            super::OWNER_DELIVERY_ROWS,
+            capacities.delivery_rows(),
         ),
-        outgoing_bindings: SegmentedMap::with_limit(super::OWNER_DELIVERY_ROWS),
+        outgoing_bindings: SegmentedMap::with_limit(capacities.delivery_rows()),
         puback_observation: 0,
         #[cfg(feature = "test-hooks")]
         copied_puback: None,

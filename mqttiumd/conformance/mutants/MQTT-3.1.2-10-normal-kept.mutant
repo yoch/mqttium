@@ -1,8 +1,8 @@
 diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/will.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/will.rs
-index ee2f7bb99..69882fbe1 100644
+index 18b50de0b..e8af3d83e 100644
 --- a/mqttiumd/crates/mqttiumd-store-sqlite/src/will.rs
 +++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/will.rs
-@@ -408,10 +408,12 @@ pub(super) fn end(
+@@ -370,10 +370,12 @@ pub(super) fn end(
                  guard.session.to_be_bytes().as_slice()
              ])?;
      } else {
@@ -11,8 +11,8 @@ index ee2f7bb99..69882fbe1 100644
          remove(
              conn,
              meta,
--            "DELETE FROM wills WHERE id=?1 AND session=?2 AND state=1 RETURNING length(payload)+length(topic)",
-+            "DELETE FROM wills WHERE id=?1 AND session=?2 AND state=1 AND 0 RETURNING length(payload)+length(topic)",
+-            removal!("WHERE id=?1 AND session=?2 AND state=1"),
++            removal!("WHERE id=?1 AND session=?2 AND state=1 AND 0"),
              params![key.as_slice(), guard.session.to_be_bytes().as_slice()],
          )?;
      }

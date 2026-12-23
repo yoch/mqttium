@@ -1,60 +1,141 @@
 {
   "module": "MRetainedOwnership.tla",
   "status": "specification",
-  "summary": "Finite durable retained ownership: independent retained/delivery references, immutable replay versions, replacement/clear, producer disappearance and same-operation resolution/retirement.",
+  "acceptance": 2,
+  "applies_to": "head",
+  "summary": "Finite durable retained ownership: independent retained/delivery references, exact used_retained / used_retained_bytes / used_publication_bytes counters, immutable replay versions across the reserved inline range, inline restart clearing stale replay_streams rows, replacement/clear, producer disappearance, and same-operation resolution/retirement.",
   "issues": [
     648
   ],
-  "tests": [],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs"
+  ],
+  "mutant_actions": {},
+  "witnesses": {},
   "configs": [
     {
       "config": "MRetainedOwnership-safety.cfg",
+      "kind": "repaired",
       "expect": "pass",
       "invariants": [
         "TypeOK",
         "ReferencesExact",
         "PayloadLifetimeExact",
+        "CountersMatchTables",
         "FrozenReplay",
         "RetainedIndependentOfProducer",
         "NoReexecution",
-        "RetirementRequiresConsumption"
-      ]
+        "RetirementRequiresConsumption",
+        "NoStaleStreamDuplicate"
+      ],
+      "disabled_actions": {
+        "ServeStaleStreamPage": "tested in repaired-inline-clears-stream",
+        "Crash": "tested in recovery and repaired-inline-clears-stream",
+        "Recover": "tested in recovery and repaired-inline-clears-stream"
+      }
     },
     {
       "config": "MRetainedOwnership-recovery.cfg",
+      "kind": "repaired",
       "expect": "pass",
       "invariants": [
         "TypeOK",
         "ReferencesExact",
         "PayloadLifetimeExact",
+        "CountersMatchTables",
         "FrozenReplay",
         "RetainedIndependentOfProducer",
         "NoReexecution",
-        "RetirementRequiresConsumption"
+        "RetirementRequiresConsumption",
+        "NoStaleStreamDuplicate"
+      ],
+      "disabled_actions": {
+        "ServeStaleStreamPage": "tested in repaired-inline-clears-stream"
+      }
+    },
+    {
+      "config": "MRetainedOwnership-repaired-inline-clears-stream.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "ReferencesExact",
+        "PayloadLifetimeExact",
+        "CountersMatchTables",
+        "FrozenReplay",
+        "RetainedIndependentOfProducer",
+        "NoReexecution",
+        "RetirementRequiresConsumption",
+        "NoStaleStreamDuplicate"
       ]
     },
     {
       "config": "MRetainedOwnership-mut-free-old-payload.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "ReferencesExact"
+      "invariant": "ReferencesExact",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
+          "test": "retained_replacement_clear_and_replay_freeze"
+        }
+      ]
     },
     {
       "config": "MRetainedOwnership-mut-retarget-replay.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "FrozenReplay"
+      "invariant": "FrozenReplay",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
+          "test": "retained_replacement_clear_and_replay_freeze"
+        }
+      ]
     },
     {
       "config": "MRetainedOwnership-mut-reexecute-retired.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "NoReexecution"
+      "invariant": "NoReexecution",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
+          "test": "rejected_replay_ranges_remain_reserved"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
+          "test": "collected_retained_identities_never_execute_again"
+        }
+      ]
     },
     {
       "config": "MRetainedOwnership-mut-producer-ownership.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "RetainedIndependentOfProducer"
+      "invariant": "RetainedIndependentOfProducer",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
+          "test": "retained_survives_without_targets_and_producer"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedOwnership-mut-stale-paged-on-inline-restart.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoStaleStreamDuplicate",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
+          "test": "a_replay_asked_for_again_without_a_topic_ends"
+        }
+      ]
     },
     {
       "config": "MRetainedOwnership-reach-ownership.cfg",
+      "kind": "reach",
       "expect": "violation",
       "invariant": "NoOwnershipWitness"
     }

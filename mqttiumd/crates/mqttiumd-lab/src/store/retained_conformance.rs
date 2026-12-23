@@ -1,6 +1,7 @@
 //! The same retained ownership, replay and retirement checks on both writers.
 use super::conformance::{
-    INCARNATION, World, accounts_match_what_is_held, fixture_limits, operation_id, publication_id,
+    INCARNATION, World, accounts_match_what_is_held, fixture_limits, message_bytes, operation_id,
+    publication_id,
 };
 use super::durable::*;
 use mqttiumd_contract::capacity::{
@@ -27,18 +28,18 @@ use mqttiumd_contract::retained::{ReplaySubscriptions, RetainedPublication, Reta
 #[must_use]
 pub fn limits() -> Limits {
     let mut l = fixture_limits();
-    l.stored_bytes = 16 * 1024 * 1024;
-    l.references = References::new(128);
+    l.budget = Budget::of(16 * 1024 * 1024);
+    l.references = Shares::of(128);
     l.exchange_slots = ExchangeSlots::new(128);
-    l.receipt_slots = ReceiptSlots::new(8192);
+    l.receipt_slots = ReceiptLimit::of(8192);
     l.max_payload_bytes = 32768;
     l.max_sessions = 128;
     l
 }
-fn bytes(value: &[u8]) -> SharedBytes {
+pub(super) fn bytes(value: &[u8]) -> SharedBytes {
     SharedBytes::copy_from(value, 65535).unwrap()
 }
-fn frozen(recipe: Recipe, payload: Option<&[u8]>) -> Command {
+pub(super) fn frozen(recipe: Recipe, payload: Option<&[u8]>) -> Command {
     Command {
         recipe: FrozenRecipe::freeze(recipe).unwrap(),
         payload: payload.map(bytes),
@@ -169,7 +170,7 @@ pub(super) fn subscribe<S: DurableStore>(
         None,
     )
 }
-fn commit<S: DurableStore>(store: &mut S, command: &Command) -> CommitFacts {
+pub(super) fn commit<S: DurableStore>(store: &mut S, command: &Command) -> CommitFacts {
     let reply = store.apply(command);
     assert!(
         reply.committed_now(),
@@ -181,7 +182,7 @@ fn commit<S: DurableStore>(store: &mut S, command: &Command) -> CommitFacts {
         other => panic!("not committed: {other:?}"),
     }
 }
-fn consume<S: DurableStore>(
+pub(super) fn consume<S: DurableStore>(
     world: &mut World<S>,
     seq: u64,
     delivery: DeliveryId,
@@ -238,12 +239,16 @@ pub fn retained_survives_without_targets_and_producer<S: DurableStore>(
         let CommitFacts::SubscriptionsChanged { replayed_qos0, .. } = facts else {
             panic!("not a subscription change: {facts:?}");
         };
-        assert_eq!(replayed_qos0, Some(u32::from(at_qos0)));
+        assert_eq!(replayed_qos0, u32::from(at_qos0));
         let counts = w.store.queued_counts().unwrap();
         let count = &counts[0];
         assert_eq!((counts.len(), count.target), (1, w.b));
         assert_eq!(count.messages, u64::from(!at_qos0));
-        assert_eq!(count.last_qos0, at_qos0.then_some(item.delivery));
+        assert_eq!(count.qos0, at_qos0);
+        // The page says at which revision it was read.
+        assert!(item.order_rev <= page.read_rev);
+        let stored = w.store.snapshot().unwrap().revision;
+        assert_eq!(page.read_rev, Revision::new(stored));
     }
 }
 
@@ -257,6 +262,7 @@ pub fn retained_replacement_clear_and_replay_freeze<S: DurableStore>(
     commit(&mut w.store, &sub);
     let b = admitted(&w, 3, b"atelier/x", b"new", Qos::AtLeastOnce, &[]);
     commit(&mut w.store, &b);
+    let stored_rev = Revision::new(w.store.snapshot().unwrap().revision);
     // An old known operation and its resolver return knowledge, never another mutation.
     assert_eq!(
         w.store.apply(&a).reply(),
@@ -273,6 +279,11 @@ pub fn retained_replacement_clear_and_replay_freeze<S: DurableStore>(
         state.retained[b"atelier/x".as_slice()].publication,
         publication_id(w.epoch, 3),
         "old_retained_operation_remutated"
+    );
+    assert_eq!(
+        state.retained[b"atelier/x".as_slice()].stored_rev,
+        stored_rev,
+        "the revision of the commit that stored it"
     );
     let page = w.store.read_work(w.b, None, 8).unwrap();
     assert_eq!(
@@ -431,12 +442,59 @@ pub fn thirty_two_topics_and_ordered_options<S: DurableStore>(
     assert_eq!(state.accounts.references.get(), 64);
 }
 
+/// The answer to a SUBSCRIBE counts its copies at QoS 1 or 2 and those of
+/// messages published at QoS 0, and its receipt gives the same counts. A copy
+/// that its subscription brings down to QoS 0 is in neither.
+pub fn a_subscription_counts_its_copies_by_qos<S: DurableStore>(
+    make: &dyn Fn(StoreIncarnation, Limits) -> S,
+) {
+    let mut w = World::with_limits(make, limits());
+    let levels = [Qos::AtMostOnce, Qos::AtLeastOnce, Qos::ExactlyOnce];
+    for (seq, qos) in (1..).zip(levels) {
+        let topic = format!("a/{seq}");
+        let command = admitted(&w, seq, topic.as_bytes(), b"1", qos, &[]);
+        commit(&mut w.store, &command);
+    }
+    type Filters<'a> = &'a [(&'a [u8], Qos, u8)];
+    let cases: [(Filters<'_>, _); 5] = [
+        (&[(b"a/#", Qos::AtLeastOnce, 0)], (2, 1)),
+        (
+            &[(b"a/#", Qos::ExactlyOnce, 0), (b"a/2", Qos::AtMostOnce, 0)],
+            (2, 1),
+        ),
+        (&[(b"a/#", Qos::AtMostOnce, 0)], (0, 1)),
+        (&[(b"b", Qos::AtMostOnce, 0)], (0, 0)),
+        (&[(b"a/#", Qos::AtMostOnce, 2 << 4)], (0, 0)),
+    ];
+    for (seq, (filters, expected)) in (4..).zip(cases) {
+        let command = subscribe(&w, seq, w.b, seq * 1_000_000, filters);
+        let facts = commit(&mut w.store, &command);
+        let CommitFacts::SubscriptionsChanged {
+            replayed,
+            replayed_qos0,
+            ..
+        } = facts
+        else {
+            panic!("not a subscription change: {facts:?}");
+        };
+        assert_eq!((replayed, replayed_qos0), expected, "{filters:?}");
+        let committed = StoreOutcome::Committed(facts);
+        let again = w.store.apply(&command);
+        assert!(!again.committed_now());
+        assert_eq!(again.reply(), StoreReply::Outcome(committed));
+        // A resolution and a late answer agree in the core.
+        let resolved = w.store.resolve_and_fence(command.recipe.operation());
+        assert_eq!(resolved.outcome, committed);
+    }
+}
+
 pub fn quota_full_replacement_and_no_local_client_identity<S: DurableStore>(
     make: &dyn Fn(StoreIncarnation, Limits) -> S,
 ) {
     let mut l = limits();
-    // The retained values, and their topics, may take half of it.
-    l.stored_bytes = 2 * message_bytes(32, 32 * (3 + 4));
+    // The retained values, their topics and their client may take half of it.
+    let client = b"p1-producer".len() as u64;
+    l.budget = Budget::of(2 * message_bytes(32, 32 * (3 + 4 + client)));
     let mut w = World::with_limits(make, l);
     for n in 1..=32 {
         let c = admitted(
@@ -670,7 +728,7 @@ pub fn rejected_replay_ranges_remain_reserved<S: DurableStore>(
     make: &dyn Fn(StoreIncarnation, Limits) -> S,
 ) {
     let mut limit = limits();
-    limit.references = References::new(1);
+    limit.references = Shares::of(1);
     let mut w = World::with_limits(make, limit);
     let a = admitted(&w, 1, b"range/x", b"old", Qos::AtLeastOnce, &[]);
     commit(&mut w.store, &a);
@@ -981,7 +1039,7 @@ pub fn retained_replay_follows_current_rights<S: DurableStore>(
                 page.items.len(),
                 "replayed counts what is queued"
             );
-            assert_eq!(replayed_qos0, Some(0));
+            assert_eq!(replayed_qos0, 0);
             let mut topics: Vec<Vec<u8>> = page
                 .items
                 .as_slice()
@@ -1140,9 +1198,10 @@ pub fn a_qos0_message_loses_its_copies_then_its_value<S: DurableStore>(
     group: &dyn Fn(&mut S, &[&Command]) -> Vec<Applied>,
 ) {
     // Seven eighths are 14,336 bytes. A message takes 1,024 besides its
-    // topic and its payload, and 256 for each receiver after the first.
+    // topic and its payload, and 256 for each receiver after the first; a
+    // retained one, the 11 bytes of its producer's ClientID too.
     let limits = Limits {
-        stored_bytes: 16 * 1_024,
+        budget: Budget::of(16 * 1_024),
         ..limits()
     };
     let mut model = World::with_limits(&MemoryStore::create, limits);
@@ -1157,7 +1216,7 @@ pub fn a_qos0_message_loses_its_copies_then_its_value<S: DurableStore>(
     let commands = [
         zero(1, b"a", &[b]),
         // No room is left.
-        model.admission(2, 2, &[b'x'; 14_336 - 1_282 - 1_034], &[b]),
+        model.admission(2, 2, &[b'x'; 14_336 - 1_293 - 1_034], &[b]),
         // As long as the value before it, which `b` is still owed.
         zero(3, b"b", &[]),
         frozen(
@@ -1238,6 +1297,7 @@ pub fn all<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S) {
     retained_survives_without_targets_and_producer(make);
     retained_replacement_clear_and_replay_freeze(make);
     thirty_two_topics_and_ordered_options(make);
+    a_subscription_counts_its_copies_by_qos(make);
     quota_full_replacement_and_no_local_client_identity(make);
 }
 
@@ -1274,7 +1334,7 @@ pub mod expiry {
             tick: seconds * NANOS_PER_SECOND,
         }
     }
-    fn clock<S: DurableStore>(store: &mut S, observed: MessageTime) {
+    pub(crate) fn clock<S: DurableStore>(store: &mut S, observed: MessageTime) {
         let expected = store.snapshot().unwrap().session_clock;
         store
             .checkpoint_session_clock(
@@ -1337,7 +1397,7 @@ pub mod expiry {
             None,
         )
     }
-    fn lifetime(seconds: u32) -> MessageExpiry {
+    pub(crate) fn lifetime(seconds: u32) -> MessageExpiry {
         MessageExpiry {
             observed: at(0),
             interval: seconds,
@@ -1691,8 +1751,9 @@ pub mod expiry {
         make: &dyn Fn(StoreIncarnation, Limits) -> S,
     ) {
         let mut l = limits();
-        l.references = References::new(1);
-        l.stored_bytes = 2 * message_bytes(1, 3 + 12);
+        l.references = Shares::of(1);
+        let client = b"p1-producer".len() as u64;
+        l.budget = Budget::of(2 * message_bytes(1, 3 + 12 + client));
         let mut w = World::with_limits(make, l);
         clock(&mut w.store, at(0));
         let old = admitted(&w, 1, b"expiry/value", b"old", Qos::AtLeastOnce, &[]);
@@ -2118,7 +2179,7 @@ pub mod expiry {
         make: &dyn Fn(StoreIncarnation, Limits) -> S,
     ) {
         let mut l = limits();
-        l.references = References::new(1);
+        l.references = Shares::of(1);
         let mut w = World::with_limits(make, l);
         clock(&mut w.store, at(0));
         let old = expiring(
@@ -2279,7 +2340,8 @@ pub mod expiry {
         assert_eq!(result.removed.len(), 4);
         assert_eq!(result.retained_removed, 4);
         assert!(result.more);
-        assert_eq!(result.next, Some(publication_id(w.epoch, 4)));
+        let last = ExpiryCursor::AfterPublication(publication_id(w.epoch, 4));
+        assert_eq!(result.next, Some(last));
         assert_eq!(
             w.store.expire_messages(at(1), result.next, 4),
             Err(ReadError::InvalidData)

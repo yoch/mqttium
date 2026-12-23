@@ -8,6 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use mqttiumd_store_api::{OverLimit, ReadError, ReadPhase, RunLimits};
 use serde_json::json;
 
+use crate::capacities::Capacities;
 use crate::writer::{Failure, StorageMode, io_cause};
 
 /// `mqttiumd_stored_messages_limit`: a percentage of what the machine has,
@@ -133,11 +134,11 @@ impl Sizing {
         })
     }
 
-    /// The limits of the run.
+    /// The limits of a run of these `capacities`.
     #[must_use]
-    pub const fn limits(&self) -> RunLimits {
+    pub const fn limits(&self, capacities: &Capacities) -> RunLimits {
         RunLimits {
-            limits: crate::writer::limits(self.bytes),
+            limits: crate::writer::run_limits(self.bytes, capacities),
             calculated: self.calculated,
         }
     }
@@ -145,13 +146,13 @@ impl Sizing {
     /// The journal's record of the size. The bytes are texts: they pass the
     /// 32-bit integers of the journal.
     pub fn details(&self) -> serde_json::Value {
-        let limits = self.limits().limits;
+        let budget = crate::writer::limits(self.bytes).budget;
         let mut details = json!({
             "setting": self.limit.to_string(),
-            "stored_bytes": limits.stored_bytes.to_string(),
-            "message_bytes": limits.message_bytes().to_string(),
-            "retained_bytes": limits.retained_bytes().to_string(),
-            "will_bytes": limits.will_bytes().to_string(),
+            "stored_bytes": budget.stored.to_string(),
+            "message_bytes": budget.messages().to_string(),
+            "retained_bytes": budget.retained.to_string(),
+            "will_bytes": budget.wills.to_string(),
         });
         if let Some(medium) = self.medium {
             details["of"] = medium.name.into();
@@ -179,6 +180,25 @@ impl Sizing {
                 self.bytes, self.limit, medium.name
             )
         })
+    }
+
+    /// What the start says when the size has no room for the messages or the
+    /// Wills of `capacities`, however short: each takes `Budget::message`
+    /// beside its content.
+    pub fn short_of(&self, capacities: &Capacities) -> Option<String> {
+        let limits = self.limits(capacities).limits;
+        let (budget, wills) = (limits.budget, u64::from(capacities.wills));
+        let room = |share: u64| share / budget.message;
+        (room(budget.messages()) < limits.references.messages() || room(budget.wills) < wills)
+            .then(|| {
+                format!(
+                    "the {} bytes of mqttiumd_stored_messages_limit {} hold at most {} messages of one receiver and {} Wills",
+                    self.bytes,
+                    self.limit,
+                    room(budget.messages()),
+                    room(budget.wills)
+                )
+            })
     }
 }
 
@@ -361,8 +381,10 @@ mod tests {
             (None, told, 1_024_000, true),
             (None, not_told, 256 << 20, true),
         ] {
-            let run = Sizing::of(setting, medium).unwrap().limits();
-            assert_eq!(run.limits.stored_bytes, bytes, "{setting:?}");
+            let run = Sizing::of(setting, medium)
+                .unwrap()
+                .limits(&Capacities::DEFAULT);
+            assert_eq!(run.limits.budget.stored, bytes, "{setting:?}");
             assert_eq!(run.calculated, calculated, "{setting:?}");
         }
         let over = OverLimit {
@@ -504,6 +526,33 @@ mod tests {
             ),
             machine_of(8 * GIB)
         );
+    }
+
+    /// The start says the numbers the size has no room for, and nothing when
+    /// it has room for all.
+    #[test]
+    fn a_size_short_of_the_capacities_is_told_with_both_numbers() {
+        let of = |bytes| {
+            Sizing::of(
+                Some(StoredMessagesLimit::Bytes(bytes)),
+                Err(ReadError::Unavailable),
+            )
+            .unwrap()
+        };
+        let many = Capacities {
+            stored_messages: 1_000_000,
+            wills: 100_000,
+            ..Capacities::DEFAULT
+        };
+        // 875,000 messages and 125,000 Wills of 1,024 bytes.
+        assert_eq!(of(1_024_000_000).short_of(&many), None);
+        assert_eq!(
+            of(256 << 20).short_of(&many).as_deref(),
+            Some(
+                "the 268435456 bytes of mqttiumd_stored_messages_limit 268435456 hold at most 229376 messages of one receiver and 32768 Wills"
+            )
+        );
+        assert_eq!(of(256 << 20).short_of(&Capacities::DEFAULT), None);
     }
 
     #[test]

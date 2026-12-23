@@ -1,6 +1,6 @@
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs
-@@ -251,7 +251,7 @@
+@@ -497,7 +497,7 @@
                      refusal = Some(Refusal::Revision);
                      return;
                  };
@@ -8,4 +8,4 @@
 +                if false && route.options.no_local() && source == Some(target_session.client_id.as_slice()) {
                      continue;
                  }
-                 let effective = route.max_qos.min(qos);
+                 // The read right, against the target's current rights; a

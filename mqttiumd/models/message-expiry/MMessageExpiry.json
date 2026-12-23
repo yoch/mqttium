@@ -1,14 +1,23 @@
 {
   "module": "MMessageExpiry.tla",
   "status": "specification",
+  "acceptance": 2,
+  "applies_to": "head",
   "summary": "Finite original-publication Message Expiry: immutable domain/tick/interval, guarded first send, started QoS1 ownership through durable Finish, ambiguous-claim recovery and unknown-continuity quarantine.",
   "issues": [
     648
   ],
-  "tests": [],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-store-sqlite/tests/message_expiry.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs",
+    "mqttiumd/crates/mqttiumd/src/net.rs"
+  ],
+  "mutant_actions": {},
+  "witnesses": {},
   "configs": [
     {
       "config": "MMessageExpiry-safety.cfg",
+      "kind": "repaired",
       "expect": "pass",
       "invariants": [
         "TypeOK",
@@ -20,10 +29,16 @@
         "StartedReferenceHeld",
         "NoAssumedContinuity",
         "NoLostObligations"
-      ]
+      ],
+      "disabled_actions": {
+        "Crash": "tested in recovery and domain-change",
+        "LoseContinuity": "tested in domain-change",
+        "Recover": "tested in recovery and domain-change"
+      }
     },
     {
       "config": "MMessageExpiry-recovery.cfg",
+      "kind": "repaired",
       "expect": "pass",
       "invariants": [
         "TypeOK",
@@ -35,10 +50,14 @@
         "StartedReferenceHeld",
         "NoAssumedContinuity",
         "NoLostObligations"
-      ]
+      ],
+      "disabled_actions": {
+        "LoseContinuity": "tested in domain-change"
+      }
     },
     {
       "config": "MMessageExpiry-domain-change.cfg",
+      "kind": "repaired",
       "expect": "pass",
       "invariants": [
         "TypeOK",
@@ -54,6 +73,7 @@
     },
     {
       "config": "MMessageExpiry-zero.cfg",
+      "kind": "repaired",
       "expect": "pass",
       "invariants": [
         "TypeOK",
@@ -65,10 +85,21 @@
         "StartedReferenceHeld",
         "NoAssumedContinuity",
         "NoLostObligations"
-      ]
+      ],
+      "disabled_actions": {
+        "SelectReplay": "zero-interval publication is immediately due and never fresh",
+        "Claim": "zero-interval publication is immediately due and never fresh",
+        "SocketStart": "zero-interval publication is immediately due and never fresh",
+        "PositiveSend": "zero-interval publication is immediately due and never fresh",
+        "DurableStarted": "zero-interval publication is immediately due and never fresh",
+        "Retry": "zero-interval publication is immediately due and never fresh",
+        "Ack": "zero-interval publication is immediately due and never fresh",
+        "DurableFinish": "zero-interval publication is immediately due and never fresh"
+      }
     },
     {
       "config": "MMessageExpiry-maximum.cfg",
+      "kind": "repaired",
       "expect": "pass",
       "invariants": [
         "TypeOK",
@@ -84,51 +115,99 @@
     },
     {
       "config": "MMessageExpiry-mut-ttl-reset.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "PublicationExpiryFixed"
+      "invariant": "PublicationExpiryFixed",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/message_expiry.rs",
+          "test": "thirty_two_timed_replays_keep_original_ttl"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/message_expiry.rs",
+          "test": "shared_refs_replay_and_source_end"
+        }
+      ]
     },
     {
       "config": "MMessageExpiry-mut-retry-ttl-reset.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "PublicationExpiryFixed"
+      "invariant": "PublicationExpiryFixed",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs",
+          "test": "message_expiry_started_claim_replays_past_ttl_and_old_facts_cannot_hit_reused_pi"
+        }
+      ]
     },
     {
       "config": "MMessageExpiry-mut-stale-send.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "NoStaleFirstSend"
+      "invariant": "NoStaleFirstSend",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+          "test": "every_zero_progress_retry_rechecks_expiry_before_any_byte_can_leave"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+          "test": "expired_retained_publication_never_reaches_the_first_socket_attempt"
+        }
+      ]
     },
     {
       "config": "MMessageExpiry-mut-free-started-ref.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "StartedReferenceHeld"
+      "invariant": "StartedReferenceHeld",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/message_expiry.rs",
+          "test": "claimed_copies_require_exact_never_started_guard"
+        }
+      ]
     },
     {
       "config": "MMessageExpiry-mut-domain-assumption.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "NoAssumedContinuity"
+      "invariant": "NoAssumedContinuity",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/message_expiry.rs",
+          "test": "temporal_quarantine_and_observation_refusals"
+        }
+      ]
     },
     {
       "config": "MMessageExpiry-reach-past-ttl-finish.cfg",
+      "kind": "reach",
       "expect": "violation",
       "invariant": "NoPastTTLFinishWitness"
     },
     {
       "config": "MMessageExpiry-reach-ambiguous-expiry.cfg",
+      "kind": "reach",
       "expect": "violation",
       "invariant": "NoAmbiguousExpiryWitness"
     },
     {
       "config": "MMessageExpiry-reach-domain-quarantine.cfg",
+      "kind": "reach",
       "expect": "violation",
       "invariant": "NoDomainQuarantineWitness"
     },
     {
       "config": "MMessageExpiry-reach-zero.cfg",
+      "kind": "reach",
       "expect": "violation",
       "invariant": "NoFiniteBoundaryWitness"
     },
     {
       "config": "MMessageExpiry-reach-maximum.cfg",
+      "kind": "reach",
       "expect": "violation",
       "invariant": "NoFiniteBoundaryWitness"
     }

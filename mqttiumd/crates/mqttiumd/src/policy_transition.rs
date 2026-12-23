@@ -1,6 +1,6 @@
 //! Operator-only offline subcommand. No runtime, listener, or MQTT input.
 
-use crate::security::{Policy, bounded_file, parse_fingerprint};
+use crate::security::{Policy, PolicyRoom, bounded_file, parse_fingerprint};
 use mqttiumd_store_sqlite::{
     PolicyInventory, PolicyMaintenanceError, PolicyTransition, PolicyTransitionPoint,
     SECURE_SCHEMA_VERSION, SqliteStore,
@@ -15,7 +15,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 const PLAN_FORMAT: &str = "mqttiumd.policy-plan.v1";
-const PLAN_BYTES: usize = 2 * 1024 * 1024;
+/// A plan may be as long as a policy file: it names what differs between two.
+const PLAN_BYTES: usize = PolicyRoom::MOST.file_bytes();
 
 fn hex(hash: [u8; 32]) -> String {
     hash.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -159,8 +160,8 @@ fn maintenance_error(error: PolicyMaintenanceError) -> Value {
 }
 
 fn load_policy(path: &Path, invalid: &'static str) -> Result<Policy, Value> {
-    Policy::read(path).map_err(|cause| {
-        let code = if matches!(cause, "policy_capacity_exceeded" | "security_file_budget") {
+    Policy::read(path, PolicyRoom::MOST).map_err(|cause| {
+        let code = if cause == "policy_capacity_exceeded" {
             "capacity_exceeded"
         } else {
             invalid

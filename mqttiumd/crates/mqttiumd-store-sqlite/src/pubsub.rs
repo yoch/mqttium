@@ -5,9 +5,7 @@ use mqttiumd_contract::command::{
 };
 use mqttiumd_contract::ids::OutboundPacketId;
 use mqttiumd_contract::message_expiry::{ExpireDelivery, MarkDeliveryStarted};
-use mqttiumd_contract::pubsub::{
-    DeliveryClaim, MAX_SUBSCRIPTIONS, SubscriptionOptions, WORK_PAGE_LIMIT, WorkItem,
-};
+use mqttiumd_contract::pubsub::{DeliveryClaim, SubscriptionOptions, WORK_PAGE_LIMIT, WorkItem};
 
 /// Validate discriminants before a route can be selected or copied.
 pub(super) fn route_options(value: i64) -> Result<SubscriptionOptions, Fault> {
@@ -79,6 +77,7 @@ fn route_updates<'a>(
     if meta.route_revision != route_revision {
         return refused(failed);
     }
+    let staged = meta.routes_staged;
     for (topic, granted, options) in changes {
         if (granted.is_some() && topic.len() > meta.limits.max_topic_bytes)
             || !mqttiumd_contract::topic::valid_filter(topic.as_slice())
@@ -119,9 +118,7 @@ fn route_updates<'a>(
                         |row| row.get(0),
                     )?;
                 let count = usize::try_from(count).map_err(|_| Abort::Fault)?;
-                if count >= meta.limits.max_route_targets
-                    || count >= meta.limits.max_targets_per_admission
-                {
+                if count >= meta.limits.max_route_targets {
                     return refused(RejectReason::CapacityExceeded(Resource::References));
                 }
                 let previous: Option<Vec<u8>> = conn
@@ -153,11 +150,17 @@ fn route_updates<'a>(
                 .prepare_cached("DELETE FROM routes WHERE topic=?1 AND session=?2")?
                 .execute(params![topic, target.as_slice()])?;
             meta.routes_staged -= i64::try_from(removed).map_err(|_| Abort::Fault)?;
+            replay::stop(conn, meta, session, topic)?;
         }
     }
-    let total = routes.rows(conn, counts::ROUTES, MAX_SUBSCRIPTIONS, meta.routes_staged)?;
-    if total > MAX_SUBSCRIPTIONS {
-        return refused(RejectReason::CapacityExceeded(Resource::References));
+    if meta.routes_staged > staged {
+        let most = meta.limits.max_subscriptions;
+        if routes.rows(conn, counts::ROUTES, most, meta.routes_staged)? > most
+            || counts::session_routes(conn, &meta.limits, session)?
+                > meta.limits.max_subscriptions_per_session
+        {
+            return refused(RejectReason::CapacityExceeded(Resource::References));
+        }
     }
     meta.route_revision = meta
         .route_revision
@@ -168,7 +171,8 @@ fn route_updates<'a>(
         session,
         route_revision: meta.route_revision,
         replayed: 0,
-        replayed_qos0: Some(0),
+        replayed_qos0: 0,
+        cutoff_rev: None,
     })
 }
 
@@ -356,13 +360,11 @@ pub(super) fn finish(
         }
         return refused(failed);
     }
-    end_obligation_inner(conn, meta, &publication, index, true, Some((caches, delta))).map_err(
-        |error| match error {
-            Abort::Read(error) => Abort::Read(error),
-            Abort::Fault => Abort::Fault,
-            Abort::Refused(_) => Abort::Refused(failed),
-        },
-    )?;
+    end_obligation_inner(conn, meta, &publication, index, true).map_err(|error| match error {
+        Abort::Read(error) => Abort::Read(error),
+        Abort::Fault => Abort::Fault,
+        Abort::Refused(_) => Abort::Refused(failed),
+    })?;
     charge(meta, Accounts::RECEIPT)?;
     Ok(CommitFacts::DeliveryFinished {
         delivery: command.delivery,
@@ -531,15 +533,7 @@ pub(super) fn consume(
         return refused(failed);
     }
     unfenced(conn, caches, &publication, index)?;
-    end_obligation_inner(
-        conn,
-        meta,
-        &publication,
-        index,
-        false,
-        Some((caches, delta)),
-    )
-    .map_err(|error| match error {
+    end_obligation_inner(conn, meta, &publication, index, false).map_err(|error| match error {
         Abort::Read(error) => Abort::Read(error),
         Abort::Fault => Abort::Fault,
         Abort::Refused(_) => Abort::Refused(failed),
@@ -551,8 +545,12 @@ pub(super) fn consume(
     })
 }
 
-/// Decision4: session8 + routeRevision8. Decisions5/6: publication32 +
-/// index4 + target8 + packet2 + claim32. Every integer is big-endian.
+/// None for facts that have columns of their own.
+/// Decision4: session8 + routeRevision8 + replayed4 + replayedQos0:4 + paged1 +
+/// cutoff8, the last two 0 without pages. Decisions5/6: publication32 + index4 + target8 +
+/// packet2 + claim32. Decision14: session8 + served4 + replayed4 + exhausted1.
+/// Decision15: publication32 + value1.
+/// Every integer is big-endian.
 pub(super) fn facts_blob(facts: CommitFacts) -> Option<(i64, Vec<u8>)> {
     let mut bytes = Vec::new();
     let code = match facts {
@@ -568,8 +566,8 @@ pub(super) fn facts_blob(facts: CommitFacts) -> Option<(i64, Vec<u8>)> {
         }
         CommitFacts::RetainedQos0Short { publication, value } => {
             bytes.extend_from_slice(&publication.to_be_bytes());
-            bytes.push(u8::from(value));
-            14
+            bytes.push(value.into());
+            15
         }
         CommitFacts::DeliveryConsumed { delivery, target } => {
             bytes.extend_from_slice(&delivery.publication.to_be_bytes());
@@ -581,12 +579,29 @@ pub(super) fn facts_blob(facts: CommitFacts) -> Option<(i64, Vec<u8>)> {
             session,
             route_revision,
             replayed,
-            replayed_qos0: _,
+            replayed_qos0,
+            cutoff_rev,
         } => {
             bytes.extend_from_slice(&session.to_be_bytes());
             bytes.extend_from_slice(&route_revision.to_be_bytes());
             bytes.extend_from_slice(&replayed.to_be_bytes());
+            bytes.extend_from_slice(&replayed_qos0.to_be_bytes());
+            bytes.push(cutoff_rev.is_some().into());
+            let cutoff = cutoff_rev.unwrap_or(Revision::new(0));
+            bytes.extend_from_slice(&cutoff.to_be_bytes());
             4
+        }
+        CommitFacts::ReplayPageServed {
+            session,
+            served,
+            replayed,
+            exhausted,
+        } => {
+            bytes.extend_from_slice(&session.to_be_bytes());
+            bytes.extend_from_slice(&served.to_be_bytes());
+            bytes.extend_from_slice(&replayed.to_be_bytes());
+            bytes.push(exhausted.into());
+            14
         }
         CommitFacts::DeliveryClaimed {
             delivery,
@@ -649,7 +664,7 @@ pub(super) fn decode_facts(code: i64, bytes: &[u8]) -> Result<CommitFacts, Corru
             publication: PublicationId::from_be_slice(bytes).map_err(|_| Corrupt)?,
         });
     }
-    if code == 14 {
+    if code == 15 {
         let (value, publication) = bytes.split_last().ok_or(Corrupt)?;
         return Ok(CommitFacts::RetainedQos0Short {
             publication: PublicationId::from_be_slice(publication).map_err(|_| Corrupt)?,
@@ -672,12 +687,29 @@ pub(super) fn decode_facts(code: i64, bytes: &[u8]) -> Result<CommitFacts, Corru
             target: SessionId::from_be_slice(&bytes[36..44]).map_err(|_| Corrupt)?,
         });
     }
-    if code == 4 && bytes.len() == 20 {
+    if code == 4 && bytes.len() == 33 {
         return Ok(CommitFacts::SubscriptionsChanged {
             session: SessionId::from_be_slice(&bytes[..8]).map_err(|_| Corrupt)?,
             route_revision: Revision::new(blob_u64(&bytes[8..16])?),
             replayed: u32::from_be_bytes(bytes[16..20].try_into().map_err(|_| Corrupt)?),
-            replayed_qos0: None,
+            replayed_qos0: u32::from_be_bytes(bytes[20..24].try_into().map_err(|_| Corrupt)?),
+            cutoff_rev: match (bytes[24], blob_u64(&bytes[25..])?) {
+                (0, 0) => None,
+                (1, cutoff) if cutoff > 0 => Some(Revision::new(cutoff)),
+                _ => return Err(Corrupt),
+            },
+        });
+    }
+    if code == 14 && bytes.len() == 17 {
+        return Ok(CommitFacts::ReplayPageServed {
+            session: SessionId::from_be_slice(&bytes[..8]).map_err(|_| Corrupt)?,
+            served: u32::from_be_bytes(bytes[8..12].try_into().map_err(|_| Corrupt)?),
+            replayed: u32::from_be_bytes(bytes[12..16].try_into().map_err(|_| Corrupt)?),
+            exhausted: match bytes[16] {
+                0 => false,
+                1 => true,
+                _ => return Err(Corrupt),
+            },
         });
     }
     if !matches!(code, 5 | 6 | 10 | 11 | 13) || bytes.len() != 78 {
@@ -735,7 +767,7 @@ pub(super) fn work(
     conn: &Connection,
     caches: &mut StoreCaches,
     session: SessionId,
-    after: Option<DeliveryId>,
+    after: Option<WorkCursor>,
     limit: usize,
     budget: ReadBudget,
 ) -> Result<WorkPage, Fault> {
@@ -813,27 +845,33 @@ pub(super) fn work(
         caches.work_verified.insert(session);
     }
     const SQL_FIRST: &str = "SELECT \
-                             o.publication,o.idx,o.target_revision,p.topic,y.bytes,c.packet_id,c.claim,c.target,c.target_revision,s.revision,s.state,o.qos,o.retain,p.expiry_domain,p.expiry_tick,p.expiry_interval,c.started,o.cause,o.phase,p.properties \
+                             o.publication,o.idx,o.target_revision,p.topic,y.bytes,c.packet_id,c.claim,c.target,c.target_revision,s.revision,s.state,o.qos,o.retain,p.expiry_domain,p.expiry_tick,p.expiry_interval,c.started,o.cause,o.phase,p.properties,o.order_rev \
                              FROM obligations o LEFT JOIN publications p ON p.id=o.publication \
                              LEFT JOIN payloads y ON y.id=p.payload \
                              LEFT JOIN outbound c ON c.publication=o.publication AND c.idx=o.idx \
                              LEFT JOIN sessions s ON s.id=o.target \
-                             WHERE o.target=?1 ORDER BY o.publication,o.idx \
+                             WHERE o.target=?1 ORDER BY o.order_rev,o.publication,o.idx \
                              LIMIT ?2";
     const SQL_AFTER: &str = "SELECT \
-                             o.publication,o.idx,o.target_revision,p.topic,y.bytes,c.packet_id,c.claim,c.target,c.target_revision,s.revision,s.state,o.qos,o.retain,p.expiry_domain,p.expiry_tick,p.expiry_interval,c.started,o.cause,o.phase,p.properties \
+                             o.publication,o.idx,o.target_revision,p.topic,y.bytes,c.packet_id,c.claim,c.target,c.target_revision,s.revision,s.state,o.qos,o.retain,p.expiry_domain,p.expiry_tick,p.expiry_interval,c.started,o.cause,o.phase,p.properties,o.order_rev \
                              FROM obligations o LEFT JOIN publications p ON p.id=o.publication \
                              LEFT JOIN payloads y ON y.id=p.payload \
                              LEFT JOIN outbound c ON c.publication=o.publication AND c.idx=o.idx \
                              LEFT JOIN sessions s ON s.id=o.target \
-                             WHERE o.target=?1 AND (o.publication,o.idx)>(?2,?3) \
-                             ORDER BY o.publication,o.idx \
-                             LIMIT ?4";
+                             WHERE o.target=?1 AND (o.order_rev,o.publication,o.idx)>(?2,?3,?4) \
+                             ORDER BY o.order_rev,o.publication,o.idx \
+                             LIMIT ?5";
     let mut items = BoundedVec::with_capacity(limit).map_err(|_| ReadError::AllocationFailed)?;
     let mut meter = reader::Meter::new(budget);
     let mut more = false;
+    let frontier = replay::frontier(&read, session)?;
     let mut decode_rows = |mut rows: rusqlite::Rows<'_>| -> Result<(), Fault> {
         while let Some(row) = rows.next()? {
+            let order_rev = Revision::new(blob_u64(reader::borrow_blob(row, 20, 8)?)?);
+            // The rows come in this order: none after it is within the frontier.
+            if frontier.is_some_and(|frontier| order_rev > frontier) {
+                break;
+            }
             if items.len() == limit {
                 more = true;
                 break;
@@ -925,6 +963,7 @@ pub(super) fn work(
             }
             items
                 .try_push(WorkItem {
+                    order_rev,
                     delivery,
                     target: session,
                     target_revision: revision,
@@ -952,8 +991,9 @@ pub(super) fn work(
         let mut statement = read.prepare_cached(SQL_AFTER)?;
         let rows = statement.query(params![
             session.to_be_bytes().as_slice(),
-            after.publication.to_be_bytes().as_slice(),
-            i64::from(after.index),
+            after.order_rev.to_be_bytes().as_slice(),
+            after.delivery.publication.to_be_bytes().as_slice(),
+            i64::from(after.delivery.index),
             fetch_limit
         ])?;
         decode_rows(rows)?;
@@ -963,35 +1003,79 @@ pub(super) fn work(
         decode_rows(rows)?;
     }
     let next = if more {
-        items.as_slice().last().map(|item| item.delivery)
+        items.as_slice().last().map(WorkItem::cursor)
     } else {
         None
     };
     read.commit()?;
-    Ok(WorkPage { items, next })
+    Ok(WorkPage {
+        items,
+        next,
+        frontier,
+        read_rev: Revision::new(meta.revision),
+    })
 }
 
 #[cfg(test)]
 mod facts_codec_tests {
     use super::*;
 
-    /// The facts of a subscription change keep the number of QoS 1/2 copies
-    /// its retained replay queued (the per-session queue bound settles its
-    /// reservation from it) through the stored receipt; the shorter form
-    /// without it is refused.
+    /// The facts of a subscription change keep through the stored receipt the
+    /// number of copies its retained replay queued at QoS 1 or 2 (the
+    /// per-session queue bound settles its reservation from it), that of
+    /// messages published at QoS 0, and whether the rest comes in pages.
+    /// Anything else than these bytes is refused.
     #[test]
-    fn subscription_facts_round_trip_with_the_replayed_count() {
-        for replayed in [0, 1, u32::MAX] {
+    fn subscription_facts_round_trip_with_the_replayed_counts() {
+        for (replayed, replayed_qos0, cutoff_rev) in [
+            (0, 0, None),
+            (u32::MAX, 1, None),
+            (1, u32::MAX, None),
+            (0, 0, Some(1)),
+            (0, 0, Some(u64::MAX)),
+        ] {
             let facts = CommitFacts::SubscriptionsChanged {
                 session: SessionId::new(7),
                 route_revision: Revision::new(9),
                 replayed,
-                replayed_qos0: None,
+                replayed_qos0,
+                cutoff_rev: cutoff_rev.map(Revision::new),
             };
             let (code, bytes) = facts_blob(facts).expect("stored");
-            assert_eq!((code, bytes.len()), (4, 20));
+            let mut stored = vec![0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 9];
+            stored.extend_from_slice(&replayed.to_be_bytes());
+            stored.extend_from_slice(&replayed_qos0.to_be_bytes());
+            stored.push(u8::from(cutoff_rev.is_some()));
+            stored.extend_from_slice(&cutoff_rev.unwrap_or(0).to_be_bytes());
+            assert_eq!((code, &bytes), (4, &stored));
+            assert_eq!(decode_facts(code, &bytes), Ok(facts));
+            for short in 0..bytes.len() {
+                assert!(decode_facts(code, &bytes[..short]).is_err());
+            }
+            for paged in [stored[24] ^ 1, 2] {
+                stored[24] = paged;
+                assert!(decode_facts(code, &stored).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn page_facts_round_trip() {
+        for exhausted in [false, true] {
+            let facts = CommitFacts::ReplayPageServed {
+                session: SessionId::new(7),
+                served: 3,
+                replayed: 2,
+                exhausted,
+            };
+            let (code, mut bytes) = facts_blob(facts).expect("stored");
+            let mut stored = vec![0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 3, 0, 0, 0, 2];
+            stored.push(u8::from(exhausted));
+            assert_eq!((code, &bytes), (14, &stored));
             assert_eq!(decode_facts(code, &bytes), Ok(facts));
             assert!(decode_facts(code, &bytes[..16]).is_err());
+            bytes[16] = 2;
+            assert!(decode_facts(code, &bytes).is_err());
         }
     }
 }

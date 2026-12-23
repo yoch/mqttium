@@ -571,11 +571,11 @@ fn will_checks_read(runtime: &mut Runtime<'_>) {
     }
 }
 
-/// The store full: `crate::writer::SESSIONS` sessions named `full-n`, of
+/// The store full: `Capacities::DEFAULT.sessions()` sessions named `full-n`, of
 /// no expiry, each detached by a DISCONNECT (nothing is ever due), opened
 /// sixteen at a time.
 fn full_of_detached(runtime: &mut Runtime<'_>) {
-    let capacity = crate::writer::SESSIONS;
+    let capacity = Capacities::DEFAULT.sessions();
     let mut filled = 0usize;
     while filled < capacity {
         let wave = (capacity - filled).min(16);
@@ -612,7 +612,7 @@ fn full_of_detached(runtime: &mut Runtime<'_>) {
 /// 0x97 (Quota exceeded); no session is created.
 #[test]
 fn a_fresh_connect_on_a_full_store_with_an_idle_lifecycle_is_refused_at_once_with_quota_exceeded() {
-    let capacity = crate::writer::SESSIONS;
+    let capacity = Capacities::DEFAULT.sessions();
     with_runtime_sessions(
         128,
         u32::try_from(capacity).unwrap(),
@@ -675,7 +675,7 @@ fn a_fresh_connect_on_a_full_store_with_an_idle_lifecycle_is_refused_at_once_wit
 #[test]
 fn a_fresh_connect_on_a_full_store_holds_the_choice_until_the_live_operations_drain() {
     use lifecycle_queue::waiting::{Decision, Place};
-    let capacity = crate::writer::SESSIONS;
+    let capacity = Capacities::DEFAULT.sessions();
     with_runtime_sessions(
         128,
         u32::try_from(capacity).unwrap(),

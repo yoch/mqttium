@@ -200,6 +200,7 @@ pub(super) fn message(msg: &CoordToShard, traced: u64) -> serde_json::Value {
         | CoordToShard::Retire { session }
         | CoordToShard::Qos0Hold { session, .. }
         | CoordToShard::NotifyDirty { session, .. }
+        | CoordToShard::ReplayRoom { session, .. }
         | CoordToShard::DirtyBarrier { session, .. } => vec![session.get()],
         CoordToShard::Detach { connection, .. } => vec![connection.session.get()],
         CoordToShard::InlineCommitted { claims, .. } => {
@@ -226,6 +227,7 @@ pub(super) fn message(msg: &CoordToShard, traced: u64) -> serde_json::Value {
         CoordToShard::Access { .. } => "Access",
         CoordToShard::Qos0Hold { .. } => "Qos0Hold",
         CoordToShard::NotifyDirty { .. } => "NotifyDirty",
+        CoordToShard::ReplayRoom { .. } => "ReplayRoom",
         CoordToShard::DirtyBarrier { .. } => "DirtyBarrier",
         CoordToShard::InlineCommitted { .. } => "InlineCommitted",
         CoordToShard::Qos0Deliver(_) => "Qos0Deliver",

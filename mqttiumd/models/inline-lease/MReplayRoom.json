@@ -1,0 +1,646 @@
+{
+  "module": "MReplayRoom.tla",
+  "status": "specification",
+  "acceptance": 2,
+  "applies_to": "head",
+  "summary": "The exchange between the coordinator, which asks the store for the pages of a retained replay, and the delivery shard, which holds the copies (records 0063, 0066 and 0079): one permission to ask passes between them, given back by the shard once a scan begun after the news of a page has ended and fewer sendable copies than the limit are in memory; a page refused by a full store, asked again for one copy once the session has none left, expired or not, which the store never refuses, and so on for as many copies as a full page holds before one is tried again; a page without a place of the coordinator, held by others, planned again at its release; copies that expire, that the shard lets go and that the store counts until it removes them, the page of one copy that is refused then waiting for the removal, or copies whose claim it refuses; a SUBSCRIBE that commits its copies itself only if no stream is open; two streams, an UNSUBSCRIBE that crosses a page; live QoS 0 held behind a replay whose next page waits itself, and that must not keep it waiting; and the room across a lost connection, a SUBACK never queued, and a restart.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+    "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/replay_pages.rs"
+  ],
+  "mutant_actions": {},
+  "witnesses": {},
+  "configs": [
+    {
+      "config": "MReplayRoom-repaired-removals.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "OneRoom",
+        "PageAskedWithRoom",
+        "NothingBeyondTheFrontier",
+        "NoPageInVain",
+        "FewRefusals",
+        "NoPageForNothing",
+        "WaitHasAnEnd",
+        "HoldCoversTheCopies",
+        "NothingStranded",
+        "NoPageForgotten"
+      ],
+      "disabled_actions": {
+        "TakePlace": "tested in repaired-cut",
+        "ReleasePlace": "tested in repaired-cut",
+        "Unsubscribe": "tested in repaired-two-streams",
+        "LearnUnsubscribe": "tested in repaired-two-streams",
+        "Cut": "tested in repaired-cut",
+        "Restart": "tested in repaired-restart",
+        "Attach": "tested in repaired-cut and repaired-restart"
+      }
+    },
+    {
+      "config": "MReplayRoom-repaired-full-store.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "OneRoom",
+        "PageAskedWithRoom",
+        "NothingBeyondTheFrontier",
+        "NoPageInVain",
+        "FewRefusals",
+        "NoPageForNothing",
+        "WaitHasAnEnd",
+        "NothingStranded",
+        "NoPageForgotten"
+      ],
+      "disabled_actions": {
+        "Unsubscribe": "tested in repaired-two-streams",
+        "LearnUnsubscribe": "tested in repaired-two-streams",
+        "AdmitQos0": "tested in repaired-removals",
+        "Remove": "tested in repaired-removals",
+        "Expire": "tested in repaired-removals",
+        "Cut": "tested in repaired-cut",
+        "Restart": "tested in repaired-restart",
+        "Attach": "tested in repaired-cut and repaired-restart",
+        "LearnRemoval": "tested in repaired-removals"
+      }
+    },
+    {
+      "config": "MReplayRoom-repaired-two-streams.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "OneRoom",
+        "PageAskedWithRoom",
+        "NothingBeyondTheFrontier",
+        "NoPageInVain",
+        "FewRefusals",
+        "NoPageForNothing",
+        "WaitHasAnEnd",
+        "HoldCoversTheCopies",
+        "NothingStranded",
+        "NoPageForgotten"
+      ],
+      "disabled_actions": {
+        "TakePlace": "tested in repaired-cut",
+        "ReleasePlace": "tested in repaired-cut",
+        "Remove": "tested in repaired-removals",
+        "Expire": "tested in repaired-removals",
+        "Cut": "tested in repaired-cut",
+        "Restart": "tested in repaired-restart",
+        "Attach": "tested in repaired-cut and repaired-restart",
+        "LearnRemoval": "tested in repaired-removals"
+      }
+    },
+    {
+      "config": "MReplayRoom-repaired-cut.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "OneRoom",
+        "PageAskedWithRoom",
+        "NothingBeyondTheFrontier",
+        "NoPageInVain",
+        "FewRefusals",
+        "NoPageForNothing",
+        "WaitHasAnEnd",
+        "HoldCoversTheCopies",
+        "NothingStranded",
+        "NoPageForgotten"
+      ],
+      "disabled_actions": {
+        "Remove": "tested in repaired-removals",
+        "Expire": "tested in repaired-removals",
+        "Unsubscribe": "tested in repaired-two-streams",
+        "LearnUnsubscribe": "tested in repaired-two-streams",
+        "Restart": "tested in repaired-restart",
+        "LearnRemoval": "tested in repaired-removals"
+      }
+    },
+    {
+      "config": "MReplayRoom-repaired-cut-two-streams.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "OneRoom",
+        "PageAskedWithRoom",
+        "NothingBeyondTheFrontier",
+        "NoPageInVain",
+        "FewRefusals",
+        "NoPageForNothing",
+        "WaitHasAnEnd",
+        "NothingStranded",
+        "NoPageForgotten"
+      ],
+      "disabled_actions": {
+        "TakePlace": "tested in repaired-cut",
+        "ReleasePlace": "tested in repaired-cut",
+        "Remove": "tested in repaired-removals",
+        "Expire": "tested in repaired-removals",
+        "AdmitQos0": "tested in repaired-removals",
+        "Restart": "tested in repaired-restart",
+        "LearnRemoval": "tested in repaired-removals"
+      }
+    },
+    {
+      "config": "MReplayRoom-repaired-restart.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "OneRoom",
+        "PageAskedWithRoom",
+        "NothingBeyondTheFrontier",
+        "NoPageInVain",
+        "FewRefusals",
+        "NoPageForNothing",
+        "WaitHasAnEnd",
+        "NothingStranded",
+        "NoPageForgotten"
+      ],
+      "disabled_actions": {
+        "TakePlace": "tested in repaired-cut",
+        "ReleasePlace": "tested in repaired-cut",
+        "Unsubscribe": "tested in repaired-two-streams",
+        "LearnUnsubscribe": "tested in repaired-two-streams",
+        "AdmitQos0": "tested in repaired-removals",
+        "Cut": "tested in repaired-cut"
+      }
+    },
+    {
+      "config": "MReplayRoom-repaired-restart-and-subscribe.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "OneRoom",
+        "PageAskedWithRoom",
+        "NothingBeyondTheFrontier",
+        "NoPageInVain",
+        "FewRefusals",
+        "NoPageForNothing",
+        "WaitHasAnEnd",
+        "NothingStranded",
+        "NoPageForgotten"
+      ],
+      "disabled_actions": {
+        "TakePlace": "tested in repaired-cut",
+        "ReleasePlace": "tested in repaired-cut",
+        "Unsubscribe": "tested in repaired-two-streams",
+        "LearnUnsubscribe": "tested in repaired-two-streams",
+        "AdmitQos0": "tested in repaired-removals",
+        "Cut": "tested in repaired-cut",
+        "Remove": "tested in repaired-removals",
+        "LearnRemoval": "tested in repaired-removals",
+        "Expire": "tested in repaired-removals"
+      }
+    },
+    {
+      "config": "MReplayRoom-reach-page-waits-for-the-sweep.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoPageWaitsForTheSweepWitness"
+    },
+    {
+      "config": "MReplayRoom-reach-removal-before-the-refusal.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoRemovalBeforeTheRefusalWitness"
+    },
+    {
+      "config": "MReplayRoom-reach-refused-page-waits.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoRefusedPageWaitsWitness"
+    },
+    {
+      "config": "MReplayRoom-reach-one-copy.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoOneCopyWitness"
+    },
+    {
+      "config": "MReplayRoom-reach-refused-again.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoRefusedAgainWitness"
+    },
+    {
+      "config": "MReplayRoom-reach-subscribe-under-a-stream.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoSubscribeUnderAStreamWitness"
+    },
+    {
+      "config": "MReplayRoom-reach-page-waits-for-others.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoPageWaitsForOthersWitness"
+    },
+    {
+      "config": "MReplayRoom-reach-start-beside-recovered-copies.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoStartBesideRecoveredCopiesWitness"
+    },
+    {
+      "config": "MReplayRoom-reach-start-beside-a-page.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoStartBesideAPageWitness"
+    },
+    {
+      "config": "MReplayRoom-reach-page-beside-inline-copies.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoPageBesideInlineCopiesWitness"
+    },
+    {
+      "config": "MReplayRoom-reach-notice-across-attach.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoNoticeAcrossAttachWitness"
+    },
+    {
+      "config": "MReplayRoom-reach-news-in-attach.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoNewsInAttachWitness"
+    },
+    {
+      "config": "MReplayRoom-reach-fenced-page.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoFencedPageWitness"
+    },
+    {
+      "config": "MReplayRoom-reach-live-behind-a-page-that-waits.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoLiveBehindAPageThatWaitsWitness"
+    },
+    {
+      "config": "MReplayRoom-reach-live-behind-a-refused-page.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoLiveBehindARefusedPageWitness"
+    },
+    {
+      "config": "MReplayRoom-mut-refused-asks-nobody.cfg",
+      "kind": "guard",
+      "expect": "deadlock",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "a_page_waits_for_the_room_of_the_shard"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "a_refused_page_is_asked_again_with_one_copy"
+        }
+      ]
+    },
+    {
+      "config": "MReplayRoom-mut-refused-asks-at-once.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoPageInVain",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "a_page_waits_for_the_room_of_the_shard"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "a_refused_page_is_asked_again_with_one_copy"
+        }
+      ]
+    },
+    {
+      "config": "MReplayRoom-mut-whole-page-after-one-copy.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "FewRefusals",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "a_full_store_refuses_few_pages"
+        }
+      ]
+    },
+    {
+      "config": "MReplayRoom-mut-one-by-one-asks-low.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoPageInVain",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "a_page_waits_for_the_room_of_the_shard"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "a_refused_page_is_asked_again_with_one_copy"
+        }
+      ]
+    },
+    {
+      "config": "MReplayRoom-mut-full-refuses-one-copy.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "WaitHasAnEnd",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
+          "test": "a_full_store_serves_one_message_at_a_time"
+        }
+      ]
+    },
+    {
+      "config": "MReplayRoom-mut-inline-under-a-stream.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoPageInVain",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
+          "test": "a_small_subscription_during_a_replay_comes_after_it"
+        }
+      ]
+    },
+    {
+      "config": "MReplayRoom-mut-inline-under-a-stream-counted.cfg",
+      "kind": "guard",
+      "expect": "deadlock",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
+          "test": "a_small_subscription_during_a_replay_comes_after_it"
+        }
+      ]
+    },
+    {
+      "config": "MReplayRoom-mut-room-plans-nothing.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoPageForgotten",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/replay_pages.rs",
+          "test": "a_long_replay_comes_whole_before_the_live_messages"
+        }
+      ]
+    },
+    {
+      "config": "MReplayRoom-mut-attach-plans-nothing.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoPageForgotten",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/replay_pages.rs",
+          "test": "a_page_due_while_the_client_is_away_is_asked_when_it_returns"
+        }
+      ]
+    },
+    {
+      "config": "MReplayRoom-mut-released-plans-nothing.cfg",
+      "kind": "guard",
+      "expect": "deadlock",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "a_page_waits_for_a_receipt"
+        }
+      ]
+    },
+    {
+      "config": "MReplayRoom-mut-room-before-the-scan.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "PageAskedWithRoom",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "a_shard_gives_the_room_when_few_copies_are_left"
+        }
+      ]
+    },
+    {
+      "config": "MReplayRoom-mut-refused-copy-asks-at-once.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoPageForNothing",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "a_page_waits_until_an_expired_copy_is_removed"
+        }
+      ]
+    },
+    {
+      "config": "MReplayRoom-mut-removal-ends-no-wait.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "WaitHasAnEnd",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "a_page_waits_until_an_expired_copy_is_removed"
+        }
+      ]
+    },
+    {
+      "config": "MReplayRoom-mut-removal-in-flight-is-lost.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "WaitHasAnEnd",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "a_page_waits_until_an_expired_copy_is_removed"
+        }
+      ]
+    },
+    {
+      "config": "MReplayRoom-mut-fenced-loses-the-room.cfg",
+      "kind": "guard",
+      "expect": "deadlock",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "a_late_page_leaves_the_replay_that_follows_it"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "a_page_waits_for_the_room_of_the_shard"
+        }
+      ]
+    },
+    {
+      "config": "MReplayRoom-mut-start-lends-nothing.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "PageAskedWithRoom",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "a_new_replay_waits_for_the_room_of_the_last_one"
+        }
+      ]
+    },
+    {
+      "config": "MReplayRoom-mut-start-lends-beside-a-page.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "OneRoom",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "a_new_replay_waits_for_the_room_of_the_last_one"
+        }
+      ]
+    },
+    {
+      "config": "MReplayRoom-mut-start-lends-a-room-away.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "OneRoom",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "a_replay_that_starts_asks_for_no_second_room"
+        }
+      ]
+    },
+    {
+      "config": "MReplayRoom-mut-removed-asks-no-read.cfg",
+      "kind": "guard",
+      "expect": "deadlock",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "the_replays_follow_the_subscriptions"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "an_unsubscribe_that_ends_a_replay_names_the_session"
+        }
+      ]
+    },
+    {
+      "config": "MReplayRoom-mut-news-wait-for-a-dead-suback.cfg",
+      "kind": "guard",
+      "expect": "deadlock",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/replay_pages.rs",
+          "test": "a_long_replay_goes_on_after_a_restart"
+        }
+      ]
+    },
+    {
+      "config": "MReplayRoom-mut-attach-asks-again.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "PageAskedWithRoom",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "a_page_waits_for_the_room_of_the_shard"
+        }
+      ]
+    },
+    {
+      "config": "MReplayRoom-mut-sent-asks-no-turn.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingStranded",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "a_shard_gives_the_room_however_the_last_copy_leaves"
+        }
+      ]
+    },
+    {
+      "config": "MReplayRoom-mut-acknowledged-asks-no-turn.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingStranded",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "a_shard_gives_the_room_when_few_copies_are_left"
+        }
+      ]
+    },
+    {
+      "config": "MReplayRoom-mut-expired-asks-no-turn.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingStranded",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "a_shard_gives_the_room_however_the_last_copy_leaves"
+        }
+      ]
+    },
+    {
+      "config": "MReplayRoom-mut-clock-asks-no-turn.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingStranded",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "a_shard_gives_the_room_however_the_last_copy_leaves"
+        }
+      ]
+    },
+    {
+      "config": "MReplayRoom-mut-refused-claim-asks-no-turn.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingStranded",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "a_shard_gives_the_room_however_the_last_copy_leaves"
+        }
+      ]
+    },
+    {
+      "config": "MReplayRoom-mut-scan-asks-no-turn.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingStranded",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/replay_pages.rs",
+          "test": "a_long_replay_comes_whole_before_the_live_messages"
+        }
+      ]
+    },
+    {
+      "config": "MReplayRoom-mut-parked-keeps-the-room.cfg",
+      "kind": "guard",
+      "expect": "deadlock",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "live_qos0_waits_for_the_copies"
+        }
+      ]
+    }
+  ]
+}

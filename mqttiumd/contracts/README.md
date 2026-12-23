@@ -48,7 +48,11 @@ or a reception stays bound to the digest it names.
 | 22 December 2026 | The texts signed by the project owner on 22 December 2026: records 0021, 0027, 0055, 0061, 0075 and 0083 amended, records 0080 and 0081 amended at point 6, record 0084 accepted. Only the register moves | `789c053e709e8be35ec0f32ada40400d86ac3b9eb7e94bd1a60d167855fd907d` | `f19d7615c530edf849e28a378ffac9a94576ea6326039b066d4b654b10e4b0ed` |
 | 22 December 2026 | Records 0007 (the rules on the tokens of the sources removed) and 0056 (the hash of the exact routes has a secret) amended by the project owner. Only the register moves | `f19d7615c530edf849e28a378ffac9a94576ea6326039b066d4b654b10e4b0ed` | `ebf1cdbb4e66e01cbb7ccef980759c637734187f45dd8a458def1878de5561a1` |
 | 22 December 2026 | Record 0083 (at `ops` a run goes on without a journal file that refuses its lines) amended by the project owner. Only the register moves | `ebf1cdbb4e66e01cbb7ccef980759c637734187f45dd8a458def1878de5561a1` | `eff90809a55250a223cf11c182d62a650b6e6df6742089dc47e7286cd6a764fd` |
-| 23 December 2026 | The store-snapshot schema admits the facts `RetainedQos0Short`: the store had no room for the whole of a retained message at QoS 0, none of whose copies is stored; `value_kept` says whether its value is, or whether the topic has none | `eff90809a55250a223cf11c182d62a650b6e6df6742089dc47e7286cd6a764fd` | `f481129163b9792baf190ff94f517e1ce13e4a852b3759dec7b380ff6be40c7c` |
+| 23 December 2026 | Schemas 18 and 19 of the store: the store-snapshot schema carries the retained replays under way (`replay_streams`), the place of a delivery in the order of the commits (`order_rev`), that of a retained message (`stored_rev`), the facts `ReplayPageServed`, and in the `SubscriptionsChanged` facts `replayed_qos0`, the copies of messages published at QoS 0, and `cutoff_rev`, optional, for a replay in pages; the trace-record schema carries the recovery fact `ReplayStream` | `eff90809a55250a223cf11c182d62a650b6e6df6742089dc47e7286cd6a764fd` | `c6b4d3e131c837fadeffc7c0bf01af223e51dd44fc5fcd3cba9ac96fe765a80c` |
+| 23 December 2026 | Records 0029 (the stop lasts as long as it advances), 0030 (where the origin of the clock is read), 0034 (the message of a Will takes the place its Will had) and 0075 (the wait of the stop for the image of the log) amended. Only the register moves | `c6b4d3e131c837fadeffc7c0bf01af223e51dd44fc5fcd3cba9ac96fe765a80c` | `296c670f567fa633506600c12f92dcafa8d6fffd7cf59f8a563aefc4787950c7` |
+| 23 December 2026 | The store-snapshot schema admits the facts `RetainedQos0Short`: the store had no room for the whole of a retained message at QoS 0, none of whose copies is stored; `value_kept` says whether its value is, or whether the topic has none | `296c670f567fa633506600c12f92dcafa8d6fffd7cf59f8a563aefc4787950c7` | `88c07528a2cc753de38bff0d0033c56edd7c9d95e3a31a3befe2a8f88f4ad58a` |
+| 23 December 2026 | The limits of the broker are settings: the counts of sessions, connections, Wills, receivers and cancelled deliveries in the product-event schema have the bound of its other counts, `will_installed` admits a topic and a payload of 65,535 bytes, and the store-snapshot schema admits a ClientID, a topic and a Will payload of that length; `schema_version` stays 1 | `88c07528a2cc753de38bff0d0033c56edd7c9d95e3a31a3befe2a8f88f4ad58a` | `7c28ba8c91ceab09b8b2e54ed340ff0fd64f5f31af853a2724b92faacb275586` |
+| 23 December 2026 | The product-event schema admits what `shutdown_incomplete` says of a stop given up: `control_barrier_pending` and `peers`, optional, and its counts have the bound of the others; `schema_version` stays 1 | `7c28ba8c91ceab09b8b2e54ed340ff0fd64f5f31af853a2724b92faacb275586` | `9575eb940a287c22325365d9f45cb7e95ab76487cf63040685f755b36e987ea9` |
 
 Earlier digests are named by the reports and journals of the receptions that
 used them (`docs/reports/`, `docs/reception/`).
@@ -259,12 +263,12 @@ one `Route` per target of a topic. Every quantity is a decimal string;
 the two 32-bit bounds of an admission (`max_targets_per_admission`,
 `max_topic_bytes`) refer to the `u32` primitive, in a trace, a snapshot
 and a fixture alike, and the semantic pass refuses a value above
-4294967295 (`u32-out-of-range`). The `replayed` count of a
-`SubscriptionsChanged` fact is also a `u32`, bounded tighter by the replay
+4294967295 (`u32-out-of-range`). The `replayed` and `replayed_qos0` counts of
+a `SubscriptionsChanged` fact are also `u32`, bounded tighter by the replay
 itself: a value above `MAX_REPLAYS` (32,768) is refused the same way. The facts of a page follow the order
 of an inventory, which is the rule of `RecoveryOrder::admit`: `Epoch`,
-`Limits`, `RouteTable`, `Route`, `Session`, `InboundExchange`,
-`OutboundDelivery`, `ReceiptFrontier`, `Operation`, ranks never decreasing; the first three at most once
+`Limits`, `RouteTable`, `Route`, `Session`, `ReplayStream`,
+`InboundExchange`, `OutboundDelivery`, `ReceiptFrontier`, `Operation`, ranks never decreasing; the first three at most once
 (`duplicate-name`); routes sorted by the bytes of their topic, equal
 topics accepted (`rows-out-of-order` for a rank or a topic out of place).
 A reader of documents sees one page. That the pages of one recovery form
@@ -581,7 +585,7 @@ may outlive its row while obligations toward other destinations remain due.
 Canonical format1 adds kind8 `SessionLifecycle`, leaving kind1--7 bytes
 unchanged. Its OperationId precedes action0(Open) or1(Close). Open holds a strict
 boolean Clean Start, policy0(OnDisconnect)/1(Never), an optional expected guard,
-and a u16-length UTF-8 ClientID of1--1024 bytes without NUL. An optional
+and a u16-length UTF-8 ClientID of1--65535 bytes without NUL. An optional
 expected guard starts with a presence bit. Its contents are SessionId followed
 by a strict opening-token presence bit and optional opening OperationId.
 Close holds that exact guard and reason0(Disconnect),1(TransportLost),2(Replaced),
@@ -774,7 +778,7 @@ with Will Delay absent or zero. Other Will properties, including Message
 Expiry, are explicitly refused. SQLite schema10 is a new explicit format;
 old formats remain refused without modification or implicit migration.
 The separate reserve is 256 installed/pending intentions and 8 MiB of Will
-bytes; each topic is at most1024 bytes and payload at most32768 bytes.
+bytes; topic and payload are of at most 65,535 bytes each.
 
 Canonical format1/kind8 retains action subtags0–4 byte for byte. Action5
 `OpenWillAt` carries clean-start, the existing expiry encoding, optional

@@ -1,7 +1,8 @@
 //! Retained operations use exactly the deterministic writer's contract tests.
 use mqttiumd_contract::ids::StoreIncarnation;
-use mqttiumd_lab::store::retained_conformance;
-use mqttiumd_store_api::Limits;
+use mqttiumd_contract::replay_page::InlineBounds;
+use mqttiumd_lab::store::{replay_conformance, retained_conformance};
+use mqttiumd_store_api::{Budget, Limits, ReceiptLimit, Shares};
 use mqttiumd_store_sqlite::SqliteStore;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,12 +32,92 @@ fn thirty_two_topics_and_ordered_options() {
     retained_conformance::thirty_two_topics_and_ordered_options(&sqlite);
 }
 #[test]
+fn a_subscription_counts_its_copies_by_qos() {
+    retained_conformance::a_subscription_counts_its_copies_by_qos(&sqlite);
+}
+#[test]
 fn quota_full_replacement_and_no_local_client_identity() {
     retained_conformance::quota_full_replacement_and_no_local_client_identity(&sqlite);
 }
 
+/// A store that serves large replays in pages.
+fn paged(i: StoreIncarnation, l: Limits) -> SqliteStore {
+    let mut store = sqlite(i, l);
+    store.set_inline_replays(InlineBounds::FORMAT);
+    store
+}
+/// Calls `check` with a way to make such a store, and to reopen the last made.
+fn reopened(
+    check: impl Fn(
+        &dyn Fn(StoreIncarnation, Limits) -> SqliteStore,
+        &dyn Fn(SqliteStore) -> SqliteStore,
+    ),
+) {
+    let file = std::cell::RefCell::new(PathBuf::new());
+    let make = |i, l| {
+        *file.borrow_mut() = path();
+        let mut store = SqliteStore::create(&file.borrow(), i, l).unwrap();
+        store.set_inline_replays(InlineBounds::FORMAT);
+        store
+    };
+    check(&make, &|store| {
+        drop(store);
+        let mut store = SqliteStore::open(&file.borrow()).unwrap();
+        store.set_inline_replays(InlineBounds::FORMAT);
+        store
+    });
+}
+#[test]
+fn a_large_replay_comes_in_pages() {
+    reopened(replay_conformance::a_large_replay_comes_in_pages);
+}
+#[test]
+fn a_store_replays_as_the_reference_does() {
+    reopened(replay_conformance::a_store_replays_as_the_reference_does);
+}
+#[test]
+fn a_page_serves_the_replay_it_was_asked_for() {
+    replay_conformance::a_page_serves_the_replay_it_was_asked_for(&paged);
+}
+#[test]
+fn the_identities_of_a_page_are_closed_with_its_receipt() {
+    replay_conformance::the_identities_of_a_page_are_closed_with_its_receipt(&paged);
+}
+#[test]
+fn a_page_is_for_the_first_replay_of_its_session() {
+    replay_conformance::a_page_is_for_the_first_replay_of_its_session(&paged);
+}
+#[test]
+fn the_place_of_a_replay_is_counted() {
+    replay_conformance::the_place_of_a_replay_is_counted(&paged);
+}
+#[test]
+fn a_small_subscription_during_a_replay_comes_after_it() {
+    replay_conformance::a_small_subscription_during_a_replay_comes_after_it(&paged);
+}
+#[test]
+fn a_replay_asked_for_again_without_a_topic_ends() {
+    replay_conformance::a_replay_asked_for_again_without_a_topic_ends(&paged);
+}
+#[test]
+fn a_full_store_serves_one_message_at_a_time() {
+    replay_conformance::a_full_store_serves_one_message_at_a_time(&paged);
+}
+#[test]
+fn a_page_follows_what_holds_when_it_is_served() {
+    replay_conformance::a_page_follows_what_holds_when_it_is_served(&paged);
+}
+#[test]
+fn the_end_of_a_session_ends_its_replays() {
+    replay_conformance::the_end_of_a_session_ends_its_replays(&paged);
+}
+#[test]
+fn a_recovery_lists_the_replays_under_way() {
+    replay_conformance::a_recovery_lists_the_replays_under_way(&paged);
+}
+
 fn prepared_file() -> (PathBuf, SqliteStore, mqttiumd_contract::ids::SessionId) {
-    use mqttiumd_contract::capacity::{BoundedVec, ReceiptSlots, References};
+    use mqttiumd_contract::capacity::{BoundedVec, References};
     use mqttiumd_contract::command::{Command, FrozenRecipe, Recipe, UpdateSubscriptions};
     use mqttiumd_contract::packet::Qos;
     use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions};
@@ -45,9 +126,9 @@ fn prepared_file() -> (PathBuf, SqliteStore, mqttiumd_contract::ids::SessionId) 
     use mqttiumd_store_api::DurableStore;
     let path = path();
     let mut limits = fixture_limits();
-    limits.references = References::new(128);
-    limits.receipt_slots = ReceiptSlots::new(8192);
-    limits.stored_bytes = 4 * 1024 * 1024;
+    limits.references = Shares::of(128);
+    limits.receipt_slots = ReceiptLimit::of(8192);
+    limits.budget = Budget::of(4 * 1024 * 1024);
     let mut w = World::with_limits(&|i, l| SqliteStore::create(&path, i, l).unwrap(), limits);
     let old = w.admission(1, 1, b"frozen", &[]);
     let mut canonical = Vec::new();
@@ -131,8 +212,9 @@ fn semantic_retained_corruption_is_a_typed_snapshot_refusal() {
             ReadError::InvalidData,
         ),
         (
+            // Its bytes are counted before it is read.
             "UPDATE retained SET producer_client_id=zeroblob(65536)",
-            ReadError::LimitExceeded,
+            ReadError::InvalidData,
         ),
         (
             "UPDATE retained SET publication=zeroblob(32)",

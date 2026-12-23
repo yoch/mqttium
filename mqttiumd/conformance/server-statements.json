@@ -331,7 +331,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::an_unsupported_protocol_level_is_refused_then_closed`): a CONNECT with Protocol Version 6 gets a refusal CONNACK (the broker answers a level other than 5 in the 3.1.1 format, return code 1, the MAY of the statement) and the connection is then closed: a second, valid CONNECT sent on the same socket is answered by EOF or a reset, never a CONNACK (`unsupported-level-closed`). Runtime mutant `unsupported-level-kept-open`: the refusal is written and the connection stays open. Previous note: Level 4 is served as MQTT 3.1.1. Any other level gets a 3.1.1-format CONNACK with return code 1 (asserted on the encoder) and the connection is closed; the closing path is asserted with another refusal cause."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::an_unsupported_protocol_level_is_refused_then_closed`): a CONNECT with Protocol Version 3 or 6 gets a refusal CONNACK (the broker answers a level other than 5 in the 3.1.1 format, return code 1, the MAY of the statement) and the connection is then closed: a second, valid CONNECT sent on the same socket is answered by EOF or a reset, never a CONNACK (`unsupported-level-closed`). Runtime mutant `unsupported-level-kept-open`: the refusal is written and the connection stays open. Previous note: Level 4 is served as MQTT 3.1.1. Any other level gets a 3.1.1-format CONNACK with return code 1 (asserted on the encoder) and the connection is closed; the closing path is asserted with another refusal cause."
       },
       {
         "id": "MQTT-3.1.2-3",
@@ -1576,11 +1576,12 @@
         "status": "covered",
         "evidence": [
           {
-            "wire": "properties/diagnostics-within-maximum-packet-size-v5",
+            "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+            "test": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size",
             "assertion": "connack-reason-string-within-limit"
           }
         ],
-        "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#connack-reason-string-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives the success CONNACK (24 bytes, an exact fit: any property, even the shortest, would overflow), and no CONNACK carrying a Reason String takes more than 24 bytes (none carries one). The runtime mutant `connack-reason-string` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte Reason String past the size check and fails that assertion.",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::connack_suback_and_disconnect_stay_within_the_maximum_packet_size`): clients announce a Maximum Packet Size of 24, the smallest that admits this broker's CONNACK, and of 34 to 39 and 54 to 57. Each reads the accepting and a refusing (0x8C) CONNACK; none with a Reason String takes more than the size announced (none carries one). The runtime mutant `connack-reason-string` inserts a Reason String of 33 bytes past the size check, in the CONNACK that accepts, and fails that assertion; it fits from 57 bytes on. The refusal, which this mutant does not change, would admit one from 38.",
         "evidence_kind": "direct",
         "certification": "certified"
       },
@@ -1591,11 +1592,12 @@
         "status": "covered",
         "evidence": [
           {
-            "wire": "properties/diagnostics-within-maximum-packet-size-v5",
+            "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+            "test": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size",
             "assertion": "connack-user-property-within-limit"
           }
         ],
-        "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#connack-user-property-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives the success CONNACK (24 bytes, an exact fit: any property, even the shortest, would overflow), and no CONNACK carrying a User Property takes more than 24 bytes (none carries one). The runtime mutant `connack-user-property` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte User Property past the size check and fails that assertion.",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::connack_suback_and_disconnect_stay_within_the_maximum_packet_size`): clients announce a Maximum Packet Size of 24, the smallest that admits this broker's CONNACK, and of 34 to 39 and 54 to 57. Each reads the accepting and a refusing (0x8C) CONNACK; none with a User Property takes more than the size announced (none carries one). The runtime mutant `connack-user-property` inserts a User Property of 31 bytes past the size check, in the CONNACK that accepts, and fails that assertion; it fits from 55 bytes on. The refusal, which this mutant does not change, would admit one from 36.",
         "evidence_kind": "direct",
         "certification": "certified"
       },
@@ -1754,7 +1756,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::an_empty_retained_publish_removes_the_retained_message`, SQLite store): after a retained r/c then an empty retained r/c, a new subscriber reads first the live publication sent after its SUBACK, no retained message (`cleared-no-retained`). Store diff mutant `MQTT-3.3.1-10.mutant` (shared with the 3.1.1 row): the empty PUBLISH leaves the retained message. The live zero-length delivery to existing targets stays cited below. Previous note: Store level: an empty retained publication removes the stored value and is still published live."
       },
       {
@@ -1774,7 +1776,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::an_empty_retained_publish_is_not_stored`): after a retained message and an empty retained PUBLISH on r/c, a new subscriber gets the live publication first: neither the old message nor an empty one is held. The diff keeps the old one; a store that kept the empty message would replay it the same way (`empty-retained-not-stored`). Diff mutant `MQTT-3.3.1-10.mutant` (shared). Previous note: Store level: after the empty publication the retained table is empty."
       },
       {
@@ -1870,7 +1872,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::retain_handling_2_sends_no_retained_message`, SQLite store): with a retained message on r/h (a Retain Handling 0 subscriber gets it, guard), a new subscriber with Retain Handling 2 reads first the live publication sent after its SUBACK, no retained replay (`rh2-no-retained`). Store diff mutant `MQTT-3.3.1-11.mutant` (`mqttiumd-store-sqlite/src/retained.rs`): Retain Handling 2 replays. The volatile store's copy of the rule (`mqttiumd-store-volatile`) is not exercised here. Previous note: Store level, asserted through one filter subscribed three times (Retain Handling 2, 1, 0): only the last adds replays."
       },
       {
@@ -2977,7 +2979,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Completion (`rh0-resubscribe-resends-every-match`, same test): two retained messages on `r/w/a` and `r/w/b`, an identical `r/w/+` resubscription with Retain Handling 0 at QoS 0 re-sends both before a fence; diff mutant `MQTT-3.8.4-3-first-match.mutant` (only the first match is replayed again). Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::an_identical_subscribe_with_retain_handling_0_resends_the_retained_message`): a retained message on r/s is replayed at the first subscription (QoS 1); the same filter again at QoS 0 with Retain Handling 0 replays it again (RETAIN 1, QoS 0) and a live publication sent after the SUBACK follows, nothing lost (`rh0-resubscribe-resends`). Store diff mutant `MQTT-3.8.4-3.mutant` (shared with 3.1.1 MQTT-3.8.4-3): an identical filter already held is not replayed. Previous note: A repeated filter with Retain Handling 0 is replayed (store level), and a delivery already owed survives the replacement (core level)."
       },
       {
@@ -3091,11 +3093,12 @@
         "status": "covered",
         "evidence": [
           {
-            "wire": "properties/diagnostics-within-maximum-packet-size-v5",
+            "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+            "test": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size",
             "assertion": "suback-reason-string-within-limit"
           }
         ],
-        "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#suback-reason-string-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives a one-filter SUBACK (6 bytes) and the SUBACK of 19 filters assembled from its parts (24 bytes, an exact fit), and no SUBACK carrying a Reason String takes more than 24 bytes (none carries one). The runtime mutant `suback-reason-string` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte Reason String past the size check and fails that assertion.",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::connack_suback_and_disconnect_stay_within_the_maximum_packet_size`): clients announce a Maximum Packet Size of 24, the smallest that admits this broker's CONNACK, and of 34 to 39 and 54 to 57. Each reads the SUBACK of one filter, of nineteen, and of one that is refused (0x97); none with a Reason String takes more than the size announced (none carries one). The runtime mutant `suback-reason-string` inserts a Reason String of 33 bytes past the size check and fails that assertion; it fits from 39 and 57 bytes on.",
         "evidence_kind": "direct",
         "certification": "certified"
       },
@@ -3106,11 +3109,12 @@
         "status": "covered",
         "evidence": [
           {
-            "wire": "properties/diagnostics-within-maximum-packet-size-v5",
+            "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+            "test": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size",
             "assertion": "suback-user-property-within-limit"
           }
         ],
-        "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#suback-user-property-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives a one-filter SUBACK (6 bytes) and the SUBACK of 19 filters assembled from its parts (24 bytes, an exact fit), and no SUBACK carrying a User Property takes more than 24 bytes (none carries one). The runtime mutant `suback-user-property` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte User Property past the size check and fails that assertion.",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::connack_suback_and_disconnect_stay_within_the_maximum_packet_size`): clients announce a Maximum Packet Size of 24, the smallest that admits this broker's CONNACK, and of 34 to 39 and 54 to 57. Each reads the SUBACK of one filter, of nineteen, and of one that is refused (0x97); none with a User Property takes more than the size announced (none carries one). The runtime mutant `suback-user-property` inserts a User Property of 31 bytes past the size check and fails that assertion; it fits from 37 and 55 bytes on.",
         "evidence_kind": "direct",
         "certification": "certified"
       },
@@ -3566,11 +3570,12 @@
         "status": "covered",
         "evidence": [
           {
-            "wire": "properties/diagnostics-within-maximum-packet-size-v5",
+            "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+            "test": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size",
             "assertion": "disconnect-reason-string-within-limit"
           }
         ],
-        "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#disconnect-reason-string-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives the DISCONNECT 0x81 (4 bytes) of both server encoders: a PINGREQ with reserved flags refused by the framing (`codec::disconnect_reason`) and a SUBSCRIBE with reserved option bits refused by the decoder (`codec::refusal`), each followed by the close, and no DISCONNECT carrying a Reason String takes more than 24 bytes (none carries one). The runtime mutant `disconnect-reason-string` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte Reason String past the size check and fails that assertion. A limit at which only a short diagnostic would fit (above 24 bytes for PUBACK, PUBREC and DISCONNECT) is not exercised; the broker sends no such property at any size.",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::connack_suback_and_disconnect_stay_within_the_maximum_packet_size`): clients announce a Maximum Packet Size of 24, the smallest that admits this broker's CONNACK, and of 34 to 39 and 54 to 57. Each reads the DISCONNECT that refuses a PINGREQ with reserved flags and one that refuses a SUBSCRIBE with reserved option bits; none with a Reason String takes more than the size announced (none carries one). The runtime mutant `disconnect-reason-string` inserts a Reason String of 33 bytes past the size check and fails that assertion; it fits from 37 bytes on.",
         "evidence_kind": "direct",
         "certification": "certified"
       },
@@ -3581,11 +3586,12 @@
         "status": "covered",
         "evidence": [
           {
-            "wire": "properties/diagnostics-within-maximum-packet-size-v5",
+            "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+            "test": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size",
             "assertion": "disconnect-user-property-within-limit"
           }
         ],
-        "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#disconnect-user-property-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives the DISCONNECT 0x81 (4 bytes) of both server encoders: a PINGREQ with reserved flags refused by the framing (`codec::disconnect_reason`) and a SUBSCRIBE with reserved option bits refused by the decoder (`codec::refusal`), each followed by the close, and no DISCONNECT carrying a User Property takes more than 24 bytes (none carries one). The runtime mutant `disconnect-user-property` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte User Property past the size check and fails that assertion. A limit at which only a short diagnostic would fit (above 24 bytes for PUBACK, PUBREC and DISCONNECT) is not exercised; the broker sends no such property at any size.",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::connack_suback_and_disconnect_stay_within_the_maximum_packet_size`): clients announce a Maximum Packet Size of 24, the smallest that admits this broker's CONNACK, and of 34 to 39 and 54 to 57. Each reads the DISCONNECT that refuses a PINGREQ with reserved flags and one that refuses a SUBSCRIBE with reserved option bits; none with a User Property takes more than the size announced (none carries one). The runtime mutant `disconnect-user-property` inserts a User Property of 31 bytes past the size check and fails that assertion; it fits from 35 bytes on.",
         "evidence_kind": "direct",
         "certification": "certified"
       },
@@ -4111,7 +4117,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Core level. Certified by the native witness `a_refused_qos2_publish_identifier_can_start_a_new_admission` (design 5): after a negative PUBREC(7) for each current refusal reason is written, a PUBLISH with identifier 7 on the same connection, DUP clear and DUP set, is a fresh admission (a new operation) whose commit is answered by a successful PUBREC; its mutant (`conformance/mutants/MQTT-4.3.3-9.mutant`, the refused exchange kept) fails at `conformance-assert: second-use-admitted`. The receive-credit test stays as complementary evidence. Previous note: After a refusing PUBREC the identifier is free and its receive credit returned."
       },
       {
@@ -6162,7 +6168,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_retained_message_keeps_its_qos_2`, level 4, SQLite store): a retained QoS 2 publication is replayed to a new subscriber granted QoS 2 as a QoS 2 PUBLISH with RETAIN 1 (`retained-qos-kept`), which a value stored at QoS 1 could not give. Store diff mutant `MQTT-3.3.1-5.mutant`: replay capped at QoS 1. Previous note: Store level: the retained message is kept with its QoS, without subscribers and after its producer is gone."
       },
       {
@@ -6271,7 +6277,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_empty_retained_publish_removes_the_retained_message`, level 4, SQLite store): after a retained r/c then an empty retained r/c, a new level-4 subscriber reads first the live publication sent after its SUBACK (`legacy-cleared-no-retained`). Store diff mutant `MQTT-3.3.1-10.mutant`. Previous note: Store level: an empty retained publication removes the stored value and is still published live."
       },
       {
@@ -6291,7 +6297,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_empty_retained_publish_is_not_stored`, level 4): after a retained message and an empty retained PUBLISH on r/c, a new subscriber gets the live publication first (`legacy-empty-retained-not-stored`). Diff mutant `MQTT-3.3.1-10.mutant` (shared). Previous note: Store level: after the empty publication the retained table is empty."
       },
       {
@@ -6600,7 +6606,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Completion (`resubscribe-replays-every-match`, same test): two retained messages on `r/w/a` and `r/w/b`, an identical `r/w/+` resubscription at QoS 0 re-sends both, at QoS 0, before a fence; diff mutant `MQTT-3.8.4-3-first-match.mutant` (only the first match is replayed again). Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_identical_subscribe_replaces_and_replays`, level 4): a subscriber holding r/s at QoS 1 (retained replay read, guard) subscribes r/s again at QoS 0 (SUBACK [0]); then a live QoS 1 publication and a fence are sent; before the fence it reads exactly the retained message re-sent at QoS 0 with RETAIN 1, then the live one once, at QoS 0 (`resubscribe-replaces`): replaced (new QoS, no second route) and replayed. Store diff mutant `MQTT-3.8.4-3.mutant`: no replay for an identical filter already held. Trap: the live publication must wait for the second SUBACK, else it may be routed under the old subscription (QoS 1), which is allowed. Previous note: One route remains after a repeated filter, its retained messages are replayed and a delivery already owed survives. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {

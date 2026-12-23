@@ -1,6 +1,6 @@
 //! Durable wildcard subscription options. These are implementation checks,
 //! independent of the network/system reception and its public clients.
-use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots, ReceiptSlots, References};
+use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots};
 use mqttiumd_contract::command::{
     Command, FrozenRecipe, OpenEpoch, OpeningAttempt, OpeningTicket, Recipe, StartupNonce,
     UpdateSubscriptions,
@@ -11,7 +11,9 @@ use mqttiumd_contract::ids::{
 };
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions};
-use mqttiumd_store_api::{AdminCommand, AdminDone, DurableStore, Limits};
+use mqttiumd_store_api::{
+    AdminCommand, AdminDone, Budget, DurableStore, Limits, ReceiptLimit, Shares,
+};
 use mqttiumd_store_sqlite::SqliteStore;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,15 +40,19 @@ impl Drop for Directory {
 }
 fn limits() -> Limits {
     Limits {
-        stored_bytes: 64 * 1024,
-        references: References::new(16),
+        budget: Budget::of(64 * 1024),
+        references: Shares::of(16),
         exchange_slots: ExchangeSlots::new(4),
-        receipt_slots: ReceiptSlots::new(8192),
+        receipt_slots: ReceiptLimit::of(8192),
         max_targets_per_admission: 16,
         max_topic_bytes: 256,
         max_payload_bytes: 1024,
         max_sessions: 8,
+        max_subscriptions: 16_384,
+        max_subscriptions_per_session: 16_384,
         max_route_targets: 16,
+        max_retained_topics: 4_096,
+        max_wills: 1_024,
     }
 }
 fn setup(path: &Path) -> (SqliteStore, SessionId) {

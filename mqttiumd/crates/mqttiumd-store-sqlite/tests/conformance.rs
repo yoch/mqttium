@@ -8,15 +8,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use mqttiumd_contract::capacity::ReceiptSlots;
 use mqttiumd_contract::ids::StoreIncarnation;
 use mqttiumd_contract::opening::OpeningOutcome;
 use mqttiumd_contract::outcome::StoreReply;
-use mqttiumd_lab::store::durable::{DurableState, DurableStore, Limits, OverLimit, RunLimits};
+use mqttiumd_lab::store::durable::{
+    DurableState, DurableStore, Limits, OverLimit, ReceiptLimit, RunLimits,
+};
 use mqttiumd_lab::store::limits_conformance::{self, every_file};
 use mqttiumd_lab::store::ownership_conformance::open_command;
 use mqttiumd_lab::store::{
-    account_conformance, bounds_conformance, conformance, retained_conformance,
+    account_conformance, bounds_conformance, conformance, retained_conformance, wide_conformance,
 };
 use mqttiumd_store_api::progress::Progress;
 use mqttiumd_store_sqlite::{OpenError, SqliteStore, acquire_writer_lock, save_state_atomic};
@@ -74,7 +75,7 @@ fn the_account_is_the_sum_of_the_messages() {
             drop(store);
             SqliteStore::open(&path.borrow()).expect("the file opens")
         },
-        400,
+        800,
     );
 }
 
@@ -136,6 +137,11 @@ fn wills_never_pass_a_limit() {
 }
 
 #[test]
+fn the_client_of_a_will_and_of_a_retained_message_counts() {
+    under_other_limits(account_conformance::the_client_of_a_will_and_of_a_retained_message_counts);
+}
+
+#[test]
 fn a_file_over_a_limit_is_refused_by_its_name() {
     under_other_limits(limits_conformance::a_limit_below_what_is_held_is_refused_by_name);
 }
@@ -143,6 +149,11 @@ fn a_file_over_a_limit_is_refused_by_its_name() {
 #[test]
 fn a_file_over_a_calculated_budget_opens() {
     under_other_limits(limits_conformance::a_calculated_budget_refuses_no_start);
+}
+
+#[test]
+fn a_file_whose_budget_was_counted_otherwise_opens_when_it_fits() {
+    under_other_limits(limits_conformance::a_budget_counted_otherwise_is_read);
 }
 
 #[test]
@@ -158,6 +169,11 @@ fn a_refused_subscription_stays_refused_in_the_next_run() {
 #[test]
 fn a_refused_message_stays_refused_in_the_next_run() {
     under_other_limits(limits_conformance::a_refused_message_stays_refused);
+}
+
+#[test]
+fn a_message_refused_under_other_shares_stays_refused_in_the_next_run() {
+    under_other_limits(limits_conformance::a_refused_message_shared_otherwise_stays_refused);
 }
 
 #[test]
@@ -286,7 +302,7 @@ fn the_last_opening_receipt_is_read_back() {
 fn the_opening_of_a_file_counts_its_steps() {
     let path = fresh_path();
     let limits = Limits {
-        receipt_slots: ReceiptSlots::new(1_024),
+        receipt_slots: ReceiptLimit::of(1_024),
         ..conformance::fixture_limits()
     };
     let mut world = conformance::World::with_limits(
@@ -319,6 +335,28 @@ fn the_opening_of_a_file_counts_its_steps() {
     assert!(stopped.gave_up());
     assert_eq!(stopped.steps(), 1);
     assert!(SqliteStore::open(&path).is_ok());
+}
+
+/// A store whose file holds `state`.
+fn holding(state: &DurableState) -> SqliteStore {
+    let path = fresh_path();
+    let lease = acquire_writer_lock(&path).expect("the only writer");
+    save_state_atomic(&path, state, None, &lease).expect("the file is written");
+    drop(lease);
+    SqliteStore::open(&path).expect("the file opens")
+}
+
+#[test]
+fn a_receipt_with_the_targets_of_a_wide_publication_is_damage() {
+    conformance::a_receipt_of_an_unknown_kind_is_damage(&holding, conformance::wide);
+}
+
+#[test]
+fn wide_publications_are_those_of_the_reference() {
+    wide_conformance::a_wide_publication_goes_to_every_target(&holding);
+    wide_conformance::a_refused_wide_publication_reaches_nobody(&holding);
+    wide_conformance::a_wide_qos0_message_loses_its_copies_then_its_value(&holding);
+    wide_conformance::a_damaged_receipt_of_a_wide_publication_is_seen(&holding);
 }
 
 #[test]
@@ -434,6 +472,11 @@ fn an_identity_of_another_data_set_is_refused() {
 #[test]
 fn recovery_reads_bounded_pages_of_durable_facts() {
     conformance::recovery_reads_bounded_pages_of_durable_facts(&sqlite);
+}
+
+#[test]
+fn a_session_is_served_in_the_order_of_the_commits() {
+    conformance::a_session_is_served_in_the_order_of_the_commits(&sqlite);
 }
 
 #[test]

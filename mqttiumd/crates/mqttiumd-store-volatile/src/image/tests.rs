@@ -13,6 +13,7 @@ use mqttiumd_contract::ids::{
 use mqttiumd_contract::message_expiry::{MessageExpiry, MessageTime};
 use mqttiumd_contract::outcome::{OpeningOutcome, RejectReason, StoreOutcome};
 use mqttiumd_contract::packet::{Qos, SharedBytes};
+use mqttiumd_contract::pubsub::WorkCursor;
 use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, ReceiptCollection, ReceiptCollectionReply,
 };
@@ -21,11 +22,11 @@ use mqttiumd_contract::session::{MAX_SESSION_OWNER_BYTES, SessionDetachment, Ses
 use mqttiumd_contract::will::WillState;
 use mqttiumd_lab::store::{conformance, ownership_conformance, retained_conformance};
 use mqttiumd_store_api::{
-    AdminCommand, AdminDone, AdminRefused, Applied, Decision, DurableState, DurableStore,
-    InventoryRows, Limits, MAX_CLIENT_ID_BYTES, MessageExpirySweep, ObligationPhase,
+    Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, DurableState, DurableStore,
+    ExpiryCursor, InventoryRows, Limits, MAX_CLIENT_ID_BYTES, MessageExpirySweep, ObligationPhase,
     PolicyPurgePage, PurgeScope, QueuedCount, ReadBudget, RecoveryCursor, RecoveryPage,
     RecoveryRefused, Resolved, SessionClockAnchor, SessionClockReading, SessionState, WillPage,
-    WorkPage,
+    WorkPage, will_content,
 };
 use mqttiumd_store_sqlite::{StoredState, acquire_writer_lock, save_state_atomic};
 
@@ -62,6 +63,7 @@ fn state(view: &StateView) -> DurableState {
         wills: BTreeMap::new(),
         publications: BTreeMap::new(),
         payloads: BTreeMap::new(),
+        replay_streams: BTreeMap::new(),
         obligations: BTreeMap::new(),
         inbound: BTreeMap::new(),
         outbound: BTreeMap::new(),
@@ -82,6 +84,13 @@ fn state(view: &StateView) -> DurableState {
         view.publications(|id, row| note(&mut s.publications, id, row.clone())),
         view.retained(|topic, row| note(&mut s.retained, topic.to_vec(), row.clone())),
         view.payloads(|id, row| note(&mut s.payloads, id, row.clone())),
+        view.replay_streams(|session, filter, row| {
+            note(
+                &mut s.replay_streams,
+                (session, filter.to_vec()),
+                row.clone(),
+            )
+        }),
         view.obligations(|id, row| note(&mut s.obligations, id, *row)),
         view.outbound(|id, row| note(&mut s.outbound, id, *row)),
         view.inbound(|session, packet, row| note(&mut s.inbound, (session, packet), *row)),
@@ -141,7 +150,7 @@ impl DurableStore for Imaged {
     fn expire_messages(
         &mut self,
         now: MessageTime,
-        after: Option<PublicationId>,
+        after: Option<ExpiryCursor>,
         limit: u32,
     ) -> Result<MessageExpirySweep, ReadError> {
         self.change().expire_messages(now, after, limit)
@@ -213,7 +222,7 @@ impl DurableStore for Imaged {
     fn read_work_with_budget(
         &self,
         session: SessionId,
-        after: Option<DeliveryId>,
+        after: Option<WorkCursor>,
         limit: usize,
         budget: ReadBudget,
     ) -> Result<WorkPage, ReadError> {
@@ -228,6 +237,10 @@ impl DurableStore for Imaged {
         budget: ReadBudget,
     ) -> Result<WillPage, ReadError> {
         self.store.read_wills(after, limit, budget)
+    }
+
+    fn read_will_of(&self, client: &[u8]) -> Result<Option<WillIntent>, ReadError> {
+        self.store.read_will_of(client)
     }
 
     fn set_access_policy(&mut self, policy: SharedAccess) {
@@ -323,11 +336,11 @@ fn furnished() -> Furnished {
             target,
             target_revision: revision,
             packet_id: OutboundPacketId::new(2).unwrap(),
+            order_rev: Revision::new(store.revision),
             topic: bytes(conformance::TOPIC),
             payload: bytes(b"live"),
         },
     );
-    store.accounts.payload_bytes = PayloadBytes::new(12);
     let retained = conformance::publication_id(epoch, 2);
     for index in 0..2 {
         store.obligations.remove(&copy(2, index));
@@ -337,6 +350,7 @@ fn furnished() -> Furnished {
         conformance::TOPIC.to_vec(),
         RetainedRecord {
             publication: retained,
+            stored_rev: Revision::new(store.revision),
             producer_client_id: b"p".to_vec(),
             producer_owner: None,
         },
@@ -350,7 +364,7 @@ fn furnished() -> Furnished {
         spec: ownership_conformance::will(b"w", Qos::AtMostOnce, false),
         state: WillState::Armed,
     });
-    Furnished {
+    let mut furnished = Furnished {
         store,
         claimed,
         waiting,
@@ -359,7 +373,9 @@ fn furnished() -> Furnished {
         will,
         target,
         owner,
-    }
+    };
+    furnished.recount();
+    furnished
 }
 
 fn bytes(bytes: &[u8]) -> SharedBytes {
@@ -396,6 +412,29 @@ impl Furnished {
         let mut will = self.store.wills.remove(self.will).unwrap();
         change(&mut will);
         self.store.wills.insert(will);
+    }
+
+    /// The accounts of what is stored now: a damage is refused for itself.
+    fn recount(&mut self) {
+        let held = state(&self.store.share_state());
+        let accounts = &mut self.store.accounts;
+        let bytes = held.payloads.values().map(|row| row.bytes.len() as u64);
+        accounts.payloads = held.payloads.len() as u64;
+        accounts.payload_bytes = PayloadBytes::new(bytes.sum());
+        let messages = held.publications.values();
+        accounts.publication_bytes = messages.map(PublicationRecord::own_bytes).sum();
+        accounts.wills = held.wills.len() as u64;
+        accounts.will_bytes = (held.wills.values())
+            .map(|will| will_content(&will.spec, &will.client_id, will.owner.as_ref()))
+            .sum();
+        (accounts.retained, accounts.retained_bytes) = (0, 0);
+        for row in held.retained.values() {
+            let message = held.publications.get(&row.publication);
+            let payload = message.and_then(|message| held.payloads.get(&message.payload));
+            let message = message.map_or(0, PublicationRecord::own_bytes)
+                + payload.map_or(0, |payload| payload.bytes.len() as u64);
+            *accounts = accounts.with(row.accounts(message)).unwrap();
+        }
     }
 
     /// An operation of a run of the broker that has not begun.
@@ -551,23 +590,15 @@ const REFUSED: &[(&str, Damage)] = &[
     ("a message that expires past the end of its clock", |f| {
         f.set_expiry([1; 32], u64::MAX);
     }),
-    ("a payload that the account does not have", |f| {
-        f.store.accounts.payload_bytes = PayloadBytes::new(11);
-    }),
-    ("a payload shorter than the account says", |f| {
-        f.payload(f.claimed.publication).bytes = bytes(b"sen");
-    }),
     ("a retained message that is not stored", |f| {
         f.store.publications.remove(&f.retained);
     }),
     ("a retained message without its payload", |f| {
         let payload = f.message(f.retained).payload;
         f.store.payloads.remove(&payload);
-        f.store.accounts.payload_bytes = PayloadBytes::new(8);
     }),
     ("a retained message of an empty payload", |f| {
         f.payload(f.retained).bytes = bytes(b"");
-        f.store.accounts.payload_bytes = PayloadBytes::new(8);
     }),
     ("a retained message whose payload nothing holds", |f| {
         f.payload(f.retained).references = 0;
@@ -656,17 +687,36 @@ const REFUSED: &[(&str, Damage)] = &[
 /// What is wrong, and an opening takes.
 const ACCEPTED: &[(&str, Damage)] = &[
     ("nothing", |_| {}),
-    ("a count of references that is not theirs", |f| {
-        f.store.accounts.references = References::new(77);
-    }),
     ("a message that nothing holds", |f| {
         f.store.retained.remove(conformance::TOPIC);
     }),
     ("a message without its payload, not retained", |f| {
         let payload = f.message(f.claimed.publication).payload;
         f.store.payloads.remove(&payload);
-        f.store.accounts.payload_bytes = PayloadBytes::new(8);
     }),
+];
+
+type Miscount = fn(&mut Accounts);
+
+/// One account that is not that of what is stored, and whether an opening
+/// takes it.
+const MISCOUNTED: &[(&str, Miscount, bool)] = &[
+    ("the payloads", |a| a.payloads += 1, false),
+    (
+        "their bytes",
+        |a| a.payload_bytes = PayloadBytes::new(a.payload_bytes.get() - 1),
+        false,
+    ),
+    ("the topics", |a| a.publication_bytes += 1, false),
+    ("the Wills", |a| a.wills += 1, false),
+    ("their contents", |a| a.will_bytes -= 1, false),
+    ("the retained messages", |a| a.retained += 1, false),
+    ("their contents", |a| a.retained_bytes -= 1, false),
+    (
+        "the references",
+        |a| a.references = References::new(77),
+        true,
+    ),
 ];
 
 /// The check of a state answers as the opening of its image does: a state
@@ -677,16 +727,28 @@ fn a_state_is_refused_where_the_opening_of_its_image_would_be() {
     let dir = std::env::temp_dir().join(format!("mqttiumd-image-check-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut wrong = Vec::new();
+    let mut files = 0;
+    let mut answer = |what, mut furnished: Furnished, accepted| {
+        files += 1;
+        let view = furnished.store.share_state();
+        let opened = opens(&view, &dir.join(format!("{files}.db")));
+        let checked = view.check();
+        if (checked.is_ok(), opened) != (accepted, accepted) {
+            wrong.push((what, checked, opened));
+        }
+    };
     let damages = (REFUSED.iter().map(|(what, damage)| (what, damage, false)))
         .chain(ACCEPTED.iter().map(|(what, damage)| (what, damage, true)));
-    for (at, (what, damage, accepted)) in damages.enumerate() {
+    for (what, damage, accepted) in damages {
         let mut furnished = furnished();
         damage(&mut furnished);
-        let view = furnished.store.share_state();
-        let answers = (view.check(), opens(&view, &dir.join(format!("{at}.db"))));
-        if (answers.0.is_ok(), answers.1) != (accepted, accepted) {
-            wrong.push((what, answers));
-        }
+        furnished.recount();
+        answer(what, furnished, accepted);
+    }
+    for (what, miscount, accepted) in MISCOUNTED {
+        let mut furnished = furnished();
+        miscount(&mut furnished.store.accounts);
+        answer(what, furnished, *accepted);
     }
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(wrong.is_empty(), "(check, opened): {wrong:#?}");

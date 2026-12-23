@@ -5,7 +5,7 @@
 the retained, session-expiry, receipt and packet-identifier models are unchanged.
 It is not an implementation refinement, a universal proof, an MQTT conformance
 proof, a real crash experiment or independent-oracle qualification. Its sidecar
-therefore says `specification` and `tests: []`.
+therefore says `specification`; the tests it names play the mutations.
 
 ```bash
 # Repository root, with the pinned TLC tool environment:

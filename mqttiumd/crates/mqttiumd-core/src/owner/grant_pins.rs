@@ -1,5 +1,5 @@
 //! The work the coordinator charges each input class at the product's
-//! bounds, against the grant the runtime gives it: `TURN_WORK` for every
+//! bounds, against the grant the runtime gives it: `turn_work` for every
 //! ordinary input, an unbounded grant for recovery pages and message
 //! expiry sweeps. A refusal for work by the ordinary grant is a fatal
 //! invariant failure of the runtime, so each class pins its largest
@@ -12,13 +12,15 @@ use crate::contract::command::StartupNonce;
 use crate::contract::effects::{EffectSink, OwnerAuthority, SubmitResult};
 use crate::contract::message_expiry::ExpiredDelivery;
 use crate::contract::outcome::{EpochOpened, EpochOpening, OpeningOutcome, OpeningReply};
-use crate::contract::pubsub::{FilterList, SubscriptionFilter, SubscriptionOptions, WorkItem};
+use crate::contract::pubsub::{
+    FilterList, NO_ORDER_REV, SubscriptionFilter, SubscriptionOptions, WorkItem,
+};
 use alloc::vec::Vec;
 
 /// The grant of every ordinary coordinator input (`Runtime::drain_inputs`).
-const TURN_GRANT: u64 = TURN_WORK.get();
-/// The product's bounds (`runtime/start.rs`, `writer::SESSIONS`).
-const SESSIONS: u32 = MAX_SESSIONS as u32;
+const TURN_GRANT: u64 = turn_work(SESSIONS, ROUTES).get();
+/// The product's default bounds (`Capacities::DEFAULT`).
+const SESSIONS: u32 = 4_096;
 const ROUTES: u32 = crate::contract::pubsub::MAX_SUBSCRIPTIONS as u32;
 const EXCHANGES: u32 = 4_096 * 8;
 /// The base charge of an input with pub/sub connections and the session
@@ -106,6 +108,11 @@ impl AccessCheck for CoversNothing {
 /// with `routes` wildcard routes of session 2, none covered by the access
 /// rules.
 fn product(routes: u32) -> Owner {
+    filled(SESSIONS, ROUTES, routes)
+}
+
+/// `product`, for an owner that holds `max_sessions` and `max_routes`.
+fn filled(max_sessions: u32, max_routes: u32, routes: u32) -> Owner {
     let incarnation = StoreIncarnation::new(1);
     let epoch = RunEpoch::new(2);
     let mut opening = EpochOpening::new(incarnation, StartupNonce::new([8; 16]));
@@ -125,8 +132,8 @@ fn product(routes: u32) -> Owner {
         )
         .expect("first box");
     let config = OwnerConfig {
-        max_sessions: bound(SESSIONS),
-        max_routes: bound(ROUTES),
+        max_sessions: bound(max_sessions),
+        max_routes: bound(max_routes),
         max_exchanges: bound(EXCHANGES),
         max_deliveries: bound(EXCHANGES),
         session_qos2_exchanges: bound(16),
@@ -150,7 +157,7 @@ fn product(routes: u32) -> Owner {
             revision: Revision::new(1),
         },
     ];
-    for id in 1..=SESSIONS {
+    for id in 1..=max_sessions {
         facts.push(RecoveredFact::Session {
             session: SessionId::new(u64::from(id)),
             client_id: named("", id),
@@ -425,6 +432,7 @@ fn session_work_and_expiry_inputs_are_charged_the_reviewed_figures() {
                 topic: bytes(b"t"),
                 payload: bytes(b"p"),
                 claim: None,
+                order_rev: NO_ORDER_REV,
             })
             .collect();
         BoundedVec::from_slice(&items, 8).expect("eight")
@@ -482,6 +490,8 @@ fn session_work_and_expiry_inputs_are_charged_the_reviewed_figures() {
                 session: SessionId::new(1),
                 items: items(),
                 next: None,
+                frontier: None,
+                read_rev: Revision::new(99),
             },
             B + 16 * 8,
         ),
@@ -670,6 +680,21 @@ fn beyond(input: &Input) -> Option<u64> {
 /// stops the broker.
 #[test]
 fn every_ordinary_input_fits_the_runtime_turn_grant_at_the_product_bounds() {
+    let largest = largest_ordinary_charge(filled(SESSIONS, ROUTES, ROUTES), TURN_GRANT);
+    assert_eq!(largest, TURN_GRANT, "the grant is the largest charge");
+}
+
+/// It fits as well under the smallest bounds and under larger ones.
+#[test]
+fn every_ordinary_input_fits_the_grant_of_other_bounds() {
+    for (sessions, routes) in [(2, 1), (3 * SESSIONS, 2 * ROUTES)] {
+        let grant = turn_work(sessions, routes).get();
+        largest_ordinary_charge(filled(sessions, routes, routes), grant);
+    }
+}
+
+/// The most `owner` charges an ordinary input, none above `turn`.
+fn largest_ordinary_charge(mut owner: Owner, turn: u64) -> u64 {
     use crate::contract::ids::{ContinuationId, LogicalTime};
     use crate::contract::pubsub::{Qos0DropReason, WORK_PAGE_LIMIT};
     use crate::contract::receipts::{
@@ -679,7 +704,6 @@ fn every_ordinary_input_fits_the_runtime_turn_grant_at_the_product_bounds() {
         SessionDetachment, SessionEndReason, SessionExpiry, SessionGuard,
     };
     use crate::contract::will::{WillIntent, WillSpec, WillState};
-    let mut owner = product(ROUTES);
     owner.receipts.enabled = true;
     let session = SessionId::new(1);
     let connection = ConnectionGeneration::new(CONN);
@@ -723,6 +747,7 @@ fn every_ordinary_input_fits_the_runtime_turn_grant_at_the_product_bounds() {
             topic: bytes(b"t"),
             payload: bytes(b"p"),
             claim: None,
+            order_rev: NO_ORDER_REV,
         })
         .collect();
     let filters: Vec<SubscriptionFilter> = (0..8)
@@ -833,6 +858,8 @@ fn every_ordinary_input_fits_the_runtime_turn_grant_at_the_product_bounds() {
             session,
             items: BoundedVec::from_slice(&items, items.len()).expect("a page"),
             next: None,
+            frontier: None,
+            read_rev: Revision::new(99),
         },
         packet(
             2,
@@ -872,7 +899,7 @@ fn every_ordinary_input_fits_the_runtime_turn_grant_at_the_product_bounds() {
         },
         Input::Continue {
             continuation: ContinuationId::new(1),
-            budget: WorkUnits::new(TURN_GRANT),
+            budget: WorkUnits::new(turn),
         },
     ];
     let mut over = Vec::new();
@@ -888,10 +915,10 @@ fn every_ordinary_input_fits_the_runtime_turn_grant_at_the_product_bounds() {
         };
         let full = planned + beyond;
         largest = largest.max(full);
-        if full > TURN_GRANT {
+        if full > turn {
             over.push((full, input));
         }
     }
-    assert!(over.is_empty(), "above the grant of {TURN_GRANT}: {over:?}");
-    assert_eq!(largest, TURN_GRANT, "the grant is the largest charge");
+    assert!(over.is_empty(), "above the grant of {turn}: {over:?}");
+    largest
 }

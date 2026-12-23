@@ -210,13 +210,13 @@ fn revoke_wills(conn: &Connection, meta: &mut Meta, session: SessionId) -> Guard
     will::remove(
         conn,
         meta,
-        "DELETE FROM wills WHERE session=?1 AND state=1 RETURNING length(payload)+length(topic)",
+        will::removal!("WHERE session=?1 AND state=1"),
         [key.as_slice()],
     )?;
     will::remove(
         conn,
         meta,
-        "DELETE FROM wills WHERE state=2 AND owner IS ?1 RETURNING length(payload)+length(topic)",
+        will::removal!("WHERE state=2 AND owner IS ?1"),
         [owner.as_deref()],
     )?;
     Ok(())
@@ -304,8 +304,7 @@ pub(super) fn erase(
                                             o.publication,o.idx,o.target_revision,o.qos,o.cause,o.phase,c.packet_id,c.claim,c.target,c.target_revision \
                                             FROM obligations o \
                                             LEFT JOIN outbound c ON c.publication=o.publication \
-                                            AND c.idx=o.idx WHERE o.target=?1 \
-                                            ORDER BY o.publication,o.idx")?;
+                                            AND c.idx=o.idx WHERE o.target=?1")?;
         let mut rows = stmt.query([key.as_slice()])?;
         while let Some(row) = rows.next()? {
             meter.charge(256)?;
@@ -364,8 +363,7 @@ pub(super) fn erase(
             "DELETE FROM publications WHERE id IN (SELECT publication \
              FROM inbound WHERE session=?1) AND NOT EXISTS (SELECT 1 \
              FROM obligations WHERE publication=publications.id) AND NOT EXISTS (SELECT 1 \
-             FROM retained WHERE publication=publications.id) AND NOT EXISTS (SELECT 1 \
-             FROM inbound WHERE publication=publications.id AND session!=?1) \
+             FROM retained WHERE topic=publications.topic AND publication=publications.id) \
              RETURNING expiry_interval IS NOT NULL,length(topic)+coalesce(length(properties),0)",
         )?;
         publications_left(meta, statement.query([key.as_slice()])?)?;
@@ -384,6 +382,7 @@ pub(super) fn erase(
     for (publication, index) in ended {
         end_obligation(conn, meta, &publication.to_be_bytes(), i64::from(index))?;
     }
+    replay::stop_all(conn, meta, session)?;
     let removed = conn
         .prepare_cached("DELETE FROM routes WHERE session=?1")?
         .execute([key.as_slice()])?;
@@ -493,7 +492,7 @@ pub(super) fn stage_owned(
             if matches!(expiry, SessionExpiry::After(_)) && clock(conn)?.is_none() {
                 return refused(failed);
             }
-            if will::has_client(conn, meta, client_id.as_slice())? {
+            if will::has_client(conn, client_id.as_slice())? {
                 return refused(failed);
             }
             if current

@@ -4,8 +4,8 @@
 mechanism of proposed ADR 0027 and ARC-019/021. It does not extend the broker's
 M1 proof, prove MQTT liveness, or replace SQLite/crash/system reception. The
 existing 52 configurations under `models/m1/` remain unchanged. This directory
-adds ten expected outcomes: two safety passes, three reachability witnesses
-and five mutations.
+adds twelve expected outcomes: three safety passes, three reachability witnesses
+and six mutations.
 
 From `mqttiumd/`:
 
@@ -75,9 +75,17 @@ The origin uses absolute acknowledged closure, never the answer's removed-row
 count as an additive credit. The scheduler's empty-producer/no-spin behavior
 and transport correlation checks remain implementation/system-test obligations.
 
-Retained nonretired receipts compare exact recipes. `ReplayOld` abstracts a
-matching replay or mismatch as no new execution; it does not prove the concrete
-error enum or byte codec. Separate live publication/payload metadata survives
+Retained nonretired receipts compare exact recipes (or, for a compact wide
+digest receipt (`MQDD`), a fixed-size canonical digest instead of storing the
+full recipe). `ReplayOld` abstracts a matching replay or mismatch as no new
+execution; it does not prove the concrete error enum or byte codec. A
+`ReplayPage` command reserves a bounded range of publication identities even
+when the page uses fewer entries than its limit; retiring the receipt must
+advance `publicationFloor` across the entire reserved range so no later
+admission can reuse an unused tail identity after the receipt row is deleted.
+The code is stricter: a page that the store refused uses up its range too, which
+the model does for a committed one only.
+Separate live publication/payload metadata survives
 receipt collection, and `Settle` can remove it later. Namespace frontiers then
 prevent identity reuse after both the object and its full receipt disappear.
 No per-operation tombstone is substituted for collection. The fixed-size TLA+
@@ -102,14 +110,16 @@ verifier histories are never read by guards and are not implementation state.
 | - | - |
 | `safety` | All safety invariants pass for one origin, four operations and independent data identities. |
 | `two-origins` | All safety invariants pass with two independently bounded origins and unknown gaps. |
-| `reach-gap` | Violate `NoUnknownGap`: operation 2 consumed while operation 1 has a terminal row but no consumed result. This is a non-vacuity witness, not a defect. |
-| `reach-window-reuse` | Violate `NoWindowReuse`: collection and absolute acknowledgement allow more operations than the fixed window, without raising the bound. |
-| `reach-live-after-close` | Violate `NoClosedLiveObject`: a live admission object can outlast its closed receipt. Business completion need not pin unrelated outcome history. |
+| `reach-gap` | Violate `NoUnknownGapWitness`: operation 2 consumed while operation 1 has a terminal row but no consumed result. This is a non-vacuity witness, not a defect. |
+| `reach-window-reuse` | Violate `NoWindowReuseWitness`: collection and absolute acknowledgement allow more operations than the fixed window, without raising the bound. |
+| `reach-live-after-close` | Violate `NoClosedLiveObjectWitness`: a live admission object can outlast its closed receipt. Business completion need not pin unrelated outcome history. |
 | `mut-cross-hole` | Violate `ClosedResultsConsumed`: use the highest consumed result rather than the contiguous prefix. |
 | `mut-delete-unclosed` | Violate `DeletedOnlyAfterClosure`: delete a row while its durable closure update is omitted. |
 | `mut-old-publication` | Violate `PublicationIdentityUnique`: forget the publication frontier, retaining only live/full-receipt checks. |
 | `mut-old-payload` | Violate `PayloadIdentityUnique`: forget the independent payload frontier. |
 | `mut-double-credit` | Violate `CreditsExact`: a single-row pass with at least three retained rows returns two credits. |
+| `repaired-wide-replay` | All safety invariants pass across a compact wide digest receipt (`MQDD`), a `ReplayPage` reserving a multi-ID publication range with an unused tail, collection, physical deletion, and adversarial reuse attempts. |
+| `mut-drop-replay-page-range` | Violate `PublicationIdentityUnique`: retiring a `ReplayPage` receipt advances `publicationFloor` only to `first_publication` instead of `first_publication + limit - 1`, letting a later admission execute an unused ID from the retired range. |
 
 The mutation configurations must compile and reach their named invariant.
 Compilation errors, a timeout, a different invariant or an unreachable fault

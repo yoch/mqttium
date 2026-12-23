@@ -29,8 +29,9 @@ use mqttiumd_contract::outcome::RejectReason;
 use mqttiumd_store_api::{Applied, Durability, DurableStore, Kept, UnknownCause};
 
 use crate::{
-    Abort, Halt, Meta, Recognised, SqliteStore, StoreCaches, TxDelta, Txn, halt,
-    recognise_with_meta, rejection_answer, stage_command, stage_rejection, unread, write_meta,
+    Abort, Halt, Meta, Recognised, SqliteStore, StoreCaches, TxDelta, Txn, halt, read_meta,
+    receipt_of, recognise_with_meta, rejection_answer, stage_command, stage_rejection, unread,
+    write_meta,
 };
 
 /// The largest number of commands one group holds (ARC-020: batches are
@@ -175,16 +176,16 @@ fn member(
             }
             meta
         }
-        None => match caches.writable_meta(conn) {
+        None => match read_meta(conn) {
             Ok(loaded) => cached_meta.insert(loaded),
             Err(fault) => return Ok(unread(&fault)),
         },
     };
     let recipe = command.recipe.get();
     let operation = recipe.operation();
-    let canonical_buf = command.recipe.to_canonical_bytes();
-    let canonical = canonical_buf.as_slice();
-    let phase = match recognise_with_meta(conn, meta, command, canonical, caches, group_delta) {
+    let receipt = receipt_of(&command.recipe);
+    let receipt = receipt.as_slice();
+    let phase = match recognise_with_meta(conn, meta, command, receipt, caches, group_delta) {
         Recognised::Settled(applied) => return Ok(applied),
         Recognised::Absent(phase) => phase,
     };
@@ -199,7 +200,7 @@ fn member(
                     group_delta,
                     &mut member_delta,
                     command,
-                    canonical,
+                    receipt,
                     kept,
                 )?;
                 Ok((facts, member_delta))
@@ -234,7 +235,7 @@ fn member(
             member_meta,
             recipe,
             operation,
-            canonical,
+            receipt,
             reason,
             &mut member_delta,
         )?;

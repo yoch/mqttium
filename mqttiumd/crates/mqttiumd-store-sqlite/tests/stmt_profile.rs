@@ -21,9 +21,9 @@ use mqttiumd_contract::ids::{
 };
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_lab::store::conformance::{
-    INCARNATION, TOPIC, World, fixture_limits, operation_id, publication_id,
+    INCARNATION, TOPIC, World, admission_in, fixture_limits, operation_id, publication_id,
 };
-use mqttiumd_store_api::{DurableStore, Limits};
+use mqttiumd_store_api::{AdminCommand, Budget, DurableStore, Limits, ReceiptLimit, Shares};
 use mqttiumd_store_sqlite::{SqliteStore, StmtProfileStat};
 
 const OWNER: LogicalOwnerId = LogicalOwnerId::new(0);
@@ -142,10 +142,10 @@ fn measure_case(label: &str, group_exchanges: usize, total_exchanges: usize) {
     assert_eq!(total_exchanges % group_exchanges, 0);
     let path = fresh_path(label);
     let limits = Limits {
-        stored_bytes: 1 << 20,
-        references: References::new(100_000),
+        budget: Budget::of(1 << 20),
+        references: Shares::of(100_000),
         exchange_slots: ExchangeSlots::new(1_024),
-        receipt_slots: ReceiptSlots::new(100_000),
+        receipt_slots: ReceiptLimit::of(100_000),
         ..fixture_limits()
     };
     let mut world = World::with_limits(
@@ -419,10 +419,10 @@ fn setup_retained_world(
 ) -> (World<SqliteStore>, Vec<Vec<u8>>, u64) {
     let path = fresh_path(label);
     let limits = Limits {
-        stored_bytes: 16 << 20,
-        references: References::new(100_000),
+        budget: Budget::of(16 << 20),
+        references: Shares::of(100_000),
         exchange_slots: ExchangeSlots::new(1_024),
-        receipt_slots: ReceiptSlots::new(100_000),
+        receipt_slots: ReceiptLimit::of(100_000),
         ..fixture_limits()
     };
     let mut world = World::with_limits(
@@ -1095,11 +1095,66 @@ fn retained_hot_paths_avoid_full_retained_scans_and_redundant_reads() {
             total_fscan, 0,
             "FinishDelivery of active retained publication must do zero full-table scans: {fmap:#?}"
         );
+        let state = world.store.snapshot().expect("snapshot");
         assert!(
-            !fmap
-                .keys()
-                .any(|sql| sql.starts_with("DELETE FROM publications")),
-            "FinishDelivery of still-retained publication must skip DELETE FROM publications"
+            state
+                .publications
+                .contains_key(&publication_id(world.epoch, pub_seq)),
+            "the retained message keeps its publication"
         );
     }
+}
+
+/// How often each statement ran, and the steps its program took, while
+/// exchanges end, retained messages leave their topics and a session is
+/// deleted, in a store with that many retained messages and exchanges of
+/// another client.
+fn steps_beside(others: u16) -> BTreeMap<String, (u64, u64)> {
+    let (mut world, topics, mut seq) = setup_retained_world("beside", usize::from(others));
+    let mut next = || {
+        seq += 1;
+        seq
+    };
+    let (epoch, routes) = (world.epoch, world.route_revision);
+    for packet in 1..=others {
+        let held = admission_in(epoch, routes, world.c, next(), packet, b"held", &[]);
+        assert!(world.store.apply(&held).committed_now());
+    }
+    let producer = world.producer;
+    let admission = |seq, packet| admission_in(epoch, routes, producer, seq, packet, b"x", &[]);
+    let (ended, left) = (next(), next());
+    assert!(world.store.apply(&admission(ended, 1)).committed_now());
+    assert!(world.store.apply(&admission(left, 2)).committed_now());
+
+    let sink = Arc::new(Mutex::new(BTreeMap::new()));
+    let profile = Arc::clone(&sink);
+    world.store.install_stmt_profile(profile).expect("install");
+    let release = world.release(next(), 1, ended);
+    assert!(world.store.apply(&release).committed_now());
+    let clear = retained_qos1_cmd(epoch, routes, producer, next(), 3, &topics[0], b"");
+    assert!(world.store.apply(&clear).committed_now());
+    let delete = AdminCommand::DeleteSession { session: producer };
+    assert!(world.store.admin(delete).is_ok());
+    world.store.clear_stmt_profile().expect("clear");
+
+    let state = world.store.snapshot().expect("snapshot");
+    let kept = 2 * usize::from(others) - 1;
+    assert_eq!(state.publications.len(), kept, "nothing else ended");
+    let sink = sink.lock().expect("no panic");
+    let steps = |stat: &StmtProfileStat| (stat.calls, stat.vm_steps);
+    sink.iter()
+        .map(|(sql, stat)| (sql.clone(), steps(stat)))
+        .collect()
+}
+
+/// A publication that may have ended looks for its exchange and its retained
+/// message by their keys.
+#[test]
+fn what_ends_a_publication_does_not_read_the_others() {
+    let few = steps_beside(4);
+    assert!(
+        few.keys()
+            .any(|sql| sql.starts_with("DELETE FROM publications"))
+    );
+    assert_eq!(few, steps_beside(400));
 }

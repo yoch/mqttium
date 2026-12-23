@@ -2,13 +2,13 @@
 
 use std::path::Path;
 
-use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots, References};
+use mqttiumd_contract::capacity::ExchangeSlots;
 use mqttiumd_contract::ids::{Revision, RunEpoch, SessionId, StoreIncarnation};
 use mqttiumd_contract::packet::Qos;
 use mqttiumd_lab::store::durable::{
-    Accounts, AdminCommand, AdminDone, AdminRefused, Applied, DurableState, DurableStore, Limits,
-    MemoryStore, ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved,
-    RouteTarget, SessionState,
+    Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Budget, DurableState, DurableStore,
+    Limits, MemoryStore, ReadBudget, ReadError, ReceiptLimit, RecoveryCursor, RecoveryPage,
+    RecoveryRefused, Resolved, RouteTarget, SessionState, Shares,
 };
 use mqttiumd_lab::store::fixture::{FixtureError, FixturePlan, install, plan};
 use serde_json::{Value, json};
@@ -31,16 +31,20 @@ fn the_plan_holds_what_the_fixture_declares() {
     assert_eq!(
         plan.limits,
         Limits {
-            stored_bytes: 4096,
-            references: References::new(16),
+            budget: Budget::of(4096),
+            references: Shares::of(16),
             exchange_slots: ExchangeSlots::new(4),
-            receipt_slots: ReceiptSlots::new(8),
+            receipt_slots: ReceiptLimit::of(8),
             max_targets_per_admission: 4,
             max_topic_bytes: 256,
             max_payload_bytes: 1024,
             // Not declared by a fixture: exactly what it sets up.
             max_sessions: 3,
+            max_subscriptions: 16_384,
+            max_subscriptions_per_session: 16_384,
             max_route_targets: 4,
+            max_retained_topics: 4_096,
+            max_wills: 1_024,
         }
     );
     assert_eq!(plan.operations_in_flight, 2);

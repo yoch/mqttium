@@ -13,7 +13,7 @@
       "ticket": "1"
     },
     "collected_through": "0",
-    "state_revision": "1",
+    "state_revision": "7",
     "next_session": "5"
   },
   "sessions": [
@@ -232,6 +232,7 @@
       "target_revision": "1",
       "cause": "LiveExact",
       "effective_qos": 1,
+      "order_rev": "7",
       "phase": "Queued"
     },
     {
@@ -246,6 +247,7 @@
       "target_revision": "1",
       "cause": "LiveExact",
       "effective_qos": 1,
+      "order_rev": "7",
       "phase": "Queued"
     }
   ],

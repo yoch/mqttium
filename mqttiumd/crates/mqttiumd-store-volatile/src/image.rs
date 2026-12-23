@@ -15,7 +15,8 @@ use mqttiumd_contract::receipts::{ReceiptClosure, ReceiptOrigin};
 use mqttiumd_contract::will::WillIntent;
 use mqttiumd_store_api::{
     InboundRecord, ObligationRecord, OpenReceipts, OperationRecord, OutboundRecord, PayloadRecord,
-    PublicationRecord, ReadBudget, ReadError, RetainedRecord, RouteTarget, SessionRecord,
+    PublicationRecord, ReadBudget, ReadError, ReplayStreamRecord, RetainedRecord, RouteTarget,
+    SessionRecord,
 };
 use mqttiumd_store_sqlite::{StateMeta, StateRows, Written};
 
@@ -97,7 +98,7 @@ impl StateView {
             ledger: &self.meta.ledger,
             next_session: self.meta.next_session,
             session_clock: self.meta.session_clock.as_ref(),
-            payload_bytes: self.meta.accounts.payload_bytes,
+            accounts: &self.meta.accounts,
             sessions: self.sessions.rows(&self.sessions.places()),
             wills: &self.wills,
             routes: &self.routes,
@@ -187,6 +188,14 @@ impl StateRows for StateView {
 
     fn retained(&self, mut write: impl FnMut(&[u8], &RetainedRecord) -> Written) -> Written {
         (self.retained.iter()).try_for_each(|(topic, record)| write(topic, record))
+    }
+
+    /// None: the store has no place for one (`VolatileStore::import`).
+    fn replay_streams(
+        &self,
+        _: impl FnMut(SessionId, &[u8], &ReplayStreamRecord) -> Written,
+    ) -> Written {
+        Ok(())
     }
 
     fn payloads(&self, mut write: impl FnMut(PayloadId, &PayloadRecord) -> Written) -> Written {

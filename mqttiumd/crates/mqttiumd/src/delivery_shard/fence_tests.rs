@@ -456,6 +456,8 @@ fn a_published_lease_keeps_the_identifier_of_a_waiting_committed_claim() {
             result: Ok(mqttiumd_store_api::WorkPage {
                 items: BoundedVec::with_capacity(0).unwrap(),
                 next: None,
+                frontier: None,
+                read_rev: Revision::new(99),
             }),
         })
         .unwrap();
@@ -550,6 +552,8 @@ fn a_shard_claim_takes_no_identifier_the_coordinator_reserved() {
                 result: Ok(mqttiumd_store_api::WorkPage {
                     items: page,
                     next: None,
+                    frontier: None,
+                    read_rev: Revision::new(99),
                 }),
             })
             .unwrap();
@@ -642,6 +646,7 @@ fn a_shard_claim_takes_no_identifier_the_coordinator_reserved() {
         topic: bytes(b"t"),
         payload: bytes(b"p"),
         claim: None,
+        order_rev: mqttiumd_contract::pubsub::NO_ORDER_REV,
     };
     let claimed = answer(&mut worker, vec![unclaimed]).expect("the shard claimed nothing");
     assert_ne!(
@@ -714,6 +719,8 @@ fn a_session_is_read_only_after_the_claims_that_came_before_its_barrier() {
             result: Ok(mqttiumd_store_api::WorkPage {
                 items: BoundedVec::with_capacity(0).unwrap(),
                 next: None,
+                frontier: None,
+                read_rev: Revision::new(99),
             }),
         })
         .unwrap();
@@ -831,6 +838,8 @@ fn a_fenced_session_does_not_keep_its_shard_busy() {
             result: Ok(mqttiumd_store_api::WorkPage {
                 items: BoundedVec::with_capacity(0).unwrap(),
                 next: None,
+                frontier: None,
+                read_rev: Revision::new(99),
             }),
         })
         .unwrap();
@@ -2159,6 +2168,8 @@ fn a_page_that_does_not_fit_lets_the_finish_that_releases_its_bytes_through() {
         Ok(mqttiumd_store_api::WorkPage {
             items: BoundedVec::with_capacity(0).unwrap(),
             next: None,
+            frontier: None,
+            read_rev: Revision::new(99),
         })
     };
     reply
@@ -2247,6 +2258,7 @@ fn a_page_that_does_not_fit_lets_the_finish_that_releases_its_bytes_through() {
         topic: bytes(b"t"),
         payload: bytes(b"bbbbbb"),
         claim: None,
+        order_rev: mqttiumd_contract::pubsub::NO_ORDER_REV,
     };
     reply
         .send(Response::Work {
@@ -2255,6 +2267,8 @@ fn a_page_that_does_not_fit_lets_the_finish_that_releases_its_bytes_through() {
             result: Ok(mqttiumd_store_api::WorkPage {
                 items: BoundedVec::from_slice(std::slice::from_ref(&b_item), 1).unwrap(),
                 next: None,
+                frontier: None,
+                read_rev: Revision::new(99),
             }),
         })
         .unwrap();
@@ -2376,6 +2390,7 @@ fn work_item(
         topic: SharedBytes::copy_from(b"t", 1024).unwrap(),
         payload: SharedBytes::copy_from(payload, 1024).unwrap(),
         claim: None,
+        order_rev: mqttiumd_contract::pubsub::NO_ORDER_REV,
     }
 }
 
@@ -2386,6 +2401,8 @@ fn one_page(
     Ok(mqttiumd_store_api::WorkPage {
         items: BoundedVec::from_slice(std::slice::from_ref(item), 1).unwrap(),
         next: None,
+        frontier: None,
+        read_rev: Revision::new(99),
     })
 }
 
@@ -2425,6 +2442,8 @@ fn a_second_page_set_aside_does_not_hide_the_release_the_first_one_waits_for() {
             result: Ok(mqttiumd_store_api::WorkPage {
                 items: BoundedVec::with_capacity(0).unwrap(),
                 next: None,
+                frontier: None,
+                read_rev: Revision::new(99),
             }),
         })
         .unwrap();
@@ -2587,6 +2606,8 @@ fn pages_set_aside_keep_their_read_credit() {
             result: Ok(mqttiumd_store_api::WorkPage {
                 items: BoundedVec::with_capacity(0).unwrap(),
                 next: None,
+                frontier: None,
+                read_rev: Revision::new(99),
             }),
         })
         .unwrap();
@@ -2660,6 +2681,82 @@ fn pages_set_aside_keep_their_read_credit() {
     socket.close();
 }
 
+/// A session keeps its place among those that wait for a read credit when a
+/// dirty message has it read meanwhile. That place gives it no read once its
+/// lease is published: the coordinator commits claims from then on, and the
+/// read would deliver one whose message is still on its way, which would
+/// deliver it again once acknowledged.
+#[test]
+fn a_kept_place_reads_no_session_whose_lease_is_published() {
+    let mut limits = Limits::BOUNDED;
+    limits.in_flight = 1;
+    let Harness {
+        mut worker,
+        commands,
+        events,
+        _lanes: (requests, reply, _control, _control_reply),
+        ..
+    } = harness_sized("kept-place", PayloadBytes::new(4096), 3, limits);
+    std::fs::remove_file(&events).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let socket = net::spawn(listener.accept().unwrap().0).unwrap();
+    let [a, b, c] = [1, 2, 3].map(SessionId::new);
+    // One credit: A is read, C then B wait for theirs.
+    let mut reads = attach_all(&mut worker, &commands, &requests, &socket, &[a, c, b]);
+    assert_eq!(reads.keys().collect::<Vec<_>>(), [&a]);
+    assert_eq!(worker.page_waiters, [c, b]);
+
+    // A turn for B comes with A's page, which gives the credit back: B takes
+    // it before C, and keeps its place.
+    let mut turn_of = Some(b);
+    let mut read = |worker: &mut DeliveryShardWorker, session: SessionId| {
+        reply
+            .send(Response::Work {
+                effect: reads.remove(&session).expect("a read in flight"),
+                session,
+                result: Ok(mqttiumd_store_api::WorkPage {
+                    items: BoundedVec::with_capacity(0).unwrap(),
+                    next: None,
+                    frontier: None,
+                    read_rev: Revision::new(99),
+                }),
+            })
+            .unwrap();
+        worker.drain_store_replies().unwrap();
+        if let Some(session) = turn_of.take() {
+            commands
+                .send(CoordToShard::NotifyDirty {
+                    session,
+                    dirty_seq: 2,
+                    clear_known_through: false,
+                })
+                .unwrap();
+            worker.drain_coord_messages().unwrap();
+        }
+        for _ in 0..4 {
+            worker.drain_inputs().unwrap();
+            worker.dispatch().unwrap();
+        }
+        for request in requests.try_iter() {
+            if let Request::Effect(effect) = request
+                && let Effect::LoadWork { session, .. } = effect.effect()
+            {
+                reads.insert(*session, effect.id());
+            }
+        }
+        reads.keys().copied().collect::<Vec<_>>()
+    };
+    assert_eq!(read(&mut worker, a), [b]);
+    assert!(worker.page_waiters.contains(&b), "B left its place");
+
+    // B's page is its last: its lease is published, and its place comes.
+    let asked = read(&mut worker, b);
+    assert!(worker.sessions.get(&b).unwrap().lease_published);
+    assert_eq!(asked, [c], "a session is read under a published lease");
+    socket.close();
+}
+
 /// The shard keeps making progress when its read credits are all held by
 /// pages set aside: with the payload cache full of A's delivery and the
 /// credits held by pages that do not fit, A's acknowledgement still
@@ -2690,6 +2787,8 @@ fn a_finish_is_not_held_behind_a_read_the_credits_refuse() {
             result: Ok(mqttiumd_store_api::WorkPage {
                 items: BoundedVec::with_capacity(0).unwrap(),
                 next: None,
+                frontier: None,
+                read_rev: Revision::new(99),
             }),
         })
         .unwrap();
@@ -2864,6 +2963,8 @@ fn a_retired_session_leaves_the_read_waiters() {
             result: Ok(mqttiumd_store_api::WorkPage {
                 items: BoundedVec::with_capacity(0).unwrap(),
                 next: None,
+                frontier: None,
+                read_rev: Revision::new(99),
             }),
         })
         .unwrap();
@@ -3120,6 +3221,8 @@ fn a_detached_session_does_not_pin_the_payload_cache() {
             result: Ok(mqttiumd_store_api::WorkPage {
                 items: BoundedVec::with_capacity(0).unwrap(),
                 next: None,
+                frontier: None,
+                read_rev: Revision::new(99),
             }),
         })
         .unwrap();

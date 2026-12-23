@@ -203,14 +203,14 @@ fn maintenance_does_not_read_past_its_publication_budget() {
     };
     use mqttiumd_contract::retained::RetainedPublication;
     use mqttiumd_lab::store::conformance::{World, fixture_limits, publication_id};
-    use mqttiumd_store_api::{DurableStore, ReadError, SessionClockReading};
+    use mqttiumd_store_api::{DurableStore, ExpiryCursor, ReadError, SessionClockReading, Shares};
     let path = std::env::temp_dir().join(format!(
         "mqttiumd-message-expiry-bound-{}-{}.db",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     let mut l = fixture_limits();
-    l.references = mqttiumd_contract::capacity::References::new(128);
+    l.references = Shares::of(128);
     l.exchange_slots = mqttiumd_contract::capacity::ExchangeSlots::new(128);
     let mut w = World::with_limits(&|i, l| SqliteStore::create(&path, i, l).unwrap(), l);
     let now = expiry::at(0);
@@ -259,7 +259,10 @@ fn maintenance_does_not_read_past_its_publication_budget() {
         .expect("sweep_read_past_publication_budget");
     assert_eq!(page.removed.len(), 4);
     assert!(page.more);
-    assert_eq!(page.next, Some(publication_id(w.epoch, 4)));
+    assert_eq!(
+        page.next,
+        Some(ExpiryCursor::AfterPublication(publication_id(w.epoch, 4)))
+    );
     assert_eq!(
         w.store.expire_messages(expiry::at(1), page.next, 4),
         Err(ReadError::InvalidData),
@@ -552,7 +555,7 @@ fn ending_the_publisher_before_its_release_leaves_nothing_to_expire() {
 #[test]
 fn the_opening_pass_is_discharged_only_by_a_contiguous_pass() {
     use mqttiumd_lab::store::conformance::publication_id;
-    use mqttiumd_store_api::DurableStore;
+    use mqttiumd_store_api::{DurableStore, ExpiryCursor};
     let path = scratch("contiguous");
     let mut w = expiring_world(&path);
     for n in 1..=3u16 {
@@ -570,7 +573,11 @@ fn the_opening_pass_is_discharged_only_by_a_contiguous_pass() {
     assert!(first.more);
     // A page after the third publication skips the second.
     let last = reopened
-        .expire_messages(expiry::at(1), Some(publication_id(epoch, 3)), 4)
+        .expire_messages(
+            expiry::at(1),
+            Some(ExpiryCursor::AfterPublication(publication_id(epoch, 3))),
+            4,
+        )
         .unwrap();
     assert!(!last.more);
     assert!(

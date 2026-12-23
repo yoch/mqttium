@@ -68,6 +68,7 @@ mod pubsub;
 mod queue_bound;
 mod receipts;
 mod recovery_index;
+mod replays;
 mod routing;
 mod sessions;
 mod shard;
@@ -95,19 +96,21 @@ pub const MAX_TRANSITION_SLOTS: usize = 2;
 /// lifecycle box receives the existing permanent reservation refusal.
 const MAX_TRANSITION_EFFECTS: usize = 3;
 
-/// The work a turn grants an ordinary input: the most any input is charged
-/// at the product's bounds, a recovery page and a sweep of expired messages
-/// aside, which are granted without bound. It follows from the bounds: an
+/// The work a turn grants an ordinary input of an owner that holds `sessions`
+/// and `routes` at most: the most any input is charged there, a recovery page
+/// and a sweep of expired messages aside, which are granted without bound. An
 /// input charged more would be refused for ever, since no turn grants more.
 /// The most is charged to the page of a Will: itself, the pub/sub tables,
 /// the sessions, the selection of its receivers and the page's own work
 /// (`Owner::cost`). A PUBLISH that closes its connection adds less to the
-/// same selection.
-pub const TURN_WORK: WorkUnits =
-    WorkUnits::new(1 + (16 + 32) + 32 + routing::MAX_SELECTION_WORK + will::PAGE_WORK);
-
-/// The sessions the product's owner can hold (`OwnerConfig::max_sessions`).
-pub const MAX_SESSIONS: usize = 4_096;
+/// same selection. What an input carries is charged whatever the bounds of
+/// the owner: the receivers of one message, in the selection, cover it.
+#[must_use]
+pub const fn turn_work(sessions: u32, routes: u32) -> WorkUnits {
+    WorkUnits::new(
+        1 + (16 + 32) + 32 + routing::max_selection_work(sessions, routes) + will::PAGE_WORK,
+    )
+}
 
 /// The latest resolutions of one operation the owner retains.
 pub const RECENT_RESOLUTIONS: usize = 2;
@@ -176,8 +179,13 @@ pub struct OwnerConfig {
 pub enum OwnerRefusal {
     /// The box cannot hold the largest reservation of a transition.
     BoxTooSmall { capacity: usize, needed: usize },
-    /// The tables could not be allocated.
-    AllocationFailed,
+    /// The places of `bound`, a field of the configuration, could not be
+    /// reserved: `bytes` for `places` rows of one of its tables.
+    AllocationFailed {
+        bound: &'static str,
+        places: u32,
+        bytes: u64,
+    },
 }
 
 /// An owner that was not constructed, and the box it was given back.
@@ -350,9 +358,8 @@ struct Session {
     owner: Option<SharedBytes>,
     /// The session's durable QoS 1/2 obligations, committed and reserved
     /// (the per-session queue bound, kept only while one is set, or
-    /// reported by a shard's owner): messages, and their payload bytes.
+    /// reported by a shard's owner).
     queued_messages: u32,
-    queued_bytes: u64,
 }
 
 /// Where an exchange is listed for the close that ends it
@@ -544,6 +551,25 @@ impl InFlight {
     fn deadline(&self) -> Option<DeadlineToken> {
         (self.deadline != NO_DEADLINE).then_some(self.deadline)
     }
+
+    /// Its outcome is not known yet: `resolution`, or the deadline `armed`
+    /// alone, brings the next answer. The answers asked before still count.
+    fn still_unknown(
+        &mut self,
+        phase: CommandPhase,
+        resolution: Option<(DeadlineToken, EffectId)>,
+        armed: Option<DeadlineToken>,
+    ) {
+        self.phase = phase;
+        if let Some((deadline, effect)) = resolution {
+            self.deadline = deadline;
+            let asked = core::mem::replace(&mut self.answers, Answers::new(effect));
+            self.answers = asked.with(effect);
+        }
+        if let Some(deadline) = armed {
+            self.deadline = deadline;
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -556,9 +582,7 @@ enum DeliveryFactKind {
 }
 
 /// Prefix-stripped compact representation of `CommitFacts` for retained
-/// terminal operations: zero heap allocations for hot QoS 1/2 facts. As a
-/// receipt has them (`CommitFacts::in_receipt`): one operation may be known
-/// from its answer and from its receipt, in either order.
+/// terminal operations: zero heap allocations for hot QoS 1/2 facts.
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum CompactFacts {
     PublicationAdmitted {
@@ -655,7 +679,7 @@ impl CompactFacts {
                     claim_seq: claim.sequence(),
                 }
             }
-            other => Self::Boxed(alloc::boxed::Box::new(other.in_receipt())),
+            other => Self::Boxed(alloc::boxed::Box::new(other)),
         }
     }
 
@@ -775,7 +799,7 @@ impl CompactFacts {
                     && claim.owner() == *claim_owner
                     && claim.sequence() == *claim_seq
             }
-            (Self::Boxed(stored), other) => **stored == other.in_receipt(),
+            (Self::Boxed(stored), other) => **stored == other,
             _ => false,
         }
     }
@@ -1548,6 +1572,7 @@ pub struct Owner {
     /// See `Owner::last_page_read`.
     last_page_read: Option<EffectId>,
     pubsub: pubsub::State,
+    replays: replays::Replays,
     receipts: receipts::State,
     wills: will::State,
     lifecycle: alloc::vec::Vec<sessions::Flight>,
@@ -1608,6 +1633,21 @@ fn slab<T>(bound: NonZeroU32) -> Result<BoundedSlab<T>, AllocationFailed> {
 
 fn ring<T>(bound: NonZeroU32) -> Result<BoundedQueue<T>, AllocationFailed> {
     BoundedQueue::with_capacity(usize::try_from(bound.get()).map_err(|_| AllocationFailed)?)
+}
+
+/// What `made` reserved for the `places` of `bound`, `row` bytes for each, or
+/// the refusal that names them.
+fn reserved<T>(
+    bound: &'static str,
+    places: NonZeroU32,
+    row: usize,
+    made: Result<T, AllocationFailed>,
+) -> Result<T, OwnerRefusal> {
+    made.map_err(|AllocationFailed| OwnerRefusal::AllocationFailed {
+        bound,
+        places: places.get(),
+        bytes: u64::from(places.get()).saturating_mul(capacity_of(row)),
+    })
 }
 
 /// A bound of the configuration as a number of entries.
@@ -1704,6 +1744,20 @@ impl Owner {
         reason = "a refusal hands the box back by value, as the retirement of a box does"
     )]
     pub fn new(config: OwnerConfig, outbox: Outbox) -> Result<Self, OwnerRefused> {
+        Self::with_exchanges(config, config.max_exchanges, outbox)
+    }
+
+    /// `Self::new`, with the places of `exchanges` exchanges:
+    /// `max_exchanges` then bounds the volatile QoS 0 deliveries alone.
+    #[expect(
+        clippy::result_large_err,
+        reason = "a refusal hands the box back by value, matching Owner::new"
+    )]
+    fn with_exchanges(
+        config: OwnerConfig,
+        exchanges: NonZeroU32,
+        outbox: Outbox,
+    ) -> Result<Self, OwnerRefused> {
         if outbox.capacity() < MAX_TRANSITION_SLOTS {
             let reason = OwnerRefusal::BoxTooSmall {
                 capacity: outbox.capacity(),
@@ -1714,31 +1768,66 @@ impl Owner {
         let id = outbox.id();
         let credit = Credits::new(
             config.payload_bytes,
-            ExchangeSlots::new(u64::from(config.max_exchanges.get())),
+            ExchangeSlots::new(u64::from(exchanges.get())),
         );
+        let (operations, connections) = (config.retained_operations, config.remembered_connections);
         let tables = (|| {
-            Ok::<_, AllocationFailed>((
-                table(config.max_routes)?,
-                table(config.max_sessions)?,
-                slab(config.max_exchanges)?,
-                LeaseTable::new(config.account, credit, config.max_exchanges)?,
-                ring(config.retained_operations)?,
-                ring(config.remembered_connections)?,
+            Ok::<_, OwnerRefusal>((
+                reserved(
+                    "max_routes",
+                    config.max_routes,
+                    size_of::<Route>(),
+                    table(config.max_routes),
+                )?,
+                reserved(
+                    "max_sessions",
+                    config.max_sessions,
+                    size_of::<Session>(),
+                    table(config.max_sessions),
+                )?,
+                reserved(
+                    "max_exchanges",
+                    exchanges,
+                    BoundedSlab::<Slot>::ROW,
+                    slab(exchanges),
+                )?,
+                reserved(
+                    "max_exchanges",
+                    exchanges,
+                    LeaseTable::ROW,
+                    LeaseTable::new(config.account, credit, exchanges),
+                )?,
+                reserved(
+                    "retained_operations",
+                    operations,
+                    size_of::<Finished>(),
+                    ring(operations),
+                )?,
+                reserved(
+                    "remembered_connections",
+                    connections,
+                    size_of::<ConnectionGeneration>(),
+                    ring(connections),
+                )?,
                 pubsub::State::new(config)?,
-                receipts::State::new(crate::contract::receipts::ReceiptOrigin {
-                    incarnation: id.incarnation(),
-                    epoch: id.epoch(),
-                    owner: id.owner(),
-                })?,
+                reserved(
+                    "receipts",
+                    NonZeroU32::MIN,
+                    size_of::<receipts::State>(),
+                    receipts::State::new(crate::contract::receipts::ReceiptOrigin {
+                        incarnation: id.incarnation(),
+                        epoch: id.epoch(),
+                        owner: id.owner(),
+                    }),
+                )?,
             ))
         })();
-        let Ok((routes, sessions, slots, leases, finished, closed, pubsub, receipts)) = tables
-        else {
-            let reason = OwnerRefusal::AllocationFailed;
-            return Err(OwnerRefused { outbox, reason });
+        let (routes, sessions, slots, leases, finished, closed, pubsub, receipts) = match tables {
+            Ok(tables) => tables,
+            Err(reason) => return Err(OwnerRefused { outbox, reason }),
         };
         let max_sessions = entries(config.max_sessions);
-        let max_exchanges = entries(config.max_exchanges);
+        let max_exchanges = entries(exchanges);
         let operations = (id.incarnation(), id.epoch(), id.owner());
         Ok(Self {
             id: id.owner(),
@@ -1797,6 +1886,7 @@ impl Owner {
             last_step_page_refused: false,
             last_page_read: None,
             pubsub,
+            replays: replays::Replays::default(),
             receipts,
             wills: will::State::new(),
             lifecycle: alloc::vec::Vec::new(),
@@ -2235,6 +2325,7 @@ impl Owner {
         }
         self.pubsub.drop_session_cache(removed.id);
         self.pubsub.discovery_owed.remove(&removed.id);
+        self.replays.forget(removed.id);
         self.pubsub.qos0_holds.remove(&removed.id);
         if index != last {
             self.moved_session(index);
@@ -3346,6 +3437,7 @@ impl Owner {
                 FactRank::Epoch
                 | FactRank::Limits
                 | FactRank::RouteTable
+                | FactRank::ReplayStream
                 | FactRank::ReceiptFrontier
                 | FactRank::Operation => 0,
             };
@@ -3493,7 +3585,9 @@ impl Owner {
                 session,
                 items,
                 next,
-            } => self.plan_work_page(*effect, *session, items.as_slice(), *next),
+                frontier,
+                read_rev: _,
+            } => self.plan_work_page(*effect, *session, items.as_slice(), *next, *frontier),
             Input::SessionEstablished {
                 connection,
                 session,
@@ -3641,7 +3735,6 @@ impl Owner {
             session: alloc::boxed::Box::new(Session {
                 owner: None,
                 queued_messages: 0,
-                queued_bytes: 0,
                 id: session,
                 client_id: client_id.clone(),
                 revision,
@@ -4361,9 +4454,9 @@ impl Owner {
     }
 
     /// The inline claims the shards reserve for an admission: one for
-    /// each QoS 1 or 2 target that no unresolved non-inline admission
-    /// names and whose shard grants the reservation. The other targets
-    /// are read from the store after the commit.
+    /// each QoS 1 or 2 target that may be claimed (`session_claimable`)
+    /// and whose shard grants the reservation. The other targets are read
+    /// from the store after the commit.
     fn delegated_claims(
         &self,
         selected: &routing::Selection,
@@ -4374,10 +4467,7 @@ impl Owner {
         let mut unclaimed = alloc::vec::Vec::new();
         for (idx, target) in selected.iter().enumerate() {
             if target.qos != Qos::AtMostOnce
-                && !self
-                    .pubsub
-                    .non_inline_by_session
-                    .contains_key(&target.session)
+                && self.session_claimable(target.session)
                 && let Ok(target_index) = u16::try_from(idx)
                 && let Some((target_gen, out_packet_id)) =
                     oracle.try_reserve(target.session, target.qos, length)
@@ -5381,6 +5471,7 @@ impl Owner {
                     claim,
                     expiry,
                     started,
+                    ..
                 } => self.valid_outbound_fact(
                     *delivery,
                     *target,
@@ -5422,6 +5513,17 @@ impl Owner {
                         && !self.session_by_client.contains_key(client_id)
                         && !page.session_ids.contains(session)
                         && !page.client_ids.contains(client_id.as_slice())
+                }
+                // A replay lasts no longer than the route of its filter, and
+                // a filter has one at most.
+                RecoveredFact::ReplayStream {
+                    session, filter, ..
+                } => {
+                    let key = (*session, filter.as_slice());
+                    (page.route_keys.contains(&key)
+                        || self.route_by_key.contains_key(&(*session, filter.clone())))
+                        && !self.replays.holds(*session, filter)
+                        && !page.replays.contains(&key)
                 }
                 RecoveredFact::InboundExchange {
                     exchange,
@@ -5614,14 +5716,9 @@ impl Owner {
         if let Some((operation, committed)) = draft.non_inline_resolved
             && let Some((publication, targets)) = self.non_inline_targets_by_op.remove(&operation)
         {
-            self.pubsub.pending_non_inline_pubs.remove(&publication);
+            self.pubsub
+                .close_stored(publication, targets.iter().copied());
             for target in targets {
-                if let Some(count) = self.pubsub.non_inline_by_session.get_mut(&target) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        self.pubsub.non_inline_by_session.remove(&target);
-                    }
-                }
                 if committed {
                     if self.delegated_deliveries
                         && let Some(oracle_ref) = oracle.as_deref_mut()
@@ -5671,8 +5768,8 @@ impl Owner {
         if !self.pubsub.qos0_holds_told.is_empty()
             && let Some(oracle) = oracle.as_deref_mut()
         {
-            for (session, last, awaits) in self.pubsub.qos0_holds_told.drain(..) {
-                oracle.hold_qos0(session, last, awaits);
+            for (session, stored, awaits) in self.pubsub.qos0_holds_told.drain(..) {
+                oracle.hold_qos0(session, stored, awaits);
             }
         }
         self.counters = draft.counters;
@@ -5708,7 +5805,12 @@ impl Owner {
                 self.last_step_absorbed = true;
             }
             Change::MessageClock(now) => {
-                self.message_now = Some(now);
+                let before = self.message_now.replace(now);
+                // In another domain a copy that expires has an unknown age: a
+                // replay does not wait for it any more.
+                if before.is_none_or(|before| before.domain != now.domain) {
+                    self.wake_replays();
+                }
                 let mut evicted = alloc::vec::Vec::new();
                 self.pubsub.evict_expired_cache(now, &mut evicted);
                 // A copy evicted in front of a sendable one leaves its
@@ -5870,13 +5972,10 @@ impl Owner {
                         {
                             oracle_ref.mark_ineligible(target);
                         }
-                        *self
-                            .pubsub
-                            .non_inline_by_session
-                            .get_or_insert_default(target) += 1;
                         self.mark_session_dirty(target, false);
                     }
-                    self.pubsub.pending_non_inline_pubs.insert(publication);
+                    self.pubsub
+                        .open_stored(publication, dirty_targets.iter().copied());
                     self.non_inline_targets_by_op
                         .insert(op, (publication, dirty_targets));
                 }
@@ -6255,10 +6354,16 @@ impl Owner {
                 claim,
                 expiry,
                 started,
+                cause,
+                order_rev,
             } => self.add_outbound_fact(
-                *delivery,
+                crate::contract::pubsub::WorkCursor {
+                    order_rev: *order_rev,
+                    delivery: *delivery,
+                },
                 *target,
                 *target_revision,
+                *cause,
                 (*qos, *claim, *expiry, *started),
             )?,
             RecoveredFact::Epoch { .. } => self.epoch_recovered = true,
@@ -6303,7 +6408,6 @@ impl Owner {
                 let session = Session {
                     owner: owner.clone(),
                     queued_messages: 0,
-                    queued_bytes: 0,
                     id: *session,
                     client_id: client_id.clone(),
                     revision: *revision,
@@ -6316,6 +6420,11 @@ impl Owner {
                 };
                 self.push_session(session)?;
             }
+            RecoveredFact::ReplayStream {
+                session,
+                filter,
+                cutoff_rev,
+            } => self.recover_replay(*session, filter.clone(), *cutoff_rev),
             RecoveredFact::InboundExchange {
                 exchange,
                 packet_id,

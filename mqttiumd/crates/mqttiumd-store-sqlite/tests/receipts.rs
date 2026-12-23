@@ -2,7 +2,7 @@
 use mqttiumd_contract::ids::StoreIncarnation;
 use mqttiumd_lab::store::conformance;
 use mqttiumd_lab::store::durable::MemoryStore;
-use mqttiumd_store_api::Limits;
+use mqttiumd_store_api::{Limits, ReceiptLimit};
 use mqttiumd_store_sqlite::SqliteStore;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -61,7 +61,7 @@ fn full_quota_and_bounded_startup_collection() {
     conformance::collection_at_full_quota_preserves_business_and_startup_collapses_origins(&sqlite);
 }
 
-use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots};
+use mqttiumd_contract::capacity::ExchangeSlots;
 use mqttiumd_contract::command::Command;
 use mqttiumd_contract::ids::{OperationSeq, PayloadSeq, PublicationSeq};
 use mqttiumd_contract::outcome::{StoreOutcome, StoreReply};
@@ -86,7 +86,7 @@ fn prepared() -> (
 ) {
     let path = path();
     let mut limits = fixture_limits();
-    limits.receipt_slots = ReceiptSlots::new(2048);
+    limits.receipt_slots = ReceiptLimit::of(2048);
     let mut sql = World::with_limits(
         &|incarnation, limits| SqliteStore::create(&path, incarnation, limits).unwrap(),
         limits,

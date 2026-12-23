@@ -544,6 +544,16 @@ def late_same_qos_receipt(binary: Path, case: Path) -> dict:
         broker.cleanup()
 
 
+# The memory of the stored messages, and its shares: a file that holds others
+# than those of its budget is damaged.
+BUDGET = ("limit_stored_budget", "limit_retained_budget", "limit_wills_budget")
+
+
+def set_budget(connection: sqlite3.Connection, values: tuple) -> None:
+    columns = ", ".join(f"{column} = ?" for column in BUDGET)
+    connection.execute(f"UPDATE meta SET {columns}", values)
+
+
 def quota_refusal(binary: Path, case: Path) -> dict:
     broker = Broker(binary, case)
     original = None
@@ -553,9 +563,9 @@ def quota_refusal(binary: Path, case: Path) -> dict:
         # applied only after readiness, with receipt space still available for
         # recording certain rejection, then restored before shutdown/recovery.
         with sqlite3.connect(broker.db, timeout=.25) as connection:
-            original = connection.execute("SELECT limit_payload_bytes FROM meta").fetchone()[0]
-            connection.execute("UPDATE meta SET limit_payload_bytes = ?", ((0).to_bytes(8, "big"),))
-        broker.observations.record("quota_intervention", field="limit_payload_bytes", value="0",
+            original = connection.execute(f"SELECT {', '.join(BUDGET)} FROM meta").fetchone()
+            set_budget(connection, ((0).to_bytes(8, "big"),) * len(BUDGET))
+        broker.observations.record("quota_intervention", field="limit_stored_budget", value="0",
                                    scope="isolated artificial guard control; not qualifying")
         refusals = []
         with Wire(broker.address, broker.observations, "certain-refusals") as wire:
@@ -591,7 +601,7 @@ def quota_refusal(binary: Path, case: Path) -> dict:
                     client["publications"][0]["exception"] == "PublishRejectedError",
                     "mqttium_refusal_cause_lost")
             with sqlite3.connect(broker.db, timeout=.25) as connection:
-                connection.execute("UPDATE meta SET limit_payload_bytes = ?", (original,))
+                set_budget(connection, original)
             original = None
             wire.exchange(19, b"credit-reused", qos=1)
             wire.exchange(19, b"mixed-after-refusal", qos=2)
@@ -604,7 +614,7 @@ def quota_refusal(binary: Path, case: Path) -> dict:
     finally:
         if original is not None and broker.process.poll() is None:
             with sqlite3.connect(broker.db, timeout=.25) as connection:
-                connection.execute("UPDATE meta SET limit_payload_bytes = ?", (original,))
+                set_budget(connection, original)
         broker.cleanup()
 
 

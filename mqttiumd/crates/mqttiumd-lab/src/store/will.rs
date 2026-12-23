@@ -1,12 +1,11 @@
 //! Same bounded intent authority as SQLite; no source-session lifetime dependency.
 use super::*;
-use mqttiumd_contract::will::{MAX_WILL_INTENTS, WillIntent, WillPublication, WillState};
+use mqttiumd_contract::command::{Costs, PayloadRef, Target};
+use mqttiumd_contract::wide::WideWill;
+use mqttiumd_contract::will::{WillIntent, WillPublication, WillState};
 
 pub(super) fn validate(state: &DurableState) -> Result<(), ReadError> {
     receipt_capacity(state, &[])?;
-    if state.wills.len() > MAX_WILL_INTENTS {
-        return Err(ReadError::LimitExceeded);
-    }
     for (id, intent) in &state.wills {
         if intent.client_id.len() > mqttiumd_contract::session::MAX_SESSION_CLIENT_BYTES
             || intent.spec.topic.len() > mqttiumd_contract::will::MAX_WILL_TOPIC_BYTES
@@ -49,7 +48,7 @@ pub(super) fn page(
     budget: ReadBudget,
 ) -> Result<WillPage, ReadError> {
     validate(state)?;
-    if limit == 0 || limit > MAX_WILL_INTENTS || limit > budget.max_rows {
+    if limit == 0 || limit > budget.max_rows {
         return Err(ReadError::LimitExceeded);
     }
     let mut items = BoundedVec::with_capacity(limit).map_err(|_| ReadError::AllocationFailed)?;
@@ -81,6 +80,13 @@ pub(super) fn page(
         .flatten();
     Ok(WillPage { items, next })
 }
+
+pub(super) fn of(state: &DurableState, client: &[u8]) -> Result<Option<WillIntent>, ReadError> {
+    validate(state)?;
+    let mut wills = state.wills.values();
+    Ok(wills.find(|w| w.client_id.as_slice() == client).cloned())
+}
+
 pub(super) fn open(state: &mut DurableState, command: &SessionLifecycle) -> Guard<CommitFacts> {
     let failed = RejectReason::PreconditionFailed;
     let SessionAction::OpenWillAt {
@@ -124,10 +130,10 @@ pub(super) fn open(state: &mut DurableState, command: &SessionLifecycle) -> Guar
         (will, facts)
     {
         // The deliveries of the session this one replaces have left.
-        state.charge_after(&before, Accounts::will(will_content(spec)))?;
-        if state.accounts.wills > MAX_WILL_INTENTS as u64 {
-            return Err(RejectReason::CapacityExceeded(Resource::PayloadBytes));
-        }
+        state.charge_after(
+            &before,
+            Accounts::will(will_content(spec, client_id, owner.as_ref())),
+        )?;
         state.wills.insert(
             command.operation,
             WillIntent {
@@ -184,15 +190,59 @@ pub(super) fn end(state: &mut DurableState, command: &SessionLifecycle) -> Guard
 /// The Will `id` leaves the state, and the account with it.
 pub(super) fn remove(state: &mut DurableState, id: OperationId) -> Option<()> {
     let intent = state.wills.remove(&id)?;
-    state.accounts = state
-        .accounts
-        .released(Accounts::will(will_content(&intent.spec)))?;
+    let content = will_content(&intent.spec, &intent.client_id, intent.owner.as_ref());
+    state.accounts = state.accounts.released(Accounts::will(content))?;
     Some(())
+}
+
+/// The message of a Will, to however many targets.
+pub(super) struct Message<'a> {
+    operation: OperationId,
+    will: OperationId,
+    publication: PublicationId,
+    route_revision: Revision,
+    retain: bool,
+    topic: &'a SharedBytes,
+    payload: PayloadRef,
+    costs: Costs,
+    targets: Vec<(Target, bool)>,
+}
+
+impl<'a> From<&'a WillPublication> for Message<'a> {
+    fn from(value: &'a WillPublication) -> Self {
+        Self {
+            operation: value.operation,
+            will: value.will,
+            publication: value.publication,
+            route_revision: value.route_revision,
+            retain: value.live_retain.is_some(),
+            topic: &value.topic,
+            payload: value.payload,
+            costs: value.costs,
+            targets: admission::listed(value.targets.as_slice(), value.live_retain.as_ref()),
+        }
+    }
+}
+
+impl<'a> From<&'a WideWill> for Message<'a> {
+    fn from(value: &'a WideWill) -> Self {
+        Self {
+            operation: value.operation,
+            will: value.will,
+            publication: value.publication,
+            route_revision: value.route_revision,
+            retain: value.retain,
+            topic: &value.message.topic,
+            payload: value.message.payload,
+            costs: value.message.costs,
+            targets: admission::packed(value.publication, &value.message.targets),
+        }
+    }
 }
 
 pub(super) fn publish(
     state: &mut DurableState,
-    value: &WillPublication,
+    value: &Message<'_>,
     payload: Option<&SharedBytes>,
 ) -> Guard<CommitFacts> {
     let failed = RejectReason::PreconditionFailed;
@@ -201,12 +251,11 @@ pub(super) fn publish(
     if intent.state != WillState::Pending
         || value
             .targets
-            .as_slice()
             .iter()
-            .any(|target| target.effective_qos > intent.spec.qos)
-        || (value.live_retain.is_some() && !intent.spec.retain)
-        || (value.live_retain.is_none() && intent.spec.retain && !value.targets.is_empty())
-        || value.topic != intent.spec.topic
+            .any(|(target, _)| target.effective_qos > intent.spec.qos)
+        || (value.retain && !intent.spec.retain)
+        || (!value.retain && intent.spec.retain && !value.targets.is_empty())
+        || *value.topic != intent.spec.topic
         || payload != Some(&intent.spec.payload)
         || value.payload.length.get() != intent.spec.payload.len() as u64
     {
@@ -219,8 +268,6 @@ pub(super) fn publish(
     // The message takes the place its Will held.
     let before = Some(state.accounts);
     remove(state, value.will).ok_or(failed)?;
-    // A refused retained Will writes no retained value.
-    let retain = value.live_retain.is_some();
     state.stage_publication(
         Admission {
             expiry: None,
@@ -235,14 +282,16 @@ pub(super) fn publish(
             inbound: None,
             route_revision: value.route_revision,
             qos,
-            retain,
-            topic: &value.topic,
+            // A refused retained Will writes no retained value.
+            retain: value.retain,
+            retained: value.retain,
+            topic: value.topic,
             payload: value.payload,
             costs: value.costs,
-            targets: value.targets.as_slice(),
+            targets: value.targets.clone(),
+            claims: &[],
             kept: Kept::Whole,
         },
-        value.live_retain.as_ref(),
         payload,
     )?;
     Ok(CommitFacts::WillPublished {
@@ -251,7 +300,7 @@ pub(super) fn publish(
     })
 }
 
-pub(super) fn receipt_capacity(state: &DurableState, canonical: &[u8]) -> Result<bool, ReadError> {
+pub(super) fn receipt_capacity(state: &DurableState, receipt: &[u8]) -> Result<bool, ReadError> {
     let opening = |recipe: &[u8]| {
         (recipe.get(6) == Some(&8) && matches!(recipe.get(39), Some(5 | 7 | 8)))
             .then_some(recipe.len())
@@ -259,7 +308,7 @@ pub(super) fn receipt_capacity(state: &DurableState, canonical: &[u8]) -> Result
     state
         .operations
         .values()
-        .filter_map(|receipt| opening(&receipt.recipe))
+        .filter_map(|record| opening(&record.recipe))
         .fold(OpenReceipts::default(), OpenReceipts::and)
-        .has_room(opening(canonical))
+        .has_room(opening(receipt))
 }

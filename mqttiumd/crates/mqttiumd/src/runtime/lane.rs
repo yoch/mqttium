@@ -166,16 +166,14 @@ pub(super) struct Closes {
     of: SegmentedSet<ConnectionGeneration>,
 }
 
-impl Default for Closes {
-    fn default() -> Self {
+impl Closes {
+    pub(super) fn new(connections: usize) -> Self {
         Self {
             lane: Lane::default(),
-            of: SegmentedSet::with_limit(crate::writer::SESSIONS),
+            of: SegmentedSet::with_limit(connections),
         }
     }
-}
 
-impl Closes {
     /// Whether the close of `generation` waits.
     #[inline]
     pub(super) fn holds(&self, generation: ConnectionGeneration) -> bool {
@@ -223,7 +221,7 @@ impl Closes {
     #[cfg(test)]
     pub(super) fn retain(&mut self, keep: impl FnMut(&Input) -> bool) {
         self.lane.retain(keep);
-        self.of = SegmentedSet::with_limit(crate::writer::SESSIONS);
+        self.of.clear();
         for generation in self.lane.iter().filter_map(closing_generation) {
             self.of.insert(generation);
         }
@@ -970,7 +968,7 @@ mod tests {
         let close = |n: u64| Input::ConnectionClosed {
             connection: ConnectionGeneration::new(n),
         };
-        let mut closes = Closes::default();
+        let mut closes = Closes::new(16);
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
         for _ in 0..5_000 {
             state ^= state << 13;
