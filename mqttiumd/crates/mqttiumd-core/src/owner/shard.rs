@@ -18,6 +18,7 @@ use super::connections::Connection;
 use super::deliveries::{Delivery, Phase};
 use super::pubsub::{Emission, LiveMessage, QueuedMessage, Volatile};
 use super::{Draft, Owner, OwnerConfig, OwnerRefused, Stop, draw};
+use crate::contract::access::SharedAccess;
 use crate::contract::capacity::{CapacityNeed, PayloadBytes, Resource, WakeCondition};
 use crate::contract::effects::{Effect, EffectReservation, EffectSink, Input, Outbox};
 use crate::contract::ids::{
@@ -188,6 +189,10 @@ impl Owner {
     /// recovery closed and uses `limits` discovered by the Coordinator. It
     /// reports its completions for the queue bound only once
     /// `Owner::report_queue_completions` is called.
+    ///
+    /// `access` is the policy in force and its revision
+    /// (`Owner::access_revision`). A shard has no policy of its own: one
+    /// that was told none would allow everything.
     #[expect(
         clippy::result_large_err,
         reason = "a refusal hands the box back by value, matching Owner::new"
@@ -196,8 +201,10 @@ impl Owner {
         config: OwnerConfig,
         outbox: Outbox,
         limits: ShardLimits,
+        access: (SharedAccess, u64),
     ) -> Result<Self, OwnerRefused> {
         let mut owner = Self::new(config, outbox)?;
+        owner.shard_set_access(access.0, access.1);
         owner.recovery = None;
         owner.epoch_recovered = true;
         owner.limits = Some(limits);
@@ -1213,6 +1220,11 @@ mod tests {
     /// subscribers `S2` (Shard 1) and `S3` (Shard 2) on topic `t/a`, plus two
     /// `DeliveryShard` owners (`Owner 1`, `Owner 2`).
     fn build_cluster() -> (Owner, Owner, Owner) {
+        build_cluster_under((Arc::new(crate::contract::access::AllowAll), 0))
+    }
+
+    /// `build_cluster`, whose shards are built under `access`.
+    fn build_cluster_under(access: (SharedAccess, u64)) -> (Owner, Owner, Owner) {
         let inc = StoreIncarnation::new(1);
         let epoch = RunEpoch::new(2);
         let mut opening = EpochOpening::new(inc, StartupNonce::new([9; 16]));
@@ -1323,8 +1335,9 @@ mod tests {
             ));
         }
         let limits = coord.shard_limits().unwrap();
-        let mut shard1 = Owner::new_delivery_shard(test_config(), box1, limits).unwrap();
-        let mut shard2 = Owner::new_delivery_shard(test_config(), box2, limits).unwrap();
+        let mut shard1 =
+            Owner::new_delivery_shard(test_config(), box1, limits, access.clone()).unwrap();
+        let mut shard2 = Owner::new_delivery_shard(test_config(), box2, limits, access).unwrap();
         shard1
             .shard_attach_session(
                 SessionId::new(2),
@@ -2054,6 +2067,17 @@ mod tests {
     /// was selected under.
     #[test]
     fn a_shard_judges_a_waiting_qos0_message_by_the_user_of_its_receiver() {
+        judges_by_the_user(false);
+    }
+
+    /// So does a shard built under that policy and told nothing since: it
+    /// does not allow what the policy refuses.
+    #[test]
+    fn a_shard_judges_by_the_policy_it_is_built_under() {
+        judges_by_the_user(true);
+    }
+
+    fn judges_by_the_user(built_under_it: bool) {
         struct AliceReads;
         impl crate::contract::access::AccessCheck for AliceReads {
             fn can_read(&self, principal: Option<&[u8]>, _: &[u8], topic: &[u8]) -> bool {
@@ -2066,7 +2090,12 @@ mod tests {
                 false
             }
         }
-        let (mut coord, shard1, shard2) = build_cluster();
+        let policy = || -> SharedAccess { Arc::new(AliceReads) };
+        let (mut coord, shard1, shard2) = if built_under_it {
+            build_cluster_under((policy(), 1))
+        } else {
+            build_cluster()
+        };
         let mut sink = Taking(Vec::new());
         let (out, _) = coord.step_and_dispatch_with_oracle(
             Input::Packet {
@@ -2090,8 +2119,8 @@ mod tests {
         assert!(matches!(out, StepOutcome::Applied { .. }));
         let batch = coord.take_last_delegated_qos0().unwrap();
         let shared = Arc::new(QueuedMessage::from(batch.message));
-        let policy = || Arc::new(AliceReads);
         coord.set_access(policy());
+        assert_eq!(coord.access_revision(), 1);
         for (mut shard, session, user, sent) in [
             (shard1, 2, b"alice".as_slice(), true),
             (shard2, 3, b"bob", false),
@@ -2111,7 +2140,9 @@ mod tests {
                 .unwrap();
             let mut queued = Taking(Vec::new());
             shard.step_shard_qos0(&shared, target, Some(&mut queued));
-            shard.shard_set_access(policy(), coord.access_revision());
+            if !built_under_it {
+                shard.shard_set_access(policy(), coord.access_revision());
+            }
             let continuation = (queued.0.iter())
                 .find_map(|e| match e.effect() {
                     Effect::Continue { continuation } => Some(*continuation),

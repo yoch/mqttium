@@ -1068,12 +1068,14 @@ impl ShardPool {
                 #[cfg(test)]
                 let exit: SteppedExit = Arc::default();
 
-                let Ok(mut owner) =
-                    Owner::new_delivery_shard(shard_owner_config, outbox, shard_limits)
-                else {
+                let Ok(mut owner) = Owner::new_delivery_shard(
+                    shard_owner_config,
+                    outbox,
+                    shard_limits,
+                    access.clone(),
+                ) else {
                     break 'start Err(Failure::plain("shard_owner_creation"));
                 };
-                owner.shard_set_access(access.0.clone(), access.1);
                 // The coordinator reads a shard's completions only under a
                 // queue bound (`Owner::plan_queue`): without one they are
                 // not kept.
