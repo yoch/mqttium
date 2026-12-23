@@ -2388,6 +2388,11 @@ fn the_tls_handshake_limit() {
     let mut silent: Vec<TcpStream> = (0..TLS_HANDSHAKES)
         .map(|_| TcpStream::connect(addr).unwrap())
         .collect();
+    let opened = || {
+        let events = broker.events_after(mark);
+        let opened = events.iter().filter(|e| kind(e) == "connection_opened");
+        opened.count()
+    };
     let (pki_ref, over_started) = (&pki, Instant::now());
     let over_done = std::thread::scope(|scope| {
         let over = scope.spawn(move || {
@@ -2398,32 +2403,23 @@ fn the_tls_handshake_limit() {
         });
         control.ping();
         last.ping();
+        while opened() < TLS_HANDSHAKES {
+            assert!(over_started.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
         std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            opened(),
+            TLS_HANDSHAKES,
+            "a 65th handshake was taken while 64 were in progress"
+        );
         // One silent connection leaves: its slot frees.
         drop(silent.remove(0));
         over.join().unwrap()
     });
     eprintln!("the 65th handshake completed {over_done:?} after its connect");
     let events = broker.events_after(mark);
-    let opened: Vec<u64> = events
-        .iter()
-        .filter(|e| kind(e) == "connection_opened")
-        .map(seq)
-        .collect();
-    let first_close = events
-        .iter()
-        .find(|e| kind(e) == "connection_closed")
-        .map(seq)
-        .expect("a silent connection closed");
-    assert_eq!(opened.len(), TLS_HANDSHAKES + 1, "{opened:?}");
-    assert!(
-        opened[..TLS_HANDSHAKES].iter().all(|&o| o < first_close),
-        "the 64 silent handshakes were not all taken at once"
-    );
-    assert!(
-        opened[TLS_HANDSHAKES] > first_close,
-        "a 65th handshake was taken while 64 were in progress"
-    );
+    assert_eq!(opened(), TLS_HANDSHAKES + 1);
     assert!(
         events.iter().all(|e| kind(e) != "connection_refused"),
         "a connection was refused"
