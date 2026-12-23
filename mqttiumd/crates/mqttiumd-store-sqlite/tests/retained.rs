@@ -2,7 +2,7 @@
 use mqttiumd_contract::ids::StoreIncarnation;
 use mqttiumd_contract::replay_page::InlineBounds;
 use mqttiumd_lab::store::{replay_conformance, retained_conformance};
-use mqttiumd_store_api::Limits;
+use mqttiumd_store_api::{Budget, Limits, ReceiptLimit, Shares};
 use mqttiumd_store_sqlite::SqliteStore;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -80,6 +80,14 @@ fn a_page_serves_the_replay_it_was_asked_for() {
     replay_conformance::a_page_serves_the_replay_it_was_asked_for(&paged);
 }
 #[test]
+fn a_page_is_for_the_first_replay_of_its_session() {
+    replay_conformance::a_page_is_for_the_first_replay_of_its_session(&paged);
+}
+#[test]
+fn the_place_of_a_replay_is_counted() {
+    replay_conformance::the_place_of_a_replay_is_counted(&paged);
+}
+#[test]
 fn a_small_subscription_during_a_replay_comes_after_it() {
     replay_conformance::a_small_subscription_during_a_replay_comes_after_it(&paged);
 }
@@ -105,7 +113,7 @@ fn a_recovery_lists_the_replays_under_way() {
 }
 
 fn prepared_file() -> (PathBuf, SqliteStore, mqttiumd_contract::ids::SessionId) {
-    use mqttiumd_contract::capacity::{BoundedVec, ReceiptSlots, References};
+    use mqttiumd_contract::capacity::{BoundedVec, References};
     use mqttiumd_contract::command::{Command, FrozenRecipe, Recipe, UpdateSubscriptions};
     use mqttiumd_contract::packet::Qos;
     use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions};
@@ -114,9 +122,9 @@ fn prepared_file() -> (PathBuf, SqliteStore, mqttiumd_contract::ids::SessionId) 
     use mqttiumd_store_api::DurableStore;
     let path = path();
     let mut limits = fixture_limits();
-    limits.references = References::new(128);
-    limits.receipt_slots = ReceiptSlots::new(8192);
-    limits.stored_bytes = 4 * 1024 * 1024;
+    limits.references = Shares::of(128);
+    limits.receipt_slots = ReceiptLimit::of(8192);
+    limits.budget = Budget::of(4 * 1024 * 1024);
     let mut w = World::with_limits(&|i, l| SqliteStore::create(&path, i, l).unwrap(), limits);
     let old = w.admission(1, 1, b"frozen", &[]);
     let mut canonical = Vec::new();

@@ -509,6 +509,14 @@ pub(super) enum Change {
     Control(alloc::boxed::Box<Control>),
     ControlEnd {
         revision: Option<Revision>,
+        /// Where its replays that come in pages start.
+        cutoff: Option<Revision>,
+        finished: Finished,
+    },
+    ReplayPage(alloc::boxed::Box<super::replays::Page>),
+    /// The outcome of a page is known.
+    ReplayPageDone {
+        outcome: super::replays::PageOutcome,
         finished: Finished,
     },
     Scan {
@@ -990,6 +998,13 @@ impl Owner {
         }
         let generation = generation?;
         let index = self.pubsub.connection(generation)?;
+        if self.replay_page_due(session).is_some() {
+            return Some(generation);
+        }
+        if self.delegated_deliveries {
+            // The rest is the work of its shard.
+            return None;
+        }
         let settings = self.pubsub.connections.as_slice()[index];
         let room = self.pubsub.active(generation) < usize::from(settings.receive_maximum);
         let needs_scan = settings.rescan_needed || self.pubsub.connections.has_after(generation);
@@ -2458,19 +2473,10 @@ impl Owner {
             changes,
         };
         let recipe = if (self.lifecycle_enabled || self.message_now.is_some()) && subscribing {
-            let first = draft
-                .counters
-                .publication
-                .ok_or(Stop::Exhausted(Exhaustion::IdentityCounter))?;
             let span = crate::contract::retained::MAX_REPLAYS as u64;
-            let last = first
-                .get()
-                .checked_add(span - 1)
-                .ok_or(Stop::Exhausted(Exhaustion::IdentityCounter))?;
-            draft.counters.publication = last.checked_add(1).map(PublicationSeq::new);
             let replay = crate::contract::retained::ReplaySubscriptions {
                 update,
-                first_publication: PublicationId::new(self.incarnation, self.epoch, self.id, first),
+                first_publication: self.reserve_publications(span, draft)?,
             };
             if let Some(observed) = self.message_now {
                 Recipe::TimedReplaySubscriptions(
@@ -2493,6 +2499,25 @@ impl Owner {
             changes: control_changes,
             in_flight,
         }))))
+    }
+
+    /// The first of `count` consecutive identities, which no other
+    /// publication takes.
+    pub(super) fn reserve_publications(
+        &self,
+        count: u64,
+        draft: &mut Draft,
+    ) -> Result<PublicationId, Stop> {
+        let exhausted = Stop::Exhausted(Exhaustion::IdentityCounter);
+        let first = draft.counters.publication.ok_or(exhausted)?;
+        let last = first.get().checked_add(count - 1).ok_or(exhausted)?;
+        draft.counters.publication = last.checked_add(1).map(PublicationSeq::new);
+        Ok(PublicationId::new(
+            self.incarnation,
+            self.epoch,
+            self.id,
+            first,
+        ))
     }
 
     fn subscription_changes(
@@ -2695,6 +2720,12 @@ impl Owner {
         let Some(connection) = self.pubsub.connection(generation) else {
             return Ok(super::Change::Nothing);
         };
+        if let Some(page) = self.plan_replay_page(session, draft)? {
+            return Ok(changed(Change::ReplayPage(alloc::boxed::Box::new(page))));
+        }
+        if self.delegated_deliveries {
+            return Ok(super::Change::Nothing);
+        }
         let settings = self.pubsub.connections.as_slice()[connection];
         let room = self.pubsub.active(generation) < usize::from(settings.receive_maximum);
         let after = self.pubsub.connections.after_of(generation);
@@ -2953,9 +2984,10 @@ impl Owner {
                 next: None,
             }));
         }
-        // No replay goes page by page yet, so no page has a frontier.
-        if frontier.is_some()
-            || items.len() > WORK_PAGE_LIMIT as usize
+        // Nothing committed after the start of a replay under way is shown.
+        if items.len() > WORK_PAGE_LIMIT as usize
+            || frontier
+                .is_some_and(|frontier| items.last().is_some_and(|last| last.order_rev > frontier))
             || items.windows(2).any(|w| w[0].cursor() >= w[1].cursor())
             || read
                 .after
@@ -3316,8 +3348,11 @@ impl Owner {
             .deliveries
             .slot_by_op(operation)
             .map(|slot| (slot, self.pubsub.deliveries.row(slot)));
+        let page = self.replays.page(operation);
         let in_flight = if let Some(c) = control {
             &c.in_flight
+        } else if let Some(page) = page {
+            &page.in_flight
         } else if let Some((_, d)) = delivery {
             let in_flight = d.in_flight().ok_or(IMPOSSIBLE)?;
             // A fenced command kept for its reissue is finished: a late
@@ -3353,20 +3388,35 @@ impl Owner {
                         .ok_or(IMPOSSIBLE)?
                         .checked_next()
                         .map_err(|_| Stop::Exhausted(Exhaustion::IdentityCounter))?;
-                    if !matches!(
-                        facts,
+                    let cutoff = match facts {
                         CommitFacts::SubscriptionsChanged {
                             session,
                             route_revision,
-                            cutoff_rev: None,
+                            cutoff_rev,
                             ..
-                        } if session == c.session && route_revision == revision
-                    ) {
-                        return Err(Stop::Fatal(CoreFault::ContradictoryOutcome { operation }));
-                    }
+                        } if session == c.session
+                            && route_revision == revision
+                            && (cutoff_rev.is_none()
+                                || self.owes_replay(session, c.changes.as_slice())) =>
+                        {
+                            cutoff_rev
+                        }
+                        _ => {
+                            return Err(Stop::Fatal(CoreFault::ContradictoryOutcome { operation }));
+                        }
+                    };
                     self.control_answer(c, c.results, draft)?;
                     return Ok(Some(changed(Change::ControlEnd {
                         revision: Some(revision),
+                        cutoff,
+                        finished: done,
+                    })));
+                }
+                if let Some(page) = page {
+                    return Ok(Some(changed(Change::ReplayPageDone {
+                        outcome: page
+                            .served(facts)
+                            .ok_or(Stop::Fatal(CoreFault::ContradictoryOutcome { operation }))?,
                         finished: done,
                     })));
                 }
@@ -3608,6 +3658,13 @@ impl Owner {
                     self.control_answer(c, results, draft)?;
                     return Ok(Some(changed(Change::ControlEnd {
                         revision: None,
+                        cutoff: None,
+                        finished: done,
+                    })));
+                }
+                if let Some(page) = page {
+                    return Ok(Some(changed(Change::ReplayPageDone {
+                        outcome: self.replay_page_refused(page, reason)?,
                         finished: done,
                     })));
                 }
@@ -3747,6 +3804,7 @@ impl Owner {
                             .slot_by_deadline(token)
                             .and_then(|idx| self.pubsub.deliveries.row(idx).in_flight())
                     })
+                    .or_else(|| Some(&self.replays.waiting_for(token)?.in_flight))
             });
         let Some(in_flight) = waiting else {
             return Ok(None);
@@ -3977,6 +4035,7 @@ impl Owner {
         place: WorkCursor,
         target: SessionId,
         revision: Revision,
+        cause: DeliveryCause,
         kind: (Qos, Option<DeliveryClaim>, Option<MessageExpiry>, bool),
     ) -> Result<(), CoreFault> {
         let (qos, claim, expiry, _) = kind;
@@ -3993,6 +4052,7 @@ impl Owner {
             self.pubsub.discovery_owed.insert(target);
         }
         let mut delivery = Delivery::metadata(place, target, revision, qos, claim);
+        delivery.cause = cause;
         delivery.expiry = expiry.map(alloc::boxed::Box::new);
         self.pubsub.deliveries.push(delivery)
     }
@@ -4051,6 +4111,15 @@ impl Owner {
             Some(generation) => self.pubsub.connections.mark_dirty(generation, rescan),
             None => self.owe_discovery(session),
         }
+    }
+
+    /// Rows of `session` may have become visible anywhere: its next read
+    /// begins at the first one.
+    pub(super) fn read_from_the_start(&mut self, session: SessionId) {
+        if let Some(generation) = self.connection_of(session) {
+            self.pubsub.connections.clear_known_through(generation);
+        }
+        self.mark_session_dirty(session, true);
     }
 
     /// `session`, with no settled connection, owes a scan, if it still
@@ -4182,9 +4251,11 @@ impl Owner {
     /// its admission. One stored without a claim is open: it is read from
     /// the store after its commit, and the claim would pass it. An earlier
     /// claim has an unknown outcome: it may still commit, and a claim that
-    /// commits after it is sent only once it is known.
+    /// commits after it is sent only once it is known. A replay still has
+    /// copies to store, which go before it.
     pub(super) fn session_claimable(&self, session: SessionId) -> bool {
         !self.pubsub.non_inline_by_session.contains_key(&session)
+            && !self.replaying(session)
             && !self.delegated_inline_unknown(session)
     }
 
@@ -4405,7 +4476,10 @@ impl Owner {
             return true;
         };
         let settings = self.pubsub.connections.as_slice()[index];
-        if settings.rescan_needed || self.pubsub.connections.has_after(generation) {
+        if settings.rescan_needed
+            || self.pubsub.connections.has_after(generation)
+            || self.replay_step_due(session)
+        {
             return false;
         }
         let Some(sd) = self.pubsub.deliveries.session(session) else {
@@ -4659,10 +4733,15 @@ impl Owner {
                 }
             }
             Change::Control(control) => self.pubsub.control = Some(*control),
-            Change::ControlEnd { revision, finished } => {
+            Change::ControlEnd {
+                revision,
+                cutoff,
+                finished,
+            } => {
                 let control = self.pubsub.control.take().ok_or(stale)?;
                 if let Some(revision) = revision {
                     let changes = control.changes.as_slice();
+                    self.replays_changed(control.session, changes, cutoff);
                     let mut replaces = false;
                     for (i, change) in changes.iter().enumerate() {
                         // The last change of a filter is the one that holds.
@@ -4698,10 +4777,7 @@ impl Owner {
                     if replaces {
                         self.will_routes_removed();
                     }
-                    if let Some(generation) = self.connection_of(control.session) {
-                        self.pubsub.connections.clear_known_through(generation);
-                    }
-                    self.mark_session_dirty(control.session, true);
+                    self.read_from_the_start(control.session);
                 }
                 self.remember_finished(finished)?;
             }
@@ -4722,16 +4798,22 @@ impl Owner {
                     .is_some_and(|s| !self.pubsub.non_inline_by_session.contains_key(&s))
                     && self.pubsub.control.is_none()
                     && self.pubsub.retained.is_none();
-                let page_items = match input {
-                    Input::WorkPage { items, .. } => items.as_slice(),
-                    _ => &[],
+                let (page_items, frontier) = match input {
+                    Input::WorkPage {
+                        items, frontier, ..
+                    } => (items.as_slice(), *frontier),
+                    _ => (&[][..], None),
                 };
+                // The copies of a replay under way will stand at or before
+                // the frontier, and more rows may wait behind it: such a
+                // page has not read to the end, nor passed any row for good.
+                let whole = frontier.is_none();
                 let (generation, allow_advance) = self.pubsub.connections.complete_page(
                     connection,
                     discard,
                     next,
                     page_items,
-                    no_pending_non_inline,
+                    whole && no_pending_non_inline,
                 )?;
                 if !discard {
                     let Input::WorkPage { items, .. } = input else {
@@ -4777,6 +4859,7 @@ impl Owner {
                     // advance whenever no dirty notification at or below `high`
                     // was missed and no lower non-inline admission is pending.
                     if allow_advance
+                        && whole
                         && self.inline_claim_enabled
                         && self.pubsub.control.is_none()
                         && self.pubsub.retained.is_none()
@@ -4970,60 +5053,33 @@ impl Owner {
                 resolution,
                 armed,
             } => {
-                if let Some(control) = self
-                    .pubsub
-                    .control
-                    .as_mut()
-                    .filter(|c| c.in_flight.operation == operation)
+                let control = self.pubsub.control.as_mut().map(|c| &mut c.in_flight);
+                let retained = self.pubsub.retained.as_mut().map(|f| &mut f.in_flight);
+                if let Some(in_flight) = control
+                    .into_iter()
+                    .chain(retained)
+                    .find(|in_flight| in_flight.operation == operation)
                 {
-                    control.in_flight.phase = phase;
-                    if let Some((deadline, effect)) = resolution {
-                        control.in_flight.deadline = deadline;
-                        let prev = core::mem::replace(
-                            &mut control.in_flight.answers,
-                            Answers::new(effect),
-                        );
-                        control.in_flight.answers = prev.with(effect);
-                    }
-                    if let Some(deadline) = armed {
-                        control.in_flight.deadline = deadline;
-                    }
-                } else if let Some(flight) = self
-                    .pubsub
-                    .retained
-                    .as_mut()
-                    .filter(|f| f.in_flight.operation == operation)
-                {
-                    flight.in_flight.phase = phase;
-                    if let Some((deadline, effect)) = resolution {
-                        flight.in_flight.deadline = deadline;
-                        let prev =
-                            core::mem::replace(&mut flight.in_flight.answers, Answers::new(effect));
-                        flight.in_flight.answers = prev.with(effect);
-                    }
-                    if let Some(deadline) = armed {
-                        flight.in_flight.deadline = deadline;
-                    }
+                    in_flight.still_unknown(phase, resolution, armed);
+                } else if let Some(mut page) = self.replays.take_page(operation) {
+                    page.in_flight.still_unknown(phase, resolution, armed);
+                    self.replays.put_page(page);
                 } else {
                     let slot = self.pubsub.deliveries.slot_by_op(operation).ok_or(stale)?;
                     if self.pubsub.deliveries.row(slot).in_flight().is_none() {
                         return Err(stale);
                     }
                     self.pubsub.deliveries.mutate(slot, |d| {
-                        if let Some(held) = d.in_flight_mut() {
-                            held.phase = phase;
-                            if let Some((deadline, effect)) = resolution {
-                                held.deadline = deadline;
-                                let prev =
-                                    core::mem::replace(&mut held.answers, Answers::new(effect));
-                                held.answers = prev.with(effect);
-                            }
-                            if let Some(deadline) = armed {
-                                held.deadline = deadline;
-                            }
+                        if let Some(in_flight) = d.in_flight_mut() {
+                            in_flight.still_unknown(phase, resolution, armed);
                         }
                     });
                 }
+            }
+            Change::ReplayPage(page) => self.replays.put_page(*page),
+            Change::ReplayPageDone { outcome, finished } => {
+                self.replay_page_done(finished.operation, outcome)?;
+                self.remember_finished(finished)?;
             }
             Change::PubackObserved { slot } => {
                 if self.pubsub.deliveries.get(slot).is_none() {
@@ -5186,6 +5242,7 @@ impl Owner {
                     return Err(stale);
                 };
                 for expired in deliveries.as_slice() {
+                    self.expired_removed(expired.target);
                     let Some(slot) = self.pubsub.delivery(expired.delivery) else {
                         continue;
                     };

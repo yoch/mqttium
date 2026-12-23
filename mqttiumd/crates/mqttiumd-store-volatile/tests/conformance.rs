@@ -16,7 +16,8 @@ use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_lab::store::{account_conformance, bounds_conformance, limits_conformance};
 use mqttiumd_lab::store::{replay_conformance, retained_conformance, wide_conformance};
 use mqttiumd_store_api::{
-    AdminCommand, Durability, DurableState, DurableStore, Limits, ReadError, RunLimits,
+    AdminCommand, Durability, DurableState, DurableStore, Limits, ReadError, ReceiptLimit,
+    RunLimits,
 };
 use mqttiumd_store_sqlite::{
     OpenError, SqliteStore, StoragePolicy, acquire_writer_lock, save_state_atomic,
@@ -104,6 +105,8 @@ fn volatile_serves_large_replays_in_pages() {
     replay_conformance::a_large_replay_comes_in_pages(&paged, &reopen);
     replay_conformance::a_store_replays_as_the_reference_does(&paged, &reopen);
     replay_conformance::a_page_serves_the_replay_it_was_asked_for(&paged);
+    replay_conformance::a_page_is_for_the_first_replay_of_its_session(&paged);
+    replay_conformance::the_place_of_a_replay_is_counted(&paged);
     replay_conformance::a_small_subscription_during_a_replay_comes_after_it(&paged);
     replay_conformance::a_replay_asked_for_again_without_a_topic_ends(&paged);
     replay_conformance::a_full_store_serves_one_message_at_a_time(&paged);
@@ -179,6 +182,11 @@ fn an_image_over_a_calculated_budget_opens() {
 }
 
 #[test]
+fn an_image_whose_budget_was_counted_otherwise_opens_when_it_fits() {
+    under_other_limits(limits_conformance::a_budget_counted_otherwise_is_read);
+}
+
+#[test]
 fn a_bound_of_one_message_applies_to_the_next_ones() {
     under_other_limits(limits_conformance::a_bound_of_one_message_applies_to_the_next_ones);
 }
@@ -191,6 +199,11 @@ fn a_refused_subscription_stays_refused_in_the_next_run() {
 #[test]
 fn a_refused_message_stays_refused_in_the_next_run() {
     under_other_limits(limits_conformance::a_refused_message_stays_refused);
+}
+
+#[test]
+fn a_message_refused_under_other_shares_stays_refused_in_the_next_run() {
+    under_other_limits(limits_conformance::a_refused_message_shared_otherwise_stays_refused);
 }
 
 #[test]
@@ -544,7 +557,7 @@ fn volatile_handle_preserves_schema15_security_policy_in_snapshots() {
 /// collection merges the two.
 #[test]
 fn volatile_receipt_collection_pages_in_ascending_order_like_sqlite_and_memory() {
-    use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots};
+    use mqttiumd_contract::capacity::ExchangeSlots;
     use mqttiumd_contract::ids::{OperationSeq, PayloadSeq, PublicationSeq};
     use mqttiumd_contract::receipts::{
         ReceiptClosure, ReceiptCollection, ReceiptCollectionReply, ReceiptOrigin,
@@ -552,7 +565,7 @@ fn volatile_receipt_collection_pages_in_ascending_order_like_sqlite_and_memory()
     let dir = temp_dir("receipt-pages");
     let path = dir.join("store.sqlite");
     let mut limits = fixture_limits();
-    limits.receipt_slots = ReceiptSlots::new(2048);
+    limits.receipt_slots = ReceiptLimit::of(2048);
     let mut vol = World::with_limits(&VolatileStore::create, limits);
     let mut mem = World::with_limits(&MemoryStore::create, limits);
     let mut sql = World::with_limits(

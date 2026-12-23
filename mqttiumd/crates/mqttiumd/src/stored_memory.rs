@@ -145,13 +145,13 @@ impl Sizing {
     /// The journal's record of the size. The bytes are texts: they pass the
     /// 32-bit integers of the journal.
     pub fn details(&self) -> serde_json::Value {
-        let limits = self.limits().limits;
+        let budget = self.limits().limits.budget;
         let mut details = json!({
             "setting": self.limit.to_string(),
-            "stored_bytes": limits.stored_bytes.to_string(),
-            "message_bytes": limits.message_bytes().to_string(),
-            "retained_bytes": limits.retained_bytes().to_string(),
-            "will_bytes": limits.will_bytes().to_string(),
+            "stored_bytes": budget.stored.to_string(),
+            "message_bytes": budget.messages().to_string(),
+            "retained_bytes": budget.retained.to_string(),
+            "will_bytes": budget.wills.to_string(),
         });
         if let Some(medium) = self.medium {
             details["of"] = medium.name.into();
@@ -362,7 +362,7 @@ mod tests {
             (None, not_told, 256 << 20, true),
         ] {
             let run = Sizing::of(setting, medium).unwrap().limits();
-            assert_eq!(run.limits.stored_bytes, bytes, "{setting:?}");
+            assert_eq!(run.limits.budget.stored, bytes, "{setting:?}");
             assert_eq!(run.calculated, calculated, "{setting:?}");
         }
         let over = OverLimit {

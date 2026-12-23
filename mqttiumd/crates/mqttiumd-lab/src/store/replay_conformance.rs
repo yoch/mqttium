@@ -1,12 +1,14 @@
 //! The retained replays served in pages. A store given to these checks lets a
 //! SUBSCRIBE serve itself what `InlineBounds::FORMAT` allows.
 use super::account_conformance::{Random, finish_of};
-use super::conformance::{World, budget_for, operation_id, publication_id};
+use super::conformance::{
+    World, accounts_match_what_is_held, budget_for, operation_id, publication_id,
+};
 use super::durable::*;
 use super::ownership_conformance::DenyTopic;
 use super::retained_conformance::expiry::{at, clock, expiring, lifetime, retained_value, timed};
 use super::retained_conformance::{admitted, bytes, commit, consume, frozen, limits, subscribe};
-use mqttiumd_contract::capacity::{BoundedVec, References, Resource};
+use mqttiumd_contract::capacity::{BoundedVec, Resource};
 use mqttiumd_contract::command::{
     ClaimDelivery, Command, ConsumeDelivery, DeliveryCause, Recipe, UpdateSubscriptions,
 };
@@ -69,6 +71,18 @@ impl<S: DurableStore> Replays<S> {
         self.w.store.snapshot().expect("healthy durable snapshot")
     }
 
+    /// Removes every message that has expired and that nobody has claimed.
+    fn sweep(&mut self) {
+        let mut after = None;
+        loop {
+            let page = self.w.store.expire_messages(self.now, after, 4);
+            after = page.expect("a page of the sweep").next;
+            if after.is_none() {
+                return;
+            }
+        }
+    }
+
     fn retain(&mut self, topic: &[u8], targets: &[SessionId]) {
         let seq = self.next();
         let command = admitted(&self.w, seq, topic, b"value", Qos::AtLeastOnce, targets);
@@ -78,9 +92,12 @@ impl<S: DurableStore> Replays<S> {
     /// Has the messages of `session` take the room that is left in the part of
     /// `resource` that messages have, `most`.
     fn fill(&mut self, session: SessionId, resource: Resource, most: u64) {
-        let held = |r: &Self| match resource {
-            Resource::References => r.state().accounts.references.get(),
-            _ => r.state().accounts.message_share(),
+        let held = |r: &Self| {
+            let state = r.state();
+            match resource {
+                Resource::References => state.accounts.references.get(),
+                _ => state.accounts.message_share(&state.limits.budget),
+            }
         };
         let admit = |r: &mut Self, payload: usize| {
             let seq = r.next();
@@ -199,7 +216,8 @@ impl<S: DurableStore> Replays<S> {
             .min_by_key(|(filter, cutoff)| (*cutoff, filter.clone()))
     }
 
-    /// Everything that `session` has to send, in the pages that are read.
+    /// Everything that `session` has to send, in the pages that are read. A
+    /// store that refuses to be read fails the check.
     fn work(&self, session: SessionId) -> Vec<WorkPage> {
         let read = |after| {
             let page = self
@@ -255,7 +273,8 @@ impl<S: DurableStore> Replays<S> {
 
 fn roomy() -> Limits {
     Limits {
-        references: References::new(4_096),
+        references: Shares::of(4_096),
+        max_payload_bytes: 128 * 1024,
         ..limits()
     }
 }
@@ -358,6 +377,72 @@ pub fn a_page_serves_the_replay_it_was_asked_for<S: DurableStore>(make: Make<'_,
     assert_eq!(r.send(b).len(), 10);
 }
 
+/// The replays of a session are served one after the other, the oldest first,
+/// then by their filters: a page of another one is refused, and none but the
+/// first has gone on from its beginning.
+pub fn a_page_is_for_the_first_replay_of_its_session<S: DurableStore>(make: Make<'_, S>) {
+    let failed = Err(RejectReason::PreconditionFailed);
+    let mut r = Replays::new(make, roomy());
+    let b = r.w.b;
+    for parent in ["a", "b", "c"] {
+        r.retain_below(parent, 65);
+    }
+    let filters: [&[u8]; 3] = [b"c/#", b"a/#", b"b/#"];
+    let first = r.subscribe(b, &[(filters[0], Qos::AtMostOnce, 0)]);
+    let both = filters[1..].iter().map(|f| (*f, Qos::AtMostOnce, 0));
+    let second = r.subscribe(b, &both.collect::<Vec<_>>());
+    let cutoffs = [first, second, second].map(|cutoff| cutoff.expect("pages"));
+    for (index, (filter, cutoff)) in filters.into_iter().zip(cutoffs).enumerate() {
+        for (later, cutoff) in filters.into_iter().zip(cutoffs).skip(index + 1) {
+            let before = r.state().replay_streams;
+            let page = r.page(b, later, cutoff, 1);
+            assert_eq!(r.serve(&page), failed);
+            assert_eq!(r.state().replay_streams, before);
+        }
+        for served in [64, 1] {
+            let page = r.page(b, filter, cutoff, PAGE_SIZE);
+            assert!(r.serve(&page).is_ok_and(|page| page.served == served));
+        }
+    }
+    assert!(r.state().replay_streams.is_empty());
+}
+
+/// How far a replay has come takes its part of the memory of the stored
+/// messages, and gives it back when the replay starts again or ends: a client
+/// chooses the length of the topics.
+pub fn the_place_of_a_replay_is_counted<S: DurableStore>(make: Make<'_, S>) {
+    let mut r = Replays::new(make, roomy());
+    let b = r.w.b;
+    let long = "t".repeat(200);
+    let mut topics = r.retain_below("a", 10);
+    topics.extend(r.retain_below(&long, 60));
+    let none = r.state().accounts.publication_bytes;
+    let asked: [(&[u8], Qos, u8); 1] = [(b"#", Qos::AtMostOnce, 0)];
+    let ends: [fn(&mut Replays<S>); 4] = [
+        |r| _ = r.subscribe(r.w.b, &[(b"#", Qos::AtMostOnce, 0)]),
+        |r| r.unsubscribe(r.w.b, b"#"),
+        |r| {
+            r.serve_all(r.w.b);
+        },
+        |r| {
+            let done = (r.w.store).admin(AdminCommand::DeleteSession { session: r.w.b });
+            assert!(done.is_ok(), "{done:?}");
+        },
+    ];
+    for end in ends {
+        let cutoff = r.subscribe(b, &asked).expect("pages");
+        for visited in [5, 15, 25] {
+            let page = r.page(b, b"#", cutoff, if visited == 5 { 5 } else { 10 });
+            assert!(r.serve(&page).is_ok());
+            r.send(b);
+            let place = topics[visited - 1].len() as u64;
+            assert_eq!(r.state().accounts.publication_bytes, none + place);
+        }
+        end(&mut r);
+        assert_eq!(r.state().accounts.publication_bytes, none);
+    }
+}
+
 /// A small SUBSCRIBE during a replay is served after it: its messages would
 /// wait in the store for the end of that replay, which waits itself, on a full
 /// store, until there is none to send.
@@ -368,7 +453,7 @@ pub fn a_small_subscription_during_a_replay_comes_after_it<S: DurableStore>(make
         let mut r = Replays::new(
             make,
             Limits {
-                references: References::new(references),
+                references: Shares::of(references),
                 ..limits()
             },
         );
@@ -410,18 +495,20 @@ pub fn a_replay_asked_for_again_without_a_topic_ends<S: DurableStore>(make: Make
 
 /// On a store that others have filled, in number or in memory, a page of
 /// several messages is refused as a whole, and a page of one is served to a
-/// session with no copy to send: it takes the store above its limit by that
-/// copy. A copy that has expired is not one to send.
+/// session that has no copy: it takes the store above its limit by that copy
+/// and no other, for one that has expired counts until it is removed.
 pub fn a_full_store_serves_one_message_at_a_time<S: DurableStore>(make: Make<'_, S>) {
     for resource in [Resource::References, Resource::PayloadBytes] {
+        // The 71 retained messages take less than half of the memory, the most
+        // they may.
         let most = match resource {
             Resource::References => 80,
-            _ => 40_000,
+            _ => 150_000,
         };
         let mut limits = roomy();
         match resource {
-            Resource::References => limits.references = References::new(budget_for(most)),
-            _ => limits.stored_bytes = budget_for(most),
+            Resource::References => limits.references = Shares::of(budget_for(most)),
+            _ => limits.budget = Budget::of(budget_for(most)),
         }
         let mut r = Replays::new(make, limits);
         let (b, c) = (r.w.b, r.w.c);
@@ -445,20 +532,42 @@ pub fn a_full_store_serves_one_message_at_a_time<S: DurableStore>(make: Make<'_,
         assert_eq!(r.state().replay_streams, before.replay_streams);
         let page = r.page(b, b"a/#", cutoff, 1);
         assert_eq!(r.serve(&page), one);
-        let above = r.state().accounts;
-        assert_eq!(above.references.get(), before.accounts.references.get() + 1);
+        let above = |accounts: Accounts| {
+            let held = before.accounts.references.get();
+            assert_eq!(accounts.references.get(), held + 1);
+        };
+        let taken = r.state().accounts;
+        above(taken);
 
-        // That copy is to be sent first, until it expires.
-        let page = r.page(b, b"a/#", cutoff, 1);
-        assert_eq!(r.serve(&page), full);
-        r.now = at(5);
-        let page = r.page(b, b"a/#", cutoff, 1);
-        assert_eq!(r.serve(&page), one);
-        let page = r.page(b, b"a/#", cutoff, 1);
-        assert_eq!(r.serve(&page), full);
-        r.send(b);
-        let page = r.page(b, b"a/#", cutoff, 1);
-        assert_eq!(r.serve(&page), one);
+        // That copy leaves first, expired or not.
+        for seconds in [0, 5] {
+            r.now = at(seconds);
+            let page = r.page(b, b"a/#", cutoff, 1);
+            assert_eq!(r.serve(&page), full);
+            assert_eq!(
+                r.state().accounts,
+                Accounts {
+                    receipt_slots: r.state().accounts.receipt_slots,
+                    ..taken
+                }
+            );
+        }
+        r.sweep();
+        // As much as the retained message that has expired with its copy held,
+        // but for how far the replay has come.
+        let seq = r.next();
+        let other = admitted(&r.w, seq, b"b", b"four", Qos::AtLeastOnce, &[]);
+        commit(&mut r.w.store, &other);
+        for sent in [true, false] {
+            let page = r.page(b, b"a/#", cutoff, 1);
+            assert_eq!(r.serve(&page), one);
+            above(r.state().accounts);
+            let page = r.page(b, b"a/#", cutoff, 1);
+            assert_eq!(r.serve(&page), full);
+            if sent {
+                r.send(b);
+            }
+        }
     }
 }
 
@@ -584,6 +693,8 @@ enum Step {
     /// the acknowledgement of those above QoS 0, or leaves them started.
     Send(SessionId, usize, bool),
     Later,
+    /// The messages that have expired are removed.
+    Sweep,
 }
 
 /// The topics of the histories: one level after another, one that is the
@@ -606,6 +717,10 @@ impl<S: DurableStore> Replays<S> {
         let command = match step {
             Step::Later => {
                 self.now.tick += 1_000_000_000;
+                return Vec::new();
+            }
+            Step::Sweep => {
+                self.sweep();
                 return Vec::new();
             }
             Step::Send(session, count, acknowledged) => {
@@ -715,6 +830,9 @@ struct Met {
     /// Subscriptions to at most three topics served in pages: a replay was
     /// under way.
     small_during_a_replay: u32,
+    /// Times that both stores gave the same work for a session, in several
+    /// pages.
+    work_in_pages: u32,
 }
 
 /// The reference, the store it is compared with, and what comes next.
@@ -738,10 +856,13 @@ impl<S: DurableStore> Compared<'_, S> {
     fn take(&mut self, step: &Step) -> Vec<StoreReply> {
         let answers = self.reference.take(step);
         assert_eq!(self.store.take(step), answers, "{step:?}");
-        assert_eq!(self.store.state(), self.reference.state(), "{step:?}");
+        let state = self.reference.state();
+        assert_eq!(self.store.state(), state, "{step:?}");
+        assert_eq!(accounts_match_what_is_held(&state), Ok(()), "{step:?}");
         for session in self.sessions() {
             let work = self.store.work(session);
             assert_eq!(work, self.reference.work(session), "{step:?}");
+            self.met.work_in_pages += u32::from(work.len() > 1);
         }
         answers
     }
@@ -769,9 +890,11 @@ impl<S: DurableStore> Compared<'_, S> {
                 })),
             ] => {
                 self.met.one_after_a_refusal += u32::from(self.refused[index]);
-                let most = state.limits.references.get();
-                let above = state.accounts.references.get() > most - most / 8
-                    || state.accounts.message_share() > state.limits.message_bytes();
+                let Limits {
+                    budget, references, ..
+                } = state.limits;
+                let above = state.accounts.references.get() > references.messages()
+                    || state.accounts.message_share(&budget) > budget.messages();
                 self.met.above_the_limits += u32::from(above);
                 self.refused[index] = false;
             }
@@ -842,7 +965,7 @@ impl<S: DurableStore> Compared<'_, S> {
     fn step(&mut self) {
         let index = self.random.below(2);
         let session = self.sessions()[index];
-        match self.random.below(23) {
+        match self.random.below(24) {
             0..=2 => self.subscribe(session),
             3 => {
                 let filter = FILTERS[self.random.below(FILTERS.len())];
@@ -861,6 +984,9 @@ impl<S: DurableStore> Compared<'_, S> {
                 self.take(&Step::Live(session, length));
             }
             19..=21 => self.retain(false),
+            22 => {
+                self.take(&Step::Sweep);
+            }
             _ => {
                 self.take(&Step::Later);
             }
@@ -884,7 +1010,7 @@ impl<S: DurableStore> Compared<'_, S> {
     }
 
     /// Every replay ends, whatever fills the store, when each session sends
-    /// what it can.
+    /// what it can and what has expired is removed.
     fn end(&mut self) {
         for _ in 0..2_000 {
             let mut left = false;
@@ -892,6 +1018,7 @@ impl<S: DurableStore> Compared<'_, S> {
                 left |= self.page(index);
                 self.take(&Step::Send(self.sessions()[index], 16, true));
             }
+            self.take(&Step::Sweep);
             if !left {
                 return;
             }
@@ -921,9 +1048,9 @@ pub fn a_store_replays_as_the_reference_does<S: DurableStore>(
     for seed in 0..8 {
         let mut limits = roomy();
         if seed % 2 == 0 {
-            limits.references = References::new(budget_for(130));
+            limits.references = Shares::of(budget_for(130));
         } else {
-            limits.stored_bytes = budget_for(200_000);
+            limits.budget = Budget::of(budget_for(200_000));
         }
         let mut c = Compared {
             reference: Replays::new(&paged_reference, limits),
@@ -950,7 +1077,8 @@ pub fn a_store_replays_as_the_reference_does<S: DurableStore>(
         met.replays > 20
             && met.one_after_a_refusal > 0
             && met.above_the_limits > 0
-            && met.small_during_a_replay > 0,
+            && met.small_during_a_replay > 0
+            && met.work_in_pages > 0,
         "{met:?}"
     );
 }
@@ -966,6 +1094,8 @@ mod tests {
             MemoryStore::reopen(store.snapshot().expect("snapshot"))
         });
         a_page_serves_the_replay_it_was_asked_for(make);
+        a_page_is_for_the_first_replay_of_its_session(make);
+        the_place_of_a_replay_is_counted(make);
         a_small_subscription_during_a_replay_comes_after_it(make);
         a_replay_asked_for_again_without_a_topic_ends(make);
         a_full_store_serves_one_message_at_a_time(make);

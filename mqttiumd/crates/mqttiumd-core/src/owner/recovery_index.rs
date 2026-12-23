@@ -93,6 +93,7 @@ pub(super) struct PageIndex<'a> {
     pub(super) session_ids: BTreeSet<SessionId>,
     pub(super) session_revisions: BTreeSet<(SessionId, Revision)>,
     pub(super) client_ids: BTreeSet<&'a [u8]>,
+    pub(super) replays: BTreeSet<(SessionId, &'a [u8])>,
     pub(super) exchanges: usize,
     pub(super) exchange_ids: BTreeSet<ExchangeId>,
     pub(super) exchange_keys: BTreeSet<(SessionId, InboundPacketId)>,
@@ -121,6 +122,11 @@ impl<'a> PageIndex<'a> {
                 self.session_revisions.insert((*session, *revision));
                 self.client_ids.insert(client_id.as_slice());
             }
+            RecoveredFact::ReplayStream {
+                session, filter, ..
+            } => {
+                self.replays.insert((*session, filter.as_slice()));
+            }
             RecoveredFact::InboundExchange {
                 exchange,
                 packet_id,
@@ -146,7 +152,6 @@ impl<'a> PageIndex<'a> {
             RecoveredFact::Epoch { .. }
             | RecoveredFact::Limits { .. }
             | RecoveredFact::RouteTable { .. }
-            | RecoveredFact::ReplayStream { .. }
             | RecoveredFact::ReceiptFrontier(_)
             | RecoveredFact::Operation { .. } => {}
         }

@@ -68,6 +68,7 @@ mod pubsub;
 mod queue_bound;
 mod receipts;
 mod recovery_index;
+mod replays;
 mod routing;
 mod sessions;
 mod shard;
@@ -541,6 +542,25 @@ impl InFlight {
     /// The deadline armed for its result, if one is.
     fn deadline(&self) -> Option<DeadlineToken> {
         (self.deadline != NO_DEADLINE).then_some(self.deadline)
+    }
+
+    /// Its outcome is not known yet: `resolution`, or the deadline `armed`
+    /// alone, brings the next answer. The answers asked before still count.
+    fn still_unknown(
+        &mut self,
+        phase: CommandPhase,
+        resolution: Option<(DeadlineToken, EffectId)>,
+        armed: Option<DeadlineToken>,
+    ) {
+        self.phase = phase;
+        if let Some((deadline, effect)) = resolution {
+            self.deadline = deadline;
+            let asked = core::mem::replace(&mut self.answers, Answers::new(effect));
+            self.answers = asked.with(effect);
+        }
+        if let Some(deadline) = armed {
+            self.deadline = deadline;
+        }
     }
 }
 
@@ -1540,6 +1560,7 @@ pub struct Owner {
     /// See `Owner::last_page_read`.
     last_page_read: Option<EffectId>,
     pubsub: pubsub::State,
+    replays: replays::Replays,
     receipts: receipts::State,
     wills: will::State,
     lifecycle: alloc::vec::Vec<sessions::Flight>,
@@ -1789,6 +1810,7 @@ impl Owner {
             last_step_page_refused: false,
             last_page_read: None,
             pubsub,
+            replays: replays::Replays::default(),
             receipts,
             wills: will::State::new(),
             lifecycle: alloc::vec::Vec::new(),
@@ -2227,6 +2249,7 @@ impl Owner {
         }
         self.pubsub.drop_session_cache(removed.id);
         self.pubsub.discovery_owed.remove(&removed.id);
+        self.replays.forget(removed.id);
         if index != last {
             self.moved_session(index);
         }
@@ -5435,8 +5458,17 @@ impl Owner {
                         && !page.session_ids.contains(session)
                         && !page.client_ids.contains(client_id.as_slice())
                 }
-                // The owner asks for no page yet: it would never end this one.
-                RecoveredFact::ReplayStream { .. } => false,
+                // A replay lasts no longer than the route of its filter, and
+                // a filter has one at most.
+                RecoveredFact::ReplayStream {
+                    session, filter, ..
+                } => {
+                    let key = (*session, filter.as_slice());
+                    (page.route_keys.contains(&key)
+                        || self.route_by_key.contains_key(&(*session, filter.clone())))
+                        && !self.replays.holds(*session, filter)
+                        && !page.replays.contains(&key)
+                }
                 RecoveredFact::InboundExchange {
                     exchange,
                     packet_id,
@@ -5709,7 +5741,12 @@ impl Owner {
                 self.last_step_absorbed = true;
             }
             Change::MessageClock(now) => {
-                self.message_now = Some(now);
+                let before = self.message_now.replace(now);
+                // In another domain a copy that expires has an unknown age: a
+                // replay does not wait for it any more.
+                if before.is_none_or(|before| before.domain != now.domain) {
+                    self.wake_replays();
+                }
                 let mut evicted = alloc::vec::Vec::new();
                 self.pubsub.evict_expired_cache(now, &mut evicted);
                 // A copy evicted in front of a sendable one leaves its
@@ -6253,7 +6290,7 @@ impl Owner {
                 claim,
                 expiry,
                 started,
-                cause: _,
+                cause,
                 order_rev,
             } => self.add_outbound_fact(
                 crate::contract::pubsub::WorkCursor {
@@ -6262,6 +6299,7 @@ impl Owner {
                 },
                 *target,
                 *target_revision,
+                *cause,
                 (*qos, *claim, *expiry, *started),
             )?,
             RecoveredFact::Epoch { .. } => self.epoch_recovered = true,
@@ -6319,7 +6357,11 @@ impl Owner {
                 };
                 self.push_session(session)?;
             }
-            RecoveredFact::ReplayStream { .. } => return Err(STALE),
+            RecoveredFact::ReplayStream {
+                session,
+                filter,
+                cutoff_rev,
+            } => self.recover_replay(*session, filter.clone(), *cutoff_rev),
             RecoveredFact::InboundExchange {
                 exchange,
                 packet_id,

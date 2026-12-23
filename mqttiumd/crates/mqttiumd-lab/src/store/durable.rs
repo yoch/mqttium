@@ -47,8 +47,8 @@ use mqttiumd_contract::pubsub::{
 };
 use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, MAX_COLLECTION_ROWS, MAX_RECEIPT_ORIGINS,
-    RECEIPT_CONTROL_RESERVE, RECEIPT_WINDOW, ReceiptClass, ReceiptClosure, ReceiptCollection,
-    ReceiptCollectionRefusal, ReceiptCollectionReply, ReceiptOrigin,
+    RECEIPT_WINDOW, ReceiptClass, ReceiptClosure, ReceiptCollection, ReceiptCollectionRefusal,
+    ReceiptCollectionReply, ReceiptOrigin,
 };
 use mqttiumd_contract::replay_page::InlineBounds;
 use mqttiumd_contract::session::{
@@ -1163,7 +1163,7 @@ impl Staging for DurableState {
                         self.routes.remove(filter);
                     }
                 }
-                self.replay_streams.remove(&(session, filter.to_vec()));
+                super::replay::stop(self, session, filter);
             }
         }
         let after = subscriptions(self, session);
@@ -1972,7 +1972,7 @@ fn cancel_session(
         targets.retain(|target| target.session != session);
     }
     state.routes.retain(|_, targets| !targets.is_empty());
-    state.replay_streams.retain(|(of, _), _| *of != session);
+    super::replay::stop_all(state, session);
     if routes != 0 {
         state.route_revision = state
             .route_revision
@@ -2814,12 +2814,10 @@ impl MemoryStore {
         }
         !class.is_some_and(ReceiptClass::starts_work)
             || state.receipt_frontiers.is_empty()
-            || state.accounts.receipt_slots.get()
-                < state
-                    .limits
-                    .receipt_slots
-                    .get()
-                    .saturating_sub(RECEIPT_CONTROL_RESERVE)
+            || state
+                .limits
+                .receipt_slots
+                .has_room_for_new_work(state.accounts.receipt_slots)
     }
 
     fn initial_receipt_origin_is_compatible(

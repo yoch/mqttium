@@ -24,7 +24,9 @@ use mqttiumd_lab::store::adapter::{
     StoreEvent, WorkId, WorkKind, startup_nonce,
 };
 use mqttiumd_lab::store::conformance::{self, World, altered, open, operation_id, publication_id};
-use mqttiumd_lab::store::durable::{AdminCommand, AdminDone, DurableStore, Limits, MemoryStore};
+use mqttiumd_lab::store::durable::{
+    AdminCommand, AdminDone, Budget, DurableStore, Limits, MemoryStore, Shares,
+};
 use mqttiumd_lab::store::evidence::{
     Cause, CauseRefused, SnapshotContext, TraceWriter, outcome_fields, recovered_fact, snapshot,
 };
@@ -33,7 +35,7 @@ use mqttiumd_lab::workspace::Workspace;
 /// The limits of the corpus's examples.
 fn fixture_limits() -> Limits {
     Limits {
-        stored_bytes: 4_096,
+        budget: Budget::of(4_096),
         ..conformance::fixture_limits()
     }
 }
@@ -392,7 +394,7 @@ fn every_snapshot_of_the_store_is_accepted() {
     );
 
     let mut limits = fixture_limits();
-    limits.references = References::new(2);
+    limits.references = Shares::of(2);
     let mut world = World::with_limits(&memory, limits);
     let first = world.admission(1, 7, b"payload", &[world.b, world.c]);
     assert!(world.store.apply(&first).committed_now());

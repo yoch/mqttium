@@ -9,7 +9,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots, References};
+use mqttiumd_contract::capacity::ExchangeSlots;
 use mqttiumd_contract::command::{ClaimDelivery, Command, FinishDelivery, FrozenRecipe, Recipe};
 use mqttiumd_contract::ids::{DeliveryId, OutboundPacketId, Revision, StoreIncarnation};
 use mqttiumd_contract::outcome::{StoreOutcome, StoreReply};
@@ -21,7 +21,10 @@ use mqttiumd_lab::store::ownership_conformance::{open_command, opened};
 use mqttiumd_lab::store::{
     account_conformance, bounds_conformance, limits_conformance, retained_conformance,
 };
-use mqttiumd_store_api::{AdminCommand, AdminDone, Durability, DurableStore, Limits, RunLimits};
+use mqttiumd_store_api::{
+    AdminCommand, AdminDone, Budget, Durability, DurableStore, Limits, ReceiptLimit, RunLimits,
+    Shares,
+};
 use mqttiumd_store_sqlite::{
     OpenError, SqliteStore, StoragePolicy, acquire_writer_lock, save_state_atomic,
 };
@@ -374,10 +377,10 @@ fn log_reopens_after_a_group_larger_than_one_frame() {
     let dir = temp_dir("large-group");
     let path = dir.join("store.sqlite");
     let limits = Limits {
-        stored_bytes: 128 * 1024 * 1024,
-        references: mqttiumd_contract::capacity::References::new(256),
+        budget: Budget::of(128 * 1024 * 1024),
+        references: Shares::of(256),
         exchange_slots: mqttiumd_contract::capacity::ExchangeSlots::new(128),
-        receipt_slots: mqttiumd_contract::capacity::ReceiptSlots::new(256),
+        receipt_slots: ReceiptLimit::of(256),
         max_payload_bytes: PAYLOAD,
         ..fixture_limits()
     };
@@ -442,7 +445,7 @@ fn log_does_not_write_a_command_larger_than_one_frame() {
     let dir = temp_dir("large-command");
     let path = dir.join("store.sqlite");
     let limits = Limits {
-        stored_bytes: 128 * 1024 * 1024,
+        budget: Budget::of(128 * 1024 * 1024),
         max_payload_bytes: PAYLOAD,
         ..fixture_limits()
     };
@@ -824,7 +827,7 @@ fn claimed_publication_matches_sqlite_and_recovers_after_crash() {
 
 #[test]
 fn multi_claimed_publication_matches_sqlite_and_recovers_after_crash() {
-    use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots, References};
+    use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots};
     use mqttiumd_contract::command::{
         ClaimDelivery, FinishDelivery, InlineClaim, MultiClaimedPublication,
     };
@@ -834,7 +837,7 @@ fn multi_claimed_publication_matches_sqlite_and_recovers_after_crash() {
     let sql_path = dir.join("sql.sqlite");
     let mut limits = fixture_limits();
     limits.exchange_slots = ExchangeSlots::new(16);
-    limits.references = References::new(16);
+    limits.references = Shares::of(16);
 
     let mut log_world = World::with_limits(
         &|incarnation, lim| {
@@ -1247,10 +1250,10 @@ fn log_refuses_a_zeroed_first_sector_when_a_committed_frame_follows_within_one_f
     let path2 = dir2.join("store.sqlite");
     let wal_path2 = dir2.join("store.sqlite.mlog");
     let wide_limits = Limits {
-        stored_bytes: 64 * 1024,
-        references: mqttiumd_contract::capacity::References::new(32),
+        budget: Budget::of(64 * 1024),
+        references: Shares::of(32),
         exchange_slots: mqttiumd_contract::capacity::ExchangeSlots::new(32),
-        receipt_slots: mqttiumd_contract::capacity::ReceiptSlots::new(64),
+        receipt_slots: ReceiptLimit::of(64),
         ..limits
     };
     {
@@ -1661,10 +1664,10 @@ fn log_refuses_last_frame_whose_nonzero_header_contradicts_its_own_footer() {
 fn log_straddling_footer_detection_boundary_and_documented_limit() {
     let base_limits = fixture_limits();
     let wide_limits = Limits {
-        stored_bytes: 64 * 1024,
-        references: mqttiumd_contract::capacity::References::new(64),
+        budget: Budget::of(64 * 1024),
+        references: Shares::of(64),
         exchange_slots: mqttiumd_contract::capacity::ExchangeSlots::new(64),
-        receipt_slots: mqttiumd_contract::capacity::ReceiptSlots::new(128),
+        receipt_slots: ReceiptLimit::of(128),
         max_topic_bytes: 1024,
         ..base_limits
     };
@@ -1887,10 +1890,10 @@ fn log_does_not_retry_a_failed_checkpoint_at_every_commit() {
     let dir = temp_dir("checkpoint-retry");
     let path = dir.join("store.sqlite");
     let limits = Limits {
-        stored_bytes: 1024 * 1024,
-        references: mqttiumd_contract::capacity::References::new(256),
+        budget: Budget::of(1024 * 1024),
+        references: Shares::of(256),
         exchange_slots: mqttiumd_contract::capacity::ExchangeSlots::new(128),
-        receipt_slots: mqttiumd_contract::capacity::ReceiptSlots::new(256),
+        receipt_slots: ReceiptLimit::of(256),
         ..fixture_limits()
     };
     let mut world = World::with_limits(
@@ -2221,10 +2224,10 @@ fn log_refuses_a_journal_admission_whose_topic_name_is_invalid() {
 /// Limits wide enough for a payload that spans several sectors.
 fn wide_limits() -> Limits {
     Limits {
-        stored_bytes: 64 * 1024,
-        references: mqttiumd_contract::capacity::References::new(32),
+        budget: Budget::of(64 * 1024),
+        references: Shares::of(32),
         exchange_slots: mqttiumd_contract::capacity::ExchangeSlots::new(32),
-        receipt_slots: mqttiumd_contract::capacity::ReceiptSlots::new(64),
+        receipt_slots: ReceiptLimit::of(64),
         ..fixture_limits()
     }
 }
@@ -2482,10 +2485,10 @@ fn log_reopens_after_a_group_whose_members_share_a_fresh_operation_with_differen
 fn a_log_holding_every_reference_is_rotated_while_it_serves() {
     const SESSIONS: usize = 64;
     let limits = Limits {
-        stored_bytes: 256 * 1024 * 1024,
-        references: References::new(65_536),
+        budget: Budget::of(256 * 1024 * 1024),
+        references: Shares::of(65_536),
         exchange_slots: ExchangeSlots::new(32_768),
-        receipt_slots: ReceiptSlots::new(65_536),
+        receipt_slots: ReceiptLimit::of(65_536),
         max_targets_per_admission: 1_024,
         max_topic_bytes: 1_024,
         max_payload_bytes: 1_048_576,
@@ -2520,7 +2523,7 @@ fn a_log_holding_every_reference_is_rotated_while_it_serves() {
             other => panic!("the route was not added: {other:?}"),
         }
     }
-    let publications = limits.references.get() / SESSIONS as u64;
+    let publications = limits.references.whole / SESSIONS as u64;
     let wills = publications / 8;
     let (messages, epoch) = (publications - wills, world.epoch);
     for sequence in 1..=messages {
@@ -2564,7 +2567,7 @@ fn a_log_holding_every_reference_is_rotated_while_it_serves() {
 
     world.store.compact().expect("the checkpoint is made");
     let expected = world.store.snapshot().expect("state");
-    assert_eq!(expected.accounts.references, limits.references);
+    assert_eq!(expected.accounts.references.get(), limits.references.whole);
     assert_eq!(expected.obligations.len(), 65_536);
     drop(world);
     let reopened = LogStore::open_or_create(&path, StoreIncarnation::new(999), limits, None, true)
@@ -2654,6 +2657,11 @@ fn a_log_over_a_calculated_budget_opens() {
 }
 
 #[test]
+fn a_log_whose_budget_was_counted_otherwise_opens_when_it_fits() {
+    under_other_limits(limits_conformance::a_budget_counted_otherwise_is_read);
+}
+
+#[test]
 fn a_bound_of_one_message_applies_to_the_next_ones() {
     under_other_limits(limits_conformance::a_bound_of_one_message_applies_to_the_next_ones);
 }
@@ -2666,6 +2674,11 @@ fn a_refused_subscription_stays_refused_in_the_next_run() {
 #[test]
 fn a_refused_message_stays_refused_in_the_next_run() {
     under_other_limits(limits_conformance::a_refused_message_stays_refused);
+}
+
+#[test]
+fn a_message_refused_under_other_shares_stays_refused_in_the_next_run() {
+    under_other_limits(limits_conformance::a_refused_message_shared_otherwise_stays_refused);
 }
 
 #[test]

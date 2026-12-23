@@ -193,7 +193,7 @@ fn owed(held: &[u8], changes: &[(&[u8], Option<Qos>, u8)]) -> Vec<Option<Qos>> {
             options: SubscriptionOptions::from_bits(handling << 4).unwrap(),
         })
         .collect();
-    replay_page::replays(&changes, |filter| Ok::<_, ()>(filter == held)).unwrap()
+    replay_page::replays(&changes, |filter| Ok::<_, ()>(filter.as_slice() == held)).unwrap()
 }
 
 #[test]

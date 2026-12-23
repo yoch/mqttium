@@ -1,6 +1,7 @@
 //! The one order of the deliveries of a session: that of the commits, and
 //! that of the identities within one (`WorkCursor`).
 use super::*;
+use crate::contract::ids::LogicalTime;
 use crate::contract::will::{WillIntent, WillSpec, WillState};
 
 const PUBLISHER: ConnectionGeneration = ConnectionGeneration::new(11);
@@ -8,7 +9,7 @@ const PUBLISHER: ConnectionGeneration = ConnectionGeneration::new(11);
 /// `owner` with a publisher on `PUBLISHER` and its target subscribed to
 /// `t/order`, the work of the target read to its end: a publication may be
 /// claimed with its admission.
-fn claimable(mut owner: Owner) -> Owner {
+pub(super) fn claimable(mut owner: Owner) -> Owner {
     owner.enable_inline_claims();
     let _ = apply(
         &mut owner,
@@ -73,7 +74,7 @@ fn subscribe(
 }
 
 /// The command an answer persists.
-fn persisted(effects: Vec<(EffectId, Effect)>) -> (EffectId, Command) {
+pub(super) fn persisted(effects: Vec<(EffectId, Effect)>) -> (EffectId, Command) {
     effects
         .into_iter()
         .find_map(|(id, effect)| match effect {
@@ -101,11 +102,11 @@ fn publication(seq: u16) -> Input {
     }
 }
 
-fn publish(owner: &mut Owner, seq: u16) -> (EffectId, Command) {
+pub(super) fn publish(owner: &mut Owner, seq: u16) -> (EffectId, Command) {
     persisted(apply(owner, publication(seq)))
 }
 
-fn is_claimed(command: &Command) -> bool {
+pub(super) fn is_claimed(command: &Command) -> bool {
     matches!(command.recipe.get(), Recipe::ClaimedPublication(_))
 }
 
@@ -143,7 +144,7 @@ fn admitted(owner: &mut Owner, effect: EffectId, command: &Command) -> Vec<(Effe
 }
 
 /// The read of the target's stored work, and where it begins.
-fn scan(owner: &mut Owner) -> (EffectId, Option<WorkCursor>) {
+pub(super) fn scan(owner: &mut Owner) -> (EffectId, Option<WorkCursor>) {
     apply(owner, Input::WorkAvailable { session: TARGET })
         .into_iter()
         .find_map(|(effect, value)| match value {
@@ -171,7 +172,7 @@ fn page(
     )
 }
 
-fn at(order_rev: u64, delivery: DeliveryId) -> WorkCursor {
+pub(super) fn at(order_rev: u64, delivery: DeliveryId) -> WorkCursor {
     WorkCursor {
         order_rev: Revision::new(order_rev),
         delivery,
@@ -179,7 +180,7 @@ fn at(order_rev: u64, delivery: DeliveryId) -> WorkCursor {
 }
 
 /// A delivery the store held before this run, of the publication `seq`.
-fn stored(seq: u64) -> DeliveryId {
+pub(super) fn stored(seq: u64) -> DeliveryId {
     DeliveryId {
         publication: PublicationId::new(
             StoreIncarnation::new(1),
@@ -192,7 +193,7 @@ fn stored(seq: u64) -> DeliveryId {
 }
 
 /// The unclaimed QoS 1 delivery at `place`; its payload is its number.
-fn item(place: WorkCursor) -> WorkItem {
+pub(super) fn item(place: WorkCursor) -> WorkItem {
     let body = u8::try_from(place.delivery.publication.sequence().get()).unwrap();
     WorkItem {
         order_rev: place.order_rev,
@@ -462,6 +463,49 @@ fn a_claim_without_answer_holds_the_rows_after_it() {
     let _ = page(&mut owner, read, &[item(later)], None);
     order.extend(sent_of_all_work(&mut owner));
     assert_eq!(order, [delivery_of(&claim), later.delivery]);
+}
+
+/// A claim whose answer was lost may still have committed: it holds the
+/// claim made after it, whose own commit is known, until its outcome is
+/// resolved.
+#[test]
+fn a_claim_of_unknown_outcome_holds_the_claim_after_it() {
+    let mut owner = claimable(world());
+    let planned = apply(&mut owner, publication(1));
+    let token = planned
+        .iter()
+        .find_map(|(_, effect)| match effect {
+            Effect::ArmDeadline { token, .. } => Some(*token),
+            _ => None,
+        })
+        .expect("a deadline for the answer");
+    let (effect, first) = persisted(planned);
+    let (later_effect, later) = publish(&mut owner, 2);
+    assert!(is_claimed(&first) && is_claimed(&later));
+    let lost = apply(
+        &mut owner,
+        Input::StoreResult {
+            effect,
+            operation: first.recipe.operation(),
+            reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
+        },
+    );
+    let mut order = sent(&lost);
+    order.extend(sent(&admitted(&mut owner, later_effect, &later)));
+    order.extend(sent_of_all_work(&mut owner));
+    assert_eq!(order, [], "the outcome of the first is unknown");
+    let now = LogicalTime::new(10_000);
+    let resolution = apply(&mut owner, Input::Deadline { token, now })
+        .into_iter()
+        .find_map(|(id, effect)| {
+            matches!(effect, Effect::ResolveAndFence { operation }
+                if operation == first.recipe.operation())
+            .then_some(id)
+        })
+        .expect("the first is resolved");
+    order.extend(sent(&admitted(&mut owner, resolution, &first)));
+    order.extend(sent_of_all_work(&mut owner));
+    assert_eq!(order, [delivery_of(&first), delivery_of(&later)]);
 }
 
 /// The answer of a claim made with its admission carries no revision: the

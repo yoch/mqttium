@@ -29,7 +29,9 @@ use mqttiumd_lab::store::child_spawns::{settle, spawning};
 use mqttiumd_lab::store::conformance::{World, fixture_limits, operation_id, publication_id};
 use mqttiumd_lab::store::limits_conformance::every_file;
 use mqttiumd_store_api::progress::{Progress, advance};
-use mqttiumd_store_api::{AdminCommand, DurableState, DurableStore, Limits};
+use mqttiumd_store_api::{
+    AdminCommand, Budget, DurableState, DurableStore, Limits, ReceiptLimit, Shares,
+};
 use mqttiumd_store_sqlite::{OpenError, SqliteStore, StoragePolicy};
 use mqttiumd_store_volatile::LogStore;
 use mqttiumd_store_volatile::log::{CAP_WORKER_WAIT, ImageGate, StoreHook, StorePoint};
@@ -111,10 +113,10 @@ fn open_log_hooked(
 
 fn limits() -> Limits {
     Limits {
-        stored_bytes: 1024 * 1024,
-        references: References::new(256),
+        budget: Budget::of(1024 * 1024),
+        references: Shares::of(256),
         exchange_slots: ExchangeSlots::new(128),
-        receipt_slots: ReceiptSlots::new(256),
+        receipt_slots: ReceiptLimit::of(256),
         // Every seventh step creates a session: room for the longest run.
         max_sessions: 1024,
         ..fixture_limits()

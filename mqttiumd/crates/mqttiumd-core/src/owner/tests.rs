@@ -599,16 +599,16 @@ impl World {
             | Recipe::ConsumeDelivery(_)
             | Recipe::ClaimDelivery(_)
             | Recipe::FinishDelivery(_) => panic!("pubsub command needs its own facts"),
-            Recipe::WideAdmit(_)
-            | Recipe::WideRetainedQos0(_)
-            | Recipe::WideWill(_)
-            | Recipe::ReplayPage(_) => panic!("the owner does not produce this command"),
+            Recipe::WideAdmit(_) | Recipe::WideRetainedQos0(_) | Recipe::WideWill(_) => {
+                panic!("the owner does not produce this command")
+            }
             Recipe::SessionLifecycle(_) | Recipe::WillPublication(_) => {
                 panic!("lifecycle command needs its own facts")
             }
             Recipe::RetainedPublication(_)
             | Recipe::RetainedQos0(_)
-            | Recipe::ReplaySubscriptions(_) => panic!("retained command needs its own facts"),
+            | Recipe::ReplaySubscriptions(_)
+            | Recipe::ReplayPage(_) => panic!("retained command needs its own facts"),
             Recipe::AdmitPublication(admit) => {
                 assert!(command.payload.is_some());
                 CommitFacts::PublicationAdmitted {

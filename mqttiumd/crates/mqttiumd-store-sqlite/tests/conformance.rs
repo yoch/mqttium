@@ -8,11 +8,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use mqttiumd_contract::capacity::ReceiptSlots;
 use mqttiumd_contract::ids::StoreIncarnation;
 use mqttiumd_contract::opening::OpeningOutcome;
 use mqttiumd_contract::outcome::StoreReply;
-use mqttiumd_lab::store::durable::{DurableState, DurableStore, Limits, OverLimit, RunLimits};
+use mqttiumd_lab::store::durable::{
+    DurableState, DurableStore, Limits, OverLimit, ReceiptLimit, RunLimits,
+};
 use mqttiumd_lab::store::limits_conformance::{self, every_file};
 use mqttiumd_lab::store::ownership_conformance::open_command;
 use mqttiumd_lab::store::{account_conformance, bounds_conformance, conformance, wide_conformance};
@@ -128,6 +129,11 @@ fn a_file_over_a_calculated_budget_opens() {
 }
 
 #[test]
+fn a_file_whose_budget_was_counted_otherwise_opens_when_it_fits() {
+    under_other_limits(limits_conformance::a_budget_counted_otherwise_is_read);
+}
+
+#[test]
 fn a_bound_of_one_message_applies_to_the_next_ones() {
     under_other_limits(limits_conformance::a_bound_of_one_message_applies_to_the_next_ones);
 }
@@ -140,6 +146,11 @@ fn a_refused_subscription_stays_refused_in_the_next_run() {
 #[test]
 fn a_refused_message_stays_refused_in_the_next_run() {
     under_other_limits(limits_conformance::a_refused_message_stays_refused);
+}
+
+#[test]
+fn a_message_refused_under_other_shares_stays_refused_in_the_next_run() {
+    under_other_limits(limits_conformance::a_refused_message_shared_otherwise_stays_refused);
 }
 
 #[test]
@@ -268,7 +279,7 @@ fn the_last_opening_receipt_is_read_back() {
 fn the_opening_of_a_file_counts_its_steps() {
     let path = fresh_path();
     let limits = Limits {
-        receipt_slots: ReceiptSlots::new(1_024),
+        receipt_slots: ReceiptLimit::of(1_024),
         ..conformance::fixture_limits()
     };
     let mut world = conformance::World::with_limits(

@@ -143,6 +143,15 @@ impl Delivery {
             })
     }
 
+    /// Whether it leaves before its session ends: it is sent, or it expires.
+    /// One of an unknown age that is not started does neither.
+    fn will_leave(&self, now: Option<MessageTime>) -> bool {
+        let expired = |expiry: &MessageExpiry| {
+            now.is_some_and(|now| expiry.state(now) == Ok(ExpiryState::Expired))
+        };
+        self.expiry_allows_send(now) || self.expiry().as_ref().is_some_and(expired)
+    }
+
     pub(super) fn control_ready(&self, now: Option<MessageTime>) -> bool {
         !self.retired
             && match self.phase {
@@ -1578,6 +1587,24 @@ impl Deliveries {
             }
         }
         None
+    }
+
+    /// Whether `session` has more than `most` copies of retained messages that
+    /// have not left. The store counts the same ones for a page of one copy, and
+    /// those that have expired and that the owner has let go.
+    pub(super) fn has_more_copies_than(
+        &self,
+        most: usize,
+        session: SessionId,
+        now: Option<MessageTime>,
+    ) -> bool {
+        let rows = self.by_session.get(&session).into_iter();
+        rows.flat_map(|sd| &sd.all)
+            .map(|index| &self.rows[index])
+            .filter(|d| d.cause == DeliveryCause::RetainedReplay && !d.retired)
+            .filter(|d| d.will_leave(now))
+            .nth(most)
+            .is_some()
     }
 
     pub(super) fn next_send(

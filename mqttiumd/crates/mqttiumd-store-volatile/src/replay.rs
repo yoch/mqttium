@@ -323,7 +323,7 @@ impl VolatileStore {
         changes: &[GrantedSubscriptionChange],
     ) -> Step<Vec<Option<Qos>>> {
         replay_page::replays(changes, |filter| {
-            let targets = self.routes.get(filter);
+            let targets = self.routes.get(filter.as_slice());
             Ok(targets.is_some_and(|targets| targets.get(session).is_some()))
         })
     }

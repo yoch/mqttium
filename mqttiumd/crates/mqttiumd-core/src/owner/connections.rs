@@ -344,7 +344,7 @@ impl Connections {
         discard: bool,
         next: Option<WorkCursor>,
         items: &[WorkItem],
-        no_pending_non_inline: bool,
+        may_catch_up: bool,
     ) -> Result<(ConnectionGeneration, bool), CoreFault> {
         if index >= self.rows.len() {
             return Err(CoreFault::StalePlan);
@@ -402,7 +402,7 @@ impl Connections {
             } else {
                 let all_dirty_covered = dirty.is_some();
                 c.rescan_needed = false;
-                c.caught_up = (!c.dirty_during_load || all_dirty_covered) && no_pending_non_inline;
+                c.caught_up = (!c.dirty_during_load || all_dirty_covered) && may_catch_up;
                 (None, bound.is_some())
             }
         };

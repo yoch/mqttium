@@ -544,6 +544,11 @@ impl Owner {
             .then_some(f.connection)
         })
     }
+    /// Whether an operation on the stored session `session` has no answer
+    /// yet: its revision may have changed, or its connection be about to.
+    pub(super) fn session_is_changing(&self, session: SessionId) -> bool {
+        (self.lifecycle.iter()).any(|f| Self::target_session(&f.command.action) == Some(session))
+    }
     #[must_use]
     pub fn lifecycle_dispatch(&self) -> Option<(OperationId, DeadlineToken)> {
         self.lifecycle
@@ -960,7 +965,8 @@ impl Owner {
                 .iter()
                 .filter(|&&index| self.slots[index].in_flight().is_some())
                 .count()
-                + self.pubsub.retired_flights(),
+                + self.pubsub.retired_flights()
+                + self.retired_replay_pages(),
             inbound: self.slots.len(),
             outgoing: self.pubsub.deliveries.len() + self.pubsub.volatile.len(),
             closed_generations: self.closed.len(),
@@ -2235,10 +2241,17 @@ impl Owner {
                     .iter()
                     .position(|f| f.in_flight.operation == operation)
                     .ok_or(CoreFault::StalePlan)?;
-                self.lifecycle.remove(pos);
+                let refused = self.lifecycle.remove(pos);
                 self.remember_finished(finished)?;
                 if let Some(next_flight) = followup {
                     self.lifecycle.push(next_flight);
+                }
+                // The session stays as it was: what waited for the answer
+                // goes on.
+                if let Some(session) = Self::target_session(&refused.command.action)
+                    && self.replay_page_due(session).is_some()
+                {
+                    self.push_ready_target_once(session);
                 }
             }
             Change::Fenced {
