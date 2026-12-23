@@ -121,7 +121,13 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L17-CLAIMS",
-        "note": "Re-read at the stated commit: the witness is unchanged; the owner configurations of its file name one more bound, the deliveries, and the key that places the topic filters."
+        "note": "Re-read at the stated commit: the test, the helpers it calls and the planted defect are unchanged; other helpers of its file have changed."
+      },
+      "reviewed": {
+        "by": "independent review, QoS 0 order",
+        "at": "295ec7d5d",
+        "witness": "7e212f6e37f970e1d1300ddc0c1df3151ca52026e6e3ab3316884ea585de134f",
+        "mutant": "295cca0066465c2c645662b337695e2e15dceb935d0a69398fc5b266cc3850c6"
       },
       "excludes": "Excludes treating a QoS 2 PUBLISH that reuses an identifier after a negative PUBREC as a duplicate of the refused exchange, with either value of DUP."
     },
@@ -1507,6 +1513,12 @@
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave10 (217423fa)"
+      },
+      "reviewed": {
+        "by": "independent review, QoS 0 order",
+        "at": "295ec7d5d",
+        "witness": "23e10bafc3744189d2158dc66fc61246a15512b424188de46513de95ab925e61",
+        "mutant": "95f2d11df4f2f9edd2a014bc82cb4c2a50ea0d4707d0ad306755860892ec7a3d"
       },
       "excludes": "Excludes withholding PUBACK or failing to deliver the incoming QoS 1 publication at zero send quota, and withholding PINGRESP while that quota remains zero."
     },
