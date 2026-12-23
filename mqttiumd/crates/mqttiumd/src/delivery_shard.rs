@@ -48,7 +48,6 @@ use mqttiumd_core::filter_hash::FilterKey;
 use mqttiumd_core::owner::{
     DelegatedClaim, DelegatedInlineBatch, DelegatedQos0Batch, DelegatedQos0Target,
     InlineClaimOracle, Owner, OwnerConfig, Reader, ShardAckProgress, ShardLimits, ShardStepOutcome,
-    carried_bytes,
 };
 use mqttiumd_store_api::ReadPhase;
 use serde_json::json;

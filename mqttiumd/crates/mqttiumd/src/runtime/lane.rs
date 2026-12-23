@@ -516,12 +516,6 @@ impl Ordered {
         }
     }
 
-    pub(super) fn extend(&mut self, inputs: impl IntoIterator<Item = Input>) {
-        for input in inputs {
-            self.push_back(input);
-        }
-    }
-
     /// The answers of the writer's business lane held, queued, parked or
     /// aside: a counter, no walk.
     #[inline]

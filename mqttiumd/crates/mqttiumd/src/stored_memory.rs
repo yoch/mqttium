@@ -704,8 +704,9 @@ mod tests {
             fixed.details(),
             json!({
                 "setting": "268435456", "of": "a size the system does not tell",
-                "stored_bytes": "268435456", "message_bytes": "234881024",
-                "retained_bytes": "134217728", "will_bytes": "33554432",
+                "limit_bytes": "268435456", "stored_bytes": "238609295",
+                "message_bytes": "208783134", "retained_bytes": "119304647",
+                "will_bytes": "29826161",
             })
         );
         let whole = Medium {

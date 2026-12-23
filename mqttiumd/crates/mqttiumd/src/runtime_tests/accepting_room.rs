@@ -5,7 +5,7 @@ use super::external_release::connected;
 use super::page_admission::{Writers, page_state, received, served, with_writers};
 use super::*;
 
-/// A client sends six messages of 1 MiB at once. The fifth finds no room and
+/// A client sends six messages of almost 1 MiB at once. The fifth finds no room and
 /// waits, without the coordinator's tick, for the store to answer for one of
 /// those before it: each is acknowledged, in order.
 #[test]
@@ -14,7 +14,8 @@ fn a_message_waits_for_the_room_of_those_being_accepted() {
         let (publisher, mut client) = connected(runtime, b"large", SessionExpiry::Never);
         for id in 1..=6u8 {
             let mut body = vec![0, 1, b'a' + id, 0, id, 0];
-            body.resize(body.len() + crate::writer::MAX_PAYLOAD, b'p');
+            // The largest packet, but for its header of four bytes.
+            body.resize(codec::ANNOUNCED_PACKET_BYTES as usize - 4, b'p');
             runtime.packet(publisher, 0x33, body).unwrap();
         }
         let (mut waited, mut acknowledged) = (false, Vec::new());

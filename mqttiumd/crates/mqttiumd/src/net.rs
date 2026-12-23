@@ -31,12 +31,15 @@ use crate::wake::Wake;
 
 #[cfg(all(loom, test))]
 mod activity_loom_tests;
+mod arriving;
 #[cfg(test)]
 mod half_close_tests;
 #[cfg(all(loom, test))]
 mod loom_tests;
 pub(crate) mod reactor;
 mod tls;
+
+pub(crate) use arriving::Arriving;
 
 use reactor::{Driven, Link, Reactors, Turn};
 
@@ -59,7 +62,13 @@ const WIRE_PROGRESS_SLOTS: usize = OUTPUT_SLOTS + 1 + 8;
 #[cfg(test)]
 const POLL: Duration = Duration::from_millis(20);
 const RESULT_WAIT: Duration = Duration::from_millis(100);
-pub(crate) const PARTIAL_PACKET_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a packet in progress may wait without a byte arriving, unless
+/// `mqttiumd_partial_packet_timeout` says otherwise: each byte that arrives
+/// starts it again.
+pub(crate) const PARTIAL_PACKET_TIMEOUT: Duration = Duration::from_secs(60);
+/// All the time of a packet in progress, from its first wait, whose room
+/// others need (`Arriving`).
+const SHORT_PACKET_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a write may wait without the peer taking a byte, unless
 /// `mqttiumd_write_timeout` says otherwise: each byte taken starts it again.
 pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -70,21 +79,45 @@ pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 /// on real sockets: shorter there.
 const SHORT_WRITE_TIMEOUT: Duration = Duration::from_millis(if cfg!(test) { 250 } else { 2_000 });
 
-/// How long a transport waits for its peer.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Timeouts {
-    /// The time a started packet may take.
+/// How long a transport waits for its peer, and the count it shares with
+/// the others.
+#[derive(Clone)]
+pub(crate) struct TransportLimits {
+    /// The time a packet in progress may wait without a byte arriving.
     pub partial_packet: Duration,
     /// The time a write may wait without a byte taken.
     pub write: Duration,
+    /// Where the packets in progress are counted; `None`: nowhere (tests).
+    pub arriving: Option<Arc<Arriving>>,
 }
 
-impl Timeouts {
+impl TransportLimits {
     pub(crate) const DEFAULT: Self = Self {
         partial_packet: PARTIAL_PACKET_TIMEOUT,
         write: WRITE_TIMEOUT,
+        arriving: None,
     };
 }
+
+/// When a packet in progress first waited, and when a byte of it last
+/// arrived.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Progress {
+    began: Instant,
+    advanced: Instant,
+}
+
+impl Progress {
+    fn from(now: Instant) -> Self {
+        Self {
+            began: now,
+            advanced: now,
+        }
+    }
+}
+
+/// Why a connection ended whose room others needed (`end_for_room`).
+const ROOM_NEEDED: &str = "write_room_needed";
 
 /// How far the output of a connection has gone (`Connection::output_progress`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -180,7 +213,8 @@ pub enum FrameBytes {
 
 impl FrameBytes {
     /// Lengthens the content to `len` with zeros, in the room reserved by
-    /// [`Self::try_with_capacity`]; a shorter or equal `len` changes nothing.
+    /// [`Self::try_with_capacity`] or [`Self::try_grow`]; a shorter or equal
+    /// `len` changes nothing.
     #[inline]
     pub fn zero_to(&mut self, len: usize) {
         match self {
@@ -231,6 +265,32 @@ impl FrameBytes {
             let mut vec = Vec::new();
             vec.try_reserve_exact(cap)?;
             Ok(Self::Heap(vec))
+        }
+    }
+
+    /// The bytes of content it holds without another allocation.
+    #[inline]
+    fn room(&self) -> usize {
+        match self {
+            Self::Inline { .. } => INLINE_FRAME_CAP,
+            Self::Heap(vec) => vec.capacity(),
+        }
+    }
+
+    /// Reserves room for `cap` bytes of content in all, no more, unless
+    /// there is as much already.
+    #[inline]
+    fn try_grow(&mut self, cap: usize) -> Result<(), std::collections::TryReserveError> {
+        match self {
+            Self::Inline { .. } if cap <= INLINE_FRAME_CAP => Ok(()),
+            Self::Inline { buf, len } => {
+                let mut vec = Vec::new();
+                vec.try_reserve_exact(cap)?;
+                vec.extend_from_slice(&buf[..usize::from(*len)]);
+                *self = Self::Heap(vec);
+                Ok(())
+            }
+            Self::Heap(vec) => vec.try_reserve_exact(cap.saturating_sub(vec.len())),
         }
     }
 
@@ -1119,6 +1179,9 @@ pub(super) struct ConnCore {
     /// The target of the core's closing flush (`arm_flush`), 0 for none:
     /// the watermark reaching it wakes the core.
     flush_target: AtomicU64,
+    arriving: Option<Arc<Arriving>>,
+    /// The packet in progress must end soon (`Arriving`).
+    hurried: crate::sync::AtomicBool,
     pub(super) cancelled: AtomicBool,
     closing: AtomicBool,
     outgoing_waiter: AtomicBool,
@@ -1138,6 +1201,9 @@ pub(super) struct ConnCore {
     /// yet (`reactor::Driven::input_closed`): the connection is going to
     /// close. Only the transport's task writes and reads it.
     input_closed: AtomicBool,
+    /// The connection ends for the room it holds (`end_for_room`), whoever
+    /// records its end first.
+    room_needed: AtomicBool,
     // Slots held by the coordinator until it consumes or returns the batch.
     incoming_borrowed: AtomicU8,
     written_pending: AtomicBool,
@@ -1273,6 +1339,16 @@ const FAMILIES: [(&str, &str); 4] = [
     ("takeover", "old"),
     ("takeover", "new"),
 ];
+
+impl arriving::Holder for ConnCore {
+    fn hurried(&self) -> &crate::sync::AtomicBool {
+        &self.hurried
+    }
+
+    fn notify(&self) {
+        self.link.notify();
+    }
+}
 
 #[cfg(feature = "model-trace")]
 impl ConnCore {
@@ -1596,6 +1672,34 @@ impl ConnCore {
         })
     }
 
+    /// Before a turn that may read: whether the packet in progress in
+    /// `parser` must end soon (`Arriving`).
+    #[inline]
+    fn read_hurried(&self, parser: &mut Parser) {
+        if parser.partial.is_some() {
+            parser.time.hurried = self.hurried.load(Ordering::Relaxed);
+        }
+    }
+
+    /// After that turn: counts the packet in progress in `parser`.
+    #[inline]
+    fn count_arriving(self: &Arc<Self>, parser: &mut Parser) {
+        let room = parser.room();
+        if parser.begun || room != parser.counted {
+            self.move_arriving(parser, room);
+        }
+    }
+
+    /// The packet in progress in `parser` has `room` bytes, none once the
+    /// connection ends.
+    fn move_arriving(self: &Arc<Self>, parser: &mut Parser, room: usize) {
+        let begins = std::mem::take(&mut parser.begun);
+        if let Some(arriving) = &self.arriving {
+            parser.counted = arriving.moves(self, parser.counted, room, begins);
+            parser.time.hurried = self.hurried.load(Ordering::Relaxed);
+        }
+    }
+
     /// The bytes of frames that the peer took so far: those the socket took.
     fn taken(&self) -> u64 {
         self.sent.load(Ordering::Relaxed)
@@ -1615,7 +1719,8 @@ impl ConnCore {
     /// `Connection::end_for_room`.
     fn end_for_room(&self, queued: u64) {
         if self.published_seq.load(Ordering::SeqCst) < queued {
-            self.stop("write_room_needed");
+            self.room_needed.store(true, Ordering::Release);
+            self.stop(ROOM_NEEDED);
             self.link.notify();
         }
     }
@@ -1681,7 +1786,7 @@ impl ConnCore {
     fn new(
         stream: TcpStream,
         send_buffer: u32,
-        write_timeout: Duration,
+        limits: &TransportLimits,
         link: Arc<Link>,
         wake: Wake,
         ready: Option<(Arc<ReadyQueue>, u64)>,
@@ -1691,7 +1796,7 @@ impl ConnCore {
         Arc::new(Self {
             stream,
             send_buffer,
-            write_timeout_ms: u32::try_from(write_timeout.as_millis()).unwrap_or(u32::MAX),
+            write_timeout_ms: u32::try_from(limits.write.as_millis()).unwrap_or(u32::MAX),
             link,
             wake,
             ready,
@@ -1700,6 +1805,8 @@ impl ConnCore {
             published_seq: AtomicU64::new(0),
             sent: AtomicU64::new(0),
             flush_target: AtomicU64::new(0),
+            arriving: limits.arriving.clone(),
+            hurried: crate::sync::AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             outgoing_waiter: AtomicBool::new(false),
@@ -1709,6 +1816,7 @@ impl ConnCore {
             in_pending: AtomicBool::new(false),
             input_ended: AtomicBool::new(false),
             input_closed: AtomicBool::new(false),
+            room_needed: AtomicBool::new(false),
             incoming_borrowed: AtomicU8::new(0),
             written_pending: AtomicBool::new(false),
             progress_pending: AtomicBool::new(false),
@@ -1888,14 +1996,25 @@ impl ConnCore {
         }
     }
 
+    /// The end that `code` tells, seen now. The task sees that it is cancelled
+    /// before the one who cancels it for its room records why.
+    fn ended(&self, code: &'static str) -> Terminal {
+        let code = if self.room_needed.load(Ordering::Acquire) {
+            ROOM_NEEDED
+        } else {
+            code
+        };
+        Terminal {
+            code,
+            observed_ns: crate::events::monotonic_ns(),
+        }
+    }
+
     /// With `model-trace`, `record_traced`.
     #[cfg(not(feature = "model-trace"))]
     fn record(&self, code: &'static str) {
         if let Ok(mut state) = self.to_core.lock() {
-            state.terminal.get_or_insert_with(|| Terminal {
-                code,
-                observed_ns: crate::events::monotonic_ns(),
-            });
+            state.terminal.get_or_insert_with(|| self.ended(code));
         }
         self.mark_active();
     }
@@ -1906,10 +2025,7 @@ impl ConnCore {
     fn record_traced(&self, code: &'static str, trace: impl FnOnce(bool, &mut u64)) {
         if let Ok(mut state) = self.to_core.lock() {
             let inserted = state.terminal.is_none();
-            state.terminal.get_or_insert_with(|| Terminal {
-                code,
-                observed_ns: crate::events::monotonic_ns(),
-            });
+            state.terminal.get_or_insert_with(|| self.ended(code));
             trace(inserted, &mut state.sections);
         }
         self.mark_active();
@@ -4096,7 +4212,12 @@ fn open_on(
     ready: Option<(Arc<ReadyQueue>, u64)>,
     is_tls: bool,
 ) -> io::Result<(Arc<ConnCore>, Connection)> {
-    open_with(pool, stream, wake, ready, is_tls, TEST_WRITE_TIMEOUT)
+    let limits = TransportLimits {
+        write: TEST_WRITE_TIMEOUT,
+        arriving: Some(Arc::new(Arriving::new(u64::MAX))),
+        ..TransportLimits::DEFAULT
+    };
+    open_with(pool, stream, wake, ready, is_tls, &limits)
 }
 
 /// The shared core of one connection of `pool` and the socket settings both
@@ -4110,22 +4231,14 @@ fn open_with(
     wake: Wake,
     ready: Option<(Arc<ReadyQueue>, u64)>,
     is_tls: bool,
-    write_timeout: Duration,
+    limits: &TransportLimits,
 ) -> io::Result<(Arc<ConnCore>, Connection)> {
     stream.set_nodelay(true)?;
     stream.set_nonblocking(true)?;
     let socket = socket2::SockRef::from(&stream);
     let send_buffer = u32::try_from(socket.send_buffer_size()?).unwrap_or(u32::MAX);
     let link = pool.link(wake.clone());
-    let core = ConnCore::new(
-        stream,
-        send_buffer,
-        write_timeout,
-        link,
-        wake,
-        ready,
-        is_tls,
-    );
+    let core = ConnCore::new(stream, send_buffer, limits, link, wake, ready, is_tls);
     let connection = Connection {
         #[cfg(test)]
         incoming: Inbound {
@@ -4179,7 +4292,7 @@ fn spawn_with_wake_on(
         None,
         false,
         false,
-        Timeouts::DEFAULT,
+        TransportLimits::DEFAULT,
     )
 }
 
@@ -4192,7 +4305,7 @@ pub(crate) fn spawn_with_ready(
     wake: Wake,
     ready: (Arc<ReadyQueue>, u64),
     system_clock: bool,
-    timeouts: Timeouts,
+    limits: TransportLimits,
 ) -> io::Result<Connection> {
     spawn_plain_on_pool(
         Reactors::shared()?,
@@ -4202,7 +4315,7 @@ pub(crate) fn spawn_with_ready(
         Some(ready),
         SHORT_RESTS_SUPPORTED,
         system_clock,
-        timeouts,
+        limits,
     )
 }
 
@@ -4226,7 +4339,7 @@ pub(crate) fn spawn_with_ready_on(
         Some(ready),
         SHORT_RESTS_SUPPORTED,
         system_clock,
-        Timeouts::DEFAULT,
+        TransportLimits::DEFAULT,
     )
 }
 
@@ -4239,14 +4352,14 @@ fn spawn_plain_on_pool(
     ready: Option<(Arc<ReadyQueue>, u64)>,
     short_rests: bool,
     may_hold_wakes: bool,
-    timeouts: Timeouts,
+    limits: TransportLimits,
 ) -> io::Result<Connection> {
-    let (core, connection) = open_with(pool, stream, wake, ready, false, timeouts.write)?;
+    let (core, connection) = open_with(pool, stream, wake, ready, false, &limits)?;
     let task = Task {
         core: core.clone(),
         clock,
         leftover: None,
-        parser: Parser::with_partial_timeout(timeouts.partial_packet),
+        parser: Parser::with_partial_timeout(limits.partial_packet),
         stalled: None,
         active: None,
         read_owed: true,
@@ -4267,14 +4380,14 @@ pub(crate) fn spawn_tls(
     policy: Option<Arc<Policy>>,
     min_version: rustls::ProtocolVersion,
     handshake_timeout: Duration,
-    timeouts: Timeouts,
+    limits: TransportLimits,
     clock: Arc<dyn SessionClock>,
     wake: Wake,
     ready: Option<(Arc<ReadyQueue>, u64)>,
     #[cfg(feature = "test-hooks")] trace: (crate::writer::Hooks, crate::events::Events),
 ) -> io::Result<Connection> {
     let pool = Reactors::shared()?;
-    let (core, connection) = open_with(pool, stream, wake, ready, true, timeouts.write)?;
+    let (core, connection) = open_with(pool, stream, wake, ready, true, &limits)?;
     let state = rustls::ServerConnection::new(config).map_err(io::Error::other)?;
     let mut task = tls::Task {
         core: core.clone(),
@@ -4285,7 +4398,7 @@ pub(crate) fn spawn_tls(
         stalled: None,
         machine: tls::Machine::new()
             .with_handshake_timeout(handshake_timeout)
-            .with_partial_timeout(timeouts.partial_packet),
+            .with_partial_timeout(limits.partial_packet),
         #[cfg(feature = "test-hooks")]
         trace,
     };
@@ -4307,13 +4420,13 @@ pub(crate) fn spawn_tls_on(
     policy: Option<Arc<Policy>>,
     min_version: rustls::ProtocolVersion,
     handshake_timeout: Duration,
-    timeouts: Timeouts,
+    limits: TransportLimits,
     clock: Arc<dyn SessionClock>,
     wake: Wake,
     ready: Option<(Arc<ReadyQueue>, u64)>,
     #[cfg(feature = "test-hooks")] trace: (crate::writer::Hooks, crate::events::Events),
 ) -> io::Result<Connection> {
-    let (core, connection) = open_with(pool, stream, wake, ready, true, timeouts.write)?;
+    let (core, connection) = open_with(pool, stream, wake, ready, true, &limits)?;
     let state = rustls::ServerConnection::new(config).map_err(io::Error::other)?;
     let mut task = tls::Task {
         core: core.clone(),
@@ -4324,7 +4437,7 @@ pub(crate) fn spawn_tls_on(
         stalled: None,
         machine: tls::Machine::new()
             .with_handshake_timeout(handshake_timeout)
-            .with_partial_timeout(timeouts.partial_packet),
+            .with_partial_timeout(limits.partial_packet),
         #[cfg(feature = "test-hooks")]
         trace,
     };
@@ -5293,10 +5406,10 @@ fn is_shard_ack(item: &Incoming) -> bool {
 trait Source {
     fn pull(&mut self, into: &mut [u8], partial: bool) -> Result<usize, &'static str>;
 
-    /// Pulls bytes of a packet body that has `filled` of its `total` bytes,
-    /// reserved at `total`. `body.len()` is `filled` while no byte past it
-    /// has been zeroed, or `total`. This default zeroes the rest once and
-    /// reads into it.
+    /// Pulls bytes of a packet body that has `filled` of its `total` bytes.
+    /// `body.len()` is `filled`, or more when room was zeroed for a read
+    /// straight into the body, which is then used first. This default always
+    /// reads so.
     fn pull_body(
         &mut self,
         body: &mut FrameBytes,
@@ -5304,9 +5417,32 @@ trait Source {
         total: usize,
         partial: bool,
     ) -> Result<usize, &'static str> {
-        body.zero_to(total);
-        self.pull(&mut body[filled..total], partial)
+        if body.len() <= filled {
+            grow_body(body, filled, total)?;
+            body.zero_to(body.room().min(total));
+        }
+        self.pull(&mut body[filled..], partial)
     }
+}
+
+/// The room for a packet body of `total` bytes of which `arrived` have: as
+/// much again, never more than the packet. What a peer only announces takes
+/// no memory.
+#[inline]
+fn body_room(arrived: usize, total: usize) -> usize {
+    total.min((2 * arrived).max(64))
+}
+
+/// Gives `body` room for `arrived` bytes, and for more until they are its
+/// `total`: that of `body_room`, when what it has is full.
+#[inline]
+fn grow_body(body: &mut FrameBytes, arrived: usize, total: usize) -> Result<(), &'static str> {
+    let room = body.room();
+    if arrived < room || room >= total {
+        return Ok(());
+    }
+    body.try_grow(body_room(arrived, total))
+        .map_err(|_| "allocation_failed")
 }
 
 /// Unread partial-packet tail bytes stashed between reactor turns.
@@ -5507,7 +5643,9 @@ impl Source for ScratchSource<'_> {
     }
 
     /// Bytes already in the leftover or the scratch buffer are appended to
-    /// the body: only a read straight into the packet needs it zeroed.
+    /// the body: only a read straight into the packet needs room zeroed, and
+    /// there is one only once the packet has as many bytes as the scratch
+    /// buffer holds.
     fn pull_body(
         &mut self,
         body: &mut FrameBytes,
@@ -5516,43 +5654,53 @@ impl Source for ScratchSource<'_> {
         partial: bool,
     ) -> Result<usize, &'static str> {
         if body.len() == filled {
-            let want = total - filled;
-            let count = self.append_buffered(body, want);
+            let count = self.append_buffered(body, total)?;
             if count > 0 {
                 return Ok(count);
             }
-            // `pull` would read into the scratch buffer, not into the body.
-            if want < self.scratch.len() {
+            if filled.min(total - filled) < self.scratch.len() {
                 if self.refill_scratch(partial)? == 0 {
                     return Ok(0);
                 }
-                return Ok(self.append_buffered(body, want));
+                return self.append_buffered(body, total);
             }
         }
-        body.zero_to(total);
-        self.pull(&mut body[filled..total], partial)
+        if body.len() <= filled {
+            grow_body(body, filled, total)?;
+            body.zero_to(body.room().min(total));
+        }
+        self.pull(&mut body[filled..], partial)
     }
 }
 
 impl ScratchSource<'_> {
-    /// Appends up to `want` bytes of the leftover, or else of the scratch
-    /// buffer, to `body`; zero when neither holds any.
-    fn append_buffered(&mut self, body: &mut FrameBytes, want: usize) -> usize {
+    /// Appends to `body`, up to its `total` bytes, those of the leftover, or
+    /// else of the scratch buffer; zero when neither holds any.
+    fn append_buffered(
+        &mut self,
+        body: &mut FrameBytes,
+        total: usize,
+    ) -> Result<usize, &'static str> {
+        let want = total - body.len();
         if let Some(left) = self.leftover.as_mut()
             && left.start < left.bytes.len()
         {
             let count = want.min(left.bytes.len() - left.start);
+            let arrived = body.len() + count;
+            grow_body(body, arrived, total)?;
             body.extend_from_slice(&left.bytes[left.start..left.start + count]);
             left.start += count;
             if left.start == left.bytes.len() {
                 *self.leftover = None;
             }
-            return count;
+            return Ok(count);
         }
         let count = want.min(self.scratch_end - self.scratch_start);
+        let arrived = body.len() + count;
+        grow_body(body, arrived, total)?;
         body.extend_from_slice(&self.scratch[self.scratch_start..self.scratch_start + count]);
         self.scratch_start += count;
-        count
+        Ok(count)
     }
 }
 
@@ -5560,10 +5708,41 @@ struct PartialParse {
     prefix: [u8; 5],
     prefix_len: u8,
     header: Option<codec::Header>,
-    /// Reserved at the body's length once the header is read.
-    body: Option<FrameBytes>,
+    /// What has arrived of the body, with room for as much again at most
+    /// (`body_room`).
+    body: FrameBytes,
     offset: usize,
-    since: Option<Instant>,
+    wait: Option<Wait>,
+}
+
+/// A packet in progress that has found no more bytes to read.
+struct Wait {
+    time: Progress,
+    /// The bytes the parser had read then, or at the last such time.
+    consumed: usize,
+}
+
+/// How long a packet in progress may take.
+#[derive(Clone, Copy)]
+struct PacketTime {
+    /// Without a byte arriving (`mqttiumd_partial_packet_timeout`), in
+    /// milliseconds.
+    timeout_ms: u32,
+    /// Its room is needed: `SHORT_PACKET_TIMEOUT` in all as well.
+    hurried: bool,
+}
+
+impl PacketTime {
+    /// The instant a packet of `time` ends at, and why.
+    fn end(self, time: Progress) -> (Instant, &'static str) {
+        let silent = time.advanced + Duration::from_millis(u64::from(self.timeout_ms));
+        let short = time.began + SHORT_PACKET_TIMEOUT;
+        if self.hurried && short < silent {
+            (short, "packet_room_needed")
+        } else {
+            (silent, "partial_packet_timeout")
+        }
+    }
 }
 
 struct ParserCold {
@@ -5578,11 +5757,16 @@ struct ParserCold {
 fn input_end(code: &'static str) -> bool {
     matches!(
         code,
-        "eof" | "truncated_packet" | "partial_packet_timeout" | "tls_eof" | "tls_close_notify"
+        "eof"
+            | "truncated_packet"
+            | "partial_packet_timeout"
+            | "packet_room_needed"
+            | "tls_eof"
+            | "tls_close_notify"
     )
 }
 
-/// Incremental MQTT framing within the current packet's absolute budget.
+/// Incremental MQTT framing within the time of the packet in progress.
 /// Idle connections keep `partial == None` and `cold == None` (zero heap bytes).
 struct Parser {
     partial: Option<Box<PartialParse>>,
@@ -5590,9 +5774,11 @@ struct Parser {
     previous_tick: u64,
     consumed: usize,
     has_previous_tick: bool,
-    /// The time a started packet may take, in milliseconds
-    /// (`mqttiumd_partial_packet_timeout`; see `Parser::rebase_starved`).
-    partial_timeout_ms: u32,
+    time: PacketTime,
+    /// A packet in progress began since the last count.
+    begun: bool,
+    /// Its room, as `Arriving` counts it.
+    counted: usize,
 }
 
 impl Default for Parser {
@@ -5603,52 +5789,25 @@ impl Default for Parser {
             previous_tick: 0,
             consumed: 0,
             has_previous_tick: false,
-            partial_timeout_ms: PARTIAL_PACKET_TIMEOUT_MS,
+            time: PacketTime {
+                timeout_ms: PARTIAL_PACKET_TIMEOUT.as_millis() as u32,
+                hurried: false,
+            },
+            begun: false,
+            counted: 0,
         }
     }
 }
 
-/// [`PARTIAL_PACKET_TIMEOUT`] in milliseconds.
-const PARTIAL_PACKET_TIMEOUT_MS: u32 = 5_000;
-const _: () = assert!(PARTIAL_PACKET_TIMEOUT.as_millis() == PARTIAL_PACKET_TIMEOUT_MS as u128);
-
 impl Parser {
-    /// A parser whose started packets may take `timeout`.
+    /// A parser whose packets in progress may wait for `timeout`.
     fn with_partial_timeout(timeout: Duration) -> Self {
         Self {
-            partial_timeout_ms: u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX),
+            time: PacketTime {
+                timeout_ms: u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX),
+                hurried: false,
+            },
             ..Self::default()
-        }
-    }
-
-    /// Whether the partial packet, if any, has found no more bytes to read
-    /// (`starved`).
-    #[inline]
-    fn starved_partial(&self) -> bool {
-        self.partial.as_ref().is_some_and(|p| p.since.is_some())
-    }
-
-    /// `starved` judges a partial packet against `PARTIAL_PACKET_TIMEOUT`
-    /// from the instant it first found no more bytes. Under another
-    /// configured timeout, that instant, just set by the call to `packet`
-    /// that follows `starved_before == false`, is moved once by the
-    /// difference: the packet then times out, and `deadline` falls, the
-    /// configured time after it first starved. Under the default nothing
-    /// moves.
-    #[inline]
-    fn rebase_starved(&mut self, starved_before: bool) {
-        if starved_before || self.partial_timeout_ms == PARTIAL_PACKET_TIMEOUT_MS {
-            return;
-        }
-        let timeout = Duration::from_millis(u64::from(self.partial_timeout_ms));
-        if let Some(since) = self.partial.as_mut().and_then(|p| p.since.as_mut()) {
-            *since = if timeout > PARTIAL_PACKET_TIMEOUT {
-                *since + (timeout - PARTIAL_PACKET_TIMEOUT)
-            } else {
-                since
-                    .checked_sub(PARTIAL_PACKET_TIMEOUT - timeout)
-                    .unwrap_or(*since)
-            };
         }
     }
 
@@ -5658,8 +5817,16 @@ impl Parser {
     fn deadline(&self) -> Option<Instant> {
         self.partial
             .as_ref()
-            .and_then(|p| p.since)
-            .map(|since| since + PARTIAL_PACKET_TIMEOUT)
+            .and_then(|p| p.wait.as_ref())
+            .map(|wait| self.time.end(wait.time).0)
+    }
+
+    /// The room of the packet in progress.
+    #[inline]
+    fn room(&self) -> usize {
+        self.partial
+            .as_deref()
+            .map_or(0, |partial| partial.body.room())
     }
 
     /// Ends framing: no packet has a deadline any more, the runtime owns
@@ -5840,13 +6007,14 @@ impl Parser {
             prefix[0] = first_byte[0];
             match codec::header(&prefix[..1], MAX_PACKET_BYTES) {
                 Ok(header) => {
+                    self.begun = true;
                     self.partial = Some(Box::new(PartialParse {
                         prefix,
                         prefix_len: 1,
                         header,
-                        body: None,
+                        body: FrameBytes::empty(),
                         offset: 0,
-                        since: None,
+                        wait: None,
                     }));
                 }
                 Err(error) if error.kind() == ErrorKind::Oversized => {
@@ -5862,10 +6030,10 @@ impl Parser {
                 return Ok(Some(self.refuse("malformed_header")));
             }
             let next = &mut state.prefix[plen..plen + 1];
-            let partial = plen > 0 || state.since.is_some();
+            let partial = plen > 0 || state.wait.is_some();
             if source.pull(next, partial)? == 0 {
                 if plen > 0 {
-                    return starved(&mut state.since);
+                    return starved(&mut state.wait, self.consumed, self.time);
                 }
                 return Ok(None);
             }
@@ -5883,12 +6051,7 @@ impl Parser {
             }
         }
         let header = state.header.expect("header checked");
-        let body = match &mut state.body {
-            Some(body) => body,
-            None => state.body.insert(
-                FrameBytes::try_with_capacity(header.remaining).map_err(|_| "allocation_failed")?,
-            ),
-        };
+        let body = &mut state.body;
         while state.offset < header.remaining {
             let count = source.pull_body(body, state.offset, header.remaining, true)?;
             if count == 0 {
@@ -5899,7 +6062,7 @@ impl Parser {
                 {
                     state.offset += 1;
                 }
-                return starved(&mut state.since);
+                return starved(&mut state.wait, self.consumed, self.time);
             }
             self.consumed = self.consumed.wrapping_add(count);
             state.offset += count;
@@ -5908,21 +6071,33 @@ impl Parser {
         let observed = self.observe(clock, cached_fixed);
         Ok(Some(Incoming::Packet {
             first: header.first,
-            body: finished.body.unwrap_or_default(),
+            body: finished.body,
             observed,
         }))
     }
 }
 
-/// A partial packet found no more bytes to read: its timer starts now if it
-/// has not, and it times out once `PARTIAL_PACKET_TIMEOUT` has passed since.
-/// Checked only after the bytes available were read, so that a packet the
-/// peer completed in time is never refused for the broker's own lateness.
-fn starved(since: &mut Option<Instant>) -> Result<Option<Incoming>, &'static str> {
-    if since.get_or_insert_with(Instant::now).elapsed() >= PARTIAL_PACKET_TIMEOUT {
-        return Err("partial_packet_timeout");
+/// A packet in progress found no more bytes to read, the parser having read
+/// `consumed` in all: its time starts now if it has not, and starts again if
+/// bytes arrived since the last such time. Past its end, it is refused:
+/// judged only here, once the bytes available were read, so that a packet
+/// the peer completed in time is never refused for the broker's lateness.
+fn starved(
+    wait: &mut Option<Wait>,
+    consumed: usize,
+    limit: PacketTime,
+) -> Result<Option<Incoming>, &'static str> {
+    let now = Instant::now();
+    let wait = wait.get_or_insert(Wait {
+        time: Progress::from(now),
+        consumed,
+    });
+    if wait.consumed != consumed {
+        wait.consumed = consumed;
+        wait.time.advanced = now;
     }
-    Ok(None)
+    let (end, code) = limit.end(wait.time);
+    if now >= end { Err(code) } else { Ok(None) }
 }
 
 fn frame_observation(
@@ -6853,13 +7028,11 @@ impl Task {
         let mut parse_err: Option<&'static str> = None;
         for _ in 0..limit {
             let before = self.parser.consumed;
-            let starved_before = self.parser.starved_partial();
             let parsed = self.parser.packet_from_scratch(
                 &mut source,
                 self.clock.as_ref(),
                 &mut cached_fixed,
             );
-            self.parser.rebase_starved(starved_before);
             match parsed {
                 Ok(Some(packet)) => {
                     if matches!(packet, Incoming::Packet { .. }) {
@@ -7004,7 +7177,9 @@ impl Driven for Task {
         #[cfg(not(test))]
         let input_held = false;
         if !input_held {
+            self.core.read_hurried(&mut self.parser);
             progress |= self.input_turn(scratch)?;
+            self.core.count_arriving(&mut self.parser);
         }
         let settled = !input_held
             && !self.read_owed
@@ -7029,6 +7204,7 @@ impl Driven for Task {
         // `takeover` records the task's `End` in `stop`, where it installs
         // its terminal reason.
         task.core.stop(code);
+        task.core.move_arriving(&mut task.parser, 0);
         #[cfg(feature = "model-trace")]
         let mut retired: Vec<String> = Vec::new();
         #[cfg(feature = "model-trace")]
@@ -8942,9 +9118,9 @@ mod tests {
             None,
             true,
             false,
-            Timeouts {
+            TransportLimits {
                 write: TEST_WRITE_TIMEOUT,
-                ..Timeouts::DEFAULT
+                ..TransportLimits::DEFAULT
             },
         )
         .unwrap()
@@ -9549,6 +9725,22 @@ mod tests {
             ] if *first == correlation(1) && *second == correlation(2) && *third == correlation(3)),
             "{written:?}"
         );
+    }
+
+    /// The task of a connection that ends for its room can see that it is
+    /// cancelled, and record its end, before the reason is written: the end
+    /// tells the reason all the same.
+    #[test]
+    fn a_task_cancelled_for_the_room_tells_why() {
+        let (connection, _peer) = manual_pair();
+        let mut task = manual_task(&connection);
+        let core = &connection.core;
+        core.room_needed.store(true, Ordering::Release);
+        core.cancelled.store(true, Ordering::Release);
+        let code = task.turn(&mut ReactorScratch::new()).unwrap_err();
+        assert_eq!(code, "cancelled");
+        Box::new(task).finish(code);
+        assert_eq!(connection.terminal_reason(), Some("write_room_needed"));
     }
 
     /// A client that reads nothing and ends its input is closed at the short
@@ -10666,6 +10858,13 @@ mod tests {
         }
     }
 
+    /// The packet in progress in `parser` has waited `longer`.
+    fn waited(parser: &mut Parser, longer: Duration) {
+        let time = &mut parser.partial.as_mut().unwrap().wait.as_mut().unwrap().time;
+        time.began -= longer;
+        time.advanced -= longer;
+    }
+
     /// A partial packet whose rest arrived in time but is read after the
     /// timeout, because the reading thread stalled, completes: the timeout
     /// is judged only once every byte available has been read. With
@@ -10683,8 +10882,7 @@ mod tests {
                 parser.packet(&mut source, &clock, &mut None),
                 Ok(None)
             ));
-            let since = parser.partial.as_mut().unwrap().since.as_mut().unwrap();
-            *since -= PARTIAL_PACKET_TIMEOUT + Duration::from_secs(1);
+            waited(&mut parser, PARTIAL_PACKET_TIMEOUT + Duration::from_secs(1));
             source.0.extend(&publish[split..]);
             match parser.packet(&mut source, &clock, &mut None) {
                 Ok(Some(Incoming::Packet { first, body, .. })) => {
@@ -10699,8 +10897,7 @@ mod tests {
                 parser.packet(&mut source, &clock, &mut None),
                 Ok(None)
             ));
-            let since = parser.partial.as_mut().unwrap().since.as_mut().unwrap();
-            *since -= PARTIAL_PACKET_TIMEOUT;
+            waited(&mut parser, PARTIAL_PACKET_TIMEOUT);
             assert_eq!(
                 parser.packet(&mut source, &clock, &mut None).err(),
                 Some("partial_packet_timeout"),
@@ -10709,30 +10906,65 @@ mod tests {
         }
     }
 
+    /// Each byte of a packet starts its time again: a byte just before
+    /// every limit keeps the packet open for as long as it takes, and the
+    /// first silence that lasts the whole time ends it. A packet whose room
+    /// others need has `SHORT_PACKET_TIMEOUT` in all, whatever arrives; it
+    /// still ends whole when its bytes are there.
     #[test]
-    fn partial_packet_deadline_is_not_reset_by_more_bytes() {
-        let (mut connection, mut peer) = pair();
-        peer.write_all(&[0x34, 127]).unwrap();
-        // A later byte does not create a fresh five-second packet budget.
-        thread::sleep(Duration::from_secs(3));
-        peer.write_all(&[0]).unwrap();
-        let start = Instant::now();
-        match connection
-            .incoming
-            .recv_timeout(Duration::from_millis(2800))
-            .unwrap()
-        {
-            Incoming::InputEnded { code } => assert_eq!(code, "partial_packet_timeout"),
-            packet => panic!("incomplete packet was accepted: {packet:?}"),
+    fn each_byte_of_a_packet_starts_its_time_again_unless_its_room_is_needed() {
+        const NEARLY: Duration = Duration::from_millis(100);
+        let clock = SystemClock::new().unwrap();
+        let next = |parser: &mut Parser, bytes: &[u8]| {
+            parser.packet(
+                &mut Held(bytes.iter().copied().collect()),
+                &clock,
+                &mut None,
+            )
+        };
+        let started = || {
+            let mut parser = Parser::default();
+            assert!(matches!(next(&mut parser, &[0x30, 9, 0]), Ok(None)));
+            parser
+        };
+        let mut parser = started();
+        for byte in 1..=6 {
+            waited(&mut parser, PARTIAL_PACKET_TIMEOUT - NEARLY);
+            assert!(matches!(next(&mut parser, &[byte]), Ok(None)), "{byte}");
+            let left = parser.deadline().unwrap() - Instant::now();
+            assert!(left > PARTIAL_PACKET_TIMEOUT - NEARLY, "{byte}: {left:?}");
         }
-        assert!(start.elapsed() < Duration::from_millis(2800));
-        connection.close();
-        finish(&mut connection);
+        waited(&mut parser, PARTIAL_PACKET_TIMEOUT - NEARLY);
+        assert!(matches!(next(&mut parser, &[]), Ok(None)));
+        waited(&mut parser, NEARLY);
+        assert_eq!(
+            next(&mut parser, &[]).err(),
+            Some("partial_packet_timeout"),
+            "a silent packet"
+        );
+
+        let mut parser = started();
+        parser.time.hurried = true;
+        for byte in 1..=2 {
+            waited(&mut parser, SHORT_PACKET_TIMEOUT / 2 - NEARLY);
+            assert!(matches!(next(&mut parser, &[byte]), Ok(None)), "{byte}");
+        }
+        let left = parser.deadline().unwrap() - Instant::now();
+        assert!(left <= 2 * NEARLY, "{left:?}");
+        waited(&mut parser, 2 * NEARLY);
+        assert_eq!(next(&mut parser, &[3]).err(), Some("packet_room_needed"));
+        let mut parser = started();
+        parser.time.hurried = true;
+        waited(&mut parser, 2 * SHORT_PACKET_TIMEOUT);
+        assert!(matches!(
+            next(&mut parser, &[1, 2, 3, 4, 5, 6, 7, 8]),
+            Ok(Some(Incoming::Packet { .. }))
+        ));
     }
 
     /// `mqttiumd_partial_packet_timeout`: a started packet whose bytes stop
     /// coming ends its connection at the configured time (1 s), not at the
-    /// default (5 s); a raised time (7 s) is the partial packet's deadline.
+    /// default (60 s); a raised time (70 s) is the partial packet's deadline.
     #[test]
     fn a_configured_partial_packet_timeout_is_the_packet_budget() {
         let (server, mut peer) = socket_pair();
@@ -10744,9 +10976,9 @@ mod tests {
             None,
             false,
             false,
-            Timeouts {
+            TransportLimits {
                 partial_packet: Duration::from_secs(1),
-                ..Timeouts::DEFAULT
+                ..TransportLimits::DEFAULT
             },
         )
         .unwrap();
@@ -10767,27 +10999,24 @@ mod tests {
         );
         connection.close();
         finish(&mut connection);
-        // Raised: the deadline the reactor waits for is 7 s after the
-        // packet first starved, and it has not timed out at 5 s.
+        // Raised: the deadline the reactor waits for is 70 s after the
+        // packet first starved, and it has not timed out at 60 s.
         let clock = SystemClock::new().unwrap();
-        let mut parser = Parser::with_partial_timeout(Duration::from_secs(7));
+        let mut parser = Parser::with_partial_timeout(Duration::from_secs(70));
         let mut source = Held([0x34, 127].into_iter().collect());
-        let starved_before = parser.starved_partial();
         let first = Instant::now();
         assert!(matches!(
             parser.packet(&mut source, &clock, &mut None),
             Ok(None)
         ));
-        parser.rebase_starved(starved_before);
         let deadline = parser.deadline().unwrap();
         assert!(
-            deadline >= first + Duration::from_secs(7)
-                && deadline < Instant::now() + Duration::from_secs(7),
+            deadline >= first + Duration::from_secs(70)
+                && deadline < Instant::now() + Duration::from_secs(70),
             "deadline {:?} after the first starvation",
             deadline - first
         );
-        let since = parser.partial.as_mut().unwrap().since.as_mut().unwrap();
-        *since -= PARTIAL_PACKET_TIMEOUT;
+        waited(&mut parser, PARTIAL_PACKET_TIMEOUT);
         assert!(matches!(
             parser.packet(&mut source, &clock, &mut None),
             Ok(None)
@@ -10833,6 +11062,228 @@ mod tests {
             connection.close();
             finish(&mut connection);
         }
+    }
+
+    /// A packet that arrives one byte at a time does not move at each of
+    /// them: its room grows when it is full, to twice what has arrived.
+    #[test]
+    fn the_room_of_a_packet_grows_only_when_it_is_full() {
+        const TOTAL: usize = 100_000;
+        let mut body = FrameBytes::empty();
+        let mut growths = 0;
+        for arrived in 1..=TOTAL {
+            let before = body.room();
+            grow_body(&mut body, arrived, TOTAL).unwrap();
+            growths += usize::from(body.room() != before);
+            body.extend_from_slice(&[7]);
+            assert!((arrived..=(2 * arrived).max(64)).contains(&body.room()));
+        }
+        // 64 bytes, 128, and so on to 65,536, then its own length.
+        assert_eq!((growths, body.room()), (12, TOTAL));
+    }
+
+    /// The bytes of a PUBLISH whose body has `total` bytes, each its
+    /// position, and the lengths of the pieces it is sent in: a header and
+    /// ten bytes, one byte, a few, more than the scratch buffer, the rest.
+    pub(super) fn in_pieces(total: usize) -> (Vec<u8>, Vec<usize>) {
+        let mut bytes = vec![0x30];
+        let mut rest = total;
+        while rest > 0 {
+            let low = (rest % 128) as u8;
+            rest /= 128;
+            bytes.push(if rest > 0 { low | 0x80 } else { low });
+        }
+        let mut pieces = vec![bytes.len() + 10, 1, 700, 40_000, 1, 100_000];
+        bytes.extend((0..total).map(|at| (at % 251) as u8));
+        pieces.push(bytes.len() - pieces.iter().sum::<usize>());
+        (bytes, pieces)
+    }
+
+    /// Whether the `sent` bytes of a body in progress in `parser` have
+    /// arrived, whose room is then twice what has arrived at most.
+    pub(super) fn arrived(parser: &Parser, sent: usize) -> bool {
+        let Some(partial) = &parser.partial else {
+            return false;
+        };
+        let room = match &partial.body {
+            FrameBytes::Inline { .. } => 0,
+            FrameBytes::Heap(bytes) => bytes.capacity(),
+        };
+        assert!(
+            room <= (2 * partial.offset).max(64),
+            "{room} bytes held, {} arrived",
+            partial.offset
+        );
+        partial.offset == sent
+    }
+
+    /// The packet in progress in `parser`, and nothing else, is counted for
+    /// the transport of `core` (`Arriving`).
+    pub(super) fn counted(core: &ConnCore, parser: &Parser) {
+        let room = parser.room();
+        let counted = if room < arriving::COUNTED { 0 } else { room };
+        let held = core.arriving.as_ref().unwrap().held();
+        assert_eq!(held, (counted as u64, 0));
+    }
+
+    /// The only packet of `connection` has the body `expected`, in as much
+    /// room.
+    pub(super) fn whole(connection: &Connection, expected: &[u8]) {
+        match connection.incoming.recv_timeout(Duration::ZERO).unwrap() {
+            Incoming::Packet {
+                body: FrameBytes::Heap(body),
+                ..
+            } => {
+                assert!(body == expected, "the body differs");
+                assert_eq!(body.capacity(), expected.len());
+            }
+            other => panic!("no long packet: {other:?}"),
+        }
+    }
+
+    /// A packet announced long takes the memory of what has arrived of it,
+    /// twice at most, not of what its header announces; whole, it has the
+    /// room of its bytes and no more.
+    #[test]
+    fn a_packet_announced_long_holds_what_has_arrived() {
+        const TOTAL: usize = 1 << 20;
+        let (connection, mut peer) = manual_pair();
+        let mut task = manual_task(&connection);
+        let mut scratch = ReactorScratch::new();
+        let (bytes, pieces) = in_pieces(TOTAL);
+        let header = bytes.len() - TOTAL;
+        let mut sent = 0;
+        for piece in pieces {
+            let part = &bytes[sent..sent + piece];
+            sent += piece;
+            thread::scope(|scope| {
+                scope.spawn(|| peer.write_all(part).unwrap());
+                let end = Instant::now() + Duration::from_secs(20);
+                while !arrived(&task.parser, sent - header) && connection.queued_incoming() == 0 {
+                    assert!(Instant::now() < end, "{sent} bytes sent, not read");
+                    task.readable(false);
+                    task.turn(&mut scratch).unwrap();
+                    counted(&task.core, &task.parser);
+                }
+            });
+        }
+        whole(&connection, &bytes[header..]);
+        assert_eq!(task.core.arriving.as_ref().unwrap().held(), (0, 0));
+    }
+
+    /// A PUBLISH announced with a body of 1,000,000 bytes, and its first
+    /// `sent`.
+    fn announced(sent: usize) -> Vec<u8> {
+        let mut bytes = vec![0x30, 0xc0, 0x84, 0x3d];
+        bytes.resize(4 + sent, 0);
+        bytes
+    }
+
+    /// The limits of transports that share a count of `limit` bytes.
+    fn shared_count(limit: u64) -> (TransportLimits, Arc<Arriving>) {
+        let arriving = Arc::new(Arriving::new(limit));
+        let limits = TransportLimits {
+            arriving: Some(Arc::clone(&arriving)),
+            ..TransportLimits::DEFAULT
+        };
+        (limits, arriving)
+    }
+
+    /// Three packets in progress that hold too much together: the largest
+    /// has `SHORT_PACKET_TIMEOUT` in all from its first wait, the others
+    /// keep their time. It ends with a reason of its own, and what a
+    /// connection held is given back when it ends.
+    #[test]
+    fn past_the_limit_the_largest_packet_ends_soon_and_the_others_keep_their_time() {
+        let (limits, arriving) = shared_count(50_000);
+        let mut scratch = ReactorScratch::new();
+        // Each holds twice what it has sent.
+        let mut transports = [1_000, 20_000, 10_000].map(|sent| {
+            let (server, mut peer) = socket_pair();
+            let pool = Reactors::shared().unwrap();
+            let (_, connection) =
+                open_with(pool, server, Wake::new(), None, false, &limits).unwrap();
+            let mut task = manual_task(&connection);
+            peer.write_all(&announced(sent)).unwrap();
+            let end = Instant::now() + Duration::from_secs(5);
+            while !arrived(&task.parser, sent) {
+                assert!(Instant::now() < end, "{sent} bytes sent, not read");
+                task.readable(false);
+                task.turn(&mut scratch).unwrap();
+            }
+            (task, connection, peer)
+        });
+        assert_eq!(arriving.held(), (60_000, 40_000));
+        for (index, (task, connection, _)) in transports.iter_mut().enumerate() {
+            let turn = task.turn(&mut scratch).unwrap();
+            let time = task.parser.partial.as_ref().unwrap().wait.as_ref();
+            let time = time.unwrap().time;
+            let end = if index == 1 {
+                time.began + SHORT_PACKET_TIMEOUT
+            } else {
+                time.advanced + PARTIAL_PACKET_TIMEOUT
+            };
+            assert_eq!(turn.deadline, Some(end), "{index}");
+            waited(&mut task.parser, SHORT_PACKET_TIMEOUT);
+            task.turn(&mut scratch).unwrap();
+            if index == 1 {
+                input_ended(connection, "packet_room_needed");
+            } else {
+                assert_eq!(connection.queued_incoming(), 0, "{index}");
+            }
+        }
+        assert_eq!(arriving.held(), (20_000, 0));
+        for (task, _, _) in transports {
+            Box::new(task).finish("cancelled");
+        }
+        assert_eq!(arriving.held(), (0, 0));
+    }
+
+    /// A task that sleeps, its packet having a minute left, is woken when
+    /// the packet of another connection needs the room: it ends five seconds
+    /// after its first wait, and the other goes on.
+    #[test]
+    fn a_sleeping_task_is_told_that_the_room_of_its_packet_is_needed() {
+        let pool = Reactors::new(2).unwrap();
+        let (limits, arriving) = shared_count(50_000);
+        let send = |sent: usize| {
+            let (server, mut peer) = socket_pair();
+            let clock = Arc::new(SystemClock::new().unwrap());
+            let connection = spawn_plain_on_pool(
+                &pool,
+                server,
+                clock,
+                Wake::new(),
+                None,
+                SHORT_RESTS_SUPPORTED,
+                false,
+                limits.clone(),
+            )
+            .unwrap();
+            peer.write_all(&announced(sent)).unwrap();
+            (connection, peer)
+        };
+        let until = |held: (u64, u64)| {
+            let end = Instant::now() + 2 * SHORT_PACKET_TIMEOUT;
+            while arriving.held() != held {
+                assert!(Instant::now() < end, "{:?}, not {held:?}", arriving.held());
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let started = Instant::now();
+        let (largest, _peer) = send(20_000);
+        until((40_000, 0));
+        thread::sleep(Duration::from_millis(200));
+        let (other, _other_peer) = send(10_000);
+        until((60_000, 40_000));
+        until((20_000, 0));
+        let took = started.elapsed();
+        assert!(
+            took >= SHORT_PACKET_TIMEOUT && took < SHORT_PACKET_TIMEOUT + Duration::from_secs(1),
+            "ended after {took:?}"
+        );
+        input_ended(&largest, "packet_room_needed");
+        assert_eq!(other.queued_incoming(), 0);
     }
 
     /// Defect D7: draining a saturated outgoing socket must wake the routed
@@ -10935,13 +11386,17 @@ mod tests {
 
         /// A plain transport of this driver's pool on `server`.
         fn spawn(&self, server: TcpStream) -> Connection {
+            self.spawn_parsing(server, Parser::default())
+        }
+
+        fn spawn_parsing(&self, server: TcpStream, parser: Parser) -> Connection {
             let (core, connection) =
                 open_on(self.pool(), server, Wake::new(), None, false).unwrap();
             let task = Task {
                 core: Arc::clone(&core),
                 clock: Arc::new(SystemClock::new().unwrap()),
                 leftover: None,
-                parser: Parser::default(),
+                parser,
                 stalled: None,
                 active: None,
                 read_owed: true,
@@ -10956,18 +11411,19 @@ mod tests {
     }
 
     /// A partial packet whose peer goes silent ends the connection at its
-    /// five seconds, and its loop is not woken before: it sleeps until the
+    /// time, two seconds here, and its loop is not woken before: it sleeps until the
     /// deadline, in both I/O modes.
     #[test]
     fn a_silent_partial_packet_is_closed_at_its_deadline_and_not_woken_for_before() {
+        const TIMEOUT: Duration = Duration::from_secs(2);
         for driver in Driver::both() {
             let (server, mut peer) = socket_pair();
             peer.write_all(&[0x34, 127]).unwrap();
             let before = driver.timed_wakes();
             let started = Instant::now();
-            let connection = driver.spawn(server);
+            let connection = driver.spawn_parsing(server, Parser::with_partial_timeout(TIMEOUT));
             assert!(
-                driver.until(PARTIAL_PACKET_TIMEOUT + Duration::from_secs(2), || {
+                driver.until(TIMEOUT + Duration::from_secs(2), || {
                     connection.queued_incoming() != 0
                 }),
                 "{}: the partial packet was never closed",
@@ -10987,8 +11443,7 @@ mod tests {
                 driver.name()
             );
             assert!(
-                took >= PARTIAL_PACKET_TIMEOUT
-                    && took < PARTIAL_PACKET_TIMEOUT + Duration::from_secs(1),
+                took >= TIMEOUT && took < TIMEOUT + Duration::from_secs(1),
                 "{}: closed after {took:?}",
                 driver.name()
             );
@@ -13028,9 +13483,9 @@ mod tests {
                 None,
                 false,
                 false,
-                Timeouts {
+                TransportLimits {
                     write: TEST_WRITE_TIMEOUT,
-                    ..Timeouts::DEFAULT
+                    ..TransportLimits::DEFAULT
                 },
             )
             .unwrap();

@@ -153,10 +153,9 @@ pub(crate) const READ_DEFER_STEP: Duration = Duration::from_millis(20);
 /// How long a deadline charged to the peer, past its instant, may wait
 /// for the transport to read what the peer sent (`Peer::read_grace`),
 /// from its first deferral. Fixed, and independent of the partial-packet
-/// timeout (`mqttiumd_partial_packet_timeout`, up to 120 s), although
-/// both default to 5 s: tied to it, a 120 s setting would let a peer hold
-/// an unauthenticated connection, or one past its Keep Alive, 120 s past
-/// its deadline.
+/// timeout (`mqttiumd_partial_packet_timeout`, up to an hour): tied to it,
+/// it would let a peer hold an unauthenticated connection, or one past its
+/// Keep Alive, that long past its deadline.
 pub(crate) const READ_DEFER_GRACE: Duration = Duration::from_secs(5);
 /// Bounded fallback deadline for retiring a closing peer whose terminal
 /// `DISCONNECT` / refusal `CONNACK` frame cannot flush onto a genuinely
@@ -478,6 +477,9 @@ pub struct Limits {
     /// Whether the configuration gives that number. Where it does not, the
     /// start lowers it to what the memory holds (`ConnectionLimit`).
     pub(crate) written: bool,
+    /// What bounds that number, as the `ready` event says it: the start
+    /// writes it (`ConnectionLimit::bound`).
+    pub(crate) connections_bound: &'static str,
     closing_inputs: usize,
     /// Per transport: the queued frames, one active and eight terminal
     /// receipts.
@@ -608,6 +610,7 @@ impl Limits {
         Self {
             connections,
             written: true,
+            connections_bound: "written",
             closing_inputs: 2 * connections,
             frames,
             terminal_inputs: 2 * frames + effect_box,
@@ -1975,6 +1978,8 @@ struct Runtime<'a> {
     peers: PeerTable,
     topic_cache: codec::TopicCache,
     ready_peers: Arc<net::ReadyQueue>,
+    /// The packets in progress of every connection.
+    arriving: Arc<net::Arriving>,
     ready_raw: Vec<u64>,
     pending_peers: PendingPeers,
     capacity_waiters: usize,
@@ -5222,6 +5227,10 @@ impl Runtime<'_> {
             .map_err(|_| Failure::plain("generation_exhausted"))?;
         let ready = (self.ready_peers.clone(), self.generation.get());
         let source = stream.peer_addr().ok().map(|address| address.ip());
+        let limits = net::TransportLimits {
+            arriving: Some(self.arriving.clone()),
+            ..self.limits.settings.bounds.transport()
+        };
         let tls = self
             .listeners
             .get(listener.index())
@@ -5236,7 +5245,7 @@ impl Runtime<'_> {
                     .map(|security| security.policy.clone()),
                 on.min_tls_version,
                 self.limits.settings.bounds.tls_handshake,
-                self.limits.settings.bounds.transport(),
+                limits,
                 self.clock.clone(),
                 self.wake.clone(),
                 Some(ready),
@@ -5249,7 +5258,7 @@ impl Runtime<'_> {
                 self.wake.clone(),
                 ready,
                 self.system_clock,
-                self.limits.settings.bounds.transport(),
+                limits,
             ),
         }
         .map_err(|_| Failure::plain("socket_spawn"))?;

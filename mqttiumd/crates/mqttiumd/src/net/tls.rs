@@ -3,11 +3,15 @@
 use super::*;
 use crate::security::{HANDSHAKE_BYTES, HANDSHAKE_TIMEOUT};
 use rustls::{CertificateError, Error, ProtocolVersion, ServerConnection};
+use std::io::BufRead as _;
 
 const READ_CHUNK: usize = 16 * 1024;
 // In the pinned ring TLS 1.3 provider, a record is a five byte header,
 // 16-byte AEAD tag and one inner content-type byte beyond its plaintext.
 const RECORD_OVERHEAD: usize = 22;
+// The most plaintext a record carries, and what a connection seals ahead of
+// its socket: a longer frame is sealed by records, each once the socket has
+// taken the one before.
 const RECORD_BODY: usize = 16 * 1024;
 #[cfg(feature = "test-hooks")]
 const MUTANT_TLS_EARLY_STARTED: bool = false;
@@ -109,6 +113,27 @@ impl Source for Plaintext<'_> {
     fn pull(&mut self, into: &mut [u8], partial: bool) -> Result<usize, &'static str> {
         read_plain(self.0, into, partial)
     }
+
+    /// The bytes that rustls holds are appended to the body: no room is
+    /// zeroed for them.
+    fn pull_body(
+        &mut self,
+        body: &mut FrameBytes,
+        filled: usize,
+        total: usize,
+        partial: bool,
+    ) -> Result<usize, &'static str> {
+        let mut reader = self.0.reader();
+        let held = match reader.fill_buf() {
+            Ok(held) => held,
+            Err(error) => return plain_ended(Err(error), partial),
+        };
+        let count = held.len().min(total - filled);
+        grow_body(body, filled + count, total)?;
+        body.extend_from_slice(&held[..count]);
+        reader.consume(count);
+        plain_ended(Ok(count), partial)
+    }
 }
 
 fn read_plain(
@@ -116,7 +141,13 @@ fn read_plain(
     into: &mut [u8],
     partial: bool,
 ) -> Result<usize, &'static str> {
-    match tls.reader().read(into) {
+    plain_ended(tls.reader().read(into), partial)
+}
+
+/// What a read of plaintext gave the parser: bytes, none now, or the end of
+/// the peer's input.
+fn plain_ended(read: io::Result<usize>, partial: bool) -> Result<usize, &'static str> {
+    match read {
         Ok(0) => Err(if partial {
             "truncated_packet"
         } else {
@@ -252,19 +283,15 @@ enum Flush {
     Interrupted,
 }
 
-/// What a connection seals ahead of its socket, at most: a longer frame is
-/// sealed by steps, each once the socket has taken the one before.
-pub(crate) const SEALED_STEP: usize = 4 * RECORD_BODY;
-
 /// A frame, or a coalesced batch, whose records leave.
 struct Encoded {
     frame: Write,
     batch: Vec<CoalescedEntry>,
-    /// The records of the step in progress.
+    /// The record in progress.
     ciphertext: Vec<u8>,
-    /// What the socket has taken of them.
+    /// What the socket has taken of it.
     offset: usize,
-    /// The bytes of `frame` sealed so far, this step included.
+    /// The bytes of `frame` sealed so far, this record included.
     sealed: usize,
     /// The socket has taken a byte of the frame.
     started: bool,
@@ -292,7 +319,7 @@ impl Encoded {
 enum Next {
     /// No frame; whether the attempt advanced anything all the same.
     Idle(bool),
-    /// A frame with message expiry or beyond one record, its first step
+    /// A frame with message expiry or beyond one record, its first record
     /// sealed, boxed with the time of its write.
     Boxed(Box<Encoded>),
     /// One record in `ReactorScratch::ciphertext` sealing the frames left
@@ -364,10 +391,10 @@ fn record_overhead(tls: &ServerConnection) -> Result<usize, &'static str> {
     }
 }
 
-/// Seals into `ciphertext` the step of `frame` that follows its first
-/// `sealed` bytes: `SEALED_STEP` bytes, or what is left. Returns the bytes
+/// Seals into `ciphertext` the record of `frame` that follows its first
+/// `sealed` bytes: `RECORD_BODY` bytes, or what is left. Returns the bytes
 /// of the frame sealed with it.
-fn seal_step(
+fn seal_next(
     tls: &mut ServerConnection,
     frame: &Write,
     sealed: usize,
@@ -377,7 +404,7 @@ fn seal_step(
     if total > MAX_PACKET_BYTES {
         return Err("tls_application_boundary");
     }
-    let end = total.min(sealed + SEALED_STEP);
+    let end = total.min(sealed + RECORD_BODY);
     let head = frame.bytes.as_slice();
     let payload = frame
         .payload
@@ -386,30 +413,26 @@ fn seal_step(
     let of_head = &head[sealed.min(head.len())..end.min(head.len())];
     let of_payload = &payload[sealed.saturating_sub(head.len())..end.saturating_sub(head.len())];
     if of_head.is_empty() {
-        frame_ciphertext(tls, of_payload, None, ciphertext)?;
+        seal_record(tls, of_payload, &[], ciphertext)?;
     } else {
-        frame_ciphertext(tls, of_head, Some(of_payload), ciphertext)?;
+        seal_record(tls, of_head, of_payload, ciphertext)?;
     }
     Ok(end)
 }
 
-/// Seals `header` then `payload`, one frame or a part of one that starts
-/// and ends with a record, into `ciphertext`, which it clears first.
-fn frame_ciphertext(
+/// Seals `header` then `payload`, `RECORD_BODY` bytes at most, as one
+/// record into `ciphertext`, which it clears first.
+fn seal_record(
     tls: &mut ServerConnection,
     header: &[u8],
-    payload: Option<&[u8]>,
+    payload: &[u8],
     ciphertext: &mut Vec<u8>,
 ) -> Result<(), &'static str> {
-    let payload = payload.unwrap_or(&[]);
-    let total = header
-        .len()
-        .checked_add(payload.len())
-        .ok_or("tls_application_boundary")?;
-    if total == 0 || total > MAX_PACKET_BYTES || tls.wants_write() {
+    let total = header.len() + payload.len();
+    if total == 0 || total > RECORD_BODY || tls.wants_write() {
         return Err("tls_application_boundary");
     }
-    let expected = total + total.div_ceil(RECORD_BODY) * record_overhead(tls)?;
+    let expected = total + record_overhead(tls)?;
     ciphertext.clear();
     ciphertext
         .try_reserve_exact(expected)
@@ -417,64 +440,31 @@ fn frame_ciphertext(
     // Control output was drained. Seal exactly these bytes and verify their
     // ciphertext extent before letting any record near the transport.
     // An unexpected key-update/alert insertion fails closed at this boundary.
-    // Pass them as one contiguous plaintext slice so rustls emits
-    // ceil(total / RECORD_BODY) records rather than splitting header and payload
-    // into separate AEAD records.
-    if payload.is_empty() {
-        if tls
-            .writer()
-            .write(header)
-            .map_err(|_| "tls_application_encode")?
-            != header.len()
-        {
-            return Err("tls_application_buffer");
-        }
+    // Header and payload share the record: the two slices of one vectored
+    // write are sealed together, without a copy that joins them. A short
+    // pair is joined on the stack: a vectored write allocates its list.
+    let mut writer = tls.writer();
+    let written = if payload.is_empty() {
+        writer.write(header)
     } else if total <= 2048 {
         let mut stack = [0u8; 2048];
         stack[..header.len()].copy_from_slice(header);
         stack[header.len()..total].copy_from_slice(payload);
-        if tls
-            .writer()
-            .write(&stack[..total])
-            .map_err(|_| "tls_application_encode")?
-            != total
-        {
-            return Err("tls_application_buffer");
-        }
+        writer.write(&stack[..total])
     } else {
-        let mut merged = Vec::new();
-        merged
-            .try_reserve_exact(total)
-            .map_err(|_| "allocation_failed")?;
-        merged.extend_from_slice(header);
-        merged.extend_from_slice(payload);
-        if tls
-            .writer()
-            .write(&merged)
-            .map_err(|_| "tls_application_encode")?
-            != total
-        {
-            return Err("tls_application_buffer");
-        }
+        writer.write_vectored(&[io::IoSlice::new(header), io::IoSlice::new(payload)])
+    };
+    if written.map_err(|_| "tls_application_encode")? != total {
+        return Err("tls_application_buffer");
     }
+    // The default Write::write_vectored accepts only its first nonempty
+    // slice: this extracts one record, within the bound.
     let mut sink = BoundedCiphertext {
         bytes: ciphertext,
         limit: expected,
     };
-    // The default Write::write_vectored accepts only its first nonempty
-    // slice. Each pass therefore extracts one record, within this bound.
-    for _ in 0..total.div_ceil(RECORD_BODY) {
-        if !tls.wants_write() {
-            break;
-        }
-        if tls
-            .write_tls(&mut sink)
-            .map_err(|_| "tls_application_encode")?
-            == 0
-        {
-            return Err("tls_application_encode");
-        }
-    }
+    tls.write_tls(&mut sink)
+        .map_err(|_| "tls_application_encode")?;
     if tls.wants_write() || ciphertext.len() != expected {
         return Err("tls_application_boundary");
     }
@@ -846,10 +836,13 @@ impl Task {
         {
             let time = self.core.write_now();
             let sealed = if let [frame] = scratch.write_batch.as_slice() {
-                frame_ciphertext(
+                seal_record(
                     &mut self.state,
                     &frame.bytes,
-                    frame.payload.as_ref().map(SharedBytes::as_slice),
+                    frame
+                        .payload
+                        .as_ref()
+                        .map_or(&[][..], SharedBytes::as_slice),
                     &mut scratch.ciphertext,
                 )
             } else {
@@ -857,10 +850,10 @@ impl Task {
                 for f in &scratch.write_batch {
                     f.append_to_vec(&mut scratch.coalesce_bytes);
                 }
-                frame_ciphertext(
+                seal_record(
                     &mut self.state,
                     &scratch.coalesce_bytes,
-                    None,
+                    &[],
                     &mut scratch.ciphertext,
                 )
             };
@@ -897,7 +890,7 @@ impl Task {
                 }
             }
             let mut ciphertext = Vec::new();
-            match seal_step(&mut self.state, &frame, 0, &mut ciphertext) {
+            match seal_next(&mut self.state, &frame, 0, &mut ciphertext) {
                 Ok(sealed) => (frame, ciphertext, sealed),
                 Err(code) => {
                     self.machine.unsealed.push(frame.correlation);
@@ -1005,11 +998,11 @@ impl Task {
         Ok(())
     }
 
-    /// Seals the next step of a frame whose last one has left, behind the
-    /// answer to a key update the peer asked for meanwhile. `None`: the step
+    /// Seals the next record of a frame whose last one has left, behind the
+    /// answer to a key update the peer asked for meanwhile. `None`: the record
     /// is sealed; otherwise that answer has not left whole, and whether the
     /// attempt advanced.
-    fn next_step(&mut self, encoded: &mut Encoded) -> Result<Option<bool>, &'static str> {
+    fn next_record(&mut self, encoded: &mut Encoded) -> Result<Option<bool>, &'static str> {
         let _ = self
             .state
             .writer()
@@ -1022,7 +1015,7 @@ impl Task {
                 return Ok(Some(flushed != Flush::Sent(0)));
             }
         }
-        encoded.sealed = seal_step(
+        encoded.sealed = seal_next(
             &mut self.state,
             &encoded.frame,
             encoded.sealed,
@@ -1055,7 +1048,7 @@ impl Task {
             return Ok(false);
         };
         if encoded.offset == encoded.ciphertext.len()
-            && let Some(advanced) = self.next_step(encoded)?
+            && let Some(advanced) = self.next_record(encoded)?
         {
             return Ok(advanced);
         }
@@ -1219,13 +1212,11 @@ impl Task {
         // next turn reads again.
         let mut short = false;
         while scratch.incoming_batch.len() < limit {
-            let starved_before = self.machine.parser.starved_partial();
             let parsed = self.machine.parser.packet(
                 &mut Plaintext(&mut self.state),
                 self.clock.as_ref(),
                 &mut cached_fixed,
             );
-            self.machine.parser.rebase_starved(starved_before);
             match parsed {
                 Ok(Some(packet)) => {
                     if matches!(packet, Incoming::Packet { .. }) {
@@ -1392,7 +1383,9 @@ impl Task {
         if self.machine.output.is_some() || !self.state.wants_write() {
             self.machine.control_pending = None;
         }
+        self.core.read_hurried(&mut self.machine.parser);
         progress |= self.input_turn(scratch)?;
+        self.core.count_arriving(&mut self.machine.parser);
         // Nothing a follow-up turn could act on without an event: the read
         // debt is paid (EAGAIN or a short rest), the TLS state holds no
         // plaintext (`wants_read`, checked whatever ended the turn), no frame or control record is pending, no lane is
@@ -1507,6 +1500,7 @@ impl Driven for Task {
         task.hold_finish();
         task.close_notify(code);
         task.core.stop(code);
+        task.core.move_arriving(&mut task.machine.parser, 0);
         let active = task
             .machine
             .output
@@ -2952,6 +2946,37 @@ mod tests {
         (task, connection, client, scratch)
     }
 
+    /// A packet announced long takes the memory of what has arrived of it on
+    /// TLS too (`a_packet_announced_long_holds_what_has_arrived`).
+    #[test]
+    fn an_encrypted_packet_announced_long_holds_what_has_arrived() {
+        use crate::net::tests::{arrived, counted, in_pieces, whole};
+        const TOTAL: usize = 1 << 20;
+        let pki = pki();
+        let (mut task, connection, mut client, mut scratch) = direct(&pki);
+        let (bytes, pieces) = in_pieces(TOTAL);
+        let header = bytes.len() - TOTAL;
+        let mut sent = 0;
+        for piece in pieces {
+            let part = &bytes[sent..sent + piece];
+            sent += piece;
+            std::thread::scope(|scope| {
+                scope.spawn(|| client.write_all(part).unwrap());
+                let end = Instant::now() + SET_UP;
+                while !arrived(&task.machine.parser, sent - header)
+                    && connection.queued_incoming() == 0
+                {
+                    assert!(Instant::now() < end, "{sent} bytes sent, not read");
+                    task.readable(false);
+                    task.turn(&mut scratch).unwrap();
+                    counted(&task.core, &task.machine.parser);
+                }
+            });
+        }
+        whole(&connection, &bytes[header..]);
+        assert_eq!(task.core.arriving.as_ref().unwrap().held(), (0, 0));
+    }
+
     /// A frame with an hour of message expiry left, correlated `sequence`:
     /// sealed and boxed with the time of its write (`Next::Boxed`).
     fn timed(sequence: u64) -> Write {
@@ -3210,23 +3235,21 @@ mod tests {
         (frame, whole)
     }
 
-    /// What a step of `SEALED_STEP` bytes takes once sealed.
-    const SEALED: usize = SEALED_STEP + SEALED_STEP.div_ceil(RECORD_BODY) * RECORD_OVERHEAD;
+    /// What a full record takes once sealed.
+    const SEALED: usize = RECORD_BODY + RECORD_OVERHEAD;
 
-    /// A long frame is sealed by steps, each once the socket has taken the
-    /// one before: whatever its length, no more than one step is kept
+    /// A long frame is sealed by records, each once the socket has taken
+    /// the one before: whatever its length, no more than one is kept
     /// encrypted. The client reads the frame whole, and it is reported
-    /// once. Lengths on each side of a record and of a step among them.
+    /// once. Lengths on each side of a record among them.
     #[test]
-    fn a_long_frame_keeps_one_step_encrypted_at_most() {
+    fn a_long_frame_keeps_one_record_encrypted_at_most() {
         let pki = pki();
         for payload in [
+            RECORD_BODY - 8,
             RECORD_BODY - 7,
             RECORD_BODY - 6,
-            SEALED_STEP - 8,
-            SEALED_STEP - 7,
-            SEALED_STEP - 6,
-            3 * SEALED_STEP + 5,
+            3 * RECORD_BODY + 5,
             1 << 20,
         ] {
             let (mut task, connection, mut client, mut scratch) = direct(&pki);
@@ -3236,8 +3259,8 @@ mod tests {
             let end = Instant::now() + SET_UP;
             while received.len() < whole.len() {
                 assert!(Instant::now() < end, "{payload}: {} bytes", received.len());
-                // The socket takes a part of a step at each attempt.
-                connection.script_writes(&[super::ScriptedWrite::AtMost(50_000); 3]);
+                // The socket takes a part of a record at each attempt.
+                connection.script_writes(&[super::ScriptedWrite::AtMost(10_000); 3]);
                 task.turn(&mut scratch).unwrap();
                 if let Some(encoded) = &task.machine.output {
                     assert!(
@@ -3264,17 +3287,17 @@ mod tests {
     }
 
     /// A key update the client asks for while a long frame leaves is
-    /// answered before the next step, which is sealed under the new keys:
+    /// answered before the next record, which is sealed under the new keys:
     /// the client reads the frame whole. An answer the socket does not take
     /// counts in the time of the frame's write.
     #[test]
-    fn a_key_update_asked_for_in_the_middle_of_a_long_frame_is_answered_between_two_steps() {
+    fn a_key_update_asked_for_in_the_middle_of_a_long_frame_is_answered_between_two_records() {
         let pki = pki();
         for refused in [false, true] {
             let (mut task, connection, mut client, mut scratch) = direct(&pki);
-            let (frame, whole) = long(3 * SEALED_STEP);
+            let (frame, whole) = long(3 * RECORD_BODY);
             connection.try_send_outgoing(frame).unwrap();
-            // The first step leaves but for its last byte.
+            // The first record leaves but for its last byte.
             connection.script_writes(&[
                 super::ScriptedWrite::AtMost(SEALED - 1),
                 super::ScriptedWrite::WouldBlock,
@@ -3291,9 +3314,9 @@ mod tests {
                 connection.script_writes(&[super::ScriptedWrite::WouldBlock]);
                 task.turn(&mut scratch).unwrap();
             }
-            assert_eq!(task.machine.output.as_ref().unwrap().sealed, SEALED_STEP);
+            assert_eq!(task.machine.output.as_ref().unwrap().sealed, RECORD_BODY);
             if refused {
-                // The step's last byte leaves; the answer does not.
+                // The record's last byte leaves; the answer does not.
                 let now = Instant::now();
                 connection.script_writes(&[
                     super::ScriptedWrite::AtMost(1),
@@ -3302,7 +3325,7 @@ mod tests {
                 connection.set_write_clock(&[now]);
                 let turn = task.turn(&mut scratch).unwrap();
                 assert!(task.state.wants_write(), "no answer waits");
-                assert_eq!(task.machine.output.as_ref().unwrap().sealed, SEALED_STEP);
+                assert_eq!(task.machine.output.as_ref().unwrap().sealed, RECORD_BODY);
                 assert_eq!(turn.deadline, Some(now + TEST_WRITE_TIMEOUT));
                 connection.script_writes(&[super::ScriptedWrite::WouldBlock]);
                 connection.set_write_clock(&[now + TEST_WRITE_TIMEOUT]);

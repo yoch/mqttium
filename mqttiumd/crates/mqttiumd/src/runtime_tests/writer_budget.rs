@@ -56,13 +56,13 @@ fn budget_holds(runtime: &Runtime<'_>, what: &str) -> (usize, usize) {
 
 /// The publications of each publisher of the case: within the
 /// broker's Receive Maximum, unacknowledged.
-const PUBLICATIONS: u8 = 6;
+const PUBLICATIONS: u8 = 8;
 
 /// Two subscribers of `b` (the stored messages have eight bytes, so their
 /// deliveries are read as pages of stored work) and two publishers; a pinger
 /// whose output the test holds takes the only frame the coordinator may
 /// have in flight, and the effect box is lowered to sixteen places.
-/// Six QoS 1 publications of each publisher are then received: their PUBACKs and
+/// Eight QoS 1 publications of each publisher are then received: their PUBACKs and
 /// deliveries wait in the box for a frame, the box fills, and the
 /// business answers of the writer behind it are refused and stay queued
 /// as inputs, or the packets behind them wait for the box. The coordinator must then wait quietly (no wait for an

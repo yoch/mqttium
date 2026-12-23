@@ -138,6 +138,60 @@ fn big_publish(level: u8, payload: usize) -> Vec<u8> {
     packet
 }
 
+/// A client that takes nothing of what it is sent is closed at
+/// `mqttiumd_write_timeout`; one that reads a little at a time, though it
+/// takes longer in all, is not and reads everything.
+#[test]
+fn a_client_is_closed_when_it_takes_nothing_not_when_it_is_slow() {
+    const PAYLOAD: usize = 1_000_000;
+    let dir = temp_dir("write-timeout");
+    let broker = Broker::start(&dir, "mqttiumd_write_timeout 2\n");
+    let subscriber = |id: &[u8]| {
+        let (mut stream, _) = connect(broker.addr, id, 4);
+        socket2::SockRef::from(&stream)
+            .set_recv_buffer_size(4_096)
+            .unwrap();
+        stream.write_all(&[0x82, 6, 0, 1, 0, 1, b't', 0]).unwrap();
+        assert_eq!(read_packet(&mut stream).unwrap().0, 0x90, "SUBACK");
+        stream
+    };
+    let (mut slow, silent) = (subscriber(b"slow"), subscriber(b"silent"));
+    let (mut publisher, _) = connect(broker.addr, b"publisher", 4);
+    // Ten PUBLISH at QoS 0: more than the sockets hold.
+    let length = PAYLOAD + 3;
+    let mut publish = vec![0x30];
+    publish.extend(
+        (0..3).map(|at| ((length >> (7 * at)) & 0x7f) as u8 | if at < 2 { 0x80 } else { 0 }),
+    );
+    publish.extend_from_slice(&[0, 1, b't']);
+    publish.resize(4 + length, b'x');
+    let started = std::time::Instant::now();
+    for _ in 0..10 {
+        publisher.write_all(&publish).unwrap();
+    }
+    let mut left = 10 * publish.len();
+    let mut part = vec![0u8; publish.len() / 4];
+    while left > 0 {
+        let count = slow.read(&mut part).expect("the slow client is served");
+        assert!(count > 0, "closed, {left} bytes left");
+        left -= count;
+        // About five seconds in all.
+        std::thread::sleep(Duration::from_secs(5) * count as u32 / (10 * publish.len()) as u32);
+    }
+    let took = started.elapsed();
+    assert!(took > Duration::from_secs(4), "read in {took:?}");
+    let journal = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+    let closed: Vec<_> = journal
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|record| record["kind"] == "connection_closed")
+        .map(|record| record["details"]["code"].clone())
+        .collect();
+    assert_eq!(closed, ["write_timeout"], "{journal}");
+    drop((silent, slow, publisher, broker));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `max_packet_size 100` is announced to an MQTT 5 client; a larger packet
 /// from it is answered DISCONNECT 0x95 and the connection closed; an MQTT
 /// 3.1.1 client's connection is closed (Mosquitto 2.1.4, run R13).

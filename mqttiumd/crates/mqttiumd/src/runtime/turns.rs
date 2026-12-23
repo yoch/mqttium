@@ -381,6 +381,7 @@ mod tests {
 
         line.begin(b, ON, read(2));
         line.begin(a, NEXT, read(3));
+        line.end(b, read(2), false);
         line.wait(b, ON);
         line.end(a, read(1), false);
         line.end(a, read(3), true);

@@ -2114,6 +2114,8 @@ fn qos1_refusal_uses_a_puback_reason_and_retains_its_credit_until_terminal() {
 /// the last one is reported, for both.
 fn two_messages_given(world: &mut World) {
     let session = SessionId::new(1);
+    world.applied(product_settings(CONN, 8));
+    assert!(world.drain().is_empty());
     let mut reported = Vec::new();
     for (index, length) in [(0, 6 << 10), (1, 12 << 10)] {
         let publication = PublicationId::new(
@@ -5020,8 +5022,14 @@ fn unsubscribe(connection: u64, packet: u16, topic: &[u8]) -> Input {
 }
 
 fn product_world() -> World {
+    product_world_of(2)
+}
+
+/// `product_world`, with a table of `deliveries` rows.
+fn product_world_of(deliveries: u32) -> World {
     let mut product_config = config();
     product_config.max_routes = bound(4);
+    product_config.max_deliveries = bound(deliveries);
     let mut world = World::with(product_config, EPOCH, CAPACITY);
     world.applied(page(&fixture(EPOCH), true));
     world.applied(connect(CONN, b"p1-producer"));
@@ -5944,8 +5952,10 @@ fn a_burst_of_long_messages_leaves_the_room_full() {
 #[test]
 fn a_qos0_message_that_lacks_room_knows_who_holds_it() {
     use crate::contract::pubsub::Qos0DropReason;
+    // Room for the first message and what it counts for two receivers.
+    const LIMIT: u64 = (1 << 20) + (1 << 10);
     let none = vec![(None, 2, Qos0DropReason::CapacityExceeded)];
-    let mut world = burst_world_of(1 << 20);
+    let mut world = burst_world_of(LIMIT);
     world.applied(qos0_of(1, 1 << 20));
     let first = run_volatile(&mut world);
     assert!(losses(&first).is_empty());
@@ -5954,7 +5964,7 @@ fn a_qos0_message_that_lacks_room_knows_who_holds_it() {
     world.applied(qos0_of(2, 1 << 10));
     assert_eq!(losses(&run_volatile(&mut world)), none);
     let missing = world.owner.take_qos0_lack().expect("it had no room");
-    let over = world.owner.pubsub.volatile.counted() + (1 << 10) - (1 << 20);
+    let over = world.owner.pubsub.volatile.counted() + (1 << 10) - LIMIT;
     assert!((over..over + (1 << 16) + 1024).contains(&missing.bytes));
     assert_eq!((missing.places, world.owner.take_qos0_lack()), (0, None));
     let (one, other) = (volatile_frames(&first, 12), volatile_frames(&first, 11));
@@ -7444,6 +7454,7 @@ fn product_pubsub_oversized_claim_not_yet_discarded_is_sent_on_a_larger_connecti
     let claim = pubsub_flight(&mut world, work_available());
     world.applied(committed(&claim));
     assert!(world.drain().is_empty());
+    let store = world.owner.pubsub.stored();
     world.applied(Input::ConnectionClosed {
         connection: ConnectionGeneration::new(CONN),
     });
@@ -7453,6 +7464,7 @@ fn product_pubsub_oversized_claim_not_yet_discarded_is_sent_on_a_larger_connecti
         world.sent(connect(CONN + 1, b"p1-producer")),
         ["EmitConnack"]
     );
+    load_work(&mut world, &store, None);
     world.applied(work_available());
     let publish = world.drain();
     assert_eq!(kinds(&publish), ["EmitPublish"]);
@@ -7640,13 +7652,14 @@ fn product_pubsub_unknown_earlier_claim_cannot_be_overtaken_by_a_new_claim() {
 
 #[test]
 fn product_pubsub_late_claim_result_does_not_overtake_earlier_replay_after_takeover() {
-    let mut world = product_world();
+    let mut world = product_world_of(4);
     world.applied(product_settings(CONN, 2));
     load_work(&mut world, &[work_item(0), work_item(1)], None);
     let first = pubsub_flight(&mut world, work_available());
     world.applied(committed(&first));
     world.drain();
     let second = pubsub_flight(&mut world, work_available());
+    let store = world.owner.pubsub.stored();
     world.applied(product_settings(CONN + 1, 2));
     world.sent(connect(CONN + 1, b"p1-producer"));
     world.applied(committed(&second));
@@ -7654,6 +7667,7 @@ fn product_pubsub_late_claim_result_does_not_overtake_earlier_replay_after_takeo
         world.drain().is_empty(),
         "later known claim cannot bypass an earlier exchange that must be replayed"
     );
+    load_work(&mut world, &store, None);
     world.applied(work_available());
     let first_replay = world.drain();
     assert!(
@@ -7834,7 +7848,7 @@ fn product_pubsub_unknown_claim_and_finish_resolve_the_original_operation() {
 
 #[test]
 fn product_pubsub_reconnect_replays_same_claims_under_smaller_peer_window() {
-    let mut world = product_world();
+    let mut world = product_world_of(4);
     world.applied(product_settings(CONN, 2));
     load_work(&mut world, &[work_item(0), work_item(1)], None);
     for raw in 1..=2 {
@@ -7849,6 +7863,7 @@ fn product_pubsub_reconnect_replays_same_claims_under_smaller_peer_window() {
         world.sent(work_available()).is_empty(),
         "no periodic live retransmission"
     );
+    let store = world.owner.pubsub.stored();
     world.applied(Input::ConnectionClosed {
         connection: ConnectionGeneration::new(CONN),
     });
@@ -7858,6 +7873,7 @@ fn product_pubsub_reconnect_replays_same_claims_under_smaller_peer_window() {
         world.sent(connect(CONN + 1, b"p1-producer")),
         ["EmitConnack"]
     );
+    load_work(&mut world, &store, None);
     world.applied(work_available());
     let replay = world.drain();
     assert!(

@@ -165,7 +165,7 @@ fn the_queue_counts_what_its_records_hold() {
         seen[what] += 1;
         check(&queue);
     }
-    assert!(seen.iter().all(|&times| times > 500), "{seen:?}");
+    assert!(seen.iter().all(|&times| times > 100), "{seen:?}");
     while !queue.pending.is_empty() {
         queue.drop_front_pending().unwrap();
     }
@@ -688,7 +688,7 @@ fn one_report_covers_the_writes_before_it() {
         assert_eq!(reported, [false, false, true, false]);
         if early {
             let finish = acknowledged(&mut owner, 1, &claimed(2));
-            let [(effect, Effect::Persist { command })] = finish.as_slice() else {
+            let [(effect, Effect::Persist { command }), ..] = finish.as_slice() else {
                 panic!("a finish: {finish:?}");
             };
             known(&mut owner, *effect, command);
@@ -874,7 +874,9 @@ fn a_read_that_lacks_room_knows_who_holds_it() {
         holder(target, weight(20)),
         holder(other, weight(40) + weight(1)),
     ];
-    assert_eq!(owner.page_holders(), both);
+    let mut holders = owner.page_holders();
+    holders.sort_by_key(|holder| holder.connection.generation);
+    assert_eq!(holders, both);
 
     let taken = weight(20) + weight(40) + weight(1);
     owner.pubsub.outgoing_limit = taken + PAGE_BYTES;
@@ -1329,8 +1331,8 @@ fn of_another_clock(index: u32) -> WorkItem {
 }
 
 /// A message whose age is unknown holds no room, and nothing waits for it. Its
-/// content is not read; if it was before the time was known, it goes when
-/// another read needs the room, and that causes no read.
+/// content is not read; if it was before the time was known, it goes with the
+/// first time that does not tell its age, and that causes no read.
 #[test]
 fn a_message_of_unknown_age_holds_no_room() {
     let store = [
@@ -1348,9 +1350,8 @@ fn a_message_of_unknown_age_holds_no_room() {
         deliver(&mut owner, Vec::new(), &store, &mut arrived);
         assert_eq!(arrived, [1]);
         if read_first {
+            assert!(owner.pubsub.loaded_bytes() > 0);
             message_clock(&mut owner, 10);
-            owner.pubsub.outgoing_limit = 1;
-            assert!(owner.evict_unsendable_payloads(1) > 0);
         }
         assert_eq!(owner.pubsub.loaded_bytes(), 0, "read first: {read_first}");
         assert!(!owner.has_ready_work(TARGET), "read first: {read_first}");

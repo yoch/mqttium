@@ -144,6 +144,7 @@ pub(super) fn subscriber(
     let (generation, mut client) = peer(runtime);
     let connect = codec::Connect {
         keep_alive: 0,
+        max_packet_size: codec::ANNOUNCED_PACKET_BYTES,
         receive_maximum,
         expiry,
         ..connect_packet(client_id)
@@ -212,7 +213,7 @@ pub(super) fn six_subscribers_wait_to_read(writers: Writers) {
         publisher.publish(runtime, b'b', b"0123456789");
         let mut most = 0;
         let mut waited = false;
-        let (_, end) = served(runtime, Duration::from_secs(2), |r| {
+        let (_, end) = served(runtime, Duration::from_secs(1), |r| {
             most = most.max(charged_reads(r));
             waited |= !r.read_line.is_empty();
             false
@@ -310,12 +311,12 @@ fn direct_a_retired_session_leaves_the_line_of_the_reads() {
 }
 
 /// Without delivery shards, a message longer than the whole room waits behind
-/// four short ones that their connections have not written, while short ones
+/// three short ones that their connections have not written, while short ones
 /// keep coming for other sessions. Those wait behind it: it leaves once half
 /// of the room is free, and they follow.
 fn a_long_message_leaves_before_the_short_ones_that_come_after_it(writers: Writers) {
     with_writers(writers, 64, 4, |runtime| {
-        let mut receivers: Vec<_> = (b'0'..b'8')
+        let mut receivers: Vec<_> = (b'0'..b'5')
             .map(|topic| {
                 let id = [b't', topic];
                 let (generation, client) = subscriber(runtime, &id, 8, SessionExpiry::Never, topic);
@@ -326,20 +327,20 @@ fn a_long_message_leaves_before_the_short_ones_that_come_after_it(writers: Write
         let mut publisher = Publisher::new(runtime, b"turn-publisher");
         // Sixteen bytes each, with the topic.
         let short = [b's'; 15];
-        for (topic, generation, _) in &receivers[..4] {
+        for (topic, generation, _) in &receivers[..3] {
             runtime.peers[generation].io.hold_output(true);
             publisher.publish(runtime, *topic, &short);
         }
         publisher.publish(runtime, b'l', &[b'l'; 200]);
-        let (waits, end) = served(runtime, Duration::from_secs(5), |r| r.read_line.len() == 1);
-        assert!(waits, "it does not wait: {}", page_state(runtime, &end));
-        let mut frames = Vec::new();
-        for made in 0..2 {
-            publisher.publish(runtime, receivers[4 + made].0, &short);
-            frames.extend(received(&mut long));
-            assert!(frames.is_empty(), "sent without room: {frames:x?}");
-            runtime.peers[&receivers[made].1].io.hold_output(false);
+        for (topic, _, _) in &receivers[3..] {
+            publisher.publish(runtime, *topic, &short);
         }
+        let (waits, end) = served(runtime, Duration::from_secs(1), |r| r.read_line.len() == 3);
+        assert!(waits, "they do not wait: {}", page_state(runtime, &end));
+        let mut frames = received(&mut long);
+        assert!(frames.is_empty(), "sent without room: {frames:x?}");
+        // The end of the third one is reported: it took more than half.
+        runtime.peers[&receivers[2].1].io.hold_output(false);
         let (sent, end) = served(runtime, PATIENCE, |_| {
             frames.extend(received(&mut long));
             publications(&frames, b'l') == 1
@@ -349,7 +350,7 @@ fn a_long_message_leaves_before_the_short_ones_that_come_after_it(writers: Write
             "{writers:?}: the long message still waits, half of the room free: {}",
             page_state(runtime, &end)
         );
-        for (_, _, client) in &mut receivers[4..6] {
+        for (_, _, client) in &mut receivers[3..] {
             let mut frames = Vec::new();
             let (sent, end) = served(runtime, PATIENCE, |_| {
                 frames.extend(received(client));
@@ -357,7 +358,7 @@ fn a_long_message_leaves_before_the_short_ones_that_come_after_it(writers: Write
             });
             assert!(sent, "{writers:?}: {}", page_state(runtime, &end));
         }
-        for (_, generation, _) in &receivers[2..4] {
+        for (_, generation, _) in &receivers[..2] {
             runtime.peers[generation].io.hold_output(false);
         }
     });

@@ -535,7 +535,10 @@ fn a_claim_goes_after_every_row_held() {
     );
     assert_eq!(sent(&admitted(&mut owner, effect, &claim)), [claimed]);
 
+    let store = owner.pubsub.stored();
     resume(&mut owner, ConnectionGeneration::new(12));
+    let (read, _) = scan(&mut owner);
+    let _ = page(&mut owner, read, &store, None);
     assert_eq!(
         sent_of_all_work(&mut owner),
         [first.delivery, claimed],
