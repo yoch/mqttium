@@ -867,7 +867,9 @@ received them. When the store holds some for it, published while it was absent
 or copied by its SUBSCRIBE, the live ones wait in the queue of its connection
 until those are sent. They are read in the order of all the stored messages, so
 a session that is slow to acknowledge QoS 1 or 2 messages stored before them
-waits longer. The queue keeps the oldest 1,024 and drops the newest, as above.
+waits longer. The queue keeps the oldest 1,024 and drops the newest, as above:
+while many retained values are sent to a slow client, the live messages beyond
+that number are dropped and counted.
 
 At QoS 0, a message may be lost, and in three rare cases a client may miss a
 retained value or read an older one after it:

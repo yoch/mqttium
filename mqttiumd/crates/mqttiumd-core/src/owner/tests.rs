@@ -5108,12 +5108,6 @@ fn pubsub_flight(world: &mut World, input: Input) -> Flight {
             replayed: 0,
             replayed_qos0: Some(0),
         },
-        Recipe::TimedReplaySubscriptions(c) => CommitFacts::SubscriptionsChanged {
-            session: c.replay.update.session,
-            route_revision: c.replay.update.route_revision.checked_next().unwrap(),
-            replayed: 0,
-            replayed_qos0: Some(0),
-        },
         Recipe::RetainedQos0(c) => CommitFacts::RetainedQos0Stored {
             publication: c.publication,
         },
@@ -5887,7 +5881,7 @@ fn a_row_committed_after_a_later_one_keeps_the_lane_closed() {
 }
 
 /// With shards, a row is said before the read that finds it is asked for.
-/// A read may go on, or begin, in between: past the row, it opens no lane.
+/// The read that goes on in between is past the row: it opens no lane.
 #[test]
 fn a_row_said_between_two_pages_keeps_the_lane_closed() {
     let session = SessionId::new(2);
@@ -5907,6 +5901,7 @@ fn a_row_said_between_two_pages_keeps_the_lane_closed() {
     let read = work_turn(&mut world, session).expect("a read");
     let _ = world.drain();
     world.applied(qos0_packet(CONN, 1, b"p1/example"));
+    assert!(volatile_frames(&run_volatile(&mut world), 11).is_empty());
     let next = Some(row.delivery);
     world.applied(Input::WorkPage {
         effect: read,
@@ -5918,12 +5913,15 @@ fn a_row_said_between_two_pages_keeps_the_lane_closed() {
     said(&mut world, 1);
     world.applied(committed(&consume));
     assert_eq!(kinds(&world.drain()), ["EmitQos0"]);
-    for _ in 0..3 {
-        idle_turn(&mut world, session);
-        assert!(volatile_frames(&run_volatile(&mut world), 11).is_empty());
-    }
+    let read = work_turn(&mut world, session).expect("a read");
+    let generation = world.owner.connection_of(session).expect("connected");
+    let going_on = world.owner.pubsub.connections.loading_of(generation);
+    assert_eq!(going_on.expect("a read").after, next);
+    nothing_stored(&mut world, session, read);
+    let _ = work_turn(&mut world, session);
+    assert!(volatile_frames(&run_volatile(&mut world), 11).is_empty());
     world.owner.shard_notify_dirty(session, true);
-    for _ in 0..2 {
+    for _ in 0..3 {
         idle_turn(&mut world, session);
     }
     assert_eq!(volatile_frames(&run_volatile(&mut world), 11).len(), 1);
@@ -5944,23 +5942,51 @@ fn a_subscribe_known_from_its_receipt_agrees_with_its_late_answer() {
                 tick: 1,
             },
         });
-        let flight = pubsub_flight(&mut world, subscribe(11, 9, b"fresh"));
-        world.applied(deadline(flight.deadline));
+        let route_revision = world.owner.route_revision.unwrap().checked_next().unwrap();
+        // It reserves the places of the copies it may bring.
+        let grant = TurnGrant {
+            work_limit: WorkUnits::new(512),
+        };
+        let outcome = (world.owner).step_checked(subscribe(11, 9, b"fresh"), grant);
+        assert!(
+            matches!(outcome, StepOutcome::Applied { .. }),
+            "{outcome:?}"
+        );
+        let submitted = world.drain();
+        assert_eq!(kinds(&submitted), ["Persist", "ArmDeadline"]);
+        let (command_effect, Effect::Persist { command }) = &submitted[0] else {
+            panic!("a command")
+        };
+        let Effect::ArmDeadline { token, .. } = submitted[1].1 else {
+            panic!("a deadline")
+        };
+        world.applied(deadline(token));
         let resolution = world.drain();
         assert_eq!(kinds(&resolution), ["ResolveAndFence", "ArmDeadline"]);
-        let from_receipt = Input::StoreResult {
-            effect: resolution[0].0,
-            operation: flight.operation,
-            reply: StoreReply::Outcome(StoreOutcome::Committed(flight.facts.in_receipt())),
+        let answer = |effect, replayed_qos0| Input::StoreResult {
+            effect,
+            operation: command.recipe.operation(),
+            reply: StoreReply::Outcome(StoreOutcome::Committed(
+                CommitFacts::SubscriptionsChanged {
+                    session,
+                    route_revision,
+                    replayed: 0,
+                    replayed_qos0,
+                },
+            )),
         };
-        let (first, late) = if receipt_first {
-            (from_receipt, committed(&flight))
-        } else {
-            (committed(&flight), from_receipt)
-        };
+        let mut answers = [
+            answer(resolution[0].0, None),
+            answer(*command_effect, Some(0)),
+        ];
+        if !receipt_first {
+            answers.reverse();
+        }
+        let [first, late] = answers;
         world.applied(first);
         assert_eq!(kinds(&world.drain()), ["EmitSuback"]);
-        absorbed(&mut world, late);
+        world.applied(late);
+        assert!(world.drain().is_empty());
         world.applied(qos0_packet(CONN, 1, b"p1/example"));
         let mut read = vec![volatile_frames(&run_volatile(&mut world), 11).len()];
         for _ in 0..2 {
