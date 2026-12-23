@@ -1212,7 +1212,8 @@ fn a_message_to_many_counts_its_payload_once() {
             })
             .collect();
         let (mut source, _) = Client::session(broker.addr, "source", true, 0);
-        let payload = vec![b'p'; 1 << 20];
+        // The largest packet, but for a few bytes.
+        let payload = vec![b'p'; (1 << 20) - 16];
         source.send(&publish("big", 0, false, 0, None, &payload));
         for receiver in &mut receivers {
             assert!(receiver.next_message().payload == payload);
