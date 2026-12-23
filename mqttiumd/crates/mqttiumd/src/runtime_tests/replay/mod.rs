@@ -1639,6 +1639,7 @@ impl World {
         let lane = &mut self.accepted;
         let accepts_drained = match super::start::accept_from(
             runtime,
+            crate::security::ListenerId(0),
             || {
                 Ok(lane.pop_front().map_or(
                     super::start::AcceptLane::Empty,

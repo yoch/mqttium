@@ -440,7 +440,7 @@ fn prepare_listeners(
                 // As many as the settings say once the run has them.
                 open: 0,
                 places: crate::net::Places::new(security::MAX_UNAUTHENTICATED),
-                silent: std::collections::BTreeSet::new(),
+                arriving: 0,
             },
             bind: Bind {
                 listener: id,
@@ -2054,10 +2054,10 @@ pub(super) enum AcceptLane<T> {
     Stopped,
 }
 
-/// Takes up to 32 accepted transports. `Some(true)`: the lane was found
-/// empty, or what it holds waits for close credit or for room
+/// Takes up to 32 accepted transports of each lane. `Some(true)`: each was
+/// found empty, or what it holds waits for close credit or for room
 /// (`Runtime::accept_waits`) and the loop may wait: the pass that returns it
-/// asks for the next one (`AcceptHold`); `None`: the stop closed it. A
+/// asks for the next one (`AcceptHold`); `None`: the stop closed one. A
 /// transport that waits has no CONNECT deadline yet: it starts when the
 /// runtime takes it (`Runtime::accept`).
 /// While the lane's four places are full the acceptor blocks, and further
@@ -2067,12 +2067,18 @@ pub(super) fn accept_some(
     acceptors: &[Acceptor],
     cancel: &AtomicBool,
 ) -> Result<Option<bool>, Failure> {
-    runtime.accept_newcomer()?;
+    runtime.accept_newcomers()?;
     let mut drained = true;
-    for acceptor in acceptors {
+    let first = runtime.first_lane;
+    let (last, next) = acceptors.split_at(first.min(acceptors.len()));
+    for (lane, acceptor) in (first..).zip(next).chain((0..).zip(last)) {
+        let before = runtime.progress;
         match accept_lane(runtime, acceptor, cancel)? {
             Some(lane_drained) => drained &= lane_drained,
             None => return Ok(None),
+        }
+        if runtime.progress != before {
+            runtime.first_lane = lane + 1;
         }
     }
     Ok(Some(drained))
@@ -2151,6 +2157,7 @@ fn accept_lane(
     };
     accept_from(
         runtime,
+        acceptor.listener,
         || match acceptor.accepted.try_recv() {
             Ok(Ok(stream)) => {
                 taken();
@@ -2177,17 +2184,18 @@ fn accept_lane(
     )
 }
 
-/// `accept_some` over any lane: `next` reads its head, `take` hands an
-/// accepted transport to the runtime (`Runtime::accept`). The
-/// deterministic replay takes its own lane through it.
+/// `accept_some` over any lane, that of `listener`: `next` reads its head,
+/// `take` hands an accepted transport to the runtime (`Runtime::accept`).
+/// The deterministic replay takes its own lane through it.
 pub(super) fn accept_from<'r, T>(
     runtime: &mut Runtime<'r>,
+    listener: security::ListenerId,
     mut next: impl FnMut() -> Result<AcceptLane<T>, Failure>,
     mut take: impl FnMut(&mut Runtime<'r>, T) -> Result<(), Failure>,
 ) -> Result<Option<bool>, Failure> {
     for _ in 0..32 {
-        runtime.accept_newcomer()?;
-        if runtime.accept_waits() {
+        runtime.accept_newcomers()?;
+        if runtime.accept_waits(listener) {
             return Ok(Some(true));
         }
         match next()? {
@@ -2203,22 +2211,23 @@ pub(super) fn accept_from<'r, T>(
     Ok(Some(false))
 }
 
-/// Whether the accepts of a pass left a transport waiting for close credit
-/// or for room, read after them (`accept_some`). The pass that returns it
-/// (`returned`) is followed by another at once, which takes the transport.
+/// Whether the accepts of a pass left the lanes waiting for close credit,
+/// read after them (`accept_some`). The pass that returns it, or makes room
+/// for a newcomer (`returned`), is followed by another at once, which takes
+/// the transport.
 #[derive(Clone, Copy)]
 pub(super) struct AcceptHold(bool);
 
 impl AcceptHold {
     /// Read after the accepts of a pass, `accepts_drained` their result.
     pub(super) fn after_accepts(runtime: &Runtime<'_>, accepts_drained: bool) -> Self {
-        Self(accepts_drained && runtime.accept_waits())
+        Self(accepts_drained && runtime.accept_waits_for_close_credit())
     }
 
     /// Read after the pass: whether it returned what a transport held by
     /// its accepts waits for. The next pass then follows without a wait.
     pub(super) fn returned(self, runtime: &Runtime<'_>) -> bool {
-        self.0 && !runtime.accept_waits()
+        (self.0 && !runtime.accept_waits_for_close_credit()) || runtime.newcomer_is_ready()
     }
 }
 
@@ -3077,7 +3086,7 @@ pub(super) fn run_inner_with(
         // pause reads the flag.
         cancel.store(true, Ordering::Relaxed);
         stop_acceptors(acceptors, events, stop);
-        runtime.newcomer = None;
+        runtime.newcomers.clear();
         served
     })();
     cancel.store(true, Ordering::Relaxed);
@@ -3242,7 +3251,8 @@ pub(super) fn runtime_on_boot<'a>(
         local_tallies: events.local_tallies(),
         limits,
         listeners: ListenerRuntime::single(security.as_ref()),
-        newcomer: None,
+        newcomers: Vec::new(),
+        first_lane: 0,
         security,
         access: std::sync::Arc::new(mqttiumd_contract::access::AllowAll),
         auth: crate::auth::gate::AuthState::new(

@@ -2,17 +2,17 @@
 //! socket, without TLS state: first for a whole record of its client, then
 //! for one of the places its listener has for handshakes. Each rule of that
 //! wait is decided in one place:
-//! - how long it waits for its client: `Arrival::wait`;
-//! - who has the next place: `Places`, in the order in which the I/O threads
-//!   find the records whole;
-//! - whether it can still be closed for a newcomer: `Connection::gives_way`.
+//! - how long it waits for its client, and when that one is late:
+//!   `Arrival::wait`;
+//! - who has the next place, in the order in which the I/O threads find the
+//!   records whole, and whose room a newcomer can take: `Places`.
 
 use super::reactor::{Driven, Turn};
-use super::{ConnCore, Connection, ReactorScratch, retryable, tls};
+use super::{ConnCore, ReactorScratch, retryable, tls};
 use crate::security::Policy;
 use crate::session_time::SessionClock;
 use crate::sync::{AtomicU32, Mutex, MutexGuard, Ordering};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::os::fd::RawFd;
 use std::sync::{Arc, PoisonError};
@@ -26,6 +26,10 @@ const TOO_LONG: usize = 16_384 + 2_048;
 /// The largest record, whole.
 pub(super) const RECORD: usize = HEADER + TOO_LONG - 1;
 const _: () = assert!(RECORD <= super::READ_BUFFER);
+
+/// The part of its time after which a silent client is late. A client that
+/// speaks as soon as it is connected never is, whatever the distance.
+const LATE_PART: u32 = 8;
 
 /// Whether the TLS library has something to do with `bytes`, the first of a
 /// connection: a whole record, or a header it refuses. It waits for more
@@ -46,12 +50,15 @@ pub(crate) struct Stage(AtomicU32);
 
 /// The client has sent no whole record.
 const SILENT: u32 = 0;
-/// It has, and waits for a place.
+/// It has, in time, and waits for a place.
 const WAITING: u32 = 1;
 /// It has a place, or needs none.
 const PLACED: u32 = 2;
-/// It is closed for a newcomer.
-const GIVING_WAY: u32 = 3;
+/// It had not in time. Its room can be taken until it has a place, even if it
+/// has sent one since.
+const LATE: u32 = 3;
+/// Its room is taken: it ends.
+const TAKEN: u32 = 4;
 
 impl Stage {
     pub(super) fn new(tls: bool) -> Self {
@@ -70,8 +77,10 @@ impl Stage {
 /// What `Places` asks of a connection.
 pub(crate) trait Candidate {
     fn stage(&self) -> &Stage;
-    /// It waited, and has a place.
-    fn placed(&self);
+    /// Its number, in the order of the accepts.
+    fn number(&self) -> u64;
+    /// It waited, and has a place, or its room is taken.
+    fn decided(&self);
 }
 
 impl Candidate for ConnCore {
@@ -79,14 +88,20 @@ impl Candidate for ConnCore {
         &self.stage
     }
 
-    fn placed(&self) {
+    fn number(&self) -> u64 {
+        self.ready.as_ref().map_or(0, |ready| ready.1)
+    }
+
+    fn decided(&self) {
         self.link.notify();
     }
 }
 
 /// The places a TLS listener has for handshakes
-/// (`mqttiumd_tls_max_handshakes`), and the connections that wait for one, in
-/// the order in which they asked.
+/// (`mqttiumd_tls_max_handshakes`), the connections that wait for one, in the
+/// order in which they asked, and those that are late, by number. One that is
+/// late has a place or loses its room, never both: each is decided under the
+/// lock, and takes it off both lists.
 pub(crate) struct Places<C = ConnCore> {
     limit: usize,
     order: Mutex<Order<C>>,
@@ -95,6 +110,21 @@ pub(crate) struct Places<C = ConnCore> {
 struct Order<C> {
     taken: usize,
     waiting: VecDeque<Arc<C>>,
+    late: BTreeMap<u64, Arc<C>>,
+}
+
+impl<C: Candidate> Order<C> {
+    /// `next`, which does not wait any more, has a place.
+    fn place(&mut self, next: &C) {
+        if next.stage().get() == LATE {
+            self.late.remove(&next.number());
+        }
+        next.stage().set(PLACED);
+    }
+
+    fn wait_no_more(&mut self, waiting: &Arc<C>) {
+        self.waiting.retain(|other| !Arc::ptr_eq(other, waiting));
+    }
 }
 
 impl<C> Places<C> {
@@ -104,12 +134,23 @@ impl<C> Places<C> {
             order: Mutex::new(Order {
                 taken: 0,
                 waiting: VecDeque::new(),
+                late: BTreeMap::new(),
             }),
         })
     }
 
     fn order(&self) -> MutexGuard<'_, Order<C>> {
         self.order.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How many connections are late.
+    pub(crate) fn late(&self) -> usize {
+        self.order().late.len()
+    }
+
+    /// The number of the first of them.
+    pub(crate) fn first_late(&self) -> Option<u64> {
+        self.order().late.keys().next().copied()
     }
 
     /// The places taken and the connections that wait for one.
@@ -121,21 +162,45 @@ impl<C> Places<C> {
 }
 
 impl<C: Candidate> Places<C> {
-    /// A whole record of `silent` has come: it takes a place, or waits for
-    /// one behind those that wait. Nothing changes if it gives way already.
-    pub(super) fn ask(&self, silent: &Arc<C>) {
+    /// A whole record of `heard` has come, which asks once: it takes a place,
+    /// or waits for one behind those that wait.
+    pub(super) fn ask(&self, heard: &Arc<C>) {
         let mut order = self.order();
-        if silent.stage().get() != SILENT {
+        let stage = heard.stage();
+        if stage.get() == TAKEN {
             return;
         }
         // One is free only when nobody waits (`give_back`).
         if order.taken < self.limit {
             order.taken += 1;
-            silent.stage().set(PLACED);
+            order.place(heard);
         } else {
-            order.waiting.push_back(Arc::clone(silent));
-            silent.stage().set(WAITING);
+            order.waiting.push_back(Arc::clone(heard));
+            if stage.get() == SILENT {
+                stage.set(WAITING);
+            }
         }
+    }
+
+    /// `silent` has let its time pass (`LATE`).
+    pub(super) fn is_late(&self, silent: &Arc<C>) {
+        let mut order = self.order();
+        order.late.insert(silent.number(), Arc::clone(silent));
+        silent.stage().set(LATE);
+    }
+
+    /// Takes the room of the first late connection, for a newcomer: that one
+    /// ends. Its number.
+    pub(crate) fn take_room(&self) -> Option<u64> {
+        let (number, late) = {
+            let mut order = self.order();
+            let first = order.late.pop_first()?;
+            order.wait_no_more(&first.1);
+            first.1.stage().set(TAKEN);
+            first
+        };
+        late.decided();
+        Some(number)
     }
 
     /// A place is free: it goes to the connection that has waited the
@@ -145,13 +210,13 @@ impl<C: Candidate> Places<C> {
             let mut order = self.order();
             let next = order.waiting.pop_front();
             match &next {
-                Some(next) => next.stage().set(PLACED),
+                Some(next) => order.place(next),
                 None => order.taken -= 1,
             }
             next
         };
         if let Some(next) = next {
-            next.placed();
+            next.decided();
         }
     }
 
@@ -160,23 +225,17 @@ impl<C: Candidate> Places<C> {
     pub(super) fn leave(&self, leaving: &Arc<C>) {
         let mut order = self.order();
         match leaving.stage().get() {
-            WAITING => order.waiting.retain(|other| !Arc::ptr_eq(other, leaving)),
+            WAITING => order.wait_no_more(leaving),
+            LATE => {
+                order.late.remove(&leaving.number());
+                order.wait_no_more(leaving);
+            }
             PLACED => {
                 drop(order);
                 self.give_back();
             }
             _ => {}
         }
-    }
-
-    /// Whether `silent` still was: it can then have no place any more.
-    pub(super) fn give_way(&self, silent: &C) -> bool {
-        let _order = self.order();
-        let was = silent.stage().get() == SILENT;
-        if was {
-            silent.stage().set(GIVING_WAY);
-        }
-        was
     }
 }
 
@@ -186,17 +245,6 @@ pub(super) struct Place(Arc<Places>);
 impl Drop for Place {
     fn drop(&mut self) {
         self.0.give_back();
-    }
-}
-
-impl Connection {
-    /// Whether the client of this TLS connection had sent no whole record,
-    /// looked at once more: the record may have come unnoticed. It takes no
-    /// place then, and the caller closes it.
-    pub(crate) fn gives_way(&self, places: &Places) -> bool {
-        self.core.stage.get() == SILENT
-            && !matches!(self.core.first_bytes(&mut [0; RECORD]), Ok(bytes) if is_heard(bytes))
-            && places.give_way(&self.core)
     }
 }
 
@@ -237,6 +285,8 @@ pub(super) struct Arrival {
     /// The socket may hold more than at the last look. The bytes stay in it:
     /// only the poll says that others have come.
     look: bool,
+    /// A whole record has come, and it asked for a place.
+    heard: bool,
     /// The client has ended its side: no handshake can complete.
     left: bool,
     /// An edge that asks for reads up to EAGAIN (`Driven::readable`).
@@ -250,23 +300,34 @@ impl Arrival {
             listener,
             accepted: Instant::now(),
             look: true,
+            heard: false,
             left: false,
             must_drain: false,
         })
     }
 
     /// One look at the socket, if it may hold more, then the wait it leaves;
-    /// none once the connection has a place.
+    /// none once the connection has a place. A client whose time is over is
+    /// looked at once more: this thread may be late, not the client.
     fn wait(&mut self, scratch: &mut ReactorScratch) -> Result<Option<Turn>, &'static str> {
         #[cfg(test)]
         let held = self.core.input_held.load(Ordering::SeqCst);
         #[cfg(not(test))]
         let held = false;
-        if self.look && !held {
+        let time = self.listener.handshake_timeout;
+        let deadline = match self.core.stage.get() {
+            SILENT => self.accepted + time / LATE_PART,
+            _ => self.accepted + time,
+        };
+        let over = !self.heard && Instant::now() >= deadline;
+        if (self.look || over) && !held {
             self.look = false;
             match self.core.first_bytes(&mut scratch.read_buf[..RECORD]) {
                 Ok([]) => return Err("tls_handshake_eof"),
-                Ok(bytes) if is_heard(bytes) => self.listener.places.ask(&self.core),
+                Ok(bytes) if !self.heard && is_heard(bytes) => {
+                    self.heard = true;
+                    self.listener.places.ask(&self.core);
+                }
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(error) if retryable(&error) => self.look = true,
@@ -275,15 +336,18 @@ impl Arrival {
         }
         let deadline = match self.core.stage.get() {
             PLACED => return Ok(None),
+            TAKEN => return Err("connection_limit"),
             _ if self.left => return Err("tls_handshake_eof"),
-            SILENT => {
-                if self.accepted.elapsed() >= self.listener.handshake_timeout {
-                    return Err("tls_handshake_deadline");
-                }
-                Some(self.accepted + self.listener.handshake_timeout)
+            // The broker's turn, to give it a place.
+            _ if self.heard => None,
+            SILENT if over => {
+                self.listener.places.is_late(&self.core);
+                // It leaves more room to the others.
+                self.core.wake.wake();
+                Some(self.accepted + time)
             }
-            // The broker's turn: to give a place, or to close it.
-            _ => None,
+            _ if over => return Err("tls_handshake_deadline"),
+            _ => Some(deadline),
         };
         Ok(Some(Turn {
             progress: self.look && !held,

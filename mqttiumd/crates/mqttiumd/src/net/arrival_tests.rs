@@ -1,14 +1,14 @@
 //! The wait of a TLS connection before its handshake.
 
 use super::super::reactor::Reactors;
-use super::super::spawn_tls_on;
 use super::super::tls::tests::{Pki, client, ended, pki, shared_clock, socket_pair, within};
+use super::super::{Connection, ReadyQueue, open_on, spawn_tls_on};
 use super::*;
 use crate::security::{Security, TlsFiles};
 use crate::wake::Wake;
 use std::io::Write;
 use std::net::{Shutdown, TcpStream};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -31,17 +31,10 @@ fn hello(pki: &Pki) -> Vec<u8> {
     bytes
 }
 
-/// A connection of a listener with `places`, where a client and a handshake
-/// have `timeout`, and its client.
-fn accepted(
-    pool: &Reactors,
-    pki: &Pki,
-    places: &Arc<Places>,
-    timeout: Duration,
-) -> (Connection, TcpStream) {
-    let (server, socket) = socket_pair();
+/// A listener with `places`, where a client and a handshake have `timeout`.
+fn listener(pki: &Pki, places: &Arc<Places>, timeout: Duration) -> Listener {
     let security = security(pki);
-    let listener = Listener {
+    Listener {
         config: security.tls,
         policy: Some(security.policy),
         min_version: rustls::ProtocolVersion::TLSv1_3,
@@ -59,8 +52,22 @@ fn accepted(
             })))
             .unwrap(),
         ),
-    };
-    let connection = spawn_tls_on(pool, server, listener, Wake::new(), None).unwrap();
+    }
+}
+
+/// A connection of such a listener, and its client. They are numbered in the
+/// order in which they come.
+fn accepted(
+    pool: &Reactors,
+    pki: &Pki,
+    places: &Arc<Places>,
+    timeout: Duration,
+) -> (Connection, TcpStream) {
+    let (server, socket) = socket_pair();
+    let listener = listener(pki, places, timeout);
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let ready = (ReadyQueue::new(), NEXT.fetch_add(1, Ordering::Relaxed) + 1);
+    let connection = spawn_tls_on(pool, server, listener, Wake::new(), Some(ready)).unwrap();
     (connection, socket)
 }
 
@@ -110,18 +117,20 @@ fn a_client_is_heard_when_the_tls_library_answers_or_refuses() {
 
 struct Fake {
     stage: Stage,
+    number: u64,
     told: AtomicUsize,
 }
 
 impl Fake {
-    fn silent() -> Arc<Self> {
+    fn silent(number: u64) -> Arc<Self> {
         Arc::new(Self {
             stage: Stage::new(true),
+            number,
             told: AtomicUsize::new(0),
         })
     }
 
-    /// Its stage, and how many times it was told of its place.
+    /// Its stage, and how many times it was told of it.
     fn seen(&self) -> (u32, usize) {
         (self.stage.get(), self.told.load(Ordering::Relaxed))
     }
@@ -132,31 +141,30 @@ impl Candidate for Fake {
         &self.stage
     }
 
-    fn placed(&self) {
+    fn number(&self) -> u64 {
+        self.number
+    }
+
+    fn decided(&self) {
         self.told.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 /// The places go in the order in which they are asked for, whoever leaves
-/// meanwhile, and only a connection that has not asked gives way.
+/// meanwhile.
 #[test]
 fn places_go_in_the_order_in_which_they_were_asked_for() {
     let places: Arc<Places<Fake>> = Places::new(2);
-    let all: [_; 7] = std::array::from_fn(|_| Fake::silent());
+    let all: [_; 7] = std::array::from_fn(|n| Fake::silent(n as u64));
     let [first, second, third, fourth, fifth, sixth, seventh] = &all;
-    assert!(places.give_way(seventh));
-    assert!(!places.give_way(seventh), "once");
     for candidate in &all {
         places.ask(candidate);
     }
-    assert_eq!(places.taken_and_waiting(), (2, 4));
+    assert_eq!(places.taken_and_waiting(), (2, 5));
     // Placed at once, they need not be told.
     assert_eq!((first.seen(), second.seen()), ((PLACED, 0), (PLACED, 0)));
-    assert_eq!(seventh.seen(), (GIVING_WAY, 0));
+    assert_eq!(seventh.seen(), (WAITING, 0));
     places.leave(seventh);
-    assert!(!places.give_way(third) && !places.give_way(first));
-    // A second look changes nothing.
-    places.ask(third);
     places.leave(third);
     places.give_back();
     assert_eq!((fourth.seen(), fifth.seen()), ((PLACED, 1), (WAITING, 0)));
@@ -169,6 +177,44 @@ fn places_go_in_the_order_in_which_they_were_asked_for() {
     places.give_back();
     places.give_back();
     assert_eq!(places.taken_and_waiting(), (0, 0));
+}
+
+/// Only the room of a late connection is taken, that of the oldest first,
+/// until it has a place: that it has sent its record since changes nothing.
+/// It waits for its place as any other meanwhile.
+#[test]
+fn the_room_of_a_late_connection_is_taken_until_it_has_a_place() {
+    let places: Arc<Places<Fake>> = Places::new(1);
+    let all: [_; 7] = std::array::from_fn(|n| Fake::silent(n as u64));
+    let [first, in_time, silent, late, placed, gone, last] = &all;
+    places.ask(first);
+    places.ask(in_time);
+    assert_eq!((places.late(), places.take_room()), (0, None));
+    // Out of order: each I/O thread finds its own.
+    for candidate in [last, placed, gone, late] {
+        places.is_late(candidate);
+    }
+    assert_eq!((places.late(), places.first_late()), (4, Some(3)));
+    for candidate in [placed, late, gone] {
+        places.ask(candidate);
+    }
+    assert_eq!((places.late(), places.taken_and_waiting()), (4, (1, 4)));
+    places.leave(gone);
+    assert_eq!((places.late(), places.taken_and_waiting()), (3, (1, 3)));
+    assert_eq!(places.take_room(), Some(3));
+    assert_eq!((late.seen(), places.late()), ((TAKEN, 1), 2));
+    assert_eq!(places.taken_and_waiting(), (1, 2));
+    // Its record may come after that: it has no place for it.
+    places.ask(late);
+    places.leave(late);
+    places.give_back();
+    places.give_back();
+    assert_eq!((in_time.seen(), placed.seen()), ((PLACED, 1), (PLACED, 1)));
+    assert_eq!((places.late(), places.first_late()), (1, Some(6)));
+    assert_eq!((places.take_room(), places.take_room()), (Some(6), None));
+    places.give_back();
+    assert_eq!((places.late(), places.taken_and_waiting()), (0, (0, 0)));
+    assert_eq!(silent.seen(), (SILENT, 0));
 }
 
 /// A client that sends nothing, or one byte, has the handshake's time from
@@ -185,14 +231,59 @@ fn a_silent_connection_is_closed_at_its_time_and_looked_at_once() {
         let (connection, mut socket) = accepted(&pool, &pki, &places, SECOND);
         socket.write_all(first).unwrap();
         std::thread::sleep(SECOND / 2);
-        assert!(!connection.is_finished() && connection.core.stage.get() == SILENT);
+        assert!(!connection.is_finished() && connection.core.stage.get() == LATE);
         assert_eq!(places.taken_and_waiting(), (0, 0));
         let (reason, took, timed) = ended(&pool, &connection, started, before);
         assert_eq!(reason, Some("tls_handshake_deadline"));
         assert!(took >= SECOND && took < 2 * SECOND, "closed after {took:?}");
-        assert!(timed <= 2, "{timed} timed wake-ups for one deadline");
+        assert!(timed <= 3, "{timed} timed wake-ups for two instants");
         let looks = connection.socket_reads();
-        assert!(looks <= 2, "{looks} looks at {} bytes", first.len());
+        // At the accept, for the byte, before it is late, and before the end.
+        assert!(looks <= 4, "{looks} looks at {} bytes", first.len());
+    }
+}
+
+/// A thread that comes back to a silent connection after its time looks at the
+/// socket before it decides: the record may have come while it was away, and
+/// nothing has told it yet. So it does before a client is late, and before it
+/// is closed.
+#[test]
+fn a_record_that_came_in_time_is_heard_by_a_late_thread() {
+    let pki = pki();
+    let pool = Reactors::new(1).unwrap();
+    let places = Places::new(8);
+    let hello = hello(&pki);
+    let scratch = &mut ReactorScratch::new();
+    let time = 80 * SECOND;
+    for late in [false, true] {
+        for sent in [&hello[..hello.len() - 1], &hello] {
+            let (server, mut socket) = socket_pair();
+            // No thread serves this connection: the test takes its turns.
+            let (core, _connection) = open_on(&pool, server, Wake::new(), None, true).unwrap();
+            let mut arrival = Arrival::new(core, listener(&pki, &places, time));
+            if late {
+                arrival.accepted -= time / LATE_PART;
+            }
+            assert!(matches!(arrival.wait(scratch), Ok(Some(_))));
+            assert_eq!(places.late(), usize::from(late));
+            socket.write_all(sent).unwrap();
+            within("the bytes never came", || {
+                let mut buffer = [0; RECORD];
+                let look = arrival.core.first_bytes(&mut buffer);
+                look.is_ok_and(|bytes| bytes.len() == sent.len())
+            });
+            arrival.accepted -= if late { time } else { time / LATE_PART };
+            let turn = arrival.wait(scratch);
+            if sent.len() == hello.len() {
+                assert!(matches!(turn, Ok(None)), "its record was not seen");
+            } else if late {
+                assert_eq!(turn.err(), Some("tls_handshake_deadline"));
+            } else {
+                assert!(matches!(turn, Ok(Some(_))) && places.late() == 1);
+            }
+            places.leave(&arrival.core);
+            assert_eq!((places.late(), places.taken_and_waiting()), (0, (0, 0)));
+        }
     }
 }
 
@@ -254,35 +345,63 @@ fn a_connection_that_leaves_waits_no_more() {
     assert!(!waiting[2].0.is_finished());
 }
 
-/// Before a connection is closed for a newcomer, its socket is looked at once
-/// more: a whole record that nobody has noticed yet keeps it.
+/// A client is late after an eighth of its time without a record. It keeps its
+/// room, and has its place if it speaks later; the room of one that has no
+/// place can be taken, which ends it at once.
 #[test]
-fn a_record_nobody_noticed_keeps_its_connection() {
+fn a_late_connection_is_served_unless_its_room_is_taken() {
     let pki = pki();
     let pool = Reactors::new(1).unwrap();
-    let places = Places::new(8);
+    let places = Places::new(1);
     let hello = hello(&pki);
-    let (heard, mut socket) = accepted(&pool, &pki, &places, 5 * SECOND);
-    heard.hold_input_for_test(true);
-    socket.write_all(&hello[..hello.len() - 1]).unwrap();
-    socket.write_all(&hello[hello.len() - 1..]).unwrap();
-    within("the record never came", || {
-        heard
-            .core
-            .first_bytes(&mut [0; RECORD])
-            .is_ok_and(|bytes| bytes.len() == hello.len())
-    });
-    assert!(heard.core.stage.get() == SILENT, "the transport noticed it");
-    assert!(!heard.gives_way(&places));
-    heard.hold_input_for_test(false);
+    let started = Instant::now();
+    let mut all: [_; 3] = std::array::from_fn(|_| accepted(&pool, &pki, &places, 16 * SECOND));
+    assert_eq!((places.late(), places.take_room()), (0, None));
+    within("they are not late", || places.late() == 3);
+    let took = started.elapsed();
+    assert!(took >= 2 * SECOND, "late after {took:?}");
+    // The first has the place, the second waits for it, the third is silent.
+    all[0].1.write_all(&hello).unwrap();
     waits(&places, 1, 0);
-    assert!(!heard.gives_way(&places));
-
-    let (silent, mut late) = accepted(&pool, &pki, &places, 5 * SECOND);
-    late.write_all(&hello[..HEADER]).unwrap();
-    assert!(silent.gives_way(&places));
-    // Its record comes too late: it takes no place.
-    late.write_all(&hello[HEADER..]).unwrap();
-    std::thread::sleep(SECOND / 10);
+    all[1].1.write_all(&hello).unwrap();
+    waits(&places, 1, 1);
+    assert_eq!(places.late(), 2);
+    for n in [1, 2] {
+        let taken = Instant::now();
+        assert!(places.take_room().is_some());
+        let (reason, took, _) = ended(&pool, &all[n].0, taken, 0);
+        assert_eq!(reason, Some("connection_limit"));
+        assert!(took < 8 * SECOND, "closed after {took:?}");
+    }
+    assert_eq!(places.take_room(), None);
+    assert!(!all[0].0.is_finished());
     assert_eq!(places.taken_and_waiting(), (1, 0));
+}
+
+/// A place comes back whatever ends the handshake: a record the TLS library
+/// refuses, or the end of the thread that serves the connection. Those that
+/// wait at that time leave nothing behind.
+#[test]
+fn a_place_comes_back_after_a_refusal_and_at_the_stop() {
+    let pki = pki();
+    let pool = Reactors::new(1).unwrap();
+    let places = Places::new(1);
+    for _ in 0..3 {
+        let (refused, mut socket) = accepted(&pool, &pki, &places, 60 * SECOND);
+        socket.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        within("the request was not refused", || refused.is_finished());
+        waits(&places, 0, 0);
+    }
+    let hello = hello(&pki);
+    let kept: Vec<_> = (0..3)
+        .map(|n| {
+            let (connection, mut socket) = accepted(&pool, &pki, &places, 60 * SECOND);
+            socket.write_all(&hello).unwrap();
+            waits(&places, 1, n);
+            (connection, socket)
+        })
+        .collect();
+    drop(pool);
+    assert_eq!(places.taken_and_waiting(), (0, 0));
+    drop(kept);
 }
