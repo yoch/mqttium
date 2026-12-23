@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mqttiumd_contract::retained_trie::RetainedTrie;
-use mqttiumd_contract::topic::{matches, valid_filter};
+use mqttiumd_contract::topic::{MAX_SEPARATORS, matches, valid_filter};
 
 /// `!` and U+0001 sort before `/`, `$` begins the names a wildcard does not
 /// reach and `%` follows it.
@@ -226,18 +226,17 @@ fn the_order_is_that_of_the_levels() {
     );
 }
 
-/// The longest topic has 65,536 levels: it is stored, walked, left and
-/// dropped without a stack as deep.
+/// The topic of the most levels is stored, walked and left.
 #[test]
 fn the_deepest_topic_is_walked_and_left() {
-    let deepest = vec![b'/'; 65_535];
+    let deepest = vec![b'/'; MAX_SEPARATORS];
     let mut trie = RetainedTrie::default();
     trie.insert(&deepest, 1);
     trie.insert(b"b", 2);
     let filter = b"/#";
-    assert_eq!(trie.walk(filter, None).count(), 65_535);
-    let half = &deepest[..30_000];
-    assert_eq!(trie.walk(filter, Some(half)).count(), 35_535);
+    assert_eq!(trie.walk(filter, None).count(), MAX_SEPARATORS);
+    let half = &deepest[..80];
+    assert_eq!(trie.walk(filter, Some(half)).count(), MAX_SEPARATORS - 80);
     let wildcards = vec![b"+".as_slice(); 90].join(&b'/');
     let last = trie.walk(&wildcards, Some(half)).last().unwrap();
     assert_eq!((last.path, last.value), (b"b".as_slice(), None));

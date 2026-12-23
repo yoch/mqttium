@@ -394,14 +394,29 @@ pub(crate) fn utf8(bytes: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-pub(crate) fn topic(bytes: &[u8]) -> Result<(), Error> {
-    if bytes.is_empty() || bytes.iter().any(|b| matches!(b, b'+' | b'#')) {
+/// Validates a topic name and counts its `/`.
+pub(crate) fn topic(bytes: &[u8]) -> Result<usize, Error> {
+    let mut separators = 0;
+    let mut wildcard = false;
+    for b in bytes {
+        separators += usize::from(*b == b'/');
+        wildcard |= matches!(b, b'+' | b'#');
+    }
+    if bytes.is_empty() || wildcard {
         return Err(Error {
             reason: 0x90,
             ..protocol("InvalidTopicName")
         });
     }
-    Ok(())
+    Ok(separators)
+}
+
+/// A topic name with more than `MAX_SEPARATORS` (MQTT 5 0x90).
+fn too_deep(code: &'static str) -> Error {
+    Error {
+        reason: 0x90,
+        ..oversized(code)
+    }
 }
 
 /// Validates a topic filter, says whether it is a shared subscription and
@@ -784,10 +799,11 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
     let keep_alive = input.u16()?;
     let props = versioned_properties(version, &mut input, Context::Connect)?;
     let client_id = input.string()?;
+    let mut will_separators = 0;
     let will_fields = if will {
         let will_properties = versioned_properties(version, &mut input, Context::Will)?;
         let will_topic = input.string()?;
-        topic(will_topic)?;
+        will_separators = topic(will_topic)?;
         #[cfg(feature = "mutants")]
         let will_payload = if input.is_empty() && crate::mutant::will_payload_optional(version) {
             &[][..]
@@ -895,6 +911,12 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
         return Err(Error {
             peer_maximum,
             ..oversized("WillTopicTooLarge")
+        });
+    }
+    if will_separators > MAX_SEPARATORS {
+        return Err(Error {
+            peer_maximum,
+            ..too_deep("WillTopicTooDeep")
         });
     }
     if will_fields.as_ref().is_some_and(|(_, payload, _)| {
@@ -1070,7 +1092,10 @@ fn publish_topic(version: Version, bytes: &[u8]) -> Result<(), Error> {
         return Ok(());
     }
     let _ = version;
-    topic(bytes)
+    if topic(bytes)? > MAX_SEPARATORS {
+        return Err(too_deep("TopicTooDeep"));
+    }
+    Ok(())
 }
 
 fn valid_publish(
@@ -3768,6 +3793,30 @@ mod tests {
             assert_eq!(error.code(), name);
             assert_eq!(error.kind(), ErrorKind::Oversized);
         }
+    }
+
+    /// A topic has a most of levels, in a PUBLISH with properties or without
+    /// and in a Will: one more is answered Topic Name invalid.
+    #[test]
+    fn a_topic_of_too_many_levels_is_refused() {
+        let most = vec![b'/'; MAX_SEPARATORS];
+        let more = vec![b'/'; MAX_SEPARATORS + 1];
+        let publish = |topic: &[u8], properties: &[u8]| {
+            let size = u16::try_from(topic.len()).unwrap().to_be_bytes();
+            [&size[..], topic, properties, b"p"].concat()
+        };
+        for properties in [&b"\0"[..], b"\x02\x01\0"] {
+            assert!(decode(0x30, &publish(&most, properties), BOUNDS).is_ok());
+            let error = decode(0x30, &publish(&more, properties), BOUNDS).unwrap_err();
+            assert_eq!((error.code(), error.reason_code()), ("TopicTooDeep", 0x90));
+        }
+        let will = |topic: &[u8]| will_connect(EXPIRY, &[], 0x0c, topic, b"p");
+        assert!(decode(0x10, &will(&most), BOUNDS).is_ok());
+        let error = decode(0x10, &will(&more), BOUNDS).unwrap_err();
+        assert_eq!(
+            (error.code(), error.reason_code()),
+            ("WillTopicTooDeep", 0x90)
+        );
     }
 
     #[test]

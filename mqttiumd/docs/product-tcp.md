@@ -542,7 +542,9 @@ removed is what the unit requests would leave (MQTT-3.8.4-5, MQTT-3.10.4-6).
 No other packet of the connection is taken while it lasts. A filter longer
 than 1,024 bytes, or with more than 200 `/`, holds no subscription and can hold
 none: it is answered for itself (0x97 in a SUBACK, 0x80 in MQTT 3.1.1, 0x11 in
-an MQTT 5 UNSUBACK) and its neighbours are served.
+an MQTT 5 UNSUBACK) and its neighbours are served. A topic name has at most
+200 `/` too: a PUBLISH with more closes the connection (0x90), and a CONNECT
+whose Will has more is refused (0x90, return code 3 in MQTT 3.1.1).
 
 ## Bounds and transport
 
@@ -562,7 +564,7 @@ with it, at sixteen connections.
 | Packet read from the transport, bytes | 65,536 | 1,114,112 |
 | Maximum Packet Size announced, bytes | 32,776 | 1,048,584 |
 | ClientID, topic and filter, bytes | 1,024 | 1,024 |
-| `/` of a filter | | 200, as Mosquitto |
+| `/` of a topic and of a filter | | 200, as Mosquitto |
 | Payload, bytes | 32,768 | 1,048,576 |
 | Input queue of a connection, items | 4 | 32 |
 | Output queue of a connection, items | 4 | 256 |

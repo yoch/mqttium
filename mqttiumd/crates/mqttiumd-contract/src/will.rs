@@ -34,12 +34,7 @@ impl WillSpec {
     pub fn check(&self) -> Result<(), RecipeError> {
         if self.topic.is_empty()
             || self.topic.len() > MAX_WILL_TOPIC_BYTES
-            || self
-                .topic
-                .as_slice()
-                .iter()
-                .any(|b| matches!(*b, 0 | b'+' | b'#'))
-            || core::str::from_utf8(self.topic.as_slice()).is_err()
+            || !crate::topic::valid_name(self.topic.as_slice())
         {
             return Err(RecipeError::InvalidField("will_topic"));
         }
