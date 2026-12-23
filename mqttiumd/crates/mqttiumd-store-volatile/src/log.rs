@@ -4567,14 +4567,19 @@ mod tests {
     use std::fs::OpenOptions;
 
     use mqttiumd_contract::access::AllowAll;
-    use mqttiumd_contract::ids::StoreIncarnation;
-    use mqttiumd_lab::store::conformance::{World, wide_and_paged};
+    use mqttiumd_contract::capacity::BoundedVec;
+    use mqttiumd_contract::command::UpdateSubscriptions;
+    use mqttiumd_contract::ids::{Revision, StoreIncarnation};
+    use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions};
+    use mqttiumd_contract::retained::ReplaySubscriptions;
+    use mqttiumd_lab::store::conformance::{World, operation_id, publication_id, wide_and_paged};
     use mqttiumd_lab::store::retained_conformance::{hiding_policy, limits, narrowed_replays};
     use mqttiumd_store_sqlite::OpenError;
 
     use super::{
-        Arc, AtomicU64, Command, DurableStore, FRAME_FOOTER_LEN, FRAME_HEADER_LEN, FooterKey,
-        LogStore, Ordering, TAG_COMMAND, TAG_SERVED_REPLAY, VolatileStore, WAL_VERSION, crc32c,
+        AdminCommand, AdminDone, Arc, AtomicU64, Command, DurableStore, FRAME_FOOTER_LEN,
+        FRAME_HEADER_LEN, FooterKey, FrozenRecipe, Limits, LogStore, Ordering, Qos, Recipe,
+        SharedBytes, TAG_COMMAND, TAG_SERVED_REPLAY, VolatileStore, WAL_VERSION, crc32c,
         decode_wal_header, decode_wal_header_v2, encode_command_record, encode_wal_header,
         replay_frame_body, seal_segment, tags_equal,
     };
@@ -4623,6 +4628,90 @@ mod tests {
         let whole = frames(&commands, Some(Arc::new(AllowAll)));
         assert_eq!(whole, frames(&commands, None));
         assert!(whole.iter().all(|body| body[2] == TAG_COMMAND));
+    }
+
+    /// Clients that come back together and subscribe share one frame, hence one
+    /// sync, even with a policy that rules on what each is served: only a
+    /// command of the same session, or one that changes a retained message,
+    /// comes between two replays.
+    #[test]
+    fn the_replays_of_a_mass_of_sessions_share_one_frame() {
+        let mut world = World::with_limits(&VolatileStore::create, limits());
+        let retained = narrowed_replays(&mut world);
+        let limits = Limits {
+            max_targets_per_admission: 64,
+            max_route_targets: 64,
+            ..limits()
+        };
+        let directory = std::env::temp_dir().join(format!("mqttiumd-mass-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("store.db");
+        let mut world = World::with_limits(
+            &|incarnation, limits| {
+                LogStore::open_or_create(&path, incarnation, limits, None, false).unwrap()
+            },
+            limits,
+        );
+        world.store.set_access_policy(hiding_policy());
+        for command in &retained[..3] {
+            assert!(world.store.apply(command).committed_now());
+        }
+        let commands: Vec<_> = (0..64)
+            .map(|rank| subscription_of_a_new_session(&mut world, 1_000 + rank, rank))
+            .collect();
+        let start = world.store.wal_len;
+        let replies = world
+            .store
+            .apply_group(&commands.iter().collect::<Vec<_>>())
+            .unwrap();
+        assert!(replies.iter().all(|reply| reply.committed_now()));
+        let log = std::fs::read(&world.store.wal_path).unwrap();
+        let frame = &log[start as usize..world.store.wal_len as usize];
+        let length = u32::from_be_bytes(frame[..4].try_into().unwrap());
+        assert_eq!(
+            u64::from(length) + FRAME_HEADER_LEN + FRAME_FOOTER_LEN,
+            frame.len() as u64,
+            "one frame"
+        );
+        assert_eq!(frame[4..6], 64u16.to_be_bytes(), "of every command");
+        let state = world.store.snapshot().unwrap();
+        assert_eq!(state.obligations.len(), 64, "`r/1` for each");
+        drop(world);
+        let again =
+            LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true).unwrap();
+        assert_eq!(again.snapshot().unwrap(), state);
+        drop(again);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// The SUBSCRIBE of a client that has just connected, the one after `rank`
+    /// others, to the messages `hiding_policy` hides and to one it does not.
+    fn subscription_of_a_new_session(world: &mut World<LogStore>, seq: u64, rank: u64) -> Command {
+        let created = world.store.admin(AdminCommand::CreateSession {
+            client_id: format!("mass-{rank}").into_bytes(),
+        });
+        let Ok(AdminDone::SessionCreated { session, revision }) = created else {
+            panic!("not created: {created:?}");
+        };
+        let change = |topic: &[u8]| GrantedSubscriptionChange {
+            topic: SharedBytes::copy_from(topic, 16).unwrap(),
+            granted: Some(Qos::AtLeastOnce),
+            options: SubscriptionOptions::DEFAULT,
+        };
+        let recipe = Recipe::ReplaySubscriptions(ReplaySubscriptions {
+            update: UpdateSubscriptions {
+                operation: operation_id(world.epoch, seq),
+                session,
+                session_revision: revision,
+                route_revision: Revision::new(world.route_revision.get() + rank),
+                changes: BoundedVec::from_slice(&[change(b"a/#"), change(b"r/1")], 2).unwrap(),
+            },
+            first_publication: publication_id(world.epoch, seq * 1_000_000),
+        });
+        Command {
+            recipe: FrozenRecipe::freeze(recipe).unwrap(),
+            payload: None,
+        }
     }
 
     /// Recovery serves the publications the record names, in their order,
