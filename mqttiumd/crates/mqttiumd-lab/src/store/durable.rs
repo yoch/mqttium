@@ -42,8 +42,8 @@ use mqttiumd_contract::pubsub::{
 };
 use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, MAX_COLLECTION_ROWS, MAX_RECEIPT_ORIGINS,
-    RECEIPT_CONTROL_RESERVE, RECEIPT_DATA_WINDOW, RECEIPT_WINDOW, ReceiptClass, ReceiptClosure,
-    ReceiptCollection, ReceiptCollectionRefusal, ReceiptCollectionReply, ReceiptOrigin,
+    RECEIPT_CONTROL_RESERVE, RECEIPT_WINDOW, ReceiptClass, ReceiptClosure, ReceiptCollection,
+    ReceiptCollectionRefusal, ReceiptCollectionReply, ReceiptOrigin,
 };
 use mqttiumd_contract::session::{
     SessionAction, SessionCancellations, SessionChange, SessionDetachment, SessionEndReason,
@@ -2910,16 +2910,11 @@ impl MemoryStore {
                 .sequence()
                 .get()
                 .checked_sub(closure.through.get());
-            let window = if class == Some(ReceiptClass::Business) {
-                RECEIPT_DATA_WINDOW
-            } else {
-                RECEIPT_WINDOW
-            };
-            if span.is_none_or(|span| span > window as u64) {
+            if span.is_none_or(|span| span > RECEIPT_WINDOW as u64) {
                 return false;
             }
         }
-        class != Some(ReceiptClass::Business)
+        !class.is_some_and(ReceiptClass::starts_work)
             || state.receipt_frontiers.is_empty()
             || state.accounts.receipt_slots.get()
                 < state

@@ -454,6 +454,9 @@ fn prepare_listeners(
 
 /// One listening socket: IPv6 sockets are IPv6-only, so that a listener on
 /// every interface holds one IPv4 and one IPv6 socket, as Mosquitto does.
+/// The connections not accepted yet wait in the longest queue the kernel
+/// allows: it lowers the length asked for to its own bound
+/// (`net.core.somaxconn` on Linux), and drops the connections past it.
 fn bind_socket(address: SocketAddr) -> std::io::Result<TcpListener> {
     let socket = socket2::Socket::new(
         socket2::Domain::for_address(address),
@@ -465,7 +468,7 @@ fn bind_socket(address: SocketAddr) -> std::io::Result<TcpListener> {
     }
     socket.set_reuse_address(true)?;
     socket.bind(&address.into())?;
-    socket.listen(128)?;
+    socket.listen(i32::MAX)?;
     Ok(socket.into())
 }
 
@@ -582,6 +585,12 @@ fn reconcile_at_startup(
 
 pub fn run(config: Config) -> Result<(), Failure> {
     let descriptors = crate::descriptors::raise();
+    crate::descriptors::size_table(
+        descriptors,
+        config.limits.connections,
+        crate::net::polls(),
+        config.listeners.len(),
+    );
     // The privilege drop comes next: before any thread (the signal waiter
     // below) and before anything is opened. The `pid_file` is written once
     // the listeners are bound and lives as long as the run.

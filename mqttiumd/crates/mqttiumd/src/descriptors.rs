@@ -8,7 +8,9 @@
 //! descriptors reserved here stay out of the clients' reach, so that the
 //! store, the journal, a reload and the stop still open their files with
 //! every connection taken.
+use nix::fcntl::{FcntlArg, fcntl};
 use nix::sys::resource::{Resource, getrlimit, rlim_t, setrlimit};
+use nix::unistd::close;
 
 /// Held at once by a run beside its threads, sockets and connections:
 /// - the standard input, output and error (3);
@@ -54,6 +56,31 @@ pub(crate) fn raise() -> rlim_t {
         hard
     } else {
         soft
+    }
+}
+
+/// Gives the kernel's table of this process's descriptors, before its
+/// threads exist, the size a run may need: `connections` and the reserve of
+/// `polls` polls and `listeners` listeners, within `limit`.
+///
+/// The table doubles as descriptors are opened, and never shrinks. Once the
+/// process has threads, the one whose descriptor makes it double waits until
+/// no processor can still read the old table, 10 to 25 milliseconds: the
+/// acceptor, while the clients come. One descriptor opened at the highest
+/// number and closed at once leaves the table at its size. Nothing depends on
+/// it: where it cannot be opened, the table grows as it did.
+pub(crate) fn size_table(limit: rlim_t, connections: usize, polls: usize, listeners: usize) {
+    // A listener without an address has two sockets.
+    let needed = connections.saturating_add(reserved(polls, 2 * listeners));
+    let highest = usize::try_from(limit)
+        .unwrap_or(usize::MAX)
+        .min(needed)
+        .saturating_sub(1);
+    let Ok(highest) = i32::try_from(highest) else {
+        return;
+    };
+    if let Ok(opened) = fcntl(std::io::stderr(), FcntlArg::F_DUPFD_CLOEXEC(highest)) {
+        let _ = close(opened);
     }
 }
 

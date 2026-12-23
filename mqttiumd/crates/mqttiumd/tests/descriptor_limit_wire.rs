@@ -9,6 +9,8 @@
 //! - An `accept` without a descriptor left is tried again: a client that
 //!   waited is served once another has left, and the record of it is not
 //!   repeated at each attempt.
+//! - The kernel's table of descriptors has the size of the run before the
+//!   first client comes.
 #![cfg(target_os = "linux")]
 #[path = "support/journal.rs"]
 mod journal;
@@ -110,15 +112,30 @@ impl Broker {
         PathBuf::from(format!("/proc/{}/{name}", self.child.id()))
     }
 
-    /// The lowest number no open descriptor has. Higher ones may be open:
-    /// a process may inherit any number.
-    fn lowest_free_descriptor(&self) -> u64 {
-        let open: Vec<u64> = std::fs::read_dir(self.proc("fd"))
+    /// The numbers of the open descriptors.
+    fn descriptors(&self) -> Vec<u64> {
+        std::fs::read_dir(self.proc("fd"))
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .map(|number| number.parse().unwrap())
-            .collect();
+            .collect()
+    }
+
+    /// The lowest number no open descriptor has. Higher ones may be open:
+    /// a process may inherit any number.
+    fn lowest_free_descriptor(&self) -> u64 {
+        let open = self.descriptors();
         (0..).find(|number| !open.contains(number)).unwrap()
+    }
+
+    /// The descriptors the kernel's table of the process has room for.
+    fn table_size(&self) -> usize {
+        std::fs::read_to_string(self.proc("status"))
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("FDSize:"))
+            .and_then(|size| size.trim().parse().ok())
+            .unwrap()
     }
 
     /// The soft limit of open files in force on the process.
@@ -237,6 +254,13 @@ fn connect_when_room(addr: SocketAddr, id: &str) -> TcpStream {
     }
 }
 
+/// The hard limit of open files the broker inherits.
+fn hard_limit() -> usize {
+    let limit = Command::new("sh").args(["-c", "ulimit -H -n"]).output();
+    let limit = String::from_utf8(limit.unwrap().stdout).unwrap();
+    limit.trim().parse().unwrap_or(usize::MAX)
+}
+
 /// A soft limit of 6 descriptors, too few for the start, and a hard
 /// limit that leaves room for every connection: the soft one is raised,
 /// nothing is said, and the clients are served.
@@ -244,13 +268,7 @@ fn connect_when_room(addr: SocketAddr, id: &str) -> TcpStream {
 fn a_low_soft_limit_is_raised_for_the_configured_connections() {
     let dir = temp_dir("soft");
     // Without a hard limit high enough there is nothing to raise.
-    let hard = Command::new("sh").args(["-c", "ulimit -H -n"]).output();
-    let hard = String::from_utf8(hard.unwrap().stdout).unwrap();
-    if hard
-        .trim()
-        .parse::<usize>()
-        .is_ok_and(|hard| hard < CONFIGURED + 41)
-    {
+    if hard_limit() < CONFIGURED + 41 {
         return;
     }
     let broker = Broker::start(&dir, "ulimit -S -n 6", "persistence false\n");
@@ -266,6 +284,28 @@ fn a_low_soft_limit_is_raised_for_the_configured_connections() {
         .map(|n| connect(broker.addr, &format!("c{n}")))
         .collect();
     clients.iter_mut().for_each(ping);
+    broker.stop();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The table does not double, and make the acceptor wait, while the clients
+/// come: it has room for all of them at the start. What was opened for that
+/// is closed: the clients have the lowest numbers.
+#[test]
+fn the_table_of_descriptors_has_its_size_before_the_clients() {
+    if hard_limit() < 1_000 + 41 {
+        return;
+    }
+    let dir = temp_dir("table");
+    let broker = Broker::start(&dir, ":", "max_connections 1000\npersistence false\n");
+    let size = broker.table_size();
+    assert!(size >= 1_000 + 41, "{size}");
+    let _clients: Vec<_> = (0..16)
+        .map(|n| connect(broker.addr, &format!("c{n}")))
+        .collect();
+    let open = broker.descriptors();
+    assert!(open.iter().all(|number| *number < 1_000), "{open:?}");
+    assert_eq!(broker.table_size(), size);
     broker.stop();
     std::fs::remove_dir_all(&dir).unwrap();
 }

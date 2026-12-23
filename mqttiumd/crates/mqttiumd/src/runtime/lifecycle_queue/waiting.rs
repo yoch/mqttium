@@ -918,16 +918,21 @@ impl LifecycleQueue {
             || (needs.may_fence && fenced + fencing >= limits.places)
     }
 
-    /// The next interactive candidate after `after`: closes and opens in
-    /// one key order, the opens alone when `opens_only`.
-    fn next_interactive(&self, after: Option<Key>, opens_only: bool) -> Option<(Place, &Waiting)> {
+    /// The next interactive candidate after `after`: the closes when
+    /// `closes`, the opens when `opens`, in one key order.
+    fn next_interactive(
+        &self,
+        after: Option<Key>,
+        closes: bool,
+        opens: bool,
+    ) -> Option<(Place, &Waiting)> {
         let from = after.map_or(Bound::Unbounded, Bound::Excluded);
-        let open = self.opens.range((from, Bound::Unbounded)).next();
-        let close = if opens_only {
-            None
-        } else {
-            self.closes.range((from, Bound::Unbounded)).next()
-        };
+        let open = opens
+            .then(|| self.opens.range((from, Bound::Unbounded)).next())
+            .flatten();
+        let close = closes
+            .then(|| self.closes.range((from, Bound::Unbounded)).next())
+            .flatten();
         match (close, open) {
             (Some((ck, cw)), Some((ok, _))) if ck < ok => Some((Place::Close(*ck), cw)),
             (_, Some((ok, ow))) => Some((Place::Open(*ok), ow)),
@@ -971,11 +976,7 @@ impl LifecycleQueue {
         let live: Vec<Sim> = owner.lifecycle_profiles().map(Sim::from).collect();
         let fenced: Vec<Option<SessionId>> = owner.fenced_end_sessions().collect();
         let empty = live.is_empty();
-        if !ext.persist_room
-            || !ext.control_receipts
-            || ext.room == 0
-            || fenced.len() >= limits.places
-        {
+        if ext.full() || fenced.len() >= limits.places {
             return Decided::new(Decision::Hold, walked, reads);
         }
         if empty && ((ext.will_connect_waits && ext.will_read_startable) || ext.route_retry_ready) {
@@ -990,10 +991,11 @@ impl LifecycleQueue {
             let mut cursor_i = None;
             let mut cursor_b = None;
             loop {
+                let closes = ext.receipt(false, 0);
                 let next = if other_bg {
-                    self.next_background(cursor_b)
+                    closes.then(|| self.next_background(cursor_b)).flatten()
                 } else {
-                    self.next_interactive(cursor_i, false)
+                    self.next_interactive(cursor_i, closes, ext.receipt(true, 0))
                 };
                 let Some((place, w)) = next else { break };
                 Self::walk(&mut walked);
@@ -1028,16 +1030,17 @@ impl LifecycleQueue {
             std::slice::from_ref(&bg_leads)
         };
         'set: while out.len() < cap {
-            let ends_full = sim.iter().filter(|f| !f.opens).count() >= end_places;
+            let ends = sim.iter().filter(|f| !f.opens).count() < end_places
+                && ext.receipt(false, out.len());
             for &bg in classes {
-                if bg && ends_full {
+                if bg && !ends {
                     continue;
                 }
                 loop {
                     let next = if bg {
                         self.next_background(cursor_b)
                     } else {
-                        self.next_interactive(cursor_i, ends_full)
+                        self.next_interactive(cursor_i, ends, ext.receipt(true, out.len()))
                     };
                     let Some((place, w)) = next else { break };
                     Self::walk(&mut walked);
@@ -1149,9 +1152,11 @@ impl LifecycleQueue {
         }
         let live: Vec<Sim> = owner.lifecycle_profiles().map(Sim::from).collect();
         let fenced: Vec<Option<SessionId>> = owner.fenced_end_sessions().collect();
+        let room = owner.lifecycle_room();
+        let (ends, opens) = (room.control_receipts > 0, room.open_receipts > 0);
         if self.turn.cohort_bg {
             let mut cursor = None;
-            while let Some((place, w)) = self.next_interactive(cursor, false) {
+            while let Some((place, w)) = self.next_interactive(cursor, ends, opens) {
                 if self.eligible(place, w, &live, &fenced) {
                     return true;
                 }
@@ -1162,7 +1167,8 @@ impl LifecycleQueue {
             }
             false
         } else {
-            self.expiries
+            ends && self
+                .expiries
                 .iter()
                 .any(|(due, w)| self.eligible(Place::Expiry(*due), w, &live, &fenced))
         }
