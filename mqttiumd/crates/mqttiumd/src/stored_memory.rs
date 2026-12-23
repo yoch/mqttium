@@ -1,4 +1,4 @@
-//! What the stored messages, and those on their way to the clients, may take,
+//! What the stored messages, and the messages in transit, may take,
 //! sized once at the start: a part of the memory of the machine, or of its
 //! container's when that is lower; for the stored messages of a `durable`
 //! store, a part of the file system that holds it.
@@ -11,7 +11,7 @@ use serde_json::json;
 use crate::capacities::Capacities;
 use crate::writer::{Failure, StorageMode, io_cause};
 
-/// `mqttiumd_stored_messages_limit` and `mqttiumd_outgoing_messages_limit`: a
+/// `mqttiumd_stored_messages_limit` and `mqttiumd_transit_messages_limit`: a
 /// percentage of what the machine has, or a size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SizeSetting {
@@ -217,27 +217,33 @@ impl Sizing {
     }
 }
 
-/// What the messages on their way to the clients may take in this run: half
-/// for those at QoS 0, half for those loaded from the store. With delivery
-/// shards each has an equal part of both halves.
+/// What the messages in transit may take in this run, in three equal parts:
+/// those that go out at QoS 0, those loaded from the store to go out, and the
+/// packets that arrive and are not whole yet. With delivery shards each has an
+/// equal share of the two first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Outgoing {
+pub struct Transit {
     setting: Option<SizeSetting>,
     medium: Option<Medium>,
     pub bytes: u64,
-    /// What has a part of it: the core, or each delivery shard.
-    parts: u64,
+    /// What shares the parts that go out: the core, or the delivery shards.
+    shares: u64,
 }
 
-impl Outgoing {
-    const DEFAULT: SizeSetting = SizeSetting::Percent(6);
-    /// What they may take at least where nothing is written.
-    pub const LEAST: u64 = 128 << 20;
+impl Transit {
+    const DEFAULT: SizeSetting = SizeSetting::Percent(9);
+    /// What they take at least where nothing is written, for each share: 4 MiB
+    /// for each part, more than three of the longest messages.
+    const LEAST_SHARE: u64 = 12 << 20;
+    /// What they take where the system does not tell its memory.
+    pub const NOT_TOLD: u64 = 192 << 20;
+    /// What the messages being accepted may take at most.
+    pub const MOST_ACCEPTING: u64 = 64 << 20;
 
     pub fn at_start(setting: Option<SizeSetting>, shards: usize) -> Result<Self, Failure> {
         Self::of(setting, memory(Path::new("/")), shards).map_err(|cause| Failure {
             read: Some((cause, ReadPhase::Open)),
-            ..Failure::plain("outgoing_messages_limit_unmeasured")
+            ..Failure::plain("transit_messages_limit_unmeasured")
         })
     }
 
@@ -248,25 +254,43 @@ impl Outgoing {
         shards: usize,
     ) -> Result<Self, ReadError> {
         let told = medium.ok_or(ReadError::Unavailable);
+        let shares = shards.max(1) as u64;
         let bytes = match setting {
             Some(written) => written.bytes(told)?,
             None => Self::DEFAULT
                 .bytes(told)
-                .map_or(Self::LEAST, |part| part.max(Self::LEAST)),
+                .map_or(Self::NOT_TOLD, |part| part.max(shares * Self::LEAST_SHARE)),
         };
         Ok(Self {
             setting,
             medium,
             bytes,
-            parts: shards.max(1) as u64,
+            shares,
         })
     }
 
-    /// What each kind of messages may take in the core, or in each delivery
-    /// shard.
+    /// What each kind of messages that go out may take in the core, or in
+    /// each delivery shard.
     #[must_use]
-    pub const fn half(&self) -> u64 {
-        self.bytes / 2 / self.parts
+    pub const fn outgoing(&self) -> u64 {
+        self.bytes / 3 / self.shares
+    }
+
+    /// What the packets that arrive and are not whole may take, in the whole
+    /// process.
+    #[must_use]
+    pub const fn arriving(&self) -> u64 {
+        self.bytes / 3
+    }
+
+    /// What the messages being accepted may take, beside those in transit: 3%
+    /// of the memory, whatever is written. A message counts there from the end
+    /// of its packet to the answer of the store; one without room waits.
+    #[must_use]
+    pub fn accepting(&self) -> u64 {
+        self.medium.map_or(Self::MOST_ACCEPTING, |medium| {
+            (medium.total / 100 * 3).clamp(4 << 20, Self::MOST_ACCEPTING)
+        })
     }
 
     /// The journal's record of the size, its bytes as texts.
@@ -274,10 +298,12 @@ impl Outgoing {
     pub fn details(&self) -> serde_json::Value {
         let mut details = json!({
             "setting": self.setting.unwrap_or(Self::DEFAULT).to_string(),
-            "outgoing_bytes": self.bytes.to_string(),
-            "parts": self.parts,
-            "qos0_bytes": self.half().to_string(),
-            "loaded_bytes": self.half().to_string(),
+            "transit_bytes": self.bytes.to_string(),
+            "arriving_bytes": self.arriving().to_string(),
+            "shares": self.shares,
+            "qos0_bytes": self.outgoing().to_string(),
+            "loaded_bytes": self.outgoing().to_string(),
+            "accepting_bytes": self.accepting().to_string(),
         });
         if let Some(medium) = self.medium {
             details["of"] = medium.name.into();
@@ -685,11 +711,11 @@ mod tests {
         assert_eq!((all.bytes, all.warning()), (u64::MAX, None));
     }
 
-    /// Without the setting, 6% of the memory or 128 MiB, whichever is more,
-    /// and the start is never refused. A percentage that is written is, where
-    /// the system does not tell the memory.
+    /// Without the setting, 9% of the memory, 12 MiB at least for the core or
+    /// for each delivery shard, and the start is never refused. A percentage
+    /// that is written is, where the system does not tell the memory.
     #[test]
-    fn the_outgoing_messages_have_a_part_of_the_memory_for_each_core() {
+    fn the_messages_in_transit_have_a_part_of_the_memory() {
         const GIB: u64 = 1 << 30;
         let memory = |total| {
             Some(Medium {
@@ -698,31 +724,58 @@ mod tests {
                 available: None,
             })
         };
-        let default = |total, shards| Outgoing::of(None, memory(total), shards).unwrap();
-        assert_eq!(default(100 * GIB, 0).half(), 3 * GIB);
-        assert_eq!(default(100 * GIB, 4).half(), 3 * GIB / 4);
-        for shards in [0, crate::delivery_shard::MAX_DELIVERY_SHARDS] {
-            assert_eq!(default(GIB, shards).bytes, 128 << 20);
-            let not_told = Outgoing::of(None, None, shards).unwrap();
-            assert_eq!(not_told.bytes, 128 << 20);
+        let default = |total, shards| Transit::of(None, memory(total), shards).unwrap();
+        assert_eq!(default(100 * GIB, 0).outgoing(), 3 * GIB);
+        assert_eq!(default(100 * GIB, 4).outgoing(), 3 * GIB / 4);
+        assert_eq!(default(100 * GIB, 4).arriving(), 3 * GIB);
+        for (shards, least) in [(0, 12 << 20), (1, 12 << 20), (16, 192 << 20)] {
+            assert_eq!(default(GIB / 16, shards).bytes, least, "{shards} shards");
+            assert_eq!(default(GIB / 16, shards).outgoing(), 4 << 20);
+            let not_told = Transit::of(None, None, shards).unwrap();
+            assert_eq!(not_told.bytes, 192 << 20);
         }
         assert_eq!(
             default(100 * GIB, 4).details(),
             json!({
-                "setting": "6%", "of": "memory of the machine",
+                "setting": "9%", "of": "memory of the machine",
                 "total_bytes": (100 * GIB).to_string(),
-                "outgoing_bytes": (6 * GIB).to_string(), "parts": 4,
+                "transit_bytes": (9 * GIB).to_string(), "shares": 4,
+                "arriving_bytes": (3 * GIB).to_string(),
                 "qos0_bytes": (3 * GIB / 4).to_string(),
                 "loaded_bytes": (3 * GIB / 4).to_string(),
+                "accepting_bytes": (64 << 20).to_string(),
             })
         );
 
-        let written = |setting, memory| Outgoing::of(Some(setting), memory, 0);
+        let written = |setting, memory| Transit::of(Some(setting), memory, 0);
         let size = written(SizeSetting::Bytes(LEAST), None).unwrap();
-        assert_eq!((size.bytes, size.half()), (LEAST, LEAST / 2));
+        assert_eq!((size.bytes, size.outgoing()), (LEAST, LEAST / 3));
         let percentage = SizeSetting::Percent(1);
         assert_eq!(written(percentage, memory(GIB)).unwrap().bytes, GIB / 100);
         assert_eq!(written(percentage, None), Err(ReadError::Unavailable));
+    }
+
+    /// The messages being accepted have 3% of the memory, from 4 to 64 MiB,
+    /// whatever those in transit are given.
+    #[test]
+    fn the_messages_being_accepted_have_their_own_room() {
+        const MIB: u64 = 1 << 20;
+        for (total, room) in [
+            (Some(64 * MIB), 4 * MIB),
+            (Some(1_000 * MIB), 30 * MIB),
+            (Some(64 << 30), 64 * MIB),
+            (None, 64 * MIB),
+        ] {
+            let medium = total.map(|total| Medium {
+                name: "memory of the machine",
+                total,
+                available: None,
+            });
+            for setting in [None, Some(SizeSetting::Bytes(LEAST))] {
+                let transit = Transit::of(setting, medium, 4).unwrap();
+                assert_eq!(transit.accepting(), room, "{total:?} {setting:?}");
+            }
+        }
     }
 
     /// The file system the store is on is the one measured, whatever form

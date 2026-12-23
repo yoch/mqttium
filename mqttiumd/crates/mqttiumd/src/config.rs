@@ -1270,17 +1270,17 @@ fn directive_limits(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 ),
             }
         }
-        "mqttiumd_outgoing_messages_limit" => {
+        "mqttiumd_transit_messages_limit" => {
             use crate::stored_memory::SizeSetting;
             match SizeSetting::parse(rest) {
                 Some(limit) => {
-                    acc.settings.outgoing_messages_limit = Some(limit);
+                    acc.settings.transit_messages_limit = Some(limit);
                     acc.record(
                         path,
                         line_no,
                         directive,
                         DirectiveStatus::Equivalent,
-                        format!("the outgoing messages, on their way to the clients, take at most {limit} (a percentage: of the memory, read at the start; a size: bytes): half for those at QoS 0, half for those loaded from the store, in equal parts for the delivery shards; a QoS 0 message past it is dropped for the receivers it has no room for, a QoS 1 or 2 message waits in the store"),
+                        format!("the messages in transit take at most {limit} (a percentage: of the memory, read at the start; a size: bytes): a third for those that go out at QoS 0, a third for those loaded from the store to go out, each in equal shares for the delivery shards, and a third for the packets that arrive and are not whole; a QoS 0 message past it is dropped for the receivers it has no room for, a QoS 1 or 2 message waits in the store"),
                     );
                 }
                 None => acc.record(

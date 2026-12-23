@@ -1036,7 +1036,7 @@ impl ShardPool {
             session_qos2_exchanges: NonZeroU32::new(1).expect("nonzero"),
             account: AccountId::new(1),
             outgoing_bytes: limits.settings.outgoing_bytes,
-            payload_bytes: PayloadBytes::new(64 * 1024 * 1024),
+            payload_bytes: PayloadBytes::new(limits.settings.accepting_bytes),
             resolution_delay: LogicalDuration::new(10_000),
             retained_operations: NonZeroU32::new(128).expect("nonzero"),
             remembered_connections: NonZeroU32::new(8).expect("nonzero"),

@@ -62,10 +62,9 @@ pub struct Settings {
     /// of the memory, or of the file system of a `durable` store; `None`:
     /// 25% of it, or 256 MiB where the system does not tell it.
     pub stored_messages_limit: Option<SizeSetting>,
-    /// `mqttiumd_outgoing_messages_limit`: what the messages on their way to
-    /// the clients may take of the memory; `None`: 6% of it, and 128 MiB at
-    /// least.
-    pub outgoing_messages_limit: Option<SizeSetting>,
+    /// `mqttiumd_transit_messages_limit`: what the messages in transit may
+    /// take of the memory; `None`: `Transit::of` tells it.
+    pub transit_messages_limit: Option<SizeSetting>,
     /// The time bounds of the run (`mqttiumd_*_timeout`).
     pub bounds: Bounds,
     /// `mqttiumd_tls_max_handshakes`: TLS handshakes in progress at once;
@@ -128,7 +127,7 @@ impl Default for Settings {
             events_max_bytes: crate::events::MAX_LOG as u64,
             log_checkpoint_bytes: mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
             stored_messages_limit: None,
-            outgoing_messages_limit: None,
+            transit_messages_limit: None,
             bounds: Bounds::DEFAULT,
             tls_max_handshakes: crate::security::MAX_UNAUTHENTICATED,
             client_chain: crate::security::ClientChain::DEFAULT,
@@ -492,6 +491,8 @@ impl Settings {
             max_queued_messages: self.max_queued_messages,
             message_size_limit: self.message_size_limit,
             outgoing_bytes: Applied::DEFAULT.outgoing_bytes,
+            arriving_bytes: Applied::DEFAULT.arriving_bytes,
+            accepting_bytes: Applied::DEFAULT.accepting_bytes,
             connection_messages: self.connection_messages,
             max_packet_size: self.max_packet_size,
             bounds: self.bounds,
@@ -636,8 +637,13 @@ pub struct Applied {
     pub message_size_limit: Option<u32>,
     /// What the QoS 0 messages on their way to the clients, and apart those
     /// loaded from the store, may take in the core, or in each delivery shard:
-    /// the start sizes it (`Outgoing::half`).
+    /// the start sizes it (`Transit::outgoing`).
     pub outgoing_bytes: u64,
+    /// What the packets that arrive and are not whole may take in the process
+    /// (`Transit::arriving`).
+    pub arriving_bytes: u64,
+    /// What the messages being accepted may take (`Transit::accepting`).
+    pub accepting_bytes: u64,
     pub connection_messages: bool,
     /// `max_packet_size`: the Maximum Packet Size announced to MQTT 5
     /// clients and applied to what they send; `None`: the broker's own.
@@ -659,7 +665,9 @@ impl Applied {
         inflight_311: DEFAULT_INFLIGHT_311,
         max_queued_messages: DEFAULT_MAX_QUEUED_MESSAGES,
         message_size_limit: None,
-        outgoing_bytes: crate::stored_memory::Outgoing::LEAST / 2,
+        outgoing_bytes: crate::stored_memory::Transit::NOT_TOLD / 3,
+        arriving_bytes: crate::stored_memory::Transit::NOT_TOLD / 3,
+        accepting_bytes: crate::stored_memory::Transit::MOST_ACCEPTING,
         connection_messages: true,
         max_packet_size: None,
         bounds: Bounds::DEFAULT,
@@ -805,7 +813,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `mqttiumd_stored_messages_limit` and `mqttiumd_outgoing_messages_limit`
+    /// `mqttiumd_stored_messages_limit` and `mqttiumd_transit_messages_limit`
     /// are a percentage or a size; any other value refuses the configuration,
     /// and a reload that changes one names it.
     #[test]
@@ -815,8 +823,8 @@ mod tests {
             ("mqttiumd_stored_messages_limit", |s| {
                 s.stored_messages_limit
             }),
-            ("mqttiumd_outgoing_messages_limit", |s| {
-                s.outgoing_messages_limit
+            ("mqttiumd_transit_messages_limit", |s| {
+                s.transit_messages_limit
             }),
         ];
         for (directive, read) in settings {

@@ -320,30 +320,32 @@ fn a_store_over_a_count_of_the_run_names_the_setting_to_raise() {
     }
 }
 
-/// `mqttiumd_outgoing_messages_limit` is recorded at each start: half for the
-/// messages at QoS 0, half for those loaded from the store, in equal parts for
-/// the delivery shards. The smallest size starts with the most shards.
+/// `mqttiumd_transit_messages_limit` is recorded at each start: a third for the
+/// messages that go out at QoS 0, a third for those loaded from the store, in
+/// equal shares for the delivery shards, and a third for the packets that
+/// arrive. The smallest size starts with the most shards.
 #[test]
-fn a_start_records_what_the_outgoing_messages_may_take() {
-    let dir = temp_dir("outgoing");
+fn a_start_records_what_the_messages_in_transit_may_take() {
+    let dir = temp_dir("transit");
     let db = dir.join("store.sqlite");
     let conf = dir.join("mosquitto.conf");
     std::fs::write(
         &conf,
-        "allow_anonymous true\nmqttiumd_outgoing_messages_limit 1M\n",
+        "allow_anonymous true\nmqttiumd_transit_messages_limit 1M\n",
     )
     .unwrap();
-    for (shards, parts, half) in [("0", 1, "524288"), ("16", 16, "32768")] {
+    for (shards, shares, third) in [("0", 1, "349525"), ("16", 16, "21845")] {
         let mut args = vec!["-c".to_owned(), conf.to_str().unwrap().to_owned()];
         args.extend(limited(&db, "durable", "4M"));
         args.extend(["--delivery-shards".to_owned(), shards.to_owned()]);
         Broker::start(&args).stop();
-        let limit = details(&db, "outgoing_messages_limit");
+        let limit = details(&db, "transit_messages_limit");
         assert_eq!(limit["setting"], "1048576", "{limit}");
-        assert_eq!(limit["outgoing_bytes"], "1048576", "{limit}");
-        assert_eq!(limit["parts"], parts, "{limit}");
-        assert_eq!(limit["qos0_bytes"], half, "{limit}");
-        assert_eq!(limit["loaded_bytes"], half, "{limit}");
+        assert_eq!(limit["transit_bytes"], "1048576", "{limit}");
+        assert_eq!(limit["arriving_bytes"], "349525", "{limit}");
+        assert_eq!(limit["shares"], shares, "{limit}");
+        assert_eq!(limit["qos0_bytes"], third, "{limit}");
+        assert_eq!(limit["loaded_bytes"], third, "{limit}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -12489,6 +12489,8 @@ fn an_unsuback_owed_while_the_output_is_full_is_delivered_when_room_returns() {
     });
 }
 
+#[path = "runtime_tests/accepting_room.rs"]
+mod accepting_room;
 #[path = "runtime_tests/admitted_open_deadline.rs"]
 mod admitted_open_deadline;
 #[path = "runtime_tests/boot_timer_stop.rs"]

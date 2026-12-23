@@ -1198,12 +1198,12 @@ fn the_longest_topics_are_served() {
     }
 }
 
-/// `mqttiumd_outgoing_messages_limit` 8M, 2 MiB for the QoS 0 messages of each
+/// `mqttiumd_transit_messages_limit` 12M, 2 MiB for the QoS 0 messages of each
 /// of two shards: one of 1 MiB reaches its eight receivers, since its payload
 /// is counted once.
 #[test]
 fn a_message_to_many_counts_its_payload_once() {
-    small("mqttiumd_outgoing_messages_limit 8M\n", |broker| {
+    small("mqttiumd_transit_messages_limit 12M\n", |broker| {
         let mut receivers: Vec<Client> = (0..8)
             .map(|n| {
                 let (mut client, _) = Client::session(broker.addr, &format!("r{n}"), true, 0);
@@ -1231,8 +1231,8 @@ fn with_a_backlog(
 ) {
     eprintln!("{silent} sessions, {shards} shards");
     let lines = format!(
-        "mqttiumd_outgoing_messages_limit {}M\nmax_inflight_messages 4\n",
-        2 * shards.max(1)
+        "mqttiumd_transit_messages_limit {}M\nmax_inflight_messages 4\n",
+        3 * shards.max(1)
     );
     let count = shards.to_string();
     let mut extra = vec!["--storage-mode", "durable"];

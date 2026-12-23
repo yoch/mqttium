@@ -190,13 +190,19 @@ is free, or taken by the store already), `limit_bytes`, the whole,
 `message_bytes`, `retained_bytes` and `will_bytes`. A limit above
 `available_bytes` draws a start-up warning.
 
-`mqttiumd_outgoing_messages_limit` is the limit of the outgoing messages, those
-on their way to the clients: half of it for those at QoS 0 that wait for the
-turn of their client, half for those at QoS 1 and 2 loaded from the store to be
-sent. It is a percentage of the memory of the machine, or of its container, or
-a size, written as above. Where it is not written, it is 6%, and never less
-than 128 MiB. With delivery shards, each has an equal part. The incoming
-messages, being accepted, do not count in it: they have 64 MiB of their own.
+`mqttiumd_transit_messages_limit` is the limit of the messages in transit, in
+three equal parts: the messages at QoS 0 that wait for the turn of their
+client, those at QoS 1 and 2 loaded from the store to be sent, and the packets
+that arrive and are not whole yet. It is a percentage of the memory of the
+machine, or of its container, or a size, written as above. Where it is not
+written, it is 9%, and never less than 12 MiB, for each delivery shard if there
+are any; it is 192 MiB where the system does not tell its memory. With delivery
+shards, each has an equal share of the two first parts.
+
+The messages being accepted, from the end of their packet to the answer of the
+store, do not count in it. They have 3% of the memory, 4 MiB at least and
+64 MiB at most, and no setting changes it. A message that finds no room there
+waits.
 
 A QoS 0 message counts its payload once, and its topic, its properties and 320
 bytes for each receiver; one at QoS 1 or 2 counts its payload, its topic and
@@ -206,19 +212,23 @@ reaches those it has room for and is lost for the others: the journal's
 `capacity_exceeded`. One at QoS 1 or 2 waits in the store. It leaves the count
 once it is written or acknowledged, so that a client that acknowledges nothing
 does not keep the others from their messages. No limit is too small to work:
-each part can be passed by one message, 1,115,136 bytes at most, the largest
-packet. At QoS 1 or 2 it is loaded beside half of the part at most, and at QoS 0
-it is sent when no other waits. The journal's
-`outgoing_messages_limit` record gives what the run obtained: `setting`, `of`
-and `total_bytes` as above, `outgoing_bytes`, the whole, `parts`, and what each
-part may take of each kind, `qos0_bytes` and `loaded_bytes`.
+each share can be passed by one message, 1,115,136 bytes at most, the largest
+packet. At QoS 1 or 2 it is loaded beside half of the share at most, and at
+QoS 0 it is sent when no other waits. The journal's `transit_messages_limit`
+record gives what the run obtained: `setting`, `of` and `total_bytes` as above,
+`transit_bytes`, the whole, `arriving_bytes`, the part of the packets that
+arrive, `shares`, the number of shares of the two others, `qos0_bytes` and
+`loaded_bytes`, what each share is, and `accepting_bytes`, the room of the
+messages being accepted.
 
 In the `log` mode, what an image of the store takes while it is written is not
 in the limit: until then the messages that end keep their memory, and the rows
 that change are copied. That is at most as much again as the state took when
 it began, and about 60 bytes a message for the thread that writes it.
 With 400,000 messages of 100 bytes, which took 1,119 bytes each, 623 bytes a
-message were added once three of four had ended during the image.
+message were added once three of four had ended during the image. On a machine
+of 512 MiB, write `mqttiumd_stored_messages_limit 20%` in this mode, so that an
+image leaves the system enough.
 
 **A store under other limits.** The limits belong to the run, not to the store.
 The same or higher ones never refuse a start. An amount lower than at the last
@@ -751,7 +761,7 @@ window: PUBRELs a resumed session is sent again take no place of the new
 connection's window, so one connection may hold more bindings than its window.
 QoS 0 messages have
 a volatile queue of 32,768 entries. The memory of both is that of
-`mqttiumd_outgoing_messages_limit`. The frozen profile had 128 entries and 4 MiB for each. The durable
+`mqttiumd_transit_messages_limit`. The frozen profile had 128 entries and 4 MiB for each. The durable
 account has 65,536 references and 32,768 exchange slots, and the memory
 `mqttiumd_stored_messages_limit` gives the stored messages, shared by incoming QoS 2 and claimed outgoing QoS 1 and 2. Seven eighths of the references are for the messages, the whole for those the Wills become. For outgoing QoS 1 and 2 the broker caps the active PUBLISH window at
 256 per connection and honors a smaller Receive Maximum from the peer. The

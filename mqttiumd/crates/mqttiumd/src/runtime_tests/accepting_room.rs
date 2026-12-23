@@ -1,0 +1,33 @@
+//! The messages being accepted, from the end of their packet to the answer of
+//! the store, have a room of their own (`Transit::accepting`): 4 MiB here, as on
+//! the smallest machine.
+use super::external_release::connected;
+use super::page_admission::{Writers, page_state, received, served, with_writers};
+use super::*;
+
+/// A client sends six messages of 1 MiB at once. The fifth finds no room and
+/// waits, without the coordinator's tick, for the store to answer for one of
+/// those before it: each is acknowledged, in order.
+#[test]
+fn a_message_waits_for_the_room_of_those_being_accepted() {
+    with_writers(Writers::Threaded, 1 << 26, 16, |runtime| {
+        let (publisher, mut client) = connected(runtime, b"large", SessionExpiry::Never);
+        for id in 1..=6u8 {
+            let mut body = vec![0, 1, b'a' + id, 0, id, 0];
+            body.resize(body.len() + crate::writer::MAX_PAYLOAD, b'p');
+            runtime.packet(publisher, 0x33, body).unwrap();
+        }
+        let (mut waited, mut acknowledged) = (false, Vec::new());
+        let (all, end) = served(runtime, PATIENCE, |runtime| {
+            waited |= runtime.parked_report().contains("PayloadBytes");
+            for (kind, body) in received(&mut client) {
+                assert_eq!(kind, 0x40, "PUBACK");
+                acknowledged.push(body[1]);
+            }
+            acknowledged.len() == 6
+        });
+        assert!(all, "{acknowledged:?}: {}", page_state(runtime, &end));
+        assert_eq!(acknowledged, [1, 2, 3, 4, 5, 6]);
+        assert!(waited, "every message found room");
+    });
+}

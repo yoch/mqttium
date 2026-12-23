@@ -774,16 +774,18 @@ pub fn run(config: Config) -> Result<(), Failure> {
     let delivery_shards = config
         .delivery_shards
         .min(crate::delivery_shard::MAX_DELIVERY_SHARDS);
-    let outgoing = crate::stored_memory::Outgoing::at_start(
-        config.settings.outgoing_messages_limit,
+    let transit = crate::stored_memory::Transit::at_start(
+        config.settings.transit_messages_limit,
         delivery_shards,
     )
     .map_err(|failure| refused(&events, failure))?;
-    limits.settings.outgoing_bytes = outgoing.half();
+    limits.settings.outgoing_bytes = transit.outgoing();
+    limits.settings.arriving_bytes = transit.arriving();
+    limits.settings.accepting_bytes = transit.accepting();
     events
         .emit(
-            "outgoing_messages_limit",
-            json!({"details": outgoing.details()}),
+            "transit_messages_limit",
+            json!({"details": transit.details()}),
         )
         .map_err(event_failure)?;
     let use_direct = matches!(
@@ -3209,7 +3211,7 @@ pub(super) fn runtime_on_boot<'a>(
             session_qos2_exchanges: nz(crate::receiving::MAXIMUM as u32),
             account: AccountId::new(1),
             outgoing_bytes: limits.settings.outgoing_bytes,
-            payload_bytes: PayloadBytes::new(64 * 1024 * 1024),
+            payload_bytes: PayloadBytes::new(limits.settings.accepting_bytes),
             resolution_delay: super::RESOLUTION_DELAY,
             retained_operations: nz(128),
             remembered_connections: nz(8),
