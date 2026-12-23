@@ -7,7 +7,10 @@
   "issues": [
     648
   ],
-  "tests": [],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/order.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs"
+  ],
   "mutant_actions": {},
   "witnesses": {},
   "configs": [
@@ -96,10 +99,12 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoFatalPageOrder",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "WorkCursor pagination not yet built; tests to be written with the work-cursor pagination."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/order.rs",
+          "test": "a_page_in_commit_order_with_falling_ids_is_accepted"
+        }
+      ]
     },
     {
       "config": "MWorkCursorFrontier-mut-read-ignores-frontier.cfg",
@@ -108,7 +113,7 @@
       "invariant": "RespectsFrontier",
       "pending": {
         "date": "2026-12-22",
-        "reason": "WorkCursor pagination not yet built; tests to be written with the work-cursor pagination."
+        "reason": "The replay by pages (replay_streams, kind 29) is not built: no store gives a frontier yet."
       }
     },
     {
@@ -116,20 +121,24 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoResurrectedFinished",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "WorkCursor pagination not yet built; tests to be written with the work-cursor pagination."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/order.rs",
+          "test": "a_finish_spares_a_read_only_when_key_and_id_are_before_it"
+        }
+      ]
     },
     {
       "config": "MWorkCursorFrontier-mut-finish-by-key.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoResurrectedFinished",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "WorkCursor pagination not yet built; tests to be written with the work-cursor pagination."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/order.rs",
+          "test": "a_finish_spares_a_read_only_when_key_and_id_are_before_it"
+        }
+      ]
     },
     {
       "config": "MWorkCursorFrontier-mut-frontier-clear-no-rescan.cfg",
@@ -138,7 +147,7 @@
       "invariant": "NoInvisibleObligation",
       "pending": {
         "date": "2026-12-22",
-        "reason": "WorkCursor pagination not yet built; tests to be written with the work-cursor pagination."
+        "reason": "The replay by pages (replay_streams, kind 29) is not built: no store gives a frontier yet."
       }
     },
     {
@@ -146,10 +155,12 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "KnownThroughSound",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "WorkCursor pagination not yet built; tests to be written with the work-cursor pagination."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs",
+          "test": "lower_publication_commit_during_load_rewinds_page_cursor"
+        }
+      ]
     }
   ]
 }

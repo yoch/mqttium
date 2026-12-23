@@ -1,6 +1,7 @@
 //! The one order of the deliveries of a session: that of the commits, and
 //! that of the identities within one (`WorkCursor`).
 use super::*;
+use crate::contract::ids::LogicalTime;
 use crate::contract::will::{WillIntent, WillSpec, WillState};
 
 const PUBLISHER: ConnectionGeneration = ConnectionGeneration::new(11);
@@ -461,6 +462,49 @@ fn a_claim_without_answer_holds_the_rows_after_it() {
     let _ = page(&mut owner, read, &[item(later)], None);
     order.extend(sent_of_all_work(&mut owner));
     assert_eq!(order, [delivery_of(&claim), later.delivery]);
+}
+
+/// A claim whose answer was lost may still have committed: it holds the
+/// claim made after it, whose own commit is known, until its outcome is
+/// resolved.
+#[test]
+fn a_claim_of_unknown_outcome_holds_the_claim_after_it() {
+    let mut owner = claimable(world());
+    let planned = apply(&mut owner, publication(1));
+    let token = planned
+        .iter()
+        .find_map(|(_, effect)| match effect {
+            Effect::ArmDeadline { token, .. } => Some(*token),
+            _ => None,
+        })
+        .expect("a deadline for the answer");
+    let (effect, first) = persisted(planned);
+    let (later_effect, later) = publish(&mut owner, 2);
+    assert!(is_claimed(&first) && is_claimed(&later));
+    let lost = apply(
+        &mut owner,
+        Input::StoreResult {
+            effect,
+            operation: first.recipe.operation(),
+            reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
+        },
+    );
+    let mut order = sent(&lost);
+    order.extend(sent(&admitted(&mut owner, later_effect, &later)));
+    order.extend(sent_of_all_work(&mut owner));
+    assert_eq!(order, [], "the outcome of the first is unknown");
+    let now = LogicalTime::new(10_000);
+    let resolution = apply(&mut owner, Input::Deadline { token, now })
+        .into_iter()
+        .find_map(|(id, effect)| {
+            matches!(effect, Effect::ResolveAndFence { operation }
+                if operation == first.recipe.operation())
+            .then_some(id)
+        })
+        .expect("the first is resolved");
+    order.extend(sent(&admitted(&mut owner, resolution, &first)));
+    order.extend(sent_of_all_work(&mut owner));
+    assert_eq!(order, [delivery_of(&first), delivery_of(&later)]);
 }
 
 /// The answer of a claim made with its admission carries no revision: the

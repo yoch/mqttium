@@ -7,7 +7,9 @@
   "issues": [
     648
   ],
-  "tests": [],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs"
+  ],
   "mutant_actions": {},
   "witnesses": {},
   "configs": [
@@ -72,40 +74,52 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "ReferencesExact",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "Specification model; inline stream-clear and retained counter tests to be written with paged retained replay."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
+          "test": "retained_replacement_clear_and_replay_freeze"
+        }
+      ]
     },
     {
       "config": "MRetainedOwnership-mut-retarget-replay.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "FrozenReplay",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "Specification model; inline stream-clear and retained counter tests to be written with paged retained replay."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
+          "test": "retained_replacement_clear_and_replay_freeze"
+        }
+      ]
     },
     {
       "config": "MRetainedOwnership-mut-reexecute-retired.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoReexecution",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "Specification model; inline stream-clear and retained counter tests to be written with paged retained replay."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
+          "test": "rejected_replay_ranges_remain_reserved"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
+          "test": "collected_retained_identities_never_execute_again"
+        }
+      ]
     },
     {
       "config": "MRetainedOwnership-mut-producer-ownership.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "RetainedIndependentOfProducer",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "Specification model; inline stream-clear and retained counter tests to be written with paged retained replay."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
+          "test": "retained_survives_without_targets_and_producer"
+        }
+      ]
     },
     {
       "config": "MRetainedOwnership-mut-stale-paged-on-inline-restart.cfg",
@@ -114,7 +128,7 @@
       "invariant": "NoStaleStreamDuplicate",
       "pending": {
         "date": "2026-12-22",
-        "reason": "Inline restart clearing stale replay_streams not yet built; tests to be written with paged retained replay."
+        "reason": "The replay by pages (replay_streams, kind 29) is not built: a SUBSCRIBE has no stream to clear."
       }
     },
     {
