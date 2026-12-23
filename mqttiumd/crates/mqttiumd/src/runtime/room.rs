@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 /// How long the clients have to give room back.
 pub(crate) const ROOM_WAIT: Duration = Duration::from_secs(2);
 
-/// How long a connection that was asked to try its write again has for it.
+/// How long the connections that were asked to try their write again, or to
+/// end, have for it.
 const TRY_WAIT: Duration = Duration::from_millis(100);
 
 /// A look that comes later than that after its instant: the broker itself was
@@ -160,8 +161,9 @@ impl RoomNote {
                 return now + TRY_WAIT;
             }
         }
-        if let Some(wait) = self.close(missing, everyone, late, outputs) {
-            return now + wait;
+        if self.close(missing, everyone, late, outputs) {
+            // Some may be spared: others are asked then.
+            return now + TRY_WAIT;
         }
         self.serves = Some(now + ROOM_WAIT);
         self.asked = false;
@@ -197,21 +199,18 @@ impl RoomNote {
     }
 
     /// Closes the first ones of `late` until they make the room that is
-    /// `missing`: the silent ones, or `everyone`. Returns when to look again if
-    /// they make it: soon if some were asked to end just now, who may be
-    /// spared.
+    /// `missing`: the silent ones, or `everyone`. Returns whether they make it.
     fn close(
         &mut self,
         mut missing: Room,
         everyone: bool,
         late: Vec<Late<'_>>,
         outputs: &impl Outputs,
-    ) -> Option<Duration> {
-        let mut wait = ROOM_WAIT;
+    ) -> bool {
         for (advanced, holder) in late {
             if let Some(advanced) = advanced {
                 if advanced >= SILENT_BYTES && !everyone {
-                    return None;
+                    return false;
                 }
                 if let Some(noted) = self.held.get_mut(&holder.connection.generation) {
                     let taken = if everyone {
@@ -221,16 +220,15 @@ impl RoomNote {
                     };
                     outputs.end(holder.connection, noted.output.queued, taken);
                     noted.spared_at = Some(taken);
-                    wait = TRY_WAIT;
                 }
             }
             missing.bytes = missing.bytes.saturating_sub(holder.room.bytes);
             missing.places = missing.places.saturating_sub(holder.room.places);
             if missing == Room::default() {
-                return Some(wait);
+                return true;
             }
         }
-        None
+        false
     }
 }
 
@@ -479,6 +477,27 @@ mod tests {
         assert_eq!(world.look_once(MS, 100 * KIB, false).0, [3]);
     }
 
+    /// Two silent clients, and the room of one is enough. The first asked
+    /// takes bytes at its last try: the second is asked at the next look, 100
+    /// ms later, or 100 ms at most after the network has served the first.
+    #[test]
+    fn another_is_asked_soon_after_one_is_spared() {
+        for late in [0, 3] {
+            let mut world = World::new(&[64 * KIB, 64 * KIB]);
+            world.look(MS, 60 * KIB, false);
+            world.look_once(ROOM_WAIT, 60 * KIB, false);
+            world.clients.pending.borrow_mut().insert(1, SILENT_BYTES);
+            world.clients.busy.set(late > 0);
+            for _ in 0..=late {
+                let next = world.look_once(TRY_WAIT, 60 * KIB, false);
+                assert_eq!(next, (vec![], TRY_WAIT), "{late}");
+            }
+            world.clients.busy.set(false);
+            world.clients.served();
+            assert_eq!(world.look_once(TRY_WAIT, 60 * KIB, false).0, [2]);
+        }
+    }
+
     /// A connection that is gone, which the core does not know yet, gives its
     /// room back: nobody is closed for it.
     #[test]
@@ -487,7 +506,7 @@ mod tests {
         world.look(MS, 60 * KIB, false);
         world.clients.lost.borrow_mut().push(2);
         let next = world.look(ROOM_WAIT, 60 * KIB, false);
-        assert_eq!(next, (vec![], ROOM_WAIT));
+        assert_eq!(next, (vec![], TRY_WAIT));
         assert_eq!(world.look(MS, 100 * KIB, false).0, [1]);
     }
 
