@@ -2731,6 +2731,7 @@ impl VolatileStore {
             .iter()
             .filter(|(_, _, qos)| *qos != Qos::AtMostOnce)
             .count() as u32;
+        let replayed_qos0 = Some(replay_ids.len() as u32 - replayed);
 
         // --- Infallible mutation phase ---
         for (topic, Changed { held, leaves, .. }) in changed {
@@ -2799,6 +2800,7 @@ impl VolatileStore {
             session,
             route_revision: self.route_revision,
             replayed,
+            replayed_qos0,
         })
     }
 
@@ -3983,7 +3985,7 @@ impl VolatileStore {
                 self.record_operation(
                     operation,
                     VRecipe::Frozen(frozen),
-                    Decision::Committed(facts),
+                    Decision::Committed(facts.in_receipt()),
                     witness_bounds,
                 );
                 self.revision += 1;

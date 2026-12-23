@@ -198,6 +198,7 @@ pub(super) fn message(msg: &CoordToShard, traced: u64) -> serde_json::Value {
     let mut to: Vec<u64> = match msg {
         CoordToShard::Attach { session, .. }
         | CoordToShard::Retire { session }
+        | CoordToShard::Qos0Hold { session, .. }
         | CoordToShard::NotifyDirty { session, .. }
         | CoordToShard::DirtyBarrier { session, .. } => vec![session.get()],
         CoordToShard::Detach { connection, .. } => vec![connection.session.get()],
@@ -221,6 +222,7 @@ pub(super) fn message(msg: &CoordToShard, traced: u64) -> serde_json::Value {
         CoordToShard::Attach { .. } => "Attach",
         CoordToShard::Detach { .. } => "Detach",
         CoordToShard::Retire { .. } => "Retire",
+        CoordToShard::Qos0Hold { .. } => "Qos0Hold",
         CoordToShard::NotifyDirty { .. } => "NotifyDirty",
         CoordToShard::DirtyBarrier { .. } => "DirtyBarrier",
         CoordToShard::InlineCommitted { .. } => "InlineCommitted",

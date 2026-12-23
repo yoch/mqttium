@@ -224,13 +224,24 @@ pub fn retained_survives_without_targets_and_producer<S: DurableStore>(
             1000,
             &[(b"atelier/+/temperature", Qos::AtLeastOnce, 0)],
         );
-        commit(&mut w.store, &sub);
+        let facts = commit(&mut w.store, &sub);
         let page = w.store.read_work(w.b, None, 8).unwrap();
         assert_eq!(page.items.len(), 1);
         let item = &page.items.as_slice()[0];
         assert_eq!(item.payload.as_slice(), b"21");
         assert!(item.retain);
         assert_eq!(item.qos, qos.min(Qos::AtLeastOnce));
+        // The copy at QoS 0 is told apart, now and at the next start.
+        let at_qos0 = qos == Qos::AtMostOnce;
+        let CommitFacts::SubscriptionsChanged { replayed_qos0, .. } = facts else {
+            panic!("not a subscription change: {facts:?}");
+        };
+        assert_eq!(replayed_qos0, Some(u32::from(at_qos0)));
+        let counts = w.store.queued_counts().unwrap();
+        let count = &counts[0];
+        assert_eq!((counts.len(), count.target), (1, w.b));
+        assert_eq!(count.messages, u64::from(!at_qos0));
+        assert_eq!(count.last_qos0, at_qos0.then_some(item.delivery));
     }
 }
 
@@ -955,7 +966,12 @@ pub fn retained_replay_follows_current_rights<S: DurableStore>(
             let facts = commit(&mut w.store, &command);
             let page = w.store.read_work(session, None, 8).unwrap();
             // A copy the rights filter out is neither queued nor counted.
-            let CommitFacts::SubscriptionsChanged { replayed, .. } = facts else {
+            let CommitFacts::SubscriptionsChanged {
+                replayed,
+                replayed_qos0,
+                ..
+            } = facts
+            else {
                 panic!("not a subscription change: {facts:?}");
             };
             assert_eq!(
@@ -963,6 +979,7 @@ pub fn retained_replay_follows_current_rights<S: DurableStore>(
                 page.items.len(),
                 "replayed counts what is queued"
             );
+            assert_eq!(replayed_qos0, Some(0));
             let mut topics: Vec<Vec<u8>> = page
                 .items
                 .as_slice()

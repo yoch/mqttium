@@ -45,6 +45,9 @@ pub(super) struct Flight {
     /// each matched: on its commit, those that survive owe a scan.
     targets: alloc::boxed::Box<[(SessionId, Revision)]>,
     live: Option<alloc::boxed::Box<LiveWill>>,
+    /// Whether it is published at QoS 0: its targets are sessions that
+    /// were not connected.
+    qos0: bool,
     /// A retained Will: its commit clears or replaces a retained value.
     retain: bool,
     /// What choosing its receivers did to the per-session queue bound;
@@ -172,6 +175,15 @@ impl Owner {
             admission_pending: self.wills.flight.is_some(),
             deferred: self.wills.deferred,
         }
+    }
+
+    /// `Owner::stored_qos0_open`, of the Will in flight.
+    pub(super) fn will_qos0_open(&self, session: SessionId) -> bool {
+        self.wills.flight.as_ref().is_some_and(|flight| {
+            flight.qos0
+                && (flight.targets.iter())
+                    .any(|&(target, revision)| target == session && self.survives(target, revision))
+        })
     }
     /// The read of the Will inventory whose page the owner awaits.
     #[must_use]
@@ -512,6 +524,7 @@ impl Owner {
                 .map(|target| (target.session, target.revision))
                 .collect(),
             live,
+            qos0: intent.spec.qos == Qos::AtMostOnce,
             retain,
             queue,
         })))
@@ -730,6 +743,10 @@ impl Owner {
                 self.wills.after = flight.next;
                 self.wills.deferred =
                     deferred.then_some((flight.will, WillDeferredReason::StoreRefusal));
+                if flight.qos0 {
+                    let targets = flight.targets.iter().copied();
+                    self.stored_qos0_answered(flight.publication, targets, !deferred);
+                }
                 if !deferred {
                     self.stored_targets_committed(
                         flight.publication,

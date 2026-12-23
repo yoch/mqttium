@@ -73,6 +73,11 @@ pub(super) fn step_retained(
 /// its durable fence proves that the command never executed. Its answer
 /// is applied to the owner.
 pub(super) fn fence_pending_retained(runtime: &mut Runtime<'_>) {
+    refuse_pending_retained(runtime, RejectReason::Fenced);
+}
+
+/// The same, and the owner is told `reason`.
+pub(super) fn refuse_pending_retained(runtime: &mut Runtime<'_>, reason: RejectReason) {
     let (effect, operation) = pending_retained(runtime);
     runtime
         .writer
@@ -94,7 +99,7 @@ pub(super) fn fence_pending_retained(runtime: &mut Runtime<'_>) {
         .queue(Input::StoreResult {
             effect,
             operation,
-            reply,
+            reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(reason)),
         })
         .unwrap();
     runtime.drain_inputs().unwrap();

@@ -1830,6 +1830,7 @@ mod tests {
                 session: SessionId::new(1),
                 route_revision: Revision::new(1),
                 replayed: 0,
+                replayed_qos0: Some(0),
             }),
         );
         assert!(
@@ -1877,6 +1878,7 @@ mod tests {
                 session: SessionId::new(1),
                 route_revision: Revision::new(2),
                 replayed: 0,
+                replayed_qos0: Some(0),
             }),
         );
         assert!(
@@ -1905,6 +1907,7 @@ mod tests {
                 session: SessionId::new(1),
                 route_revision: Revision::new(3),
                 replayed: 0,
+                replayed_qos0: Some(0),
             }),
         );
         assert!(owner.routes.is_empty());
@@ -1953,6 +1956,7 @@ mod tests {
                 session: SessionId::new(3),
                 route_revision: Revision::new(1),
                 replayed: 0,
+                replayed_qos0: Some(0),
             }),
         );
         assert_eq!(owner.routes.len(), 2);

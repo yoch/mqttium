@@ -418,11 +418,19 @@ pub(super) fn subscribe(
         if state.publications.insert(publication, source).is_some() {
             return Err(failed);
         }
-        // The QoS 1/2 copies the replay queues (the per-session queue bound).
-        if qos != Qos::AtMostOnce
-            && let CommitFacts::SubscriptionsChanged { replayed, .. } = &mut facts
+        // The copies the replay queues, those at QoS 0 apart.
+        if let CommitFacts::SubscriptionsChanged {
+            replayed,
+            replayed_qos0: Some(replayed_qos0),
+            ..
+        } = &mut facts
         {
-            *replayed = replayed.checked_add(1).ok_or(failed)?;
+            let count = if qos == Qos::AtMostOnce {
+                replayed_qos0
+            } else {
+                replayed
+            };
+            *count = count.checked_add(1).ok_or(failed)?;
         }
         if state
             .obligations

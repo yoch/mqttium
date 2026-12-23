@@ -1463,6 +1463,50 @@ fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command 
     command
 }
 
+/// A message stored at QoS 0 keeps its place across a restart: a live one
+/// published once its session is back waits for it, though the store is not
+/// read before the message at QoS 1 ahead of it is acknowledged.
+#[test]
+fn a_qos0_message_does_not_pass_the_one_stored_before_a_restart() {
+    // Its session lasts 300 s, with a Receive Maximum of 1.
+    let back = |broker: &Broker| {
+        let mut body = Vec::new();
+        bytes_field(b"MQTT", &mut body);
+        body.extend_from_slice(&[V5, 0x00, 0, 60, 8, 0x11, 0, 0, 0x01, 0x2c, 0x21, 0, 1]);
+        bytes_field(b"subscriber", &mut body);
+        let mut client = Client::open(broker);
+        client.send(&packet(0x10, &body));
+        let read = client.read();
+        assert!(is_success(&read), "{read:02x?}");
+        client
+    };
+    for (storage, shards) in [("durable", "2"), ("log", "0")] {
+        let extra = ["--storage-mode", storage, "--delivery-shards", shards];
+        let broker = Broker::start_with(&extra);
+        let mut subscriber = back(&broker);
+        subscribe(&mut subscriber, V5, 1, b"r/u", 1, 1);
+        subscribe(&mut subscriber, V5, 2, b"r/t", 0, 0);
+        subscriber.send(&packet(0xe0, &[]));
+        assert_eq!(subscriber.read(), Read1::Closed);
+        let mut publisher = connected(&broker, V5, b"publisher");
+        publish(&mut publisher, V5, 1, b"r/u", 1, false, b"x");
+        publisher.send(&packet(0x31, b"\0\x03r/t\0a"));
+        // Its answer says that the store holds what came before it.
+        publish(&mut publisher, V5, 2, b"r/nobody", 1, false, b"");
+        let broker = Broker::start_at(broker.stop(), &extra, true);
+
+        let mut subscriber = back(&broker);
+        let first = unacknowledged(&mut subscriber, V5);
+        assert_eq!(first.payload, b"x", "{storage}");
+        let mut publisher = connected(&broker, V5, b"publisher");
+        publisher.send(&packet(0x30, b"\0\x03r/t\0b"));
+        publish(&mut publisher, V5, 1, b"r/nobody", 1, false, b"");
+        subscriber.send(&packet(0x40, &first.packet_id.unwrap().to_be_bytes()));
+        let read = [0; 2].map(|_| forwarded(&mut subscriber, V5).payload);
+        assert_eq!(read, [b"a", b"b"], "{storage}");
+    }
+}
+
 /// The broker is killed before the store commits a retained message at QoS
 /// 0 that a connected session has read, with RETAIN 0. That session does
 /// not read it again, the absent one misses it, as QoS 0 allows, and the

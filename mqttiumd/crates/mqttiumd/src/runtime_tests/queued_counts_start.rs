@@ -1,7 +1,6 @@
-//! The start-up asks the store for the per-session queued counts only when
-//! a queue bound is in force: without one (`max_queued_messages 0`) the
-//! counts are never read, so the start neither scans for them nor waits
-//! for them, and cannot fail on them.
+//! The start-up asks the store once for what each session is owed: the
+//! per-session queue bound starts from it, and the live messages of a
+//! session wait for the last row it is owed at QoS 0, bound or not.
 use super::*;
 
 /// Starts a run with `max_queued_messages`, stops it at its first serving
@@ -50,11 +49,7 @@ fn queued_counts_requests(max_queued_messages: u32) -> u32 {
 }
 
 #[test]
-fn a_start_without_a_queue_bound_never_asks_for_the_queued_counts() {
-    assert_eq!(queued_counts_requests(0), 0);
-}
-
-#[test]
-fn a_start_with_a_queue_bound_asks_for_the_queued_counts_once() {
+fn a_start_asks_for_the_queued_counts_once() {
+    assert_eq!(queued_counts_requests(0), 1);
     assert_eq!(queued_counts_requests(1_000), 1);
 }

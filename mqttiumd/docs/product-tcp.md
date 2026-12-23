@@ -659,9 +659,8 @@ each binding names a distinct live delivery row. They are not the PUBLISH
 window: PUBRELs a resumed session is sent again take no place of the new
 connection's window, so one connection may hold more bindings than its window.
 QoS 0 fanout has
-a volatile queue of 32,768 entries whose payload is charged per recipient
-reference, although immutable payload bytes are shared, against a limit of
-64 MiB. A new fanout that does not fit is dropped as a batch with
+a volatile queue of 32,768 entries, one for each recipient, whose payload bytes
+are shared and charged once for each message, against a limit of 64 MiB. A new fanout that does not fit is dropped as a batch with
 `capacity_exceeded`. The frozen profile had 128 entries and 4 MiB for each. The durable
 account has 65,536 references and 32,768 exchange slots, and the memory
 `mqttiumd_stored_messages_limit` gives the stored messages, shared by incoming QoS 2 and claimed outgoing QoS 1 and 2. Seven eighths of the references are for the messages, the whole for those the Wills become. For outgoing QoS 1 and 2 the broker caps the active PUBLISH window at
@@ -860,6 +859,29 @@ A QoS 0 PUBLISH with RETAIN reaches the connected sessions by the same path, at
 once. Its command stores the value, and one copy for each absent session. A
 Will at QoS 0 does the same once its command is committed: a crash cannot send
 it twice.
+
+### The order of QoS 0 messages, and what may be lost
+
+A session receives the messages published at QoS 0 in the order the broker
+received them. When the store holds some for it, published while it was absent
+or copied by its SUBSCRIBE, the live ones wait in the queue of its connection
+until those are sent. They are read in the order of all the stored messages, so
+a session that is slow to acknowledge QoS 1 or 2 messages stored before them
+waits longer. The queue keeps the oldest 1,024 and drops the newest, as above.
+
+At QoS 0, a message may be lost, and in three rare cases a client may miss a
+retained value or read an older one after it:
+
+- A session that ends its connection before a message was sent on it does not
+  receive it later, with RETAIN or not.
+- A SUBSCRIBE is received while a retained message waits for its commit. If that
+  command gets no answer and never ran, it is submitted again after the
+  SUBSCRIBE, whose client misses that value until the next one.
+- The queue of a connection is full and drops a retained message. A SUBSCRIBE
+  then brings its value before the older messages that still wait.
+- A client sends a SUBSCRIBE again while QoS 0 messages are on their way to it.
+  It may get the retained value, with RETAIN 1, before those that had not left
+  yet. The last value it gets is still the right one, unless its queue was full.
 
 ## Durable obligations delivered at QoS 0
 

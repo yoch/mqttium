@@ -2,8 +2,11 @@
 //! order they were received, those the store holds for it and the live ones
 //! (MQTT-4.6.0-5 of MQTT 5, MQTT-4.6.0-6 of 3.1.1). A client that keeps the
 //! last value it reads keeps the newest.
-use super::fenced_retained::{deadlines_now, fence_pending_retained, step_retained};
+use super::fenced_retained::{
+    deadlines_now, fence_pending_retained, refuse_pending_retained, step_retained,
+};
 use super::*;
+use mqttiumd_contract::outcome::RejectReason;
 
 const TOPIC: u8 = b't';
 /// The later message, at QoS 0: without RETAIN, and with it.
@@ -194,5 +197,240 @@ fn a_qos0_will_reaches_a_connected_session_in_order() {
         assert_eq!(payloads(runtime, &mut subscribed, 2, true), "aw", "{mode}");
         publish(runtime, publisher, PLAIN, TOPIC, b'b');
         assert_eq!(payloads(runtime, &mut subscribed, 1, true), "b", "{mode}");
+    });
+}
+
+/// `connection` ends with a DISCONNECT, and its session is absent.
+fn leave(runtime: &mut Runtime<'_>, connection: ConnectionGeneration) {
+    runtime.packet(connection, 0xe0, Vec::new()).unwrap();
+    until(runtime, |r| {
+        !r.peers.contains_key(&connection) && r.owner.session_for_connection(connection).is_none()
+    });
+    settle(runtime);
+}
+
+/// `subscriber`, subscribed to `u` at QoS 1 and to the topic at QoS 0,
+/// comes back to a session that is owed `backlog` messages at QoS 1, read
+/// here but not acknowledged, and `a`, stored after them. With a backlog it
+/// came back once before, and left without `a`.
+fn back_to_a_stored_message(
+    runtime: &mut Runtime<'_>,
+    publisher: ConnectionGeneration,
+    backlog: u8,
+) -> TcpStream {
+    let (subscriber, mut subscribed) = client(runtime, b"subscriber", 8);
+    subscribe(runtime, subscriber, b'u', 1);
+    settle(runtime);
+    assert_eq!(read_frame(&mut subscribed).0, 0x90);
+    subscribe(runtime, subscriber, TOPIC, 0);
+    settle(runtime);
+    leave(runtime, subscriber);
+    for _ in 0..backlog {
+        publish(runtime, publisher, 0x32, b'u', b'x');
+        settle(runtime);
+    }
+    publish(runtime, publisher, KEPT, TOPIC, b'a');
+    settle(runtime);
+    let back = |runtime: &mut Runtime<'_>| {
+        let (subscriber, mut subscribed) = client(runtime, b"subscriber", 8);
+        let read = payloads(runtime, &mut subscribed, usize::from(backlog), false);
+        assert_eq!(read, "x".repeat(usize::from(backlog)));
+        (subscriber, subscribed)
+    };
+    if backlog > 0 {
+        let (subscriber, _subscribed) = back(runtime);
+        leave(runtime, subscriber);
+    }
+    back(runtime).1
+}
+
+/// Acknowledges the first `count` messages at QoS 1.
+fn acknowledge(socket: &mut TcpStream, count: u8) {
+    for id in 1..=count {
+        socket.write_all(&[0x40, 2, 0, id]).unwrap();
+    }
+}
+
+/// A session that comes back is owed a stored message; a live one is
+/// published as soon as it is connected. No SUBSCRIBE.
+#[test]
+fn a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session() {
+    let mut wrong = Vec::new();
+    // Behind a full window, the stored message is not even read yet.
+    for backlog in [0u8, 8] {
+        let seen = std::cell::RefCell::new(Vec::new());
+        both_modes(|mode, runtime, _| {
+            let (publisher, _publishing) = client(runtime, b"publisher", 100);
+            let mut subscribed = back_to_a_stored_message(runtime, publisher, backlog);
+            publish(runtime, publisher, PLAIN, TOPIC, b'b');
+            if backlog > 0 {
+                quiet(runtime);
+            }
+            acknowledge(&mut subscribed, backlog);
+            let read = payloads(runtime, &mut subscribed, 2, true);
+            seen.borrow_mut().push((mode.to_string(), read));
+        });
+        for (mode, read) in seen.into_inner() {
+            if read != "ab" {
+                wrong.push(format!("{mode} backlog={backlog}: {read}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// `a`, with RETAIN, is fenced while its receiver is absent. The receiver
+/// comes back before the second issue: `b`, live, waits for the answer to
+/// it, though a message at QoS 1 is stored and sent meanwhile. Refused, `a`
+/// is never sent, and no read follows.
+#[test]
+fn a_qos0_message_waits_for_the_second_issue_of_a_fenced_one() {
+    let seen = std::cell::RefCell::new(Vec::new());
+    for expected in ["xab", "xb"] {
+        both_modes(|mode, runtime, _| {
+            let (subscriber, mut subscribed) = client(runtime, b"subscriber", 8);
+            let (publisher, _publishing) = client(runtime, b"publisher", 8);
+            subscribe(runtime, subscriber, TOPIC, 1);
+            settle(runtime);
+            assert_eq!(read_frame(&mut subscribed).0, 0x90);
+            leave(runtime, subscriber);
+            step_retained(runtime, publisher, &[TOPIC], b"a");
+            fence_pending_retained(runtime);
+            let (_, mut subscribed) = client(runtime, b"subscriber", 8);
+            publish(runtime, publisher, 0x32, TOPIC, b'x');
+            let mut read = payloads(runtime, &mut subscribed, 1, true);
+            publish(runtime, publisher, PLAIN, TOPIC, b'b');
+            quiet(runtime);
+            deadlines_now(runtime);
+            if expected == "xb" {
+                refuse_pending_retained(runtime, RejectReason::PreconditionFailed);
+            }
+            read += &payloads(runtime, &mut subscribed, expected.len() - 1, true);
+            seen.borrow_mut().push((mode.to_string(), expected, read));
+        });
+    }
+    let mut wrong = seen.into_inner();
+    wrong.retain(|(_, expected, read)| read != expected);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Stored and live messages in turn: each waits for those before it.
+#[test]
+fn stored_and_live_qos0_messages_keep_one_order() {
+    let seen = std::cell::RefCell::new(Vec::new());
+    both_modes(|mode, runtime, _| {
+        let (publisher, _publishing) = client(runtime, b"publisher", 100);
+        let mut subscribed = back_to_a_stored_message(runtime, publisher, 8);
+        for (header, body) in [(PLAIN, b'b'), (KEPT, b'c'), (PLAIN, b'd'), (KEPT, b'e')] {
+            publish(runtime, publisher, header, TOPIC, body);
+            // The commit of a stored one is known before the next is received.
+            settle(runtime);
+        }
+        quiet(runtime);
+        acknowledge(&mut subscribed, 8);
+        let read = payloads(runtime, &mut subscribed, 5, true);
+        seen.borrow_mut().push((mode.to_string(), read));
+    });
+    let mut wrong = seen.into_inner();
+    wrong.retain(|(_, read)| read != "abcde");
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Serves the runtime until the store answered `count` SUBSCRIBEs, and
+/// reads no answer meanwhile: the last one waits.
+fn committed(runtime: &mut Runtime<'_>, directory: &Path, count: usize) {
+    runtime.drain_inputs().unwrap();
+    runtime.dispatch().unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while super::journal_file_text(directory.join("events.jsonl"))
+        .lines()
+        .filter(|line| line.contains("\"store_result\"") && line.contains("\"Subscriptions\""))
+        .count()
+        < count
+    {
+        assert!(Instant::now() < deadline, "the SUBSCRIBE never committed");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A message published right after the SUBSCRIBE committed.
+#[test]
+fn a_qos0_message_does_not_pass_the_retained_one_of_a_subscribe() {
+    let mut wrong = Vec::new();
+    for granted in [0u8, 1] {
+        for later in [KEPT, PLAIN] {
+            let seen = std::cell::RefCell::new(Vec::new());
+            both_modes(|mode, runtime, directory| {
+                let (subscriber, mut subscribed) = client(runtime, b"subscriber", 8);
+                let (publisher, _publishing) = client(runtime, b"publisher", 8);
+                publish(runtime, publisher, KEPT, TOPIC, b'a');
+                settle(runtime);
+                subscribe(runtime, subscriber, TOPIC, granted);
+                committed(runtime, directory, 1);
+                runtime.writer_results().unwrap();
+                publish(runtime, publisher, later, TOPIC, b'b');
+                let read = payloads(runtime, &mut subscribed, 2, true);
+                seen.borrow_mut().push((mode.to_string(), read));
+            });
+            for (mode, read) in seen.into_inner() {
+                if read != "ab" {
+                    wrong.push(format!(
+                        "{mode} granted {granted}, later {later:#x}: {read}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The same behind a full Receive Maximum: the copy, though sent at QoS 0,
+/// is not read before the window opens.
+#[test]
+fn a_qos0_message_does_not_pass_a_retained_one_behind_a_full_window() {
+    let seen = std::cell::RefCell::new(Vec::new());
+    both_modes(|mode, runtime, _| {
+        let (subscriber, mut subscribed) = client(runtime, b"subscriber", 1);
+        let (publisher, _publishing) = client(runtime, b"publisher", 8);
+        publish(runtime, publisher, KEPT, TOPIC, b'a');
+        subscribe(runtime, subscriber, b'u', 1);
+        settle(runtime);
+        publish(runtime, publisher, 0x32, b'u', b'x');
+        assert_eq!(payloads(runtime, &mut subscribed, 1, false), "x");
+        subscribe(runtime, subscriber, TOPIC, 0);
+        settle(runtime);
+        quiet(runtime);
+        publish(runtime, publisher, PLAIN, TOPIC, b'b');
+        quiet(runtime);
+        // The PUBACK of the first message opens the window.
+        subscribed.write_all(&[0x40, 2, 0, 1]).unwrap();
+        let read = payloads(runtime, &mut subscribed, 2, true);
+        seen.borrow_mut().push((mode.to_string(), read));
+    });
+    let mut wrong = seen.into_inner();
+    wrong.retain(|(_, read)| read != "ab");
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A message stored at QoS 1 closes no lane: the first is not acknowledged,
+/// the second waits for it in the store, and a live one at QoS 0 is sent.
+#[test]
+fn a_message_stored_at_qos1_closes_no_lane() {
+    both_modes(|mode, runtime, _| {
+        let (subscriber, _subscribed) = client(runtime, b"subscriber", 1);
+        let (publisher, _publishing) = client(runtime, b"publisher", 8);
+        for (topic, qos) in [(b'u', 1), (TOPIC, 0)] {
+            subscribe(runtime, subscriber, topic, qos);
+            settle(runtime);
+        }
+        leave(runtime, subscriber);
+        for body in [b'x', b'y'] {
+            publish(runtime, publisher, 0x32, b'u', body);
+            settle(runtime);
+        }
+        let (_, mut subscribed) = client(runtime, b"subscriber", 1);
+        assert_eq!(payloads(runtime, &mut subscribed, 1, false), "x", "{mode}");
+        publish(runtime, publisher, PLAIN, TOPIC, b'b');
+        assert_eq!(payloads(runtime, &mut subscribed, 1, false), "b", "{mode}");
     });
 }

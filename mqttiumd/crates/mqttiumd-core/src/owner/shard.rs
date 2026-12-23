@@ -21,8 +21,8 @@ use super::{Draft, Owner, OwnerConfig, OwnerRefused, Stop, draw};
 use crate::contract::capacity::{CapacityNeed, PayloadBytes, Resource, WakeCondition};
 use crate::contract::effects::{Effect, EffectReservation, EffectSink, Input, Outbox};
 use crate::contract::ids::{
-    ConnectionGeneration, ConnectionKey, ContinuationId, DeliveryId, OperationId, OutboundPacketId,
-    Revision, SessionId,
+    ConnectionGeneration, ConnectionKey, ContinuationId, DeliveryId, DeliveryPlace, OperationId,
+    OutboundPacketId, Revision, SessionId,
 };
 use crate::contract::packet::{Qos, SharedBytes};
 use crate::contract::properties::PublishProperties;
@@ -88,6 +88,10 @@ pub trait InlineClaimOracle {
     fn consume_completed(&mut self, session: SessionId, count: u32) {
         let _ = (session, count);
     }
+
+    /// `Owner::raise_qos0_hold`, for the shard of `session`: it is told
+    /// before anything that comes after.
+    fn hold_qos0(&mut self, session: SessionId, last: Option<DeliveryPlace>, awaits: bool);
 }
 
 /// One inline-claimed delivery handed from the Coordinator owner to the
@@ -302,16 +306,51 @@ impl Owner {
         session: Option<SessionId>,
         generation: Option<ConnectionGeneration>,
     ) -> Result<(), CoreFault> {
-        match NonZeroUsize::new(self.pubsub.deliveries.qos0_ready_drops(
-            session,
-            generation,
-            &*self.work,
-        )) {
+        let drops = self
+            .pubsub
+            .deliveries
+            .qos0_ready_drops(session, generation, &*self.work);
+        let wakes = generation.is_some_and(|generation| self.close_wakes(generation));
+        match NonZeroUsize::new(drops + usize::from(wakes)) {
             Some(drops) if self.outbox.check_reserve(drops).is_err() => {
                 Err(CoreFault::ReservationOverrun)
             }
             _ => Ok(()),
         }
+    }
+
+    /// Whether the end of `generation` starts the continuation that drops
+    /// the live messages that waited in its closed lane.
+    fn close_wakes(&self, generation: ConnectionGeneration) -> bool {
+        self.pubsub.continuation.is_none() && self.pubsub.volatile.release_wakes(generation)
+    }
+
+    /// Ends `generation`; `check_shard_drop_room` made room for the effects.
+    fn close_shard_generation(
+        &mut self,
+        generation: ConnectionGeneration,
+    ) -> Result<(), CoreFault> {
+        if self.close_wakes(generation) {
+            let mut draft = self.new_draft();
+            let planned = self.plan_qos0_release(generation, &mut draft);
+            let published = draft.effects.items[0].take().and_then(|effect| {
+                let key = self.outbox.reserve(NonZeroUsize::MIN).ok()?;
+                self.outbox.publish(key, effect).ok()
+            });
+            let counters = draft.counters;
+            self.return_scratch_effects(draft.effects);
+            let (Ok(continuation), Some(_)) = (planned, published) else {
+                return Err(CoreFault::ReservationOverrun);
+            };
+            self.counters = counters;
+            self.pubsub.start_continuation(continuation);
+        }
+        let dropped = self.pubsub.close(generation, &*self.work);
+        self.finish_shard_dropped_qos0(dropped)?;
+        if !self.is_closed(generation) {
+            self.remember_closed(generation)?;
+        }
+        Ok(())
     }
 
     fn finish_shard_dropped_qos0(
@@ -387,11 +426,7 @@ impl Owner {
                 if let Some(old_gen) = old_conn
                     && old_gen != connection
                 {
-                    let dropped = self.pubsub.close(old_gen, &*self.work);
-                    self.finish_shard_dropped_qos0(dropped)?;
-                    if !self.is_closed(old_gen) {
-                        self.remember_closed(old_gen)?;
-                    }
+                    self.close_shard_generation(old_gen)?;
                 }
                 let client_id = SharedBytes::copy_from(&session.get().to_be_bytes(), 8)
                     .map_err(|_| CoreFault::AllocationFailed)?;
@@ -417,11 +452,7 @@ impl Owner {
                     && old_gen != connection
                 {
                     self.check_shard_drop_room(None, Some(old_gen))?;
-                    let dropped = self.pubsub.close(old_gen, &*self.work);
-                    self.finish_shard_dropped_qos0(dropped)?;
-                    if !self.is_closed(old_gen) {
-                        self.remember_closed(old_gen)?;
-                    }
+                    self.close_shard_generation(old_gen)?;
                 }
                 self.set_session_connection(idx, Some(connection))?;
             }
@@ -458,6 +489,7 @@ impl Owner {
         } else {
             self.pubsub.connections.push(settings)?;
         }
+        self.connect_qos0_hold(session, false);
         Ok(())
     }
 
@@ -503,11 +535,11 @@ impl Owner {
             }
         }
         // The detach drops each held QoS 0 delivery of the generation with
-        // a `Qos0Dropped`: it waits until the box has room for all of them
-        // (reserve before mutating), and a freed place re-drives the fence.
-        if progress == ShardAckProgress::Settled
-            && held_qos0 != 0
-            && self.outbox.free_slots() < held_qos0
+        // a `Qos0Dropped`, and may start a continuation: it waits until the
+        // box has room for all of them (reserve before mutating), and a
+        // freed place re-drives the fence.
+        let needed = held_qos0 + usize::from(self.close_wakes(connection.generation));
+        if progress == ShardAckProgress::Settled && needed != 0 && self.outbox.free_slots() < needed
         {
             progress = ShardAckProgress::Waiting;
         }
@@ -545,15 +577,11 @@ impl Owner {
                     .mutate(index, |d| d.early_puback = false);
             }
         }
-        let dropped = self.pubsub.close(connection, &*self.work);
-        self.finish_shard_dropped_qos0(dropped)?;
+        self.close_shard_generation(connection)?;
         if let Some(&idx) = self.session_by_id.get(&session)
             && self.sessions.as_slice()[idx].connection == Some(connection)
         {
             self.set_session_connection(idx, None)?;
-        }
-        if !self.is_closed(connection) {
-            self.remember_closed(connection)?;
         }
         Ok(())
     }
@@ -568,15 +596,12 @@ impl Owner {
         self.check_shard_drop_room(Some(session), live)?;
         self.scan_fences.remove(&session);
         self.pubsub.discovery_owed.remove(&session);
+        self.pubsub.qos0_holds.remove(&session);
         let dropped = self.pubsub.retire_session(session);
         self.finish_shard_dropped_qos0(dropped)?;
         if let Some(&idx) = self.session_by_id.get(&session) {
             if let Some(conn) = self.sessions.as_slice()[idx].connection {
-                let dropped = self.pubsub.close(conn, &*self.work);
-                self.finish_shard_dropped_qos0(dropped)?;
-                if !self.is_closed(conn) {
-                    self.remember_closed(conn)?;
-                }
+                self.close_shard_generation(conn)?;
             }
             let _ = self.remove_session_at(idx)?;
         }
@@ -1038,6 +1063,7 @@ mod tests {
         leases: BTreeMap<SessionId, TestLease>,
         rollbacks: usize,
         ineligible_marks: usize,
+        qos0_holds: Vec<(SessionId, Option<DeliveryPlace>, bool)>,
     }
 
     impl TestOracle {
@@ -1046,6 +1072,7 @@ mod tests {
                 leases: BTreeMap::new(),
                 rollbacks: 0,
                 ineligible_marks: 0,
+                qos0_holds: Vec::new(),
             }
         }
 
@@ -1117,6 +1144,10 @@ mod tests {
         fn rollback(&mut self, session: SessionId, packet_id: OutboundPacketId) {
             self.rollbacks += 1;
             self.release_pi(session, packet_id);
+        }
+
+        fn hold_qos0(&mut self, session: SessionId, last: Option<DeliveryPlace>, awaits: bool) {
+            self.qos0_holds.push((session, last, awaits));
         }
     }
 

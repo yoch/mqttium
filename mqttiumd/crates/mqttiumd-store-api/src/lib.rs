@@ -21,8 +21,8 @@ use mqttiumd_contract::capacity::{
 use mqttiumd_contract::command::{Command, DeliveryCause, EpochLedger, OpenEpoch};
 use mqttiumd_contract::effects::{InboundPhase, RecoveredFact};
 use mqttiumd_contract::ids::{
-    DeliveryId, ExchangeId, InboundPacketId, OperationId, OutboundPacketId, PayloadId,
-    PublicationId, Revision, RunEpoch, SessionId,
+    DeliveryId, DeliveryPlace, ExchangeId, InboundPacketId, OperationId, OutboundPacketId,
+    PayloadId, PublicationId, Revision, RunEpoch, SessionId,
 };
 pub use mqttiumd_contract::message_expiry::ExpiredDelivery;
 use mqttiumd_contract::message_expiry::{MessageExpiry, MessageTime};
@@ -1031,13 +1031,15 @@ pub struct RetainedRecord {
     pub producer_owner: Option<Vec<u8>>,
 }
 
-/// The durable QoS 1/2 obligations towards one session, read at recovery
-/// for the per-session queue bound: how many, and their payload bytes.
+/// The obligations towards one session, read at recovery: how many are at
+/// QoS 1 or 2, with their payload bytes, for the per-session queue bound,
+/// and the last of those at QoS 0, which a live message waits for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct QueuedCount {
     pub target: SessionId,
     pub messages: u64,
     pub payload_bytes: u64,
+    pub last_qos0: Option<DeliveryPlace>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -1637,8 +1639,8 @@ pub trait DurableStore {
         limit: usize,
     ) -> Result<PolicyPurgePage, ReadError>;
 
-    /// Per target, the durable QoS 1/2 obligations and their payload bytes
-    /// (one grouped read), ordered by target. Targets with none are absent.
+    /// Per target, a summary of its obligations (one grouped read),
+    /// ordered by target. Targets with none are absent.
     /// At most one entry per stored session.
     fn queued_counts(&self) -> Result<Vec<QueuedCount>, ReadError>;
 

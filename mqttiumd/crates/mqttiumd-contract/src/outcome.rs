@@ -34,6 +34,10 @@ pub enum CommitFacts {
         /// `session` (the per-session queue bound counts them); 0 without
         /// a replay.
         replayed: u32,
+        /// Those it queued at QoS 0: the live messages of `session` wait
+        /// for them. `None` when the facts are read back from a receipt,
+        /// which does not keep it.
+        replayed_qos0: Option<u32>,
     },
     DeliveryClaimed {
         delivery: DeliveryId,
@@ -94,6 +98,17 @@ pub enum RejectReason {
     /// The session of this ClientID belongs to another user; nothing changed
     /// (CONNACK 0x87 Not authorized, MQTT 3.1.1 return code 5).
     OwnerMismatch,
+}
+
+impl CommitFacts {
+    /// These facts as read back from a receipt.
+    #[must_use]
+    pub fn in_receipt(mut self) -> Self {
+        if let Self::SubscriptionsChanged { replayed_qos0, .. } = &mut self {
+            *replayed_qos0 = None;
+        }
+        self
+    }
 }
 
 /// What the store reports about one `OperationId`.

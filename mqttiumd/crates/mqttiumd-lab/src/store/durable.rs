@@ -1231,6 +1231,7 @@ impl Staging for DurableState {
             session,
             route_revision: self.route_revision,
             replayed: 0,
+            replayed_qos0: Some(0),
         })
     }
 
@@ -2342,10 +2343,18 @@ impl DurableStore for MemoryStore {
 
     fn queued_counts(&self) -> Result<Vec<mqttiumd_store_api::QueuedCount>, ReadError> {
         let state = &self.committed;
-        let mut out: Vec<mqttiumd_store_api::QueuedCount> = Vec::new();
-        let mut counts: BTreeMap<SessionId, (u64, u64)> = BTreeMap::new();
+        let mut counts: BTreeMap<SessionId, mqttiumd_store_api::QueuedCount> = BTreeMap::new();
         for (delivery, record) in &state.obligations {
+            let entry = counts
+                .entry(record.target)
+                .or_insert(mqttiumd_store_api::QueuedCount {
+                    target: record.target,
+                    messages: 0,
+                    payload_bytes: 0,
+                    last_qos0: None,
+                });
             if record.qos == Qos::AtMostOnce {
+                entry.last_qos0 = entry.last_qos0.max(Some(*delivery));
                 continue;
             }
             let publication = state
@@ -2356,22 +2365,10 @@ impl DurableStore for MemoryStore {
                 .payloads
                 .get(&publication.payload)
                 .ok_or(ReadError::InvalidData)?;
-            let entry = counts.entry(record.target).or_insert((0, 0));
-            entry.0 += 1;
-            entry.1 += payload.bytes.len() as u64;
+            entry.messages += 1;
+            entry.payload_bytes += payload.bytes.len() as u64;
         }
-        out.extend(
-            counts
-                .into_iter()
-                .map(
-                    |(target, (messages, payload_bytes))| mqttiumd_store_api::QueuedCount {
-                        target,
-                        messages,
-                        payload_bytes,
-                    },
-                ),
-        );
-        Ok(out)
+        Ok(counts.into_values().collect())
     }
 
     fn checkpoint_session_clock(
@@ -2687,7 +2684,7 @@ impl DurableStore for MemoryStore {
                     operation,
                     OperationRecord {
                         recipe: canonical,
-                        decision: Decision::Committed(facts),
+                        decision: Decision::Committed(facts.in_receipt()),
                     },
                 );
                 match self.commit(staged) {

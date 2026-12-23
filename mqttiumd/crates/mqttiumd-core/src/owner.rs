@@ -41,7 +41,7 @@ use crate::contract::effects::{
 use crate::contract::flat_map::{FlatMap, ScopedSeqMap, SegmentedMap, SegmentedSet, SeqMap};
 use crate::contract::ids::{
     AccountId, ConnectionGeneration, ConnectionKey, ContinuationId, DeadlineToken, DeliveryId,
-    EffectId, EffectSeq, ExchangeGeneration, ExchangeId, Exhausted, InboundPacketId,
+    DeliveryPlace, EffectId, EffectSeq, ExchangeGeneration, ExchangeId, Exhausted, InboundPacketId,
     LeaseGeneration, LeaseKey, LogicalDuration, LogicalOwnerId, OperationId, OperationSeq,
     OutboundPacketId, PayloadId, PayloadSeq, PublicationId, PublicationSeq, RequestId, RequestSeq,
     Revision, RunEpoch, SessionId, StoreIncarnation,
@@ -1175,10 +1175,11 @@ enum Change {
 }
 
 /// The effects of a plan: at most `MAX_TRANSITION_EFFECTS`, in the order of
-/// their publication.
+/// their publication, and after them the continuation a close may start
+/// (`Owner::plan_closed_qos0`).
 #[derive(Debug)]
 struct Effects {
-    items: [Option<OwnedEffect>; MAX_TRANSITION_EFFECTS],
+    items: [Option<OwnedEffect>; MAX_TRANSITION_EFFECTS + 1],
     count: usize,
     /// The release a PUBREL of a known exchange planned, if any: its slot,
     /// and whether it was planned without room for its answer (`waived`).
@@ -1198,7 +1199,7 @@ struct PubrelPlan {
 impl Effects {
     const fn empty() -> Self {
         Self {
-            items: [None, None, None],
+            items: [None, None, None, None],
             count: 0,
             pubrel: None,
         }
@@ -1221,6 +1222,8 @@ struct Draft {
     effects: alloc::boxed::Box<Effects>,
     progress: Progress,
     closed: Option<ConnectionGeneration>,
+    /// The continuation the close of `closed` starts (`plan_closed_qos0`).
+    closed_continuation: Option<ContinuationId>,
     receipt_issued: Option<receipts::Entry>,
     receipt_consumed: Option<OperationId>,
     released: Option<Released>,
@@ -1289,6 +1292,7 @@ impl Draft {
         self.counters = counters;
         self.progress = Progress::Complete;
         self.closed = None;
+        self.closed_continuation = None;
         self.receipt_issued = None;
         self.receipt_consumed = None;
         self.released = None;
@@ -2229,6 +2233,7 @@ impl Owner {
         }
         self.pubsub.drop_session_cache(removed.id);
         self.pubsub.discovery_owed.remove(&removed.id);
+        self.pubsub.qos0_holds.remove(&removed.id);
         if index != last {
             self.moved_session(index);
         }
@@ -2870,6 +2875,7 @@ impl Owner {
             effects,
             progress: Progress::Complete,
             closed: None,
+            closed_continuation: None,
             receipt_issued: None,
             receipt_consumed: None,
             released: None,
@@ -3028,39 +3034,11 @@ impl Owner {
                 return (stopped(*stop), 0);
             }
         };
-        if let Some(closed_conn) = draft.closed
-            && self.pubsub.deliveries.has_qos0_ready()
+        if let Some(closed) = draft.closed
+            && let Err(stop) = self.plan_closed_qos0(closed, draft)
         {
-            for (delivery, target, operation) in self
-                .pubsub
-                .deliveries
-                .qos0_ready_for_generation(closed_conn, &*self.work)
-            {
-                if let Err(stop) = draft.emit(|| Effect::Qos0Dropped {
-                    origin: crate::contract::pubsub::Qos0Origin::Consumed {
-                        delivery,
-                        operation,
-                    },
-                    target: Some(target),
-                    reason: crate::contract::pubsub::Qos0DropReason::ConnectionClosed,
-                }) {
-                    Self::rollback_delegated_change(change, &mut oracle);
-                    return (
-                        match stop {
-                            Stop::Need(need) => StepResult::NeedCapacity {
-                                need,
-                                work_used: planned_work,
-                            },
-                            Stop::Exhausted(exhaustion) => StepResult::Exhausted {
-                                exhaustion,
-                                work_used: planned_work,
-                            },
-                            Stop::Fatal(fault) => StepResult::Fatal(fault),
-                        },
-                        0,
-                    );
-                }
-            }
+            Self::rollback_delegated_change(change, &mut oracle);
+            return (stopped(stop), 0);
         }
         let cleanup = if draft.closed.is_some() {
             capacity_of(self.slots.capacity())
@@ -5676,10 +5654,18 @@ impl Owner {
             for (_, _, done) in self.pubsub.close(connection, &*self.work) {
                 self.remember_finished(done)?;
             }
+            self.pubsub.start_continuation(draft.closed_continuation);
             if let Some(session) = self.session_of(connection) {
                 self.set_session_connection(session, None)?;
             }
             self.remember_closed(connection)?;
+        }
+        if !self.pubsub.qos0_holds_told.is_empty()
+            && let Some(oracle) = oracle.as_deref_mut()
+        {
+            for (session, last, awaits) in self.pubsub.qos0_holds_told.drain(..) {
+                oracle.hold_qos0(session, last, awaits);
+            }
         }
         self.counters = draft.counters;
         self.revision = revision;

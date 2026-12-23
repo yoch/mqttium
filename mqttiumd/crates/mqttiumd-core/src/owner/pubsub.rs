@@ -31,6 +31,8 @@ pub(super) struct Control {
     pub(super) packet: InboundPacket,
     pub(super) results: FilterResults,
     pub(super) changes: BoundedVec<GrantedSubscriptionChange>,
+    /// The last identity reserved for the copies of retained values.
+    pub(super) last_copy: Option<PublicationId>,
     pub(super) in_flight: InFlight,
 }
 
@@ -214,6 +216,39 @@ struct Lane {
     parked: VecDeque<Volatile>,
     /// Whether the lane is in `VolatileQueue::ready`.
     ready: bool,
+    /// Whether it is closed: nothing leaves it (`Qos0Hold`).
+    held: bool,
+}
+
+/// While a session is connected, the messages published at QoS 0 reach it
+/// by the lane of its connection only. Connected means its settings are
+/// installed (`Owner::settled_connection`). The store holds one for it in
+/// two cases: a message committed while it was not connected, and a copy of
+/// a retained value that its SUBSCRIBE gave it. Both are older than every
+/// message that enters the lane afterwards, and a client keeps the last
+/// value it reads (MQTT-4.6.0-5 of MQTT 5, MQTT-4.6.0-6 of 3.1.1): the lane
+/// stays closed until the reads have passed `last` and no such row up to it
+/// is unsent. A read begun after `last` was raised has reached it. Nothing
+/// is counted: a row refused, expired or purged is one that no read finds.
+#[derive(Debug, Default)]
+pub(super) struct Qos0Hold {
+    /// The last such row.
+    last: Option<DeliveryPlace>,
+    /// `last` when the read in progress began, from the first row.
+    asked: Option<DeliveryPlace>,
+    /// The reads of this connection have passed this row.
+    read: Option<DeliveryPlace>,
+    /// A command submitted before the session came back may still store one
+    /// for it (`Owner::stored_qos0_open`).
+    awaits: bool,
+}
+
+/// The place after every row of `publication`, before those of the next.
+const fn row_of(publication: PublicationId) -> DeliveryPlace {
+    DeliveryPlace {
+        publication,
+        index: u32::MAX,
+    }
 }
 
 #[derive(Debug)]
@@ -295,6 +330,42 @@ impl VolatileQueue {
         self.lanes.get(&generation).map_or(0, |lane| lane.window)
     }
 
+    /// Whether a message of `generation` may leave without waiting.
+    fn open(&self, generation: ConnectionGeneration) -> bool {
+        self.lanes
+            .get(&generation)
+            .is_none_or(|lane| !lane.held && lane.parked.is_empty() && lane.window < QOS0_WINDOW)
+    }
+
+    /// Closes the lane of `generation` (`Qos0Hold`).
+    fn hold(&mut self, generation: ConnectionGeneration) {
+        let lane = self.lanes.get_or_insert_default(generation);
+        lane.held = true;
+        if core::mem::take(&mut lane.ready) {
+            self.ready.retain(|ready| *ready != generation);
+        }
+    }
+
+    /// Whether the lane of `generation`, once open, has a message to serve.
+    pub(super) fn release_wakes(&self, generation: ConnectionGeneration) -> bool {
+        self.lanes
+            .get(&generation)
+            .is_some_and(|lane| lane.held && !lane.parked.is_empty() && lane.window < QOS0_WINDOW)
+    }
+
+    /// Opens the lane of `generation`.
+    fn release(&mut self, generation: ConnectionGeneration) {
+        let wakes = self.release_wakes(generation);
+        if let Some(lane) = self.lanes.get_mut(&generation) {
+            lane.held = false;
+            if wakes {
+                lane.ready = true;
+                self.ready.push_back(generation);
+            }
+        }
+        self.lane_done(generation);
+    }
+
     /// Deliveries of `generation` that wait for its window.
     fn parked(&self, generation: ConnectionGeneration) -> usize {
         self.lanes
@@ -356,11 +427,9 @@ impl VolatileQueue {
     }
 
     fn lane_done(&mut self, generation: ConnectionGeneration) {
-        if self
-            .lanes
-            .get(&generation)
-            .is_some_and(|lane| lane.window == 0 && lane.parked.is_empty() && !lane.ready)
-        {
+        if self.lanes.get(&generation).is_some_and(|lane| {
+            lane.window == 0 && lane.parked.is_empty() && !lane.ready && !lane.held
+        }) {
             self.lanes.remove(&generation);
         }
     }
@@ -458,7 +527,7 @@ impl VolatileQueue {
         self.inflight
             .get(&effect)
             .and_then(|item| self.lanes.get(&item.connection.generation))
-            .is_some_and(|lane| !lane.parked.is_empty() && !lane.ready)
+            .is_some_and(|lane| !lane.parked.is_empty() && !lane.ready && !lane.held)
     }
 
     fn remove_inflight(&mut self, effect: EffectId) -> Result<(), CoreFault> {
@@ -467,7 +536,7 @@ impl VolatileQueue {
         let generation = item.connection.generation;
         if let Some(lane) = self.lanes.get_mut(&generation) {
             lane.window = lane.window.saturating_sub(1);
-            if !lane.parked.is_empty() && !lane.ready {
+            if !lane.parked.is_empty() && !lane.ready && !lane.held {
                 lane.ready = true;
                 self.ready.push_back(generation);
             }
@@ -507,6 +576,11 @@ pub(super) struct State {
     /// ends before a clean terminal page: the debt is the session's. At
     /// most one entry per session.
     pub(super) discovery_owed: BTreeSet<SessionId>,
+    /// The sessions whose lane is closed, or will be when they come back.
+    /// With shards, the shard of a session keeps it.
+    pub(super) qos0_holds: BTreeMap<SessionId, Qos0Hold>,
+    /// What a coordinator has not told its shards yet (`Owner::hold_qos0`).
+    pub(super) qos0_holds_told: alloc::vec::Vec<(SessionId, Option<DeliveryPlace>, bool)>,
     pub(super) pending_non_inline_pubs: BTreeSet<PublicationId>,
     pub(super) control: Option<Control>,
     pub(super) retained: Option<RetainedFlight>,
@@ -576,6 +650,12 @@ pub(super) enum Change {
         continuation: Option<ContinuationId>,
     },
     Qos0Idle,
+    /// The lane of `session`, on `generation`, opens (`Qos0Hold`).
+    Qos0HoldEnds {
+        session: SessionId,
+        generation: ConnectionGeneration,
+        continuation: Option<ContinuationId>,
+    },
     Consume {
         slot: usize,
         in_flight: InFlight,
@@ -595,6 +675,8 @@ pub(super) enum Change {
     Control(alloc::boxed::Box<Control>),
     ControlEnd {
         revision: Option<Revision>,
+        /// After the last copy at QoS 0 its SUBSCRIBE may have made.
+        last_copy: Option<DeliveryPlace>,
         finished: Finished,
     },
     Scan {
@@ -717,6 +799,8 @@ impl State {
             deliveries: Deliveries::new(config.max_deliveries, max_sessions)?,
             non_inline_by_session: SegmentedMap::with_limit(max_sessions),
             discovery_owed: BTreeSet::new(),
+            qos0_holds: BTreeMap::new(),
+            qos0_holds_told: alloc::vec::Vec::new(),
             pending_non_inline_pubs: BTreeSet::new(),
             control: None,
             retained: None,
@@ -895,7 +979,16 @@ impl State {
         work: &dyn crate::work::WorkObserver,
     ) -> alloc::vec::Vec<(DeliveryId, SessionId, Finished)> {
         self.connections.remove_generation(generation);
+        self.volatile.release(generation);
         self.deliveries.close_generation(generation, work)
+    }
+
+    /// The continuation a step emitted, if any, now runs.
+    pub(super) fn start_continuation(&mut self, continuation: Option<ContinuationId>) {
+        if continuation.is_some() {
+            self.continuation = continuation;
+            self.continuations_started = true;
+        }
     }
 
     pub(super) fn deadline_is_live(&self, token: DeadlineToken) -> bool {
@@ -1045,6 +1138,9 @@ impl Owner {
         }
         let generation = generation?;
         let index = self.pubsub.connection(generation)?;
+        if self.qos0_hold_ends(session, generation) {
+            return Some(generation);
+        }
         let settings = self.pubsub.connections.as_slice()[index];
         let room = self.pubsub.active(generation) < usize::from(settings.receive_maximum);
         let needs_scan = settings.rescan_needed || self.pubsub.connections.has_after(generation);
@@ -1124,6 +1220,137 @@ impl Owner {
     fn read_held(&self, session: SessionId, generation: ConnectionGeneration) -> bool {
         self.pubsub.connections.is_loading(generation)
             || (!self.scan_fences.is_empty() && self.scan_fences.contains(&session))
+    }
+
+    /// A message published at QoS 0 is stored for `session`, at `last`:
+    /// committed while the session was not connected, or copied by its
+    /// SUBSCRIBE. `None`: a command that could store one was refused. Said
+    /// before the session is marked for the read that finds the row;
+    /// recovery says it too, and a coordinator tells it to the shard of the
+    /// session.
+    pub fn hold_qos0(&mut self, session: SessionId, last: Option<DeliveryPlace>) {
+        // Asked again when the session comes back (`connect_qos0_hold`).
+        let awaits = self.settled_connection(session).is_some() && self.stored_qos0_open(session);
+        if self.delegated_deliveries {
+            self.pubsub.qos0_holds_told.push((session, last, awaits));
+        } else {
+            self.raise_qos0_hold(session, last, awaits);
+            // A read from the start, whatever the one in flight brings.
+            if last.is_some() {
+                self.shard_notify_dirty(session, true);
+            }
+        }
+    }
+
+    /// `hold_qos0`, on the owner that keeps the lane of `session`; `awaits`
+    /// is `stored_qos0_open`.
+    pub fn raise_qos0_hold(
+        &mut self,
+        session: SessionId,
+        last: Option<DeliveryPlace>,
+        awaits: bool,
+    ) {
+        if last.is_some() {
+            self.pubsub.qos0_holds.entry(session).or_default();
+        }
+        if let Some(hold) = self.pubsub.qos0_holds.get_mut(&session) {
+            hold.last = hold.last.max(last);
+            hold.awaits = awaits;
+            if last.is_some() {
+                // Commits are not in the order of the places.
+                hold.asked = None;
+                hold.read = None;
+            }
+            if let Some(generation) = self.settled_connection(session) {
+                self.pubsub.volatile.hold(generation);
+            }
+        }
+    }
+
+    /// `session` is connected: its lane is closed if a row waits for it, or
+    /// if a command may still store one (`awaits`: `stored_qos0_open`). A
+    /// message submitted from now on reaches it by the lane.
+    pub fn connect_qos0_hold(&mut self, session: SessionId, awaits: bool) {
+        if !awaits && !self.pubsub.qos0_holds.contains_key(&session) {
+            return;
+        }
+        let Some(generation) = self.settled_connection(session) else {
+            return;
+        };
+        // With no read owed, its rows are in memory.
+        let known = !self.pubsub.connections.discovery_unfinished(generation);
+        let hold = self.pubsub.qos0_holds.entry(session).or_default();
+        hold.asked = None;
+        hold.read = hold.last.filter(|_| known);
+        hold.awaits = awaits;
+        self.pubsub.volatile.hold(generation);
+    }
+
+    /// Whether a command without its last answer, fenced or not, may store
+    /// a message published at QoS 0 for `session`.
+    #[must_use]
+    pub fn stored_qos0_open(&self, session: SessionId) -> bool {
+        self.pubsub.retained.as_ref().is_some_and(|flight| {
+            (flight.targets.iter())
+                .any(|target| target.session == session && self.survives(session, target.revision))
+        }) || self.will_qos0_open(session)
+    }
+
+    /// Whether nothing keeps the lane of `session` closed any more.
+    fn qos0_hold_ends(&self, session: SessionId, generation: ConnectionGeneration) -> bool {
+        !self.pubsub.qos0_holds.is_empty()
+            && self.pubsub.qos0_holds.get(&session).is_some_and(|hold| {
+                !hold.awaits
+                    && hold.read >= hold.last
+                    && hold.last.is_none_or(|last| {
+                        !self.pubsub.deliveries.has_unsent_qos0(
+                            session,
+                            generation,
+                            self.message_now,
+                            last,
+                        )
+                    })
+            })
+    }
+
+    /// The continuation that serves the lane of `generation` once open, if
+    /// it has something to serve and none runs.
+    pub(super) fn plan_qos0_release(
+        &self,
+        generation: ConnectionGeneration,
+        draft: &mut Draft,
+    ) -> Result<Option<ContinuationId>, Stop> {
+        if self.pubsub.continuation.is_none() && self.pubsub.volatile.release_wakes(generation) {
+            return self.qos0_continuation(draft).map(Some);
+        }
+        Ok(None)
+    }
+
+    /// What the close of `closed` ends: each consumed QoS 0 row held for it
+    /// is dropped, and its lane opens, to drop what waited.
+    pub(super) fn plan_closed_qos0(
+        &self,
+        closed: ConnectionGeneration,
+        draft: &mut Draft,
+    ) -> Result<(), Stop> {
+        if self.pubsub.deliveries.has_qos0_ready() {
+            for (delivery, target, operation) in self
+                .pubsub
+                .deliveries
+                .qos0_ready_for_generation(closed, &*self.work)
+            {
+                draft.emit(|| Effect::Qos0Dropped {
+                    origin: Qos0Origin::Consumed {
+                        delivery,
+                        operation,
+                    },
+                    target: Some(target),
+                    reason: Qos0DropReason::ConnectionClosed,
+                })?;
+            }
+        }
+        draft.closed_continuation = self.plan_qos0_release(closed, draft)?;
+        Ok(())
     }
 
     fn qos0_continuation(&self, draft: &mut Draft) -> Result<ContinuationId, Stop> {
@@ -1544,8 +1771,7 @@ impl Owner {
             && self.pubsub.volatile.ready.is_empty()
             && let Some(target) = selected.iter().next()
             && let Some(target_gen) = self.connection_of(target.session)
-            && self.pubsub.volatile.parked(target_gen) == 0
-            && self.pubsub.volatile.window(target_gen) < QOS0_WINDOW
+            && self.pubsub.volatile.open(target_gen)
             && self
                 .pubsub
                 .volatile
@@ -1769,12 +1995,10 @@ impl Owner {
             return Ok(changed(Change::Qos0Drop { continuation: next }));
         }
         let generation = v.connection.ok_or(IMPOSSIBLE)?.generation;
-        // The window of the connection is full, or earlier deliveries wait
-        // for it: this one waits behind them, in its order. Past what a
-        // connection may keep waiting, it is dropped.
-        if self.pubsub.volatile.parked(generation) > 0
-            || self.pubsub.volatile.window(generation) >= QOS0_WINDOW
-        {
+        // The window of the connection is full, its lane is closed, or
+        // earlier deliveries wait: this one waits behind them, in its
+        // order. Past what a connection may keep waiting, it is dropped.
+        if !self.pubsub.volatile.open(generation) {
             if self
                 .pubsub
                 .volatile
@@ -2550,6 +2774,7 @@ impl Owner {
             route_revision: self.route_revision.ok_or(IMPOSSIBLE)?,
             changes,
         };
+        let mut last_copy = None;
         let recipe = if (self.lifecycle_enabled || self.message_now.is_some()) && subscribing {
             let first = draft
                 .counters
@@ -2561,9 +2786,11 @@ impl Owner {
                 .checked_add(span - 1)
                 .ok_or(Stop::Exhausted(Exhaustion::IdentityCounter))?;
             draft.counters.publication = last.checked_add(1).map(PublicationSeq::new);
+            let identity = |seq| PublicationId::new(self.incarnation, self.epoch, self.id, seq);
+            last_copy = Some(identity(PublicationSeq::new(last)));
             let replay = crate::contract::retained::ReplaySubscriptions {
                 update,
-                first_publication: PublicationId::new(self.incarnation, self.epoch, self.id, first),
+                first_publication: identity(first),
             };
             if let Some(observed) = self.message_now {
                 Recipe::TimedReplaySubscriptions(
@@ -2584,6 +2811,7 @@ impl Owner {
             packet: packet.clone(),
             results,
             changes: control_changes,
+            last_copy,
             in_flight,
         }))))
     }
@@ -2788,6 +3016,13 @@ impl Owner {
         let Some(connection) = self.pubsub.connection(generation) else {
             return Ok(super::Change::Nothing);
         };
+        if self.qos0_hold_ends(session, generation) {
+            return Ok(changed(Change::Qos0HoldEnds {
+                session,
+                generation,
+                continuation: self.plan_qos0_release(generation, draft)?,
+            }));
+        }
         let settings = self.pubsub.connections.as_slice()[connection];
         let room = self.pubsub.active(generation) < usize::from(settings.receive_maximum);
         let after = self.pubsub.connections.after_of(generation);
@@ -3436,19 +3671,23 @@ impl Owner {
                         .ok_or(IMPOSSIBLE)?
                         .checked_next()
                         .map_err(|_| Stop::Exhausted(Exhaustion::IdentityCounter))?;
-                    if !matches!(
-                        facts,
+                    let copies = match facts {
                         CommitFacts::SubscriptionsChanged {
                             session,
                             route_revision,
+                            replayed_qos0,
                             ..
-                        } if session == c.session && route_revision == revision
-                    ) {
-                        return Err(Stop::Fatal(CoreFault::ContradictoryOutcome { operation }));
-                    }
+                        } if session == c.session && route_revision == revision => {
+                            replayed_qos0 != Some(0)
+                        }
+                        _ => {
+                            return Err(Stop::Fatal(CoreFault::ContradictoryOutcome { operation }));
+                        }
+                    };
                     self.control_answer(c, c.results, draft)?;
                     return Ok(Some(changed(Change::ControlEnd {
                         revision: Some(revision),
+                        last_copy: c.last_copy.filter(|_| copies).map(row_of),
                         finished: done,
                     })));
                 }
@@ -3690,6 +3929,7 @@ impl Owner {
                     self.control_answer(c, results, draft)?;
                     return Ok(Some(changed(Change::ControlEnd {
                         revision: None,
+                        last_copy: None,
                         finished: done,
                     })));
                 }
@@ -3876,9 +4116,7 @@ impl Owner {
         let flight = match session {
             Some(session) => {
                 let exists = |target: &&super::routing::Selected| {
-                    self.session_by_id
-                        .get(&target.session)
-                        .is_some_and(|&i| self.sessions.as_slice()[i].revision == target.revision)
+                    self.survives(target.session, target.revision)
                 };
                 Some(self.retained_qos0_flight(
                     session,
@@ -4127,13 +4365,14 @@ impl Owner {
     /// what the store holds for it. O(log S); a session owed nothing
     /// costs no read.
     pub(super) fn hand_discovery_owed(&mut self, session: SessionId) {
-        if self.pubsub.discovery_owed.is_empty() {
-            return;
-        }
-        if let Some(generation) = self.settled_connection(session)
+        if !self.pubsub.discovery_owed.is_empty()
+            && let Some(generation) = self.settled_connection(session)
             && self.pubsub.discovery_owed.remove(&session)
         {
             self.pubsub.connections.mark_dirty(generation, true);
+        }
+        if !self.delegated_deliveries {
+            self.connect_qos0_hold(session, self.stored_qos0_open(session));
         }
     }
 
@@ -4231,10 +4470,7 @@ impl Owner {
                 for item in items {
                     self.pubsub.volatile.push_pending(item)?;
                 }
-                if continuation.is_some() {
-                    self.pubsub.continuation = continuation;
-                    self.pubsub.continuations_started = true;
-                }
+                self.pubsub.start_continuation(continuation);
             }
         }
         Ok(())
@@ -4259,16 +4495,38 @@ impl Owner {
         targets: impl Iterator<Item = (SessionId, Revision)>,
     ) {
         for (session, revision) in targets {
-            let survives = self
-                .session_by_id
-                .get(&session)
-                .is_some_and(|&index| self.sessions.as_slice()[index].revision == revision);
-            if survives {
+            if self.survives(session, revision) {
                 self.mark_session_dirty_from(session, publication);
                 self.push_inline_ready_target(session);
                 self.last_step_may_unblock_work = true;
             }
         }
+    }
+
+    /// A command that stores `publication`, published at QoS 0, for each of
+    /// `targets` has its last answer (`hold_qos0`). Refused, no read may
+    /// follow: the end of the hold is work of its own.
+    pub(super) fn stored_qos0_answered(
+        &mut self,
+        publication: PublicationId,
+        targets: impl Iterator<Item = (SessionId, Revision)>,
+        committed: bool,
+    ) {
+        for (session, revision) in targets {
+            if self.survives(session, revision) {
+                self.hold_qos0(session, committed.then(|| row_of(publication)));
+                if !committed {
+                    self.push_ready_target_once(session);
+                }
+            }
+        }
+    }
+
+    /// Whether `session` still exists at `revision`.
+    pub(super) fn survives(&self, session: SessionId, revision: Revision) -> bool {
+        self.session_by_id
+            .get(&session)
+            .is_some_and(|&index| self.sessions.as_slice()[index].revision == revision)
     }
 
     /// `generation` of `session` ends or is replaced: the discovery it
@@ -4523,7 +4781,10 @@ impl Owner {
             return true;
         };
         let settings = self.pubsub.connections.as_slice()[index];
-        if settings.rescan_needed || self.pubsub.connections.has_after(generation) {
+        if settings.rescan_needed
+            || self.pubsub.connections.has_after(generation)
+            || self.qos0_hold_ends(session, generation)
+        {
             return false;
         }
         let Some(sd) = self.pubsub.deliveries.session(session) else {
@@ -4636,9 +4897,11 @@ impl Owner {
             }
             Change::RetainedDone { finished } => {
                 let flight = self.pubsub.retained.take().ok_or(stale)?;
-                if finished.facts.is_some() {
-                    let targets = flight.targets.iter().map(|t| (t.session, t.revision));
-                    self.stored_targets_committed(flight.publication, targets);
+                let targets = || flight.targets.iter().map(|t| (t.session, t.revision));
+                let committed = finished.facts.is_some();
+                self.stored_qos0_answered(flight.publication, targets(), committed);
+                if committed {
+                    self.stored_targets_committed(flight.publication, targets());
                 }
                 self.remember_finished(finished)?;
             }
@@ -4649,8 +4912,10 @@ impl Owner {
                 self.remember_finished(finished)?;
             }
             Change::RetainedReissued { flight } => {
-                if self.pubsub.retained.is_none() {
-                    return Err(stale);
+                let kept = self.pubsub.retained.take().ok_or(stale)?;
+                if flight.is_none() {
+                    let targets = kept.targets.iter().map(|t| (t.session, t.revision));
+                    self.stored_qos0_answered(kept.publication, targets, false);
                 }
                 self.pubsub.retained = flight.map(|flight| *flight);
             }
@@ -4709,12 +4974,18 @@ impl Owner {
                 continuation,
             } => {
                 self.pubsub.volatile.remove_inflight(effect)?;
-                if let Some(c) = continuation {
-                    self.pubsub.continuation = Some(c);
-                    self.pubsub.continuations_started = true;
-                }
+                self.pubsub.start_continuation(continuation);
             }
             Change::Qos0Idle => self.pubsub.continuation = None,
+            Change::Qos0HoldEnds {
+                session,
+                generation,
+                continuation,
+            } => {
+                self.pubsub.qos0_holds.remove(&session);
+                self.pubsub.volatile.release(generation);
+                self.pubsub.start_continuation(continuation);
+            }
             Change::Consume {
                 slot,
                 in_flight,
@@ -4770,7 +5041,11 @@ impl Owner {
                 }
             }
             Change::Control(control) => self.pubsub.control = Some(*control),
-            Change::ControlEnd { revision, finished } => {
+            Change::ControlEnd {
+                revision,
+                last_copy,
+                finished,
+            } => {
                 let control = self.pubsub.control.take().ok_or(stale)?;
                 if let Some(revision) = revision {
                     let changes = control.changes.as_slice();
@@ -4812,12 +5087,22 @@ impl Owner {
                     if let Some(generation) = self.connection_of(control.session) {
                         self.pubsub.connections.clear_known_through(generation);
                     }
+                    if last_copy.is_some()
+                        && self.survives(control.session, control.session_revision)
+                    {
+                        self.hold_qos0(control.session, last_copy);
+                    }
                     self.mark_session_dirty(control.session, true);
                 }
                 self.remember_finished(finished)?;
             }
             Change::Scan { connection, read } => {
                 self.last_page_read = Some(read.effect);
+                if let Some(hold) = self.pubsub.qos0_holds.get_mut(&read.session)
+                    && read.after.is_none()
+                {
+                    hold.asked = hold.last;
+                }
                 self.pubsub.connections.begin_scan(connection, read)?;
             }
             Change::Page {
@@ -4829,6 +5114,13 @@ impl Owner {
                     Input::WorkPage { session, .. } => Some(*session),
                     _ => None,
                 };
+                if !discard
+                    && let Some(hold) =
+                        page_session.and_then(|s| self.pubsub.qos0_holds.get_mut(&s))
+                    && next.is_none_or(|cursor| Some(cursor) >= hold.asked)
+                {
+                    hold.read = hold.read.max(hold.asked);
+                }
                 let no_pending_non_inline = page_session
                     .is_some_and(|s| !self.pubsub.non_inline_by_session.contains_key(&s))
                     && self.pubsub.control.is_none()

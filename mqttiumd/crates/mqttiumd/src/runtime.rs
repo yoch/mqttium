@@ -2910,6 +2910,7 @@ impl Runtime<'_> {
                     version,
                     outgoing,
                     pending_inline,
+                    self.owner.stored_qos0_open(connection.session),
                 );
             }
         }

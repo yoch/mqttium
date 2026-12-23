@@ -217,6 +217,7 @@ fn facts(facts: CommitFacts) -> Value {
             session: id,
             route_revision,
             replayed,
+            replayed_qos0: _,
         } => json!({
             "kind": "SubscriptionsChanged",
             "session": session(id),

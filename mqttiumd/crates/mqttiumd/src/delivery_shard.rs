@@ -32,8 +32,9 @@ use mqttiumd_contract::effects::{
 };
 use mqttiumd_contract::flat_map::{ScopedFlatMap, SegmentedMap, SegmentedSet};
 use mqttiumd_contract::ids::{
-    AccountId, ConnectionGeneration, ConnectionKey, DeadlineToken, EffectId, LogicalDuration,
-    LogicalOwnerId, LogicalTime, OperationId, OutboundPacketId, Revision, SessionId,
+    AccountId, ConnectionGeneration, ConnectionKey, DeadlineToken, DeliveryPlace, EffectId,
+    LogicalDuration, LogicalOwnerId, LogicalTime, OperationId, OutboundPacketId, Revision,
+    SessionId,
 };
 use mqttiumd_contract::message_expiry::{ExpiredDelivery, MessageTime};
 use mqttiumd_contract::outcome::{CommitFacts, StoreOutcome, StoreReply};
@@ -291,6 +292,8 @@ pub(crate) enum CoordToShard {
         outgoing: OutgoingHandle,
         lease: SyncArc<InlineClaimLease>,
         dirty_seq: u64,
+        /// `Owner::stored_qos0_open`.
+        awaits_qos0: bool,
     },
     Detach {
         connection: ConnectionKey,
@@ -299,6 +302,12 @@ pub(crate) enum CoordToShard {
     },
     Retire {
         session: SessionId,
+    },
+    /// `Owner::raise_qos0_hold`: the session may have no connection.
+    Qos0Hold {
+        session: SessionId,
+        last: Option<DeliveryPlace>,
+        awaits: bool,
     },
     NotifyDirty {
         session: SessionId,
@@ -1264,6 +1273,7 @@ impl ShardPool {
         version: Version,
         outgoing: OutgoingHandle,
         pending_inline_count: usize,
+        awaits_qos0: bool,
     ) {
         #[cfg(feature = "model-trace")]
         self.trace_attach_request(session, generation, &outgoing);
@@ -1290,6 +1300,7 @@ impl ShardPool {
                 outgoing,
                 lease,
                 dirty_seq,
+                awaits_qos0,
             },
         );
     }
@@ -1849,6 +1860,18 @@ impl InlineClaimOracle for ShardPool {
             });
         }
         reserved
+    }
+
+    fn hold_qos0(&mut self, session: SessionId, last: Option<DeliveryPlace>, awaits: bool) {
+        let idx = self.shard_index(session);
+        self.send_to(
+            idx,
+            CoordToShard::Qos0Hold {
+                session,
+                last,
+                awaits,
+            },
+        );
     }
 
     fn mark_ineligible(&mut self, session: SessionId) {
@@ -3047,6 +3070,7 @@ impl DeliveryShardWorker {
                 outgoing,
                 lease,
                 dirty_seq,
+                awaits_qos0,
             } => {
                 let old = self
                     .sessions
@@ -3077,6 +3101,7 @@ impl DeliveryShardWorker {
                         maximum_packet_size,
                     )
                     .map_err(|_| Failure::plain("shard_attach_fault"))?;
+                self.owner.connect_qos0_hold(session, awaits_qos0);
                 self.sessions.insert(
                     session,
                     ShardSession {
@@ -3152,6 +3177,17 @@ impl DeliveryShardWorker {
                     .shard_retire_session(session)
                     .map_err(|_| Failure::plain("shard_retire_fault"))?;
                 self.inline_fenced.remove(&session);
+            }
+            CoordToShard::Qos0Hold {
+                session,
+                last,
+                awaits,
+            } => {
+                self.owner.raise_qos0_hold(session, last, awaits);
+                // Refused, no read follows (`stored_qos0_answered`).
+                if last.is_none() {
+                    self.queue_work(session);
+                }
             }
             CoordToShard::NotifyDirty {
                 session,
