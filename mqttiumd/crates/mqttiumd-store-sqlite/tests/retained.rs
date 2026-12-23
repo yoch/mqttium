@@ -80,6 +80,14 @@ fn a_page_serves_the_replay_it_was_asked_for() {
     replay_conformance::a_page_serves_the_replay_it_was_asked_for(&paged);
 }
 #[test]
+fn a_page_is_for_the_first_replay_of_its_session() {
+    replay_conformance::a_page_is_for_the_first_replay_of_its_session(&paged);
+}
+#[test]
+fn the_place_of_a_replay_is_counted() {
+    replay_conformance::the_place_of_a_replay_is_counted(&paged);
+}
+#[test]
 fn a_small_subscription_during_a_replay_comes_after_it() {
     replay_conformance::a_small_subscription_during_a_replay_comes_after_it(&paged);
 }

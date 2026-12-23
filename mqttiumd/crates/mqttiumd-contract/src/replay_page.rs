@@ -188,7 +188,9 @@ pub fn page<'a, V, E>(
     })
 }
 
-/// Serves the next messages of the replay of `filter` to `session`.
+/// Serves the next messages of the replay of `filter` to `session`. The
+/// replays of a session are served one after the other, by their cut-offs, then
+/// by the bytes of their filters: a page of another than the first is refused.
 #[derive(PartialEq, Eq, Debug)]
 pub struct ReplayPage {
     pub operation: OperationId,
