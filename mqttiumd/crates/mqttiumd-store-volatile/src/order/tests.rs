@@ -117,17 +117,13 @@ fn packet(number: u64) -> OutboundPacketId {
 
 /// The time of the sweeps.
 const NOW: MessageTime = MessageTime {
-    domain: [7; 32],
-    tick: 10_000_000_000,
+    logical: 10_000_000_000,
 };
 
-/// An expiry of one second, observed at `tick` by the clock of `domain`.
-fn expiry(domain: u8, tick: u64) -> MessageExpiry {
+/// An expiry of one second, observed at `logical`.
+fn expiry(logical: u64) -> MessageExpiry {
     MessageExpiry {
-        observed: MessageTime {
-            domain: [domain; 32],
-            tick,
-        },
+        observed: MessageTime { logical },
         interval: 1,
     }
 }
@@ -185,14 +181,15 @@ fn hold(state: &mut DurableState, id: PublicationId, indexes: &[u32], target: Se
     }
 }
 
-/// A world and its state, whose clock is that of `NOW`.
+/// A world and its state, which has a clock.
 fn world() -> (World<VolatileStore>, DurableState) {
     let world = World::with_limits(&VolatileStore::create, limits());
     let mut state = world.store.snapshot().unwrap();
     state.session_clock = Some(SessionClockAnchor {
         reading: SessionClockReading {
-            domain: NOW.domain,
+            domain: [7; 32],
             tick: 1,
+            civil: 1,
         },
         logical: 1,
     });
@@ -221,10 +218,9 @@ fn drawn(random: &mut Random) -> World<VolatileStore> {
         hold(&mut state, id, &indexes, target);
         let publication = state.publications.get_mut(&id).unwrap();
         publication.expiry = match random.below(8) {
-            0..4 => Some(expiry(7, 1)),
-            4 => Some(expiry(7, NOW.tick)),
-            5 => Some(expiry(9, 1)),
-            6 => Some(expiry(7, NOW.tick + 1)),
+            0..5 => Some(expiry(1)),
+            5 => Some(expiry(NOW.logical)),
+            6 => Some(expiry(NOW.logical + 1)),
             _ => None,
         };
         let timed = publication.expiry.is_some();
@@ -392,10 +388,11 @@ impl Run {
 /// The order is that of the tables: every publication that has a row or a
 /// live delivery, every live delivery.
 fn check_order(store: &VolatileStore) {
-    let deliveries: BTreeSet<_> = store.obligations.keys().collect();
+    let deliveries: BTreeSet<_> = store.obligations.iter().map(|(id, _)| id).collect();
     let publications: BTreeSet<_> = store
         .publications
-        .keys()
+        .iter()
+        .map(|(id, _)| id)
         .chain(deliveries.iter().map(|delivery| delivery.publication))
         .collect();
     assert!(store.publication_order.from(None).eq(publications));
@@ -418,7 +415,8 @@ fn purge_by_definition(
 ) -> (Vec<DeliveryId>, Option<DeliveryId>) {
     let mut keys: Vec<_> = store
         .obligations
-        .keys()
+        .iter()
+        .map(|(id, _)| id)
         .filter(|delivery| after.is_none_or(|after| *delivery > after))
         .collect();
     keys.sort_unstable();
@@ -482,8 +480,7 @@ fn a_purge_page_is_the_one_its_definition_selects() {
 
 /// The page of a sweep as it is defined: of the publications after the
 /// cursor, the first `limit` in order; of those that expired, the unclaimed
-/// deliveries, the retained values, the claims not seen started. A
-/// publication timed by another clock counts as uncertain itself.
+/// deliveries, the retained values, the claims not seen started.
 fn sweep_by_definition(
     store: &VolatileStore,
     after: Option<PublicationId>,
@@ -491,7 +488,8 @@ fn sweep_by_definition(
 ) -> (Vec<DeliveryId>, u32, u32, Option<PublicationId>) {
     let mut ids: Vec<_> = store
         .publications
-        .keys()
+        .iter()
+        .map(|(id, _)| id)
         .filter(|id| after.is_none_or(|after| *id > after))
         .collect();
     ids.sort_unstable();
@@ -499,29 +497,23 @@ fn sweep_by_definition(
     ids.truncate(limit);
     let (mut removed, mut retained, mut uncertain) = (Vec::new(), 0, 0);
     for &id in &ids {
-        match store
-            .publications
-            .get(&id)
-            .and_then(|publication| publication.expiry()?.state(NOW).ok())
-        {
-            Some(ExpiryState::TemporalUncertain) => uncertain += 1,
-            Some(ExpiryState::Expired) => {
-                retained += store
-                    .retained
-                    .values()
-                    .filter(|value| value.publication == id)
-                    .count() as u32;
-                uncertain += store
-                    .outbound
-                    .iter()
-                    .filter(|(delivery, claim)| delivery.publication == id && !claim.started)
-                    .count() as u32;
-                removed.extend(store.obligations.keys().filter(|delivery| {
-                    delivery.publication == id && !store.outbound.contains_key(delivery)
-                }));
-            }
-            _ => (),
+        let expiry = store.publications.get(&id).and_then(|row| row.expiry());
+        if expiry.is_none_or(|expiry| expiry.state(NOW) != ExpiryState::Expired) {
+            continue;
         }
+        retained += (store.retained.values())
+            .filter(|value| value.publication == id)
+            .count() as u32;
+        uncertain += (store.outbound.iter())
+            .filter(|(delivery, claim)| delivery.publication == id && !claim.started)
+            .count() as u32;
+        removed.extend(
+            (store.obligations.iter())
+                .map(|(id, _)| id)
+                .filter(|delivery| {
+                    delivery.publication == id && !store.outbound.contains_key(delivery)
+                }),
+        );
     }
     removed.sort_unstable();
     let next = ids.last().copied().filter(|_| more);
@@ -583,7 +575,7 @@ fn large(deliveries: u64) -> VolatileStore {
     for sequence in 1..=deliveries / 4 {
         let id = mqttiumd_lab::store::conformance::publication_id(world.epoch, sequence);
         hold(&mut state, id, &[0, 1, 2, 3], world.c);
-        state.publications.get_mut(&id).unwrap().expiry = Some(expiry(7, 1));
+        state.publications.get_mut(&id).unwrap().expiry = Some(expiry(1));
     }
     let store = VolatileStore::reopen(state);
     assert!(store.validated);

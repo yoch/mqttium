@@ -49,7 +49,6 @@
 
 #![forbid(unsafe_code)]
 
-mod admission;
 mod codec;
 #[cfg(all(test, feature = "kill-points"))]
 mod commit_error_tests;
@@ -81,6 +80,7 @@ use rusqlite::{
 };
 use sha2::{Digest, Sha256};
 
+use mqttiumd_contract::admission::Admission;
 use mqttiumd_contract::capacity::{
     BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
 };
@@ -118,7 +118,6 @@ use mqttiumd_contract::receipts::{
     ReceiptCollectionReply, ReceiptOrigin,
 };
 
-use admission::{Admission, Targets};
 use codec::{
     Corrupt, attempt_blob, blob_attempt, blob_exchange, blob_u64, cause_code, code_cause,
     code_inbound_phase, code_obligation_phase, code_qos, code_session_state, codes_reason,
@@ -355,8 +354,8 @@ pub use policy_transition::{
 pub use schema::{FORMAT, SCHEMA_VERSION};
 pub use security::{SECURE_SCHEMA_VERSION, StoragePolicy};
 pub use snapshot::{
-    PreparedImage, prepare_state_image, prepare_state_image_in, remove_state_sidecars,
-    save_state_atomic, sync_parent_dir,
+    PreparedImage, StateMeta, StateRows, Written, prepare_state_image, prepare_state_image_in,
+    remove_state_sidecars, save_state_atomic, sync_parent_dir,
 };
 
 /// Whether this compiled store carries test-only transaction kill points.
@@ -477,12 +476,9 @@ pub enum OpenError {
     /// The file names another format, or a durable value does not decode.
     Corrupt,
     /// The `.mlog` journal of a log store has a layout this build does not
-    /// read (a v2 log written before its footers were keyed): refused from
-    /// its header, whose version this is, before anything is replayed or cut.
+    /// read: refused from its header, whose version this is, before anything
+    /// is replayed or cut.
     UnsupportedLogFormat(u16),
-    /// The data set has retained replays under way, which a store in memory
-    /// does not finish yet: refused before anything is written.
-    UnsupportedReplays,
     /// A bounded semantic read refused the file without exposing its value.
     Read(ReadError),
     /// `PRAGMA quick_check` found the file damaged; its first lines.
@@ -3233,7 +3229,8 @@ impl SqliteStore {
             routes_staged: 0,
         };
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(schema::CREATE)?;
+        tx.execute_batch(schema::TABLES)?;
+        tx.execute_batch(schema::INDEXES)?;
         create_meta(&tx, &meta).map_err(|_| OpenError::Corrupt)?;
         if let Some(policy) = policy {
             policy.install(&tx)?;

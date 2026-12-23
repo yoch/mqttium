@@ -7,8 +7,9 @@ use std::ops::Bound;
 use mqttiumd_contract::capacity::{BoundedVec, PayloadBytes};
 use mqttiumd_contract::command::DeliveryCause;
 use mqttiumd_contract::effects::RecoveredFact;
-use mqttiumd_contract::ids::{DeliveryId, InboundPacketId, OperationId, PublicationId, SessionId};
-use mqttiumd_contract::message_expiry::MessageTime;
+use mqttiumd_contract::ids::{
+    DeliveryId, InboundPacketId, OperationId, PublicationId, Revision, SessionId,
+};
 use mqttiumd_contract::outcome::{CommitFacts, Knowledge, RejectReason};
 use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_contract::pubsub::{
@@ -22,9 +23,8 @@ use mqttiumd_contract::will::{
 use mqttiumd_store_api::{
     Decision, DurableState, InboundRecord, InventoryRows, MAX_CLIENT_ID_BYTES,
     MESSAGE_EXPIRY_SWEEP_DELIVERIES, ObligationPhase, ObligationRecord, OperationRecord,
-    PayloadRecord, PublicationRecord, ReadBudget, ReadError, RecoveryCursor, RecoveryPage,
-    RecoveryRefused, RouteTarget, STORED_PAYLOAD_BYTES, STORED_TOPIC_BYTES, SessionState, WillPage,
-    WorkPage,
+    PayloadRecord, ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused,
+    RouteTarget, STORED_PAYLOAD_BYTES, STORED_TOPIC_BYTES, SessionState, WillPage, WorkPage,
 };
 
 use crate::VolatileStore;
@@ -117,9 +117,6 @@ pub(crate) fn check_delivery_metadata(
     let publication = store
         .publication_view(&delivery.publication)
         .ok_or(ReadError::InvalidData)?;
-    if let Some(expiry) = publication.expiry() {
-        expiry.deadline().map_err(|_| ReadError::InvalidData)?;
-    }
     if (record.retain && !publication.retain)
         || (record.cause == DeliveryCause::RetainedReplay
             && (!record.retain
@@ -134,7 +131,7 @@ pub(crate) fn check_delivery_metadata(
 
 pub(crate) fn validate_wills(store: &VolatileStore) -> Result<(), ReadError> {
     store.open_receipts.within()?;
-    for (id, intent) in &store.wills {
+    for (id, intent) in store.wills.rows().iter() {
         if intent.client_id.len() > mqttiumd_contract::session::MAX_SESSION_CLIENT_BYTES
             || intent.spec.topic.len() > MAX_WILL_TOPIC_BYTES
             || intent.spec.payload.len() > MAX_WILL_PAYLOAD_BYTES
@@ -174,7 +171,7 @@ pub(crate) fn validate_retained(
     budget: ReadBudget,
 ) -> Result<(), ReadError> {
     let mut meter = ReadMeter::new(budget);
-    for (topic, record) in &store.retained {
+    for (topic, record) in store.retained.iter() {
         meter.field(topic.len(), STORED_TOPIC_BYTES)?;
         meter.field(record.producer_client_id.len(), MAX_CLIENT_ID_BYTES)?;
         meter.charge(
@@ -188,12 +185,6 @@ pub(crate) fn validate_retained(
             .publications
             .get(&record.publication)
             .ok_or(ReadError::InvalidData)?;
-        if let Some(expiry) = publication.expiry() {
-            if expiry.observed.domain == [0; 32] {
-                return Err(ReadError::InvalidData);
-            }
-            expiry.deadline().map_err(|_| ReadError::InvalidData)?;
-        }
         let payload = store
             .payloads
             .get(&publication.payload)
@@ -205,7 +196,7 @@ pub(crate) fn validate_retained(
             || record.producer_client_id.is_empty()
             || record.producer_client_id.contains(&0)
             || std::str::from_utf8(&record.producer_client_id).is_err()
-            || publication.topic.as_slice() != topic.as_slice()
+            || publication.topic.as_slice() != topic
             || !publication.retain
             || publication.retained_version.is_some()
             || payload.bytes.is_empty()
@@ -222,13 +213,11 @@ pub(crate) fn validate_retained(
 
 pub(crate) fn check_inventory_bound(store: &VolatileStore) -> Result<(), ReadError> {
     validate_wills(store)?;
-    for publication in store.publications.values() {
-        if let Some(expiry) = publication.expiry() {
-            if expiry.observed.domain == [0; 32] {
-                return Err(ReadError::InvalidData);
-            }
-            expiry.deadline().map_err(|_| ReadError::InvalidData)?;
-        }
+    // An instant says something only beside the broker's time.
+    if store.session_clock.is_none()
+        && (store.publications.iter()).any(|(_, row)| row.expiry().is_some())
+    {
+        return Err(ReadError::InvalidData);
     }
     for (&id, row) in store.sessions.iter() {
         let opened_by = store.sessions.opened_by(id, row);
@@ -276,7 +265,7 @@ pub(crate) fn check_inventory_bound(store: &VolatileStore) -> Result<(), ReadErr
             .values()
             .fold(0usize, |rows, targets| rows.saturating_add(targets.len())),
         sessions: store.sessions.len(),
-        replay_streams: 0,
+        replay_streams: store.streams.len(),
         inbound: store.inbound.len(),
         obligations: store.obligations.len().saturating_add(inline),
         receipts: store.operations.len().saturating_add(store.fences.len()),
@@ -288,7 +277,7 @@ pub(crate) fn check_inventory_bound(store: &VolatileStore) -> Result<(), ReadErr
     if !held.within_format() {
         return Err(ReadError::LimitExceeded);
     }
-    for (filter, targets) in &store.routes {
+    for (filter, targets) in store.routes.iter() {
         if filter.len() > STORED_TOPIC_BYTES {
             return Err(ReadError::LimitExceeded);
         }
@@ -296,6 +285,18 @@ pub(crate) fn check_inventory_bound(store: &VolatileStore) -> Result<(), ReadErr
             || targets.iter().any(|target| {
                 SubscriptionOptions::from_bits(target.options.bits()) != Some(target.options)
             })
+        {
+            return Err(ReadError::InvalidData);
+        }
+    }
+    for ((session, filter), stream) in store.streams.rows().iter() {
+        // It ends with its subscription, and started with a commit. The first
+        // of its session alone has served pages.
+        let targets = store.routes.get(filter.as_slice());
+        let place = Some((stream.cutoff_rev, filter));
+        if targets.is_none_or(|targets| targets.get(*session).is_none())
+            || stream.cutoff_rev.get() > store.revision
+            || (stream.after_topic.is_some() && store.streams.first(*session) != place)
         {
             return Err(ReadError::InvalidData);
         }
@@ -317,17 +318,6 @@ pub(crate) fn check_inventory_bound(store: &VolatileStore) -> Result<(), ReadErr
     Ok(())
 }
 
-pub(crate) fn check_message_observation(
-    store: &VolatileStore,
-    now: MessageTime,
-) -> Result<(), ReadError> {
-    let anchor = store.session_clock.ok_or(ReadError::InvalidData)?;
-    if now.domain == [0; 32] || now.domain != anchor.reading.domain {
-        return Err(ReadError::InvalidData);
-    }
-    Ok(())
-}
-
 /// Called by the expiry sweep only, after it moved the inline rows to the
 /// general tables.
 pub(crate) fn check_message_candidate(
@@ -336,12 +326,6 @@ pub(crate) fn check_message_candidate(
 ) -> Result<(), ReadError> {
     debug_assert!(store.inline_live.is_empty(), "sweep reads general rows");
     let publication = store.publications.get(&id).ok_or(ReadError::InvalidData)?;
-    if let Some(expiry) = publication.expiry() {
-        if expiry.observed.domain == [0; 32] {
-            return Err(ReadError::InvalidData);
-        }
-        expiry.deadline().map_err(|_| ReadError::InvalidData)?;
-    }
     let topic = publication.topic.as_slice();
     if topic.is_empty()
         || topic.len() > STORED_TOPIC_BYTES
@@ -373,31 +357,19 @@ pub(crate) fn check_message_candidate(
     }
     let mut retained = false;
     if store.validated {
-        if let Some(rtopic) = store.retained_by_pub.get(&id)
-            && let Some(value) = store.retained.get(rtopic)
-        {
-            if !publication.retain
-                || publication.retained_version.is_some()
-                || rtopic.as_slice() != topic
-                || value.producer_client_id.is_empty()
-                || value.producer_client_id.len() > MAX_CLIENT_ID_BYTES
-                || value.producer_client_id.contains(&0)
-                || std::str::from_utf8(&value.producer_client_id).is_err()
-            {
-                return Err(ReadError::InvalidData);
-            }
+        if store.is_retained(id) {
             retained = true;
             references = references.checked_add(1).ok_or(ReadError::LimitExceeded)?;
         }
     } else {
-        for (rtopic, value) in &store.retained {
+        for (rtopic, value) in store.retained.iter() {
             if value.publication != id {
                 continue;
             }
             if retained
                 || !publication.retain
                 || publication.retained_version.is_some()
-                || rtopic.as_slice() != topic
+                || rtopic != topic
                 || value.producer_client_id.is_empty()
                 || value.producer_client_id.len() > MAX_CLIENT_ID_BYTES
                 || value.producer_client_id.contains(&0)
@@ -439,14 +411,7 @@ pub(crate) fn will_page(
     let mut items = BoundedVec::with_capacity(limit).map_err(|_| ReadError::AllocationFailed)?;
     let mut meter = ReadMeter::new(budget);
     let mut more = false;
-    let range = (
-        after.map_or(Bound::Unbounded, Bound::Excluded),
-        Bound::Unbounded,
-    );
-    for (_, intent) in store.wills.range(range) {
-        if intent.state != WillState::Pending {
-            continue;
-        }
+    for intent in store.wills.pending_after(after) {
         if items.len() == limit {
             more = true;
             break;
@@ -477,7 +442,7 @@ pub(crate) fn will_of(
     if !store.has_will_for_client(client)? {
         return Ok(None);
     }
-    let mut wills = store.wills.values();
+    let mut wills = store.wills.rows().values();
     Ok(wills.find(|w| w.client_id.as_slice() == client).cloned())
 }
 
@@ -504,12 +469,17 @@ pub(crate) fn work_page(
     let mut meter = ReadMeter::new(budget);
     let mut items = BoundedVec::with_capacity(limit).map_err(|_| ReadError::AllocationFailed)?;
     let mut more = false;
+    let frontier = store.streams.frontier(session);
     if let Some(set) = store.obligations_by_target.get(&session) {
         for WorkCursor {
             order_rev,
             delivery,
         } in set.iter_after(after)
         {
+            // The rows come in this order: none after it is within the frontier.
+            if frontier.is_some_and(|frontier| order_rev > frontier) {
+                break;
+            }
             if items.len() == limit {
                 more = true;
                 break;
@@ -571,7 +541,7 @@ pub(crate) fn work_page(
     Ok(WorkPage {
         items,
         next,
-        frontier: None,
+        frontier,
     })
 }
 
@@ -584,6 +554,7 @@ enum FactRef<'a> {
     Table,
     Route(&'a [u8], &'a RouteTarget),
     Session(SessionId, &'a VSession),
+    ReplayStream(SessionId, &'a SharedBytes, Revision),
     Inbound(mqttiumd_contract::ids::InboundPacketId, &'a InboundRecord),
     Operation(OperationId, &'a crate::VOperation),
     Fence(OperationId),
@@ -600,6 +571,7 @@ impl FactRef<'_> {
         let dynamic = match self {
             Self::Route(topic, _) => topic.len(),
             Self::Session(_, record) => record.client_id.len(),
+            Self::ReplayStream(_, filter, _) => filter.len(),
             _ => 0,
         };
         meter.charge(
@@ -649,6 +621,14 @@ impl FactRef<'_> {
                     opened_by: store.sessions.opened_by(session, record),
                     detached: record.detached(),
                     owner: record.owner.clone(),
+                }
+            }
+            Self::ReplayStream(session, filter, cutoff_rev) => {
+                meter.field(filter.len(), STORED_TOPIC_BYTES)?;
+                RecoveredFact::ReplayStream {
+                    session,
+                    filter: filter.clone(),
+                    cutoff_rev,
                 }
             }
             Self::Inbound(packet_id, marker) => {
@@ -704,6 +684,8 @@ impl FactRef<'_> {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum RowKey {
     Session(SessionId),
+    /// By its cut-off and its place among those of that cut-off.
+    ReplayStream(SessionId, Revision, usize),
     Inbound(SessionId, InboundPacketId),
     Outbound(DeliveryId),
     ReceiptFrontier(ReceiptOrigin),
@@ -715,6 +697,10 @@ impl RowKey {
     fn row(self, store: &VolatileStore) -> Option<FactRef<'_>> {
         Some(match self {
             Self::Session(id) => FactRef::Session(id, store.sessions.get(&id)?),
+            Self::ReplayStream(session, cutoff, place) => {
+                let filter = store.streams.at(session, cutoff, place)?;
+                FactRef::ReplayStream(session, filter, cutoff)
+            }
             Self::Inbound(session, packet) => {
                 FactRef::Inbound(packet, store.inbound.get(&(session, packet))?)
             }
@@ -760,6 +746,7 @@ impl RecoveryRows {
         let mut rows = Vec::new();
         rows.try_reserve_exact(
             store.sessions.len()
+                + store.streams.len()
                 + store.inbound.len()
                 + store.obligations.len()
                 + store.inline_live.len()
@@ -774,6 +761,10 @@ impl RecoveryRows {
                 .iter()
                 .filter(|(_, record)| record.state == SessionState::Active)
                 .map(|(id, _)| RowKey::Session(*id)),
+        );
+        rows.extend(
+            (store.streams.in_order())
+                .map(|(session, cutoff, place)| RowKey::ReplayStream(session, cutoff, place)),
         );
         rows.extend(
             store
@@ -805,7 +796,7 @@ impl RecoveryRows {
         rows.extend(
             store
                 .fences
-                .iter()
+                .keys()
                 .filter(|id| older(id))
                 .map(|id| RowKey::Fence(*id)),
         );
@@ -837,7 +828,7 @@ impl RecoveryRows {
         };
         store
             .routes
-            .range::<[u8], _>((Bound::Included(topic), Bound::Unbounded))
+            .from(Bound::Included(topic))
             .flat_map(|(topic, targets)| {
                 targets
                     .iter()
@@ -962,9 +953,9 @@ pub(crate) fn build_snapshot(
     meter.step(256)?;
     if store.session_clock.is_some() {
         budget.check_field(32)?;
-        meter.step(176)?;
+        meter.step(184)?;
     }
-    for intent in store.wills.values() {
+    for intent in store.wills.rows().values() {
         for field in [&intent.client_id, &intent.spec.topic, &intent.spec.payload] {
             budget.check_field(field.len())?;
         }
@@ -988,7 +979,7 @@ pub(crate) fn build_snapshot(
                 .ok_or(ReadError::LimitExceeded)?,
         )?;
     }
-    for (topic, targets) in &store.routes {
+    for (topic, targets) in store.routes.iter() {
         meter.field(topic.len(), STORED_TOPIC_BYTES)?;
         for _ in targets.iter() {
             meter.step(
@@ -997,6 +988,19 @@ pub(crate) fn build_snapshot(
                     .ok_or(ReadError::LimitExceeded)?,
             )?;
         }
+    }
+    let mut replay_streams = BTreeMap::new();
+    for ((session, filter), stream) in store.streams.rows().iter() {
+        let after = stream.after_topic.as_ref().map_or(0, Vec::len);
+        meter.field(filter.len(), STORED_TOPIC_BYTES)?;
+        meter.field(after, STORED_TOPIC_BYTES)?;
+        meter.step(
+            128usize
+                .checked_add(filter.len())
+                .and_then(|n| n.checked_add(after))
+                .ok_or(ReadError::LimitExceeded)?,
+        )?;
+        replay_streams.insert((*session, filter.as_slice().to_vec()), stream.clone());
     }
     for record in store.operations.values() {
         let rlen = record.canonical_len as usize;
@@ -1016,7 +1020,7 @@ pub(crate) fn build_snapshot(
                 .ok_or(ReadError::LimitExceeded)?,
         )?;
     }
-    for _ in &store.fences {
+    for _ in store.fences.keys() {
         meter.field(32, 32)?;
         meter.step(160)?;
     }
@@ -1034,7 +1038,7 @@ pub(crate) fn build_snapshot(
             return Err(ReadError::InvalidData);
         }
     }
-    for (topic, record) in &store.retained {
+    for (topic, record) in store.retained.iter() {
         meter.field(topic.len(), STORED_TOPIC_BYTES)?;
         meter.field(record.producer_client_id.len(), MAX_CLIENT_ID_BYTES)?;
         meter.step(
@@ -1047,10 +1051,6 @@ pub(crate) fn build_snapshot(
     }
     let mut publications = BTreeMap::new();
     for (id, record) in store.publications.iter() {
-        let expiry = record.expiry();
-        if let Some(expiry) = expiry {
-            expiry.deadline().map_err(|_| ReadError::InvalidData)?;
-        }
         meter.field(32, 32)?;
         meter.field(record.topic.len(), STORED_TOPIC_BYTES)?;
         let props_bytes = record.properties.as_ref().map_or(0, |p| p.wire_len());
@@ -1062,25 +1062,12 @@ pub(crate) fn build_snapshot(
         }
         meter.step(
             248usize
-                .checked_add(if expiry.is_some() { 44 } else { 0 })
+                .checked_add(if record.expiry().is_some() { 12 } else { 0 })
                 .and_then(|n| n.checked_add(record.topic.len()))
                 .and_then(|n| n.checked_add(props_bytes))
                 .ok_or(ReadError::LimitExceeded)?,
         )?;
-        publications.insert(
-            id,
-            PublicationRecord {
-                expiry,
-                properties: record.properties.clone(),
-                retained_version: record.retained_version,
-                operation: record.operation,
-                source: record.source,
-                topic: record.topic.as_slice().to_vec(),
-                qos: record.qos,
-                retain: record.retain,
-                payload: record.payload,
-            },
-        );
+        publications.insert(id, record.record());
     }
     for (id, row) in store.inline_live.iter() {
         meter.field(32, 32)?;
@@ -1090,21 +1077,7 @@ pub(crate) fn build_snapshot(
                 .checked_add(row.topic.len())
                 .ok_or(ReadError::LimitExceeded)?,
         )?;
-        let record = row.publication();
-        publications.insert(
-            id,
-            PublicationRecord {
-                expiry: None,
-                properties: None,
-                retained_version: None,
-                operation: record.operation,
-                source: record.source,
-                topic: record.topic.as_slice().to_vec(),
-                qos: record.qos,
-                retain: record.retain,
-                payload: record.payload,
-            },
-        );
+        publications.insert(id, row.publication().record());
     }
     let mut payloads = BTreeMap::new();
     for (id, record) in store.payloads.iter() {
@@ -1211,16 +1184,18 @@ pub(crate) fn build_snapshot(
             .iter()
             .map(|(topic, targets)| (topic.clone(), targets.iter().copied().collect()))
             .collect(),
-        replay_streams: BTreeMap::new(),
+        replay_streams,
         operations,
-        fences: store.fences.clone(),
+        fences: store.fences.keys().copied().collect(),
         receipt_frontiers: store.receipt_frontiers.clone(),
-        retained: store.retained.clone(),
-        wills: store.wills.clone(),
+        retained: (store.retained.iter())
+            .map(|(topic, record)| (topic.to_vec(), record.clone()))
+            .collect(),
+        wills: store.wills.rows().to_btree(),
         publications,
         payloads,
         obligations,
-        inbound: store.inbound.clone(),
+        inbound: store.inbound.to_btree(),
         outbound,
     })
 }

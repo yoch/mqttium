@@ -1,10 +1,9 @@
 //! Bounded durable Will intentions; the installing Open is their causal identity.
 use super::*;
-use mqttiumd_contract::command::{Costs, PayloadRef};
+use mqttiumd_contract::admission::WillMessage;
 use mqttiumd_contract::session::{SessionAction, SessionChange, SessionLifecycle};
-use mqttiumd_contract::wide::WideWill;
 use mqttiumd_contract::will::{
-    MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillIntent, WillPublication, WillSpec, WillState,
+    MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillIntent, WillSpec, WillState,
 };
 use mqttiumd_store_api::WillPage;
 
@@ -375,58 +374,13 @@ pub(super) fn end(
     sessions::stage(conn, meta, stored, &detach)
 }
 
-/// The message of a Will, to however many targets.
-pub(super) struct Message<'a> {
-    operation: OperationId,
-    will: OperationId,
-    publication: PublicationId,
-    route_revision: Revision,
-    retain: bool,
-    topic: &'a SharedBytes,
-    payload: PayloadRef,
-    costs: Costs,
-    targets: Targets<'a>,
-}
-
-impl<'a> From<&'a WillPublication> for Message<'a> {
-    fn from(value: &'a WillPublication) -> Self {
-        Self {
-            operation: value.operation,
-            will: value.will,
-            publication: value.publication,
-            route_revision: value.route_revision,
-            retain: value.live_retain.is_some(),
-            topic: &value.topic,
-            payload: value.payload,
-            costs: value.costs,
-            targets: Targets::Listed(value.targets.as_slice(), value.live_retain.as_ref()),
-        }
-    }
-}
-
-impl<'a> From<&'a WideWill> for Message<'a> {
-    fn from(value: &'a WideWill) -> Self {
-        Self {
-            operation: value.operation,
-            will: value.will,
-            publication: value.publication,
-            route_revision: value.route_revision,
-            retain: value.retain,
-            topic: &value.message.topic,
-            payload: value.message.payload,
-            costs: value.message.costs,
-            targets: Targets::Packed(&value.message.targets),
-        }
-    }
-}
-
 pub(super) fn publish(
     conn: &Connection,
     meta: &mut Meta,
     caches: &mut StoreCaches,
     delta: &TxDelta,
     member_delta: &mut TxDelta,
-    value: &Message<'_>,
+    value: &WillMessage<'_>,
     payload: Option<&SharedBytes>,
 ) -> Guard<CommitFacts> {
     let mut statement = conn.prepare_cached(select!("WHERE id=?1"))?;
@@ -435,19 +389,9 @@ pub(super) fn publish(
         return refused(RejectReason::PreconditionFailed);
     };
     let intent = build(conn, row, meta, ReadBudget::PAGE)?;
-    // A receiver gets the Will at most at the QoS its client asked for.
-    if intent.state != WillState::Pending
-        || (0..value.targets.len())
-            .filter_map(|index| value.targets.get(value.publication, index))
-            .any(|(target, _)| target.effective_qos > intent.spec.qos)
-        // A refused retained Will goes to nobody, and is not retained.
-        || (value.retain != intent.spec.retain && (value.retain || value.targets.len() > 0))
-        || *value.topic != intent.spec.topic
-        || payload != Some(&intent.spec.payload)
-        || value.payload.length.get() != intent.spec.payload.len() as u64
-    {
+    let Some(admit) = value.admission(&intent, payload) else {
         return refused(RejectReason::PreconditionFailed);
-    }
+    };
     drop(rows);
     drop(statement);
     // The message takes the place its Will held.
@@ -460,26 +404,6 @@ pub(super) fn publish(
     {
         return refused(RejectReason::PreconditionFailed);
     }
-    let admit = Admission {
-        expiry: None,
-        properties: None,
-        operation: value.operation,
-        request: None,
-        will_source: Some((intent.client_id.as_slice(), intent.owner.as_ref())),
-        publication: value.publication,
-        source_session: intent.session,
-        source_revision: Revision::new(0),
-        inbound: None,
-        route_revision: value.route_revision,
-        qos: intent.spec.qos,
-        retain: value.retain,
-        retained: value.retain,
-        topic: value.topic,
-        payload: value.payload,
-        costs: value.costs,
-        targets: value.targets,
-        claims: &[],
-    };
     stage_publication(conn, meta, caches, delta, member_delta, admit, payload)?;
     Ok(CommitFacts::WillPublished {
         will: value.will,
@@ -539,7 +463,8 @@ mod tests {
     #[test]
     fn a_will_is_reached_by_its_index() {
         let conn = Connection::open_in_memory().expect("database");
-        conn.execute_batch(schema::CREATE).expect("schema");
+        conn.execute_batch(schema::TABLES).expect("tables");
+        conn.execute_batch(schema::INDEXES).expect("indexes");
         for (sql, index) in [
             (PENDING, "wills_pending (id>?)"),
             (OF_CLIENT, "wills_by_client (client_id=?)"),

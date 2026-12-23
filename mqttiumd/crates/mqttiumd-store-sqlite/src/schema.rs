@@ -10,7 +10,8 @@ pub const SCHEMA_VERSION: i64 = 18;
 /// The format named in `meta`.
 pub const FORMAT: &str = "mqttiumd-store-sqlite";
 
-pub const CREATE: &str = "
+/// The tables. [`INDEXES`] completes the schema.
+pub const TABLES: &str = "
 CREATE TABLE meta (
     one INTEGER PRIMARY KEY CHECK (one = 1),
     format TEXT NOT NULL,
@@ -65,8 +66,6 @@ CREATE TABLE sessions (
     client_id BLOB NOT NULL
 ) STRICT, WITHOUT ROWID;
 
-CREATE INDEX sessions_by_client ON sessions (client_id);
-
 CREATE TABLE wills (
     id BLOB PRIMARY KEY CHECK (length(id)=32),
     session BLOB NOT NULL CHECK (length(session)=8),
@@ -78,10 +77,6 @@ CREATE TABLE wills (
     topic BLOB NOT NULL,
     payload BLOB NOT NULL
 ) STRICT, WITHOUT ROWID;
-
-CREATE INDEX wills_by_client ON wills (client_id);
-CREATE INDEX wills_by_session ON wills (session);
-CREATE INDEX wills_pending ON wills (id) WHERE state = 2;
 
 CREATE TABLE session_clock (
     one INTEGER PRIMARY KEY CHECK (one = 1),
@@ -99,8 +94,6 @@ CREATE TABLE routes (
     options INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (topic, position)
 ) STRICT, WITHOUT ROWID;
-
-CREATE INDEX routes_by_session ON routes (session);
 
 CREATE TABLE operations (
     id BLOB PRIMARY KEY CHECK (length(id) = 32),
@@ -143,8 +136,6 @@ CREATE TABLE publications (
             typeof(expiry_interval) = 'integer' AND expiry_interval >= 0 AND expiry_interval <= 4294967295))
 ) STRICT, WITHOUT ROWID;
 
-CREATE INDEX publications_by_payload ON publications (payload);
-
 CREATE TABLE retained (
     topic BLOB PRIMARY KEY,
     publication BLOB NOT NULL CHECK(length(publication)=32),
@@ -172,8 +163,6 @@ CREATE TABLE obligations (
     order_rev BLOB NOT NULL CHECK (length(order_rev) = 8),
     PRIMARY KEY (publication, idx)
 ) STRICT, WITHOUT ROWID;
-
-CREATE INDEX obligations_by_target_order ON obligations (target, order_rev, publication, idx);
 
 CREATE TABLE outbound (
     publication BLOB NOT NULL CHECK(length(publication)=32),
@@ -203,6 +192,16 @@ CREATE TABLE replay_streams (
     after_topic BLOB CHECK (after_topic IS NULL OR length(after_topic) BETWEEN 1 AND 65535),
     PRIMARY KEY (session, filter)
 ) STRICT, WITHOUT ROWID;
+";
 
+/// The secondary indexes. An image creates them after its rows.
+pub const INDEXES: &str = "
+CREATE INDEX sessions_by_client ON sessions (client_id);
+CREATE INDEX wills_by_client ON wills (client_id);
+CREATE INDEX wills_by_session ON wills (session);
+CREATE INDEX wills_pending ON wills (id) WHERE state = 2;
+CREATE INDEX routes_by_session ON routes (session);
+CREATE INDEX publications_by_payload ON publications (payload);
+CREATE INDEX obligations_by_target_order ON obligations (target, order_rev, publication, idx);
 CREATE INDEX replay_streams_by_cutoff ON replay_streams (session, cutoff_rev);
 ";

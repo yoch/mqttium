@@ -17,6 +17,7 @@
 extern crate alloc;
 
 pub mod access;
+pub mod admission;
 pub mod capacity;
 pub mod command;
 pub mod decimal;
@@ -39,6 +40,7 @@ pub mod will;
 pub mod topic;
 
 pub mod flat_map;
+pub mod ordered_map;
 pub mod retained;
 pub mod retained_trie;
 pub mod scoped_map;

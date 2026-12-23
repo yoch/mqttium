@@ -736,12 +736,6 @@ impl Recipe {
             other => other,
         }
     }
-    /// Whether this is a recipe of the kinds 26 to 29, or a wrapper of one,
-    /// which [`Recipe::decode_canonical`] does not read back.
-    #[must_use]
-    pub fn is_wide_or_paged(&self) -> bool {
-        self.is_wide() || matches!(self, Self::ReplayPage(_))
-    }
     /// The publication of the kinds 26 to 28 that this recipe is, or wraps.
     #[must_use]
     pub fn wide(&self) -> Option<Wide<'_>> {

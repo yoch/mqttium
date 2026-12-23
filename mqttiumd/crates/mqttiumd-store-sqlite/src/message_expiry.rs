@@ -472,7 +472,8 @@ mod target_validation_tests {
 
     fn store() -> Connection {
         let conn = Connection::open_in_memory().expect("memory");
-        conn.execute_batch(schema::CREATE).expect("schema");
+        conn.execute_batch(schema::TABLES).expect("tables");
+        conn.execute_batch(schema::INDEXES).expect("indexes");
         // The stamps a test damages are none the schema lets in.
         conn.execute_batch(
             "PRAGMA ignore_check_constraints=ON; \

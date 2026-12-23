@@ -736,12 +736,7 @@ fn a_recovered_copy_is_still_a_copy() {
         order_rev: Revision::new(5),
     };
     let owner = world_recovered(8, &[fact]);
-    assert!(
-        owner
-            .pubsub
-            .deliveries
-            .has_more_copies_than(0, TARGET, None)
-    );
+    assert!((owner.pubsub.deliveries).has_more_copies_than(0, TARGET));
 }
 
 /// With no receipt left for new work the target does the rest of its work, and

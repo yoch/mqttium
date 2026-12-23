@@ -19,16 +19,20 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use mqttiumd_contract::capacity::ExchangeSlots;
-use mqttiumd_contract::ids::StoreIncarnation;
+use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots, References};
+use mqttiumd_contract::command::{
+    ClaimedPublication, Command, FinishDelivery, FrozenRecipe, InlineClaim, Recipe,
+};
+use mqttiumd_contract::ids::{DeliveryId, OutboundPacketId, Revision, StoreIncarnation};
+use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_lab::store::child_spawns::{settle, spawning};
-use mqttiumd_lab::store::conformance::{World, fixture_limits};
+use mqttiumd_lab::store::conformance::{World, fixture_limits, operation_id, publication_id};
 use mqttiumd_lab::store::limits_conformance::every_file;
 use mqttiumd_store_api::progress::{Progress, advance};
 use mqttiumd_store_api::{
     AdminCommand, Budget, DurableState, DurableStore, Limits, ReceiptLimit, Shares,
 };
-use mqttiumd_store_sqlite::{OpenError, StoragePolicy};
+use mqttiumd_store_sqlite::{OpenError, SqliteStore, StoragePolicy};
 use mqttiumd_store_volatile::LogStore;
 use mqttiumd_store_volatile::log::{CAP_WORKER_WAIT, ImageGate, StoreHook, StorePoint};
 
@@ -1583,79 +1587,23 @@ fn a_rotation_that_cannot_begin_is_reported_at_once() {
     }
 }
 
-/// What the binaries before the seal (`05f28734`) do with the header of a
-/// v2 `.mlog`, copied as the reference of an older binary: any v2 flags
-/// other than exactly `0x0001` are `UnsupportedLogFormat`, before the check
-/// of the whole header (`Corrupt`) and before any revision is compared.
-/// `Ok` is a header it reads and goes on with, ignoring `.mlog.next`.
-fn older_binary_reads(path: &Path) -> Result<(), OpenError> {
-    let header = std::fs::read(path).expect("segment");
-    if header.len() < 44 || &header[0..4] != b"MQLG" {
-        return Err(OpenError::Corrupt);
-    }
-    let version = u16::from_be_bytes([header[4], header[5]]);
-    let flags = u16::from_be_bytes([header[6], header[7]]);
-    if version == 2 {
-        if flags != 0x0001 {
-            return Err(OpenError::UnsupportedLogFormat(version));
-        }
-    } else if version != 1 || flags != 0 {
-        return Err(OpenError::Corrupt);
-    }
-    let stored = u32::from_be_bytes(header[40..44].try_into().unwrap());
-    if crc32c(&header[..40]) != stored {
-        return Err(OpenError::Corrupt);
-    }
-    Ok(())
-}
-
-/// An older binary refuses every directory in rotation: for the set a
-/// crash leaves at each rotation point, and again at each recovery point,
-/// the `.mlog` beside `.mlog.next` is refused by the older rule before it
-/// could omit the frames of `.mlog.next`. Once recovered, `.mlog` is read,
-/// or still refused while it is sealed alone.
+/// A crash at any point of a rotation, then at any point of the recovery:
+/// the next opening finds every acknowledged frame.
 #[test]
-fn an_older_binary_refuses_every_directory_in_rotation() {
-    let (mut in_rotation, mut sealed_alone) = (0, 0);
+fn a_crash_during_a_recovery_is_recovered() {
     for point in EARLY.into_iter().chain(LATE) {
         let crashed = crash_at(point, |_| Vec::new());
-        let mut states = vec![crashed.copy("older")];
         for second in RECOVERY {
-            let copy = crashed.copy("older-recovery");
+            let copy = crashed.copy("crashed-twice");
             let script = Arc::new(Mutex::new(Script {
                 crash_at: Some((second, 0)),
                 ..Script::default()
             }));
-            if let Ok(store) = open_scripted(&copy.path, &script) {
-                drop(store);
-            }
-            states.push(copy);
-        }
-        for state in &states {
-            let read = older_binary_reads(&state.wal());
-            if state.next().exists() {
-                in_rotation += 1;
-                assert!(
-                    matches!(read, Err(OpenError::UnsupportedLogFormat(2))),
-                    "{point:?}: {read:?}"
-                );
-            }
-            state.recovers(&format!("{point:?}"));
-            // Recovered: no second segment. `.mlog` is read, or refused
-            // when it is still sealed alone (a crash before `.mlog.next`
-            // was named), until the next rotation.
-            match older_binary_reads(&state.wal()) {
-                Ok(()) => {}
-                Err(OpenError::UnsupportedLogFormat(2)) => {
-                    sealed_alone += 1;
-                    assert_eq!(header_of(&state.wal()).0, FLAGS_SEALED);
-                }
-                Err(error) => panic!("{point:?}: {error:?}"),
-            }
+            // A recovery that does not reach `second` ends by itself.
+            drop(open_scripted(&copy.path, &script));
+            copy.recovers(&format!("{point:?}, then {second:?}"));
         }
     }
-    assert!(in_rotation > 20, "{in_rotation}");
-    assert!(sealed_alone > 0);
 }
 
 /// A step of recovery that fails (its checkpoint's rename, a directory
@@ -2169,6 +2117,122 @@ fn writes_commit_while_the_checkpoint_image_is_held() {
         expected,
     }
     .recovers("after a held checkpoint");
+}
+
+/// QoS 1 messages to a session that holds many: each turn stores one and
+/// ends another.
+struct Traffic {
+    world: World<LogStore>,
+    sequence: u64,
+    held: Vec<u64>,
+}
+
+impl Traffic {
+    fn commit(&mut self, recipe: Recipe, payload: Option<SharedBytes>) {
+        let recipe = FrozenRecipe::freeze(recipe).expect("well formed");
+        let applied = self.world.store.apply(&Command { recipe, payload });
+        assert!(applied.committed_now(), "{applied:?}");
+    }
+
+    /// Every third message has a second copy, which nobody takes.
+    fn store_one(&mut self) {
+        self.sequence += 1;
+        let (seq, world) = (self.sequence, &self.world);
+        let targets = &[world.b, world.c][..if seq.is_multiple_of(3) { 2 } else { 1 }];
+        let packet = u16::try_from(seq).expect("small");
+        let command = world.admission(seq, packet, &[0x5a; 100], targets);
+        let canonical = command.recipe.to_canonical_bytes();
+        let Ok(Recipe::AdmitPublication(mut admission)) =
+            Recipe::decode_canonical(&canonical, 16, 1024)
+        else {
+            panic!("not an admission");
+        };
+        admission.qos = Qos::AtLeastOnce;
+        admission.costs.exchange_slots = ExchangeSlots::ZERO;
+        let claimed = ClaimedPublication {
+            admission,
+            claim: InlineClaim {
+                target_index: 0,
+                packet_id: OutboundPacketId::new(packet).expect("not zero"),
+            },
+        };
+        self.commit(Recipe::ClaimedPublication(claimed), command.payload);
+        self.held.push(seq);
+    }
+
+    /// The acknowledgement of a message among those held.
+    fn end_one(&mut self) {
+        self.sequence += 1;
+        let at = self.sequence as usize * 7 % self.held.len();
+        let message = self.held.swap_remove(at);
+        let finish = FinishDelivery {
+            operation: operation_id(self.world.epoch, self.sequence),
+            delivery: DeliveryId {
+                publication: publication_id(self.world.epoch, message),
+                index: 0,
+            },
+            target: self.world.b,
+            target_revision: Revision::new(1),
+            packet_id: OutboundPacketId::new(message as u16).expect("not zero"),
+            claim: operation_id(self.world.epoch, message),
+        };
+        self.commit(Recipe::FinishDelivery(finish), None);
+    }
+
+    fn turn(&mut self) {
+        self.store_one();
+        self.end_one();
+    }
+}
+
+/// Messages come and go while an image is written, first with its worker
+/// held before it reads anything, then beside it: the image is the state at
+/// the instant the rotation shared it, and the store loses nothing.
+#[test]
+fn an_image_is_the_state_at_its_rotation_whatever_comes_and_goes_since() {
+    let dir = temp_dir("in-and-out");
+    let path = dir.join("store.sqlite");
+    let limits = Limits {
+        stored_bytes: 64 * 1024 * 1024,
+        references: References::new(16_384),
+        exchange_slots: ExchangeSlots::new(1_024),
+        receipt_slots: ReceiptSlots::new(65_536),
+        ..limits()
+    };
+    let create = |incarnation, limits| {
+        open_log(&path, incarnation, limits, None, false).expect("a new store")
+    };
+    let mut traffic = Traffic {
+        world: World::with_limits(&create, limits),
+        sequence: 0,
+        held: Vec::new(),
+    };
+    let (gate, open) = closed_gate();
+    traffic.world.store.set_image_gate(Some(gate));
+    (0..600).for_each(|_| traffic.store_one());
+    // The next message begins a rotation.
+    let bytes = traffic.world.store.wal_len();
+    traffic.world.store.set_checkpoint_bytes(bytes);
+    let next = suffixed(&path, ".mlog.next");
+    assert!(!next.exists());
+    traffic.store_one();
+    assert!(next.exists());
+    let then = traffic.world.store.snapshot().unwrap();
+
+    (0..200).for_each(|_| traffic.turn());
+    assert!(traffic.world.store.image_in_progress(), "it is still held");
+    open.send(()).unwrap();
+    while next.exists() {
+        traffic.turn();
+    }
+    assert_eq!(traffic.world.store.checkpoint_stats().rotations, 1);
+    assert_eq!(SqliteStore::inspect(&path).unwrap(), then);
+
+    let now = traffic.world.store.snapshot().unwrap();
+    assert_ne!(now, then);
+    drop(traffic);
+    let store = open_log(&path, StoreIncarnation::new(9), limits, None, true).unwrap();
+    assert_eq!(store.snapshot().unwrap(), now);
 }
 
 /// The end of the broker waits for the image of a rotation in progress on
@@ -3642,7 +3706,7 @@ fn a_flipped_bit_of_the_flags_is_damage_and_unknown_flags_are_a_format() {
             open_log(&path, StoreIncarnation::new(9), limits(), None, true).expect_err(case);
         if case == "unknown flags" {
             assert!(
-                matches!(error, OpenError::UnsupportedLogFormat(2)),
+                matches!(error, OpenError::UnsupportedLogFormat(3)),
                 "{case}: {error:?}"
             );
         } else {
@@ -3787,12 +3851,10 @@ fn a_checkpoint_whose_last_promotion_left_a_failing_repair_is_not_reported_done(
 }
 
 /// One bit changed in the flags byte of the sealed `.mlog`, beside a
-/// `.mlog.next` holding acknowledged frames: no single-bit change may turn
-/// the sealed header back into one the older binary reads, which would
-/// replay `.mlog` alone and omit the frames of `.mlog.next`. This binary
-/// refuses the pair or recovers every acknowledged frame.
+/// `.mlog.next` holding acknowledged frames: the pair is refused, or every
+/// acknowledged frame is recovered.
 #[test]
-fn a_single_bit_change_of_the_seal_never_lets_the_older_binary_omit_the_suffix() {
+fn a_single_bit_change_of_the_seal_never_hides_the_frames_after_it() {
     let crashed = crash_at(StorePoint::Promoting, |_| Vec::new());
     assert!(
         logical_len(&crashed.next()) > HEADER,
@@ -3801,14 +3863,12 @@ fn a_single_bit_change_of_the_seal_never_lets_the_older_binary_omit_the_suffix()
     for bit in 0..8 {
         let copy = crashed.copy("seal-bit");
         flip_bit(&copy.wal(), 7, bit);
-        let read = older_binary_reads(&copy.wal());
-        assert!(read.is_err(), "bit {bit}: the older binary reads `.mlog`");
         match copy.open() {
             Ok(store) => assert_eq!(store.snapshot().unwrap(), copy.expected, "bit {bit}"),
             Err(error) => assert!(
                 matches!(
                     error,
-                    OpenError::Corrupt | OpenError::UnsupportedLogFormat(2)
+                    OpenError::Corrupt | OpenError::UnsupportedLogFormat(3)
                 ),
                 "bit {bit}: {error:?}"
             ),
