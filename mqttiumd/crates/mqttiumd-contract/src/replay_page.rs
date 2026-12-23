@@ -163,8 +163,7 @@ pub fn page<'a, V, E>(
 ) -> Result<Page<'a, V>, E> {
     let mut served = Vec::new();
     let mut last = None;
-    let mut nodes = 0;
-    for node in walk {
+    for (nodes, node) in (0..).zip(walk) {
         let most = if served.is_empty() {
             EMPTY_PAGE_NODE_BUDGET
         } else {
@@ -176,7 +175,6 @@ pub fn page<'a, V, E>(
                 after: last,
             });
         }
-        nodes += 1;
         last = Some(node.path);
         if let Some(value) = node.value
             && serves(node.path, value)?
