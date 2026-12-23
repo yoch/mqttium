@@ -10,6 +10,7 @@ use crate::contract::message_expiry::MessageTime;
 use crate::contract::pubsub::{WorkCursor, WorkItem};
 use crate::contract::replay_page::ReplayPage;
 use crate::contract::session::{SessionCancellations, SessionChange, SessionEndReason};
+use crate::contract::will::{WillIntent, WillSpec, WillState};
 use std::collections::VecDeque;
 
 const TOPIC: &[u8] = b"p1/example";
@@ -61,9 +62,11 @@ struct Flow {
     dropped: usize,
     missed: u32,
     /// The transport writes nothing, and what is sent holds its place until
-    /// `writes_again`.
+    /// `writes_again`. A delivery shard loses what it is given.
     stuck: bool,
     unwritten: Vec<(EffectId, ConnectionKey)>,
+    /// The reading of the Wills that was asked for.
+    wills: Option<EffectId>,
     /// The connection that publishes.
     from: u64,
     order: u64,
@@ -100,6 +103,7 @@ impl Flow {
             missed: 0,
             stuck: false,
             unwritten: Vec::new(),
+            wills: None,
             from: CONN,
             order: 0,
             packets: 0,
@@ -118,11 +122,28 @@ impl Flow {
         flow
     }
 
+    /// The deliveries are those of shards.
+    fn with_shards() -> Self {
+        let mut flow = Self::new();
+        flow.world.owner.enable_delegated_deliveries();
+        flow
+    }
+
     fn step(&mut self, input: Input) -> StepOutcome {
         let grant = TurnGrant {
             work_limit: WorkUnits::new(1 << 16),
         };
-        self.world.owner.step_checked(input, grant)
+        let outcome = self.world.owner.step_checked(input, grant);
+        if let Some(batch) = self.world.owner.take_last_delegated_qos0()
+            && !self.stuck
+        {
+            let value = batch.message.payload.as_slice();
+            for to in batch.targets {
+                let connection = to.connection.expect("connected").generation.get();
+                self.frames.push((connection, value.to_vec(), to.retain));
+            }
+        }
+        outcome
     }
 
     fn applied(&mut self, input: Input) {
@@ -162,6 +183,7 @@ impl Flow {
                     Effect::ResolveAndFence { operation } => {
                         self.resolving = Some((id, operation));
                     }
+                    Effect::LoadWills { .. } => self.wills = Some(id),
                     Effect::Continue { continuation } => self.applied(Input::Continue {
                         continuation,
                         budget: WorkUnits::new(65536),
@@ -271,6 +293,36 @@ impl Flow {
         self.offer(packet, None)
     }
 
+    /// The Will of the producer, at QoS 0 without RETAIN: its command.
+    fn will(&mut self, topic: &[u8], value: &[u8]) {
+        assert!(self.offer(Input::DiscoverWills, None));
+        let effect = self.wills.take().expect("a reading");
+        let will = WillIntent {
+            id: OperationId::new(
+                StoreIncarnation::new(1),
+                RunEpoch::new(1),
+                LogicalOwnerId::new(4),
+                OperationSeq::new(1),
+            ),
+            session: SessionId::new(1),
+            client_id: bytes(b"p1-producer"),
+            owner: None,
+            spec: WillSpec {
+                retain: false,
+                qos: Qos::AtMostOnce,
+                topic: bytes(topic),
+                payload: bytes(value),
+            },
+            state: WillState::Pending,
+        };
+        let page = Input::WillPage {
+            effect,
+            items: BoundedVec::from_slice(&[will], 1).unwrap(),
+            next: None,
+        };
+        assert!(self.offer(page, None));
+    }
+
     fn zero(&mut self, value: &[u8]) -> OperationId {
         assert!(self.publish(Qos::AtMostOnce, TOPIC, value), "it waits");
         self.newest()
@@ -371,6 +423,13 @@ impl Flow {
                 CommitFacts::DeliveryConsumed {
                     delivery: c.delivery,
                     target: c.target,
+                },
+            ),
+            Recipe::WillPublication(c) => (
+                None,
+                CommitFacts::WillPublished {
+                    will: c.will,
+                    publication: c.publication,
                 },
             ),
             other => match (other.admission(), other.replay_subscriptions()) {
@@ -572,6 +631,13 @@ impl Flow {
         assert!(self.lane.is_empty());
     }
 
+    /// The store refuses the oldest command for good.
+    fn refuse(&mut self) {
+        let (effect, command) = self.lane.pop_front().expect("a command");
+        let refused = StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed);
+        self.answer((effect, command.recipe.operation()), refused);
+    }
+
     fn answer(&mut self, (effect, operation): (EffectId, OperationId), outcome: StoreOutcome) {
         let input = Input::StoreResult {
             effect,
@@ -733,7 +799,7 @@ fn retained_messages_enter_without_waiting_for_each_other() {
 #[test]
 fn the_retained_messages_with_the_store_have_their_own_bound() {
     let mut flow = Flow::new();
-    flow.world.owner.set_retained_in_flight(2);
+    flow.world.owner.set_retained_in_flight(2, 1 << 20);
     let first = flow.zero(b"1");
     flow.zero(b"2");
     assert!(!flow.publish(Qos::AtMostOnce, TOPIC, b"3"));
@@ -744,17 +810,27 @@ fn the_retained_messages_with_the_store_have_their_own_bound() {
     assert!(!flow.publish(Qos::AtMostOnce, TOPIC, b"4"));
 }
 
-/// The payloads they hold are within the limit of the publications.
+/// What they carry, their topic of 10 bytes included, is within a limit of its
+/// own: it holds no other publication back. A message longer than the limit
+/// enters beside half of it.
 #[test]
-fn the_payloads_of_the_retained_messages_in_flight_are_bounded() {
-    let mut flow = Flow::of(burst_world_with(1 << 22, 16));
-    flow.zero(b"12345678");
-    flow.zero(b"1234567");
-    assert!(!flow.publish(Qos::AtMostOnce, TOPIC, b"12"));
-    flow.zero(b"1");
-    flow.zero(b"");
+fn what_the_retained_messages_in_flight_carry_is_bounded() {
+    let mut flow = Flow::new();
+    flow.world.owner.set_retained_in_flight(256, 40);
+    let offered =
+        |flow: &mut Flow, length| flow.publish(Qos::AtMostOnce, TOPIC, &[b'x'; 64][..length]);
+    assert!(offered(&mut flow, 11));
+    assert!(!offered(&mut flow, 10));
+    assert!(offered(&mut flow, 9));
+    assert!(!offered(&mut flow, 0));
+    assert!(flow.send(Qos::AtLeastOnce, false, TOPIC, b"another"));
     flow.commit();
-    flow.zero(b"12345678");
+    assert!(offered(&mut flow, 64));
+    flow.commit();
+    assert!(!offered(&mut flow, 0));
+    flow.commit();
+    flow.commit();
+    assert!(offered(&mut flow, 0));
 }
 
 /// A command whose outcome is unknown, or that is fenced and waits for its
@@ -1675,36 +1751,104 @@ fn a_message_lost_in_each_of_its_issues_is_counted_in_each() {
     }
 }
 
-/// A client subscribed behind a retained message that the store did not execute,
-/// and a later one of its publisher, with RETAIN or not, finds no room in the
-/// queue and is lost. The client did not have it: the second issue of the older
-/// one, the value that the store keeps, goes to it.
+/// A client subscribes behind a retained message that the store did not
+/// execute. A later message of its publisher is for it too, and is lost on its
+/// way, in a queue without room or by a delivery shard, which does not say so:
+/// a PUBLISH, with RETAIN or not, a second issue, a Will. The older one does not
+/// come after it, whatever the store then keeps.
 #[test]
-fn a_message_lost_for_all_ends_no_older_one() {
-    for retained in [true, false] {
-        let mut flow = Flow::of(burst_world_of(1));
-        assert!(flow.publish(Qos::AtMostOnce, ASKED, b"older"));
-        let older = flow.newest();
-        asks(&mut flow, 0);
-        flow.lane.pop_front();
-        flow.commit();
-        // The queue takes one message whatever it counts.
-        flow.stuck = true;
-        assert!(flow.send(Qos::AtMostOnce, false, TOPIC, b"x"));
-        assert!(flow.send(Qos::AtMostOnce, retained, ASKED, b"later"));
-        flow.writes_again();
-        if retained {
-            let (effect, later) = flow.lane.pop_front().expect("a command");
-            let refused = StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed);
-            flow.answer((effect, later.recipe.operation()), refused);
-        }
-        flow.frames.clear();
-        flow.fire(older);
-        flow.fire(older);
-        flow.run();
-        assert_eq!(flow.frames, [(12, b"older".to_vec(), true)], "{retained}");
-        assert_eq!(flow.stored[ASKED], b"older", "{retained}");
+fn a_later_message_ends_the_older_ones_for_a_client_that_lost_it() {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Later {
+        Retained,
+        Plain,
+        SecondIssue,
+        Will,
     }
+    for shards in [false, true] {
+        for later in [
+            Later::Retained,
+            Later::Plain,
+            Later::SecondIssue,
+            Later::Will,
+        ] {
+            let mut flow = if shards {
+                Flow::with_shards()
+            } else {
+                Flow::of(burst_world_of(1))
+            };
+            assert!(flow.publish(Qos::AtMostOnce, ASKED, b"older"));
+            let mut sent = vec![flow.newest()];
+            if later == Later::SecondIssue {
+                assert!(flow.publish(Qos::AtMostOnce, ASKED, b"later"));
+                sent.push(flow.newest());
+            }
+            asks(&mut flow, 0);
+            flow.lane.drain(..sent.len());
+            flow.commit();
+            // The queue takes one message whatever it counts.
+            flow.stuck = true;
+            assert!(flow.send(Qos::AtMostOnce, false, TOPIC, b"x"));
+            flow.frames.clear();
+            match later {
+                Later::Retained => {
+                    assert!(flow.publish(Qos::AtMostOnce, ASKED, b"later"));
+                    flow.refuse();
+                }
+                Later::Plain => assert!(flow.send(Qos::AtMostOnce, false, ASKED, b"later")),
+                // The older one is still unknown.
+                Later::SecondIssue => {
+                    flow.deadline_of(sent[0]);
+                    let asked = flow.resolving.take().expect("it is asked for");
+                    flow.fire(sent[1]);
+                    flow.fire(sent[1]);
+                    flow.refuse();
+                    flow.answer(asked, StoreOutcome::RejectedCertain(RejectReason::Fenced));
+                }
+                Later::Will => {
+                    flow.will(ASKED, b"later");
+                    flow.commit();
+                }
+            }
+            flow.writes_again();
+            if later != Later::SecondIssue {
+                flow.fire(sent[0]);
+            }
+            flow.fire(sent[0]);
+            flow.run();
+            let about = std::format!("{later:?}, shards {shards}");
+            assert!(flow.frames.is_empty(), "{about}: {:?}", flow.frames);
+            assert_eq!(flow.stored[ASKED], b"older", "{about}");
+            assert_eq!(flow.in_flight(), 0, "{about}");
+        }
+    }
+}
+
+/// A second issue is for more clients than an admission takes, and the store
+/// refuses it: each loss has its record, with its own receivers, the two that
+/// are left out, then the absent one that is owed a copy.
+#[test]
+fn a_second_issue_counts_all_the_clients_it_leaves_out() {
+    let mut flow = Flow::new();
+    let limits = flow.world.owner.limits.as_mut();
+    limits.expect("recovered").max_targets = 1;
+    asks_with(&mut flow, 11, 0);
+    flow.commit();
+    close_wide(&mut flow.world, 11);
+    let _ = flow.world.drain();
+    assert!(flow.publish(Qos::AtMostOnce, ASKED, b"value"));
+    let sent = flow.newest();
+    let _ = flow.lane.pop_front();
+    for connection in [CONN, 12] {
+        asks_with(&mut flow, connection, 0);
+        flow.commit();
+    }
+    flow.fire(sent);
+    flow.fire(sent);
+    assert_eq!((flow.dropped, flow.missed), (1, 2));
+    flow.refuse();
+    assert_eq!((flow.dropped, flow.missed), (2, 3));
+    assert_eq!((flow.in_flight(), flow.frames.len()), (0, 0));
 }
 
 /// A client comes back, and its lane is closed until it has read what was

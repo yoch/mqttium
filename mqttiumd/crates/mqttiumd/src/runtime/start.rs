@@ -3225,6 +3225,8 @@ pub(super) fn runtime_on_boot<'a>(
     let sessions = capacities.sessions();
     let mut filter_key = [0; 16];
     getrandom::fill(&mut filter_key).map_err(|_| Failure::plain("random_unavailable"))?;
+    let accepting = limits.settings.accepting_bytes;
+    let accepting_retained = crate::stored_memory::Transit::accepting_retained(accepting);
     let mut owner = Owner::new(
         OwnerConfig {
             max_sessions: nz(capacities.sessions),
@@ -3234,7 +3236,7 @@ pub(super) fn runtime_on_boot<'a>(
             session_qos2_exchanges: nz(crate::receiving::MAXIMUM as u32),
             account: AccountId::new(1),
             outgoing_bytes: limits.settings.outgoing_bytes,
-            payload_bytes: PayloadBytes::new(limits.settings.accepting_bytes),
+            payload_bytes: PayloadBytes::new(accepting - accepting_retained),
             resolution_delay: super::RESOLUTION_DELAY,
             retained_operations: nz(128),
             remembered_connections: nz(8),
@@ -3249,7 +3251,10 @@ pub(super) fn runtime_on_boot<'a>(
     ));
     owner.set_message_size_limit(limits.settings.message_size_limit);
     owner.set_queue_limit(limits.settings.max_queued_messages);
-    owner.set_retained_in_flight(super::retained_in_flight(limits.in_flight));
+    owner.set_retained_in_flight(
+        super::retained_in_flight(limits.in_flight),
+        accepting_retained,
+    );
     // The direct writer applies a business Persist when the sink accepts it
     // and queues its answer before any later input: no deadline can fire
     // before that answer (record 0001).

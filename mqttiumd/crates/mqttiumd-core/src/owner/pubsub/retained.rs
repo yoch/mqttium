@@ -9,8 +9,7 @@
 use super::*;
 use alloc::boxed::Box;
 
-/// The most commands at once, the fenced ones included. Their payloads have
-/// the limit of the publications (`State::payload_limit`).
+/// The most commands at once, the fenced ones included.
 pub(super) const MAX_RETAINED: usize = 256;
 
 /// A command submitted and not answered, or whose outcome is unknown.
@@ -52,9 +51,15 @@ impl Entry {
 }
 
 impl RetainedFlight {
-    fn payload_bytes(&self) -> u64 {
+    /// What it counts in the list: what its packet carries.
+    fn bytes(&self) -> u64 {
         match &self.packet {
-            InboundPacket::Publish { payload, .. } => capacity_of(payload.len()),
+            InboundPacket::Publish {
+                topic,
+                payload,
+                properties,
+                ..
+            } => carried_bytes(topic, payload, properties.as_deref()),
             _ => 0,
         }
     }
@@ -73,15 +78,16 @@ impl RetainedFlight {
 
 #[derive(Debug, Default)]
 pub(in crate::owner) struct RetainedList {
-    /// The most that are with the store or on their way to it
-    /// (`Owner::set_retained_in_flight`).
+    /// The most that are with the store or on their way to it, and what all of
+    /// them may count (`Owner::set_retained_in_flight`).
     most: usize,
+    room: u64,
     /// By operation, which is also their order in the store.
     waiting: VecDeque<Entry>,
     /// Fenced, kept until their second issue: by the operation of their
     /// first one, `RetainedFlight::place`.
     fenced: VecDeque<Box<RetainedFlight>>,
-    /// The commands at QoS 0 of both, and their payloads.
+    /// The commands at QoS 0 of both, and what they count.
     commands: usize,
     bytes: u64,
     /// Those of `waiting` whose outcome is unknown.
@@ -97,16 +103,21 @@ pub(in crate::owner) struct RetainedList {
 impl Owner {
     /// Sets how many retained messages published at QoS 0 are with the store
     /// at once, 256 at most: less than the adapter submits, so that a flow of
-    /// them does not fill the box, where all the clients wait.
-    pub fn set_retained_in_flight(&mut self, most: usize) {
+    /// them does not fill the box, where all the clients wait. Those, and the
+    /// fenced ones, count `bytes` at most, with their topic and their
+    /// properties: apart from the publications (`OwnerConfig::payload_bytes`),
+    /// which one that is fenced would hold back until its second issue.
+    pub fn set_retained_in_flight(&mut self, most: usize, bytes: u64) {
         self.pubsub.retained.most = most.min(MAX_RETAINED);
+        self.pubsub.retained.room = bytes;
     }
 }
 
 impl RetainedList {
-    pub(super) fn new(max_sessions: usize) -> Self {
+    pub(super) fn new(max_sessions: usize, room: u64) -> Self {
         Self {
             most: MAX_RETAINED,
+            room,
             owed: SegmentedMap::with_limit(max_sessions),
             ..Self::default()
         }
@@ -122,11 +133,11 @@ impl RetainedList {
         self.commands > self.fenced.len()
     }
 
-    /// Whether a payload of `bytes` more is within the bounds.
-    pub(super) fn admits(&self, bytes: usize, limit: u64) -> bool {
+    /// Whether a message that counts `bytes` is within the bounds.
+    pub(super) fn admits(&self, bytes: u64) -> bool {
         self.commands < MAX_RETAINED
             && self.commands - self.fenced.len() < self.most
-            && (self.is_empty() || self.bytes.saturating_add(capacity_of(bytes)) <= limit)
+            && has_room(self.room, self.bytes, bytes)
     }
 
     /// Whether a command may still store a copy for `session`.
@@ -247,7 +258,7 @@ impl RetainedList {
         self.notes > 0
     }
 
-    /// A message of `source` on `topic`, or its second issue, goes to the
+    /// A message of `source` on `topic`, or its second issue, is for the
     /// clients `had` says. The older ones of `source` would come after it: they
     /// are not for them any more. Nor are those of the others, if it is
     /// retained and it, or one after it, is stored in the end: `place` is its
@@ -308,7 +319,7 @@ impl RetainedList {
     /// `flight` was submitted, for the first time or again in its place.
     pub(super) fn submitted(&mut self, flight: Box<RetainedFlight>) {
         self.commands += 1;
-        self.bytes += flight.payload_bytes();
+        self.bytes += flight.bytes();
         for target in &flight.targets {
             *self.owed.get_or_insert_with(target.session, || 0) += 1;
         }
@@ -436,7 +447,7 @@ impl RetainedList {
 
     fn leaves(&mut self, flight: &RetainedFlight) {
         self.commands -= 1;
-        self.bytes -= flight.payload_bytes();
+        self.bytes -= flight.bytes();
         self.notes -= flight.noted.len();
         Self::owes_no_more(&mut self.owed, &flight.targets);
     }
@@ -465,7 +476,7 @@ impl RetainedList {
             assert_eq!(self.owed.get(session), Some(count), "{session:?}");
         }
         assert_eq!(self.commands, self.flights().count());
-        let bytes = self.flights().map(RetainedFlight::payload_bytes).sum();
+        let bytes = self.flights().map(RetainedFlight::bytes).sum();
         assert_eq!(self.bytes, bytes);
         let notes = self.flights().map(|flight| flight.noted.len()).sum();
         assert_eq!(self.notes, notes);

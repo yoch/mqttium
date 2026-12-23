@@ -5533,17 +5533,12 @@ fn burst_world() -> World {
 /// `burst_world` with `outgoing_bytes` for the messages on their way out, of
 /// 1 MiB at most.
 fn burst_world_of(outgoing_bytes: u64) -> World {
-    burst_world_with(outgoing_bytes, 1 << 22)
-}
-
-/// The same, with `payload_bytes` for the publications that are admitted.
-fn burst_world_with(outgoing_bytes: u64, payload_bytes: u64) -> World {
     let mut wide = config();
-    wide.max_routes = bound(4);
+    wide.max_routes = bound(5);
     wide.max_exchanges = bound(4096);
     wide.max_deliveries = bound(8);
     wide.outgoing_bytes = outgoing_bytes;
-    wide.payload_bytes = PayloadBytes::new(payload_bytes);
+    wide.payload_bytes = PayloadBytes::new(1 << 22);
     let mut world = World::with(wide, EPOCH, CAPACITY);
     let mut facts = fixture(EPOCH);
     if let RecoveredFact::Limits {
@@ -6193,9 +6188,10 @@ fn a_retained_qos0_message_lost_then_fenced_has_one_record() {
 }
 
 /// The queue of the connected receivers has no room for the message, and the
-/// store has none for its value.
+/// store has none for its value nor for the copy of the absent one: each loss
+/// has its record, with its own receivers.
 #[test]
-fn a_retained_qos0_message_without_room_twice_has_one_record() {
+fn a_retained_qos0_message_without_room_twice_has_a_record_for_each() {
     use crate::contract::pubsub::Qos0DropReason;
     // The first message takes the queue whatever it counts, and more is lost.
     let mut world = burst_world_of(1);
@@ -6206,7 +6202,7 @@ fn a_retained_qos0_message_without_room_twice_has_one_record() {
     assert_eq!(lost_for_all(&sent), [Qos0DropReason::CapacityExceeded]);
     assert!(volatile_frames(&sent, 12).is_empty(), "{sent:?}");
     let said = answer_to(&mut world, effect, &command, without_its_value(&command));
-    assert!(lost_for_all(&said).is_empty(), "{said:?}");
+    assert_eq!(lost_for_all(&said), [Qos0DropReason::CapacityExceeded]);
 }
 
 /// Sessions 1 and 2 connected, session 3 absent, and `payload` published
