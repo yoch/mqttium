@@ -25,10 +25,7 @@ fn page() -> ReplayPage {
         expected_cutoff_rev: Revision::new(10),
         first_publication: PublicationId::new(incarnation, epoch, owner, PublicationSeq::new(5)),
         limit: 64,
-        observed: MessageTime {
-            domain: [7; 32],
-            tick: 11,
-        },
+        observed: MessageTime { logical: 11 },
     }
 }
 fn encode(page: ReplayPage) -> Vec<u8> {
@@ -107,10 +104,7 @@ fn generated_pages_round_trip() {
                 PublicationSeq::new(1 + next()),
             ),
             limit: 1 + (next() % 64) as u16,
-            observed: MessageTime {
-                domain: [1 + (next() % 255) as u8; 32],
-                tick: next(),
-            },
+            observed: MessageTime { logical: next() },
             ..page()
         };
         let recipe = Recipe::ReplayPage(value);
@@ -134,7 +128,6 @@ fn a_page_is_refused_outside_its_domain() {
         (LIMIT, &[0, 0], field("replay_limit")),
         (LIMIT, &[0, 65], field("replay_limit")),
         (LIMIT, &[1, 0], field("replay_limit")),
-        (OBSERVED, &[0; 32], field("replay_clock_domain")),
         // Another incarnation, another epoch, another owner, no sequence.
         (FIRST + 7, &[9], field("replay_identity_range")),
         (FIRST + 15, &[9], field("replay_identity_range")),

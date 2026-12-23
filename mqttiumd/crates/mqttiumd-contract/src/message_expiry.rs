@@ -1,8 +1,8 @@
-//! Message lifetime in an explicitly identified monotonic clock domain.
+//! Message lifetime in the broker's time.
 //!
 //! An observation is frozen at receipt and copied unchanged into retained
-//! replay. Unlike session retention, an unknown clock origin cannot pause or
-//! restart a message's lifetime: such a message is temporally uncertain.
+//! replay. The broker's time goes on across its stops, so that a stored message
+//! is always one of two things: fresh, or expired.
 
 use alloc::vec::Vec;
 
@@ -13,11 +13,12 @@ use crate::wide::{KIND_WIDE_ADMIT, KIND_WIDE_RETAINED_QOS0, WideAdmit, WideRetai
 
 pub const NANOS_PER_SECOND: u64 = 1_000_000_000;
 
-/// One observation supplied by the clock adapter, never UTC or an Instant.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// An instant of the broker's time, supplied by the clock adapter: the same
+/// nanoseconds as the deadlines of the sessions, never a reading of a clock of
+/// the machine.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct MessageTime {
-    pub domain: [u8; 32],
-    pub tick: u64,
+    pub logical: u64,
 }
 
 /// The original MQTT lifetime; every u32 value, including its maximum, is finite.
@@ -31,58 +32,32 @@ pub struct MessageExpiry {
 pub enum ExpiryState {
     Fresh { remaining: u32 },
     Expired,
-    TemporalUncertain,
-}
-
-/// A bad reading or deadline is a refusal, never evidence of expiration.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum MessageTimeError {
-    ClockRegressed,
-    ArithmeticOverflow,
-}
-
-/// A correlated adapter refusal proves this frame wrote no bytes.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum MessageExpiryBlock {
-    Expired,
-    TemporalUncertain,
 }
 
 impl MessageExpiry {
-    pub fn deadline(self) -> Result<u64, MessageTimeError> {
-        u64::from(self.interval)
-            .checked_mul(NANOS_PER_SECOND)
-            .and_then(|lifetime| self.observed.tick.checked_add(lifetime))
-            .ok_or(MessageTimeError::ArithmeticOverflow)
-    }
-
     /// Expiry is exact at the deadline. Before it, the remaining wire seconds
     /// round up, equivalently subtracting only complete elapsed seconds.
-    pub fn state(self, now: MessageTime) -> Result<ExpiryState, MessageTimeError> {
-        let deadline = self.deadline()?;
-        if now.domain != self.observed.domain {
-            return Ok(ExpiryState::TemporalUncertain);
+    ///
+    /// A message observed later than `now` has age zero: a stop whose length
+    /// nothing tells can leave the broker's time behind its last messages.
+    #[must_use]
+    pub const fn state(self, now: MessageTime) -> ExpiryState {
+        let elapsed = now.logical.saturating_sub(self.observed.logical);
+        let waited = elapsed / NANOS_PER_SECOND;
+        if waited >= self.interval as u64 {
+            return ExpiryState::Expired;
         }
-        let elapsed = now
-            .tick
-            .checked_sub(self.observed.tick)
-            .ok_or(MessageTimeError::ClockRegressed)?;
-        if now.tick >= deadline {
-            return Ok(ExpiryState::Expired);
+        ExpiryState::Fresh {
+            remaining: self.interval - waited as u32,
         }
-        let waited = u32::try_from(elapsed / NANOS_PER_SECOND)
-            .map_err(|_| MessageTimeError::ArithmeticOverflow)?;
-        let remaining = self
-            .interval
-            .checked_sub(waited)
-            .ok_or(MessageTimeError::ArithmeticOverflow)?;
-        Ok(ExpiryState::Fresh { remaining })
     }
 
-    pub(crate) fn check(self) -> Result<(), RecipeError> {
-        self.deadline()
-            .map(|_| ())
-            .map_err(|_| RecipeError::InvalidField("message_expiry_overflow"))
+    /// The instant from which the message is expired.
+    #[must_use]
+    pub const fn deadline(self) -> u64 {
+        self.observed
+            .logical
+            .saturating_add(self.interval as u64 * NANOS_PER_SECOND)
     }
 
     pub(crate) fn encode(self, out: &mut Vec<u8>) {
@@ -91,27 +66,21 @@ impl MessageExpiry {
     }
 
     pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Self, RecipeError> {
-        let value = Self {
+        Ok(Self {
             observed: MessageTime::decode(reader)?,
             interval: reader.u32()?,
-        };
-        value.check()?;
-        Ok(value)
+        })
     }
 }
 
 impl MessageTime {
     pub(crate) fn encode(self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.domain);
-        out.extend_from_slice(&self.tick.to_be_bytes());
+        out.extend_from_slice(&self.logical.to_be_bytes());
     }
 
     pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Self, RecipeError> {
-        let mut domain = [0; 32];
-        domain.copy_from_slice(reader.take(32)?);
         Ok(Self {
-            domain,
-            tick: reader.u64()?,
+            logical: reader.u64()?,
         })
     }
 }
@@ -174,7 +143,6 @@ pub struct ExpiredDelivery {
 
 impl ExpiringPublication {
     pub(crate) fn check(&self) -> Result<(), RecipeError> {
-        self.expiry.check()?;
         match &self.admission {
             ExpiringAdmission::Qos12(value) => {
                 if value.admission.retain {
@@ -287,17 +255,8 @@ impl TimedReplaySubscriptions {
 impl ExpireDelivery {
     pub(crate) fn check(&self) -> Result<(), RecipeError> {
         match self.expiry.state(self.observed) {
-            Ok(ExpiryState::Expired) => Ok(()),
-            Ok(ExpiryState::TemporalUncertain) => {
-                Err(RecipeError::InvalidField("message_temporal_uncertain"))
-            }
-            Ok(ExpiryState::Fresh { .. }) => Err(RecipeError::InvalidField("message_still_fresh")),
-            Err(MessageTimeError::ClockRegressed) => {
-                Err(RecipeError::InvalidField("message_clock_regressed"))
-            }
-            Err(MessageTimeError::ArithmeticOverflow) => {
-                Err(RecipeError::InvalidField("message_expiry_overflow"))
-            }
+            ExpiryState::Expired => Ok(()),
+            ExpiryState::Fresh { .. } => Err(RecipeError::InvalidField("message_still_fresh")),
         }
     }
 }
@@ -330,82 +289,60 @@ fn read_nested<'a>(reader: &mut Reader<'a>, allowed: &[u8]) -> Result<&'a [u8], 
 mod tests {
     use super::*;
 
-    fn at(tick: u64) -> MessageTime {
-        MessageTime {
-            domain: [1; 32],
-            tick,
+    const fn at(logical: u64) -> MessageTime {
+        MessageTime { logical }
+    }
+
+    const fn expiry(observed: u64, interval: u32) -> MessageExpiry {
+        MessageExpiry {
+            observed: at(observed),
+            interval,
         }
     }
 
     #[test]
     fn exact_deadline_and_ceil_remaining_preserve_original_lifetime() {
-        let expiry = MessageExpiry {
-            observed: at(100),
-            interval: 2,
-        };
-        for (tick, remaining) in [
+        let expiry = expiry(100, 2);
+        for (now, remaining) in [
             (100, 2),
             (101, 2),
             (1_000_000_099, 2),
             (1_000_000_100, 1),
             (2_000_000_099, 1),
         ] {
-            assert_eq!(expiry.state(at(tick)), Ok(ExpiryState::Fresh { remaining }));
+            assert_eq!(expiry.state(at(now)), ExpiryState::Fresh { remaining });
         }
-        assert_eq!(expiry.state(at(2_000_000_100)), Ok(ExpiryState::Expired));
-        assert_eq!(expiry.state(at(u64::MAX)), Ok(ExpiryState::Expired));
+        assert_eq!(expiry.deadline(), 2_000_000_100);
+        assert_eq!(expiry.state(at(2_000_000_100)), ExpiryState::Expired);
+        assert_eq!(expiry.state(at(u64::MAX)), ExpiryState::Expired);
     }
 
     #[test]
-    fn absent_continuity_and_bad_arithmetic_never_prove_expiration() {
-        let expiry = MessageExpiry {
-            observed: at(100),
-            interval: 1,
-        };
-        assert_eq!(
-            expiry.state(MessageTime {
-                domain: [2; 32],
-                tick: u64::MAX
-            }),
-            Ok(ExpiryState::TemporalUncertain)
-        );
-        assert_eq!(expiry.state(at(99)), Err(MessageTimeError::ClockRegressed));
-        let overflow = MessageExpiry {
-            observed: at(u64::MAX),
-            interval: 1,
-        };
-        assert_eq!(
-            overflow.deadline(),
-            Err(MessageTimeError::ArithmeticOverflow)
-        );
-        assert_eq!(
-            overflow.state(at(u64::MAX)),
-            Err(MessageTimeError::ArithmeticOverflow)
-        );
+    fn a_message_observed_later_than_now_has_age_zero() {
+        for observed in [100, u64::MAX] {
+            assert_eq!(
+                expiry(observed, 2).state(at(0)),
+                ExpiryState::Fresh { remaining: 2 }
+            );
+            assert_eq!(expiry(observed, 0).state(at(0)), ExpiryState::Expired);
+        }
     }
 
     #[test]
     fn zero_and_maximum_intervals_are_finite() {
-        let zero = MessageExpiry {
-            observed: at(0),
-            interval: 0,
-        };
-        assert_eq!(zero.state(at(0)), Ok(ExpiryState::Expired));
-        let largest = MessageExpiry {
-            interval: u32::MAX,
-            ..zero
-        };
+        assert_eq!(expiry(0, 0).state(at(0)), ExpiryState::Expired);
+        let largest = expiry(0, u32::MAX);
         assert_eq!(
             largest.state(at(0)),
-            Ok(ExpiryState::Fresh {
+            ExpiryState::Fresh {
                 remaining: u32::MAX
-            })
+            }
         );
-        let end = largest.deadline().unwrap();
+        let end = largest.deadline();
         assert_eq!(
             largest.state(at(end - 1)),
-            Ok(ExpiryState::Fresh { remaining: 1 })
+            ExpiryState::Fresh { remaining: 1 }
         );
-        assert_eq!(largest.state(at(end)), Ok(ExpiryState::Expired));
+        assert_eq!(largest.state(at(end)), ExpiryState::Expired);
     }
 }

@@ -117,10 +117,7 @@ fn will() -> WideWill {
 }
 fn expiry() -> MessageExpiry {
     MessageExpiry {
-        observed: MessageTime {
-            domain: [7; 32],
-            tick: 100,
-        },
+        observed: MessageTime { logical: 100 },
         interval: 2,
     }
 }
