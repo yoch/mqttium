@@ -11,7 +11,8 @@
     "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/order.rs",
     "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs",
     "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
-    "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs"
+    "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/will.rs"
   ],
   "mutant_actions": {},
   "witnesses": {},
@@ -173,20 +174,24 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoInvisibleObligation",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names is still to be written."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will.rs",
+          "test": "a_committed_will_marks_only_its_targets"
+        }
+      ]
     },
     {
       "config": "MWorkCursorFrontier-mut-will-not-pending.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "KnownThroughSound",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names is still to be written."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/order.rs",
+          "test": "a_pending_will_refuses_claims_of_its_receivers_only"
+        }
+      ]
     },
     {
       "config": "MWorkCursorFrontier-reach-will-above-cursor.cfg",
