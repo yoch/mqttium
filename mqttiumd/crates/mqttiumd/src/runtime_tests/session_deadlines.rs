@@ -711,6 +711,7 @@ fn the_oracle_rejects_a_missing_overdue_session_deadline() {
                 let now = frozen.now();
                 let age = if refused { 40 } else { 5 };
                 runtime.last_clock_checkpoint = now - Duration::from_secs(age);
+                runtime.anchor_used = true;
                 runtime.turn_at(now).unwrap();
                 assert!(!queued(runtime, session));
                 if refused {
@@ -812,6 +813,22 @@ fn with_a_clock_not_known(test: impl Fn(&mut Runtime<'_>, &FakeClock, &Path)) {
     );
 }
 
+/// Whole passes, their periodic work included, until `condition` holds.
+fn passes_until(runtime: &mut Runtime<'_>, condition: impl Fn(&Runtime<'_>) -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    while !condition(runtime) {
+        assert!(Instant::now() < deadline, "the passes lead nowhere");
+        runtime.turn_at(Instant::now()).unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// How often the store answered a checkpoint with an anchor: the one it
+/// wrote, or its own, which the coordinator had not read.
+fn anchors(directory: &Path) -> usize {
+    rows(directory, "maintenance_commit")
+}
+
 /// A clean stop leaves an anchor that says what the civil clock says: set
 /// since the one before, it would else not count the stop, or count its own
 /// correction. It writes none when the last one says it, and tries once when
@@ -822,25 +839,26 @@ fn a_clean_stop_anchors_a_clock_that_was_set() {
         runtime.shutdown_within(Duration::from_secs(10)).unwrap();
         runtime.clock_anchor.reading.civil
     };
-    let anchors = |directory: &Path| rows(directory, "session_clock_checkpoint");
     with_a_clock_not_known(|runtime, _, directory| {
         assert_eq!((stop(runtime), anchors(directory)), (0, 0));
     });
-    with_a_clock_not_known(|runtime, clock, _| {
+    // The store's own anchor first, then the one written.
+    with_a_clock_not_known(|runtime, clock, directory| {
         clock.set(SET);
-        assert_eq!(stop(runtime), CIVIL);
+        assert_eq!((stop(runtime), anchors(directory)), (CIVIL, 2));
     });
     with_a_clock_not_known(|runtime, clock, directory| {
         clock.set(SET);
         runtime.writer.direct_mut().refuse_writes(true);
-        assert_eq!((stop(runtime), anchors(directory)), (0, 0));
+        assert_eq!((stop(runtime), anchors(directory)), (0, 1));
+        assert!(runtime.clock_checkpoint_deferred.get().is_some());
     });
     // Known already, then corrected backwards by a minute, or not.
     for (corrected, written) in [(60 * SECOND, true), (0, false)] {
         with_a_clock_not_known(|runtime, clock, directory| {
             clock.set(SET);
             runtime.last_clock_checkpoint = Instant::now() - Duration::from_secs(30);
-            until(runtime, |r| r.clock_anchor.reading.civil != 0);
+            passes_until(runtime, |r| r.clock_anchor.reading.civil != 0);
             let before = anchors(directory);
             clock.set(SessionClockReading {
                 civil: CIVIL - corrected,
@@ -861,9 +879,10 @@ fn a_checkpoint_is_done_when_the_anchor_says_what_the_civil_clock_says() {
         clock.set(SET);
         let late = Instant::now() - Duration::from_secs(30);
         runtime.last_clock_checkpoint = late;
-        until(runtime, |r| r.last_clock_checkpoint != late);
+        runtime.anchor_used = true;
+        passes_until(runtime, |r| r.last_clock_checkpoint != late);
         assert_eq!(runtime.clock_anchor.reading, SET);
-        assert_eq!(rows(directory, "session_clock_checkpoint"), 2);
+        assert_eq!(anchors(directory), 2);
     });
 }
 
@@ -877,10 +896,10 @@ fn an_anchor_that_nothing_used_is_due_and_not_late() {
         let unused = Instant::now() - Duration::from_secs(3600);
         runtime.last_clock_checkpoint = unused;
         detached(runtime, b"first-use", 3600);
-        until(runtime, |r| {
+        passes_until(runtime, |r| {
             r.last_clock_checkpoint > unused + Duration::from_secs(3599)
         });
-        assert_eq!(rows(directory, "session_clock_checkpoint"), 1);
+        assert_eq!(anchors(directory), 1);
         assert_eq!(degraded_rows(directory), 0);
     });
 }
