@@ -104,7 +104,7 @@ writer
 poll
 ";
 
-/// The record count of every v2 frame of a `.mlog`.
+/// The record count of every frame of a `.mlog`.
 fn frame_records(path: &Path) -> Vec<u16> {
     let bytes = std::fs::read(path).expect("read .mlog");
     let mut pos = 44usize;

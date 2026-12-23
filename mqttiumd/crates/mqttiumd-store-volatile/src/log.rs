@@ -57,9 +57,10 @@ use mqttiumd_contract::will::WillIntent;
 use mqttiumd_store_api::progress::Progress;
 use mqttiumd_store_api::{
     AdminCommand, AdminDone, AdminRefused, Applied, Durability, DurableState, DurableStore,
-    ExpiryCursor, Limits, MessageExpirySweep, ReadBudget, ReadError, RecoveryCursor, RecoveryPage,
-    RecoveryRefused, Resolved, RunLimits, STORED_PAYLOAD_BYTES, STORED_TARGETS, STORED_TOPIC_BYTES,
-    SessionClockAnchor, SessionClockReading, UnknownCause, WillPage, WorkPage,
+    ExpiryCursor, Limits, MESSAGE_EXPIRY_SWEEP_PUBLICATIONS, MessageExpirySweep, ReadBudget,
+    ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved, RunLimits,
+    STORED_PAYLOAD_BYTES, STORED_TARGETS, STORED_TOPIC_BYTES, SessionClockAnchor,
+    SessionClockReading, UnknownCause, WillPage, WorkPage,
 };
 use mqttiumd_store_sqlite::{
     GroupRefused, OpenError, PreparedImage, StoragePolicy, StoredState, WriterLease,
@@ -289,35 +290,24 @@ pub const LOG_MAX_GROUP: usize = 256;
 pub const DEFAULT_CHECKPOINT_BYTES: u64 = 128 * 1024 * 1024;
 
 const WAL_MAGIC: &[u8; 4] = b"MQLG";
-const WAL_VERSION_V1: u16 = 1;
-const WAL_VERSION: u16 = 2;
-/// The header of a v1 log, and the common prefix of every header:
-/// `[b"MQLG"][version: u16 BE][flags: u16 BE = 0][incarnation: u64 BE][base_revision: u64 BE]`.
-const WAL_HEADER_V1_LEN: u64 = 24;
-/// The header of a v2 log: the common prefix, then the per-file secret of
-/// the footers (`footer_key: [u8; 16]`, random, drawn when the file is
-/// created) and `header_crc: u32 BE`, the CRC-32C of the 40 bytes before
-/// it. A header that fails its check is refused before anything is cut.
+/// The only version that is read or written. A log of another one is refused
+/// (`OpenError::UnsupportedLogFormat`) before anything is changed.
+const WAL_VERSION: u16 = 3;
+/// The header of a log:
+/// `[b"MQLG"][version: u16 BE][flags: u16 BE][incarnation: u64 BE][base_revision: u64 BE]
+/// [footer_key: [u8; 16]][header_crc: u32 BE]`,
+/// the secret of the footers being random and drawn when the file is created,
+/// and the check the CRC-32C of the 40 bytes before it. A header that fails
+/// its check is refused before anything is cut.
 const WAL_HEADER_LEN: u64 = 44;
-/// The flag only the keyed layout sets (review 2, B2): a v2 log written
-/// before its footers were keyed has flags 0 and no other marker, and its
-/// first frame could satisfy the header check by coincidence. A v2 header
-/// with any other flags is refused: `OpenError::Corrupt` when its check
-/// matches it with a legal flags value (damage of the flags, see
-/// `unknown_flags`), `OpenError::UnsupportedLogFormat` otherwise; a v1
-/// header keeps flags 0.
+/// The flags of a log. Any other value is refused: as damage when the check
+/// says that the header had one of the two legal values when it was written,
+/// as another format otherwise.
 const WAL_FLAG_KEYED_FOOTERS: u16 = 0x0001;
 /// The flag of a sealed segment: set in place on `.mlog`, and synced, before
 /// `.mlog.next` is created, and never on a segment still appended to after
-/// its successor exists. It is the format fence of the rotation: a binary
-/// that predates it refuses a v2 header whose flags are not exactly
-/// `WAL_FLAG_KEYED_FOOTERS` (`OpenError::UnsupportedLogFormat`) before it
-/// compares revisions, so it can neither discard nor append to a sealed
-/// segment, whose successor it would not read. Two bits, so that the
-/// sealed flags (`0x0007`) are two bits away from the unsealed ones
-/// (`0x0001`): no single flipped bit of a sealed header gives the one value
-/// the older binary accepts. `0x0003`, the one-bit form of the seal, was
-/// never released and is refused.
+/// its successor exists. Two bits, so that no single flipped bit of a header
+/// turns a sealed segment into one that is not, or the other way round.
 const WAL_FLAG_SEALED: u16 = 0x0006;
 const FOOTER_KEY_LEN: usize = 16;
 const FRAME_HEADER_LEN: u64 = 4;
@@ -947,7 +937,7 @@ impl FooterKey {
         outer.finalize().into()
     }
 
-    /// Authenticates a v2 footer against the exact file offset of its frame
+    /// Authenticates a footer against the exact file offset of its frame
     /// and its declared `body_len`. Without the secret of the file, bytes a
     /// client placed in a payload match a tag with probability 2^-96.
     fn footer_tag(&self, frame_start: u64, body_len: u32) -> [u8; FOOTER_TAG_LEN] {
@@ -994,116 +984,7 @@ fn encode_wal_header(
     header
 }
 
-/// Checks the rest of a v2 header, after its common prefix: its CRC-32C,
-/// then the secret of its footers.
-///
-/// The check is accepted when it matches the header as written or the
-/// header with the other of the two legal flags values (`0x0001`,
-/// `0x0007`): the seal changes the flags in place and nothing else, and a
-/// check that covers only one of the two values must not hide the frames
-/// of a segment whose seal a power loss interrupted. The flags byte as
-/// written says whether the segment is sealed. The two values are two bits
-/// apart: a single flipped bit of the flags gives neither, and is refused.
-fn decode_wal_header_v2(
-    prefix: &[u8; WAL_HEADER_V1_LEN as usize],
-    rest: &[u8; (WAL_HEADER_LEN - WAL_HEADER_V1_LEN) as usize],
-) -> Result<FooterKey, OpenError> {
-    let mut covered = [0u8; 40];
-    covered[..24].copy_from_slice(prefix);
-    covered[24..40].copy_from_slice(&rest[..16]);
-    let stored = u32::from_be_bytes([rest[16], rest[17], rest[18], rest[19]]);
-    if crc32c(&covered) != stored {
-        let other = match u16::from_be_bytes([covered[6], covered[7]]) {
-            WAL_FLAG_KEYED_FOOTERS => WAL_FLAG_KEYED_FOOTERS | WAL_FLAG_SEALED,
-            f if f == WAL_FLAG_KEYED_FOOTERS | WAL_FLAG_SEALED => WAL_FLAG_KEYED_FOOTERS,
-            _ => return Err(OpenError::Corrupt),
-        };
-        covered[6..8].copy_from_slice(&other.to_be_bytes());
-        if crc32c(&covered) != stored {
-            return Err(OpenError::Corrupt);
-        }
-    }
-    Ok(FooterKey::new(&rest[..16]))
-}
-
-/// The common prefix of a header: its version, whether it is sealed, its
-/// incarnation and its base revision.
-fn decode_wal_header(header: &[u8; 24]) -> Result<(u16, bool, StoreIncarnation, u64), OpenError> {
-    if &header[0..4] != WAL_MAGIC {
-        return Err(OpenError::Corrupt);
-    }
-    let version = u16::from_be_bytes([header[4], header[5]]);
-    let flags = u16::from_be_bytes([header[6], header[7]]);
-    let sealed = flags == WAL_FLAG_KEYED_FOOTERS | WAL_FLAG_SEALED;
-    if version == WAL_VERSION {
-        if flags != WAL_FLAG_KEYED_FOOTERS && !sealed {
-            return Err(OpenError::UnsupportedLogFormat(version));
-        }
-    } else if version != WAL_VERSION_V1 || flags != 0 {
-        return Err(OpenError::Corrupt);
-    }
-    let incarnation = StoreIncarnation::new(u64::from_be_bytes([
-        header[8], header[9], header[10], header[11], header[12], header[13], header[14],
-        header[15],
-    ]));
-    let base_revision = u64::from_be_bytes([
-        header[16], header[17], header[18], header[19], header[20], header[21], header[22],
-        header[23],
-    ]);
-    Ok((version, sealed, incarnation, base_revision))
-}
-
-/// What a v2 header whose flags are neither legal value is, `prefix` read
-/// and `file` positioned after it: `Corrupt` when the check of the header
-/// matches it with one of the two legal flags values, so that the header
-/// was written by this format and only its flags changed since (a flipped
-/// bit: the two legal values are two bits apart, so at most one of them
-/// is a bit away); `UnsupportedLogFormat` otherwise, flags written whole
-/// with their own check, or a header too short to tell, as a format this
-/// binary does not know would write. A newer format's header matches with
-/// a substituted value only by a collision of the check, 2^-32.
-fn unknown_flags(
-    file: &mut File,
-    file_len: u64,
-    prefix: &[u8; WAL_HEADER_V1_LEN as usize],
-    version: u16,
-) -> OpenError {
-    let mut rest = [0u8; (WAL_HEADER_LEN - WAL_HEADER_V1_LEN) as usize];
-    if file_len < WAL_HEADER_LEN || file.read_exact(&mut rest).is_err() {
-        return OpenError::UnsupportedLogFormat(version);
-    }
-    let stored = u32::from_be_bytes([rest[16], rest[17], rest[18], rest[19]]);
-    let mut covered = [0u8; 40];
-    covered[..24].copy_from_slice(prefix);
-    covered[24..40].copy_from_slice(&rest[..16]);
-    for flags in [
-        WAL_FLAG_KEYED_FOOTERS,
-        WAL_FLAG_KEYED_FOOTERS | WAL_FLAG_SEALED,
-    ] {
-        covered[6..8].copy_from_slice(&flags.to_be_bytes());
-        if crc32c(&covered) == stored {
-            return OpenError::Corrupt;
-        }
-    }
-    OpenError::UnsupportedLogFormat(version)
-}
-
-/// The prefix of the header of `file` decoded, a v2 header with unknown
-/// flags told apart as damage or a format (`unknown_flags`).
-fn decode_header_of(
-    file: &mut File,
-    file_len: u64,
-    prefix: &[u8; WAL_HEADER_V1_LEN as usize],
-) -> Result<(u16, bool, StoreIncarnation, u64), OpenError> {
-    match decode_wal_header(prefix) {
-        Err(OpenError::UnsupportedLogFormat(version)) => {
-            Err(unknown_flags(file, file_len, prefix, version))
-        }
-        decoded => decoded,
-    }
-}
-
-/// The header of a v2 segment, checked whole.
+/// What the header of a segment says.
 struct SegmentHeader {
     sealed: bool,
     incarnation: StoreIncarnation,
@@ -1111,30 +992,64 @@ struct SegmentHeader {
     key: FooterKey,
 }
 
-/// Reads and checks the whole header of a v2 segment from the start of
-/// `file`, and leaves it positioned at its first frame.
-fn read_v2_header(file: &mut File, file_len: u64) -> Result<SegmentHeader, OpenError> {
-    if file_len < WAL_HEADER_LEN {
+/// Checks `header`, the first bytes of a log, as many of them as a header has
+/// if the file is as long.
+///
+/// The check is accepted when it matches the header with either of the two
+/// legal flags values (`0x0001`, `0x0007`): the seal changes the flags in
+/// place and nothing else, and a check that covers only one of the two values
+/// must not hide the frames of a segment. The flags as written say whether
+/// the segment is sealed. With other flags, a check that matches says that
+/// this format wrote the header and that its flags changed since: damage. A
+/// check of their own says that another format wrote them.
+fn decode_wal_header(header: &[u8]) -> Result<SegmentHeader, OpenError> {
+    let field = |at: usize| Some(u16::from_be_bytes([*header.get(at)?, *header.get(at + 1)?]));
+    if !header.starts_with(WAL_MAGIC) {
         return Err(OpenError::Corrupt);
     }
-    file.seek(SeekFrom::Start(0))
-        .map_err(OpenError::WriterLock)?;
-    let mut prefix = [0u8; WAL_HEADER_V1_LEN as usize];
-    file.read_exact(&mut prefix)
-        .map_err(OpenError::WriterLock)?;
-    let (version, sealed, incarnation, base_revision) = decode_header_of(file, file_len, &prefix)?;
+    let version = field(4).ok_or(OpenError::Corrupt)?;
     if version != WAL_VERSION {
+        return Err(OpenError::UnsupportedLogFormat(version));
+    }
+    let Ok(header) = <&[u8; WAL_HEADER_LEN as usize]>::try_from(header) else {
+        return Err(OpenError::Corrupt);
+    };
+    let word = |at: usize| u64::from_be_bytes(header[at..at + 8].try_into().expect("8 bytes"));
+    let flags = u16::from_be_bytes([header[6], header[7]]);
+    let unsealed = WAL_FLAG_KEYED_FOOTERS;
+    let sealed = WAL_FLAG_KEYED_FOOTERS | WAL_FLAG_SEALED;
+    let written_with = |flags: u16| {
+        let mut covered = [0u8; 40];
+        covered.copy_from_slice(&header[..40]);
+        covered[6..8].copy_from_slice(&flags.to_be_bytes());
+        crc32c(&covered).to_be_bytes() == header[40..]
+    };
+    if !written_with(unsealed) && !written_with(sealed) {
+        return Err(if flags == unsealed || flags == sealed {
+            OpenError::Corrupt
+        } else {
+            OpenError::UnsupportedLogFormat(version)
+        });
+    }
+    if flags != unsealed && flags != sealed {
         return Err(OpenError::Corrupt);
     }
-    let mut rest = [0u8; (WAL_HEADER_LEN - WAL_HEADER_V1_LEN) as usize];
-    file.read_exact(&mut rest).map_err(OpenError::WriterLock)?;
-    let key = decode_wal_header_v2(&prefix, &rest)?;
     Ok(SegmentHeader {
-        sealed,
-        incarnation,
-        base_revision,
-        key,
+        sealed: flags == sealed,
+        incarnation: StoreIncarnation::new(word(8)),
+        base_revision: word(16),
+        key: FooterKey::new(&header[24..40]),
     })
+}
+
+/// Reads and checks the header of the segment `file`, and leaves it
+/// positioned at its first frame.
+fn read_wal_header(mut file: &File) -> Result<SegmentHeader, OpenError> {
+    let mut header = Vec::with_capacity(WAL_HEADER_LEN as usize);
+    file.seek(SeekFrom::Start(0))
+        .and_then(|_| file.take(WAL_HEADER_LEN).read_to_end(&mut header))
+        .map_err(OpenError::WriterLock)?;
+    decode_wal_header(&header)
 }
 
 /// Sets the sealed flag in the header of the segment `file`, in place, and
@@ -1142,19 +1057,11 @@ fn read_v2_header(file: &mut File, file_len: u64) -> Result<SegmentHeader, OpenE
 /// `0x07`), and leaves the check as it was, computed with the flags before
 /// the seal: a write no medium can tear, so after a power loss the header
 /// is either the one before or the sealed one, and the reader accepts both
-/// (`decode_wal_header_v2`). Nothing else of the segment changes.
+/// (`decode_wal_header`). Nothing else of the segment changes.
 fn seal_segment(mut file: &File) -> std::io::Result<()> {
-    let mut header = [0u8; WAL_HEADER_LEN as usize];
-    file.seek(SeekFrom::Start(0))?;
-    file.read_exact(&mut header)?;
-    let prefix: [u8; WAL_HEADER_V1_LEN as usize] = header[..24].try_into().expect("prefix");
-    let rest: [u8; (WAL_HEADER_LEN - WAL_HEADER_V1_LEN) as usize] =
-        header[24..].try_into().expect("rest");
     // Only a header this binary reads is sealed: the byte written must
     // leave a valid header whichever of the two it is.
-    let readable = matches!(decode_wal_header(&prefix), Ok((WAL_VERSION, _, _, _)))
-        && decode_wal_header_v2(&prefix, &rest).is_ok();
-    if !readable {
+    if read_wal_header(file).is_err() {
         return Err(std::io::Error::other("log_header_unreadable"));
     }
     let [_, low] = (WAL_FLAG_KEYED_FOOTERS | WAL_FLAG_SEALED).to_be_bytes();
@@ -3285,9 +3192,8 @@ impl DurableStore for LogStore {
         if self.durability == Durability::Failing {
             return Err(ReadError::Unavailable);
         }
-        let publication = after.map(ExpiryCursor::publication).transpose()?;
         self.prepare_frame(1, |buf| {
-            encode_expire_messages_record(buf, now, publication, limit);
+            encode_expire_messages_record(buf, now, after, limit);
         });
         let prev_len = self.flush_prepared_frame()?;
         let rev_before = self.store.revision;
@@ -3741,7 +3647,7 @@ fn encode_checkpoint_clock_record(
 fn encode_expire_messages_record(
     buf: &mut Vec<u8>,
     now: MessageTime,
-    after: Option<PublicationId>,
+    after: Option<ExpiryCursor>,
     limit: u32,
 ) {
     buf.push(TAG_EXPIRE_MESSAGES);
@@ -3749,9 +3655,14 @@ fn encode_expire_messages_record(
     buf.extend_from_slice(&now.tick.to_be_bytes());
     match after {
         None => buf.push(0),
-        Some(pub_id) => {
+        Some(ExpiryCursor::AfterPublication(publication)) => {
             buf.push(1);
-            buf.extend_from_slice(&pub_id.to_be_bytes());
+            buf.extend_from_slice(&publication.to_be_bytes());
+        }
+        Some(ExpiryCursor::WithinPublication(delivery)) => {
+            buf.push(2);
+            buf.extend_from_slice(&delivery.publication.to_be_bytes());
+            buf.extend_from_slice(&delivery.index.to_be_bytes());
         }
     }
     buf.extend_from_slice(&limit.to_be_bytes());
@@ -3861,8 +3772,8 @@ struct ReadRotation {
 enum LogRead {
     Rotation(ReadRotation),
     Log(ReadSegment),
-    /// No log, one behind the checkpoint (`stale`), or an empty one of the
-    /// version before: a fresh one takes its place.
+    /// No log, or one behind the checkpoint (`stale`): a fresh one takes its
+    /// place.
     Replaced {
         stale: bool,
     },
@@ -3895,46 +3806,23 @@ fn read_log(
         .open(paths.wal_path)
         .map_err(OpenError::WriterLock)?;
     let file_len = file.metadata().map_err(OpenError::WriterLock)?.len();
-    if file_len < WAL_HEADER_V1_LEN {
-        return Err(OpenError::Corrupt);
-    }
-    let mut raw_header = [0u8; WAL_HEADER_V1_LEN as usize];
-    file.read_exact(&mut raw_header)
-        .map_err(OpenError::WriterLock)?;
-    // A sealed segment alone: a rotation stopped before its
-    // successor was named. It is the log, as any other.
-    let (wal_version, _sealed, wal_incarnation, base_revision) =
-        decode_header_of(&mut file, file_len, &raw_header)?;
-    // A v2 header is checked whole before anything else is read or
-    // cut: a damaged secret would make every genuine footer fail.
-    let key = if wal_version == WAL_VERSION {
-        if file_len < WAL_HEADER_LEN {
-            return Err(OpenError::Corrupt);
-        }
-        let mut rest = [0u8; (WAL_HEADER_LEN - WAL_HEADER_V1_LEN) as usize];
-        file.read_exact(&mut rest).map_err(OpenError::WriterLock)?;
-        Some(decode_wal_header_v2(&raw_header, &rest)?)
-    } else {
-        None
-    };
+    // Checked whole before anything else is read or cut: a damaged secret
+    // would make every genuine footer fail. A sealed segment alone: a rotation
+    // stopped before its successor was named. It is the log, as any other.
+    let SegmentHeader {
+        sealed: _,
+        incarnation: wal_incarnation,
+        base_revision,
+        key,
+    } = read_wal_header(&file)?;
     if wal_incarnation != incarnation || base_revision > checkpoint_rev {
         return Err(OpenError::Corrupt);
     }
     if base_revision < checkpoint_rev {
-        // Crash occurred after atomic checkpoint rename and before WAL rotation
-        // (including upgrading past a stale v1 WAL behind the checkpoint).
+        // The crash came after the rename of the checkpoint and before that of
+        // the log that follows it.
         return Ok(LogRead::Replaced { stale: true });
     }
-    if wal_version == WAL_VERSION_V1 {
-        // ADR 0068: a cleanly compacted header-only v1 WAL (no frames
-        // past the 24-byte header) upgrades cleanly to a fresh v2 WAL;
-        // an uncompacted v1 WAL still holding frames fails closed.
-        if !remaining_is_all_zero(&mut file, WAL_HEADER_V1_LEN, file_len)? {
-            return Err(OpenError::Corrupt);
-        }
-        return Ok(LogRead::Replaced { stale: false });
-    }
-    let key = key.ok_or(OpenError::Corrupt)?;
     let (valid_len, clean_tail) = replay_wal(&mut file, file_len, store, &key)?;
     Ok(LogRead::Log(ReadSegment {
         file,
@@ -3978,7 +3866,7 @@ fn read_rotation(
     }
     let mut sealed = File::open(paths.wal_path).map_err(OpenError::WriterLock)?;
     let sealed_len = sealed.metadata().map_err(OpenError::WriterLock)?.len();
-    let old = read_v2_header(&mut sealed, sealed_len)?;
+    let old = read_wal_header(&sealed)?;
     let mut next = OpenOptions::new()
         .read(true)
         .write(true)
@@ -3986,7 +3874,7 @@ fn read_rotation(
         .map_err(OpenError::WriterLock)?;
     let next_meta = next.metadata().map_err(OpenError::WriterLock)?;
     let next_len = next_meta.len();
-    let new = read_v2_header(&mut next, next_len)?;
+    let new = read_wal_header(&next)?;
     if !old.sealed
         || new.sealed
         || old.incarnation != incarnation
@@ -4187,7 +4075,7 @@ fn last_nonzero_end(file: &mut File, start: u64, end: u64) -> Result<u64, OpenEr
     Ok(start)
 }
 
-/// Scans `[scan_start, scan_end)` for any self-authenticating v2 frame footer
+/// Scans `[scan_start, scan_end)` for any self-authenticating frame footer
 /// proving committed frame damage at or after `pos`:
 /// - any valid footer with `computed_start > pos` proves a subsequent frame was
 ///   written past `pos`;
@@ -4286,7 +4174,7 @@ fn replay_wal(
             // Or a single uncommitted frame cut by a power loss that kept
             // later sectors and lost its first. That sector holds zeros from
             // `pos` to its end, nothing lies past the reach of one frame, and
-            // no self-authenticating v2 footer proves a subsequent frame
+            // no self-authenticating footer proves a subsequent frame
             // started strictly past `pos`. Anything else is damage.
             let sector_end = (pos / SECTOR_BYTES + 1) * SECTOR_BYTES;
             let frame_end = pos
@@ -4331,7 +4219,7 @@ fn replay_wal(
             .ok_or(OpenError::Corrupt)?;
         if total_frame > remaining {
             // Torn tail frame at EOF before fdatasync completed: truncate here
-            // unless a subsequent or contradicting v2 footer proves length damage.
+            // unless a subsequent or contradicting footer proves length damage.
             if has_conflicting_frame_footer(
                 file,
                 key,
@@ -4530,16 +4418,22 @@ fn replay_frame_body(body: &[u8], store: &mut VolatileStore) -> Result<(), OpenE
             TAG_EXPIRE_MESSAGES => {
                 let domain = cur.take_32()?;
                 let tick = cur.take_u64()?;
-                let has_after = cur.take_u8()?;
-                let after = match has_after {
+                let publication = |cur: &mut Cursor<'_>| {
+                    PublicationId::from_be_slice(cur.take(32)?).map_err(|_| OpenError::Corrupt)
+                };
+                let after = match cur.take_u8()? {
                     0 => None,
-                    1 => Some(ExpiryCursor::AfterPublication(
-                        PublicationId::from_be_slice(cur.take(32)?)
-                            .map_err(|_| OpenError::Corrupt)?,
-                    )),
+                    1 => Some(ExpiryCursor::AfterPublication(publication(&mut cur)?)),
+                    2 => Some(ExpiryCursor::WithinPublication(DeliveryId {
+                        publication: publication(&mut cur)?,
+                        index: cur.take_u32()?,
+                    })),
                     _ => return Err(OpenError::Corrupt),
                 };
                 let limit = cur.take_u32()?;
+                if limit == 0 || limit > MESSAGE_EXPIRY_SWEEP_PUBLICATIONS {
+                    return Err(OpenError::Corrupt);
+                }
                 store
                     .expire_messages(MessageTime { domain, tick }, after, limit)
                     .map_err(OpenError::Read)?;
@@ -4632,9 +4526,9 @@ mod tests {
 
     use super::{
         AdminCommand, AdminDone, Arc, AtomicU64, Command, DurableStore, FRAME_FOOTER_LEN,
-        FRAME_HEADER_LEN, FooterKey, FrozenRecipe, Limits, LogStore, Ordering, Qos, Recipe,
-        SharedBytes, TAG_COMMAND, TAG_SERVED_REPLAY, VolatileStore, WAL_VERSION, crc32c,
-        decode_wal_header, decode_wal_header_v2, encode_command_record, encode_wal_header,
+        FRAME_HEADER_LEN, FooterKey, FrozenRecipe, Limits, LogStore, MessageTime, Ordering, Qos,
+        Recipe, SharedBytes, TAG_COMMAND, TAG_SERVED_REPLAY, VolatileStore, crc32c,
+        decode_wal_header, encode_command_record, encode_expire_messages_record, encode_wal_header,
         replay_frame_body, seal_segment, tags_equal,
     };
     use super::{InlineBounds, LogPaths, Path, TAG_REPLAY_IN_PAGES, read_log};
@@ -4950,6 +4844,29 @@ mod tests {
         }
     }
 
+    /// A sweep whose cursor is of no kind, or whose limit no caller may give,
+    /// is damage.
+    #[test]
+    fn a_sweep_out_of_its_bounds_is_damage() {
+        let now = MessageTime {
+            domain: [1; 32],
+            tick: 1,
+        };
+        let sweep = |limit| {
+            let mut body = 1u16.to_be_bytes().to_vec();
+            encode_expire_messages_record(&mut body, now, None, limit);
+            body
+        };
+        let mut of_no_kind = sweep(1);
+        let kind = of_no_kind.len() - 5;
+        of_no_kind[kind] = 3;
+        for body in [of_no_kind, sweep(0), sweep(5)] {
+            let mut store = VolatileStore::create(StoreIncarnation::new(9), limits());
+            let read = replay_frame_body(&body, &mut store);
+            assert!(matches!(read, Err(OpenError::Corrupt)));
+        }
+    }
+
     /// The comparison of two tags: equal only when every byte is, whichever
     /// byte differs, and never for tags of different lengths.
     #[test]
@@ -4999,51 +4916,18 @@ mod tests {
         assert_eq!(tag, key.footer_tag(44, 100));
     }
 
-    /// What the binaries before the seal (`05f28734`) do with the header of
-    /// a v2 `.mlog`, copied as the reference of an older binary: the prefix
-    /// first (`decode_wal_header`: any v2 flags other than exactly
-    /// `0x0001` are `UnsupportedLogFormat`), then the check of the whole
-    /// header (`decode_wal_header_v2`: `Corrupt`). `Ok` is a header it reads
-    /// and goes on with.
-    fn older_binary_reads(header: &[u8; 44]) -> Result<(), OpenError> {
-        if &header[0..4] != b"MQLG" {
-            return Err(OpenError::Corrupt);
-        }
-        let version = u16::from_be_bytes([header[4], header[5]]);
-        let flags = u16::from_be_bytes([header[6], header[7]]);
-        if version == 2 {
-            if flags != 0x0001 {
-                return Err(OpenError::UnsupportedLogFormat(version));
-            }
-        } else if version != 1 || flags != 0 {
-            return Err(OpenError::Corrupt);
-        }
-        let stored = u32::from_be_bytes([header[40], header[41], header[42], header[43]]);
-        if crc32c(&header[..40]) != stored {
-            return Err(OpenError::Corrupt);
-        }
-        Ok(())
-    }
-
-    /// What this binary reads in a header: whether it is sealed.
+    /// What is read in a header: whether it is sealed.
     fn reads(header: &[u8; 44]) -> Result<bool, OpenError> {
-        let prefix: [u8; 24] = header[..24].try_into().expect("prefix");
-        let rest: [u8; 20] = header[24..].try_into().expect("rest");
-        let (version, sealed, _, _) = decode_wal_header(&prefix)?;
-        assert_eq!(version, WAL_VERSION);
-        decode_wal_header_v2(&prefix, &rest)?;
-        Ok(sealed)
+        decode_wal_header(header).map(|header| header.sealed)
     }
 
     /// Every header a torn write of the seal can leave: the seal changes
     /// the low byte of the flags and, written whole, the four bytes of the
-    /// check; a power loss keeps any subset of the bytes written. This
-    /// binary reads a mix exactly when its check is the check of the
-    /// header with either legal flags value, and then as the flags byte
-    /// says; anything else is refused. An older binary refuses every mix
-    /// but the header before the seal. No other damage is masked: a single
-    /// bit flipped anywhere in either header, the flags included, is
-    /// refused.
+    /// check; a power loss keeps any subset of the bytes written. A mix is
+    /// read exactly when its check is the check of the header with either
+    /// legal flags value, and then as the flags byte says; anything else is
+    /// refused. No other damage is masked: a single bit flipped anywhere in
+    /// either header, the flags included, is refused.
     #[test]
     fn every_torn_mix_of_the_seal_reads_as_a_header_or_is_refused() {
         let unsealed = encode_wal_header(StoreIncarnation::new(7), 41, &[0x5c; 16]);
@@ -5074,12 +4958,6 @@ mod tests {
                     assert!(matches!(error, OpenError::Corrupt), "{error:?}");
                 }
             }
-            match older_binary_reads(&mix) {
-                Ok(()) => assert_eq!(mix, unsealed),
-                Err(OpenError::UnsupportedLogFormat(2)) => assert!(sealed_flag, "{mix:02x?}"),
-                Err(OpenError::Corrupt) => assert!(!sealed_flag && mix != unsealed),
-                Err(error) => panic!("{error:?}"),
-            }
         }
         assert_eq!(
             accepted, 4,
@@ -5103,8 +4981,8 @@ mod tests {
     }
 
     /// The seal writes one byte of the segment, the low byte of the
-    /// flags, and nothing else: a write that a medium cannot tear. This
-    /// binary reads it as sealed; an older one refuses it.
+    /// flags, and nothing else: a write that a medium cannot tear. The
+    /// segment then reads as sealed.
     #[test]
     fn the_seal_changes_one_byte_of_the_segment() {
         let dir = std::env::temp_dir().join(format!("mqttiumd-log-seal-{}", std::process::id()));
@@ -5128,10 +5006,6 @@ mod tests {
         assert_eq!(sealed.len(), bytes.len());
         let header: [u8; 44] = sealed[..44].try_into().expect("header");
         assert!(reads(&header).expect("sealed header"));
-        assert!(matches!(
-            older_binary_reads(&header),
-            Err(OpenError::UnsupportedLogFormat(2))
-        ));
         // Sealing again changes nothing.
         seal_segment(&file).expect("seal again");
         assert_eq!(std::fs::read(&path).expect("segment"), sealed);

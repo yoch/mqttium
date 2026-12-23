@@ -1585,79 +1585,23 @@ fn a_rotation_that_cannot_begin_is_reported_at_once() {
     }
 }
 
-/// What the binaries before the seal (`05f28734`) do with the header of a
-/// v2 `.mlog`, copied as the reference of an older binary: any v2 flags
-/// other than exactly `0x0001` are `UnsupportedLogFormat`, before the check
-/// of the whole header (`Corrupt`) and before any revision is compared.
-/// `Ok` is a header it reads and goes on with, ignoring `.mlog.next`.
-fn older_binary_reads(path: &Path) -> Result<(), OpenError> {
-    let header = std::fs::read(path).expect("segment");
-    if header.len() < 44 || &header[0..4] != b"MQLG" {
-        return Err(OpenError::Corrupt);
-    }
-    let version = u16::from_be_bytes([header[4], header[5]]);
-    let flags = u16::from_be_bytes([header[6], header[7]]);
-    if version == 2 {
-        if flags != 0x0001 {
-            return Err(OpenError::UnsupportedLogFormat(version));
-        }
-    } else if version != 1 || flags != 0 {
-        return Err(OpenError::Corrupt);
-    }
-    let stored = u32::from_be_bytes(header[40..44].try_into().unwrap());
-    if crc32c(&header[..40]) != stored {
-        return Err(OpenError::Corrupt);
-    }
-    Ok(())
-}
-
-/// An older binary refuses every directory in rotation: for the set a
-/// crash leaves at each rotation point, and again at each recovery point,
-/// the `.mlog` beside `.mlog.next` is refused by the older rule before it
-/// could omit the frames of `.mlog.next`. Once recovered, `.mlog` is read,
-/// or still refused while it is sealed alone.
+/// A crash at any point of a rotation, then at any point of the recovery:
+/// the next opening finds every acknowledged frame.
 #[test]
-fn an_older_binary_refuses_every_directory_in_rotation() {
-    let (mut in_rotation, mut sealed_alone) = (0, 0);
+fn a_crash_during_a_recovery_is_recovered() {
     for point in EARLY.into_iter().chain(LATE) {
         let crashed = crash_at(point, |_| Vec::new());
-        let mut states = vec![crashed.copy("older")];
         for second in RECOVERY {
-            let copy = crashed.copy("older-recovery");
+            let copy = crashed.copy("crashed-twice");
             let script = Arc::new(Mutex::new(Script {
                 crash_at: Some((second, 0)),
                 ..Script::default()
             }));
-            if let Ok(store) = open_scripted(&copy.path, &script) {
-                drop(store);
-            }
-            states.push(copy);
-        }
-        for state in &states {
-            let read = older_binary_reads(&state.wal());
-            if state.next().exists() {
-                in_rotation += 1;
-                assert!(
-                    matches!(read, Err(OpenError::UnsupportedLogFormat(2))),
-                    "{point:?}: {read:?}"
-                );
-            }
-            state.recovers(&format!("{point:?}"));
-            // Recovered: no second segment. `.mlog` is read, or refused
-            // when it is still sealed alone (a crash before `.mlog.next`
-            // was named), until the next rotation.
-            match older_binary_reads(&state.wal()) {
-                Ok(()) => {}
-                Err(OpenError::UnsupportedLogFormat(2)) => {
-                    sealed_alone += 1;
-                    assert_eq!(header_of(&state.wal()).0, FLAGS_SEALED);
-                }
-                Err(error) => panic!("{point:?}: {error:?}"),
-            }
+            // A recovery that does not reach `second` ends by itself.
+            drop(open_scripted(&copy.path, &script));
+            copy.recovers(&format!("{point:?}, then {second:?}"));
         }
     }
-    assert!(in_rotation > 20, "{in_rotation}");
-    assert!(sealed_alone > 0);
 }
 
 /// A step of recovery that fails (its checkpoint's rename, a directory
@@ -3760,7 +3704,7 @@ fn a_flipped_bit_of_the_flags_is_damage_and_unknown_flags_are_a_format() {
             open_log(&path, StoreIncarnation::new(9), limits(), None, true).expect_err(case);
         if case == "unknown flags" {
             assert!(
-                matches!(error, OpenError::UnsupportedLogFormat(2)),
+                matches!(error, OpenError::UnsupportedLogFormat(3)),
                 "{case}: {error:?}"
             );
         } else {
@@ -3905,12 +3849,10 @@ fn a_checkpoint_whose_last_promotion_left_a_failing_repair_is_not_reported_done(
 }
 
 /// One bit changed in the flags byte of the sealed `.mlog`, beside a
-/// `.mlog.next` holding acknowledged frames: no single-bit change may turn
-/// the sealed header back into one the older binary reads, which would
-/// replay `.mlog` alone and omit the frames of `.mlog.next`. This binary
-/// refuses the pair or recovers every acknowledged frame.
+/// `.mlog.next` holding acknowledged frames: the pair is refused, or every
+/// acknowledged frame is recovered.
 #[test]
-fn a_single_bit_change_of_the_seal_never_lets_the_older_binary_omit_the_suffix() {
+fn a_single_bit_change_of_the_seal_never_hides_the_frames_after_it() {
     let crashed = crash_at(StorePoint::Promoting, |_| Vec::new());
     assert!(
         logical_len(&crashed.next()) > HEADER,
@@ -3919,14 +3861,12 @@ fn a_single_bit_change_of_the_seal_never_lets_the_older_binary_omit_the_suffix()
     for bit in 0..8 {
         let copy = crashed.copy("seal-bit");
         flip_bit(&copy.wal(), 7, bit);
-        let read = older_binary_reads(&copy.wal());
-        assert!(read.is_err(), "bit {bit}: the older binary reads `.mlog`");
         match copy.open() {
             Ok(store) => assert_eq!(store.snapshot().unwrap(), copy.expected, "bit {bit}"),
             Err(error) => assert!(
                 matches!(
                     error,
-                    OpenError::Corrupt | OpenError::UnsupportedLogFormat(2)
+                    OpenError::Corrupt | OpenError::UnsupportedLogFormat(3)
                 ),
                 "bit {bit}: {error:?}"
             ),
