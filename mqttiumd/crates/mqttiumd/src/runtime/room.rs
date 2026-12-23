@@ -1,8 +1,10 @@
 //! The room of the outgoing messages comes back as the clients take what
 //! they are given. While some is missing, each client that holds some has 2 s
 //! from the moment there is something to write for it. If it has hardly taken
-//! anything then, its connection is asked to try once more, then to end; if it
-//! has, its 2 s start again.
+//! or sent anything then, its connection is asked to try once more, then to
+//! end; if it has, its 2 s start again. What it sends counts, and so does the
+//! time when the broker leaves it unread: it may read only once its own write
+//! is over.
 
 use super::turns::ReadLine;
 use crate::net::OutputProgress;
@@ -28,7 +30,7 @@ const LOOKS: u32 = 20;
 /// stopped, and served no read.
 const STOPPED: Duration = Duration::from_secs(1);
 
-/// A client that takes less in that time is silent: it is not even a segment.
+/// A client that takes and sends less in that time is silent: it is not even a segment.
 const SILENT_BYTES: u64 = 1024;
 
 /// What the owner of a part asks of its connections.
@@ -146,8 +148,8 @@ struct Noted {
     spared_at: Option<u64>,
 }
 
-/// One whose time is over: the bytes it has taken since it was noted, or none
-/// if its room is on its way back.
+/// One whose time is over: the bytes it has taken and sent since it was noted,
+/// or none if its room is on its way back.
 type Late = (Option<u64>, Holder);
 
 /// What a look saw.
@@ -227,7 +229,14 @@ impl RoomNote {
             let mut noted = (before.remove(&generation))
                 .filter(|noted| output.written < noted.output.queued)
                 .unwrap_or(fresh);
-            let advanced = output.taken.saturating_sub(noted.output.taken);
+            let taken = output.taken.saturating_sub(noted.output.taken);
+            let received = output.received.saturating_sub(noted.output.received);
+            let mut advanced = taken.saturating_add(received);
+            // Left unread, it may be held in its own write, then and since.
+            let changes = output.input_changes;
+            if changes != noted.output.input_changes || !changes.is_multiple_of(2) {
+                advanced = advanced.max(SILENT_BYTES);
+            }
             if noted.spared_at.is_some_and(|bytes| output.taken < bytes) {
                 seen.late.push((None, holder));
                 seen.trying = true;
@@ -319,6 +328,17 @@ mod tests {
 
         fn takes(&self, client: u64, bytes: u64) {
             self.held.borrow_mut().get_mut(&client).unwrap().1.taken += bytes;
+        }
+
+        fn sends(&self, client: u64, bytes: u64) {
+            let mut held = self.held.borrow_mut();
+            held.get_mut(&client).unwrap().1.received += bytes;
+        }
+
+        /// Its input stops or goes on, so many times.
+        fn input_changes(&self, client: u64, times: u32) {
+            let mut held = self.held.borrow_mut();
+            held.get_mut(&client).unwrap().1.input_changes += times;
         }
 
         /// It has written all it was given, but for `bytes` given since.
@@ -600,6 +620,60 @@ mod tests {
         world.clients.takes(3, 20 * KIB);
         world.clients.pending.borrow_mut().insert(2, 9 * KIB);
         assert_eq!(world.look(ROOM_WAIT, 100 * KIB, true), [2, 3]);
+    }
+
+    /// One that the broker left unread at any moment of its time is not silent,
+    /// and its time starts again. Once it is read all along, it is.
+    #[test]
+    fn one_that_was_left_unread_is_not_silent() {
+        let mut world = World::new(&[64 * KIB, 64 * KIB]);
+        world.clients.input_changes(1, 2);
+        assert_eq!(world.look(ROOM_WAIT, 128 * KIB, false), [2]);
+        world.clients.held.borrow_mut().remove(&2);
+        // It stops, does not go on, goes on just before the look, stops twice,
+        // goes on.
+        for times in [1, 0, 1, 3, 1] {
+            world.clients.input_changes(1, times);
+            assert!(world.look(ROOM_WAIT, 64 * KIB, false).is_empty());
+        }
+        assert_eq!(*world.clients.tried.borrow(), [2]);
+        assert_eq!(world.look(ROOM_WAIT, 64 * KIB, false), [1]);
+    }
+
+    /// No read is served any more: one that the broker leaves unread is closed
+    /// after the silent ones, whether it is read again or not.
+    #[test]
+    fn one_left_unread_is_closed_when_nothing_else_does_it() {
+        for times in 0..3 {
+            let mut world = World::new(&[64 * KIB, 64 * KIB]);
+            world.clients.input_changes(1, 1);
+            assert_eq!(world.look(ROOM_WAIT, 60 * KIB, true), [2]);
+            world.clients.held.borrow_mut().remove(&2);
+            world.clients.input_changes(1, times);
+            assert_eq!(world.look(TRY_WAIT, 60 * KIB, true), [1]);
+        }
+    }
+
+    /// One that sends takes nothing perhaps, and is not silent: what it sends
+    /// and what it takes count together. When no read is served any more, it is
+    /// closed after the silent ones.
+    #[test]
+    fn one_that_sends_is_not_silent() {
+        let mut world = World::new(&[64 * KIB, 64 * KIB, 64 * KIB]);
+        for (client, bytes) in [(1, KIB), (2, KIB - 1), (3, KIB - 1)] {
+            world.clients.sends(client, bytes);
+        }
+        world.clients.takes(3, 1);
+        assert_eq!(world.look(ROOM_WAIT, 192 * KIB, false), [2]);
+        world.clients.held.borrow_mut().remove(&2);
+        world.clients.given(4, 64 * KIB);
+        assert!(world.look(MS, 192 * KIB, true).is_empty());
+        for client in [1, 3] {
+            world.clients.sends(client, client * KIB);
+        }
+        assert_eq!(world.look(ROOM_WAIT, 60 * KIB, true), [4]);
+        world.clients.held.borrow_mut().remove(&4);
+        assert_eq!(world.look(TRY_WAIT, 60 * KIB, true), [1]);
     }
 
     /// One client takes nothing, and another is given something to write 1.2 s
