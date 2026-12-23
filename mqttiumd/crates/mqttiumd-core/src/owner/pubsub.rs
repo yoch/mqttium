@@ -2767,7 +2767,7 @@ impl Owner {
             && matches!(d.phase, Phase::AwaitPuback)
             && d.ready_to_send(generation, room)
         {
-            match self.plan_delivery_emit(d, draft)? {
+            match self.plan_delivery_emit(d, true, draft)? {
                 Emission::Frame(effect, connection) => {
                     return Ok(changed(Change::Emit {
                         slot,
@@ -3147,9 +3147,13 @@ impl Owner {
     /// Every gate that holds a delivery stands ahead of the size test, so a
     /// delivery is found too large exactly where its PUBLISH would have been
     /// emitted, in delivery order and on the connection of that moment.
+    ///
+    /// `listed`: whether `delivery` is a row of the table already. It is not
+    /// when a shard plans a committed claim before it inserts it.
     pub(super) fn plan_delivery_emit(
         &self,
         delivery: &Delivery,
+        listed: bool,
         draft: &mut Draft,
     ) -> Result<Emission, Stop> {
         if !delivery.expiry_allows_send(self.message_now) {
@@ -3193,7 +3197,8 @@ impl Owner {
         {
             let sent = sd.sent_on(generation, self.pubsub.deliveries.slab());
             let busy = usize::from(sd.busy);
-            let self_uncounted = !Deliveries::is_busy_delivery(delivery)
+            let self_uncounted = listed
+                && !Deliveries::is_busy_delivery(delivery)
                 && Deliveries::sent_gen(delivery) != Some((delivery.target, generation));
             let only_self_waiting = self_uncounted && sent + busy + 1 == sd.all.len();
             if !only_self_waiting {
@@ -3510,7 +3515,7 @@ impl Owner {
                     // A delivery found too large is not decided here: it
                     // keeps its claim and its window, and the work turn
                     // that follows this commit submits its discard.
-                    let emission = match self.plan_delivery_emit(d, draft)? {
+                    let emission = match self.plan_delivery_emit(d, true, draft)? {
                         Emission::Frame(effect, connection) => Some((effect, connection)),
                         Emission::Held | Emission::TooLarge => None,
                     };
@@ -4256,7 +4261,7 @@ impl Owner {
                 )));
             }
             let emission = if draft.effects.count + 1 < super::MAX_TRANSITION_EFFECTS {
-                match self.plan_delivery_emit(d, draft)? {
+                match self.plan_delivery_emit(d, true, draft)? {
                     Emission::Frame(effect, connection) => Some((effect, connection)),
                     Emission::Held | Emission::TooLarge => None,
                 }
@@ -4278,7 +4283,7 @@ impl Owner {
                 continue;
             }
             let emission = if draft.effects.count + 1 < super::MAX_TRANSITION_EFFECTS {
-                match self.plan_delivery_emit(d, draft)? {
+                match self.plan_delivery_emit(d, true, draft)? {
                     Emission::Frame(effect, connection) => Some((effect, connection)),
                     Emission::Held | Emission::TooLarge => None,
                 }
