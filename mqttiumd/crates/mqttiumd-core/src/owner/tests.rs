@@ -5089,6 +5089,11 @@ fn load_work(
 
 fn pubsub_flight(world: &mut World, input: Input) -> Flight {
     world.applied(input);
+    submitted_flight(world)
+}
+
+/// The command that the last step submitted, its deadline and its facts.
+fn submitted_flight(world: &mut World) -> Flight {
     let effects = world.drain();
     assert_eq!(kinds(&effects), ["Persist", "ArmDeadline"]);
     let (effect, Effect::Persist { command }) = &effects[0] else {
@@ -5881,6 +5886,122 @@ fn a_retained_qos0_message_without_room_twice_has_one_record() {
     assert!(volatile_frames(&sent, 12).is_empty(), "{sent:?}");
     let said = answer_to(&mut world, effect, &command, without_its_value(&command));
     assert!(lost_for_all(&said).is_empty(), "{said:?}");
+}
+
+/// Sessions 1 and 2 connected, session 3 absent, and `payload` published
+/// with RETAIN at QoS 0 by session 1: its command.
+fn retained_qos0_submitted(payload: &[u8]) -> (World, EffectId, Command) {
+    let mut world = product_world();
+    world.owner.lifecycle_enabled = true;
+    world.applied(connect(11, b"p1-b"));
+    world.applied(product_settings(CONN, 8));
+    world.applied(product_settings(11, 8));
+    let _ = world.drain();
+    let mut message = retained_qos0_packet(1);
+    if let Input::Packet {
+        packet: InboundPacket::Publish { payload: value, .. },
+        ..
+    } = &mut message
+    {
+        *value = bytes(payload);
+    }
+    world.applied(message);
+    let (effect, command) = only_command(run_volatile(&mut world));
+    (world, effect, command)
+}
+
+/// The delay of the fenced `command` ends. It stays kept while the route
+/// revision may move, and once `answer` is applied it goes with the revision
+/// that follows it: with its own, the store would refuse the value.
+fn goes_behind(world: &mut World, command: &Command, kept: DeadlineToken, answer: Input) {
+    let due = || Input::Deadline {
+        token: kept,
+        now: LogicalTime::new(10_000),
+    };
+    let refused = world.step(due());
+    assert!(
+        matches!(
+            &refused,
+            StepOutcome::NeedCapacity { need, .. } if need.wake == WakeCondition::ResultDelivered
+        ),
+        "{refused:?}"
+    );
+    assert!(world.owner.retained_kept_until(kept));
+    gc_apply(world, answer);
+    let _ = run_volatile(world);
+    world.applied(due());
+    let (_, issued) = only_command(run_volatile(world));
+    let (Recipe::RetainedQos0(first), Recipe::RetainedQos0(again)) =
+        (command.recipe.get(), issued.recipe.get())
+    else {
+        panic!("{issued:?}")
+    };
+    let next = first.route_revision.checked_next().unwrap();
+    assert_eq!(again.route_revision, next);
+    assert_eq!(again.topic, first.topic);
+    assert_eq!(issued.payload, command.payload);
+}
+
+/// A SUBSCRIBE or an UNSUBSCRIBE open when the delay of a fenced retained
+/// message ends, whether it entered before the fence or after it: a value
+/// and an empty payload.
+#[test]
+fn a_fenced_retained_qos0_message_goes_behind_an_open_subscription_change() {
+    let fenced = StoreOutcome::RejectedCertain(RejectReason::Fenced);
+    let joins: fn() -> Input = || subscribe(11, 9, b"fresh");
+    let leaves: fn() -> Input = || unsubscribe(11, 9, b"p1/example");
+    for payload in [&b"payload"[..], b""] {
+        for (before_the_fence, change) in [(true, joins), (true, leaves), (false, leaves)] {
+            let (mut world, effect, command) = retained_qos0_submitted(payload);
+            // A SUBSCRIBE may have copies to store: a turn with room for them.
+            let submit = |world: &mut World| {
+                gc_apply(world, change());
+                submitted_flight(world)
+            };
+            let early = before_the_fence.then(|| submit(&mut world));
+            let kept = kept_until(&answer_to(&mut world, effect, &command, fenced));
+            let open = early.unwrap_or_else(|| submit(&mut world));
+            goes_behind(&mut world, &command, kept, committed(&open));
+        }
+    }
+}
+
+/// The end of a session, which takes its routes, open at that moment.
+#[test]
+fn a_fenced_retained_qos0_message_goes_behind_an_open_session_command() {
+    use crate::contract::session::{SessionCancellations, SessionChange, SessionEndReason};
+    let fenced = StoreOutcome::RejectedCertain(RejectReason::Fenced);
+    let (mut world, effect, command) = retained_qos0_submitted(b"payload");
+    let kept = kept_until(&answer_to(&mut world, effect, &command, fenced));
+    let session = SessionId::new(2);
+    gc_apply(
+        &mut world,
+        Input::EndSession {
+            connection: ConnectionKey {
+                session,
+                generation: ConnectionGeneration::new(11),
+            },
+            opened_by: None,
+            reason: SessionEndReason::Disconnect,
+        },
+    );
+    let (effect, end) = only_command(run_volatile(&mut world));
+    let ended = Input::StoreResult {
+        effect,
+        operation: end.recipe.operation(),
+        reply: StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SessionLifecycle(
+            SessionChange::Closed {
+                session,
+                route_revision: Revision::new(4),
+                cancelled: SessionCancellations {
+                    inbound: 0,
+                    deliveries: 0,
+                    routes: 1,
+                },
+            },
+        ))),
+    };
+    goes_behind(&mut world, &command, kept, ended);
 }
 
 /// One work turn of `session`: the read of the store it asks for, if any.

@@ -1995,9 +1995,9 @@ struct Runtime<'a> {
     /// while a policy reload has not swapped, so that no business packet
     /// is read between its flush and its request (`reload_progress`).
     business_reserve: usize,
-    /// The PUBLISH, SUBSCRIBE and UNSUBSCRIBE packets among
-    /// `deferred_inputs`, counted where they are deferred and taken back
-    /// (`route_admission_deferred`).
+    /// The PUBLISH, SUBSCRIBE and UNSUBSCRIBE packets, and the deadline of
+    /// a fenced retained PUBLISH, among `deferred_inputs`, counted where
+    /// they are deferred and taken back (`route_admission_deferred`).
     deferred_route_packets: usize,
     /// Work pages refused for room (`Resource::PayloadBytes`) that no
     /// eviction could make fit, and the room (`Owner::work_page_room`) at
@@ -3307,17 +3307,20 @@ impl Runtime<'_> {
         }
     }
 
-    /// Whether `input` is a packet whose admission needs the session
-    /// lifecycle empty: a PUBLISH, SUBSCRIBE or UNSUBSCRIBE.
+    /// Whether a deferred `input` is one whose admission needs the session
+    /// lifecycle empty: a PUBLISH, SUBSCRIBE or UNSUBSCRIBE, or the deadline
+    /// at which a fenced retained PUBLISH goes again (no other is deferred,
+    /// `requeue_needing_capacity`).
     fn is_route_packet(input: &Input) -> bool {
         matches!(
             input,
-            Input::Packet {
-                packet: InboundPacket::Publish { .. }
-                    | InboundPacket::Subscribe { .. }
-                    | InboundPacket::Unsubscribe { .. },
-                ..
-            }
+            Input::Deadline { .. }
+                | Input::Packet {
+                    packet: InboundPacket::Publish { .. }
+                        | InboundPacket::Subscribe { .. }
+                        | InboundPacket::Unsubscribe { .. },
+                    ..
+                }
         )
     }
     /// Whether a deferred packet may wait for the session lifecycle to
@@ -10036,6 +10039,15 @@ impl Runtime<'_> {
                     #[cfg(test)]
                     self.check_page_permits("page park");
                 }
+            }
+            // A fenced retained PUBLISH goes again at this deadline, and
+            // waits where a PUBLISH waits for the same thing. At the head:
+            // the retained ones behind it wait for it.
+            reissue @ Input::Deadline { token, .. }
+                if need.wake == WakeCondition::ResultDelivered
+                    && self.owner.retained_kept_until(token) =>
+            {
+                self.defer(reissue, true);
             }
             // No order among these: the input waits aside for its release.
             other => {

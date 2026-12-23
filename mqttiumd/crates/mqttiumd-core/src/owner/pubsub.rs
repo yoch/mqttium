@@ -1695,6 +1695,12 @@ impl Owner {
                     deadline,
                 })));
             }
+            // `PreconditionFailed` cannot come here while the publisher's
+            // session exists. A session keeps its revision until it ends,
+            // and the route revision moves with a subscription change or
+            // the end of a session. None is open when the command leaves
+            // (`routes_may_move`); a later change reaches the store behind
+            // it, and a later end waits for its answer.
             (
                 Verdict::Transition(CommandPhase::RejectedCertain),
                 StoreOutcome::RejectedCertain(reason),
@@ -4147,6 +4153,11 @@ impl Owner {
     /// connected ones had it at once. Nothing retained was submitted behind
     /// it meanwhile, so it overwrites no newer value. Its source's session
     /// gone, it is dropped.
+    ///
+    /// It passes the gate of a PUBLISH (`routes_may_move`), and nothing it
+    /// waits for waits for it: a session command is held for the route
+    /// commands with the writer (the sink's `inflight_route_ops`), and a
+    /// fenced command is not one of them.
     fn plan_fenced_retained_reissue(&self, draft: &mut Draft) -> Result<super::Change, Stop> {
         let kept = self.pubsub.retained.as_ref().ok_or(IMPOSSIBLE)?;
         let source = kept.origin.source;
@@ -4154,6 +4165,7 @@ impl Owner {
             .then(|| self.session_by_id.get(&source.session).copied())
             .flatten();
         let flight = match session {
+            Some(_) if self.routes_may_move() => return Err(blocked()),
             Some(session) => {
                 let exists = |target: &&super::routing::Selected| {
                     self.survives(target.session, target.revision)

@@ -14,7 +14,7 @@ use crate::session_time::testing::FakeClock;
 
 const K: [usize; 4] = [1, 4, 16, 64];
 
-fn sample(tick: u64) -> SessionClockReading {
+pub(super) fn sample(tick: u64) -> SessionClockReading {
     SessionClockReading {
         domain: [71; 32],
         tick,
@@ -36,7 +36,7 @@ fn close_queued(runtime: &Runtime<'_>, generation: ConnectionGeneration) -> bool
     runtime.lifecycle.has_close_of(generation)
 }
 
-fn quiet_connect(client: &[u8]) -> codec::Connect {
+pub(super) fn quiet_connect(client: &[u8]) -> codec::Connect {
     let mut connect = connect_packet(client);
     connect.keep_alive = 0;
     connect
@@ -54,7 +54,7 @@ fn patient_peer(runtime: &mut Runtime<'_>) -> (ConnectionGeneration, TcpStream) 
     peer_with_budget(runtime, client, socket, Duration::from_secs(3600))
 }
 
-fn settle(runtime: &mut Runtime<'_>) {
+pub(super) fn settle(runtime: &mut Runtime<'_>) {
     until(runtime, |r| {
         !r.owner.session_status().lifecycle_pending
             && lifecycle_idle(r)
@@ -77,7 +77,7 @@ fn detached_expiring(runtime: &mut Runtime<'_>, count: usize) {
     }
 }
 
-fn queue_expiries(runtime: &mut Runtime<'_>, clock: &FakeClock, count: usize) {
+pub(super) fn queue_expiries(runtime: &mut Runtime<'_>, clock: &FakeClock, count: usize) {
     clock.set(sample(1_000_000_000));
     while expiries_waiting(runtime) < count {
         runtime.expire_sessions().unwrap();
@@ -104,7 +104,7 @@ fn read_will_checks(runtime: &mut Runtime<'_>) {
 }
 
 /// One group; whether a lifecycle operation was live, hence committed.
-fn group(runtime: &mut Runtime<'_>) -> bool {
+pub(super) fn group(runtime: &mut Runtime<'_>) -> bool {
     let committed = runtime.owner.lifecycle_count() > 0;
     let deadline = Instant::now() + PATIENCE;
     loop {

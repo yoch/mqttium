@@ -23,7 +23,7 @@ fn both_modes(test: impl Fn(&str, &mut Runtime<'_>, &Path)) {
     );
 }
 
-fn client(
+pub(super) fn client(
     runtime: &mut Runtime<'_>,
     client_id: &[u8],
     receive_maximum: u16,
@@ -44,7 +44,13 @@ fn client(
     (generation, socket)
 }
 
-fn publish(runtime: &mut Runtime<'_>, from: ConnectionGeneration, header: u8, topic: u8, body: u8) {
+pub(super) fn publish(
+    runtime: &mut Runtime<'_>,
+    from: ConnectionGeneration,
+    header: u8,
+    topic: u8,
+    body: u8,
+) {
     let bytes = if header & 0x06 == 0 {
         vec![0, 1, topic, 0, body]
     } else {
@@ -53,7 +59,7 @@ fn publish(runtime: &mut Runtime<'_>, from: ConnectionGeneration, header: u8, to
     runtime.packet(from, header, bytes).unwrap();
 }
 
-fn subscribe(runtime: &mut Runtime<'_>, from: ConnectionGeneration, topic: u8, qos: u8) {
+pub(super) fn subscribe(runtime: &mut Runtime<'_>, from: ConnectionGeneration, topic: u8, qos: u8) {
     runtime
         .packet(from, 0x82, vec![0, 1, 0, 0, 1, topic, qos])
         .unwrap();
@@ -74,7 +80,7 @@ fn quiet(runtime: &mut Runtime<'_>) {
 
 /// The payloads of the next `count` PUBLISH packets, those at QoS 1
 /// acknowledged if `acknowledge`.
-fn payloads(
+pub(super) fn payloads(
     runtime: &mut Runtime<'_>,
     socket: &mut TcpStream,
     count: usize,
