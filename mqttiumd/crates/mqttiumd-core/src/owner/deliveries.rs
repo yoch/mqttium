@@ -1,6 +1,7 @@
 //! Encapsulated table of outgoing QoS 1/2 deliveries and all secondary indices,
 //! backed by a slot-stable [`BoundedSlab`] and consolidated per-session
 //! [`SessionDeliveries`] index entries.
+use super::pubsub::carried_bytes;
 use super::*;
 use crate::contract::ids::OutboundPacketId;
 use crate::contract::pubsub::{DeliveryClaim, NO_ORDER_REV, WorkCursor};
