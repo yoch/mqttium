@@ -3,7 +3,7 @@
   "status": "specification",
   "acceptance": 2,
   "applies_to": "proposed",
-  "summary": "Single-order sharded delivery, shard-side synthetic inline keys, uniform finish read-invalidation, and the replay hold (records 0032, 0063, 0066, and 0079): every delivery on the shard uses (order_rev, pub) with no ordering flag, no per-row mark, and no commit revision carried from the coordinator; inline claims take (max order_rev in memory, pub) on entering shard memory and send from memory even on receipt resolution with Receive Maximum 1; a finish spares an in-flight paginated read only if both its key and its DeliveryId strictly precede the cursor; read_work computes and returns the active replay frontier on WorkPage; coordinator and shard enforce the replay hold for inline claims and live QoS 0.",
+  "summary": "Single-order sharded delivery, shard-side synthetic inline keys, uniform finish read-invalidation, and the replay hold (records 0032, 0063, 0066, and 0079): every delivery on the shard uses (order_rev, pub) with no ordering flag, no per-row mark, and no commit revision carried from the coordinator; inline claims take (max order_rev in memory, pub) on entering shard memory and send from memory even on receipt resolution with Receive Maximum 1; a finish spares an in-flight paginated read only if both its key and its DeliveryId strictly precede the cursor; read_work computes and returns the active replay frontier on WorkPage; the commit of a SUBSCRIBE takes the lease back in its own step, before the SUBACK; the hold of live QoS 0 leaves at that commit in a message of its own, the end of the replay travels in NotifyDirty behind the SUBACK, and the core that holds the rows ends the hold with a scan begun after it, applied to its last page, and no unsent copy in memory.",
   "issues": [
     648
   ],
@@ -12,7 +12,7 @@
   "witnesses": {},
   "configs": [
     {
-      "config": "MShardReplayHold-repaired-basic.cfg",
+      "config": "MShardReplayHold-repaired-paged-replay.cfg",
       "kind": "repaired",
       "expect": "pass",
       "invariants": [
@@ -25,12 +25,30 @@
         "TerminalEligible"
       ],
       "disabled_actions": {
-        "AdmitQos0": "tested in repaired-qos0",
-        "DrainQos0": "tested in repaired-qos0",
-        "ResolvePub": "tested in repaired-unknown",
-        "BeginRead": "tested in repaired-paged-finish",
-        "StoreRead": "tested in repaired-paged-finish",
-        "CompleteRead": "tested in repaired-paged-finish"
+        "AdmitQos0": "tested in repaired-qos0 and repaired-qos0-scan",
+        "DrainQos0": "tested in repaired-qos0 and repaired-qos0-scan",
+        "ResolvePub": "tested in repaired-unknown"
+      }
+    },
+    {
+      "config": "MShardReplayHold-repaired-with-subscribe.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "UniqueIds",
+        "InOrder",
+        "NoDuplicate",
+        "Qos0AfterReplay",
+        "TerminalDelivered",
+        "TerminalEligible"
+      ],
+      "disabled_actions": {
+        "ReplayCommit": "tested in repaired-paged-replay and repaired-qos0",
+        "CoordApplyReplay": "tested in repaired-paged-replay and repaired-qos0",
+        "AdmitQos0": "tested in repaired-qos0 and repaired-qos0-scan",
+        "DrainQos0": "tested in repaired-qos0 and repaired-qos0-scan",
+        "ResolvePub": "tested in repaired-unknown"
       }
     },
     {
@@ -48,9 +66,29 @@
       ],
       "disabled_actions": {
         "ResolvePub": "tested in repaired-unknown",
-        "BeginRead": "tested in repaired-paged-finish",
-        "StoreRead": "tested in repaired-paged-finish",
-        "CompleteRead": "tested in repaired-paged-finish"
+        "StoreRead": "tested in repaired-paged-replay, repaired-with-subscribe and repaired-qos0-scan",
+        "ReceivePage": "tested in repaired-paged-replay, repaired-with-subscribe and repaired-qos0-scan"
+      }
+    },
+    {
+      "config": "MShardReplayHold-repaired-qos0-scan.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "UniqueIds",
+        "InOrder",
+        "NoDuplicate",
+        "Qos0AfterReplay",
+        "TerminalDelivered",
+        "TerminalEligible"
+      ],
+      "disabled_actions": {
+        "Admit": "tested in repaired-paged-replay and repaired-qos0",
+        "StoreApplyPub": "tested in repaired-paged-replay and repaired-qos0",
+        "ReplyPub": "tested in repaired-paged-replay and repaired-qos0",
+        "ApplyInline": "tested in repaired-paged-replay and repaired-qos0",
+        "ResolvePub": "tested in repaired-unknown"
       }
     },
     {
@@ -67,15 +105,13 @@
         "TerminalEligible"
       ],
       "disabled_actions": {
-        "SubscribeCommit": "tested in repaired-basic and repaired-qos0",
-        "ReplayCommit": "tested in repaired-basic and repaired-qos0",
-        "CoordApplySub": "tested in repaired-basic and repaired-qos0",
-        "CoordApplyReplay": "tested in repaired-basic and repaired-qos0",
-        "AdmitQos0": "tested in repaired-qos0",
-        "DrainQos0": "tested in repaired-qos0",
-        "BeginRead": "tested in repaired-paged-finish",
-        "StoreRead": "tested in repaired-paged-finish",
-        "CompleteRead": "tested in repaired-paged-finish"
+        "SubscribeCommit": "tested in repaired-paged-replay, repaired-with-subscribe and repaired-qos0",
+        "CoordApplySub": "tested in repaired-paged-replay, repaired-with-subscribe and repaired-qos0",
+        "QueueSuback": "tested in repaired-paged-replay, repaired-with-subscribe and repaired-qos0",
+        "ReplayCommit": "tested in repaired-paged-replay and repaired-qos0",
+        "CoordApplyReplay": "tested in repaired-paged-replay and repaired-qos0",
+        "AdmitQos0": "tested in repaired-qos0 and repaired-qos0-scan",
+        "DrainQos0": "tested in repaired-qos0 and repaired-qos0-scan"
       }
     },
     {
@@ -92,14 +128,16 @@
         "TerminalEligible"
       ],
       "disabled_actions": {
-        "SubscribeCommit": "tested in repaired-basic and repaired-qos0",
-        "ReplayCommit": "tested in repaired-basic and repaired-qos0",
-        "CoordApplySub": "tested in repaired-basic and repaired-qos0",
-        "CoordApplyReplay": "tested in repaired-basic and repaired-qos0",
-        "AdmitQos0": "tested in repaired-qos0",
-        "DrainQos0": "tested in repaired-qos0",
+        "SubscribeCommit": "tested in repaired-paged-replay, repaired-with-subscribe and repaired-qos0",
+        "CoordApplySub": "tested in repaired-paged-replay, repaired-with-subscribe and repaired-qos0",
+        "QueueSuback": "tested in repaired-paged-replay, repaired-with-subscribe and repaired-qos0",
+        "ReplayCommit": "tested in repaired-paged-replay and repaired-qos0",
+        "CoordApplyReplay": "tested in repaired-paged-replay and repaired-qos0",
+        "AdmitQos0": "tested in repaired-qos0 and repaired-qos0-scan",
+        "DrainQos0": "tested in repaired-qos0 and repaired-qos0-scan",
         "ResolvePub": "tested in repaired-unknown",
-        "Scan": "tested in repaired-basic, repaired-qos0, and repaired-unknown"
+        "StoreRead": "tested in repaired-paged-replay, repaired-with-subscribe and repaired-qos0-scan",
+        "ReceivePage": "tested in repaired-paged-replay, repaired-with-subscribe and repaired-qos0-scan"
       }
     },
     {
@@ -115,23 +153,67 @@
       "invariant": "NoPendingInlineAcrossHoldWitness"
     },
     {
+      "config": "MShardReplayHold-reach-page-not-applied.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoPageNotAppliedWitness"
+    },
+    {
+      "config": "MShardReplayHold-reach-page-set-aside.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoPageSetAsideWitness"
+    },
+    {
+      "config": "MShardReplayHold-reach-replay-over-before-suback.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoReplayOverBeforeSubackWitness"
+    },
+    {
+      "config": "MShardReplayHold-reach-copy-before-suback.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoCopyBeforeSubackWitness"
+    },
+    {
       "config": "MShardReplayHold-mut-read-ignores-store-frontier.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "InOrder",
       "pending": {
-        "date": "2026-12-22",
-        "reason": "Sharded replay hold not yet built; tests to be written with sharded replay hold."
+        "date": "2026-12-23",
+        "reason": "Sharded replay hold not yet built; the README names the tests to be written with it."
       }
     },
     {
-      "config": "MShardReplayHold-mut-inline-without-hold.cfg",
+      "config": "MShardReplayHold-mut-publish-under-frontier.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "InOrder",
       "pending": {
-        "date": "2026-12-22",
-        "reason": "Sharded replay hold not yet built; tests to be written with sharded replay hold."
+        "date": "2026-12-23",
+        "reason": "Sharded replay hold not yet built; the README names the tests to be written with it."
+      }
+    },
+    {
+      "config": "MShardReplayHold-mut-claims-while-subscribe-open.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "Sharded replay hold not yet built; the README names the tests to be written with it."
+      }
+    },
+    {
+      "config": "MShardReplayHold-mut-mark-behind-suback.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "Sharded replay hold not yet built; the README names the tests to be written with it."
       }
     },
     {
@@ -140,8 +222,58 @@
       "expect": "violation",
       "invariant": "Qos0AfterReplay",
       "pending": {
-        "date": "2026-12-22",
-        "reason": "Sharded replay hold not yet built; tests to be written with sharded replay hold."
+        "date": "2026-12-23",
+        "reason": "Sharded replay hold not yet built; the README names the tests to be written with it."
+      }
+    },
+    {
+      "config": "MShardReplayHold-mut-hold-behind-suback.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "Qos0AfterReplay",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "Sharded replay hold not yet built; the README names the tests to be written with it."
+      }
+    },
+    {
+      "config": "MShardReplayHold-mut-hold-ends-without-scan.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "Qos0AfterReplay",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "Sharded replay hold not yet built; the README names the tests to be written with it."
+      }
+    },
+    {
+      "config": "MShardReplayHold-mut-hold-ends-at-reception.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "Qos0AfterReplay",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "Sharded replay hold not yet built; the README names the tests to be written with it."
+      }
+    },
+    {
+      "config": "MShardReplayHold-mut-hold-counts-older-read.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "Qos0AfterReplay",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "Sharded replay hold not yet built; the README names the tests to be written with it."
+      }
+    },
+    {
+      "config": "MShardReplayHold-mut-hold-ignores-unsent-copy.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "Qos0AfterReplay",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "Sharded replay hold not yet built; the README names the tests to be written with it."
       }
     },
     {
@@ -150,8 +282,8 @@
       "expect": "violation",
       "invariant": "NoDuplicate",
       "pending": {
-        "date": "2026-12-22",
-        "reason": "Sharded replay hold not yet built; tests to be written with sharded replay hold."
+        "date": "2026-12-23",
+        "reason": "Sharded replay hold not yet built; the README names the tests to be written with it."
       }
     }
   ]
