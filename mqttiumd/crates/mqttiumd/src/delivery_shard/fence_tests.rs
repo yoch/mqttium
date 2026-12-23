@@ -2680,6 +2680,82 @@ fn pages_set_aside_keep_their_read_credit() {
     socket.close();
 }
 
+/// A session keeps its place among those that wait for a read credit when a
+/// dirty message has it read meanwhile. That place gives it no read once its
+/// lease is published: the coordinator commits claims from then on, and the
+/// read would deliver one whose message is still on its way, which would
+/// deliver it again once acknowledged.
+#[test]
+fn a_kept_place_reads_no_session_whose_lease_is_published() {
+    let mut limits = Limits::BOUNDED;
+    limits.in_flight = 1;
+    let Harness {
+        mut worker,
+        commands,
+        events,
+        _lanes: (requests, reply, _control, _control_reply),
+        ..
+    } = harness_sized("kept-place", PayloadBytes::new(4096), 3, limits);
+    std::fs::remove_file(&events).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let socket = net::spawn(listener.accept().unwrap().0).unwrap();
+    let [a, b, c] = [1, 2, 3].map(SessionId::new);
+    // One credit: A is read, C then B wait for theirs.
+    let mut reads = attach_all(&mut worker, &commands, &requests, &socket, &[a, c, b]);
+    assert_eq!(reads.keys().collect::<Vec<_>>(), [&a]);
+    assert_eq!(worker.page_waiters, [c, b]);
+
+    // A turn for B comes with A's page, which gives the credit back: B takes
+    // it before C, and keeps its place.
+    let mut turn_of = Some(b);
+    let mut read = |worker: &mut DeliveryShardWorker, session: SessionId| {
+        reply
+            .send(Response::Work {
+                effect: reads.remove(&session).expect("a read in flight"),
+                session,
+                result: Ok(mqttiumd_store_api::WorkPage {
+                    items: BoundedVec::with_capacity(0).unwrap(),
+                    next: None,
+                    frontier: None,
+                    read_rev: Revision::new(99),
+                }),
+            })
+            .unwrap();
+        worker.drain_store_replies().unwrap();
+        if let Some(session) = turn_of.take() {
+            commands
+                .send(CoordToShard::NotifyDirty {
+                    session,
+                    dirty_seq: 2,
+                    clear_known_through: false,
+                })
+                .unwrap();
+            worker.drain_coord_messages().unwrap();
+        }
+        for _ in 0..4 {
+            worker.drain_inputs().unwrap();
+            worker.dispatch().unwrap();
+        }
+        for request in requests.try_iter() {
+            if let Request::Effect(effect) = request
+                && let Effect::LoadWork { session, .. } = effect.effect()
+            {
+                reads.insert(*session, effect.id());
+            }
+        }
+        reads.keys().copied().collect::<Vec<_>>()
+    };
+    assert_eq!(read(&mut worker, a), [b]);
+    assert!(worker.page_waiters.contains(&b), "B left its place");
+
+    // B's page is its last: its lease is published, and its place comes.
+    let asked = read(&mut worker, b);
+    assert!(worker.sessions.get(&b).unwrap().lease_published);
+    assert_eq!(asked, [c], "a session is read under a published lease");
+    socket.close();
+}
+
 /// The shard keeps making progress when its read credits are all held by
 /// pages set aside: with the payload cache full of A's delivery and the
 /// credits held by pages that do not fit, A's acknowledgement still

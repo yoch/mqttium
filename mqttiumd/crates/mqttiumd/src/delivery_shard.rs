@@ -2638,6 +2638,7 @@ impl DeliveryShardWorker {
             });
             sess.published_dirty_seq = sess.seen_dirty_seq;
             sess.lease_published = true;
+            self.owner.shard_lease_published(session);
         }
     }
 

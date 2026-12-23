@@ -120,6 +120,9 @@ pub(super) struct Connection {
     pub(super) rescan_needed: bool,
     pub(super) caught_up: bool,
     pub(super) dirty_during_load: bool,
+    /// Whether the lease of the session is published
+    /// (`Owner::shard_lease_published`).
+    pub(super) leased: bool,
 }
 
 /// Encapsulated table of online outgoing connections and all derived indices.
@@ -208,6 +211,17 @@ impl Connections {
             c.rescan_needed || c.dirty_during_load
         }) || self.has_after(generation)
             || self.is_loading(generation)
+    }
+
+    pub(super) fn is_leased(&self, generation: ConnectionGeneration) -> bool {
+        self.index_of(generation)
+            .is_some_and(|index| self.rows.as_slice()[index].leased)
+    }
+
+    pub(super) fn set_leased(&mut self, generation: ConnectionGeneration, leased: bool) {
+        if let Some(index) = self.index_of(generation) {
+            self.rows.as_mut_slice()[index].leased = leased;
+        }
     }
 
     pub(super) fn is_loading(&self, generation: ConnectionGeneration) -> bool {

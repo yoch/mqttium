@@ -1292,11 +1292,13 @@ impl Owner {
     }
 
     /// Whether no read of `session`'s work may start now: one is in flight,
-    /// or the delivery shard that owns the session fences it
+    /// its lease is published (`Owner::shard_lease_published`), or the
+    /// delivery shard that owns the session fences it
     /// (`Owner::shard_fence_scans`). A held session waits as during a read,
     /// and is not ready work.
     fn read_held(&self, session: SessionId, generation: ConnectionGeneration) -> bool {
         self.pubsub.connections.is_loading(generation)
+            || self.pubsub.connections.is_leased(generation)
             || (!self.scan_fences.is_empty() && self.scan_fences.contains(&session))
     }
 
@@ -2402,6 +2404,7 @@ impl Owner {
             rescan_needed: false,
             caught_up: false,
             dirty_during_load: false,
+            leased: false,
         };
         if let Some(index) = index {
             let current = self.pubsub.connections.as_slice()[index];
