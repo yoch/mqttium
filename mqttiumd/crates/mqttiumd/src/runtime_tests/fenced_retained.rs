@@ -411,14 +411,20 @@ fn a_fenced_retained_message_that_waits_for_a_receipt_goes_with_a_collection() {
             // The three opens are of the part kept for them.
             let last = RECEIPT_DATA_WINDOW - RECEIPT_OPEN_PART + 3;
             let used = |r: &Runtime<'_>| r.owner.receipt_status().expect("receipts are kept").1;
-            let deadline = Instant::now() + PATIENCE;
             let mut id = 0;
             while used(runtime) < last {
-                let before = used(runtime);
-                id += 1;
-                runtime.packet(busy, 0x32, publish_body(id)).unwrap();
-                // One at a time: a client may have eight unanswered.
-                while used(runtime) == before || !runtime.inflight.is_empty() {
+                // A client may have eight unanswered, and one counts until
+                // its PUBACK is written.
+                let full = last.min(used(runtime) + 8);
+                for _ in used(runtime)..full {
+                    id += 1;
+                    runtime.packet(busy, 0x32, publish_body(id)).unwrap();
+                }
+                let deadline = Instant::now() + PATIENCE;
+                while used(runtime) < full
+                    || !runtime.inflight.is_empty()
+                    || !runtime.frames.is_empty()
+                {
                     assert!(Instant::now() < deadline, "publication {id}");
                     pump(runtime);
                 }
