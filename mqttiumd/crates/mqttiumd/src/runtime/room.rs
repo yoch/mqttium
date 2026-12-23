@@ -484,6 +484,7 @@ mod tests {
             closed += ended.len();
             if ended.is_empty() {
                 world.now += next;
+                assert!(world.now - begun < 2 * ROOM_WAIT, "{closed} closed");
             }
             if closed >= 1_000 {
                 break;
