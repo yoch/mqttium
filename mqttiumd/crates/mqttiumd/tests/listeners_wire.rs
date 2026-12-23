@@ -966,7 +966,7 @@ fn plain_client(address: SocketAddr, client_id: &str) -> Option<TcpStream> {
 /// The clients of a TLS listener that stop before their handshake is over
 /// never take the whole broker, whenever they stop: with four times as many
 /// as it has room for, a client of a plain listener and one of another TLS
-/// listener are served.
+/// listener are served at once, long before any of those is late (3.75 s).
 #[test]
 fn a_flooded_tls_listener_leaves_room_for_the_others() {
     for (n, what) in ["nothing", "a whole record", "a whole record, together"]
@@ -990,10 +990,13 @@ fn a_flooded_tls_listener_leaves_room_for_the_others() {
             }
             std::thread::sleep(Duration::from_millis(500));
         }
+        let started = Instant::now();
         let served = plain_client(plain, "plain");
         assert!(served.is_some(), "plain, beside clients that sent {what}");
         let served = established(&client, other, "encrypted").map(|(reason, _)| reason);
         assert_eq!(served, Ok(0), "encrypted, beside clients that sent {what}");
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(2), "{took:?} beside {what}");
     }
 }
 

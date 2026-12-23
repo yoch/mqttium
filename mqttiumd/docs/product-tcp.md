@@ -562,16 +562,18 @@ it is closed two seconds after its accept (`connection_closed` with
 does hold its place for two seconds. Connections already established are served
 meanwhile ([record 0082](decisions/0082-tls-handshake-budget-backlog.md)).
 
-A client is never closed for its silence while the broker has a free room; on
-a full broker, those that were slow to speak lose theirs first, the oldest
-first. In detail:
+Until its handshake timeout, a silent client loses its room only when a new
+client needs it: the broker is full, or its listener is at its own
+`max_connections`. In detail:
 
 - The connection limit (`max_connections`, 4,096 by default, of the listener or
-  of the broker) counts the TLS connections that wait too. Those of a listener
-  whose handshake is not over never hold more room than they leave to the
-  others: a flood on one listener leaves them half the room. Past that, the
-  next clients of that listener wait in the kernel's queue, and those of the
-  other listeners are served.
+  of the broker) counts the TLS connections that wait too. A listener accepts
+  no more as long as those whose handshake is not over hold as much room as
+  they leave to the others: a flood on one listener leaves them half the room.
+  Past that, its next clients wait in the kernel's queue, and those of the
+  other listeners are served. That wait is the rule and not a fault: behind
+  4,000 clients of its own listener that took up to 1.5 seconds to speak, one
+  was served after 2.5 seconds.
 - A client that has sent no whole record an eighth of
   `mqttiumd_tls_handshake_timeout` after its accept, 0.25 seconds by default,
   is late. It keeps its connection and is served if it speaks later, but its
@@ -580,6 +582,9 @@ first. In detail:
   has begun its handshake. The late one is closed (`connection_closed` with
   `connection_limit`) and has to come again. A client that sends its first
   record in time is never closed for another, nor is a plain connection.
+- Late clients that speak, and begin their handshake, take back what they left
+  to the others: at most `mqttiumd_tls_max_handshakes` rooms on a listener (64
+  by default), each for one handshake timeout.
 - When no client is late, a new one waits for a handshake to end. With none
   under way it is taken and closed at once without a byte
   (`connection_refused` with `connection_limit`, or

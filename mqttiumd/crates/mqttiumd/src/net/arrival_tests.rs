@@ -246,7 +246,7 @@ fn a_silent_connection_is_closed_at_its_time_and_looked_at_once() {
 /// A thread that comes back to a silent connection after its time looks at the
 /// socket before it decides: the record may have come while it was away, and
 /// nothing has told it yet. So it does before a client is late, and before it
-/// is closed.
+/// is closed. The coordinator is told of the late ones, whose rooms it can take.
 #[test]
 fn a_record_that_came_in_time_is_heard_by_a_late_thread() {
     let pki = pki();
@@ -259,13 +259,15 @@ fn a_record_that_came_in_time_is_heard_by_a_late_thread() {
         for sent in [&hello[..hello.len() - 1], &hello] {
             let (server, mut socket) = socket_pair();
             // No thread serves this connection: the test takes its turns.
-            let (core, _connection) = open_on(&pool, server, Wake::new(), None, true).unwrap();
+            let wake = Wake::new();
+            let (core, _connection) = open_on(&pool, server, wake.clone(), None, true).unwrap();
             let mut arrival = Arrival::new(core, listener(&pki, &places, time));
             if late {
                 arrival.accepted -= time / LATE_PART;
             }
             assert!(matches!(arrival.wait(scratch), Ok(Some(_))));
             assert_eq!(places.late(), usize::from(late));
+            assert_eq!(wake.take_sets_for_test().len(), usize::from(late));
             socket.write_all(sent).unwrap();
             within("the bytes never came", || {
                 let mut buffer = [0; RECORD];
@@ -280,6 +282,7 @@ fn a_record_that_came_in_time_is_heard_by_a_late_thread() {
                 assert_eq!(turn.err(), Some("tls_handshake_deadline"));
             } else {
                 assert!(matches!(turn, Ok(Some(_))) && places.late() == 1);
+                assert_eq!(wake.take_sets_for_test().len(), 1);
             }
             places.leave(&arrival.core);
             assert_eq!((places.late(), places.taken_and_waiting()), (0, (0, 0)));

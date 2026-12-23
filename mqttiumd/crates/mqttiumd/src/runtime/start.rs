@@ -2072,12 +2072,12 @@ pub(super) fn accept_some(
     let first = runtime.first_lane;
     let (last, next) = acceptors.split_at(first.min(acceptors.len()));
     for (lane, acceptor) in (first..).zip(next).chain((0..).zip(last)) {
-        let before = runtime.progress;
+        let before = runtime.generation;
         match accept_lane(runtime, acceptor, cancel)? {
             Some(lane_drained) => drained &= lane_drained,
             None => return Ok(None),
         }
-        if runtime.progress != before {
+        if runtime.generation != before {
             runtime.first_lane = lane + 1;
         }
     }

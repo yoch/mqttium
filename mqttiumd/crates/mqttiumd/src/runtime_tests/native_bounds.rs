@@ -489,10 +489,14 @@ fn late_connections_lose_their_room_on_a_full_broker_only() {
         let first = held(runtime)[0];
         until(runtime, |r| r.listeners[0].places.late() == 4);
         // Eight rooms are free, and those four can be: six at once leave six.
-        for n in 0..8 {
-            assert_eq!(taken_at_once(runtime, clients, 1), n != 6);
-            until_taken(runtime, 0);
+        for _ in 0..6 {
+            assert!(taken_at_once(runtime, clients, 1));
         }
+        assert!(!taken_at_once(runtime, clients, 1), "a seventh was taken");
+        until_taken(runtime, 0);
+        // It has a room as one of the six is late, and the next as two are.
+        until(runtime, |r| r.listeners[1].places.late() >= 2);
+        assert!(taken_at_once(runtime, clients, 1));
         let numbers = |held: std::ops::Range<u64>| held.map(|n| first + n).collect::<Vec<_>>();
         assert_eq!(held(runtime), numbers(0..12), "one was closed");
         assert!(!taken_at_once(runtime, clients, 1), "the broker is full");
@@ -522,6 +526,57 @@ fn late_connections_lose_their_room_on_a_full_broker_only() {
             [(2, 0), (2, 4)]
         );
     });
+}
+
+/// A full broker, where one silent client has the last room of each of the TLS
+/// listeners `flooded`, and the next one is always there. A client of the
+/// plain listener comes: how many of those silent ones are taken before it.
+fn taken_before_a_plain_client(flooded: &[u16]) -> usize {
+    let mut before = 0;
+    with_runtime(128, |runtime, directory| {
+        // A client is late after a quarter of a second.
+        twelve_rooms(runtime, directory, Duration::from_secs(2));
+        let clients = &mut Vec::new();
+        for _ in flooded.len()..12 {
+            assert!(taken_at_once(runtime, clients, 2));
+        }
+        for &listener in flooded {
+            assert!(taken_at_once(runtime, clients, listener));
+        }
+        let first = runtime.generation;
+        assert!(!taken_at_once(runtime, clients, 2));
+        let deadline = Instant::now() + PATIENCE;
+        while runtime.accept_waits(crate::security::ListenerId(2)) {
+            for &listener in flooded {
+                if !runtime.accept_waits(crate::security::ListenerId(listener)) {
+                    taken_at_once(runtime, clients, listener);
+                }
+            }
+            pump(runtime);
+            runtime.accept_newcomers().unwrap();
+            before = usize::try_from(runtime.generation.get() - first.get()).unwrap();
+            assert!(before <= 8 && Instant::now() < deadline, "never served");
+            thread::sleep(Duration::from_millis(1));
+        }
+    });
+    // It is the last of those counted.
+    before - 1
+}
+
+/// The room of a late connection goes to the newcomer it was taken for: a
+/// client that waits for the last room of a full broker has the first that
+/// comes, however many silent ones follow each other on another listener.
+#[test]
+fn a_room_goes_to_the_newcomer_it_was_taken_for() {
+    assert_eq!(taken_before_a_plain_client(&[0]), 0);
+}
+
+/// The same beside two such listeners, with the last two rooms: at most one of
+/// each comes before it.
+#[test]
+fn two_floods_do_not_keep_the_last_rooms_for_themselves() {
+    let before = taken_before_a_plain_client(&[0, 1]);
+    assert!(before <= 2, "behind {before} silent clients");
 }
 
 /// The lane of `listener` with `count` transports accepted, and its other end.
@@ -587,6 +642,32 @@ fn the_lanes_share_the_close_credit_in_turn() {
             // Each connection owes two closing facts.
             runtime.limits.closing_inputs = 2 * connections;
             start::accept_some(runtime, &acceptors, &cancel).unwrap();
+            taken.push([0, 1].map(|n| runtime.listeners[n].open));
+        }
+        assert_eq!(taken, [[1, 0], [1, 1], [2, 1], [2, 2]]);
+    });
+}
+
+/// The rooms that come back on a full broker go to the lanes in turn, when
+/// each has a client at each pass: a client refused is not one served.
+#[test]
+fn the_lanes_share_the_rooms_in_turn() {
+    with_runtime(128, |runtime, _directory| {
+        runtime.listeners = [0, 1]
+            .map(|id| {
+                let mut listener = ListenerRuntime::single(None).remove(0);
+                listener.id = crate::security::ListenerId(id);
+                listener
+            })
+            .into();
+        let mut clients = Vec::new();
+        let cancel = AtomicBool::new(false);
+        let mut taken = Vec::new();
+        for connections in 1..=4 {
+            runtime.limits.connections = connections;
+            let (first, _first) = accepted_on(0, 1, &mut clients);
+            let (second, _second) = accepted_on(1, 1, &mut clients);
+            start::accept_some(runtime, &[first, second], &cancel).unwrap();
             taken.push([0, 1].map(|n| runtime.listeners[n].open));
         }
         assert_eq!(taken, [[1, 0], [1, 1], [2, 1], [2, 2]]);

@@ -1824,11 +1824,11 @@ pub enum ConnectAdmission {
 }
 
 /// A transport accepted when there was no room for it: it waits
-/// (`Runtime::newcomer_waits`), and those of its listener behind it.
+/// (`Runtime::next_newcomer`), and those of its listener behind it.
 struct Newcomer {
     listener: ListenerId,
     stream: std::net::TcpStream,
-    /// The late connection whose room it took, if any.
+    /// The late connection whose room it took, if any: the room is for it.
     room_of: Option<ConnectionGeneration>,
 }
 
@@ -1856,7 +1856,7 @@ struct Runtime<'a> {
     /// the order in which they came.
     newcomers: Vec<Newcomer>,
     /// The acceptor's lane a pass reads first: the one after the last that had
-    /// something to take. They share what room and close credit there is.
+    /// a connection taken. They share what room and close credit there is.
     first_lane: usize,
     /// The configuration of the pinned-certificate listener, if there is
     /// one (`SecurityMode::PinnedMtls`; never with another listener).
@@ -5147,33 +5147,48 @@ impl Runtime<'_> {
             || self.accept_waits_for_close_credit()
     }
 
-    /// Whether there is still no room for `newcomer`: the connection whose
-    /// room it took counts until its end is processed.
-    fn newcomer_waits(&self, newcomer: &Newcomer) -> bool {
-        newcomer
-            .room_of
-            .is_some_and(|taken| self.peers.contains_key(&taken) || self.retiring.holds(taken))
-            || matches!(self.room(newcomer.listener), Room::Later)
+    /// The newcomer to serve now: one whose own room has come back, as the end
+    /// of the connection it took it from is processed, else the first there is
+    /// some room for.
+    fn next_newcomer(&self) -> Option<usize> {
+        if self.accept_waits_for_close_credit() {
+            return None;
+        }
+        let own_room = |newcomer: &Newcomer| {
+            newcomer.room_of.is_some_and(|taken| {
+                !self.peers.contains_key(&taken) && !self.retiring.holds(taken)
+            })
+        };
+        let some_room = |newcomer: &Newcomer| {
+            newcomer.room_of.is_none() && !matches!(self.room(newcomer.listener), Room::Later)
+        };
+        let first = self.newcomers.iter().position(own_room);
+        first.or_else(|| self.newcomers.iter().position(some_room))
     }
 
-    /// Whether a transport that waited for room can now be taken.
+    /// Whether a transport that waited for room can now be served.
     pub(super) fn newcomer_is_ready(&self) -> bool {
-        let ready = |newcomer| !self.newcomer_waits(newcomer);
-        self.newcomers.iter().any(ready) && !self.accept_waits_for_close_credit()
+        self.next_newcomer().is_some()
     }
 
-    /// Takes the transports that waited for room once there is some: they
-    /// come before those of the lanes.
+    /// Serves the transports that wait for room as long as there is some: they
+    /// come before those of the lanes. One that takes the room of a late
+    /// connection keeps its turn until it has it.
     pub(super) fn accept_newcomers(&mut self) -> Result<(), Failure> {
-        let mut index = 0;
-        while index < self.newcomers.len() && !self.accept_waits_for_close_credit() {
-            if self.newcomer_waits(&self.newcomers[index]) {
-                index += 1;
+        while let Some(index) = self.next_newcomer() {
+            self.progress = self.progress.wrapping_add(1);
+            let newcomer = &self.newcomers[index];
+            if newcomer.room_of.is_none()
+                && let Room::Late(of) = self.room(newcomer.listener)
+            {
+                let on = self.listeners.get(of.index());
+                // None if that one had a place meanwhile: it looks again.
+                let taken = on.and_then(|on| on.places.take_room());
+                self.newcomers[index].room_of = taken.map(ConnectionGeneration::new);
                 continue;
             }
             let newcomer = self.newcomers.remove(index);
-            self.progress = self.progress.wrapping_add(1);
-            self.accept(newcomer.listener, newcomer.stream)?;
+            self.enter(newcomer.listener, newcomer.stream)?;
         }
         Ok(())
     }
@@ -5188,6 +5203,9 @@ impl Runtime<'_> {
         let Some(on) = self.listeners.get(listener.index()) else {
             return Room::None;
         };
+        if self.session_requests.len() >= self.limits.connections {
+            return Room::None;
+        }
         #[cfg(test)]
         assert_eq!(
             on.arriving,
@@ -5281,13 +5299,38 @@ impl Runtime<'_> {
     }
 
     /// Takes the transport `stream` of `listener`, whether it has become a
-    /// peer. When there is no room yet (`Runtime::room`) it waits for some; it
-    /// is refused when none can come.
+    /// peer. When there is no room yet (`Runtime::room`) it waits for some
+    /// (`accept_newcomers`); it is refused when none can come.
     fn accept(
         &mut self,
         listener: ListenerId,
         stream: std::net::TcpStream,
     ) -> Result<bool, Failure> {
+        if matches!(self.room(listener), Room::Late(_) | Room::Later) {
+            self.newcomers.push(Newcomer {
+                listener,
+                stream,
+                room_of: None,
+            });
+            return Ok(false);
+        }
+        self.enter(listener, stream)
+    }
+
+    /// Makes a peer of the transport `stream` of `listener`, or refuses it at a
+    /// limit.
+    fn enter(
+        &mut self,
+        listener: ListenerId,
+        stream: std::net::TcpStream,
+    ) -> Result<bool, Failure> {
+        // Retiring threads count against the same hard connection budget.
+        let full = self.peers.len() + self.retiring.len() >= self.limits.connections;
+        let listener_full = self
+            .listeners
+            .get(listener.index())
+            .and_then(|held| held.max_connections)
+            .is_some_and(|max| self.connections_of(listener) >= max);
         let close_reserved = self
             .peers
             .len()
@@ -5298,29 +5341,10 @@ impl Runtime<'_> {
             })
             .is_some_and(|required| required <= self.limits.closing_inputs);
         let sessions_full = self.session_requests.len() >= self.limits.connections;
-        let full = self.peers.len() + self.retiring.len() >= self.limits.connections;
-        let room = self.room(listener);
-        if !sessions_full && matches!(room, Room::Late(_) | Room::Later) {
-            let room_of = match room {
-                // None if it had a place meanwhile: the newcomer waits.
-                Room::Late(of) => self
-                    .listeners
-                    .get(of.index())
-                    .and_then(|on| on.places.take_room())
-                    .map(ConnectionGeneration::new),
-                _ => None,
-            };
-            self.newcomers.push(Newcomer {
-                listener,
-                stream,
-                room_of,
-            });
-            return Ok(false);
-        }
         let code = if full || !close_reserved || sessions_full {
             Some("connection_limit")
         } else {
-            matches!(room, Room::None).then_some("listener_connection_limit")
+            listener_full.then_some("listener_connection_limit")
         };
         if let Some(code) = code {
             let _ = stream.shutdown(std::net::Shutdown::Both);
