@@ -7,7 +7,11 @@
   "issues": [
     648
   ],
-  "tests": [],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-store-api/src/lib.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/session_deadlines.rs",
+    "mqttiumd/crates/mqttiumd/src/session_time.rs"
+  ],
   "mutant_actions": {},
   "witnesses": {},
   "configs": [
@@ -80,10 +84,12 @@
       "expect": "violation",
       "invariant": "NeverAhead",
       "fixed_by": "71b662aee",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/session_time.rs",
+          "test": "a_stop_is_counted_between_two_civil_times_that_are_known"
+        }
+      ]
     },
     {
       "config": "MBrokerClock-released-clock-never-set.cfg",
@@ -91,110 +97,132 @@
       "expect": "violation",
       "invariant": "NothingExpiresEarly",
       "fixed_by": "71b662aee",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/session_time.rs",
+          "test": "a_run_whose_clock_was_not_set_counts_no_stop_on_either_side"
+        }
+      ]
     },
     {
       "config": "MBrokerClock-mut-unknown-is-recorded.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NothingExpiresEarly",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/session_time.rs",
+          "test": "a_run_records_its_civil_clock_once_it_is_set"
+        }
+      ]
     },
     {
       "config": "MBrokerClock-mut-unknown-is-counted.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NothingExpiresEarly",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/session_time.rs",
+          "test": "a_stop_is_counted_between_two_civil_times_that_are_known"
+        }
+      ]
     },
     {
       "config": "MBrokerClock-mut-not-counted-keeps-the-time.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NothingExpiresEarly",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/session_time.rs",
+          "test": "a_stop_is_counted_between_two_civil_times_that_are_known"
+        }
+      ]
     },
     {
       "config": "MBrokerClock-mut-a-clock-of-1970-is-known.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NothingExpiresEarly",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/session_time.rs",
+          "test": "a_stop_is_counted_between_two_civil_times_that_are_known"
+        }
+      ]
     },
     {
       "config": "MBrokerClock-mut-a-command-advances-an-unknown-time.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NothingExpiresEarly",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-api/src/lib.rs",
+          "test": "a_command_leaves_the_anchor_at_its_instant_and_never_before_it"
+        }
+      ]
     },
     {
       "config": "MBrokerClock-mut-same-clock-by-the-civil-one.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "LateAsTheTableSays",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/session_time.rs",
+          "test": "a_stop_is_counted_between_two_civil_times_that_are_known"
+        }
+      ]
     },
     {
       "config": "MBrokerClock-mut-a-stop-can-be-negative.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NeverBackwards",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-api/src/lib.rs",
+          "test": "the_brokers_time_follows_its_clock_and_counts_a_break_by_the_civil_one"
+        }
+      ]
     },
     {
       "config": "MBrokerClock-mut-known-is-forgotten.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NothingKnownIsLost",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/session_time.rs",
+          "test": "a_stop_is_counted_between_two_civil_times_that_are_known"
+        }
+      ]
     },
     {
       "config": "MBrokerClock-mut-a-clean-stop-writes-nothing.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NothingKnownIsLost",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/session_deadlines.rs",
+          "test": "a_clean_stop_anchors_a_clock_that_was_set"
+        }
+      ]
     },
     {
       "config": "MBrokerClock-mut-the-hardware-clock-counts-after-an-unknown-run.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NothingExpiresEarly",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/session_time.rs",
+          "test": "a_stop_is_counted_between_two_civil_times_that_are_known"
+        }
+      ]
     },
     {
       "config": "MBrokerClock-reach-written-back-before-a-new-store.cfg",
