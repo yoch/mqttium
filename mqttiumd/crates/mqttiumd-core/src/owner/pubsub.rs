@@ -2953,9 +2953,10 @@ impl Owner {
                 next: None,
             }));
         }
-        // No replay goes page by page yet, so no page has a frontier.
-        if frontier.is_some()
-            || items.len() > WORK_PAGE_LIMIT as usize
+        // Nothing committed after the start of a replay under way is shown.
+        if items.len() > WORK_PAGE_LIMIT as usize
+            || frontier
+                .is_some_and(|frontier| items.last().is_some_and(|last| last.order_rev > frontier))
             || items.windows(2).any(|w| w[0].cursor() >= w[1].cursor())
             || read
                 .after
@@ -4722,16 +4723,22 @@ impl Owner {
                     .is_some_and(|s| !self.pubsub.non_inline_by_session.contains_key(&s))
                     && self.pubsub.control.is_none()
                     && self.pubsub.retained.is_none();
-                let page_items = match input {
-                    Input::WorkPage { items, .. } => items.as_slice(),
-                    _ => &[],
+                let (page_items, frontier) = match input {
+                    Input::WorkPage {
+                        items, frontier, ..
+                    } => (items.as_slice(), *frontier),
+                    _ => (&[][..], None),
                 };
+                // The copies of a replay under way will stand at or before
+                // the frontier, and more rows may wait behind it: such a
+                // page has not read to the end, nor passed any row for good.
+                let whole = frontier.is_none();
                 let (generation, allow_advance) = self.pubsub.connections.complete_page(
                     connection,
                     discard,
                     next,
                     page_items,
-                    no_pending_non_inline,
+                    whole && no_pending_non_inline,
                 )?;
                 if !discard {
                     let Input::WorkPage { items, .. } = input else {
@@ -4777,6 +4784,7 @@ impl Owner {
                     // advance whenever no dirty notification at or below `high`
                     // was missed and no lower non-inline admission is pending.
                     if allow_advance
+                        && whole
                         && self.inline_claim_enabled
                         && self.pubsub.control.is_none()
                         && self.pubsub.retained.is_none()
