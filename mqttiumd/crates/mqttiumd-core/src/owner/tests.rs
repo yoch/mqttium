@@ -5819,7 +5819,7 @@ fn a_client_that_does_not_read_makes_the_room_of_the_qos0_messages() {
             told += 1;
             lost += u64::from(receivers);
         }
-        assert!(world.owner.pubsub.volatile.bytes <= 1 << 20);
+        assert!(world.owner.pubsub.volatile.counted() <= 1 << 20);
     }
     assert_eq!(read, (1..=COUNT).collect::<Vec<_>>());
     assert!(world.owner.connections_to_hurry().is_empty());
@@ -6605,7 +6605,7 @@ fn a_live_qos0_message_waits_for_the_last_answer_of_an_earlier_command() {
         Last::FencedThenCommitted,
     ] {
         let mut world = burst_world();
-        let (mut effect, mut command, _) = retained_qos0_to_one_absent(&mut world);
+        let (mut effect, mut command, _) = retained_qos0_to_one_absent(&mut world, 1);
         world.applied(connect(13, b"p1-b"));
         world.applied(product_settings(13, 8));
         let _ = world.drain();

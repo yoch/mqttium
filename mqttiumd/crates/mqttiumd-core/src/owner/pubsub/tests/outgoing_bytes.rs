@@ -2,6 +2,7 @@
 //! `carried_bytes`), and the bound on it.
 use super::*;
 use crate::contract::ids::EffectSeq;
+use crate::owner::connections::PAGE_BYTES;
 
 /// A message to a topic of `topic` bytes, with a payload of `payload`.
 fn message(order: u64, topic: usize, payload: usize) -> LiveMessage {
@@ -94,7 +95,7 @@ fn check(queue: &VolatileQueue) {
 /// gone. The connections with an odd number are TLS ones.
 #[test]
 fn the_queue_counts_what_its_records_hold() {
-    let mut queue = VolatileQueue::new(NonZeroU32::new(512).unwrap(), 16).unwrap();
+    let mut queue = VolatileQueue::new(512, 16);
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
     let mut draw = |below: usize| {
         state ^= state << 13;
@@ -197,7 +198,7 @@ fn the_queue_counts_what_its_records_hold() {
 /// message, and a payload that they share comes back with its last place.
 #[test]
 fn what_waits_at_the_connections_that_hold_the_most_leaves_first() {
-    let mut queue = VolatileQueue::new(NonZeroU32::new(512).unwrap(), 16).unwrap();
+    let mut queue = VolatileQueue::new(512, 16);
     let mut park = |order, payload, receivers: &[u64]| {
         let shared = alloc::sync::Arc::new(message(order, 0, payload).into());
         for &receiver in receivers {
@@ -238,7 +239,7 @@ fn effect(seq: u64) -> EffectId {
 /// one receiver at least when it is empty.
 #[test]
 fn a_queue_has_room_for_as_many_receivers_as_its_bytes_hold() {
-    let mut queue = VolatileQueue::new(NonZeroU32::new(30).unwrap(), 16).unwrap();
+    let mut queue = VolatileQueue::new(30, 16);
     let one = message(1, 44, 1_000);
     let (payload, part) = (1_000, RECEIVER_BYTES + 44);
     assert_eq!(one.bytes(3), payload + 3 * part);

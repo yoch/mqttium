@@ -5158,7 +5158,7 @@ impl Owner {
     }
 
     /// The message at `slot` was given to its connection.
-    fn content_given(&mut self, slot: usize, sent: Sent) {
+    pub(super) fn content_given(&mut self, slot: usize, sent: Sent) {
         self.pubsub.deliveries.give(slot, sent);
         self.count_for_room(slot, sent.connection);
     }

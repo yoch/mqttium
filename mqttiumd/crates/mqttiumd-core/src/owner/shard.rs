@@ -2108,7 +2108,6 @@ mod tests {
         );
         assert!(matches!(out, StepOutcome::Applied { .. }));
         let batch = coord.take_last_delegated_qos0().unwrap();
-        let shared = Arc::new(QueuedMessage::from(batch.message));
         let policy = || Arc::new(AliceReads);
         coord.set_access(policy());
         for (mut shard, session, user, sent) in [
@@ -2125,11 +2124,15 @@ mod tests {
                 .copied()
                 .unwrap();
             let generation = target.connection.unwrap().generation;
+            let one = DelegatedQos0Batch {
+                message: batch.message.clone(),
+                targets: vec![target],
+            };
             shard
                 .shard_attach_session(session, reader, Revision::new(2), generation, 2, 4096)
                 .unwrap();
             let mut queued = Taking(Vec::new());
-            shard.step_shard_qos0(&shared, target, Some(&mut queued));
+            shard.step_shard_qos0(&one, Some(&mut queued));
             shard.shard_set_access(policy(), coord.access_revision());
             let continuation = (queued.0.iter())
                 .find_map(|e| match e.effect() {

@@ -17,6 +17,11 @@ impl super::VolatileQueue {
         queued.extend(self.pending.iter().cloned());
         (inflight, queued)
     }
+
+    /// What its messages count.
+    pub(in crate::owner) fn counted(&self) -> u64 {
+        self.taken_bytes()
+    }
 }
 
 /// Used by the tests only.
@@ -7876,7 +7881,12 @@ fn an_offline_session_gives_its_payload_way_and_reads_it_back() {
     let page = owner.pubsub.outgoing_limit - loaded + 1;
     assert_eq!(owner.evict_unsendable_payloads(page), loaded);
     assert_eq!(owner.pubsub.loaded_bytes(), 0);
-    assert!(owner.pubsub.deliveries.lacks_content(TARGET));
+    assert!(
+        owner
+            .pubsub
+            .deliveries
+            .lacks_content(TARGET, owner.message_now)
+    );
     let row = owner.pubsub.delivery(store[0].delivery).unwrap();
     assert!(
         owner.pubsub.deliveries.row(row).claim.is_some(),
