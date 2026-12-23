@@ -1249,8 +1249,8 @@ fn directive_limits(acc: &mut Accumulator, line: &Line<'_>) -> bool {
             );
         }
         "mqttiumd_stored_messages_limit" => {
-            use crate::stored_memory::StoredMessagesLimit;
-            match StoredMessagesLimit::parse(rest) {
+            use crate::stored_memory::SizeSetting;
+            match SizeSetting::parse(rest) {
                 Some(limit) => {
                     acc.settings.stored_messages_limit = Some(limit);
                     acc.record(
@@ -1266,7 +1266,29 @@ fn directive_limits(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                     line_no,
                     directive,
                     DirectiveStatus::Blocking,
-                    format!("{directive} expects {}", StoredMessagesLimit::EXPECTED),
+                    format!("{directive} expects {}", SizeSetting::EXPECTED),
+                ),
+            }
+        }
+        "mqttiumd_outgoing_messages_limit" => {
+            use crate::stored_memory::SizeSetting;
+            match SizeSetting::parse(rest) {
+                Some(limit) => {
+                    acc.settings.outgoing_messages_limit = Some(limit);
+                    acc.record(
+                        path,
+                        line_no,
+                        directive,
+                        DirectiveStatus::Equivalent,
+                        format!("the outgoing messages, on their way to the clients, take at most {limit} (a percentage: of the memory, read at the start; a size: bytes): half for those at QoS 0, half for those loaded from the store, in equal parts for the delivery shards; a QoS 0 message past it is dropped for the receivers it has no room for, a QoS 1 or 2 message waits in the store"),
+                    );
+                }
+                None => acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Blocking,
+                    format!("{directive} expects {}", SizeSetting::EXPECTED),
                 ),
             }
         }

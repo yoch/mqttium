@@ -150,6 +150,7 @@ const OPS_KINDS: &[&str] = &[
     "message_expiry_clock",
     "message_expiry_retry_exhausted",
     "mosquitto_db_found",
+    "outgoing_messages_limit",
     "packet_refused",
     "policy_reload_completed",
     "policy_reload_deferred",

@@ -6,7 +6,7 @@ use std::time::Duration;
 use mqttiumd_contract::session::SessionExpiry;
 
 use crate::capacities::{Capacities, Written};
-use crate::stored_memory::StoredMessagesLimit;
+use crate::stored_memory::SizeSetting;
 
 /// Mosquitto's default `max_queued_messages`.
 pub const DEFAULT_MAX_QUEUED_MESSAGES: u32 = 1_000;
@@ -61,7 +61,11 @@ pub struct Settings {
     /// `mqttiumd_stored_messages_limit`: what the stored messages may take
     /// of the memory, or of the file system of a `durable` store; `None`:
     /// 25% of it, or 256 MiB where the system does not tell it.
-    pub stored_messages_limit: Option<StoredMessagesLimit>,
+    pub stored_messages_limit: Option<SizeSetting>,
+    /// `mqttiumd_outgoing_messages_limit`: what the messages on their way to
+    /// the clients may take of the memory; `None`: 6% of it, and 128 MiB at
+    /// least.
+    pub outgoing_messages_limit: Option<SizeSetting>,
     /// The time bounds of the run (`mqttiumd_*_timeout`).
     pub bounds: Bounds,
     /// `mqttiumd_tls_max_handshakes`: TLS handshakes in progress at once;
@@ -124,6 +128,7 @@ impl Default for Settings {
             events_max_bytes: crate::events::MAX_LOG as u64,
             log_checkpoint_bytes: mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
             stored_messages_limit: None,
+            outgoing_messages_limit: None,
             bounds: Bounds::DEFAULT,
             tls_max_handshakes: crate::security::MAX_UNAUTHENTICATED,
             client_chain: crate::security::ClientChain::DEFAULT,
@@ -465,6 +470,7 @@ impl Settings {
             inflight_311: self.inflight_311,
             max_queued_messages: self.max_queued_messages,
             message_size_limit: self.message_size_limit,
+            outgoing_bytes: Applied::DEFAULT.outgoing_bytes,
             connection_messages: self.connection_messages,
             max_packet_size: self.max_packet_size,
             bounds: self.bounds,
@@ -607,6 +613,10 @@ pub struct Applied {
     pub inflight_311: u16,
     pub max_queued_messages: u32,
     pub message_size_limit: Option<u32>,
+    /// What the QoS 0 messages on their way to the clients, and apart those
+    /// loaded from the store, may take in the core, or in each delivery shard:
+    /// the start sizes it (`Outgoing::half`).
+    pub outgoing_bytes: u64,
     pub connection_messages: bool,
     /// `max_packet_size`: the Maximum Packet Size announced to MQTT 5
     /// clients and applied to what they send; `None`: the broker's own.
@@ -628,6 +638,7 @@ impl Applied {
         inflight_311: DEFAULT_INFLIGHT_311,
         max_queued_messages: DEFAULT_MAX_QUEUED_MESSAGES,
         message_size_limit: None,
+        outgoing_bytes: crate::stored_memory::Outgoing::LEAST / 2,
         connection_messages: true,
         max_packet_size: None,
         bounds: Bounds::DEFAULT,
@@ -773,20 +784,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `mqttiumd_stored_messages_limit` is a percentage or a size; any other
-    /// value refuses the configuration, and a reload that changes it names it.
+    /// `mqttiumd_stored_messages_limit` and `mqttiumd_outgoing_messages_limit`
+    /// are a percentage or a size; any other value refuses the configuration,
+    /// and a reload that changes one names it.
     #[test]
-    fn the_stored_messages_limit_is_a_percentage_or_a_size() {
-        let dir = directory("stored-messages-limit");
-        let line = |value: &str| format!("mqttiumd_stored_messages_limit {value}\n");
+    fn the_limits_of_the_messages_are_a_percentage_or_a_size() {
+        type Read = fn(&Settings) -> Option<SizeSetting>;
+        let settings: [(&str, Read); 2] = [
+            ("mqttiumd_stored_messages_limit", |s| {
+                s.stored_messages_limit
+            }),
+            ("mqttiumd_outgoing_messages_limit", |s| {
+                s.outgoing_messages_limit
+            }),
+        ];
+        for (directive, read) in settings {
+            a_percentage_or_a_size(directive, read);
+        }
+    }
+
+    fn a_percentage_or_a_size(directive: &str, read: fn(&Settings) -> Option<SizeSetting>) {
+        let dir = directory(directive);
+        let line = |value: &str| format!("{directive} {value}\n");
         for (lines, limit) in [
             (String::new(), None),
-            (line("10%"), Some(StoredMessagesLimit::Percent(10))),
-            (line("2G"), Some(StoredMessagesLimit::Bytes(2 << 30))),
+            (line("10%"), Some(SizeSetting::Percent(10))),
+            (line("2G"), Some(SizeSetting::Bytes(2 << 30))),
         ] {
             let (report, settings) = configured(&dir, &lines);
             assert!(report.ok, "{lines}: {:?}", report.errors);
-            assert_eq!(settings.unwrap().stored_messages_limit, limit);
+            assert_eq!(read(&settings.unwrap()), limit);
         }
         for value in ["0%", "101%", "12", "2 G", "all", ""] {
             let (report, settings) = configured(&dir, &line(value));
@@ -799,7 +826,7 @@ mod tests {
         };
         assert_eq!(
             crate::runtime::reload::restart_required(&parsed(""), &parsed(&line("10%"))),
-            ["mqttiumd_stored_messages_limit"]
+            [directive]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

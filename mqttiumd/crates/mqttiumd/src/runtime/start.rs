@@ -774,6 +774,18 @@ pub fn run(config: Config) -> Result<(), Failure> {
     let delivery_shards = config
         .delivery_shards
         .min(crate::delivery_shard::MAX_DELIVERY_SHARDS);
+    let outgoing = crate::stored_memory::Outgoing::at_start(
+        config.settings.outgoing_messages_limit,
+        delivery_shards,
+    )
+    .map_err(|failure| refused(&events, failure))?;
+    limits.settings.outgoing_bytes = outgoing.half();
+    events
+        .emit(
+            "outgoing_messages_limit",
+            json!({"details": outgoing.details()}),
+        )
+        .map_err(event_failure)?;
     let use_direct = matches!(
         config.storage_mode,
         crate::writer::StorageMode::Volatile { .. }
@@ -2854,7 +2866,7 @@ pub(super) fn run_inner_with(
                 "outgoing_metadata": limits.outgoing_bindings,
                 "outgoing_packet_identifier_max": u16::MAX,
                 "outgoing_packet_identifier_probe_limit": pi_candidate_limit,
-                "outgoing_payload_bytes": 64*1024*1024,
+                "outgoing_payload_bytes": limits.settings.outgoing_bytes,
                 "work_page_items": 8,
                 "work_scan_ms": 100,
                 "wildcard_subscriptions": true,

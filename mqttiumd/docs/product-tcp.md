@@ -181,6 +181,25 @@ is free, or taken by the store already), `stored_bytes`, the whole, and its
 shares `message_bytes`, `retained_bytes` and `will_bytes`. A limit above
 `available_bytes` draws a start-up warning.
 
+`mqttiumd_outgoing_messages_limit` is the limit of the outgoing messages, those
+on their way to the clients: half of it for those at QoS 0 that wait for the
+turn of their client, half for those at QoS 1 and 2 loaded from the store to be
+sent. It is a percentage of the memory of the machine, or of its container, or
+a size, written as above. Where it is not written, it is 6%, and never less
+than 128 MiB. With delivery shards, each has an equal part. The incoming
+messages, being accepted, do not count in it: they have 64 MiB of their own.
+
+A QoS 0 message counts its payload once, and its topic, its properties and 256
+bytes for each receiver; one at QoS 1 or 2 counts its payload, its topic and
+its properties for each. A QoS 0 message that has no room for all its receivers
+reaches those it has room for and is lost for the others: the journal's
+`qos0_dropped` record gives their number (`receivers`), with the reason
+`capacity_exceeded`. One at QoS 1 or 2 waits in the store. A message alone is
+always sent, so no limit is too small to work. The journal's
+`outgoing_messages_limit` record gives what the run obtained: `setting`, `of`
+and `total_bytes` as above, `outgoing_bytes`, the whole, `parts`, and what each
+part may take of each kind, `qos0_bytes` and `loaded_bytes`.
+
 **A store under other limits.** The limits belong to the run, not to the store.
 Higher ones never refuse a start. An amount the store holds more of does,
 `mqttiumd_stored_messages_limit` written as a size among them: the start is
@@ -698,7 +717,7 @@ With the default capacities there are 32,768 incoming exchange entries, eight
 for each session the broker can hold (`global_max_clients`) whatever
 `--max-connections`
 ([ADR 0061](decisions/0061-session-exchange-bound.md)), and a separate
-outgoing delivery table of 65,536 entries with 64 MiB of loaded payload: one
+outgoing delivery table of 65,536 entries: one
 entry for every reference the durable account admits, since a restart hands
 that table every stored delivery, those queued for absent sessions included.
 The outgoing identifier bindings (a PUBREL's packet identifier bound to its
@@ -707,11 +726,9 @@ coordinator and each delivery shard alike, whatever `--max-connections`, since
 each binding names a distinct live delivery row. They are not the PUBLISH
 window: PUBRELs a resumed session is sent again take no place of the new
 connection's window, so one connection may hold more bindings than its window.
-QoS 0 fanout has
-a volatile queue of 32,768 entries whose payload is charged per recipient
-reference, although immutable payload bytes are shared, against a limit of
-64 MiB. A new fanout that does not fit is dropped as a batch with
-`capacity_exceeded`. The frozen profile had 128 entries and 4 MiB for each. The durable
+QoS 0 messages have
+a volatile queue of 32,768 entries. The memory of both is that of
+`mqttiumd_outgoing_messages_limit`. The frozen profile had 128 entries and 4 MiB for each. The durable
 account has 65,536 references and 32,768 exchange slots, and the memory
 `mqttiumd_stored_messages_limit` gives the stored messages, shared by incoming QoS 2 and claimed outgoing QoS 1 and 2. Seven eighths of the references are for the messages, the whole for those the Wills become. For outgoing QoS 1 and 2 the broker caps the active PUBLISH window at
 256 per connection and honors a smaller Receive Maximum from the peer. The
@@ -900,9 +917,9 @@ cannot replay it. The owner records `qos0_dropped` with origin, target when
 applicable, and one of `message_expired`, `temporal_uncertain`,
 `no_subscribers`, `destination_absent`, `capacity_exceeded`,
 `packet_too_large`, `connection_closed`, `output_saturated` or
-`write_failed`. An unavailable fanout budget drops the new batch; a closed,
-absent, slow/saturated or undersized destination can lose its own delivery while
-independent destinations and controls progress. A local or ambiguous write
+`write_failed`. Each receiver loses the message on its own: one the memory or
+the queue has no room for, or a closed, absent, slow/saturated or undersized
+one, while the others and the controls progress. A local or ambiguous write
 outcome never grants a new attempt on another connection.
 
 ## Durable obligations delivered at QoS 0

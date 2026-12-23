@@ -1172,6 +1172,28 @@ fn the_longest_topics_are_served() {
     }
 }
 
+/// `mqttiumd_outgoing_messages_limit` 8M, 2 MiB for the QoS 0 messages of each
+/// of two shards: one of 1 MiB reaches its eight receivers, since its payload
+/// is counted once.
+#[test]
+fn a_message_to_many_counts_its_payload_once() {
+    small("mqttiumd_outgoing_messages_limit 8M\n", |broker| {
+        let mut receivers: Vec<Client> = (0..8)
+            .map(|n| {
+                let (mut client, _) = Client::session(broker.addr, &format!("r{n}"), true, 0);
+                assert_eq!(client.subscribe(1, &[("big", 0)]), [0]);
+                client
+            })
+            .collect();
+        let (mut source, _) = Client::session(broker.addr, "source", true, 0);
+        let payload = vec![b'p'; 1 << 20];
+        source.send(&publish("big", 0, false, 0, None, &payload));
+        for receiver in &mut receivers {
+            assert!(receiver.next_message().payload == payload);
+        }
+    });
+}
+
 /// `mqttiumd_max_receivers` 2: a third subscriber of one filter is refused; a
 /// message that three subscribers would have through two filters goes to none,
 /// and to two once one gives up.
