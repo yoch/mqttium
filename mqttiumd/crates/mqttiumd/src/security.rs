@@ -1,6 +1,7 @@
 //! Static authentication and topic authorization at the transport boundary.
 
 use crate::codec;
+use mqttiumd_contract::ids::ConnectionGeneration;
 use mqttiumd_contract::packet::InboundPacket;
 use mqttiumd_store_sqlite::StoragePolicy;
 use rustls::client::danger::HandshakeSignatureValid;
@@ -14,7 +15,7 @@ use rustls::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::{Cursor, Read};
 use std::os::unix::fs::OpenOptionsExt;
@@ -165,6 +166,13 @@ pub struct ListenerRuntime {
     /// is refused at once, as Mosquitto refuses it. `None`: only the
     /// broker's bound.
     pub max_connections: Option<usize>,
+    /// Its open connections.
+    pub(crate) open: usize,
+    /// Its places for TLS handshakes.
+    pub(crate) places: Arc<crate::net::Places>,
+    /// Its TLS connections, the oldest first, whose client may not have sent
+    /// a whole record yet.
+    pub(crate) silent: BTreeSet<ConnectionGeneration>,
 }
 
 impl ListenerRuntime {
@@ -187,6 +195,9 @@ impl ListenerRuntime {
                 ..crate::config::SecurityScope::default()
             },
             max_connections: None,
+            open: 0,
+            places: crate::net::Places::new(MAX_UNAUTHENTICATED),
+            silent: BTreeSet::new(),
         }]
     }
 }

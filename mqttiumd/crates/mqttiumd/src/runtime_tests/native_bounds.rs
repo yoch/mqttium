@@ -314,10 +314,9 @@ fn a_stop_inside_a_pass_does_not_spend_the_credit_wait() {
     });
 }
 
-/// `mqttiumd_tls_max_handshakes`: with the configured count (8) of TLS
-/// handshakes in progress on a listener, the next transport of that
-/// listener is held back, while another TLS listener still admits one;
-/// the default (64) would admit it.
+/// `mqttiumd_tls_max_handshakes`: each TLS listener has its own places. A
+/// client past them waits, whatever the other listener has, until a
+/// handshake of its own listener ends, here by the close of its connection.
 #[test]
 fn the_tls_max_handshakes_holds_back_the_next_handshake() {
     with_runtime(128, |runtime, directory| {
@@ -339,154 +338,57 @@ fn the_tls_max_handshakes_holds_back_the_next_handshake() {
             identities: pki.join("identities.json"),
         })
         .unwrap();
-        // Two TLS listeners: the bound counts each apart.
-        runtime.listeners = ListenerRuntime::single(Some(&security));
-        let mut second = ListenerRuntime::single(Some(&security)).remove(0);
-        second.id = crate::security::ListenerId(1);
-        runtime.listeners.push(second);
-        let (first, other) = (
-            crate::security::ListenerId(0),
-            crate::security::ListenerId(1),
-        );
-        runtime.limits.settings.tls_max_handshakes = 8;
-        let mut clients = Vec::new();
-        for _ in 0..8 {
+        runtime.listeners = [0, 1]
+            .map(|id| {
+                let mut listener = ListenerRuntime::single(Some(&security)).remove(0);
+                listener.id = crate::security::ListenerId(id);
+                listener.places = net::Places::new(2);
+                listener
+            })
+            .into();
+        let places = |runtime: &Runtime<'_>| {
+            let of = |listener: &ListenerRuntime| listener.places.taken_and_waiting();
+            [&runtime.listeners[0], &runtime.listeners[1]].map(of)
+        };
+        let reach = |runtime: &mut Runtime<'_>, expected: [(usize, usize); 2]| {
+            let deadline = Instant::now() + PATIENCE;
+            while places(runtime) != expected {
+                assert!(Instant::now() < deadline, "{:?}", places(runtime));
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let hello = client_hello();
+        let stalled = |runtime: &mut Runtime<'_>, listener: u16| {
+            let (mut client, server) = test_connection();
             assert!(
-                runtime.admits_handshake(first),
-                "held back before the count"
+                runtime
+                    .accept(crate::security::ListenerId(listener), server)
+                    .unwrap()
             );
-            let (generation, previous_client) = peer(runtime);
-            drop(previous_client);
-            let (client, server) = test_connection();
-            // Silent clients: their handshakes stay in progress.
-            let io = net::spawn_tls(
-                server,
-                security.tls.clone(),
-                Some(security.policy.clone()),
-                rustls::ProtocolVersion::TLSv1_3,
-                PATIENCE,
-                crate::net::PARTIAL_PACKET_TIMEOUT,
-                runtime.clock.clone(),
-                runtime.wake.clone(),
-                Some((runtime.ready_peers.clone(), generation.get())),
-                #[cfg(feature = "test-hooks")]
-                (runtime.hooks.clone(), runtime.events.clone()),
-            )
-            .unwrap();
-            runtime.accepted.watch(first, &io);
-            let previous =
-                std::mem::replace(&mut runtime.peers.get_mut(&generation).unwrap().io, io);
-            previous.close();
-            runtime.retiring.push(previous);
-            clients.push(client);
-        }
-        assert!(
-            !runtime.admits_handshake(first),
-            "a ninth handshake admitted past the configured count"
-        );
-        assert!(
-            runtime.admits_handshake(other),
-            "the handshakes of one listener held another"
-        );
-        runtime.limits.settings.tls_max_handshakes = crate::security::MAX_UNAUTHENTICATED;
-        assert!(runtime.admits_handshake(first));
-    });
-}
-
-/// A TLS handshake on a socket of the test whose client stays silent: it
-/// stays in progress until the patience ends.
-fn silent_handshake(runtime: &Runtime<'_>, security: &Security) -> (net::Connection, TcpStream) {
-    let (client, server) = test_connection();
-    let io = net::spawn_tls(
-        server,
-        security.tls.clone(),
-        Some(security.policy.clone()),
-        rustls::ProtocolVersion::TLSv1_3,
-        PATIENCE,
-        crate::net::PARTIAL_PACKET_TIMEOUT,
-        runtime.clock.clone(),
-        runtime.wake.clone(),
-        None,
-        #[cfg(feature = "test-hooks")]
-        (runtime.hooks.clone(), runtime.events.clone()),
-    )
-    .unwrap();
-    (io, client)
-}
-
-/// `mqttiumd_tls_max_handshakes`: a retiring transport still in its
-/// handshake counts against its own listener only, until its task ends. With
-/// the budget minus one handshakes in progress on one listener and a retired
-/// handshake of another, the first still admits one, and the retired one
-/// still counts against its listener.
-#[test]
-fn a_retiring_handshake_counts_against_its_own_listener_only() {
-    with_runtime(128, |runtime, directory| {
-        let pki = directory.join("pki");
-        let status = crate::child_spawns::output(
-            std::process::Command::new("python3")
-                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/demo-pki.py"))
-                .arg(&pki),
-        )
-        .expect("local demo credential generator");
-        assert!(
-            status.status.success(),
-            "local TLS fixture generation failed"
-        );
-        let security = Security::load(&crate::security::TlsFiles {
-            cert: pki.join("server.crt"),
-            key: pki.join("server.key"),
-            client_ca: pki.join("ca.crt"),
-            identities: pki.join("identities.json"),
-        })
-        .unwrap();
-        runtime.listeners = ListenerRuntime::single(Some(&security));
-        let mut second = ListenerRuntime::single(Some(&security)).remove(0);
-        second.id = crate::security::ListenerId(1);
-        runtime.listeners.push(second);
-        let (first, other) = (
-            crate::security::ListenerId(0),
-            crate::security::ListenerId(1),
-        );
-        runtime.limits.settings.tls_max_handshakes = 8;
+            client.write_all(&hello).unwrap();
+            client
+        };
         let mut clients = Vec::new();
-        for _ in 0..7 {
-            let (generation, previous_client) = peer(runtime);
-            drop(previous_client);
-            let (io, client) = silent_handshake(runtime, &security);
-            let peer = runtime.peers.get_mut(&generation).unwrap();
-            runtime.accepted.left(peer.listener);
-            runtime.accepted.opened(other, &io);
-            peer.listener = other;
-            let previous = std::mem::replace(&mut peer.io, io);
-            previous.close();
-            runtime.retiring.push(previous);
-            clients.push(client);
+        for expected in [(1, 0), (2, 0), (2, 1), (2, 2)] {
+            clients.push(stalled(runtime, 0));
+            reach(runtime, [expected, (0, 0)]);
         }
-        // A handshake of the first listener, retired while in progress.
-        let (io, client) = silent_handshake(runtime, &security);
-        clients.push(client);
-        let (ended, end) = io.wire_pause().hold_finish();
-        io.close();
-        assert!(io.is_authenticating());
-        runtime.accepted.watch(first, &io);
-        runtime.retiring.push(io);
-        assert!(
-            runtime.admits_handshake(other),
-            "a retiring handshake of one listener held another"
-        );
-        assert_eq!(
-            runtime.handshakes(first),
-            1,
-            "the retiring handshake no longer counts against its listener"
-        );
-        assert_eq!(runtime.handshakes(other), 7);
-        ended.recv_timeout(PATIENCE).unwrap();
-        drop(end);
-        let until = Instant::now() + PATIENCE;
-        while runtime.handshakes(first) != 0 {
-            assert!(Instant::now() < until, "an ended handshake still counts");
-            thread::sleep(Duration::from_millis(1));
-        }
+        clients.push(stalled(runtime, 1));
+        reach(runtime, [(2, 2), (1, 0)]);
+        let first = *runtime.peers.keys().min().unwrap();
+        runtime.close(first, "test_closed").unwrap();
+        reach(runtime, [(2, 1), (1, 0)]);
     });
+}
+
+/// What a TLS client sends first.
+fn client_hello() -> Vec<u8> {
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+    let server = "127.0.0.1".try_into().unwrap();
+    let mut client = rustls::ClientConnection::new(Arc::new(config), server).unwrap();
+    let mut hello = Vec::new();
+    client.write_tls(&mut hello).unwrap();
+    hello
 }

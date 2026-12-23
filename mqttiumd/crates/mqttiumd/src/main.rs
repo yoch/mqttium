@@ -989,7 +989,7 @@ mod tests {
                 .as_ref()
                 .map(Refusal::message),
             Some(
-                "mqttiumd_tls_handshake_timeout 5 s must be shorter than mqttiumd_connect_timeout 3 s on a broker with a TLS listener: the CONNECT deadline counts from the accept, the TLS handshake included"
+                "mqttiumd_tls_handshake_timeout 5 s must be shorter than mqttiumd_connect_timeout 3 s on a broker with a TLS listener: the CONNECT deadline counts from the start of the TLS handshake"
             )
         );
         let _ = std::fs::remove_dir_all(&dir);

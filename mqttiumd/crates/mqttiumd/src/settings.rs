@@ -57,8 +57,8 @@ pub struct Settings {
     pub stored_messages_limit: Option<StoredMessagesLimit>,
     /// The time bounds of the run (`mqttiumd_*_timeout`).
     pub bounds: Bounds,
-    /// `mqttiumd_tls_max_handshakes`: TLS handshakes in progress at once;
-    /// the next transports wait in the listener's backlog.
+    /// `mqttiumd_tls_max_handshakes`: TLS handshakes in progress at once on
+    /// each TLS listener; the next clients wait, accepted, for a place.
     pub tls_max_handshakes: usize,
     /// `mqttiumd_tls_chain_certificates` and
     /// `mqttiumd_tls_certificate_bytes`: the bounds of a client's chain.
@@ -140,7 +140,8 @@ pub struct Bounds {
     /// How long a packet may wait for a credit while the broker returns
     /// none before its connection is closed with `input_capacity`.
     pub credit: Duration,
-    /// The time a TLS handshake may take.
+    /// The time a TLS client may take to send its first record, then its
+    /// handshake to end.
     pub tls_handshake: Duration,
     /// The time a peer may take to finish a packet it started, once no
     /// more of its bytes are there to read.
@@ -167,14 +168,14 @@ impl Default for Bounds {
 impl Bounds {
     /// The refusal of a TLS handshake timeout not shorter than the CONNECT
     /// timeout on a broker with a TLS listener (`any_tls`), or `None`: the
-    /// CONNECT deadline counts from the accept, the TLS handshake included,
-    /// so it would close a handshake before the handshake's own timeout.
+    /// CONNECT deadline counts from the start of the handshake too, so it
+    /// would close a handshake before the handshake's own timeout.
     /// `check-config` and the start call it.
     #[must_use]
     pub fn tls_handshake_refusal(&self, any_tls: bool) -> Option<String> {
         (any_tls && self.tls_handshake >= self.connect).then(|| {
             format!(
-                "mqttiumd_tls_handshake_timeout {} s must be shorter than mqttiumd_connect_timeout {} s on a broker with a TLS listener: the CONNECT deadline counts from the accept, the TLS handshake included",
+                "mqttiumd_tls_handshake_timeout {} s must be shorter than mqttiumd_connect_timeout {} s on a broker with a TLS listener: the CONNECT deadline counts from the start of the TLS handshake",
                 self.tls_handshake.as_secs(),
                 self.connect.as_secs()
             )
@@ -266,7 +267,7 @@ pub const NATIVE: &[Native] = &[
         min: 1,
         max: 30,
         unit: "seconds",
-        bounds: "time a TLS handshake may take before `tls_handshake_deadline` closes it",
+        bounds: "time a TLS client may take to send its first record, then its handshake to end, before `tls_handshake_deadline` closes it",
         set: |settings, value| settings.bounds.tls_handshake = Duration::from_secs(value),
         get: |settings| settings.bounds.tls_handshake.as_secs(),
     },
@@ -275,7 +276,7 @@ pub const NATIVE: &[Native] = &[
         min: 8,
         max: 1_024,
         unit: "handshakes",
-        bounds: "TLS handshakes in progress at once (the next connections wait in the listener's backlog)",
+        bounds: "TLS handshakes in progress at once (the next clients wait for a place, in the order of their first records)",
         set: |settings, value| {
             settings.tls_max_handshakes = usize::try_from(value).unwrap_or(usize::MAX);
         },
