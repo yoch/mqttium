@@ -40,6 +40,12 @@
 (* that is not retained (Plain), for its publisher is that of the list. It *)
 (* has no place in the list: PLAIN stands for it.                          *)
 (*                                                                         *)
+(* A client that subscribes again gets the stored value again, before the  *)
+(* messages that still wait in its lane: a known limit. They are not known *)
+(* where the second issues are decided, so these come once more after them *)
+(* and the client gets a message after a later one. It ends on the stored  *)
+(* value.                                                                  *)
+(*                                                                         *)
 (* A command names the revision of the routes that the owner knows, and    *)
 (* the store refuses it for good if the routes have changed since. They    *)
 (* change with a SUBSCRIBE, and with what the other clients do without a   *)
@@ -59,8 +65,10 @@ CONSTANTS
     Room,      \* messages in the list; the Will has a place of its own
     Group,     \* commands of one commit
     MaxFaults, \* failures of the store and timeouts, in all
-    Client,    \* "subscribes", "returns", "stays" while the routes change, or
-               \* "wanders": it subscribes, then goes and comes back
+    Client,    \* "subscribes", "returns", "stays" while the routes change,
+               \* "wanders": it subscribes, then goes and comes back, "repeats"
+               \* its SUBSCRIBE at any time, or "rests": it repeats it once
+               \* nothing waits in its lane
     Mutation   \* "none" or the name of a model mutation
 
 Mutations == {"none", "IgnoreNewer", "IgnoreWill", "Closes", "WillWaits", "PassWill",
@@ -68,7 +76,8 @@ Mutations == {"none", "IgnoreNewer", "IgnoreWill", "Closes", "WillWaits", "PassW
               "PassSubscribe", "ReissueAtOnce", "ForgetFenced", "PassSession", "ChangesFirst",
               "PassPlain"}
 ASSUME /\ Room \in Nat \ {0} /\ Group \in Nat \ {0} /\ MaxFaults \in Nat
-       /\ Client \in {"subscribes", "returns", "stays", "wanders"} /\ Mutation \in Mutations
+       /\ Client \in {"subscribes", "returns", "stays", "wanders", "repeats", "rests"}
+       /\ Mutation \in Mutations
 
 VARIABLES
     list,    \* the commands: topic, phase, issue, applied, stores a row, noted,
@@ -94,7 +103,10 @@ client == <<sub, subDone, owed, row, queued, has>>
 routes == <<change, due>>
 vars == <<flow, faults, client, will, routes>>
 
-Topics == {1, 2}
+Repeats == Client \in {"repeats", "rests"}
+\* The client that wanders or repeats reads topic 1, and the rules look at one
+\* topic only: the other one would add states and no case.
+Topics == IF Client = "wanders" \/ Repeats THEN {1} ELSE {1, 2}
 STALE == -1
 NONE == -2
 BACK == -3
@@ -113,7 +125,8 @@ Init ==
     /\ list = <<>> /\ lane = <<>> /\ answers = <<>>
     /\ stored = [t \in Topics |-> 0]
     /\ faults = 0
-    /\ sub = (CASE Client = "returns" -> "away" [] Client = "stays" -> "in" [] OTHER -> "want")
+    /\ sub = (CASE Client = "returns" -> "away" [] Client = "stays" \/ Repeats -> "in"
+                [] OTHER -> "want")
     /\ subDone = FALSE /\ owed = 0 /\ row = NONE /\ queued = NONE
     /\ has = (IF Client \in {"subscribes", "wanders"} THEN STALE ELSE 0)
     /\ will = "none"
@@ -300,25 +313,35 @@ Leave(p) ==
 ---------------------------------------------------------------------------
 \* The client.
 
+Resting == row = NONE /\ queued = NONE /\ owed = 0
+
 Subscribe ==
-    /\ sub = "want"
+    /\ sub = "want" \/ (Repeats /\ sub = "in" /\ (Client = "repeats" \/ Resting))
     /\ list = <<>> \/ Mutation # "SubscribeWaitsForAll"
-    /\ sub' = "sent" /\ lane' = Append(lane, <<0, 0, FALSE>>)
-    /\ list' = [p \in Pos |-> [list[p] EXCEPT
-                              !.noted = IF OfClient(p) /\ ~list[p].will THEN "yes" ELSE @]]
-    /\ UNCHANGED <<answers, stored, faults, subDone, owed, row, queued, has, will, routes>>
+    /\ sub' = "sent" /\ subDone' = FALSE /\ lane' = Append(lane, <<0, 0, FALSE>>)
+    /\ UNCHANGED <<list, answers, stored, faults, owed, row, queued, has, will, routes>>
+
+\* The SUBSCRIBE is known to be stored: what its client reads begins again.
+Subscribed(yes) ==
+    /\ list' = [p \in Pos |->
+                 IF yes /\ OfClient(p) /\ ~list[p].will /\ list[p].ph \in Undecided
+                 THEN [list[p] EXCEPT !.noted = "yes"] ELSE list[p]]
+    /\ has' = IF yes THEN STALE ELSE has
 
 DeliverSubscribe ==
     /\ answers # <<>> /\ Head(answers)[1] = 0
     /\ sub' = IF Head(answers)[3] = "yes" THEN "in" ELSE "unknown"
+    /\ Subscribed(Head(answers)[3] = "yes")
     /\ answers' = Tail(answers)
-    /\ UNCHANGED <<list, lane, stored, faults, subDone, owed, row, queued, has, will, routes>>
+    /\ UNCHANGED <<lane, stored, faults, subDone, owed, row, queued, will, routes>>
 
-\* A fenced SUBSCRIBE is refused to its client, which sends it again.
+\* A fenced SUBSCRIBE is refused to its client, which sends it again. It keeps
+\* the subscription it had.
 ResolveSubscribe ==
     /\ sub = "unknown"
-    /\ sub' = IF subDone THEN "in" ELSE "want"
-    /\ UNCHANGED <<flow, faults, subDone, owed, row, queued, has, will, routes>>
+    /\ sub' = IF subDone \/ Repeats THEN "in" ELSE "want"
+    /\ Subscribed(subDone)
+    /\ UNCHANGED <<lane, answers, stored, faults, subDone, owed, row, queued, will, routes>>
 
 \* What a connection that ends takes with it is lost: it had read everything.
 GoAway ==
@@ -507,7 +530,8 @@ ClientHasStoredValue ==
      /\ \A p \in Pos : OfClient(p) => list[p].ph \notin Undecided)
     => has \in {stored[1], PLAIN}
 
-\* The client never gets a message of the topic after a later one.
+\* Since its SUBSCRIBE, the client never gets a message of the topic after a
+\* later one.
 NeverBack == has # BACK
 
 \* The count answers the question of the search.

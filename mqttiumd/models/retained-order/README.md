@@ -27,10 +27,17 @@ other.
    deadline.
 5. A SUBSCRIBE sent behind commands in flight marks those of its topics. If
    they are fenced, their second issues go to that client too, in their order,
-   but those before a later message of the topic that it had at once, or by a
-   second issue while the older one was still unknown. While a
-   copy is still owed to it, a second issue is one more copy: its lane would
-   come after.
+   but those before a later message of the topic that was for it, at once or by
+   a second issue while the older one was still unknown. The rule is the same if
+   the client then lost that message at QoS 0. While a copy is still owed to it,
+   a second issue is one more copy: its lane would come after.
+
+   A known limit: a client that sends its SUBSCRIBE again while
+   messages wait in its lane gets the stored value before them, and the second
+   issues, which this SUBSCRIBE asked for too, after them. So it may get a
+   message once more after a later one, and then the later one again: it ends on
+   the stored value. What waits in a lane is known to its delivery shard, not to
+   the coordinator, which decides the second issues.
 6. The commands that may still store a copy for a session are counted, by
    session, beside the list.
 
@@ -61,19 +68,21 @@ new one.
 
 ## What is modelled
 
-Three places in the list (two in `wanders` and for the properties with a
-fairness assumption) and one for the Will, two topics, groups of two commands,
-one failure (two in `two-faults` and `wanders`). The flow never ends: a command
-that is decided leaves, and its place is used again.
-A failure is a group that commits nothing, a group that commits and whose
-answer is unknown, or a command held for unknown before the writer has taken
-it.
+Three places in the list (two with two failures and for the properties with a
+fairness assumption) and one for the Will, two topics (one in `wanders`,
+`rests` and `repeats`), groups of two commands, one failure (two in these three
+and in `two-faults`). The flow never ends: a command that is decided leaves,
+and its place is used again. A failure is a group that commits nothing, a group
+that commits and whose answer is unknown, or a command held for unknown before
+the writer has taken it.
 
 One client reads topic 1. With `Client = "subscribes"` it is connected and
 subscribes at any time. With `Client = "returns"` it is away with its
 subscription and comes back at any time. With `Client = "wanders"` it
 subscribes, then goes and comes back as often as it likes, when nothing is on
-its way to it, which it would lose. A connected client gets a message at once,
+its way to it, which it would lose. With `Client = "repeats"` it is subscribed
+and sends its SUBSCRIBE again at any time, and with `Client = "rests"` only when
+nothing waits in its lane. A connected client gets a message at once,
 by the lane, before the commit; the copies of a client that is away are written
 by the message's own command.
 
@@ -102,7 +111,10 @@ same order and are never issued again by the broker; a refusal by the store for
 another reason than the revision; a session command that leaves the routes as
 they are, for which a second issue waits as well; a message without room, which
 the store commits as its value alone, or as a clear
-(`a_message_without_room_is_committed_in_its_place`); a message of another
+(`a_message_without_room_is_committed_in_its_place`); a message that the client
+loses on its way, in a full queue or by a delivery shard, which ends the older
+ones for it as one that it has
+(`a_later_message_ends_the_older_ones_for_a_client_that_lost_it`); a message of another
 publisher that is not retained, which has no order with the list; a SUBSCRIBE
 whose retained messages come in pages
 (`a_second_issue_comes_after_the_pages_of_a_subscribe`); a later message at
@@ -110,7 +122,7 @@ QoS 1 or 2, or a Will, that is not retained
 (`a_will_that_is_not_retained_passes_the_older_messages_of_its_client`); two
 publishers, one of which ends its session
 (`a_client_that_subscribed_behind_two_messages_gets_the_one_the_store_keeps`);
-the bounds of the list (256 commands and the byte budget of the publications)
+the bounds of the list (256 commands and a byte budget of its own)
 and of the lane, which drops the newest; the delay before a second issue; the
 end of the session of a reader, an UNSUBSCRIBE of the reader and the access
 rules, by which a second issue chooses its receivers again
@@ -123,7 +135,7 @@ a crash, after which a retained QoS 0 message that was not committed is lost.
 | - | - |
 | `LastValueStored` | once the commands of a topic are decided, the store holds the last value admitted on it |
 | `ClientHasStoredValue` | once nothing is on its way to the client, the last value it read is the stored one, or a message that is not retained after it |
-| `NeverBack` | after its SUBSCRIBE, the client reads no value after a later one |
+| `NeverBack` | after its SUBSCRIBE, the client reads no value after a later one; `known-limit-repeats` keeps the counterexample of a client that repeats it while messages wait in its lane |
 | `NobodyWaits` | while the list has room, only a change of the routes, or a Will of the topic, makes a message wait; nothing makes a SUBSCRIBE or a Will wait but a change of the routes |
 | `NoneRefused` | no command names a past revision of the routes when the store takes it |
 | `CountExact` | the count is the number of commands that may still store the client a copy |
@@ -149,7 +161,7 @@ assumed of the flow, the client, the changes of the routes or the failures.
 | `pass-again` | its end by the second issue of a later one | `NeverBack` |
 | `pass-plain` | its end by one that is not retained | `NeverBack` |
 | `pass-copy` | the copy, for a client owed one: the second issue goes by its lane | `NeverBack` |
-| `pass-subscribe` | the wait of a second issue for the SUBSCRIBE in flight | `ClientHasStoredValue` |
+| `pass-subscribe` | the wait of a second issue for the SUBSCRIBE in flight | `LastValueStored` |
 | `pass-unsubscribe` | the wait of a second issue for the UNSUBSCRIBE of another client | `LastValueStored` |
 | `pass-session` | its wait for the end of a session | `LastValueStored` |
 | `changes-first` | its turn before a further change | `FailureIsDecided` |
@@ -171,8 +183,8 @@ python -B models/check_models.py
 python ../tools/formal/run_tlc.py --models-dir models/retained-order
 ```
 
-31 configurations, about 22 minutes on a shared 4-core ARM board with other
-work on it; the largest explores 728,863 states.
+41 configurations, 28 minutes of processor time in all with one worker on a
+4-core ARM board; the largest explores 370,545 states.
 
 ## Correspondence
 
@@ -195,7 +207,7 @@ with the same defect.
 | `SendEnd`, `ServeEnd` | the sink holds a session command while a route command is with the writer (`inflight_route_ops`); the writer's control lane | `a_second_issue_waits_for_a_change_of_the_routes` |
 | `DeliverChange`, `ResolveChange` | the answer of the change, or of its resolution | `a_second_issue_waits_for_a_change_of_the_routes` |
 | `LeaveAny` | the command leaves the list (model only: its place is used again) | not replayed: no step of the code |
-| `Subscribe`, `DeliverSubscribe`, `ResolveSubscribe` | `Owner::plan_pubsub_packet` and the answer of its command, `RetainedList::note`; a fenced SUBSCRIBE is refused to its client | `a_subscribe_waits_for_no_retained_command_in_flight`, `a_second_issue_reaches_the_client_that_subscribed_meanwhile`, `a_subscribe_that_crosses_a_fenced_message_ends_with_its_value` |
+| `Subscribe`, `DeliverSubscribe`, `ResolveSubscribe` | `Owner::plan_pubsub_packet` and the answer of its command, `RetainedList::note`; a fenced SUBSCRIBE is refused to its client | `a_subscribe_waits_for_no_retained_command_in_flight`, `a_second_issue_reaches_the_client_that_subscribed_meanwhile`, `a_subscribe_that_crosses_a_fenced_message_ends_with_its_value`, `a_subscribe_sent_again_passes_the_messages_that_wait_in_a_closed_lane` |
 | `Plain` | `Owner::passes_older`, `RetainedList::passed_by` | `a_second_issue_never_passes_a_later_message_of_its_topic` |
 | `GoAway`, `Return` | the end of a connection and the attach of a session: `Owner::stored_qos0_open`, `RetainedList::owes` | `a_lane_opens_once_every_command_that_owes_a_copy_is_decided`, `whatever_the_faults_a_subscriber_ends_with_the_stored_value` |
 | `ReadRows`, `ReadLane` | the stored copies read, then the lane of the connection opens | `a_session_that_returns_in_a_flow_reads_it_in_order` |
