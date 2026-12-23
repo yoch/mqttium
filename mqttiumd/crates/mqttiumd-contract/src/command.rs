@@ -39,13 +39,12 @@
 //!   kind-3 header; each action is 0(remove), 1(grant0), 2(grant1), then topic
 //! kind 13, ExpiringPublication:
 //!   nested_len:u32 nested_legacy_recipe (kind 1, 10, 11, 20, 21, 26 or 27)
-//!   received.domain:32 received.tick:8 interval_seconds:u32
+//!   received:8 interval_seconds:u32
 //! kind 14, TimedReplaySubscriptions:
-//!   nested_len:u32 nested_legacy_recipe (kind 12) observed.domain:32 observed.tick:8
+//!   nested_len:u32 nested_legacy_recipe (kind 12) observed:8
 //! kind 15, MarkDeliveryStarted: the kind-5 fields
 //! kind 16, ExpireDelivery:
-//!   the kind-5 fields, received.domain:32 received.tick:8 interval_seconds:u32
-//!   observed.domain:32 observed.tick:8
+//!   the kind-5 fields, received:8 interval_seconds:u32 observed:8
 //! kinds 26 to 28, publications to more than 1,024 targets: see `wide`
 //! kind 29, ReplayPage: see `replay_page`
 //! ```
@@ -2438,10 +2437,7 @@ mod tests {
         const TARGETS: usize = 1024;
         const TOPIC: usize = 1024;
         let text = |length: usize| SharedBytes::copy_from(&vec![b'a'; length], length).unwrap();
-        let domain = crate::message_expiry::MessageTime {
-            domain: [1; 32],
-            tick: 1,
-        };
+        let observed = crate::message_expiry::MessageTime { logical: 1 };
         let list: Vec<Target> = (0..TARGETS)
             .map(|index| target(100 + index as u64, index as u32))
             .collect();
@@ -2472,7 +2468,7 @@ mod tests {
                         },
                     ),
                     expiry: crate::message_expiry::MessageExpiry {
-                        observed: domain,
+                        observed,
                         interval: 1,
                     },
                 },
@@ -2525,7 +2521,7 @@ mod tests {
                     },
                     first_publication: publication(),
                 },
-                observed: domain,
+                observed,
             });
 
         let session = Recipe::SessionLifecycle(crate::session::SessionLifecycle {

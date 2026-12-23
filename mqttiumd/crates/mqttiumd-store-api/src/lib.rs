@@ -343,15 +343,18 @@ impl ReadBudget {
     }
 }
 
-/// One observation in an explicitly identified monotonic boot-clock domain.
-/// Ticks and logical progress are checked nanoseconds, never UTC or Instant.
+/// The clocks of the machine, read together, in nanoseconds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SessionClockReading {
+    /// Which monotonic clock `tick` is of: that of one start of one machine.
     pub domain: [u8; 32],
     pub tick: u64,
+    /// The civil clock, since 1970.
+    pub civil: u64,
 }
 
-/// The one durable anchor. Checkpoints overwrite it, never append history.
+/// The one durable anchor: the broker's time `logical` at `reading`.
+/// Checkpoints overwrite it, never append history.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SessionClockAnchor {
     pub reading: SessionClockReading,
@@ -359,30 +362,44 @@ pub struct SessionClockAnchor {
 }
 
 impl SessionClockAnchor {
-    /// Only a recognized identical domain may account uncommitted elapsed time.
-    pub fn observe(self, reading: SessionClockReading) -> Result<u64, ReadError> {
-        if reading.domain != self.reading.domain {
-            return Err(ReadError::Unavailable);
-        }
-        let elapsed = reading
-            .tick
-            .checked_sub(self.reading.tick)
-            .ok_or(ReadError::InvalidData)?;
-        self.logical
-            .checked_add(elapsed)
-            .ok_or(ReadError::InvalidData)
-    }
-
+    /// The one rule of the broker's time. It follows the monotonic clock as
+    /// long as that clock is proven to be the same one. Across a break it
+    /// advances by what the civil clock did, and never goes backwards.
     pub fn advance(
         previous: Option<Self>,
         reading: SessionClockReading,
     ) -> Result<Self, ReadError> {
         let logical = match previous {
-            Some(anchor) if anchor.reading.domain == reading.domain => anchor.observe(reading)?,
-            Some(anchor) => anchor.logical,
             None => 0,
+            Some(anchor) => {
+                let before = anchor.reading;
+                let passed = match reading.tick.checked_sub(before.tick) {
+                    Some(ticks) if reading.domain == before.domain => ticks,
+                    _ => reading.civil.saturating_sub(before.civil),
+                };
+                anchor
+                    .logical
+                    .checked_add(passed)
+                    .ok_or(ReadError::InvalidData)?
+            }
         };
         Ok(Self { reading, logical })
+    }
+
+    /// This anchor at the instant `logical` of the same run, or itself when it
+    /// is not before it: a command that decides by an instant leaves the
+    /// broker's time there. The clocks advanced as much.
+    pub fn at(self, logical: u64) -> Result<Self, ReadError> {
+        let passed = logical.saturating_sub(self.logical);
+        let later = |clock: u64| clock.checked_add(passed).ok_or(ReadError::InvalidData);
+        Ok(Self {
+            reading: SessionClockReading {
+                tick: later(self.reading.tick)?,
+                civil: later(self.reading.civil)?,
+                ..self.reading
+            },
+            logical: later(self.logical)?,
+        })
     }
 }
 
@@ -1695,8 +1712,8 @@ impl RecoveryRefused {
 /// of authority; a method either commits entirely or changes nothing.
 pub trait DurableStore {
     /// Visit a bounded key range, removing only unclaimed expired copies.
-    /// Any outbound claim preserves its copy. Unknown message domains are
-    /// quarantined, never assigned an invented elapsed time or deleted here.
+    /// Any outbound claim preserves its copy; `quarantined` counts those whose
+    /// transmission is not known to have started.
     /// Limits are 1..=MESSAGE_EXPIRY_SWEEP_PUBLICATIONS; result identities fit
     /// MESSAGE_EXPIRY_SWEEP_DELIVERIES. The caller advances `after` only after
     /// receiving the absolute result; no historical cursor table is stored.
@@ -1893,6 +1910,74 @@ pub enum Durability {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SECOND: u64 = 1_000_000_000;
+
+    /// Civil time is given in seconds since 1970, the rest in nanoseconds.
+    const fn anchor(domain: u8, tick: u64, civil: u64, logical: u64) -> SessionClockAnchor {
+        SessionClockAnchor {
+            reading: reading(domain, tick, civil),
+            logical,
+        }
+    }
+
+    const fn reading(domain: u8, tick: u64, civil: u64) -> SessionClockReading {
+        SessionClockReading {
+            domain: [domain; 32],
+            tick,
+            civil: civil * SECOND,
+        }
+    }
+
+    #[test]
+    fn the_brokers_time_follows_its_clock_and_counts_a_break_by_the_civil_one() {
+        let start = SessionClockAnchor::advance(None, reading(1, 500, 1_000)).unwrap();
+        assert_eq!(start, anchor(1, 500, 1_000, 0));
+        for (now, logical) in [
+            // The same monotonic clock: the civil one says nothing.
+            (reading(1, 500, 1_000), 7),
+            (reading(1, 530, 1_000), 37),
+            (reading(1, 530, 9_999), 37),
+            (reading(1, 530, 0), 37),
+            // Another start of the machine, however its clock stands.
+            (reading(2, 0, 1_060), 7 + 60 * SECOND),
+            (reading(2, u64::MAX, 1_060), 7 + 60 * SECOND),
+            // A clock behind the anchor is not the same one either.
+            (reading(1, 499, 1_060), 7 + 60 * SECOND),
+            // A civil clock not set, or set behind, never takes time back.
+            (reading(2, 0, 1_000), 7),
+            (reading(2, 0, 999), 7),
+            (reading(2, 0, 0), 7),
+        ] {
+            assert_eq!(
+                SessionClockAnchor::advance(Some(anchor(1, 500, 1_000, 7)), now),
+                Ok(SessionClockAnchor {
+                    reading: now,
+                    logical
+                }),
+            );
+        }
+        let last = SessionClockAnchor {
+            logical: u64::MAX,
+            ..start
+        };
+        assert_eq!(
+            SessionClockAnchor::advance(Some(last), reading(1, 501, 1_000)),
+            Err(ReadError::InvalidData)
+        );
+    }
+
+    #[test]
+    fn a_command_leaves_the_anchor_at_its_instant_and_never_before_it() {
+        let held = anchor(1, 500, 1, 7);
+        assert_eq!(held.at(7), Ok(held));
+        assert_eq!(held.at(0), Ok(held));
+        let later = held.at(12).unwrap();
+        assert_eq!(later.logical, 12);
+        assert_eq!(later.reading.tick, 505);
+        assert_eq!(later.reading.civil, SECOND + 5);
+        assert_eq!(held.at(u64::MAX), Err(ReadError::InvalidData));
+    }
 
     /// What a message takes does not depend on the size of the budget.
     const OURS: Budget = Budget::of(0);

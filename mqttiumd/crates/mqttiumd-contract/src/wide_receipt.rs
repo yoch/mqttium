@@ -9,7 +9,7 @@
 //! ```text
 //! "MQDD" format:u16 (1) wrappers:u8
 //! with wrappers & 1, of kind 23:   properties_len:u32 properties
-//! with wrappers & 2, of kind 13:   expiry.domain:32 expiry.tick:8 expiry.interval:4
+//! with wrappers & 2, of kind 13:   received:8 interval_seconds:u32
 //! the recipe of kind 26, 27 or 28, from its kind to its costs
 //! target_count:u32
 //! the SHA-256 of "mqttiumd-wide-targets-v1\0" kind:u8 target_count:u32 targets

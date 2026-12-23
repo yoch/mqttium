@@ -34,11 +34,8 @@ fn publication() -> PublicationId {
     let (incarnation, epoch, owner) = scope();
     PublicationId::new(incarnation, epoch, owner, PublicationSeq::new(5))
 }
-fn time(tick: u64) -> MessageTime {
-    MessageTime {
-        domain: [7; 32],
-        tick,
-    }
+fn time(logical: u64) -> MessageTime {
+    MessageTime { logical }
 }
 fn expiry() -> MessageExpiry {
     MessageExpiry {
@@ -169,7 +166,6 @@ fn envelope(tag: u8, nested: &[u8], timed: bool) -> Vec<u8> {
     bytes.push(tag);
     bytes.extend_from_slice(&(nested.len() as u32).to_be_bytes());
     bytes.extend_from_slice(nested);
-    bytes.extend_from_slice(&[7; 32]);
     bytes.extend_from_slice(&100u64.to_be_bytes());
     if timed {
         bytes.extend_from_slice(&2u32.to_be_bytes());
@@ -324,10 +320,6 @@ fn temporal_wrappers_do_not_admit_recursive_or_noncanonical_aliases() {
         expiry: expiry(),
     });
     assert!(bad_mask.check().is_err());
-    let mut overflow = encode(&recipe);
-    let tick = overflow.len() - 12;
-    overflow[tick..tick + 8].copy_from_slice(&u64::MAX.to_be_bytes());
-    assert!(Recipe::decode_canonical(&overflow, 16, 1).is_err());
 }
 
 #[test]
@@ -364,7 +356,7 @@ fn exact_claim_guard_is_preserved_by_started_and_expired_recipes() {
     expected[6] = 15;
     assert_eq!(assert_strict(&started), expected);
     assert_eq!(ReceiptClass::of(&started), ReceiptClass::Control);
-    let observed = time(expiry().deadline().unwrap());
+    let observed = time(expiry().deadline());
     let expired = Recipe::ExpireDelivery(ExpireDelivery {
         finish: f,
         expiry: expiry(),
@@ -372,22 +364,13 @@ fn exact_claim_guard_is_preserved_by_started_and_expired_recipes() {
     });
     let bytes = assert_strict(&expired);
     expected[6] = 16;
-    expected.extend_from_slice(&[7; 32]);
     expected.extend_from_slice(&100u64.to_be_bytes());
     expected.extend_from_slice(&2u32.to_be_bytes());
-    expected.extend_from_slice(&[7; 32]);
-    expected.extend_from_slice(&observed.tick.to_be_bytes());
+    expected.extend_from_slice(&observed.logical.to_be_bytes());
     assert_eq!(bytes, expected);
     assert_eq!(ReceiptClass::of(&expired), ReceiptClass::Control);
     assert_eq!(expired.operation(), f.operation);
-    for observation in [
-        time(99),
-        time(100),
-        MessageTime {
-            domain: [8; 32],
-            ..observed
-        },
-    ] {
+    for observation in [time(99), time(100), time(observed.logical - 1)] {
         assert!(
             Recipe::ExpireDelivery(ExpireDelivery {
                 finish: f,
@@ -416,13 +399,6 @@ fn changing_temporal_metadata_changes_the_exact_frozen_recipe() {
         },
         MessageExpiry {
             observed: time(101),
-            ..expiry()
-        },
-        MessageExpiry {
-            observed: MessageTime {
-                domain: [8; 32],
-                ..time(100)
-            },
             ..expiry()
         },
     ] {
