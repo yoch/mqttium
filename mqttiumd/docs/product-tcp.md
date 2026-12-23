@@ -220,7 +220,12 @@ the part can still arrive.
 The messages being accepted, from the end of their packet to the answer of the
 store, do not count in it. They have 3% of the memory, 4 MiB at least and
 64 MiB at most, and no setting changes it. A message that finds no room there
-waits.
+waits. Three quarters are for the messages at QoS 1 and 2, which count their
+payload. One quarter is for the retained messages at QoS 0, which count their
+payload, their topic and their properties: one that the store did not execute
+is kept until it is sent there again, and does not hold back the messages at
+QoS 1 and 2. The longest message has room as soon as half of that quarter is
+free.
 
 A QoS 0 message counts its payload once, and its topic, its properties and 320
 bytes for each receiver; one at QoS 1 or 2 counts its payload, its topic and
@@ -1076,7 +1081,9 @@ retained value or read an older one after it:
   SUBSCRIBE may bring the value before it, if there was one: after a stop or a
   loss of power between the two, or while the store gives no answer. In the
   second case the message comes after that value, with RETAIN 1 if it is not
-  empty, unless the session of its publisher has ended meanwhile.
+  empty, unless the session of its publisher has ended meanwhile, or its
+  publisher has sent another message on the topic, even if the client lost that
+  one for want of room.
 - The queue of a connection is full and drops a retained message. A SUBSCRIBE
   then brings its value before the older messages that still wait.
 - A client that is subscribed sends its SUBSCRIBE again while QoS 0 messages

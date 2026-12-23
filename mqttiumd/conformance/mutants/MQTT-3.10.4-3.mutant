@@ -1,8 +1,8 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-index 24e0a9af4..8d1654f56 100644
+index 07edabac3..8e69d6cad 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-@@ -899,6 +899,9 @@ pub(super) struct State {
+@@ -906,6 +906,9 @@ pub(super) struct State {
      pub(super) qos0_holds: BTreeMap<SessionId, Qos0Hold>,
      /// What a coordinator has not told its shards yet (`Owner::hold_qos0`).
      pub(super) qos0_holds_told: alloc::vec::Vec<(SessionId, bool, bool)>,
@@ -12,14 +12,14 @@ index 24e0a9af4..8d1654f56 100644
      /// These publications (`open_stored`).
      pub(super) pending_non_inline_pubs: BTreeSet<PublicationId>,
      pub(super) control: Option<Control>,
-@@ -1174,6 +1177,7 @@ impl State {
+@@ -1179,6 +1182,7 @@ impl State {
              discovery_owed: BTreeSet::new(),
              qos0_holds: BTreeMap::new(),
              qos0_holds_told: alloc::vec::Vec::new(),
 +            abandoned: BTreeSet::new(),
              pending_non_inline_pubs: BTreeSet::new(),
              control: None,
-             retained: RetainedList::new(max_sessions),
+             retained: RetainedList::new(max_sessions, config.payload_bytes.get()),
 @@ -2943,6 +2947,11 @@ impl Owner {
          }
          let slot = self.pubsub.delivery(target.delivery).ok_or(IMPOSSIBLE)?;
@@ -44,7 +44,7 @@ index 24e0a9af4..8d1654f56 100644
          let operation = self.operation(draft)?;
          let recipe = Recipe::FinishDelivery(FinishDelivery {
              operation,
-@@ -5831,7 +5845,19 @@ impl Owner {
+@@ -5830,7 +5844,19 @@ impl Owner {
                          match (held, granted) {
                              (Some(index), Some(route)) => self.replace_route(index, route),
                              (None, Some(route)) => self.push_route(route)?,

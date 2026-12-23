@@ -293,6 +293,14 @@ impl Transit {
         })
     }
 
+    /// The part of `accepting` for the retained messages at QoS 0: one that the
+    /// store did not execute keeps its place for some seconds, and must not
+    /// hold back the messages at QoS 1 and 2.
+    #[must_use]
+    pub const fn accepting_retained(accepting: u64) -> u64 {
+        accepting / 4
+    }
+
     /// The journal's record of the size, its bytes as texts.
     #[must_use]
     pub fn details(&self) -> serde_json::Value {

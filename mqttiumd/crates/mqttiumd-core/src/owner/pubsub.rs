@@ -65,8 +65,8 @@ pub(super) struct RetainedFlight {
     /// The retained PUBLISH it stores: a fenced command is issued again
     /// from it (record 0071). Its topic and payload are shared, not copied.
     packet: InboundPacket,
-    /// The message has its record without a target: the store's refusal adds
-    /// none.
+    /// The message has a record of its loss: the store's refusal adds one for
+    /// the receivers that it owed it to only.
     loss_recorded: bool,
 }
 
@@ -84,14 +84,14 @@ struct Note {
 
 impl RetainedFlight {
     /// Records that `receivers` of the message, those that the store owed it
-    /// to or others, do not get it, unless it has its record.
+    /// to or others, do not get it; for none, unless it has a record already.
     fn dropped(
         &self,
         receivers: usize,
         reason: Qos0DropReason,
         draft: &mut Draft,
     ) -> Result<(), Stop> {
-        if self.loss_recorded {
+        if self.loss_recorded && receivers == 0 {
             return Ok(());
         }
         draft.emit(|| Effect::Qos0Dropped {
@@ -134,6 +134,13 @@ pub(super) fn carried_bytes(
     properties: Option<&PublishProperties>,
 ) -> u64 {
     payload.len() as u64 + heading_bytes(topic, properties)
+}
+
+/// Whether a message that counts `bytes` has room beside `taken` in a part of
+/// `limit`. Beside half of it, it always has: no release might ever make room
+/// for one longer than what is left.
+fn has_room(limit: u64, taken: u64, bytes: u64) -> bool {
+    bytes == 0 || taken <= limit / 2 || taken.saturating_add(bytes) <= limit
 }
 
 /// A message published at QoS 0, for its connected receivers.
@@ -903,8 +910,6 @@ pub(super) struct State {
     pub(super) pending_non_inline_pubs: BTreeSet<PublicationId>,
     pub(super) control: Option<Control>,
     pub(super) retained: RetainedList,
-    /// For the payloads of the publications that are admitted.
-    payload_limit: PayloadBytes,
     outgoing_limit: u64,
     pub(super) volatile: VolatileQueue,
     pub(super) continuation: Option<ContinuationId>,
@@ -1176,8 +1181,7 @@ impl State {
             qos0_holds_told: alloc::vec::Vec::new(),
             pending_non_inline_pubs: BTreeSet::new(),
             control: None,
-            retained: RetainedList::new(max_sessions),
-            payload_limit: config.payload_bytes,
+            retained: RetainedList::new(max_sessions, config.payload_bytes.get()),
             outgoing_limit: config.outgoing_bytes,
             volatile: VolatileQueue::new(super::entries(config.max_exchanges), max_sessions),
             continuation: None,
@@ -1187,13 +1191,9 @@ impl State {
     }
 
     /// Whether a message loaded from the store that counts `bytes` has room
-    /// beside `taken`. Beside half of the limit it always has: no release
-    /// might ever make room for one longer than what is left
-    /// (`Deliveries::give`).
+    /// beside `taken` (`Deliveries::give`).
     pub(super) fn has_room(&self, taken: u64, bytes: u64) -> bool {
-        bytes == 0
-            || taken <= self.outgoing_limit / 2
-            || taken.saturating_add(bytes) <= self.outgoing_limit
+        has_room(self.outgoing_limit, taken, bytes)
     }
 
     pub(super) fn work_bound(&self, input: &Input) -> u64 {
@@ -1786,8 +1786,8 @@ impl Owner {
         }
         // A Will is given once it is stored, this message at once: behind a
         // Will of its topic, it would pass it.
-        let limit = self.pubsub.payload_limit.get();
-        if !self.pubsub.retained.admits(payload.len(), limit) || self.retained_will_on(topic) {
+        let bytes = carried_bytes(topic, payload, properties.as_deref());
+        if !self.pubsub.retained.admits(bytes) || self.retained_will_on(topic) {
             return Err(blocked());
         }
         let limits = self.limits.ok_or(IMPOSSIBLE)?;
@@ -4562,6 +4562,7 @@ impl Owner {
         let most = self.limits.ok_or(IMPOSSIBLE)?.max_targets as usize;
         let last = self.pubsub.retained.last_to_go_again(topic);
         let mut lanes = alloc::vec::Vec::new();
+        let mut left_out = 0;
         for &Note { session, had } in &kept.noted {
             if had.is_some_and(|later| last >= Some(later))
                 || stored.iter().any(|copy| copy.session == session)
@@ -4574,9 +4575,8 @@ impl Owner {
             };
             let retain = as_published || !payload.is_empty();
             if stored.len() + lanes.len() >= most {
-                kept.dropped(1, Qos0DropReason::CapacityExceeded, draft)?;
-                *recorded = true;
-                break;
+                left_out += 1;
+                continue;
             }
             let connected = self.settled_connection(session);
             if let Some(generation) = connected.filter(|_| !self.pubsub.retained.owes(session)) {
@@ -4596,6 +4596,10 @@ impl Owner {
                     rap: retain,
                 });
             }
+        }
+        if left_out > 0 {
+            kept.dropped(left_out, Qos0DropReason::CapacityExceeded, draft)?;
+            *recorded = true;
         }
         if lanes.is_empty() {
             return Ok(None);
@@ -4628,7 +4632,7 @@ impl Owner {
         flight
     }
 
-    /// The PUBLISH of `input` goes to the subscribers of its topic, at QoS 0 to
+    /// The PUBLISH of `input` is for the subscribers of its topic, at QoS 0 for
     /// those that are connected (`note_later`). Retained at QoS 0, it has the
     /// place `place` in the list.
     pub(super) fn passes_older(&mut self, input: &Input, place: Option<OperationId>) {
@@ -4644,9 +4648,11 @@ impl Owner {
         }
     }
 
-    /// A message of `source` on `topic` goes to its subscribers, if `live` to
+    /// A message of `source` on `topic` is for its subscribers, if `live` for
     /// those that are connected alone: the second issue of an older one would
-    /// come after it (`RetainedFlight::noted`).
+    /// come after it (`RetainedFlight::noted`). That a client loses it on its
+    /// way changes nothing: a coordinator does not know what a delivery shard
+    /// drops.
     pub(super) fn note_later(
         &mut self,
         source: SessionId,
@@ -5595,14 +5601,8 @@ impl Owner {
                 self.pubsub
                     .connections
                     .record_qos0_ingress(connection, flight.origin.ingress_order)?;
-                if live.is_some() {
-                    // Lost for all, it ends no older one.
-                    if self.apply_live(live)? {
-                        flight.loss_recorded = true;
-                    } else {
-                        self.passes_older(input, Some(flight.place));
-                    }
-                }
+                self.passes_older(input, Some(flight.place));
+                flight.loss_recorded |= self.apply_live(live)?;
                 self.pubsub.retained.submitted(flight);
             }
             Change::RetainedDone { finished, whole } => {
@@ -5669,9 +5669,8 @@ impl Owner {
                 if matches!(live, Some(Live::Delegated(_))) {
                     self.last_step_may_unblock_work = false;
                 }
-                if live.is_some() && !self.apply_live(live)? {
-                    self.passes_older(input, None);
-                }
+                self.passes_older(input, None);
+                self.apply_live(live)?;
             }
             Change::Qos0Direct {
                 connection,
