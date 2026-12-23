@@ -7,7 +7,7 @@
 use alloc::vec::Vec;
 
 use crate::command::{FinishDelivery, Reader, Recipe, RecipeError};
-use crate::ids::{DeliveryId, OperationId, OutboundPacketId, Revision, SessionId};
+use crate::ids::{DeliveryId, SessionId};
 use crate::retained::{ReplaySubscriptions, RetainedPublication, RetainedQos0};
 use crate::wide::{KIND_WIDE_ADMIT, KIND_WIDE_RETAINED_QOS0, WideAdmit, WideRetainedQos0};
 

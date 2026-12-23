@@ -548,7 +548,7 @@ fn recovered_qos2_phase_selects_pubrel_even_with_publish_bytes_available() {
             TARGET,
             Revision::new(1),
             DeliveryCause::LiveExact,
-            (Qos::ExactlyOnce, Some(claim), None, false),
+            (Qos::ExactlyOnce, Some(claim), None),
         )
         .unwrap();
     let item = owner.pubsub.deliveries.row_mut(0);
@@ -596,7 +596,7 @@ fn resumed_qos2_pubrel_is_independent_of_the_reduced_publish_window() {
                     TARGET,
                     Revision::new(1),
                     DeliveryCause::LiveExact,
-                    (Qos::ExactlyOnce, Some(claim), None, false),
+                    (Qos::ExactlyOnce, Some(claim), None),
                 )
                 .unwrap();
             if index != pubrel_index {
@@ -4657,6 +4657,7 @@ fn message_expiry_recovered_claim_is_sent_again_past_its_lifetime() {
             session: TARGET,
             items: BoundedVec::from_slice(&[item], 1).unwrap(),
             next: None,
+            read_rev: Revision::new(99),
             frontier: None,
         },
     );
@@ -5063,7 +5064,7 @@ fn recovered_claim(owner: &mut Owner) -> DeliveryClaim {
             TARGET,
             Revision::new(1),
             DeliveryCause::LiveExact,
-            (Qos::AtLeastOnce, Some(claim), None, false),
+            (Qos::AtLeastOnce, Some(claim), None),
         )
         .unwrap();
     let item = owner.pubsub.deliveries.row_mut(0);

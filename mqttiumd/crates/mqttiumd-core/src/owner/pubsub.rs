@@ -1385,7 +1385,7 @@ impl Owner {
             packet_id: None,
             topic,
             payload,
-            expiry: _,
+            expiry,
             properties,
         } = packet
         else {
@@ -4154,10 +4154,10 @@ impl Owner {
         delivery: DeliveryId,
         target: SessionId,
         revision: Revision,
-        kind: (Qos, Option<DeliveryClaim>, Option<MessageExpiry>),
+        qos: Qos,
+        claim: Option<DeliveryClaim>,
         page: &super::recovery_index::PageIndex<'_>,
     ) -> bool {
-        let (qos, claim, expiry) = kind;
         let session_ok = self
             .session_by_id
             .get(&target)

@@ -5351,13 +5351,13 @@ impl Owner {
                     target_revision,
                     qos,
                     claim,
-                    expiry,
                     ..
                 } => self.valid_outbound_fact(
                     *delivery,
                     *target,
                     *target_revision,
-                    (*qos, *claim, *expiry),
+                    *qos,
+                    *claim,
                     &page,
                 ),
                 RecoveredFact::Epoch { incarnation, epoch } => {
