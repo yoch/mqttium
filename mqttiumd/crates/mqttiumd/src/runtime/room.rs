@@ -408,7 +408,7 @@ mod tests {
         let mut world = World::new(&[64 * KIB, 64 * KIB]);
         world.look(MS, 60 * KIB, false);
         assert_eq!(world.look(ROOM_WAIT, 60 * KIB, false).0, [1]);
-        assert_eq!(world.look(MS, 60 * KIB, false).0, []);
+        assert!(world.look(MS, 60 * KIB, false).0.is_empty());
         world.clients.held.borrow_mut().remove(&1);
         assert_eq!(world.look(MS, 60 * KIB, false).0, [2]);
     }

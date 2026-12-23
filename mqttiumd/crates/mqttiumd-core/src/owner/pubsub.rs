@@ -5544,9 +5544,8 @@ impl Owner {
                         .pubsub
                         .deliveries
                         .commit_inline_emitted(slot, emission);
-                    match emission {
-                        Some(sent) => owner.count_for_room(slot, sent.connection),
-                        None => owner.give_back_unsendable(target),
+                    if emission.is_none() {
+                        owner.give_back_unsendable(target);
                     }
                     if emission.is_none() || !owner.session_provably_idle_work(target) {
                         *all_idle = false;
@@ -5762,9 +5761,6 @@ impl Owner {
                         d.claim_result = Some(alloc::boxed::Box::new(finished));
                         d.frame = emission;
                     });
-                    if let Some((_, connection)) = emission {
-                        self.count_for_room(slot, connection);
-                    }
                 }
                 self.pubsub.connections.invalidate_reads_for(target, place);
             }
