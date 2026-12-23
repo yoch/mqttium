@@ -580,7 +580,10 @@ raises the soft limit to the hard limit, and nothing has to be set. A hard
 limit below the need does not refuse the start: the broker serves the
 connections there is room for, refuses the next ones as above, and says so
 on standard error and in the journal (`startup_warning`, with both numbers;
-`max_connections` of the `ready` event is the number served). Raise the hard
+`max_connections` of the `ready` event is the number served). The start also
+gives the kernel's table of the process's descriptors the size of the run, so
+that it does not grow while the clients come: 8,192 places and 66 KiB for
+4,096 connections, 131,072 places and 1 MiB for 100,000. Raise the hard
 limit of the service then, for example with systemd:
 
 ```ini
@@ -589,6 +592,12 @@ LimitNOFILE=8192
 ```
 
 (["Stopping the broker"](#stopping-the-broker) has the whole unit.)
+
+The kernel setting `net.core.somaxconn` bounds the clients that may arrive at
+the same instant on a listening socket, 4,096 by default on current kernels:
+they wait there to be accepted. The kernel drops the connections past it, their
+clients try again a second later or more, and `nstat -az TcpExtListenDrops`
+counts the drops.
 
 If descriptors or memory run out all the same (another program took the
 system's, or the limit was lowered while the broker runs), the connections
@@ -649,8 +658,9 @@ There are 32,768 incoming exchange entries, eight for each session the
 broker can hold whatever `--max-connections`
 ([ADR 0061](decisions/0061-session-exchange-bound.md)), and a separate
 outgoing delivery table of 65,536 entries with 64 MiB of loaded payload: one
-entry for every reference the durable account admits, since a restart hands
-that table every stored delivery, those queued for absent sessions included.
+entry for every reference the durable account admits. A restart gives an entry
+to each stored delivery already claimed for its client; those still queued stay
+in the store until their session has room to send them.
 The outgoing identifier bindings (a PUBREL's packet identifier bound to its
 delivery until PUBCOMP) are bounded by that table: 65,536 per owner, the
 coordinator and each delivery shard alike, whatever `--max-connections`, since
@@ -1121,7 +1131,10 @@ or an incoming QoS 2 marker can outlast the full admission/claim receipt.
 
 Each origin has at most 4,096 issued but not durably confirmed positions. New
 business stops at span 3,584, leaving 512 positions for inbound, outgoing and
-session-termination continuations. Ordinary
+session-termination continuations. Of the 3,584, 64 are for session opens
+alone and 512 for the other new work alone: neither the other kind nor the
+continuations take what a kind has not taken of its own, so a client connects,
+publishes and subscribes while deliveries and other clients fill the rest. Ordinary
 business cannot spend the final 512 of the 65,536 physical receipt
 slots. Resolution uses its original operation identity. Maintenance itself
 creates neither an OperationId nor another receipt. Its reserved paths can

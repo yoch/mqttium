@@ -118,8 +118,8 @@ const ORDINARY_INPUTS: usize = 92;
 /// (record 0061).
 pub(crate) const OWNER_EXCHANGE_SLOTS: usize = crate::writer::SESSIONS * crate::receiving::MAXIMUM;
 /// The rows of an owner's delivery table (`start.rs`, `delivery_shard.rs`):
-/// every reference the store admits, since a recovery hands the owner every
-/// stored delivery, those of absent sessions included. It is also the bound
+/// every reference the store admits, since a recovery reads every stored
+/// delivery, those of absent sessions included. It is also the bound
 /// of the outgoing bindings (`Limits::outgoing_bindings`).
 pub(crate) const OWNER_DELIVERY_ROWS: usize = crate::writer::MAX_REFERENCES;
 /// Maximum concurrent distinct non-destructive session openings in flight on
@@ -2024,6 +2024,9 @@ struct Runtime<'a> {
     /// stop, so a wake costs one failed attempt whatever the number of
     /// packets that wait, and nothing behind the head overtakes it.
     deferred_retries: usize,
+    /// The refusal of the head of `deferred_inputs` for want of a receipt:
+    /// only a collection brings one back, so no other wake grants a retry.
+    deferred_receipt: Option<Park>,
     /// When the broker last ended an exchange or applied an answer of the
     /// store. A connection that waits for a credit is closed only when
     /// nothing of the kind happened for [`CAPACITY_WAIT`]: a wait behind
@@ -2234,27 +2237,10 @@ struct Runtime<'a> {
     #[cfg(feature = "test-hooks")]
     copied_session_close: Option<SessionCloseObservation>,
 }
+/// The places left in the ordinary lane, `reservations` counted as taken.
 #[inline]
-fn ordinary_room(inputs: &VecDeque<Input>, reservations: usize, limit: usize) -> usize {
-    // Most turns use only a small fraction of the ordinary lane.
-    let upper = inputs.len() + reservations;
-    if upper + 2 <= limit {
-        return limit - upper;
-    }
-    ordinary_room_counted(inputs, reservations, limit)
-}
-
-#[cold]
-#[inline(never)]
-fn ordinary_room_counted(inputs: &VecDeque<Input>, reservations: usize, limit: usize) -> usize {
-    let occupied = inputs
-        .iter()
-        .filter(|input| {
-            !Runtime::writer_input(input)
-                && !matches!(input, Input::Deadline { .. } | Input::Continue { .. })
-        })
-        .count();
-    limit.saturating_sub(occupied + reservations)
+fn ordinary_room(inputs: &Ordered, reservations: usize, limit: usize) -> usize {
+    limit.saturating_sub(inputs.ordinary() + reservations)
 }
 impl Runtime<'_> {
     #[inline]
@@ -4122,12 +4108,15 @@ impl Runtime<'_> {
             will_read_startable: self.owner.will_discovery_startable(),
             route_retry_ready: self.deferred_retries.min(self.deferred_inputs.len()) > 0,
             persist_room: persist > 0,
-            control_receipts: room.control_receipts > 0,
+            // No count beyond a whole set changes a decision: it must not
+            // change the signature either.
             room: if room.control_pending {
                 0
             } else {
-                persist.min(room.control_receipts).min(outbox_ops)
+                persist.min(outbox_ops).min(LIFECYCLE_LIMITS.places)
             },
+            control_receipts: room.control_receipts.min(LIFECYCLE_LIMITS.places),
+            open_receipts: room.open_receipts.min(LIFECYCLE_LIMITS.places),
             fresh_room: room.fresh_sessions,
         }
     }
@@ -5530,6 +5519,7 @@ impl Runtime<'_> {
     }
 
     fn pop_deferred_front(&mut self) -> Option<Input> {
+        self.deferred_receipt = None;
         let front = self.deferred_inputs.front()?;
         if Self::is_route_packet(front) {
             self.deferred_route_packets -= 1;
@@ -5731,7 +5721,16 @@ impl Runtime<'_> {
     /// A packet the core handed back waits in order. One that was the
     /// retried head goes back to the head, and the retries stop: what is
     /// behind it waits for the same thing or for its turn.
-    fn defer(&mut self, packet: Input, retried: bool) {
+    fn defer(
+        &mut self,
+        packet: Input,
+        need: mqttiumd_contract::capacity::CapacityNeed,
+        retried: bool,
+    ) {
+        if retried || self.deferred_inputs.is_empty() {
+            self.deferred_receipt =
+                (need.resource == Resource::ReceiptSlots).then(|| self.park(need));
+        }
         if retried {
             #[cfg(test)]
             DEFERRED_RETRIES_REFUSED.with(|refused| refused.set(refused.get() + 1));
@@ -6041,12 +6040,15 @@ impl Runtime<'_> {
         // 0069, section 3): while a flight is live, its retry would be
         // refused again and spend a step of the drain, before the answers
         // that may empty the lifecycle. The answer that empties it grants
-        // the walk.
+        // the walk. A head that waits for a receipt waits for a collection.
         if !(self.owner.lifecycle_count() != 0
             && self
                 .deferred_inputs
                 .front()
                 .is_some_and(Self::is_route_packet))
+            && self
+                .deferred_receipt
+                .is_none_or(|park| self.released(&park))
         {
             self.deferred_retries = self.deferred_inputs.len();
         }
@@ -6093,28 +6095,9 @@ impl Runtime<'_> {
     fn ordinary_room(&self) -> usize {
         ordinary_room(
             &self.inputs,
-            self.deferred_inputs.len()
-                + self.will_connects.len()
-                + self.ack_inputs.len()
-                + self.aside_ordinary(),
+            self.deferred_inputs.len() + self.will_connects.len() + self.ack_inputs.len(),
             self.limits.ordinary_inputs,
         )
-    }
-    /// The inputs waiting aside that take ordinary room: those of the
-    /// writer and the deadlines keep their own charge while they wait.
-    #[inline]
-    fn aside_ordinary(&self) -> usize {
-        if self.inputs.aside().is_empty() {
-            return 0;
-        }
-        self.inputs
-            .aside()
-            .iter()
-            .filter(|(input, _)| {
-                !Self::writer_input(input)
-                    && !matches!(input, Input::Deadline { .. } | Input::Continue { .. })
-            })
-            .count()
     }
     fn writer_input(input: &Input) -> bool {
         matches!(
@@ -8160,7 +8143,6 @@ impl Runtime<'_> {
                     {
                         return Err(Failure::plain("inline_dispatch_reentered"));
                     }
-                    let aside = self.aside_ordinary();
                     // The sink is dropped where it is built, at the end of
                     // this block: moved into a drop, its whole value would
                     // be copied at every step.
@@ -8198,8 +8180,7 @@ impl Runtime<'_> {
                             terminal_effects: &mut self.terminal_effects,
                             ordinary_reserved: self.deferred_inputs.len()
                                 + self.will_connects.len()
-                                + self.ack_inputs.len()
-                                + aside,
+                                + self.ack_inputs.len(),
                             frames: &mut self.frames,
                             outgoing_bindings: &mut self.outgoing_bindings,
                             shards_active,
@@ -9921,7 +9902,7 @@ impl Runtime<'_> {
                             .map_err(event_failure)?;
                     }
                 }
-                self.defer(packet, from_retry)
+                self.defer(packet, need, from_retry)
             }
             // The effect box is emptied by the dispatch that
             // follows this pass. The packet waits for it in
@@ -9938,7 +9919,7 @@ impl Runtime<'_> {
                     && need.wake == WakeCondition::EffectAccepted =>
             {
                 self.effects_awaited = true;
-                self.defer(packet, from_retry)
+                self.defer(packet, need, from_retry)
             }
             // A credit that an admission or an exchange in
             // flight holds: the result of the store that ends
@@ -9962,7 +9943,7 @@ impl Runtime<'_> {
                         .arm(key, peer, self.started, self.credit_progress);
                     self.pending_peers.insert(key);
                 }
-                self.defer(packet, from_retry)
+                self.defer(packet, need, from_retry)
             }
             Input::Packet { connection, .. } => {
                 // No transition applied and no effect was submitted for this packet.
@@ -10280,7 +10261,6 @@ impl Runtime<'_> {
             }
         }
         let shards_active = self.shards.is_some();
-        let aside = self.aside_ordinary();
         let mut sink = Sink {
             writer: &mut self.writer,
             limits: &self.limits,
@@ -10314,8 +10294,7 @@ impl Runtime<'_> {
             terminal_effects: &mut self.terminal_effects,
             ordinary_reserved: self.deferred_inputs.len()
                 + self.will_connects.len()
-                + self.ack_inputs.len()
-                + aside,
+                + self.ack_inputs.len(),
             frames: &mut self.frames,
             outgoing_bindings: &mut self.outgoing_bindings,
             shards_active,

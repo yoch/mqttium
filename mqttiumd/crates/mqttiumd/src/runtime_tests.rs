@@ -508,6 +508,7 @@ fn with_runtime_at(
         deferred_route_packets: 0,
         effects_awaited: false,
         deferred_retries: 0,
+        deferred_receipt: None,
         credit_progress: Instant::now(),
         #[cfg(test)]
         force_result_capacity: None,
@@ -12069,6 +12070,7 @@ fn direct_runtime<'a>(
         deferred_route_packets: 0,
         effects_awaited: false,
         deferred_retries: 0,
+        deferred_receipt: None,
         credit_progress: Instant::now(),
         #[cfg(test)]
         force_result_capacity: None,

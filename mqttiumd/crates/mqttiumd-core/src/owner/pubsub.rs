@@ -704,12 +704,11 @@ impl State {
         self.deliveries.active(generation)
     }
 
-    fn qos0_consumed_in_flight(
-        &self,
-        session: SessionId,
-        generation: ConnectionGeneration,
-    ) -> usize {
-        self.deliveries.qos0_consumed_in_flight(session, generation)
+    /// Whether one more QoS 0 delivery of `session` may be consumed for
+    /// `generation` (record 0063).
+    fn qos0_consume_room(&self, session: SessionId, generation: ConnectionGeneration) -> bool {
+        self.deliveries
+            .qos0_consumed_below(session, generation, QOS0_CONSUMED_WINDOW)
     }
 
     fn next_send(
@@ -978,8 +977,7 @@ impl Owner {
                 self.pubsub
                     .next_send(session, generation, self.message_now, room)
             {
-                let qos0_room =
-                    self.pubsub.qos0_consumed_in_flight(session, generation) < QOS0_CONSUMED_WINDOW;
+                let qos0_room = self.pubsub.qos0_consume_room(session, generation);
                 if matches!(delivery.phase, Phase::Queued)
                     && delivery.qos == Qos::AtMostOnce
                     && !qos0_room
@@ -2726,8 +2724,7 @@ impl Owner {
             if !has_queued && (!needs_scan || loading) {
                 return Ok(super::Change::Nothing);
             }
-            let qos0_room =
-                self.pubsub.qos0_consumed_in_flight(session, generation) < QOS0_CONSUMED_WINDOW;
+            let qos0_room = self.pubsub.qos0_consume_room(session, generation);
             // A lost (Indeterminate) claim/consume result must be reconciled
             // before later deliveries proceed. Healthy Submitted claims
             // pipeline QoS 1/2 claims within Receive Maximum; healthy
@@ -2818,7 +2815,7 @@ impl Owner {
             // are consumed (in flight or being written) than the connection
             // window allows (record 0063); the end of a write brings this
             // work back.
-            if self.pubsub.qos0_consumed_in_flight(session, generation) >= QOS0_CONSUMED_WINDOW {
+            if !self.pubsub.qos0_consume_room(session, generation) {
                 return Ok(super::Change::Nothing);
             }
             let operation = self.operation(draft)?;
@@ -3914,10 +3911,11 @@ impl Owner {
             .is_some_and(|&index| self.sessions.as_slice()[index].revision == revision)
             || page.session_revisions.contains(&(target, revision));
         let deliveries = &self.pubsub.deliveries;
+        let read = &self.recovered.deliveries;
         // The same delivery; a claim of the target under the same Packet
         // Identifier; or a claim of the same operation for the same target
         // or for another publication.
-        let conflict = deliveries.slot_of(delivery).is_some()
+        let conflict = read.contains(&delivery)
             || page.delivery_ids.contains(&delivery)
             || claim.is_some_and(|claim| {
                 deliveries
@@ -3934,7 +3932,7 @@ impl Owner {
             });
         claim.is_none_or(|claim| claim.valid_for(qos, expiry.is_some()))
             && session_ok
-            && deliveries.len() + page.deliveries < deliveries.capacity()
+            && read.len() + page.deliveries < deliveries.capacity()
             && claim.is_none_or(|c| {
                 c.operation.incarnation() == self.incarnation && c.operation.epoch() < self.epoch
             })
@@ -3949,17 +3947,16 @@ impl Owner {
         kind: (Qos, Option<DeliveryClaim>, Option<MessageExpiry>, bool),
     ) -> Result<(), CoreFault> {
         let (qos, claim, expiry, _) = kind;
-        // A recovered row holds its metadata only: its session's next
-        // connection reads its bytes, unless it is already expired and
-        // unclaimed, quarantined, or awaits its PUBCOMP, whose PUBREL
-        // needs no bytes.
-        let quarantined = claim.is_none()
-            && expiry.is_some_and(|expiry| {
-                self.message_now
-                    .is_some_and(|now| expiry.state(now) == Ok(ExpiryState::Expired))
-            });
-        if !quarantined && !claim.is_some_and(|claim| claim.await_pubcomp) {
+        // The session's next connection reads what the store holds for it:
+        // a message no connection has taken, which stays there until then as
+        // one committed while the session is away does, and the bytes of a
+        // claimed one, whose row holds its metadata only. One that awaits
+        // its PUBCOMP needs no bytes for its PUBREL.
+        if !claim.is_some_and(|claim| claim.await_pubcomp) {
             self.pubsub.discovery_owed.insert(target);
+        }
+        if claim.is_none() {
+            return Ok(());
         }
         let mut delivery = Delivery::metadata(id, target, revision, qos, claim);
         delivery.expiry = expiry.map(alloc::boxed::Box::new);

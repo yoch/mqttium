@@ -4,10 +4,12 @@
 //! earlier facts of its page. The tables of the owner index most of what is
 //! held: its routes by target and topic, its sessions by identity and by
 //! Client Identifier, its exchanges by session and Packet Identifier, its
-//! deliveries by identity and by target and Packet Identifier. What they do
-//! not index is kept here while the owner recovers: the identities of the
-//! exchanges held, and the operations of the claims held. The application
-//! of a page fills it; the page that closes the inventory drops it.
+//! claimed deliveries by target and Packet Identifier. What they do not
+//! index is kept here while the owner recovers: the identities of the
+//! exchanges held, those of the deliveries read, which the store keeps
+//! until a connection takes them, and the operations of the claims held.
+//! The application of a page fills it; the page that closes the inventory
+//! drops it.
 //!
 //! The earlier facts of a page are indexed by the check itself, in a
 //! `PageIndex` that lives as long as the check: a refused page leaves
@@ -62,6 +64,7 @@ impl ClaimIndex {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct RecoveryIndex {
     pub(super) exchanges: BTreeSet<ExchangeId>,
+    pub(super) deliveries: BTreeSet<DeliveryId>,
     pub(super) claims: ClaimIndex,
 }
 
@@ -75,9 +78,14 @@ impl RecoveryIndex {
             RecoveredFact::OutboundDelivery {
                 delivery,
                 target,
-                claim: Some(claim),
+                claim,
                 ..
-            } => self.claims.note(*delivery, *target, *claim),
+            } => {
+                self.deliveries.insert(*delivery);
+                if let Some(claim) = claim {
+                    self.claims.note(*delivery, *target, *claim);
+                }
+            }
             _ => {}
         }
     }
