@@ -994,8 +994,9 @@ fn a_small_limit_of_stored_messages() {
     });
 }
 
-/// The limit lowered to what the store holds: its session still gets all of
-/// it, though no place is free.
+/// The limit lowered to what the store holds, every message sent once and not
+/// acknowledged: the table of the broker holds them all when it starts again,
+/// and their session still gets them, though no place is free.
 #[test]
 fn a_store_as_full_as_its_limit_is_delivered() {
     for (mode, shards) in [("durable", "0"), ("durable", "2"), ("log", "0")] {
@@ -1004,10 +1005,14 @@ fn a_store_as_full_as_its_limit_is_delivered() {
         let broker = Broker::configured("mqttiumd_max_stored_messages 32\n", &extra);
         let (mut away, _) = Client::session(broker.addr, "away", true, KEEP);
         assert_eq!(away.subscribe(1, &[("held", 1)]), [1]);
-        away.disconnect();
         let (mut source, _) = Client::session(broker.addr, "source", true, 0);
         let held = source.publish1_many("held", false, None, &payloads("held", 28));
         assert!(held.iter().all(|&reason| reason == 0), "{held:02x?}");
+        for index in 0..28 {
+            let (first, body) = away.read();
+            let expected = format!("held:{index}").into_bytes();
+            assert_eq!(message(first, &body).payload, expected);
+        }
 
         broker.configure("mqttiumd_max_stored_messages 28\n");
         let broker = broker.restart();
