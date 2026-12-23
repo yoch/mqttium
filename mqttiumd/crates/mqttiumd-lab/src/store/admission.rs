@@ -30,6 +30,23 @@ pub(super) struct Admission<'a> {
     /// Each with the RETAIN flag of its copy.
     pub targets: Vec<(Target, bool)>,
     pub claims: &'a [InlineClaim],
+    pub kept: Kept,
+}
+
+impl Admission<'_> {
+    /// The same message at QoS 0, of which `kept` is kept: no copy.
+    pub fn keeping(self, kept: Kept) -> Self {
+        let value = self.payload.length.get() > 0;
+        Self {
+            targets: Vec::new(),
+            costs: Costs {
+                references: References::new(u64::from(value)),
+                ..self.costs
+            },
+            kept,
+            ..self
+        }
+    }
 }
 
 pub(super) fn listed(targets: &[Target], mask: Option<&RetainMask>) -> Vec<(Target, bool)> {
@@ -112,6 +129,7 @@ fn qos12<'a>(value: &'a AdmitPublication, retained: Option<&RetainMask>) -> Admi
         costs: value.costs,
         targets: listed(value.targets.as_slice(), retained),
         claims: &[],
+        kept: Kept::Whole,
     }
 }
 
@@ -136,6 +154,7 @@ fn qos0(value: &RetainedQos0) -> Admission<'_> {
         costs: value.costs,
         targets: listed(value.targets.as_slice(), Some(&value.retain_targets)),
         claims: &[],
+        kept: Kept::Whole,
     }
 }
 
@@ -160,6 +179,7 @@ fn wide(value: &WideAdmit) -> Admission<'_> {
         costs: value.message.costs,
         targets: packed(value.publication, &value.message.targets),
         claims: &[],
+        kept: Kept::Whole,
     }
 }
 
@@ -184,5 +204,6 @@ fn wide_qos0(value: &WideRetainedQos0) -> Admission<'_> {
         costs: value.message.costs,
         targets: packed(value.publication, &value.message.targets),
         claims: &[],
+        kept: Kept::Whole,
     }
 }

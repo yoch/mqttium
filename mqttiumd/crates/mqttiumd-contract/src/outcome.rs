@@ -22,6 +22,13 @@ pub enum CommitFacts {
     RetainedQos0Stored {
         publication: PublicationId,
     },
+    /// There was no room for the whole of a retained message at QoS 0, and
+    /// none of its copies is stored. `value`: its value is, in the place of
+    /// the one before it; otherwise the topic has no retained value.
+    RetainedQos0Short {
+        publication: PublicationId,
+        value: bool,
+    },
     SessionLifecycle(crate::session::SessionChange),
     DeliveryConsumed {
         delivery: DeliveryId,

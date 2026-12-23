@@ -2689,6 +2689,26 @@ fn a_log_holding_every_reference_is_rotated_while_it_serves() {
 }
 
 #[test]
+fn a_qos0_message_loses_its_copies_then_its_value() {
+    let dir = temp_dir("short");
+    let path = RefCell::new(PathBuf::new());
+    retained_conformance::a_qos0_message_loses_its_copies_then_its_value(
+        &|incarnation, limits| {
+            let next = NEXT.fetch_add(1, Ordering::Relaxed);
+            *path.borrow_mut() = dir.join(format!("{next}.sqlite"));
+            open_log(&path.borrow(), incarnation, limits, None, false).expect("a new store")
+        },
+        &|store| {
+            let (path, limits) = (path.borrow(), store.limits().expect("limits"));
+            drop(store);
+            open_log(&path, StoreIncarnation::new(999), limits, None, true).expect("the log opens")
+        },
+        &|store, commands| store.apply_group(commands).expect("a group"),
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_account_is_the_sum_of_the_messages() {
     let dir = temp_dir("account");
     let path = RefCell::new(PathBuf::new());
@@ -2710,7 +2730,7 @@ fn the_account_is_the_sum_of_the_messages() {
             )
             .expect("the log opens")
         },
-        400,
+        800,
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

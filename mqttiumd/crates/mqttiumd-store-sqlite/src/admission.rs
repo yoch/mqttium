@@ -2,6 +2,7 @@
 //! stages them.
 use std::sync::Arc;
 
+use mqttiumd_contract::capacity::References;
 use mqttiumd_contract::command::{
     AdmitPublication, Costs, DeliveryCause, ExpiringAdmission, InlineClaim, PayloadRef, Recipe,
     Target,
@@ -15,6 +16,7 @@ use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::properties::PublishProperties;
 use mqttiumd_contract::retained::{RetainMask, RetainedQos0};
 use mqttiumd_contract::wide::{WideAdmit, WideRetainedQos0, WideTargets};
+use mqttiumd_store_api::Kept;
 
 /// What a publication admits, whatever the kind of its recipe.
 #[derive(Clone, Copy)]
@@ -39,6 +41,7 @@ pub(super) struct Admission<'a> {
     pub costs: Costs,
     pub targets: Targets<'a>,
     pub claims: &'a [InlineClaim],
+    pub kept: Kept,
 }
 
 /// The targets of an admission.
@@ -123,6 +126,23 @@ impl<'a> Admission<'a> {
         })
     }
 
+    /// The same message, of which `kept` is kept: no copy unless it is whole.
+    pub fn keeping(self, kept: Kept) -> Self {
+        if kept == Kept::Whole {
+            return self;
+        }
+        let value = self.payload.length.get() > 0;
+        Self {
+            targets: Targets::Listed(&[], None),
+            costs: Costs {
+                references: References::new(value.into()),
+                ..self.costs
+            },
+            kept,
+            ..self
+        }
+    }
+
     fn qos12(value: &'a AdmitPublication, retained: Option<&'a RetainMask>) -> Self {
         Self {
             expiry: None,
@@ -143,6 +163,7 @@ impl<'a> Admission<'a> {
             costs: value.costs,
             targets: Targets::Listed(value.targets.as_slice(), retained),
             claims: &[],
+            kept: Kept::Whole,
         }
     }
 
@@ -166,6 +187,7 @@ impl<'a> Admission<'a> {
             costs: value.costs,
             targets: Targets::Listed(value.targets.as_slice(), Some(&value.retain_targets)),
             claims: &[],
+            kept: Kept::Whole,
         }
     }
 
@@ -189,6 +211,7 @@ impl<'a> Admission<'a> {
             costs: value.message.costs,
             targets: Targets::Packed(&value.message.targets),
             claims: &[],
+            kept: Kept::Whole,
         }
     }
 
@@ -212,6 +235,7 @@ impl<'a> Admission<'a> {
             costs: value.message.costs,
             targets: Targets::Packed(&value.message.targets),
             claims: &[],
+            kept: Kept::Whole,
         }
     }
 }

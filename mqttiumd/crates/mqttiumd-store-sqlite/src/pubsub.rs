@@ -549,6 +549,7 @@ pub(super) fn consume(
 /// Decision4: session8 + routeRevision8 + replayed4 + replayedQos0:4 + paged1 +
 /// cutoff8, the last two 0 without pages. Decisions5/6: publication32 + index4 + target8 +
 /// packet2 + claim32. Decision14: session8 + served4 + replayed4 + exhausted1.
+/// Decision15: publication32 + value1.
 /// Every integer is big-endian.
 pub(super) fn facts_blob(facts: CommitFacts) -> Option<(i64, Vec<u8>)> {
     let mut bytes = Vec::new();
@@ -562,6 +563,11 @@ pub(super) fn facts_blob(facts: CommitFacts) -> Option<(i64, Vec<u8>)> {
         CommitFacts::RetainedQos0Stored { publication } => {
             bytes.extend_from_slice(&publication.to_be_bytes());
             9
+        }
+        CommitFacts::RetainedQos0Short { publication, value } => {
+            bytes.extend_from_slice(&publication.to_be_bytes());
+            bytes.push(value.into());
+            15
         }
         CommitFacts::DeliveryConsumed { delivery, target } => {
             bytes.extend_from_slice(&delivery.publication.to_be_bytes());
@@ -656,6 +662,17 @@ pub(super) fn decode_facts(code: i64, bytes: &[u8]) -> Result<CommitFacts, Corru
     if code == 9 {
         return Ok(CommitFacts::RetainedQos0Stored {
             publication: PublicationId::from_be_slice(bytes).map_err(|_| Corrupt)?,
+        });
+    }
+    if code == 15 {
+        let (value, publication) = bytes.split_last().ok_or(Corrupt)?;
+        return Ok(CommitFacts::RetainedQos0Short {
+            publication: PublicationId::from_be_slice(publication).map_err(|_| Corrupt)?,
+            value: match value {
+                0 => false,
+                1 => true,
+                _ => return Err(Corrupt),
+            },
         });
     }
     if code == 8 {
@@ -995,6 +1012,7 @@ pub(super) fn work(
         items,
         next,
         frontier,
+        read_rev: Revision::new(meta.revision),
     })
 }
 

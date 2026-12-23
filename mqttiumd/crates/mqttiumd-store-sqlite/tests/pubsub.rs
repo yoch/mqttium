@@ -230,12 +230,12 @@ fn new_commands_preserve_unknown_outcomes_and_reconcile_the_same_operation() {
         let committed = sqlite.store.apply(&command);
         assert_eq!(committed, memory.store.apply(&command));
         assert!(committed.committed_now());
+        let StoreReply::Outcome(StoreOutcome::Committed(facts)) = committed.reply() else {
+            panic!("{committed:?}");
+        };
         assert_eq!(
             sqlite.store.established(operation),
-            Ok(Some(match committed.reply() {
-                StoreReply::Outcome(outcome) => outcome,
-                _ => panic!("no mismatch"),
-            }))
+            Ok(Some(StoreOutcome::Committed(facts)))
         );
         assert_eq!(
             sqlite.store.snapshot().unwrap(),

@@ -32,7 +32,10 @@ struct SessionReplays {
     /// but no more while it is full.
     one_by_one: u16,
     /// It refused even one copy: it has another that has expired, which the
-    /// owner has let go. Nothing is asked before the store has removed it.
+    /// owner has let go. Nothing is asked before the store has removed it. It
+    /// cannot be one that the owner has still to read: a SUBSCRIBE stores no
+    /// copy itself while a replay is under way, and the changes of
+    /// subscriptions go to the store one at a time.
     expired_copy: bool,
 }
 
@@ -186,10 +189,13 @@ impl Owner {
     ) {
         let replays = self.replays.sessions.entry(session).or_default();
         replays.under_way.insert(Replay { cutoff, filter });
+        // The live messages wait for its copies.
+        self.hold_qos0(session, true);
+        // Copies of a replay before it may be left, also from before a restart.
+        self.lend_replay_room(session);
     }
 
-    /// A replay that was under way before a restart. The shard of its session
-    /// has not been told of the copies that are left.
+    /// A replay that was under way before a restart.
     pub(super) fn recover_replay(
         &mut self,
         session: SessionId,
@@ -201,17 +207,20 @@ impl Owner {
         let held = self.route_by_key.get_key_value(&route);
         let filter = held.map_or(&route.1, |((_, filter), _)| filter).clone();
         self.open_replay(session, filter, cutoff);
-        self.lend_replay_room(session);
     }
 
-    /// The shard of `session`, if there are shards, has copies to send before
-    /// the next page is asked.
+    /// With shards, the one of `session` may have copies to send before the
+    /// next page is asked: it gets the room, if there is a replay to go on
+    /// with. While a page has no answer, nothing is lent: its answer does it,
+    /// whatever it is.
     fn lend_replay_room(&mut self, session: SessionId) {
-        if self.delegated_deliveries && self.session_by_id.contains_key(&session) {
-            let replays = self.replays.sessions.get(&session);
-            let most_left = replays.map_or(COPIES_AHEAD - 1, |replays| replays.next_page().1);
+        if !self.delegated_deliveries || self.replays.pages.contains_key(&session) {
+            return;
+        }
+        if let Some(replays) = self.replays.sessions.get(&session) {
+            let (_, most_left) = replays.next_page();
             let room = Room::ToRequest { most_left };
-            self.replays.rooms.insert(session, room);
+            self.replays.rooms.entry(session).or_insert(room);
         }
     }
 
@@ -221,6 +230,8 @@ impl Owner {
             replays.under_way.retain(|replay| !ended(replay));
             if replays.under_way.is_empty() {
                 self.replays.sessions.remove(&session);
+                // Its last copies are stored. A read begun from now on shows them.
+                self.hold_qos0(session, true);
             }
         }
     }
@@ -273,8 +284,9 @@ impl Owner {
 
     /// The most messages to ask for in the next page of a replay of `session`,
     /// if it is time to ask for it: the page before is answered, few copies are
-    /// left to send, or the shard has said so, and there is a receipt for it. Without one the session goes on with the rest of its
-    /// work, and a collection names it (`wake_replays`).
+    /// left to send, or the shard has said so, and there is a receipt for it.
+    /// Without one the session goes on with the rest of its work, and a
+    /// collection names it (`wake_replays`).
     pub(super) fn replay_page_due(&self, session: SessionId) -> Option<u16> {
         let replays = self.replays.sessions.get(&session)?;
         self.settled_connection(session)?;
@@ -475,15 +487,14 @@ impl Owner {
         if ended {
             self.end_replay(session, |replay| *replay == page.replay);
         }
-        if matches!(outcome, PageOutcome::Served { .. } | PageOutcome::StoreFull) {
-            self.lend_replay_room(session);
-        }
+        self.lend_replay_room(session);
         // Its copies, or the messages that its end shows, may stand before
         // what the session has read.
         if stored || ended {
             self.read_from_the_start(session);
         }
-        if !self.session_provably_idle_work(session) {
+        // It has work, or its shard is to be told of the room.
+        if self.replays.rooms.contains_key(&session) || !self.session_provably_idle_work(session) {
             self.push_ready_target_once(session);
         }
         Ok(())

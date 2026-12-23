@@ -16,7 +16,9 @@ use mqttiumd_lab::store::durable::{
 };
 use mqttiumd_lab::store::limits_conformance::{self, every_file};
 use mqttiumd_lab::store::ownership_conformance::open_command;
-use mqttiumd_lab::store::{account_conformance, bounds_conformance, conformance, wide_conformance};
+use mqttiumd_lab::store::{
+    account_conformance, bounds_conformance, conformance, retained_conformance, wide_conformance,
+};
 use mqttiumd_store_api::progress::Progress;
 use mqttiumd_store_sqlite::{OpenError, SqliteStore, acquire_writer_lock, save_state_atomic};
 
@@ -44,6 +46,22 @@ fn sqlite(incarnation: StoreIncarnation, limits: Limits) -> SqliteStore {
     SqliteStore::create(&fresh_path(), incarnation, limits).expect("a new store")
 }
 
+#[test]
+fn a_qos0_message_loses_its_copies_then_its_value() {
+    let path = RefCell::new(PathBuf::new());
+    retained_conformance::a_qos0_message_loses_its_copies_then_its_value(
+        &|incarnation, limits| {
+            *path.borrow_mut() = fresh_path();
+            SqliteStore::create(&path.borrow(), incarnation, limits).expect("a new store")
+        },
+        &|store| {
+            drop(store);
+            SqliteStore::open(&path.borrow()).expect("the file opens")
+        },
+        &|store, commands| store.apply_group(commands).expect("a group"),
+    );
+}
+
 /// A file closed and opened again gives back every state its limits admit.
 #[test]
 fn the_account_is_the_sum_of_the_messages() {
@@ -57,7 +75,7 @@ fn the_account_is_the_sum_of_the_messages() {
             drop(store);
             SqliteStore::open(&path.borrow()).expect("the file opens")
         },
-        400,
+        800,
     );
 }
 
@@ -332,6 +350,7 @@ fn a_receipt_with_the_targets_of_a_wide_publication_is_damage() {
 fn wide_publications_are_those_of_the_reference() {
     wide_conformance::a_wide_publication_goes_to_every_target(&holding);
     wide_conformance::a_refused_wide_publication_reaches_nobody(&holding);
+    wide_conformance::a_wide_qos0_message_loses_its_copies_then_its_value(&holding);
     wide_conformance::a_damaged_receipt_of_a_wide_publication_is_seen(&holding);
 }
 

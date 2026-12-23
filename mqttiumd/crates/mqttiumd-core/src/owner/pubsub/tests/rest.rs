@@ -46,6 +46,7 @@ fn empty_page(effect: EffectId) -> Input {
         items: BoundedVec::with_capacity(0).unwrap(),
         next: None,
         frontier: None,
+        read_rev: Revision::new(99),
     }
 }
 

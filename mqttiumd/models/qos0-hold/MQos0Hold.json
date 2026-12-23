@@ -1,0 +1,445 @@
+{
+  "module": "MQos0Hold.tla",
+  "status": "refinement",
+  "acceptance": 2,
+  "applies_to": "head",
+  "summary": "The order of the messages published at QoS 0 that a session gets, live or from a stored row. A connected session gets them through a bounded lane; a row is stored for an absent session, and by a SUBSCRIBE. The lane is closed until the reads have passed the key of the session and no such row up to it is left; the commit of a row raises the key, and no row waits for the lane; a command still open at the attach closes the lane until it is answered for good. Rows and messages that expire, are purged or refused, a command fenced and issued again under a new key, a full lane, a lost connection, a restart, a replay stream. A known gap: the copies of a SUBSCRIBE pass the live messages that had not left when it committed.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+    "mqttiumd/crates/mqttiumd/tests/retained_wire.rs"
+  ],
+  "replays": [
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+      "test": "a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+      "test": "a_live_qos0_message_waits_for_the_last_answer_of_an_earlier_command"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+      "test": "a_qos0_message_does_not_pass_the_retained_one_of_a_subscribe"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+      "test": "a_qos0_message_does_not_pass_the_one_stored_before_a_restart"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+      "test": "a_connection_that_ends_drops_what_waits_in_its_closed_lane"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+      "test": "stored_and_live_qos0_messages_keep_one_order"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+      "test": "a_full_closed_lane_drops_the_newest_and_opens_in_order"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+      "test": "a_qos0_message_does_not_pass_an_earlier_one_with_retain"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+      "test": "a_read_begun_before_the_row_opens_no_lane"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+      "test": "a_qos0_message_waits_for_the_second_issue_of_a_fenced_one"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+      "test": "a_message_stored_at_qos1_closes_no_lane"
+    }
+  ],
+  "mutant_actions": {},
+  "witnesses": {},
+  "configs": [
+    {
+      "config": "MQos0Hold-repaired-lane.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "EveryRowIsRead",
+        "HeldForARow"
+      ],
+      "disabled_actions": {
+        "SendRow1": "tested in repaired-rows",
+        "Acknowledge": "tested in repaired-rows",
+        "Remove": "tested in repaired-removals",
+        "ExpireInLane": "tested in repaired-expiry",
+        "Refuse": "tested in repaired-removals",
+        "Fence": "tested in repaired-fenced",
+        "Reissue": "tested in repaired-fenced",
+        "Page": "tested in repaired-stream",
+        "Cut": "tested in repaired-cut",
+        "Restart": "tested in repaired-restart",
+        "Attach": "tested in repaired-cut and repaired-restart"
+      }
+    },
+    {
+      "config": "MQos0Hold-repaired-rows.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "EveryRowIsRead",
+        "HeldForARow"
+      ],
+      "disabled_actions": {
+        "Remove": "tested in repaired-removals",
+        "ExpireInLane": "tested in repaired-expiry",
+        "Refuse": "tested in repaired-removals",
+        "Fence": "tested in repaired-fenced",
+        "Reissue": "tested in repaired-fenced",
+        "Page": "tested in repaired-stream",
+        "Cut": "tested in repaired-cut",
+        "Restart": "tested in repaired-restart",
+        "Attach": "tested in repaired-cut and repaired-restart"
+      }
+    },
+    {
+      "config": "MQos0Hold-repaired-removals.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "EveryRowIsRead",
+        "HeldForARow"
+      ],
+      "disabled_actions": {
+        "SendRow1": "tested in repaired-rows",
+        "Acknowledge": "tested in repaired-rows",
+        "ExpireInLane": "tested in repaired-expiry",
+        "Fence": "tested in repaired-fenced",
+        "Reissue": "tested in repaired-fenced",
+        "Page": "tested in repaired-stream",
+        "Cut": "tested in repaired-cut",
+        "Restart": "tested in repaired-restart",
+        "Attach": "tested in repaired-cut and repaired-restart"
+      }
+    },
+    {
+      "config": "MQos0Hold-repaired-expiry.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "EveryRowIsRead",
+        "HeldForARow"
+      ],
+      "disabled_actions": {
+        "SendRow1": "tested in repaired-rows",
+        "Acknowledge": "tested in repaired-rows",
+        "Remove": "tested in repaired-removals",
+        "Refuse": "tested in repaired-removals",
+        "Fence": "tested in repaired-fenced",
+        "Reissue": "tested in repaired-fenced",
+        "Page": "tested in repaired-stream",
+        "Cut": "tested in repaired-cut",
+        "Restart": "tested in repaired-restart",
+        "Attach": "tested in repaired-cut and repaired-restart"
+      }
+    },
+    {
+      "config": "MQos0Hold-repaired-cut.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "EveryRowIsRead",
+        "HeldForARow"
+      ],
+      "disabled_actions": {
+        "Remove": "tested in repaired-removals",
+        "ExpireInLane": "tested in repaired-expiry",
+        "Refuse": "tested in repaired-removals",
+        "Fence": "tested in repaired-fenced",
+        "Reissue": "tested in repaired-fenced",
+        "Page": "tested in repaired-stream",
+        "Restart": "tested in repaired-restart"
+      }
+    },
+    {
+      "config": "MQos0Hold-repaired-fenced.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "EveryRowIsRead",
+        "HeldForARow"
+      ],
+      "disabled_actions": {
+        "SendRow1": "tested in repaired-rows",
+        "Acknowledge": "tested in repaired-rows",
+        "Remove": "tested in repaired-removals",
+        "ExpireInLane": "tested in repaired-expiry",
+        "Page": "tested in repaired-stream",
+        "Restart": "tested in repaired-restart"
+      }
+    },
+    {
+      "config": "MQos0Hold-repaired-stream.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "EveryRowIsRead",
+        "HeldForARow"
+      ],
+      "disabled_actions": {
+        "Remove": "tested in repaired-removals",
+        "ExpireInLane": "tested in repaired-expiry",
+        "Refuse": "tested in repaired-removals",
+        "Fence": "tested in repaired-fenced",
+        "Reissue": "tested in repaired-fenced",
+        "Cut": "tested in repaired-cut",
+        "Restart": "tested in repaired-restart",
+        "Attach": "tested in repaired-cut and repaired-restart"
+      }
+    },
+    {
+      "config": "MQos0Hold-repaired-restart.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "EveryRowIsRead",
+        "HeldForARow"
+      ],
+      "disabled_actions": {
+        "Remove": "tested in repaired-removals",
+        "ExpireInLane": "tested in repaired-expiry",
+        "Refuse": "tested in repaired-removals",
+        "Fence": "tested in repaired-fenced",
+        "Reissue": "tested in repaired-fenced",
+        "Cut": "tested in repaired-cut"
+      }
+    },
+    {
+      "config": "MQos0Hold-comparison-subscribe-passes-the-lane.cfg",
+      "kind": "comparison",
+      "expect": "violation",
+      "invariant": "InOrderWithoutException",
+      "non_product": "a known gap of the rule, stated by InOrder and in the README: the copies of a SUBSCRIBE pass the live messages that had not left when it committed"
+    },
+    {
+      "config": "MQos0Hold-reach-full-closed-lane.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoFullClosedLaneWitness"
+    },
+    {
+      "config": "MQos0Hold-reach-held-after-return.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoHeldAfterReturnWitness"
+    },
+    {
+      "config": "MQos0Hold-reach-held-by-a-command.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoHeldByACommandWitness"
+    },
+    {
+      "config": "MQos0Hold-reach-hold-without-its-row.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoHoldWithoutItsRowWitness"
+    },
+    {
+      "config": "MQos0Hold-reach-older-read.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoOlderReadWitness"
+    },
+    {
+      "config": "MQos0Hold-reach-row-beyond-a-fence.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoRowBeyondAFenceWitness"
+    },
+    {
+      "config": "MQos0Hold-mut-row-waits-for-the-lane.cfg",
+      "kind": "guard",
+      "expect": "deadlock",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+          "test": "a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session"
+        }
+      ]
+    },
+    {
+      "config": "MQos0Hold-mut-open-at-the-attach-holds-nothing.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+          "test": "a_live_qos0_message_waits_for_the_last_answer_of_an_earlier_command"
+        }
+      ]
+    },
+    {
+      "config": "MQos0Hold-mut-subscribe-raises-nothing.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+          "test": "a_qos0_message_does_not_pass_the_retained_one_of_a_subscribe"
+        }
+      ]
+    },
+    {
+      "config": "MQos0Hold-mut-stream-raises-nothing.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "A test of a replay stream and of live messages at QoS 0 comes with the hold on the pages."
+      }
+    },
+    {
+      "config": "MQos0Hold-mut-absent-raises-nothing.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+          "test": "a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session"
+        }
+      ]
+    },
+    {
+      "config": "MQos0Hold-mut-recovery-forgets.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+          "test": "a_qos0_message_does_not_pass_the_one_stored_before_a_restart"
+        }
+      ]
+    },
+    {
+      "config": "MQos0Hold-mut-end-of-connection-forgets.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+          "test": "a_connection_that_ends_drops_what_waits_in_its_closed_lane"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+          "test": "stored_and_live_qos0_messages_keep_one_order"
+        }
+      ]
+    },
+    {
+      "config": "MQos0Hold-mut-full-lane-ends-the-hold.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+          "test": "a_full_closed_lane_drops_the_newest_and_opens_in_order"
+        }
+      ]
+    },
+    {
+      "config": "MQos0Hold-mut-row-for-a-connected-session.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+          "test": "a_qos0_message_does_not_pass_an_earlier_one_with_retain"
+        }
+      ]
+    },
+    {
+      "config": "MQos0Hold-mut-older-read-passes.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "EveryRowIsRead",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+          "test": "a_read_begun_before_the_row_opens_no_lane"
+        }
+      ]
+    },
+    {
+      "config": "MQos0Hold-mut-reissue-keeps-its-key.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "EveryRowIsRead",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+          "test": "a_qos0_message_waits_for_the_second_issue_of_a_fenced_one"
+        }
+      ]
+    },
+    {
+      "config": "MQos0Hold-mut-every-row-raises.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "HeldForARow",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+          "test": "a_message_stored_at_qos1_closes_no_lane"
+        }
+      ]
+    },
+    {
+      "config": "MQos0Hold-mut-waits-for-a-removed-row.cfg",
+      "kind": "guard",
+      "expect": "deadlock",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+          "test": "a_full_closed_lane_drops_the_newest_and_opens_in_order"
+        }
+      ]
+    },
+    {
+      "config": "MQos0Hold-mut-refused-command-keeps-the-hold.cfg",
+      "kind": "guard",
+      "expect": "deadlock",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+          "test": "a_live_qos0_message_waits_for_the_last_answer_of_an_earlier_command"
+        }
+      ]
+    }
+  ]
+}

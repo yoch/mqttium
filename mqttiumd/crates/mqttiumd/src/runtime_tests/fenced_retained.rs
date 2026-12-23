@@ -72,7 +72,12 @@ pub(super) fn step_retained(
 /// A real resolution reaches the writer before the command's `Persist`:
 /// its durable fence proves that the command never executed. Its answer
 /// is applied to the owner.
-fn fence_pending_retained(runtime: &mut Runtime<'_>) {
+pub(super) fn fence_pending_retained(runtime: &mut Runtime<'_>) {
+    refuse_pending_retained(runtime, RejectReason::Fenced);
+}
+
+/// The same, and the owner is told `reason`.
+pub(super) fn refuse_pending_retained(runtime: &mut Runtime<'_>, reason: RejectReason) {
     let (effect, operation) = pending_retained(runtime);
     runtime
         .writer
@@ -94,14 +99,14 @@ fn fence_pending_retained(runtime: &mut Runtime<'_>) {
         .queue(Input::StoreResult {
             effect,
             operation,
-            reply,
+            reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(reason)),
         })
         .unwrap();
     runtime.drain_inputs().unwrap();
 }
 
 /// Every deadline the runtime has armed, brought forward and stepped.
-fn deadlines_now(runtime: &mut Runtime<'_>) {
+pub(super) fn deadlines_now(runtime: &mut Runtime<'_>) {
     let tokens: Vec<_> = runtime.timers.keys().collect();
     for token in tokens {
         let outcome = runtime.owner.step(
@@ -174,37 +179,7 @@ fn a_fenced_retained_qos0_clear_still_removes_the_retained_value() {
             .unwrap();
         until(runtime, |_| retained_topics(directory) == [b"r".to_vec()]);
         // Retained QoS 0, empty: the clear of `r`, fenced.
-        // Stepped on the owner, so that its command waits in the box.
-        let source = runtime.peers.get_mut(&publisher).unwrap();
-        source.ingress += 1;
-        let ingress_order = source.ingress;
-        let mut input = Input::Packet {
-            connection: publisher,
-            ingress_order,
-            packet: InboundPacket::Publish {
-                expiry: None,
-                properties: None,
-                qos: mqttiumd_contract::packet::Qos::AtMostOnce,
-                retain: true,
-                dup: false,
-                packet_id: None,
-                topic: SharedBytes::copy_from(b"r", 1).unwrap(),
-                payload: SharedBytes::copy_from(b"", 0).unwrap(),
-            },
-        };
-        // It waits while the owner still holds the answer of the seed.
-        let deadline = Instant::now() + PATIENCE;
-        loop {
-            match runtime.owner.step(input, TURN) {
-                StepOutcome::Applied { .. } => break,
-                StepOutcome::NeedCapacity { input: back, .. } if Instant::now() < deadline => {
-                    input = back;
-                    pump(runtime);
-                    thread::sleep(Duration::from_millis(1));
-                }
-                outcome => panic!("{outcome:?}"),
-            }
-        }
+        step_retained(runtime, publisher, b"r", b"");
         fence_pending_retained(runtime);
         for _ in 0..3 {
             deadlines_now(runtime);

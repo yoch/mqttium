@@ -2964,6 +2964,7 @@ impl Runtime<'_> {
                     version,
                     outgoing,
                     pending_inline,
+                    self.owner.stored_qos0_open(connection.session),
                 );
             }
         }
@@ -9117,6 +9118,7 @@ impl Runtime<'_> {
                             facts.fast_batch_step = true;
                         }
                         CommitFacts::RetainedQos0Stored { .. }
+                        | CommitFacts::RetainedQos0Short { .. }
                         | CommitFacts::ReplayPageServed { .. } => {}
                         CommitFacts::SubscriptionsChanged { session, .. } => {
                             facts.ready_work = Some((*session, false));
@@ -10954,6 +10956,7 @@ impl Runtime<'_> {
                             items: page.items,
                             next: page.next,
                             frontier: page.frontier,
+                            read_rev: page.read_rev,
                         })?;
                     }
                     Response::Session { .. } => {
@@ -15261,6 +15264,7 @@ impl Runtime<'_> {
                     items: page.items,
                     next: page.next,
                     frontier: page.frontier,
+                    read_rev: page.read_rev,
                 })?;
             }
         }
@@ -15891,6 +15895,7 @@ pub(crate) fn qos0_origin(origin: Qos0Origin) -> String {
             publication.source.generation.get(),
             publication.ingress_order
         ),
+        Qos0Origin::Will { will } => format!("will/{}", operation_text(will)),
         Qos0Origin::Consumed {
             delivery,
             operation: id,

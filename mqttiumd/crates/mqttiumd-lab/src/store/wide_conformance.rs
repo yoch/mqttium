@@ -6,6 +6,7 @@ use super::conformance::{
 };
 use super::durable::*;
 use super::ownership_conformance::{open_command, opened};
+use super::retained_conformance::admitted;
 use super::retained_conformance::expiry::{at, clock};
 use mqttiumd_contract::capacity::Resource;
 use mqttiumd_contract::command::Command;
@@ -15,7 +16,7 @@ use mqttiumd_contract::outcome::{
 };
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::session::SessionExpiry;
-use mqttiumd_contract::wide::MIN_WIDE_TARGETS;
+use mqttiumd_contract::wide::{MIN_WIDE_TARGETS, Wide};
 use mqttiumd_contract::wide_receipt::WideReceipt;
 use mqttiumd_contract::will::WillSpec;
 
@@ -34,6 +35,7 @@ fn world() -> World<MemoryStore> {
         references: Shares::of(recipients),
         max_sessions: MIN_WIDE_TARGETS,
         max_targets_per_admission: MIN_WIDE_TARGETS,
+        max_payload_bytes: 8_192,
         ..super::conformance::fixture_limits()
     };
     let mut w = World::with_limits(&MemoryStore::create, limits);
@@ -119,6 +121,7 @@ fn reaches_everyone(state: &DurableState, command: &Command) {
 
 /// A target the store does not have, one target more than it admits or than
 /// it has room for: nobody receives anything, and the refusal is remembered.
+/// For want of room, a message at QoS 0 is not refused (the next test).
 pub fn a_refused_wide_publication_reaches_nobody<S: DurableStore>(open: Open<'_, S>) {
     let w = world();
     let state = snapshot(&w.store);
@@ -147,8 +150,60 @@ pub fn a_refused_wide_publication_reaches_nobody<S: DurableStore>(open: Open<'_,
     for (command, other) in commands.iter().zip(&others) {
         refused(&state, other, RejectReason::PreconditionFailed);
         refused(&narrow, command, RejectReason::PreconditionFailed);
-        let no_room = RejectReason::CapacityExceeded(Resource::References);
-        refused(&full, command, no_room);
+        if !is_qos0(command) {
+            let no_room = RejectReason::CapacityExceeded(Resource::References);
+            refused(&full, command, no_room);
+        }
+    }
+}
+
+fn is_qos0(command: &Command) -> bool {
+    matches!(command.recipe.get().wide(), Some(Wide::RetainedQos0(_)))
+}
+
+/// A retained message at QoS 0 that the store has no room for loses its
+/// copies, then its value, and the value before it is never left. The answer
+/// stays the same, also once the store was closed.
+pub fn a_wide_qos0_message_loses_its_copies_then_its_value<S: DurableStore>(open: Open<'_, S>) {
+    let mut w = world();
+    let retained = |w: &World<_>, sequence, topic, payload: &[u8]| {
+        admitted(w, sequence, topic, payload, Qos::AtMostOnce, &[])
+    };
+    // The Will takes less than the eighth of twice the second one.
+    for (sequence, topic, payload) in [(3, TOPIC, &b"old"[..]), (4, b"other", &[b'x'; 8_192])] {
+        let value = retained(&w, SEQUENCE + sequence, topic, payload);
+        assert!(w.store.apply(&value).committed_now());
+    }
+    let mut few_recipients = snapshot(&w.store);
+    let mut few_bytes = few_recipients.clone();
+    few_recipients.limits.references = Shares::of(MIN_WIDE_TARGETS as u64 - 1);
+    // Half of them are for the retained messages: they are all taken.
+    let taken = few_bytes.accounts.retained_share(&few_bytes.limits.budget);
+    few_bytes.limits.budget = Budget::of(2 * taken);
+    let clear = retained(&w, SEQUENCE + 5, TOPIC, b"");
+    let commands = wide(&w, SEQUENCE);
+    for command in commands.iter().filter(|command| is_qos0(command)) {
+        let publication = command.recipe.get().wide().expect("wide").publication();
+        for (before, value) in [(&few_recipients, true), (&few_bytes, false)] {
+            let facts = CommitFacts::RetainedQos0Short { publication, value };
+            let expected = Applied::committed(facts);
+            let mut reference = MemoryStore::reopen(before.clone());
+            assert_eq!(reference.apply(command), expected);
+            let after = snapshot(&reference);
+            accounts_match_what_is_held(&after).expect("the value is charged");
+            assert_eq!(after.obligations, before.obligations);
+            let kept = after.retained.get(TOPIC).map(|value| value.publication);
+            assert_eq!(kept, value.then_some(publication));
+
+            let mut store = open(before);
+            assert_eq!(store.apply(command), expected);
+            assert_eq!(snapshot(&store), after);
+            store = open(&after);
+            let again = store.apply(command);
+            assert_eq!((again.reply(), again.wrote()), (expected.reply(), false));
+            // Its receipt is read, and believed.
+            assert!(store.apply(&clear).committed_now());
+        }
     }
 }
 
@@ -203,6 +258,7 @@ mod tests {
     fn the_reference_admits_wide_publications() {
         a_wide_publication_goes_to_every_target(&reference);
         a_refused_wide_publication_reaches_nobody(&reference);
+        a_wide_qos0_message_loses_its_copies_then_its_value(&reference);
         a_damaged_receipt_of_a_wide_publication_is_seen(&reference);
     }
 }

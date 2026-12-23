@@ -4,7 +4,7 @@ use super::*;
 use crate::contract::ids::LogicalTime;
 use crate::contract::will::{WillIntent, WillSpec, WillState};
 
-const PUBLISHER: ConnectionGeneration = ConnectionGeneration::new(11);
+pub(super) const PUBLISHER: ConnectionGeneration = ConnectionGeneration::new(11);
 
 /// `owner` with a publisher on `PUBLISHER` and its target subscribed to
 /// `t/order`, the work of the target read to its end: a publication may be
@@ -168,6 +168,7 @@ fn page(
             items: BoundedVec::from_slice(items, items.len()).unwrap(),
             next,
             frontier: None,
+            read_rev: Revision::new(99),
         },
     )
 }

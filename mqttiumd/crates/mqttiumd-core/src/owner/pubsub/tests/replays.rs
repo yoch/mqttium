@@ -1,8 +1,8 @@
 //! Retained replays that come in pages (`Owner::replays`).
-use super::order::{at, claimable, is_claimed, item, persisted, publish, scan, stored};
+use super::order::{PUBLISHER, at, claimable, is_claimed, item, persisted, publish, scan, stored};
 use super::*;
 use crate::contract::message_expiry::ExpiredDelivery;
-use crate::contract::pubsub::{FilterList, SubscriptionFilter, SubscriptionOptions};
+use crate::contract::pubsub::{FilterList, Qos0Origin, SubscriptionFilter, SubscriptionOptions};
 use crate::contract::replay_page::{PAGE_SIZE, ReplayPage};
 
 /// The answer to the read `effect` of the target's stored work: `items`, the
@@ -19,6 +19,7 @@ fn work_page(effect: EffectId, items: &[WorkItem], frontier: Option<u64>) -> Inp
         items: BoundedVec::from_slice(items, items.len()).unwrap(),
         next: None,
         frontier: frontier.map(Revision::new),
+        read_rev: Revision::new(99),
     }
 }
 
@@ -321,11 +322,14 @@ fn refused(reason: RejectReason) -> StoreOutcome {
 /// until it asks for a page or has nothing left to do.
 fn asks(owner: &mut Owner, frontier: Option<u64>) -> Option<Asked> {
     while owner.has_ready_work(TARGET) {
+        let held = owner.pubsub.qos0_holds.contains_key(&TARGET);
         let effects = apply(owner, Input::WorkAvailable { session: TARGET });
-        let (effect, value) = effects
-            .into_iter()
-            .next()
-            .expect("ready work does something");
+        let Some((effect, value)) = effects.into_iter().next() else {
+            // The lane of its live messages opens, and has none.
+            let opens = held && !owner.pubsub.qos0_holds.contains_key(&TARGET);
+            assert!(opens, "ready work does something");
+            continue;
+        };
         match value {
             Effect::LoadWork { .. } => page(owner, effect, &[], frontier),
             Effect::Persist { command } => return Some(Asked { effect, command }),
@@ -417,6 +421,108 @@ fn no_claim_before_the_last_copy_is_sent() {
     let last = copy(at(5, stored(1)));
     page(&mut owner, read, core::slice::from_ref(&last), None);
     assert!(!is_claimed(&publish(&mut owner, 3).1), "in memory");
+}
+
+/// The live message `order` at QoS 0 for the target.
+fn live(order: u64) -> Input {
+    Input::Packet {
+        connection: PUBLISHER,
+        ingress_order: order,
+        packet: InboundPacket::Publish {
+            topic: bytes(b"t/order"),
+            qos: Qos::AtMostOnce,
+            retain: false,
+            dup: false,
+            packet_id: None,
+            expiry: None,
+            properties: None,
+            payload: bytes(b""),
+        },
+    }
+}
+
+/// What becomes of the live messages at QoS 0: those sent, those dropped.
+fn sent_and_dropped(
+    owner: &mut Owner,
+    mut effects: Vec<(EffectId, Effect)>,
+) -> (Vec<u64>, Vec<u64>) {
+    let (mut sent, mut dropped) = (Vec::new(), Vec::new());
+    while !effects.is_empty() {
+        for (_, effect) in core::mem::take(&mut effects) {
+            match effect {
+                Effect::Continue { continuation } => effects.extend(apply(
+                    owner,
+                    Input::Continue {
+                        continuation,
+                        budget: WorkUnits::new(65_536),
+                    },
+                )),
+                Effect::EmitQos0 {
+                    origin: Qos0Origin::Volatile { publication },
+                    ..
+                } => sent.push(publication.ingress_order),
+                Effect::Qos0Dropped {
+                    origin: Qos0Origin::Volatile { publication },
+                    ..
+                } => dropped.push(publication.ingress_order),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    (sent, dropped)
+}
+
+/// The copies of a replay are older than the live messages at QoS 0, which
+/// wait in the lane of their receiver from the start of the replay until the
+/// last copy is sent. A slow receiver fills its lane: it keeps the oldest.
+#[test]
+fn live_qos0_waits_for_the_copies() {
+    const KEPT: u64 = QOS0_PARKED as u64;
+    let mut owner = claimable(world_with_exchanges(2 * QOS0_PARKED as u32));
+    let settings = Input::ConnectionSettings {
+        connection: PUBLISHER,
+        receive_maximum: 8,
+        maximum_packet_size: 65_536,
+    };
+    assert!(apply(&mut owner, settings).is_empty());
+    message_clock(&mut owner, 10);
+    change(&mut owner, subscribe(&[(b"a", 0)]), Some(5));
+    let mut asked = asks(&mut owner, Some(5)).expect("a page");
+    for (place, exhausted) in [(1, false), (2, true)] {
+        asked.answered(&mut owner, served(1, exhausted));
+        // Half of what the lane keeps, and too many the second time.
+        let most = KEPT / 2 * place;
+        let more = if exhausted { 3 } else { 0 };
+        let effects: Vec<_> = (most - KEPT / 2 + 1..=most + more)
+            .flat_map(|order| apply(&mut owner, live(order)))
+            .collect();
+        let expected = (most + 1..=most + more).collect();
+        assert_eq!(sent_and_dropped(&mut owner, effects), (vec![], expected));
+
+        let (read, _) = scan(&mut owner);
+        let stored = WorkItem {
+            qos: Qos::AtMostOnce,
+            ..copy(at(5, stored(place)))
+        };
+        let frontier = (!exhausted).then_some(5);
+        page(&mut owner, read, core::slice::from_ref(&stored), frontier);
+        if !exhausted {
+            // With one copy left, the next page is asked before it is sent.
+            asked = asks(&mut owner, frontier).expect("the next page");
+        }
+        let (effect, consume) =
+            persisted(apply(&mut owner, Input::WorkAvailable { session: TARGET }));
+        let effects = known(&mut owner, effect, &consume);
+        assert!(
+            matches!(&effects[..], [(_, Effect::EmitQos0 { retain: true, .. })]),
+            "{effects:?}"
+        );
+    }
+    assert!(owner.has_ready_work(TARGET), "the lane opens");
+    let effects = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+    let (sent, dropped) = sent_and_dropped(&mut owner, effects);
+    assert_eq!(sent, (1..=QOS0_WINDOW as u64).collect::<Vec<_>>());
+    assert!(dropped.is_empty());
 }
 
 /// A page answered after its replay has ended, or has started again, says
@@ -791,13 +897,27 @@ fn a_page_waits_for_a_receipt() {
 fn with_shards() -> Owner {
     let mut owner = world();
     owner.enable_delegated_deliveries();
-    replaying_in(owner, &[(b"a", 5)])
+    let mut owner = replaying_in(owner, &[(b"a", 5)]);
+    gives_room(&mut owner, 31);
+    owner
 }
 
-/// With shards, one page is asked for each room that the shard gives back. It
-/// is told once, after a page that was served or refused by a full store, how
-/// many copies may be left then; the outcome names the target, or it would not
-/// be told.
+/// The shard of the target is told once to give the room back when it has at
+/// most `most_left` copies, and gives it. Until then no page is asked.
+fn gives_room(owner: &mut Owner, most_left: usize) {
+    assert!(asks(owner, None).is_none());
+    // It has not been told yet: this is not its answer.
+    owner.replay_room_given(TARGET);
+    assert!(asks(owner, None).is_none());
+    assert_eq!(owner.take_replay_room_request(TARGET), Some(most_left));
+    assert_eq!(owner.take_replay_room_request(TARGET), None);
+    assert!(asks(owner, None).is_none());
+    owner.replay_room_given(TARGET);
+}
+
+/// With shards, one page is asked for each room that the shard gives back,
+/// whatever became of the page before. The outcome names the target, or the
+/// shard would not be told.
 #[test]
 fn a_page_waits_for_the_room_of_the_shard() {
     let mut owner = with_shards();
@@ -805,45 +925,103 @@ fn a_page_waits_for_the_room_of_the_shard() {
         (64, served(64, false), Some(31)),
         (64, refused(FULL), Some(0)),
         (1, served(1, false), Some(0)),
-        // Nothing was done: the room is still there.
-        (1, refused(RejectReason::Fenced), None),
-        (1, served(1, true), Some(31)),
+        (1, refused(RejectReason::Fenced), Some(0)),
+        // The next replay asks for the room.
+        (1, served(1, true), None),
     ];
     for (limit, outcome, most_left) in steps {
         let asked = asks(&mut owner, None).expect("a page");
         assert_eq!(asked.page().limit, limit);
         asked.answered(&mut owner, outcome);
         assert!(reported_ready(&owner, TARGET));
-        assert_eq!(owner.take_replay_room_request(TARGET), most_left);
-        assert_eq!(owner.take_replay_room_request(TARGET), None);
-        if most_left.is_some() {
-            assert!(asks(&mut owner, None).is_none());
-            owner.replay_room_given(TARGET);
+        match most_left {
+            Some(most_left) => gives_room(&mut owner, most_left),
+            None => assert_eq!(owner.take_replay_room_request(TARGET), None),
         }
     }
     assert!(!owner.replaying(TARGET));
 }
 
-/// The last page of a replay has copies too: the first page of the next one
-/// waits for them.
+/// The shard of a session is told when a replay starts, so that the live
+/// messages at QoS 0 wait, and when it ends: the copies that a read begun
+/// before did not show may be there. A page between the two tells it nothing.
 #[test]
-fn a_new_replay_waits_for_the_room_of_the_last_one() {
+fn a_shard_is_told_when_a_replay_starts_and_ends() {
     let mut owner = with_shards();
-    let asked = asks(&mut owner, None).expect("a page");
-    asked.answered(&mut owner, served(64, true));
-    change(&mut owner, subscribe(&[(b"b", 0)]), Some(9));
-    assert!(asks(&mut owner, None).is_none());
-    // The shard has not been told yet: this is not its answer.
-    owner.replay_room_given(TARGET);
-    assert!(asks(&mut owner, None).is_none());
-    assert_eq!(owner.take_replay_room_request(TARGET), Some(31));
-    owner.replay_room_given(TARGET);
-    let asked = asks(&mut owner, None).expect("a page");
-    assert_eq!(asked.replay(), (9, bytes(b"b")));
+    let told = |owner: &mut Owner| {
+        let mut told = owner.pubsub.qos0_holds_told.drain(..);
+        told.any(|(session, stored, _)| session == TARGET && stored)
+    };
+    assert!(told(&mut owner));
+    for exhausted in [false, true] {
+        let asked = asks(&mut owner, None).expect("a page");
+        asked.answered(&mut owner, served(1, exhausted));
+        assert_eq!(told(&mut owner), exhausted);
+        if !exhausted {
+            gives_room(&mut owner, 31);
+        }
+    }
 }
 
-/// After a restart the shard reads the copies that are left before the next
-/// page is asked: it is told so.
+/// A replay that an UNSUBSCRIBE ends hides no message any more: the step names
+/// the session, or its shard would not read them. A SUBSCRIBE that starts one
+/// again does not name it: the shard would send before the SUBACK.
+#[test]
+fn an_unsubscribe_that_ends_a_replay_names_the_session() {
+    let mut owner = world();
+    owner.enable_delegated_deliveries();
+    let mut owner = replaying_in(owner, &[(b"a", 5), (b"b", 9)]);
+    change(&mut owner, subscribe(&[(b"a", 0)]), Some(12));
+    assert!(!reported_ready(&owner, TARGET));
+    for filter in [b"a", b"b"] {
+        change(&mut owner, unsubscribe(filter), None);
+        assert!(reported_ready(&owner, TARGET));
+    }
+    assert!(!owner.replaying(TARGET));
+}
+
+/// The last page of a replay has copies too: the first page of the next one
+/// waits for them. It is so for the first replay after a restart, which does
+/// not know whether there are any. A replay that starts while a page of another
+/// is under way waits for its answer first, whatever it is, then for the copies.
+#[test]
+fn a_new_replay_waits_for_the_room_of_the_last_one() {
+    let over = refused(RejectReason::PreconditionFailed);
+    for late in [None, Some(served(64, false)), Some(over)] {
+        let mut owner = with_shards();
+        let asked = asks(&mut owner, None).expect("a page");
+        if let Some(outcome) = late {
+            change(&mut owner, unsubscribe(b"a"), None);
+            change(&mut owner, subscribe(&[(b"b", 0)]), Some(9));
+            assert_eq!(owner.take_replay_room_request(TARGET), None);
+            asked.answered(&mut owner, outcome);
+        } else {
+            asked.answered(&mut owner, served(64, true));
+            change(&mut owner, subscribe(&[(b"b", 0)]), Some(9));
+        }
+        gives_room(&mut owner, 31);
+        let asked = asks(&mut owner, None).expect("a page");
+        assert_eq!(asked.replay(), (9, bytes(b"b")));
+    }
+}
+
+/// A replay that starts while the shard has the room asks for no other: there
+/// is one, and the next page is asked once it is given back.
+#[test]
+fn a_replay_that_starts_asks_for_no_second_room() {
+    let mut owner = with_shards();
+    let asked = asks(&mut owner, None).expect("a page");
+    asked.answered(&mut owner, served(64, false));
+    assert_eq!(owner.take_replay_room_request(TARGET), Some(31));
+    change(&mut owner, subscribe(&[(b"b", 0)]), Some(9));
+    assert_eq!(owner.take_replay_room_request(TARGET), None);
+    assert!(asks(&mut owner, None).is_none());
+    owner.replay_room_given(TARGET);
+    assert!(asks(&mut owner, None).is_some());
+}
+
+/// A replay that goes on after a restart waits for the copies left of its last
+/// page, like a new one.
 #[test]
 fn a_recovered_replay_waits_for_its_shard() {
     for shards in [false, true] {
@@ -896,5 +1074,74 @@ fn a_shard_gives_the_room_when_few_copies_are_left() {
         assert!(reported_ready(&shard, TARGET));
         assert!(shard.shard_take_replay_room(TARGET));
         assert!(!shard.shard_take_replay_room(TARGET));
+    }
+}
+
+/// However the last copy leaves, the step names the session: its shard has the
+/// room to give back, and nothing else may come to say so. One sent at QoS 0
+/// leaves when it is written.
+#[test]
+fn a_shard_gives_the_room_however_the_last_copy_leaves() {
+    let expiry = MessageExpiry {
+        observed: message_time(10),
+        interval: 60,
+    };
+    for end in ["sent", "expired", "removed", "refused"] {
+        let mut shard = world_with_exchanges(64);
+        message_clock(&mut shard, 10);
+        shard.shard_request_replay_room(TARGET, 0);
+        shard.shard_notify_dirty(TARGET, true);
+        let (read, _) = scan(&mut shard);
+        let last = WorkItem {
+            qos: match end {
+                "sent" => Qos::AtMostOnce,
+                _ => Qos::AtLeastOnce,
+            },
+            expiry: Some(expiry),
+            ..copy(at(5, stored(1)))
+        };
+        page(&mut shard, read, core::slice::from_ref(&last), None);
+        assert!(!shard.shard_take_replay_room(TARGET), "{end}");
+        match end {
+            "expired" => message_clock(&mut shard, 80),
+            "removed" => {
+                let removed = ExpiredDelivery {
+                    delivery: stored(1),
+                    target: TARGET,
+                    payload_len: 1,
+                    qos: last.qos,
+                };
+                let deliveries = BoundedVec::from_slice(&[removed], 1).unwrap();
+                let _ = apply(&mut shard, Input::MessagesExpired { deliveries });
+            }
+            _ => {
+                let turn = Input::WorkAvailable { session: TARGET };
+                let (effect, command) = persisted(apply(&mut shard, turn));
+                assert!(!shard.shard_take_replay_room(TARGET), "{end}");
+                if end == "sent" {
+                    let effects = known(&mut shard, effect, &command);
+                    let [(frame, Effect::EmitQos0 { connection, .. })] = effects[..] else {
+                        panic!("{effects:?}");
+                    };
+                    assert!(!shard.shard_take_replay_room(TARGET), "{end}");
+                    let written = FrameProgress::Written {
+                        confirmed: 5,
+                        total: 5,
+                    };
+                    let _ = message_progress(&mut shard, frame, connection, written);
+                } else {
+                    message_clock(&mut shard, 80);
+                    assert!(!shard.shard_take_replay_room(TARGET), "{end}");
+                    let gone = Input::StoreResult {
+                        effect,
+                        operation: command.recipe.operation(),
+                        reply: StoreReply::Outcome(refused(RejectReason::PreconditionFailed)),
+                    };
+                    let _ = apply(&mut shard, gone);
+                }
+            }
+        }
+        assert!(reported_ready(&shard, TARGET), "{end}");
+        assert!(shard.shard_take_replay_room(TARGET), "{end}");
     }
 }

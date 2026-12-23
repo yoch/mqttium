@@ -43,6 +43,7 @@ fn rows_visited(others: u64) -> [u64; 2] {
             outgoing: socket.outgoing_handle(),
             dirty_seq: lease.mark_dirty(),
             lease,
+            awaits_qos0: false,
         })
         .unwrap();
     worker.drain_coord_messages().unwrap();
@@ -158,6 +159,7 @@ fn rows_of_a_detach(waiting: u64) -> u64 {
                 outgoing: socket.outgoing_handle(),
                 dirty_seq: lease.mark_dirty(),
                 lease,
+                awaits_qos0: false,
             })
             .unwrap();
         worker.drain_coord_messages().unwrap();

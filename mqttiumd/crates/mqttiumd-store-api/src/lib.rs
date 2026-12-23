@@ -18,7 +18,7 @@ use mqttiumd_contract::access::{AccessCheck, SharedAccess};
 use mqttiumd_contract::capacity::{
     BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
 };
-use mqttiumd_contract::command::{Command, DeliveryCause, EpochLedger, OpenEpoch};
+use mqttiumd_contract::command::{Command, DeliveryCause, EpochLedger, OpenEpoch, Recipe};
 use mqttiumd_contract::effects::{InboundPhase, RecoveredFact};
 use mqttiumd_contract::ids::{
     DeliveryId, ExchangeId, InboundPacketId, OperationId, OutboundPacketId, PayloadId,
@@ -37,6 +37,7 @@ use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, RECEIPT_CONTROL_RESERVE, ReceiptClosure,
     ReceiptCollection, ReceiptCollectionReply, ReceiptOrigin,
 };
+use mqttiumd_contract::wide::Wide;
 use mqttiumd_contract::will::{WillIntent, WillSpec};
 
 /// The longest ClientID MQTT can carry: a UTF-8 string with a two-byte
@@ -770,6 +771,52 @@ pub const fn exceeds(limit: u64, before: u64, after: u64) -> bool {
     after > limit && after > before
 }
 
+/// What a store keeps of a retained message at QoS 0. Its clients may have
+/// read it already, so a lack of room refuses less and less of it, and never
+/// leaves the value before it ([MQTT-3.3.1-7] of MQTT 3.1.1, [MQTT-3.3.1-5]
+/// of MQTT 5).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kept {
+    /// Its value and its copies.
+    Whole,
+    /// Its value.
+    Value,
+    /// Nothing: its topic has no retained value.
+    Nothing,
+}
+
+impl Kept {
+    /// What to try next when `reason` refuses to keep this of the message of
+    /// `recipe`. `None`: the refusal stands.
+    #[must_use]
+    pub fn less(self, recipe: &Recipe, reason: RejectReason) -> Option<Self> {
+        let RejectReason::CapacityExceeded(_) = reason else {
+            return None;
+        };
+        let payload = match recipe.wide() {
+            Some(Wide::RetainedQos0(value)) => value.message.payload,
+            _ => recipe.retained_qos0()?.payload,
+        };
+        match self {
+            Self::Whole if payload.length.get() > 0 => Some(Self::Value),
+            Self::Whole | Self::Value => Some(Self::Nothing),
+            Self::Nothing => None,
+        }
+    }
+
+    /// The facts of a message at QoS 0 of which this is kept.
+    #[must_use]
+    pub const fn facts(self, publication: PublicationId) -> CommitFacts {
+        match self {
+            Self::Whole => CommitFacts::RetainedQos0Stored { publication },
+            Self::Value | Self::Nothing => CommitFacts::RetainedQos0Short {
+                publication,
+                value: matches!(self, Self::Value),
+            },
+        }
+    }
+}
+
 /// The receipts of the openings that may install a Will. Each holds the Will
 /// it installed, so they are bounded apart from the other receipts, by number
 /// and by the bytes of their recipes. Every store admits one with
@@ -1209,6 +1256,9 @@ pub struct WorkPage {
     /// page then holds no delivery of a later commit, and `next` leads to
     /// none. `None` when nothing is held back.
     pub frontier: Option<Revision>,
+    /// The revision of the store that the page was read on. Every row
+    /// committed at this revision or an earlier one was visible to the read.
+    pub read_rev: Revision,
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -1250,13 +1300,16 @@ impl ReplayStreamRecord {
     }
 }
 
-/// The durable QoS 1/2 obligations towards one session, read at recovery
-/// for the per-session queue bound: how many, and their payload bytes.
+/// The obligations towards one session, read at recovery: how many are at
+/// QoS 1 or 2, with their payload bytes, for the per-session queue bound,
+/// and whether some are at QoS 0, which a live message waits for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct QueuedCount {
     pub target: SessionId,
     pub messages: u64,
     pub payload_bytes: u64,
+    /// Whether it has some at QoS 0.
+    pub qos0: bool,
 }
 
 /// Everything that survives a crash. It is also the snapshot of a store:
@@ -1868,8 +1921,8 @@ pub trait DurableStore {
         limit: usize,
     ) -> Result<PolicyPurgePage, ReadError>;
 
-    /// Per target, the durable QoS 1/2 obligations and their payload bytes
-    /// (one grouped read), ordered by target. Targets with none are absent.
+    /// Per target, a summary of its obligations (one grouped read),
+    /// ordered by target. Targets with none are absent.
     /// At most one entry per stored session.
     fn queued_counts(&self) -> Result<Vec<QueuedCount>, ReadError>;
 

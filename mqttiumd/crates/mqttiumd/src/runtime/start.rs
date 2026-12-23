@@ -2618,36 +2618,36 @@ pub(super) fn run_inner_with(
             }
         }
         recovery.finish(&runtime)?;
-        // The per-session queue bound starts from what the store holds.
-        // Without a bound the counts are never read: the bound is set once,
-        // when the owner is made (`runtime_on_boot`), and a reload only
-        // names a change of it as waiting for a restart. The store is not
-        // asked, so the start neither scans for them nor waits or fails on
-        // them.
+        // The per-session queue bound starts from what the store holds, and
+        // the live messages of each session wait for the last row it is owed
+        // at QoS 0.
+        let response = match runtime.writer.exec_queued_counts()? {
+            Some(reply) => reply,
+            None => {
+                let StoreHandle::Threaded(w) = &runtime.writer else {
+                    return Err(Failure::plain("queued_counts_protocol"));
+                };
+                startup_reply(
+                    &w.receiver,
+                    &cancel,
+                    Instant::now() + runtime.limits.settings.bounds.startup,
+                    "queued_counts_deadline",
+                )?
+            }
+        };
+        let Response::QueuedCounts(counts) = response else {
+            return Err(Failure::plain("queued_counts_protocol"));
+        };
+        let counts = counts.map_err(|e| Failure::read(e, ReadPhase::Recovery))?;
+        advanced();
         if runtime.owner.queue_bounded() {
-            let response = match runtime.writer.exec_queued_counts()? {
-                Some(reply) => reply,
-                None => {
-                    let StoreHandle::Threaded(w) = &runtime.writer else {
-                        return Err(Failure::plain("queued_counts_protocol"));
-                    };
-                    startup_reply(
-                        &w.receiver,
-                        &cancel,
-                        Instant::now() + runtime.limits.settings.bounds.startup,
-                        "queued_counts_deadline",
-                    )?
-                }
-            };
-            let Response::QueuedCounts(counts) = response else {
-                return Err(Failure::plain("queued_counts_protocol"));
-            };
-            let counts = counts.map_err(|e| Failure::read(e, ReadPhase::Recovery))?;
-            advanced();
             runtime
                 .owner
                 .seed_queued_counts(counts.iter().map(|c| (c.target, c.messages)))
                 .map_err(|_| Failure::plain("queued_counts_unknown_session"))?;
+        }
+        for count in counts.iter().filter(|count| count.qos0) {
+            runtime.owner.hold_qos0(count.target, true);
         }
         if collect_closed {
             let mut collector = ClosedCollector::new(

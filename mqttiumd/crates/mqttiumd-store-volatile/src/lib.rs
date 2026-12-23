@@ -25,9 +25,9 @@ use mqttiumd_contract::capacity::{
     BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
 };
 use mqttiumd_contract::command::{
-    AdmitPublication, ChangeSubscriptions, ClaimDelivery, Command, ConsumeDelivery, DeliveryCause,
-    EpochLedger, EpochPhase, FinishDelivery, InlineClaim, LedgerOpening, OpenEpoch, Recipe,
-    ReleaseInbound,
+    AdmitPublication, ChangeSubscriptions, ClaimDelivery, Command, ConsumeDelivery, Costs,
+    DeliveryCause, EpochLedger, EpochPhase, FinishDelivery, InlineClaim, LedgerOpening, OpenEpoch,
+    Recipe, ReleaseInbound,
 };
 use mqttiumd_contract::effects::InboundPhase;
 use mqttiumd_contract::flat_map::{ScopedSeqMap, SegmentedMap, SegmentedSet};
@@ -59,7 +59,7 @@ use mqttiumd_contract::session::{
 use mqttiumd_contract::will::{WillIntent, WillPublication, WillState};
 use mqttiumd_store_api::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, Durability, DurableState,
-    DurableStore, ExpiredDelivery, ExpiryCursor, Held, InboundRecord, InventoryRows, Limits,
+    DurableStore, ExpiredDelivery, ExpiryCursor, Held, InboundRecord, InventoryRows, Kept, Limits,
     MAX_CLIENT_ID_BYTES, MESSAGE_EXPIRY_SWEEP_DELIVERIES, MESSAGE_EXPIRY_SWEEP_PUBLICATIONS,
     MessageExpirySweep, ObligationPhase, ObligationRecord, OpenReceipts, OutboundRecord,
     ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved, RetainedRecord,
@@ -231,6 +231,7 @@ struct Admission<'a> {
     payload: mqttiumd_contract::command::PayloadRef,
     costs: mqttiumd_contract::command::Costs,
     targets: &'a [mqttiumd_contract::command::Target],
+    kept: Kept,
 }
 
 impl<'a> From<&'a AdmitPublication> for Admission<'a> {
@@ -252,6 +253,7 @@ impl<'a> From<&'a AdmitPublication> for Admission<'a> {
             payload: a.payload,
             costs: a.costs,
             targets: a.targets.as_slice(),
+            kept: Kept::Whole,
         }
     }
 }
@@ -275,6 +277,23 @@ impl<'a> From<&'a mqttiumd_contract::retained::RetainedQos0> for Admission<'a> {
             payload: a.payload,
             costs: a.costs,
             targets: a.targets.as_slice(),
+            kept: Kept::Whole,
+        }
+    }
+}
+
+impl Admission<'_> {
+    /// The same message at QoS 0, of which `kept` is kept: no copy.
+    fn keeping(self, kept: Kept) -> Self {
+        let value = self.payload.length.get() > 0;
+        Self {
+            targets: &[],
+            costs: Costs {
+                references: References::new(u64::from(value)),
+                ..self.costs
+            },
+            kept,
+            ..self
         }
     }
 }
@@ -1883,6 +1902,29 @@ impl VolatileStore {
         }
     }
 
+    /// Keeps less of a retained message at QoS 0 that `reason` refuses.
+    fn exec_less(
+        &mut self,
+        recipe: &Recipe,
+        payload: &mut Option<SharedBytes>,
+        mut reason: RejectReason,
+    ) -> Step<CommitFacts> {
+        let mut kept = Kept::Whole;
+        while let Some(less) = kept.less(recipe, reason)
+            && let Some(value) = recipe.retained_qos0()
+        {
+            kept = less;
+            let mut admit = Admission::from(value).keeping(kept);
+            admit.expiry = recipe.expiry();
+            admit.properties = recipe.properties();
+            match self.exec_publication(admit, Some(&value.retain_targets), payload, None) {
+                Err(CommitErr::Refused(again)) => reason = again,
+                done => return done,
+            }
+        }
+        Err(CommitErr::Refused(reason))
+    }
+
     fn exec_publication(
         &mut self,
         admit: Admission<'_>,
@@ -1937,6 +1979,8 @@ impl VolatileStore {
         } else {
             false
         };
+        // Nothing is kept either of a message there is no room for.
+        let expired = expired || admit.kept == Kept::Nothing;
         let targets = admit.targets;
         if targets.len() > self.limits.max_targets_per_admission
             || (admit.will_source.is_none() && admit.topic.len() > self.limits.max_topic_bytes)
@@ -2347,9 +2391,7 @@ impl VolatileStore {
                 publication: admit.publication,
                 exchange,
             },
-            (None, None) => CommitFacts::RetainedQos0Stored {
-                publication: admit.publication,
-            },
+            (None, None) => admit.kept.facts(admit.publication),
         })
     }
 
@@ -2399,6 +2441,7 @@ impl VolatileStore {
                 payload: value.payload,
                 costs: value.costs,
                 targets: value.targets.as_slice(),
+                kept: Kept::Whole,
             },
             value.live_retain.as_ref(),
             payload,
@@ -3977,6 +4020,10 @@ impl VolatileStore {
                     Err(CommitErr::Refused(RejectReason::PreconditionFailed))
                 }
             };
+            let res = match res {
+                Err(CommitErr::Refused(reason)) => self.exec_less(recipe, &mut payload, reason),
+                res => res,
+            };
             let wb = if res.is_ok() {
                 witness::bounds(recipe).ok().flatten()
             } else {
@@ -3990,6 +4037,7 @@ impl VolatileStore {
                     facts,
                     CommitFacts::PublicationAdmitted { .. }
                         | CommitFacts::RetainedQos0Stored { .. }
+                        | CommitFacts::RetainedQos0Short { value: true, .. }
                 ) {
                     self.paths.admitted += 1;
                 }

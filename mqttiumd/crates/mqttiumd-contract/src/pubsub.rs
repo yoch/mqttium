@@ -101,6 +101,10 @@ pub enum Qos0Origin {
     Volatile {
         publication: VolatilePublicationId,
     },
+    /// The Will the operation `will` installed.
+    Will {
+        will: OperationId,
+    },
     Consumed {
         delivery: DeliveryId,
         operation: OperationId,

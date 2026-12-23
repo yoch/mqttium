@@ -25,7 +25,7 @@ With `--delivery-shards K >= 1` (record 0066):
   PUBREC and PUBCOMP to a shard). Nothing was examined beyond that, and
   every replay below runs with no delivery shard.
 - `MQos0Window` does not describe that mode. The Coordinator hands a
-  volatile QoS 0 publication to the shards (`Change::Qos0Delegated` in
+  volatile QoS 0 publication to the shards (`Change::Qos0Admit` in
   `Owner::plan_qos0_packet`), each shard paces it in an `Owner` of its own
   (`step_shard_qos0` in `owner/shard.rs`) and gets its write receipts through
   `ShardInbox`. None of that is modelled.

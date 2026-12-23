@@ -2744,7 +2744,8 @@
       "mutant_does": "Retain Handling 2 replays like 0",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-CLAIMS"
+        "source": "audit:L15-CLAIMS",
+        "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages."
       },
       "excludes": "Excludes replaying a confirmed retained message to a Retain Handling 2 subscriber before the subsequent live-delivery marker."
     },
@@ -2810,7 +2811,8 @@
       "mutant_does": "The retained message is replayed at QoS 1 at most",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-CLAIMS"
+        "source": "audit:L15-CLAIMS",
+        "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages."
       },
       "excludes": "A broker that caps retained replay at QoS 1 or always replays at the subscriber\u2019s QoS 2 grant would fail one of the two stored-QoS cases."
     },
@@ -2863,7 +2865,8 @@
       "mutant_does": "An identical filter already held is not replayed again",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-CLAIMS2"
+        "source": "audit:L15-CLAIMS2",
+        "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages."
       },
       "excludes": "Excludes retaining the old QoS grant, omitting retained replay, or losing a numbered publication sent while replacement of the identical filter is held."
     },
@@ -2888,7 +2891,8 @@
       "mutant_does": "An identical filter already held replays only its first matching retained message",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-CLAIMS2"
+        "source": "audit:L15-CLAIMS2",
+        "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages."
       },
       "excludes": "Excludes omitting either matching retained publication or replaying it at the old QoS 1 grant after the identical wildcard filter is replaced at QoS 0."
     },
@@ -6555,7 +6559,8 @@
       "mutant_does": "An identical filter already held is not replayed again",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-CLAIMS2"
+        "source": "audit:L15-CLAIMS2",
+        "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages."
       },
       "excludes": "Excludes omitting the retained replay at Retain Handling 0 or losing a numbered publication sent while replacement of the identical filter is held."
     },
@@ -6580,7 +6585,8 @@
       "mutant_does": "An identical filter already held replays only its first matching retained message",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-CLAIMS2"
+        "source": "audit:L15-CLAIMS2",
+        "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages."
       },
       "excludes": "Excludes omitting either retained topic and payload when the identical wildcard filter is subscribed again with Retain Handling 0 and QoS 0."
     },

@@ -165,13 +165,13 @@ pub(super) fn purge(
 /// rows come in the order of the table, which is that of the publications and
 /// of most payloads: in the order of the targets each would be read far from
 /// the one before.
-pub(super) const QUEUED: &str = "SELECT o.target,y.length FROM obligations o \
+pub(super) const QUEUED: &str = "SELECT o.target,y.length,o.qos FROM obligations o \
      JOIN publications p ON p.id=o.publication \
-     JOIN payloads y ON y.id=p.payload WHERE o.qos>0 LIMIT ?1";
+     JOIN payloads y ON y.id=p.payload LIMIT ?1";
 
-/// Per target, in order, its durable QoS 1/2 obligations and the payload bytes
-/// they hold, from one read of the table. A stored session has at most one
-/// entry.
+/// Per target, in order, its durable QoS 1/2 obligations, the payload bytes
+/// they hold and whether it has obligations at QoS 0, from one read of the
+/// table. A stored session has at most one entry.
 pub(super) fn queued_counts(conn: &Connection) -> Result<Vec<QueuedCount>, Fault> {
     let deliveries = InventoryRows::FORMAT.obligations;
     let mut counts = BTreeMap::new();
@@ -185,12 +185,17 @@ pub(super) fn queued_counts(conn: &Connection) -> Result<Vec<QueuedCount>, Fault
         }
         let target =
             SessionId::from_be_slice(reader::borrow_blob(row, 0, 8)?).map_err(|_| Corrupt)?;
-        let length = blob_u64(reader::borrow_blob(row, 1, 8)?)?;
         let count = counts.entry(target).or_insert(QueuedCount {
             target,
             messages: 0,
             payload_bytes: 0,
+            qos0: false,
         });
+        if row.get::<_, i64>(2)? == 0 {
+            count.qos0 = true;
+            continue;
+        }
+        let length = blob_u64(reader::borrow_blob(row, 1, 8)?)?;
         count.messages += 1;
         count.payload_bytes = count.payload_bytes.checked_add(length).ok_or(Corrupt)?;
     }

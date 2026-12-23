@@ -157,6 +157,7 @@ fn submitted_ack_precedes_detach_even_when_the_writer_withholds_credit() {
         outgoing: socket.outgoing_handle(),
         lease: InlineClaimLease::new(),
         dirty_seq: 1,
+        awaits_qos0: false,
     };
     commands.send(attach(session, generation)).unwrap();
     worker.drain_coord_messages().unwrap();
@@ -286,22 +287,25 @@ fn delegated_qos0_waiting_for_the_core_is_bounded() {
         .map(|index| DelegatedQos0Target {
             target: SessionId::new(100 + index),
             connection: None,
+            retain: false,
         })
         .collect();
     commands
-        .send(CoordToShard::Qos0Deliver {
-            origin: Qos0Origin::Volatile {
-                publication: mqttiumd_contract::pubsub::VolatilePublicationId {
-                    source,
-                    ingress_order: 1,
+        .send(CoordToShard::Qos0Deliver(DelegatedQos0Batch {
+            message: mqttiumd_core::owner::LiveMessage {
+                origin: Qos0Origin::Volatile {
+                    publication: mqttiumd_contract::pubsub::VolatilePublicationId {
+                        source,
+                        ingress_order: 1,
+                    },
                 },
+                topic: SharedBytes::copy_from(b"t", 8).unwrap(),
+                payload: SharedBytes::copy_from(b"p", 8).unwrap(),
+                expiry: None,
+                properties: None,
             },
-            topic: SharedBytes::copy_from(b"t", 8).unwrap(),
-            payload: SharedBytes::copy_from(b"p", 8).unwrap(),
-            expiry: None,
-            properties: None,
             targets,
-        })
+        }))
         .unwrap();
     worker.drain_coord_messages().unwrap();
     assert!(
@@ -398,6 +402,7 @@ fn a_published_lease_keeps_the_identifier_of_a_waiting_committed_claim() {
             outgoing: socket.outgoing_handle(),
             lease: SyncArc::clone(&lease),
             dirty_seq,
+            awaits_qos0: false,
         })
         .unwrap();
     worker.drain_coord_messages().unwrap();
@@ -440,6 +445,7 @@ fn a_published_lease_keeps_the_identifier_of_a_waiting_committed_claim() {
                 items: BoundedVec::with_capacity(0).unwrap(),
                 next: None,
                 frontier: None,
+                read_rev: Revision::new(99),
             }),
         })
         .unwrap();
@@ -499,6 +505,7 @@ fn a_shard_claim_takes_no_identifier_the_coordinator_reserved() {
             outgoing: socket.outgoing_handle(),
             lease: SyncArc::clone(&lease),
             dirty_seq,
+            awaits_qos0: false,
         })
         .unwrap();
     // A pass of the shard's loop over its lane, up to the read it makes.
@@ -533,6 +540,7 @@ fn a_shard_claim_takes_no_identifier_the_coordinator_reserved() {
                     items: page,
                     next: None,
                     frontier: None,
+                    read_rev: Revision::new(99),
                 }),
             })
             .unwrap();
@@ -670,6 +678,7 @@ fn a_session_is_read_only_after_the_claims_that_came_before_its_barrier() {
             outgoing: socket.outgoing_handle(),
             lease: SyncArc::clone(&lease),
             dirty_seq,
+            awaits_qos0: false,
         })
         .unwrap();
     let reads = |requests: &crate::wake::LaneReceiver<Request>| {
@@ -697,6 +706,7 @@ fn a_session_is_read_only_after_the_claims_that_came_before_its_barrier() {
                 items: BoundedVec::with_capacity(0).unwrap(),
                 next: None,
                 frontier: None,
+                read_rev: Revision::new(99),
             }),
         })
         .unwrap();
@@ -792,6 +802,7 @@ fn a_fenced_session_does_not_keep_its_shard_busy() {
             outgoing: socket.outgoing_handle(),
             lease: SyncArc::clone(&lease),
             dirty_seq,
+            awaits_qos0: false,
         })
         .unwrap();
     worker.drain_coord_messages().unwrap();
@@ -813,6 +824,7 @@ fn a_fenced_session_does_not_keep_its_shard_busy() {
                 items: BoundedVec::with_capacity(0).unwrap(),
                 next: None,
                 frontier: None,
+                read_rev: Revision::new(99),
             }),
         })
         .unwrap();
@@ -880,6 +892,7 @@ fn a_pubrel_binding_is_checked_and_bounded_as_the_coordinator_does() {
             outgoing: socket.outgoing_handle(),
             lease,
             dirty_seq,
+            awaits_qos0: false,
         })
         .unwrap();
     worker.drain_coord_messages().unwrap();
@@ -1003,6 +1016,7 @@ fn a_stale_pubrel_fails_before_the_shards_full_binding_table() {
             outgoing: socket.outgoing_handle(),
             lease,
             dirty_seq,
+            awaits_qos0: false,
         })
         .unwrap();
     worker.drain_coord_messages().unwrap();
@@ -1121,6 +1135,7 @@ fn a_claim_committed_just_before_its_detach_is_not_written_to_the_closed_generat
             outgoing: socket.outgoing_handle(),
             lease: SyncArc::clone(&lease),
             dirty_seq,
+            awaits_qos0: false,
         })
         .unwrap();
     worker.drain_coord_messages().unwrap();
@@ -1219,6 +1234,7 @@ fn shard_sink_journals_frame_lifecycle_and_notifies_close_on_disconnected_or_ove
             outgoing: socket.outgoing_handle(),
             lease,
             dirty_seq: 1,
+            awaits_qos0: false,
         })
         .unwrap();
     worker.drain_coord_messages().unwrap();
@@ -1295,6 +1311,7 @@ fn shard_sink_journals_frame_lifecycle_and_notifies_close_on_disconnected_or_ove
             outgoing: socket2.outgoing_handle(),
             lease: InlineClaimLease::new(),
             dirty_seq: 1,
+            awaits_qos0: false,
         })
         .unwrap();
     worker.drain_coord_messages().unwrap();
@@ -1400,6 +1417,7 @@ fn shard_sink_refuses_writes_to_closing_connection_and_oversize_publish() {
             outgoing: socket.outgoing_handle(),
             lease: InlineClaimLease::new(),
             dirty_seq: 1,
+            awaits_qos0: false,
         })
         .unwrap();
     worker.drain_coord_messages().unwrap();
@@ -1455,6 +1473,7 @@ fn shard_sink_refuses_writes_to_closing_connection_and_oversize_publish() {
             outgoing: socket2.outgoing_handle(),
             lease: InlineClaimLease::new(),
             dirty_seq: 1,
+            awaits_qos0: false,
         })
         .unwrap();
     worker.drain_coord_messages().unwrap();
@@ -1554,6 +1573,7 @@ fn finish_detaches_tracks_terminal_inputs_per_connection_and_finishes_in_order()
                 outgoing: sock.outgoing_handle(),
                 lease: InlineClaimLease::new(),
                 dirty_seq: 1,
+                awaits_qos0: false,
             })
             .unwrap();
     }
@@ -1837,6 +1857,7 @@ fn shard_journals_frame_failed_for_a_retained_frame_whose_write_fails() {
             outgoing: socket.outgoing_handle(),
             lease: InlineClaimLease::new(),
             dirty_seq: 1,
+            awaits_qos0: false,
         })
         .unwrap();
     worker.drain_coord_messages().unwrap();
@@ -1981,6 +2002,7 @@ fn an_immediate_dispatch_does_not_overtake_a_retained_replay_of_its_connection()
             outgoing: socket.outgoing_handle(),
             lease: InlineClaimLease::new(),
             dirty_seq: 1,
+            awaits_qos0: false,
         })
         .unwrap();
     worker.drain_coord_messages().unwrap();
@@ -2098,6 +2120,7 @@ fn a_page_that_does_not_fit_lets_the_finish_that_releases_its_bytes_through() {
                 outgoing: socket.outgoing_handle(),
                 lease: InlineClaimLease::new(),
                 dirty_seq: 1,
+                awaits_qos0: false,
             })
             .unwrap();
     }
@@ -2120,6 +2143,7 @@ fn a_page_that_does_not_fit_lets_the_finish_that_releases_its_bytes_through() {
             items: BoundedVec::with_capacity(0).unwrap(),
             next: None,
             frontier: None,
+            read_rev: Revision::new(99),
         })
     };
     reply
@@ -2218,6 +2242,7 @@ fn a_page_that_does_not_fit_lets_the_finish_that_releases_its_bytes_through() {
                 items: BoundedVec::from_slice(std::slice::from_ref(&b_item), 1).unwrap(),
                 next: None,
                 frontier: None,
+                read_rev: Revision::new(99),
             }),
         })
         .unwrap();
@@ -2292,6 +2317,7 @@ fn attach_all(
                     outgoing: socket.outgoing_handle(),
                     lease: InlineClaimLease::new(),
                     dirty_seq: 1,
+                    awaits_qos0: false,
                 })
                 .unwrap();
         }
@@ -2349,6 +2375,7 @@ fn one_page(
         items: BoundedVec::from_slice(std::slice::from_ref(item), 1).unwrap(),
         next: None,
         frontier: None,
+        read_rev: Revision::new(99),
     })
 }
 
@@ -2389,6 +2416,7 @@ fn a_second_page_set_aside_does_not_hide_the_release_the_first_one_waits_for() {
                 items: BoundedVec::with_capacity(0).unwrap(),
                 next: None,
                 frontier: None,
+                read_rev: Revision::new(99),
             }),
         })
         .unwrap();
@@ -2552,6 +2580,7 @@ fn pages_set_aside_keep_their_read_credit() {
                 items: BoundedVec::with_capacity(0).unwrap(),
                 next: None,
                 frontier: None,
+                read_rev: Revision::new(99),
             }),
         })
         .unwrap();
@@ -2656,6 +2685,7 @@ fn a_finish_is_not_held_behind_a_read_the_credits_refuse() {
                 items: BoundedVec::with_capacity(0).unwrap(),
                 next: None,
                 frontier: None,
+                read_rev: Revision::new(99),
             }),
         })
         .unwrap();
@@ -2831,6 +2861,7 @@ fn a_retired_session_leaves_the_read_waiters() {
                 items: BoundedVec::with_capacity(0).unwrap(),
                 next: None,
                 frontier: None,
+                read_rev: Revision::new(99),
             }),
         })
         .unwrap();
@@ -3088,6 +3119,7 @@ fn a_detached_session_does_not_pin_the_payload_cache() {
                 items: BoundedVec::with_capacity(0).unwrap(),
                 next: None,
                 frontier: None,
+                read_rev: Revision::new(99),
             }),
         })
         .unwrap();
@@ -3282,6 +3314,7 @@ fn a_detached_session_does_not_pin_the_payload_cache() {
             outgoing: socket.outgoing_handle(),
             lease: InlineClaimLease::new(),
             dirty_seq: 3,
+            awaits_qos0: false,
         })
         .unwrap();
     let mut a_read = None;

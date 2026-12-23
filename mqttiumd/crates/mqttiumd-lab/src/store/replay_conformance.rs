@@ -496,9 +496,15 @@ pub fn a_replay_asked_for_again_without_a_topic_ends<S: DurableStore>(make: Make
 /// On a store that others have filled, in number or in memory, a page of
 /// several messages is refused as a whole, and a page of one is served to a
 /// session that has no copy: it takes the store above its limit by that copy
-/// and no other, for one that has expired counts until it is removed.
+/// and no other, for one that has expired counts until it is removed. While the
+/// store is above, that copy is sent, and claimed first at QoS 1.
 pub fn a_full_store_serves_one_message_at_a_time<S: DurableStore>(make: Make<'_, S>) {
-    for resource in [Resource::References, Resource::PayloadBytes] {
+    for (resource, qos) in [
+        (Resource::References, Qos::AtMostOnce),
+        (Resource::References, Qos::AtLeastOnce),
+        (Resource::PayloadBytes, Qos::AtMostOnce),
+        (Resource::PayloadBytes, Qos::AtLeastOnce),
+    ] {
         // The 71 retained messages take less than half of the memory, the most
         // they may.
         let most = match resource {
@@ -516,14 +522,12 @@ pub fn a_full_store_serves_one_message_at_a_time<S: DurableStore>(make: Make<'_,
         let brief = retained_value(&r.w, seq, b"a", 5);
         commit(&mut r.w.store, &brief);
         r.retain_below("a", 70);
-        let cutoff = r
-            .subscribe(b, &[(b"a/#", Qos::AtMostOnce, 0)])
-            .expect("pages");
+        let cutoff = r.subscribe(b, &[(b"a/#", qos, 0)]).expect("pages");
         r.fill(c, resource, most);
         let full = Err(RejectReason::CapacityExceeded(resource));
         let one = Ok(Served {
             served: 1,
-            replayed: 0,
+            replayed: u32::from(qos != Qos::AtMostOnce),
             exhausted: false,
         });
         let before = r.state();
@@ -565,7 +569,14 @@ pub fn a_full_store_serves_one_message_at_a_time<S: DurableStore>(make: Make<'_,
             let page = r.page(b, b"a/#", cutoff, 1);
             assert_eq!(r.serve(&page), full);
             if sent {
-                r.send(b);
+                let answers = r.send_some(b, 1, true);
+                let expected = if qos == Qos::AtMostOnce { 1 } else { 2 };
+                assert_eq!(answers.len(), expected, "consumed, or claimed and finished");
+                for answer in answers {
+                    let StoreReply::Outcome(StoreOutcome::Committed(_)) = answer else {
+                        panic!("{answer:?}");
+                    };
+                }
             }
         }
     }

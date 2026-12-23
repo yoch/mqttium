@@ -7,7 +7,9 @@ use std::ops::Bound;
 use mqttiumd_contract::capacity::{BoundedVec, PayloadBytes};
 use mqttiumd_contract::command::DeliveryCause;
 use mqttiumd_contract::effects::RecoveredFact;
-use mqttiumd_contract::ids::{DeliveryId, InboundPacketId, OperationId, PublicationId, SessionId};
+use mqttiumd_contract::ids::{
+    DeliveryId, InboundPacketId, OperationId, PublicationId, Revision, SessionId,
+};
 use mqttiumd_contract::message_expiry::MessageTime;
 use mqttiumd_contract::outcome::{CommitFacts, Knowledge, RejectReason};
 use mqttiumd_contract::packet::SharedBytes;
@@ -572,6 +574,7 @@ pub(crate) fn work_page(
         items,
         next,
         frontier: None,
+        read_rev: Revision::new(store.revision),
     })
 }
 

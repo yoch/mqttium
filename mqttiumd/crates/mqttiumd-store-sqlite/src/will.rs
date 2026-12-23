@@ -479,6 +479,7 @@ pub(super) fn publish(
         costs: value.costs,
         targets: value.targets,
         claims: &[],
+        kept: Kept::Whole,
     };
     stage_publication(conn, meta, caches, delta, member_delta, admit, payload)?;
     Ok(CommitFacts::WillPublished {

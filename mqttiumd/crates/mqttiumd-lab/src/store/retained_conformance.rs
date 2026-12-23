@@ -1,6 +1,7 @@
 //! The same retained ownership, replay and retirement checks on both writers.
 use super::conformance::{
-    INCARNATION, World, fixture_limits, message_bytes, operation_id, publication_id,
+    INCARNATION, World, accounts_match_what_is_held, fixture_limits, message_bytes, operation_id,
+    publication_id,
 };
 use super::durable::*;
 use mqttiumd_contract::capacity::{
@@ -226,13 +227,28 @@ pub fn retained_survives_without_targets_and_producer<S: DurableStore>(
             1000,
             &[(b"atelier/+/temperature", Qos::AtLeastOnce, 0)],
         );
-        commit(&mut w.store, &sub);
+        let facts = commit(&mut w.store, &sub);
         let page = w.store.read_work(w.b, None, 8).unwrap();
         assert_eq!(page.items.len(), 1);
         let item = &page.items.as_slice()[0];
         assert_eq!(item.payload.as_slice(), b"21");
         assert!(item.retain);
         assert_eq!(item.qos, qos.min(Qos::AtLeastOnce));
+        // The copy at QoS 0 is told apart, now and at the next start.
+        let at_qos0 = qos == Qos::AtMostOnce;
+        let CommitFacts::SubscriptionsChanged { replayed_qos0, .. } = facts else {
+            panic!("not a subscription change: {facts:?}");
+        };
+        assert_eq!(replayed_qos0, u32::from(at_qos0));
+        let counts = w.store.queued_counts().unwrap();
+        let count = &counts[0];
+        assert_eq!((counts.len(), count.target), (1, w.b));
+        assert_eq!(count.messages, u64::from(!at_qos0));
+        assert_eq!(count.qos0, at_qos0);
+        // The page says at which revision it was read.
+        assert!(item.order_rev <= page.read_rev);
+        let stored = w.store.snapshot().unwrap().revision;
+        assert_eq!(page.read_rev, Revision::new(stored));
     }
 }
 
@@ -1009,7 +1025,12 @@ pub fn retained_replay_follows_current_rights<S: DurableStore>(
             let facts = commit(&mut w.store, &command);
             let page = w.store.read_work(session, None, 8).unwrap();
             // A copy the rights filter out is neither queued nor counted.
-            let CommitFacts::SubscriptionsChanged { replayed, .. } = facts else {
+            let CommitFacts::SubscriptionsChanged {
+                replayed,
+                replayed_qos0,
+                ..
+            } = facts
+            else {
                 panic!("not a subscription change: {facts:?}");
             };
             assert_eq!(
@@ -1017,6 +1038,7 @@ pub fn retained_replay_follows_current_rights<S: DurableStore>(
                 page.items.len(),
                 "replayed counts what is queued"
             );
+            assert_eq!(replayed_qos0, 0);
             let mut topics: Vec<Vec<u8>> = page
                 .items
                 .as_slice()
@@ -1165,6 +1187,107 @@ pub fn hiding_policy() -> mqttiumd_contract::access::SharedAccess {
     std::sync::Arc::new(super::ownership_conformance::DenyTopic(b"a/hidden"))
 }
 
+/// A retained message at QoS 0 that the store has no room for loses its
+/// copies, then its value, and the value before it is never left, one command
+/// at a time or in a `group`. The answers stay the same, after a restart too
+/// (`reopen`).
+pub fn a_qos0_message_loses_its_copies_then_its_value<S: DurableStore>(
+    make: &dyn Fn(StoreIncarnation, Limits) -> S,
+    reopen: &dyn Fn(S) -> S,
+    group: &dyn Fn(&mut S, &[&Command]) -> Vec<Applied>,
+) {
+    // Seven eighths are 14,336 bytes. A message takes 1,024 besides its
+    // topic and its payload, and 256 for each receiver after the first.
+    let limits = Limits {
+        budget: Budget::of(16 * 1_024),
+        ..limits()
+    };
+    let mut model = World::with_limits(&MemoryStore::create, limits);
+    let (b, c, producer) = (model.b, model.c, model.producer);
+    let owed = DeliveryId {
+        publication: publication_id(model.epoch, 1),
+        index: 0,
+    };
+    let zero = |seq, payload: &[u8], targets: &[SessionId]| {
+        admitted(&model, seq, b"t", payload, Qos::AtMostOnce, targets)
+    };
+    let commands = [
+        zero(1, b"a", &[b]),
+        // No room is left.
+        model.admission(2, 2, &[b'x'; 14_336 - 1_282 - 1_034], &[b]),
+        // As long as the value before it, which `b` is still owed.
+        zero(3, b"b", &[]),
+        frozen(
+            Recipe::ConsumeDelivery(mqttiumd_contract::command::ConsumeDelivery {
+                operation: operation_id(model.epoch, 4),
+                delivery: owed,
+                target: b,
+                target_revision: Revision::new(1),
+            }),
+            None,
+        ),
+        zero(5, b"c", &[]),
+        zero(6, b"d", &[b, c]),
+        zero(7, &[b'e'; 300], &[]),
+        zero(8, b"f", &[]),
+        // A clear, with a copy for each of three.
+        zero(9, b"", &[b, c, producer]),
+        zero(10, b"g", &[b]),
+    ];
+    let whole = |publication| CommitFacts::RetainedQos0Stored { publication };
+    let short = |publication, value| CommitFacts::RetainedQos0Short { publication, value };
+    let expected: [(Option<CommitFacts>, &[u8]); 10] = [
+        (Some(whole(publication_id(model.epoch, 1))), b"a"),
+        (None, b"a"),
+        (Some(short(publication_id(model.epoch, 3), false)), b""),
+        (None, b""),
+        (Some(whole(publication_id(model.epoch, 5))), b"c"),
+        (Some(short(publication_id(model.epoch, 6), true)), b"d"),
+        (Some(short(publication_id(model.epoch, 7), false)), b""),
+        (Some(whole(publication_id(model.epoch, 8))), b"f"),
+        (Some(short(publication_id(model.epoch, 9), false)), b""),
+        (Some(whole(publication_id(model.epoch, 10))), b"g"),
+    ];
+    let mut w = World::with_limits(make, limits);
+    let mut answers = Vec::new();
+    for (number, (command, (facts, value))) in (1..).zip(commands.iter().zip(expected)) {
+        let answer = w.store.apply(command);
+        assert!(answer.committed_now(), "command {number}: {answer:?}");
+        if let Some(facts) = facts {
+            assert_eq!(answer, Applied::committed(facts), "command {number}");
+        }
+        assert_eq!(model.store.apply(command), answer, "command {number}");
+        answers.push(answer);
+        let state = w.store.snapshot().unwrap();
+        assert_eq!(state, model.store.snapshot().unwrap(), "command {number}");
+        assert_eq!(accounts_match_what_is_held(&state), Ok(()));
+        let kept = state.retained.get(&b"t"[..]).map_or(&b""[..], |record| {
+            let payload = state.publications[&record.publication].payload;
+            state.payloads[&payload].bytes.as_slice()
+        });
+        assert_eq!(kept, value, "command {number}");
+        let copies = |sequence| {
+            let publication = publication_id(model.epoch, sequence);
+            let of = |id: &&DeliveryId| id.publication == publication;
+            state.obligations.keys().filter(of).count()
+        };
+        assert_eq!((copies(1), copies(6)), (usize::from(number < 4), 0));
+    }
+    let state = w.store.snapshot().unwrap();
+    let mut together = World::with_limits(make, limits);
+    let all: Vec<&Command> = commands.iter().collect();
+    assert_eq!(group(&mut together.store, &all), answers);
+    assert_eq!(together.store.snapshot().unwrap(), state);
+    // Asked again, nothing changes.
+    let mut store = reopen(together.store);
+    for (command, answer) in commands.iter().zip(&answers) {
+        let again = store.apply(command);
+        assert!(!again.committed_now());
+        assert_eq!(again.reply(), answer.reply());
+    }
+    assert_eq!(store.snapshot().unwrap(), state);
+}
+
 pub fn all<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S) {
     rejected_replay_ranges_remain_reserved(make);
     collected_retained_identities_never_execute_again(make);
@@ -1182,6 +1305,14 @@ mod tests {
     #[test]
     fn deterministic_retained_contract() {
         all(&MemoryStore::create);
+    }
+    #[test]
+    fn a_qos0_message_loses_its_copies_then_its_value() {
+        super::a_qos0_message_loses_its_copies_then_its_value(
+            &MemoryStore::create,
+            &|store| store,
+            &|store, commands| commands.iter().map(|one| store.apply(one)).collect(),
+        );
     }
 }
 

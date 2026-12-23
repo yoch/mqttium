@@ -288,6 +288,7 @@ pub(super) fn publish(
             costs: value.costs,
             targets: value.targets.clone(),
             claims: &[],
+            kept: Kept::Whole,
         },
         payload,
     )?;
