@@ -64,7 +64,7 @@ pub(crate) const PARTIAL_PACKET_TIMEOUT: Duration = Duration::from_secs(5);
 /// `mqttiumd_write_timeout` says otherwise: each byte taken starts it again.
 pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 /// The time without a byte once the core has decided to close the
-/// connection; and all the time of a write, however it advances, whose room
+/// connection, or the peer has ended its input; and all the time of a write, however it advances, whose room
 /// others wait for (`Connection::room_needed`).
 const SHORT_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -1152,6 +1152,10 @@ pub(super) struct ConnCore {
     /// The peer ended its input (`Incoming::InputEnded`, or its end after a
     /// refused header): the transport reads no more and only writes.
     input_ended: AtomicBool,
+    /// The socket's input has an end, which the transport may not have read
+    /// yet (`reactor::Driven::input_closed`): the connection is going to
+    /// close. Only the transport's task writes and reads it.
+    input_closed: AtomicBool,
     // Slots held by the coordinator until it consumes or returns the batch.
     incoming_borrowed: AtomicU8,
     written_pending: AtomicBool,
@@ -1628,7 +1632,7 @@ impl ConnCore {
     /// The limit of a write in progress, whose frames follow the first
     /// `before` that the task took from the output lane.
     fn write_limit(&self, time: WriteTime, before: u64) -> WriteLimit {
-        let idle = if self.is_closing() {
+        let idle = if self.is_closing() || self.input_closed.load(Ordering::Relaxed) {
             SHORT_WRITE_TIMEOUT
         } else {
             Duration::from_millis(u64::from(self.write_timeout_ms))
@@ -1714,6 +1718,7 @@ impl ConnCore {
             grown: AtomicBool::new(false),
             in_pending: AtomicBool::new(false),
             input_ended: AtomicBool::new(false),
+            input_closed: AtomicBool::new(false),
             incoming_borrowed: AtomicU8::new(0),
             written_pending: AtomicBool::new(false),
             progress_pending: AtomicBool::new(false),
@@ -6963,6 +6968,10 @@ impl Driven for Task {
         }
     }
 
+    fn input_closed(&mut self) {
+        self.core.input_closed.store(true, Ordering::Relaxed);
+    }
+
     fn wants_priority_events(&self) -> bool {
         self.short_rests
     }
@@ -9554,6 +9563,34 @@ mod tests {
         task.turn(&mut ReactorScratch::new()).unwrap();
         connection.room_needed();
         assert!(!connection.core.room_needed.covers(0));
+    }
+
+    /// A client that reads nothing and ends its input is closed at the short
+    /// limit though the transport reads nothing of it: the poll tells the
+    /// end of the input, not a read. Before that end it is not closed.
+    #[test]
+    fn an_input_that_ends_unread_shortens_the_write() {
+        let (server, mut peer) = socket_pair();
+        fill_socket(&server);
+        let connection = spawn_with_clock(server, Arc::new(SystemClock::new().unwrap())).unwrap();
+        connection.hold_input_for_test(true);
+        connection
+            .try_send_outgoing(tracked(1, &[0xd0, 0]))
+            .unwrap();
+        peer.write_all(&[0xc0, 0]).unwrap();
+        thread::sleep(2 * SHORT_WRITE_TIMEOUT);
+        assert!(
+            !connection.is_finished(),
+            "{:?}",
+            connection.terminal_reason()
+        );
+        let started = Instant::now();
+        peer.shutdown(Shutdown::Write).unwrap();
+        while !connection.is_finished() && started.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(connection.terminal_reason(), Some("write_timeout"));
+        assert!(!connection.input_ended(), "set-up: the input was read");
     }
 
     /// Before an attempt only cancellation and the first byte's message

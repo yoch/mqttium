@@ -1482,6 +1482,10 @@ impl Driven for Task {
         }
     }
 
+    fn input_closed(&mut self) {
+        self.core.input_closed.store(true, Ordering::Relaxed);
+    }
+
     // TLS turns may execute handshake or record crypto; never keep earlier
     // plain-TCP coordinator wakes held across a TLS turn.
     fn may_hold_core_wakes(&self) -> bool {
@@ -3167,6 +3171,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A peer that ended its input, told by the poll, has the short time
+    /// without a byte, as on a plain transport.
+    #[test]
+    fn an_input_that_ends_shortens_the_write() {
+        let pki = pki();
+        let (mut task, connection, _client, mut scratch) = direct(&pki);
+        connection.try_send_outgoing(pingresp()).unwrap();
+        let now = Instant::now();
+        connection.set_write_clock(&[now]);
+        connection.script_writes(&[super::ScriptedWrite::WouldBlock]);
+        let turn = task.turn(&mut scratch).unwrap();
+        assert_eq!(turn.deadline, Some(now + TEST_WRITE_TIMEOUT));
+        task.input_closed();
+        connection.script_writes(&[super::ScriptedWrite::WouldBlock]);
+        let turn = task.turn(&mut scratch).unwrap();
+        assert_eq!(turn.deadline, Some(now + SHORT_WRITE_TIMEOUT));
     }
 
     /// A PUBLISH of `payload` bytes, each its position, correlated 1.

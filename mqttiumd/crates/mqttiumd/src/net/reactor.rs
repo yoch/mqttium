@@ -126,6 +126,10 @@ pub(crate) trait Driven: Send {
     /// already queued with no later edge, so `must_drain` disables short-read
     /// rest for the rest of that connection.
     fn readable(&mut self, _must_drain: bool) {}
+    /// The poll reported that the peer ended its input, whether or not the
+    /// task has read, or may read now, what comes before that end. Called
+    /// before the turn that this readiness runs.
+    fn input_closed(&mut self) {}
     /// Whether one turn of this task is a short, bounded plain-socket step
     /// with a non-blocking system clock that may run under the reactor pass's
     /// coordinator-wake hold. Tasks whose turns can perform heavier work (such
@@ -1703,6 +1707,9 @@ impl Loop {
                     entry.task.readable(
                         event.is_read_closed() || event.is_error() || event.is_priority(),
                     );
+                }
+                if event.is_read_closed() {
+                    entry.task.input_closed();
                 }
                 #[cfg(test)]
                 entry.link.mark_busy();
