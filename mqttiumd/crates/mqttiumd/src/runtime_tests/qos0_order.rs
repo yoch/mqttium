@@ -162,3 +162,37 @@ fn a_subscribe_waits_for_the_second_issue_of_a_fenced_retained_message() {
         assert_eq!(payloads(runtime, &mut subscribed, 1, true), "b", "{mode}");
     });
 }
+
+/// A Will at QoS 0 reaches a connected session by the lane, once it is
+/// committed: in order with the live messages, and stored for nobody.
+#[test]
+fn a_qos0_will_reaches_a_connected_session_in_order() {
+    both_modes(|mode, runtime, _| {
+        let (subscriber, mut subscribed) = client(runtime, b"subscriber", 8);
+        let (publisher, _publishing) = client(runtime, b"publisher", 8);
+        subscribe(runtime, subscriber, TOPIC, 0);
+        settle(runtime);
+        assert_eq!(read_frame(&mut subscribed).0, 0x90);
+        let (dying, mut dying_client) = peer(runtime);
+        let connect = codec::Connect {
+            keep_alive: 0,
+            clean_start: true,
+            expiry: SessionExpiry::OnDisconnect,
+            will: Some(mqttiumd_contract::will::WillSpec {
+                retain: false,
+                qos: mqttiumd_contract::packet::Qos::AtMostOnce,
+                topic: SharedBytes::copy_from(&[TOPIC], 1).unwrap(),
+                payload: SharedBytes::copy_from(b"w", 1).unwrap(),
+            }),
+            ..connect_packet(b"dying")
+        };
+        runtime.connect(dying, connect).unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut dying_client).0, 0x20);
+        publish(runtime, publisher, PLAIN, TOPIC, b'a');
+        runtime.close(dying, "test_close").unwrap();
+        assert_eq!(payloads(runtime, &mut subscribed, 2, true), "aw", "{mode}");
+        publish(runtime, publisher, PLAIN, TOPIC, b'b');
+        assert_eq!(payloads(runtime, &mut subscribed, 1, true), "b", "{mode}");
+    });
+}

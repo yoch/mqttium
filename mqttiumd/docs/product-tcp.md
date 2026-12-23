@@ -857,7 +857,9 @@ independent destinations and controls progress. A local or ambiguous write
 outcome never grants a new attempt on another connection.
 
 A QoS 0 PUBLISH with RETAIN reaches the connected sessions by the same path, at
-once. Its command stores the value, and one copy for each absent session.
+once. Its command stores the value, and one copy for each absent session. A
+Will at QoS 0 does the same once its command is committed: a crash cannot send
+it twice.
 
 ## Durable obligations delivered at QoS 0
 

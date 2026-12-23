@@ -15720,6 +15720,7 @@ pub(crate) fn qos0_origin(origin: Qos0Origin) -> String {
             publication.source.generation.get(),
             publication.ingress_order
         ),
+        Qos0Origin::Will { will } => format!("will/{}", operation_text(will)),
         Qos0Origin::Consumed {
             delivery,
             operation: id,

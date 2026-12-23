@@ -1632,7 +1632,7 @@ impl Owner {
     /// `message`, published at QoS 0, for the lanes of its `count` receivers
     /// `targets`, in the order it was received. It is dropped for all when
     /// the queue has no room for it.
-    fn plan_live(
+    pub(super) fn plan_live(
         &self,
         message: LiveMessage,
         targets: impl Iterator<Item = super::DelegatedQos0Target>,
@@ -4223,7 +4223,7 @@ impl Owner {
     }
 
     /// A message published at QoS 0 enters the lanes of its receivers.
-    fn apply_live(&mut self, live: Option<Live>) -> Result<(), CoreFault> {
+    pub(super) fn apply_live(&mut self, live: Option<Live>) -> Result<(), CoreFault> {
         match live {
             None => {}
             Some(Live::Delegated(batch)) => self.last_delegated_qos0 = Some(*batch),
