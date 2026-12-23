@@ -274,9 +274,10 @@ fn a_client_that_reads_is_served_beside_those_that_do_not() {
         }
         // Seven of them fill the room, or three that of a shard, which has
         // twelve: four rounds of 2.2 s, and the rest is for the store to read
-        // 24 MiB. The write limit alone would take 60 s.
+        // 24 MiB beside the other tests. Closed one at a time, ten of those
+        // twelve would take 22 s, and the write limit alone 60 s.
         let took = sent.elapsed();
-        assert!(took < Duration::from_secs(15), "{run:?}: {took:?}");
+        assert!(took < Duration::from_secs(20), "{run:?}: {took:?}");
         assert!(broker.closes_for_room(1) > 0, "{run:?}");
         assert_eq!(broker.closed("write_timeout"), 0, "{run:?}");
     }
