@@ -2,8 +2,7 @@
 use super::*;
 use mqttiumd_contract::ids::{LogicalOwnerId, PayloadSeq, PublicationSeq};
 use mqttiumd_contract::receipts::{
-    MAX_COLLECTION_ROWS, MAX_RECEIPT_ORIGINS, RECEIPT_CONTROL_RESERVE, RECEIPT_WINDOW,
-    ReceiptCollectionRefusal,
+    MAX_COLLECTION_ROWS, MAX_RECEIPT_ORIGINS, RECEIPT_WINDOW, ReceiptCollectionRefusal,
 };
 
 // Compiled, narrow system-reception mutations. Ordinary builds keep all guards.
@@ -137,12 +136,10 @@ pub(crate) fn capacity_with_frontier(
         }
     }
     if class.is_some_and(ReceiptClass::starts_work)
-        && meta.accounts.receipt_slots.get()
-            >= meta
-                .limits
-                .receipt_slots
-                .get()
-                .saturating_sub(RECEIPT_CONTROL_RESERVE)
+        && !meta
+            .limits
+            .receipt_slots
+            .has_room_for_new_work(meta.accounts.receipt_slots)
     {
         let enabled: bool = conn
             .prepare_cached("SELECT EXISTS(SELECT 1 FROM receipt_origins LIMIT 1)")?

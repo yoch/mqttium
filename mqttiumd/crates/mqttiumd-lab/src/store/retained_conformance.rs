@@ -1,5 +1,7 @@
 //! The same retained ownership, replay and retirement checks on both writers.
-use super::conformance::{INCARNATION, World, fixture_limits, operation_id, publication_id};
+use super::conformance::{
+    INCARNATION, World, fixture_limits, message_bytes, operation_id, publication_id,
+};
 use super::durable::*;
 use mqttiumd_contract::capacity::{
     BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References,
@@ -25,10 +27,10 @@ use mqttiumd_contract::retained::{ReplaySubscriptions, RetainedPublication, Reta
 #[must_use]
 pub fn limits() -> Limits {
     let mut l = fixture_limits();
-    l.stored_bytes = 16 * 1024 * 1024;
-    l.references = References::new(128);
+    l.budget = Budget::of(16 * 1024 * 1024);
+    l.references = Shares::of(128);
     l.exchange_slots = ExchangeSlots::new(128);
-    l.receipt_slots = ReceiptSlots::new(8192);
+    l.receipt_slots = ReceiptLimit::of(8192);
     l.max_payload_bytes = 32768;
     l.max_sessions = 128;
     l
@@ -429,7 +431,7 @@ pub fn quota_full_replacement_and_no_local_client_identity<S: DurableStore>(
 ) {
     let mut l = limits();
     // The retained values, and their topics, may take half of it.
-    l.stored_bytes = 2 * message_bytes(32, 32 * (3 + 4));
+    l.budget = Budget::of(2 * message_bytes(32, 32 * (3 + 4)));
     let mut w = World::with_limits(make, l);
     for n in 1..=32 {
         let c = admitted(
@@ -663,7 +665,7 @@ pub fn rejected_replay_ranges_remain_reserved<S: DurableStore>(
     make: &dyn Fn(StoreIncarnation, Limits) -> S,
 ) {
     let mut limit = limits();
-    limit.references = References::new(1);
+    limit.references = Shares::of(1);
     let mut w = World::with_limits(make, limit);
     let a = admitted(&w, 1, b"range/x", b"old", Qos::AtLeastOnce, &[]);
     commit(&mut w.store, &a);
@@ -1569,8 +1571,8 @@ pub mod expiry {
         make: &dyn Fn(StoreIncarnation, Limits) -> S,
     ) {
         let mut l = limits();
-        l.references = References::new(1);
-        l.stored_bytes = 2 * message_bytes(1, 3 + 12);
+        l.references = Shares::of(1);
+        l.budget = Budget::of(2 * message_bytes(1, 3 + 12));
         let mut w = World::with_limits(make, l);
         clock(&mut w.store, at(0));
         let old = admitted(&w, 1, b"expiry/value", b"old", Qos::AtLeastOnce, &[]);
@@ -1996,7 +1998,7 @@ pub mod expiry {
         make: &dyn Fn(StoreIncarnation, Limits) -> S,
     ) {
         let mut l = limits();
-        l.references = References::new(1);
+        l.references = Shares::of(1);
         let mut w = World::with_limits(make, l);
         clock(&mut w.store, at(0));
         let old = expiring(

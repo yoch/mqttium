@@ -7,7 +7,11 @@
   "issues": [
     648
   ],
-  "tests": [],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/order.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/shard.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/fenced_will.rs"
+  ],
   "mutant_actions": {},
   "witnesses": {},
   "configs": [
@@ -127,61 +131,71 @@
     },
     {
       "config": "MDeliveryOrder-mut-claim-read-again.cfg",
-      "kind": "guard",
+      "kind": "comparison",
       "expect": "deadlock",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "The order by commit revision is not yet built; tests to be written with it."
-      }
+      "non_product": "the claim resolved from a receipt read again from the store, the rule the product does not have: a full window of such claims waits for a read that never starts"
     },
     {
       "config": "MDeliveryOrder-mut-claim-read-again-by-publication.cfg",
-      "kind": "guard",
+      "kind": "comparison",
       "expect": "deadlock",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "The order by commit revision is not yet built; tests to be written with it."
-      }
+      "non_product": "the claim resolved from a receipt read again from the store, the rule the product does not have: with the place of the window given back, its page never fits the payload cache"
     },
     {
       "config": "MDeliveryOrder-mut-sends-past-unknown-claim.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "ResentInOriginalOrder",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "The order by commit revision is not yet built; tests to be written with it."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/order.rs",
+          "test": "a_claim_of_unknown_outcome_holds_the_claim_after_it"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/shard.rs",
+          "test": "no_delegated_claim_after_an_unknown_one"
+        }
+      ]
     },
     {
       "config": "MDeliveryOrder-mut-will-overtakes-claim.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "ResentInOriginalOrder",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "The order by commit revision is not yet built; tests to be written with it."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/order.rs",
+          "test": "a_will_keeps_its_place_in_the_box"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/fenced_will.rs",
+          "test": "a_will_waits_for_the_answers_of_the_publications_before_it"
+        }
+      ]
     },
     {
       "config": "MDeliveryOrder-mut-claim-under-pending-will.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "ResentInOriginalOrder",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "The order by commit revision is not yet built; tests to be written with it."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/order.rs",
+          "test": "a_pending_will_refuses_claims_of_its_receivers_only"
+        }
+      ]
     },
     {
       "config": "MDeliveryOrder-mut-claim-behind-open-publication.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "ResentInOriginalOrder",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "The order by commit revision is not yet built; tests to be written with it."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/order.rs",
+          "test": "no_claim_behind_a_stored_publication"
+        }
+      ]
     },
     {
       "config": "MDeliveryOrder-mut-claim-during-replay.cfg",
@@ -190,7 +204,7 @@
       "invariant": "WireFollowsCommits",
       "pending": {
         "date": "2026-12-22",
-        "reason": "The order by commit revision is not yet built; tests to be written with it."
+        "reason": "The replay by pages (replay_streams, kind 29) is not built. Without pages, a_live_message_does_not_pass_the_retained_one_of_a_waiting_suback (crates/mqttiumd/src/runtime_tests/sharded_lease.rs) plays the claim made while a SUBSCRIBE is not answered."
       }
     },
     {

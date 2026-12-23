@@ -2,7 +2,7 @@
 use crate::capacities::Capacities;
 use crate::events::{Events, UndecidedCause, operation};
 use crate::session_time::{SessionClock, SystemClock};
-use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots, References};
+use mqttiumd_contract::capacity::ExchangeSlots;
 use mqttiumd_contract::command::{Recipe, StartupNonce};
 use mqttiumd_contract::effects::{Effect, OwnedEffect};
 use mqttiumd_contract::ids::{
@@ -21,10 +21,10 @@ use mqttiumd_contract::session::{SessionAction, SessionDetachment, SessionExpiry
 use mqttiumd_contract::will::WillIntent;
 use mqttiumd_store_api::progress::Progress;
 use mqttiumd_store_api::{
-    AdminCommand, AdminDone, DurableState, DurableStore, ExpiryCursor, Held, Limits, OverLimit,
-    POLICY_PURGE_PAGE_ROWS, PolicyPurgePage, PurgeScope, ReadBudget, ReadError, ReadPhase,
-    RecoveryCursor, RecoveryPage, RecoveryRefused, RunLimits, SessionClockAnchor,
-    SessionClockReading, SessionState, WillPage, WorkPage,
+    AdminCommand, AdminDone, Budget, DurableState, DurableStore, ExpiryCursor, Held, Limits,
+    OverLimit, POLICY_PURGE_PAGE_ROWS, PolicyPurgePage, PurgeScope, ReadBudget, ReadError,
+    ReadPhase, ReceiptLimit, RecoveryCursor, RecoveryPage, RecoveryRefused, RunLimits,
+    SessionClockAnchor, SessionClockReading, SessionState, Shares, WillPage, WorkPage,
 };
 use mqttiumd_store_sqlite::SqliteStore;
 use serde_json::json;
@@ -767,10 +767,10 @@ pub(crate) const MAX_RECEIPTS: u64 = 65_536;
 /// `stored_bytes`.
 pub const fn run_limits(stored_bytes: u64, capacities: &Capacities) -> Limits {
     Limits {
-        stored_bytes,
-        references: References::new(capacities.stored_messages as u64),
+        budget: Budget::of(stored_bytes),
+        references: Shares::of(capacities.stored_messages as u64),
         exchange_slots: ExchangeSlots::new(capacities.exchange_slots() as u64),
-        receipt_slots: ReceiptSlots::new(MAX_RECEIPTS),
+        receipt_slots: ReceiptLimit::of(MAX_RECEIPTS),
         max_targets_per_admission: capacities.receivers as usize,
         max_topic_bytes: MAX_TOPIC,
         max_payload_bytes: MAX_PAYLOAD,
@@ -6506,7 +6506,7 @@ pub(crate) fn io_cause(kind: std::io::ErrorKind) -> ReadError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mqttiumd_contract::capacity::PayloadBytes;
+    use mqttiumd_contract::capacity::{PayloadBytes, ReceiptSlots, References};
     use mqttiumd_contract::ids::{EffectSeq, LogicalOwnerId};
     use mqttiumd_contract::receipts::{ReceiptClosure, ReceiptOrigin};
     use std::sync::atomic::AtomicU64;

@@ -48,7 +48,7 @@ impl Bench {
         std::fs::create_dir_all(&scratch.0).expect("test directory");
         let limits = Limits {
             max_sessions,
-            receipt_slots: ReceiptSlots::new(8192),
+            receipt_slots: ReceiptLimit::of(8192),
             ..fixture_limits()
         };
         let world = World::with_limits(

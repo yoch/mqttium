@@ -150,9 +150,9 @@ compiled product mutations and system-client reception.
 
 ## Correspondence
 
-The sidecar stays `specification` and `tests: []`; no exact TLC-to-Rust trace
-refinement is registered. The following replay column identifies implementation
-obligations rather than claiming this model-only lot executed them.
+The sidecar stays `specification`: the tests it names play the mutations, and no
+exact TLC-to-Rust trace refinement is registered. The following replay column
+identifies implementation obligations.
 
 | Model action | Implementation predicate | Replay |
 | - | - | - |

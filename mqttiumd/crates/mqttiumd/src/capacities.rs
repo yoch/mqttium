@@ -242,7 +242,7 @@ mod tests {
         );
         assert_eq!(
             (
-                store.references.get(),
+                store.references.whole,
                 store.max_retained_topics,
                 store.max_wills
             ),

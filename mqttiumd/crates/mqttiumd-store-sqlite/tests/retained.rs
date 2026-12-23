@@ -1,7 +1,7 @@
 //! Retained operations use exactly the deterministic writer's contract tests.
 use mqttiumd_contract::ids::StoreIncarnation;
 use mqttiumd_lab::store::retained_conformance;
-use mqttiumd_store_api::Limits;
+use mqttiumd_store_api::{Budget, Limits, ReceiptLimit, Shares};
 use mqttiumd_store_sqlite::SqliteStore;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,7 +36,7 @@ fn quota_full_replacement_and_no_local_client_identity() {
 }
 
 fn prepared_file() -> (PathBuf, SqliteStore, mqttiumd_contract::ids::SessionId) {
-    use mqttiumd_contract::capacity::{BoundedVec, ReceiptSlots, References};
+    use mqttiumd_contract::capacity::{BoundedVec, References};
     use mqttiumd_contract::command::{Command, FrozenRecipe, Recipe, UpdateSubscriptions};
     use mqttiumd_contract::packet::Qos;
     use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions};
@@ -45,9 +45,9 @@ fn prepared_file() -> (PathBuf, SqliteStore, mqttiumd_contract::ids::SessionId) 
     use mqttiumd_store_api::DurableStore;
     let path = path();
     let mut limits = fixture_limits();
-    limits.references = References::new(128);
-    limits.receipt_slots = ReceiptSlots::new(8192);
-    limits.stored_bytes = 4 * 1024 * 1024;
+    limits.references = Shares::of(128);
+    limits.receipt_slots = ReceiptLimit::of(8192);
+    limits.budget = Budget::of(4 * 1024 * 1024);
     let mut w = World::with_limits(&|i, l| SqliteStore::create(&path, i, l).unwrap(), limits);
     let old = w.admission(1, 1, b"frozen", &[]);
     let mut canonical = Vec::new();

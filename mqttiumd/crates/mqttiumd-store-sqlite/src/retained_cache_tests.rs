@@ -57,10 +57,10 @@ struct Ids {
 
 fn roomy() -> Limits {
     Limits {
-        stored_bytes: 1 << 20,
-        references: References::new(1024),
+        budget: Budget::of(1 << 20),
+        references: Shares::of(1024),
         exchange_slots: ExchangeSlots::new(256),
-        receipt_slots: ReceiptSlots::new(1024),
+        receipt_slots: ReceiptLimit::of(1024),
         ..fixture_limits()
     }
 }
@@ -237,7 +237,7 @@ fn replay_refused_for_references_copies_no_topic_bytes() {
     let (mut store, ids) = create(
         &path,
         Limits {
-            references: References::new(16),
+            references: Shares::of(16),
             ..roomy()
         },
     );

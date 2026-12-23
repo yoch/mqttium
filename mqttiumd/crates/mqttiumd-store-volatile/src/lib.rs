@@ -46,8 +46,8 @@ use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::pubsub::{SubscriptionOptions, WorkCursor};
 use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, MAX_COLLECTION_ROWS, MAX_RECEIPT_ORIGINS,
-    RECEIPT_CONTROL_RESERVE, RECEIPT_WINDOW, ReceiptClass, ReceiptClosure, ReceiptCollection,
-    ReceiptCollectionRefusal, ReceiptCollectionReply, ReceiptOrigin,
+    RECEIPT_WINDOW, ReceiptClass, ReceiptClosure, ReceiptCollection, ReceiptCollectionRefusal,
+    ReceiptCollectionReply, ReceiptOrigin,
 };
 use mqttiumd_contract::retained::RetainMask;
 use mqttiumd_contract::scoped_map::ScopedKey;
@@ -353,7 +353,7 @@ fn note_end_visited(rows: usize) {
 /// The most rows a table of publications, payloads or deliveries holds: each
 /// row is one reference at least.
 fn max_rows(limits: Limits) -> usize {
-    usize::try_from(limits.references.get()).unwrap_or(usize::MAX)
+    usize::try_from(limits.references.whole).unwrap_or(usize::MAX)
 }
 
 /// Indexed, zero-clone in-memory realisation of `DurableStore`.
@@ -1378,12 +1378,10 @@ impl VolatileStore {
         }
         !class.is_some_and(ReceiptClass::starts_work)
             || self.receipt_frontiers.is_empty()
-            || self.accounts.receipt_slots.get()
-                < self
-                    .limits
-                    .receipt_slots
-                    .get()
-                    .saturating_sub(RECEIPT_CONTROL_RESERVE)
+            || self
+                .limits
+                .receipt_slots
+                .has_room_for_new_work(self.accounts.receipt_slots)
     }
 
     #[inline]

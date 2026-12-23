@@ -14,12 +14,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mqttiumd_contract::capacity::ReceiptSlots;
 use mqttiumd_contract::command::Command;
 use mqttiumd_contract::ids::StoreIncarnation;
 use mqttiumd_lab::store::conformance::{World, fixture_limits};
 use mqttiumd_lab::store::durable::MemoryStore;
-use mqttiumd_store_api::{Applied, Durability, DurableState, DurableStore, Limits, UnknownCause};
+use mqttiumd_store_api::{
+    Applied, Durability, DurableState, DurableStore, Limits, ReceiptLimit, UnknownCause,
+};
 use mqttiumd_store_sqlite::{SqliteStore, acquire_writer_lock, save_state_atomic};
 use mqttiumd_store_volatile::VolatileStore;
 use mqttiumd_store_volatile::log::LogStore;
@@ -210,7 +211,7 @@ impl Stores {
 #[test]
 fn a_group_that_needs_no_write_keeps_its_answers_on_a_failing_medium() {
     let limits = Limits {
-        receipt_slots: ReceiptSlots::new(1),
+        receipt_slots: ReceiptLimit::of(1),
         ..fixture_limits()
     };
     let (mut stores, world) = Stores::new(limits);

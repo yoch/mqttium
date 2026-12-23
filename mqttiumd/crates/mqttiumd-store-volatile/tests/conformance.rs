@@ -15,8 +15,8 @@ use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_lab::store::retained_conformance;
 use mqttiumd_lab::store::{account_conformance, bounds_conformance, limits_conformance};
 use mqttiumd_store_api::{
-    AdminCommand, Durability, DurableState, DurableStore, Limits, ReadError, ReplayStreamRecord,
-    RunLimits,
+    AdminCommand, Durability, DurableState, DurableStore, Limits, ReadError, ReceiptLimit,
+    ReplayStreamRecord, RunLimits,
 };
 use mqttiumd_store_sqlite::{
     OpenError, SqliteStore, StoragePolicy, acquire_writer_lock, save_state_atomic,
@@ -172,6 +172,11 @@ fn an_image_over_a_calculated_budget_opens() {
 }
 
 #[test]
+fn an_image_whose_budget_was_counted_otherwise_opens_when_it_fits() {
+    under_other_limits(limits_conformance::a_budget_counted_otherwise_is_read);
+}
+
+#[test]
 fn a_bound_of_one_message_applies_to_the_next_ones() {
     under_other_limits(limits_conformance::a_bound_of_one_message_applies_to_the_next_ones);
 }
@@ -184,6 +189,11 @@ fn a_refused_subscription_stays_refused_in_the_next_run() {
 #[test]
 fn a_refused_message_stays_refused_in_the_next_run() {
     under_other_limits(limits_conformance::a_refused_message_stays_refused);
+}
+
+#[test]
+fn a_message_refused_under_other_shares_stays_refused_in_the_next_run() {
+    under_other_limits(limits_conformance::a_refused_message_shared_otherwise_stays_refused);
 }
 
 #[test]
@@ -580,7 +590,7 @@ fn a_secured_store_holds_more_than_4096_sessions() {
 /// collection merges the two.
 #[test]
 fn volatile_receipt_collection_pages_in_ascending_order_like_sqlite_and_memory() {
-    use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots};
+    use mqttiumd_contract::capacity::ExchangeSlots;
     use mqttiumd_contract::ids::{OperationSeq, PayloadSeq, PublicationSeq};
     use mqttiumd_contract::receipts::{
         ReceiptClosure, ReceiptCollection, ReceiptCollectionReply, ReceiptOrigin,
@@ -588,7 +598,7 @@ fn volatile_receipt_collection_pages_in_ascending_order_like_sqlite_and_memory()
     let dir = temp_dir("receipt-pages");
     let path = dir.join("store.sqlite");
     let mut limits = fixture_limits();
-    limits.receipt_slots = ReceiptSlots::new(2048);
+    limits.receipt_slots = ReceiptLimit::of(2048);
     let mut vol = World::with_limits(&VolatileStore::create, limits);
     let mut mem = World::with_limits(&MemoryStore::create, limits);
     let mut sql = World::with_limits(
