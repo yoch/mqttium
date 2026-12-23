@@ -4467,12 +4467,18 @@ fn fill_ordinary_inputs(runtime: &mut Runtime<'_>, generation: ConnectionGenerat
 }
 
 /// Every limit builds a runtime with room for at least one connection and
-/// no more than the store has sessions.
+/// no more than the store has sessions. At the most, the frames, the terminal
+/// inputs and the timers are hundreds of millions: each is only a bound a
+/// count is compared with, nothing is allocated from it.
 #[test]
 fn limits_are_brought_within_their_bounds() {
     assert_eq!(Limits::new(0), Limits::new(1));
-    assert_eq!(Limits::new(usize::MAX), Limits::DEFAULT);
-    assert_eq!(Limits::DEFAULT.connections, Limits::MAX_CONNECTIONS);
+    let most = Limits::new(usize::MAX);
+    assert_eq!(most, Limits::new(Limits::MAX_CONNECTIONS));
+    assert_eq!(most.connections, Limits::MAX_CONNECTIONS);
+    let sessions = Capacities::DEFAULT.sessions();
+    assert_eq!(Limits::DEFAULT, Limits::new(sessions));
+    assert_eq!(Limits::DEFAULT.connections, sessions);
     assert_eq!(Limits::new(16), Limits::BOUNDED);
     assert!(Limits::new(1).effect_box >= 1);
 }
