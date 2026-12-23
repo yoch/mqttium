@@ -2,7 +2,7 @@
 use mqttiumd_contract::ids::StoreIncarnation;
 use mqttiumd_lab::store::conformance;
 use mqttiumd_lab::store::durable::MemoryStore;
-use mqttiumd_store_api::Limits;
+use mqttiumd_store_api::{Limits, ReceiptLimit};
 use mqttiumd_store_sqlite::SqliteStore;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,7 +34,7 @@ fn lost_claim_and_finish_reply_resolve_without_new_identity() {
     conformance::lost_claim_results_preserve_packet_reservations_until_guarded_finish(&sqlite);
 }
 
-use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots};
+use mqttiumd_contract::capacity::ExchangeSlots;
 use mqttiumd_contract::command::{ClaimDelivery, Command, FinishDelivery, FrozenRecipe, Recipe};
 use mqttiumd_contract::effects::RecoveredFact;
 use mqttiumd_contract::ids::{
@@ -54,7 +54,7 @@ use mqttiumd_store_api::{Durability, DurableStore};
 fn recovery_reserves_unloaded_claim_and_failed_finish_cannot_free_its_pi() {
     let path = path();
     let mut limits = fixture_limits();
-    limits.receipt_slots = ReceiptSlots::new(8192);
+    limits.receipt_slots = ReceiptLimit::of(8192);
     let mut sql = World::with_limits(
         &|incarnation, limits| SqliteStore::create(&path, incarnation, limits).unwrap(),
         limits,

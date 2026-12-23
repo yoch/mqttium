@@ -34,7 +34,9 @@ use mqttiumd_contract::receipts::{
     RECEIPT_CONTROL_RESERVE, ReceiptClosure, ReceiptCollection, ReceiptCollectionReply,
     ReceiptOrigin,
 };
-use mqttiumd_store_api::{AdminCommand, AdminDone, DurableStore, Limits};
+use mqttiumd_store_api::{
+    AdminCommand, AdminDone, Budget, DurableStore, Limits, ReceiptLimit, Shares,
+};
 use mqttiumd_store_volatile::{LogStore, VolatileHandle};
 
 /// The limits every store of this broker holds, written out: they are part
@@ -42,10 +44,10 @@ use mqttiumd_store_volatile::{LogStore, VolatileHandle};
 /// would refuse the stores made before it.
 const STORED: Limits = Limits {
     // Messages may take seven eighths of it: what `EVERY_PAYLOAD_BYTE` holds.
-    stored_bytes: 256 * (1_048_576 + TOPIC.len() as u64 + 1_024) / 7 * 8 + 8,
-    references: References::new(65_536),
+    budget: Budget::of(256 * (1_048_576 + TOPIC.len() as u64 + 1_024) / 7 * 8 + 8),
+    references: Shares::of(65_536),
     exchange_slots: ExchangeSlots::new(32_768),
-    receipt_slots: ReceiptSlots::new(65_536),
+    receipt_slots: ReceiptLimit::of(65_536),
     max_targets_per_admission: 1_024,
     max_topic_bytes: 1_024,
     max_payload_bytes: 1_048_576,
@@ -329,7 +331,7 @@ impl Broker {
     fn start(db: &Path, mode: &str) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
             .args(["--existing-db", db.to_str().unwrap()])
-            .args(["--stored-messages-limit", &STORED.stored_bytes.to_string()])
+            .args(["--stored-messages-limit", &STORED.budget.stored.to_string()])
             .args(["--listen", "127.0.0.1:0", "--storage-mode"])
             .args(mode.split(' '))
             .stdout(Stdio::piped())
@@ -500,5 +502,5 @@ fn a_log_with_every_payload_byte_starts_again() {
 
 #[test]
 fn the_limits_written_in_a_store_do_not_change() {
-    assert_eq!(mqttiumd::writer::limits(STORED.stored_bytes), STORED);
+    assert_eq!(mqttiumd::writer::limits(STORED.budget.stored), STORED);
 }

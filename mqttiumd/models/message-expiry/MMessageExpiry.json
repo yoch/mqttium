@@ -7,7 +7,13 @@
   "issues": [
     648
   ],
-  "tests": [],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-store-sqlite/tests/message_expiry.rs",
+    "mqttiumd/crates/mqttiumd-store-sqlite/tests/message_expiry.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs",
+    "mqttiumd/crates/mqttiumd/src/net.rs",
+    "mqttiumd/crates/mqttiumd/src/net.rs"
+  ],
   "mutant_actions": {},
   "witnesses": {},
   "configs": [
@@ -152,50 +158,68 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "PublicationExpiryFixed",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "Specification model; multi-slice wide expiry tests to be written with wide expiry."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/message_expiry.rs",
+          "test": "thirty_two_timed_replays_keep_original_ttl"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/message_expiry.rs",
+          "test": "shared_refs_replay_and_source_end"
+        }
+      ]
     },
     {
       "config": "MMessageExpiry-mut-retry-ttl-reset.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "PublicationExpiryFixed",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "Specification model; multi-slice wide expiry tests to be written with wide expiry."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs",
+          "test": "message_expiry_started_claim_replays_past_ttl_and_old_facts_cannot_hit_reused_pi"
+        }
+      ]
     },
     {
       "config": "MMessageExpiry-mut-stale-send.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoStaleFirstSend",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "Specification model; multi-slice wide expiry tests to be written with wide expiry."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+          "test": "every_zero_progress_retry_rechecks_expiry_before_any_byte_can_leave"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+          "test": "expired_retained_publication_never_reaches_the_first_socket_attempt"
+        }
+      ]
     },
     {
       "config": "MMessageExpiry-mut-free-started-ref.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "StartedReferenceHeld",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "Specification model; multi-slice wide expiry tests to be written with wide expiry."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/message_expiry.rs",
+          "test": "claimed_copies_require_exact_never_started_guard"
+        }
+      ]
     },
     {
       "config": "MMessageExpiry-mut-domain-assumption.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoAssumedContinuity",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "Specification model; multi-slice wide expiry tests to be written with wide expiry."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/message_expiry.rs",
+          "test": "temporal_quarantine_and_observation_refusals"
+        }
+      ]
     },
     {
       "config": "MMessageExpiry-mut-release-retained-on-first-slice.cfg",
@@ -204,7 +228,7 @@
       "invariant": "WideRetainedSingleAndFinal",
       "pending": {
         "date": "2026-12-22",
-        "reason": "Multi-slice ExpiryCursor::WithinPublication not yet built; tests to be written with wide expiry."
+        "reason": "The expiry of one publication in several steps (ExpiryCursor::WithinPublication) is not built."
       }
     },
     {

@@ -579,7 +579,7 @@ mod tests {
         name.push(suffix);
         PathBuf::from(name)
     }
-    use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots, References};
+    use mqttiumd_contract::capacity::ExchangeSlots;
     use mqttiumd_contract::ids::{
         LogicalOwnerId, OperationId, OperationSeq, PayloadId, PayloadSeq, RunEpoch, SessionId,
         StoreIncarnation,
@@ -587,7 +587,7 @@ mod tests {
     use mqttiumd_contract::packet::{Qos, SharedBytes};
     use mqttiumd_contract::will::{MAX_WILL_PAYLOAD_BYTES, WillIntent, WillSpec};
     use mqttiumd_store_api::progress::Progress;
-    use mqttiumd_store_api::{DurableStore, Limits, PayloadRecord};
+    use mqttiumd_store_api::{Budget, DurableStore, Limits, PayloadRecord, ReceiptLimit, Shares};
     use std::cell::RefCell;
     use std::io::{Read, Seek};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -677,10 +677,10 @@ mod tests {
 
     fn test_limits() -> Limits {
         Limits {
-            stored_bytes: 1024 * 1024,
-            references: References::new(256),
+            budget: Budget::of(1024 * 1024),
+            references: Shares::of(256),
             exchange_slots: ExchangeSlots::new(64),
-            receipt_slots: ReceiptSlots::new(256),
+            receipt_slots: ReceiptLimit::of(256),
             max_targets_per_admission: 16,
             max_topic_bytes: 128,
             max_payload_bytes: 32_768,

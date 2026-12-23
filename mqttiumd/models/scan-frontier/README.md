@@ -64,12 +64,12 @@ python ../tools/formal/run_tlc.py --models-dir models/scan-frontier
 | `Disconnect` | `Owner::apply_draft` (`draft.closed`), `Owner::set_session_connection`, `Owner::keep_discovery_of`, `Connections::discovery_unfinished` | `the_discovery_owed_to_a_connected_session_survives_its_disconnection` |
 | `Rebind` | `Owner::hand_discovery_owed`, `Connections::mark_dirty` | `the_discovery_owed_to_a_session_survives_a_second_resume` |
 | `Done` | quiescent state (no pending work) | `higher_publication_commit_during_terminal_page_still_rescans_above_known_through` |
-| `AdmitWill` | Control-lane will admission placed in flight ahead of or alongside ordinary publications (`MWorkCursorFrontier`). | to be written with the work-cursor pagination |
-| `AdmitLive` | Ordinary-lane non-inline live admission recorded in pending publications (`MWorkCursorFrontier`). | to be written with the work-cursor pagination |
-| `AdmitInline` | A caught-up session claims a publication inline (`Owner::plan_inline_claim_target`, `Owner::apply_inline_claim_insert`): its row is in memory before its commit, at the greatest `order_rev` held or read (`MWorkCursorFrontier`). | to be written with the work-cursor pagination |
-| `AnswerClaim` | The commit of an inline claim is known and nothing is owed; its finish then invalidates an in-flight read unless its key and its identity both put it before the cursor (`MWorkCursorFrontier`). | to be written with the work-cursor pagination |
-| `ApplyLiveCommit` | Live commit applies `mark_dirty_from` by publication id and records `DirtyDuringLoad` publication bounds (`MWorkCursorFrontier`). | to be written with the work-cursor pagination |
-| `ApplyWillCommit` | Will commit applies unconditional dirty invalidation and clears `after` and `known_through` (`MWorkCursorFrontier`). | to be written with the work-cursor pagination |
-| `SubscribePaged` | Paged SUBSCRIBE commits a replay stream frontier and clears scan cursors (`MWorkCursorFrontier`). | to be written with the work-cursor pagination |
-| `CommitReplayPage` | Paged replay commits an obligation at `cutoff_rev` with unconditional dirty invalidation (`MWorkCursorFrontier`). | to be written with the work-cursor pagination |
-| `StreamExhaust` | Stream exhaustion clears the store frontier and forces rescan so frontier-held rows become visible (`MWorkCursorFrontier`). | to be written with the work-cursor pagination |
+| `AdmitWill` | Control-lane will admission placed in flight ahead of or alongside ordinary publications (`MWorkCursorFrontier`). | `a_pending_will_refuses_claims_of_its_receivers_only` |
+| `AdmitLive` | Ordinary-lane non-inline live admission recorded in pending publications (`MWorkCursorFrontier`). | `higher_publication_commit_during_load_preserves_page_cursor_and_known_through` |
+| `AdmitInline` | A caught-up session claims a publication inline (`Owner::plan_inline_claim_target`, `Owner::apply_inline_claim_insert`): its row is in memory before its commit, at the greatest `order_rev` held or read (`MWorkCursorFrontier`). | `a_claim_goes_after_every_row_held` |
+| `AnswerClaim` | The commit of an inline claim is known and nothing is owed; its finish then invalidates an in-flight read unless its key and its identity both put it before the cursor (`MWorkCursorFrontier`). | `a_finish_spares_a_read_only_when_key_and_id_are_before_it` |
+| `ApplyLiveCommit` | Live commit applies `mark_dirty_from` by publication id and records `DirtyDuringLoad` publication bounds (`MWorkCursorFrontier`). | `lower_publication_commit_during_load_rewinds_page_cursor`, `higher_publication_commit_during_load_preserves_page_cursor_and_known_through` |
+| `ApplyWillCommit` | Will commit applies unconditional dirty invalidation and clears `after` and `known_through` (`MWorkCursorFrontier`). | `a_committed_will_marks_only_its_targets` |
+| `SubscribePaged` | Paged SUBSCRIBE commits a replay stream frontier and clears scan cursors (`MWorkCursorFrontier`). | to be written with the paged replay |
+| `CommitReplayPage` | Paged replay commits an obligation at `cutoff_rev` with unconditional dirty invalidation (`MWorkCursorFrontier`). | to be written with the paged replay |
+| `StreamExhaust` | Stream exhaustion clears the store frontier and forces rescan so frontier-held rows become visible (`MWorkCursorFrontier`). | to be written with the paged replay |

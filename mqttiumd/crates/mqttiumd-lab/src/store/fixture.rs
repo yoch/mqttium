@@ -12,13 +12,16 @@
 
 use std::collections::BTreeMap;
 
-use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots, References};
+use mqttiumd_contract::capacity::ExchangeSlots;
 use mqttiumd_contract::decimal::parse_u64;
 use mqttiumd_contract::ids::{Revision, SessionId, StoreIncarnation};
 use mqttiumd_contract::packet::Qos;
 use serde_json::Value;
 
-use super::durable::{AdminCommand, AdminDone, AdminRefused, DurableStore, Limits, ReadError};
+use super::durable::{
+    AdminCommand, AdminDone, AdminRefused, Budget, DurableStore, Limits, ReadError, ReceiptLimit,
+    Shares,
+};
 
 /// One session of a fixture: the name scenarios use, and its ClientID.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -133,10 +136,10 @@ pub fn plan(fixture: &Value) -> Result<FixturePlan, FixtureError> {
     Ok(FixturePlan {
         incarnation,
         limits: Limits {
-            stored_bytes: decimal(capacities, "payload_bytes")?,
-            references: References::new(decimal(capacities, "references")?),
+            budget: Budget::of(decimal(capacities, "payload_bytes")?),
+            references: Shares::of(decimal(capacities, "references")?),
             exchange_slots: ExchangeSlots::new(decimal(capacities, "exchange_slots")?),
-            receipt_slots: ReceiptSlots::new(decimal(capacities, "receipt_slots")?),
+            receipt_slots: ReceiptLimit::of(decimal(capacities, "receipt_slots")?),
             max_targets_per_admission,
             max_topic_bytes: size(capacities, "max_topic_bytes")?,
             max_payload_bytes: size(capacities, "max_payload_bytes")?,

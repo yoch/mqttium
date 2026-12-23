@@ -3,7 +3,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mqttiumd_contract::capacity::ReceiptSlots;
 use mqttiumd_contract::command::{ClaimDelivery, Command, FinishDelivery, FrozenRecipe, Recipe};
 use mqttiumd_contract::ids::{
     DeliveryId, OperationId, OperationSeq, OutboundPacketId, Revision, SessionId, StoreIncarnation,
@@ -26,7 +25,7 @@ use mqttiumd_lab::store::conformance::{
 use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_store_api::{
     AdminCommand, AdminDone, Applied, Durability, DurableState, DurableStore, ReadBudget,
-    ReadError, RecoveryRefused, SessionState,
+    ReadError, ReceiptLimit, RecoveryRefused, SessionState,
 };
 use mqttiumd_store_sqlite::{OpenError, SqliteStore};
 
@@ -166,7 +165,7 @@ impl Pair {
         let path = directory.database();
         let mut limits = fixture_limits();
         limits.max_sessions = 128;
-        limits.receipt_slots = ReceiptSlots::new(8192);
+        limits.receipt_slots = ReceiptLimit::of(8192);
         let sql = World::with_limits(&|i, l| SqliteStore::create(&path, i, l).unwrap(), limits);
         let mem = World::with_limits(&MemoryStore::create, limits);
         Self {
