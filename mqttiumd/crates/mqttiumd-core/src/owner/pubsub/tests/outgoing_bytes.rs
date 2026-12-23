@@ -757,8 +757,8 @@ fn a_frame_that_is_not_written_covers_the_writes_before_it() {
     assert_eq!(owner.pubsub.loaded_bytes(), weight(6), "its own content");
 }
 
-/// Above half of the room, each write is reported: what no report tells fills
-/// half of it at most.
+/// A message that brings the room above its half is reported once written:
+/// what no report tells fills half of it at most.
 #[test]
 fn every_write_is_reported_above_half_of_the_room() {
     let mut owner = world();
@@ -766,7 +766,7 @@ fn every_write_is_reported_above_half_of_the_room() {
     let reported: Vec<_> = (0..4)
         .map(|index| given(&mut owner, TARGET, index, 1).unwrap().2)
         .collect();
-    assert_eq!(reported, [false, false, false, true]);
+    assert_eq!(reported, [false, false, true, true]);
 }
 
 /// TARGET's turns until it has nothing to do, its store holding `store`: each
