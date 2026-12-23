@@ -41,7 +41,7 @@ use crate::contract::effects::{
 use crate::contract::flat_map::{FlatMap, ScopedSeqMap, SegmentedMap, SegmentedSet, SeqMap};
 use crate::contract::ids::{
     AccountId, ConnectionGeneration, ConnectionKey, ContinuationId, DeadlineToken, DeliveryId,
-    DeliveryPlace, EffectId, EffectSeq, ExchangeGeneration, ExchangeId, Exhausted, InboundPacketId,
+    EffectId, EffectSeq, ExchangeGeneration, ExchangeId, Exhausted, InboundPacketId,
     LeaseGeneration, LeaseKey, LogicalDuration, LogicalOwnerId, OperationId, OperationSeq,
     OutboundPacketId, PayloadId, PayloadSeq, PublicationId, PublicationSeq, RequestId, RequestSeq,
     Revision, RunEpoch, SessionId, StoreIncarnation,

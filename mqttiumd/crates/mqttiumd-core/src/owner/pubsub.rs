@@ -11,8 +11,9 @@ use crate::contract::command::{
 use crate::contract::ids::{ContinuationId, OutboundPacketId};
 use crate::contract::packet::Qos2Ack;
 use crate::contract::pubsub::{
-    DeliveryClaim, DeliveryDiscardReason, FilterResults, GrantedSubscriptionChange, MAX_FILTERS,
-    PubackTarget, Qos0DropReason, Qos0Origin, VolatilePublicationId, WORK_PAGE_LIMIT, WorkItem,
+    DeliveryClaim, DeliveryDiscardReason, DeliveryPlace, FilterResults, GrantedSubscriptionChange,
+    MAX_FILTERS, PubackTarget, Qos0DropReason, Qos0Origin, VolatilePublicationId, WORK_PAGE_LIMIT,
+    WorkItem,
 };
 use alloc::collections::{BTreeSet, VecDeque};
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};

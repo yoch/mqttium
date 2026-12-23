@@ -303,10 +303,6 @@ pub struct DeliveryId {
     pub index: u32,
 }
 
-/// The place of a stored delivery in the order of its session: its rows are
-/// read, and sent, in this order.
-pub type DeliveryPlace = DeliveryId;
-
 /// A reservation: the account charged, the slot holding it and the reuse
 /// generation of that slot. A stale key never releases a newer reservation.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]

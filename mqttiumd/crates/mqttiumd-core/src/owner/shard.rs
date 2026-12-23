@@ -21,12 +21,12 @@ use super::{Draft, Owner, OwnerConfig, OwnerRefused, Stop, draw};
 use crate::contract::capacity::{CapacityNeed, PayloadBytes, Resource, WakeCondition};
 use crate::contract::effects::{Effect, EffectReservation, EffectSink, Input, Outbox};
 use crate::contract::ids::{
-    ConnectionGeneration, ConnectionKey, ContinuationId, DeliveryId, DeliveryPlace, OperationId,
-    OutboundPacketId, Revision, SessionId,
+    ConnectionGeneration, ConnectionKey, ContinuationId, DeliveryId, OperationId, OutboundPacketId,
+    Revision, SessionId,
 };
 use crate::contract::packet::{Qos, SharedBytes};
 use crate::contract::properties::PublishProperties;
-use crate::contract::pubsub::{DeliveryClaim, Qos0DropReason, Qos0Origin};
+use crate::contract::pubsub::{DeliveryClaim, DeliveryPlace, Qos0DropReason, Qos0Origin};
 use crate::contract::session::SessionExpiry;
 use crate::contract::step::{CoreFault, Exhaustion, StepOutcome, TurnGrant};
 

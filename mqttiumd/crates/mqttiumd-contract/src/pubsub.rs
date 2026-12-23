@@ -187,6 +187,10 @@ pub struct PubackTarget {
     pub frame: EffectId,
 }
 
+/// The place of a stored delivery in the order of its session: its rows are
+/// read, and sent, in this order.
+pub type DeliveryPlace = DeliveryId;
+
 /// A coherent bounded work read; payload is loaded only for online work,
 /// never repeated in the startup metadata inventory.
 #[derive(Clone, PartialEq, Eq, Debug)]

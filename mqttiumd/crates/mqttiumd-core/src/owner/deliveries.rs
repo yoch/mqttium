@@ -3,7 +3,7 @@
 //! [`SessionDeliveries`] index entries.
 use super::*;
 use crate::contract::ids::OutboundPacketId;
-use crate::contract::pubsub::DeliveryClaim;
+use crate::contract::pubsub::{DeliveryClaim, DeliveryPlace};
 use crate::work::{Work, WorkObserver};
 use alloc::collections::{BTreeMap, BTreeSet};
 

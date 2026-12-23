@@ -21,8 +21,8 @@ use mqttiumd_contract::capacity::{
 use mqttiumd_contract::command::{Command, DeliveryCause, EpochLedger, OpenEpoch};
 use mqttiumd_contract::effects::{InboundPhase, RecoveredFact};
 use mqttiumd_contract::ids::{
-    DeliveryId, DeliveryPlace, ExchangeId, InboundPacketId, OperationId, OutboundPacketId,
-    PayloadId, PublicationId, Revision, RunEpoch, SessionId,
+    DeliveryId, ExchangeId, InboundPacketId, OperationId, OutboundPacketId, PayloadId,
+    PublicationId, Revision, RunEpoch, SessionId,
 };
 pub use mqttiumd_contract::message_expiry::ExpiredDelivery;
 use mqttiumd_contract::message_expiry::{MessageExpiry, MessageTime};
@@ -32,7 +32,7 @@ use mqttiumd_contract::outcome::{
 use mqttiumd_contract::packet::Qos;
 use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_contract::properties::PublishProperties;
-use mqttiumd_contract::pubsub::WorkItem;
+use mqttiumd_contract::pubsub::{DeliveryPlace, WorkItem};
 use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, ReceiptClosure, ReceiptCollection,
     ReceiptCollectionReply, ReceiptOrigin,
