@@ -11,6 +11,8 @@ use std::rc::Rc;
 /// gate that does not open, the writer does not answer. The coordinator's budget of five seconds bounds the stop, which
 /// is reported incomplete (`writer_deadline`, outcome unknown), never
 /// `stopped`; the store stays leased until the worker ends.
+/// It is meant for a stop that waits a second time, seconds long: one 100 ms
+/// too late may pass.
 #[test]
 fn a_stop_with_the_image_held_returns_within_the_writer_budget_incomplete() {
     let directory = Directory::new();
