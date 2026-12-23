@@ -524,9 +524,9 @@ pub fn snapshot(state: &DurableState, context: SnapshotContext<'_>) -> Value {
             },
             "limits": {
                 "payload_bytes": decimal(limits.budget.stored),
-                "references": decimal(limits.references.get()),
+                "references": decimal(limits.references.whole),
                 "exchange_slots": decimal(limits.exchange_slots.get()),
-                "receipt_slots": decimal(limits.receipt_slots.get()),
+                "receipt_slots": decimal(limits.receipt_slots.slots),
                 "max_targets_per_admission": usize_decimal(limits.max_targets_per_admission),
                 "max_topic_bytes": usize_decimal(limits.max_topic_bytes),
                 "max_payload_bytes": usize_decimal(limits.max_payload_bytes),

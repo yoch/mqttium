@@ -47,9 +47,9 @@ const SATURATED: [Saturated; 5] = [
 fn limits(saturated: Saturated, bound: u64) -> Limits {
     let mut limits = Limits {
         budget: Budget::of(1 << 22),
-        references: References::new(1 << 12),
+        references: Shares::of(1 << 12),
         exchange_slots: ExchangeSlots::new(1 << 12),
-        receipt_slots: ReceiptSlots::new(1 << 12),
+        receipt_slots: ReceiptLimit::of(1 << 12),
         max_targets_per_admission: 8,
         max_topic_bytes: 64,
         max_payload_bytes: 512,
@@ -64,9 +64,9 @@ fn limits(saturated: Saturated, bound: u64) -> Limits {
         Saturated::PayloadBytes => {
             limits.budget = Budget::of(budget_for(bound * (64 + MESSAGE_BYTES)))
         }
-        Saturated::References => limits.references = References::new(bound),
+        Saturated::References => limits.references = Shares::of(bound),
         Saturated::ExchangeSlots => limits.exchange_slots = ExchangeSlots::new(bound),
-        Saturated::ReceiptSlots => limits.receipt_slots = ReceiptSlots::new(bound),
+        Saturated::ReceiptSlots => limits.receipt_slots = ReceiptLimit::of(bound),
         Saturated::Sessions => limits.max_sessions = usize::try_from(bound).expect("small"),
     }
     limits
@@ -426,13 +426,13 @@ pub fn a_store_over_a_limit_only_goes_down<S: DurableStore>(from: &dyn Fn(&Durab
                 limits.budget = Budget::of(held.stored_bytes(&limits.budget) - 1)
             }
             Saturated::References => {
-                limits.references = References::new(held.references.get() - 1);
+                limits.references = Shares::of(held.references.get() - 1);
             }
             Saturated::ExchangeSlots => {
                 limits.exchange_slots = ExchangeSlots::new(held.exchange_slots.get() - 1);
             }
             Saturated::ReceiptSlots => {
-                limits.receipt_slots = ReceiptSlots::new(held.receipt_slots.get() - 1);
+                limits.receipt_slots = ReceiptLimit::of(held.receipt_slots.get() - 1);
             }
             Saturated::Sessions => limits.max_sessions = state.sessions.len() - 1,
         }
@@ -615,7 +615,7 @@ pub fn the_last_opening_receipt_is_read_back<S: DurableStore>(
     reopen: &dyn Fn(S) -> S,
 ) {
     let mut limits = limits(Saturated::Sessions, 8);
-    limits.receipt_slots = ReceiptSlots::new(1 << 14);
+    limits.receipt_slots = ReceiptLimit::of(1 << 14);
     let world = World::with_limits(&MemoryStore::create, limits);
     let epoch = world.epoch;
     let mut state = world.store.snapshot().expect("a new store");

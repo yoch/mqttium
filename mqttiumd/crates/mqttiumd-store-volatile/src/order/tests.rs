@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use mqttiumd_contract::access::AccessCheck;
-use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
+use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, References};
 use mqttiumd_contract::command::{
     ClaimDelivery, ClaimedPublication, Command, DeliveryCause, FinishDelivery, FrozenRecipe,
     InlineClaim, Recipe,
@@ -19,7 +19,8 @@ use mqttiumd_lab::store::conformance::{World, altered, operation_id};
 use mqttiumd_store_api::{
     Budget, DurableState, DurableStore, ExpiryCursor, Limits, MESSAGE_EXPIRY_SWEEP_PUBLICATIONS,
     ObligationPhase, ObligationRecord, OutboundRecord, POLICY_PURGE_PAGE_ROWS, PayloadRecord,
-    PublicationRecord, PurgeScope, RetainedRecord, SessionClockAnchor, SessionClockReading,
+    PublicationRecord, PurgeScope, ReceiptLimit, RetainedRecord, SessionClockAnchor,
+    SessionClockReading, Shares,
 };
 
 use super::*;
@@ -91,9 +92,9 @@ impl AccessCheck for Hides {
 fn limits() -> Limits {
     Limits {
         budget: Budget::of(1 << 40),
-        references: References::new(1 << 30),
+        references: Shares::of(1 << 30),
         exchange_slots: ExchangeSlots::new(1 << 30),
-        receipt_slots: ReceiptSlots::new(1 << 30),
+        receipt_slots: ReceiptLimit::of(1 << 30),
         max_targets_per_admission: 1024,
         max_topic_bytes: 256,
         max_payload_bytes: 1024,

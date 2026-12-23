@@ -23,7 +23,7 @@ use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_lab::store::conformance::{
     INCARNATION, TOPIC, World, fixture_limits, operation_id, publication_id,
 };
-use mqttiumd_store_api::{Budget, DurableStore, Limits};
+use mqttiumd_store_api::{Budget, DurableStore, Limits, ReceiptLimit, Shares};
 use mqttiumd_store_sqlite::{SqliteStore, StmtProfileStat};
 
 const OWNER: LogicalOwnerId = LogicalOwnerId::new(0);
@@ -143,9 +143,9 @@ fn measure_case(label: &str, group_exchanges: usize, total_exchanges: usize) {
     let path = fresh_path(label);
     let limits = Limits {
         budget: Budget::of(1 << 20),
-        references: References::new(100_000),
+        references: Shares::of(100_000),
         exchange_slots: ExchangeSlots::new(1_024),
-        receipt_slots: ReceiptSlots::new(100_000),
+        receipt_slots: ReceiptLimit::of(100_000),
         ..fixture_limits()
     };
     let mut world = World::with_limits(
@@ -420,9 +420,9 @@ fn setup_retained_world(
     let path = fresh_path(label);
     let limits = Limits {
         budget: Budget::of(16 << 20),
-        references: References::new(100_000),
+        references: Shares::of(100_000),
         exchange_slots: ExchangeSlots::new(1_024),
-        receipt_slots: ReceiptSlots::new(100_000),
+        receipt_slots: ReceiptLimit::of(100_000),
         ..fixture_limits()
     };
     let mut world = World::with_limits(

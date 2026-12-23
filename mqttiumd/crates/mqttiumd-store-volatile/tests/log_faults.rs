@@ -14,18 +14,18 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots, References};
+use mqttiumd_contract::capacity::ExchangeSlots;
 use mqttiumd_contract::command::Command;
 use mqttiumd_contract::ids::StoreIncarnation;
 use mqttiumd_contract::outcome::{StoreOutcome, StoreReply};
 use mqttiumd_lab::store::conformance::{World, fixture_limits};
 use mqttiumd_lab::store::limits_conformance::{
-    a_refused_message, a_refused_message_counted_otherwise, a_refused_session,
-    a_refused_subscription,
+    a_refused_message, a_refused_message_counted_otherwise, a_refused_message_shared_otherwise,
+    a_refused_session, a_refused_subscription,
 };
 use mqttiumd_store_api::{
     AdminCommand, AdminDone, Applied, Budget, Decision, DurableState, DurableStore, Limits,
-    RunLimits, UnknownCause,
+    ReceiptLimit, RunLimits, Shares, UnknownCause,
 };
 use mqttiumd_store_sqlite::{SqliteStore, acquire_writer_lock, save_state_atomic};
 use mqttiumd_store_volatile::LogStore;
@@ -55,9 +55,9 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
 fn limits() -> Limits {
     Limits {
         budget: Budget::of(1024 * 1024),
-        references: References::new(256),
+        references: Shares::of(256),
         exchange_slots: ExchangeSlots::new(128),
-        receipt_slots: ReceiptSlots::new(256),
+        receipt_slots: ReceiptLimit::of(256),
         ..fixture_limits()
     }
 }
@@ -713,6 +713,7 @@ fn a_change_of_limits_stopped_at_any_step_replays_the_same_answers() {
         a_refused_subscription,
         a_refused_message,
         a_refused_message_counted_otherwise,
+        a_refused_message_shared_otherwise,
         a_refused_session,
     ] {
         stopped_at_each_step(&|path| {
@@ -733,6 +734,7 @@ fn a_killed_file_opened_as_a_log_keeps_its_last_commits() {
         a_refused_subscription,
         a_refused_message,
         a_refused_message_counted_otherwise,
+        a_refused_message_shared_otherwise,
         a_refused_session,
     ] {
         stopped_at_each_step(&|path| {
@@ -815,7 +817,7 @@ fn a_frame_that_left_nothing_is_not_replayed_under_other_limits() {
         let last = world.admission(2, 2, b"last", &[world.b]);
         assert!(world.store.apply(&last).committed_now());
         // The run had no receipt left for it.
-        before.limits.receipt_slots = before.accounts.receipt_slots;
+        before.limits.receipt_slots.slots = before.accounts.receipt_slots.get();
         std::fs::copy(suffixed(&live, ".mlog"), suffixed(path, ".mlog")).unwrap();
         let lease = acquire_writer_lock(path).expect("the lock");
         save_state_atomic(path, &before, None, &lease).expect("the image is written");

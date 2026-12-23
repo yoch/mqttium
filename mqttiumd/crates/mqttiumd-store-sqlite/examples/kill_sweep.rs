@@ -15,14 +15,16 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use mqttiumd_contract::capacity::{PayloadBytes, ReceiptSlots, References};
+use mqttiumd_contract::capacity::PayloadBytes;
 use mqttiumd_contract::command::Command as StoreCommand;
 use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_lab::manifest::sha256_hex;
 use mqttiumd_lab::store::conformance::{
     World, accounts_match_what_is_held, altered, fixture_limits,
 };
-use mqttiumd_lab::store::durable::{Budget, DurableState, DurableStore, Limits, MemoryStore};
+use mqttiumd_lab::store::durable::{
+    Budget, DurableState, DurableStore, Limits, MemoryStore, ReceiptLimit, Shares,
+};
 use mqttiumd_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 
@@ -58,8 +60,8 @@ impl Target {
 fn limits() -> Limits {
     Limits {
         budget: Budget::of(1 << 20),
-        references: References::new(100),
-        receipt_slots: ReceiptSlots::new(100),
+        references: Shares::of(100),
+        receipt_slots: ReceiptLimit::of(100),
         max_payload_bytes: PAYLOAD,
         ..fixture_limits()
     }

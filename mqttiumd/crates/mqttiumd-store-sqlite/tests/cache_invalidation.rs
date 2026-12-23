@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots, References};
+use mqttiumd_contract::capacity::ExchangeSlots;
 use mqttiumd_contract::command::{Command, FrozenRecipe, Recipe};
 use mqttiumd_contract::ids::{
     LogicalOwnerId, OperationId, OperationSeq, PayloadSeq, PublicationSeq, SessionId,
@@ -16,7 +16,9 @@ use mqttiumd_contract::receipts::{
 };
 use mqttiumd_contract::session::{SessionAction, SessionEndReason, SessionGuard, SessionLifecycle};
 use mqttiumd_lab::store::conformance::{INCARNATION, World, fixture_limits, operation_id};
-use mqttiumd_store_api::{AdminCommand, Budget, DurableStore, Limits, UnknownCause};
+use mqttiumd_store_api::{
+    AdminCommand, Budget, DurableStore, Limits, ReceiptLimit, Shares, UnknownCause,
+};
 use mqttiumd_store_sqlite::SqliteStore;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -35,9 +37,9 @@ fn fresh_world(name: &str) -> (World<SqliteStore>, PathBuf) {
     let path = fresh_path(name);
     let limits = Limits {
         budget: Budget::of(1 << 20),
-        references: References::new(1024),
+        references: Shares::of(1024),
         exchange_slots: ExchangeSlots::new(256),
-        receipt_slots: ReceiptSlots::new(1024),
+        receipt_slots: ReceiptLimit::of(1024),
         ..fixture_limits()
     };
     let world = World::with_limits(

@@ -15,8 +15,8 @@ use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_lab::store::retained_conformance;
 use mqttiumd_lab::store::{account_conformance, bounds_conformance, limits_conformance};
 use mqttiumd_store_api::{
-    AdminCommand, Durability, DurableState, DurableStore, Limits, ReadError, ReplayStreamRecord,
-    RunLimits,
+    AdminCommand, Durability, DurableState, DurableStore, Limits, ReadError, ReceiptLimit,
+    ReplayStreamRecord, RunLimits,
 };
 use mqttiumd_store_sqlite::{
     OpenError, SqliteStore, StoragePolicy, acquire_writer_lock, save_state_atomic,
@@ -189,6 +189,11 @@ fn a_refused_subscription_stays_refused_in_the_next_run() {
 #[test]
 fn a_refused_message_stays_refused_in_the_next_run() {
     under_other_limits(limits_conformance::a_refused_message_stays_refused);
+}
+
+#[test]
+fn a_message_refused_under_other_shares_stays_refused_in_the_next_run() {
+    under_other_limits(limits_conformance::a_refused_message_shared_otherwise_stays_refused);
 }
 
 #[test]
@@ -542,7 +547,7 @@ fn volatile_handle_preserves_schema15_security_policy_in_snapshots() {
 /// collection merges the two.
 #[test]
 fn volatile_receipt_collection_pages_in_ascending_order_like_sqlite_and_memory() {
-    use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots};
+    use mqttiumd_contract::capacity::ExchangeSlots;
     use mqttiumd_contract::ids::{OperationSeq, PayloadSeq, PublicationSeq};
     use mqttiumd_contract::receipts::{
         ReceiptClosure, ReceiptCollection, ReceiptCollectionReply, ReceiptOrigin,
@@ -550,7 +555,7 @@ fn volatile_receipt_collection_pages_in_ascending_order_like_sqlite_and_memory()
     let dir = temp_dir("receipt-pages");
     let path = dir.join("store.sqlite");
     let mut limits = fixture_limits();
-    limits.receipt_slots = ReceiptSlots::new(2048);
+    limits.receipt_slots = ReceiptLimit::of(2048);
     let mut vol = World::with_limits(&VolatileStore::create, limits);
     let mut mem = World::with_limits(&MemoryStore::create, limits);
     let mut sql = World::with_limits(

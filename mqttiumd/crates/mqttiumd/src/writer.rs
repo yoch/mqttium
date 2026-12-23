@@ -1,7 +1,7 @@
 //! Exclusive SQLite worker. A closed socket never cancels an accepted command.
 use crate::events::{Events, UndecidedCause, operation};
 use crate::session_time::{SessionClock, SystemClock};
-use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots, References};
+use mqttiumd_contract::capacity::ExchangeSlots;
 use mqttiumd_contract::command::{Recipe, StartupNonce};
 use mqttiumd_contract::effects::{Effect, OwnedEffect};
 use mqttiumd_contract::ids::{
@@ -22,8 +22,8 @@ use mqttiumd_store_api::progress::Progress;
 use mqttiumd_store_api::{
     AdminCommand, AdminDone, Budget, DurableState, DurableStore, ExpiryCursor, Held, Limits,
     OverLimit, POLICY_PURGE_PAGE_ROWS, PolicyPurgePage, PurgeScope, ReadBudget, ReadError,
-    ReadPhase, RecoveryCursor, RecoveryPage, RecoveryRefused, RunLimits, SessionClockAnchor,
-    SessionClockReading, SessionState, WillPage, WorkPage,
+    ReadPhase, ReceiptLimit, RecoveryCursor, RecoveryPage, RecoveryRefused, RunLimits,
+    SessionClockAnchor, SessionClockReading, SessionState, Shares, WillPage, WorkPage,
 };
 use mqttiumd_store_sqlite::SqliteStore;
 use serde_json::json;
@@ -770,9 +770,9 @@ const MAX_TARGETS: usize = 1_024;
 pub const fn limits(stored_bytes: u64) -> Limits {
     Limits {
         budget: Budget::of(stored_bytes),
-        references: References::new(MAX_REFERENCES as u64),
+        references: Shares::of(MAX_REFERENCES as u64),
         exchange_slots: ExchangeSlots::new(32_768),
-        receipt_slots: ReceiptSlots::new(MAX_RECEIPTS),
+        receipt_slots: ReceiptLimit::of(MAX_RECEIPTS),
         max_targets_per_admission: MAX_TARGETS,
         max_topic_bytes: MAX_TOPIC,
         max_payload_bytes: MAX_PAYLOAD,
@@ -6469,7 +6469,7 @@ pub(crate) fn io_cause(kind: std::io::ErrorKind) -> ReadError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mqttiumd_contract::capacity::PayloadBytes;
+    use mqttiumd_contract::capacity::{PayloadBytes, ReceiptSlots, References};
     use mqttiumd_contract::ids::{EffectSeq, LogicalOwnerId};
     use mqttiumd_contract::receipts::{ReceiptClosure, ReceiptOrigin};
     use std::sync::atomic::AtomicU64;

@@ -19,7 +19,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots, References, Resource};
+use mqttiumd_contract::capacity::{ExchangeSlots, Resource};
 use mqttiumd_contract::command::{ClaimDelivery, Command as StoreCommand, FrozenRecipe, Recipe};
 use mqttiumd_contract::ids::{DeliveryId, OutboundPacketId, Revision};
 use mqttiumd_contract::outcome::{RejectReason, StoreOutcome, StoreReply};
@@ -31,7 +31,9 @@ use mqttiumd_lab::store::child_spawns::{settle, spawning};
 use mqttiumd_lab::store::conformance::{
     World, accounts_match_what_is_held, altered, fixture_limits, open, operation_id, publication_id,
 };
-use mqttiumd_lab::store::durable::{Budget, DurableStore, Limits, MemoryStore};
+use mqttiumd_lab::store::durable::{
+    Budget, DurableStore, Limits, MemoryStore, ReceiptLimit, Shares,
+};
 use mqttiumd_lab::store::limits_conformance::{Refusal, a_refused_subscription};
 use mqttiumd_store_sqlite::SqliteStore;
 use mqttiumd_store_sqlite::kill_points::KillPoint;
@@ -74,9 +76,9 @@ fn fresh_path() -> PathBuf {
 fn roomy() -> Limits {
     Limits {
         budget: Budget::of(1 << 20),
-        references: References::new(100_000),
+        references: Shares::of(100_000),
         exchange_slots: ExchangeSlots::new(4),
-        receipt_slots: ReceiptSlots::new(100_000),
+        receipt_slots: ReceiptLimit::of(100_000),
         ..fixture_limits()
     }
 }

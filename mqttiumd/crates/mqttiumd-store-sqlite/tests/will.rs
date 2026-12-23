@@ -22,7 +22,9 @@ use mqttiumd_lab::store::conformance::{
     World, accounts_match_what_is_held, fixture_limits, open, operation_id, publication_id,
 };
 use mqttiumd_lab::store::durable::MemoryStore;
-use mqttiumd_store_api::{AdminCommand, AdminDone, Budget, DurableStore, ReadBudget, ReadError};
+use mqttiumd_store_api::{
+    AdminCommand, AdminDone, Budget, DurableStore, ReadBudget, ReadError, ReceiptLimit,
+};
 use mqttiumd_store_sqlite::SqliteStore;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -455,7 +457,7 @@ fn sqlite_and_memory_will_survive_source_deletion_and_lost_result() {
     let d = Directory::new();
     let db = d.db();
     let mut limits = fixture_limits();
-    limits.receipt_slots = ReceiptSlots::new(8192);
+    limits.receipt_slots = ReceiptLimit::of(8192);
     lifecycle_and_independent_responsibilities(World::with_limits(
         &|i, l| SqliteStore::create(&db, i, l).unwrap(),
         limits,
@@ -687,7 +689,7 @@ fn both_stores_reserve_small_fence_progress_when_large_open_receipts_are_full() 
     let mut limits = fixture_limits();
     limits.budget = Budget::of(64 << 20);
     limits.max_payload_bytes = 32768;
-    limits.receipt_slots = ReceiptSlots::new(8192);
+    limits.receipt_slots = ReceiptLimit::of(8192);
     limits.max_sessions = 128;
     canonical_pressure(MemoryStore::create(StoreIncarnation::new(1), limits));
     let d = Directory::new();

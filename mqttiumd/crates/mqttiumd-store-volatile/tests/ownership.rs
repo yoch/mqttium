@@ -4,12 +4,13 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mqttiumd_contract::capacity::References;
 use mqttiumd_contract::ids::StoreIncarnation;
 use mqttiumd_contract::outcome::RejectReason;
 use mqttiumd_lab::store::conformance::{World, budget_for};
 use mqttiumd_lab::store::ownership_conformance::{self, DenyTopic, limits, purge_all, will_rows};
-use mqttiumd_store_api::{Applied, DurableStore, Limits, PurgeScope, UnknownCause};
+use mqttiumd_store_api::{
+    Applied, DurableStore, Limits, PurgeScope, ReceiptLimit, Shares, UnknownCause,
+};
 use mqttiumd_store_volatile::{LogStore, VolatileHandle, VolatileStore};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -217,7 +218,7 @@ fn a_fenced_consumption_without_receipt_room_is_not_known() {
     let directory = Directory::new();
     let path = directory.database();
     let mut few = limits();
-    few.receipt_slots = mqttiumd_contract::capacity::ReceiptSlots::new(6);
+    few.receipt_slots = ReceiptLimit::of(6);
     let mut world = World::with_limits(
         &|incarnation, limits| {
             LogStore::open_or_create(&path, incarnation, limits, None, false).unwrap()
@@ -257,7 +258,7 @@ fn the_log_replays_the_retained_replays_a_policy_narrowed() {
         })
         .max()
         .unwrap();
-    bounded.references = References::new(budget_for(most));
+    bounded.references = Shares::of(budget_for(most));
     let mut world = World::with_limits(&VolatileStore::create, bounded);
     narrowed_replays(&mut world);
     let expected = world.store.snapshot().unwrap();

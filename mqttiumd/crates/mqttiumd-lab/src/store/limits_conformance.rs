@@ -13,7 +13,7 @@ use super::conformance::{
 use super::durable::*;
 use super::ownership_conformance::{claim_of, open_command, opened, will};
 use super::retained_conformance::admitted;
-use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots, ReceiptSlots, References, Resource};
+use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots, Resource};
 use mqttiumd_contract::command::{
     ChangeSubscriptions, Command, FinishDelivery, FrozenRecipe, Recipe,
 };
@@ -21,6 +21,9 @@ use mqttiumd_contract::ids::{DeliveryId, OutboundPacketId, Revision, StoreIncarn
 use mqttiumd_contract::outcome::{RejectReason, StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::pubsub::SubscriptionChange;
+use mqttiumd_contract::receipts::{
+    ReceiptClosure, ReceiptCollection, ReceiptCollectionReply, ReceiptOrigin,
+};
 use mqttiumd_contract::session::{SessionAction, SessionEndReason, SessionGuard, SessionLifecycle};
 use mqttiumd_contract::will::WillSpec;
 
@@ -94,9 +97,9 @@ fn tight(limits: Limits, held: &Held) -> Limits {
     let wills = 8 * held.accounts.will_share(budget);
     Limits {
         budget: Budget::of(held.accounts.stored_bytes(budget).max(retained).max(wills)),
-        references: References::new(held.accounts.references.get() + held.accounts.wills),
+        references: Shares::of(held.accounts.references.get() + held.accounts.wills),
         exchange_slots: held.accounts.exchange_slots,
-        receipt_slots: held.accounts.receipt_slots,
+        receipt_slots: ReceiptLimit::of(held.accounts.receipt_slots.get()),
         max_sessions: held.sessions as usize,
         max_subscriptions: held.subscriptions as usize,
         max_subscriptions_per_session: held.session_subscriptions as usize,
@@ -175,9 +178,9 @@ pub fn a_limit_below_what_is_held_is_refused_by_name<S: DurableStore>(
         ),
         (
             "references",
-            tight.references.get(),
+            tight.references.whole,
             Limits {
-                references: References::new(tight.references.get() - 1),
+                references: Shares::of(tight.references.whole - 1),
                 ..tight
             },
         ),
@@ -191,9 +194,9 @@ pub fn a_limit_below_what_is_held_is_refused_by_name<S: DurableStore>(
         ),
         (
             "receipt_slots",
-            tight.receipt_slots.get(),
+            tight.receipt_slots.slots,
             Limits {
-                receipt_slots: ReceiptSlots::new(tight.receipt_slots.get() - 1),
+                receipt_slots: ReceiptLimit::of(tight.receipt_slots.slots - 1),
                 ..tight
             },
         ),
@@ -526,6 +529,56 @@ fn refused_message_under<S: DurableStore>(
     }
 }
 
+/// A message one too many for their number, in a store of a program that keeps
+/// no place for the Wills, nor any receipt for what ends a message once it
+/// collects them: this one would have refused the last message it took for the
+/// one reason, and each of them for the other.
+pub fn a_refused_message_shared_otherwise<S: DurableStore>(
+    make: &dyn Fn(StoreIncarnation, Limits) -> S,
+) -> Refusal<S> {
+    const MESSAGES: u16 = 8;
+    let roomier = Limits {
+        exchange_slots: ExchangeSlots::new(32),
+        receipt_slots: ReceiptLimit::of(1_024),
+        ..fixture_limits()
+    };
+    let limits = Limits {
+        references: Shares {
+            whole: MESSAGES.into(),
+            wills: 0,
+        },
+        receipt_slots: ReceiptLimit {
+            slots: 64,
+            control: 0,
+        },
+        ..roomier
+    };
+    let mut w = World::with_limits(make, limits);
+    let collected = w.store.collect_receipts(ReceiptCollection {
+        closure: ReceiptClosure::empty(ReceiptOrigin::of(operation_id(w.epoch, 1))),
+        limit: 1,
+    });
+    assert!(matches!(
+        collected,
+        Ok(ReceiptCollectionReply::Applied { .. })
+    ));
+    let message = |w: &World<S>, n: u16| w.admission(n.into(), n, &PAYLOAD, &[w.b]);
+    for n in 1..=MESSAGES {
+        let command = message(&w, n);
+        assert!(w.store.apply(&command).committed_now(), "{n}");
+    }
+    let refused = message(&w, MESSAGES + 1);
+    assert!(is_refused(
+        w.store.apply(&refused).reply(),
+        RejectReason::CapacityExceeded(Resource::References)
+    ));
+    Refusal {
+        world: w,
+        refused,
+        roomier,
+    }
+}
+
 /// A store records how its budget was shared and counted. Another program
 /// compares what it holds as itself counts it: an amount too small refuses the
 /// store and leaves it as it was, and one that is enough becomes its own, with
@@ -545,7 +598,7 @@ pub fn a_budget_counted_otherwise_is_read<S: DurableStore>(
     assert!(held > before.limits.budget.stored);
     let roomier = Limits {
         exchange_slots: ExchangeSlots::new(32),
-        receipt_slots: ReceiptSlots::new(64),
+        receipt_slots: ReceiptLimit::of(64),
         ..roomier
     };
     let under = |stored| Limits {
@@ -689,6 +742,13 @@ pub fn a_refused_message_stays_refused<S: DurableStore>(
     reopen: Reopen<'_, S>,
 ) {
     stays_refused(a_refused_message(make), reopen);
+}
+
+pub fn a_refused_message_shared_otherwise_stays_refused<S: DurableStore>(
+    make: &dyn Fn(StoreIncarnation, Limits) -> S,
+    reopen: Reopen<'_, S>,
+) {
+    stays_refused(a_refused_message_shared_otherwise(make), reopen);
 }
 
 pub fn a_refused_session_stays_refused<S: DurableStore>(

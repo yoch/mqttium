@@ -26,9 +26,9 @@ use mqttiumd_contract::retained::{ReplaySubscriptions, RetainedPublication, Reta
 pub fn limits() -> Limits {
     let mut l = fixture_limits();
     l.budget = Budget::of(16 * 1024 * 1024);
-    l.references = References::new(128);
+    l.references = Shares::of(128);
     l.exchange_slots = ExchangeSlots::new(128);
-    l.receipt_slots = ReceiptSlots::new(8192);
+    l.receipt_slots = ReceiptLimit::of(8192);
     l.max_payload_bytes = 32768;
     l.max_sessions = 128;
     l
@@ -663,7 +663,7 @@ pub fn rejected_replay_ranges_remain_reserved<S: DurableStore>(
     make: &dyn Fn(StoreIncarnation, Limits) -> S,
 ) {
     let mut limit = limits();
-    limit.references = References::new(1);
+    limit.references = Shares::of(1);
     let mut w = World::with_limits(make, limit);
     let a = admitted(&w, 1, b"range/x", b"old", Qos::AtLeastOnce, &[]);
     commit(&mut w.store, &a);
@@ -1569,7 +1569,7 @@ pub mod expiry {
         make: &dyn Fn(StoreIncarnation, Limits) -> S,
     ) {
         let mut l = limits();
-        l.references = References::new(1);
+        l.references = Shares::of(1);
         l.budget = Budget::of(2 * message_bytes(1, 3 + 12));
         let mut w = World::with_limits(make, l);
         clock(&mut w.store, at(0));
@@ -1996,7 +1996,7 @@ pub mod expiry {
         make: &dyn Fn(StoreIncarnation, Limits) -> S,
     ) {
         let mut l = limits();
-        l.references = References::new(1);
+        l.references = Shares::of(1);
         let mut w = World::with_limits(make, l);
         clock(&mut w.store, at(0));
         let old = expiring(

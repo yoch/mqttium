@@ -25,7 +25,7 @@ use mqttiumd_lab::store::adapter::{
 };
 use mqttiumd_lab::store::conformance::{self, World, altered, open, operation_id, publication_id};
 use mqttiumd_lab::store::durable::{
-    AdminCommand, AdminDone, Budget, DurableStore, Limits, MemoryStore,
+    AdminCommand, AdminDone, Budget, DurableStore, Limits, MemoryStore, Shares,
 };
 use mqttiumd_lab::store::evidence::{
     Cause, CauseRefused, SnapshotContext, TraceWriter, outcome_fields, recovered_fact, snapshot,
@@ -394,7 +394,7 @@ fn every_snapshot_of_the_store_is_accepted() {
     );
 
     let mut limits = fixture_limits();
-    limits.references = References::new(2);
+    limits.references = Shares::of(2);
     let mut world = World::with_limits(&memory, limits);
     let first = world.admission(1, 7, b"payload", &[world.b, world.c]);
     assert!(world.store.apply(&first).committed_now());

@@ -34,7 +34,9 @@ use mqttiumd_contract::receipts::{
     RECEIPT_CONTROL_RESERVE, ReceiptClosure, ReceiptCollection, ReceiptCollectionReply,
     ReceiptOrigin,
 };
-use mqttiumd_store_api::{AdminCommand, AdminDone, Budget, DurableStore, Limits};
+use mqttiumd_store_api::{
+    AdminCommand, AdminDone, Budget, DurableStore, Limits, ReceiptLimit, Shares,
+};
 use mqttiumd_store_volatile::{LogStore, VolatileHandle};
 
 /// The limits every store of this broker holds, written out: they are part
@@ -43,9 +45,9 @@ use mqttiumd_store_volatile::{LogStore, VolatileHandle};
 const STORED: Limits = Limits {
     // Messages may take seven eighths of it: what `EVERY_PAYLOAD_BYTE` holds.
     budget: Budget::of(256 * (1_048_576 + TOPIC.len() as u64 + 1_024) / 7 * 8 + 8),
-    references: References::new(65_536),
+    references: Shares::of(65_536),
     exchange_slots: ExchangeSlots::new(32_768),
-    receipt_slots: ReceiptSlots::new(65_536),
+    receipt_slots: ReceiptLimit::of(65_536),
     max_targets_per_admission: 1_024,
     max_topic_bytes: 1_024,
     max_payload_bytes: 1_048_576,

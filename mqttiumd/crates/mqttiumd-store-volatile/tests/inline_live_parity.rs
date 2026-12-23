@@ -22,9 +22,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mqttiumd_contract::capacity::{
-    BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References,
-};
+use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots, PayloadBytes, References};
 use mqttiumd_contract::command::{
     AdmitPublication, ChangeSubscriptions, ClaimDelivery, ClaimedPublication, Command,
     ConsumeDelivery, FinishDelivery, FrozenRecipe, InlineClaim, Recipe,
@@ -55,8 +53,8 @@ use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_lab::store::retained_conformance::expiry::at;
 use mqttiumd_store_api::{
     Applied, Budget, Durability, DurableState, DurableStore, ExpiryCursor, Limits,
-    MessageExpirySweep, ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused,
-    SessionClockReading, WorkPage,
+    MessageExpirySweep, ReadBudget, ReadError, ReceiptLimit, RecoveryCursor, RecoveryPage,
+    RecoveryRefused, SessionClockReading, Shares, WorkPage,
 };
 use mqttiumd_store_sqlite::SqliteStore;
 use mqttiumd_store_volatile::{AdmissionPaths, LogStore, VolatileHandle, VolatileStore};
@@ -76,9 +74,9 @@ fn temp_dir(name: &str) -> PathBuf {
 fn limits() -> Limits {
     let mut limits = fixture_limits();
     limits.budget = Budget::of(64 * 1024);
-    limits.references = References::new(64);
+    limits.references = Shares::of(64);
     limits.exchange_slots = ExchangeSlots::new(32);
-    limits.receipt_slots = ReceiptSlots::new(1024);
+    limits.receipt_slots = ReceiptLimit::of(1024);
     limits
 }
 

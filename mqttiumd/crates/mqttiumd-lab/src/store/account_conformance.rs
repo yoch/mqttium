@@ -39,9 +39,9 @@ use mqttiumd_contract::will::{WillPublication, WillSpec, WillState};
 pub fn limits() -> Limits {
     let mut limits = fixture_limits();
     limits.budget = Budget::of(20 * 1024);
-    limits.references = References::new(RECIPIENTS);
+    limits.references = Shares::of(RECIPIENTS);
     limits.exchange_slots = ExchangeSlots::new(4_096);
-    limits.receipt_slots = ReceiptSlots::new(65_536);
+    limits.receipt_slots = ReceiptLimit::of(65_536);
     limits.max_targets_per_admission = 16;
     limits.max_sessions = 16;
     limits
@@ -388,7 +388,7 @@ impl<S: DurableStore> Run<'_, S> {
             (after.messages, after.will_bytes),
         );
         let [recipients, count, second] = shared(
-            self.limits.references.get(),
+            self.limits.references.whole,
             (held.recipients, held.wills),
             (after.recipients, after.wills),
         );
@@ -843,7 +843,7 @@ impl<S: DurableStore> Run<'_, S> {
         assert_eq!(after.accounts.references.get(), held.recipients);
         assert_eq!(after.accounts.wills, held.wills);
         assert!(held.messages + held.will_bytes <= self.limits.budget.stored);
-        assert!(held.recipients + held.wills <= self.limits.references.get());
+        assert!(held.recipients + held.wills <= self.limits.references.whole);
         assert!(held.retained <= self.limits.budget.stored / 2);
         self
     }
@@ -1017,7 +1017,7 @@ fn is_full(applied: &Applied) -> bool {
 /// The limits of a store that its bytes fill first.
 fn few_bytes() -> Limits {
     Limits {
-        references: References::new(4_096),
+        references: Shares::of(4_096),
         ..limits()
     }
 }
@@ -1153,7 +1153,7 @@ fn wills_never_pass<S: DurableStore>(
         let state = w.store.snapshot().unwrap();
         let held = state.accounts;
         assert!(held.stored_bytes(&limits.budget) <= limits.budget.stored);
-        assert!(held.references.get() + held.wills <= limits.references.get());
+        assert!(held.references.get() + held.wills <= limits.references.whole);
         let will = *state.wills.keys().next().expect("the Will waits");
         let message = will_message(&state, w.epoch, sequence + 2, will, &[w.c]);
         assert!(w.store.apply(&message).committed_now());
@@ -1168,7 +1168,7 @@ fn wills_never_pass<S: DurableStore>(
     let recipients = held.references.get();
     assert!(
         held.message_share(&limits.budget) > limits.budget.messages()
-            || recipients > limits.references.get() * 7 / 8
+            || recipients > limits.references.whole * 7 / 8
     );
 
     w.store = reopen(Some(w.store), limits.into()).expect("its own limits");

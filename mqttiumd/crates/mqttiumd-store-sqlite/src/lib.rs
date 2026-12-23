@@ -104,10 +104,11 @@ use mqttiumd_store_api::{
     DurableState, DurableStore, ExpiryCursor, Held, InboundRecord, InventoryRows, Limits,
     MAX_CLIENT_ID_BYTES, MessageExpirySweep, ObligationPhase, ObligationRecord, OpenReceipts,
     OperationRecord, OutboundRecord, OverLimit, PayloadRecord, PayloadSize, PublicationRecord,
-    ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused, ReplayStreamRecord,
-    Resolved, RetainedRecord, RouteTarget, RunLimits, STORED_PAYLOAD_BYTES, STORED_TARGETS,
-    STORED_TOPIC_BYTES, SessionClockAnchor, SessionClockReading, SessionRecord, SessionState,
-    Settled, UnknownCause, WorkPage, exceeds, publication_bytes, will_content,
+    ReadBudget, ReadError, ReceiptLimit, RecoveryCursor, RecoveryPage, RecoveryRefused,
+    ReplayStreamRecord, Resolved, RetainedRecord, RouteTarget, RunLimits, STORED_PAYLOAD_BYTES,
+    STORED_TARGETS, STORED_TOPIC_BYTES, SessionClockAnchor, SessionClockReading, SessionRecord,
+    SessionState, Settled, Shares, UnknownCause, WorkPage, exceeds, publication_bytes,
+    will_content,
 };
 
 use mqttiumd_contract::receipts::{
@@ -973,7 +974,8 @@ fn read_meta(conn: &Connection) -> Result<Meta, Fault> {
                 next_session, route_revision,
                 limit_stored_budget, limit_retained_budget, limit_wills_budget,
                 budget_msg_overhead, budget_extra_recipient,
-                limit_references, limit_exchange_slots, limit_receipt_slots,
+                limit_references, limit_will_references, limit_exchange_slots,
+                limit_receipt_slots, limit_control_receipts,
                 max_targets_per_admission, max_topic_bytes, max_payload_bytes, max_sessions,
                 max_subscriptions, max_subscriptions_per_session, max_route_targets,
                 max_retained_topics, max_wills,
@@ -1018,9 +1020,15 @@ fn read_meta(conn: &Connection) -> Result<Meta, Fault> {
     };
     let limits = Limits {
         budget,
-        references: References::new(next()?),
+        references: Shares {
+            whole: next()?,
+            wills: next()?,
+        },
         exchange_slots: ExchangeSlots::new(next()?),
-        receipt_slots: ReceiptSlots::new(next()?),
+        receipt_slots: ReceiptLimit {
+            slots: next()?,
+            control: next()?,
+        },
         max_targets_per_admission: size(next()?)?,
         max_topic_bytes: size(next()?)?,
         max_payload_bytes: size(next()?)?,
@@ -1063,7 +1071,8 @@ fn create_meta(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
     conn.execute(
         "INSERT INTO meta (one, format, incarnation, last_opened, collected_through, revision,
              next_session, route_revision, limit_stored_budget, limit_retained_budget,
-             limit_wills_budget, limit_references, limit_exchange_slots, limit_receipt_slots,
+             limit_wills_budget, limit_references, limit_will_references, limit_exchange_slots,
+             limit_receipt_slots, limit_control_receipts,
              max_targets_per_admission, max_topic_bytes, max_payload_bytes, max_sessions,
              max_subscriptions, max_subscriptions_per_session, max_route_targets,
              max_retained_topics, max_wills, budget_msg_overhead, budget_extra_recipient,
@@ -1071,7 +1080,7 @@ fn create_meta(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
              used_exchange_slots, used_receipt_slots, used_wills, used_will_bytes,
              used_retained, used_retained_bytes)
          VALUES (1, ?1, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2,
-             ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2)",
+             ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2)",
         params![FORMAT, u64_blob(0).as_slice()],
     )?;
     write_run(conn, meta)?;
@@ -1092,7 +1101,8 @@ fn write_run(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
                 max_targets_per_admission = ?10, max_topic_bytes = ?11, max_payload_bytes = ?12,
                 max_sessions = ?13, max_subscriptions = ?14, max_subscriptions_per_session = ?15,
                 max_route_targets = ?16, max_retained_topics = ?17, max_wills = ?18,
-                budget_msg_overhead = ?19, budget_extra_recipient = ?20
+                budget_msg_overhead = ?19, budget_extra_recipient = ?20,
+                limit_will_references = ?21, limit_control_receipts = ?22
           WHERE one = 1",
         )?
         .execute(params![
@@ -1102,9 +1112,9 @@ fn write_run(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
             u64_blob(budget.stored),
             u64_blob(budget.retained),
             u64_blob(budget.wills),
-            u64_blob(limits.references.get()),
+            u64_blob(limits.references.whole),
             u64_blob(limits.exchange_slots.get()),
-            u64_blob(limits.receipt_slots.get()),
+            u64_blob(limits.receipt_slots.slots),
             usize_blob(limits.max_targets_per_admission)?,
             usize_blob(limits.max_topic_bytes)?,
             usize_blob(limits.max_payload_bytes)?,
@@ -1116,6 +1126,8 @@ fn write_run(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
             usize_blob(limits.max_wills)?,
             u64_blob(budget.message),
             u64_blob(budget.recipient),
+            u64_blob(limits.references.wills),
+            u64_blob(limits.receipt_slots.control),
         ])?;
     if changed == 1 {
         Ok(())
@@ -5410,9 +5422,9 @@ mod writer_lease_tests {
             StoreIncarnation::new(1),
             Limits {
                 budget: Budget::of(4096),
-                references: References::new(16),
+                references: Shares::of(16),
                 exchange_slots: ExchangeSlots::new(4),
-                receipt_slots: ReceiptSlots::new(8),
+                receipt_slots: ReceiptLimit::of(8),
                 max_targets_per_admission: 4,
                 max_topic_bytes: 256,
                 max_payload_bytes: 1024,
@@ -5532,9 +5544,9 @@ mod transaction_read_tests {
             StoreIncarnation::new(1),
             Limits {
                 budget: Budget::of(4096),
-                references: References::new(16),
+                references: Shares::of(16),
                 exchange_slots: ExchangeSlots::new(4),
-                receipt_slots: ReceiptSlots::new(8),
+                receipt_slots: ReceiptLimit::of(8),
                 max_targets_per_admission: 4,
                 max_topic_bytes: 256,
                 max_payload_bytes: 1024,
@@ -5666,9 +5678,9 @@ mod review_tests {
     fn roomy() -> Limits {
         Limits {
             budget: Budget::of(1 << 20),
-            references: References::new(1024),
+            references: Shares::of(1024),
             exchange_slots: ExchangeSlots::new(256),
-            receipt_slots: ReceiptSlots::new(1024),
+            receipt_slots: ReceiptLimit::of(1024),
             ..fixture_limits()
         }
     }
@@ -7025,7 +7037,7 @@ mod recovery_scan_tests {
         let scratch = Scratch(directory.clone());
         let path = directory.join("store.sqlite");
         let limits = Limits {
-            references: References::new(4_096),
+            references: Shares::of(4_096),
             exchange_slots: ExchangeSlots::new(512),
             max_sessions: 4_096,
             ..mqttiumd_lab::store::conformance::fixture_limits()
