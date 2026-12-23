@@ -16,13 +16,13 @@ use core::num::{NonZeroU32, NonZeroUsize};
 
 use super::connections::Connection;
 use super::deliveries::{Delivery, Phase};
-use super::pubsub::{Emission, LiveMessage, QueuedMessage, Volatile};
-use super::{Draft, Owner, OwnerConfig, OwnerRefused, Stop, draw};
+use super::pubsub::{Emission, LiveMessage, carried_bytes};
+use super::{Draft, Owner, OwnerConfig, OwnerRefused, Stop};
 use crate::contract::capacity::{CapacityNeed, PayloadBytes, Resource, WakeCondition};
 use crate::contract::effects::{Effect, EffectReservation, EffectSink, Input, Outbox};
 use crate::contract::ids::{
-    ConnectionGeneration, ConnectionKey, ContinuationId, DeliveryId, OperationId, OutboundPacketId,
-    Revision, SessionId,
+    ConnectionGeneration, ConnectionKey, DeliveryId, OperationId, OutboundPacketId, Revision,
+    SessionId,
 };
 use crate::contract::packet::{Qos, SharedBytes};
 use crate::contract::properties::PublishProperties;
@@ -404,6 +404,7 @@ impl Owner {
                         operation,
                     },
                     target: Some(target),
+                    receivers: 1,
                     reason: Qos0DropReason::ConnectionClosed,
                 })
                 .is_ok()
@@ -779,7 +780,10 @@ impl Owner {
             };
         }
         if let Some(existing_slot) = self.pubsub.delivery(claim.delivery) {
-            if self.pubsub.deliveries.row(existing_slot).topic.is_none() {
+            if self.connection_of(claim.target).is_some_and(|connection| {
+                let row = self.pubsub.deliveries.row(existing_slot);
+                row.wants_content(connection)
+            }) {
                 self.pubsub.deliveries.rewrite(existing_slot, |d| {
                     d.topic = Some(topic);
                     d.payload = Some(payload);
@@ -793,12 +797,10 @@ impl Owner {
             };
         }
         if self.pubsub.deliveries.len() >= self.pubsub.deliveries.capacity()
-            || self
-                .pubsub
-                .deliveries
-                .loaded_bytes()
-                .checked_add(payload.len() as u64)
-                .is_none_or(|total| total > self.pubsub.payload_limit())
+            || !self.pubsub.has_room(
+                self.pubsub.loaded_bytes(),
+                carried_bytes(&topic, &payload, properties.as_deref()),
+            )
         {
             return ShardStepOutcome::NeedCapacity(CapacityNeed {
                 resource: Resource::PayloadBytes,
@@ -871,12 +873,12 @@ impl Owner {
         outcome
     }
 
-    /// Enqueues one delegated volatile QoS 0 target into this `DeliveryShard`
-    /// owner's `VolatileQueue` with full ADR 0063 windowing and drop semantics.
+    /// Gives this `DeliveryShard` owner a message published at QoS 0, for
+    /// its receivers `batch.targets`: each takes its place in the
+    /// `VolatileQueue`, with the windowing and drop semantics of ADR 0063.
     pub fn step_shard_qos0(
         &mut self,
-        shared: &Arc<QueuedMessage>,
-        target: DelegatedQos0Target,
+        batch: &DelegatedQos0Batch,
         sink: Option<&mut dyn EffectSink>,
     ) -> ShardStepOutcome {
         self.last_observed_puback_ignored = false;
@@ -893,53 +895,21 @@ impl Owner {
         };
         let mut draft = self.new_draft();
         let outcome = (|| {
-            let fits = self
-                .pubsub
-                .volatile
-                .holds(1, shared.charge(), self.pubsub.payload_limit());
-            let mut schedule_continuation = None;
-            if !fits {
-                if let Err(stop) = draft.emit(|| Effect::Qos0Dropped {
-                    origin: shared.message.origin,
-                    target: Some(target.target),
-                    reason: Qos0DropReason::CapacityExceeded,
-                }) {
-                    return Self::shard_stop(stop);
-                }
-            } else if self.pubsub.continuation.is_none() {
-                let continuation = match draw(
-                    &mut draft.counters.continuation,
-                    ContinuationId::checked_next,
-                ) {
-                    Ok(c) => c,
-                    Err(stop) => return Self::shard_stop(stop),
-                };
-                if let Err(stop) = draft.emit(|| Effect::Continue { continuation }) {
-                    return Self::shard_stop(stop);
-                }
-                schedule_continuation = Some(continuation);
-            }
+            let targets = batch.targets.iter().copied();
+            let count = batch.targets.len();
+            let live = match self.plan_live(batch.message.clone(), targets, count, &mut draft) {
+                Ok(live) => live,
+                Err(stop) => return Self::shard_stop(stop),
+            };
             let (direct_sink, reservation) = match self.shard_reserve(&draft, sink) {
                 Ok(place) => place,
                 Err(outcome) => return outcome,
             };
-            if fits {
-                let item = Volatile {
-                    shared: shared.clone(),
-                    target: target.target,
-                    connection: target.connection,
-                    retain: target.retain,
-                };
-                if let Err(fault) = self.pubsub.volatile.push_pending(item) {
-                    if let Some(key) = reservation {
-                        let _ = self.outbox.release(key);
-                    }
-                    return ShardStepOutcome::Fatal(fault);
+            if let Err(fault) = self.apply_live(live) {
+                if let Some(key) = reservation {
+                    let _ = self.outbox.release(key);
                 }
-                if let Some(c) = schedule_continuation {
-                    self.pubsub.continuation = Some(c);
-                    self.pubsub.continuations_started = true;
-                }
+                return ShardStepOutcome::Fatal(fault);
             }
             self.counters = draft.counters;
             self.revision = next_revision;
@@ -1216,6 +1186,7 @@ mod tests {
             max_deliveries: nz(64),
             session_qos2_exchanges: nz(16),
             account: AccountId::new(1),
+            outgoing_bytes: 1 << 26,
             payload_bytes: PayloadBytes::new(64 * 1024),
             resolution_delay: LogicalDuration::new(10),
             retained_operations: nz(64),
@@ -1974,10 +1945,17 @@ mod tests {
         assert!(matches!(out, StepOutcome::Applied { .. }));
         let q0_batch = coord.take_last_delegated_qos0().unwrap();
         assert_eq!(q0_batch.targets.len(), 2);
-        let t0 = q0_batch.targets[0];
+        // The coordinator keeps nothing of what it gives to the shards: what
+        // is on its way to a client counts in their limits only.
+        assert!(coord.pubsub.volatile.is_empty());
+        assert_eq!(coord.pubsub.loaded_bytes(), 0);
+        let one = DelegatedQos0Batch {
+            message: q0_batch.message,
+            targets: vec![q0_batch.targets[0]],
+        };
         let mut sh_q0 = Taking(Vec::new());
         assert_eq!(
-            shard1.step_shard_qos0(&Arc::new(q0_batch.message.into()), t0, Some(&mut sh_q0),),
+            shard1.step_shard_qos0(&one, Some(&mut sh_q0)),
             ShardStepOutcome::Applied {
                 accepted: 1,
                 emitted: false,
@@ -2388,13 +2366,9 @@ mod tests {
             &mut oracle,
         );
         assert!(matches!(out, StepOutcome::Applied { .. }));
-        let batch = coord.take_last_delegated_qos0().unwrap();
-        let target = batch
-            .targets
-            .iter()
-            .find(|t| t.target == SessionId::new(2))
-            .copied()
-            .unwrap();
+        let mut batch = coord.take_last_delegated_qos0().unwrap();
+        batch.targets.retain(|t| t.target == SessionId::new(2));
+        assert_eq!(batch.targets.len(), 1);
 
         // A PUBACK of no delivery: absorbed.
         let mut absorbed = Taking(Vec::new());
@@ -2419,7 +2393,7 @@ mod tests {
 
         let mut enqueued = Taking(Vec::new());
         assert_eq!(
-            shard1.step_shard_qos0(&Arc::new(batch.message.into()), target, Some(&mut enqueued),),
+            shard1.step_shard_qos0(&batch, Some(&mut enqueued)),
             ShardStepOutcome::Applied {
                 accepted: 1,
                 emitted: false,

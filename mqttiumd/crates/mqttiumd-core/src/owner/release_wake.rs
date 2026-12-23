@@ -182,6 +182,7 @@ fn sessions_resumed(sessions: &[(u64, &[u8], crate::contract::session::SessionEx
         max_deliveries: bound(16),
         session_qos2_exchanges: bound(8),
         account: AccountId::new(1),
+        outgoing_bytes: 1 << 26,
         payload_bytes: PayloadBytes::new(1024 * 1024),
         resolution_delay: LogicalDuration::new(10_000),
         retained_operations: bound(16),

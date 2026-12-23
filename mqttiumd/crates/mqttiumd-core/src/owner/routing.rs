@@ -113,6 +113,7 @@ impl Selection {
     }
 }
 
+#[derive(Clone)]
 pub(super) enum SelectionIter<'a> {
     Inline(core::slice::Iter<'a, Option<Selected>>),
     Wide(core::slice::Iter<'a, Selected>),
@@ -1580,6 +1581,7 @@ mod tests {
                 max_deliveries: bound(128),
                 session_qos2_exchanges: NonZeroU32::MAX,
                 account: AccountId::new(1),
+                outgoing_bytes: 1 << 26,
                 payload_bytes: PayloadBytes::new(4 * 1024 * 1024),
                 resolution_delay: LogicalDuration::new(10000),
                 retained_operations: bound(128),

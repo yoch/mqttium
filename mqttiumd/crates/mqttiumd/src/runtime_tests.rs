@@ -386,6 +386,7 @@ fn with_runtime_at(
             max_deliveries: nz(max_exchanges),
             session_qos2_exchanges: nz(crate::receiving::MAXIMUM as u32),
             account: AccountId::new(1),
+            outgoing_bytes: 1 << 26,
             payload_bytes: PayloadBytes::new(
                 PAYLOAD_BYTES
                     .with(std::cell::Cell::get)
@@ -11960,6 +11961,7 @@ fn direct_runtime<'a>(
             max_deliveries: nz(max_exchanges),
             session_qos2_exchanges: nz(crate::receiving::MAXIMUM as u32),
             account: AccountId::new(1),
+            outgoing_bytes: 1 << 26,
             payload_bytes: PayloadBytes::new(
                 PAYLOAD_BYTES
                     .with(std::cell::Cell::get)

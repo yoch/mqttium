@@ -79,6 +79,7 @@ pub(super) fn harness_sized(
             session_qos2_exchanges: nz(2),
             account: AccountId::new(1),
             payload_bytes,
+            outgoing_bytes: OUTGOING_BYTES,
             resolution_delay: LogicalDuration::new(10),
             retained_operations: nz(16),
             remembered_connections: nz(2),
@@ -275,60 +276,79 @@ fn submitted_ack_precedes_detach_even_when_the_writer_withholds_credit() {
     socket.close();
 }
 
+/// The core counts `RECEIVER_BYTES` for a receiver of a QoS 0 message. Its
+/// own records take half of them at most (tested there): the record in the
+/// queue of the connection fits in the other half.
+#[test]
+fn a_write_fits_in_what_a_receiver_counts() {
+    let write = size_of::<crate::net::Write>() as u64;
+    assert!(
+        write <= mqttiumd_core::owner::RECEIVER_BYTES / 2,
+        "{write} bytes"
+    );
+}
+
 /// What the coordinator delegates to a shard whose core cannot take it yet
-/// waits in `pending_qos0`. That queue has a bound: beyond it a QoS 0
-/// delivery is shed, as the single owner sheds one its volatile queue
-/// cannot hold, and the drop is journaled.
+/// waits in `pending_qos0`. That line and the queue of the core have one
+/// bound in bytes: beyond it a QoS 0 message is shed, as the core sheds one
+/// its queue cannot hold, and the drop is journaled.
 #[test]
 fn delegated_qos0_waiting_for_the_core_is_bounded() {
+    const LENGTH: usize = 1 << 20;
+    const SENT: u64 = 80;
+    const QUEUED: usize = 30;
     let Harness {
         mut worker,
         commands,
         events,
         _lanes,
         ..
-    } = harness("qos0-intake");
+    } = harness_sized("qos0-intake", PayloadBytes::new(4096), 32, Limits::BOUNDED);
     let source = ConnectionKey {
         session: SessionId::new(9),
         generation: ConnectionGeneration::new(90),
     };
-    let targets = (0..=PENDING_QOS0_LIMIT as u64)
-        .map(|index| DelegatedQos0Target {
-            target: SessionId::new(100 + index),
-            connection: None,
-            retain: false,
-        })
-        .collect();
-    commands
-        .send(CoordToShard::Qos0Deliver(DelegatedQos0Batch {
-            message: mqttiumd_core::owner::LiveMessage {
-                access_revision: 0,
-                origin: Qos0Origin::Volatile {
-                    publication: mqttiumd_contract::pubsub::VolatilePublicationId {
-                        source,
-                        ingress_order: 1,
+    let payload = SharedBytes::copy_from(&vec![b'p'; LENGTH], LENGTH).unwrap();
+    for ingress_order in 1..=SENT {
+        commands
+            .send(CoordToShard::Qos0Deliver(DelegatedQos0Batch {
+                message: mqttiumd_core::owner::LiveMessage {
+                    access_revision: 0,
+                    origin: Qos0Origin::Volatile {
+                        publication: mqttiumd_contract::pubsub::VolatilePublicationId {
+                            source,
+                            ingress_order,
+                        },
                     },
+                    topic: SharedBytes::copy_from(b"t", 8).unwrap(),
+                    payload: payload.clone(),
+                    expiry: None,
+                    properties: None,
                 },
-                topic: SharedBytes::copy_from(b"t", 8).unwrap(),
-                payload: SharedBytes::copy_from(b"p", 8).unwrap(),
-                expiry: None,
-                properties: None,
-            },
-            targets,
-        }))
-        .unwrap();
-    worker.drain_coord_messages().unwrap();
+                targets: vec![DelegatedQos0Target {
+                    target: SessionId::new(100),
+                    connection: None,
+                    retain: false,
+                }],
+            }))
+            .unwrap();
+        worker.drain_coord_messages().unwrap();
+        if ingress_order == QUEUED as u64 {
+            worker.drain_pending_qos0().unwrap();
+            assert!(worker.pending_qos0.is_empty());
+        }
+    }
+    let waiting = QUEUED + worker.pending_qos0.len();
     assert!(
-        worker.pending_qos0.len() <= PENDING_QOS0_LIMIT,
-        "{} deliveries wait for the core",
-        worker.pending_qos0.len()
+        waiting * LENGTH <= 64 << 20 && waiting >= 60,
+        "{waiting} messages of {LENGTH} bytes wait"
     );
     let journal = std::fs::read_to_string(&events).unwrap();
     let drops = journal
         .lines()
         .filter(|line| line.contains("\"qos0_dropped\"") && line.contains("capacity_exceeded"))
         .count();
-    assert_eq!(drops, 1);
+    assert_eq!(drops as u64, SENT - waiting as u64);
     std::fs::remove_file(&events).unwrap();
 }
 
@@ -964,6 +984,7 @@ fn a_pubrel_binding_is_checked_and_bounded_as_the_coordinator_does() {
             terminal_inputs: &mut worker.terminal_inputs,
             terminal_by_conn: &mut worker.terminal_by_conn,
             events: &worker.events,
+            unreported: u64::MAX,
             limits: &worker.limits,
             close_notices: &mut close_notices,
             error: None,
@@ -1091,6 +1112,7 @@ fn a_stale_pubrel_fails_before_the_shards_full_binding_table() {
         terminal_inputs: &mut worker.terminal_inputs,
         terminal_by_conn: &mut worker.terminal_by_conn,
         events: &worker.events,
+        unreported: u64::MAX,
         limits: &worker.limits,
         close_notices: &mut close_notices,
         error: None,

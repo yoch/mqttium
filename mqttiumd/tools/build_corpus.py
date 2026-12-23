@@ -3513,7 +3513,7 @@ product_event = env("mqttiumd.product-event", seq="1", kind="startup_refused", p
                     cause="InvalidData", phase="Snapshot", details={"code": "durable_read"})
 ok("product-event.json", product_event)
 qos0_drop_event = env("mqttiumd.product-event", seq="2", kind="qos0_dropped", pid=1,
-    details={"origin": "volatile/1/1/3", "reason": "no_subscribers", "target": ""})
+    details={"origin": "volatile/1/1/3", "reason": "no_subscribers", "receivers": 0, "target": ""})
 ok("product-qos0-drop-event.json", qos0_drop_event)
 # A claimed QoS 1/2 delivery discarded for the peer's Maximum Packet Size
 # (record 0025 as amended): the operation is the committed FinishDelivery.

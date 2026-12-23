@@ -462,7 +462,12 @@ pub enum Effect {
     /// An explicit bounded owner decision, including drops before any adapter transfer.
     Qos0Dropped {
         origin: Qos0Origin,
+        /// The receiver that loses it, when it is told alone.
         target: Option<SessionId>,
+        /// How many lose it: none when nobody subscribes to it, or when only
+        /// its retained value is lost. With more than an admission takes, the
+        /// first one refused is the last one counted.
+        receivers: u32,
         reason: Qos0DropReason,
     },
     /// A claimed QoS 1 or 2 delivery ended without a PUBLISH. `operation` is

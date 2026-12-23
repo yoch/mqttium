@@ -75,7 +75,8 @@ mod shard;
 mod will;
 pub use deliveries::{OUTGOING_PI_BITMAP_BITS, outgoing_pi_candidate_limit};
 pub use pubsub::{
-    LiveMessage, MAX_OUTGOING_WINDOW, QOS0_CONSUMED_WINDOW, QOS0_WINDOW, QueuedMessage,
+    LiveMessage, MAX_OUTGOING_WINDOW, QOS0_CONSUMED_WINDOW, QOS0_WINDOW, RECEIVER_BYTES,
+    carried_bytes,
 };
 pub use sessions::{
     LIFECYCLE_OPEN_RESERVE, LifecycleProfile, LifecycleRoom, MAX_CONCURRENT_SESSION_OPENS,
@@ -152,9 +153,13 @@ pub struct OwnerConfig {
     /// Payload bytes of the publications this owner is admitting or
     /// acknowledging: an exchange holds its payload until its QoS 1
     /// acknowledgement ends it or until it awaits its PUBREL, which holds
-    /// an exchange and no byte. Loaded outgoing payloads have this same
-    /// bound independently of the incoming leases.
+    /// an exchange and no byte.
     pub payload_bytes: PayloadBytes,
+    /// What the messages on their way to the receivers may count: those
+    /// published at QoS 0, each its payload once and a part for each of its
+    /// receivers (`LiveMessage::bytes`), and, apart, those loaded from the
+    /// store, what the packet of each carries (`carried_bytes`).
+    pub outgoing_bytes: u64,
     /// The delay after which an unanswered operation is resolved (ADR
     /// 0001). The timer adapter counts it from its acceptance of the
     /// deadline.
@@ -1403,6 +1408,7 @@ impl Draft {
 /// #     max_deliveries: one,
 /// #     session_qos2_exchanges: NonZeroU32::MAX,
 /// #     account: AccountId::new(1),
+/// #     outgoing_bytes: 1 << 26,
 /// #     payload_bytes: PayloadBytes::new(16),
 /// #     resolution_delay: LogicalDuration::new(5),
 /// #     retained_operations: one,
@@ -1447,6 +1453,7 @@ impl Draft {
 /// #     max_deliveries: one,
 /// #     session_qos2_exchanges: NonZeroU32::MAX,
 /// #     account: AccountId::new(1),
+/// #     outgoing_bytes: 1 << 26,
 /// #     payload_bytes: PayloadBytes::new(16),
 /// #     resolution_delay: LogicalDuration::new(5),
 /// #     retained_operations: one,
@@ -4395,7 +4402,10 @@ impl Owner {
                     (InlineClaimPlans::None, Self::sessions_of(&selected))
                 }
             } else {
-                self.local_claims(&selected, length)
+                self.local_claims(
+                    &selected,
+                    pubsub::carried_bytes(topic, payload, properties.as_deref()),
+                )
             };
             match &inline_claims {
                 InlineClaimPlans::None => Recipe::AdmitPublication(admission),
@@ -4493,11 +4503,11 @@ impl Owner {
     fn local_claims(
         &self,
         selected: &routing::Selection,
-        length: u64,
+        bytes: u64,
     ) -> (InlineClaimPlans, Option<alloc::boxed::Box<[SessionId]>>) {
         if selected.len() == 1
             && let Some(only) = selected.iter().next().copied()
-            && let Some((target_gen, out_packet_id)) = self.plan_inline_claim(only, length)
+            && let Some((target_gen, out_packet_id)) = self.plan_inline_claim(only, bytes)
         {
             let plan = InlineClaimPlan {
                 target_index: 0,
@@ -4523,13 +4533,11 @@ impl Owner {
         for (idx, target) in selected.iter().enumerate() {
             if let Ok(target_index) = u16::try_from(idx)
                 && remaining_slots > 0
-                && running_bytes
-                    .checked_add(length)
-                    .is_some_and(|total| total <= self.pubsub.payload_limit())
+                && self.pubsub.has_room(running_bytes, bytes)
                 && let Some((target_gen, out_packet_id)) = self.plan_inline_claim_target(*target)
             {
                 remaining_slots -= 1;
-                running_bytes = running_bytes.saturating_add(length);
+                running_bytes = running_bytes.saturating_add(bytes);
                 plans.push(InlineClaimPlan {
                     target_index,
                     target: target.session,

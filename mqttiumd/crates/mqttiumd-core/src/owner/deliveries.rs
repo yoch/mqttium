@@ -88,8 +88,33 @@ impl Delivery {
         self.expiry.as_deref().copied()
     }
 
+    /// What it counts while its message is loaded (`carried_bytes`).
+    fn loaded_bytes(&self) -> u64 {
+        match (&self.topic, &self.payload) {
+            (Some(topic), Some(payload)) => {
+                carried_bytes(topic, payload, self.properties.as_deref())
+            }
+            _ => 0,
+        }
+    }
+
+    /// Whether a page brings it the content that `connection` is still to be
+    /// sent. A PUBLISH written there needs it no more, nor does a PUBREL.
+    pub(super) fn wants_content(&self, connection: ConnectionGeneration) -> bool {
+        self.payload.is_none()
+            && !self.received()
+            && self
+                .frame
+                .is_none_or(|(_, key)| key.generation != connection)
+    }
+
     pub(super) fn awaits_pubcomp(&self) -> bool {
         self.claim.is_some_and(|claim| claim.await_pubcomp)
+    }
+
+    /// Whether its PUBREC came: only a PUBREL is still to be sent.
+    fn received(&self) -> bool {
+        self.awaits_pubcomp() || matches!(self.phase, Phase::PubrelPending(_))
     }
 
     pub(super) fn waiting_to_send(
@@ -509,7 +534,7 @@ pub(super) struct Deliveries {
     /// they are held for, each in the order of their places: a close
     /// finds its own without reading the others. No empty set is kept.
     qos0_ready: BTreeMap<ConnectionGeneration, BTreeMap<WorkCursor, usize>>,
-    loaded_payload_bytes: u64,
+    loaded_bytes: u64,
 }
 
 impl Deliveries {
@@ -534,7 +559,7 @@ impl Deliveries {
             retired: BTreeSet::new(),
             pubrec_pending_count: 0,
             qos0_ready: BTreeMap::new(),
-            loaded_payload_bytes: 0,
+            loaded_bytes: 0,
         })
     }
 
@@ -693,7 +718,7 @@ impl Deliveries {
     }
 
     pub(super) fn loaded_bytes(&self) -> u64 {
-        self.loaded_payload_bytes
+        self.loaded_bytes
     }
 
     pub(super) fn active(&self, generation: ConnectionGeneration) -> usize {
@@ -818,11 +843,7 @@ impl Deliveries {
                 sd.queued = sd.queued.saturating_add(1);
             }
         }
-        if let Some(payload) = &d.payload {
-            self.loaded_payload_bytes = self
-                .loaded_payload_bytes
-                .saturating_add(payload.len() as u64);
-        }
+        self.loaded_bytes = self.loaded_bytes.saturating_add(d.loaded_bytes());
         if Self::is_control_candidate(d) {
             self.control_candidates.insert(index);
         }
@@ -880,7 +901,7 @@ impl Deliveries {
         let was_inline = Self::is_inline_pending(d);
         let was_unsent = Self::is_unsent_delivery(d);
         let was_queued = Self::is_queued_delivery(d);
-        let payload_len = d.payload.as_ref().map_or(0, |p| p.len() as u64);
+        let loaded = d.loaded_bytes();
         let was_ctrl = Self::is_control_candidate(d);
         let had_expiry = d.expiry.is_some();
         let was_retired = d.retired;
@@ -907,9 +928,7 @@ impl Deliveries {
                 sd.queued = sd.queued.saturating_sub(1);
             }
         }
-        if payload_len != 0 {
-            self.loaded_payload_bytes = self.loaded_payload_bytes.saturating_sub(payload_len);
-        }
+        self.loaded_bytes = self.loaded_bytes.saturating_sub(loaded);
         if was_ctrl {
             self.control_candidates.remove(&index);
         }
@@ -1159,8 +1178,13 @@ impl Deliveries {
 
     /// Fast path for `Change::Written`: only `local_write_completed` and
     /// `certain_never_started` change, which cannot affect any index when the
-    /// delivery has no expiry.
+    /// delivery has no expiry. Once the transport has its last byte, the
+    /// content goes: a connection is never sent a PUBLISH twice, and the next
+    /// one reads it from the store.
     pub(super) fn mark_written(&mut self, index: usize, complete: bool) {
+        if complete {
+            self.drop_content(index);
+        }
         let d = &mut self.rows[index];
         if d.expiry.is_none() {
             d.local_write_completed |= complete;
@@ -1171,6 +1195,28 @@ impl Deliveries {
                 d.certain_never_started = false;
             });
         }
+    }
+
+    /// Drops the topic, payload and properties of a row that the store holds.
+    /// The row keeps its identity, claim, phase and DUP state, as a recovered
+    /// one does. No index depends on them.
+    pub(super) fn drop_content(&mut self, index: usize) {
+        let d = &mut self.rows[index];
+        self.loaded_bytes = self.loaded_bytes.saturating_sub(d.loaded_bytes());
+        d.topic = None;
+        d.payload = None;
+        d.properties = None;
+    }
+
+    /// Whether a delivery of `session` lacks the content its next connection
+    /// is to be sent. O(rows of the session).
+    pub(super) fn lacks_content(&self, session: SessionId) -> bool {
+        self.by_session.get(&session).is_some_and(|sd| {
+            sd.all.iter().any(|index| {
+                let d = &self.rows[index];
+                !d.retired && d.payload.is_none() && !d.received()
+            })
+        })
     }
 
     /// Fast path for `Change::Finish`: transitions a steady-state `AwaitPuback`
@@ -1418,16 +1464,16 @@ impl Deliveries {
                 self.rewrite(index, |d| {
                     d.retired = true;
                     d.window = None;
-                    d.topic = None;
                     // A consumed retained replay can still be held by its
-                    // adapter. Keep its shared payload charged until the
-                    // exact write or refusal removes this retired row.
+                    // adapter. Keep its content charged until the exact
+                    // write or refusal removes this retired row.
                     if d.cause != DeliveryCause::RetainedReplay
                         || !matches!(d.phase, Phase::Qos0Writing(_))
                     {
+                        d.topic = None;
                         d.payload = None;
+                        d.properties = None;
                     }
-                    d.properties = None;
                 });
             } else {
                 let (delivery_id, target) = (self.rows[index].id, self.rows[index].target);
@@ -1441,47 +1487,78 @@ impl Deliveries {
         drained
     }
 
-    /// Drops the topic, payload and properties of rows whose bytes the
-    /// store holds, of the sessions `detached` names, until `need` bytes
-    /// are freed: a QoS 1 or 2 row, queued or awaiting its PUBACK or
-    /// PUBREC, with no operation in flight. Each row keeps its identity,
-    /// claim, phase and DUP state, as a recovered row does; each session
-    /// that lost bytes is pushed to `owed`. Returns the bytes freed.
-    /// O(rows), on a refusal for the payload cache only.
-    pub(super) fn evict_detached_payloads(
+    /// Drops the content of the rows of `session` that cannot be sent now, and
+    /// that the store holds: queued or awaiting their PUBACK or PUBREC, with
+    /// no operation in flight. Without a `connection`, all of them; with one,
+    /// those from the first that waits: at QoS 1 or 2 without a place of its
+    /// `window`, or at any QoS without content. What follows it is not sent
+    /// before it. Returns the bytes freed, and the row known before the first
+    /// without content.
+    fn evict_session(
+        &mut self,
+        session: SessionId,
+        connection: Option<ConnectionGeneration>,
+        window: usize,
+    ) -> (u64, Option<WorkCursor>) {
+        let mut places = connection.map_or(0, |connection| {
+            window.saturating_sub(self.active(connection))
+        });
+        let mut rows: alloc::vec::Vec<usize> = match self.by_session.get(&session) {
+            Some(sd) => sd.all.iter().collect(),
+            None => return (0, None),
+        };
+        rows.sort_unstable_by_key(|&index| self.rows[index].cursor());
+        let mut freed = 0u64;
+        let mut before = None;
+        let mut gap = connection.is_none();
+        for index in rows {
+            let d = &self.rows[index];
+            let waits = !d.retired
+                && d.in_flight().is_none()
+                && (matches!(d.phase, Phase::Queued)
+                    || (matches!(d.phase, Phase::AwaitPuback) && !d.awaits_pubcomp()))
+                && (connection.is_none() || d.window != connection);
+            if waits {
+                let windowed = d.qos != Qos::AtMostOnce;
+                gap |= d.payload.is_none() || (windowed && places == 0);
+                places = places.saturating_sub(usize::from(windowed));
+                if gap && d.payload.is_some() {
+                    freed = freed.saturating_add(d.loaded_bytes());
+                    self.drop_content(index);
+                }
+            }
+            if !gap {
+                before = Some(self.rows[index].cursor());
+            }
+        }
+        (freed, before)
+    }
+
+    /// `evict_session` for each session, until `need` bytes are freed.
+    /// `binding` gives the connection of a session and its window. Each
+    /// connection that is to read again is pushed to `again`, with the row it
+    /// reads after. O(rows), on a refusal for the payload cache only.
+    pub(super) fn evict_unsendable(
         &mut self,
         need: u64,
-        detached: impl Fn(SessionId) -> bool,
-        owed: &mut alloc::vec::Vec<SessionId>,
+        binding: impl Fn(SessionId) -> Option<(Option<ConnectionGeneration>, usize)>,
+        again: &mut alloc::vec::Vec<(ConnectionGeneration, Option<WorkCursor>)>,
     ) -> u64 {
         let mut freed = 0u64;
-        let mut chosen = alloc::vec::Vec::new();
-        for (index, d) in self.rows.iter() {
+        let sessions: alloc::vec::Vec<SessionId> = self.by_session.keys().copied().collect();
+        for session in sessions {
             if freed >= need {
                 break;
             }
-            let durable = d.qos != Qos::AtMostOnce
-                && !d.retired
-                && d.in_flight().is_none()
-                && (matches!(d.phase, Phase::Queued)
-                    || (matches!(d.phase, Phase::AwaitPuback) && !d.awaits_pubcomp()));
-            if let Some(payload) = &d.payload
-                && durable
-                && detached(d.target)
+            let Some((connection, window)) = binding(session) else {
+                continue;
+            };
+            let (bytes, before) = self.evict_session(session, connection, window);
+            freed = freed.saturating_add(bytes);
+            if let Some(connection) = connection
+                && bytes > 0
             {
-                freed = freed.saturating_add(payload.len() as u64);
-                chosen.push(index);
-            }
-        }
-        for index in chosen {
-            let target = self.rows[index].target;
-            self.rewrite(index, |d| {
-                d.topic = None;
-                d.payload = None;
-                d.properties = None;
-            });
-            if !owed.contains(&target) {
-                owed.push(target);
+                again.push((connection, before));
             }
         }
         freed
@@ -1806,7 +1883,7 @@ mod tests {
             self.retired.clear();
             self.pubrec_pending_count = 0;
             self.qos0_ready.clear();
-            self.loaded_payload_bytes = 0;
+            self.loaded_bytes = 0;
             let live: alloc::vec::Vec<usize> = self.rows.iter().map(|(idx, _)| idx).collect();
             for index in live {
                 self.index(index);
@@ -1942,7 +2019,7 @@ mod tests {
                 one(&self.retired),
                 one(self.pubrec_pending_count),
                 one(&self.qos0_ready),
-                one(self.loaded_payload_bytes),
+                one(self.loaded_bytes),
             ]
         }
 

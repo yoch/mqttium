@@ -148,6 +148,7 @@ fn crowded() -> Owner {
         max_deliveries: bound(OTHERS + 8),
         session_qos2_exchanges: NonZeroU32::MAX,
         account: AccountId::new(9),
+        outgoing_bytes: 1 << 26,
         payload_bytes: PayloadBytes::new(64),
         resolution_delay: LogicalDuration::new(5),
         retained_operations: bound(64),
@@ -204,6 +205,7 @@ fn drops(effects: &[(EffectId, Effect)]) -> Vec<(DeliveryId, Option<SessionId>)>
                 origin: crate::contract::pubsub::Qos0Origin::Consumed { delivery, .. },
                 target,
                 reason: crate::contract::pubsub::Qos0DropReason::ConnectionClosed,
+                ..
             } => Some((*delivery, *target)),
             _ => None,
         })

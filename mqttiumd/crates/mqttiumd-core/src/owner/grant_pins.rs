@@ -138,6 +138,7 @@ fn filled(max_sessions: u32, max_routes: u32, routes: u32) -> Owner {
         max_deliveries: bound(EXCHANGES),
         session_qos2_exchanges: bound(16),
         account: AccountId::new(1),
+        outgoing_bytes: 1 << 26,
         payload_bytes: PayloadBytes::new(64 * 1024 * 1024),
         resolution_delay: LogicalDuration::new(10_000),
         retained_operations: bound(128),

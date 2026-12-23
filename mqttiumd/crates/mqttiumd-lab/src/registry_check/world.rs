@@ -288,6 +288,7 @@ impl World {
             max_deliveries: bound(MAX_EXCHANGES as u32),
             session_qos2_exchanges: bound(profile.session_qos2_exchanges),
             account: AccountId::new(9),
+            outgoing_bytes: 1 << 26,
             payload_bytes: PayloadBytes::new(ACCOUNT_BYTES),
             resolution_delay: LogicalDuration::new(5),
             retained_operations: bound(profile.retained_operations),

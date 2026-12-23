@@ -8226,6 +8226,7 @@ impl Runtime<'_> {
                             peers: &mut self.peers,
                             sessions: &self.sessions,
                             events: self.events.counted(&self.local_tallies),
+                            unreported: self.owner.unreported_room(),
                             inflight: &mut self.inflight,
                             inflight_route_ops: &mut self.inflight_route_ops,
                             lifecycle_inflight: &mut self.lifecycle_inflight,
@@ -10067,14 +10068,14 @@ impl Runtime<'_> {
                 let park = self.park(need);
                 self.inputs.park_front(result, park);
             }
-            // The bytes of sessions offline, durable in the store, give
-            // way to a page that does not fit the payload cache: no
-            // finish may ever release them. The bytes evicted are a
-            // release: the page goes back untried.
+            // The bytes of messages that cannot be sent now, durable in the
+            // store, give way to a page that does not fit the payload
+            // cache: no finish may ever release them. The bytes evicted are
+            // a release: the page goes back untried.
             page @ Input::WorkPage { .. } if need.resource == Resource::PayloadBytes => {
                 if self
                     .owner
-                    .evict_detached_payloads(crate::delivery_shard::page_bytes(&page))
+                    .evict_unsendable_payloads(crate::delivery_shard::page_bytes(&page))
                     > 0
                 {
                     // A release for every input parked for the bytes, the
@@ -10353,6 +10354,7 @@ impl Runtime<'_> {
             peers: &mut self.peers,
             sessions: &self.sessions,
             events: self.events.counted(&self.local_tallies),
+            unreported: self.owner.unreported_room(),
             inflight: &mut self.inflight,
             inflight_route_ops: &mut self.inflight_route_ops,
             lifecycle_inflight: &mut self.lifecycle_inflight,
@@ -15596,6 +15598,8 @@ struct Sink<'a, 'b> {
     peers: &'a mut PeerTable,
     sessions: &'a Sessions,
     events: crate::events::Counted<'a>,
+    /// `Owner::unreported_room`, less what this sink wrote so.
+    unreported: u64,
     inflight: &'a mut ScopedSeqMap<EffectId, OperationId>,
     inflight_route_ops: &'a mut ScopedSeqMap<EffectId, ()>,
     lifecycle_inflight: &'a mut BTreeMap<EffectId, OperationId>,
