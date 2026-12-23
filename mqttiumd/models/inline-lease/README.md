@@ -212,8 +212,11 @@ and `Owner::shard_fence_scans` with
 | `StoreRead` | Store executes `read_work`, computing the frontier of the active stream in the same read (`MShardReplayHold`). | `a_page_under_a_frontier_moves_no_cursor` |
 | `ReceivePage` | The worker receives the page and moves its scan counter (`DeliveryShardWorker::drain_store_replies`); the core has not seen it (`MShardReplayHold`). | to be written |
 | `ApplyPage` | The core applies the page, or sets it aside (`Connections::complete_page`) (`MShardReplayHold`). | `a_page_under_a_frontier_moves_no_cursor`, `the_end_of_a_stream_reads_from_the_start` |
-| `TurnOfKeptPlace` | `DeliveryShardWorker::wake_page_waiters`, then `Owner::plan_work` (`MLeaseOwnRead`) | `a_kept_place_reads_no_session_whose_lease_is_published` |
-| `OwnPage` | the page of that read, `Connections::complete_page` (`MLeaseOwnRead`) | none: the repair makes no such read under a published lease |
+| `TurnOfKeptPlace` | `DeliveryShardWorker::offer_first_reader`, then `Owner::plan_work` (`MLeaseOwnRead`) | `a_turn_reads_no_session_whose_lease_is_published` |
+| `OwnPage` | the page of a read that no message asked for, `Connections::complete_page` (`MLeaseOwnRead`) | `a_read_under_a_lease_only_gives_contents_back`, `a_read_asked_for_under_a_lease_stays_one_when_the_lease_ends` |
+| `ClaimWithoutRoom` | `Owner::step_shard_inline_committed`, without room for the content (`MLeaseOwnRead`) | `a_read_under_a_lease_only_gives_contents_back` |
+| `GiveUp` | `Owner::evict_unsendable_payloads`, for a session that is connected (`MLeaseOwnRead`) | `a_read_under_a_lease_only_gives_contents_back` |
+| `AskOwnRead` | `Owner::plan_work`, after `Connections::read_again` (`MLeaseOwnRead`) | `a_read_under_a_lease_only_gives_contents_back` |
 
 ## MShardReplayHold: one order beside a replay
 
@@ -445,12 +448,24 @@ identifiers on it. The read then finds a row whose committed claim is on
 its way to the shard: the subscriber acknowledges the delivery, the claim
 comes, and the row is inserted and sent again.
 
-`MLeaseOwnRead` takes the steps of `MInlineLease` as they are and adds two:
-the turn of a kept place, and its page. With `ReadsLeased` the place reads
-the session whatever its lease, as before the repair. Without it, no read
-starts while the lease is published (`Owner::shard_lease_published`). None
-is needed: the shard is caught up when it publishes the lease, and a stored
-row comes with a message, which withdraws it.
+A row that is not sent yet may also be without its content: its claim
+found no room for it, or the row gave it up to a read that needed the
+memory. The session is then read again, and nothing tells the coordinator
+either.
+
+`MLeaseOwnRead` takes the steps of `MInlineLease` and adds these reads.
+`Ways` says which of them a run has. `OwnRead` says what such a read brings
+while the lease is published:
+
+- `every-row`: what the store holds, as before the repair;
+- `rows-held`, the rule: the contents of the rows the shard holds, and no
+  other row. None starts if no row lacks its content, so a kept place reads
+  nothing (`Owner::shard_lease_published`). The shard misses no row: it is
+  caught up when it publishes the lease, and a stored row comes with a
+  message, which withdraws it;
+- `judged-at-its-page`: the same, decided when the page comes instead of
+  when the read is asked for. A message may withdraw the lease in between,
+  and the page then brings every row that the store held.
 
 | Configuration | Behaviour | Expected |
 | - | - | - |
@@ -458,10 +473,17 @@ row comes with a message, which withdraws it.
 | `repaired-replay` | the repair, a replay, N = 1 | every invariant holds |
 | `released-duplicate` | before the repair | `NoDuplicate` violated |
 | `released-ids` | before the repair | `UniqueIds` violated: the claim found by the read is acknowledged, its identifier goes to the next claim, and the first claim comes |
+| `mut-claim-reads-every-row` | a claim without room has every row read | `NoDuplicate` violated |
+| `mut-given-up-reads-every-row` | a content given up has every row read | `NoDuplicate` violated |
+| `mut-judged-at-its-page` | the read is judged by the lease when its page comes, N = 3 | `NoDuplicate` violated |
 
-N = 2 elsewhere, enough for both counterexamples. One place is kept in a run. Under the repair the model lets the place wait
-until the lease is withdrawn, where the code drops it: the model has more
-behaviours than the code.
+N = 2 elsewhere. The page judged when it comes needs three messages: one
+whose claim finds no room, one whose claim is on its way, and one that
+withdraws the lease. One place is kept in a run, and a row is without its
+content once. Under the repair the model lets the place wait until the lease
+is withdrawn, where the code drops it: the model has more behaviours than the
+code. The cursors of the reads are outside the model: that a read of the
+contents moves none of them is for the tests to show.
 
 ## Trace check
 

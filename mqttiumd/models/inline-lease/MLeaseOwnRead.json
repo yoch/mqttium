@@ -3,17 +3,22 @@
   "status": "refinement",
   "acceptance": 2,
   "applies_to": "head",
-  "summary": "MInlineLease with a read that no message of the coordinator asked for: a session that found all the reads of its shard in use keeps its place in the line when a message has it read before its turn, and the place gives it one more read. Made under a published lease, that read finds rows whose committed claim is on its way to the shard: it delivers one that the claim delivers again after its acknowledgement, or names an identifier given to another delivery since. The repair starts no read of a session whose lease is published. One kept place a run; the read and its page are two steps.",
+  "summary": "MInlineLease with the reads that no message of the coordinator asks for. A session that found all the reads of its shard in use keeps its place in the line when a message has it read before its turn, and the place gives it one more read. A row that is not sent yet may be without its content, because its claim came without room for it or because it gave it up, and a read brings it back. Made under a published lease, such a read finds rows whose committed claim is on its way to the shard: it delivers one that the claim delivers again after its acknowledgement, or names an identifier given to another delivery since. The rule: under a published lease a read brings the contents of the rows the shard holds and no other row, as decided when it is asked for, and none starts if no row lacks its content. One kept place a run, one loss a row; the read and its page are two steps.",
   "issues": [
     648
   ],
   "tests": [
-    "mqttiumd/crates/mqttiumd/src/delivery_shard/fence_tests.rs"
+    "mqttiumd/crates/mqttiumd/src/delivery_shard/fence_tests.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs"
   ],
   "replays": [
     {
       "file": "mqttiumd/crates/mqttiumd/src/delivery_shard/fence_tests.rs",
-      "test": "a_kept_place_reads_no_session_whose_lease_is_published"
+      "test": "a_turn_reads_no_session_whose_lease_is_published"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+      "test": "a_read_under_a_lease_only_gives_contents_back"
     }
   ],
   "mutant_actions": {},
@@ -28,7 +33,8 @@
         "InOrder",
         "NoDuplicate",
         "TerminalDelivered",
-        "TerminalEligible"
+        "TerminalEligible",
+        "NoContentForgotten"
       ],
       "disabled_actions": {
         "ReplayCommit": "no replay here; tested in repaired-replay"
@@ -44,7 +50,8 @@
         "InOrder",
         "NoDuplicate",
         "TerminalDelivered",
-        "TerminalEligible"
+        "TerminalEligible",
+        "NoContentForgotten"
       ],
       "disabled_actions": {
         "Resolve": "no answer is unknown here; tested in repaired-unknown"
@@ -55,11 +62,11 @@
       "kind": "released",
       "expect": "violation",
       "invariant": "NoDuplicate",
-      "fixed_by": "ac6d201386b167b96bc9d5126603fccd3586137a",
+      "fixed_by": "4fb4a167dc3806e56de39e4b5c796d10a85f918c",
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd/src/delivery_shard/fence_tests.rs",
-          "test": "a_kept_place_reads_no_session_whose_lease_is_published"
+          "test": "a_turn_reads_no_session_whose_lease_is_published"
         }
       ]
     },
@@ -68,11 +75,47 @@
       "kind": "released",
       "expect": "violation",
       "invariant": "UniqueIds",
-      "fixed_by": "ac6d201386b167b96bc9d5126603fccd3586137a",
+      "fixed_by": "4fb4a167dc3806e56de39e4b5c796d10a85f918c",
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd/src/delivery_shard/fence_tests.rs",
-          "test": "a_kept_place_reads_no_session_whose_lease_is_published"
+          "test": "a_turn_reads_no_session_whose_lease_is_published"
+        }
+      ]
+    },
+    {
+      "config": "MLeaseOwnRead-mut-claim-reads-every-row.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoDuplicate",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "a_read_under_a_lease_only_gives_contents_back"
+        }
+      ]
+    },
+    {
+      "config": "MLeaseOwnRead-mut-given-up-reads-every-row.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoDuplicate",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "a_read_under_a_lease_only_gives_contents_back"
+        }
+      ]
+    },
+    {
+      "config": "MLeaseOwnRead-mut-judged-at-its-page.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoDuplicate",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "a_read_asked_for_under_a_lease_stays_one_when_the_lease_ends"
         }
       ]
     }
