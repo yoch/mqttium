@@ -241,13 +241,14 @@ asks for. If a stored message has waited 2 s for room and none could be read for
 anybody meanwhile, the broker goes on with the clients that advance, in the same
 order, once each has had its 2 s. A message at QoS 1 or 2 thus waits a little
 over 2 s for clients that take nothing, as many times as they fill the share,
-and 4 s at most for those that advance; up to twice as long if tens of thousands
-of clients hold messages at that moment. At QoS 0 nothing waits, and the broker
-looks at the clients only when a message is lost for want of room: one that
-takes nothing is closed at the second loss that comes once its 2 s are over.
-Clients whose connection takes 1 KiB or more every 2 s, but slowly, are never
-closed for a QoS 0 message: they can make others lose some, and the journal
-counts them.
+and 4 s at most for those that advance. Known limit: if tens of thousands of
+clients hold messages at that moment, it can be twice as long, and the broker
+may stop for some tenths of a second when it looks for room. At QoS 0 nothing
+waits, and the broker looks at the clients only when a message is lost for want
+of room: one that takes nothing is closed at the second loss that comes once its
+2 s are over. Clients whose connection takes 1 KiB or more every 2 s, but
+slowly, are never closed for a QoS 0 message: they can make others lose some,
+and the journal counts them.
 
 A message leaves the count once it is written or acknowledged, so that a client
 that acknowledges nothing does not keep the others from their messages. No

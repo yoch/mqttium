@@ -147,11 +147,17 @@ fn answers_behind_a_full_box(writers: Writers) {
             "{what}: no business answer queued behind the full box, {end:?}; {}",
             runtime.rest_report()
         );
+        // The reads that wait for room look for it every 100 ms while a client
+        // is asked for its own: 20 passes in 2 s, and a few signals. The tick
+        // would make a hundred.
         let quiet = quiet_passes(runtime, &what, Duration::from_secs(2), standing);
         assert!(
-            quiet.spins == 0 && quiet.ticked == 0 && quiet.passes <= 20,
+            quiet.spins == 0 && quiet.ticked == 0 && quiet.passes <= 30,
             "{what}: the coordinator does not wait quietly with the box full: {quiet:?}"
         );
+        // Without the next look, a signal alone ends the wait: the release
+        // must not count on it.
+        runtime.room.look_at(Instant::now() + 2 * PATIENCE);
         released_from_a_wait(
             runtime,
             &what,

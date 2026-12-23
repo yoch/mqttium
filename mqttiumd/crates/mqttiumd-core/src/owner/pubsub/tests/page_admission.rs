@@ -60,3 +60,30 @@ fn cached_work_is_planned_while_no_read_is_admitted() {
     assert!(!owner.last_step_page_refused());
     assert_eq!(owner.last_page_read(), None);
 }
+
+/// A claim that finds no room for its answer is not a read refused: its
+/// session must not wait behind the reads, with content that they lack.
+#[test]
+fn a_claim_without_room_for_its_answer_is_not_a_read_refused() {
+    let mut owner = world();
+    queued(&mut owner, 0);
+    owner.mark_session_dirty(TARGET, true);
+    owner.set_page_reads_admitted(false);
+    owner.set_reply_room(crate::owner::ReplyRoom { free: 0 });
+    let work = || Input::WorkAvailable { session: TARGET };
+    let outcome = owner.step_checked(work(), TURN);
+    let StepOutcome::NeedCapacity { need, .. } = outcome else {
+        panic!("a claim without room for its answer: {outcome:?}");
+    };
+    assert_eq!(
+        crate::owner::Stop::Need(need),
+        crate::owner::sessions::no_reply_room()
+    );
+    assert!(!owner.last_step_page_refused());
+    owner.set_reply_room(crate::owner::ReplyRoom { free: 1 });
+    let claim = apply(&mut owner, work());
+    assert!(
+        matches!(&claim[..], [(_, Effect::Persist { .. }), ..]),
+        "the held delivery is claimed: {claim:?}"
+    );
+}

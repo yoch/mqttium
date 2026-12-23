@@ -164,7 +164,7 @@ fn the_queue_counts_what_its_records_hold() {
                 let limit = queue.taken_bytes();
                 let waiting = queue.parked_len;
                 let bytes = 1 + draw(300) as u64;
-                let enough = queue.loose >= bytes;
+                let enough = queue.loose() >= bytes;
                 queue.give_way(1, bytes, bytes, limit).unwrap();
                 let lost: usize = queue
                     .lost

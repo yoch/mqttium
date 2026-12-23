@@ -446,3 +446,74 @@ fn direct_the_reservations_at_their_limits_release_with_the_wire() {
 fn threaded_the_reservations_at_their_limits_release_with_the_wire() {
     the_reservations_at_their_limits_release_with_the_wire(Mode::Threaded);
 }
+
+/// A client whose output is held has all the room, and two others wait to
+/// read. Its write ends while the reply storage has no place left: the first
+/// of the two reads its message, and the claim of it is refused for want of a
+/// place for its answer. Its session must not wait behind the other read,
+/// which lacks the room of that message: the claim is made once an answer has
+/// given a place back, and both messages go out.
+fn a_claim_refused_for_its_answer_is_made_again(mode: Mode) {
+    with_mode(mode, |runtime| {
+        let mut client = |id: &[u8], topic| subscriber(runtime, id, 8, SessionExpiry::Never, topic);
+        let (holder, _holder_client) = client(b"claim-holder", b'a');
+        let mut readers = [client(b"claim-first", b'b'), client(b"claim-next", b'c')];
+        let (publisher, _publisher_client) = client(b"claim-publisher", b'p');
+        runtime.peers[&holder].io.hold_output(true);
+        for (id, topic) in [(1, b'a'), (2, b'b'), (3, b'c')] {
+            let message = [&[0, 1, topic, 0, id, 0][..], b"0123456789"].concat();
+            runtime.packet(publisher, 0x32, message).unwrap();
+        }
+        let both = rounds_until(runtime, PATIENCE, |r| r.read_line.len() == 2);
+        assert!(both, "{mode:?}: both wait; {}", runtime.rest_report());
+        // Until every answer is applied, the message of the held client's read
+        // included, the storage is not full: that claim is not the one refused.
+        let quiet = rounds_until(runtime, PATIENCE, |r| {
+            r.work_reads.is_empty()
+                && r.inflight.is_empty()
+                && r.inputs.is_empty()
+                && r.owner.outbox_is_empty()
+        });
+        assert!(quiet, "{mode:?}: at rest; {}", runtime.rest_report());
+        let share = page_quota(runtime.limits.in_flight);
+        REPLY_STORAGE_TAKEN.with(|taken| taken.set(WRITER_INPUTS - share));
+        runtime.reply_room_waits = false;
+        runtime.peers[&holder].io.hold_output(false);
+        let refused = rounds_until(runtime, PATIENCE, |r| {
+            r.reply_room_waits && r.read_line.len() == 1
+        });
+        assert!(
+            refused,
+            "{mode:?}: the claim waits for a place, not to read; {}",
+            runtime.rest_report()
+        );
+        // Another command has its answer: a place is back.
+        REPLY_STORAGE_TAKEN.with(|taken| taken.set(0));
+        runtime
+            .packet(publisher, 0x32, vec![0, 1, b'x', 0, 4, 0, b'm'])
+            .unwrap();
+        let mut delivered = [0; 2];
+        let done = rounds_until(runtime, PATIENCE, |r| {
+            for (count, (generation, client)) in delivered.iter_mut().zip(&mut readers) {
+                for (kind, body) in received(client) {
+                    if kind & 0xf6 == 0x32 {
+                        *count += 1;
+                        r.packet(*generation, 0x40, body[3..5].to_vec()).unwrap();
+                    }
+                }
+            }
+            delivered == [1, 1]
+        });
+        assert!(done, "{mode:?}: {delivered:?}; {}", runtime.rest_report());
+    });
+}
+
+#[test]
+fn direct_a_claim_refused_for_its_answer_is_made_again() {
+    a_claim_refused_for_its_answer_is_made_again(Mode::Direct);
+}
+
+#[test]
+fn threaded_a_claim_refused_for_its_answer_is_made_again() {
+    a_claim_refused_for_its_answer_is_made_again(Mode::Threaded);
+}

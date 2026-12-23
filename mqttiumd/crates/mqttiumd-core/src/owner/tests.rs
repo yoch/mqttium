@@ -62,6 +62,7 @@ impl Owner {
             non_inline_resolved: None,
             queue_resolved: None,
             queue_planned: None,
+            page_refused: false,
         };
         let mut no_oracle: Option<&mut dyn InlineClaimOracle> = None;
         let change = match if self.revision.checked_next().is_ok() {
@@ -2158,15 +2159,16 @@ fn two_messages_given(world: &mut World) {
 }
 
 /// The report of the last of two messages is that of both. The answer
-/// written behind them has its own, which ends the exchange: a PUBACK, then a
-/// PUBCOMP. As it was written behind the messages, their contents go too.
+/// written behind them has its own: that of a PUBACK ends the exchange, which
+/// a PUBCOMP finds ended with its release. As the answer was written behind
+/// the messages, their contents go too.
 #[test]
 fn the_report_of_an_answer_is_not_that_of_a_message() {
     let publish: fn() -> Input = || qos1_publish(7, 1, false);
     let release: fn() -> Input = || pubrel(7);
-    for (mut world, packet, answer) in [
-        (World::connected(), publish, "EmitPuback"),
-        (World::await_pubrel(), release, "EmitPubcomp"),
+    for (mut world, packet, answer, exchanges) in [
+        (World::connected(), publish, "EmitPuback", 1),
+        (World::await_pubrel(), release, "EmitPubcomp", 0),
     ] {
         two_messages_given(&mut world);
         world.applied(packet());
@@ -2174,7 +2176,8 @@ fn the_report_of_an_answer_is_not_that_of_a_message() {
         world.applied(committed(&flight));
         let last = world.drain();
         assert_eq!(kinds(&last), [answer]);
-        assert_eq!(world.owner.slots.len(), 1, "{answer}");
+        assert_eq!(world.owner.slots.len(), exchanges, "{answer}");
+        assert!(world.owner.pubsub.loaded_bytes() > 0, "{answer}");
         world.applied(written(&last[0]));
         assert_eq!(world.owner.slots.len(), 0, "{answer}");
         assert_eq!(world.owner.pubsub.loaded_bytes(), 0, "{answer}");
