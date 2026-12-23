@@ -1384,6 +1384,24 @@ fn a_message_whose_age_is_known_at_last_is_read_and_sent() {
     assert_eq!(arrived, [0, 1]);
 }
 
+/// The clock is another one, and tells the age of no message any more: the
+/// content that waits for the window goes, whether a read waits or not.
+#[test]
+fn a_content_whose_age_is_no_longer_known_goes() {
+    let store = [of_another_clock(0), of_another_clock(1)];
+    let mut owner = world();
+    let now = store[0].expiry.unwrap().observed;
+    apply(&mut owner, Input::MessageClock { now });
+    owner.pubsub.connections.as_mut_slice()[0].receive_maximum = 1;
+    owner.mark_session_dirty(TARGET, true);
+    let mut arrived = Vec::new();
+    deliver(&mut owner, Vec::new(), &store, &mut arrived);
+    assert_eq!(arrived, [0]);
+    assert!(owner.pubsub.loaded_bytes() > 0, "the second one waits");
+    message_clock(&mut owner, 10);
+    assert_eq!(owner.pubsub.loaded_bytes(), 0);
+}
+
 /// TARGET's turns until it has nothing to do: `store` answers its reads, each
 /// PUBLISH is written to its end. `arrived` gets the first byte of each
 /// payload; returns the packet identifier of the last one that has one.
