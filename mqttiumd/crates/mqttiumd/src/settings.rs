@@ -276,7 +276,7 @@ pub const NATIVE: &[Native] = &[
         min: 8,
         max: 1_024,
         unit: "handshakes",
-        bounds: "TLS handshakes in progress at once (the next clients wait for a place, in the order of their first records)",
+        bounds: "TLS handshakes in progress at once (the next clients wait for a place)",
         set: |settings, value| {
             settings.tls_max_handshakes = usize::try_from(value).unwrap_or(usize::MAX);
         },

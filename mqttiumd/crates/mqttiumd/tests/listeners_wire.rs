@@ -897,8 +897,8 @@ fn a_client_of_any_listener_takes_the_room_of_a_silent_tls_connection() {
     assert_eq!(journal_count(&dir, "connection_refused"), 0);
 }
 
-/// The wait for a place is the broker's: a client behind 24 that hold the 8
-/// places one second each, in three turns, is served although the CONNECT
+/// The wait for a place is the broker's: a client behind 32 that hold the 8
+/// places one second each, in four turns, is served although the CONNECT
 /// timeout is two seconds. 40 clients that arrive at once then are too.
 #[test]
 fn a_client_that_waits_for_a_place_has_its_whole_connect_timeout() {
@@ -914,7 +914,9 @@ fn a_client_that_waits_for_a_place_has_its_whole_connect_timeout() {
     );
     let address = broker.sockets[0];
     let client = tls_client(&dir.join("ca.crt"), &[&rustls::version::TLS13], None);
-    let stalled = silent(address, 24, &client_hello(&client, address));
+    let stalled = silent(address, 32, &client_hello(&client, address));
+    // One that comes right behind them may be seen before the last of them.
+    std::thread::sleep(Duration::from_millis(300));
     let started = Instant::now();
     let (reason, session) = established(&client, address, "behind").expect("served");
     assert_eq!(reason, 0);

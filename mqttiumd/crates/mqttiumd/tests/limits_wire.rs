@@ -2327,6 +2327,15 @@ mod tls {
         tcp
     }
 
+    /// Waits until a `stalled` client holds a place: the broker has answered
+    /// its ClientHello. The answer is not read.
+    pub fn placed(stalled: &TcpStream) {
+        stalled
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        assert_eq!(stalled.peek(&mut [0]).unwrap(), 1);
+    }
+
     /// Whether the broker ends a TCP connection, what it sent before read
     /// and left aside: end of stream or a reset within `limit`.
     pub fn ended_within(stream: &mut TcpStream, limit: Duration) -> bool {
@@ -2404,6 +2413,8 @@ fn the_tls_handshake_limit() {
     let mut stalled: Vec<TcpStream> = (0..TLS_HANDSHAKES)
         .map(|_| tls::stalled(addr, &pki))
         .collect();
+    // One that comes right behind them may be seen before the last of them.
+    stalled.iter().for_each(tls::placed);
     std::thread::scope(|scope| {
         let over = scope.spawn(|| {
             let mut over = tls::TlsClient::open(addr, &pki).expect("the 65th handshake");

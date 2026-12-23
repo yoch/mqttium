@@ -551,16 +551,16 @@ with it, at sixteen connections.
 
 A TLS listener accepts a connection at once, as a plain one does. The
 connection waits without TLS state until its client has sent its first TLS
-record whole, and takes one of the listener's places for handshakes then, 64
-by default. While they are all taken, the next clients wait for one in the
-order in which their records came, and are served as handshakes complete, fail
-or reach their 2-second deadline (`mqttiumd_tls_handshake_timeout`). So a
-client that connects and sends nothing, or only the beginning of a record,
-holds no place, and delays nobody: it is closed two seconds after its accept
-(`connection_closed` with `tls_handshake_deadline`). One that sends a whole
-ClientHello and then stops does hold its place for two seconds. Connections
-already established are served meanwhile
-([record 0082](decisions/0082-tls-handshake-budget-backlog.md)).
+record whole, and takes one of the listener's places for handshakes then, 64 by
+default. While they are all taken, the next clients wait for one in the order
+in which the broker finds their records whole, close to that of their arrival,
+and are served as handshakes complete, fail or reach their 2-second deadline
+(`mqttiumd_tls_handshake_timeout`). So a client that connects and sends
+nothing, or only the beginning of a record, holds no place, and delays nobody:
+it is closed two seconds after its accept (`connection_closed` with
+`tls_handshake_deadline`). One that sends a whole ClientHello and then stops
+does hold its place for two seconds. Connections already established are served
+meanwhile ([record 0082](decisions/0082-tls-handshake-budget-backlog.md)).
 
 The connection limit counts the TLS connections that wait too. When a client
 arrives while `max_connections` are open (4,096 by default), of its listener or

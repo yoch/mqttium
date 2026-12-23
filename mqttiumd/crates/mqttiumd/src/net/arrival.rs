@@ -3,8 +3,8 @@
 //! for one of the places its listener has for handshakes. Each rule of that
 //! wait is decided in one place:
 //! - how long it waits for its client: `Arrival::wait`;
-//! - who has the next place: `Places`, in the order in which the records
-//!   became whole;
+//! - who has the next place: `Places`, in the order in which the I/O threads
+//!   find the records whole;
 //! - whether it can still be closed for a newcomer: `Connection::gives_way`.
 
 use super::reactor::{Driven, Turn};
