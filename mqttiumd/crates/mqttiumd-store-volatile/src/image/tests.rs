@@ -352,7 +352,7 @@ fn furnished() -> Furnished {
 #[test]
 fn a_state_with_a_broken_relation_is_not_written() {
     type Break = fn(&mut Furnished);
-    let broken: [(&str, Break); 12] = [
+    let broken: [(&str, Break); 13] = [
         ("a copy of no message", |f| {
             f.store.publications.remove(&f.claimed.publication);
         }),
@@ -386,6 +386,17 @@ fn a_state_with_a_broken_relation_is_not_written() {
         }),
         ("a replay that started after this state", |f| {
             f.store.revision = 0;
+        }),
+        ("a replay that has gone on before an older one ended", |f| {
+            let filter = SharedBytes::copy_from(b"later/#", 64).unwrap();
+            let targets = f.store.routes.get(conformance::TOPIC).unwrap().clone();
+            f.store.routes.insert(filter.as_slice().to_vec(), targets);
+            f.store.revision += 1;
+            let row = ReplayStreamRecord {
+                cutoff_rev: Revision::new(f.store.revision),
+                after_topic: Some(b"later/1".to_vec()),
+            };
+            f.store.streams.insert(f.target, filter, row);
         }),
         (
             "an armed Will of a session that waits for its client",

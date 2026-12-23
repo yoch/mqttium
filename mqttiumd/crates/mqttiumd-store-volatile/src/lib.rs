@@ -1714,8 +1714,8 @@ impl VolatileStore {
                     .ok_or(broken)?;
             }
         }
-        // Those that lose their last one leave with it.
-        let mut own_sub = 0u64;
+        // Those that lose their last one leave with it. The replays end.
+        let mut own_sub = self.streams.own_bytes(session);
         for (id, (markers, deliveries)) in left {
             let exchanges = self.inbound_by_pub.get(&id).copied().unwrap_or(0);
             let obligations = self.obligations_by_pub.get(&id).map_or(0, NumberSet::len);
@@ -1781,7 +1781,7 @@ impl VolatileStore {
             self.end_obligation_in_place(delivery);
         }
         self.obligations_by_target.remove(&session);
-        self.streams.stop_all(session);
+        self.accounts.publication_bytes -= self.streams.stop_all(session);
         if let Some(topics) = self.routes_by_session.remove(&session) {
             for topic in topics {
                 if self.leave_route(&topic, session) {
@@ -2335,8 +2335,8 @@ impl VolatileStore {
             .charged(self.accounts, Accounts::RECEIPT)
             .map_err(CommitErr::Refused)?;
         self.next_revision()?;
-        self.change_routes(session, plan);
         self.accounts = accounts;
+        self.change_routes(session, plan);
         Ok(CommitFacts::SubscriptionsChanged {
             session,
             route_revision: self.route_revision,
@@ -2432,7 +2432,7 @@ impl VolatileStore {
         for (topic, Changed { held, leaves, .. }) in plan.changed {
             if leaves {
                 self.leave_route(topic.as_slice(), session);
-                self.streams.stop(session, topic);
+                self.accounts.publication_bytes -= self.streams.stop(session, topic);
             }
             if let Some(target) = held {
                 self.routes

@@ -131,6 +131,14 @@ impl StateView {
         let mut retained = self.retained.values();
         let mut wills = self.wills.iter();
         let mut streams = self.streams.iter();
+        // The replay of each session that is served next.
+        let mut first: FlatMap<SessionId, (Revision, &SharedBytes)> = FlatMap::new();
+        for ((session, filter), stream) in self.streams.iter() {
+            let place = (stream.cutoff_rev, filter);
+            if first.get(session).is_none_or(|first| place < *first) {
+                first.insert(*session, place);
+            }
+        }
         let whole = copies.all(|(id, _)| {
             self.publications.contains_key(&id.publication)
                 || self.inline_live.contains_key(&id.publication)
@@ -155,6 +163,8 @@ impl StateView {
                 (self.routes.get(filter.as_slice()))
                     .is_some_and(|targets| targets.get(*session).is_some())
                     && stream.cutoff_rev.get() <= self.meta.revision
+                    && (stream.after_topic.is_none()
+                        || first.get(session) == Some(&(stream.cutoff_rev, filter)))
             });
         whole.then_some(()).ok_or(ReadError::InvalidData)
     }

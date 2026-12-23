@@ -302,10 +302,13 @@ pub(crate) fn check_inventory_bound(store: &VolatileStore) -> Result<(), ReadErr
         }
     }
     for ((session, filter), stream) in store.streams.rows().iter() {
-        // It ends with its subscription, and started with a commit.
+        // It ends with its subscription, and started with a commit. The first
+        // of its session alone has served pages.
         let targets = store.routes.get(filter.as_slice());
+        let place = Some((stream.cutoff_rev, filter));
         if targets.is_none_or(|targets| targets.get(*session).is_none())
             || stream.cutoff_rev.get() > store.revision
+            || (stream.after_topic.is_some() && store.streams.first(*session) != place)
         {
             return Err(ReadError::InvalidData);
         }
