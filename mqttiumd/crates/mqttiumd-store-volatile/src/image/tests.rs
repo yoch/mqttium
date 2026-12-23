@@ -427,14 +427,14 @@ impl Furnished {
         accounts.will_bytes = (held.wills.values())
             .map(|will| will_content(&will.spec, &will.client_id, will.owner.as_ref()))
             .sum();
-        accounts.retained = held.retained.len() as u64;
-        accounts.retained_bytes = (held.retained.values())
-            .filter_map(|row| {
-                let message = held.publications.get(&row.publication)?;
-                let payload = held.payloads.get(&message.payload)?;
-                Some(payload.bytes.len() as u64 + message.own_bytes())
-            })
-            .sum();
+        (accounts.retained, accounts.retained_bytes) = (0, 0);
+        for row in held.retained.values() {
+            let message = held.publications.get(&row.publication);
+            let payload = message.and_then(|message| held.payloads.get(&message.payload));
+            let message = message.map_or(0, PublicationRecord::own_bytes)
+                + payload.map_or(0, |payload| payload.bytes.len() as u64);
+            *accounts = accounts.with(row.accounts(message)).unwrap();
+        }
     }
 
     /// An operation of a run of the broker that has not begun.

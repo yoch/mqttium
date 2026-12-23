@@ -322,7 +322,7 @@ pub(super) fn release(
         let message = payload.bytes.len() as u64 + row.own_bytes();
         state.accounts = state
             .accounts
-            .released(Accounts::retained(message, old.client_bytes()))
+            .released(old.accounts(message))
             .ok_or(failed)?;
         state.release_reference(old.publication).ok_or(failed)?;
         state.discard_completed_publication(old.publication);

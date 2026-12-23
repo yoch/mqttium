@@ -7,7 +7,7 @@
 python tools/formal/run_tlc.py --models-dir mqttiumd/models/budget --list
 python tools/formal/run_tlc.py --models-dir mqttiumd/models/budget
 cd mqttiumd
-MQTTIUM_MODELS_ALLOW_PENDING=1 python models/check_models.py
+python models/check_models.py
 ```
 
 ## Expected outcomes
@@ -78,7 +78,8 @@ none.
 
 ## Correspondence
 
-The sidecar stays `specification`, applied to `proposed`: the budget, its two shares, the opening under other limits and the constants `(M, E)` read from the file are built; the emergency replay page is not.
+The sidecar stays `specification`: the tests it names play the mutations, and no
+trace of the code is checked against it.
 
 Each of the eight guards names the tests that replay it (`replayed_by`). For five of them those tests were seen failing with the mutation made in the code. Three were not tried yet: `rotation-after-image`, `refused-open-writes` and `skip-wal-checkpoint`. A test named below without a file is in `tests/conformance.rs` of `mqttiumd-store-sqlite` and, for those of the log, in `tests/log_conformance.rs` or `tests/log_faults.rs` of `mqttiumd-store-volatile`; `a_will_keeps_its_place_when_it_becomes_a_message` is a unit test of `mqttiumd-store-api`, and those on the wire are in `mqttiumd/tests/limits_wire.rs`.
 

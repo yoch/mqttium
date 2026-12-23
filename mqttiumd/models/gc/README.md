@@ -83,6 +83,8 @@ execution; it does not prove the concrete error enum or byte codec. A
 when the page uses fewer entries than its limit; retiring the receipt must
 advance `publicationFloor` across the entire reserved range so no later
 admission can reuse an unused tail identity after the receipt row is deleted.
+The code is stricter: a page that the store refused uses up its range too, which
+the model does for a committed one only.
 Separate live publication/payload metadata survives
 receipt collection, and `Settle` can remove it later. Namespace frontiers then
 prevent identity reuse after both the object and its full receipt disappear.

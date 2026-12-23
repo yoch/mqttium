@@ -492,7 +492,7 @@ pub(crate) fn check_state(tables: &StateTables<'_>) -> Result<(), ReadError> {
         publication_bytes: 0,
         wills: tables.wills.len() as u64,
         will_bytes: 0,
-        retained: tables.retained.len() as u64,
+        retained: 0,
         retained_bytes: 0,
         ..*tables.accounts
     };
@@ -506,7 +506,9 @@ pub(crate) fn check_state(tables: &StateTables<'_>) -> Result<(), ReadError> {
         let publication = publication.ok_or(ReadError::InvalidData)?;
         let payload = tables.payloads.get(&publication.payload);
         let payload = payload.ok_or(ReadError::InvalidData)?;
-        held.retained_bytes += payload.bytes.len() as u64 + publication.own_bytes();
+        let message = payload.bytes.len() as u64 + publication.own_bytes();
+        let more = held.with(record.accounts(message));
+        held = more.map_err(|_| ReadError::InvalidData)?;
     }
     for target in tables.routes.values().flat_map(RouteTargets::iter) {
         if tables.active(&target.session).is_none() {

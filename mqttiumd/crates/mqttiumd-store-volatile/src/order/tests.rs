@@ -263,17 +263,14 @@ fn drawn(random: &mut Random) -> World<VolatileStore> {
                 });
             row.references += 1;
             state.accounts.references = References::new(state.accounts.references.get() + 1);
-            state.accounts.retained += 1;
             let retained = RetainedRecord {
                 publication: id,
                 producer_client_id: b"p1-producer".to_vec(),
                 producer_owner: None,
                 stored_rev: NO_ORDER_REV,
             };
-            let client = retained.client_bytes();
-            state.accounts.retained_bytes +=
-                row.bytes.len() as u64 + publication.own_bytes() + client;
-            state.accounts.publication_bytes += client;
+            let message = row.bytes.len() as u64 + publication.own_bytes();
+            state.accounts = state.accounts.with(retained.accounts(message)).unwrap();
             state.retained.insert(publication.topic.clone(), retained);
         }
     }

@@ -2,7 +2,7 @@
   "module": "MReplayRoom.tla",
   "status": "specification",
   "acceptance": 2,
-  "applies_to": "proposed",
+  "applies_to": "head",
   "summary": "The exchange between the coordinator, which asks the store for the pages of a retained replay, and the delivery shard, which holds the copies (records 0063, 0066 and 0079): one permission to ask passes between them, given back by the shard once a scan begun after the news of a page has ended and fewer sendable copies than the limit are in memory; a page refused by a full store, asked again for one copy once the session has none left, expired or not, which the store never refuses, and so on for as many copies as a full page holds before one is tried again; a page without a place of the coordinator, held by others, planned again at its release; copies that expire, that the shard lets go and that the store counts until it removes them, the page of one copy that is refused then waiting for the removal, or copies whose claim it refuses; a SUBSCRIBE that commits its copies itself only if no stream is open; two streams, an UNSUBSCRIBE that crosses a page; live QoS 0 held behind a replay whose next page waits itself, and that must not keep it waiting; and the room across a lost connection, a SUBACK never queued, and a restart.",
   "issues": [
     648

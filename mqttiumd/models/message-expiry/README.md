@@ -125,9 +125,6 @@ create those terminal histories.
 | `reach-ambiguous-expiry` | `NoAmbiguousExpiryWitness` is intentionally violated after an observed positive send, a crash before durable Started, same-domain expiry and recovery with the ambiguous claim still charged. |
 | `reach-domain-quarantine` | `NoDomainQuarantineWitness` is intentionally violated with retained and recipient references quarantined after continuity is lost. |
 | `reach-zero`, `reach-maximum` | `NoFiniteBoundaryWitness` is intentionally violated when retained and pending owners independently expire at the exact finite interval, returning the final reference and payload. |
-| `repaired-wide-sweep` | Multi-slice `ExpiryCursor` within-publication sweep over 3 targets (claimed and unclaimed, slice limit 2) preserves claimed obligations, leaves foreign domains untouched, survives crash and retry from cursor `None`, and releases `retained` at most once on the final slice (`WideRetainedSingleAndFinal`). |
-| `mut-release-retained-on-first-slice` | Removing `retained` during slice 1 before remaining obligations of the publication finish violates `WideRetainedSingleAndFinal`. |
-| `reach-wide-multi-slice` | `NoWideMultiSliceWitness` is intentionally violated after slice 1 preserves a claimed target and returns a within-publication cursor, and the final slice releases `retained` while the claimed target stays held. |
 
 Negative configurations must fail their exact named invariant. A parse error,
 timeout, unexpected invariant or incomplete exploration is not detection.
@@ -161,7 +158,6 @@ The table states implementation obligations, not completed Rust trace replays.
 | `DurableFinish` | A correlated durable QoS1 Finish returns exactly its own resources, including after TTL. | Both-store Finish and reference-accounting tests; `reach-past-ttl-finish`. |
 | `ExpireDelivery` | Expire only proven unstarted work; quarantine ambiguous claims and preserve started claims until Finish. | Pending/claim/positive-start expiry ordering and recovery tests; `mut-free-started-ref`, `reach-ambiguous-expiry`. |
 | `ExpireRetained` | Remove only the retained reference; recipient owners remain independently charged. | Retained/pending shared-payload expiry tests; finite-boundary witnesses. |
-| `SweepExpirySlice` | Multi-slice `expire_messages` advancing an `ExpiryCursor` within a wide publication, preserving claimed obligations, leaving foreign domains untouched, and releasing `retained` only on the final slice. | to be written with wide expiry |
 | `SourceDeath` | Ending the producing session cannot erase retained or other recipients' obligations. | Source-session destruction with retained, pending and inflight recipient work. |
 | `Crash` | Lose volatile observations while preserving committed claims, ownership, expiry stamps and durable Started records. | Separate same-file process-cut tests before/after Started and Finish. |
 | `LoseContinuity` | Treat an unrecognized clock relation as unavailable, rather than inventing elapsed or remaining lifetime. | Provider changed/unavailable-domain tests; `mut-domain-assumption`. |

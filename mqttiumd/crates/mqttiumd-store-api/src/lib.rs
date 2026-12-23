@@ -1323,10 +1323,12 @@ pub struct RetainedRecord {
 }
 
 impl RetainedRecord {
-    /// What it keeps of its client (`client_bytes`).
+    /// What it adds to its message, whose payload, topic and properties take
+    /// `message` bytes (`Accounts::retained`).
     #[must_use]
-    pub fn client_bytes(&self) -> u64 {
-        client_bytes(&self.producer_client_id, self.producer_owner.as_deref())
+    pub fn accounts(&self, message: u64) -> Accounts {
+        let client = client_bytes(&self.producer_client_id, self.producer_owner.as_deref());
+        Accounts::retained(message, client)
     }
 }
 
