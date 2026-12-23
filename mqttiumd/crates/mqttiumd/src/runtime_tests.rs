@@ -466,7 +466,8 @@ fn with_runtime_at(
         pending_peers: PendingPeers::new(16),
         capacity_waiters: 0,
         retiring: Retiring::default(),
-        accepted: ListenerLoad::default(),
+        newcomers: Vec::new(),
+        first_lane: 0,
         stopping: false,
         session_ids: boot.sessions.values().map(|s| s.id).collect(),
         session_revisions: SegmentedMap::default(),
@@ -512,6 +513,7 @@ fn with_runtime_at(
         deferred_route_packets: 0,
         effects_awaited: false,
         deferred_retries: 0,
+        deferred_receipt: None,
         credit_progress: Instant::now(),
         #[cfg(test)]
         force_result_capacity: None,
@@ -856,7 +858,9 @@ fn peer_with_budget(
         },
     );
     if let Some(peer) = runtime.peers.get_mut(&generation) {
-        runtime.accepted.opened(peer.listener, &peer.io);
+        if let Some(on) = runtime.listeners.get_mut(peer.listener.index()) {
+            on.open += 1;
+        }
         runtime
             .peer_deadlines
             .arm(generation, peer, runtime.started, runtime.credit_progress);
@@ -11108,36 +11112,21 @@ fn tls_test_client_on(
     let (generation, previous_client) = peer(runtime);
     drop(previous_client);
     let ready = Some((runtime.ready_peers.clone(), generation.get()));
-    #[cfg(feature = "test-hooks")]
-    let trace = (runtime.hooks.clone(), runtime.events.clone());
+    let secure = net::SecureListener {
+        config: security.tls,
+        policy: Some(security.policy),
+        min_version: rustls::ProtocolVersion::TLSv1_3,
+        places: net::Places::new(1),
+        handshake_timeout: crate::security::HANDSHAKE_TIMEOUT,
+        partial_timeout: crate::net::PARTIAL_PACKET_TIMEOUT,
+        clock: runtime.clock.clone(),
+        #[cfg(feature = "test-hooks")]
+        trace: (runtime.hooks.clone(), runtime.events.clone()),
+    };
+    let wake = runtime.wake.clone();
     let io = match pool {
-        None => net::spawn_tls(
-            server,
-            security.tls,
-            Some(security.policy),
-            rustls::ProtocolVersion::TLSv1_3,
-            crate::security::HANDSHAKE_TIMEOUT,
-            crate::net::PARTIAL_PACKET_TIMEOUT,
-            runtime.clock.clone(),
-            runtime.wake.clone(),
-            ready,
-            #[cfg(feature = "test-hooks")]
-            trace,
-        ),
-        Some(pool) => net::spawn_tls_on(
-            pool,
-            server,
-            security.tls,
-            Some(security.policy),
-            rustls::ProtocolVersion::TLSv1_3,
-            crate::security::HANDSHAKE_TIMEOUT,
-            crate::net::PARTIAL_PACKET_TIMEOUT,
-            runtime.clock.clone(),
-            runtime.wake.clone(),
-            ready,
-            #[cfg(feature = "test-hooks")]
-            trace,
-        ),
+        None => net::spawn_tls(server, secure, wake, ready),
+        Some(pool) => net::spawn_tls_on(pool, server, secure, wake, ready),
     }
     .unwrap();
     let previous = std::mem::replace(&mut runtime.peers.get_mut(&generation).unwrap().io, io);
@@ -12037,7 +12026,8 @@ fn direct_runtime<'a>(
         pending_peers: PendingPeers::new(16),
         capacity_waiters: 0,
         retiring: Retiring::default(),
-        accepted: ListenerLoad::default(),
+        newcomers: Vec::new(),
+        first_lane: 0,
         stopping: false,
         session_ids: boot.sessions.values().map(|s| s.id).collect(),
         session_revisions: SegmentedMap::default(),
@@ -12083,6 +12073,7 @@ fn direct_runtime<'a>(
         deferred_route_packets: 0,
         effects_awaited: false,
         deferred_retries: 0,
+        deferred_receipt: None,
         credit_progress: Instant::now(),
         #[cfg(test)]
         force_result_capacity: None,

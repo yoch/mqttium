@@ -4049,9 +4049,8 @@ log_dest file ./events.jsonl
 
     /// A TLS handshake timeout not shorter than the CONNECT timeout refuses
     /// the configuration when a TLS listener exists, naming both settings
-    /// and their values: the CONNECT deadline counts from the accept, the
-    /// handshake included. Without a TLS listener, or shorter, it is
-    /// accepted.
+    /// and their values: the CONNECT deadline counts from the start of the
+    /// handshake. Without a TLS listener, or shorter, it is accepted.
     #[test]
     fn a_tls_handshake_timeout_not_shorter_than_the_connect_timeout_is_refused_with_tls() {
         let tls = "listener 8883\ncertfile s.pem\nkeyfile k.pem\nallow_anonymous true\n";
@@ -4062,7 +4061,7 @@ log_dest file ./events.jsonl
                 &format!("{}{tls}", handshake_and_connect(handshake, connect)),
             );
             let message = format!(
-                "mqttiumd_tls_handshake_timeout {handshake} s must be shorter than mqttiumd_connect_timeout {connect} s on a broker with a TLS listener: the CONNECT deadline counts from the accept, the TLS handshake included"
+                "mqttiumd_tls_handshake_timeout {handshake} s must be shorter than mqttiumd_connect_timeout {connect} s on a broker with a TLS listener: the CONNECT deadline counts from the start of the TLS handshake"
             );
             assert!(report.errors.contains(&message), "{:?}", report.errors);
             accepted(

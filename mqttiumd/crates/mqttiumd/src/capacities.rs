@@ -64,8 +64,8 @@ impl Capacities {
     }
 
     /// The rows of an owner's delivery table: every message the store admits,
-    /// since a recovery hands the owner every stored delivery, those of
-    /// absent sessions included. It is also the bound of the outgoing
+    /// since a recovery reads every stored delivery, those of absent
+    /// sessions included. It is also the bound of the outgoing
     /// bindings (`Limits::outgoing_bindings`).
     #[inline]
     #[must_use]

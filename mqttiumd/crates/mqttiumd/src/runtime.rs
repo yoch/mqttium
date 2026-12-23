@@ -873,6 +873,9 @@ impl PeerCold {
 /// Rare fields live in `cold`, and QoS 1/2 receive windows live in `receiving`.
 struct Peer {
     io: net::Connection,
+    /// The instant from which its CONNECT is waited for, in nanoseconds since
+    /// `Runtime::started`: the acceptance, or the beginning of its TLS
+    /// handshake, `u64::MAX` until that is over (`Runtime::authenticated`).
     created_ns: u64,
     /// The instant the coordinator took its CONNECT, never before
     /// `created_ns`, in nanoseconds since `Runtime::started`; `u64::MAX`
@@ -1185,6 +1188,12 @@ impl Peer {
         fire.max(started + Duration::from_nanos(deferral.recheck))
     }
 
+    /// Whether its TLS handshake is not over (`Runtime::authenticated`).
+    #[inline]
+    fn is_arriving(&self) -> bool {
+        self.created_ns == u64::MAX
+    }
+
     /// The instant the CONNECT deadline of `span` is judged at: strict
     /// from `connect_since`, and, while the peer's part is deferred, at the
     /// deferral's next judgment. The index arms it at this instant
@@ -1196,6 +1205,10 @@ impl Peer {
     /// to the successor. `None` when not representable.
     #[inline]
     fn connect_at(&self, started: Instant, span: Duration) -> Option<Instant> {
+        // Its transport keeps the time until then.
+        if self.is_arriving() {
+            return None;
+        }
         if self.connect_taken() {
             let span = if self.cold.as_deref().is_some_and(|cold| cold.takeover_begun) {
                 span.saturating_add(CLOSE_FLUSH_FALLBACK)
@@ -1440,7 +1453,10 @@ impl Peer {
 
     #[inline]
     fn needs_poll(&self) -> bool {
-        !self.connected || self.pending || self.cold.as_ref().is_some_and(|c| c.needs_poll())
+        // One that waits for its TLS handshake says so when it is over.
+        self.pending
+            || (!self.connected && !self.is_arriving())
+            || self.cold.as_ref().is_some_and(|c| c.needs_poll())
     }
 }
 /// A SUBSCRIBE or UNSUBSCRIBE served as several requests of the core, in
@@ -1842,6 +1858,26 @@ pub enum ConnectAdmission {
     Answered,
 }
 
+/// A transport accepted when there was no room for it: it waits
+/// (`Runtime::next_newcomer`), and those of its listener behind it.
+struct Newcomer {
+    listener: ListenerId,
+    stream: std::net::TcpStream,
+    /// The late connection whose room it took, if any: the room is for it.
+    room_of: Option<ConnectionGeneration>,
+}
+
+/// What there is for the next transport of a listener (`Runtime::room`).
+enum Room {
+    Free,
+    /// That of a late connection of this listener.
+    Late(ListenerId),
+    /// None before a TLS handshake ends, or a silent client is late.
+    Later,
+    /// None: it is refused.
+    None,
+}
+
 struct Runtime<'a> {
     /// Counts what a pass achieved: a value taken from a lane, an applied
     /// transition, an effect accepted by an adapter. A pass that leaves it
@@ -1851,6 +1887,12 @@ struct Runtime<'a> {
     limits: Limits,
     /// The listeners, indexed by `ListenerId`: one today.
     listeners: Vec<ListenerRuntime>,
+    /// The transports that wait for room, at most one for each listener, in
+    /// the order in which they came.
+    newcomers: Vec<Newcomer>,
+    /// The acceptor's lane a pass reads first: the one after the last that had
+    /// a connection taken. They share what room and close credit there is.
+    first_lane: usize,
     /// The configuration of the pinned-certificate listener, if there is
     /// one (`SecurityMode::PinnedMtls`; never with another listener).
     security: Option<Security>,
@@ -1953,8 +1995,6 @@ struct Runtime<'a> {
     pending_peers: PendingPeers,
     capacity_waiters: usize,
     retiring: Retiring,
-    /// What each listener holds of the transports it accepted.
-    accepted: ListenerLoad,
     /// The clients' phase of the stop has begun: an end may be left to the
     /// next start (`left_to_the_next_start`).
     stopping: bool,
@@ -2059,6 +2099,9 @@ struct Runtime<'a> {
     /// stop, so a wake costs one failed attempt whatever the number of
     /// packets that wait, and nothing behind the head overtakes it.
     deferred_retries: usize,
+    /// The refusal of the head of `deferred_inputs` for want of a receipt:
+    /// only a collection brings one back, so no other wake grants a retry.
+    deferred_receipt: Option<Park>,
     /// When the broker last ended an exchange or applied an answer of the
     /// store. A connection that waits for a credit is closed only when
     /// nothing of the kind happened for [`CAPACITY_WAIT`]: a wait behind
@@ -2269,27 +2312,10 @@ struct Runtime<'a> {
     #[cfg(feature = "test-hooks")]
     copied_session_close: Option<SessionCloseObservation>,
 }
+/// The places left in the ordinary lane, `reservations` counted as taken.
 #[inline]
-fn ordinary_room(inputs: &VecDeque<Input>, reservations: usize, limit: usize) -> usize {
-    // Most turns use only a small fraction of the ordinary lane.
-    let upper = inputs.len() + reservations;
-    if upper + 2 <= limit {
-        return limit - upper;
-    }
-    ordinary_room_counted(inputs, reservations, limit)
-}
-
-#[cold]
-#[inline(never)]
-fn ordinary_room_counted(inputs: &VecDeque<Input>, reservations: usize, limit: usize) -> usize {
-    let occupied = inputs
-        .iter()
-        .filter(|input| {
-            !Runtime::writer_input(input)
-                && !matches!(input, Input::Deadline { .. } | Input::Continue { .. })
-        })
-        .count();
-    limit.saturating_sub(occupied + reservations)
+fn ordinary_room(inputs: &Ordered, reservations: usize, limit: usize) -> usize {
+    limit.saturating_sub(inputs.ordinary() + reservations)
 }
 impl Runtime<'_> {
     #[inline]
@@ -5099,24 +5125,9 @@ impl Runtime<'_> {
         until
     }
 
-    /// Whether another transport of `listener` may start its handshake now.
-    /// The bound counts the handshakes of each TLS listener apart, so that
-    /// stalled handshakes on one listener never hold another; a plain
-    /// listener has none. A retiring transport still in its handshake
-    /// counts against its own listener until its thread ends. While the budget is spent, pending transports
-    /// wait in the listener's backlog instead of being closed.
-    fn admits_handshake(&mut self, listener: ListenerId) -> bool {
-        let bound = self.limits.settings.tls_max_handshakes;
-        self.listeners
-            .get(listener.index())
-            .is_none_or(|on| on.tls.is_none())
-            || self.accepted.watched(listener) < bound
-            || self.handshakes(listener) < bound
-    }
-
     /// The open connections `listener` accepted.
     fn connections_of(&self, listener: ListenerId) -> usize {
-        let open = self.accepted.open(listener);
+        let open = self.listeners.get(listener.index()).map_or(0, |on| on.open);
         #[cfg(test)]
         assert_eq!(
             open,
@@ -5127,12 +5138,6 @@ impl Runtime<'_> {
             "the connections kept as open on a listener are those it accepted"
         );
         open
-    }
-
-    /// The transports of `listener` in their TLS handshake, the retiring
-    /// ones in theirs included.
-    fn handshakes(&mut self, listener: ListenerId) -> usize {
-        self.accepted.handshakes(listener)
     }
 
     /// Whether the next accepted transport waits in the acceptor's lane
@@ -5170,12 +5175,199 @@ impl Runtime<'_> {
         short(self.session_requests.departed())
     }
 
+    /// Whether the next transports `listener` accepts wait: for close credit,
+    /// or behind its newcomer.
+    pub(super) fn accept_waits(&self, listener: ListenerId) -> bool {
+        self.newcomers
+            .iter()
+            .any(|other| other.listener == listener)
+            || self.accept_waits_for_close_credit()
+    }
+
+    /// The newcomer to serve now: one whose own room has come back, as the end
+    /// of the connection it took it from is processed, else the first there is
+    /// some room for.
+    fn next_newcomer(&self) -> Option<usize> {
+        if self.accept_waits_for_close_credit() {
+            return None;
+        }
+        let own_room = |newcomer: &Newcomer| {
+            newcomer.room_of.is_some_and(|taken| {
+                !self.peers.contains_key(&taken) && !self.retiring.holds(taken)
+            })
+        };
+        let some_room = |newcomer: &Newcomer| {
+            newcomer.room_of.is_none() && !matches!(self.room(newcomer.listener), Room::Later)
+        };
+        let first = self.newcomers.iter().position(own_room);
+        first.or_else(|| self.newcomers.iter().position(some_room))
+    }
+
+    /// Whether a transport that waited for room can now be served.
+    pub(super) fn newcomer_is_ready(&self) -> bool {
+        self.next_newcomer().is_some()
+    }
+
+    /// Serves the transports that wait for room as long as there is some: they
+    /// come before those of the lanes. One that takes the room of a late
+    /// connection keeps its turn until it has it.
+    pub(super) fn accept_newcomers(&mut self) -> Result<(), Failure> {
+        while let Some(index) = self.next_newcomer() {
+            self.progress = self.progress.wrapping_add(1);
+            let newcomer = &self.newcomers[index];
+            if newcomer.room_of.is_none()
+                && let Room::Late(of) = self.room(newcomer.listener)
+            {
+                let on = self.listeners.get(of.index());
+                // None if that one had a place meanwhile: it looks again.
+                let taken = on.and_then(|on| on.places.take_room());
+                self.newcomers[index].room_of = taken.map(ConnectionGeneration::new);
+                continue;
+            }
+            let newcomer = self.newcomers.remove(index);
+            self.enter(newcomer.listener, newcomer.stream)?;
+        }
+        Ok(())
+    }
+
+    /// The room there is for the next transport of `listener`, which the
+    /// broker or the listener bounds. The connections of a listener whose TLS
+    /// handshake is not over never hold more of it than they leave, whatever
+    /// its clients do: the other listeners have some. Those that are late do
+    /// not count, as they leave theirs to a newcomer. That is done only when
+    /// none is free: the listener's own come first, then the oldest of all.
+    fn room(&self, listener: ListenerId) -> Room {
+        let Some(on) = self.listeners.get(listener.index()) else {
+            return Room::None;
+        };
+        if self.session_requests.len() >= self.limits.connections {
+            return Room::None;
+        }
+        #[cfg(test)]
+        assert_eq!(
+            on.arriving,
+            self.peers
+                .values()
+                .filter(|peer| peer.listener == listener && peer.is_arriving())
+                .count(),
+            "the arrivals of a listener are its connections whose handshake is not over"
+        );
+        // Retiring threads count against the same hard connection budget.
+        let held = self.peers.len() + self.retiring.len();
+        let of_broker = self.limits.connections.saturating_sub(held);
+        let of_listener = on.max_connections.map_or(usize::MAX, |max| {
+            max.saturating_sub(self.connections_of(listener))
+        });
+        let free = of_broker.min(of_listener);
+        if on.arriving < free {
+            return Room::Free;
+        }
+        let late = on.places.late();
+        let of_all: usize = self.listeners.iter().map(|on| on.places.late()).sum();
+        let left = (of_broker + of_all).min(of_listener.saturating_add(late));
+        let arriving = on.arriving.saturating_sub(late);
+        if arriving > 0 && arriving >= left {
+            Room::Later
+        } else if free > 0 {
+            Room::Free
+        } else if late > 0 {
+            Room::Late(listener)
+        } else if of_listener == 0 {
+            Room::None
+        } else {
+            let first = self
+                .listeners
+                .iter()
+                .filter_map(|on| Some((on.places.first_late()?, on.id)));
+            match first.min_by_key(|(number, _)| *number) {
+                Some((_, other)) => Room::Late(other),
+                None if self.listeners.iter().any(|on| on.arriving > 0) => Room::Later,
+                None => Room::None,
+            }
+        }
+    }
+
+    /// The handshake of `generation`, begun at `since`, is over. The CONNECT
+    /// timeout counts from there too: the wait for a place is the broker's.
+    fn authenticated(
+        &mut self,
+        generation: ConnectionGeneration,
+        since: Instant,
+        elapsed: Duration,
+    ) -> Result<(), Failure> {
+        let since = self.elapsed_ns(since);
+        if let Some(peer) = self.peers.get_mut(&generation) {
+            if peer.is_arriving()
+                && let Some(on) = self.listeners.get_mut(peer.listener.index())
+            {
+                on.arriving -= 1;
+            }
+            peer.created_ns = since;
+            self.peer_deadlines
+                .arm(generation, peer, self.started, self.credit_progress);
+        }
+        crate::events::lifecycle::tls_authenticated(
+            &self.events,
+            generation,
+            elapsed.as_micros() as u64,
+        )
+        .map_err(event_failure)
+    }
+
+    /// What a transport needs to become a TLS connection of `listener`; none
+    /// on a plain one.
+    fn secure_listener(&self, listener: ListenerId) -> Option<net::SecureListener> {
+        let on = self.listeners.get(listener.index())?;
+        Some(net::SecureListener {
+            config: on.tls.clone()?,
+            policy: self
+                .security
+                .as_ref()
+                .filter(|_| on.mode.is_pinned())
+                .map(|security| security.policy.clone()),
+            min_version: on.min_tls_version,
+            places: Arc::clone(&on.places),
+            handshake_timeout: self.limits.settings.bounds.tls_handshake,
+            partial_timeout: self.limits.settings.bounds.partial_packet,
+            clock: self.clock.clone(),
+            #[cfg(feature = "test-hooks")]
+            trace: (self.hooks.clone(), self.events.clone()),
+        })
+    }
+
+    /// Takes the transport `stream` of `listener`, whether it has become a
+    /// peer. When there is no room yet (`Runtime::room`) it waits for some
+    /// (`accept_newcomers`); it is refused when none can come.
     fn accept(
         &mut self,
         listener: ListenerId,
         stream: std::net::TcpStream,
     ) -> Result<bool, Failure> {
+        if matches!(self.room(listener), Room::Late(_) | Room::Later) {
+            self.newcomers.push(Newcomer {
+                listener,
+                stream,
+                room_of: None,
+            });
+            return Ok(false);
+        }
+        self.enter(listener, stream)
+    }
+
+    /// Makes a peer of the transport `stream` of `listener`, or refuses it at a
+    /// limit.
+    fn enter(
+        &mut self,
+        listener: ListenerId,
+        stream: std::net::TcpStream,
+    ) -> Result<bool, Failure> {
         // Retiring threads count against the same hard connection budget.
+        let full = self.peers.len() + self.retiring.len() >= self.limits.connections;
+        let listener_full = self
+            .listeners
+            .get(listener.index())
+            .and_then(|held| held.max_connections)
+            .is_some_and(|max| self.connections_of(listener) >= max);
         let close_reserved = self
             .peers
             .len()
@@ -5185,27 +5377,11 @@ impl Runtime<'_> {
                 future.checked_add(self.closing_inputs.len() + self.lifecycle.closes_waiting())
             })
             .is_some_and(|required| required <= self.limits.closing_inputs);
-        let code = if self.peers.len() + self.retiring.len() >= self.limits.connections
-            || !close_reserved
-            || self.session_requests.len() >= self.limits.connections
-        {
+        let sessions_full = self.session_requests.len() >= self.limits.connections;
+        let code = if full || !close_reserved || sessions_full {
             Some("connection_limit")
-        } else if let Some(max) = self
-            .listeners
-            .get(listener.index())
-            .and_then(|held| held.max_connections)
-            && self.connections_of(listener) >= max
-        {
-            Some("listener_connection_limit")
-        } else if self
-            .listeners
-            .get(listener.index())
-            .is_some_and(|listener| listener.tls.is_some())
-            && self.handshakes(listener) >= self.limits.settings.tls_max_handshakes
-        {
-            Some("tls_handshake_limit")
         } else {
-            None
+            listener_full.then_some("listener_connection_limit")
         };
         if let Some(code) = code {
             let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -5219,27 +5395,10 @@ impl Runtime<'_> {
             .map_err(|_| Failure::plain("generation_exhausted"))?;
         let ready = (self.ready_peers.clone(), self.generation.get());
         let source = stream.peer_addr().ok().map(|address| address.ip());
-        let tls = self
-            .listeners
-            .get(listener.index())
-            .and_then(|on| on.tls.clone().map(|tls| (tls, on)));
-        let io = match tls {
-            Some((tls, on)) => net::spawn_tls(
-                stream,
-                tls,
-                self.security
-                    .as_ref()
-                    .filter(|_| on.mode.is_pinned())
-                    .map(|security| security.policy.clone()),
-                on.min_tls_version,
-                self.limits.settings.bounds.tls_handshake,
-                self.limits.settings.bounds.partial_packet,
-                self.clock.clone(),
-                self.wake.clone(),
-                Some(ready),
-                #[cfg(feature = "test-hooks")]
-                (self.hooks.clone(), self.events.clone()),
-            ),
+        let secure = self.secure_listener(listener);
+        let tls = secure.is_some();
+        let io = match secure {
+            Some(secure) => net::spawn_tls(stream, secure, self.wake.clone(), Some(ready)),
             None => net::spawn_with_ready(
                 stream,
                 self.clock.clone(),
@@ -5252,13 +5411,18 @@ impl Runtime<'_> {
         .map_err(|_| Failure::plain("socket_spawn"))?;
         let sendbuf = io.send_buffer_bytes();
         let now_ns = self.elapsed_ns(crate::mono::now());
-        self.accepted.opened(listener, &io);
         self.pending_peers.insert(self.generation);
+        if let Some(on) = self.listeners.get_mut(listener.index()) {
+            on.open += 1;
+            if tls {
+                on.arriving += 1;
+            }
+        }
         self.peers.insert(
             self.generation,
             Peer {
                 io,
-                created_ns: now_ns,
+                created_ns: if tls { u64::MAX } else { now_ns },
                 connect_taken_ns: u64::MAX,
                 last_packet_ns: now_ns,
                 ingress: 0,
@@ -5584,6 +5748,7 @@ impl Runtime<'_> {
     }
 
     fn pop_deferred_front(&mut self) -> Option<Input> {
+        self.deferred_receipt = None;
         let front = self.deferred_inputs.front()?;
         if Self::is_route_packet(front) {
             self.deferred_route_packets -= 1;
@@ -5785,7 +5950,16 @@ impl Runtime<'_> {
     /// A packet the core handed back waits in order. One that was the
     /// retried head goes back to the head, and the retries stop: what is
     /// behind it waits for the same thing or for its turn.
-    fn defer(&mut self, packet: Input, retried: bool) {
+    fn defer(
+        &mut self,
+        packet: Input,
+        need: mqttiumd_contract::capacity::CapacityNeed,
+        retried: bool,
+    ) {
+        if retried || self.deferred_inputs.is_empty() {
+            self.deferred_receipt =
+                (need.resource == Resource::ReceiptSlots).then(|| self.park(need));
+        }
         if retried {
             #[cfg(test)]
             DEFERRED_RETRIES_REFUSED.with(|refused| refused.set(refused.get() + 1));
@@ -6095,12 +6269,15 @@ impl Runtime<'_> {
         // 0069, section 3): while a flight is live, its retry would be
         // refused again and spend a step of the drain, before the answers
         // that may empty the lifecycle. The answer that empties it grants
-        // the walk.
+        // the walk. A head that waits for a receipt waits for a collection.
         if !(self.owner.lifecycle_count() != 0
             && self
                 .deferred_inputs
                 .front()
                 .is_some_and(Self::is_route_packet))
+            && self
+                .deferred_receipt
+                .is_none_or(|park| self.released(&park))
         {
             self.deferred_retries = self.deferred_inputs.len();
         }
@@ -6147,28 +6324,9 @@ impl Runtime<'_> {
     fn ordinary_room(&self) -> usize {
         ordinary_room(
             &self.inputs,
-            self.deferred_inputs.len()
-                + self.will_connects.len()
-                + self.ack_inputs.len()
-                + self.aside_ordinary(),
+            self.deferred_inputs.len() + self.will_connects.len() + self.ack_inputs.len(),
             self.limits.ordinary_inputs,
         )
-    }
-    /// The inputs waiting aside that take ordinary room: those of the
-    /// writer and the deadlines keep their own charge while they wait.
-    #[inline]
-    fn aside_ordinary(&self) -> usize {
-        if self.inputs.aside().is_empty() {
-            return 0;
-        }
-        self.inputs
-            .aside()
-            .iter()
-            .filter(|(input, _)| {
-                !Self::writer_input(input)
-                    && !matches!(input, Input::Deadline { .. } | Input::Continue { .. })
-            })
-            .count()
     }
     fn writer_input(input: &Input) -> bool {
         matches!(
@@ -6979,7 +7137,10 @@ impl Runtime<'_> {
             });
         }
         if let Some(peer) = self.peers.remove(&generation) {
-            self.accepted.left(peer.listener);
+            if let Some(on) = self.listeners.get_mut(peer.listener.index()) {
+                on.open = on.open.saturating_sub(1);
+                on.arriving -= usize::from(peer.is_arriving());
+            }
             self.peer_deadlines.forget(generation, &peer, self.started);
             self.pending_peers.remove(&generation);
             self.auth.forget(generation);
@@ -7119,7 +7280,7 @@ impl Runtime<'_> {
             self.seal_inputs(generation, &mut closing);
             self.closing_generations.insert(generation, closing);
             peer.io.close();
-            self.retiring.push(peer.io);
+            self.retiring.retire(generation, peer.io);
             crate::events::lifecycle::connection_closed(
                 &self.events,
                 generation,
@@ -8215,7 +8376,6 @@ impl Runtime<'_> {
                     {
                         return Err(Failure::plain("inline_dispatch_reentered"));
                     }
-                    let aside = self.aside_ordinary();
                     // The sink is dropped where it is built, at the end of
                     // this block: moved into a drop, its whole value would
                     // be copied at every step.
@@ -8253,8 +8413,7 @@ impl Runtime<'_> {
                             terminal_effects: &mut self.terminal_effects,
                             ordinary_reserved: self.deferred_inputs.len()
                                 + self.will_connects.len()
-                                + self.ack_inputs.len()
-                                + aside,
+                                + self.ack_inputs.len(),
                             frames: &mut self.frames,
                             outgoing_bindings: &mut self.outgoing_bindings,
                             shards_active,
@@ -9978,7 +10137,7 @@ impl Runtime<'_> {
                             .map_err(event_failure)?;
                     }
                 }
-                self.defer(packet, from_retry)
+                self.defer(packet, need, from_retry)
             }
             // The effect box is emptied by the dispatch that
             // follows this pass. The packet waits for it in
@@ -9995,7 +10154,7 @@ impl Runtime<'_> {
                     && need.wake == WakeCondition::EffectAccepted =>
             {
                 self.effects_awaited = true;
-                self.defer(packet, from_retry)
+                self.defer(packet, need, from_retry)
             }
             // A credit that an admission or an exchange in
             // flight holds: the result of the store that ends
@@ -10019,7 +10178,7 @@ impl Runtime<'_> {
                         .arm(key, peer, self.started, self.credit_progress);
                     self.pending_peers.insert(key);
                 }
-                self.defer(packet, from_retry)
+                self.defer(packet, need, from_retry)
             }
             Input::Packet { connection, .. } => {
                 // No transition applied and no effect was submitted for this packet.
@@ -10099,7 +10258,7 @@ impl Runtime<'_> {
                 if need.wake == WakeCondition::ResultDelivered
                     && self.owner.retained_kept_until(token) =>
             {
-                self.defer(reissue, true);
+                self.defer(reissue, need, true);
             }
             // No order among these: the input waits aside for its release.
             other => {
@@ -10346,7 +10505,6 @@ impl Runtime<'_> {
             }
         }
         let shards_active = self.shards.is_some();
-        let aside = self.aside_ordinary();
         let mut sink = Sink {
             writer: &mut self.writer,
             limits: &self.limits,
@@ -10380,8 +10538,7 @@ impl Runtime<'_> {
             terminal_effects: &mut self.terminal_effects,
             ordinary_reserved: self.deferred_inputs.len()
                 + self.will_connects.len()
-                + self.ack_inputs.len()
-                + aside,
+                + self.ack_inputs.len(),
             frames: &mut self.frames,
             outgoing_bindings: &mut self.outgoing_bindings,
             shards_active,
@@ -13925,14 +14082,9 @@ impl Runtime<'_> {
                                 }
                                 total_drained += 1;
                                 match incoming {
-                                    net::Incoming::Authenticated { elapsed } => {
+                                    net::Incoming::Authenticated { since, elapsed } => {
                                         non_ack_drained += 1;
-                                        crate::events::lifecycle::tls_authenticated(
-                                            &self.events,
-                                            generation,
-                                            elapsed.as_micros() as u64,
-                                        )
-                                        .map_err(event_failure)?;
+                                        self.authenticated(generation, since, elapsed)?;
                                     }
                                     net::Incoming::Packet {
                                         first,
@@ -14178,13 +14330,8 @@ impl Runtime<'_> {
                                 self.progress = self.progress.wrapping_add(1);
                             }
                             match incoming {
-                                Ok(net::Incoming::Authenticated { elapsed }) => {
-                                    crate::events::lifecycle::tls_authenticated(
-                                        &self.events,
-                                        generation,
-                                        elapsed.as_micros() as u64,
-                                    )
-                                    .map_err(event_failure)?;
+                                Ok(net::Incoming::Authenticated { since, elapsed }) => {
+                                    self.authenticated(generation, since, elapsed)?;
                                 }
                                 Ok(net::Incoming::Packet {
                                     first,
@@ -16016,7 +16163,6 @@ mod lane;
 // queue, the kept bits and the conditions only.
 #[allow(dead_code)]
 mod lifecycle_queue;
-mod listener_load;
 mod peer_deadlines;
 pub mod reload;
 mod retiring;
@@ -16032,7 +16178,6 @@ pub(crate) mod turns;
 mod wait_bound;
 pub(crate) mod waiting_frames;
 use lane::{Closes, Lane, Ordered, Park, Releases, Results};
-use listener_load::ListenerLoad;
 use peer_deadlines::{PeerDeadline, PeerDeadlines};
 use retiring::Retiring;
 use session_deadlines::{CHECKPOINT_LATE, CHECKPOINT_PERIOD, SessionDeadlines};

@@ -31,6 +31,7 @@ use crate::wake::Wake;
 
 #[cfg(all(loom, test))]
 mod activity_loom_tests;
+mod arrival;
 #[cfg(test)]
 mod half_close_tests;
 #[cfg(all(loom, test))]
@@ -38,6 +39,7 @@ mod loom_tests;
 pub(crate) mod reactor;
 mod tls;
 
+pub(crate) use arrival::{Listener as SecureListener, Places};
 use reactor::{Driven, Link, Reactors, Turn};
 
 pub const INPUT_SLOTS: usize = 32;
@@ -77,6 +79,9 @@ const SEGMENTED_PAYLOAD_THRESHOLD: usize = 1_024;
 #[derive(Debug)]
 pub enum Incoming {
     Authenticated {
+        /// The instant the handshake began, from which the CONNECT is
+        /// waited for too.
+        since: Instant,
         elapsed: Duration,
     },
     Packet {
@@ -1087,9 +1092,8 @@ pub(super) struct ConnCore {
     /// Boxed: a connection without shards pays a pointer, not the route.
     shard_route: OnceLock<Box<ShardIoRoute>>,
     pub(super) principal: Option<Box<OnceLock<Principal>>>,
-    /// A TLS transport whose handshake has not ended, whatever its
-    /// listener asks of the client's certificate.
-    pub(super) handshaking: AtomicBool,
+    /// How far a TLS transport has come towards its handshake.
+    stage: arrival::Stage,
     to_core: Mutex<ToCoreState>,
     outgoing: Mutex<OutgoingState>,
     #[cfg(test)]
@@ -1605,7 +1609,7 @@ impl ConnCore {
             shard_route_active: AtomicBool::new(false),
             shard_route: OnceLock::new(),
             principal: is_tls.then(|| Box::new(OnceLock::new())),
-            handshaking: AtomicBool::new(is_tls),
+            stage: arrival::Stage::new(is_tls),
             to_core: Mutex::new(ToCoreState {
                 incoming: VecDeque::new(),
                 written: VecDeque::new(),
@@ -3785,20 +3789,6 @@ struct Terminal {
     observed_ns: Option<u64>,
 }
 
-/// Whether a transport is still in its TLS handshake, whoever holds the
-/// transport and after it is gone.
-pub(crate) struct HandshakeWatch(Weak<ConnCore>);
-
-impl HandshakeWatch {
-    /// The handshake has neither succeeded nor ended with its transport's
-    /// task.
-    pub(crate) fn is_pending(&self) -> bool {
-        self.0.upgrade().is_some_and(|core| {
-            core.handshaking.load(Ordering::Acquire) && !core.link.is_finished()
-        })
-    }
-}
-
 /// The owner's handle on a connection's bounded lanes and transport lifecycle.
 /// In release builds this is a single 8-byte `Arc<ConnCore>`.
 pub struct Connection {
@@ -3955,6 +3945,7 @@ pub fn spawn_with_clock(stream: TcpStream, clock: Arc<dyn SessionClock>) -> io::
 }
 
 /// The shared core of one connection and the socket settings both transports share.
+#[cfg(test)]
 fn open(
     stream: TcpStream,
     wake: Wake,
@@ -4116,75 +4107,28 @@ fn spawn_plain_on_pool(
     Ok(connection)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// A connection a TLS listener accepted: it waits for its client, then for
+/// one of the places of `listener`, before it has a TLS state (`arrival`).
 pub(crate) fn spawn_tls(
     stream: TcpStream,
-    config: Arc<rustls::ServerConfig>,
-    policy: Option<Arc<Policy>>,
-    min_version: rustls::ProtocolVersion,
-    handshake_timeout: Duration,
-    partial_timeout: Duration,
-    clock: Arc<dyn SessionClock>,
+    listener: SecureListener,
     wake: Wake,
     ready: Option<(Arc<ReadyQueue>, u64)>,
-    #[cfg(feature = "test-hooks")] trace: (crate::writer::Hooks, crate::events::Events),
 ) -> io::Result<Connection> {
-    let (core, connection) = open(stream, wake, ready, true)?;
-    let state = rustls::ServerConnection::new(config).map_err(io::Error::other)?;
-    let mut task = tls::Task {
-        core: core.clone(),
-        state,
-        clock,
-        policy,
-        min_version,
-        stalled: None,
-        machine: tls::Machine::new()
-            .with_handshake_timeout(handshake_timeout)
-            .with_partial_timeout(partial_timeout),
-        #[cfg(feature = "test-hooks")]
-        trace,
-    };
-    task.state
-        .set_buffer_limit(Some(crate::security::TLS_BUFFER_BYTES));
-    Reactors::shared()?.register(&core.link, Box::new(task));
-    Ok(connection)
+    spawn_tls_on(Reactors::shared()?, stream, listener, wake, ready)
 }
 
-/// `spawn_tls` on `pool` (tests): a test that stops the task in a hook
-/// stops a thread of a pool of its own, not one another test's
-/// connections share.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
+/// `spawn_tls` on `pool`: a test that stops the task in a hook stops a thread
+/// of a pool of its own, not one another test's connections share.
 pub(crate) fn spawn_tls_on(
     pool: &Reactors,
     stream: TcpStream,
-    config: Arc<rustls::ServerConfig>,
-    policy: Option<Arc<Policy>>,
-    min_version: rustls::ProtocolVersion,
-    handshake_timeout: Duration,
-    partial_timeout: Duration,
-    clock: Arc<dyn SessionClock>,
+    listener: SecureListener,
     wake: Wake,
     ready: Option<(Arc<ReadyQueue>, u64)>,
-    #[cfg(feature = "test-hooks")] trace: (crate::writer::Hooks, crate::events::Events),
 ) -> io::Result<Connection> {
     let (core, connection) = open_on(pool, stream, wake, ready, true)?;
-    let state = rustls::ServerConnection::new(config).map_err(io::Error::other)?;
-    let mut task = tls::Task {
-        core: core.clone(),
-        state,
-        clock,
-        policy,
-        min_version,
-        stalled: None,
-        machine: tls::Machine::new()
-            .with_handshake_timeout(handshake_timeout)
-            .with_partial_timeout(partial_timeout),
-        #[cfg(feature = "test-hooks")]
-        trace,
-    };
-    task.state
-        .set_buffer_limit(Some(crate::security::TLS_BUFFER_BYTES));
+    let task = arrival::Secure::Arriving(arrival::Arrival::new(core.clone(), listener));
     pool.register(&core.link, Box::new(task));
     Ok(connection)
 }
@@ -4389,16 +4333,6 @@ impl Connection {
     #[inline]
     pub fn is_tls(&self) -> bool {
         self.core.principal.is_some()
-    }
-
-    #[inline]
-    pub fn is_authenticating(&self) -> bool {
-        self.core.handshaking.load(Ordering::Acquire)
-    }
-
-    /// Its handshake, to be looked at without the connection.
-    pub(crate) fn handshake_watch(&self) -> HandshakeWatch {
-        HandshakeWatch(Arc::downgrade(&self.core))
     }
 
     #[inline]
@@ -7193,6 +7127,7 @@ mod tests {
         let (effect, key) = correlation(1).unwrap();
         let mut stalled = Some(Box::new(StalledState {
             held: VecDeque::from([Incoming::Authenticated {
+                since: Instant::now(),
                 elapsed: Duration::ZERO,
             }]),
             ..StalledState::default()
@@ -7297,6 +7232,7 @@ mod tests {
         let core = &connection.core;
         let mut initial: Vec<_> = (0..INPUT_SLOTS)
             .map(|_| Incoming::Authenticated {
+                since: Instant::now(),
                 elapsed: Duration::ZERO,
             })
             .collect();
@@ -11268,7 +11204,7 @@ mod tests {
 
             wait_task_rests(&conn1, "subtest A conn1 initial");
             wait_task_rests(&conn2, "subtest A conn2 initial");
-            assert_eq!(pool.blocked_bound_for_test(0), None);
+            assert_eq!(pool.settled_bound_for_test(0), None);
 
             let mut drained = Vec::new();
             ready.drain_into(&mut drained);
@@ -11289,7 +11225,7 @@ mod tests {
                 .unwrap();
             drop(peer2);
             wait_gate_deferred(&gate, 2, "subtest A conn2 deferred second");
-            assert_eq!(pool.blocked_bound_for_test(0), None);
+            assert_eq!(pool.settled_bound_for_test(0), None);
 
             {
                 let _hold = pool.hold();
@@ -11382,7 +11318,7 @@ mod tests {
 
             wait_task_rests(&conn1, "subtest B conn1 initial");
             wait_task_rests(&conn2, "subtest B conn2 initial");
-            assert_eq!(pool.blocked_bound_for_test(0), None);
+            assert_eq!(pool.settled_bound_for_test(0), None);
 
             let mut drained = Vec::new();
             ready.drain_into(&mut drained);
@@ -11400,7 +11336,7 @@ mod tests {
             armed.store(true, Ordering::SeqCst);
             conn2.core.link.notify();
             wait_gate_deferred(&gate, 2, "subtest B conn2 deferred second");
-            assert_eq!(pool.blocked_bound_for_test(0), None);
+            assert_eq!(pool.settled_bound_for_test(0), None);
 
             {
                 let _hold = pool.hold();
@@ -11934,7 +11870,7 @@ mod tests {
 
         wait_task_rests(&conn1, "slow-turn conn1 initial");
         wait_task_rests(&conn2, "slow-turn conn2 initial");
-        assert_eq!(pool.blocked_bound_for_test(0), None);
+        assert_eq!(pool.settled_bound_for_test(0), None);
         let mut drained = Vec::new();
         ready.drain_into(&mut drained);
         let _ = conn1.take_activity();
@@ -11946,7 +11882,7 @@ mod tests {
         armed.store(true, Ordering::SeqCst);
         core2.link.notify();
         wait_gate_deferred(&gate, 2, "slow-turn conn2 deferred second");
-        assert_eq!(pool.blocked_bound_for_test(0), None);
+        assert_eq!(pool.settled_bound_for_test(0), None);
 
         {
             let _hold = pool.hold();
@@ -12037,7 +11973,7 @@ mod tests {
             reactor::ungate_new_links_for_test(&gate);
             wait_task_rests(&conn1, "interrupted conn1 initial");
             wait_task_rests(&conn2, "interrupted conn2 initial");
-            assert_eq!(pool.blocked_bound_for_test(0), None);
+            assert_eq!(pool.settled_bound_for_test(0), None);
             let mut drained = Vec::new();
             ready.drain_into(&mut drained);
             let _ = conn1.take_activity();
@@ -12054,7 +11990,7 @@ mod tests {
             wait_gate_deferred(&gate, 1, "interrupted conn1 deferred");
             peer2.write_all(&[0xc0, 0]).unwrap();
             wait_gate_deferred(&gate, 2, "interrupted conn2 deferred");
-            assert_eq!(pool.blocked_bound_for_test(0), None);
+            assert_eq!(pool.settled_bound_for_test(0), None);
 
             {
                 let _hold = pool.hold();
@@ -12345,7 +12281,7 @@ mod tests {
 
             wait_task_rests(&conn1, "custom-clock conn1 initial");
             wait_task_rests(&conn2, "custom-clock conn2 initial");
-            assert_eq!(pool.blocked_bound_for_test(0), None);
+            assert_eq!(pool.settled_bound_for_test(0), None);
             let mut drained = Vec::new();
             ready.drain_into(&mut drained);
             let _ = conn1.take_activity();
@@ -12358,7 +12294,7 @@ mod tests {
             armed.store(true, Ordering::SeqCst);
             peer2.write_all(&[0xc0, 0]).unwrap();
             wait_gate_deferred(&gate, 2, "custom-clock conn2 deferred second");
-            assert_eq!(pool.blocked_bound_for_test(0), None);
+            assert_eq!(pool.settled_bound_for_test(0), None);
 
             {
                 let _hold = pool.hold();

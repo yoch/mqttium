@@ -108,11 +108,11 @@ in its `restart_required` record.
 | `mqttiumd_log_checkpoint_bytes` | Size of the log of `mqttiumd_storage_mode log` before a checkpoint compacts it into a new image | 134,217,728 bytes | 16,777,216 to 1,073,741,824 bytes | Raising checkpoints less often, at the cost of more disk (while an image is written, the next segment may reach twice the value) and a longer start-up replay; lowering bounds both, at the cost of more frequent image writes |
 | `mqttiumd_startup_timeout` | Time the store may take to open, and the broker epoch to be written, without completing a step (pages checked, a row read, a record of the log replayed, 16 MiB of a new image synced) before the start is refused with `startup_deadline`, and bound of each later step of the start-up, each from its own start: a recovery page (`recovery_deadline`), the queued counts (`queued_counts_deadline`), the collection of closed receipts (`startup_collection_deadline`, from the last pass that removed some), the registration of the run's receipts (`receipt_registration_deadline`), the access policy's reconciliation (`startup_reconcile_deadline`, from the last page it read or session it ended) and, with delivery shards, the registration of every shard's receipts, one bound for them all (`shard_startup_deadline`, `shard_receipt_registration_deadline`) | 60 s | 10 to 600 s | A large store or a long `log` replay does not need it raised: it advances. Raising tolerates a disk that stops answering for longer; it also delays the refusal of a start-up that cannot end |
 | `mqttiumd_stop_timeout` | Time a phase of the stop may take without completing a step (a connection closed, a command committed, 16 MiB of the last image synced) before it is given up and the stop reported incomplete (`shutdown_incomplete`): the clients, then their transports, the delivery shards and the store | 60 s | 5 to 600 s | Many clients or a large final image do not need it raised: the stop advances. Raising tolerates a disk that stops answering for longer; it also delays the exit of a broker whose store does not answer |
-| `mqttiumd_connect_timeout` | Time from a connection's acceptance to the reception of its CONNECT, and then, from the instant the broker takes that CONNECT, the budget of what the broker does for it until its CONNACK enters the connection's output, judged at the start of the broker's first turn past it; a connection still pending past either is closed (`connect_deadline`, or `server_busy` after a busy CONNACK). The session open's prompt resolution waits a third of it, and at most the fixed 10 s resolution delay (from a CONNECT timeout of 30 s up it is that delay), and a CONNECT past it is never advanced: with no takeover begun for it (no live connection of its ClientID selected for closure), one whose password check or its verdict, reload hold, Will lookup or session open not yet with the owner still waits is answered Server busy at it; one whose takeover began, or whose open was planned or may still commit in the store, is closed without a CONNACK | 3 s | 1 to 60 s | Raising lets a burst of reconnections on a slow disk complete, at the cost of holding unauthenticated connections longer; lowering closes slow or silent clients sooner. A CONNECT for which a takeover began has that budget extended once by a fixed 2 s (the close-flush fallback of the connection it replaces), the total measured from the take, with no part of it reserved for the store |
+| `mqttiumd_connect_timeout` | Time from a connection's acceptance, or on a TLS listener from the start of its handshake, to the reception of its CONNECT, and then, from the instant the broker takes that CONNECT, the budget of what the broker does for it until its CONNACK enters the connection's output, judged at the start of the broker's first turn past it; a connection still pending past either is closed (`connect_deadline`, or `server_busy` after a busy CONNACK). The session open's prompt resolution waits a third of it, and at most the fixed 10 s resolution delay (from a CONNECT timeout of 30 s up it is that delay), and a CONNECT past it is never advanced: with no takeover begun for it (no live connection of its ClientID selected for closure), one whose password check or its verdict, reload hold, Will lookup or session open not yet with the owner still waits is answered Server busy at it; one whose takeover began, or whose open was planned or may still commit in the store, is closed without a CONNACK | 3 s | 1 to 60 s | Raising lets a burst of reconnections on a slow disk complete, at the cost of holding unauthenticated connections longer; lowering closes slow or silent clients sooner. A CONNECT for which a takeover began has that budget extended once by a fixed 2 s (the close-flush fallback of the connection it replaces), the total measured from the take, with no part of it reserved for the store |
 | `mqttiumd_credit_timeout` | Silence of the broker (no credit returned, no store answer applied) a publication waiting for a credit tolerates before its connection is closed (`input_capacity`) | 5 s | 1 to 60 s | Raising keeps a publisher waiting through a longer store stall; lowering closes it sooner, its session kept |
 | `mqttiumd_partial_packet_timeout` | Time a peer may take to finish a packet it started, counted from the first moment no more of its bytes are there to read; past it the connection ends (`partial_packet_timeout`) | 5 s | 1 to 120 s | Raising serves peers on slow or lossy links that send large packets in pieces, at the cost of holding a started packet's memory (up to the packet bound) longer for a peer that never finishes; lowering frees it sooner. It does not change the fixed 5 s for which a deadline charged to the peer waits while what the peer sent is read (see [Bounds and transport](#bounds-and-transport)) |
-| `mqttiumd_tls_handshake_timeout` | Time a TLS handshake may take from the accept, on every TLS listener, before `tls_handshake_deadline` closes it | 2 s | 1 to 30 s | Raising serves clients on slow links or with slow certificate checks, at the cost of holding a handshake place longer for a client that never finishes; lowering frees places sooner. With a TLS listener it must stay shorter than `mqttiumd_connect_timeout`, which counts from the accept, the handshake included: otherwise the start and `check-config` refuse the configuration |
-| `mqttiumd_tls_max_handshakes` | TLS handshakes in progress at once on each TLS listener, counted apart so that one listener's stalled handshakes never hold another; the next connections of that listener wait in its backlog | 64 | 8 to 1,024 | Raising accepts a reconnection storm faster, at the cost of the CPU and memory of more concurrent unauthenticated handshakes; lowering bounds them more tightly and lengthens the wait in the backlog. A TLS listener's `max_connections` bounds its handshakes too: a value written above it draws a start-up warning, the smaller bound holding |
+| `mqttiumd_tls_handshake_timeout` | Time a client of a TLS listener may take to send its first TLS record, from the accept, and then time its handshake may take, from the place it is given (`mqttiumd_tls_max_handshakes`); past either `tls_handshake_deadline` closes it. The wait for a place, between the two, is the broker's and is not counted | 2 s | 1 to 30 s | Raising serves clients on slow links or with slow certificate checks, at the cost of holding a silent connection, or a handshake place for a client that never finishes, longer; lowering frees them sooner. With a TLS listener it must stay shorter than `mqttiumd_connect_timeout`, which counts from the same place there: otherwise the start and `check-config` refuse the configuration |
+| `mqttiumd_tls_max_handshakes` | TLS handshakes in progress at once on each TLS listener, counted apart so that one listener's stalled handshakes never hold another; the next clients of that listener wait, accepted, for a place | 64 | 8 to 1,024 | Raising accepts a reconnection storm faster, at the cost of the CPU and memory of more concurrent unauthenticated handshakes; lowering bounds them more tightly and lengthens the wait for a place. A TLS listener's `max_connections` bounds its handshakes too: a value written above it draws a start-up warning, the smaller bound holding |
 | `mqttiumd_tls_chain_certificates` | Certificates of a client's chain, its leaf included, on a listener that requires client certificates; the chain stays within 32,768 bytes in all | 4 | 4 to 10 | Raising admits deeper client PKIs (more intermediates), at the cost of more signature checks per handshake |
 | `mqttiumd_tls_certificate_bytes` | Size of each certificate of a client's chain, on a listener that requires client certificates; the chain stays within 32,768 bytes in all | 8,192 bytes | 8,192 to 16,384 bytes | Raising admits certificates with large extensions, at the cost of more bytes parsed per unauthenticated handshake |
 | `mqttiumd_auth_per_source` | Password checks of one source address queued or running at once; its next CONNECTs wait their turn within the CONNECT timeout, at most four times this many (at least 64) | 4 | 1 to 64 | Raising serves many clients behind one address (a gateway, a NAT) sooner while other addresses also connect, at the cost of a larger share of the checks one address can take from the others; lowering bounds that share more tightly |
@@ -602,25 +602,49 @@ with it, at sixteen connections.
 | CONNECTs waiting their turn for a password check, in all | - | 128 to 4,096 |
 | The same, of one source address | - | 64, or four times `mqttiumd_auth_per_source` when that is more |
 
-On each TLS listener, a connection is authenticating from its accept until
-its handshake completes, and at most 64 are at once by default. While that
-many are, the
-listener takes no further connection: the next ones wait in its TCP backlog,
-neither refused nor answered, and are taken in order as handshakes complete,
-fail or reach their 2-second deadline (`mqttiumd_tls_handshake_timeout`;
-`connection_closed` with
-`tls_handshake_deadline`); connections already established are served
-meanwhile. The frozen reception profile refused such a connection
-(`connection_refused` with `tls_handshake_limit`); since commit `bf7d72ee`
-the product holds it back instead
-([record 0082](decisions/0082-tls-handshake-budget-backlog.md)). The
-refusal remains only for a connection taken while the count is reached. The
-connection limit applies to the TLS listener as to the cleartext one: with
-`--max-connections` transports open (4,096 by default, each established
-with a session of its own), the next connection is taken and closed at once
-without a byte (`connection_refused` with `connection_limit`); when one
-ends, a new one is served. `crates/mqttiumd/tests/limits_wire.rs` drives
-both limits.
+A TLS listener accepts a connection at once, as a plain one does. The
+connection waits without TLS state until its client has sent its first TLS
+record whole, and takes one of the listener's places for handshakes then, 64 by
+default. While they are all taken, the next clients wait for one in the order
+in which the broker finds their records whole, close to that of their arrival,
+and are served as handshakes complete, fail or reach their 2-second deadline
+(`mqttiumd_tls_handshake_timeout`). So a client that connects and sends
+nothing, or only the beginning of a record, holds no place, and delays nobody:
+it is closed two seconds after its accept (`connection_closed` with
+`tls_handshake_deadline`). One that sends a whole record and then stops
+does hold its place for two seconds. Connections already established are served
+meanwhile ([record 0082](decisions/0082-tls-handshake-budget-backlog.md)).
+
+Until its handshake timeout, a silent client loses its room only when a new
+client needs it: the broker is full, or its listener is at its own
+`max_connections`. In detail:
+
+- The connection limit (`max_connections`, 4,096 by default, of the listener or
+  of the broker) counts the TLS connections that wait too. A listener accepts
+  no more as long as those whose handshake is not over hold as much room as
+  they leave to the others: a flood on one listener leaves them half the room.
+  Past that, its next clients wait in the kernel's queue, and those of the
+  other listeners are served. That wait is the rule and not a fault: behind
+  4,000 clients of its own listener that took up to 1.5 seconds to speak, one
+  was served after 2.5 seconds.
+- A client that has sent no whole record an eighth of
+  `mqttiumd_tls_handshake_timeout` after its accept, 0.25 seconds by default,
+  is late. It keeps its connection and is served if it speaks later, but its
+  room counts as one left to the others. When none is free, a new client has
+  the room of the oldest late one, of its own listener first, unless that one
+  has begun its handshake. The late one is closed (`connection_closed` with
+  `connection_limit`) and has to come again. A client that sends its first
+  record in time is never closed for another, nor is a plain connection.
+- Late clients that speak, and begin their handshake, take back what they left
+  to the others: at most `mqttiumd_tls_max_handshakes` rooms on a listener (64
+  by default), each for one handshake timeout.
+- When no client is late, a new one waits for a handshake to end. With none
+  under way it is taken and closed at once without a byte
+  (`connection_refused` with `connection_limit`, or
+  `listener_connection_limit`); when a connection ends, a new one is served.
+
+`crates/mqttiumd/tests/limits_wire.rs` and
+`crates/mqttiumd/tests/listeners_wire.rs` drive these limits.
 
 Each connection takes a file descriptor, and the broker keeps some for
 itself, so that the store, the journal, a reload and the stop still open
@@ -712,8 +736,9 @@ for each session the broker can hold (`global_max_clients`) whatever
 `--max-connections`
 ([ADR 0061](decisions/0061-session-exchange-bound.md)), and a separate
 outgoing delivery table of 65,536 entries with 64 MiB of loaded payload: one
-entry for every reference the durable account admits, since a restart hands
-that table every stored delivery, those queued for absent sessions included.
+entry for every reference the durable account admits. A restart gives an entry
+to each stored delivery already claimed for its client; those still queued stay
+in the store until their session has room to send them.
 The outgoing identifier bindings (a PUBREL's packet identifier bound to its
 delivery until PUBCOMP) are bounded by that table: 65,536 per owner, the
 coordinator and each delivery shard alike, whatever `--max-connections`, since

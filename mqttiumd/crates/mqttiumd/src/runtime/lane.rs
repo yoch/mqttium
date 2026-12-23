@@ -23,7 +23,7 @@
 //! one of them, so an untried input is never hidden by the removal of a
 //! refused one, and an input removed is never counted again.
 
-use super::{Failure, Input, closing_generation, note_end_visited};
+use super::{Failure, Input, Runtime, closing_generation, note_end_visited};
 use mqttiumd_contract::capacity::CapacityNeed;
 use mqttiumd_contract::flat_map::SegmentedSet;
 use mqttiumd_contract::ids::ConnectionGeneration;
@@ -489,6 +489,9 @@ pub(super) struct Ordered {
     /// The answers of the writer's business lane the lane holds, queued,
     /// parked or aside (`is_reply`).
     replies: usize,
+    /// Those that take ordinary room, queued, parked or aside
+    /// (`takes_ordinary_room`).
+    ordinary: usize,
 }
 
 /// An answer of the writer's business lane: a result of the store or the
@@ -499,17 +502,40 @@ fn is_reply(input: &Input) -> bool {
     matches!(input, Input::StoreResult { .. } | Input::WillPage { .. })
 }
 
+/// Whether `input` takes ordinary room (`Runtime::ordinary_room`): the
+/// answers of the writer, the deadlines and the continuations keep their
+/// own charge, wherever they wait.
+#[inline(always)]
+fn takes_ordinary_room(input: &Input) -> bool {
+    !Runtime::writer_input(input)
+        && !matches!(input, Input::Deadline { .. } | Input::Continue { .. })
+}
+
 impl Ordered {
+    /// One more input held.
+    #[inline(always)]
+    fn enter(&mut self, input: &Input) {
+        self.replies += usize::from(is_reply(input));
+        self.ordinary += usize::from(takes_ordinary_room(input));
+    }
+
+    /// One input less.
+    #[inline(always)]
+    fn leave(&mut self, input: &Input) {
+        self.replies -= usize::from(is_reply(input));
+        self.ordinary -= usize::from(takes_ordinary_room(input));
+    }
+
     #[inline]
     pub(super) fn push_back(&mut self, input: Input) {
-        self.replies += usize::from(is_reply(&input));
+        self.enter(&input);
         self.queue.push_back(input);
     }
 
     /// An input ahead of everything, a parked head included.
     #[inline]
     pub(super) fn push_front(&mut self, input: Input) {
-        self.replies += usize::from(is_reply(&input));
+        self.enter(&input);
         self.queue.push_front(input);
         if let Some((index, _)) = self.parked.as_mut() {
             *index += 1;
@@ -527,6 +553,12 @@ impl Ordered {
     #[inline]
     pub(super) fn replies(&self) -> usize {
         self.replies
+    }
+
+    /// The inputs held that take ordinary room: a counter too.
+    #[inline]
+    pub(super) fn ordinary(&self) -> usize {
+        self.ordinary
     }
 
     /// The parked head, when it is the next input of the lane.
@@ -550,7 +582,7 @@ impl Ordered {
     #[inline]
     pub(super) fn pop_front(&mut self) -> Option<Input> {
         let input = self.queue.pop_front()?;
-        self.replies -= usize::from(is_reply(&input));
+        self.leave(&input);
         match self.parked.as_mut() {
             Some((0, _)) => self.parked = None,
             Some((index, _)) => *index -= 1,
@@ -562,14 +594,14 @@ impl Ordered {
     /// The input just taken from the front waits there for `park`; what
     /// is behind it waits for it.
     pub(super) fn park_front(&mut self, input: Input, park: Park) {
-        self.replies += usize::from(is_reply(&input));
+        self.enter(&input);
         self.queue.push_front(input);
         self.parked = Some((0, park));
     }
 
     /// A refused input with no order among the others waits aside.
     pub(super) fn park_aside(&mut self, input: Input, park: Park) {
-        self.replies += usize::from(is_reply(&input));
+        self.enter(&input);
         self.aside.push((input, park));
     }
 
@@ -643,11 +675,16 @@ impl Ordered {
         self.parked = None;
         self.aside.clear();
         self.replies = 0;
+        self.ordinary = 0;
     }
 
-    /// The answers counted again after a removal by predicate.
+    /// Both counts made again after a removal by predicate.
     fn recount(&mut self) {
         self.replies = self.all().filter(|input| is_reply(input)).count();
+        self.ordinary = self
+            .all()
+            .filter(|input| takes_ordinary_room(input))
+            .count();
     }
 
     /// Every queued input, out of the lane, in order. Tests.
@@ -657,11 +694,9 @@ impl Ordered {
         all: std::ops::RangeFull,
     ) -> std::collections::vec_deque::Drain<'_, Input> {
         self.parked = None;
-        self.replies = self
-            .aside
-            .iter()
-            .filter(|(input, _)| is_reply(input))
-            .count();
+        let aside = || self.aside.iter().map(|(input, _)| input);
+        self.replies = aside().filter(|input| is_reply(input)).count();
+        self.ordinary = aside().filter(|input| takes_ordinary_room(input)).count();
         self.queue.drain(all)
     }
 
@@ -669,7 +704,7 @@ impl Ordered {
     #[cfg(test)]
     pub(super) fn remove(&mut self, index: usize) -> Option<Input> {
         let input = self.queue.remove(index)?;
-        self.replies -= usize::from(is_reply(&input));
+        self.leave(&input);
         match self.parked {
             Some((at, _)) if at == index => self.parked = None,
             Some((ref mut at, _)) if *at > index => *at -= 1,
@@ -717,13 +752,12 @@ impl IntoIterator for Ordered {
 /// New inputs, none parked.
 impl From<VecDeque<Input>> for Ordered {
     fn from(queue: VecDeque<Input>) -> Self {
-        let replies = queue.iter().filter(|input| is_reply(input)).count();
-        Self {
+        let mut lane = Self {
             queue,
-            parked: None,
-            aside: Vec::new(),
-            replies,
-        }
+            ..Self::default()
+        };
+        lane.recount();
+        lane
     }
 }
 
@@ -743,7 +777,8 @@ impl std::fmt::Debug for Ordered {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mqttiumd_contract::ids::ConnectionGeneration;
+    use mqttiumd_contract::capacity::WorkUnits;
+    use mqttiumd_contract::ids::{ConnectionGeneration, ContinuationId};
 
     fn input(n: u64) -> Input {
         Input::ConnectionClosed {
@@ -876,6 +911,54 @@ mod tests {
                 .map(|(i, _)| i)
                 .eq([input(4), input(3)].iter())
         );
+    }
+
+    /// Whatever comes in, waits, leaves or is dropped, the room taken is
+    /// what a scan of the queue and of the inputs aside counts.
+    #[test]
+    fn the_ordinary_count_is_what_a_scan_finds() {
+        let roomless = || Input::Continue {
+            continuation: ContinuationId::new(0),
+            budget: WorkUnits::new(1),
+        };
+        let takes_room = |held: &Input| *held != roomless();
+        let mut lane = Ordered::default();
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut waited = 0;
+        for n in 0..5_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let next = if state >> 32 & 1 == 0 {
+                roomless()
+            } else {
+                input(n)
+            };
+            match state % 9 {
+                0..=2 => lane.push_back(next),
+                3 => lane.push_front(next),
+                4 | 5 => {
+                    if let Some(taken) = lane.pop_front() {
+                        lane.park_aside(taken, park());
+                    }
+                }
+                6 => {
+                    lane.pop_front();
+                }
+                7 if state >> 40 & 7 == 0 => {
+                    lane.release_aside(|_| true);
+                }
+                8 if state >> 40 & 15 == 0 => lane.retain(takes_room),
+                8 if state >> 40 & 63 == 1 => lane.clear(),
+                _ => {}
+            }
+            assert_eq!(
+                lane.ordinary(),
+                lane.all().filter(|held| takes_room(held)).count()
+            );
+            waited += usize::from(lane.aside().iter().any(|(held, _)| takes_room(held)));
+        }
+        assert!(waited > 1_000, "inputs waited aside: {waited}");
     }
 
     /// Whatever comes in, is refused, leaves or is dropped, the look-up of

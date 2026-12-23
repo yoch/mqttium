@@ -2273,6 +2273,9 @@ fn an_image_is_the_state_at_its_rotation_whatever_comes_and_goes_since() {
     assert!(!next.exists());
     traffic.store_one();
     assert!(next.exists());
+    // However late the image is, the log stays under its threshold and its
+    // cap: no second rotation, no frame refused.
+    traffic.world.store.set_checkpoint_bytes(u64::MAX);
     let then = traffic.world.store.snapshot().unwrap();
 
     (0..200).for_each(|_| traffic.turn());
@@ -2280,6 +2283,8 @@ fn an_image_is_the_state_at_its_rotation_whatever_comes_and_goes_since() {
     open.send(()).unwrap();
     while next.exists() {
         traffic.turn();
+        // An image that takes seconds must not meet the limits of the store.
+        std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(traffic.world.store.checkpoint_stats().rotations, 1);
     assert_eq!(SqliteStore::inspect(&path).unwrap(), then);

@@ -9,8 +9,8 @@
 use super::*;
 use std::sync::atomic::AtomicBool;
 
-/// The connections of these cases are accepted at the product's instant:
-/// the CONNECT deadline they meet is the product's own.
+/// A connection whose CONNECT is the subject of its case, accepted at the
+/// product's instant: the CONNECT deadline it meets is the product's own.
 fn peer(runtime: &mut Runtime<'_>) -> (ConnectionGeneration, TcpStream) {
     super::accepted_peer(runtime)
 }
@@ -36,13 +36,14 @@ impl Drop for Untick {
 }
 
 /// A client connected with no Keep Alive, whose session outlives its
-/// connection unless `expiry` says otherwise.
+/// connection unless `expiry` says otherwise: part of a case's set-up, its
+/// CONNECT waits for the store as long as the test does.
 pub(super) fn connected(
     runtime: &mut Runtime<'_>,
     client_id: &[u8],
     expiry: SessionExpiry,
 ) -> (ConnectionGeneration, TcpStream) {
-    let (generation, mut client) = peer(runtime);
+    let (generation, mut client) = super::peer(runtime);
     let connect = codec::Connect {
         keep_alive: 0,
         expiry,
