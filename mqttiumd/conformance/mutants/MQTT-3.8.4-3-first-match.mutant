@@ -1,22 +1,21 @@
 diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/replay.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/replay.rs
-index 8479e49f9..796c63aa4 100644
+index 7fb82bb2e..8ac9246ba 100644
 --- a/mqttiumd/crates/mqttiumd-store-sqlite/src/replay.rs
 +++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/replay.rs
-@@ -262,9 +262,17 @@ pub(super) fn subscribe(
+@@ -253,9 +253,17 @@ pub(super) fn subscribe(
              return Ok(facts);
          };
          let mut plans = Vec::with_capacity(found.len());
 +        let mut replayed_walk = None;
          for message in found {
--            let (_, _, granted, options) = asked[message.walk];
-+            let (_, filter, granted, options) = asked[message.walk];
+             let (change, granted) = asked[message.walk];
 +            // MUTANT MQTT-3.8.4-3 (first match): an identical filter already
 +            // held replays only its first matching retained message.
-+            if replayed_walk == Some(message.walk) && route(conn, update.session, filter)?.is_some()
-+            {
++            let held = route(conn, update.session, change.topic.as_slice())?.is_some();
++            if held && replayed_walk == Some(message.walk) {
 +                continue;
 +            }
-             if reader.reads(message.topic, message.value, options)? {
+             if reader.reads(message.topic, message.value, change.options)? {
 +                replayed_walk = Some(message.walk);
                  let qos = message.value.qos.min(granted);
                  plans.push((message.topic, message.value, qos));

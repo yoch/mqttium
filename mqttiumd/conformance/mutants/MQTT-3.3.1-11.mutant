@@ -1,14 +1,14 @@
-diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/replay.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/replay.rs
-index 8479e49f9..e0941b6c0 100644
---- a/mqttiumd/crates/mqttiumd-store-sqlite/src/replay.rs
-+++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/replay.rs
-@@ -231,7 +231,8 @@ pub(super) fn subscribe(
-                 None => route(conn, update.session, change.topic.as_slice())?.is_some(),
-             };
-             if let Some(granted) = change.granted
--                && (change.options.retain_handling() == 0
-+                // MUTANT MQTT-3.3.1-11: Retain Handling 2 replays like 0.
-+                && (change.options.retain_handling() != 1
-                     || change.options.retain_handling() == 1 && !existed)
-             {
-                 asked.push((step, change.topic.as_slice(), granted, change.options));
+diff --git a/mqttiumd/crates/mqttiumd-contract/src/replay_page.rs b/mqttiumd/crates/mqttiumd-contract/src/replay_page.rs
+index a40c56917..db5053f05 100644
+--- a/mqttiumd/crates/mqttiumd-contract/src/replay_page.rs
++++ b/mqttiumd/crates/mqttiumd-contract/src/replay_page.rs
+@@ -93,7 +93,8 @@ pub fn replays<E>(
+                 Some(earlier) => earlier.granted.is_some(),
+                 None => held(change.topic.as_slice())?,
+             },
+-            _ => false,
++            // MUTANT MQTT-3.3.1-11: Retain Handling 2 replays like 0.
++            _ => true,
+         };
+         replays.push(change.granted.filter(|_| owed));
+     }

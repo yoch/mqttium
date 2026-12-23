@@ -1,15 +1,16 @@
-diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/replay.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/replay.rs
-index 8479e49f9..137586566 100644
---- a/mqttiumd/crates/mqttiumd-store-sqlite/src/replay.rs
-+++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/replay.rs
-@@ -231,7 +231,9 @@ pub(super) fn subscribe(
-                 None => route(conn, update.session, change.topic.as_slice())?.is_some(),
-             };
-             if let Some(granted) = change.granted
--                && (change.options.retain_handling() == 0
-+                // MUTANT MQTT-3.8.4-3: an identical filter already held is not
-+                // replayed again.
-+                && (change.options.retain_handling() == 0 && !existed
-                     || change.options.retain_handling() == 1 && !existed)
-             {
-                 asked.push((step, change.topic.as_slice(), granted, change.options));
+diff --git a/mqttiumd/crates/mqttiumd-contract/src/replay_page.rs b/mqttiumd/crates/mqttiumd-contract/src/replay_page.rs
+index a40c56917..7c1a7e0b5 100644
+--- a/mqttiumd/crates/mqttiumd-contract/src/replay_page.rs
++++ b/mqttiumd/crates/mqttiumd-contract/src/replay_page.rs
+@@ -88,8 +88,9 @@ pub fn replays<E>(
+     let mut replays = Vec::with_capacity(changes.len());
+     for (step, change) in changes.iter().enumerate() {
+         let owed = match change.options.retain_handling() {
+-            0 => true,
+-            1 => !match changes[..step].iter().rfind(|c| c.topic == change.topic) {
++            // MUTANT MQTT-3.8.4-3: an identical filter already held is not
++            // replayed again.
++            0 | 1 => !match changes[..step].iter().rfind(|c| c.topic == change.topic) {
+                 Some(earlier) => earlier.granted.is_some(),
+                 None => held(change.topic.as_slice())?,
+             },

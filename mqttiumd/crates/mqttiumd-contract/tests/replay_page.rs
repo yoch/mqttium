@@ -5,7 +5,8 @@ use mqttiumd_contract::ids::{
     SessionId, StoreIncarnation,
 };
 use mqttiumd_contract::message_expiry::MessageTime;
-use mqttiumd_contract::packet::SharedBytes;
+use mqttiumd_contract::packet::{Qos, SharedBytes};
+use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions};
 use mqttiumd_contract::receipts::ReceiptClass;
 use mqttiumd_contract::replay_page::{self, InlineBounds, ReplayPage};
 use mqttiumd_contract::retained_trie::RetainedTrie;
@@ -180,6 +181,45 @@ fn the_last_identities_can_be_reserved() {
             .check()
             .is_err()
     );
+}
+
+/// What a session that holds `held` is owed of `changes`: filter, QoS or
+/// removal, Retain Handling.
+fn owed(held: &[u8], changes: &[(&[u8], Option<Qos>, u8)]) -> Vec<Option<Qos>> {
+    let changes: Vec<_> = changes
+        .iter()
+        .map(|&(filter, granted, handling)| GrantedSubscriptionChange {
+            topic: SharedBytes::copy_from(filter, filter.len()).unwrap(),
+            granted,
+            options: SubscriptionOptions::from_bits(handling << 4).unwrap(),
+        })
+        .collect();
+    replay_page::replays(&changes, |filter| Ok::<_, ()>(filter == held)).unwrap()
+}
+
+#[test]
+fn a_change_is_owed_a_replay_by_its_retain_handling() {
+    let qos = Some(Qos::AtLeastOnce);
+    for (handling, new, again) in [(0, qos, qos), (1, qos, None), (2, None, None)] {
+        assert_eq!(owed(b"a", &[(b"b", qos, handling)]), [new]);
+        assert_eq!(owed(b"a", &[(b"a", qos, handling)]), [again]);
+    }
+}
+
+/// A change finds what the ones before it in the packet have done, not what
+/// they leave at the end.
+#[test]
+fn a_change_finds_what_the_ones_before_it_did() {
+    let (low, high) = (Some(Qos::AtMostOnce), Some(Qos::ExactlyOnce));
+    let changes: [(&[u8], _, _); 6] = [
+        (b"a", low, 1),
+        (b"a", None, 0),
+        (b"a", high, 1),
+        (b"a", low, 1),
+        (b"b", low, 1),
+        (b"b", high, 0),
+    ];
+    assert_eq!(owed(b"a", &changes), [None, None, high, None, low, high]);
 }
 
 fn topics(names: impl IntoIterator<Item = String>) -> RetainedTrie<()> {

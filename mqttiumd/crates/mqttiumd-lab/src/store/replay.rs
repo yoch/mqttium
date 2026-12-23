@@ -176,26 +176,13 @@ pub(super) fn subscribe(
     }
     state.active_session(session, update.session_revision)?;
     retained_memory::validate(state, ReadBudget::complete()).map_err(|_| FAILED)?;
-    // Whether each change asks for the retained messages of its filter: a
-    // later one of the same packet finds the subscription of an earlier one.
     let changes = update.changes.as_slice();
-    let asks: Vec<Option<Qos>> = (0..changes.len())
-        .map(|step| {
-            let change = &changes[step];
-            let earlier = changes[..step].iter().rfind(|c| c.topic == change.topic);
-            let existed = match earlier {
-                Some(earlier) => earlier.granted.is_some(),
-                None => subscription(state, session, change.topic.as_slice()).is_some(),
-            };
-            let handling = change.options.retain_handling();
-            change
-                .granted
-                .filter(|_| handling == 0 || handling == 1 && !existed)
-        })
-        .collect();
+    let replays = replay_page::replays(changes, |filter| {
+        Guard::Ok(subscription(state, session, filter).is_some())
+    })?;
     let asked: Vec<_> = changes
         .iter()
-        .zip(&asks)
+        .zip(&replays)
         .filter_map(|(change, granted)| granted.map(|granted| (change, granted)))
         .collect();
     let walks: Vec<_> = asked
@@ -234,9 +221,9 @@ pub(super) fn subscribe(
     };
     let revision = commit_revision(state);
     let Some(copies) = copies else {
-        for (change, asks) in changes.iter().zip(&asks) {
+        for (change, replay) in changes.iter().zip(&replays) {
             let key = (session, change.topic.as_slice().to_vec());
-            if asks.is_some() {
+            if replay.is_some() {
                 let stream = ReplayStreamRecord {
                     cutoff_rev: revision,
                     after_topic: None,

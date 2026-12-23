@@ -219,27 +219,18 @@ pub(super) fn subscribe(
     };
     let retained = retained.as_mut().ok_or(Abort::Fault)?;
     retained.with_changes(&delta.retained_changes, |topics| {
-        // Presence is evaluated at each wire-ordered step, not from the final projection.
-        let mut asked = Vec::new();
-        for (step, change) in update.changes.as_slice().iter().enumerate() {
-            // Prior removals need an explicit false state, so derive from previous steps.
-            let existed = match update.changes.as_slice()[..step]
-                .iter()
-                .rfind(|c| c.topic == change.topic)
-            {
-                Some(earlier) => earlier.granted.is_some(),
-                None => route(conn, update.session, change.topic.as_slice())?.is_some(),
-            };
-            if let Some(granted) = change.granted
-                && (change.options.retain_handling() == 0
-                    || change.options.retain_handling() == 1 && !existed)
-            {
-                asked.push((step, change.topic.as_slice(), granted, change.options));
-            }
-        }
+        let changes = update.changes.as_slice();
+        let replays = replay_page::replays(changes, |filter| {
+            route(conn, update.session, filter).map(|route| route.is_some())
+        })?;
+        let asked: Vec<_> = changes
+            .iter()
+            .zip(&replays)
+            .filter_map(|(change, granted)| granted.map(|granted| (change, granted)))
+            .collect();
         let walks = asked
             .iter()
-            .map(|(_, filter, ..)| walk(topics, filter, None));
+            .map(|(change, _)| walk(topics, change.topic.as_slice(), None));
         let replaying = frontier(conn, update.session)?.is_some();
         let Some(found) = replay_page::inline(walks, bounds, replaying) else {
             if bounds == InlineBounds::UNTIL_THE_CORE_ASKS_FOR_PAGES {
@@ -248,9 +239,9 @@ pub(super) fn subscribe(
             let mut facts = pubsub::updates(conn, meta, routes, update)?;
             // Each filter in its turn: one that a later change removes, or
             // asks for again without a replay, keeps the last word.
-            for (step, change) in update.changes.as_slice().iter().enumerate() {
+            for (change, replay) in changes.iter().zip(&replays) {
                 let filter = change.topic.as_slice();
-                if asked.iter().any(|(asking, ..)| *asking == step) {
+                if replay.is_some() {
                     start(conn, update.session, filter, meta.commit_revision())?;
                 } else if change.granted.is_none() {
                     stop(conn, update.session, filter)?;
@@ -263,8 +254,8 @@ pub(super) fn subscribe(
         };
         let mut plans = Vec::with_capacity(found.len());
         for message in found {
-            let (_, _, granted, options) = asked[message.walk];
-            if reader.reads(message.topic, message.value, options)? {
+            let (change, granted) = asked[message.walk];
+            if reader.reads(message.topic, message.value, change.options)? {
                 let qos = message.value.qos.min(granted);
                 plans.push((message.topic, message.value, qos));
             }
@@ -272,8 +263,8 @@ pub(super) fn subscribe(
         // Route update and every replay reference are one rollback-able decision.
         let mut facts = pubsub::updates(conn, meta, routes, update)?;
         // One asked for again when no topic of it is left has nothing to serve.
-        for (_, filter, ..) in &asked {
-            stop(conn, update.session, filter)?;
+        for (change, _) in &asked {
+            stop(conn, update.session, change.topic.as_slice())?;
         }
         charge(meta, copies(plans.iter().map(|(_, entry, _)| *entry)))?;
         if let CommitFacts::SubscriptionsChanged {

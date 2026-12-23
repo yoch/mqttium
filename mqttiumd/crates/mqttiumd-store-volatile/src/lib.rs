@@ -27,7 +27,7 @@ use mqttiumd_contract::capacity::{
 use mqttiumd_contract::command::{
     AdmitPublication, ChangeSubscriptions, ClaimDelivery, Command, ConsumeDelivery, DeliveryCause,
     EpochLedger, EpochPhase, FinishDelivery, InlineClaim, LedgerOpening, OpenEpoch, Recipe,
-    ReleaseInbound, UpdateSubscriptions,
+    ReleaseInbound,
 };
 use mqttiumd_contract::effects::InboundPhase;
 use mqttiumd_contract::flat_map::{ScopedSeqMap, SegmentedMap, SegmentedSet};
@@ -43,12 +43,13 @@ use mqttiumd_contract::outcome::{
     CommitFacts, OpeningOutcome, RejectReason, StoreOutcome, StoreViolation,
 };
 use mqttiumd_contract::packet::{Qos, SharedBytes};
-use mqttiumd_contract::pubsub::{SubscriptionOptions, WorkCursor};
+use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions, WorkCursor};
 use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, MAX_COLLECTION_ROWS, MAX_RECEIPT_ORIGINS,
     RECEIPT_CONTROL_RESERVE, RECEIPT_WINDOW, ReceiptClass, ReceiptClosure, ReceiptCollection,
     ReceiptCollectionRefusal, ReceiptCollectionReply, ReceiptOrigin,
 };
+use mqttiumd_contract::replay_page;
 use mqttiumd_contract::retained::RetainMask;
 use mqttiumd_contract::scoped_map::ScopedKey;
 use mqttiumd_contract::session::{
@@ -441,18 +442,6 @@ pub(crate) enum Ruling {
     /// Its retained replay serves `chosen`; `withheld`: the filters matched
     /// another value, which the policy kept from it.
     Replays { chosen: Replays, withheld: bool },
-}
-
-/// The changes of `update`, as `exec_route_updates` takes them.
-fn granted_changes(
-    update: &UpdateSubscriptions,
-) -> Vec<(SharedBytes, Option<Qos>, SubscriptionOptions)> {
-    update
-        .changes
-        .as_slice()
-        .iter()
-        .map(|c| (c.topic.clone(), c.granted, c.options))
-        .collect()
 }
 
 /// When a retained replay was observed, if it carries it.
@@ -2443,7 +2432,7 @@ impl VolatileStore {
     fn choose_replays(
         &self,
         session: SessionId,
-        changes: &[(SharedBytes, Option<Qos>, SubscriptionOptions)],
+        changes: &[GrantedSubscriptionChange],
         observed: Option<MessageTime>,
         serves: &mut dyn FnMut(&VSession, &[u8], &RetainedRecord) -> bool,
     ) -> Step<Replays> {
@@ -2451,21 +2440,13 @@ impl VolatileStore {
         let subscriber = self.sessions.get(&session).ok_or(failed)?;
         let client = subscriber.client_id.as_slice();
         let mut plans = Vec::new();
-        for (step, (topic, granted, options)) in changes.iter().enumerate() {
-            let existed = changes[..step]
-                .iter()
-                .rfind(|(t, _, _)| t == topic)
-                .map_or_else(
-                    || {
-                        self.routes
-                            .get(topic.as_slice())
-                            .is_some_and(|targets| targets.get(session).is_some())
-                    },
-                    |(_, g, _)| g.is_some(),
-                );
-            if let Some(granted) = *granted
-                && (options.retain_handling() == 0 || (options.retain_handling() == 1 && !existed))
-            {
+        let replays = replay_page::replays(changes, |filter| {
+            let targets = self.routes.get(filter);
+            Step::Ok(targets.is_some_and(|targets| targets.get(session).is_some()))
+        })?;
+        for (change, granted) in changes.iter().zip(replays) {
+            let (topic, options) = (&change.topic, change.options);
+            if let Some(granted) = granted {
                 for (rtopic, value) in &self.retained {
                     if mqttiumd_contract::topic::matches(topic.as_slice(), rtopic)
                         && !(options.no_local() && value.producer_client_id.as_slice() == client)
@@ -2510,7 +2491,7 @@ impl VolatileStore {
         let mut withheld = false;
         self.choose_replays(
             replay.update.session,
-            &granted_changes(&replay.update),
+            replay.update.changes.as_slice(),
             observed(recipe),
             &mut |subscriber, topic, value| {
                 let serves = self.may_replay(subscriber, topic, value);
@@ -2582,7 +2563,7 @@ impl VolatileStore {
         let chosen = self
             .choose_replays(
                 replay.update.session,
-                &granted_changes(&replay.update),
+                replay.update.changes.as_slice(),
                 observed(recipe),
                 &mut |_, _, value| {
                     let serves = next == Some(&value.publication);
@@ -2602,7 +2583,7 @@ impl VolatileStore {
         session: SessionId,
         revision: Revision,
         route_revision: Revision,
-        changes: &[(SharedBytes, Option<Qos>, SubscriptionOptions)],
+        changes: &[GrantedSubscriptionChange],
         replay: Option<(OperationId, PublicationId, Option<MessageTime>)>,
         chosen: Option<Replays>,
     ) -> Step<CommitFacts> {
@@ -2641,7 +2622,12 @@ impl VolatileStore {
         }
         let mut changed: BTreeMap<&[u8], Changed> = BTreeMap::new();
         let mut delta_total: isize = 0;
-        for (topic, granted, options) in changes {
+        for change in changes {
+            let GrantedSubscriptionChange {
+                topic,
+                granted,
+                options,
+            } = change;
             if (granted.is_some() && topic.len() > self.limits.max_topic_bytes)
                 || !mqttiumd_contract::topic::valid_filter(topic.as_slice())
                 || SubscriptionOptions::from_bits(options.bits()) != Some(*options)
@@ -3926,7 +3912,7 @@ impl VolatileStore {
                         update.session,
                         update.session_revision,
                         update.route_revision,
-                        &granted_changes(update),
+                        update.changes.as_slice(),
                         Some((update.operation, replay.first_publication, observed(recipe))),
                         chosen,
                     )
@@ -3958,12 +3944,10 @@ impl VolatileStore {
                     let list: Vec<_> = changes
                         .as_slice()
                         .iter()
-                        .map(|c| {
-                            (
-                                c.topic.clone(),
-                                c.subscribe.then_some(Qos::AtLeastOnce),
-                                SubscriptionOptions::DEFAULT,
-                            )
+                        .map(|c| GrantedSubscriptionChange {
+                            topic: c.topic.clone(),
+                            granted: c.subscribe.then_some(Qos::AtLeastOnce),
+                            options: SubscriptionOptions::DEFAULT,
                         })
                         .collect();
                     self.exec_route_updates(
@@ -3979,7 +3963,7 @@ impl VolatileStore {
                     update.session,
                     update.session_revision,
                     update.route_revision,
-                    &granted_changes(update),
+                    update.changes.as_slice(),
                     None,
                     None,
                 ),

@@ -20,7 +20,8 @@ use alloc::vec::Vec;
 use crate::command::{Reader, RecipeError};
 use crate::ids::{OperationId, PublicationId, Revision, SessionId};
 use crate::message_expiry::MessageTime;
-use crate::packet::SharedBytes;
+use crate::packet::{Qos, SharedBytes};
+use crate::pubsub::GrantedSubscriptionChange;
 use crate::retained::MAX_REPLAYS;
 use crate::retained_trie::Node;
 
@@ -69,6 +70,34 @@ impl Default for InlineBounds {
     fn default() -> Self {
         Self::UNTIL_THE_CORE_ASKS_FOR_PAGES
     }
+}
+
+/// Whether each change of a SUBSCRIBE is owed the retained messages of its
+/// filter, and then the most QoS they are sent at: with Retain Handling 0
+/// always, with 1 if the session does not hold the filter yet. `held` tells
+/// whether it did before the command; a change also finds what the ones before
+/// it have done.
+///
+/// A replay of the filter that is under way ends with such a change, and starts
+/// again if the messages come in pages. It ends as well with a change that
+/// removes the filter, and goes on after any other.
+pub fn replays<E>(
+    changes: &[GrantedSubscriptionChange],
+    mut held: impl FnMut(&[u8]) -> Result<bool, E>,
+) -> Result<Vec<Option<Qos>>, E> {
+    let mut replays = Vec::with_capacity(changes.len());
+    for (step, change) in changes.iter().enumerate() {
+        let owed = match change.options.retain_handling() {
+            0 => true,
+            1 => !match changes[..step].iter().rfind(|c| c.topic == change.topic) {
+                Some(earlier) => earlier.granted.is_some(),
+                None => held(change.topic.as_slice())?,
+            },
+            _ => false,
+        };
+        replays.push(change.granted.filter(|_| owed));
+    }
+    Ok(replays)
 }
 
 /// A retained message that the walk `walk` of a SUBSCRIBE has come to.
