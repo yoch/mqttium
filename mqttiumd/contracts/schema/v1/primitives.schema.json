@@ -638,7 +638,7 @@
           "$ref": "primitives.schema.json#/$defs/u64"
         }
       },
-      "description": "The one overwritable anchor of the broker's time (logical). It advances as the monotonic tick while the domain is the same, and across a change of domain by what the civil clock advanced, never backwards."
+      "description": "The one overwritable anchor of the broker's time (logical). It advances as the monotonic tick while the domain is the same, and across a change of domain by what the civil clock advanced between two known times, never backwards. A civil time of 0 says that it is not known."
     },
     "subscription_options": {
       "description": "MQTT5 subscription option bits excluding QoS: No Local, RAP and RH0/1/2. Missing on historical route evidence means0; writers omit0.",

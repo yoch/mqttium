@@ -133,8 +133,11 @@ Offline policy maintenance accepts every file the broker opens, whatever its
 size.
 
 After a restart of the machine the civil clock says how long the broker was
-stopped: check that it is right when the broker starts. Without a battery, let
-the start wait for it (`mqttiumd_clock_timeout`, 60 s by default).
+stopped, if something shows that it is right. Without a battery, let the start
+wait for it (`mqttiumd_clock_timeout`, 60 s by default). If
+`session_clock_stop_not_counted` comes at a start, sessions and messages live
+longer than asked, by the length of the stop: `docs/product-tcp.md` says when to
+set `mqttiumd_clock_trusted`.
 TLS credentials and authorization are static during a process. Certificate pin
 rotation preserves a principal's existing rights. Reductions and ownership
 transfers are refused by the offline transition tool. Keep copies of both policy

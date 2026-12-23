@@ -1366,6 +1366,10 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
         s.stored_messages_limit != t.stored_messages_limit,
         "mqttiumd_stored_messages_limit",
     );
+    named |= check(
+        s.bounds.clock.trusted != t.bounds.clock.trusted,
+        "mqttiumd_clock_trusted",
+    );
     for native in crate::settings::NATIVE {
         named |= check((native.get)(s) != (native.get)(t), native.directive);
     }

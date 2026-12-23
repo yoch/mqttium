@@ -1637,6 +1637,10 @@ pub mod expiry {
             tick: 0,
             civil: at(civil).logical,
         };
+        // Zero says that its clock is not known: nothing is counted on either
+        // side of that run.
+        assert_eq!(anchored(&mut w.store, started(5, 0)), at(4));
+        assert_eq!(anchored(&mut w.store, started(6, 100)), at(4));
         // Its clock was set back, then eight seconds pass.
         assert_eq!(anchored(&mut w.store, started(8, 1)), at(4));
         assert_eq!(anchored(&mut w.store, started(9, 9)), at(12));

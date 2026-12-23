@@ -607,7 +607,7 @@ fn with_twins(config: TwinConfig, test: impl FnOnce(&mut Pair<'_>)) {
                 snapshot_interval: None,
             },
             crate::writer::limits(crate::writer::STORED_BYTES).into(),
-            std::time::Duration::ZERO,
+            crate::session_time::ClockStart::DEFAULT,
         )
         .unwrap();
         TEST_INCARNATION.with(|c| c.set(None));

@@ -336,7 +336,8 @@ pub struct SessionClockReading {
     /// Which monotonic clock `tick` is of: that of one start of one machine.
     pub domain: [u8; 32],
     pub tick: u64,
-    /// The civil clock, since 1970.
+    /// The civil clock, since 1970; zero, never a time that is right, says
+    /// that it is not known.
     pub civil: u64,
 }
 
@@ -349,6 +350,16 @@ impl SessionClockReading {
             return None;
         }
         self.tick.checked_sub(before.tick)
+    }
+
+    /// The time since `before`: by the monotonic clock if it is proven to be
+    /// the same one, else by the civil clock, which counts only between two
+    /// times that are known. `None`: nothing tells it.
+    #[must_use]
+    pub fn since(self, before: Self) -> Option<u64> {
+        self.ticks_since(before).or_else(|| {
+            (self.civil != 0 && before.civil != 0).then(|| self.civil.saturating_sub(before.civil))
+        })
     }
 }
 
@@ -363,37 +374,37 @@ pub struct SessionClockAnchor {
 impl SessionClockAnchor {
     /// The one rule of the broker's time. It follows the monotonic clock as
     /// long as that clock is proven to be the same one. Across a break it
-    /// advances by what the civil clock did, and never goes backwards.
+    /// advances by what the civil clock did, and never goes backwards; it
+    /// stays where it was when that clock is not known at both ends: what it
+    /// holds then ends late, never early.
     pub fn advance(
         previous: Option<Self>,
         reading: SessionClockReading,
     ) -> Result<Self, ReadError> {
         let logical = match previous {
             None => 0,
-            Some(anchor) => {
-                let before = anchor.reading;
-                let passed = reading
-                    .ticks_since(before)
-                    .unwrap_or_else(|| reading.civil.saturating_sub(before.civil));
-                anchor
-                    .logical
-                    .checked_add(passed)
-                    .ok_or(ReadError::InvalidData)?
-            }
+            Some(anchor) => anchor
+                .logical
+                .checked_add(reading.since(anchor.reading).unwrap_or(0))
+                .ok_or(ReadError::InvalidData)?,
         };
         Ok(Self { reading, logical })
     }
 
     /// This anchor at the instant `logical` of the same run, or itself when it
     /// is not before it: a command that decides by an instant leaves the
-    /// broker's time there. The clocks advanced as much.
+    /// broker's time there. The clocks advanced as much, and a civil time
+    /// that is not known stays so.
     pub fn at(self, logical: u64) -> Result<Self, ReadError> {
         let passed = logical.saturating_sub(self.logical);
         let later = |clock: u64| clock.checked_add(passed).ok_or(ReadError::InvalidData);
         Ok(Self {
             reading: SessionClockReading {
                 tick: later(self.reading.tick)?,
-                civil: later(self.reading.civil)?,
+                civil: match self.reading.civil {
+                    0 => 0,
+                    known => later(known)?,
+                },
                 ..self.reading
             },
             logical: later(self.logical)?,
@@ -1952,7 +1963,8 @@ mod tests {
             (reading(2, u64::MAX, 1_060), 7 + 60 * SECOND),
             // A clock behind the anchor is not the same one either.
             (reading(1, 499, 1_060), 7 + 60 * SECOND),
-            // A civil clock not set, or set behind, never takes time back.
+            // A civil clock that goes back never takes time back, and one that
+            // is not known counts nothing.
             (reading(2, 0, 1_000), 7),
             (reading(2, 0, 999), 7),
             (reading(2, 0, 0), 7),
@@ -1964,6 +1976,13 @@ mod tests {
                     logical
                 }),
             );
+        }
+        // Nor does one that is known now and was not at the anchor: the
+        // monotonic clock alone counts.
+        let unknown = anchor(1, 500, 0, 7);
+        for (now, logical) in [(reading(1, 530, 1_060), 37), (reading(2, 530, 1_060), 7)] {
+            let next = SessionClockAnchor::advance(Some(unknown), now).unwrap();
+            assert_eq!((next.reading, next.logical), (now, logical));
         }
         let last = SessionClockAnchor {
             logical: u64::MAX,
@@ -1984,6 +2003,7 @@ mod tests {
         assert_eq!(later.logical, 12);
         assert_eq!(later.reading.tick, 505);
         assert_eq!(later.reading.civil, SECOND + 5);
+        assert_eq!(anchor(1, 500, 0, 7).at(12).unwrap().reading.civil, 0);
         assert_eq!(held.at(u64::MAX), Err(ReadError::InvalidData));
     }
 

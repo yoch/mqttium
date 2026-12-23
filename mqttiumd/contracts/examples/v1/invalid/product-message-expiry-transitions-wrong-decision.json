@@ -15,7 +15,7 @@
     "unknown_origin_policy": "broker-time"
   },
   "limitations": [
-    "Across a restart of the machine the length of the stop is what the civil clock advanced since the last anchor: a clock that is behind makes values expire late, one that is ahead early.",
+    "Across a restart of the machine the length of the stop is what the civil clock advanced since the last anchor, if both civil times are known; otherwise it is not counted, and values expire late.",
     "A recovered claim without durable Started may already have sent bytes. After its lifetime it keeps its identifier and its references; claim existence never proves transmission or certain nontransmission.",
     "Outgoing QoS2, Will, migration, universal clock continuity, performance and power-loss claims remain outside this subset. Product, model and historical oracle evidence retain their separate scopes."
   ],
@@ -66,7 +66,7 @@
       "machine": "MessageExpiry",
       "state_class": "Fresh",
       "event_class": "ClockOriginChanged",
-      "guard": "The monotonic clock is not proven to be that of the anchor. The broker's time advances by what the civil clock did since, never backwards; the value keeps its instant of reception, and is then fresh or has expired.",
+      "guard": "The monotonic clock is not proven to be that of the anchor. The broker's time advances by what the civil clock did since, if it is known at both ends, never backwards; the value keeps its instant of reception, and is then fresh or has expired.",
       "next_state_class": "Fresh",
       "required_actions": [
         "CommitAnchor",

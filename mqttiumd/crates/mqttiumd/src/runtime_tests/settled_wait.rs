@@ -86,7 +86,7 @@ pub(super) fn with_settling_store_in(
         false,
         mode,
         crate::writer::limits(crate::writer::STORED_BYTES).into(),
-        std::time::Duration::ZERO,
+        crate::session_time::ClockStart::DEFAULT,
     );
     TEST_CLOCK_READING.with(|c| c.set(None));
     let clock = TEST_CLOCK

@@ -3274,6 +3274,7 @@ pub(super) fn runtime_on_boot<'a>(
         clock_checkpoint: None,
         clock_checkpoint_deferred: super::wait_bound::OwedInstant::NONE,
         last_clock_checkpoint: crate::mono::now(),
+        anchor_used: false,
         checkpoint_degraded: false,
         session_deadlines: SessionDeadlines::restored(&expiry_timers),
         expiry_timers,

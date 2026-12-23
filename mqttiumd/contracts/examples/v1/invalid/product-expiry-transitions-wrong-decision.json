@@ -189,7 +189,7 @@
       "machine": "SessionExpiry",
       "state_class": "ClockAnchorPending",
       "event_class": "ClockOriginChanged",
-      "guard": "No continuity proved: advance the committed logical progress by what the civil clock did since the anchor, never backwards, and commit the new anchor before durable decisions. Existing logical deadlines do not reset.",
+      "guard": "No continuity proved: advance the committed logical progress by what the civil clock did since the anchor if both civil times are known, never backwards, and commit the new anchor before durable decisions. Existing logical deadlines do not reset.",
       "next_state_class": "ClockReady",
       "required_actions": [
         "CommitAnchor"

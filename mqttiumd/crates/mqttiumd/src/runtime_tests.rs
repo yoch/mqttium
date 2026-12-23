@@ -443,6 +443,7 @@ fn with_runtime_at(
         clock_checkpoint: None,
         clock_checkpoint_deferred: super::wait_bound::OwedInstant::NONE,
         last_clock_checkpoint: Instant::now(),
+        anchor_used: false,
         checkpoint_degraded: false,
         expiry_timers: BTreeMap::new(),
         session_deadlines: SessionDeadlines::default(),
@@ -6333,7 +6334,7 @@ fn the_first_refusal_stays_the_result_of_a_direct_run() {
                 snapshot_interval: None,
             },
             crate::writer::limits(crate::writer::STORED_BYTES).into(),
-            std::time::Duration::ZERO,
+            crate::session_time::ClockStart::DEFAULT,
         )
         .unwrap();
         if failing == "events_dropped" {
@@ -12085,6 +12086,7 @@ fn direct_runtime<'a>(
         clock_checkpoint: None,
         clock_checkpoint_deferred: super::wait_bound::OwedInstant::NONE,
         last_clock_checkpoint: Instant::now(),
+        anchor_used: false,
         checkpoint_degraded: false,
         expiry_timers: BTreeMap::new(),
         session_deadlines: SessionDeadlines::default(),
@@ -12301,7 +12303,7 @@ fn direct_volatile_store_commits_inline_and_saves_snapshot() {
             snapshot_interval: Some(Duration::from_secs(60)),
         },
         crate::writer::limits(crate::writer::STORED_BYTES).into(),
-        std::time::Duration::ZERO,
+        crate::session_time::ClockStart::DEFAULT,
     )
     .unwrap();
     let mut runtime = direct_runtime(&mut direct, boot, events, 128, 128, Limits::BOUNDED);

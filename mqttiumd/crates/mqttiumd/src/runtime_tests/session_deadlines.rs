@@ -787,6 +787,104 @@ fn the_oracle_rejects_a_zero_wait_with_no_session_due() {
     });
 }
 
+const CIVIL: u64 = 1_800_000_000 * SECOND;
+/// The clocks of `with_a_clock_not_known` once the civil one is set.
+const SET: SessionClockReading = SessionClockReading {
+    domain: super::settled_wait::START.domain,
+    tick: super::settled_wait::START.tick + SECOND,
+    civil: CIVIL,
+};
+
+/// `test` on the durable store of a run whose civil clock is not known, a
+/// second after its start, with a detached session: the end of its connection
+/// moved the store's anchor, and the coordinator has not read it.
+fn with_a_clock_not_known(test: impl Fn(&mut Runtime<'_>, &FakeClock, &Path)) {
+    super::settled_wait::with_settling_store_in(
+        Limits::BOUNDED,
+        crate::writer::StorageMode::Durable,
+        128,
+        |runtime, clock, directory| {
+            clock.set(SessionClockReading { civil: 0, ..SET });
+            detached(runtime, b"clock-not-known", 3600);
+            assert_eq!(runtime.clock_anchor.reading.civil, 0);
+            test(runtime, clock, directory);
+        },
+    );
+}
+
+/// A clean stop leaves an anchor that says what the civil clock says: set
+/// since the one before, it would else not count the stop, or count its own
+/// correction. It writes none when the last one says it, and tries once when
+/// the store refuses.
+#[test]
+fn a_clean_stop_anchors_a_clock_that_was_set() {
+    let stop = |runtime: &mut Runtime<'_>| {
+        runtime.shutdown_within(Duration::from_secs(10)).unwrap();
+        runtime.clock_anchor.reading.civil
+    };
+    let anchors = |directory: &Path| rows(directory, "session_clock_checkpoint");
+    with_a_clock_not_known(|runtime, _, directory| {
+        assert_eq!((stop(runtime), anchors(directory)), (0, 0));
+    });
+    with_a_clock_not_known(|runtime, clock, _| {
+        clock.set(SET);
+        assert_eq!(stop(runtime), CIVIL);
+    });
+    with_a_clock_not_known(|runtime, clock, directory| {
+        clock.set(SET);
+        runtime.writer.direct_mut().refuse_writes(true);
+        assert_eq!((stop(runtime), anchors(directory)), (0, 0));
+    });
+    // Known already, then corrected backwards by a minute, or not.
+    for (corrected, written) in [(60 * SECOND, true), (0, false)] {
+        with_a_clock_not_known(|runtime, clock, directory| {
+            clock.set(SET);
+            runtime.last_clock_checkpoint = Instant::now() - Duration::from_secs(30);
+            until(runtime, |r| r.clock_anchor.reading.civil != 0);
+            let before = anchors(directory);
+            clock.set(SessionClockReading {
+                civil: CIVIL - corrected,
+                ..SET
+            });
+            assert_eq!(stop(runtime), CIVIL - corrected);
+            assert_eq!(anchors(directory) != before, written);
+        });
+    }
+}
+
+/// An anchor that a command moved past a checkpoint is not its answer when it
+/// says something else of the civil clock: the checkpoint is asked for again
+/// at once.
+#[test]
+fn a_checkpoint_is_done_when_the_anchor_says_what_the_civil_clock_says() {
+    with_a_clock_not_known(|runtime, clock, directory| {
+        clock.set(SET);
+        let late = Instant::now() - Duration::from_secs(30);
+        runtime.last_clock_checkpoint = late;
+        until(runtime, |r| r.last_clock_checkpoint != late);
+        assert_eq!(runtime.clock_anchor.reading, SET);
+        assert_eq!(rows(directory, "session_clock_checkpoint"), 2);
+    });
+}
+
+/// An anchor that nothing used for an hour is written at once when a session
+/// ends, and is not late.
+#[test]
+fn an_anchor_that_nothing_used_is_due_and_not_late() {
+    let clock = Arc::new(FakeClock::new(reading(START)));
+    with_runtime_clock(128, clock.clone(), |runtime, directory| {
+        let _skips = SkipEmptySweeps::on();
+        let unused = Instant::now() - Duration::from_secs(3600);
+        runtime.last_clock_checkpoint = unused;
+        detached(runtime, b"first-use", 3600);
+        until(runtime, |r| {
+            r.last_clock_checkpoint > unused + Duration::from_secs(3599)
+        });
+        assert_eq!(rows(directory, "session_clock_checkpoint"), 1);
+        assert_eq!(degraded_rows(directory), 0);
+    });
+}
+
 /// A checkpoint the durable store refuses does not end the run: it is
 /// submitted again after its pause, reported late once, and its attempts
 /// leave no record of their own. An anchor the store holds and the

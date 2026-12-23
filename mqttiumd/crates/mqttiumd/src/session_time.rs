@@ -5,7 +5,9 @@
 //! (`CLOCK_BOOTTIME`, suspend included) moved by a constant: that clock is
 //! read, and no other. The civil clock is read with it at the start and at
 //! each checkpoint, for the anchor alone: it says how long a stop lasted
-//! when the monotonic clock is not proven to be the same one.
+//! when the monotonic clock is not proven to be the same one. It counts only
+//! while something shows that it is right (`CivilClock`): the error of a
+//! clock is never taken for a stop.
 use mqttiumd_contract::message_expiry::MessageTime;
 use mqttiumd_store_api::{SessionClockAnchor, SessionClockReading};
 use nix::time::{ClockId, clock_gettime};
@@ -17,9 +19,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
-/// How long the machine is up before the start waits no more for a civil
-/// clock that was set (`mqttiumd_clock_timeout`).
-pub const CLOCK_TIMEOUT: Duration = Duration::from_secs(60);
+/// 1 January 2026: a civil clock before it is not right, as that of a
+/// hardware clock without a battery.
+const EARLIEST_CIVIL: u64 = 1_767_225_600 * NANOS_PER_SECOND;
+/// How far a hardware clock may be from the civil one that it confirms, and
+/// the part of the time it had to drift that is added.
+const HARDWARE_AGREES: u64 = 2 * NANOS_PER_SECOND;
+const HARDWARE_DRIFT: u64 = 10_000;
 const BOOT_ID_BYTES: usize = 64;
 const OFFSET_BYTES: usize = 256;
 const RECOGNIZED_DOMAIN: [u8; 4] = *b"BT01";
@@ -72,9 +78,9 @@ pub trait SessionClock: Send + Sync {
         false
     }
 
-    /// Whether a hardware clock, which goes on while the host is off, agrees
-    /// with the civil clock.
-    fn hardware_agrees(&self, _civil: u64) -> bool {
+    /// Whether a hardware clock, which goes on while the host is off, is
+    /// `within` so many nanoseconds of the civil clock.
+    fn hardware_agrees(&self, _civil: u64, _within: u64) -> bool {
         false
     }
 
@@ -138,84 +144,143 @@ impl BrokerClock {
     }
 }
 
-/// The clocks at the start of a run whose store holds `anchor`, and the civil
-/// clock that its own anchors will record; none when `pause` says to stop.
+/// What the administrator says of the civil clock when the broker starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockStart {
+    /// It is right (`mqttiumd_clock_trusted`).
+    pub trusted: bool,
+    /// How long the machine has been up when the start waits no more for it
+    /// to be set (`mqttiumd_clock_timeout`); zero: it never waits.
+    pub timeout: Duration,
+}
+impl ClockStart {
+    pub const DEFAULT: Self = Self {
+        trusted: false,
+        timeout: Duration::from_secs(60),
+    };
+}
+
+/// The clocks at the start of a run whose store holds `anchor`, as its own
+/// anchor records them, and the civil clock for the anchors that follow; none
+/// when `pause` says to stop.
 ///
 /// Where the monotonic clock is not proven to be that of the anchor, only the
-/// civil clock tells how long the stop lasted, and a machine without a
-/// battery sets it once its network answers. The start waits for that, a
-/// `pause` after another, until the machine has been up for `uptime`: a
-/// message sent late is not taken back.
+/// civil clock tells how long the stop lasted, if the anchor knew it, and a
+/// machine without a battery sets it once its network answers. The start
+/// waits for that, a `pause` after another, until the machine has been up for
+/// the time given: a message sent late is not taken back.
 pub fn start_reading(
     clock: &dyn SessionClock,
     anchor: Option<SessionClockAnchor>,
-    uptime: Duration,
+    given: ClockStart,
     mut pause: impl FnMut() -> bool,
 ) -> Result<Option<(SessionClockReading, CivilClock)>, TimeError> {
+    let before = anchor.map(|anchor| anchor.reading);
+    let told = given.trusted || clock.synchronized();
     let mut reading = clock.read()?;
-    let started = CivilClock::starting(reading, 0);
-    let Some(before) = anchor
-        .map(|anchor| anchor.reading)
-        .filter(|before| reading.ticks_since(*before).is_none())
-    else {
-        return Ok(Some((reading, started)));
-    };
+    let mut civil = CivilClock::looked_at(reading, told);
     loop {
-        if clock.synchronized() || started.was_set(reading) {
-            return Ok(Some((reading, CivilClock::starting(reading, 0))));
-        }
-        let behind = before.civil.saturating_sub(reading.civil);
-        if (behind == 0 && clock.hardware_agrees(reading.civil))
-            || u128::from(reading.tick) >= uptime.as_nanos()
-        {
-            let mut civil = CivilClock::starting(reading, behind);
-            return Ok(Some((civil.record(reading), civil)));
+        let same = before.is_some_and(|before| reading.ticks_since(before).is_some());
+        civil.known = civil.known
+            || reading.civil >= EARLIEST_CIVIL
+                && match before {
+                    // A clock that was right on this monotonic clock still is.
+                    Some(before) => {
+                        before.civil != 0 && (same || hardware_confirms(clock, before, reading))
+                    }
+                    None => hardware_confirms(clock, machine_start(reading), reading),
+                };
+        let helps = !same && before.is_some_and(|before| before.civil != 0);
+        if civil.known || !helps || u128::from(reading.tick) >= given.timeout.as_nanos() {
+            return Ok(Some((civil.recorded(reading), civil)));
         }
         if !pause() {
             return Ok(None);
         }
-        reading = clock.read()?;
+        reading = civil.look(clock)?;
     }
 }
 
-/// The civil clock as the anchors of a run record it.
+/// Whether a hardware clock confirms the civil clock of `reading`, which goes
+/// on from `before`. Both may have drifted since then.
 ///
-/// A machine without a battery starts with a civil clock that is behind.
-/// Recorded as it is, the next start would count the difference as a stop
-/// when that clock is right again. As long as nothing shows that somebody
-/// set it, it goes on from the anchor of the start instead.
+/// A system without a battery writes its own time into the hardware clock
+/// when it shuts down, right or not, so the two agree at the next start: this
+/// is asked only after an anchor whose civil time was known, or for a new
+/// store.
+fn hardware_confirms(
+    clock: &dyn SessionClock,
+    before: SessionClockReading,
+    reading: SessionClockReading,
+) -> bool {
+    reading
+        .civil
+        .checked_sub(before.civil)
+        .is_some_and(|passed| {
+            clock.hardware_agrees(reading.civil, HARDWARE_AGREES + passed / HARDWARE_DRIFT)
+        })
+}
+
+/// The start of the machine, by the clocks of `reading`.
+fn machine_start(reading: SessionClockReading) -> SessionClockReading {
+    SessionClockReading {
+        tick: 0,
+        civil: reading.civil.saturating_sub(reading.tick),
+        ..reading
+    }
+}
+
+/// Whether the civil clock of the host is known to be right, as the anchors
+/// of a run record it: one that is not known is recorded as such, and the
+/// next start then counts no stop from it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CivilClock {
-    behind: u64,
-    /// The civil clock less the monotonic one: only a clock that is set
-    /// changes it.
+    /// Once known it stays so: the monotonic clock goes on with it.
+    known: bool,
+    /// The civil clock less the monotonic one when it was last read: only a
+    /// clock that is set changes it.
     offset: i128,
 }
 impl CivilClock {
-    /// The civil clock at the first reading of a run.
-    fn starting(reading: SessionClockReading, behind: u64) -> Self {
+    fn looked_at(reading: SessionClockReading, known: bool) -> Self {
         Self {
-            behind,
+            known: known && reading.civil >= EARLIEST_CIVIL,
             offset: civil_offset(reading),
         }
     }
 
-    /// Whether the civil clock was set between the last reading and this one.
-    fn was_set(&self, reading: SessionClockReading) -> bool {
-        civil_offset(reading).abs_diff(self.offset) >= CLOCK_SET
+    /// The clocks now. The civil one is known from here on if the host says
+    /// that it was set, which is asked for before it is read, or if it shows
+    /// since the last look.
+    fn look(&mut self, clock: &dyn SessionClock) -> Result<SessionClockReading, TimeError> {
+        let told = self.known || clock.synchronized();
+        let reading = clock.read()?;
+        let set = civil_offset(reading).abs_diff(self.offset) >= CLOCK_SET;
+        *self = Self::looked_at(reading, told || set);
+        Ok(reading)
     }
 
-    /// `reading`, with the civil clock that an anchor records.
-    pub fn record(&mut self, reading: SessionClockReading) -> SessionClockReading {
-        if self.was_set(reading) {
-            self.behind = 0;
-        }
-        self.offset = civil_offset(reading);
+    fn recorded(self, reading: SessionClockReading) -> SessionClockReading {
         SessionClockReading {
-            civil: reading.civil.saturating_add(self.behind),
+            civil: if self.known { reading.civil } else { 0 },
             ..reading
         }
     }
+
+    /// The clocks now, as an anchor records them.
+    pub fn record(&mut self, clock: &dyn SessionClock) -> Result<SessionClockReading, TimeError> {
+        let reading = self.look(clock)?;
+        Ok(self.recorded(reading))
+    }
+}
+
+/// Whether two recorded readings of one monotonic clock say the same of the
+/// civil clock.
+pub fn same_civil(one: SessionClockReading, other: SessionClockReading) -> bool {
+    if one.civil == 0 || other.civil == 0 {
+        return one.civil == other.civil;
+    }
+    civil_offset(one).abs_diff(civil_offset(other)) < CLOCK_SET
 }
 
 /// A change of the civil clock against the monotonic one that shows that
@@ -285,7 +350,7 @@ impl SessionClock for SystemClock {
     }
 
     /// A clock that is absent, unreadable or absurd agrees with nothing.
-    fn hardware_agrees(&self, civil: u64) -> bool {
+    fn hardware_agrees(&self, civil: u64, within: u64) -> bool {
         let Ok(clocks) = std::fs::read_dir("/sys/class/rtc") else {
             return false;
         };
@@ -294,7 +359,7 @@ impl SessionClock for SystemClock {
                 .ok()
                 .and_then(|seconds| seconds.trim().parse::<u64>().ok())
                 .and_then(|seconds| seconds.checked_mul(NANOS_PER_SECOND))
-                .is_some_and(|hardware| hardware.abs_diff(civil) <= 2 * NANOS_PER_SECOND)
+                .is_some_and(|hardware| hardware.abs_diff(civil) <= within)
         })
     }
 
@@ -511,6 +576,11 @@ pub(crate) mod testing {
         fn read(&self) -> Result<SessionClockReading, TimeError> {
             *self.reading.lock().unwrap()
         }
+
+        /// Its civil clock is right, but before 2026, which is never.
+        fn synchronized(&self) -> bool {
+            true
+        }
     }
 }
 
@@ -559,142 +629,294 @@ mod tests {
 
     const SECOND: u64 = NANOS_PER_SECOND;
     const HOUR: u64 = 3_600 * SECOND;
+    const DAY: u64 = 24 * HOUR;
+    /// The civil time of `anchor`, and one after it.
+    const THEN: u64 = EARLIEST_CIVIL + DAY;
+    const LATER: u64 = THEN + HOUR;
 
-    /// A machine that restarts: its monotonic clock is a new one, up for two
-    /// seconds. Its civil clock is `civil` until it is set, after `set`
-    /// seconds more, to `right`.
-    struct Restarted {
+    /// A host whose clocks go on by a second at each look.
+    #[derive(Clone, Copy)]
+    struct Host {
+        domain: u8,
+        up: u64,
         civil: u64,
+        /// After how many looks the time server says that it set the clock.
+        marked: Option<u64>,
+        /// After how many looks the civil clock is set, and to what.
         set: Option<(u64, u64)>,
-        synchronized: bool,
+        /// How far the hardware clock is from the civil one.
         hardware: Option<u64>,
-        looked: std::sync::atomic::AtomicU64,
     }
-    impl Restarted {
-        fn at(civil: u64) -> Self {
+    impl Host {
+        /// Another start of the machine than the anchor's, two seconds ago.
+        const fn restarted(civil: u64) -> Self {
             Self {
+                domain: 2,
+                up: 2 * SECOND,
                 civil,
+                marked: None,
                 set: None,
-                synchronized: false,
                 hardware: None,
-                looked: std::sync::atomic::AtomicU64::new(0),
             }
         }
 
-        /// The clocks when the store opens with `ANCHOR`, and how many
-        /// seconds the start waited for them.
-        fn opens(self, uptime: u64) -> (SessionClockReading, CivilClock, u64) {
-            let mut waited = 0;
-            let start = start_reading(&self, Some(ANCHOR), Duration::from_secs(uptime), || {
-                waited += 1;
-                true
-            });
-            let (reading, civil) = start.unwrap().expect("nothing stops the start");
-            (reading, civil, waited)
+        /// The start of the machine that the anchor is of, ten seconds later.
+        const fn same(civil: u64) -> Self {
+            Self {
+                domain: 1,
+                up: 15 * SECOND,
+                ..Self::restarted(civil)
+            }
+        }
+
+        const fn told(self) -> Self {
+            Self {
+                marked: Some(0),
+                ..self
+            }
+        }
+
+        const fn set(self, look: u64, civil: u64) -> Self {
+            Self {
+                set: Some((look, civil)),
+                ..self
+            }
+        }
+
+        const fn hardware(self, apart: u64) -> Self {
+            Self {
+                hardware: Some(apart),
+                ..self
+            }
         }
     }
-    impl SessionClock for Restarted {
+    struct Looked(Host, std::sync::atomic::AtomicU64);
+    impl Looked {
+        fn at(host: Host) -> Self {
+            Self(host, std::sync::atomic::AtomicU64::new(0))
+        }
+    }
+    impl SessionClock for Looked {
         fn read(&self) -> Result<SessionClockReading, TimeError> {
-            let passed = self
-                .looked
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let civil = match self.set {
-                Some((after, right)) if passed >= after => right,
-                _ => self.civil,
+            let Self(host, looks) = self;
+            let look = looks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let civil = match host.set {
+                Some((after, right)) if look >= after => right,
+                _ => host.civil,
             };
             Ok(SessionClockReading {
-                domain: [2; 32],
-                tick: (2 + passed) * SECOND,
-                civil: civil + passed * SECOND,
+                domain: [host.domain; 32],
+                tick: host.up + look * SECOND,
+                civil: civil + look * SECOND,
             })
         }
 
         fn synchronized(&self) -> bool {
-            self.synchronized
+            let looks = self.1.load(std::sync::atomic::Ordering::Relaxed);
+            self.0.marked.is_some_and(|after| looks >= after)
         }
 
-        fn hardware_agrees(&self, civil: u64) -> bool {
-            self.hardware == Some(civil)
+        fn hardware_agrees(&self, _civil: u64, within: u64) -> bool {
+            self.0.hardware.is_some_and(|apart| apart <= within)
         }
     }
 
-    /// What the store holds: an anchor of another run, at ten hours.
-    const ANCHOR: SessionClockAnchor = SessionClockAnchor {
-        reading: SessionClockReading {
-            domain: [1; 32],
-            tick: 5 * SECOND,
-            civil: 10 * HOUR,
-        },
-        logical: 0,
+    /// What the store holds: an anchor of another run, five seconds after the
+    /// start of its machine.
+    const fn anchor(known: bool) -> Option<SessionClockAnchor> {
+        Some(SessionClockAnchor {
+            reading: SessionClockReading {
+                domain: [1; 32],
+                tick: 5 * SECOND,
+                civil: if known { THEN } else { 0 },
+            },
+            logical: DAY,
+        })
+    }
+
+    /// The anchor that a run starts with, and for how many seconds it waited.
+    fn starts(
+        host: Host,
+        anchor: Option<SessionClockAnchor>,
+        given: ClockStart,
+    ) -> (SessionClockAnchor, u64) {
+        let mut waited = 0;
+        let start = start_reading(&Looked::at(host), anchor, given, || {
+            waited += 1;
+            true
+        });
+        let (reading, _) = start.unwrap().expect("nothing stops the start");
+        (
+            SessionClockAnchor::advance(anchor, reading).unwrap(),
+            waited,
+        )
+    }
+
+    const AT_ONCE: ClockStart = ClockStart {
+        trusted: false,
+        timeout: Duration::ZERO,
     };
 
+    /// What a start counts of the stop before it, and what its anchor
+    /// records, in every case: a stop is counted between two civil times that
+    /// are known, and a time that nothing shows to be right is not recorded.
     #[test]
-    fn the_start_waits_until_the_civil_clock_is_known_to_be_set() {
-        // Nothing says it is right: the start waits for the uptime, and zero
-        // waits for nothing.
-        assert_eq!(Restarted::at(11 * HOUR).opens(60).2, 58);
-        assert_eq!(Restarted::at(11 * HOUR).opens(0).2, 0);
-        // It is set while the start waits.
-        let mut machine = Restarted::at(0);
-        machine.set = Some((3, 11 * HOUR));
-        let (reading, _, waited) = machine.opens(60);
-        assert_eq!((reading.civil, waited), (11 * HOUR + 3 * SECOND, 3));
-        // A time server set it already, even to an earlier time.
-        let mut machine = Restarted::at(9 * HOUR);
-        machine.synchronized = true;
-        let (reading, _, waited) = machine.opens(60);
-        assert_eq!((reading.civil, waited), (9 * HOUR, 0));
-        // The hardware clock went on, with a battery or without one.
-        for (hour, expected) in [(11, 0), (9, 58)] {
-            let mut machine = Restarted::at(hour * HOUR);
-            machine.hardware = Some(hour * HOUR);
-            assert_eq!(machine.opens(60).2, expected);
+    fn a_stop_is_counted_between_two_civil_times_that_are_known() {
+        // The monotonic clock is the same: it counts ten seconds, whatever the
+        // civil one says.
+        for (host, known, civil) in [
+            (Host::same(LATER), true, LATER),
+            (Host::same(DAY), true, 0),
+            (Host::same(LATER).told(), false, LATER),
+            (Host::same(LATER), false, 0),
+            (Host::same(LATER).hardware(0), false, 0),
+        ] {
+            let (start, waited) = starts(host, anchor(known), ClockStart::DEFAULT);
+            assert_eq!(start.logical, DAY + 10 * SECOND);
+            assert_eq!((start.reading.civil, waited), (civil, 0));
+        }
+        // A new store has no stop to count.
+        for (host, civil) in [
+            (Host::restarted(LATER).told(), LATER),
+            (Host::restarted(LATER).hardware(0), LATER),
+            (Host::restarted(LATER), 0),
+        ] {
+            let (start, waited) = starts(host, None, ClockStart::DEFAULT);
+            assert_eq!(start.logical, 0);
+            assert_eq!((start.reading.civil, waited), (civil, 0));
+        }
+        // Another start of the machine. No length: nothing tells it, and the
+        // stop is not counted.
+        for (host, known, length, civil) in [
+            (Host::restarted(LATER).told(), true, Some(HOUR), LATER),
+            (Host::restarted(LATER).hardware(0), true, Some(HOUR), LATER),
+            (
+                Host::restarted(EARLIEST_CIVIL).told(),
+                true,
+                Some(0),
+                EARLIEST_CIVIL,
+            ),
+            (Host::restarted(LATER), true, None, 0),
+            (Host::restarted(LATER).told(), false, None, LATER),
+            (Host::restarted(LATER), false, None, 0),
+            // Its own time, which the system wrote there at its last stop.
+            (Host::restarted(LATER).hardware(0), false, None, 0),
+        ] {
+            let before = anchor(known);
+            let (start, waited) = starts(host, before, AT_ONCE);
+            assert_eq!(start.reading.since(before.unwrap().reading), length);
+            assert_eq!(start.logical, DAY + length.unwrap_or(0));
+            assert_eq!((start.reading.civil, waited), (civil, 0));
         }
     }
 
+    /// A machine without a battery starts with its last time, the network
+    /// sets it late or never, and the power is cut again and again: what a run
+    /// received does not expire early by the stop before it.
     #[test]
-    fn a_first_start_and_one_on_the_same_clock_do_not_wait() {
-        let never = || -> bool { panic!("nothing to wait for") };
-        let started = |clock: &dyn SessionClock, anchor| {
-            let start = start_reading(clock, anchor, CLOCK_TIMEOUT, never);
-            start.unwrap().unwrap().0
+    fn a_run_whose_clock_was_not_set_counts_no_stop_on_either_side() {
+        let mut held = anchor(true);
+        let mut cut_and_start = |domain, host: Host| {
+            let (start, _) = starts(Host { domain, ..host }, held, AT_ONCE);
+            let passed = start.logical - held.unwrap().logical;
+            held = Some(start);
+            passed
         };
-        assert_eq!(started(&Restarted::at(0), None).civil, 0);
-        let same = SessionClockReading {
-            tick: 6 * SECOND,
-            civil: 0,
-            ..ANCHOR.reading
-        };
-        assert_eq!(started(&testing::FakeClock::new(same), Some(ANCHOR)), same);
+        assert_eq!(cut_and_start(2, Host::restarted(THEN)), 0);
+        assert_eq!(cut_and_start(3, Host::restarted(THEN)), 0);
+        assert_eq!(cut_and_start(4, Host::restarted(LATER).told()), 0);
+        let again = Host::restarted(LATER + HOUR).told();
+        assert_eq!(cut_and_start(5, again), HOUR);
     }
 
     #[test]
-    fn a_stop_ends_the_wait() {
-        let start = start_reading(&Restarted::at(0), Some(ANCHOR), CLOCK_TIMEOUT, || false);
-        assert_eq!(start, Ok(None));
+    fn the_start_waits_for_a_civil_clock_only_while_it_can_count_the_stop() {
+        let wait = |host, known, given| {
+            let (start, waited) = starts(host, anchor(known), given);
+            (start.reading.civil, waited)
+        };
+        let never_set = Host::restarted(LATER);
+        assert_eq!(wait(never_set, true, ClockStart::DEFAULT), (0, 58));
+        assert_eq!(wait(never_set, true, AT_ONCE), (0, 0));
+        assert_eq!(wait(never_set, false, ClockStart::DEFAULT), (0, 0));
+        let trusted = ClockStart {
+            trusted: true,
+            ..ClockStart::DEFAULT
+        };
+        assert_eq!(wait(never_set, true, trusted), (LATER, 0));
+        // It is seen to be set, or the time server says so: its word counts for
+        // the clocks read after it.
+        let host = Host::restarted(THEN).set(3, LATER);
+        let set = (LATER + 3 * SECOND, 3);
+        assert_eq!(wait(host, true, ClockStart::DEFAULT), set);
+        let host = Host {
+            marked: Some(1),
+            ..Host::restarted(THEN).set(1, LATER)
+        };
+        let set = (LATER + SECOND, 1);
+        assert_eq!(wait(host, true, ClockStart::DEFAULT), set);
+        // Nobody set a clock to a time before this program.
+        let absurd = Host::restarted(DAY).told().hardware(0);
+        assert_eq!(wait(absurd, true, ClockStart::DEFAULT), (0, 58));
+
+        let clock = Looked::at(never_set);
+        let start = start_reading(&clock, anchor(true), ClockStart::DEFAULT, || false);
+        assert_eq!(start, Ok(None), "a stop ends the wait");
     }
 
-    /// The anchors of a run whose civil clock is behind go on from that of
-    /// its start, until the clock is set: the next start would else count the
-    /// difference as a stop.
+    /// A hardware clock drifts while the machine is off, or while it is up and
+    /// nothing sets it.
     #[test]
-    fn a_civil_clock_that_was_not_set_goes_on_from_the_anchor() {
-        let (start, mut civil, _) = Restarted::at(0).opens(0);
-        assert_eq!(start.civil, 10 * HOUR);
-        let later = |seconds: u64, civil| SessionClockReading {
-            tick: start.tick + seconds * SECOND,
-            civil,
-            ..start
+    fn a_hardware_clock_confirms_the_civil_one_within_its_drift() {
+        let confirms = |host, anchor| starts(host, anchor, AT_ONCE).0.reading.civil != 0;
+        for (off, apart, expected) in [
+            (0, 2 * SECOND, true),
+            (0, 2 * SECOND + 1, false),
+            (7 * DAY, 60 * SECOND, true),
+            (7 * DAY, 63 * SECOND, false),
+        ] {
+            let host = Host::restarted(THEN + off).hardware(apart);
+            assert_eq!(confirms(host, anchor(true)), expected, "{off} {apart}");
+        }
+        let behind = Host::restarted(THEN - 1).hardware(0);
+        assert!(!confirms(behind, anchor(true)));
+        for (up, expected) in [(30 * DAY, true), (60 * SECOND, false)] {
+            let host = Host {
+                up,
+                ..Host::restarted(THEN).hardware(50 * SECOND)
+            };
+            assert_eq!(confirms(host, None), expected, "up for {up}");
+        }
+    }
+
+    /// The anchors of a run record the civil clock once something shows that
+    /// it was set, and no more when it shows an absurd time.
+    #[test]
+    fn a_run_records_its_civil_clock_once_it_is_set() {
+        // What three anchors record, and whether each says the same of the
+        // clock as the one before it.
+        let records = |host| {
+            let clock = Looked::at(host);
+            let start = start_reading(&clock, anchor(true), AT_ONCE, || false);
+            let (mut last, mut civil) = start.unwrap().unwrap();
+            [(); 3].map(|()| {
+                let next = civil.record(&clock).unwrap();
+                let same = same_civil(last, next);
+                last = next;
+                (next.civil, same)
+            })
         };
-        // Slewed by less than half a second between two readings.
-        for (seconds, drift) in [(30, 0), (60, SECOND / 3), (90, SECOND * 2 / 3)] {
-            let read = civil.record(later(seconds, seconds * SECOND + drift));
-            assert_eq!(read.civil, 10 * HOUR + seconds * SECOND + drift);
-        }
-        for seconds in [120, 150] {
-            let right = 9 * HOUR + seconds * SECOND;
-            assert_eq!(civil.record(later(seconds, right)).civil, right);
-        }
+        let host = Host::restarted(THEN);
+        assert_eq!(records(host), [(0, true); 3]);
+        // Less than half a second does not show that it was set.
+        assert_eq!(records(host.set(2, THEN + SECOND / 3)), [(0, true); 3]);
+        let first = THEN + SECOND;
+        let set = [(LATER + 2 * SECOND, false), (LATER + 3 * SECOND, true)];
+        let host = host.set(2, LATER);
+        assert_eq!(records(host), [(0, true), set[0], set[1]]);
+        assert_eq!(records(host.told()), [(first, true), set[0], set[1]]);
+        let host = host.told().set(2, DAY);
+        assert_eq!(records(host), [(first, true), (0, false), (0, true)]);
     }
 
     #[test]

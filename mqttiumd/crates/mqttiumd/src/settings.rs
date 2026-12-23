@@ -145,10 +145,8 @@ pub struct Bounds {
     /// The time a peer may take to finish a packet it started, once no
     /// more of its bytes are there to read.
     pub partial_packet: Duration,
-    /// How long the machine has been up when the start waits no more for its
-    /// civil clock to be set (`session_time::start_reading`); zero: it never
-    /// waits.
-    pub clock: Duration,
+    /// What the start does about the civil clock of the machine.
+    pub clock: crate::session_time::ClockStart,
 }
 
 impl Bounds {
@@ -159,7 +157,7 @@ impl Bounds {
         credit: crate::runtime::CAPACITY_WAIT,
         tls_handshake: crate::security::HANDSHAKE_TIMEOUT,
         partial_packet: crate::net::PARTIAL_PACKET_TIMEOUT,
-        clock: crate::session_time::CLOCK_TIMEOUT,
+        clock: crate::session_time::ClockStart::DEFAULT,
     };
 }
 
@@ -236,8 +234,8 @@ pub const NATIVE: &[Native] = &[
         max: 600,
         unit: "seconds",
         bounds: "time the machine has been up when the start waits no more for its clock to be set, after a restart of the machine and only if the store was used before (0: it never waits)",
-        set: |settings, value| settings.bounds.clock = Duration::from_secs(value),
-        get: |settings| settings.bounds.clock.as_secs(),
+        set: |settings, value| settings.bounds.clock.timeout = Duration::from_secs(value),
+        get: |settings| settings.bounds.clock.timeout.as_secs(),
     },
     Native {
         directive: "mqttiumd_stop_timeout",
@@ -665,6 +663,35 @@ mod tests {
         assert_eq!(
             crate::runtime::reload::restart_required(&parsed(""), &parsed(&line("10%"))),
             ["mqttiumd_stored_messages_limit"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `mqttiumd_clock_trusted` is `true` or `false`; any other value refuses
+    /// the configuration, and a reload that changes it names it.
+    #[test]
+    fn the_clock_is_trusted_only_when_it_is_said() {
+        let dir = directory("clock-trusted");
+        for (lines, trusted) in [
+            ("", false),
+            ("mqttiumd_clock_trusted true\n", true),
+            ("mqttiumd_clock_trusted false\n", false),
+        ] {
+            let (report, settings) = configured(&dir, lines);
+            assert!(report.ok, "{lines}: {:?}", report.errors);
+            assert_eq!(settings.unwrap().bounds.clock.trusted, trusted);
+        }
+        let (report, settings) = configured(&dir, "mqttiumd_clock_trusted yes\n");
+        assert!(!report.ok && settings.is_none());
+        let parsed = |lines: &str| {
+            configured(&dir, lines);
+            let conf = dir.join("mosquitto.conf");
+            crate::config::check_file(&conf).unwrap().1.unwrap()
+        };
+        let trusted = parsed("mqttiumd_clock_trusted true\n");
+        assert_eq!(
+            crate::runtime::reload::restart_required(&parsed(""), &trusted),
+            ["mqttiumd_clock_trusted"]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

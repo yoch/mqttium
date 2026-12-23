@@ -1,5 +1,5 @@
 //! One bounded owner reactor, independent socket tasks and a single SQLite writer.
-use crate::session_time::{BrokerClock, CivilClock};
+use crate::session_time::{BrokerClock, CivilClock, same_civil};
 use crate::{
     codec::{self, Bounds, Packet, Version},
     events::{Events, operation},
@@ -1890,6 +1890,9 @@ struct Runtime<'a> {
     clock_anchor: SessionClockAnchor,
     clock_checkpoint: Option<(SessionClockReading, Instant)>,
     last_clock_checkpoint: Instant,
+    /// Whether the anchor was used (`Runtime::anchor_is_used`) at the last
+    /// pass.
+    anchor_used: bool,
     /// The clock checkpoint the store deferred
     /// (`ControlResponse::ClockCheckpointDeferred`) is submitted again from
     /// this instant.
@@ -2572,7 +2575,16 @@ impl Runtime<'_> {
                 budget -= 1;
             }
         }
-        if self.anchor_is_used()
+        let used = self.anchor_is_used();
+        if used
+            && !self.anchor_used
+            && let Some(due) = self.clock_now().checked_sub(CHECKPOINT_PERIOD)
+        {
+            // An anchor that nothing used is not late: it is due now.
+            self.last_clock_checkpoint = self.last_clock_checkpoint.max(due);
+        }
+        self.anchor_used = used;
+        if used
             && self
                 .clock_now()
                 .saturating_duration_since(self.last_clock_checkpoint)
@@ -2584,27 +2596,8 @@ impl Runtime<'_> {
                     .get()
                     .is_none_or(|at| self.clock_now() >= at)
             {
-                let host = self.clock.host().read();
-                let reading = self
-                    .civil
-                    .record(host.map_err(|e| Failure::plain(e.code()))?);
-                match self
-                    .writer
-                    .try_send_control(ControlRequest::ClockCheckpoint {
-                        expected: self.clock_anchor,
-                        reading,
-                    }) {
-                    Ok(()) => {
-                        self.progress = self.progress.wrapping_add(1);
-                        self.clock_checkpoint = Some((reading, self.clock_now()));
-                    }
-                    // The submission waits for the lane's space signal; the
-                    // degradation below keeps its instant.
-                    Err(TrySendError::Full(_)) => self.session_deadlines.checkpoint_refused = true,
-                    Err(TrySendError::Disconnected(_)) => {
-                        return Err(Failure::plain("writer_control_disconnected"));
-                    }
-                }
+                let reading = self.read_clocks()?;
+                self.submit_checkpoint(reading)?;
             }
             if self
                 .clock_now()
@@ -4589,6 +4582,51 @@ impl Runtime<'_> {
             return Some(now);
         }
         at.checked_add(Duration::from_nanos(due - logical))
+    }
+
+    /// The clocks of the host now, as the next anchor records them.
+    fn read_clocks(&mut self) -> Result<SessionClockReading, Failure> {
+        self.civil
+            .record(self.clock.host())
+            .map_err(|e| Failure::plain(e.code()))
+    }
+
+    /// Asks the store for an anchor at `reading`. Without room in the lane,
+    /// the next submission waits for its space signal.
+    fn submit_checkpoint(&mut self, reading: SessionClockReading) -> Result<(), Failure> {
+        match self
+            .writer
+            .try_send_control(ControlRequest::ClockCheckpoint {
+                expected: self.clock_anchor,
+                reading,
+            }) {
+            Ok(()) => {
+                self.progress = self.progress.wrapping_add(1);
+                self.clock_checkpoint = Some((reading, self.clock_now()));
+            }
+            Err(TrySendError::Full(_)) => self.session_deadlines.checkpoint_refused = true,
+            Err(TrySendError::Disconnected(_)) => {
+                return Err(Failure::plain("writer_control_disconnected"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The last anchor of a stop whose sessions have all ended, if the civil
+    /// clock no longer says what the one before it does: set since then, it
+    /// would else not count this stop, or count its own correction. `false`:
+    /// there is none to write, or the store deferred it, which is not tried
+    /// again.
+    fn anchor_the_stop(&mut self) -> Result<bool, Failure> {
+        if self.clock_checkpoint_deferred.get().is_some() {
+            return Ok(false);
+        }
+        let reading = self.read_clocks()?;
+        let moved = !same_civil(self.clock_anchor.reading, reading);
+        if moved {
+            self.submit_checkpoint(reading)?;
+        }
+        Ok(moved)
     }
 
     /// Whether the store holds an instant that a later run judges: the
@@ -7112,6 +7150,7 @@ impl Runtime<'_> {
         wait.enter(StopPhase::Clients);
         let mut fewest = Fewest::new();
         self.stopping = true;
+        self.clock_checkpoint_deferred.set(None);
         self.leave_waiting_ends();
         // The next start publishes the Wills, armed and pending: a page
         // already asked for is the last one read.
@@ -7214,6 +7253,7 @@ impl Runtime<'_> {
                     Some((_, true)) if answered => barrier_holds = true,
                     Some(_) if answered => barrier = None,
                     Some(_) => {}
+                    None if self.anchor_the_stop()? => {}
                     None => match self.writer.try_send_control(ControlRequest::Barrier) {
                         Ok(()) => {
                             barriers_sent += 1;
@@ -10662,9 +10702,10 @@ impl Runtime<'_> {
                 self.clock_anchor = result?;
                 self.clock_checkpoint = None;
                 self.clock_checkpoint_deferred.set(None);
-                if self.clock_anchor.reading.domain == reading.domain
-                    && self.clock_anchor.reading.tick >= reading.tick
-                {
+                // A command may have moved the anchor past this reading, with
+                // the civil time of the anchor before: asked again then.
+                let written = self.clock_anchor.reading;
+                if written.ticks_since(reading).is_some() && same_civil(written, reading) {
                     self.last_clock_checkpoint = self.clock_now();
                     self.checkpoint_degraded = false;
                 }

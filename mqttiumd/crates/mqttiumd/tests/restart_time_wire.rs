@@ -8,10 +8,10 @@
 //! mode, the volatile one with the snapshot that a clean stop writes, and
 //! twice: on the same boot-time clock, whose origin has to be recognised from
 //! one process to the next, and in a time namespace where that clock has
-//! another origin, as after a restart of the machine: the civil clock then
-//! says how long the stop lasted (record 0030). Durations are measured here
-//! with `Instant`, around the broker, so a slow machine widens what is
-//! accepted instead of failing.
+//! another origin, as after a restart of the machine: the civil clock, which
+//! the configuration says is right, then says how long the stop lasted (record
+//! 0030). Durations are measured here with `Instant`, around the broker, so a
+//! slow machine widens what is accepted instead of failing.
 //!
 //! Without time namespaces in the kernel no scenario is played, and without
 //! the right to make one only the first half is.
@@ -79,6 +79,11 @@ impl Store {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(
+            dir.join("mosquitto.conf"),
+            "listener 1883 127.0.0.1\nallow_anonymous true\nmqttiumd_clock_trusted true\n",
+        )
+        .expect("configuration");
         Self { dir, mode, restart }
     }
 
@@ -91,6 +96,8 @@ impl Store {
             _ => std::process::Command::new(executable),
         };
         let mut child = child
+            .arg("--config")
+            .arg(self.dir.join("mosquitto.conf"))
             .arg("--db")
             .arg(self.dir.join("store.sqlite"))
             .args(["--listen", "127.0.0.1:0", "--storage-mode", self.mode])
