@@ -390,6 +390,9 @@ pub(super) struct VolatileQueue {
     /// the order they became so: each is served one delivery in its turn.
     ready: VecDeque<ConnectionGeneration>,
     parked_len: usize,
+    /// What those that wait in a lane weigh, each as if no other shared its
+    /// payload.
+    parked_bytes: u64,
     /// What the deliveries of the queue count (`QueuedMessage`).
     bytes: u64,
     /// What the continuation has to tell before it serves.
@@ -406,6 +409,7 @@ impl VolatileQueue {
             lanes: SeqMap::with_limit(max_sessions),
             ready: VecDeque::new(),
             parked_len: 0,
+            parked_bytes: 0,
             bytes: 0,
             lost: VecDeque::new(),
             expiring_count: 0,
@@ -469,18 +473,15 @@ impl VolatileQueue {
         if self.parked_len == 0 || self.fits(places, bytes, limit) {
             return Ok(());
         }
-        // The payload of a message that waits in several lanes is in the count
-        // of each: `waiting` is too much, and says no without a walk.
-        let waiting = (self.lanes.values().map(|lane| lane.waiting).sum::<u64>())
-            .saturating_add(RECEIVER_BYTES.saturating_mul(self.parked_len as u64));
         let enough = |leaves| {
             let stays = self.taken_bytes().saturating_sub(leaves);
             stays.saturating_add(one) <= limit
         };
-        if self.len() - self.parked_len + places.min(1) > self.capacity
-            || !enough(waiting)
-            || !enough(self.loose())
-        {
+        // What waits gives back a part each at least, and `parked_bytes` at
+        // most: the walk of `loose` is for what is between the two.
+        let parts = RECEIVER_BYTES.saturating_mul(self.parked_len as u64);
+        let makes_room = enough(parts) || (enough(self.parked_bytes) && enough(self.loose()));
+        if !makes_room || self.len() - self.parked_len + places.min(1) > self.capacity {
             return Ok(());
         }
         let (more_places, more_bytes) = (self.capacity / 16, limit / 16);
@@ -738,6 +739,7 @@ impl VolatileQueue {
             .lanes
             .get_or_insert_default(Self::generation_of(&item)?);
         lane.waiting = lane.waiting.saturating_add(item.shared.carried());
+        self.parked_bytes = (self.parked_bytes).saturating_add(item.shared.place(true));
         lane.parked.push_back(item);
         self.parked_len += 1;
         Ok(())
@@ -752,6 +754,7 @@ impl VolatileQueue {
         let item = lane.parked.pop_front().ok_or(CoreFault::StalePlan)?;
         lane.waiting = lane.waiting.saturating_sub(item.shared.carried());
         self.parked_len = self.parked_len.saturating_sub(1);
+        self.parked_bytes = (self.parked_bytes).saturating_sub(item.shared.place(true));
         Ok(item)
     }
 

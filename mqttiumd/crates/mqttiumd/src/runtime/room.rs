@@ -20,8 +20,8 @@ pub(crate) const ROOM_WAIT: Duration = Duration::from_secs(2);
 /// end, have for it.
 const TRY_WAIT: Duration = Duration::from_millis(100);
 
-/// A look walks all those that hold room. One that found nobody to ask is
-/// followed by a pause that many times as long, `ROOM_WAIT` at most.
+/// A look walks all those that hold room. If none of them is at its last try,
+/// it is followed by a pause that many times as long, `ROOM_WAIT` at most.
 const LOOKS: u32 = 20;
 
 /// A look that comes later than that after its instant: the broker itself was
@@ -158,8 +158,9 @@ struct Seen {
     late: Vec<Late>,
     /// Whether each of the others has had its time.
     settled: bool,
-    /// Whether one was asked to try again.
-    tried: bool,
+    /// Whether one is at its last try: it was asked for it, now or before, and
+    /// is neither spared nor gone.
+    trying: bool,
 }
 
 impl RoomNote {
@@ -180,10 +181,10 @@ impl RoomNote {
             return next;
         }
         let seen = self.see(now, everyone, holders(), outputs);
-        let tried = seen.tried;
+        let trying = seen.trying;
         let asked = self.close(missing, seen, outputs);
         let done = crate::mono::now();
-        let pause = if tried || asked {
+        let pause = if trying || asked {
             TRY_WAIT
         } else {
             (done.saturating_duration_since(now) * LOOKS).clamp(TRY_WAIT, ROOM_WAIT)
@@ -205,7 +206,7 @@ impl RoomNote {
         let mut seen = Seen {
             late: Vec::new(),
             settled: true,
-            tried: false,
+            trying: false,
         };
         for holder in holders {
             let generation = holder.connection.generation;
@@ -229,6 +230,7 @@ impl RoomNote {
             let advanced = output.taken.saturating_sub(noted.output.taken);
             if noted.spared_at.is_some_and(|bytes| output.taken < bytes) {
                 seen.late.push((None, holder));
+                seen.trying = true;
             } else if now < noted.since + ROOM_WAIT {
                 seen.settled = false;
             } else if advanced >= SILENT_BYTES && !everyone {
@@ -236,7 +238,7 @@ impl RoomNote {
             } else if advanced < SILENT_BYTES && !noted.tried {
                 noted.tried = true;
                 outputs.try_again(holder.connection);
-                (seen.tried, seen.settled) = (true, false);
+                (seen.trying, seen.settled) = (true, false);
             } else {
                 seen.late.push((Some(advanced), holder));
             }
@@ -399,6 +401,8 @@ mod tests {
         note: RoomNote,
         clients: Clients,
         clock: crate::mono::Frozen,
+        /// How long a look at them takes.
+        walk: Duration,
     }
 
     impl World {
@@ -412,6 +416,7 @@ mod tests {
                 note: RoomNote::default(),
                 clients,
                 clock: crate::mono::Frozen::at(Instant::now()),
+                walk: Duration::ZERO,
             };
             assert!(world.look_once(MS, KIB, true).is_empty());
             world
@@ -436,9 +441,12 @@ mod tests {
                 places: 0,
             };
             let clients = &self.clients;
-            let holders = || clients.holders();
+            let holders = || {
+                self.clock.advance(self.walk);
+                clients.holders()
+            };
             let next = (self.note).look(now, missing, everyone, holders, clients);
-            assert_eq!(next, now + TRY_WAIT);
+            assert_eq!(next, self.clock.now() + TRY_WAIT);
             self.clients.ended()
         }
     }
@@ -524,11 +532,13 @@ mod tests {
 
     /// Two silent clients, and the room of one is enough. The first asked
     /// takes bytes at its last try: the second is asked at the next look, 100
-    /// ms at most after the network has served the first.
+    /// ms at most after the network has served the first, however long a look
+    /// takes.
     #[test]
     fn another_is_asked_soon_after_one_is_spared() {
-        for late in [0, 3] {
+        for (late, walk) in [(0, 0), (3, 0), (3, 100)] {
             let mut world = World::new(&[64 * KIB, 64 * KIB]);
+            world.walk = walk * MS;
             world.look_once(ROOM_WAIT, 60 * KIB, false);
             world.clients.pending.borrow_mut().insert(1, SILENT_BYTES);
             world.clients.busy.set(late > 0);
@@ -695,11 +705,12 @@ mod tests {
         assert!(served > 100, "{served} reads");
     }
 
-    /// A look at very many clients takes time: the next one comes later, unless
-    /// somebody was asked for something. A silent client is closed as soon.
+    /// A look at very many clients takes time, and the next one comes later. A
+    /// silent client tries again at the first look after its 2 s, and is closed
+    /// at the next one, which does not come later.
     #[test]
-    fn long_looks_come_less_often_and_close_as_soon() {
-        for walk in [20 * MS, 50 * MS, 100 * MS, 150 * MS] {
+    fn long_looks_come_less_often_until_one_is_at_its_last_try() {
+        for walk in [20 * MS, 50 * MS, 75 * MS, 100 * MS, 150 * MS] {
             let mut world = World::new(&[]);
             world.clients.given(1, 64 * KIB);
             world.clock.advance(TRY_WAIT);
@@ -722,8 +733,10 @@ mod tests {
                 world.clock.advance(next - world.clock.now());
             };
             assert_eq!(pauses[0], (20 * walk).min(ROOM_WAIT));
-            assert_eq!(pauses.last(), Some(&TRY_WAIT));
-            assert!(took <= ROOM_WAIT + 2 * TRY_WAIT + 3 * walk, "{took:?}");
+            let between = walk + pauses[0];
+            let looks = ROOM_WAIT.as_millis().div_ceil(between.as_millis());
+            let tries = u32::try_from(looks).unwrap() * between;
+            assert_eq!(took, tries + walk + TRY_WAIT + walk);
         }
     }
 

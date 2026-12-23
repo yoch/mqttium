@@ -81,8 +81,10 @@ fn check(queue: &VolatileQueue) {
     let (kept, whole): (Vec<_>, Vec<_>) =
         parked().partition(|shared| stays.contains(&alloc::sync::Arc::as_ptr(shared)));
     let parts: u64 = kept.iter().map(|shared| shared.part).sum();
-    assert_eq!(queue.loose, parts + recount(whole.into_iter()));
+    assert_eq!(queue.loose(), parts + recount(whole.into_iter()));
     assert_eq!(queue.parked_len, parked().count());
+    let each: u64 = parked().map(|shared| shared.place(true)).sum();
+    assert_eq!(queue.parked_bytes, each);
     for (generation, lane) in queue.lanes.iter() {
         let frames = || {
             let of_lane = |item: &&InFlightVolatile| item.connection.generation == *generation;

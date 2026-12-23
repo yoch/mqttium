@@ -231,22 +231,23 @@ the message reaches the receivers it has room for and is lost for the others,
 with the reason `capacity_exceeded`. One at QoS 1 or 2 waits in the store, and
 is read for a client once less than 64 KiB is being written to it.
 
-When messages lack room, each client that has something to be written has 2 s
-to take 1 KiB of it, counted from the moment the broker sees that room lacks.
-One that takes as much, or all that was to be written for it, has 2 s again. For
-one that does not, the connection tries to write once more, and a tenth of a
-second later it is closed after one last attempt (`write_room_needed`): the
-least advanced first, no more of them than the need asks for. If a stored
-message has waited 2 s for room and none could be read for anybody meanwhile,
-the broker goes on with the clients that advance, in the same order, once each
-has had its 2 s. A message at QoS 1 or 2 thus waits a little over 2 s for
-clients that take nothing, as many times as they fill the share, and 4 s at most
-for those that advance; up to twice as long if tens of thousands of clients hold
-messages at that moment. At QoS 0 nothing waits, and the broker looks at the
-clients only when a message is lost for want of room: one that takes nothing is
-closed at the third loss, 2 s after the first at the earliest. Clients whose connection
-takes 1 KiB or more every 2 s, but slowly, are never closed for a QoS 0 message:
-they can make others lose some, and the journal counts them.
+When messages lack room, the broker looks at the clients that hold some: each
+has 2 s to take 1 KiB, counted from the first look that sees something to write
+for it. One that takes as much, or all that was to be written for it, has 2 s
+again. For one that does not, the connection tries to write once more, and a
+tenth of a second later it is closed after one last attempt
+(`write_room_needed`): the least advanced first, no more of them than the need
+asks for. If a stored message has waited 2 s for room and none could be read for
+anybody meanwhile, the broker goes on with the clients that advance, in the same
+order, once each has had its 2 s. A message at QoS 1 or 2 thus waits a little
+over 2 s for clients that take nothing, as many times as they fill the share,
+and 4 s at most for those that advance; up to twice as long if tens of thousands
+of clients hold messages at that moment. At QoS 0 nothing waits, and the broker
+looks at the clients only when a message is lost for want of room: one that
+takes nothing is closed at the second loss that comes once its 2 s are over.
+Clients whose connection takes 1 KiB or more every 2 s, but slowly, are never
+closed for a QoS 0 message: they can make others lose some, and the journal
+counts them.
 
 A message leaves the count once it is written or acknowledged, so that a client
 that acknowledges nothing does not keep the others from their messages. No
