@@ -334,25 +334,29 @@ fn a_ninth_qos2_message_is_taken_when_a_pubrel_was_received() {
 
 /// Behind the ninth is more than a connection keeps, where a client that
 /// stays is closed: after the end of the input, the ninth is given up and what
-/// needs no place is taken.
+/// needs no place is taken. The same when the connection reads no more already
+/// as the end comes.
 #[test]
 fn a_ninth_qos2_message_holds_nothing_when_no_more_can_be_read() {
-    with_runtimes(|runtime, directory| {
-        let mut reader = reads_all(runtime);
-        let (generation, mut sender) = waits_with_a_ninth(runtime);
-        let half = wire(Qos::AtMostOnce, 0, b'z').repeat(20);
-        sender.write_all(&half).unwrap();
-        until(runtime, |r| {
-            let cold = r.peers[&generation].cold.as_deref();
-            cold.is_some_and(|cold| cold.behind.len() == 20)
+    for before in [20, BEHIND_PACKETS + 1] {
+        with_runtimes(|runtime, directory| {
+            let mut reader = reads_all(runtime);
+            let (generation, mut sender) = waits_with_a_ninth(runtime);
+            let some = |count| wire(Qos::AtMostOnce, 0, b'z').repeat(count);
+            sender.write_all(&some(before)).unwrap();
+            until(runtime, |r| {
+                let peer = &r.peers[&generation];
+                let kept = peer.cold.as_deref().map_or(0, |cold| cold.behind.len());
+                kept == before || peer.lookahead_blocked()
+            });
+            ends_with(runtime, generation, &sender, &some(40 - before));
+            let details = closed(runtime, directory, generation);
+            assert_eq!(details["code"], "eof", "{before} before the end");
+            assert_eq!(details["not_taken"], not_taken(0, 0, 1));
+            let read = up_to_the_will(runtime, &mut reader);
+            assert_eq!(sorted(&read), ["aaaaaaaa", "w", &"z".repeat(40)].concat());
         });
-        ends_with(runtime, generation, &sender, &half);
-        let details = closed(runtime, directory, generation);
-        assert_eq!(details["code"], "eof");
-        assert_eq!(details["not_taken"], not_taken(0, 0, 1));
-        let read = up_to_the_will(runtime, &mut reader);
-        assert_eq!(sorted(&read), ["aaaaaaaa", "w", &"z".repeat(40)].concat());
-    });
+    }
 }
 
 /// Connects a client with a Will and holds the store on the command of
