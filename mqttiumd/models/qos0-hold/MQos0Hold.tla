@@ -22,8 +22,8 @@
 (*   and issued again, under a new key: it is open until it is answered for*)
 (*   good.                                                                 *)
 (* - No message has a key of its own, no row enters the lane, and no row   *)
-(*   waits for it. A message that finds the lane full is dropped, and the  *)
-(*   lane stays closed.                                                    *)
+(*   waits for it. A message that finds the lane full takes the place of   *)
+(*   the oldest one, which is dropped, and the lane stays closed.          *)
 (* - The reads do not wait for an open command: its commit makes them start*)
 (*   again from its row, whatever they have passed.                        *)
 (*                                                                         *)
@@ -171,8 +171,8 @@ Send(S) ==
 
 Subscribing == \E i \in Items : kind[i] \in {"copy", "stream"} /\ store[i] \in {"open", "fenced"}
 
-\* A message for a connected session: sent, put in the lane, or dropped. A lost
-\* one, for an absent session, is one without RETAIN.
+\* A message for a connected session: sent, or put in the lane, which drops its
+\* oldest one if it is full. A lost one, for an absent session, is one without RETAIN.
 ReceiveLive ==
     /\ next <= N /\ ~Subscribing
     /\ next' = next + 1
@@ -189,7 +189,7 @@ ReceiveLive ==
        THEN lane' = Append(lane, next) /\ UNCHANGED outVars
        ELSE IF Mutation = "full-lane-ends-the-hold"
        THEN lane' = <<>> /\ Send({lane[x] : x \in 1..Len(lane)} \cup {next})
-       ELSE UNCHANGED <<lane, outVars>>
+       ELSE lane' = Append(Tail(lane), next) /\ UNCHANGED outVars
     /\ UNCHANGED <<store, connected, holdVars, passing, mem, readVars, left>>
 
 \* A message with RETAIN for an absent session, a SUBSCRIBE, or a message at QoS 1.

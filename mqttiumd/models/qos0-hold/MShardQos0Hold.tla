@@ -398,15 +398,15 @@ Send(i) ==
                       ELSE IF late # {} /\ disorder = "no" THEN "gap" ELSE disorder
     /\ UNCHANGED caught
 
-\* A live message is sent, put in the lane, or dropped: the lane is full, or its
-\* connection is no longer the one of the session.
+\* A live message is sent, put in the lane, which drops its oldest one if it is
+\* full, or lost: its connection is no longer the one of the session.
 StepLive ==
     /\ live # <<>>
     /\ live' = Tail(live)
     /\ LET m == Head(live)
        IN IF m.for # here THEN UNCHANGED <<lane, outVars>>
           ELSE IF ~held /\ lane = <<>> THEN Send(m.item) /\ UNCHANGED lane
-          ELSE /\ lane' = IF Len(lane) < LaneMax THEN Append(lane, m.item) ELSE lane
+          ELSE /\ lane' = Append(IF Len(lane) < LaneMax THEN lane ELSE Tail(lane), m.item)
                /\ UNCHANGED outVars
     /\ UNCHANGED <<coordVars, storeVars, queue, here, hold, held, readVars>>
 
