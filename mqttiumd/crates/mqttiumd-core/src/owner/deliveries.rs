@@ -3,7 +3,7 @@
 //! [`SessionDeliveries`] index entries.
 use super::*;
 use crate::contract::ids::OutboundPacketId;
-use crate::contract::pubsub::DeliveryClaim;
+use crate::contract::pubsub::{DeliveryClaim, NO_ORDER_REV, WorkCursor};
 use crate::work::{Work, WorkObserver};
 use alloc::collections::{BTreeMap, BTreeSet};
 
@@ -42,6 +42,10 @@ pub(super) enum Phase {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) struct Delivery {
     pub(super) id: DeliveryId,
+    /// With `id`, its place among those of its target (`cursor`). It never
+    /// changes while the row is held: a page that brings back the bytes of
+    /// the row leaves it.
+    pub(super) order_rev: Revision,
     pub(super) target: SessionId,
     pub(super) revision: Revision,
     pub(super) qos: Qos,
@@ -73,6 +77,13 @@ pub(super) struct Delivery {
 }
 
 impl Delivery {
+    pub(super) const fn cursor(&self) -> WorkCursor {
+        WorkCursor {
+            order_rev: self.order_rev,
+            delivery: self.id,
+        }
+    }
+
     pub(super) fn expiry(&self) -> Option<MessageExpiry> {
         self.expiry.as_deref().copied()
     }
@@ -181,15 +192,17 @@ impl Delivery {
         }
     }
 
+    /// The row at `place`, without its bytes.
     pub(super) fn metadata(
-        id: DeliveryId,
+        place: WorkCursor,
         target: SessionId,
         revision: Revision,
         qos: Qos,
         claim: Option<DeliveryClaim>,
     ) -> Self {
         Self {
-            id,
+            id: place.delivery,
+            order_rev: place.order_rev,
             target,
             revision,
             qos,
@@ -222,7 +235,7 @@ impl Delivery {
 /// Per-session delivery index and O(1) counters consolidated into a single
 /// `SegmentedMap` entry and kept warm across 0<->1 steady-state transitions until
 /// session removal.
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub(super) struct SessionDeliveries {
     pub(super) all: UnorderedIndexSet,
     pub(super) inline_pending: UnorderedIndexSet,
@@ -238,6 +251,27 @@ pub(super) struct SessionDeliveries {
     sent_mixed: u16,
     used_pi_mask: [u64; PI_BITMAP_WORDS],
     pi_collisions: u16,
+    /// The greatest `order_rev` of a row held for the session. Never
+    /// lowered: the value a finished row leaves serves as well.
+    max_order_rev: Revision,
+}
+
+impl Default for SessionDeliveries {
+    fn default() -> Self {
+        Self {
+            all: UnorderedIndexSet::default(),
+            inline_pending: UnorderedIndexSet::default(),
+            unsent: UnorderedIndexSet::default(),
+            busy: 0,
+            queued: 0,
+            sent_gen: None,
+            sent_count: 0,
+            sent_mixed: 0,
+            used_pi_mask: [0; PI_BITMAP_WORDS],
+            pi_collisions: 0,
+            max_order_rev: NO_ORDER_REV,
+        }
+    }
 }
 
 impl SessionDeliveries {
@@ -463,9 +497,9 @@ pub(super) struct Deliveries {
     retired: BTreeSet<usize>,
     pubrec_pending_count: usize,
     /// The held QoS 0 deliveries (`Phase::Qos0Ready`) by the generation
-    /// they are held for, each in the order of their identities: a close
+    /// they are held for, each in the order of their places: a close
     /// finds its own without reading the others. No empty set is kept.
-    qos0_ready: BTreeMap<ConnectionGeneration, BTreeMap<DeliveryId, usize>>,
+    qos0_ready: BTreeMap<ConnectionGeneration, BTreeMap<WorkCursor, usize>>,
     loaded_payload_bytes: u64,
 }
 
@@ -546,28 +580,28 @@ impl Deliveries {
     }
 
     /// The generation a delivery is held for, when it is a held QoS 0
-    /// delivery, and its identity.
-    fn qos0_ready_key(d: &Delivery) -> Option<(ConnectionGeneration, DeliveryId)> {
+    /// delivery, and its place.
+    fn qos0_ready_key(d: &Delivery) -> Option<(ConnectionGeneration, WorkCursor)> {
         match &d.phase {
-            Phase::Qos0Ready(_, key) => Some((key.generation, d.id)),
+            Phase::Qos0Ready(_, key) => Some((key.generation, d.cursor())),
             _ => None,
         }
     }
 
     fn index_qos0_ready(
         &mut self,
-        (generation, id): (ConnectionGeneration, DeliveryId),
+        (generation, place): (ConnectionGeneration, WorkCursor),
         index: usize,
     ) {
         self.qos0_ready
             .entry(generation)
             .or_default()
-            .insert(id, index);
+            .insert(place, index);
     }
 
-    fn unindex_qos0_ready(&mut self, (generation, id): (ConnectionGeneration, DeliveryId)) {
+    fn unindex_qos0_ready(&mut self, (generation, place): (ConnectionGeneration, WorkCursor)) {
         if let Some(held) = self.qos0_ready.get_mut(&generation) {
-            held.remove(&id);
+            held.remove(&place);
             if held.is_empty() {
                 self.qos0_ready.remove(&generation);
             }
@@ -752,6 +786,7 @@ impl Deliveries {
         {
             let sd = self.by_session.get_or_insert_default(d.target);
             sd.all.insert(index);
+            sd.max_order_rev = sd.max_order_rev.max(d.order_rev);
             if let Some(claim) = d.claim {
                 sd.add_pi(claim.packet_id);
             }
@@ -877,6 +912,21 @@ impl Deliveries {
         }
         if let Some(key) = was_qos0_ready {
             self.unindex_qos0_ready(key);
+        }
+    }
+
+    /// The place of the delivery `id` to `session`, claimed with its
+    /// admission: the answer of the store does not carry the revision of
+    /// its commit. After every row the session holds, and in the order of
+    /// the identities among such claims, which is that of their commits: a
+    /// claim is made only while the session owes no read and has no stored
+    /// publication open.
+    pub(super) fn claim_place(&self, session: SessionId, id: DeliveryId) -> WorkCursor {
+        WorkCursor {
+            order_rev: self
+                .session(session)
+                .map_or(NO_ORDER_REV, |sd| sd.max_order_rev),
+            delivery: id,
         }
     }
 
@@ -1575,17 +1625,18 @@ impl Deliveries {
                     continue;
                 }
                 if pubrel.is_none_or(|(_, previous)| {
-                    (received(delivery), delivery.id) < (received(previous), previous.id)
+                    (received(delivery), delivery.cursor())
+                        < (received(previous), previous.cursor())
                 }) {
                     pubrel = Some((index, delivery));
                 }
-            } else if publish.is_none_or(|(_, previous)| delivery.id < previous.id) {
+            } else if publish.is_none_or(|(_, previous)| delivery.cursor() < previous.cursor()) {
                 publish = Some((index, delivery));
             }
         }
         match (publish, pubrel) {
             (Some((_, p)), Some((_, r)))
-                if p.id < r.id
+                if p.cursor() < r.cursor()
                     && (p.ready_to_send(generation, room)
                         || (room && matches!(p.phase, Phase::AwaitPuback))) =>
             {
@@ -1611,11 +1662,11 @@ impl Deliveries {
             return (None, room || qos0_room);
         };
         let indices = sd.waiting_candidates(generation);
-        let mut claim_blocker: Option<DeliveryId> = None;
+        let mut claim_blocker: Option<WorkCursor> = None;
         let mut best_claim: Option<(usize, &Delivery)> = None;
         let mut claim_blocked_all = !room;
 
-        let mut consume_blocker: Option<DeliveryId> = None;
+        let mut consume_blocker: Option<WorkCursor> = None;
         let mut best_consume: Option<(usize, &Delivery)> = None;
         let mut consume_blocked_all = !qos0_room;
 
@@ -1629,14 +1680,14 @@ impl Deliveries {
                     Phase::ClaimPending(f) if f.phase == CommandPhase::Submitted => {}
                     Phase::AwaitPuback if d.window == Some(generation) => {}
                     Phase::Queued if d.qos != Qos::AtMostOnce && d.payload.is_some() => {
-                        if best_claim.is_none_or(|(_, prev)| d.id < prev.id) {
+                        if best_claim.is_none_or(|(_, prev)| d.cursor() < prev.cursor()) {
                             best_claim = Some((idx, d));
                         }
                     }
                     _ => {
                         claim_blocked_all = true;
-                        if claim_blocker.is_none_or(|prev| d.id < prev) {
-                            claim_blocker = Some(d.id);
+                        if claim_blocker.is_none_or(|prev| d.cursor() < prev) {
+                            claim_blocker = Some(d.cursor());
                         }
                     }
                 }
@@ -1647,26 +1698,26 @@ impl Deliveries {
                         if f.phase == CommandPhase::Submitted && key.generation == generation => {}
                     Phase::Qos0Ready(_, key) if key.generation == generation => {}
                     Phase::Queued if d.qos == Qos::AtMostOnce && d.payload.is_some() => {
-                        if best_consume.is_none_or(|(_, prev)| d.id < prev.id) {
+                        if best_consume.is_none_or(|(_, prev)| d.cursor() < prev.cursor()) {
                             best_consume = Some((idx, d));
                         }
                     }
                     _ => {
                         consume_blocked_all = true;
-                        if consume_blocker.is_none_or(|prev| d.id < prev) {
-                            consume_blocker = Some(d.id);
+                        if consume_blocker.is_none_or(|prev| d.cursor() < prev) {
+                            consume_blocker = Some(d.cursor());
                         }
                     }
                 }
             }
         }
         if let Some((idx, d)) = best_claim
-            && claim_blocker.is_none_or(|b| d.id < b)
+            && claim_blocker.is_none_or(|b| d.cursor() < b)
         {
             return (Some(PipelinedAction::Claim(idx, d)), false);
         }
         if let Some((idx, d)) = best_consume
-            && consume_blocker.is_none_or(|b| d.id < b)
+            && consume_blocker.is_none_or(|b| d.cursor() < b)
         {
             return (Some(PipelinedAction::Consume(idx, d)), false);
         }
@@ -1696,6 +1747,12 @@ mod tests {
             self.by_claim_op.clear();
             self.by_claim_result_op.clear();
             self.by_target_pi.clear();
+            // A row that left may have raised it: kept, not found again.
+            let greatest: alloc::vec::Vec<(SessionId, Revision)> = self
+                .by_session
+                .iter()
+                .map(|(&session, sd)| (session, sd.max_order_rev))
+                .collect();
             self.by_session.clear();
             self.by_window.clear();
             self.control_candidates.clear();
@@ -1707,6 +1764,14 @@ mod tests {
             let live: alloc::vec::Vec<usize> = self.rows.iter().map(|(idx, _)| idx).collect();
             for index in live {
                 self.index(index);
+            }
+            for (session, order_rev) in greatest {
+                let sd = self.by_session.get_or_insert_default(session);
+                assert!(
+                    sd.max_order_rev <= order_rev,
+                    "a row was not counted in the greatest order of {session:?}"
+                );
+                sd.max_order_rev = order_rev;
             }
         }
     }
@@ -1855,6 +1920,7 @@ mod tests {
         );
         Delivery {
             id: DeliveryId { publication, index },
+            order_rev: NO_ORDER_REV,
             target: TARGET,
             revision: Revision::new(1),
             qos: Qos::AtLeastOnce,

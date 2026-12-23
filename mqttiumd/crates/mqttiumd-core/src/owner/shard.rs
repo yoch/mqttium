@@ -28,7 +28,7 @@ use crate::contract::ids::{
 use crate::contract::message_expiry::MessageExpiry;
 use crate::contract::packet::{Qos, SharedBytes};
 use crate::contract::properties::PublishProperties;
-use crate::contract::pubsub::{DeliveryClaim, Qos0DropReason, Qos0Origin, WorkCursor};
+use crate::contract::pubsub::{DeliveryClaim, Qos0DropReason, Qos0Origin};
 use crate::contract::session::SessionExpiry;
 use crate::contract::step::{CoreFault, Exhaustion, StepOutcome, TurnGrant};
 
@@ -739,7 +739,9 @@ impl Owner {
             await_pubcomp: false,
         };
         let mut delivery = Delivery::metadata(
-            claim.delivery,
+            self.pubsub
+                .deliveries
+                .claim_place(claim.target, claim.delivery),
             claim.target,
             claim.target_revision,
             claim.qos,
@@ -754,7 +756,7 @@ impl Owner {
 
         let mut draft = self.new_draft();
         let outcome = (|| {
-            let emission = match self.plan_delivery_emit(&delivery, &mut draft) {
+            let emission = match self.plan_delivery_emit(&delivery, false, &mut draft) {
                 Ok(Emission::Frame(effect, connection)) => Some((effect, connection)),
                 Ok(Emission::Held | Emission::TooLarge) => None,
                 Err(Stop::Need(need)) => return ShardStepOutcome::NeedCapacity(need),
@@ -776,15 +778,6 @@ impl Owner {
                     let _ = self.outbox.release(key);
                 }
                 return ShardStepOutcome::Fatal(fault);
-            }
-            if self
-                .pubsub
-                .connection(claim.generation)
-                .is_some_and(|i| self.pubsub.connections.as_slice()[i].caught_up)
-            {
-                self.pubsub
-                    .connections
-                    .advance_known_through(claim.generation, WorkCursor::unordered(claim.delivery));
             }
             self.counters = draft.counters;
             self.revision = next_revision;
@@ -2011,6 +2004,160 @@ mod tests {
         shard2.pubsub.assert_indices_kept();
     }
 
+    /// A claim whose outcome is unknown may still commit: until it is known,
+    /// a later publication to its sessions is stored without a claim.
+    #[test]
+    fn no_delegated_claim_after_an_unknown_one() {
+        let (mut coord, _, _) = build_cluster();
+        let mut oracle = TestOracle::new();
+        for (session, generation) in [(2, 20), (3, 30)] {
+            oracle.set_eligible(
+                SessionId::new(session),
+                ConnectionGeneration::new(generation),
+                4,
+                0,
+                [0; 8],
+            );
+        }
+        let publish = |coord: &mut Owner, oracle: &mut TestOracle, seq: u16| {
+            let mut sink = Taking(Vec::new());
+            let (out, _) = coord.step_and_dispatch_with_oracle(
+                Input::Packet {
+                    connection: ConnectionGeneration::new(10),
+                    ingress_order: u64::from(seq) + 1,
+                    packet: InboundPacket::Publish {
+                        qos: Qos::AtLeastOnce,
+                        dup: false,
+                        retain: false,
+                        packet_id: Some(InboundPacketId::new(seq).unwrap()),
+                        topic: bytes(b"t/a"),
+                        payload: bytes(b"value"),
+                        expiry: None,
+                        properties: None,
+                    },
+                },
+                TURN,
+                &mut sink,
+                oracle,
+            );
+            assert!(matches!(out, StepOutcome::Applied { .. }), "{out:?}");
+            sink.0
+                .iter()
+                .find_map(|e| match e.effect() {
+                    Effect::Persist { command } => Some((
+                        e.id(),
+                        command.recipe.operation(),
+                        match command.recipe.get() {
+                            Recipe::MultiClaimedPublication(claimed) => claimed.claims.len(),
+                            Recipe::AdmitPublication(_) => 0,
+                            other => panic!("an admission: {other:?}"),
+                        },
+                    )),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let (effect, operation, claims) = publish(&mut coord, &mut oracle, 1);
+        assert_eq!(claims, 2);
+        let (_, _, claims) = publish(&mut coord, &mut oracle, 2);
+        assert_eq!(claims, 2, "an answer not come yet is not unknown");
+        let (out, _) = coord.step_and_dispatch_with_oracle(
+            Input::StoreResult {
+                effect,
+                operation,
+                reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
+            },
+            TURN,
+            &mut Taking(Vec::new()),
+            &mut oracle,
+        );
+        assert!(matches!(out, StepOutcome::Applied { .. }), "{out:?}");
+        assert!(coord.delegated_inline_unknown(SessionId::new(2)));
+        let (_, _, claims) = publish(&mut coord, &mut oracle, 3);
+        assert_eq!(claims, 0, "the first may still commit");
+    }
+
+    /// With shards, the commit of a Will takes the leases of its receivers
+    /// back in its own step: what is published next to them waits for the
+    /// read that brings the Will.
+    #[test]
+    fn a_will_takes_the_leases_of_its_receivers_back_at_its_commit() {
+        use crate::contract::will::{WillIntent, WillSpec, WillState};
+        let (mut coord, _, _) = build_cluster();
+        let mut oracle = TestOracle::new();
+        for (session, generation) in [(2, 20), (3, 30)] {
+            oracle.set_eligible(
+                SessionId::new(session),
+                ConnectionGeneration::new(generation),
+                4,
+                0,
+                [0; 8],
+            );
+        }
+        let step = |coord: &mut Owner, oracle: &mut TestOracle, input: Input| {
+            let mut sink = Taking(Vec::new());
+            let (out, _) = coord.step_and_dispatch_with_oracle(input, TURN, &mut sink, oracle);
+            assert!(matches!(out, StepOutcome::Applied { .. }), "{out:?}");
+            sink.0
+        };
+        let read = step(&mut coord, &mut oracle, Input::DiscoverWills);
+        let will = WillIntent {
+            id: OperationId::new(
+                StoreIncarnation::new(1),
+                RunEpoch::new(1),
+                LogicalOwnerId::new(0),
+                crate::contract::ids::OperationSeq::new(1),
+            ),
+            session: SessionId::new(99),
+            client_id: bytes(b"gone"),
+            owner: None,
+            spec: WillSpec {
+                retain: false,
+                qos: Qos::AtLeastOnce,
+                topic: bytes(b"t/a"),
+                payload: bytes(b"will"),
+            },
+            state: WillState::Pending,
+        };
+        let sent = step(
+            &mut coord,
+            &mut oracle,
+            Input::WillPage {
+                effect: read[0].id(),
+                items: crate::contract::capacity::BoundedVec::from_slice(&[will], 1).unwrap(),
+                next: None,
+            },
+        );
+        let (effect, operation, facts) = sent
+            .iter()
+            .find_map(|e| match e.effect() {
+                Effect::Persist { command } => match command.recipe.get() {
+                    Recipe::WillPublication(will) => Some((
+                        e.id(),
+                        will.operation,
+                        CommitFacts::WillPublished {
+                            will: will.will,
+                            publication: will.publication,
+                        },
+                    )),
+                    other => panic!("a Will: {other:?}"),
+                },
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(oracle.ineligible_marks, 0, "the Will may be refused");
+        let _ = step(
+            &mut coord,
+            &mut oracle,
+            Input::StoreResult {
+                effect,
+                operation,
+                reply: StoreReply::Outcome(StoreOutcome::Committed(facts)),
+            },
+        );
+        assert_eq!(oracle.ineligible_marks, 2, "one lease for each receiver");
+    }
+
     /// The absorption hint describes the last step only: a QoS 0 delivery
     /// a shard enqueues after an input it absorbed is not absorbed.
     #[test]
@@ -2124,5 +2271,95 @@ mod tests {
             crate::owner::StepResult::Fatal(CoreFault::ImpossibleInput)
         ));
         assert!(!shard1.last_step_absorbed());
+    }
+
+    /// A committed claim a shard receives takes its place after every row
+    /// the session holds: it waits behind one that is not sent yet.
+    #[test]
+    fn a_shard_claim_goes_after_every_row_held() {
+        let (_, mut shard, _) = build_cluster();
+        let target = SessionId::new(2);
+        let publication = |epoch, owner, seq| {
+            crate::contract::ids::PublicationId::new(
+                StoreIncarnation::new(1),
+                RunEpoch::new(epoch),
+                LogicalOwnerId::new(owner),
+                crate::contract::ids::PublicationSeq::new(seq),
+            )
+        };
+        shard.shard_notify_dirty(target, true);
+        let mut sink = Taking(Vec::new());
+        let _ = shard.step_and_dispatch(Input::WorkAvailable { session: target }, TURN, &mut sink);
+        let read = sink
+            .0
+            .iter()
+            .find_map(|e| matches!(e.effect(), Effect::LoadWork { .. }).then_some(e.id()))
+            .unwrap();
+        let mut items = crate::contract::capacity::BoundedVec::with_capacity(1).unwrap();
+        items
+            .try_push(WorkItem {
+                delivery: DeliveryId {
+                    publication: publication(1, 0, 9),
+                    index: 0,
+                },
+                target,
+                target_revision: Revision::new(1),
+                qos: Qos::AtLeastOnce,
+                cause: crate::contract::command::DeliveryCause::LiveExact,
+                retain: false,
+                expiry: None,
+                properties: None,
+                topic: bytes(b"t/a"),
+                payload: bytes(b"stored"),
+                claim: None,
+                order_rev: Revision::new(7),
+            })
+            .unwrap();
+        assert!(matches!(
+            shard.step_and_dispatch(
+                Input::WorkPage {
+                    effect: read,
+                    session: target,
+                    items,
+                    next: None,
+                    frontier: None,
+                },
+                TURN,
+                &mut sink,
+            ),
+            (StepOutcome::Applied { .. }, _)
+        ));
+        let claim = DelegatedClaim {
+            delivery: DeliveryId {
+                publication: publication(2, 0, 1),
+                index: 0,
+            },
+            target,
+            target_revision: Revision::new(1),
+            qos: Qos::AtLeastOnce,
+            claim_operation: OperationId::new(
+                StoreIncarnation::new(1),
+                RunEpoch::new(2),
+                LogicalOwnerId::new(0),
+                crate::contract::ids::OperationSeq::new(1),
+            ),
+            packet_id: OutboundPacketId::new(1).unwrap(),
+            generation: ConnectionGeneration::new(20),
+        };
+        assert_eq!(
+            shard.step_shard_inline_committed(
+                &claim,
+                bytes(b"t/a"),
+                bytes(b"claimed"),
+                None,
+                Some(&mut Taking(Vec::new())),
+            ),
+            ShardStepOutcome::Applied {
+                accepted: 0,
+                emitted: false,
+            },
+            "the stored row goes first"
+        );
+        shard.pubsub.assert_indices_kept();
     }
 }

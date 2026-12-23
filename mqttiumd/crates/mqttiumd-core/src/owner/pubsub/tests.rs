@@ -379,7 +379,7 @@ fn outgoing_pi_fallback_finds_the_lowest_gap_above_the_bitmap() {
         };
         table
             .push(Delivery::metadata(
-                delivery(u32::from(id)),
+                WorkCursor::unordered(delivery(u32::from(id))),
                 TARGET,
                 Revision::new(1),
                 Qos::AtLeastOnce,
@@ -401,7 +401,7 @@ fn outgoing_pi_fallback_finds_the_lowest_gap_above_the_bitmap() {
 
 fn queued(owner: &mut Owner, index: u32) {
     let mut item = Delivery::metadata(
-        delivery(index),
+        WorkCursor::unordered(delivery(index)),
         TARGET,
         Revision::new(1),
         Qos::AtLeastOnce,
@@ -552,7 +552,7 @@ fn recovered_qos2_phase_selects_pubrel_even_with_publish_bytes_available() {
     };
     owner
         .add_outbound_fact(
-            delivery(0),
+            WorkCursor::unordered(delivery(0)),
             TARGET,
             Revision::new(1),
             (Qos::ExactlyOnce, Some(claim), None, false),
@@ -600,7 +600,7 @@ fn resumed_qos2_pubrel_is_independent_of_the_reduced_publish_window() {
             };
             owner
                 .add_outbound_fact(
-                    delivery(index as u32),
+                    WorkCursor::unordered(delivery(index as u32)),
                     TARGET,
                     Revision::new(1),
                     (Qos::ExactlyOnce, Some(claim), None, false),
@@ -750,7 +750,7 @@ fn lifecycle_retired_claim_finish_and_consume_results_close_receipt_holes_withou
             owner.pubsub.deliveries.row_mut(0).qos = Qos::AtMostOnce;
         }
         let mut other = Delivery::metadata(
-            delivery(1),
+            WorkCursor::unordered(delivery(1)),
             SessionId::new(2),
             Revision::new(1),
             Qos::AtLeastOnce,
@@ -888,7 +888,7 @@ fn the_complete_small_domain_counts_unknown_finish_and_unloaded_recovered_claims
             packet_id: OutboundPacketId::new(raw).unwrap(),
         };
         let mut item = Delivery::metadata(
-            delivery(u32::from(raw)),
+            WorkCursor::unordered(delivery(u32::from(raw))),
             TARGET,
             Revision::new(1),
             Qos::AtLeastOnce,
@@ -922,7 +922,7 @@ fn the_complete_small_domain_counts_unknown_finish_and_unloaded_recovered_claims
         "destinations have independent sender identifier spaces"
     );
     let mut pure_zero = Delivery::metadata(
-        delivery(10),
+        WorkCursor::unordered(delivery(10)),
         TARGET,
         Revision::new(1),
         Qos::AtMostOnce,
@@ -2053,7 +2053,7 @@ fn loaded_retained_delivery_flags_survive_claim_and_consume_knowledge() {
                     .pubsub
                     .deliveries
                     .push(Delivery::metadata(
-                        delivery(0),
+                        WorkCursor::unordered(delivery(0)),
                         TARGET,
                         Revision::new(1),
                         qos,
@@ -2684,8 +2684,13 @@ fn held_qos0_ready_emits_drop_and_closes_receipt_on_close_and_shard_close() {
             },
         );
         for seq in [1u64, 2] {
-            let mut item =
-                Delivery::metadata(id(seq), TARGET, Revision::new(1), Qos::AtMostOnce, None);
+            let mut item = Delivery::metadata(
+                WorkCursor::unordered(id(seq)),
+                TARGET,
+                Revision::new(1),
+                Qos::AtMostOnce,
+                None,
+            );
             item.cause = DeliveryCause::RetainedReplay;
             item.retain = true;
             item.topic = Some(bytes(b"t/r"));
@@ -2976,8 +2981,13 @@ fn a_second_detach_in_one_pass_never_loses_the_drop_of_a_held_qos0_delivery() {
     let mut held_ops = Vec::new();
     for (session, first) in [(TARGET, 1u64), (OTHER, 11)] {
         for seq in first..first + 3 {
-            let mut item =
-                Delivery::metadata(id(seq), session, Revision::new(1), Qos::AtMostOnce, None);
+            let mut item = Delivery::metadata(
+                WorkCursor::unordered(id(seq)),
+                session,
+                Revision::new(1),
+                Qos::AtMostOnce,
+                None,
+            );
             item.cause = DeliveryCause::RetainedReplay;
             item.retain = true;
             item.topic = Some(bytes(b"t/r"));
@@ -5369,7 +5379,7 @@ fn recovered_claim(owner: &mut Owner) -> DeliveryClaim {
     };
     owner
         .add_outbound_fact(
-            delivery(0),
+            WorkCursor::unordered(delivery(0)),
             TARGET,
             Revision::new(1),
             (Qos::AtLeastOnce, Some(claim), None, false),
@@ -8014,6 +8024,7 @@ mod fenced_delivery {
 }
 
 mod lent_bytes;
+mod order;
 mod page_admission;
 mod queue_bound;
 mod rest;
