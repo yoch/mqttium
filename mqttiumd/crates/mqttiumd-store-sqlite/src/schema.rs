@@ -87,6 +87,7 @@ CREATE TABLE session_clock (
     one INTEGER PRIMARY KEY CHECK (one = 1),
     domain BLOB NOT NULL CHECK (length(domain) = 32),
     tick BLOB NOT NULL CHECK (length(tick) = 8),
+    civil BLOB NOT NULL CHECK (length(civil) = 8),
     logical BLOB NOT NULL CHECK (length(logical) = 8)
 ) STRICT;
 
@@ -133,14 +134,12 @@ CREATE TABLE publications (
     retain INTEGER NOT NULL CHECK (retain IN (0, 1)),
     payload BLOB NOT NULL CHECK (length(payload) = 32),
     retained_version BLOB CHECK (retained_version IS NULL OR length(retained_version) = 32),
-    expiry_domain BLOB,
-    expiry_tick BLOB,
+    expiry_from BLOB,
     expiry_interval INTEGER,
     topic BLOB NOT NULL,
     properties BLOB CHECK (properties IS NULL OR length(properties) > 0),
-    CHECK ((expiry_domain IS NULL AND expiry_tick IS NULL AND expiry_interval IS NULL) OR
-           (typeof(expiry_domain) = 'blob' AND length(expiry_domain) = 32 AND
-            typeof(expiry_tick) = 'blob' AND length(expiry_tick) = 8 AND
+    CHECK ((expiry_from IS NULL AND expiry_interval IS NULL) OR
+           (typeof(expiry_from) = 'blob' AND length(expiry_from) = 8 AND
             typeof(expiry_interval) = 'integer' AND expiry_interval >= 0 AND expiry_interval <= 4294967295))
 ) STRICT, WITHOUT ROWID;
 

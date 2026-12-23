@@ -12,33 +12,17 @@ pub(super) fn decode(
     first: usize,
 ) -> Result<Option<MessageExpiry>, Fault> {
     use rusqlite::types::ValueRef;
-    if matches!(row.get_ref(first)?, ValueRef::Null) {
-        if !matches!(row.get_ref(first + 1)?, ValueRef::Null)
-            || !matches!(row.get_ref(first + 2)?, ValueRef::Null)
-        {
-            return Err(Fault::Corrupt);
-        }
-        return Ok(None);
-    }
-    let domain: [u8; 32] = reader::borrow_blob(row, first, 32)?
-        .try_into()
-        .map_err(|_| Fault::Corrupt)?;
-    if domain == [0; 32] {
-        return Err(Fault::Corrupt);
-    }
-    let interval = match row.get_ref(first + 2)? {
-        ValueRef::Integer(value) => u32::try_from(value).map_err(|_| Fault::Corrupt)?,
+    let interval = match (row.get_ref(first)?, row.get_ref(first + 1)?) {
+        (ValueRef::Null, ValueRef::Null) => return Ok(None),
+        (_, ValueRef::Integer(value)) => u32::try_from(value).map_err(|_| Fault::Corrupt)?,
         _ => return Err(Fault::Corrupt),
     };
-    let expiry = MessageExpiry {
+    Ok(Some(MessageExpiry {
         observed: MessageTime {
-            domain,
-            tick: blob_u64(reader::borrow_blob(row, first + 1, 8)?)?,
+            logical: blob_u64(reader::borrow_blob(row, first, 8)?)?,
         },
         interval,
-    };
-    expiry.deadline().map_err(|_| Fault::Corrupt)?;
-    Ok(Some(expiry))
+    }))
 }
 
 pub(super) fn started(row: &rusqlite::Row<'_>, column: usize) -> Result<bool, Fault> {
@@ -53,34 +37,11 @@ pub(super) fn publication(
     conn: &Connection,
     id: PublicationId,
 ) -> Result<Option<MessageExpiry>, Fault> {
-    let mut statement = conn.prepare_cached(
-        "SELECT expiry_domain,expiry_tick,expiry_interval FROM publications WHERE id=?1",
-    )?;
+    let mut statement =
+        conn.prepare_cached("SELECT expiry_from,expiry_interval FROM publications WHERE id=?1")?;
     let mut rows = statement.query([id.to_be_bytes().as_slice()])?;
     let row = rows.next()?.ok_or(Fault::Corrupt)?;
     decode(row, 0)
-}
-
-/// A command's observation can precede the latest checkpoint. The current boot
-/// domain establishes its authority; the per-message comparison checks elapsed
-/// time. Logical session deadlines cannot authorize message deletion.
-pub(super) fn check_observation(conn: &Connection, now: MessageTime) -> Result<(), Fault> {
-    let anchor = sessions::clock(conn)?.ok_or(Fault::Corrupt)?;
-    if now.domain == [0; 32] || now.domain != anchor.reading.domain {
-        return Err(Fault::Corrupt);
-    }
-    Ok(())
-}
-
-/// An inadmissible input domain is a business guard; an unreadable durable
-/// clock remains a typed read failure rather than a fabricated rejection.
-pub(super) fn guard_observation(conn: &Connection, now: MessageTime) -> Guard<()> {
-    let failed = RejectReason::PreconditionFailed;
-    let anchor = sessions::clock(conn)?.ok_or(Abort::Refused(failed))?;
-    if now.domain == [0; 32] || now.domain != anchor.reading.domain {
-        return refused(failed);
-    }
-    Ok(())
 }
 
 /// Preflight metadata before a cursor or QoS filter can hide corruption. No
@@ -102,14 +63,14 @@ pub(super) fn validate(
     let mut rows = match &target {
         None => {
             statement = conn.prepare_cached(
-                "SELECT p.expiry_domain,p.expiry_tick,p.expiry_interval \
+                "SELECT p.expiry_from,p.expiry_interval \
                  FROM publications p LIMIT ?1",
             )?;
             statement.query(params![ceiling])?
         }
         Some(target) => {
             statement = conn.prepare_cached(
-                "SELECT p.expiry_domain,p.expiry_tick,p.expiry_interval \
+                "SELECT p.expiry_from,p.expiry_interval \
                  FROM publications p WHERE p.id IN (SELECT o.publication \
                  FROM obligations o WHERE o.target=?1) ORDER BY p.id LIMIT ?2",
             )?;
@@ -117,12 +78,16 @@ pub(super) fn validate(
         }
     };
     let mut count = 0usize;
+    let mut expiring = false;
     while let Some(row) = rows.next()? {
         count = count.checked_add(1).ok_or(ReadError::LimitExceeded)?;
         if count > bound {
             return Err(ReadError::LimitExceeded.into());
         }
-        decode(row, 0)?;
+        expiring |= decode(row, 0)?.is_some();
+    }
+    if expiring && sessions::clock(conn)?.is_none() {
+        return Err(Fault::Corrupt);
     }
     let invalid: bool = match &target {
         None => conn.query_row(
@@ -164,19 +129,23 @@ pub(super) fn validate_by_scan(
     let target = target.map(|s| s.to_be_bytes());
     // `+`: by the few deliveries of the publication, not the many of the target.
     let mut statement = conn.prepare_cached(
-        "SELECT p.expiry_domain,p.expiry_tick,p.expiry_interval \
+        "SELECT p.expiry_from,p.expiry_interval \
          FROM publications p WHERE ?1 IS NULL OR EXISTS(SELECT 1 \
          FROM obligations o WHERE o.publication=p.id AND +o.target=?1) \
          LIMIT ?2",
     )?;
     let mut rows = statement.query(params![target.as_ref().map(|b| b.as_slice()), past(bound)])?;
     let mut count = 0usize;
+    let mut expiring = false;
     while let Some(row) = rows.next()? {
         count = count.checked_add(1).ok_or(ReadError::LimitExceeded)?;
         if count > bound {
             return Err(ReadError::LimitExceeded.into());
         }
-        decode(row, 0)?;
+        expiring |= decode(row, 0)?.is_some();
+    }
+    if expiring && sessions::clock(conn)?.is_none() {
+        return Err(Fault::Corrupt);
     }
     let invalid: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM outbound c \
@@ -210,7 +179,7 @@ fn candidate(
     id: PublicationId,
 ) -> Result<(Option<MessageExpiry>, Option<Vec<u8>>), Fault> {
     let mut statement = conn.prepare_cached("SELECT \
-                                             qos,retain,retained_version,topic,payload,expiry_domain,expiry_tick,expiry_interval \
+                                             qos,retain,retained_version,topic,payload,expiry_from,expiry_interval \
                                              FROM publications \
                                              WHERE id=?1")?;
     let mut rows = statement.query([id.to_be_bytes().as_slice()])?;
@@ -365,7 +334,6 @@ pub(super) fn sweep(
         return Err(ReadError::LimitExceeded.into());
     }
     let after = after.map(ExpiryCursor::publication).transpose()?;
-    check_observation(conn, now)?;
     let mut candidates =
         BoundedVec::with_capacity(limit as usize).map_err(|_| ReadError::AllocationFailed)?;
     {
@@ -407,97 +375,85 @@ pub(super) fn sweep(
         let Some(expiry) = expiry else {
             continue;
         };
-        // This request may be a retry of an earlier frozen observation.
-        // Later admissions are outside its as-of range, not clock regressions.
-        if expiry.observed.domain == now.domain && expiry.observed.tick > now.tick {
+        if expiry.state(now) != ExpiryState::Expired {
             continue;
         }
-        match expiry.state(now).map_err(|_| Fault::Corrupt)? {
-            ExpiryState::Fresh { .. } => (),
-            ExpiryState::TemporalUncertain => {
-                result.quarantined += 1;
-            }
-            ExpiryState::Expired => {
-                let uncertain: i64 = conn
-                    .prepare_cached(
-                        "SELECT count(*) FROM (SELECT 1 \
+        let uncertain: i64 = conn
+            .prepare_cached(
+                "SELECT count(*) FROM (SELECT 1 \
                          FROM outbound WHERE publication=?1 AND started=0 \
                          LIMIT ?2)",
-                    )?
-                    .query_row(
-                        params![
-                            id.to_be_bytes().as_slice(),
-                            MESSAGE_EXPIRY_SWEEP_DELIVERIES as i64 + 1
-                        ],
-                        |row| row.get(0),
-                    )?;
-                let uncertain = u32::try_from(uncertain).map_err(|_| Fault::Corrupt)?;
-                if uncertain as usize > MESSAGE_EXPIRY_SWEEP_DELIVERIES {
-                    return Err(ReadError::LimitExceeded.into());
-                }
-                result.quarantined = result
-                    .quarantined
-                    .checked_add(uncertain)
-                    .ok_or(ReadError::LimitExceeded)?;
-                if let Some(topic) = topic {
-                    // The topic and exact version are checked in this transaction.
-                    let removed = conn
-                        .prepare_cached("DELETE FROM retained WHERE topic=?1 AND publication=?2")?
-                        .execute(params![topic, id.to_be_bytes().as_slice()])?;
-                    if removed == 1 {
-                        retained::release(conn, meta, *id).map_err(guard_failure)?;
-                        result.retained_removed += 1;
-                    }
-                }
-                let mut deliveries = BoundedVec::with_capacity(MESSAGE_EXPIRY_SWEEP_DELIVERIES)
-                    .map_err(|_| ReadError::AllocationFailed)?;
-                {
-                    let mut statement = conn.prepare_cached(
-                        "SELECT o.idx,o.target,o.qos FROM obligations o \
+            )?
+            .query_row(
+                params![
+                    id.to_be_bytes().as_slice(),
+                    MESSAGE_EXPIRY_SWEEP_DELIVERIES as i64 + 1
+                ],
+                |row| row.get(0),
+            )?;
+        let uncertain = u32::try_from(uncertain).map_err(|_| Fault::Corrupt)?;
+        if uncertain as usize > MESSAGE_EXPIRY_SWEEP_DELIVERIES {
+            return Err(ReadError::LimitExceeded.into());
+        }
+        result.quarantined = result
+            .quarantined
+            .checked_add(uncertain)
+            .ok_or(ReadError::LimitExceeded)?;
+        if let Some(topic) = topic {
+            // The topic and exact version are checked in this transaction.
+            let removed = conn
+                .prepare_cached("DELETE FROM retained WHERE topic=?1 AND publication=?2")?
+                .execute(params![topic, id.to_be_bytes().as_slice()])?;
+            if removed == 1 {
+                retained::release(conn, meta, *id).map_err(guard_failure)?;
+                result.retained_removed += 1;
+            }
+        }
+        let mut deliveries = BoundedVec::with_capacity(MESSAGE_EXPIRY_SWEEP_DELIVERIES)
+            .map_err(|_| ReadError::AllocationFailed)?;
+        {
+            let mut statement = conn.prepare_cached(
+                "SELECT o.idx,o.target,o.qos FROM obligations o \
                          WHERE o.publication=?1 AND NOT EXISTS(SELECT 1 \
                          FROM outbound c WHERE c.publication=o.publication AND c.idx=o.idx) \
                          ORDER BY o.idx LIMIT ?2",
-                    )?;
-                    let mut rows = statement.query(params![
-                        id.to_be_bytes().as_slice(),
-                        MESSAGE_EXPIRY_SWEEP_DELIVERIES as i64 + 1
-                    ])?;
-                    while let Some(row) = rows.next()? {
-                        let delivery = DeliveryId {
-                            publication: *id,
-                            index: u32::try_from(row.get::<_, i64>(0)?)
-                                .map_err(|_| Fault::Corrupt)?,
-                        };
-                        let target = SessionId::from_be_slice(reader::borrow_blob(row, 1, 8)?)
-                            .map_err(|_| Fault::Corrupt)?;
-                        deliveries
-                            .try_push(ExpiredDelivery {
-                                delivery,
-                                target,
-                                payload_len: 0,
-                                qos: crate::codec::code_qos(row.get(2)?)
-                                    .map_err(|_| Fault::Corrupt)?,
-                            })
-                            .map_err(|_| ReadError::LimitExceeded)?;
-                    }
-                }
-                for item in deliveries.as_slice() {
-                    result
-                        .removed
-                        .try_push(*item)
-                        .map_err(|_| ReadError::LimitExceeded)?;
-                    end_obligation(
-                        conn,
-                        meta,
-                        &id.to_be_bytes(),
-                        i64::from(item.delivery.index),
-                    )
-                    .map_err(|error| match error {
-                        Abort::Read(fault) => fault,
-                        Abort::Fault | Abort::Refused(_) => Fault::Corrupt,
-                    })?;
-                }
+            )?;
+            let mut rows = statement.query(params![
+                id.to_be_bytes().as_slice(),
+                MESSAGE_EXPIRY_SWEEP_DELIVERIES as i64 + 1
+            ])?;
+            while let Some(row) = rows.next()? {
+                let delivery = DeliveryId {
+                    publication: *id,
+                    index: u32::try_from(row.get::<_, i64>(0)?).map_err(|_| Fault::Corrupt)?,
+                };
+                let target = SessionId::from_be_slice(reader::borrow_blob(row, 1, 8)?)
+                    .map_err(|_| Fault::Corrupt)?;
+                deliveries
+                    .try_push(ExpiredDelivery {
+                        delivery,
+                        target,
+                        payload_len: 0,
+                        qos: crate::codec::code_qos(row.get(2)?).map_err(|_| Fault::Corrupt)?,
+                    })
+                    .map_err(|_| ReadError::LimitExceeded)?;
             }
+        }
+        for item in deliveries.as_slice() {
+            result
+                .removed
+                .try_push(*item)
+                .map_err(|_| ReadError::LimitExceeded)?;
+            end_obligation(
+                conn,
+                meta,
+                &id.to_be_bytes(),
+                i64::from(item.delivery.index),
+            )
+            .map_err(|error| match error {
+                Abort::Read(fault) => fault,
+                Abort::Fault | Abort::Refused(_) => Fault::Corrupt,
+            })?;
         }
     }
     Ok(result)
@@ -517,6 +473,12 @@ mod target_validation_tests {
     fn store() -> Connection {
         let conn = Connection::open_in_memory().expect("memory");
         conn.execute_batch(schema::CREATE).expect("schema");
+        // The stamps a test damages are none the schema lets in.
+        conn.execute_batch(
+            "PRAGMA ignore_check_constraints=ON; \
+             INSERT INTO session_clock VALUES(1,zeroblob(32),zeroblob(8),zeroblob(8),zeroblob(8))",
+        )
+        .expect("clock");
         conn
     }
 
@@ -526,21 +488,17 @@ mod target_validation_tests {
         bytes
     }
 
-    fn publication(conn: &Connection, seq: u64, expiry: Option<([u8; 32], u64, i64)>) {
-        let (domain, tick, interval) = match expiry {
-            Some((domain, tick, interval)) => (
-                Some(domain.to_vec()),
-                Some(tick.to_be_bytes().to_vec()),
-                Some(interval),
-            ),
-            None => (None, None, None),
-        };
+    fn publication(conn: &Connection, seq: u64, expiry: Option<(&[u8], i64)>) {
         conn.prepare_cached(
-            "INSERT INTO publications(id,operation,source,qos,retain,payload,expiry_domain,\
-             expiry_tick,expiry_interval,topic) VALUES (?1,?1,zeroblob(8),1,0,?1,?2,?3,?4,x'61')",
+            "INSERT INTO publications(id,operation,source,qos,retain,payload,expiry_from,\
+             expiry_interval,topic) VALUES (?1,?1,zeroblob(8),1,0,?1,?2,?3,x'61')",
         )
         .expect("statement")
-        .execute(params![id(seq), domain, tick, interval])
+        .execute(params![
+            id(seq),
+            expiry.map(|(from, _)| from),
+            expiry.map(|(_, interval)| interval)
+        ])
         .expect("publication");
     }
 
@@ -605,7 +563,7 @@ mod target_validation_tests {
     /// target); publication 2 is B's alone; C has none.
     fn shared() -> Connection {
         let conn = store();
-        let fine = Some(([7; 32], 10, 60));
+        let fine = Some((&[7; 8][..], 60));
         publication(&conn, 1, fine);
         publication(&conn, 2, None);
         obligation(&conn, 1, 0, A);
@@ -623,7 +581,7 @@ mod target_validation_tests {
 
         // A corrupt expiry of B's own publication: B and the whole store.
         let conn = shared();
-        publication(&conn, 3, Some(([0; 32], 10, 60)));
+        publication(&conn, 3, Some((&[7; 7], 60)));
         obligation(&conn, 3, 0, B);
         let found = agree(&conn);
         assert_eq!(found[1].1, OK, "A");
@@ -631,9 +589,9 @@ mod target_validation_tests {
         assert_ne!(found[0].1, OK, "every target");
         assert_eq!(found[3].1, OK, "C");
 
-        // A deadline that cannot be represented, on the shared publication.
+        // An interval that no message has, on the shared publication.
         let conn = store();
-        publication(&conn, 1, Some(([7; 32], u64::MAX, 4_294_967_295)));
+        publication(&conn, 1, Some((&[7; 8], 4_294_967_296)));
         obligation(&conn, 1, 0, A);
         obligation(&conn, 1, 1, B);
         let found = agree(&conn);
@@ -642,7 +600,7 @@ mod target_validation_tests {
 
         // A corrupt expiry no obligation reaches: only the whole store.
         let conn = shared();
-        publication(&conn, 9, Some(([0; 32], 1, 1)));
+        publication(&conn, 9, Some((&[], 1)));
         let found = agree(&conn);
         assert_ne!(found[0].1, OK);
         assert!(found[1..].iter().all(|(_, verdict)| verdict == OK));
@@ -677,7 +635,7 @@ mod target_validation_tests {
                 .expect("details")
         };
         for sql in [
-            "SELECT p.expiry_domain,p.expiry_tick,p.expiry_interval \
+            "SELECT p.expiry_from,p.expiry_interval \
              FROM publications p WHERE p.id IN (SELECT o.publication \
              FROM obligations o WHERE o.target=?1) ORDER BY p.id LIMIT ?2",
             "SELECT EXISTS(SELECT 1 FROM outbound c \

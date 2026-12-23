@@ -4567,7 +4567,6 @@ pub fn a_never_started_claim_is_ended_once_by_its_guarded_finish<S: DurableStore
     qos: Qos,
     timed: bool,
 ) {
-    use super::durable::SessionClockReading;
     use mqttiumd_contract::command::{ClaimDelivery, FinishDelivery};
     use mqttiumd_contract::ids::OutboundPacketId;
     use mqttiumd_contract::message_expiry::{
@@ -4602,18 +4601,9 @@ pub fn a_never_started_claim_is_ended_once_by_its_guarded_finish<S: DurableStore
         },
     );
     let expiry = timed.then(|| {
-        let observed = MessageTime {
-            domain: [7; 32],
-            tick: 0,
-        };
+        let observed = MessageTime { logical: 0 };
         store
-            .checkpoint_session_clock(
-                None,
-                SessionClockReading {
-                    domain: observed.domain,
-                    tick: observed.tick,
-                },
-            )
+            .checkpoint_session_clock(None, super::retained_conformance::expiry::reading(observed))
             .expect("the first clock checkpoint");
         MessageExpiry {
             observed,
@@ -4881,10 +4871,7 @@ pub fn wide_and_paged<S>(world: &World<S>, sequence: u64) -> Vec<Command> {
         expected_cutoff_rev: Revision::new(1),
         first_publication: publication_id(world.epoch, sequence),
         limit: 1,
-        observed: MessageTime {
-            domain: [1; 32],
-            tick: 1,
-        },
+        observed: MessageTime { logical: 1 },
     });
     let mut commands = wide(world, sequence);
     commands.push(Command {

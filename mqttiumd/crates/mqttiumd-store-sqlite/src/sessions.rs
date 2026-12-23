@@ -75,8 +75,9 @@ pub(super) fn detachment(
 }
 
 pub(super) fn clock(conn: &Connection) -> Result<Option<SessionClockAnchor>, Fault> {
-    let mut statement =
-        conn.prepare_cached("SELECT domain,tick,logical FROM session_clock ORDER BY one LIMIT 2")?;
+    let mut statement = conn.prepare_cached(
+        "SELECT domain,tick,civil,logical FROM session_clock ORDER BY one LIMIT 2",
+    )?;
     let mut rows = statement.query([])?;
     let Some(row) = rows.next()? else {
         return Ok(None);
@@ -85,12 +86,17 @@ pub(super) fn clock(conn: &Connection) -> Result<Option<SessionClockAnchor>, Fau
         .try_into()
         .map_err(|_| Corrupt)?;
     let tick = blob_u64(reader::borrow_blob(row, 1, 8)?)?;
-    let logical = blob_u64(reader::borrow_blob(row, 2, 8)?)?;
+    let civil = blob_u64(reader::borrow_blob(row, 2, 8)?)?;
+    let logical = blob_u64(reader::borrow_blob(row, 3, 8)?)?;
     if rows.next()?.is_some() {
         return Err(Fault::Corrupt);
     }
     Ok(Some(SessionClockAnchor {
-        reading: SessionClockReading { domain, tick },
+        reading: SessionClockReading {
+            domain,
+            tick,
+            civil,
+        },
         logical,
     }))
 }
@@ -710,27 +716,33 @@ pub(super) fn stage_owned(
     Ok(CommitFacts::SessionLifecycle(change))
 }
 
-// A business/lifecycle commit retaining a temporal decision also retains its
-// observed progress. The runtime captures logical time in this process's one
-// anchored domain; advancing both coordinates preserves its affine mapping.
+/// A command that decides by an instant leaves the broker's time there.
 fn coalesce_time(conn: &Connection, now: u64) -> Guard<()> {
     let Some(anchor) = clock(conn)? else {
         return Ok(());
     };
-    if now <= anchor.logical {
-        return Ok(());
+    let moved = anchor
+        .at(now)
+        .map_err(|_| Abort::Refused(RejectReason::PreconditionFailed))?;
+    if moved != anchor {
+        write_clock(conn, moved)?;
     }
-    let delta = now
-        .checked_sub(anchor.logical)
-        .ok_or(Abort::Refused(RejectReason::PreconditionFailed))?;
-    let tick = anchor
-        .reading
-        .tick
-        .checked_add(delta)
-        .ok_or(Abort::Refused(RejectReason::PreconditionFailed))?;
-    conn.prepare_cached("UPDATE session_clock SET tick=?1,logical=?2 WHERE one=1")?
-        .execute(params![u64_blob(tick).as_slice(), u64_blob(now).as_slice()])?;
     Ok(())
+}
+
+pub(super) fn write_clock(conn: &Connection, anchor: SessionClockAnchor) -> rusqlite::Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO session_clock(one,domain,tick,civil,logical) VALUES(1,?1,?2,?3,?4)
+         ON CONFLICT(one) DO UPDATE SET domain=excluded.domain,tick=excluded.tick,
+           civil=excluded.civil,logical=excluded.logical",
+    )?
+    .execute(params![
+        anchor.reading.domain.as_slice(),
+        u64_blob(anchor.reading.tick).as_slice(),
+        u64_blob(anchor.reading.civil).as_slice(),
+        u64_blob(anchor.logical).as_slice(),
+    ])
+    .map(|_| ())
 }
 
 type SessionMetadata = (

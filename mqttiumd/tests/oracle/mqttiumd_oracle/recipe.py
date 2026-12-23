@@ -253,8 +253,9 @@ class ReplaySubscriptions:
 
 @dataclass(frozen=True)
 class MessageTime:
-    domain: bytes
-    tick: int
+    """An instant of the broker's time, in nanoseconds."""
+
+    logical: int
 
 
 @dataclass(frozen=True)
@@ -264,7 +265,7 @@ class MessageExpiry:
 
     @property
     def deadline(self) -> int:
-        return self.observed.tick + self.interval * 1_000_000_000
+        return min(self.observed.logical + self.interval * 1_000_000_000, 0xFFFF_FFFF_FFFF_FFFF)
 
 
 @dataclass(frozen=True)
@@ -479,13 +480,10 @@ class _Reader:
         return client
 
     def message_time(self) -> MessageTime:
-        return MessageTime(self.take(32), self.number(8))
+        return MessageTime(self.number(8))
 
     def message_expiry(self) -> MessageExpiry:
-        value = MessageExpiry(self.message_time(), self.number(4))
-        if value.deadline > 0xFFFF_FFFF_FFFF_FFFF:
-            raise RecipeError("message expiry deadline overflow")
-        return value
+        return MessageExpiry(self.message_time(), self.number(4))
 
     def will_spec(self, retain: bool) -> WillSpec:
         length = self.number(2)
@@ -897,9 +895,7 @@ def decode(data: bytes, *, _target_limit: int | None = None):
                 recipe = finish
             else:
                 expiry, observed = reader.message_expiry(), reader.message_time()
-                if observed.domain != expiry.observed.domain:
-                    raise RecipeError("message time is uncertain")
-                if observed.tick < expiry.deadline:
+                if observed.logical < expiry.deadline:
                     raise RecipeError("message is not established expired")
                 recipe = ExpireDelivery(finish, expiry, observed)
     elif kind == CONSUME_DELIVERY:

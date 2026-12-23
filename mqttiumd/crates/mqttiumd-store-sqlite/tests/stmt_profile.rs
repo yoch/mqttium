@@ -980,7 +980,7 @@ fn retained_hot_paths_avoid_full_retained_scans_and_redundant_reads() {
         );
         assert!(
             !map.keys().any(|sql| {
-                sql.contains("SELECT expiry_domain,expiry_tick,expiry_interval FROM publications")
+                sql.contains("SELECT expiry_from,expiry_interval FROM publications")
             }),
             "warm subscribe replay must read retained expiry from cache"
         );

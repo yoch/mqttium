@@ -105,7 +105,7 @@
   },
   "message_expiry_scan_ms": 100,
   "message_expiry_batch": 4,
-  "message_expiry_policy": "quarantine-on-unknown-origin",
+  "message_expiry_policy": "broker-time",
   "message_expiry_time_unit": "unsupported",
   "will_qos": [
     1

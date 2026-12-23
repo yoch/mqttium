@@ -18,7 +18,8 @@
     "session_clock": {
       "reading": {
         "domain": "abababababababababababababababababababababababababababababababab",
-        "tick": "18446744073709551616"
+        "tick": "18446744073709551616",
+        "civil": "100"
       },
       "logical": "100"
     }

@@ -417,7 +417,7 @@ pub fn snapshot(state: &DurableState, context: SnapshotContext<'_>) -> Value {
                 "payload_id": payload_id(record.payload),
             });
             if let Some(expiry) = record.expiry {
-                row["expiry"] = json!({ "observed": { "domain_hex": hex(&expiry.observed.domain), "tick": decimal(expiry.observed.tick) }, "interval": expiry.interval });
+                row["expiry"] = json!({ "from": decimal(expiry.observed.logical), "interval": expiry.interval });
             }
             if let Some(version) = record.retained_version {
                 row["retained_version"] = publication_id(version);
@@ -563,6 +563,7 @@ pub fn snapshot(state: &DurableState, context: SnapshotContext<'_>) -> Value {
             "reading": {
                 "domain": hex(&anchor.reading.domain),
                 "tick": decimal(anchor.reading.tick),
+                "civil": decimal(anchor.reading.civil),
             },
             "logical": decimal(anchor.logical),
         });
@@ -692,7 +693,7 @@ pub fn recovered_fact(fact: &RecoveredFact) -> Value {
                 }),
             });
             if let Some(expiry) = expiry {
-                row["expiry"] = json!({ "observed": { "domain_hex": hex(&expiry.observed.domain), "tick": decimal(expiry.observed.tick) }, "interval": expiry.interval });
+                row["expiry"] = json!({ "from": decimal(expiry.observed.logical), "interval": expiry.interval });
             }
             if *started {
                 row["started"] = json!(true);

@@ -12,17 +12,17 @@ from .support import ROOT
 from .test_retained_formats import admission, be, header, qos0, retained_admission, scoped, subscription
 
 
-def message_time(tick=100, domain=b"\xab" * 32):
-    return domain + be(tick)
+def message_time(logical=100):
+    return be(logical)
 
 
-def lifetime(interval=2, tick=100, domain=b"\xab" * 32):
-    return message_time(tick, domain) + be(interval, 4)
+def lifetime(interval=2, logical=100):
+    return message_time(logical) + be(interval, 4)
 
 
-def expiring(nested=None, *, interval=2, tick=100):
+def expiring(nested=None, *, interval=2, logical=100):
     nested = admission(retain=0) if nested is None else nested
-    return header(13) + be(len(nested), 4) + nested + lifetime(interval, tick)
+    return header(13) + be(len(nested), 4) + nested + lifetime(interval, logical)
 
 
 def replay_at():
@@ -34,8 +34,8 @@ def started():
     return header(15) + scoped(22) + scoped(40) + be(0, 4) + be(2) + be(1) + be(7, 2) + scoped(21)
 
 
-def expired(*, now=2_000_000_100, domain=b"\xab" * 32):
-    return header(16) + started()[7:] + lifetime() + message_time(now, domain)
+def expired(*, now=2_000_000_100):
+    return header(16) + started()[7:] + lifetime() + message_time(now)
 
 
 class MessageExpiryRecipes(unittest.TestCase):
@@ -45,7 +45,7 @@ class MessageExpiryRecipes(unittest.TestCase):
             self.assertEqual(value.kind, "ExpiringPublication")
             self.assertEqual(value.admission, recipe.decode(nested))
             self.assertEqual(value.operation, value.admission.operation)
-            self.assertEqual(value.expiry.observed, recipe.MessageTime(b"\xab" * 32, 100))
+            self.assertEqual(value.expiry.observed, recipe.MessageTime(100))
             self.assertEqual(value.expiry.deadline, 2_000_000_100)
         value = recipe.decode(replay_at())
         self.assertEqual(value.kind, "TimedReplaySubscriptions")
@@ -56,8 +56,7 @@ class MessageExpiryRecipes(unittest.TestCase):
         self.assertEqual(recipe.decode(expiring(interval=0)).expiry.deadline, 100)
         self.assertEqual(recipe.decode(expiring(interval=0xFFFF_FFFF)).expiry.deadline,
                          100 + 0xFFFF_FFFF * 1_000_000_000)
-        with self.assertRaisesRegex(recipe.RecipeError, "overflow"):
-            recipe.decode(expiring(tick=2**64 - 1))
+        self.assertEqual(recipe.decode(expiring(logical=2**64 - 1)).expiry.deadline, 2**64 - 1)
 
     def test_started_and_expired_keep_the_exact_finish_identity_shape(self):
         value = recipe.decode(started())
@@ -68,11 +67,10 @@ class MessageExpiryRecipes(unittest.TestCase):
         self.assertEqual(value.kind, "ExpireDelivery")
         self.assertEqual(value.finish.claim, (1, 1, 0, 21))
         self.assertEqual(value.operation, value.finish.operation)
-        self.assertEqual(value.observed.tick, value.expiry.deadline)
+        self.assertEqual(value.observed.logical, value.expiry.deadline)
 
-    def test_expiry_requires_established_age_and_cannot_delete_unknown_time(self):
-        for data in (expired(now=99), expired(now=100), expired(now=2_000_000_099),
-                     expired(domain=b"\xac" * 32)):
+    def test_nothing_expires_before_its_deadline(self):
+        for data in (expired(now=99), expired(now=100), expired(now=2_000_000_099)):
             with self.subTest(data=data.hex()), self.assertRaises(recipe.RecipeError):
                 recipe.decode(data)
 
@@ -106,7 +104,7 @@ class MessageExpiryFormatsAndScope(unittest.TestCase):
     def snapshot(self):
         value = deepcopy(self.base)
         value["publications"][0]["expiry"] = {
-            "observed": {"domain_hex": "ab" * 32, "tick": "100"}, "interval": 2}
+            "from": "100", "interval": 2}
         return value
 
     def unmet(self, snapshot=None, records=()):
@@ -122,22 +120,19 @@ class MessageExpiryFormatsAndScope(unittest.TestCase):
             value["publications"][0]["expiry"]["interval"] = interval
             self.assertEqual(self.contracts.check_value(value), [])
 
-    def test_time_shape_range_and_deadline_are_checked_independently(self):
+    def test_time_shape_and_range_are_checked(self):
         for edit in (
             lambda v: v["publications"][0]["expiry"].update(interval=True),
             lambda v: v["publications"][0]["expiry"].update(interval=2**32),
             lambda v: v["publications"][0]["expiry"].update(utc="2026-01-01"),
-            lambda v: v["publications"][0]["expiry"]["observed"].update(domain_hex="AB" * 32),
         ):
             value = self.snapshot()
             edit(value)
             self.assertTrue(self.contracts.check_value(value))
-        for tick, pointer in ((str(2**64), "/publications/0/expiry/observed/tick"),
-                              (str(2**64-1), "/publications/0/expiry")):
-            value = self.snapshot()
-            value["publications"][0]["expiry"]["observed"]["tick"] = tick
-            self.assertEqual([(d.code, d.pointer) for d in self.contracts.check_value(value)],
-                             [("u64-out-of-range", pointer)])
+        value = self.snapshot()
+        value["publications"][0]["expiry"]["from"] = str(2**64)
+        self.assertEqual([(d.code, d.pointer) for d in self.contracts.check_value(value)],
+                         [("u64-out-of-range", "/publications/0/expiry/from")])
 
     def test_started_claim_and_outer_fact_must_agree(self):
         value = json.loads((ROOT / "contracts/examples/v1/valid/trace-record-message-expiry-recovered-started.json").read_text())
@@ -172,7 +167,7 @@ class MessageExpiryFormatsAndScope(unittest.TestCase):
         expected = {"id": "tcp-will-pubsub-v1", "sqlite_schema_version": 12,
             "message_expiry": True, "message_expiry_interval": {"minimum": 0, "maximum": 0xFFFF_FFFF},
             "message_expiry_batch": 4, "message_expiry_scan_ms": 100,
-            "message_expiry_policy": "quarantine-on-unknown-origin", "message_expiry_time_unit": "nanoseconds",
+            "message_expiry_policy": "broker-time", "message_expiry_time_unit": "nanoseconds",
             "terminal_input_slots": 544, "frame_registration_slots": 208,
             "max_sessions": 128, "receipt_slots": 8192}
         for key, value in expected.items():
@@ -187,7 +182,7 @@ class MessageExpiryFormatsAndScope(unittest.TestCase):
         self.assertEqual(barrier["command_kind"], "MessageExpiry")
         self.assertNotIn("operation", barrier)
         self.assertNotIn("operation", dropped)
-        for key in ("domain", "tick", "after"):
+        for key in ("logical", "after"):
             self.assertIsInstance(dropped["details"][key], str)
             self.assertEqual(barrier["details"][key], dropped["details"][key])
         self.assertLessEqual(len(dropped["details"]["after"]), 256)
@@ -211,7 +206,7 @@ class MessageExpiryFormatsAndScope(unittest.TestCase):
             self.assertTrue(all(isinstance(v, (str, int, bool)) for v in value["details"].values()))
         self.assertEqual(removed["details"], {"source": "durable_commit", "publication": "1/1/0/1", "index": 0, "target": "2"})
         self.assertIsInstance(sweep["details"]["removed"], int)
-        self.assertEqual(clock["details"]["policy"], "quarantine-on-unknown-origin")
+        self.assertEqual(clock["details"]["policy"], "broker-time")
         self.assertEqual(clock["details"]["time_unit"], "nanoseconds")
         self.assertEqual(clock["details"]["terminal_input_slots"], 544)
         self.assertEqual(clock["details"]["socket_write_receipt_slots"], 18)

@@ -5,7 +5,7 @@
   "pid": 1,
   "kind": "message_expiry_applied",
   "details": {
-    "tick": "100",
+    "logical": "100",
     "code": "format_example"
   }
 }

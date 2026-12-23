@@ -298,14 +298,7 @@ fn write_snapshot_file(
     }
 
     if let Some(anchor) = state.session_clock {
-        tx.execute(
-            "INSERT INTO session_clock (one, domain, tick, logical) VALUES (1, ?1, ?2, ?3)",
-            params![
-                anchor.reading.domain.as_slice(),
-                u64_blob(anchor.reading.tick).as_slice(),
-                u64_blob(anchor.logical).as_slice(),
-            ],
-        )?;
+        sessions::write_clock(&tx, anchor)?;
     }
 
     {
@@ -415,13 +408,12 @@ fn write_snapshot_file(
         let mut stmt = tx.prepare(
             "INSERT INTO publications
                  (id, operation, source, qos, retain, payload, retained_version,
-                  expiry_domain, expiry_tick, expiry_interval, topic, properties)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                  expiry_from, expiry_interval, topic, properties)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )?;
         for (id, pub_row) in &state.publications {
             let rv = pub_row.retained_version.map(|v| v.to_be_bytes());
-            let exp_domain = pub_row.expiry.map(|e| e.observed.domain);
-            let exp_tick = pub_row.expiry.map(|e| u64_blob(e.observed.tick));
+            let exp_from = pub_row.expiry.map(|e| u64_blob(e.observed.logical));
             let exp_interval = pub_row.expiry.map(|e| i64::from(e.interval));
             let props_blob = if let Some(props) = &pub_row.properties {
                 if props.is_empty() {
@@ -443,8 +435,7 @@ fn write_snapshot_file(
                 i64::from(pub_row.retain),
                 pub_row.payload.to_be_bytes().as_slice(),
                 rv.as_ref().map(|b| b.as_slice()),
-                exp_domain.as_ref().map(|b| b.as_slice()),
-                exp_tick.as_ref().map(|b| b.as_slice()),
+                exp_from.as_ref().map(|b| b.as_slice()),
                 exp_interval,
                 pub_row.topic.as_slice(),
                 props_blob.as_deref(),

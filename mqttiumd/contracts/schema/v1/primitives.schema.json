@@ -616,7 +616,8 @@
           "additionalProperties": false,
           "required": [
             "domain",
-            "tick"
+            "tick",
+            "civil"
           ],
           "properties": {
             "domain": {
@@ -627,6 +628,9 @@
             },
             "tick": {
               "$ref": "primitives.schema.json#/$defs/u64"
+            },
+            "civil": {
+              "$ref": "primitives.schema.json#/$defs/u64"
             }
           }
         },
@@ -634,7 +638,7 @@
           "$ref": "primitives.schema.json#/$defs/u64"
         }
       },
-      "description": "The one overwritable BOOTTIME anchor. A changed/unproven domain preserves committed logical progress and does not invent downtime. UTC is not an expiry authority."
+      "description": "The one overwritable anchor of the broker's time (logical). It advances as the monotonic tick while the domain is the same, and across a change of domain by what the civil clock advanced, never backwards."
     },
     "subscription_options": {
       "description": "MQTT5 subscription option bits excluding QoS: No Local, RAP and RH0/1/2. Missing on historical route evidence means0; writers omit0.",
@@ -654,36 +658,17 @@
         44
       ]
     },
-    "message_time": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "domain_hex",
-        "tick"
-      ],
-      "properties": {
-        "domain_hex": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{64}$",
-          "minLength": 64,
-          "maxLength": 64
-        },
-        "tick": {
-          "$ref": "primitives.schema.json#/$defs/u64"
-        }
-      }
-    },
     "message_expiry": {
-      "description": "Original reception origin and finite MQTT seconds, including zero and 0xffffffff. A changed domain is uncertainty; UTC and renewed observations cannot extend lifetime. Deadline overflow is refused by the semantic readers.",
+      "description": "The instant of reception in the broker's time, in nanoseconds, and finite MQTT seconds, including zero and 0xffffffff. Nothing renews it.",
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "observed",
+        "from",
         "interval"
       ],
       "properties": {
-        "observed": {
-          "$ref": "primitives.schema.json#/$defs/message_time"
+        "from": {
+          "$ref": "primitives.schema.json#/$defs/u64"
         },
         "interval": {
           "type": "integer",

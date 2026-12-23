@@ -30,10 +30,7 @@
         "target_revision": "1",
         "qos": 1,
         "expiry": {
-          "observed": {
-            "domain_hex": "abababababababababababababababababababababababababababababababab",
-            "tick": "100"
-          },
+          "from": "100",
           "interval": 2
         },
         "started": true,

@@ -560,7 +560,7 @@ impl RetainedCache {
         let mut stmt = conn.prepare_cached(
             "SELECT \
              r.topic,r.publication,r.producer_client_id,p.topic,p.qos,p.retain,p.retained_version,\
-             y.length,y.refs,length(y.bytes),p.expiry_domain,p.expiry_tick,p.expiry_interval,\
+             y.length,y.refs,length(y.bytes),p.expiry_from,p.expiry_interval,\
              p.source,p.payload,r.producer_owner,coalesce(length(p.properties),0),r.stored_rev \
              FROM retained r LEFT JOIN publications p \
              ON p.id=r.publication \
@@ -570,7 +570,7 @@ impl RetainedCache {
         while let Some(row) = rows.next()? {
             let topic = reader::borrow_blob(row, 0, STORED_TOPIC_BYTES)?;
             let client = reader::borrow_blob(row, 2, MAX_CLIENT_ID_BYTES)?;
-            let producer_owner = sessions::owner(row, 15)?;
+            let producer_owner = sessions::owner(row, 14)?;
             if !readable(topic, client)
                 || reader::borrow_blob(row, 3, STORED_TOPIC_BYTES)? != topic
                 || row.get::<_, i64>(5)? != 1
@@ -588,15 +588,15 @@ impl RetainedCache {
             {
                 return Err(Fault::Corrupt);
             }
-            let properties = u64::try_from(row.get::<_, i64>(16)?).map_err(|_| Fault::Corrupt)?;
+            let properties = u64::try_from(row.get::<_, i64>(15)?).map_err(|_| Fault::Corrupt)?;
             let own_bytes = topic.len() as u64 + properties;
             let publication = PublicationId::from_be_slice(reader::borrow_blob(row, 1, 32)?)
                 .map_err(|_| Fault::Corrupt)?;
-            let source = SessionId::from_be_slice(reader::borrow_blob(row, 13, 8)?)
+            let source = SessionId::from_be_slice(reader::borrow_blob(row, 12, 8)?)
                 .map_err(|_| Fault::Corrupt)?;
-            let payload = PayloadId::from_be_slice(reader::borrow_blob(row, 14, 32)?)
+            let payload = PayloadId::from_be_slice(reader::borrow_blob(row, 13, 32)?)
                 .map_err(|_| Fault::Corrupt)?;
-            let stored_rev = Revision::new(blob_u64(reader::borrow_blob(row, 17, 8)?)?);
+            let stored_rev = Revision::new(blob_u64(reader::borrow_blob(row, 16, 8)?)?);
             let producer_client_id: std::sync::Arc<[u8]> = std::sync::Arc::from(client);
             cache.topics.insert(
                 topic,

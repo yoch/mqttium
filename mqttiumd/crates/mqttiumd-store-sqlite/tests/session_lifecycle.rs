@@ -825,6 +825,7 @@ fn checkpoint(p: &mut Pair, domain: u8, tick: u64) -> mqttiumd_store_api::Sessio
     let reading = mqttiumd_store_api::SessionClockReading {
         domain: [domain; 32],
         tick,
+        civil: tick,
     };
     let actual = p
         .sql
@@ -1012,7 +1013,7 @@ fn open_at_the_deadline_does_not_depend_on_a_timer_pass() {
 }
 
 #[test]
-fn a_single_clock_anchor_preserves_same_domain_progress_and_reanchors_conservatively() {
+fn a_checkpoint_moves_the_one_anchor_once_and_leaves_no_receipt() {
     let mut p = Pair::new();
     let initial = checkpoint(&mut p, 1, 100);
     assert_eq!(initial.logical, 0);
@@ -1020,29 +1021,9 @@ fn a_single_clock_anchor_preserves_same_domain_progress_and_reanchors_conservati
     assert_eq!(advanced.logical, 800);
     let before = p.state();
     let reading = mqttiumd_store_api::SessionClockReading {
-        domain: [1; 32],
-        tick: 500,
-    };
-    assert_eq!(
-        p.sql
-            .store
-            .checkpoint_session_clock(Some(advanced), reading),
-        Err(ReadError::InvalidData)
-    );
-    assert_eq!(
-        p.mem
-            .store
-            .checkpoint_session_clock(Some(advanced), reading),
-        Err(ReadError::InvalidData)
-    );
-    assert_eq!(
-        p.state(),
-        before,
-        "a backward clock cannot write or immediately expire"
-    );
-    let reading = mqttiumd_store_api::SessionClockReading {
-        domain: [1; 32],
         tick: 950,
+        civil: 950,
+        ..advanced.reading
     };
     assert_eq!(
         p.sql.store.checkpoint_session_clock(Some(initial), reading),
@@ -1057,14 +1038,18 @@ fn a_single_clock_anchor_preserves_same_domain_progress_and_reanchors_conservati
         before,
         "stale or lost checkpoint replies cannot advance twice"
     );
-    let changed = checkpoint(&mut p, 2, 1);
     assert_eq!(
-        changed.logical, 800,
-        "unknown downtime is not invented from a new origin"
+        checkpoint(&mut p, 2, 1).logical,
+        800,
+        "a civil clock behind the anchor takes nothing back"
     );
-    let p = p.reopen();
-    let mut p = p;
+    let mut p = p.reopen();
     assert_eq!(checkpoint(&mut p, 2, 101).logical, 900);
+    assert_eq!(
+        checkpoint(&mut p, 3, 151).logical,
+        950,
+        "another origin counts by the civil clock"
+    );
     assert_eq!(
         p.state().accounts.receipt_slots,
         before.accounts.receipt_slots,
@@ -1211,6 +1196,7 @@ fn inconsistent_durable_detachment_is_typed_even_when_sqlite_is_physically_healt
             mqttiumd_store_api::SessionClockReading {
                 domain: [9; 32],
                 tick: 0,
+                civil: 0,
             },
         )
         .unwrap();
@@ -1324,6 +1310,7 @@ fn the_largest_finite_interval_and_clock_overflow_have_checked_boundaries() {
     let impossible = mqttiumd_store_api::SessionClockReading {
         domain: [11; 32],
         tick: u64::MAX,
+        civil: 0,
     };
     // logical1 + (MAX - tick1) exactly fits MAX; the next same-domain reading
     // cannot move backwards or invent a wrapped logical deadline.
@@ -1345,6 +1332,7 @@ fn the_largest_finite_interval_and_clock_overflow_have_checked_boundaries() {
     let impossible = mqttiumd_store_api::SessionClockReading {
         domain: [12; 32],
         tick: 1,
+        civil: 0,
     };
     let stable = p.state();
     assert_eq!(
@@ -1378,6 +1366,7 @@ fn impossible_finite_deadline_is_refused_before_sqlite_startup_can_erase_it() {
             mqttiumd_store_api::SessionClockReading {
                 domain: [31; 32],
                 tick: 0,
+                civil: 0,
             },
         )
         .unwrap();
@@ -1448,6 +1437,7 @@ fn impossible_finite_deadline_is_refused_before_memory_startup_can_erase_it() {
             mqttiumd_store_api::SessionClockReading {
                 domain: [32; 32],
                 tick: 0,
+                civil: 0,
             },
         )
         .unwrap();

@@ -5,11 +5,9 @@
   "pid": 1,
   "kind": "message_expiry_clock",
   "details": {
-    "policy": "quarantine-on-unknown-origin",
+    "policy": "broker-time",
     "time_unit": "nanoseconds",
-    "origin_status": "boottime_namespace_unavailable",
-    "domain": "abababababababababababababababababababababababababababababababab",
-    "tick": "100",
+    "logical": "100",
     "scan_ms": 100,
     "batch": 4,
     "started_proof": "positive-socket-write-then-durable-marker",

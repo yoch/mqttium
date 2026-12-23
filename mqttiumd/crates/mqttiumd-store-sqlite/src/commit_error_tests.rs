@@ -734,8 +734,7 @@ fn a_mixed_open_group_whose_durable_commit_returns_an_error_is_resolved_from_its
 
 /// A store with its message clock at `at(0)`, for expiring admissions.
 fn expiring_world(name: &str) -> (PathBuf, World<SqliteStore>) {
-    use mqttiumd_lab::store::retained_conformance::expiry::at;
-    use mqttiumd_store_api::SessionClockReading;
+    use mqttiumd_lab::store::retained_conformance::expiry::{at, reading};
     let path = fresh_directory(name).join("store.sqlite");
     let mut world = World::with_limits(
         &|incarnation, limits| SqliteStore::create(&path, incarnation, limits).expect("a store"),
@@ -744,13 +743,7 @@ fn expiring_world(name: &str) -> (PathBuf, World<SqliteStore>) {
     let now = at(0);
     world
         .store
-        .checkpoint_session_clock(
-            None,
-            SessionClockReading {
-                domain: now.domain,
-                tick: now.tick,
-            },
-        )
+        .checkpoint_session_clock(None, reading(now))
         .expect("the clock");
     (path, world)
 }
@@ -1109,11 +1102,8 @@ fn an_expiry_page_is_deferred_only_when_nothing_was_written() {
 
 /// The reading of the session clock `seconds` after its start.
 fn clock_reading(seconds: u64) -> mqttiumd_store_api::SessionClockReading {
-    let now = mqttiumd_lab::store::retained_conformance::expiry::at(seconds);
-    mqttiumd_store_api::SessionClockReading {
-        domain: now.domain,
-        tick: now.tick,
-    }
+    use mqttiumd_lab::store::retained_conformance::expiry::{at, reading};
+    reading(at(seconds))
 }
 
 /// A clock checkpoint refused for want of room is a deferral: it left the

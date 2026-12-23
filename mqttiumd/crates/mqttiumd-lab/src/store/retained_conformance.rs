@@ -1197,21 +1197,26 @@ pub mod expiry {
 
     pub fn at(seconds: u64) -> MessageTime {
         MessageTime {
-            domain: [7; 32],
-            tick: seconds * NANOS_PER_SECOND,
+            logical: seconds * NANOS_PER_SECOND,
         }
     }
-    pub(crate) fn clock<S: DurableStore>(store: &mut S, observed: MessageTime) {
+    /// The clocks at `now` of a machine that started when the store was made.
+    pub fn reading(now: MessageTime) -> SessionClockReading {
+        SessionClockReading {
+            domain: [7; 32],
+            tick: now.logical,
+            civil: now.logical,
+        }
+    }
+    pub(crate) fn clock<S: DurableStore>(store: &mut S, now: MessageTime) {
+        anchored(store, reading(now));
+    }
+    fn anchored<S: DurableStore>(store: &mut S, reading: SessionClockReading) -> MessageTime {
         let expected = store.snapshot().unwrap().session_clock;
-        store
-            .checkpoint_session_clock(
-                expected,
-                SessionClockReading {
-                    domain: observed.domain,
-                    tick: observed.tick,
-                },
-            )
-            .unwrap();
+        let anchor = store.checkpoint_session_clock(expected, reading).unwrap();
+        MessageTime {
+            logical: anchor.logical,
+        }
     }
     pub fn expiring(command: Command, expiry: MessageExpiry) -> Command {
         let mut canonical = Vec::new();
@@ -1648,67 +1653,57 @@ pub mod expiry {
         assert!(w.store.snapshot().unwrap().publications.is_empty());
     }
 
-    pub fn temporal_quarantine_and_observation_refusals<S: DurableStore>(
+    /// A stop counts in the age of a stored message, by the civil clock and
+    /// never backwards; a message whose lifetime passed in it goes with its
+    /// room.
+    pub fn a_stop_counts_in_the_age_of_a_message<S: DurableStore>(
         make: &dyn Fn(StoreIncarnation, Limits) -> S,
     ) {
         let mut w = World::with_limits(make, limits());
         clock(&mut w.store, at(0));
+        let expiry = MessageExpiry {
+            observed: at(3),
+            interval: 10,
+        };
         let command = expiring(
             admitted(&w, 1, b"expiry/value", b"held", Qos::AtLeastOnce, &[w.b]),
-            lifetime(1),
+            expiry,
         );
         commit(&mut w.store, &command);
-        let foreign = MessageTime {
-            domain: [9; 32],
-            tick: 50 * NANOS_PER_SECOND,
+        clock(&mut w.store, at(4));
+        // Another machine, or another start of it: only `civil` compares.
+        let started = |domain: u8, civil: u64| SessionClockReading {
+            domain: [domain; 32],
+            tick: 0,
+            civil: at(civil).logical,
         };
-        clock(&mut w.store, foreign);
+        // Its clock was set back, then eight seconds pass.
+        assert_eq!(anchored(&mut w.store, started(8, 1)), at(4));
+        assert_eq!(anchored(&mut w.store, started(9, 9)), at(12));
         let before = w.store.snapshot().unwrap();
-        let sweep = w.store.expire_messages(foreign, None, 4).unwrap();
-        assert_eq!(sweep.quarantined, 1);
-        assert!(sweep.removed.is_empty());
-        assert_eq!(sweep.retained_removed, 0);
-        let after = w.store.snapshot().unwrap();
-        assert_eq!(after.accounts, before.accounts);
-        assert_eq!(after.publications, before.publications);
-        let replay = timed(
-            subscribe(&w, 2, w.c, 1000, &[(b"expiry/#", Qos::AtMostOnce, 0)]),
-            foreign,
-        );
-        commit(&mut w.store, &replay);
-        assert!(
-            w.store.read_work(w.c, None, 8).unwrap().items.is_empty(),
-            "unknown_origin_replayed_as_fresh"
-        );
-        let before = w.store.snapshot().unwrap();
-        assert_eq!(
-            w.store.expire_messages(at(100), None, 4),
-            Err(ReadError::InvalidData)
-        );
+        let sweep = w.store.expire_messages(at(12), None, 4).unwrap();
+        assert!(sweep.removed.is_empty() && sweep.retained_removed == 0);
         assert_eq!(w.store.snapshot().unwrap(), before);
-        let stale = w
-            .store
-            .expire_messages(
-                MessageTime {
-                    tick: foreign.tick - 1,
-                    ..foreign
-                },
-                None,
-                4,
-            )
-            .unwrap();
-        assert_eq!(stale.quarantined, 1);
-        // Historical tag 12 has no temporal observation and must skip expiring values.
-        let next_replay = 1000 + mqttiumd_contract::retained::MAX_REPLAYS as u64;
-        let legacy = subscribe(
-            &w,
-            3,
-            w.c,
-            next_replay,
-            &[(b"expiry/#", Qos::AtMostOnce, 0)],
-        );
-        commit(&mut w.store, &legacy);
+        let subscribed = |w: &World<S>, seq: u64, page: u64| {
+            let first = 1000 + page * mqttiumd_contract::retained::MAX_REPLAYS as u64;
+            subscribe(w, seq, w.c, first, &[(b"expiry/#", Qos::AtMostOnce, 0)])
+        };
+        // A command without an instant serves no message that can expire.
+        let untimed = subscribed(&w, 2, 0);
+        commit(&mut w.store, &untimed);
         assert!(w.store.read_work(w.c, None, 8).unwrap().items.is_empty());
+        let replay = timed(subscribed(&w, 3, 1), at(12));
+        commit(&mut w.store, &replay);
+        let work = w.store.read_work(w.c, None, 8).unwrap();
+        assert_eq!(work.items.as_slice()[0].expiry, Some(expiry));
+
+        let now = anchored(&mut w.store, started(10, 10));
+        assert_eq!(now, at(13));
+        let sweep = w.store.expire_messages(now, None, 4).unwrap();
+        assert_eq!(sweep.removed.len(), 2, "a_stop_lengthened_a_lifetime");
+        assert_eq!(sweep.retained_removed, 1);
+        assert_eq!(sweep.quarantined, 0);
+        assert_eq!(w.store.snapshot().unwrap().accounts.references.get(), 0);
     }
 
     pub fn thirty_two_timed_replays_keep_original_ttl<S: DurableStore>(
@@ -1967,78 +1962,50 @@ pub mod expiry {
         assert_eq!(w.store.snapshot().unwrap().accounts.references.get(), 0);
     }
 
-    pub fn timed_commands_require_the_current_boot_authority<S: DurableStore>(
+    pub fn an_instant_is_kept_only_beside_its_anchor<S: DurableStore>(
         make: &dyn Fn(StoreIncarnation, Limits) -> S,
     ) {
         let mut w = World::with_limits(make, limits());
-        clock(&mut w.store, at(0));
-        let foreign = MessageTime {
-            domain: [9; 32],
-            tick: 0,
+        let command = |w: &World<S>, seq: u64| {
+            let value = admitted(w, seq, b"expiry/value", b"v", Qos::AtLeastOnce, &[]);
+            expiring(value, lifetime(10))
         };
-        let bad = expiring(
-            admitted(&w, 1, b"expiry/foreign", b"bad", Qos::AtLeastOnce, &[]),
-            MessageExpiry {
-                observed: foreign,
-                interval: 10,
-            },
-        );
+        let early = command(&w, 1);
         assert_eq!(
-            w.store.apply(&bad).reply(),
+            w.store.apply(&early).reply(),
             StoreReply::Outcome(StoreOutcome::RejectedCertain(
                 RejectReason::PreconditionFailed
             )),
-            "foreign_admission_authority_was_not_refused"
+            "an_instant_was_stored_without_an_anchor"
         );
-        let good = admitted(&w, 2, b"expiry/value", b"current", Qos::AtLeastOnce, &[]);
-        commit(&mut w.store, &good);
-        let before = w.store.snapshot().unwrap();
-        let bad = timed(
-            subscribe(&w, 3, w.b, 1000, &[(b"expiry/#", Qos::AtMostOnce, 0)]),
-            foreign,
-        );
-        assert_eq!(
-            w.store.apply(&bad).reply(),
-            StoreReply::Outcome(StoreOutcome::RejectedCertain(
-                RejectReason::PreconditionFailed
-            )),
-            "foreign_replay_authority_was_not_refused"
-        );
-        let after = w.store.snapshot().unwrap();
-        assert_eq!(before.retained, after.retained);
-        assert_eq!(before.routes, after.routes);
-        assert_eq!(before.obligations, after.obligations);
+        clock(&mut w.store, at(0));
+        let kept = command(&w, 2);
+        commit(&mut w.store, &kept);
     }
 
-    pub fn timed_replay_cannot_observe_before_the_message_origin<S: DurableStore>(
+    /// Its age is zero: the broker's time can be behind its messages after a
+    /// stop whose length nothing tells.
+    pub fn a_message_later_than_the_observation_is_fresh<S: DurableStore>(
         make: &dyn Fn(StoreIncarnation, Limits) -> S,
     ) {
         let mut w = World::with_limits(make, limits());
         clock(&mut w.store, at(0));
+        let expiry = MessageExpiry {
+            observed: at(20),
+            interval: 1,
+        };
         let c = expiring(
             admitted(&w, 1, b"expiry/future", b"future", Qos::AtLeastOnce, &[]),
-            MessageExpiry {
-                observed: at(20),
-                interval: 1,
-            },
+            expiry,
         );
         commit(&mut w.store, &c);
-        let before = w.store.snapshot().unwrap();
         let replay = timed(
             subscribe(&w, 2, w.b, 1000, &[(b"expiry/#", Qos::AtMostOnce, 0)]),
             at(19),
         );
-        assert_eq!(
-            w.store.apply(&replay).reply(),
-            StoreReply::Outcome(StoreOutcome::RejectedCertain(
-                RejectReason::PreconditionFailed
-            )),
-            "regressive_replay_observation_was_not_refused"
-        );
-        let after = w.store.snapshot().unwrap();
-        assert_eq!(before.routes, after.routes);
-        assert_eq!(before.obligations, after.obligations);
-        assert_eq!(before.retained, after.retained);
+        commit(&mut w.store, &replay);
+        let work = w.store.read_work(w.b, None, 8).unwrap();
+        assert_eq!(work.items.as_slice()[0].expiry, Some(expiry));
     }
 
     pub fn timed_replay_rejection_reserves_the_full_identity_range<S: DurableStore>(
@@ -2218,8 +2185,8 @@ pub mod expiry {
         started_marker_requires_message_expiry(make);
         delayed_started_result_remains_admissible_after_expiry(make);
         maintenance_retry_skips_admissions_after_the_frozen_observation(make);
-        timed_replay_cannot_observe_before_the_message_origin(make);
-        timed_commands_require_the_current_boot_authority(make);
+        a_message_later_than_the_observation_is_fresh(make);
+        an_instant_is_kept_only_beside_its_anchor(make);
         timed_replay_rejection_reserves_the_full_identity_range(make);
         empty_retained_clear_still_creates_its_live_publication(make);
         expired_retained_values_are_skipped_without_maintenance(make);
@@ -2228,7 +2195,7 @@ pub mod expiry {
         shared_refs_replay_and_source_end(make);
         claimed_copies_require_exact_never_started_guard(make);
         zero_replacement_at_capacity_and_qos2_continuation(make);
-        temporal_quarantine_and_observation_refusals(make);
+        a_stop_counts_in_the_age_of_a_message(make);
         thirty_two_timed_replays_keep_original_ttl(make);
     }
 }

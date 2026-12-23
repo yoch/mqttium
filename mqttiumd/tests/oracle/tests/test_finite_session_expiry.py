@@ -79,7 +79,7 @@ class FiniteSessionFormats(unittest.TestCase):
         value["sessions"][0].update(expiry={"After": 7}, opened_by=OPERATION,
             detached={"operation": OPERATION, "deadline": "7000000100"})
         value["meta"]["session_clock"] = {
-            "reading": {"domain": "ab" * 32, "tick": "100"}, "logical": "100"}
+            "reading": {"domain": "ab" * 32, "tick": "100", "civil": "100"}, "logical": "100"}
         return value
 
     def test_actual_generic_lifecycle_submission_is_described_by_the_product_schema(self):
@@ -175,6 +175,6 @@ class FiniteSessionFormats(unittest.TestCase):
                 return results._scope_unmet(None, None, None)
         for snapshot in (
             {"sessions": [{"expiry": "Never", "detached": {"operation": OPERATION, "deadline": None}}]},
-            {"meta": {"session_clock": {"reading": {"domain": "ab" * 32, "tick": "100"}, "logical": "100"}}},
+            {"meta": {"session_clock": {"reading": {"domain": "ab" * 32, "tick": "100", "civil": "100"}, "logical": "100"}}},
         ):
             self.assertIn(results.FIXTURE_SESSION_SCOPE, unmet(snapshot))

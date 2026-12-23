@@ -716,7 +716,7 @@ impl<S: DurableStore> Replays<S> {
     fn take(&mut self, step: &Step) -> Vec<StoreReply> {
         let command = match step {
             Step::Later => {
-                self.now.tick += 1_000_000_000;
+                self.now.logical += 1_000_000_000;
                 return Vec::new();
             }
             Step::Sweep => {
