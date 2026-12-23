@@ -11,7 +11,8 @@
     "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
     "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
     "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/order.rs",
-    "mqttiumd/crates/mqttiumd/src/runtime_tests/sharded_lease.rs"
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/sharded_lease.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/shard.rs"
   ],
   "mutant_actions": {},
   "witnesses": {},
@@ -128,20 +129,24 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "InOrder",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The replay in pages with shards is not built yet; the README names the tests to be written with it."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "a_page_under_a_frontier_moves_no_cursor"
+        }
+      ]
     },
     {
       "config": "MShardReplayHold-mut-claims-while-subscribe-open.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "InOrder",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The replay in pages with shards is not built yet; the README names the tests to be written with it."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/shard.rs",
+          "test": "no_delegated_claim_while_a_subscribe_is_open"
+        }
+      ]
     },
     {
       "config": "MShardReplayHold-mut-mark-behind-suback.cfg",

@@ -147,7 +147,7 @@ the rule of the product.
 | `CommitWill` | The control lane; `Owner::has_pending_route_admissions` keeps the Will back | `a_will_keeps_its_place_in_the_box`; in the runtime, `a_will_waits_for_the_answers_of_the_publications_before_it` |
 | `Answer` | `Owner::plan_inline_claim_result`, `Deliveries::commit_inline_emitted`; a lost answer makes the outcome unknown (`CommandPhase::Indeterminate`) | `inline_claim_commits_emits_rejects_and_handles_toolarge_and_retire` (`pubsub/tests.rs`): the second commit is known before the first, and waits |
 | `Resolve` | `Effect::ResolveAndFence` answered from the receipt, or fenced | `a_claim_of_unknown_outcome_holds_the_claim_after_it`; on a delivery shard, `no_delegated_claim_after_an_unknown_one` (`shard.rs`) |
-| `AnswerWill` | `Owner::stored_targets_committed` | `a_pending_will_refuses_claims_of_its_receivers_only` |
+| `AnswerWill` | `Owner::stored_targets_committed` | `a_committed_will_marks_only_its_targets` (`will.rs`) |
 | `BeginRead` | `Owner::plan_work`: a scan is owed and the window has room | `a_claim_without_answer_holds_the_rows_after_it` |
 | `ServeRead` | The store answers `Effect::LoadWork` in commit order, up to the frontier: the lowest cutoff of the active streams | `a_session_is_served_in_the_order_of_the_commits` and, for the frontier, `a_large_replay_comes_in_pages` (the contract of every store) |
 | `ApplyPage` | `Owner::plan_work_page`: a page that does not fit the payload cache waits whole; a row in memory keeps its key | `a_page_in_commit_order_with_falling_ids_is_accepted`, `a_page_that_brings_bytes_back_keeps_the_key` |

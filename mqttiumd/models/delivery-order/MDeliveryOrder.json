@@ -12,7 +12,8 @@
     "mqttiumd/crates/mqttiumd-core/src/owner/shard.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/fenced_will.rs",
     "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
-    "mqttiumd/crates/mqttiumd-store-sqlite/tests/conformance.rs"
+    "mqttiumd/crates/mqttiumd-store-sqlite/tests/conformance.rs",
+    "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs"
   ],
   "mutant_actions": {},
   "witnesses": {},
@@ -286,10 +287,12 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "WireFollowsCommits",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "No deterministic test has two replays and a message committed between them."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
+          "test": "a_page_is_for_the_first_replay_of_its_session"
+        }
+      ]
     },
     {
       "config": "MDeliveryOrder-reach-late-resolution.cfg",
