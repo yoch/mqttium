@@ -194,8 +194,12 @@ bytes for each receiver; one at QoS 1 or 2 counts its payload, its topic and
 its properties for each. A QoS 0 message that has no room for all its receivers
 reaches those it has room for and is lost for the others: the journal's
 `qos0_dropped` record gives their number (`receivers`), with the reason
-`capacity_exceeded`. One at QoS 1 or 2 waits in the store. A message alone is
-always sent, so no limit is too small to work. The journal's
+`capacity_exceeded`. One at QoS 1 or 2 waits in the store. It leaves the count
+once it is written or acknowledged, so that a client that acknowledges nothing
+does not keep the others from their messages. No limit is too small to work:
+each part can be passed by one message, 1,115,136 bytes at most, the largest
+packet. At QoS 1 or 2 it is loaded beside half of the part at most, and at QoS 0
+it is sent when no other waits. The journal's
 `outgoing_messages_limit` record gives what the run obtained: `setting`, `of`
 and `total_bytes` as above, `outgoing_bytes`, the whole, `parts`, and what each
 part may take of each kind, `qos0_bytes` and `loaded_bytes`.
