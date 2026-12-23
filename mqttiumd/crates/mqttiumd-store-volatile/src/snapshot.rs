@@ -110,11 +110,12 @@ impl VolatileHandle {
 
     /// Atomically snapshots the current in-memory state to `self.path` as a
     /// valid Schema-16 (or Schema-17 when secured) SQLite database.
-    pub fn save_snapshot(&self) -> Result<(), OpenError> {
+    pub fn save_snapshot(&mut self) -> Result<(), OpenError> {
         let (Some(path), Some(lease)) = (&self.path, &self.lease) else {
             return Err(OpenError::Read(ReadError::Unavailable));
         };
-        let state = self.store.snapshot().map_err(OpenError::Read)?;
+        let state = self.store.share_state();
+        state.check().map_err(OpenError::Read)?;
         save_state_atomic(path, &state, self.policy.as_ref(), lease)
     }
 

@@ -92,7 +92,7 @@ fn under_other_limits(
     case(
         &|incarnation, limits| open(incarnation, limits.into(), false).expect("a new store"),
         &|store, limits| {
-            if let Some(store) = store {
+            if let Some(mut store) = store {
                 store.save_snapshot().expect("the image is saved");
             }
             let before = limits_conformance::every_file(&dir);
@@ -161,7 +161,7 @@ fn a_volatile_store_recovers_what_it_admitted() {
             VolatileHandle::open_or_create(&path.borrow(), incarnation, limits, None, false)
                 .expect("a new store")
         },
-        &|store| {
+        &|mut store| {
             store.save_snapshot().expect("the image is saved");
             let limits = store.limits().expect("limits");
             drop(store);
@@ -462,7 +462,7 @@ fn volatile_handle_preserves_schema15_security_policy_in_snapshots() {
         false,
     )
     .expect("secured volatile handle");
-    let world = World::prepare(handle);
+    let mut world = World::prepare(handle);
     let expected = world.store.snapshot().expect("snapshot");
     world
         .store

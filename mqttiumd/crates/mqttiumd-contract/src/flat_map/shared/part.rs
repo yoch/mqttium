@@ -62,7 +62,8 @@ impl<T: Default> Part<T> {
         *self = Self::Own(part.into_inner());
     }
 
-    /// The part itself, or a copy of it where another map has a share.
+    /// The part itself, or a copy of it where another map has a share. If
+    /// that map lets it go during the copy, the part copied is freed here.
     pub fn into_inner(self) -> T {
         match self {
             Self::Own(part) => part,

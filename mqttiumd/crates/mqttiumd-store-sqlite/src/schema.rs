@@ -10,7 +10,8 @@ pub const SCHEMA_VERSION: i64 = 16;
 /// The format named in `meta`.
 pub const FORMAT: &str = "mqttiumd-store-sqlite";
 
-pub const CREATE: &str = "
+/// The tables. [`INDEXES`] completes the schema.
+pub const TABLES: &str = "
 CREATE TABLE meta (
     one INTEGER PRIMARY KEY CHECK (one = 1),
     format TEXT NOT NULL,
@@ -119,8 +120,6 @@ CREATE TABLE publications (
             typeof(expiry_interval) = 'integer' AND expiry_interval >= 0 AND expiry_interval <= 4294967295))
 ) STRICT, WITHOUT ROWID;
 
-CREATE INDEX publications_by_payload ON publications (payload);
-
 CREATE TABLE retained (
     topic BLOB PRIMARY KEY,
     publication BLOB NOT NULL CHECK(length(publication)=32),
@@ -147,9 +146,6 @@ CREATE TABLE obligations (
     PRIMARY KEY (publication, idx)
 ) STRICT, WITHOUT ROWID;
 
-CREATE INDEX obligations_by_target ON obligations (target, qos, publication, idx);
-CREATE INDEX obligations_by_target_order ON obligations (target, publication, idx);
-
 CREATE TABLE outbound (
     publication BLOB NOT NULL CHECK(length(publication)=32),
     idx INTEGER NOT NULL CHECK(idx>=0 AND idx<=4294967295),
@@ -170,4 +166,11 @@ CREATE TABLE inbound (
     phase INTEGER NOT NULL,
     PRIMARY KEY (session, packet_id)
 ) STRICT, WITHOUT ROWID;
+";
+
+/// The secondary indexes. An image creates them after its rows.
+pub const INDEXES: &str = "
+CREATE INDEX publications_by_payload ON publications (payload);
+CREATE INDEX obligations_by_target ON obligations (target, qos, publication, idx);
+CREATE INDEX obligations_by_target_order ON obligations (target, publication, idx);
 ";

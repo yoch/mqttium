@@ -54,6 +54,9 @@ resilience commands, coverage semantics, and reliability rules. CI additionally
 enforces its configured coverage threshold, validates wheel
 and source distributions, installs artifacts in isolation, imports packaged
 modules, checks license/type metadata, and rejects tracked cache/build output.
+On a draft pull request CI runs none of this and `CI required` fails: mark the
+pull request ready for review to start it. For a pull request to `main` that
+changes nothing outside `mqttiumd/`, only the `quality` job of `ci.yml` runs.
 
 ## Before opening a pull request
 
