@@ -10,8 +10,8 @@ their first sending (MQTT-4.6.0-1).
 One kind of row is in the owner's memory before the store committed it: a
 publication admitted together with its claim (an inline claim). The owner has
 to order it before it can know its revision. `MDeliveryOrder` looks for a way
-to break the order from there. It is a specification model: the order by
-commit revision is not built yet.
+to break the order from there. It is a specification model, applied to
+`proposed`: the order is built, the replay by pages is not.
 
 ## The rule
 
@@ -108,24 +108,28 @@ python ../tools/formal/run_tlc.py --models-dir models/delivery-order
 
 ## Correspondence
 
+The tests of the core are in `mqttiumd-core/src/owner/pubsub/tests/order.rs`
+unless said. The rule that reads a resolved claim again has none: it is not
+the rule of the product.
+
 | Model action | Code | Replay |
 | - | - | - |
-| `PlanClaim` | `Owner::plan_inline_claim_target` (the conditions), `Owner::apply_inline_claim_insert` (the row, its place, its place of the window) | to be written with the order by commit revision |
-| `PlanLive` | An admission stored for the session (`Owner::plan_admission`, `non_inline_by_session`) | to be written with the order by commit revision |
-| `PlanWill` | `Owner::plan_will_page`; no inline claim while its admission is pending (`Owner::inline_claims_globally_allowed`) | to be written with the order by commit revision |
+| `PlanClaim` | `Owner::plan_inline_claim_target` (the conditions), `Owner::apply_inline_claim_insert` (the row, its place, its place of the window) | `a_claim_goes_after_every_row_held` |
+| `PlanLive` | An admission stored for the session (`Owner::plan_admission`, `non_inline_by_session`) | `no_claim_behind_a_stored_publication` |
+| `PlanWill` | `Owner::plan_will_page`; no inline claim for its receivers while its admission is pending (`Owner::non_inline_by_session`) | `a_pending_will_refuses_claims_of_its_receivers_only` |
 | `PlanSubscribe` | A SUBSCRIBE whose retained values spill to a replay stream | to be written with the paged replay |
 | `PlanPage` | The replay page of the active stream, one in flight | to be written with the paged replay |
-| `CommitGroup` | The writer commits consecutive commands of the ordinary lane in one transaction, one revision each | to be written with the order by commit revision |
-| `CommitWill` | The control lane; `Owner::has_pending_route_admissions` keeps the Will back | to be written with the order by commit revision |
-| `Answer` | `Owner::plan_inline_claim_result`, `Deliveries::commit_inline_emitted`; a lost answer makes the outcome unknown (`CommandPhase::Indeterminate`) | to be written with the order by commit revision |
-| `Resolve` | `Effect::ResolveAndFence` answered from the receipt, or fenced | to be written with the order by commit revision |
-| `AnswerWill` | `Owner::stored_targets_committed` | to be written with the order by commit revision |
-| `BeginRead` | `Owner::plan_work`: a scan is owed and the window has room | to be written with the order by commit revision |
-| `ServeRead` | The store answers `Effect::LoadWork` in commit order, up to the frontier of the active stream | to be written with the order by commit revision |
-| `ApplyPage` | `Owner::plan_work_page`: a page that does not fit the payload cache waits whole | to be written with the order by commit revision |
-| `Send` | `Owner::plan_delivery_emit`, `Deliveries::next_send` | to be written with the order by commit revision |
-| `Acknowledge` | The PUBACK of a sent row, its place of the window and its bytes released | to be written with the order by commit revision |
-| `Disconnect` | `Deliveries::close_generation`; a claim without its answer stays | to be written with the order by commit revision |
-| `Reconnect` | The new connection starts with a scan | to be written with the order by commit revision |
-| `Crash` | Recovery adds every stored row with its `order_rev`, without its bytes (`Owner::add_outbound_fact`) | to be written with the order by commit revision |
+| `CommitGroup` | The writer commits consecutive commands of the ordinary lane in one transaction, one revision each | `varied_groups_equal_their_sequential_application` (SQLite, `tests/group_commit.rs`) |
+| `CommitWill` | The control lane; `Owner::has_pending_route_admissions` keeps the Will back | `a_will_keeps_its_place_in_the_box`; in the runtime, `a_will_waits_for_the_answers_of_the_publications_before_it` |
+| `Answer` | `Owner::plan_inline_claim_result`, `Deliveries::commit_inline_emitted`; a lost answer makes the outcome unknown (`CommandPhase::Indeterminate`) | `inline_claim_commits_emits_rejects_and_handles_toolarge_and_retire` (`pubsub/tests.rs`): the second commit is known before the first, and waits |
+| `Resolve` | `Effect::ResolveAndFence` answered from the receipt, or fenced | `a_claim_of_unknown_outcome_holds_the_claim_after_it`; on a delivery shard, `no_delegated_claim_after_an_unknown_one` (`shard.rs`) |
+| `AnswerWill` | `Owner::stored_targets_committed` | `a_pending_will_refuses_claims_of_its_receivers_only` |
+| `BeginRead` | `Owner::plan_work`: a scan is owed and the window has room | `a_claim_without_answer_holds_the_rows_after_it` |
+| `ServeRead` | The store answers `Effect::LoadWork` in commit order, up to the frontier of the active stream | `a_session_is_served_in_the_order_of_the_commits` (the contract of every store); the frontier, with the paged replay |
+| `ApplyPage` | `Owner::plan_work_page`: a page that does not fit the payload cache waits whole | `a_page_in_commit_order_with_falling_ids_is_accepted`, `a_page_that_brings_bytes_back_keeps_the_key` |
+| `Send` | `Owner::plan_delivery_emit`, `Deliveries::next_send` | `rows_are_resent_in_commit_order` |
+| `Acknowledge` | The PUBACK of a sent row, its place of the window and its bytes released | `inline_preclaim_burst_respects_receive_maximum_and_emits_fifo` (`pubsub/tests.rs`) |
+| `Disconnect` | `Deliveries::close_generation`; a claim without its answer stays | `product_pubsub_late_claim_result_does_not_overtake_earlier_replay_after_takeover` (`owner/tests.rs`) |
+| `Reconnect` | The new connection starts with a scan | `the_discovery_owed_to_a_connected_session_survives_its_disconnection` |
+| `Crash` | Recovery adds every stored row with its `order_rev`, without its bytes (`Owner::add_outbound_fact`) | `rows_are_resent_in_commit_order` |
 | `Done` | Everything delivered | every configuration |

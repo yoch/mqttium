@@ -35,7 +35,7 @@ MQTTIUM_MODELS_ALLOW_PENDING=1 python models/check_models.py
 
 ## Correspondence
 
-The sidecar stays `specification`, applied to `proposed`: the budget, its two shares and the opening under other limits are built, on the format of `main`; the counters in `meta`, the constants `(M, E)` recorded there and the emergency replay page come with schemas 18 and 19.
+The sidecar stays `specification`, applied to `proposed`: the budget, its two shares, the opening under other limits and the constants `(M, E)` read from the file are built; the emergency replay page is not.
 
 Each of the eight guards names the tests that replay it (`replayed_by`). For five of them those tests were seen failing with the mutation made in the code. Three were not tried yet: `rotation-after-image`, `refused-open-writes` and `skip-wal-checkpoint`. A test named below without a file is in `tests/conformance.rs` of `mqttiumd-store-sqlite` and, for those of the log, in `tests/log_conformance.rs` or `tests/log_faults.rs` of `mqttiumd-store-volatile`; `a_will_keeps_its_place_when_it_becomes_a_message` is a unit test of `mqttiumd-store-api`, and those on the wire are in `mqttiumd/tests/limits_wire.rs`.
 
@@ -60,9 +60,9 @@ Each of the eight guards names the tests that replay it (`replayed_by`). For fiv
 | `ReopenSameLimits` | Store reopening under the same limits checks messages and Wills together against the whole budget and whole reference limit. | `wills_never_pass_a_limit`, by bytes and by references |
 | `StartRotation` | Log rotation seals `.mlog` and creates unsealed `.mlog.next` at `R1` before image rewrite. | `a_rotation_left_half_done_is_completed_before_a_change_of_limits` |
 | `AdmitPostRotCmd5` | Post-rotation admission appends to `.mlog.next` and acknowledges to the client. | `a_rotation_left_half_done_is_completed_before_a_change_of_limits` |
-| `PersistStateForOpen` | Clean snapshot persistence of current state before reopening under changed limits or constants. | `a_log_over_a_limit_is_refused_by_its_name`, `a_log_over_a_calculated_budget_opens`; changed `(M, E)` waits for the format (schemas 18 and 19) |
+| `PersistStateForOpen` | Clean snapshot persistence of current state before reopening under changed limits or constants. | `a_log_over_a_limit_is_refused_by_its_name`, `a_log_over_a_calculated_budget_opens`; changed `(M, E)`, `a_log_whose_budget_was_counted_otherwise_opens_when_it_fits` |
 | `Crash` | Process loss discards volatile state at any point in live operation or the opening commit pass. | an error injected at each step of the opening, one after the other: the tests of `log_faults.rs` named in this table. No process is killed between two steps |
-| `OpenReadOnlyPass` | Read-only pass reads image, replays logs under `meta` limits and constants, and runs `fit_check` without changing store content. | `a_log_over_a_limit_is_refused_by_its_name`, `a_change_of_limits_stopped_at_any_step_replays_the_same_answers`; changed `(M, E)` waits for the format (schemas 18 and 19) |
+| `OpenReadOnlyPass` | Read-only pass reads image, replays logs under `meta` limits and constants, and runs `fit_check` without changing store content. | `a_log_over_a_limit_is_refused_by_its_name`, `a_change_of_limits_stopped_at_any_step_replays_the_same_answers`, changed `(M, E)` included; `a_log_whose_budget_was_counted_otherwise_opens_when_it_fits` |
 | `RetryAfterRefusal` | Following a refused opening, retrying with fitting limits succeeds against the unchanged store. | `a_log_over_a_limit_is_refused_by_its_name` |
 | `Step2_0_WalCheckpoint` | Commit pass checkpoints any SQLite `-wal` into the checkpoint file before sidecar removal. | `a_killed_file_opened_as_a_log_keeps_its_last_commits` |
 | `Step2a_WriteImgR1` | Completes old rotation by writing `state_at_R1` under old limits when `C == R0` before renaming `.mlog.next`. | `a_rotation_left_half_done_is_completed_before_a_change_of_limits` |
@@ -71,5 +71,5 @@ Each of the eight guards names the tests that replay it (`replayed_by`). For fiv
 | `Step2c_RemoveSidecars` | Removes SQLite sidecars before renaming the new limit-change image. | `a_killed_file_opened_as_a_log_keeps_its_last_commits` |
 | `Step2c_WriteImgRlim` | Stamps new limit-change image at `R_lim = R2 + 1` so prior frames under old limits can never replay under new limits. | `a_change_of_limits_stopped_at_any_step_replays_the_same_answers`, `a_frame_that_left_nothing_is_not_replayed_under_other_limits` |
 | `Step2d_FreshMlog` | Writes fresh empty `.mlog` at `base_revision = R_lim`. | `a_change_of_limits_stopped_at_any_step_replays_the_same_answers` |
-| `Step2e_OpenEpoch` | Installs new limits and constants in memory and opens the new epoch. | `wills_never_pass_a_limit`, `a_log_over_a_calculated_budget_opens`; the constants wait for the format (schemas 18 and 19) |
+| `Step2e_OpenEpoch` | Installs new limits and constants in memory and opens the new epoch. | `wills_never_pass_a_limit`, `a_log_over_a_calculated_budget_opens`; the constants, `a_log_whose_budget_was_counted_otherwise_opens_when_it_fits` |
 | `Idle` | Terminal idle step once modeled obligations complete. | none: a step of the model alone |

@@ -203,14 +203,14 @@ fn maintenance_does_not_read_past_its_publication_budget() {
     };
     use mqttiumd_contract::retained::RetainedPublication;
     use mqttiumd_lab::store::conformance::{World, fixture_limits, publication_id};
-    use mqttiumd_store_api::{DurableStore, ExpiryCursor, ReadError, SessionClockReading};
+    use mqttiumd_store_api::{DurableStore, ExpiryCursor, ReadError, SessionClockReading, Shares};
     let path = std::env::temp_dir().join(format!(
         "mqttiumd-message-expiry-bound-{}-{}.db",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     let mut l = fixture_limits();
-    l.references = mqttiumd_contract::capacity::References::new(128);
+    l.references = Shares::of(128);
     l.exchange_slots = mqttiumd_contract::capacity::ExchangeSlots::new(128);
     let mut w = World::with_limits(&|i, l| SqliteStore::create(&path, i, l).unwrap(), l);
     let now = expiry::at(0);

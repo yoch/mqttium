@@ -41,9 +41,9 @@ use mqttiumd_store_api::{POLICY_PURGE_PAGE_ROWS, PurgeScope, ReadError};
 #[must_use]
 pub fn limits() -> Limits {
     let mut limits = fixture_limits();
-    limits.receipt_slots = mqttiumd_contract::capacity::ReceiptSlots::new(256);
+    limits.receipt_slots = ReceiptLimit::of(256);
     limits.exchange_slots = mqttiumd_contract::capacity::ExchangeSlots::new(16);
-    limits.references = mqttiumd_contract::capacity::References::new(64);
+    limits.references = Shares::of(64);
     limits.max_sessions = 16;
     limits
 }

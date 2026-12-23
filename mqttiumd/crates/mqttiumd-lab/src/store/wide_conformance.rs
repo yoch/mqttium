@@ -7,7 +7,7 @@ use super::conformance::{
 use super::durable::*;
 use super::ownership_conformance::{open_command, opened};
 use super::retained_conformance::expiry::{at, clock};
-use mqttiumd_contract::capacity::{References, Resource};
+use mqttiumd_contract::capacity::Resource;
 use mqttiumd_contract::command::Command;
 use mqttiumd_contract::ids::SessionId;
 use mqttiumd_contract::outcome::{
@@ -30,8 +30,8 @@ const SEQUENCE: u64 = 1;
 fn world() -> World<MemoryStore> {
     let recipients = 4 * MIN_WIDE_TARGETS as u64;
     let limits = Limits {
-        stored_bytes: 4 * recipients * RECIPIENT_BYTES,
-        references: References::new(recipients),
+        budget: Budget::of(4 * recipients * RECIPIENT_BYTES),
+        references: Shares::of(recipients),
         max_sessions: MIN_WIDE_TARGETS,
         max_targets_per_admission: MIN_WIDE_TARGETS,
         ..super::conformance::fixture_limits()
@@ -141,7 +141,7 @@ pub fn a_refused_wide_publication_reaches_nobody<S: DurableStore>(open: Open<'_,
     let mut narrow = state.clone();
     narrow.limits.max_targets_per_admission -= 1;
     let mut full = state.clone();
-    full.limits.references = References::new(MIN_WIDE_TARGETS as u64 - 1);
+    full.limits.references = Shares::of(MIN_WIDE_TARGETS as u64 - 1);
     let commands = wide(&w, SEQUENCE);
     let others = wide_from(&w, SEQUENCE, SessionId::new(2));
     for (command, other) in commands.iter().zip(&others) {

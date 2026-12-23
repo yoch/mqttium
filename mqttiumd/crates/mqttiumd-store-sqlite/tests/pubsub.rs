@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots, ReceiptSlots, Resource};
+use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots, Resource};
 use mqttiumd_contract::command::{
     ChangeSubscriptions, ClaimDelivery, Command, ConsumeDelivery, FinishDelivery, FrozenRecipe,
     Recipe,
@@ -19,7 +19,7 @@ use mqttiumd_lab::store::conformance::{
 };
 use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_store_api::{
-    Durability, DurableStore, Limits, ReadError, RecoveryRefused, UnknownCause,
+    Durability, DurableStore, Limits, ReadError, ReceiptLimit, RecoveryRefused, UnknownCause,
 };
 use mqttiumd_store_sqlite::{OpenError, SqliteStore};
 
@@ -785,7 +785,7 @@ fn claim_delivery_at_exchange_slot_limit_preserves_refusal_priority_without_trip
     let path = fresh_path("claim-capacity-priority");
     let limits = Limits {
         exchange_slots: ExchangeSlots::new(1),
-        receipt_slots: ReceiptSlots::new(64),
+        receipt_slots: ReceiptLimit::of(64),
         ..fixture_limits()
     };
     let mut world = World::with_limits(

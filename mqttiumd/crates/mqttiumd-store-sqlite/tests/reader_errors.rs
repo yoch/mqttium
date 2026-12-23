@@ -115,8 +115,7 @@ fn an_invalid_route_never_panics_or_claims_an_allocation_failure() {
 }
 
 /// What the file counted is what the opening of a store holds against its
-/// limits, and the shares of the budget are those it was admitted under: rows
-/// or shares that are not those are a damage, not a size.
+/// limits: rows that are not those are a damage, not a size.
 #[test]
 fn what_the_metadata_does_not_match_is_a_damage() {
     for column in [
@@ -127,10 +126,6 @@ fn what_the_metadata_does_not_match_is_a_damage() {
         "used_will_bytes",
         "used_retained",
         "used_retained_bytes",
-        "limit_retained_budget",
-        "limit_wills_budget",
-        "budget_msg_overhead",
-        "budget_extra_recipient",
     ] {
         let path = fixture(column);
         change(
@@ -142,16 +137,12 @@ fn what_the_metadata_does_not_match_is_a_damage() {
             Err(ReadError::InvalidData),
             "{column}"
         );
-        if column.starts_with("used_") {
-            let store = SqliteStore::open(&path).expect("physical opening succeeds");
-            assert_eq!(store.try_snapshot(), Err(ReadError::InvalidData));
-            assert_eq!(
-                store.recover(None, 64),
-                Err(RecoveryRefused::Read(ReadError::InvalidData))
-            );
-        } else {
-            assert!(SqliteStore::open(&path).is_err(), "{column}");
-        }
+        let store = SqliteStore::open(&path).expect("physical opening succeeds");
+        assert_eq!(store.try_snapshot(), Err(ReadError::InvalidData));
+        assert_eq!(
+            store.recover(None, 64),
+            Err(RecoveryRefused::Read(ReadError::InvalidData))
+        );
     }
 }
 

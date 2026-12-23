@@ -17,9 +17,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mqttiumd_contract::capacity::{
-    BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
-};
+use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots, PayloadBytes, References, Resource};
 use mqttiumd_contract::command::{
     ChangeSubscriptions, ClaimDelivery, Command, FinishDelivery, FrozenRecipe, Recipe,
     UpdateSubscriptions,
@@ -42,12 +40,12 @@ use mqttiumd_contract::will::WillSpec;
 use mqttiumd_lab::store::child_spawns::settle;
 use mqttiumd_lab::store::conformance::{
     TOPIC, World, accounts_match_what_is_held, admission_in, altered, budget_for, fixture_limits,
-    operation_id, publication_id,
+    message_bytes, operation_id, publication_id,
 };
 use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_store_api::{
-    Applied, Decision, Durability, DurableStore, Limits, ReadError, Resolved, UnknownCause,
-    message_bytes,
+    Applied, Budget, Decision, Durability, DurableStore, Limits, ReadError, ReceiptLimit, Resolved,
+    Shares, UnknownCause,
 };
 use mqttiumd_store_sqlite::{GroupRefused, MAX_GROUP, SqliteStore};
 
@@ -67,10 +65,10 @@ fn fresh_path(name: &str) -> PathBuf {
 /// The fixture limits with room for many exchanges and receipts.
 fn roomy() -> Limits {
     Limits {
-        stored_bytes: 1 << 20,
-        references: References::new(100_000),
+        budget: Budget::of(1 << 20),
+        references: Shares::of(100_000),
         exchange_slots: ExchangeSlots::new(4),
-        receipt_slots: ReceiptSlots::new(100_000),
+        receipt_slots: ReceiptLimit::of(100_000),
         ..fixture_limits()
     }
 }
@@ -417,9 +415,9 @@ fn retained<S>(world: &World<S>, sequence: u64, payload: &[u8]) -> Command {
 #[test]
 fn retained_publications_and_their_replay_commit_as_one_group() {
     let limits = Limits {
-        references: References::new(128),
-        receipt_slots: ReceiptSlots::new(8192),
-        stored_bytes: 4 * 1024 * 1024,
+        references: Shares::of(128),
+        receipt_slots: ReceiptLimit::of(8192),
+        budget: Budget::of(4 * 1024 * 1024),
         ..fixture_limits()
     };
     let mut twin = Twin::new("retained", limits);
@@ -774,7 +772,7 @@ fn a_member_without_a_receipt_slot_is_unknown_inside_a_group_too() {
     // Three receipts fit. The fourth member cannot be recorded, neither
     // its effect nor a rejection of it: nothing certain is said about it.
     let limits = Limits {
-        receipt_slots: ReceiptSlots::new(3),
+        receipt_slots: ReceiptLimit::of(3),
         ..fixture_limits()
     };
     let mut twin = Twin::new("no-receipt-slot", limits);
@@ -937,7 +935,7 @@ fn varied_groups_equal_their_sequential_application() {
     let mut opens_after_a_will = 0;
     for seed in 1..=6u64 {
         let limits = Limits {
-            receipt_slots: ReceiptSlots::new(40),
+            receipt_slots: ReceiptLimit::of(40),
             max_sessions: 64,
             ..roomy()
         };
@@ -1197,7 +1195,9 @@ fn the_largest_group_of_the_largest_admissions_is_bounded_by_the_accounts() {
     // The largest payload of the fixture; the product's is 32 768 bytes.
     const PAYLOAD: usize = 1024;
     let limits = Limits {
-        stored_bytes: budget_for(message_bytes(MAX_GROUP as u64, (MAX_GROUP * PAYLOAD) as u64) - 1),
+        budget: Budget::of(budget_for(
+            message_bytes(MAX_GROUP as u64, (MAX_GROUP * PAYLOAD) as u64) - 1,
+        )),
         exchange_slots: ExchangeSlots::new(MAX_GROUP as u64),
         ..roomy()
     };
