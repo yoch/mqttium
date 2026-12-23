@@ -874,10 +874,13 @@ impl State {
     }
 
     /// Whether a message loaded from the store that counts `bytes` has room
-    /// beside `loaded`. Alone it always has: no release would ever make room
-    /// for one longer than the limit.
+    /// beside `loaded`. Beside half of the limit it always has: no release
+    /// might ever make room for one longer than what is left
+    /// (`Owner::unreported_room`).
     pub(super) fn has_room(&self, loaded: u64, bytes: u64) -> bool {
-        bytes == 0 || loaded == 0 || loaded.saturating_add(bytes) <= self.outgoing_limit
+        bytes == 0
+            || loaded <= self.outgoing_limit / 2
+            || loaded.saturating_add(bytes) <= self.outgoing_limit
     }
 
     pub(super) fn work_bound(&self, input: &Input) -> u64 {
@@ -3489,10 +3492,14 @@ impl Owner {
                 let mut room = true;
                 if !self.expired_unclaimed_item(item) {
                     rows += usize::from(known.is_none());
-                    let bytes = if known.is_some_and(|d| d.payload.is_some()) {
-                        0
-                    } else {
+                    let wanted = match known {
+                        Some(d) => d.wants_content(settings.generation),
+                        None => !item.claim.is_some_and(|claim| claim.await_pubcomp),
+                    };
+                    let bytes = if wanted {
                         carried_bytes(&item.topic, &item.payload, item.properties.as_deref())
+                    } else {
+                        0
                     };
                     room = rows <= self.pubsub.deliveries.capacity()
                         && self.pubsub.has_room(loaded, bytes);
@@ -4486,12 +4493,13 @@ impl Owner {
     /// connection's settings, once both exist: the first turn of a resumed
     /// connection may send a cached redelivery or a recovered PUBREL and
     /// return before any read, and nothing else would wake the read of
-    /// what the store holds for it. O(log S); a session owed nothing
+    /// what the store holds for it. So does the content of its messages
+    /// already written to an earlier connection. A session owed nothing
     /// costs no read.
     pub(super) fn hand_discovery_owed(&mut self, session: SessionId) {
-        if !self.pubsub.discovery_owed.is_empty()
-            && let Some(generation) = self.settled_connection(session)
-            && self.pubsub.discovery_owed.remove(&session)
+        if let Some(generation) = self.settled_connection(session)
+            && (self.pubsub.discovery_owed.remove(&session)
+                || self.pubsub.deliveries.lacks_content(session))
         {
             self.pubsub.connections.mark_dirty(generation, true);
         }
@@ -4551,9 +4559,9 @@ impl Owner {
     /// A work page of `page_bytes` did not fit the payload cache: the
     /// bytes of durable rows of sessions without a connection are dropped
     /// until it would (`Deliveries::evict_detached_payloads`), and each
-    /// such session owes a scan, which reads them back on its next
-    /// connection, as after a recovery. Returns the bytes freed: nonzero,
-    /// a release the page may be retried after.
+    /// such session reads them back on its next connection, as after a
+    /// recovery. Returns the bytes freed: nonzero, a release the page may be
+    /// retried after.
     pub fn evict_detached_payloads(&mut self, page_bytes: u64) -> u64 {
         let need = self
             .pubsub
@@ -4570,15 +4578,20 @@ impl Owner {
                 .get(&session)
                 .is_some_and(|&index| sessions.as_slice()[index].connection.is_none())
         };
-        let mut owed = alloc::vec::Vec::new();
-        let freed = self
-            .pubsub
+        self.pubsub
             .deliveries
-            .evict_detached_payloads(need, detached, &mut owed);
-        for session in owed {
-            self.pubsub.discovery_owed.insert(session);
-        }
-        freed
+            .evict_detached_payloads(need, detached)
+    }
+
+    /// The bytes of stored messages the adapter may write without asking for
+    /// the report of their end, which gives their content back: that of the
+    /// others goes with the acknowledgement. The report costs a step of the
+    /// owner for each PUBLISH, so it is asked for once the messages loaded
+    /// fill half of their room; clients that never acknowledge keep that
+    /// half at most, which `State::has_room` allows for.
+    #[must_use]
+    pub fn unreported_room(&self) -> u64 {
+        (self.pubsub.outgoing_limit / 2).saturating_sub(self.pubsub.loaded_bytes())
     }
 
     /// Whether `operation` is that of the SUBSCRIBE in flight: its commit
@@ -5281,7 +5294,7 @@ impl Owner {
                         if let Some(i) = self.pubsub.delivery(item.delivery) {
                             // As `plan_work_page` charged it: an expired,
                             // unclaimed item stays quarantined, without bytes.
-                            if self.pubsub.deliveries.row(i).topic.is_none()
+                            if self.pubsub.deliveries.row(i).wants_content(generation)
                                 && !self.expired_unclaimed_item(&item)
                             {
                                 self.pubsub.deliveries.rewrite(i, |d| {
@@ -5301,11 +5314,13 @@ impl Owner {
                                 item.claim,
                             );
                             d.expiry = item.expiry.map(alloc::boxed::Box::new);
-                            d.properties = item.properties;
                             d.cause = item.cause;
                             d.retain = item.retain;
-                            d.topic = Some(item.topic);
-                            d.payload = Some(item.payload);
+                            if d.wants_content(generation) {
+                                d.properties = item.properties;
+                                d.topic = Some(item.topic);
+                                d.payload = Some(item.payload);
+                            }
                             self.pubsub.deliveries.push(d)?;
                         }
                     }
@@ -5450,6 +5465,7 @@ impl Owner {
                     d.frame = None;
                     d.certain_never_started = false;
                 });
+                self.pubsub.deliveries.drop_content(slot);
                 self.remember_finished(finished)?;
             }
             Change::Finished { slot, finished } => {

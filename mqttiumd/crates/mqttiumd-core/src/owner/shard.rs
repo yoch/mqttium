@@ -742,7 +742,10 @@ impl Owner {
             };
         }
         if let Some(existing_slot) = self.pubsub.delivery(claim.delivery) {
-            if self.pubsub.deliveries.row(existing_slot).topic.is_none() {
+            if self.connection_of(claim.target).is_some_and(|connection| {
+                let row = self.pubsub.deliveries.row(existing_slot);
+                row.wants_content(connection)
+            }) {
                 self.pubsub.deliveries.rewrite(existing_slot, |d| {
                     d.topic = Some(topic);
                     d.payload = Some(payload);

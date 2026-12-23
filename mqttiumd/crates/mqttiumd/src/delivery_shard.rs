@@ -3516,6 +3516,7 @@ impl DeliveryShardWorker {
                 terminal_inputs: &mut self.terminal_inputs,
                 terminal_by_conn: &mut self.terminal_by_conn,
                 events: &self.events,
+                unreported: self.owner.unreported_room(),
                 limits: &self.limits,
                 close_notices: &mut close_notices,
                 error: None,
@@ -3643,6 +3644,7 @@ impl DeliveryShardWorker {
                 terminal_inputs: &mut self.terminal_inputs,
                 terminal_by_conn: &mut self.terminal_by_conn,
                 events: &self.events,
+                unreported: self.owner.unreported_room(),
                 limits: &self.limits,
                 close_notices: &mut close_notices,
                 error: None,
@@ -3931,6 +3933,7 @@ impl DeliveryShardWorker {
                 terminal_inputs: &mut self.terminal_inputs,
                 terminal_by_conn: &mut self.terminal_by_conn,
                 events: &self.events,
+                unreported: self.owner.unreported_room(),
                 limits: &self.limits,
                 close_notices: &mut close_notices,
                 error: None,
@@ -4161,6 +4164,7 @@ impl DeliveryShardWorker {
             terminal_inputs: &mut self.terminal_inputs,
             terminal_by_conn: &mut self.terminal_by_conn,
             events: &self.events,
+            unreported: self.owner.unreported_room(),
             limits: &self.limits,
             close_notices: &mut close_notices,
             error: None,
@@ -4324,6 +4328,8 @@ struct ShardSink<'a> {
     terminal_inputs: &'a mut VecDeque<Input>,
     terminal_by_conn: &'a mut SegmentedMap<ConnectionKey, usize>,
     events: &'a Events,
+    /// `Owner::unreported_room`, less what this sink wrote so.
+    unreported: u64,
     limits: &'a Limits,
     close_notices: &'a mut Vec<ShardToCoord>,
     error: Option<Failure>,
@@ -4597,9 +4603,14 @@ impl EffectSink for ShardSink<'_> {
                     return refused(effect, SubmitBlock::InFlightLimit);
                 }
                 self.outgoing_bindings.insert(binding_key, binding);
+                let bytes = encoded.total_len as u64;
                 let track_written = write_expiry.is_some()
+                    || bytes > self.unreported
                     || sess.blocked_output == Some(id)
                     || self.events.records("frame_written");
+                if !track_written {
+                    self.unreported -= bytes;
+                }
                 let (lent, payload) = match Lent::take(effect) {
                     Ok(taken) => taken,
                     Err(_) => unreachable!("matched Effect::EmitPublish"),

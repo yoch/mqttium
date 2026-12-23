@@ -238,7 +238,7 @@ fn the_part_of_a_receiver_covers_its_records() {
 
 /// The stored messages of a page are loaded up to the first that has no
 /// room; the others are read again after them. One is always loaded when
-/// nothing else is, whatever it counts, and none beside a full load.
+/// half of the room is free, whatever it counts, and none beside a full load.
 #[test]
 fn a_page_is_loaded_as_far_as_it_has_room() {
     const LENGTH: usize = 64;
@@ -266,6 +266,10 @@ fn a_page_is_loaded_as_far_as_it_has_room() {
         (3 * ONE, ONE, 2),
         (3 * ONE, 2 * ONE + 1, 0),
         (1, 1, 0),
+        // Half of the limit may stay loaded until acknowledgements that
+        // never come: a message longer than the rest is loaded beside it.
+        (ONE, ONE / 2, 1),
+        (ONE, ONE / 2 + 1, 0),
     ] {
         let mut owner = world();
         owner.pubsub.outgoing_limit = limit;
@@ -314,5 +318,169 @@ fn a_page_is_loaded_as_far_as_it_has_room() {
             }
             other => panic!("{case:?}: {other:?}"),
         }
+    }
+}
+
+/// What `item` counts once it is loaded.
+fn carried(item: &WorkItem) -> u64 {
+    carried_bytes(&item.topic, &item.payload, item.properties.as_deref())
+}
+
+/// The PUBLISH of `item` is written, up to its last byte or not.
+fn written(owner: &mut Owner, item: &WorkItem, whole: bool) {
+    let slot = owner.pubsub.delivery(item.delivery).unwrap();
+    let (effect, connection) = owner.pubsub.deliveries.row(slot).frame.unwrap();
+    let said = apply(
+        owner,
+        Input::FrameResult {
+            effect,
+            connection,
+            progress: FrameProgress::Written {
+                confirmed: 20 - u64::from(!whole),
+                total: 20,
+            },
+        },
+    );
+    assert!(said.is_empty(), "{said:?}");
+}
+
+/// A stored message gives its content back once the transport has its last
+/// byte, not before; its row stays until the acknowledgement. The next
+/// connection reads the content again and is sent the same PUBLISH.
+#[test]
+fn a_written_message_gives_its_content_back() {
+    let mut owner = world();
+    let (packet_id, store) = sent_and_next(&mut owner);
+    let loaded = owner.pubsub.loaded_bytes();
+    assert!(loaded > 0);
+    written(&mut owner, &store[0], false);
+    assert_eq!(owner.pubsub.loaded_bytes(), loaded);
+    written(&mut owner, &store[0], true);
+    assert_eq!(owner.pubsub.loaded_bytes(), 0);
+    apply(
+        &mut owner,
+        Input::ConnectionClosed {
+            connection: CONNECTION,
+        },
+    );
+    resume(&mut owner, ConnectionGeneration::new(11));
+    let connack = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+    let mut resent = Vec::new();
+    run_resumed(&mut owner, connack, &store[..1], &mut resent);
+    let [
+        Resent::Publish {
+            packet_id: again,
+            dup: true,
+            payload,
+            ..
+        },
+    ] = resent.as_slice()
+    else {
+        panic!("the PUBLISH is sent again, once: {resent:?}");
+    };
+    assert_eq!(
+        (*again, payload.as_slice()),
+        (packet_id.get(), &b"payload"[..])
+    );
+}
+
+/// A page that shows again a message written on this connection, and not
+/// acknowledged yet, does not load its content; nor that of a message
+/// that awaits its PUBCOMP, whose PUBREL needs none.
+#[test]
+fn a_page_loads_no_content_that_is_not_to_be_sent() {
+    let mut owner = world();
+    let (_, store) = sent_and_next(&mut owner);
+    written(&mut owner, &store[0], true);
+    owner.mark_session_dirty(TARGET, true);
+    owner.pubsub.rebuild_indices();
+    let read = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+    let [(effect, Effect::LoadWork { .. })] = read.as_slice() else {
+        panic!("a read: {read:?}");
+    };
+    let released = WorkItem {
+        qos: Qos::ExactlyOnce,
+        claim: Some(DeliveryClaim {
+            operation: OperationId::new(
+                StoreIncarnation::new(1),
+                RunEpoch::new(1),
+                LogicalOwnerId::new(4),
+                OperationSeq::new(77),
+            ),
+            packet_id: OutboundPacketId::new(77).unwrap(),
+            started: false,
+            await_pubcomp: true,
+        }),
+        ..recovered(2, Qos::ExactlyOnce, None, b"released").1
+    };
+    let items = [store[0].clone(), store[1].clone(), released];
+    apply(
+        &mut owner,
+        Input::WorkPage {
+            effect: *effect,
+            session: TARGET,
+            items: BoundedVec::from_slice(&items, 3).unwrap(),
+            next: None,
+        },
+    );
+    assert_eq!(owner.pubsub.deliveries.len(), 3);
+    assert_eq!(owner.pubsub.loaded_bytes(), carried(&store[1]));
+}
+
+/// A message at QoS 2 whose PUBREC came needs its content no more, whatever
+/// was said of its write: it is given back, and no page brings it again while
+/// its PUBREL waits for the store.
+#[test]
+fn a_received_message_holds_no_content() {
+    let connection = ConnectionKey {
+        session: TARGET,
+        generation: CONNECTION,
+    };
+    for dropped in [false, true] {
+        let mut owner = world();
+        queued(&mut owner, 0);
+        owner.pubsub.deliveries.row_mut(0).qos = Qos::ExactlyOnce;
+        let claim = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+        let (effect, Effect::Persist { command }) = &claim[0] else {
+            panic!("a claim: {claim:?}");
+        };
+        let sent = known(&mut owner, *effect, command);
+        let (_, Effect::EmitPublish { packet_id, .. }) = sent[0] else {
+            panic!("the message is sent: {sent:?}");
+        };
+        let target = owner.qos2_ack_target(connection, packet_id, Qos2Ack::Pubrec);
+        let received = apply(
+            &mut owner,
+            Input::ObservedQos2Ack {
+                connection,
+                kind: Qos2Ack::Pubrec,
+                packet_id,
+                reason: 0,
+                target,
+            },
+        );
+        let (effect, Effect::Persist { command }) = &received[0] else {
+            panic!("a PUBREL to prepare: {received:?}");
+        };
+        if dropped {
+            owner.pubsub.deliveries.drop_content(0);
+        }
+        let row = owner.pubsub.deliveries.row(0);
+        assert!(!row.wants_content(ConnectionGeneration::new(11)));
+        assert!(!owner.pubsub.deliveries.lacks_content(TARGET));
+        known(&mut owner, *effect, command);
+        assert_eq!(owner.pubsub.loaded_bytes(), 0);
+    }
+}
+
+/// The writes that need no report fill half of the room at most.
+#[test]
+fn the_writes_are_reported_above_half_of_the_room() {
+    let mut owner = world();
+    let _ = sent_and_next(&mut owner);
+    let loaded = owner.pubsub.loaded_bytes();
+    for (limit, room) in [(2 * loaded + 6, 3), (2 * loaded, 0), (loaded, 0)] {
+        owner.pubsub.outgoing_limit = limit;
+        assert_eq!(owner.unreported_room(), room);
     }
 }

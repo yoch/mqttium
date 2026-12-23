@@ -87,8 +87,23 @@ impl Delivery {
         }
     }
 
+    /// Whether a page brings it the content that `connection` is still to be
+    /// sent. A PUBLISH written there needs it no more, nor does a PUBREL.
+    pub(super) fn wants_content(&self, connection: ConnectionGeneration) -> bool {
+        self.payload.is_none()
+            && !self.received()
+            && self
+                .frame
+                .is_none_or(|(_, key)| key.generation != connection)
+    }
+
     pub(super) fn awaits_pubcomp(&self) -> bool {
         self.claim.is_some_and(|claim| claim.await_pubcomp)
+    }
+
+    /// Whether its PUBREC came: only a PUBREL is still to be sent.
+    fn received(&self) -> bool {
+        self.awaits_pubcomp() || matches!(self.phase, Phase::PubrelPending(_))
     }
 
     pub(super) fn waiting_to_send(
@@ -1101,8 +1116,13 @@ impl Deliveries {
 
     /// Fast path for `Change::Written`: only `local_write_completed` and
     /// `certain_never_started` change, which cannot affect any index when the
-    /// delivery has no expiry.
+    /// delivery has no expiry. Once the transport has its last byte, the
+    /// content goes: a connection is never sent a PUBLISH twice, and the next
+    /// one reads it from the store.
     pub(super) fn mark_written(&mut self, index: usize, complete: bool) {
+        if complete {
+            self.drop_content(index);
+        }
         let d = &mut self.rows[index];
         if d.expiry.is_none() {
             d.local_write_completed |= complete;
@@ -1113,6 +1133,28 @@ impl Deliveries {
                 d.certain_never_started = false;
             });
         }
+    }
+
+    /// Drops the topic, payload and properties of a row that the store holds.
+    /// The row keeps its identity, claim, phase and DUP state, as a recovered
+    /// one does. No index depends on them.
+    pub(super) fn drop_content(&mut self, index: usize) {
+        let d = &mut self.rows[index];
+        self.loaded_bytes = self.loaded_bytes.saturating_sub(d.loaded_bytes());
+        d.topic = None;
+        d.payload = None;
+        d.properties = None;
+    }
+
+    /// Whether a delivery of `session` lacks the content its next connection
+    /// is to be sent. O(rows of the session).
+    pub(super) fn lacks_content(&self, session: SessionId) -> bool {
+        self.by_session.get(&session).is_some_and(|sd| {
+            sd.all.iter().any(|index| {
+                let d = &self.rows[index];
+                !d.retired && d.payload.is_none() && !d.received()
+            })
+        })
     }
 
     /// Fast path for `Change::Finish`: transitions a steady-state `AwaitPuback`
@@ -1383,18 +1425,15 @@ impl Deliveries {
         drained
     }
 
-    /// Drops the topic, payload and properties of rows whose bytes the
-    /// store holds, of the sessions `detached` names, until `need` bytes
-    /// are freed: a QoS 1 or 2 row, queued or awaiting its PUBACK or
-    /// PUBREC, with no operation in flight. Each row keeps its identity,
-    /// claim, phase and DUP state, as a recovered row does; each session
-    /// that lost bytes is pushed to `owed`. Returns the bytes freed.
-    /// O(rows), on a refusal for the payload cache only.
+    /// Drops the content (`drop_content`) of rows whose bytes the store
+    /// holds, of the sessions `detached` names, until `need` bytes are freed:
+    /// a QoS 1 or 2 row, queued or awaiting its PUBACK or PUBREC, with no
+    /// operation in flight. Returns the bytes freed. O(rows), on a refusal
+    /// for the payload cache only.
     pub(super) fn evict_detached_payloads(
         &mut self,
         need: u64,
         detached: impl Fn(SessionId) -> bool,
-        owed: &mut alloc::vec::Vec<SessionId>,
     ) -> u64 {
         let mut freed = 0u64;
         let mut chosen = alloc::vec::Vec::new();
@@ -1413,15 +1452,7 @@ impl Deliveries {
             }
         }
         for index in chosen {
-            let target = self.rows[index].target;
-            self.rewrite(index, |d| {
-                d.topic = None;
-                d.payload = None;
-                d.properties = None;
-            });
-            if !owed.contains(&target) {
-                owed.push(target);
-            }
+            self.drop_content(index);
         }
         freed
     }
