@@ -424,7 +424,7 @@ fn a_message_stored_at_qos1_closes_no_lane() {
             settle(runtime);
         }
         leave(runtime, subscriber);
-        for body in [b'x', b'y'] {
+        for body in *b"xy" {
             publish(runtime, publisher, 0x32, b'u', body);
             settle(runtime);
         }
